@@ -4965,6 +4965,67 @@ impl OwnClaim for TakerSwap {
             &r.data.maker_coin_swap_contract_address,
         )
     }
+
+    /// The claim takes the maker's amount.
+    fn claimed_amount(&self) -> BigDecimal { self.maker_amount.to_decimal() }
+
+    fn claimed_payment_lock(&self) -> u64 { self.maker_payment_lock.load(Ordering::Relaxed) }
+
+    /// The moment of the last event of the saved swap that recorded a claim of the maker payment.
+    async fn claim_recorded_at(&self) -> Result<Option<u64>, String> {
+        match SavedSwap::load_my_swap_from_db(&self.ctx, self.uuid).await {
+            Ok(Some(SavedSwap::Taker(saved))) => Ok(saved
+                .events
+                .iter()
+                .rev()
+                .find(|saved| {
+                    matches!(
+                        saved.event,
+                        TakerSwapEvent::MakerPaymentSpent(_) | TakerSwapEvent::MakerPaymentSpentByWatcher(_)
+                    )
+                })
+                .map(|saved| saved.timestamp)),
+            Ok(_) => Ok(None),
+            Err(e) => ERR!("{}", e),
+        }
+    }
+
+    /// The claim's inputs as [`OwnClaim::send_claim`] gives them.
+    async fn replace_claim(
+        &self,
+        variants: &[Vec<u8>],
+        first_variant: &[u8],
+        fee_floor: Option<&[u8]>,
+    ) -> coins::ClaimReplacement {
+        let (maker_payment, other_pub, secret, key, contract) = {
+            let r = self.r();
+            let Some(maker_payment) = r.maker_payment.as_ref().map(|tx| tx.tx_hex.0.clone()) else {
+                return coins::ClaimReplacement::NotSent("the maker payment is not known".to_owned());
+            };
+            (
+                maker_payment,
+                r.other_maker_coin_htlc_pub,
+                r.secret.0,
+                r.my_maker_coin_htlc_keypair.private().secret,
+                r.data.maker_coin_swap_contract_address.clone(),
+            )
+        };
+        let claimed_amount = self.maker_amount.to_decimal();
+        let claim = coins::PendingClaimReplacement {
+            claimant: LegacyClaimant::Taker,
+            payment_tx: &maker_payment,
+            time_lock: self.maker_payment_lock.load(Ordering::Relaxed) as u32,
+            other_pub: &*other_pub,
+            secret: &secret,
+            htlc_privkey: key.as_slice(),
+            swap_contract_address: &contract,
+            variants,
+            first_variant,
+            fee_floor,
+            claimed_amount: &claimed_amount,
+        };
+        self.maker_coin.replace_pending_legacy_claim(claim).await
+    }
 }
 
 /// How the taker's read of the secret from the spend of its payment ended (CRD ch.51 §51.6G R100 items 3 and 9).

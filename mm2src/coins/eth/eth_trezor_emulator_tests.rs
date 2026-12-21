@@ -651,6 +651,7 @@ fn build_trezor_coin(
         erc20_tokens_infos: Default::default(),
         custom_token: false,
         kept_send_looks: Default::default(),
+        claim_fee_raise_cap: None,
         chain_id: Some(1),
         logs_block_range: DEFAULT_LOGS_BLOCK_RANGE,
         logs_window: Default::default(),

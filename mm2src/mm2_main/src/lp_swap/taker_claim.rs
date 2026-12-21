@@ -18,6 +18,7 @@
 //! needs is in the saved swap and in the recovery record.
 
 use super::{TakerSwap, TakerSwapCommand, TakerSwapEvent};
+use crate::mm2::lp_swap::claim_fee_raise::{raise_pending_claim, start_raise, ClaimRaise, RaiseEnd};
 use crate::mm2::lp_swap::claim_request::{ClaimStage, ClaimStageGuard, NoClaim};
 use crate::mm2::lp_swap::claim_retry::{after_kept_claim, claim_failure_kind, claim_pause_secs, lead_moment,
                                        look_may_be_followed_by_a_send, next_resend_at, next_try, not_past_the_lead,
@@ -29,8 +30,8 @@ use crate::mm2::lp_swap::kept_send_follow::{ask_again, followed_send, wait_if_fo
 use crate::mm2::lp_swap::legacy_claim_wait::{claim_adopted_line, identifier, read_ended_line, rebroadcast_line,
                                              send_failed_claim_again, ClaimLook, ClaimWaitPacing, OwnClaim,
                                              CLAIM_WAIT_PACING};
-use crate::mm2::lp_swap::recovery_record::{newest_claim_after, newest_kept_claim, record_confirmed_claim,
-                                           record_taker_claim_failure};
+use crate::mm2::lp_swap::recovery_record::{newest_claim_after, newest_kept_claim, record_claim_variant,
+                                           record_confirmed_claim, record_taker_claim_failure};
 use crate::mm2::lp_swap::swap_v2_common::OWN_CLAIM_NOT_CONFIRMED_PHRASE;
 use crate::mm2::lp_swap::{broadcast_p2p_tx_msg, tx_helper_topic, SavedSwap, SavedSwapIo, TransactionIdentifier,
                           WAIT_CONFIRM_INTERVAL};
@@ -251,6 +252,9 @@ struct ConfirmRun<'a> {
     wait_log: WaitLog,
     /// Whether the stage has warned that the state of its kept claim could not be read.
     unread_claim_warned: bool,
+    /// The raise of the claim's fee, on a coin that raises the fee of a pending claim (plan
+    /// `legacy-claim-finality-and-fee-raise`, part 3).
+    raise: Option<ClaimRaise>,
 }
 
 impl ConfirmRun<'_> {
@@ -990,7 +994,17 @@ impl TakerSwap {
         let lock = self.maker_payment_lock.load(Ordering::Relaxed);
         let interval = pace.claim.rebroadcast_interval_secs;
         let entered_at = pace.now();
-        let extra = self.newer_claim_of_the_record(&claim, pace).await;
+        // Plan `legacy-claim-finality-and-fee-raise`, part 3: on a coin that raises the fee of a pending claim, the
+        // stage starts from the newest variant of the recovery record, which takes the place of the claim of the
+        // record that is asked about besides the recorded one.
+        let (claim, extra, raise) = if coin.raises_pending_claim_fee() {
+            // On the heap, as the frame of this stage is polled on the stack of its caller.
+            let (current, raise) = Box::pin(start_raise(self, &claim, entered_at, None, &pace.claim)).await;
+            (current, None, Some(raise))
+        } else {
+            let extra = self.newer_claim_of_the_record(&claim, pace).await;
+            (claim, extra, None)
+        };
         let mut run = ConfirmRun {
             stage: self.claim_requests.enter_confirm_stage(claim.tx_hash.clone()),
             kept: self.claim_to_ask_about(coin.tx_enum_from_bytes(&claim.tx_hex).ok()),
@@ -1007,6 +1021,7 @@ impl TakerSwap {
             refund_looks: 0,
             wait_log: WaitLog::new(),
             unread_claim_warned: false,
+            raise,
         };
         let mut warned = false;
         loop {
@@ -1015,7 +1030,10 @@ impl TakerSwap {
             }
             // A read is bounded on every coin, so that the stage can look at the maker payment and stop.
             let now = pace.now();
-            let read_until = run.next_look_at.clamp(now, now + interval);
+            let mut read_until = run.next_look_at.clamp(now, now + interval);
+            if let Some(raise) = run.raise.as_ref() {
+                read_until = read_until.min(raise.read_until(now));
+            }
             let hex = &run.claim.tx_hex;
             let read = coin.wait_for_confirmations(hex, confirmations, false, read_until, WAIT_CONFIRM_INTERVAL);
             let error = match read.compat().await {
@@ -1053,8 +1071,9 @@ impl TakerSwap {
 
             let failed = is_mined_and_failed(&error);
             let claim_read = run.claim.tx_hash.clone();
-            if pace.now() >= run.look_due_at(failed) {
-                if let Some(end) = self.look_from_confirm_stage(&mut run, failed, pace).await {
+            let raise_due = !failed && run.raise.as_ref().is_some_and(|raise| raise.is_due(pace.now()));
+            if raise_due || pace.now() >= run.look_due_at(failed) {
+                if let Some(end) = self.look_from_confirm_stage(&mut run, failed, raise_due, pace).await {
                     return Ok(end);
                 }
             }
@@ -1183,20 +1202,31 @@ impl TakerSwap {
     }
 
     /// One look of the confirm stage at the maker payment after a read that ended without a confirmation, and what it
-    /// leads to. `failed` says that the read answered that the claim was mined and failed. `Some` is the end of the
-    /// stage.
-    async fn look_from_confirm_stage(&self, run: &mut ConfirmRun<'_>, failed: bool, pace: Pace) -> Option<StageEnd> {
+    /// leads to. `failed` says that the read answered that the claim was mined and failed; `raise_due` that a raise of
+    /// the claim's fee is due, which follows a look that finds the payment unspent (plan
+    /// `legacy-claim-finality-and-fee-raise`, part 3). `Some` is the end of the stage.
+    async fn look_from_confirm_stage(
+        &self,
+        run: &mut ConfirmRun<'_>,
+        failed: bool,
+        raise_due: bool,
+        pace: Pace,
+    ) -> Option<StageEnd> {
         let uuid = id_for_log(&self.uuid);
         let coin = &self.maker_coin;
         let ticker = coin.ticker();
         let lock = self.maker_payment_lock.load(Ordering::Relaxed);
         let interval = pace.claim.rebroadcast_interval_secs;
         loop {
+            if let (true, Some(raise)) = (raise_due, run.raise.as_mut()) {
+                raise.attempted(pace.now(), &pace.claim);
+            }
             let look = self.look_at_claimed_payment(pace.claim.look_bound_secs).await;
             let looked_at = pace.now();
             run.next_look_at = not_past_the_lead(looked_at, looked_at + interval, lock);
             let is_utxo = coin.claim_is_utxo_transaction();
             let may_send = look_may_be_followed_by_a_send(&look, is_utxo, false);
+            let unspent = matches!(look, ClaimLook::Nothing);
             match look {
                 ClaimLook::Spent(tx) => {
                     run.unanswered.answered();
@@ -1275,6 +1305,9 @@ impl TakerSwap {
                     false => None,
                 };
             }
+            if raise_due && unspent {
+                return Box::pin(self.raise_claim_fee(run, pace)).await;
+            }
             let reason = match self.ask_about_kept_claim(&mut run.kept, pace).await {
                 BeforeSend::Held(tx) => {
                     if tx.tx_hash() != run.claim.tx_hash {
@@ -1329,6 +1362,11 @@ impl TakerSwap {
         match sent {
             Ok(tx) => {
                 run.set_claim(identifier(&tx));
+                if let Some(raise) = run.raise.as_mut() {
+                    // Plan part 3: the resend is a variant; a restart starts from it.
+                    record_claim_variant(&self.ctx, &self.uuid, self.maker_coin.ticker(), &tx).await;
+                    raise.restart_with(&run.claim, now, &pace.claim);
+                }
                 run.kept = self.claim_to_ask_about(Some(tx));
                 run.next_look_at = not_past_the_lead(now, now + pace.claim.rebroadcast_interval_secs, lock);
                 None
@@ -1368,9 +1406,48 @@ impl TakerSwap {
         self.send_new_claim(run, "the servers refuse its fee", pace).await
     }
 
+    /// One raise of the fee of the current claim after a look that found the maker payment unspent (plan
+    /// `legacy-claim-finality-and-fee-raise`, part 3). A coin that answers that another transaction may hold the
+    /// claim's nonce gets a new claim, as a claim that dropped out does ([`Self::send_new_claim`]), and the new claim
+    /// goes to the recovery record as a variant.
+    async fn raise_claim_fee(&self, run: &mut ConfirmRun<'_>, pace: Pace) -> Option<StageEnd> {
+        let raise = run.raise.as_mut()?;
+        match raise_pending_claim(self, raise, &run.claim, &pace.claim).await {
+            RaiseEnd::Unchanged => None,
+            RaiseEnd::Claim(claim) => {
+                if claim.tx_hash != run.claim.tx_hash {
+                    run.kept = self.claim_to_ask_about(self.maker_coin.tx_enum_from_bytes(&claim.tx_hex).ok());
+                    run.set_claim(claim);
+                    run.new_claim_due = false;
+                }
+                None
+            },
+            RaiseEnd::FreshClaimDue => {
+                self.send_new_claim(run, "no node knows it and another transaction may hold its nonce", pace)
+                    .await
+            },
+        }
+    }
+
     /// Signs and sends a new claim in the place of the current one, which is kept as the current one when the send
-    /// fails. `reason` is the fixed phrase of why.
+    /// fails. `reason` is the fixed phrase of why. On a coin that raises the fee of a pending claim, a new claim is a
+    /// new variant of the raise, written to the recovery record so that a restart starts from it.
     async fn send_new_claim(&self, run: &mut ConfirmRun<'_>, reason: &str, pace: Pace) -> Option<StageEnd> {
+        let before = run.claim.tx_hash.clone();
+        let end = Box::pin(self.send_new_claim_unraised(run, reason, pace)).await;
+        if run.claim.tx_hash != before {
+            if let Some(raise) = run.raise.as_mut() {
+                if let Ok(tx) = self.maker_coin.tx_enum_from_bytes(&run.claim.tx_hex) {
+                    record_claim_variant(&self.ctx, &self.uuid, self.maker_coin.ticker(), &tx).await;
+                }
+                raise.new_claim(&run.claim, pace.now(), &pace.claim);
+            }
+        }
+        end
+    }
+
+    /// [`Self::send_new_claim`] without the note of the new variant.
+    async fn send_new_claim_unraised(&self, run: &mut ConfirmRun<'_>, reason: &str, pace: Pace) -> Option<StageEnd> {
         let uuid = id_for_log(&self.uuid);
         let ticker = self.maker_coin.ticker();
         if self.ctx.is_stopping() {

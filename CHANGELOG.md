@@ -212,6 +212,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   refund of that payment is final, the node's own payment is refunded. Every other finding is refused and nothing
   is built. The recovery preview answers the same; `recoverable` stays false for such a swap.
   Detail: PR #676; CRD ch.51, status note of 2026-12-20 at the end of §51.6M.
+- **A legacy swap raises the fee of its pending claim on EVM coins.** While the maker's or the taker's claim waits to
+  be mined on an EVM coin, the node signs the same claim again under the same nonce with a higher fee: 10 minutes
+  after the send, then every 10 minutes, and every 3 minutes in the second half of the time before the
+  counterparty can refund. Each raise is at least 10 % and at least the current fee, and follows a look at the
+  payment, so a claim already mined is adopted instead. On the platform coin the fee of a claim never exceeds 10 %
+  of the claimed value; on an ERC20 token it never exceeds four times the fee of the claim's first variant.
+  - A new optional coin setting `claim_fee_raise_cap` replaces a token's cap, in units of the platform coin; 0 means
+    no raise, and a malformed value refuses the token's activation.
+  - Each variant is listed by `my_swap_recovery_status`; the swap's events are unchanged. TRON and the other coin
+    families keep their behavior.
+
+  Detail: PR #683; CRD ch.51, third status note of 2026-12-20 at the end of §51.6M.
 - **A failed send in a legacy swap names its transaction in the swap's events.** Six failure events of a legacy swap
   (`MakerPaymentTransactionFailed`, `TakerPaymentTransactionFailed`, `TakerPaymentSpendFailed`,
   `MakerPaymentSpendFailed`, `MakerPaymentRefundFailed`, `TakerPaymentRefundFailed`) gain the optional member
@@ -1081,6 +1093,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   item 1 built: a withdraw's entry expires after three block gaps, in PR #674.
 - [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — part 2 built: the
   recovery of a finished swap looks at its confirmed claim again, in PR #676.
+- [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — part 3 built: the
+  fee of a pending claim is raised on EVM coins, in PR #683.
 
 ### Known limitations
 

@@ -1777,6 +1777,71 @@ pub(crate) async fn sign_and_send_transaction_paced_impl(
     Ok(signed)
 }
 
+/// Why [`sign_and_send_at_nonce`] did not put its transaction on the network.
+#[derive(Debug)]
+pub(crate) enum AtNonceSendError {
+    /// The transaction could not be signed; nothing was broadcast.
+    NotSigned(String),
+    /// No asked node took the signed transaction. `text` is the text of the last failure, as the node's provider gave
+    /// it; it is read, never logged by the caller.
+    NotTaken {
+        tx: SignedEthTx,
+        text: String,
+        kind: crate::FailedBroadcastKind,
+    },
+}
+
+/// Signs `tx`, whose nonce the caller chose, and broadcasts it to `nodes` (plan `legacy-claim-finality-and-fee-raise`,
+/// part 3: a replacement of a pending legacy claim). The caller holds the nonce lock of the chain and the coin's
+/// address, as [`sign_and_send_transaction_paced_impl`] holds it; this function takes no lock and reads no nonce.
+///
+/// As on the ordinary send path, the signed transaction is handed over to a recovery attempt before the broadcast and
+/// the outcome after it ([`crate::broadcast_watch`]), and an accepted broadcast records the nonce and the hash for the
+/// chain and the address (CRD ch.35 R35.1.12A item 1). A broadcast that a node answers with "already known" counts as
+/// taken and is recorded the same way. There is no wait for the nonce and no look after the send.
+pub(crate) async fn sign_and_send_at_nonce(
+    coin: &EthCoin,
+    records: &super::AcceptedNonces,
+    nodes: &[Web3Instance],
+    tx: SwapTx,
+) -> Result<SignedEthTx, AtNonceSendError> {
+    let signed = match tx {
+        SwapTx::Legacy(tx) => coin.sign_tx_for_send(tx).map_err(|e| e.to_string()),
+        SwapTx::Eip1559(tx) => coin.sign_eip1559_tx_for_send(tx),
+    }
+    .map_err(AtNonceSendError::NotSigned)?;
+    let bytes = rlp::encode(&signed).to_vec();
+    hand_over_built(|| TransactionEnum::from(signed.clone())).await;
+    let taken = match broadcast_signed_tx(nodes, &bytes).await {
+        Ok(()) => Ok(()),
+        Err(failed)
+            if failed.kind == crate::FailedBroadcastKind::NodeAlreadyHasIt
+                || crate::saved_fee::answer_means_already_known(&failed.text) =>
+        {
+            Ok(())
+        },
+        Err(failed) => Err(failed),
+    };
+    match taken {
+        Ok(()) => {
+            hand_over_outcome(|| BroadcastOutcome::Accepted);
+            if coin.guards_stale_nonce() {
+                records.record(&coin.nonce_chain(), coin.my_address, signed.nonce, signed.tx_hash());
+            }
+            Ok(signed)
+        },
+        Err(failed) => {
+            let text = ERRL!("{}", failed.text);
+            hand_over_outcome(|| failed_broadcast_outcome(failed.kind, text.clone()));
+            Err(AtNonceSendError::NotTaken {
+                tx: signed,
+                text: failed.text,
+                kind: failed.kind,
+            })
+        },
+    }
+}
+
 impl EthCoin {
     /// Queries the on-chain balance of `address` for one ERC-20 token (`balanceOf`).
     pub async fn erc20_balance_of(
@@ -1887,6 +1952,10 @@ impl EthCoin {
         let estimate_gas_mult = estimate_gas_mult_from_confs(&[&conf])
             .map_to_mm(|e| Erc20BuildError::InvalidConfig(e.to_string()))?
             .or(self.estimate_gas_mult);
+        // Plan `legacy-claim-finality-and-fee-raise`, part 3: the token's own `claim_fee_raise_cap`, never the
+        // platform coin's, read before the decimals may be read from the contract.
+        let claim_fee_raise_cap = super::eth_claim_fee_raise::claim_fee_raise_cap_from_conf(&conf)
+            .map_to_mm(Erc20BuildError::InvalidConfig)?;
         let decimals = match conf["decimals"].as_u64() {
             Some(d) if d > 0 && d <= 19 => d as u8,
             None | Some(0) => get_token_decimals(&self.web3, token_addr)
@@ -1918,9 +1987,11 @@ impl EthCoin {
             custom_token,
             (gas_limit, gas_limit_v2),
             estimate_gas_mult,
+            claim_fee_raise_cap,
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn erc20_token_from_decimals(
         &self,
         ticker: String,
@@ -1930,6 +2001,7 @@ impl EthCoin {
         custom_token: bool,
         (gas_limit, gas_limit_v2): (EthGasLimit, EthGasLimitV2),
         estimate_gas_mult: Option<f64>,
+        claim_fee_raise_cap: Option<U256>,
     ) -> EthCoin {
         let token_impl = EthCoinImpl {
             signer: self.signer.clone(),
@@ -1969,6 +2041,7 @@ impl EthCoin {
             custom_token,
             // A token keeps its own hashes (CRD ch.35, status note of 2026-12-14 after R35.1.12, item 2).
             kept_send_looks: Default::default(),
+            claim_fee_raise_cap,
         };
         EthCoin(Arc::new(token_impl))
     }

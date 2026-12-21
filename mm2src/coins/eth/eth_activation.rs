@@ -788,6 +788,14 @@ pub(crate) async fn build_eth_coin(
         .map_to_mm(EthCoinBuildError::InvalidConfig)?;
     // The gas-estimate multiplier (CRD R57.5.3b) is read at the same point and under the same inheritance.
     let estimate_gas_mult = coin_estimate_gas_mult(ctx, conf, &protocol)?;
+    // Plan `legacy-claim-finality-and-fee-raise`, part 3: a token's own `claim_fee_raise_cap`, read from the token's
+    // entry only and before any node is contacted; the setting has no meaning for a platform coin, whose cap follows
+    // the claimed value.
+    let claim_fee_raise_cap = match &protocol {
+        CoinProtocol::ERC20 { .. } => super::eth_claim_fee_raise::claim_fee_raise_cap_from_conf(conf)
+            .map_to_mm(EthCoinBuildError::InvalidConfig)?,
+        _ => None,
+    };
     // The quote switch of R57.4.2 is a node-wide `MM2.json` key, read once for each coin built here.
     let (taker_fee_quote_at_limit, switch_warning) = evm_taker_fee_quote_at_limit_from_conf(&ctx.conf);
     if let Some(warning) = switch_warning {
@@ -907,6 +915,7 @@ pub(crate) async fn build_eth_coin(
         erc20_tokens_infos: Default::default(),
         custom_token: false,
         kept_send_looks: Default::default(),
+        claim_fee_raise_cap,
     };
     // Every EVM platform activation route (legacy `enable`, v2, task, hardware wallet) ends here.
     if matches!(coin.coin_type, EthCoinType::Eth) {

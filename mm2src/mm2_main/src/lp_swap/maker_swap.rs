@@ -395,6 +395,61 @@ impl OwnClaim for MakerSwap {
             &r.data.taker_coin_swap_contract_address,
         )
     }
+
+    /// The claim takes the taker's amount.
+    fn claimed_amount(&self) -> BigDecimal { self.taker_amount.clone() }
+
+    fn claimed_payment_lock(&self) -> u64 { self.taker_payment_lock.load(Ordering::Relaxed) }
+
+    /// The moment of the event `TakerPaymentSpent` of the saved swap.
+    async fn claim_recorded_at(&self) -> Result<Option<u64>, String> {
+        match SavedSwap::load_my_swap_from_db(&self.ctx, self.uuid).await {
+            Ok(Some(SavedSwap::Maker(saved))) => Ok(saved
+                .events
+                .iter()
+                .rev()
+                .find(|saved| matches!(saved.event, MakerSwapEvent::TakerPaymentSpent(_)))
+                .map(|saved| saved.timestamp)),
+            Ok(_) => Ok(None),
+            Err(e) => ERR!("{}", e),
+        }
+    }
+
+    /// The claim's inputs as [`OwnClaim::send_claim`] gives them.
+    async fn replace_claim(
+        &self,
+        variants: &[Vec<u8>],
+        first_variant: &[u8],
+        fee_floor: Option<&[u8]>,
+    ) -> coins::ClaimReplacement {
+        let (taker_payment, other_pub, secret, key, contract) = {
+            let r = self.r();
+            let Some(taker_payment) = r.taker_payment.as_ref().map(|tx| tx.tx_hex.0.clone()) else {
+                return coins::ClaimReplacement::NotSent("the taker payment is not known".to_owned());
+            };
+            (
+                taker_payment,
+                r.other_taker_coin_htlc_pub,
+                r.data.secret.0,
+                r.my_taker_coin_htlc_keypair.private().secret,
+                r.data.taker_coin_swap_contract_address.clone(),
+            )
+        };
+        let claim = coins::PendingClaimReplacement {
+            claimant: LegacyClaimant::Maker,
+            payment_tx: &taker_payment,
+            time_lock: self.taker_payment_lock.load(Ordering::Relaxed) as u32,
+            other_pub: &*other_pub,
+            secret: &secret,
+            htlc_privkey: key.as_slice(),
+            swap_contract_address: &contract,
+            variants,
+            first_variant,
+            fee_floor,
+            claimed_amount: &self.taker_amount,
+        };
+        self.taker_coin.replace_pending_legacy_claim(claim).await
+    }
 }
 
 /// The claim of the taker payment that the recovery sends again after its look found the payment unspent (plan
@@ -11194,3 +11249,7 @@ mod maker_hd_coin_swap_key_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "claim_recheck_maker_tests.rs"]
 mod claim_recheck_maker_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "claim_fee_raise_maker_tests.rs"]
+mod claim_fee_raise_maker_tests;

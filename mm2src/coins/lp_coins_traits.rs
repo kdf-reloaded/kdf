@@ -55,6 +55,59 @@ pub enum LegacyClaimant {
     Taker,
 }
 
+/// A legacy claim whose fee [`SwapOps::replace_pending_legacy_claim`] raises (plan
+/// `legacy-claim-finality-and-fee-raise`, part 3): the inputs of the claim as
+/// [`SwapOps::send_maker_spends_taker_payment`] and [`SwapOps::send_taker_spends_maker_payment`] take them, the
+/// variants of the claim the swap's run holds, and what the cap of the fee is computed from.
+pub struct PendingClaimReplacement<'a> {
+    pub claimant: LegacyClaimant,
+    pub payment_tx: &'a [u8],
+    pub time_lock: u32,
+    pub other_pub: &'a [u8],
+    pub secret: &'a [u8],
+    pub htlc_privkey: &'a [u8],
+    pub swap_contract_address: &'a Option<BytesJson>,
+    /// The bytes of every variant of the claim the run holds, oldest first; the last one is the newest.
+    pub variants: &'a [Vec<u8>],
+    /// The bytes of the first variant of the claim: the claim the swap's events record, also after a restart, or in
+    /// a run the claim sent again after a claim that was mined and failed. Its worst-case fee sets the default cap of a
+    /// token's replacement.
+    pub first_variant: &'a [u8],
+    /// The bytes of the last replacement the nodes refused for its fee, when the last attempt ended so: the next
+    /// replacement is raised from its fee instead of the fee of the pending variant.
+    pub fee_floor: Option<&'a [u8]>,
+    /// The amount the claim takes, in units of the claimed coin.
+    pub claimed_amount: &'a BigDecimal,
+}
+
+/// What [`SwapOps::replace_pending_legacy_claim`] did.
+#[derive(Debug)]
+pub enum ClaimReplacement {
+    /// A replacement with a higher fee was sent, or a node answered that it holds its bytes already.
+    Sent {
+        tx: TransactionEnum,
+        /// The nonce of the replacement, which is the one of the claim it replaces.
+        nonce: u64,
+        /// The fee of the replacement, in words.
+        fee: String,
+    },
+    /// A variant of the claim is mined, successful or failed: nothing was sent. The swap reads that variant from now
+    /// on.
+    Mined(TransactionEnum),
+    /// No node knows a variant of the claim, and the address's pending nonce count is past the claim's nonce, so
+    /// another transaction may hold it: nothing was sent, and the swap sends a new claim through its ordinary send.
+    NonceTaken,
+    /// The replacement would cost more than the cap allows: nothing was sent, and no replacement is tried again in
+    /// this run.
+    AtCap,
+    /// Every node refused the replacement for its fee: nothing was sent. The refused transaction is the fee floor of
+    /// the next attempt.
+    RefusedForFee(TransactionEnum),
+    /// Nothing was sent for another reason, such as a variant whose state could not be read or a node answer that
+    /// the nonce is too low; the next attempt comes at its time. The text names no node.
+    NotSent(String),
+}
+
 /// Swap operations (mostly based on the Hash/Time locked transactions implemented by coin wallets).
 #[async_trait]
 pub trait SwapOps {
@@ -186,6 +239,18 @@ pub trait SwapOps {
     /// base coin, QRC20 tokens, SLP tokens, the transparent HTLC side of a shielded coin, and Sia. The bytes are sent
     /// through [`MarketCoinOps::send_raw_tx_bytes`]. The default is `false`.
     fn claim_is_utxo_transaction(&self) -> bool { false }
+
+    /// Whether a legacy claim of this coin that waits to be mined gets a replacement with a higher fee, signed with
+    /// the same nonce ([`SwapOps::replace_pending_legacy_claim`]; plan `legacy-claim-finality-and-fee-raise`, part 3).
+    /// The default is `false`: the claim stages then behave as they did without it.
+    fn raises_pending_claim_fee(&self) -> bool { false }
+
+    /// Replaces the pending legacy claim `claim` with the same claim at a higher fee, under the nonce lock of the
+    /// coin's address (plan `legacy-claim-finality-and-fee-raise`, part 3). Only a coin whose
+    /// [`SwapOps::raises_pending_claim_fee`] answers `true` is asked; the default sends nothing.
+    async fn replace_pending_legacy_claim(&self, _claim: PendingClaimReplacement<'_>) -> ClaimReplacement {
+        ClaimReplacement::NotSent("the coin does not replace a pending claim".to_owned())
+    }
 
     fn send_taker_refunds_payment(
         &self,
