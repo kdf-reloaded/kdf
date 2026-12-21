@@ -76,6 +76,9 @@ pub struct PendingClaimReplacement<'a> {
     /// The bytes of the last replacement the nodes refused for its fee, when the last attempt ended so: the next
     /// replacement is raised from its fee instead of the fee of the pending variant.
     pub fee_floor: Option<&'a [u8]>,
+    /// The minimum the nodes named when they last refused a variant of the claim for its fee, as a rate in base units
+    /// per kilobyte: the next replacement pays at least that rate. Only a UTXO coin reads it (plan part 4).
+    pub named_min_rate: Option<u64>,
     /// The amount the claim takes, in units of the claimed coin.
     pub claimed_amount: &'a BigDecimal,
 }
@@ -86,8 +89,9 @@ pub enum ClaimReplacement {
     /// A replacement with a higher fee was sent, or a node answered that it holds its bytes already.
     Sent {
         tx: TransactionEnum,
-        /// The nonce of the replacement, which is the one of the claim it replaces.
-        nonce: u64,
+        /// The nonce of the replacement, which is the one of the claim it replaces; `None` for a coin whose
+        /// transactions carry no nonce (a UTXO coin, whose replacement spends the same payment output instead).
+        nonce: Option<u64>,
         /// The fee of the replacement, in words.
         fee: String,
     },
@@ -97,12 +101,35 @@ pub enum ClaimReplacement {
     /// No node knows a variant of the claim, and the address's pending nonce count is past the claim's nonce, so
     /// another transaction may hold it: nothing was sent, and the swap sends a new claim through its ordinary send.
     NonceTaken,
-    /// The replacement would cost more than the cap allows: nothing was sent, and no replacement is tried again in
-    /// this run.
-    AtCap,
-    /// Every node refused the replacement for its fee: nothing was sent. The refused transaction is the fee floor of
-    /// the next attempt.
-    RefusedForFee(TransactionEnum),
+    /// The replacement would cost more than the cap allows: it was not sent. On a coin whose claim is not a UTXO
+    /// transaction no replacement is tried again in this run; on a UTXO coin the next raise on the schedule computes
+    /// everything again (part 4).
+    AtCap {
+        /// Whether a node answered a broadcast of this attempt before: it refused a cheaper replacement for its fee.
+        node_answered: bool,
+    },
+    /// Every node refused the replacement for its fee: nothing was sent. The refused transaction `tx` is the fee floor
+    /// of the next attempt; `named_min_rate` is the minimum the refusal named
+    /// ([`PendingClaimReplacement::named_min_rate`]), `None` when it named none and on a coin that does not read it.
+    RefusedForFee {
+        tx: TransactionEnum,
+        named_min_rate: Option<u64>,
+    },
+    /// The wallet's own record shows the output of a variant of the claim spent by another transaction of the node
+    /// (plan `legacy-claim-finality-and-fee-raise`, part 4): nothing was sent, as a replacement would be refused or
+    /// would make that transaction unconfirmable, and the scheduled raises of this run end. The spending transaction
+    /// carries the claim.
+    OutputSpent,
+    /// The pending claim cannot be replaced: it does not signal that it can be, a node answered so, or it is a claim
+    /// of another shape than the one this node builds (part 4). Nothing was sent, and the scheduled raises of this run
+    /// end.
+    NotReplaceable {
+        /// Whether a node answered so to a broadcast of a replacement.
+        node_answered: bool,
+    },
+    /// The nodes answered the broadcast of a replacement and did not take it, for another reason than its fee; the
+    /// next attempt comes at its time. The text names no node. Only a UTXO coin answers so (part 4).
+    NotTaken(String),
     /// Nothing was sent for another reason, such as a variant whose state could not be read or a node answer that
     /// the nonce is too low; the next attempt comes at its time. The text names no node.
     NotSent(String),
@@ -240,13 +267,15 @@ pub trait SwapOps {
     /// through [`MarketCoinOps::send_raw_tx_bytes`]. The default is `false`.
     fn claim_is_utxo_transaction(&self) -> bool { false }
 
-    /// Whether a legacy claim of this coin that waits to be mined gets a replacement with a higher fee, signed with
-    /// the same nonce ([`SwapOps::replace_pending_legacy_claim`]; plan `legacy-claim-finality-and-fee-raise`, part 3).
-    /// The default is `false`: the claim stages then behave as they did without it.
+    /// Whether a legacy claim of this coin that waits to be mined gets a replacement with a higher fee
+    /// ([`SwapOps::replace_pending_legacy_claim`]; plan `legacy-claim-finality-and-fee-raise`): an EVM claim signed
+    /// with the same nonce (part 3), a UTXO claim that spends the same payment output (part 4). The default is
+    /// `false`: the claim stages then behave as they did without it.
     fn raises_pending_claim_fee(&self) -> bool { false }
 
-    /// Replaces the pending legacy claim `claim` with the same claim at a higher fee, under the nonce lock of the
-    /// coin's address (plan `legacy-claim-finality-and-fee-raise`, part 3). Only a coin whose
+    /// Replaces the pending legacy claim `claim` with the same claim at a higher fee: on an EVM coin under the nonce
+    /// lock of the coin's address (plan `legacy-claim-finality-and-fee-raise`, part 3), on a UTXO coin as a BIP 125
+    /// replacement of the same payment output (part 4). Only a coin whose
     /// [`SwapOps::raises_pending_claim_fee`] answers `true` is asked; the default sends nothing.
     async fn replace_pending_legacy_claim(&self, _claim: PendingClaimReplacement<'_>) -> ClaimReplacement {
         ClaimReplacement::NotSent("the coin does not replace a pending claim".to_owned())

@@ -245,6 +245,26 @@ pub enum UtxoConfError {
     InvalidUnconfirmedChainLimit {
         found: String,
     },
+    /// The coin's `claim_replaceable` is not a JSON boolean (plan `legacy-claim-finality-and-fee-raise`, part 4).
+    #[display(
+        fmt = "Invalid '{}' {}: expected true or false, or omit the key for false",
+        "crate::utxo::claim_fee_raise::CLAIM_REPLACEABLE_KEY",
+        found
+    )]
+    InvalidClaimReplaceable {
+        found: String,
+    },
+    /// `claim_replaceable` is `true` on a coin whose legacy claim must not be replaceable (part 4).
+    #[display(
+        fmt = "'{}' must not be true for {}: {}; remove the key or set it to false",
+        "crate::utxo::claim_fee_raise::CLAIM_REPLACEABLE_KEY",
+        ticker,
+        reason
+    )]
+    ClaimReplaceableNotAllowed {
+        ticker: String,
+        reason: &'static str,
+    },
 }
 
 /// The `MM2.json` key of the node switch that names the coin families whose header reads may fall back
@@ -477,6 +497,17 @@ impl<'a> UtxoConfBuilder<'a> {
             self.chain_limit_conf.as_ref().unwrap_or(self.conf),
         )
         .map_to_mm(|found| UtxoConfError::InvalidUnconfirmedChainLimit { found })?;
+        let claim_replaceable = crate::utxo::claim_fee_raise::claim_replaceable_from_conf(self.conf)
+            .map_to_mm(|found| UtxoConfError::InvalidClaimReplaceable { found })?;
+        // The callers that read only address-related fields never build a claim, so the refusal is not for them.
+        if claim_replaceable && self.unrecognised_enum_policy != UnrecognisedEnumPolicy::NotUsed {
+            if let Some(reason) = crate::utxo::claim_fee_raise::claim_never_replaceable(self.ticker, self.conf) {
+                return MmError::err(UtxoConfError::ClaimReplaceableNotAllowed {
+                    ticker: self.ticker.to_owned(),
+                    reason,
+                });
+            }
+        }
 
         let conf = UtxoCoinConf {
             ticker: self.ticker.to_owned(),
@@ -522,6 +553,7 @@ impl<'a> UtxoConfBuilder<'a> {
             header_layout_missing_key_logged: Arc::new(AtomicBool::new(false)),
             min_fee_retry: MinFeeRetry::new(min_fee_retry_enabled(self.conf, self.min_fee_retry_node_switch)),
             unconfirmed_chain_limit,
+            claim_replaceable,
         };
         Ok((conf, warnings))
     }

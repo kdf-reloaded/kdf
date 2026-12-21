@@ -4,7 +4,7 @@
 //! its answers to each ask to replace the claim. The taker stage has no deadline.
 
 use super::*;
-use crate::mm2::lp_swap::legacy_claim_wait::scripted::replaced_by;
+use crate::mm2::lp_swap::legacy_claim_wait::scripted::{named_rate_of, refused_for_fee, replaced_by};
 use crate::mm2::lp_swap::recovery_record::{record_claim_variant, RecoveryBroadcast};
 use coins::ClaimReplacement;
 
@@ -186,7 +186,7 @@ fn a_taken_nonce_gets_a_fresh_taker_claim() {
     ]);
 }
 
-/// Brief items 4 and 8, taker: a refusal for the fee is the floor of the next ask; at the cap one warning, and no
+/// Brief items 4 and 8, taker: a refusal for the fee is the floor of the next ask, with the minimum it named; at the cap one warning, and no
 /// further ask in the run while the looks go on.
 #[test]
 fn the_floor_and_the_cap_for_the_taker() {
@@ -196,7 +196,14 @@ fn the_floor_and_the_cap_for_the_taker() {
     script(Chain {
         raises_fee: true,
         reads_last: true,
-        raises: [ClaimReplacement::RefusedForFee(tx(3001)), ClaimReplacement::AtCap].into(),
+        raises: [
+            ClaimReplacement::RefusedForFee {
+                tx: tx(3001),
+                named_min_rate: Some(77_000),
+            },
+            ClaimReplacement::AtCap { node_answered: false },
+        ]
+        .into(),
         then_read: Some(Box::new(move |now, _| match now >= entered + 3_000 {
             true => Ok(()),
             false => pending(),
@@ -208,6 +215,7 @@ fn the_floor_and_the_cap_for_the_taker() {
     assert!(times_of("look").len() >= 4, "the looks go on at the cap: {:?}", ops());
     let floors: Vec<Option<Vec<u8>>> = with_chain(|c| c.raise_args.iter().map(|args| args.1.clone()).collect());
     assert_eq!(floors, [None, Some(hex_of(3001))]);
+    assert_eq!(with_chain(|c| c.raise_rates.clone()), [None, Some(77_000)]);
     let cap: Vec<String> = lines_at(Level::Warn)
         .into_iter()
         .filter(|line| line.contains("more than the cap"))
@@ -301,10 +309,12 @@ fn after_a_restart_the_first_variant_is_the_recorded_claim() {
     );
 }
 
-/// Review F1, taker: on a coin that raises, a new claim sent outside a raise (here because the servers refuse the fee
-/// of the old one) is written to the record as a variant, so a restart starts from it.
+/// Plan part 4, test 6 (mutation f), with test 8: on a gated UTXO coin the servers' refusal of the claim's bytes for
+/// their fee gets a replacement through the raise, not a new claim at the current fee; the replacement is written to
+/// the record as a variant, so a restart starts from it. The raises come every 900 s here, so that the broadcast of
+/// R138 at 600 s is not a raise.
 #[test]
-fn a_taker_restart_starts_from_a_claim_sent_for_a_refused_fee() {
+fn a_taker_restart_starts_from_a_replacement_sent_for_a_refused_fee() {
     utxo_coin();
     let entered = start_clock();
     let mut node = node_with_claim_at(entered + 100_000, entered - 1);
@@ -313,7 +323,6 @@ fn a_taker_restart_starts_from_a_claim_sent_for_a_refused_fee() {
     script(Chain {
         raises_fee: true,
         reads_last: true,
-        sends: [Ok(tx(4001))].into(),
         broadcast_refusal: Some("node.example:50002: min relay fee not met, 200 < 1000".to_owned()),
         looks: [Look::Nothing].into(),
         then_look: Some(Box::new(move |_| {
@@ -322,10 +331,12 @@ fn a_taker_restart_starts_from_a_claim_sent_for_a_refused_fee() {
         })),
         ..Default::default()
     });
-    assert!(node.run(followed::QUICK).is_empty(), "a stopped stage saved an event");
-    assert_eq!(times_of(SEND).len(), 1);
-    assert_eq!(read_bytes(), [hex_of(1), hex_of(4001)]);
-    assert_eq!(variants_of_the_record(&node), [hex_of(4001)]);
+    assert!(run_with_slow_raises(&node).is_empty(), "a stopped stage saved an event");
+    assert!(times_of(SEND).is_empty(), "{:?}", ops());
+    assert_eq!(ops()[..4].to_vec(), ["read", "look", "broadcast", "raise"]);
+    assert_eq!(asked_variants(), [vec![hex_of(1)]]);
+    assert_eq!(read_bytes()[..2].to_vec(), [hex_of(1), hex_of(2001)]);
+    assert_eq!(variants_of_the_record(&node), [hex_of(2001)]);
 
     script(Chain {
         raises_fee: true,
@@ -334,7 +345,7 @@ fn a_taker_restart_starts_from_a_claim_sent_for_a_refused_fee() {
         ..Default::default()
     });
     assert_eq!(node.restart(followed::QUICK), CONFIRMED);
-    assert_eq!(read_bytes(), [hex_of(4001)], "the restart starts from the new claim");
+    assert_eq!(read_bytes(), [hex_of(2001)], "the restart starts from the replacement");
     assert!(times_of(SEND).is_empty());
 }
 
@@ -424,4 +435,461 @@ fn the_failure_cap_of_the_taker_keeps_the_variants() {
         .filter(|entry| entry.broadcast != RecoveryBroadcast::Accepted)
         .count();
     assert_eq!(failures, 5);
+}
+
+/// The stage of `node` with raises every 900 s instead of every 600 s, so that the looks and broadcasts of R138, every
+/// 600 s, fall between them.
+fn run_with_slow_raises(node: &Node) -> Vec<TakerSwapEvent> {
+    let pace = ClaimWaitPacing {
+        raise_first_secs: 900,
+        raise_every_secs: 900,
+        ..scripted_pace()
+    };
+    let (swap, command) = node.load();
+    block_on(drive_at(&swap, command, followed::QUICK, pace))
+}
+
+/// Plan part 4, test 5 (mutation e): on a gated UTXO coin a due raise runs in the place of the broadcast of R138 that
+/// is due at the same moment.
+#[test]
+fn on_a_utxo_coin_the_taker_raises_in_the_place_of_the_broadcast() {
+    utxo_coin();
+    let entered = start_clock();
+    let node = node_with_claim_at(entered + 100_000, entered);
+    held_claim();
+    script(Chain {
+        raises_fee: true,
+        reads_last: true,
+        then_read: Some(Box::new(move |now, _| match now >= entered + 1_900 {
+            true => Ok(()),
+            false => pending(),
+        })),
+        ..Default::default()
+    });
+    assert_eq!(node.run(followed::QUICK), CONFIRMED);
+    assert_eq!(times_of("raise"), [600, 1200, 1800].map(|s| entered + s));
+    every_raise_follows_a_look();
+    assert!(times_of("broadcast").is_empty(), "{:?}", ops());
+    assert!(times_of(SEND).is_empty());
+    assert_eq!(variants_of_the_record(&node), [2001, 2002, 2003].map(hex_of));
+}
+
+/// Plan part 4, test 5: between the raises the broadcast of R138 sends the newest variant, and a read ends at the
+/// earlier of the next raise and the next look.
+#[test]
+fn on_a_utxo_coin_the_taker_broadcasts_the_newest_variant_between_raises() {
+    utxo_coin();
+    let entered = start_clock();
+    let node = node_with_claim_at(entered + 100_000, entered);
+    held_claim();
+    script(Chain {
+        raises_fee: true,
+        reads_last: true,
+        then_read: Some(Box::new(move |now, _| match now >= entered + 1_900 {
+            true => Ok(()),
+            false => pending(),
+        })),
+        ..Default::default()
+    });
+    assert_eq!(run_with_slow_raises(&node), CONFIRMED);
+    assert_eq!(times_of("raise"), [900, 1800].map(|s| entered + s));
+    assert_eq!(times_of("broadcast"), [600, 1500].map(|s| entered + s));
+    assert_eq!(with_chain(|c| c.broadcasts.clone()), [hex_of(1), hex_of(2001)]);
+    let limits: Vec<u64> = with_chain(|c| c.read_args.iter().map(|args| args.3).collect());
+    assert_eq!(limits, [600, 900, 1500, 1800, 2400].map(|s| entered + s));
+}
+
+/// Plan part 4, tests 1a, 4 and 5: an output spent by another transaction of the node, or a claim that cannot be
+/// replaced, ends the raises of the run with one info line with the swap id; the looks and broadcasts of R138 go on
+/// with the newest variant.
+#[test]
+fn on_a_utxo_coin_a_taker_raise_that_stops_leaves_the_broadcasts_to_r138() {
+    // The broadcast follows in the step of the raise that stopped, unless a node answered that raise.
+    for (stop, phrase, broadcasts) in [
+        (
+            ClaimReplacement::OutputSpent,
+            "is spent by another transaction of the node",
+            &[1200, 1800, 2400][..],
+        ),
+        (
+            ClaimReplacement::NotReplaceable { node_answered: false },
+            "cannot be replaced",
+            &[1200, 1800, 2400],
+        ),
+        (
+            ClaimReplacement::NotReplaceable { node_answered: true },
+            "cannot be replaced",
+            &[1800, 2400],
+        ),
+    ] {
+        utxo_coin();
+        let entered = start_clock();
+        let node = node_with_claim_at(entered + 100_000, entered);
+        held_claim();
+        script(Chain {
+            raises_fee: true,
+            reads_last: true,
+            raises: [replaced_by(tx(2001)), stop].into(),
+            then_read: Some(Box::new(move |now, _| match now >= entered + 2_500 {
+                true => Ok(()),
+                false => pending(),
+            })),
+            ..Default::default()
+        });
+        assert_eq!(node.run(followed::QUICK), CONFIRMED, "{phrase}");
+        assert_eq!(times_of("raise"), [600, 1200].map(|s| entered + s), "{phrase}");
+        let expected: Vec<u64> = broadcasts.iter().map(|s| entered + s).collect();
+        assert_eq!(times_of("broadcast"), expected, "{phrase}");
+        assert!(
+            with_chain(|c| c.broadcasts.iter().all(|bytes| *bytes == hex_of(2001))),
+            "{phrase}"
+        );
+        let stopped: Vec<String> = lines_at(Level::Info)
+            .into_iter()
+            .filter(|line| line.contains(phrase))
+            .collect();
+        assert_eq!(stopped.len(), 1, "{phrase}: {stopped:?}");
+        assert!(
+            stopped[0].starts_with(&format!("Swap {}:", node.uuid)),
+            "{}",
+            stopped[0]
+        );
+    }
+}
+
+/// Plan part 4: on a UTXO coin the look before a raise also sees the pending claim in a memory pool; the raise goes on.
+#[test]
+fn on_a_utxo_coin_a_taker_look_that_sees_the_pending_claim_goes_on_to_the_raise() {
+    utxo_coin();
+    let entered = start_clock();
+    let node = node_with_claim_at(entered + 100_000, entered);
+    held_claim();
+    script(Chain {
+        raises_fee: true,
+        reads_last: true,
+        looks: [Look::Spent(tx(1)), Look::Spent(tx(2001))].into(),
+        then_read: Some(Box::new(move |now, _| match now >= entered + 1_300 {
+            true => Ok(()),
+            false => pending(),
+        })),
+        ..Default::default()
+    });
+    assert_eq!(node.run(followed::QUICK), CONFIRMED);
+    assert_eq!(times_of("raise"), [600, 1200].map(|s| entered + s));
+    assert_eq!(asked_variants(), [vec![hex_of(1)], vec![hex_of(1), hex_of(2001)]]);
+}
+
+/// Plan part 4, test 6: on a UTXO coin without the setting the refusal of the claim's bytes for their fee gets a new
+/// claim at the current fee, as before.
+#[test]
+fn on_a_utxo_coin_without_the_setting_a_refused_fee_gets_a_new_claim() {
+    utxo_coin();
+    let entered = start_clock();
+    let node = node_with_claim_at(entered + 100_000, entered);
+    held_claim();
+    script(Chain {
+        reads_last: true,
+        broadcast_refusal: Some("node.example:50002: min relay fee not met, 200 < 1000".to_owned()),
+        sends: [Ok(tx(4001))].into(),
+        then_read: Some(Box::new(|_, bytes| match bytes == tx(4001).tx_hex() {
+            true => Ok(()),
+            false => pending(),
+        })),
+        ..Default::default()
+    });
+    assert_eq!(node.run(followed::QUICK), CONFIRMED);
+    assert_eq!(times_of(SEND), [entered + 600]);
+    assert!(times_of("raise").is_empty());
+}
+
+/// The servers' refusal of a broadcast of R138 for its fee, with the minimum they ask for.
+const REFUSAL: &str = "node.example:50002: min relay fee not met, 200 < 1000";
+
+/// Fix F1b, taker (mutation k): after the raises of the run stopped because the output of the claim is spent, or
+/// because the claim cannot be replaced, each refusal of the broadcast of R138 for its fee gets one attempt to replace
+/// the claim. The scheduled raises stay ended, also after such an attempt was sent, and the reason is said once.
+#[test]
+fn after_a_stop_a_refused_broadcast_gets_one_attempt() {
+    for (spent, phrase) in [
+        (true, "is spent by another transaction of the node"),
+        (false, "cannot be replaced"),
+    ] {
+        let stop = || match spent {
+            true => ClaimReplacement::OutputSpent,
+            false => ClaimReplacement::NotReplaceable { node_answered: false },
+        };
+        utxo_coin();
+        let entered = start_clock();
+        let node = node_with_claim_at(entered + 100_000, entered);
+        held_claim();
+        script(Chain {
+            raises_fee: true,
+            reads_last: true,
+            broadcast_refusal: Some(REFUSAL.to_owned()),
+            raises: [stop(), stop(), replaced_by(tx(2001)), stop()].into(),
+            then_read: Some(Box::new(move |now, _| match now >= entered + 2_500 {
+                true => Ok(()),
+                false => pending(),
+            })),
+            ..Default::default()
+        });
+        // The raises are due every 180 s after the first one, so one that is not ended would show.
+        let pace = ClaimWaitPacing {
+            raise_every_secs: 180,
+            ..scripted_pace()
+        };
+        let (swap, command) = node.load();
+        assert_eq!(
+            block_on(drive_at(&swap, command, followed::QUICK, pace)),
+            CONFIRMED,
+            "{phrase}"
+        );
+        // The scheduled raise at 600 s, whose broadcast is refused too but gets no second attempt in the same step,
+        // then one attempt at each refused broadcast.
+        assert_eq!(
+            times_of("raise"),
+            [600, 1200, 1800, 2400].map(|s| entered + s),
+            "{phrase}"
+        );
+        assert_eq!(
+            times_of("broadcast"),
+            [600, 1200, 1800, 2400].map(|s| entered + s),
+            "{phrase}"
+        );
+        assert_eq!(
+            with_chain(|c| c.broadcasts.clone()),
+            [hex_of(1), hex_of(1), hex_of(1), hex_of(2001)],
+            "{phrase}"
+        );
+        assert!(times_of(SEND).is_empty(), "{phrase}: {:?}", ops());
+        assert_eq!(variants_of_the_record(&node), [hex_of(2001)], "{phrase}");
+        let said = lines_at(Level::Info)
+            .into_iter()
+            .filter(|line| line.contains(phrase))
+            .count();
+        assert_eq!(said, 1, "{phrase}");
+    }
+}
+
+/// Fixes F1c and F1d, taker (mutations p and r): on a UTXO coin the cap does not end the raises of the run: each raise
+/// due asks the coin again and is followed in the same step by the broadcast of the newest variant, whose refusal for
+/// the fee starts no second attempt and only leaves the named minimum to the next raise; a later raise goes through.
+/// The warning is written once, and no new claim is sent.
+#[test]
+fn at_the_cap_the_taker_goes_on_with_raises_and_broadcasts() {
+    utxo_coin();
+    let entered = start_clock();
+    let node = node_with_claim_at(entered + 100_000, entered);
+    held_claim();
+    let at_cap = |node_answered| ClaimReplacement::AtCap { node_answered };
+    script(Chain {
+        raises_fee: true,
+        reads_last: true,
+        broadcast_refusal: Some(REFUSAL.to_owned()),
+        raises: [at_cap(false), at_cap(false), at_cap(true), replaced_by(tx(2001))].into(),
+        then_read: Some(Box::new(move |now, _| match now >= entered + 2_500 {
+            true => Ok(()),
+            false => pending(),
+        })),
+        ..Default::default()
+    });
+    assert_eq!(node.run(followed::QUICK), CONFIRMED);
+    assert_eq!(times_of("raise"), [600, 1200, 1800, 2400].map(|s| entered + s));
+    // A node answered the raise at 1800 s, so no broadcast follows it.
+    assert_eq!(times_of("broadcast"), [600, 1200].map(|s| entered + s));
+    assert_eq!(ops()[..6].to_vec(), [
+        "read",
+        "look",
+        "raise",
+        "broadcast",
+        "read",
+        "look"
+    ]);
+    let named = Some(named_rate_of(REFUSAL, &tx(1)));
+    assert_eq!(with_chain(|c| c.raise_rates.clone()), [None, named, named, None]);
+    assert!(times_of(SEND).is_empty(), "{:?}", ops());
+    assert_eq!(variants_of_the_record(&node), [hex_of(2001)]);
+    let cap = lines_at(Level::Warn)
+        .into_iter()
+        .filter(|line| line.contains("more than the cap"))
+        .count();
+    assert_eq!(cap, 1);
+}
+
+/// Fix F1d, taker: no broadcast follows a raise whose replacement a node answered, or one that found a variant mined.
+#[test]
+fn no_broadcast_follows_a_raise_that_a_node_answered() {
+    for answer in [
+        refused_for_fee(tx(3001)),
+        ClaimReplacement::NotTaken("no server took the replacement".to_owned()),
+        ClaimReplacement::Mined(tx(1)),
+    ] {
+        utxo_coin();
+        let entered = start_clock();
+        let node = node_with_claim_at(entered + 100_000, entered);
+        held_claim();
+        let what = format!("{answer:?}");
+        script(Chain {
+            raises_fee: true,
+            reads_last: true,
+            raises: [answer].into(),
+            then_read: Some(Box::new(move |now, _| match now >= entered + 700 {
+                true => Ok(()),
+                false => pending(),
+            })),
+            ..Default::default()
+        });
+        assert_eq!(node.run(followed::QUICK), CONFIRMED, "{what}");
+        assert_eq!(times_of("raise"), [entered + 600], "{what}");
+        assert!(times_of("broadcast").is_empty(), "{what}");
+    }
+}
+
+/// Fix F1a on the stage side: a replacement that was not sent, such as one whose claim's output the server does not
+/// list, does not end the raises of the run.
+#[test]
+fn a_replacement_that_was_not_sent_leaves_the_next_raise_of_the_taker() {
+    utxo_coin();
+    let entered = start_clock();
+    let node = node_with_claim_at(entered + 100_000, entered);
+    held_claim();
+    script(Chain {
+        raises_fee: true,
+        reads_last: true,
+        raises: [
+            ClaimReplacement::NotSent("not listed".to_owned()),
+            replaced_by(tx(2001)),
+        ]
+        .into(),
+        then_read: Some(Box::new(move |now, _| match now >= entered + 1_300 {
+            true => Ok(()),
+            false => pending(),
+        })),
+        ..Default::default()
+    });
+    assert_eq!(node.run(followed::QUICK), CONFIRMED);
+    assert_eq!(times_of("raise"), [600, 1200].map(|s| entered + s));
+    assert_eq!(times_of("broadcast"), [entered + 600]);
+    assert_eq!(variants_of_the_record(&node), [hex_of(2001)]);
+}
+
+/// Fix F2, taker (mutation l): while no look agrees, nothing is replaced, and the newest variant is broadcast every
+/// 600 s as R138 does. Past the half point (10,000 s after the entry), where a raise is due every 180 s, it is
+/// broadcast at the last look for a raise before the 600 s have passed.
+#[test]
+fn without_an_agreed_look_the_taker_broadcasts_at_the_pace_of_r138() {
+    utxo_coin();
+    let entered = start_clock();
+    let node = node_with_claim_at(entered + 20_000, entered);
+    block_on(record_claim_variant(&node.ctx, &node.uuid, "ticker", &tx(2001)));
+    held_claim();
+    script(Chain {
+        raises_fee: true,
+        reads_last: true,
+        then_look: Some(Box::new(|_| Look::Unanswered)),
+        then_read: Some(Box::new(move |now, _| match now >= entered + 11_900 {
+            true => Ok(()),
+            false => pending(),
+        })),
+        ..Default::default()
+    });
+    assert_eq!(node.run(followed::QUICK), CONFIRMED);
+    let early = (1..=16).map(|n| 600 * n);
+    let expected: Vec<u64> = early
+        .chain([10_180, 10_720, 11_260, 11_800])
+        .map(|s| entered + s)
+        .collect();
+    assert_eq!(times_of("broadcast"), expected);
+    assert!(with_chain(|c| c.broadcasts.iter().all(|bytes| *bytes == hex_of(2001))));
+    assert!(times_of("raise").is_empty(), "{:?}", ops());
+    assert!(times_of(SEND).is_empty());
+}
+
+/// Fix F1d, taker (mutation r): raises that come every 180 s and send nothing do not put off the broadcasts of R138,
+/// and do not make them more frequent than their pace asks: the last raise before the 600 s have passed is followed by
+/// the broadcast.
+#[test]
+fn raises_that_send_nothing_do_not_put_off_the_broadcasts_of_the_taker() {
+    utxo_coin();
+    let entered = start_clock();
+    let node = node_with_claim_at(entered + 100_000, entered);
+    held_claim();
+    script(Chain {
+        raises_fee: true,
+        reads_last: true,
+        then_raise: Some(Box::new(|_, _| ClaimReplacement::NotSent("not listed".to_owned()))),
+        then_read: Some(Box::new(move |now, _| match now >= entered + 2_000 {
+            true => Ok(()),
+            false => pending(),
+        })),
+        ..Default::default()
+    });
+    let pace = ClaimWaitPacing {
+        raise_first_secs: 180,
+        raise_every_secs: 180,
+        ..scripted_pace()
+    };
+    let (swap, command) = node.load();
+    assert_eq!(block_on(drive_at(&swap, command, followed::QUICK, pace)), CONFIRMED);
+    assert_eq!(times_of("broadcast"), [540, 1080, 1620].map(|s| entered + s));
+    let raises = (1..=11).map(|n| entered + 180 * n).collect::<Vec<_>>();
+    assert_eq!(times_of("raise"), raises);
+}
+
+/// Fix F2, taker: a broadcast after a look that did not agree, refused for its fee, gets a replacement as R138 does.
+#[test]
+fn a_broadcast_without_an_agreed_look_that_is_refused_gets_a_replacement() {
+    utxo_coin();
+    let entered = start_clock();
+    let node = node_with_claim_at(entered + 100_000, entered);
+    held_claim();
+    script(Chain {
+        raises_fee: true,
+        reads_last: true,
+        broadcast_refusal: Some(REFUSAL.to_owned()),
+        then_look: Some(Box::new(|_| Look::Unanswered)),
+        then_read: Some(Box::new(|_, bytes| match bytes == hex_of(2001) {
+            true => Ok(()),
+            false => pending(),
+        })),
+        ..Default::default()
+    });
+    assert_eq!(node.run(followed::QUICK), CONFIRMED);
+    assert_eq!(ops()[..4].to_vec(), ["read", "look", "broadcast", "raise"]);
+    assert_eq!(times_of("raise"), [entered + 600]);
+}
+
+/// Fix F3, taker (mutation m): the minimum the servers name when they refuse a broadcast of R138 is given to the
+/// replacement that follows, and a replacement that was sent clears it.
+#[test]
+fn the_named_minimum_reaches_the_replacement_of_the_taker() {
+    utxo_coin();
+    let entered = start_clock();
+    let node = node_with_claim_at(entered + 100_000, entered);
+    held_claim();
+    script(Chain {
+        raises_fee: true,
+        reads_last: true,
+        broadcast_refusal: Some(REFUSAL.to_owned()),
+        raises: [
+            replaced_by(tx(2001)),
+            ClaimReplacement::NotSent("not listed".to_owned()),
+        ]
+        .into(),
+        then_read: Some(Box::new(move |now, _| match now >= entered + 1_600 {
+            true => Ok(()),
+            false => pending(),
+        })),
+        ..Default::default()
+    });
+    assert_eq!(run_with_slow_raises(&node), CONFIRMED);
+    // The broadcasts at 600 s and 1500 s are refused and get a replacement; the raise at 900 s is a scheduled one that
+    // sends nothing, so the broadcast that follows it, refused too, gets none.
+    assert_eq!(times_of("broadcast"), [600, 900, 1500].map(|s| entered + s));
+    assert_eq!(times_of("raise"), [600, 900, 1500].map(|s| entered + s));
+    assert_eq!(with_chain(|c| c.raise_rates.clone()), [
+        Some(named_rate_of(REFUSAL, &tx(1))),
+        None,
+        Some(named_rate_of(REFUSAL, &tx(2001))),
+    ]);
 }

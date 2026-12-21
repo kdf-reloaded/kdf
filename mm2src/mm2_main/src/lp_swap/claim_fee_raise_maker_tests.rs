@@ -5,13 +5,13 @@
 
 use super::maker_swap_tests::SAVED_WITH_SENT_TAKER_PAYMENT_SPEND;
 use super::*;
-use crate::mm2::lp_swap::legacy_claim_wait::scripted::{advance, failed, ident, lines_at, ops, pacing, pending,
-                                                       replaced_by, script, start_clock, times_of, tx, with_chain,
-                                                       Chain, Look, SECRET};
+use crate::mm2::lp_swap::legacy_claim_wait::scripted::{advance, failed, ident, lines_at, named_rate_of, ops, pacing,
+                                                       pending, refused_for_fee, replaced_by, script, start_clock,
+                                                       times_of, tx, with_chain, Chain, Look, SECRET};
 use crate::mm2::lp_swap::my_swaps_dir;
 use crate::mm2::lp_swap::recovery_record::{load_attempts, record_claim_variant, RecoveryBroadcast, RecoveryEntry,
                                            RecoveryOrigin};
-use coins::{ClaimReplacement, MarketCoinOps, MmCoin, TestCoin};
+use coins::{ClaimReplacement, MarketCoinOps, MmCoin, SwapOps, TestCoin};
 use common::block_on;
 use common::log::log_crate::Level;
 use crypto::privkey::key_pair_from_seed;
@@ -316,7 +316,7 @@ fn at_the_cap_nothing_more_is_asked_and_the_looks_go_on() {
     script(Chain {
         raises_fee: true,
         reads_last: true,
-        raises: [replaced_by(tx(2001)), ClaimReplacement::AtCap].into(),
+        raises: [replaced_by(tx(2001)), ClaimReplacement::AtCap { node_answered: false }].into(),
         looks: [Look::Nothing, Look::Nothing, Look::Nothing, Look::Spent(tx(CLAIM))].into(),
         then_read: Some(Box::new(move |now, bytes| {
             match bytes == tx(CLAIM).tx_hex() && now > entered + 2_000 {
@@ -348,10 +348,10 @@ fn a_refused_replacement_is_the_floor_of_the_next_ask() {
         raises_fee: true,
         reads_last: true,
         raises: [
-            ClaimReplacement::RefusedForFee(tx(3001)),
+            refused_for_fee(tx(3001)),
             replaced_by(tx(2001)),
             ClaimReplacement::NotSent("the nodes answer that the nonce is too low".to_owned()),
-            ClaimReplacement::RefusedForFee(tx(3002)),
+            refused_for_fee(tx(3002)),
             ClaimReplacement::NotSent("the nonce of the claim could not be read".to_owned()),
             ClaimReplacement::Mined(tx(CLAIM)),
         ]
@@ -556,4 +556,257 @@ fn a_late_stage_raises_at_once_and_none_after_the_deadline() {
     });
     ended_at_the_deadline(&maker.confirm());
     assert!(times_of("raise").is_empty());
+}
+
+/// The maker's taker coin as a UTXO coin with `claim_replaceable` (plan part 4): the stub coin's claim is a UTXO
+/// transaction, so R138 broadcasts its bytes again, and `Chain::raises_fee` makes it raise.
+fn utxo_coin() { TestCoin::claim_is_utxo_transaction.mock_safe(|_| MockResult::Return(true)); }
+
+/// The bytes of each broadcast of R138.
+fn broadcast_bytes() -> Vec<Vec<u8>> { with_chain(|c| c.broadcasts.clone()) }
+
+/// Plan part 4, test 5 (mutation e): on a gated UTXO coin a due raise runs in the place of the broadcast of R138 that
+/// is due at the same moment, and each replacement moves the next broadcast an interval on.
+#[test]
+fn on_a_utxo_coin_a_due_raise_runs_in_the_place_of_the_broadcast() {
+    utxo_coin();
+    let entered = start_clock();
+    let maker = Maker::new(entered, entered + 100_000, entered + 10_000);
+    script(Chain {
+        raises_fee: true,
+        reads_last: true,
+        then_read: Some(Box::new(move |now, _| match now >= entered + 2_500 {
+            true => Ok(()),
+            false => pending(),
+        })),
+        ..Default::default()
+    });
+    let (next, _) = maker.confirm();
+    assert!(matches!(next, Some(MakerSwapCommand::Finish)), "{next:?}");
+    assert_eq!(times_of("raise"), [600, 1200, 1800, 2400].map(|s| entered + s));
+    every_raise_follows_a_look();
+    assert!(times_of("broadcast").is_empty(), "{:?}", ops());
+    assert_eq!(maker.variants_of_the_record(), [2001, 2002, 2003, 2004].map(hex_of));
+}
+
+/// Plan part 4, test 5: a read ends at the earlier of the next raise and the next broadcast of R138, and the two take
+/// turns when their times differ.
+#[test]
+fn on_a_utxo_coin_reads_end_at_the_earlier_of_the_raise_and_the_broadcast() {
+    utxo_coin();
+    let entered = start_clock();
+    // The claim was sent 300 s before the stage was entered: the raises come at 300 s, 900 s, ..., the broadcasts at
+    // 600 s, 1200 s, ...
+    let maker = Maker::new(entered - 300, entered + 100_000, entered + 10_000);
+    script(Chain {
+        raises_fee: true,
+        reads_last: true,
+        then_raise: Some(Box::new(|_, _| {
+            ClaimReplacement::NotSent("the state of a variant of the claim could not be read".to_owned())
+        })),
+        then_read: Some(Box::new(move |now, _| match now >= entered + 2_000 {
+            true => Ok(()),
+            false => pending(),
+        })),
+        ..Default::default()
+    });
+    let (next, _) = maker.confirm();
+    assert!(matches!(next, Some(MakerSwapCommand::Finish)), "{next:?}");
+    assert_eq!(times_of("raise"), [300, 900, 1500].map(|s| entered + s));
+    assert_eq!(times_of("broadcast"), [600, 1200, 1800].map(|s| entered + s));
+    let limits: Vec<u64> = with_chain(|c| c.read_args.iter().map(|args| args.3).collect());
+    assert_eq!(limits, [300, 600, 900, 1200, 1500, 1800, 2100].map(|s| entered + s));
+}
+
+/// Plan part 4: on a UTXO coin a look also sees the pending claim in a memory pool. A look before a raise that finds a
+/// variant held goes on to the raise, and one that finds an older spend with the swap's secret adopts it, holds it as
+/// a variant, and also goes on to the raise; the coin answers when a variant is mined.
+#[test]
+fn on_a_utxo_coin_a_look_that_sees_a_pending_variant_goes_on_to_the_raise() {
+    utxo_coin();
+    let entered = start_clock();
+    let maker = Maker::new(entered, entered + 100_000, entered + 10_000);
+    script(Chain {
+        raises_fee: true,
+        reads_last: true,
+        looks: [Look::Spent(tx(CLAIM)), Look::Spent(tx(2001)), Look::Spent(tx(3001))].into(),
+        then_read: Some(Box::new(move |now, _| match now >= entered + 1_900 {
+            true => Ok(()),
+            false => pending(),
+        })),
+        ..Default::default()
+    });
+    let (next, _) = maker.confirm();
+    assert!(matches!(next, Some(MakerSwapCommand::Finish)), "{next:?}");
+    assert_eq!(times_of("raise"), [600, 1200, 1800].map(|s| entered + s));
+    assert_eq!(asked_variants(), [
+        vec![hex_of(CLAIM)],
+        vec![hex_of(CLAIM), hex_of(2001)],
+        vec![hex_of(CLAIM), hex_of(2001), hex_of(3001), hex_of(2002)],
+    ]);
+    let adopted: Vec<String> = lines_at(Level::Info)
+        .into_iter()
+        .filter(|line| line.contains(&format!("{:02x}", tx(3001).tx_hash())))
+        .collect();
+    assert!(!adopted.is_empty());
+}
+
+/// Plan part 4, tests 1a, 4 and 5: a variant whose output another transaction of the node spends, or a claim that
+/// cannot be replaced, ends the raises of the run with one info line with the swap id; the broadcasts of R138 and their
+/// looks go on, and send the newest variant, also after a look adopted an older one.
+#[test]
+fn on_a_utxo_coin_a_raise_that_stops_leaves_the_broadcasts_to_r138() {
+    for (stop, phrase) in [
+        (
+            ClaimReplacement::OutputSpent,
+            "is spent by another transaction of the node",
+        ),
+        (
+            ClaimReplacement::NotReplaceable { node_answered: false },
+            "cannot be replaced",
+        ),
+    ] {
+        utxo_coin();
+        let entered = start_clock();
+        let maker = Maker::new(entered, entered + 100_000, entered + 10_000);
+        script(Chain {
+            raises_fee: true,
+            reads_last: true,
+            raises: [replaced_by(tx(2001)), stop].into(),
+            looks: [Look::Nothing, Look::Nothing, Look::Nothing, Look::Spent(tx(CLAIM))].into(),
+            then_read: Some(Box::new(move |now, _| match now >= entered + 3_000 {
+                true => Ok(()),
+                false => pending(),
+            })),
+            ..Default::default()
+        });
+        let (next, _) = maker.confirm();
+        assert!(matches!(next, Some(MakerSwapCommand::Finish)), "{next:?}");
+        assert_eq!(times_of("raise"), [600, 1200].map(|s| entered + s), "{phrase}");
+        assert_eq!(
+            times_of("look"),
+            [600, 1200, 1200, 1800, 2400].map(|s| entered + s),
+            "{phrase}"
+        );
+        // The look at 1800 s adopts the recorded claim, and nothing is broadcast then.
+        assert_eq!(times_of("broadcast"), [1200, 2400].map(|s| entered + s), "{phrase}");
+        assert_eq!(broadcast_bytes(), [hex_of(2001), hex_of(2001)], "{phrase}");
+        assert_eq!(read_bytes().last(), Some(&hex_of(CLAIM)), "{phrase}");
+        let stopped: Vec<String> = lines_at(Level::Info)
+            .into_iter()
+            .filter(|line| line.contains(phrase))
+            .collect();
+        assert_eq!(stopped.len(), 1, "{phrase}: {stopped:?}");
+        assert!(
+            stopped[0].starts_with(&format!("Swap {}:", maker.uuid())),
+            "{}",
+            stopped[0]
+        );
+        assert!(lines_at(Level::Warn).is_empty(), "{:?}", lines_at(Level::Warn));
+    }
+}
+
+/// Plan part 4, test 8: the record entries and the restart from the newest variant work on a UTXO coin; the broadcast
+/// of R138 after the restart sends the newest variant.
+#[test]
+fn on_a_utxo_coin_a_restart_starts_from_the_newest_variant() {
+    utxo_coin();
+    let entered = start_clock();
+    let maker = Maker::new(entered - 1_000, entered + 100_000, entered + 10_000);
+    for n in [2001, 2002] {
+        block_on(record_claim_variant(
+            &maker.swap.ctx,
+            &maker.swap.uuid,
+            "ticker",
+            &tx(n),
+        ));
+    }
+    script(Chain {
+        raises_fee: true,
+        reads_last: true,
+        then_raise: Some(Box::new(|_, _| ClaimReplacement::AtCap { node_answered: false })),
+        then_read: Some(Box::new(move |now, _| match now >= entered + 1_300 {
+            true => Ok(()),
+            false => pending(),
+        })),
+        ..Default::default()
+    });
+    let (next, _) = maker.confirm();
+    assert!(matches!(next, Some(MakerSwapCommand::Finish)), "{next:?}");
+    assert_eq!(read_bytes()[0], hex_of(2002));
+    assert_eq!(asked_variants(), vec![vec![hex_of(CLAIM), hex_of(2002)]; 2]);
+    assert_eq!(times_of("raise"), [entered + 600, entered + 1200]);
+    assert_eq!(times_of("broadcast"), [entered + 600, entered + 1200]);
+    assert!(broadcast_bytes().iter().all(|bytes| *bytes == hex_of(2002)));
+}
+
+/// Fix F3, maker (mutation m): the minimum the servers name when they refuse a broadcast of R138 is a floor of the next
+/// scheduled raise, and so is the one named by the refusal of a replacement; a replacement that was sent clears it.
+#[test]
+fn on_a_utxo_coin_the_named_minimum_reaches_the_next_raise_of_the_maker() {
+    const REFUSAL: &str = "node.example:50002: min relay fee not met, 200 < 1000";
+    utxo_coin();
+    let entered = start_clock();
+    // The raises come at 300 s, 900 s, ..., the broadcasts at 600 s, 1200 s, ...
+    let maker = Maker::new(entered - 300, entered + 100_000, entered + 10_000);
+    script(Chain {
+        raises_fee: true,
+        reads_last: true,
+        broadcast_refusal: Some(REFUSAL.to_owned()),
+        raises: [
+            ClaimReplacement::NotSent("the state of a variant of the claim could not be read".to_owned()),
+            ClaimReplacement::RefusedForFee {
+                tx: tx(3001),
+                named_min_rate: Some(77_000),
+            },
+            replaced_by(tx(2001)),
+        ]
+        .into(),
+        then_raise: Some(Box::new(|_, _| {
+            ClaimReplacement::NotSent("no server took it".to_owned())
+        })),
+        then_read: Some(Box::new(move |now, _| match now >= entered + 2_400 {
+            true => Ok(()),
+            false => pending(),
+        })),
+        ..Default::default()
+    });
+    let (next, _) = maker.confirm();
+    assert!(matches!(next, Some(MakerSwapCommand::Finish)), "{next:?}");
+    // The refused broadcast at 600 s names a minimum; the refused raise at 900 s names another, which the refused
+    // broadcast at 1200 s replaces; the raise at 1500 s was sent, and the broadcast due then moved to 2100 s.
+    assert_eq!(times_of("raise"), [300, 900, 1500, 2100].map(|s| entered + s));
+    let named = Some(named_rate_of(REFUSAL, &tx(CLAIM)));
+    assert_eq!(with_chain(|c| c.raise_rates.clone()), [None, named, named, None]);
+}
+
+/// Fixes F1c and F1d, maker (mutation p): on a UTXO coin the cap does not end the raises of the run: each raise due
+/// asks the coin again, the broadcasts of R138 go on in between at their pace, and a later raise goes through. The
+/// warning is written once.
+#[test]
+fn on_a_utxo_coin_the_cap_leaves_the_raises_and_the_broadcasts_of_the_maker() {
+    utxo_coin();
+    let entered = start_clock();
+    let maker = Maker::new(entered, entered + 100_000, entered + 10_000);
+    let at_cap = || ClaimReplacement::AtCap { node_answered: false };
+    script(Chain {
+        raises_fee: true,
+        reads_last: true,
+        broadcast_refusal: Some("node.example:50002: min relay fee not met, 200 < 1000".to_owned()),
+        raises: [at_cap(), at_cap(), at_cap(), replaced_by(tx(2001))].into(),
+        then_read: Some(Box::new(move |now, _| match now >= entered + 2_500 {
+            true => Ok(()),
+            false => pending(),
+        })),
+        ..Default::default()
+    });
+    let (next, _) = maker.confirm();
+    assert!(matches!(next, Some(MakerSwapCommand::Finish)), "{next:?}");
+    assert_eq!(times_of("raise"), [600, 1200, 1800, 2400].map(|s| entered + s));
+    assert_eq!(times_of("broadcast"), [600, 1200, 1800].map(|s| entered + s));
+    assert_eq!(maker.variants_of_the_record(), [hex_of(2001)]);
+    assert!(times_of("send None").is_empty());
+    let warnings = lines_at(Level::Warn);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].starts_with(&format!("Swap {}:", maker.uuid())));
 }

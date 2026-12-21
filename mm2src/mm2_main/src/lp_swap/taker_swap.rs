@@ -5049,6 +5049,7 @@ impl OwnClaim for TakerSwap {
         variants: &[Vec<u8>],
         first_variant: &[u8],
         fee_floor: Option<&[u8]>,
+        named_min_rate: Option<u64>,
     ) -> coins::ClaimReplacement {
         let (maker_payment, other_pub, secret, key, contract) = {
             let r = self.r();
@@ -5075,6 +5076,7 @@ impl OwnClaim for TakerSwap {
             variants,
             first_variant,
             fee_floor,
+            named_min_rate,
             claimed_amount: &claimed_amount,
         };
         self.maker_coin.replace_pending_legacy_claim(claim).await

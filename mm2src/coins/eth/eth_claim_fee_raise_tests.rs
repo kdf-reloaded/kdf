@@ -339,6 +339,7 @@ impl Fixture {
             variants: &variants,
             first_variant: &first,
             fee_floor: floor.as_deref(),
+            named_min_rate: None,
             claimed_amount: &claimed,
         }))
     }
@@ -364,7 +365,7 @@ fn sent_one(answer: ClaimReplacement) -> (SignedEthTx, u64) {
     match answer {
         ClaimReplacement::Sent {
             tx: TransactionEnum::SignedEthTx(tx),
-            nonce,
+            nonce: Some(nonce),
             ..
         } => (tx, nonce),
         other => panic!("{other:?}"),
@@ -477,7 +478,10 @@ fn the_answers_of_the_nodes_to_the_send() {
     fixture.know(&pending, Known::Pending);
     fixture.change(|s| s.refusals = vec!["replacement transaction underpriced".to_owned()]);
     let refused = match fixture.replace(&[&pending], None) {
-        ClaimReplacement::RefusedForFee(TransactionEnum::SignedEthTx(refused)) => refused,
+        ClaimReplacement::RefusedForFee {
+            tx: TransactionEnum::SignedEthTx(refused),
+            named_min_rate: None,
+        } => refused,
         other => panic!("{other:?}"),
     };
     assert_eq!(refused.gas_price(), Some(gwei(11)));
@@ -521,7 +525,9 @@ fn the_cap_of_the_fee() {
     assert!(U256::from(GAS) * fixture.current_price() > platform_cap);
     let pending = fixture.legacy_variant(N, 10);
     fixture.know(&pending, Known::Pending);
-    assert!(matches!(fixture.replace(&[&pending], None), ClaimReplacement::AtCap));
+    assert!(matches!(fixture.replace(&[&pending], None), ClaimReplacement::AtCap {
+        node_answered: false
+    }));
     assert!(fixture.sent().is_empty());
 
     // A token with a cap of 0.002 coin: 150 000 gas at the raised 11 gwei is 0.00165; at a node price of 20 gwei the
@@ -537,7 +543,9 @@ fn the_cap_of_the_fee() {
     assert!(U256::from(GAS) * fixture.current_price() > cap);
     let pending = fixture.legacy_variant(N, 10);
     fixture.know(&pending, Known::Pending);
-    assert!(matches!(fixture.replace(&[&pending], None), ClaimReplacement::AtCap));
+    assert!(matches!(fixture.replace(&[&pending], None), ClaimReplacement::AtCap {
+        node_answered: false
+    }));
     assert!(fixture.sent().is_empty());
 }
 
@@ -565,7 +573,7 @@ fn a_token_without_the_setting_raises_up_to_four_times_the_first_fee() {
     fixture.know(&pending, Known::Pending);
     assert!(matches!(
         fixture.replace(&[&first, &pending], None),
-        ClaimReplacement::AtCap
+        ClaimReplacement::AtCap { node_answered: false }
     ));
     assert!(fixture.sent().is_empty());
 
@@ -583,7 +591,9 @@ fn a_token_without_the_setting_raises_up_to_four_times_the_first_fee() {
     assert!(U256::from(GAS) * fixture.current_price() > cap);
     let first = fixture.legacy_variant(N, 10);
     fixture.know(&first, Known::Pending);
-    assert!(matches!(fixture.replace(&[&first], None), ClaimReplacement::AtCap));
+    assert!(matches!(fixture.replace(&[&first], None), ClaimReplacement::AtCap {
+        node_answered: false
+    }));
     assert!(fixture.sent().is_empty());
 }
 
@@ -606,7 +616,7 @@ fn a_tokens_setting_replaces_the_default_cap() {
     fixture.know(&pending, Known::Pending);
     assert!(matches!(
         fixture.replace(&[&first, &pending], None),
-        ClaimReplacement::AtCap
+        ClaimReplacement::AtCap { node_answered: false }
     ));
     assert!(fixture.sent().is_empty());
 

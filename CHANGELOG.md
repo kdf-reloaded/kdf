@@ -257,6 +257,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     families keep their behavior.
 
   Detail: PR #683; CRD ch.51, third status note of 2026-12-20 at the end of §51.6M.
+- **A legacy swap raises the fee of its pending claim on UTXO coins that are marked for it.** A new optional coin
+  setting `claim_replaceable` (off by default; no coin is enabled) makes every claim of a legacy swap on a UTXO coin
+  signal replaceability (BIP 125) with the lock time 0. While such a claim waits to be mined, the node replaces it
+  on the schedule of the EVM raise, paying the higher fee out of the claimed amount: at least 10 % more, at least the
+  node's minimum for a replacement, and at least the current fee. A replacement never pays more than 10 % of the
+  claimed value: where more would be needed, one is sent at exactly that limit if it is enough, and the node keeps
+  trying, so that the claim follows when the fees fall.
+  - A replacement also pays the minimum fee a server names when it refuses one, by a second attempt at once.
+  - Before each raise the node checks whether the output of the pending claim is already spent by its own wallet; such
+    a claim is not replaced.
+  - A due raise takes the place of the rebroadcast of a pending UTXO claim; otherwise the newest variant is
+    rebroadcast. When the taker's rebroadcast is refused for its fee, the claim is replaced, not built anew.
+  - `true` refuses the activation of KMD and of a coin of the BCH protocol type; a value that is not a boolean
+    refuses any activation. Refunds, payments and coins without the setting are unchanged.
+
+  Detail: PR #688; CRD ch.51, status note of 2026-12-21 at the end of §51.6M.
 - **A failed send in a legacy swap names its transaction in the swap's events.** Six failure events of a legacy swap
   (`MakerPaymentTransactionFailed`, `TakerPaymentTransactionFailed`, `TakerPaymentSpendFailed`,
   `MakerPaymentSpendFailed`, `MakerPaymentRefundFailed`, `TakerPaymentRefundFailed`) gain the optional member
@@ -1184,6 +1200,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   recovery of a finished swap looks at its confirmed claim again, in PR #676.
 - [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — part 3 built: the
   fee of a pending claim is raised on EVM coins, in PR #683.
+- [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — part 4 built: the
+  fee of a pending claim is raised on UTXO coins with the setting `claim_replaceable`, in PR #688.
 
 ### Known limitations
 

@@ -23,6 +23,7 @@ pub mod bch;
 pub mod bch_and_slp_tx_history;
 mod bchd_grpc;
 #[path = "utxo/chain_room.rs"] pub mod chain_room;
+#[path = "utxo/claim_fee_raise.rs"] pub mod claim_fee_raise;
 #[allow(clippy::all, dead_code)]
 #[rustfmt::skip]
 #[path = "utxo/pb.rs"]
@@ -949,6 +950,12 @@ pub struct UtxoCoinConf {
     /// [`chain_room::DEFAULT_UNCONFIRMED_CHAIN_LIMIT`] when the key is absent, `0` for no limit (no check of the
     /// room of the wallet's chain of unconfirmed transactions, no measurement).
     pub unconfirmed_chain_limit: u32,
+    /// The optional `claim_replaceable` key (plan `legacy-claim-finality-and-fee-raise`, part 4), `false` when it is
+    /// absent: whether the legacy claims this coin builds with [`utxo_common::send_maker_spends_taker_payment`] and
+    /// [`utxo_common::send_taker_spends_maker_payment`] signal BIP 125 replaceability with lock time 0, and whether a
+    /// pending claim gets a replacement with a higher fee ([`claim_fee_raise`]). Refused at activation for KMD and for
+    /// a coin of the BCH protocol type.
+    pub claim_replaceable: bool,
 }
 
 impl UtxoCoinConf {

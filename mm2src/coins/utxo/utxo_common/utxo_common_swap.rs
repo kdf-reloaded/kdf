@@ -5,6 +5,7 @@ use crate::broadcast_watch::{hand_over_built, hand_over_outcome, is_electrum_ref
 use crate::saved_fee::{SaveFirst, SaveSignedFee, SavedTx};
 use crate::saved_payment::SwapPaymentArgs;
 use crate::swap_evidence::SwapEvidencePolicy;
+use crate::utxo::claim_fee_raise::{legacy_claim_sequence_and_lock_time, SpendLockTime};
 use crate::utxo::min_fee_retry::{raise_to_kept_rate, send_with_min_fee_retry, BuildFailure, BuiltSend, InputCheck,
                                  SendRate};
 use crate::utxo::rpc_clients::SpentOutputInfo;
@@ -58,7 +59,7 @@ pub async fn get_htlc_spend_fee_for_shape<T: UtxoCommonOps>(
 
 /// [`get_htlc_spend_fee_for_shape`] under the given `coin_fee` instead of the coin's own: the four legacy spends
 /// use it with the kept or the retry rate of CRD ch.38 R38.6.6o.
-async fn htlc_spend_fee_for_shape_at<T: UtxoCommonOps>(
+pub(crate) async fn htlc_spend_fee_for_shape_at<T: UtxoCommonOps>(
     coin: &T,
     coin_fee: &ActualTxFee,
     tx_size: u64,
@@ -458,7 +459,9 @@ macro_rules! try_build {
 /// `my_address`, and a broadcast the backend refuses for a fee below the node's minimum is repeated at a raised
 /// rate (CRD ch.38 R38.6.6o). The kept rate and the retry rate replace the coin's rate in the R38.6.6c arithmetic of
 /// this send only; the retry also needs an output that stays at or above the coin's dust amount. `check` is that of
-/// the payment for the two refunds and none for the two claims.
+/// the payment for the two refunds and none for the two claims. `lock_time` is the HTLC's lock time, which
+/// [`UtxoCommonOps::p2sh_tx_locktime`] turns into the transaction's, or for a replaceable claim the exact lock time
+/// (plan `legacy-claim-finality-and-fee-raise`, part 4).
 #[allow(clippy::too_many_arguments)]
 async fn send_legacy_htlc_spend<T: UtxoCommonOps>(
     coin: &T,
@@ -466,7 +469,7 @@ async fn send_legacy_htlc_spend<T: UtxoCommonOps>(
     redeem_script: Script,
     script_data: Script,
     sequence: u32,
-    time_lock: u32,
+    lock_time: SpendLockTime,
     key_pair: &KeyPair,
     my_address: &Address,
     check: InputCheck<'_>,
@@ -498,18 +501,30 @@ async fn send_legacy_htlc_spend<T: UtxoCommonOps>(
                 let script_pubkey = output_script(my_address, ScriptType::P2PKH).to_bytes();
                 let output = TransactionOutput { value, script_pubkey };
 
-                let transaction = try_build!(
-                    coin.p2sh_spending_tx(
+                let transaction = match lock_time {
+                    SpendLockTime::FromHtlc(time_lock) => try_build!(
+                        coin.p2sh_spending_tx(
+                            prev_tx,
+                            redeem_script.into(),
+                            vec![output],
+                            script_data,
+                            sequence,
+                            time_lock,
+                            key_pair,
+                        )
+                        .await
+                    ),
+                    SpendLockTime::Exact(lock_time) => try_build!(p2sh_spending_tx_at_lock_time(
+                        coin,
                         prev_tx,
                         redeem_script.into(),
                         vec![output],
                         script_data,
                         sequence,
-                        time_lock,
+                        lock_time,
                         key_pair,
-                    )
-                    .await
-                );
+                    )),
+                };
                 Ok(BuiltSend {
                     tx: transaction,
                     spent: Vec::new(),
@@ -578,14 +593,17 @@ pub fn send_maker_spends_taker_payment<T: UtxoCommonOps>(
         &try_tx_fus!(Public::from_slice(taker_pub)),
         key_pair.public(),
     );
+    // Plan `legacy-claim-finality-and-fee-raise`, part 4: on a coin with `claim_replaceable` the claim signals BIP 125
+    // replaceability and carries the lock time 0.
+    let (sequence, lock_time) = legacy_claim_sequence_and_lock_time(&coin.as_ref().conf, time_lock);
     let fut = async move {
         let transaction = send_legacy_htlc_spend(
             &coin,
             prev_tx,
             redeem_script,
             script_data,
-            SEQUENCE_FINAL,
-            time_lock,
+            sequence,
+            lock_time,
             &key_pair,
             &my_address,
             InputCheck::NotNeeded,
@@ -639,14 +657,17 @@ pub fn send_taker_spends_maker_payment<T: UtxoCommonOps>(
         &try_tx_fus!(Public::from_slice(maker_pub)),
         key_pair.public(),
     );
+    // Plan `legacy-claim-finality-and-fee-raise`, part 4: on a coin with `claim_replaceable` the claim signals BIP 125
+    // replaceability and carries the lock time 0.
+    let (sequence, lock_time) = legacy_claim_sequence_and_lock_time(&coin.as_ref().conf, time_lock);
     let fut = async move {
         let transaction = send_legacy_htlc_spend(
             &coin,
             prev_tx,
             redeem_script,
             script_data,
-            SEQUENCE_FINAL,
-            time_lock,
+            sequence,
+            lock_time,
             &key_pair,
             &my_address,
             InputCheck::NotNeeded,
@@ -706,7 +727,7 @@ pub fn send_taker_refunds_payment<T: UtxoCommonOps>(
             redeem_script,
             script_data,
             SEQUENCE_FINAL - 1,
-            time_lock,
+            SpendLockTime::FromHtlc(time_lock),
             &key_pair,
             &my_address,
             check,
@@ -765,7 +786,7 @@ pub fn send_maker_refunds_payment<T: UtxoCommonOps>(
             redeem_script,
             script_data,
             SEQUENCE_FINAL - 1,
-            time_lock,
+            SpendLockTime::FromHtlc(time_lock),
             &key_pair,
             &my_address,
             check,

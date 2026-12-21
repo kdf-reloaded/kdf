@@ -8,7 +8,7 @@
 //! The maker reads within its cut-off with [`wait_for_own_claim`]. The taker has no deadline: its stage is in
 //! `taker_claim.rs` and shares the look, the claim and the resend of a failed claim with the maker's.
 
-use super::claim_fee_raise::{raise_pending_claim, send_fresh_claim, start_raise, ClaimRaise, RaiseEnd};
+use super::claim_fee_raise::{raise_pending_claim, send_fresh_claim, start_raise, ClaimRaise, RaiseAsk, RaiseEnd};
 use super::evidence_wait::clock_secs;
 use super::payment_retry::without_signed_bytes;
 use super::recovery_record::{record_claim_variant, record_run_send_failure};
@@ -17,7 +17,7 @@ use super::taker_swap::spend_secret;
 use super::{RecoveredSwapAction, TransactionIdentifier, WAIT_CONFIRM_INTERVAL};
 use async_trait::async_trait;
 use coins::broadcast_watch::{hand_over_built, hand_over_outcome, BroadcastOutcome};
-use coins::saved_fee::answer_means_already_known;
+use coins::saved_fee::{answer_means_already_known, refused_as_input_spent};
 use coins::swap_evidence::is_mined_and_failed;
 use coins::utxo::min_fee_retry::parse_refusal;
 use coins::{ClaimGasStep, ClaimReplacement, FoundSwapTxSpend, LegacyClaimant, MmCoinEnum, TransactionEnum,
@@ -179,12 +179,14 @@ pub(super) trait OwnClaim: Sync {
     async fn claim_recorded_at(&self) -> Result<Option<u64>, String>;
     /// Asks the coin to replace the pending claim, whose variants of this run are `variants` (oldest first), with the
     /// same claim at a higher fee ([`coins::SwapOps::replace_pending_legacy_claim`]); `first_variant` is the first
-    /// variant of the claim, and `fee_floor` is the replacement the nodes last refused for its fee.
+    /// variant of the claim, `fee_floor` is the replacement the nodes last refused for its fee, and `named_min_rate` the
+    /// minimum they last named, in base units per kilobyte.
     async fn replace_claim(
         &self,
         variants: &[Vec<u8>],
         first_variant: &[u8],
         fee_floor: Option<&[u8]>,
+        named_min_rate: Option<u64>,
     ) -> ClaimReplacement;
     /// Adds the entry of R118 of a claim that could not be sent and whose error kept the transaction `kept_tx`.
     async fn record_failed_claim(&self, kept_tx: Option<TransactionEnum>, text: &str) {
@@ -367,12 +369,14 @@ pub(super) async fn wait_for_own_claim<C: OwnClaim + ?Sized>(
     loop {
         let now = (pacing.now_secs)();
         // A read may wait at most until the stage deadline; on a coin of R138 at most until the next broadcast, and on a
-        // coin that raises the fee of a pending claim at most until the next look and raise.
-        let read_until = match raise.as_ref() {
-            _ if rebroadcasts && !broadcast_stopped => wait.deadline.min(next_broadcast.max(now)),
-            Some(raise) => wait.deadline.min(raise.read_until(now)),
-            None => wait.deadline,
-        };
+        // coin that raises the fee of a pending claim at most until the next look and raise: the earlier of the two.
+        let mut read_until = wait.deadline;
+        if rebroadcasts && !broadcast_stopped {
+            read_until = read_until.min(next_broadcast.max(now));
+        }
+        if let Some(until) = raise.as_ref().and_then(|raise| raise.read_until_on(now, rebroadcasts)) {
+            read_until = read_until.min(until);
+        }
         let read = coin
             .wait_for_confirmations(
                 &claim.tx_hex,
@@ -442,13 +446,76 @@ pub(super) async fn wait_for_own_claim<C: OwnClaim + ?Sized>(
                     }
                 },
             }
+        } else if let Some(raise) = raise
+            .as_mut()
+            .filter(|raise| raise.is_due_on((pacing.now_secs)(), rebroadcasts))
+        {
+            // Plan part 3: a look before each raise. Plan part 4: on a UTXO coin a due raise runs before a broadcast of
+            // R138 due at the same time, and a replacement that was sent moves that broadcast an interval on.
+            raise.attempted((pacing.now_secs)(), &pacing);
+            let raise_now = match party.look_at_claimed_payment(pacing.look_bound_secs).await {
+                ClaimLook::Spent(tx) => {
+                    if tx.tx_hash() != claim.tx_hash {
+                        claim = identifier(&tx);
+                        report(Level::Info, claim_adopted_line(uuid, ticker, &claim));
+                    }
+                    // Plan part 4: on a UTXO coin the look also sees a claim that waits in a memory pool; it is held
+                    // as a variant, and the coin answers whether a variant is mined.
+                    if rebroadcasts {
+                        raise.hold(&claim);
+                    }
+                    rebroadcasts
+                },
+                ClaimLook::Refunded(tx) => {
+                    return ClaimWaitEnd::Refunded {
+                        claim,
+                        refund_hash: tx.tx_hash(),
+                    }
+                },
+                // The reason may name nodes: this line leaves it out.
+                ClaimLook::Undetermined(_) => {
+                    report(
+                        Level::Debug,
+                        format!(
+                            "Swap {}: the look at the {} payment before a raise of the claim's fee gave no answer, \
+                             nothing is sent",
+                            id_for_log(uuid),
+                            ticker
+                        ),
+                    );
+                    false
+                },
+                ClaimLook::Nothing => true,
+            };
+            if raise_now {
+                let before = claim.tx_hash.clone();
+                match Box::pin(raise_pending_claim(party, raise, &claim, &pacing, RaiseAsk::Due)).await {
+                    // The broadcast of R138 below keeps its time, so it follows a raise that broadcast nothing.
+                    RaiseEnd::Unchanged | RaiseEnd::NothingBroadcast => (),
+                    RaiseEnd::Claim(current) => claim = current,
+                    RaiseEnd::FreshClaimDue => {
+                        if let Some(fresh) = Box::pin(send_fresh_claim(party, raise, &claim, &pacing)).await {
+                            claim = fresh;
+                        }
+                    },
+                }
+                // R138 item 1: the next broadcast comes an interval after the send of the current claim.
+                if claim.tx_hash != before {
+                    next_broadcast = (pacing.now_secs)() + interval;
+                }
+            }
         } else if rebroadcasts && !broadcast_stopped && (pacing.now_secs)() >= next_broadcast {
             next_broadcast = (pacing.now_secs)() + interval;
+            // Plan part 4: on a coin that raises the fee of a pending claim the newest variant is broadcast.
+            let newest = raise.as_ref().and_then(ClaimRaise::newest).cloned();
             // R138 item 2: a look before each broadcast.
             match party.look_at_claimed_payment(pacing.look_bound_secs).await {
                 ClaimLook::Spent(tx) if tx.tx_hash() == claim.tx_hash => (),
                 ClaimLook::Spent(tx) => {
                     claim = identifier(&tx);
+                    if let Some(raise) = raise.as_mut() {
+                        raise.hold(&claim);
+                    }
                     report(Level::Info, claim_adopted_line(uuid, ticker, &claim));
                 },
                 ClaimLook::Refunded(tx) => {
@@ -465,56 +532,28 @@ pub(super) async fn wait_for_own_claim<C: OwnClaim + ?Sized>(
                 ),
                 ),
                 ClaimLook::Nothing => {
-                    report(Level::Info, rebroadcast_line(uuid, ticker, &claim));
+                    let sent = newest.as_ref().unwrap_or(&claim);
+                    report(Level::Info, rebroadcast_line(uuid, ticker, sent));
                     // R138 item 3: the outcome changes nothing and is logged at debug level only.
-                    match coin.send_raw_tx_bytes(&claim.tx_hex).compat().await {
+                    match coin.send_raw_tx_bytes(&sent.tx_hex).compat().await {
                         Ok(_) => report(
                             Level::Debug,
                             format!("Swap {}: the {} servers took the claim's bytes", uuid, ticker),
                         ),
-                        Err(e) => report(
-                            Level::Debug,
-                            format!(
-                                "Swap {}: the {} servers did not take the claim's bytes: {}",
-                                uuid, ticker, e
-                            ),
-                        ),
+                        Err(e) => {
+                            report(
+                                Level::Debug,
+                                format!(
+                                    "Swap {}: the {} servers did not take the claim's bytes: {}",
+                                    uuid, ticker, e
+                                ),
+                            );
+                            // Plan part 4: a minimum that the servers name is a floor of the next replacement.
+                            if let Some(raise) = raise.as_mut() {
+                                raise.note_refused_broadcast(&e, &sent.tx_hex);
+                            }
+                        },
                     }
-                },
-            }
-        } else if let Some(raise) = raise.as_mut().filter(|raise| raise.is_due((pacing.now_secs)())) {
-            // Plan part 3: a look before each raise.
-            raise.attempted((pacing.now_secs)(), &pacing);
-            match party.look_at_claimed_payment(pacing.look_bound_secs).await {
-                ClaimLook::Spent(tx) if tx.tx_hash() == claim.tx_hash => (),
-                ClaimLook::Spent(tx) => {
-                    claim = identifier(&tx);
-                    report(Level::Info, claim_adopted_line(uuid, ticker, &claim));
-                },
-                ClaimLook::Refunded(tx) => {
-                    return ClaimWaitEnd::Refunded {
-                        claim,
-                        refund_hash: tx.tx_hash(),
-                    }
-                },
-                // The reason may name nodes: this line leaves it out.
-                ClaimLook::Undetermined(_) => report(
-                    Level::Debug,
-                    format!(
-                        "Swap {}: the look at the {} payment before a raise of the claim's fee gave no answer, nothing \
-                         is sent",
-                        id_for_log(uuid),
-                        ticker
-                    ),
-                ),
-                ClaimLook::Nothing => match Box::pin(raise_pending_claim(party, raise, &claim, &pacing)).await {
-                    RaiseEnd::Unchanged => (),
-                    RaiseEnd::Claim(current) => claim = current,
-                    RaiseEnd::FreshClaimDue => {
-                        if let Some(fresh) = Box::pin(send_fresh_claim(party, raise, &claim, &pacing)).await {
-                            claim = fresh;
-                        }
-                    },
                 },
             }
         }
@@ -634,23 +673,6 @@ pub(super) async fn secret_of_claim_again(
             e
         )
     })
-}
-
-/// The node answers that refuse a transaction because an input it spends is spent or missing, or because a
-/// conflicting transaction in the node's memory pool spends it.
-const INPUT_SPENT_OR_IN_CONFLICT: [&str; 5] = [
-    "missingorspent",
-    "missing inputs",
-    "already spent",
-    "conflict",
-    "rejecting replacement",
-];
-
-/// Whether `text`, the error of a broadcast, says that an input of the transaction is spent, missing or in conflict on
-/// the node that answered.
-pub(super) fn refused_as_input_spent(text: &str) -> bool {
-    let lowered = text.to_ascii_lowercase();
-    INPUT_SPENT_OR_IN_CONFLICT.iter().any(|phrase| lowered.contains(phrase))
 }
 
 /// The answer of the read of the node's own payment, `payment` on `ticker`, that the recovery makes before it sends
@@ -820,6 +842,8 @@ pub(super) mod scripted {
         pub(crate) raise_args: Vec<RaiseArgs>,
         /// The first variant given to each ask to replace.
         pub(crate) raise_firsts: Vec<Vec<u8>>,
+        /// The named minimum given to each ask to replace.
+        pub(crate) raise_rates: Vec<Option<u64>>,
     }
 
     /// The variants given to one ask to replace the claim, oldest first, and the refused replacement it was given.
@@ -832,9 +856,24 @@ pub(super) mod scripted {
     pub(crate) fn replaced_by(tx: TransactionEnum) -> ClaimReplacement {
         ClaimReplacement::Sent {
             tx,
-            nonce: 7,
+            nonce: Some(7),
             fee: "gas price 22 Gwei".to_owned(),
         }
+    }
+
+    /// The answer of an ask to replace that the nodes refused for the fee of `tx`, without naming their minimum.
+    pub(crate) fn refused_for_fee(tx: TransactionEnum) -> ClaimReplacement {
+        ClaimReplacement::RefusedForFee {
+            tx,
+            named_min_rate: None,
+        }
+    }
+
+    /// The minimum that `refusal` of the bytes of `tx` names, in base units per kilobyte.
+    pub(crate) fn named_rate_of(refusal: &str, tx: &TransactionEnum) -> u64 {
+        let (_, named) = refusal.rsplit_once(" < ").expect("the refusal names a minimum");
+        let named: u64 = named.parse().expect("the minimum is a number");
+        (named * 1000).div_ceil(tx.tx_hex().len() as u64)
     }
 
     /// The ask to replace: the number of the ask gives the replacement `tx(2000 + number)` when nothing is scripted.
@@ -998,7 +1037,10 @@ pub(super) mod scripted {
         TestCoin::legacy_claim_gas_limit.mock_safe(|_, step| MockResult::Return(Some(step.limit(65_000))));
         TestCoin::raises_pending_claim_fee.mock_safe(|_| MockResult::Return(with_chain(|c| c.raises_fee)));
         TestCoin::replace_pending_legacy_claim.mock_safe(|_, claim| {
-            with_chain(|c| c.raise_firsts.push(claim.first_variant.to_vec()));
+            with_chain(|c| {
+                c.raise_firsts.push(claim.first_variant.to_vec());
+                c.raise_rates.push(claim.named_min_rate);
+            });
             let answer = next_raise(claim.variants, claim.fee_floor);
             MockResult::Return(Box::pin(futures::future::ready(answer)))
         });

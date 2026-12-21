@@ -1,0 +1,192 @@
+//! The decisions of the UTXO claim fee raise without a backend (plan `legacy-claim-finality-and-fee-raise`, part 4).
+
+use super::*;
+use serde_json::json;
+
+fn outpoint(n: u8) -> OutPoint {
+    OutPoint {
+        hash: H256::from([n; 32]),
+        index: 0,
+    }
+}
+
+/// The setting: absent or `null` is false, a boolean is itself, anything else is refused with its text.
+#[test]
+fn the_setting_is_a_boolean_and_false_when_absent() {
+    assert_eq!(claim_replaceable_from_conf(&json!({})), Ok(false));
+    assert_eq!(
+        claim_replaceable_from_conf(&json!({ "claim_replaceable": null })),
+        Ok(false)
+    );
+    assert_eq!(
+        claim_replaceable_from_conf(&json!({ "claim_replaceable": false })),
+        Ok(false)
+    );
+    assert_eq!(
+        claim_replaceable_from_conf(&json!({ "claim_replaceable": true })),
+        Ok(true)
+    );
+    for bad in [json!(1), json!("true"), json!([true]), json!({})] {
+        let err = claim_replaceable_from_conf(&json!({ "claim_replaceable": bad.clone() })).unwrap_err();
+        assert_eq!(err, bad.to_string());
+    }
+}
+
+/// KMD and a coin of the BCH protocol type never take a replaceable claim; another coin, QTUM and a UTXO coin named
+/// like a BCH one do.
+#[test]
+fn kmd_and_bch_protocol_coins_never_take_a_replaceable_claim() {
+    assert!(claim_never_replaceable("KMD", &json!({ "protocol": { "type": "UTXO" } })).is_some());
+    let bch = json!({ "protocol": { "type": "BCH", "protocol_data": { "slp_prefix": "slptest" } } });
+    assert!(claim_never_replaceable("tBCH", &bch).is_some());
+    assert!(claim_never_replaceable("RIN", &json!({ "protocol": { "type": "UTXO" } })).is_none());
+    assert!(claim_never_replaceable("QTUM", &json!({ "protocol": { "type": "QTUM" } })).is_none());
+    assert!(claim_never_replaceable("BCH", &json!({ "protocol": { "type": "UTXO" } })).is_none());
+}
+
+/// The step is 10 %, rounded up.
+#[test]
+fn the_step_is_ten_percent_rounded_up() {
+    assert_eq!(raised_by_step(1_000), 1_100);
+    assert_eq!(raised_by_step(1_001), 1_102);
+    assert_eq!(raised_by_step(1), 2);
+    assert_eq!(raised_by_step(0), 0);
+}
+
+/// Brief test 2: the fee is the largest of the step, the pending fee plus the incremental relay fee of the size (BIP
+/// 125 rule 4), and the current fee.
+#[test]
+fn the_fee_is_the_largest_of_the_step_rule_four_and_the_current_fee() {
+    // The step wins: 10 % of 10,000 is 1,000, more than 300 bytes at one per byte.
+    assert_eq!(replacement_fee(10_000, 300, 1_000, 5_000), 11_000);
+    // Rule 4 wins: 10 % of 1,000 is 100, less than 300 bytes at one per byte.
+    assert_eq!(replacement_fee(1_000, 300, 1_000, 500), 1_300);
+    // Rule 4 at a relay rate of 2.5 per byte, rounded up: 301 bytes cost 753.
+    assert_eq!(replacement_fee(1_000, 301, 2_500, 0), 1_753);
+    // The current fee wins.
+    assert_eq!(replacement_fee(1_000, 300, 1_000, 9_000), 9_000);
+}
+
+/// Brief test 3: the fee is at most a tenth of the claimed value, and the output is at least the dust.
+#[test]
+fn the_cap_is_a_tenth_of_the_claimed_value_and_the_dust() {
+    assert_eq!(fee_cap(100_000, 1_000), 10_000);
+    assert_eq!(fee_cap(100_009, 1_000), 10_000);
+    // The dust leaves less than the tenth, or nothing.
+    assert_eq!(fee_cap(10_000, 9_001), 999);
+    assert_eq!(fee_cap(10_000, 9_000), 1_000);
+    assert_eq!(fee_cap(10_000, 10_001), 0);
+}
+
+/// Fix F1c: a fee above the cap becomes exactly the cap when the cap is enough for the nodes, and nothing otherwise.
+#[test]
+fn a_fee_above_the_cap_becomes_the_cap_where_that_is_enough() {
+    let held = |base, named| FeeNeeds {
+        base,
+        incremental: 300,
+        named,
+        variant_is_held: true,
+    };
+    let not_held = |base, named| FeeNeeds {
+        variant_is_held: false,
+        ..held(base, named)
+    };
+    // Within the cap the wanted fee is paid.
+    assert_eq!(fee_within_cap(1_000, 1_000, held(900, 0)), Some(1_000));
+    // Above it: the base plus the incremental relay fee fits, or does not.
+    assert_eq!(fee_within_cap(1_001, 1_000, held(700, 0)), Some(1_000));
+    assert_eq!(fee_within_cap(1_001, 1_000, held(701, 0)), None);
+    // A minimum a node named fits, or does not.
+    assert_eq!(fee_within_cap(2_000, 1_000, held(500, 1_000)), Some(1_000));
+    assert_eq!(fee_within_cap(2_000, 1_000, held(500, 1_001)), None);
+    // Without a variant to displace the cap has to be above the base only.
+    assert_eq!(fee_within_cap(2_000, 1_000, not_held(999, 0)), Some(1_000));
+    assert_eq!(fee_within_cap(2_000, 1_000, not_held(1_000, 0)), None);
+    assert_eq!(fee_within_cap(2_000, 1_000, not_held(500, 1_001)), None);
+}
+
+/// Brief test 4: the answers of a broadcast, by their text.
+#[test]
+fn the_answers_of_a_broadcast_are_told_apart() {
+    assert_eq!(answer_kind(None), AnswerKind::Sent);
+    assert_eq!(answer_kind(Some("258: txn-already-known")), AnswerKind::Sent);
+    assert_eq!(answer_kind(Some("txn-already-in-mempool")), AnswerKind::Sent);
+    for fee in [
+        "66: insufficient fee, rejecting replacement 0a0b; new feerate 0.0001 <= old feerate 0.0001",
+        "66: min relay fee not met, 200 < 300",
+        "66: mempool min fee not met, 226 < 704",
+    ] {
+        assert_eq!(answer_kind(Some(fee)), AnswerKind::RefusedForFee, "{fee}");
+    }
+    assert_eq!(
+        answer_kind(Some("64: non-BIP125-replaceable")),
+        AnswerKind::NotReplaceable
+    );
+    for missing in [
+        "bad-txns-inputs-missingorspent",
+        "Missing inputs",
+        "the output is already spent",
+    ] {
+        assert_eq!(answer_kind(Some(missing)), AnswerKind::InputMissingOrSpent, "{missing}");
+    }
+    assert_eq!(answer_kind(Some("the connection was closed")), AnswerKind::Other);
+    assert_eq!(answer_kind(Some("66: insufficient fee")), AnswerKind::RefusedForFee);
+}
+
+/// Without a backend: a variant the backend holds whose output is not listed is told apart, also an older one; the
+/// output of a variant the backend does not hold says nothing; a list that could not be read is no answer, unless
+/// nothing is held.
+#[test]
+fn the_output_of_every_held_variant_is_looked_at() {
+    use VariantRead::*;
+    let listed = |outputs: &[OutPoint]| outputs.iter().copied().collect::<HashSet<_>>();
+
+    // The backend holds the older variant, whose output it does not list.
+    let reads = [(outpoint(1), Held), (outpoint(2), Held)];
+    assert_eq!(
+        check_outputs(&reads, Some(&listed(&[outpoint(2)]))),
+        OutputCheck::NotListed
+    );
+    // The newest one, the same.
+    assert_eq!(
+        check_outputs(&reads, Some(&listed(&[outpoint(1)]))),
+        OutputCheck::NotListed
+    );
+    // Both listed: nothing spent.
+    assert_eq!(
+        check_outputs(&reads, Some(&listed(&[outpoint(1), outpoint(2)]))),
+        OutputCheck::Unspent
+    );
+    // Only an older variant held and listed; the newest one is not held and not listed.
+    let reads = [(outpoint(1), Held), (outpoint(2), NotHeld)];
+    assert_eq!(
+        check_outputs(&reads, Some(&listed(&[outpoint(1)]))),
+        OutputCheck::Unspent
+    );
+    // None held: nothing to look at, the list is not needed.
+    let reads = [(outpoint(1), NotHeld), (outpoint(2), NotHeld)];
+    assert_eq!(check_outputs(&reads, None), OutputCheck::Unspent);
+    // A held variant and no list: no answer.
+    let reads = [(outpoint(1), Held)];
+    assert_eq!(check_outputs(&reads, None), OutputCheck::Unreadable);
+}
+
+/// The minimum a refusal names is read as a rate of the refused size, rounded up; a refusal that names none, and a text
+/// that is no refusal for the node's minimum, give none.
+#[test]
+fn the_minimum_a_refusal_names_is_a_rate() {
+    assert_eq!(named_minimum_rate("min relay fee not met, 300 < 900", 300), Some(3_000));
+    assert_eq!(
+        named_minimum_rate("host: mempool min fee not met, 300 < 901", 300),
+        Some(3_004)
+    );
+    assert_eq!(named_minimum_rate("mempool min fee not met", 300), None);
+    assert_eq!(
+        named_minimum_rate("insufficient fee, rejecting replacement; 300 < 900", 300),
+        None
+    );
+    assert_eq!(named_minimum_rate("Missing inputs", 300), None);
+    // A minimum that does not fit is above every cap.
+    let largest = format!("min relay fee not met, 300 < {}", u64::MAX);
+    assert_eq!(named_minimum_rate(&largest, 300), Some(u64::MAX));
+}
