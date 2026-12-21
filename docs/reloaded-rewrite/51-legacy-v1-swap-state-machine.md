@@ -3155,9 +3155,9 @@ mined and costs its fee.
    The setting `swap_evidence_allow_single_host` does not change it, since
    that setting decides which host a swap trusts. A node whose setting is
    `false` uses the route as well.
-5. *Families.* Every family that switched to R100 (item 4 of the status note
-   of 2026-11-23). Sia reads through one trusted node, so the route never
-   applies to it.
+5. *Families.* Every family that switched to R100 (item 4 of the status note of
+   2026-11-23), TRON included (maintainer's decision of 2026-12-21). Sia reads
+   through one trusted node, so the route never applies to it.
 6. *The record.*
    - The entry of a refund (`RefundedMyPayment`) whose attempt took a single
      answer carries `sent_on_one_host` with the value `true`. That holds for
@@ -3236,9 +3236,21 @@ mined and costs its fee.
       The task does not send it again (item 10). On the other coins a
       refused refund is never mined, so the task sends its bytes again
       until a host knows it.
-    - TRON is confirmed but not sent again, since its recorded bytes cannot be
-      broadcast again. QRC20 is confirmed but not sent again either, since
-      this record keeps no rebroadcast for it.
+    - TRON is confirmed but not sent again. Its transaction expires 60 seconds
+      after the head block it was built on, so its recorded bytes are of no
+      use later. The task logs nothing about a TRON refund that is not mined.
+      A new one needs another call of `recover_funds_of_swap`. That call does
+      not look at the recorded refund: it signs a new one as soon as its read
+      of the payment says "not refunded". The contract accepts one of the two,
+      and the other can cost its fee. With `use_recorded_tx` the call is
+      refused for TRON.
+    - A manual TRON refund waits for its agreed receipt as long as the whole
+      call may last (600 seconds). When a second host stays silent for that
+      time, the call ends first and the entry has no transaction. The task
+      does not look at such an entry, so it stays unconfirmed. An entry of
+      the swap's own run keeps its transaction.
+    - QRC20 is confirmed but not sent again either, since this record keeps no
+      rebroadcast for it.
     - A manual refund that paid the node's persistent key cannot be checked
       by the task, which reads with the swap's own key. After four rounds in
       a row that end in an error, the task writes one WARN per node run for
@@ -9737,7 +9749,7 @@ reference rows alike.
   that date at the end of §51.6G (a refund sent on one host's answer), the
   notes of that date at the end of §51.6D and after R102 that point at it,
   and the test row T83. Reloaded-original; they record the maintainer's
-  decisions of 2026-12-19 and 2026-12-20 and rest on this repository's
+  decisions of 2026-12-19 to 2026-12-21 and rest on this repository's
   code. They take no reference input and no forbidden-class input and
   change no sentence of the chapter.
 - *Clean-side addition of 2026-12-20 (PR #675):* the status note of that

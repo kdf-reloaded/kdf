@@ -327,9 +327,11 @@ fn t83_the_followup_sends_the_recorded_bytes_again_when_no_host_knows_them() {
     assert_eq!(rebroadcasts.load(Ordering::SeqCst), 2);
     TestCoin::read_kept_transaction.mock_safe(|_, _| MockResult::Return(None));
     let not_covered = rebroadcasts_counted(false);
+    let entries = node.entries();
     block_on(follow_up.round(&node.ctx));
     assert_eq!(not_covered.load(Ordering::SeqCst), 0);
     assert_eq!(built.get(), 0);
+    assert!(node.entries() == entries, "the follow-up changed the record");
 }
 
 #[test]

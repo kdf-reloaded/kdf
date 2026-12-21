@@ -364,15 +364,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - a saved version-2 swap that names a TRON coin is not resumed at startup, and its record is kept.
   A saved legacy swap with a TRON coin is resumed, and a finished one is looked at again at startup like any other.
   Every chain read a TRON swap acts on comes from two nodes on different hosts, or from the trusted node of
-  `swap_evidence_node`. List nodes of two different providers: two endpoints of one provider are one operator, even
-  under two host names. The counterparty must run KDF Reloaded from this release on. GLEEC KDF has no TRON swap,
-  and earlier KDF Reloaded releases keep every TRON coin wallet-only. A TRON claim that the chain no longer has is
-  signed again once the nodes agree the payment is unspent and 150 seconds have passed: a TRON transaction expires
-  after 60 seconds, and the nodes' solidified state, which the swap reads, trails the newest block by about a minute.
-  A recovery that finds a TRON transaction an earlier recovery call recorded sends a new one once the recorded one
-  has expired by the same bound. Before that it answers to call it again later. Nothing is broadcast again. The
-  error of an EVM operation refused for a TRON coin now reads "The EVM operation (<name>) is not available for TRON
-  coins". Detail: PR #679; CRD ch.21 R21.B1 to R21.B3, status notes of 2026-12-20.
+  `swap_evidence_node`. The one exception is a refund of the node's own payment, which can go out on one node's
+  answer when fewer than two answer (PR #678). List nodes of two different providers: two endpoints of one provider
+  are one operator, even under two host names. The counterparty must run KDF Reloaded from this release on. GLEEC KDF
+  has no TRON swap, and earlier KDF Reloaded releases keep every TRON coin wallet-only. A TRON claim that the chain
+  no longer has is signed again once the nodes agree the payment is unspent and 150 seconds have passed: a TRON
+  transaction expires after 60 seconds, and the nodes' solidified state, which the swap reads, trails the newest
+  block by about a minute. A recovery that finds a TRON transaction an earlier recovery call recorded sends a new one
+  once the recorded one has expired by the same bound. Before that it answers to call it again later. Nothing is
+  broadcast again. The error of an EVM operation refused for a TRON coin now reads "The EVM operation (<name>) is not
+  available for TRON coins". Detail: PR #679; CRD ch.21 R21.B1 to R21.B3, status notes of 2026-12-20.
 
 #### Start-up and configuration
 
@@ -1225,11 +1226,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Known limitations
 
-- **A refund sent on one host's answer can stay unconfirmed in the records.** The background check confirms TRON
-  and QRC20 refunds but never sends them again. On an EVM chain a refund that the contract refused was mined and
-  failed, and is not sent again. A manual refund paid to the node's persistent key cannot be checked; the node
-  writes one warning after four failed checks in a row. After the confirmation, `my_swap_recovery_status` still
-  shows the swap as `recoverable`. Detail: PR #678.
+- **A refund sent on one host's answer can stay unconfirmed in the records.** The background check confirms TRON and
+  QRC20 refunds but never sends them again, and it logs nothing about one that is not mined. A TRON transaction
+  expires after 60 seconds; to send a new TRON refund, call `recover_funds_of_swap` again. That call signs a new
+  refund at once when the nodes still show the payment as not refunded, so wait at least three minutes after the
+  last call ended: of two refunds the contract accepts one, and the other can cost its fee. A manual TRON refund
+  that is not confirmed by two nodes within the 10 minutes of the call is recorded without its transaction, and the
+  background check does not look at it. On an EVM chain a refund that the contract refused was mined and failed, and
+  is not sent again. A manual refund paid to the node's persistent key cannot be checked; the node writes one
+  warning after four failed checks in a row. After the confirmation, `my_swap_recovery_status` still shows the swap
+  as `recoverable`. Detail: PR #678.
 - **A taker swap whose claim can never be sent stays unfinished.** The node keeps trying until the claim is in or the
   maker's refund is confirmed. When neither can happen, for example because the maker coin's network is gone, the
   swap stays in the list of active swaps and its coins count as used by a swap. No method ends such a swap yet.
