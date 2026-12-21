@@ -6,9 +6,10 @@ use super::evidence_wait::{clock_secs, maker_refund_cap_text, maker_refund_gate_
 use super::kept_send_follow::{followed_send, kept_refund_is_held, tx_of_the_failure_event, wait_if_followed,
                               with_wait_end, FollowedStep, KeptSendEnd, KeptSendPacing, KEPT_SEND_PACING};
 use super::legacy_claim_wait::{broadcast_recorded_claim, classify_claim_look, maker_claim_ended_at_once_text,
-                               recheck_confirmed_claim, secret_of_claim_again, send_legacy_claim, wait_for_own_claim,
-                               ClaimLook, ClaimRecheck, ClaimWait, ClaimWaitEnd, ClaimWaitPacing, OwnClaim,
-                               RecheckTexts, RecordedClaimSent, CLAIM_WAIT_PACING};
+                               own_payment_allows_claim, recheck_confirmed_claim, secret_of_claim_again,
+                               send_legacy_claim, wait_for_own_claim, ClaimLook, ClaimRecheck, ClaimWait,
+                               ClaimWaitEnd, ClaimWaitPacing, OwnClaim, RecheckTexts, RecordedClaimSent,
+                               CLAIM_WAIT_PACING};
 use super::payment_retry::{PaymentRole, SavedPayment};
 use super::pubkey_banning::ban_pubkey_on_failed_swap;
 use super::recovery_record::record_run_send_failure;
@@ -474,7 +475,7 @@ const TAKER_WAIT_FOR_MAKER_PAYMENT_SECS: u64 = 600;
 
 /// The bound of one read of the maker's own payment before its refund (CRD ch.51, status note of 2026-12-19 after
 /// R118, item 4), the bound of one look of the taker's refund chain (R31a).
-const OWN_REFUND_READ_SECS: f64 = 120.;
+pub(super) const OWN_REFUND_READ_SECS: f64 = 120.;
 
 /// After a maker payment send that ended with an error, and after the bound of
 /// [`TAKER_WAIT_FOR_MAKER_PAYMENT_SECS`]: this many asks in a row that answer that no node returns the kept
@@ -2041,6 +2042,52 @@ impl MakerSwap {
         .await
     }
 
+    /// The read of the maker payment before the recovery sends the claim again after its look found the taker payment
+    /// unspent (follow-up to plan `legacy-claim-finality-and-fee-raise`, part 2): the spend search of the maker
+    /// payment as [`MakerSwap::own_refund_on_chain`] makes it, on every coin, bounded to [`OWN_REFUND_READ_SECS`]. The
+    /// answer is [`own_payment_allows_claim`]'s. A record without the maker payment has none to read.
+    async fn own_payment_before_claim_again(&self, secret_hash: &[u8], stages: &RecoveryStages) -> Result<(), String> {
+        let (maker_payment, maker_payment_lock, my_pub, other_pub, start_block, swap_contract_address) = {
+            let r = self.r();
+            let Some(maker_payment) = r.maker_payment.as_ref().map(|tx| tx.tx_hex.0.clone()) else {
+                return Ok(());
+            };
+            (
+                maker_payment,
+                r.data.maker_payment_lock as u32,
+                r.my_maker_coin_htlc_pub,
+                r.other_maker_coin_htlc_pub,
+                r.data.maker_coin_start_block,
+                r.data.maker_coin_swap_contract_address.clone(),
+            )
+        };
+        stages.enter(
+            RecoveryStage::SearchSpend,
+            &self.maker_coin,
+            Some(&maker_payment),
+            Some(HtlcDetectionParams {
+                time_lock: maker_payment_lock,
+                first_pub: my_pub.to_vec(),
+                second_pub: other_pub.to_vec(),
+                secret_hash: secret_hash.to_vec(),
+            }),
+        );
+        let read = self
+            .maker_coin
+            .search_for_swap_tx_spend_my(
+                maker_payment_lock,
+                my_pub.as_slice(),
+                other_pub.as_slice(),
+                secret_hash,
+                &maker_payment,
+                start_block,
+                &swap_contract_address,
+            )
+            .timeout_secs(OWN_REFUND_READ_SECS)
+            .await;
+        own_payment_allows_claim(self.maker_coin.ticker(), "maker payment", read)
+    }
+
     /// What the claim that the recovery sends again after its look needs (plan part 2): the swap's secret, and on a coin
     /// whose claim is a UTXO-based transaction the recorded claim, whose bytes are broadcast first.
     async fn claim_again(&self, secret_hash: &[u8]) -> Result<ClaimAgain, String> {
@@ -2816,6 +2863,8 @@ impl MakerSwap {
         if self.r().taker_payment_spend.is_some() && self.r().taker_payment_spend_confirmed {
             match self.recheck_confirmed_claim(&secret_hash.0, stages).await? {
                 ClaimRecheck::SendAgain => {
+                    // The maker payment is read before anything is built: its refund stops the claim.
+                    self.own_payment_before_claim_again(&secret_hash.0, stages).await?;
                     let again = self.claim_again(&secret_hash.0).await?;
                     return try_spend_taker_payment(self, &secret_hash.0, stages, None, Some(again)).await;
                 },

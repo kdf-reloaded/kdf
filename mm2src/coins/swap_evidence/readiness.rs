@@ -238,6 +238,12 @@ pub enum NotReadyKind {
     TooFewContractHistoryHosts,
     /// A QRC20 token with a trusted node: that node has not served the contract-event history.
     TrustedNodeNoContractHistory,
+    /// An EVM coin listed with two or more hosts: fewer than two distinct hosts have a node that is able for swap
+    /// reads (CRD ch.51, status note of 2026-12-19 on hosts that can read the swap history), whatever
+    /// `swap_evidence_allow_single_host` says.
+    TooFewHostsReadSwapHistory,
+    /// An EVM coin with a trusted node: that node is not able for swap reads (the same status note, item 2).
+    TrustedNodeCannotReadSwapHistory,
     /// The median time past could not be read from as many hosts as a refund needs, whatever the policy (maintainer
     /// decision of 2026-12-17).
     ChainTimeUnreadable,
@@ -253,6 +259,8 @@ impl NotReadyKind {
             NotReadyKind::OwnDaemonSilent => "the own daemon is not answering",
             NotReadyKind::TooFewContractHistoryHosts => "fewer than two hosts serve the contract-event history",
             NotReadyKind::TrustedNodeNoContractHistory => "the trusted node does not serve the contract-event history",
+            NotReadyKind::TooFewHostsReadSwapHistory => "fewer than two hosts can read the swap history",
+            NotReadyKind::TrustedNodeCannotReadSwapHistory => "the trusted node cannot read the swap history",
             NotReadyKind::ChainTimeUnreadable => "the chain time cannot be read",
         }
     }
@@ -2134,6 +2142,8 @@ mod tests {
             NotReadyKind::OwnDaemonSilent,
             NotReadyKind::TooFewContractHistoryHosts,
             NotReadyKind::TrustedNodeNoContractHistory,
+            NotReadyKind::TooFewHostsReadSwapHistory,
+            NotReadyKind::TrustedNodeCannotReadSwapHistory,
             NotReadyKind::ChainTimeUnreadable,
         ] {
             let text = not_ready_text("KMD", kind);

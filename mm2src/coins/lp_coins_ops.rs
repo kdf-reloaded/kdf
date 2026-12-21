@@ -227,6 +227,14 @@ async fn lp_coininit_building(
         tx_history: req["tx_history"].as_bool().unwrap_or(false),
     };
     try_s!(lp_register_coin_with_work(ctx, coin.clone(), register_params, work).await);
+    // The probe of what each node of an EVM platform can do for a swap starts once the platform is registered and does
+    // not delay this answer; a token starts none (CRD ch.35, status note of 2026-12-19 after T35.56, item 3). The build
+    // runs in the scope of the instance's work, so the probe is work of the registered instance.
+    if let MmCoinEnum::EthCoin(eth) = &coin {
+        if matches!(eth.coin_type, crate::eth::EthCoinType::Eth) {
+            crate::eth::spawn_platform_node_probe(ctx, ticker);
+        }
+    }
     Ok(coin)
 }
 #[derive(Debug, Display)]
