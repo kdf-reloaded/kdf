@@ -1,6 +1,7 @@
 //! What each node of an EVM platform can do for a swap (CRD ch.35, status note of 2026-12-19 after T35.56; test rows
 //! T35.57 to T35.61) and the answer of `node_status` (CRD ch.64, status note of 2026-12-19 after D64.3; test row
-//! T64.9).
+//! T64.9), with the filter route of a refused node (ch.35, status note of 2026-12-21 after T35.61, row T35.62; ch.64,
+//! status note of 2026-12-21, row T64.10).
 //!
 //! Every node is a stub of the transport tests, so nothing reaches a network. The probe runs on a clock the test
 //! holds: no timer of the probe ends unless the test ends it, and its random delays are fixed. A test waits for the
@@ -61,6 +62,11 @@ struct Script {
     hangs: bool,
     /// Whether the node answers only when the test releases it ([`Platform::release`]).
     waits: bool,
+    /// Whether the node serves the filter methods (CRD ch.17, status note of 2026-12-21 after R17.8.2); one that does
+    /// not answers them with -32601 "Method not found".
+    filters: bool,
+    /// Whether the node answers `eth_uninstallFilter` only when the test lets it.
+    holds_uninstall: bool,
 }
 
 impl Default for Script {
@@ -74,6 +80,8 @@ impl Default for Script {
             fees_fail: false,
             hangs: false,
             waits: false,
+            filters: false,
+            holds_uninstall: false,
         }
     }
 }
@@ -110,7 +118,7 @@ fn answer(world: &World, call: &Call) -> Reply {
     if script.hangs {
         return Reply::Hang;
     }
-    if script.waits {
+    if script.waits || (script.holds_uninstall && call.method == "eth_uninstallFilter") {
         let (sender, receiver) = oneshot::channel();
         let copy = Call {
             uri: call.uri.clone(),
@@ -155,6 +163,23 @@ fn reply_to(script: &Script, call: &Call) -> Reply {
             Some(message) if block_of(&params[0]["fromBlock"]) < TIP => return error(-32000, message),
             _ => json!([]),
         },
+        "eth_newFilter" | "eth_getFilterLogs" | "eth_uninstallFilter" if !script.filters => {
+            return error(-32601, "Method not found")
+        },
+        // The id carries the filter's blocks, so that the node keeps no state.
+        "eth_newFilter" => json!(format!(
+            "0x{:016x}{:016x}",
+            block_of(&params[0]["fromBlock"]),
+            block_of(&params[0]["toBlock"])
+        )),
+        "eth_getFilterLogs" => {
+            let from = u64::from_str_radix(&params[0].as_str().unwrap()[2..18], 16).unwrap();
+            match script.deep_logs_error {
+                Some(message) if from < TIP => return error(-32000, message),
+                _ => json!([]),
+            }
+        },
+        "eth_uninstallFilter" => json!(true),
         "eth_gasPrice" | "eth_feeHistory" if script.fees_fail => return error(-32000, "fee data not available"),
         "eth_gasPrice" => json!("0x3b9aca00"),
         "eth_feeHistory" => json!({
@@ -931,6 +956,166 @@ fn t35_61_the_log_lines_of_a_short_node_and_a_failed_fee_call() {
     assert_eq!(lines_of("INFO", "failed the probe's eth_gasPrice"), 0);
 }
 
+// ---- T35.62 A node that serves logs only through a filter ----
+
+/// A node that serves the filter methods.
+fn serves_filters() -> Script {
+    Script {
+        filters: true,
+        ..Script::default()
+    }
+}
+
+/// The blocks of every `eth_newFilter` the node `url` got, as `(from, to)`.
+fn filter_ranges(platform: &Platform, url: &str) -> Vec<(u64, u64)> {
+    platform
+        .asked(url)
+        .into_iter()
+        .filter(|(method, _)| method == "eth_newFilter")
+        .map(|(_, params)| (block_of(&params[0]["fromBlock"]), block_of(&params[0]["toBlock"])))
+        .collect()
+}
+
+fn filter_state(platform: &Platform, url: &str) -> FilterLogs {
+    platform
+        .coin
+        .logs_window
+        .filter_logs(&platform.instance(url).scan_name())
+}
+
+/// T35.62, first sentence: a refused node that serves filters is probed through the filter route at the tip and at
+/// D; it becomes works, reaches D and is able. A serving node is probed with `eth_getLogs`.
+#[test]
+fn t35_62_a_refused_node_is_probed_through_a_filter_and_is_able() {
+    let platform = Platform::new(&[A, B], &[serves_filters(), serves_filters()]);
+    platform.refuse_logs(A);
+    let clock = TestClock::new();
+    assert!(platform.start(&clock));
+    wait_for_probes(&clock, 2);
+    assert_eq!(platform.capabilities().depth(), Some(D));
+    assert_eq!(platform.log_ranges(A), vec![], "the refused node was sent eth_getLogs");
+    let ranges = filter_ranges(&platform, A);
+    assert!(ranges.contains(&(TIP, TIP)), "{ranges:?}");
+    assert_eq!(ranges.last(), Some(&(TIP - D, TIP - D)));
+    assert_eq!(filter_state(&platform, A), FilterLogs::Works);
+    assert_eq!(platform.view(A).lookback, Lookback::Reaches { depth: D });
+    assert!(
+        platform.able(A),
+        "a refused node whose filter works and reaches D is not able"
+    );
+
+    assert_eq!(filter_ranges(&platform, B), vec![], "a serving node was sent a filter");
+    assert_eq!(platform.log_ranges(B).last(), Some(&(TIP - D, TIP - D)));
+    assert_eq!(platform.coin.able_hosts(), 2);
+}
+
+/// T35.62, second sentence: the same node with a short at D through the filter route is not able.
+#[test]
+fn t35_62_a_short_through_the_filter_route_is_not_able() {
+    let pruned = Script {
+        deep_logs_error: Some("missing trie node 0x1234 (path )"),
+        ..serves_filters()
+    };
+    let platform = Platform::new(&[A], &[pruned]);
+    platform.refuse_logs(A);
+    let clock = TestClock::new();
+    assert!(platform.start(&clock));
+    wait_for_probes(&clock, 1);
+    assert_eq!(platform.capabilities().depth(), Some(D));
+    assert_eq!(platform.log_ranges(A), vec![]);
+    assert_eq!(filter_ranges(&platform, A).last(), Some(&(TIP - D, TIP - D)));
+    assert_eq!(
+        filter_state(&platform, A),
+        FilterLogs::Works,
+        "a lookback failure changed the route"
+    );
+    assert_eq!(platform.view(A).lookback, Lookback::Short { depth: D });
+    assert!(!platform.able(A), "a node short at D through the filter route is able");
+}
+
+/// T35.62, last sentence: a refused node whose filter state is unknown or not usable is not able; one whose filter
+/// works is.
+#[test]
+fn t35_62_a_refused_node_is_able_only_while_its_filter_works() {
+    let platform = Platform::new(&[A, B, C], &[Script::default(), Script::default(), Script::default()]);
+    platform.capabilities().set_depth(D);
+    let window = &platform.coin.logs_window;
+    for (url, state) in [
+        (A, FilterLogs::Works),
+        (B, FilterLogs::Unknown),
+        (C, FilterLogs::NotUsable { since: 1_700_000_000 }),
+    ] {
+        platform.refuse_logs(url);
+        window.set_filter_logs_for_test(&platform.instance(url).scan_name(), state);
+    }
+    assert!(platform.able(A), "a refused node whose filter works is not able");
+    assert!(!platform.able(B), "a refused node whose filter is unknown is able");
+    assert!(!platform.able(C), "a refused node whose filter is not usable is able");
+    assert_eq!(platform.coin.able_hosts(), 1);
+}
+
+/// T17.8.28, second row (ch.17, status note of 2026-12-21 after R17.8.2, item 5): a lookback answer of the filter
+/// route is an ordinary failure and sets the node short at the depth of the read, counted from its own tip.
+#[test]
+fn t17_8_28_a_lookback_answer_on_the_filter_route_sets_the_node_short() {
+    let pruned = Script {
+        deep_logs_error: Some("missing trie node 0x1234 (path )"),
+        ..serves_filters()
+    };
+    let platform = Platform::new(&[A], &[pruned]);
+    platform.refuse_logs(A);
+    let a = platform.instance(A).web3.clone();
+    read(&a, "eth_blockNumber", json!([])).unwrap();
+    let querier = platform.coin.logs_querier_on(a);
+    let at = TIP - 1_000;
+    let read = common::block_on(querier.get_logs(H256::zero(), platform.coin.swap_contract_address, at, at));
+    read.expect_err("the node cannot read that deep");
+    assert_eq!(platform.log_ranges(A), vec![]);
+    assert_eq!(filter_ranges(&platform, A), vec![(at, at)]);
+    assert_eq!(platform.view(A).lookback, Lookback::Short { depth: 1_000 });
+    assert_eq!(
+        filter_state(&platform, A),
+        FilterLogs::Unknown,
+        "a lookback answer changed the route"
+    );
+}
+
+/// T17.8.26, last row, with the owners the coin itself gives its reads: the uninstall of a read of one node and that
+/// of a read over the failover path are work of the registered coin, and end when the coin is removed.
+#[test]
+fn t17_8_26_the_uninstall_is_work_of_the_registered_coin_on_both_paths() {
+    for failover in [false, true] {
+        let platform = Platform::new(&[A], &[Script {
+            holds_uninstall: true,
+            ..serves_filters()
+        }]);
+        let coins_ctx = CoinsContext::from_ctx(&platform.ctx).unwrap();
+        common::block_on(coins_ctx.add_coin(platform.coin.clone().into())).unwrap();
+        platform.refuse_logs(A);
+        let querier = if failover {
+            platform.coin.logs_querier()
+        } else {
+            platform.coin.logs_querier_on(platform.instance(A).web3.clone())
+        };
+        let contract = platform.coin.swap_contract_address;
+        common::block_on(querier.get_logs(H256::zero(), contract, TIP, TIP)).expect("the read through a filter");
+        assert_eq!(platform.log_ranges(A), vec![], "failover: {failover}");
+        wait_until("the uninstall", || platform.world.waiting.lock().unwrap().len() == 1);
+        let ended = || platform.world.waiting.lock().unwrap()[0].1.is_canceled();
+        assert!(!ended(), "the uninstall ended before its answer, failover: {failover}");
+
+        let removed = common::block_on(coins_ctx.coins.lock()).remove("ETH");
+        let (_, work) = removed.expect("the coin is registered");
+        assert_eq!(
+            work.len(),
+            1,
+            "the uninstall is not work of the coin, failover: {failover}"
+        );
+        work.abort_all();
+        wait_until("the end of the uninstall", ended);
+    }
+}
+
 // ---- T64.9 node_status ----
 
 /// A node URL that carries a key in its path and its query.
@@ -995,6 +1180,8 @@ fn t64_9_node_status_lists_the_nodes_of_an_evm_platform() {
                     "logs": "serving",
                     "logs_refused_at": null,
                     "window": null,
+                    "filter_logs": { "state": "unknown" },
+                    "logs_via": "get_logs",
                     "lookback": { "state": "unknown" },
                     "contract_call": "unknown",
                     "fee_calls": unknown_fees,
@@ -1008,6 +1195,8 @@ fn t64_9_node_status_lists_the_nodes_of_an_evm_platform() {
                     "logs": "refused",
                     "logs_refused_at": refused_at,
                     "window": null,
+                    "filter_logs": { "state": "unknown" },
+                    "logs_via": "unknown",
                     "lookback": { "state": "short", "depth": 400 },
                     "contract_call": "unknown",
                     "fee_calls": unknown_fees,
@@ -1021,6 +1210,8 @@ fn t64_9_node_status_lists_the_nodes_of_an_evm_platform() {
                     "logs": "serving",
                     "logs_refused_at": null,
                     "window": null,
+                    "filter_logs": { "state": "unknown" },
+                    "logs_via": "get_logs",
                     "lookback": { "state": "reaches", "depth": D },
                     "contract_call": "works",
                     "fee_calls": { "eth_feeHistory": "failed", "eth_gasPrice": "works" },
@@ -1089,4 +1280,59 @@ fn t64_9_node_status_answers_and_its_errors() {
     let error = status_call(&ctx, "NOTACTIVE").unwrap_err();
     assert!(matches!(error, NodeStatusError::NoSuchCoin(_)), "{error}");
     assert_eq!(error.status_code(), StatusCode::NOT_FOUND);
+}
+
+// ---- T64.10 The filter route in node_status ----
+
+/// T64.10: a serving node shows `logs_via` "get_logs", whatever its filter state; a refused node shows "filter",
+/// "unknown" or "none" with its filter state works, unknown or not usable, and `filter_logs` the same state with its
+/// time.
+#[test]
+fn t64_10_node_status_shows_the_filter_route() {
+    const D4: &str = "http://d.example:8545";
+    let urls = [A, B, C, D4];
+    let platform = Platform::new(&urls, &[
+        Script::default(),
+        Script::default(),
+        Script::default(),
+        Script::default(),
+    ]);
+    let window = &platform.coin.logs_window;
+    let set = |url: &str, state| window.set_filter_logs_for_test(&platform.instance(url).scan_name(), state);
+    // a: serving, its filter works. b: refused, works. c: refused, unknown. d: refused, not usable.
+    set(A, FilterLogs::Works);
+    for url in [B, C, D4] {
+        platform.refuse_logs(url);
+    }
+    set(B, FilterLogs::Works);
+    set(D4, FilterLogs::NotUsable { since: 1_700_000_456 });
+
+    let status = serde_json::to_value(platform.coin.node_status()).unwrap();
+    let fields: Vec<(Json, Json, Json)> = status["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|node| {
+            (
+                node["logs"].clone(),
+                node["filter_logs"].clone(),
+                node["logs_via"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(fields, vec![
+        (json!("serving"), json!({ "state": "works" }), json!("get_logs")),
+        (json!("refused"), json!({ "state": "works" }), json!("filter")),
+        (json!("refused"), json!({ "state": "unknown" }), json!("unknown")),
+        (
+            json!("refused"),
+            json!({ "state": "not_usable", "since": 1_700_000_456u64 }),
+            json!("none")
+        ),
+    ]);
+    // The serving node with its filter state unknown.
+    set(A, FilterLogs::Unknown);
+    let status = serde_json::to_value(platform.coin.node_status()).unwrap();
+    assert_eq!(status["nodes"][0]["filter_logs"], json!({ "state": "unknown" }));
+    assert_eq!(status["nodes"][0]["logs_via"], json!("get_logs"));
 }

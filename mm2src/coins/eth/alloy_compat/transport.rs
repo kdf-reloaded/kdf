@@ -51,7 +51,11 @@
 //!   log read (CRD ch.17, status note of 2026-12-19 after R17.8.2, items 3 and 5). It shares the node order of the
 //!   transport it was made from, asks the nodes that are refused for log reads after the others, tells the log read
 //!   of every answer and every JSON-RPC error, and writes its line of a refusal at DEBUG. The order of every other
-//!   request is not touched.
+//!   request is not touched. Where it would send a node the `eth_getLogs` request, it reads that node through a
+//!   filter instead when the log read hands it a filter route (CRD ch.17, status note of 2026-12-21 after R17.8.2,
+//!   item 4): the three requests of the route go to that node alone, the route as a whole has the bound of one
+//!   exchange, and its end takes the place of the node's answer. Such an end is not told to the log read as an answer to
+//!   `eth_getLogs`, and the route has written the lines of its requests.
 //! - **`Send + Sync + Clone + 'static`.** Required by the alloy [`Transport`] blanket impl. Internal state is
 //!   `Arc`-shared so cloning the transport shares the node order.
 
@@ -77,6 +81,7 @@ pub(crate) use self::check::Admission;
 use self::check::Gate;
 use self::judge::{judge, ExchangeReport, Judged};
 use super::node_set::{outcome_of, CheckFailure, CheckWait, NodePlace, NodeSet};
+use crate::eth::eth_logs_window::{FilterAnswer, FilterEnd, FilterRoute, FilterSend};
 use crate::node_health::{AnswerTo, FAILURE_BODY_BOUND};
 use crate::node_url::{host_only, scrub_node_url, ListedNode, NodeSlot};
 use crate::{RpcTransportEventHandler, RpcTransportEventHandlerShared};
@@ -138,6 +143,19 @@ pub(crate) trait LogReadNodes: fmt::Debug + Send + Sync {
     /// URL). `true` when the answer is a refusal of the request's size or of logs: the transport then writes its line
     /// of the answer (CRD ch.35 R35.1.15) at DEBUG instead of WARN, with the same text.
     fn error_answered(&self, node: &str, code: i64, message: &str) -> bool;
+
+    /// The filter route of `node` for this request, when the node is to be read through a filter instead of being
+    /// sent the `eth_getLogs` request (CRD ch.17, status note of 2026-12-21 after R17.8.2, items 1 and 4). `None`: the
+    /// request is sent as it is.
+    fn filter_route(&self, node: &str) -> Option<FilterRoute>;
+
+    /// The read of a node through a filter in place of this request ended with the JSON-RPC error `code` and `message`
+    /// (the message scrubbed of the node's URL).
+    fn filter_error_answered(&self, code: i64, message: &str);
+
+    /// No node answered the request, and the error it returns is the failure of a node that was read through a filter
+    /// (the same status note, item 4).
+    fn failed_through_filter(&self);
 }
 
 /// What a request goes out with, whichever node it goes to.
@@ -591,6 +609,106 @@ fn start_exchange<'a>(
     })
 }
 
+/// Reads the node `index` through the filter route `route` in place of the `eth_getLogs` request `body`, as the
+/// exchange of the node at `position` (CRD ch.17, status note of 2026-12-21 after R17.8.2, items 2 and 4). The end of
+/// the route is the node's outcome: the logs as the answer to `body`, the error answer of the request of the route that
+/// failed, whose line is written here at DEBUG or WARN as the route says, or a failure without an answer. The record of
+/// what the node can do for a swap learns from that outcome as from an answer to `eth_getLogs` (CRD ch.35, status note
+/// of 2026-12-21 after T35.61, item 3).
+fn start_filter_read<'a>(
+    inner: &Arc<Inner>,
+    index: usize,
+    position: usize,
+    route: FilterRoute,
+    body: &'a [u8],
+) -> Exchange<'a> {
+    let inner = inner.clone();
+    Box::pin(async move {
+        let request = serde_json::from_slice::<serde_json::Value>(body).unwrap_or_default();
+        let id = request["id"].clone();
+        let send = filter_sender(inner.clone(), index, id.clone());
+        let end = route.run(request["params"].clone(), send, inner.exchange_bound_s).await;
+        let node = &inner.nodes[index];
+        let outcome = match end {
+            FilterEnd::Logs(logs) => {
+                let answer = format!(r#"{{"jsonrpc":"2.0","id":{},"result":{}}}"#, id, logs);
+                serde_json::from_str::<ResponsePacket>(&answer)
+                    .map_err(|_| NodeFailure::Transport("undecodable JSON-RPC response body".to_owned()))
+            },
+            FilterEnd::Error {
+                method,
+                code,
+                message,
+                quiet,
+            } => {
+                let payload = ErrorPayload {
+                    code,
+                    message: message.into(),
+                    data: None,
+                };
+                if quiet {
+                    debug!("{}", answered_with_error_line(node, method, &payload));
+                } else {
+                    warn!("{}", answered_with_error_line(node, method, &payload));
+                }
+                Err(NodeFailure::JsonRpc {
+                    payload,
+                    http_status: None,
+                })
+            },
+            FilterEnd::Failed(text) => Err(NodeFailure::Transport(text)),
+        };
+        learn_from_answer(node, "eth_getLogs", false, body, &outcome);
+        (position, outcome)
+    })
+}
+
+/// How a filter route sends one request to the node `index` of `inner`, with the id `id`: an exchange with that node
+/// alone, never the failover path, bounded as one exchange of the transport, and told to the node's health record. A
+/// failure without an answer is logged at DEBUG here; the route decides the line of an error answer.
+fn filter_sender(inner: Arc<Inner>, index: usize, id: serde_json::Value) -> FilterSend {
+    Arc::new(move |method: &'static str, params: serde_json::Value| {
+        let (inner, id) = (inner.clone(), id.clone());
+        Box::pin(async move {
+            let node = &inner.nodes[index];
+            let body = serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
+                .to_string()
+                .into_bytes();
+            let report = ExchangeReport::begin(node.place.as_ref(), method, inner.silent_after_s(node));
+            let judged = exchange(
+                &inner.wire,
+                node,
+                false,
+                &body,
+                AnswerTo::Request,
+                inner.exchange_bound_s,
+                Some(report),
+            )
+            .await;
+            match judged.outcome {
+                Ok(ResponsePacket::Single(response)) => match response.payload.as_success() {
+                    Some(result) => FilterAnswer::Result(result.get().to_owned()),
+                    None => FilterAnswer::NoAnswer("undecodable JSON-RPC response body".to_owned()),
+                },
+                Ok(ResponsePacket::Batch(_)) => {
+                    FilterAnswer::NoAnswer("a batch response answered a single request".to_owned())
+                },
+                Err(NodeFailure::JsonRpc { payload, .. }) => FilterAnswer::Error {
+                    code: payload.code,
+                    message: node.scrub(&payload.message),
+                },
+                Err(failure) => {
+                    debug!(
+                        "{}",
+                        attempt_failed_line(node, method, &failure, inner.exchange_bound_s)
+                    );
+                    FilterAnswer::NoAnswer(describe(&failure, inner.exchange_bound_s))
+                },
+            }
+        })
+    })
+}
+
 /// Tells the record of what `node` can do for a swap what its answer to the request `method` showed (CRD ch.35, status
 /// note of 2026-12-19 after T35.56, item 4): a result, or a JSON-RPC error. An exchange that ended without an answer
 /// teaches nothing, and neither does a batch or a node whose set is not kept.
@@ -624,6 +742,9 @@ struct Walk<'a> {
     base: &'a [usize],
     /// The nodes the request has come to, in that order; a position below is an index into it.
     asked: Vec<usize>,
+    /// The positions of the nodes that were read through a filter in place of the request (CRD ch.17, status note of
+    /// 2026-12-21 after R17.8.2, item 4).
+    through_filter: Vec<usize>,
     method: &'a str,
     /// `(position, failure)` of every exchange that ended without an answer and of every node that was passed over, in
     /// the order they ended.
@@ -661,12 +782,15 @@ impl<'a> Walk<'a> {
         asking: Option<usize>,
     ) -> Option<ResponsePacket> {
         let node = self.node(position);
+        // The end of a read through a filter is no answer to `eth_getLogs`: the route has told the log read its outcome
+        // and written the lines of its requests.
+        let through_filter = self.through_filter.contains(&position);
         match outcome {
             Ok(packet) => {
                 if asking != Some(position) {
                     debug!("{}", late_answer_line(node, self.method));
                 }
-                if let Some(reads) = &self.inner.log_reads {
+                if let (Some(reads), false) = (&self.inner.log_reads, through_filter) {
                     reads.answered(&node.log_read_name());
                 }
                 // In the coin's own order: the answering node first, the nodes after it behind it, the nodes before
@@ -682,12 +806,23 @@ impl<'a> Walk<'a> {
                 // A refusal that a log read is told of has its line at DEBUG (CRD ch.17, status note of 2026-12-19
                 // after R17.8.2, item 5).
                 let refusal_of_log_read = match (&self.inner.log_reads, &failure) {
-                    (Some(reads), NodeFailure::JsonRpc { payload, .. }) => {
+                    (Some(reads), NodeFailure::JsonRpc { payload, .. }) if !through_filter => {
                         reads.error_answered(&node.log_read_name(), payload.code, &node.scrub(&payload.message))
                     },
                     _ => false,
                 };
-                if let Some(notes) = &self.inner.noted_failures {
+                if through_filter {
+                    if let (Some(reads), NodeFailure::JsonRpc { payload, .. }) = (&self.inner.log_reads, &failure) {
+                        reads.filter_error_answered(payload.code, &node.scrub(&payload.message));
+                    }
+                    if let Some(notes) = &self.inner.noted_failures {
+                        notes.lock().unwrap_or_else(PoisonError::into_inner).push(noted_failure(
+                            node,
+                            &failure,
+                            self.inner.cutoff_s,
+                        ));
+                    }
+                } else if let Some(notes) = &self.inner.noted_failures {
                     // The caller writes the line of this failure, so it is noted and logged here at DEBUG only.
                     let line = match &failure {
                         NodeFailure::JsonRpc { payload, .. } => answered_with_error_line(node, self.method, payload),
@@ -773,6 +908,7 @@ async fn send_packet(inner: Arc<Inner>, req: RequestPacket) -> Result<ResponsePa
         inner: &inner,
         base: &base,
         asked: Vec::with_capacity(base.len()),
+        through_filter: Vec::new(),
         method: &method,
         failures: Vec::new(),
     };
@@ -845,14 +981,28 @@ async fn send_packet(inner: Arc<Inner>, req: RequestPacket) -> Result<ResponsePa
             continue;
         }
         let position = walk.come_to(index);
-        in_flight.push(start_exchange(
-            &inner,
-            &inner.nodes[index],
-            position,
-            &method,
-            is_batch,
-            &body_bytes,
-        ));
+        // The one place where a node of a log read is sent `eth_getLogs`: a node the log read hands a filter route
+        // for is read through a filter instead (CRD ch.17, status note of 2026-12-21 after R17.8.2, item 4).
+        let route = match &inner.log_reads {
+            Some(reads) if !is_batch && method == "eth_getLogs" => {
+                reads.filter_route(&inner.nodes[index].log_read_name())
+            },
+            _ => None,
+        };
+        match route {
+            Some(route) => {
+                walk.through_filter.push(position);
+                in_flight.push(start_filter_read(&inner, index, position, route, &body_bytes));
+            },
+            None => in_flight.push(start_exchange(
+                &inner,
+                &inner.nodes[index],
+                position,
+                &method,
+                is_batch,
+                &body_bytes,
+            )),
+        }
 
         let mut cutoff = Timer::sleep(inner.cutoff_s);
         loop {
@@ -885,7 +1035,19 @@ async fn send_packet(inner: Arc<Inner>, req: RequestPacket) -> Result<ResponsePa
         }
     }
 
-    Err(all_failed(&inner, walk.into_failures()))
+    // No node is asked twice, so the node names the read as well as its position does.
+    let read_through_filter: Vec<usize> = walk
+        .through_filter
+        .iter()
+        .map(|position| walk.asked[*position])
+        .collect();
+    let failures = walk.into_failures();
+    if let (Some(reads), Some((index, _))) = (&inner.log_reads, deciding_failure(&failures)) {
+        if read_through_filter.contains(index) {
+            reads.failed_through_filter();
+        }
+    }
+    Err(all_failed(&inner, failures))
 }
 
 /// One exchange with one node, at most `bound_s` seconds long, judged per CRD ch.35 R35.1.8. `to` says what the node
@@ -937,6 +1099,19 @@ async fn exchange(
     judged
 }
 
+/// The failure that decides the error of a request that every node failed: that of the last node that did not just hit
+/// the cutoff, otherwise that of a node that was passed over. `None` when every node hit the cutoff.
+fn deciding_failure(failures: &[(usize, NodeFailure)]) -> Option<&(usize, NodeFailure)> {
+    failures
+        .iter()
+        .rev()
+        .find(|(_, failure)| !matches!(failure, NodeFailure::Cutoff | NodeFailure::Unusable(_)))
+        .or_else(|| {
+            let unusable = |(_, failure): &&(usize, NodeFailure)| matches!(failure, NodeFailure::Unusable(_));
+            failures.iter().find(unusable)
+        })
+}
+
 /// The error of a request that every node failed (CRD ch.35 R35.1.11). A transport with exactly one node names
 /// that node's transport-class failure as `<host>: <failure>`, without the "all EVM nodes failed:" prefix
 /// (R35.1.14).
@@ -948,15 +1123,7 @@ fn all_failed(inner: &Inner, failures: Vec<(usize, NodeFailure)>) -> TransportEr
     if let Some(text) = no_node_usable_text(inner, &failures) {
         return TransportErrorKind::custom_str(&text);
     }
-    let last_non_cutoff = failures
-        .iter()
-        .rev()
-        .find(|(_, failure)| !matches!(failure, NodeFailure::Cutoff | NodeFailure::Unusable(_)))
-        .or_else(|| {
-            let unusable = |(_, failure): &&(usize, NodeFailure)| matches!(failure, NodeFailure::Unusable(_));
-            failures.iter().find(unusable)
-        });
-    match last_non_cutoff {
+    match deciding_failure(&failures) {
         // The responding node's own error, naming that node (R35.1.15).
         Some((index, NodeFailure::JsonRpc { payload, .. })) => {
             let node = &inner.nodes[*index];

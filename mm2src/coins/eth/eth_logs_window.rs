@@ -19,7 +19,8 @@
 //! whatever the nodes answer. The search for the spend or the refund of a V1 payment scans from the tip downwards
 //! and remembers, per payment, the blocks it has scanned (R17.8.3a). The log search of a node that is asked on its
 //! own keeps the blocks that node answered without the event, per node and payment, and scans the unscanned blocks
-//! from both ends in turn (status note of 2026-12-13 after R17.8.3a).
+//! from both ends in turn (status note of 2026-12-13 after R17.8.3a). A refused node is read through a filter while
+//! that route is usable (status note of 2026-12-21 after R17.8.2; `filter_logs`).
 //!
 //! # Public exports
 //!
@@ -43,6 +44,8 @@
 //!   refuses a single block, the failure text of a read whose node does not serve logs, and how long a refused node
 //!   is not asked on its own.
 //! - `EthCoin::wait_for_payment_spend`: the V1 spend wait (R17.8.3).
+//! - [`FilterRoute`], [`FilterLogs`] and the rest of `filter_logs`: the reads of a refused node through a filter
+//!   (CRD ch.17, status note of 2026-12-21 after R17.8.2).
 //!
 //! # Invariants
 //!
@@ -110,12 +113,18 @@
 //! - The transport's line of a node that answered `eth_getLogs` with a JSON-RPC error (CRD ch.35 R35.1.15) is
 //!   written at DEBUG for a refusal of the size and for a refusal of logs, on a direct read and on the failover path,
 //!   and at WARN for every other error.
+//! - A refused node is read through a filter in place of `eth_getLogs` (CRD ch.17, status note of 2026-12-21 after
+//!   R17.8.2, items 1 and 4), unless its filter route is not usable: by a direct read, which fails without a request
+//!   only then; on the failover path, which still asks it last; and by the read that follows a try of one block that
+//!   did not make the node serving. The route reads in the node's window and its descent like `eth_getLogs`; an answer
+//!   through it never makes the node serving, and none of its errors makes the node refused again.
 
 use super::alloy_compat::provider::{direct_node_line, provider_for_log_reads};
 use super::alloy_compat::transport::{LogReadNodes, NODE_CUTOFF_S};
 use super::alloy_compat::KdfProvider;
 use super::*;
 use crate::coin_work::CoinWork;
+use crate::CoinsContext;
 use alloy::rpc::json_rpc::{ErrorPayload, RpcError};
 use alloy::transports::TransportResult;
 use common::log::{debug, info, warn};
@@ -125,6 +134,11 @@ use std::future::Future as StdFuture;
 use std::pin::Pin;
 use std::sync::atomic::AtomicBool;
 use std::sync::{PoisonError, Weak};
+
+#[path = "eth_filter_logs.rs"] mod filter_logs;
+use filter_logs::FilterLogState;
+pub use filter_logs::FilterLogs;
+pub(crate) use filter_logs::{FilterAnswer, FilterEnd, FilterRoute, FilterSend};
 
 /// The JSON-RPC code a node answers when a request is too large (EIP-1474 "limit exceeded").
 const LIMIT_EXCEEDED_CODE: i64 = -32005;
@@ -254,9 +268,19 @@ struct LogsWindowState {
     next_background_id: AtomicU64,
     /// Seconds added to the clock that the refusal of a node reads. Only a test sets it.
     skip_clock_ahead_s: AtomicU64,
+    /// The state of the filter route of each node that has been read through a filter, under the name `node_states`
+    /// knows it by (CRD ch.17, status note of 2026-12-21 after R17.8.2, item 6). The lock is never held across an
+    /// await.
+    filter_states: Mutex<HashMap<String, FilterLogState>>,
+    /// The slot of the filter route of each such node (item 7): a route holds it from before its first request until
+    /// it ends. Only the map's lock is a `std` lock, never held across an await.
+    filter_slots: Mutex<HashMap<String, Arc<futures::lock::Mutex<()>>>>,
     /// The cutoff of each request of a direct read, in place of [`NODE_CUTOFF_S`]. Only a test sets it.
     #[cfg(test)]
     request_cutoff: Mutex<Option<TestCutoff>>,
+    /// The bound a test gives every route through a filter, in place of the time the transport names.
+    #[cfg(test)]
+    route_bound: Mutex<Option<TestBound>>,
     /// Told the name of the node whenever a background request has ended. Only a test sets it.
     #[cfg(test)]
     background_ended: Mutex<Option<futures::channel::mpsc::UnboundedSender<String>>>,
@@ -270,6 +294,17 @@ struct TestCutoff(Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>);
 #[cfg(test)]
 impl fmt::Debug for TestCutoff {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("TestCutoff") }
+}
+
+/// The bound a test gives a route through a filter: a future, made from the seconds the transport names, that ends when
+/// the test says so.
+#[cfg(test)]
+#[derive(Clone)]
+struct TestBound(Arc<dyn Fn(f64) -> BoxFuture<'static, ()> + Send + Sync>);
+
+#[cfg(test)]
+impl fmt::Debug for TestBound {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("TestBound") }
 }
 
 /// What the log reads know of one node (CRD ch.17, status note of 2026-12-19 after R17.8.2, items 3 and 5).
@@ -961,6 +996,30 @@ impl LogsWindow {
         *self.0.request_cutoff.lock().unwrap_or_else(PoisonError::into_inner) = Some(TestCutoff(Arc::new(cutoff)));
     }
 
+    /// The bound of a whole route through a filter (CRD ch.17, status note of 2026-12-21 after R17.8.2, item 2): `secs`
+    /// seconds from now, or the bound a test gives.
+    fn route_bound(&self, secs: f64) -> BoxFuture<'static, ()> {
+        #[cfg(test)]
+        {
+            let given = self
+                .0
+                .route_bound
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(TestBound(bound)) = given {
+                return bound(secs);
+            }
+        }
+        Box::pin(Timer::sleep(secs))
+    }
+
+    /// Gives every route through a filter the bound `bound` makes from the seconds the transport names (tests).
+    #[cfg(test)]
+    fn set_route_bound(&self, bound: impl Fn(f64) -> BoxFuture<'static, ()> + Send + Sync + 'static) {
+        *self.0.route_bound.lock().unwrap_or_else(PoisonError::into_inner) = Some(TestBound(Arc::new(bound)));
+    }
+
     /// The ends of the background requests from now on, each as the name of its node (tests).
     #[cfg(test)]
     fn background_ends(&self) -> futures::channel::mpsc::UnboundedReceiver<String> {
@@ -1210,22 +1269,64 @@ struct LogRequest {
     /// On the failover path, the smallest size that a refusal of the size of more than one block gave in this
     /// request, whichever node's error the transport returns. The lock is never held across an await.
     size_refused: Mutex<Option<SmallerTry>>,
+    /// Whether the request failed with the failure of a node that was read through a filter (CRD ch.17, status note of
+    /// 2026-12-21 after R17.8.2, item 4).
+    failed_through_filter: AtomicBool,
+    /// Where the uninstall of a read through a filter is registered (CRD ch.17, status note of 2026-12-21 after
+    /// R17.8.2, item 2).
+    owner: Option<BackgroundOwner>,
+    /// For a read of one node on its own: the filter route its next request goes over, when the read has taken one.
+    /// The lock is never held across an await.
+    route: Mutex<Option<FilterRoute>>,
 }
 
 impl LogRequest {
-    fn new(window: &LogsWindow, covered: u64, failover: bool) -> LogRequest {
+    fn new(window: &LogsWindow, covered: u64, failover: bool, owner: Option<BackgroundOwner>) -> LogRequest {
         LogRequest {
             window: window.clone(),
             covered,
             failover,
             size_refused: Mutex::new(None),
+            failed_through_filter: AtomicBool::new(false),
+            owner,
+            route: Mutex::new(None),
         }
+    }
+
+    /// The next request of this read of one node goes over `route` (or as it is, for `None`).
+    fn set_route(&self, route: Option<FilterRoute>) {
+        *self.route.lock().unwrap_or_else(PoisonError::into_inner) = route;
     }
 
     /// The smallest size a node gave on the failover path in this request by refusing the size of more than one
     /// block, with that refusal.
     fn take_size_refused(&self) -> Option<SmallerTry> {
         self.size_refused.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+
+    /// [`LogRequest::take_size_refused`] when the request failed with the failure of a node read through a filter,
+    /// whatever that failure was: it says nothing about the range (CRD ch.17, status note of 2026-12-21 after R17.8.2,
+    /// item 4).
+    fn take_size_refused_behind_filter(&self) -> Option<SmallerTry> {
+        self.failed_through_filter
+            .load(AtomicOrdering::SeqCst)
+            .then(|| self.take_size_refused())
+            .flatten()
+    }
+
+    /// Keeps the size after the error answer `code` and `message` of a node on the failover path, when the answer is a
+    /// refusal of the size of more than one block and no node of the request gave a smaller size.
+    fn note_size_refused(&self, error: &LogsError, code: i64, message: &str) {
+        if let (true, LogsError::Size(refusal)) = (self.failover && self.covered > 1, error) {
+            let blocks = size_after(refusal, self.covered);
+            let mut kept = self.size_refused.lock().unwrap_or_else(PoisonError::into_inner);
+            if kept.as_ref().is_none_or(|kept| blocks < kept.blocks) {
+                *kept = Some(SmallerTry {
+                    blocks,
+                    answer: format!("error {}: {}", code, without_node_suffix(message)),
+                });
+            }
+        }
     }
 }
 
@@ -1244,18 +1345,29 @@ impl LogReadNodes for LogRequest {
             let answer = format!("error {}: {}", code, without_node_suffix(message));
             self.window.refuse_node(node, &answer);
         }
-        if let (true, LogsError::Size(refusal)) = (self.failover && self.covered > 1, &error) {
-            let blocks = size_after(refusal, self.covered);
-            let mut kept = self.size_refused.lock().unwrap_or_else(PoisonError::into_inner);
-            if kept.as_ref().is_none_or(|kept| blocks < kept.blocks) {
-                *kept = Some(SmallerTry {
-                    blocks,
-                    answer: format!("error {}: {}", code, without_node_suffix(message)),
-                });
-            }
-        }
+        self.note_size_refused(&error, code, message);
         matches!(error, LogsError::Size(_) | LogsError::NotServed)
     }
+
+    /// On the failover path, a refused node is read through a filter when its turn comes, unless that route is not
+    /// usable; a node that serves logs never is (CRD ch.17, status note of 2026-12-21 after R17.8.2, items 1 and 4).
+    /// A read of one node on its own hands over the route it has taken for its request.
+    fn filter_route(&self, node: &str) -> Option<FilterRoute> {
+        if self.failover {
+            if !self.window.is_refused(node) {
+                return None;
+            }
+            self.window.begin_filter_route(node, self.owner.clone())
+        } else {
+            self.route.lock().unwrap_or_else(PoisonError::into_inner).take()
+        }
+    }
+
+    fn filter_error_answered(&self, code: i64, message: &str) {
+        self.note_size_refused(&classify_logs_error(code, message), code, message);
+    }
+
+    fn failed_through_filter(&self) { self.failed_through_filter.store(true, AtomicOrdering::SeqCst); }
 }
 
 /// The transport renders the node an error came from as a trailing ` (node <host>)`; the host is the node's, not
@@ -1308,7 +1420,9 @@ impl EthCoinImpl {
         tip.min(from.saturating_add(self.logs_window() - 1))
     }
 
-    /// An owned handle that runs bounded `eth_getLogs` queries of this coin over its failover provider.
+    /// An owned handle that runs bounded `eth_getLogs` queries of this coin over its failover provider. The uninstall
+    /// of a read through a filter is work of the coin registered under this coin's ticker (CRD ch.17, status note of
+    /// 2026-12-21 after R17.8.2, item 2).
     pub(crate) fn logs_querier(&self) -> LogsQuerier {
         LogsQuerier::failover(
             self.alloy_provider(),
@@ -1316,14 +1430,16 @@ impl EthCoinImpl {
             self.logs_block_range,
             self.ticker.clone(),
         )
+        .with_owner(BackgroundOwner::of_ticker(self.ctx.clone(), self.ticker.clone()))
     }
 }
 
 impl EthCoin {
     /// Like [`EthCoinImpl::logs_querier`] over `provider`, the provider of one node addressed on its own: its queries
     /// ask at most the window of that node, which is at most the coin's window `W`, and never change `W` (CRD
-    /// ch.17, status note of 2026-12-14 after R17.8.2, items 1 and 4); a refused node is skipped as the coin's window
-    /// state remembers it, and the node's window and its next size after a refusal of a larger range are kept there.
+    /// ch.17, status note of 2026-12-14 after R17.8.2, items 1 and 4); a refused node, as the coin's window state
+    /// remembers it, is read through its filter route, or skipped while that route is not usable, and the node's
+    /// window and its next size after a refusal of a larger range are kept there.
     /// A request that the per-node cutoff ends goes on in the background as work of this coin instance (the status
     /// note of 2026-12-19 after R17.8.2, item 2).
     pub(crate) fn logs_querier_on(&self, provider: KdfProvider) -> LogsQuerier {
@@ -1360,12 +1476,17 @@ pub(crate) struct LogsQuerier {
 }
 
 /// Where the background request of a direct read is registered, so that it ends when the coin instance that started
-/// it is removed and when the node stops (CRD ch.17, status note of 2026-12-19 after R17.8.2, item 2).
+/// it is removed and when the node stops (CRD ch.17, status note of 2026-12-19 after R17.8.2, item 2). The uninstall of
+/// a read through a filter is registered the same way (the status note of 2026-12-21 after R17.8.2, item 2).
 #[derive(Clone)]
 pub(crate) struct BackgroundOwner {
     /// The node, whose stop ends the request.
     ctx: MmWeak,
     coin: OwnerCoin,
+}
+
+impl fmt::Debug for BackgroundOwner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("BackgroundOwner") }
 }
 
 /// The coin instance whose removal ends a background request.
@@ -1374,6 +1495,9 @@ enum OwnerCoin {
     /// The instance that cut the request; the request is work of the instance while it is the registered instance
     /// of its ticker.
     Instance(Weak<EthCoinImpl>),
+    /// The instance that is registered under this ticker when the work starts: the owner of a read over the coin's
+    /// failover provider, which holds no handle of its instance.
+    Ticker(String),
     /// The work of an instance that a test gives.
     #[cfg(test)]
     Work(Arc<CoinWork>),
@@ -1395,6 +1519,14 @@ impl BackgroundOwner {
         }
     }
 
+    /// The owner of work of the instance that is registered under `ticker` on the node `ctx` when the work starts.
+    pub(crate) fn of_ticker(ctx: MmWeak, ticker: String) -> BackgroundOwner {
+        BackgroundOwner {
+            ctx,
+            coin: OwnerCoin::Ticker(ticker),
+        }
+    }
+
     /// The owner of work registered with `work`, in place of a registered instance, on the node `ctx` (tests).
     #[cfg(test)]
     pub(crate) fn of_work(ctx: MmWeak, work: Arc<CoinWork>) -> BackgroundOwner {
@@ -1412,6 +1544,12 @@ impl BackgroundOwner {
             OwnerCoin::Instance(coin) => {
                 let coin = EthCoin(coin.upgrade()?);
                 super::eth_look_after_send::registered_work(&self.ctx, &coin).await?
+            },
+            OwnerCoin::Ticker(ticker) => {
+                let ctx = MmArc::from_weak(&self.ctx)?;
+                let coins_ctx = CoinsContext::from_ctx(&ctx).ok()?;
+                let coins = coins_ctx.coins.lock().await;
+                coins.registered().work(ticker).cloned()?
             },
             #[cfg(test)]
             OwnerCoin::Work(work) => work.clone(),
@@ -1653,19 +1791,35 @@ impl LogsQuerier {
     /// refusal, whichever comes first; the later lines of the kind are written at INFO (window) or DEBUG (refusal),
     /// and the line of a refused node that serves logs again at INFO (item 5).
     ///
+    /// A refused node is read through a filter in place of `eth_getLogs` while its filter route is usable (the status
+    /// note of 2026-12-21 after R17.8.2, items 1 and 4): a read of the node on its own does so instead of failing
+    /// without a request, and the failover path does so when it comes to the node last. The read that tries a refused
+    /// node with one block after [`REFUSED_RETRY_S`] goes on through the filter route when the try does not make the
+    /// node serving. The route asks the node's window and goes on with its descent after a refusal of more than one
+    /// block, as `eth_getLogs` does; any other failure of it ends the read, and none makes the node refused again.
+    ///
     /// # Errors
     ///
     /// A request failed, the cutoff ended a request of one node's provider, a request of one block was refused (the
     /// text then carries [`SINGLE_BLOCK_REFUSED`]), the node does not serve `eth_getLogs`, or the node of a querier
-    /// over one node's provider is refused (both [`LOGS_NOT_SERVED`]). `W` is unchanged by any of them.
+    /// over one node's provider is refused and its filter route is not usable or failed (all three
+    /// [`LOGS_NOT_SERVED`]). `W` is unchanged by any of them.
     pub(crate) async fn get_logs(self, topic: H256, address: Address, from: u64, to: u64) -> Result<Vec<Log>, String> {
         use crate::eth::alloy_compat::assert_send_future;
         use alloy::providers::Provider;
 
+        // Whether the requests of a read of one node on its own go over the filter route: its node is refused (CRD
+        // ch.17, status note of 2026-12-21 after R17.8.2, items 1 and 4).
+        let mut through_filter = false;
+        // The failure of the try of a refused node, when the try did not make it serving.
+        let mut try_failure: Option<String> = None;
         let mut refused_try = match &self.node {
             Some(node) => match self.window.begin_direct_read(node) {
                 DirectRead::Ask => None,
-                DirectRead::Skip => return Err(ERRL!("{}", LOGS_NOT_SERVED)),
+                DirectRead::Skip => {
+                    through_filter = true;
+                    None
+                },
                 DirectRead::Try => Some(RefusedTry {
                     window: self.window.clone(),
                     node: node.clone(),
@@ -1681,10 +1835,11 @@ impl LogsQuerier {
             );
         }
         // The provider of the requests of a direct read: its transport writes the line of a refusal at DEBUG and
-        // changes no node state; the read handles the answer of its node itself.
+        // changes no node state; the read handles the answer of its node itself, and hands it the filter route of a
+        // request that goes over one.
+        let direct_reads = Arc::new(LogRequest::new(&self.window, 0, false, self.owner.clone()));
         let direct_provider = self.node.as_ref().map(|_| {
-            let reads = Arc::new(LogRequest::new(&self.window, 0, false));
-            provider_for_log_reads(&self.provider, reads).unwrap_or_else(|| self.provider.clone())
+            provider_for_log_reads(&self.provider, direct_reads.clone()).unwrap_or_else(|| self.provider.clone())
         });
         let mut logs = Vec::new();
         let mut start = from;
@@ -1718,16 +1873,48 @@ impl LogsQuerier {
             let mut on_failover: Option<Arc<LogRequest>> = None;
             let outcome = match (&self.node, &direct_provider) {
                 (Some(node), Some(provider)) => {
+                    if through_filter {
+                        match self.window.begin_filter_route(node, self.owner.clone()) {
+                            Some(route) => direct_reads.set_route(Some(route)),
+                            // The filter route is not usable: only now does the read fail without a request.
+                            None => return Err(try_failure.unwrap_or_else(|| ERRL!("{}", LOGS_NOT_SERVED))),
+                        }
+                    }
                     let request: LogsRequest = Box::pin(assert_send_future(
                         provider.client().request::<_, Vec<Log>>("eth_getLogs", (filter,)),
                     ));
-                    match self.direct_request(node, provider, request, covered).await {
+                    let end = self.direct_request(node, provider, request, covered).await;
+                    // A route the transport did not take is not left for the next request.
+                    direct_reads.set_route(None);
+                    match end {
                         DirectEnd::Ended(outcome) => outcome,
-                        DirectEnd::Cut => return Err(format!("no answer to eth_getLogs within {} s", NODE_CUTOFF_S)),
+                        DirectEnd::Cut if through_filter => {
+                            let refused = try_failure.unwrap_or_else(|| ERRL!("{}", LOGS_NOT_SERVED));
+                            return Err(format!(
+                                "{}; no answer to a log read through a filter within {} s",
+                                refused, NODE_CUTOFF_S
+                            ));
+                        },
+                        DirectEnd::Cut => {
+                            let failure = format!("no answer to eth_getLogs within {} s", NODE_CUTOFF_S);
+                            // The try of a refused node that did not make it serving: the read goes on through the
+                            // filter route (CRD ch.17, status note of 2026-12-21 after R17.8.2, item 4).
+                            if refused_try.take().is_some() {
+                                try_failure = Some(failure);
+                                through_filter = true;
+                                continue;
+                            }
+                            return Err(failure);
+                        },
                     }
                 },
                 _ => {
-                    let reads = on_failover.insert(Arc::new(LogRequest::new(&self.window, covered, true)));
+                    let reads = on_failover.insert(Arc::new(LogRequest::new(
+                        &self.window,
+                        covered,
+                        true,
+                        self.owner.clone(),
+                    )));
                     let provider =
                         provider_for_log_reads(&self.provider, reads.clone()).unwrap_or_else(|| self.provider.clone());
                     assert_send_future(provider.client().request::<_, Vec<Log>>("eth_getLogs", (filter,))).await
@@ -1755,42 +1942,78 @@ impl LogsQuerier {
                     }
                 },
                 Err(e) => {
-                    let RpcError::ErrorResp(payload) = &e else {
-                        return Err(ERRL!("{}", e));
-                    };
-                    match classify_logs_error(payload.code, &payload.message) {
-                        LogsError::Lookback | LogsError::RateLimited | LogsError::Other => return Err(ERRL!("{}", e)),
-                        LogsError::NotServed => {
-                            // On the failover path the error of a node that does not serve logs says nothing about
-                            // the range. The refused nodes are asked last, so it is often the error the transport
-                            // returns; when another node of the same request refused the size, the descent goes on
-                            // from that refusal.
-                            if let Some(next) = on_failover.as_ref().and_then(|reads| reads.take_size_refused()) {
-                                smaller = Some(next);
-                                continue;
+                    if through_filter {
+                        // A refusal of more than one block on the filter route goes on with the node's descent, as
+                        // on `eth_getLogs`; the route has made itself not usable where its answer says so, and no
+                        // answer of it makes the node refused again.
+                        if let (RpcError::ErrorResp(payload), Some(node)) = (&e, &self.node) {
+                            if let LogsError::Size(refusal) = classify_logs_error(payload.code, &payload.message) {
+                                if covered > 1 {
+                                    keep_next_size(&self.window, node, &self.provider, covered, payload, &refusal);
+                                    continue;
+                                }
                             }
-                            self.refuse_own_node(payload);
-                            return Err(ERRL!("{}: {}", LOGS_NOT_SERVED, e));
-                        },
-                        // A refusal of one block is not about the size: `W` stays, and the failure is returned.
-                        LogsError::Size(_) if covered <= 1 => {
-                            self.refuse_own_node(payload);
-                            return Err(ERRL!("{}: {}", SINGLE_BLOCK_REFUSED, e));
-                        },
-                        LogsError::Size(refusal) => match &self.node {
-                            // Written before the next request is sent: a read that ends after this refusal leaves
-                            // the next size to the read that follows.
-                            Some(node) => {
-                                keep_next_size(&self.window, node, &self.provider, covered, payload, &refusal);
-                            },
-                            None => {
-                                smaller = Some(SmallerTry {
-                                    blocks: size_after(&refusal, covered),
-                                    answer: format!("error {}: {}", payload.code, payload.message),
-                                })
-                            },
-                        },
+                        }
+                        let refused = try_failure.unwrap_or_else(|| ERRL!("{}", LOGS_NOT_SERVED));
+                        return Err(format!("{}; its log read through a filter failed: {}", refused, e));
                     }
+                    // The failover path ended with the failure of a node read through a filter, which says nothing
+                    // about the range; when a node of the same request refused the size, the descent goes on from the
+                    // smallest size refused (CRD ch.17, status note of 2026-12-21 after R17.8.2, item 4).
+                    if let Some(next) = on_failover
+                        .as_ref()
+                        .and_then(|reads| reads.take_size_refused_behind_filter())
+                    {
+                        smaller = Some(next);
+                        continue;
+                    }
+                    let failure = match &e {
+                        RpcError::ErrorResp(payload) => match classify_logs_error(payload.code, &payload.message) {
+                            LogsError::Lookback | LogsError::RateLimited | LogsError::Other => ERRL!("{}", e),
+                            LogsError::NotServed => {
+                                // On the failover path the error of a node that does not serve logs says nothing
+                                // about the range. The refused nodes are asked last, so it is often the error the
+                                // transport returns; when another node of the same request refused the size, the
+                                // descent goes on from that refusal.
+                                if let Some(next) = on_failover.as_ref().and_then(|reads| reads.take_size_refused()) {
+                                    smaller = Some(next);
+                                    continue;
+                                }
+                                self.refuse_own_node(payload);
+                                ERRL!("{}: {}", LOGS_NOT_SERVED, e)
+                            },
+                            // A refusal of one block is not about the size: `W` stays, and the failure is returned.
+                            LogsError::Size(_) if covered <= 1 => {
+                                self.refuse_own_node(payload);
+                                ERRL!("{}: {}", SINGLE_BLOCK_REFUSED, e)
+                            },
+                            LogsError::Size(refusal) => {
+                                match &self.node {
+                                    // Written before the next request is sent: a read that ends after this refusal
+                                    // leaves the next size to the read that follows.
+                                    Some(node) => {
+                                        keep_next_size(&self.window, node, &self.provider, covered, payload, &refusal);
+                                    },
+                                    None => {
+                                        smaller = Some(SmallerTry {
+                                            blocks: size_after(&refusal, covered),
+                                            answer: format!("error {}: {}", payload.code, payload.message),
+                                        })
+                                    },
+                                }
+                                continue;
+                            },
+                        },
+                        _ => ERRL!("{}", e),
+                    };
+                    // The try of a refused node that did not make it serving: the read goes on through the filter
+                    // route from the same block (CRD ch.17, status note of 2026-12-21 after R17.8.2, item 4).
+                    if refused_try.take().is_some() {
+                        try_failure = Some(failure);
+                        through_filter = true;
+                        continue;
+                    }
+                    return Err(failure);
                 },
             }
         }
@@ -2341,7 +2564,7 @@ mod tests {
         use common::block_on;
         use futures::channel::oneshot;
         use futures::future::{join, poll_fn, select, Either};
-        use futures::StreamExt;
+        use futures::{FutureExt, StreamExt};
         use mm2_core::mm_ctx::MmCtxBuilder;
         use serde_json::{json, Value as Json};
         use std::collections::VecDeque;
@@ -2376,6 +2599,12 @@ mod tests {
             hangs: bool,
             /// The exchange with the node fails.
             down: bool,
+            /// Whether the node serves the filter methods (CRD ch.17, status note of 2026-12-21 after R17.8.2); a node
+            /// that does not answers them with -32601 "Method not found".
+            filters: bool,
+            /// The largest block count `eth_newFilter` accepts; a larger range is refused with -32005 "limit
+            /// exceeded".
+            filter_accepts: u64,
         }
 
         /// One `eth_getLogs` request a stub node saw.
@@ -2404,7 +2633,20 @@ mod tests {
             held: Mutex<Vec<(oneshot::Sender<Reply>, Reply)>>,
             /// While set, every reply goes out when the clock of [`Pace`] has moved on by one answer.
             pace: Mutex<Option<Arc<Pace>>>,
+            /// `(host, method, params)` of every request of a filter method, in arrival order.
+            filter_calls: Mutex<Vec<(String, String, Json)>>,
+            /// The filters the nodes have installed, by id, each with the filter object of its `eth_newFilter`.
+            filters: Mutex<HashMap<String, Json>>,
+            /// The number of the last filter id handed out.
+            last_filter: AtomicU64,
+            /// Answers a request of a filter method in place of the node's script when it returns a reply; the request
+            /// is noted in `filter_calls` first.
+            filter_hook: Mutex<Option<FilterHook>>,
+            /// The params of every `eth_getLogs` request, in arrival order.
+            get_logs_params: Mutex<Vec<Json>>,
         }
+
+        type FilterHook = Arc<dyn Fn(&Call) -> Option<Reply> + Send + Sync>;
 
         /// A clock of the test that moves only when a node answers: each answer takes [`Pace::step_ms`]. Nothing waits
         /// for real time.
@@ -2513,10 +2755,89 @@ mod tests {
             reply
         }
 
+        /// The first of the values a filter object holds at `value`: itself, or the first of its list.
+        fn first_of(value: &Json) -> Json {
+            match value {
+                Json::Array(values) => values[0].clone(),
+                other => other.clone(),
+            }
+        }
+
+        /// The log in `block` that the filter `filter` matches: its address and first topic are the filter's.
+        fn filter_log_in(filter: &Json, block: u64) -> Json {
+            let mut log = log_in(block);
+            log["address"] = first_of(&filter["address"]);
+            log["topics"] = json!([first_of(&filter["topics"][0])]);
+            log
+        }
+
+        /// The reply of a node to a request of a filter method.
+        fn filter_answer(world: &World, call: &Call) -> Reply {
+            let params = call.request["params"].clone();
+            world
+                .filter_calls
+                .lock()
+                .unwrap()
+                .push((call.host.clone(), call.method.clone(), params.clone()));
+            let hook = world.filter_hook.lock().unwrap().clone();
+            if let Some(reply) = hook.and_then(|hook| hook(call)) {
+                return reply;
+            }
+            let script = match world.scripts.lock().unwrap().get(&call.host) {
+                Some(script) => script.clone(),
+                None => panic!("a node without a script was asked"),
+            };
+            if script.down {
+                return Reply::Fail("connection refused".to_owned());
+            }
+            if script.hangs {
+                return Reply::Hang;
+            }
+            if !script.filters {
+                return Reply::Body(error_body(&call.request, METHOD_NOT_FOUND_CODE, "Method not found"));
+            }
+            let result = match call.method.as_str() {
+                "eth_newFilter" => {
+                    let filter = &params[0];
+                    let (from, to) = (block_of(&filter["fromBlock"]), block_of(&filter["toBlock"]));
+                    if to - from + 1 > script.filter_accepts {
+                        return Reply::Body(error_body(&call.request, LIMIT_EXCEEDED_CODE, "limit exceeded"));
+                    }
+                    let id = format!("{:#034x}", world.last_filter.fetch_add(1, AtomicOrdering::SeqCst) + 1);
+                    world.filters.lock().unwrap().insert(id.clone(), filter.clone());
+                    json!(id)
+                },
+                "eth_getFilterLogs" => {
+                    let filter = world.filters.lock().unwrap().get(params[0].as_str().unwrap()).cloned();
+                    let Some(filter) = filter else {
+                        return Reply::Body(error_body(&call.request, -32000, "filter not found"));
+                    };
+                    let (from, to) = (block_of(&filter["fromBlock"]), block_of(&filter["toBlock"]));
+                    let logs = (from..=to).filter(|block| block % LOG_EVERY == 0);
+                    Json::Array(logs.map(|block| filter_log_in(&filter, block)).collect())
+                },
+                "eth_uninstallFilter" => json!(world
+                    .filters
+                    .lock()
+                    .unwrap()
+                    .remove(params[0].as_str().unwrap())
+                    .is_some()),
+                other => panic!("the stub node does not serve `{other}`"),
+            };
+            Reply::Body(result_body(&call.request, &result.to_string()))
+        }
+
         fn scripted_answer(world: &World, window: &LogsWindow, cap: u64, call: &Call) -> Reply {
-            assert_eq!(call.method, "eth_getLogs", "only logs are asked");
+            if call.method != "eth_getLogs" {
+                return filter_answer(world, call);
+            }
             let filter = &call.request["params"][0];
             let (from, to) = (block_of(&filter["fromBlock"]), block_of(&filter["toBlock"]));
+            world
+                .get_logs_params
+                .lock()
+                .unwrap()
+                .push(call.request["params"].clone());
             let place = {
                 let mut asked = world.asked.lock().unwrap();
                 asked.push(Asked {
@@ -2565,7 +2886,10 @@ mod tests {
         fn nodes(ticker: &str, urls: &[&str]) -> Nodes { nodes_with_range(ticker, urls, CAP) }
 
         /// [`nodes`] for a coin whose `logs_block_range` is `cap`.
-        fn nodes_with_range(ticker: &str, urls: &[&str], cap: u64) -> Nodes {
+        fn nodes_with_range(ticker: &str, urls: &[&str], cap: u64) -> Nodes { nodes_with_bound(ticker, urls, cap, 10.) }
+
+        /// [`nodes_with_range`] whose exchanges end after `bound_s` seconds without an answer.
+        fn nodes_with_bound(ticker: &str, urls: &[&str], cap: u64, bound_s: f64) -> Nodes {
             let world = Arc::new(World::default());
             let window = LogsWindow::default();
             for url in urls {
@@ -2577,12 +2901,14 @@ mod tests {
                     refuses_after: 0.,
                     hangs: false,
                     down: false,
+                    filters: false,
+                    filter_accepts: ANY_RANGE,
                 });
             }
             let provider_over = |listed: Vec<crate::node_url::ListedNode>| {
                 let (world, window) = (world.clone(), window.clone());
                 let (transport, _) =
-                    stub_transport_of_nodes(listed, 10., vec![], move |call| answer(&world, &window, cap, call));
+                    stub_transport_of_nodes(listed, bound_s, vec![], move |call| answer(&world, &window, cap, call));
                 provider_from_transport(transport)
             };
             let listed = listed_nodes(ticker, urls.iter().map(|url| (*url).to_owned()).collect());
@@ -2747,6 +3073,81 @@ mod tests {
                     .map(|(sender, reply)| sender.send(reply).is_ok())
                     .collect()
             }
+
+            /// Node `index` is refused for log reads, as its refusal of logs makes it.
+            fn refuse(&self, index: usize) { self.window.refuse_node_for_test(&self.name_of(index)); }
+
+            /// The node `url` serves the filter methods.
+            fn serve_filters(&self, url: &str) { self.set(url, |node| node.filters = true); }
+
+            /// `hook` answers a request of a filter method in place of the node's script when it returns a reply.
+            fn filter_hook(&self, hook: impl Fn(&Call) -> Option<Reply> + Send + Sync + 'static) {
+                *self.world.filter_hook.lock().unwrap() = Some(Arc::new(hook));
+            }
+
+            /// `(host, method)` of every request of a filter method, in arrival order.
+            fn filter_calls(&self) -> Vec<(String, String)> {
+                let calls = self.world.filter_calls.lock().unwrap();
+                calls
+                    .iter()
+                    .map(|(host, method, _)| (host.clone(), method.clone()))
+                    .collect()
+            }
+
+            /// The filter methods the nodes were asked, in arrival order, without the uninstalls, which the reads do
+            /// not wait for.
+            fn filter_reads(&self) -> Vec<String> {
+                let calls = self.filter_calls().into_iter().map(|(_, method)| method);
+                calls.filter(|method| method != "eth_uninstallFilter").collect()
+            }
+
+            /// The params of every `eth_newFilter`, in arrival order.
+            fn new_filters(&self) -> Vec<Json> {
+                let calls = self.world.filter_calls.lock().unwrap();
+                let new_filters = calls.iter().filter(|(_, method, _)| method == "eth_newFilter");
+                new_filters.map(|(_, _, params)| params.clone()).collect()
+            }
+
+            /// The block count of every `eth_newFilter`, in arrival order.
+            fn filter_sizes(&self) -> Vec<u64> {
+                let new_filters = self.new_filters().into_iter();
+                new_filters
+                    .map(|params| block_of(&params[0]["toBlock"]) - block_of(&params[0]["fromBlock"]) + 1)
+                    .collect()
+            }
+
+            fn uninstalls(&self) -> usize {
+                let calls = self.filter_calls().into_iter();
+                calls.filter(|(_, method)| method == "eth_uninstallFilter").count()
+            }
+
+            /// Waits until `count` uninstalls have arrived; they run in the background.
+            fn wait_for_uninstalls(&self, count: usize) { wait_until("the uninstalls", || self.uninstalls() >= count); }
+
+            fn forget_filter_calls(&self) { self.world.filter_calls.lock().unwrap().clear(); }
+
+            /// The filter route of node `index` is not usable from now on.
+            fn filter_not_usable(&self, index: usize) {
+                let since = self.window.skip_clock_s();
+                self.window
+                    .set_filter_logs_for_test(&self.name_of(index), FilterLogs::NotUsable { since });
+            }
+
+            /// The state of the filter route of node `index`.
+            fn filter_state(&self, index: usize) -> FilterLogs { self.window.filter_logs(&self.name_of(index)) }
+        }
+
+        /// Waits until `done` holds, while background work runs on the executor. The real time is only a guard
+        /// against a test that would wait for ever; no outcome depends on it.
+        fn wait_until(what: &str, done: impl Fn() -> bool) {
+            let start = std::time::Instant::now();
+            while !done() {
+                assert!(
+                    start.elapsed() < std::time::Duration::from_secs(60),
+                    "never came to: {what}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
         }
 
         /// The blocks of `logs`, in the order they were returned.
@@ -2771,11 +3172,12 @@ mod tests {
             text
         }
 
-        /// Asserts that a direct read failed without a request because its node is refused, or is being tried.
+        /// Asserts that a direct read failed without an `eth_getLogs` request because its node is refused, or is being
+        /// tried: skipped, or read through a filter that failed (CRD ch.17, status note of 2026-12-21 after R17.8.2).
         fn assert_skipped(result: Result<Vec<Log>, String>) {
             let text = result.expect_err("the read fails");
             assert!(
-                text.ends_with(LOGS_NOT_SERVED),
+                text.contains(LOGS_NOT_SERVED),
                 "a read that is skipped does not fail with the fixed text alone"
             );
         }
@@ -3112,6 +3514,10 @@ mod tests {
             // and a direct read of either is skipped.
             assert!(nodes.window.is_refusing(&nodes.name_of(0)));
             assert!(nodes.window.is_refusing(&nodes.name_of(1)));
+            // Their filter route is not usable, so the failover path asks them with `eth_getLogs` (CRD ch.17, status
+            // note of 2026-12-21 after R17.8.2, item 4).
+            nodes.filter_not_usable(0);
+            nodes.filter_not_usable(1);
             nodes.forget_asked();
             assert_single_block_refusal(nodes.read(5_000, 5_999));
             assert_eq!(nodes.sizes(), both);
@@ -3365,7 +3771,10 @@ mod tests {
             nodes.set(B, |node| node.accepts = 0);
             assert_single_block_refusal(nodes.read(0, 999));
             assert!(nodes.window.with_next_sizes(|sizes| sizes.is_empty()));
-            // A failover read that is cut leaves nothing behind either: the next one starts from `W`.
+            // A failover read that is cut leaves nothing behind either: the next one starts from `W`. The filter route
+            // of the refused nodes is not usable, so they are asked with `eth_getLogs`.
+            nodes.filter_not_usable(0);
+            nodes.filter_not_usable(1);
             nodes.forget_asked();
             let read = Box::pin(
                 LogsQuerier::failover(nodes.failover.clone(), nodes.window.clone(), CAP, nodes.ticker.clone())
@@ -4772,6 +5181,739 @@ mod tests {
                 )
             );
             assert_eq!(warn_lines_of("GLT24D"), [line]);
+        }
+
+        // ---- CRD ch.17, status note of 2026-12-21 after R17.8.2: logs through a filter (T17.8.26 to T17.8.29) ----
+
+        /// A coin over the nodes `urls` whose node A refuses every `eth_getLogs` and serves filters, and is refused.
+        fn filter_node(ticker: &str, urls: &[&str]) -> Nodes {
+            let nodes = nodes(ticker, urls);
+            nodes.set(A, |node| node.accepts = 0);
+            nodes.serve_filters(A);
+            nodes.refuse(0);
+            nodes.cut_no_request();
+            nodes
+        }
+
+        /// T17.8.26, first row: the read of a refused node finds the logs with three requests to that node, and
+        /// the filter is the `eth_getLogs` request it replaces: the same block numbers, address and topics.
+        #[test]
+        fn t17_8_26_a_refused_node_is_read_through_a_filter() {
+            let nodes = filter_node("GLF26", &[A, B]);
+            let (topic, address) = (H256::repeat_byte(0x5a), Address::repeat_byte(0xa5));
+            let read = |index: usize| block_on(nodes.querier_on(index).get_logs(topic, address, 5_000, 5_999));
+            let logs = read(0).expect("the read through a filter");
+            assert_eq!(blocks_of(&logs), logged_blocks(5_000, 5_999));
+            assert_eq!(nodes.asked(), [], "the refused node was sent eth_getLogs");
+            nodes.wait_for_uninstalls(1);
+            let a = host_of(A);
+            assert_eq!(nodes.filter_calls(), [
+                (a.clone(), "eth_newFilter".to_owned()),
+                (a.clone(), "eth_getFilterLogs".to_owned()),
+                (a, "eth_uninstallFilter".to_owned()),
+            ]);
+            let params: Vec<Json> = {
+                let calls = nodes.world.filter_calls.lock().unwrap();
+                calls.iter().map(|(_, _, params)| params.clone()).collect()
+            };
+            let id = params[1][0].clone();
+            assert_eq!(params[2][0], id, "another filter was uninstalled");
+            assert_eq!(nodes.filter_state(0), FilterLogs::Works);
+            assert!(
+                nodes.window.is_refusing(&nodes.name_of(0)),
+                "an answer through a filter made the node serving"
+            );
+
+            // The same read of a node that serves eth_getLogs.
+            read(1).unwrap();
+            assert_eq!(nodes.ranges(), [(5_000, 5_999)]);
+            let get_logs = nodes.world.get_logs_params.lock().unwrap()[0].clone();
+            assert_eq!(params[0], get_logs, "the filter is not the eth_getLogs request");
+            assert_eq!(params[0][0]["fromBlock"], json!("0x1388"));
+            assert_eq!(params[0][0]["toBlock"], json!("0x176f"));
+        }
+
+        /// T17.8.26, second row: when `eth_getFilterLogs` fails, the uninstall is still sent.
+        #[test]
+        fn t17_8_26_the_uninstall_follows_a_failed_read_of_the_filter() {
+            let nodes = filter_node("GLF26U", &[A]);
+            nodes.filter_hook(|call| {
+                (call.method == "eth_getFilterLogs")
+                    .then(|| Reply::Body(error_body(&call.request, -32000, "internal error")))
+            });
+            nodes.read_on(0, 0, 999).expect_err("the filter read fails");
+            nodes.wait_for_uninstalls(1);
+            let calls: Vec<String> = nodes.filter_calls().into_iter().map(|(_, method)| method).collect();
+            assert_eq!(calls, ["eth_newFilter", "eth_getFilterLogs", "eth_uninstallFilter"]);
+            assert_eq!(
+                nodes.filter_state(0),
+                FilterLogs::Unknown,
+                "an ordinary failure changed the route"
+            );
+        }
+
+        /// T17.8.26, third row: a node that serves `eth_getLogs` is sent no filter request, on its own or on the
+        /// failover path, also when it serves filters.
+        #[test]
+        fn t17_8_26_a_serving_node_sends_no_filter_request() {
+            let nodes = nodes("GLF26S", &[A, B]);
+            nodes.serve_filters(A);
+            nodes.serve_filters(B);
+            nodes.read_on(0, 0, 999).unwrap();
+            nodes.read(0, 999).unwrap();
+            nodes.set(A, |node| node.down = true);
+            nodes.read(0, 999).unwrap();
+            assert_eq!(nodes.filter_calls(), []);
+            assert_eq!(nodes.filter_state(0), FilterLogs::Unknown);
+        }
+
+        /// T17.8.26, fourth row: on the failover path a refused node is asked last, and reached, it answers through
+        /// the filter route; the answer does not make it serving.
+        #[test]
+        fn t17_8_26_the_failover_path_reads_a_refused_node_through_a_filter() {
+            let nodes = filter_node("GLF26F", &[A, B, C]);
+            nodes.set(B, |node| node.down = true);
+            nodes.set(C, |node| node.down = true);
+            let logs = nodes.read(0, 999).expect("the refused node answers through a filter");
+            assert_eq!(blocks_of(&logs), logged_blocks(0, 999));
+            assert_eq!(
+                nodes.hosts(),
+                [host_of(B), host_of(C)],
+                "eth_getLogs went to the refused node"
+            );
+            let a = host_of(A);
+            assert_eq!(nodes.filter_calls()[..2], [
+                (a.clone(), "eth_newFilter".to_owned()),
+                (a, "eth_getFilterLogs".to_owned())
+            ]);
+            assert!(nodes.window.is_refusing(&nodes.name_of(0)));
+            assert_eq!(nodes.filter_state(0), FilterLogs::Works);
+            // While a serving node answers, the refused node is not reached.
+            nodes.set(B, |node| node.down = false);
+            nodes.forget_filter_calls();
+            nodes.read(0, 999).unwrap();
+            assert_eq!(nodes.filter_reads(), Vec::<String>::new());
+        }
+
+        /// T17.8.26, fifth row: on the failover path, serving nodes refuse the size, and the filter read of the refused
+        /// node after them fails, by a rate-limit answer and without an answer, on either request of the read: the read
+        /// goes on with the smallest size refused.
+        #[test]
+        fn t17_8_26_a_failed_filter_read_does_not_end_the_descent_of_the_failover_path() {
+            type Failure = fn(&Call) -> Reply;
+            let failures: [(&str, Failure); 2] = [
+                ("a rate limit", |call| {
+                    Reply::Body(error_body(&call.request, -32005, "request rate exceeded"))
+                }),
+                ("no answer", |_| Reply::Fail("connection reset".to_owned())),
+            ];
+            let methods = ["eth_newFilter", "eth_getFilterLogs"];
+            for (place, (method, (what, failure))) in methods
+                .into_iter()
+                .flat_map(|method| failures.into_iter().map(move |failure| (method, failure)))
+                .enumerate()
+            {
+                let nodes = filter_node(&format!("GLF26E{place}"), &[A, B, C]);
+                nodes.filter_hook(move |call| (call.method == method).then(|| failure(call)));
+                nodes.set(B, |node| {
+                    node.accepts = 100;
+                    node.message = "query is limited to 100 blocks";
+                });
+                nodes.set(C, |node| node.accepts = 200);
+                let logs = nodes.read(0, 999).unwrap_or_else(|e| panic!("{what} on {method}: {e}"));
+                assert_eq!(blocks_of(&logs), logged_blocks(0, 999), "{what} on {method}");
+                // The refused node is asked last, and once: B then answers every range of the smallest size.
+                assert_eq!(nodes.filter_sizes(), [1000], "{what} on {method}");
+                assert_eq!(nodes.sizes()[..3], [1000, 1000, 100], "{what} on {method}");
+                assert_eq!(nodes.filter_state(0), FilterLogs::Unknown, "{what} on {method}");
+            }
+        }
+
+        /// Item 4, beside the row above: without a refusal of the size, the failure of the filter read is the failure
+        /// of the request; and an end that did not come from the filter route ends the read as before, also after a
+        /// refusal of the size.
+        #[test]
+        fn t17_8_26_only_a_failed_filter_read_behind_a_size_refusal_goes_on() {
+            let rate_limited = |call: &Call| {
+                (call.method == "eth_newFilter")
+                    .then(|| Reply::Body(error_body(&call.request, -32005, "request rate exceeded")))
+            };
+            let nodes = filter_node("GLF26N", &[A, B]);
+            nodes.filter_hook(rate_limited);
+            nodes.set(B, |node| node.down = true);
+            let text = nodes.read(0, 999).expect_err("no node refused the size");
+            assert!(text.contains("request rate exceeded"), "{text}");
+            assert_eq!(nodes.sizes(), [1000]);
+
+            // B refuses the size, and C, asked last and without a filter, answers another error.
+            let nodes = self::nodes("GLF26O", &[B, C]);
+            nodes.set(B, |node| node.accepts = 100);
+            nodes.answer_with_error_from(1, -32000, "internal error");
+            let text = nodes.read(0, 999).expect_err("the last node's own error");
+            assert!(text.contains("internal error"), "{text}");
+            assert_eq!(nodes.sizes(), [1000, 1000]);
+        }
+
+        /// T17.8.26, last row: the uninstall that is still running ends when the coin is deactivated, and when the
+        /// node stops.
+        #[test]
+        fn t17_8_26_the_uninstall_ends_with_the_coin_and_the_node() {
+            let nodes = filter_node("GLF26D", &[A]);
+            let held: Arc<Mutex<Vec<oneshot::Sender<Reply>>>> = Arc::default();
+            let into = held.clone();
+            nodes.filter_hook(move |call| {
+                (call.method == "eth_uninstallFilter").then(|| {
+                    let (sender, receiver) = oneshot::channel();
+                    into.lock().unwrap().push(sender);
+                    Reply::When(receiver)
+                })
+            });
+            let ctx = MmCtxBuilder::new().into_mm_arc();
+            let owned_read = |work: &Arc<CoinWork>| {
+                let owner = BackgroundOwner {
+                    ctx: ctx.weak(),
+                    coin: OwnerCoin::Work(work.clone()),
+                };
+                let querier = nodes.querier_on(0).with_owner(owner);
+                block_on(querier.get_logs(H256::zero(), Address::zero(), 0, 999)).expect("the read through a filter")
+            };
+            let uninstall_ended = |count: usize| {
+                wait_until("the uninstall", || held.lock().unwrap().len() >= count);
+                let sender = held.lock().unwrap()[count - 1].is_canceled();
+                sender
+            };
+
+            // The coin is deactivated: its work is aborted.
+            let work = CoinWork::new();
+            owned_read(&work);
+            assert!(!uninstall_ended(1), "the uninstall did not wait for its answer");
+            assert_eq!(work.len(), 1, "the uninstall is not work of the coin");
+            work.abort_all();
+            wait_until("the end of the uninstall", || held.lock().unwrap()[0].is_canceled());
+
+            // The node stops.
+            let work = CoinWork::new();
+            owned_read(&work);
+            assert!(!uninstall_ended(2));
+            ctx.stop().unwrap();
+            wait_until("the end of the uninstall", || held.lock().unwrap()[1].is_canceled());
+            wait_until("the release of the handle", || work.is_empty());
+        }
+
+        /// T17.8.27, first row: a gateway that answers "filter not found" once makes the route not usable; no filter
+        /// request goes to the node for an hour; then one read tries it again, and an answer makes it work.
+        #[test]
+        fn t17_8_27_filter_not_found_makes_the_route_not_usable_for_an_hour() {
+            let nodes = filter_node("GLF27", &[A]);
+            let lost = Arc::new(AtomicBool::new(true));
+            let once = lost.clone();
+            nodes.filter_hook(move |call| {
+                (call.method == "eth_getFilterLogs" && once.swap(false, AtomicOrdering::SeqCst))
+                    .then(|| Reply::Body(error_body(&call.request, -32000, "Filter not found")))
+            });
+            let text = nodes.read_on(0, 0, 999).expect_err("the filter is lost");
+            assert!(text.contains("Filter not found"), "{text}");
+            let FilterLogs::NotUsable { since } = nodes.filter_state(0) else {
+                panic!("the route is usable: {:?}", nodes.filter_state(0));
+            };
+            nodes.wait_for_uninstalls(1);
+
+            nodes.forget_filter_calls();
+            nodes.window.advance_skip_clock(REFUSED_RETRY_S - 1);
+            assert_skipped(nodes.read_on(0, 0, 999));
+            assert_eq!(nodes.filter_calls(), [], "a filter request within the hour");
+            assert_eq!(nodes.asked(), []);
+
+            // After the hour one read tries the route; another read meanwhile is skipped.
+            nodes.window.advance_skip_clock(1);
+            let name = nodes.name_of(0);
+            let first = nodes.window.begin_filter_route(&name, None).expect("the try");
+            assert!(
+                nodes.window.begin_filter_route(&name, None).is_none(),
+                "a second try at once"
+            );
+            drop(first);
+            assert_eq!(nodes.filter_state(0), FilterLogs::NotUsable { since });
+            let logs = nodes.read_on(0, 0, 999).expect("the try works");
+            assert_eq!(blocks_of(&logs), logged_blocks(0, 999));
+            assert_eq!(nodes.filter_state(0), FilterLogs::Works);
+        }
+
+        /// T17.8.27, first row: a try that is refused again keeps the route not usable for another hour.
+        #[test]
+        fn t17_8_27_a_try_that_fails_again_keeps_the_route_not_usable_for_another_hour() {
+            let nodes = filter_node("GLF27A", &[A]);
+            nodes.filter_hook(|call| {
+                (call.method == "eth_getFilterLogs")
+                    .then(|| Reply::Body(error_body(&call.request, -32000, "filter not found")))
+            });
+            nodes.read_on(0, 0, 999).expect_err("the filter is lost");
+            nodes.window.advance_skip_clock(REFUSED_RETRY_S);
+            nodes
+                .read_on(0, 0, 999)
+                .expect_err("the try finds the filter lost again");
+            let FilterLogs::NotUsable { since } = nodes.filter_state(0) else {
+                panic!("the route is usable");
+            };
+            nodes.wait_for_uninstalls(2);
+            nodes.forget_filter_calls();
+            nodes.window.advance_skip_clock(REFUSED_RETRY_S - 1);
+            assert_skipped(nodes.read_on(0, 0, 999));
+            assert_eq!(nodes.filter_calls(), []);
+            assert_eq!(nodes.filter_state(0), FilterLogs::NotUsable { since });
+        }
+
+        /// T17.8.27, second row: a node that hands out the id `0x1` is not usable, without `eth_getFilterLogs`.
+        #[test]
+        fn t17_8_27_a_short_filter_id_is_not_used() {
+            for (place, id) in ["0x1", "0x123456789abcdef"].into_iter().enumerate() {
+                let nodes = filter_node(&format!("GLF27I{place}"), &[A]);
+                nodes.filter_hook(move |call| {
+                    (call.method == "eth_newFilter")
+                        .then(|| Reply::Body(result_body(&call.request, &json!(id).to_string())))
+                });
+                let text = nodes.read_on(0, 0, 999).expect_err("the id is not used");
+                assert!(text.contains("shorter than 16 hex digits"), "{text}");
+                assert!(matches!(nodes.filter_state(0), FilterLogs::NotUsable { .. }), "{id}");
+                assert_eq!(nodes.filter_reads(), ["eth_newFilter"], "{id}");
+                assert_eq!(nodes.uninstalls(), 0, "{id}");
+            }
+            // Sixteen digits are enough.
+            let nodes = filter_node("GLF27J", &[A]);
+            nodes.filter_hook(|call| {
+                (call.method == "eth_newFilter")
+                    .then(|| Reply::Body(result_body(&call.request, &json!("0x0123456789abcdef").to_string())))
+            });
+            nodes.read_on(0, 0, 999).expect_err("the stub knows no such filter");
+            assert_eq!(nodes.filter_reads(), ["eth_newFilter", "eth_getFilterLogs"]);
+        }
+
+        /// T17.8.27, third row: an answer with a log of another address, another topic, a block outside the range,
+        /// `removed` true, or no block number is a failure and makes the route not usable.
+        #[test]
+        fn t17_8_27_an_answer_with_a_log_that_does_not_match_is_not_used() {
+            let changes: [(&str, fn(&mut Json)); 6] = [
+                ("another address", |log| {
+                    log["address"] = json!(format!("0x{}", "01".repeat(20)))
+                }),
+                ("another topic", |log| {
+                    log["topics"] = json!([format!("0x{}", "02".repeat(32))])
+                }),
+                ("a block before the range", |log| {
+                    log["blockNumber"] = json!(format!("{:#x}", 4_999))
+                }),
+                ("a block after the range", |log| {
+                    log["blockNumber"] = json!(format!("{:#x}", 6_000))
+                }),
+                ("removed", |log| log["removed"] = json!(true)),
+                ("no block number", |log| {
+                    log.as_object_mut().unwrap().remove("blockNumber");
+                }),
+            ];
+            for (place, (what, change)) in changes.into_iter().enumerate() {
+                let nodes = filter_node(&format!("GLF27M{place}"), &[A]);
+                let world = nodes.world.clone();
+                nodes.filter_hook(move |call| {
+                    (call.method == "eth_getFilterLogs").then(|| {
+                        let filter = world
+                            .filters
+                            .lock()
+                            .unwrap()
+                            .get(call.request["params"][0].as_str().unwrap())
+                            .cloned();
+                        let filter = filter.expect("an installed filter");
+                        let mut wrong = filter_log_in(&filter, 5_044);
+                        change(&mut wrong);
+                        let logs = json!([filter_log_in(&filter, 5_041), wrong]);
+                        Reply::Body(result_body(&call.request, &logs.to_string()))
+                    })
+                });
+                let text = nodes.read_on(0, 5_000, 5_999).expect_err(what);
+                assert!(text.contains("do not match the request"), "{what}: {text}");
+                assert!(matches!(nodes.filter_state(0), FilterLogs::NotUsable { .. }), "{what}");
+            }
+        }
+
+        /// T17.8.27, last row: an answer that works within the hour does not make a route that is not usable work.
+        /// The read that waited for the slot behind the read that lost its filter gets its logs; the route stays not
+        /// usable.
+        #[test]
+        fn t17_8_27_a_later_answer_that_works_does_not_undo_not_usable() {
+            let nodes = filter_node("GLF27L", &[A]);
+            let lost = Arc::new(AtomicBool::new(true));
+            let once = lost.clone();
+            nodes.filter_hook(move |call| {
+                (call.method == "eth_getFilterLogs" && once.swap(false, AtomicOrdering::SeqCst))
+                    .then(|| Reply::Body(error_body(&call.request, -32000, "filter not found")))
+            });
+            nodes.hold_replies(true);
+            let mut losing = Box::pin(nodes.querier_on(0).get_logs(H256::zero(), Address::zero(), 0, 999));
+            let mut waiting = Box::pin(nodes.querier_on(0).get_logs(H256::zero(), Address::zero(), 0, 999));
+            block_on(poll_fn(|cx| {
+                assert!(losing.as_mut().poll(cx).is_pending());
+                assert!(waiting.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            }));
+            assert_eq!(nodes.filter_reads(), ["eth_newFilter"], "a second filter in flight");
+            nodes.hold_replies(false);
+            assert_eq!(nodes.release_held(), [true]);
+            let (lost_read, waited) = block_on(join(losing, waiting));
+            lost_read.expect_err("the filter is lost");
+            let logs = waited.expect("the read that waited gets its logs");
+            assert_eq!(blocks_of(&logs), logged_blocks(0, 999));
+            assert!(
+                matches!(nodes.filter_state(0), FilterLogs::NotUsable { .. }),
+                "an answer within the hour made the route work: {:?}",
+                nodes.filter_state(0)
+            );
+        }
+
+        /// T17.8.28, first row: a refusal of the size of more than one block on the filter route lowers the node's
+        /// size, and the next filter read asks the smaller range; a refusal of one block makes the route not usable.
+        #[test]
+        fn t17_8_28_a_refusal_of_the_size_on_the_filter_route_lowers_the_size() {
+            let nodes = filter_node("GLF28", &[A]);
+            nodes.set(A, |node| node.filter_accepts = 100);
+            let logs = nodes.read_on(0, 0, 999).expect("the descent on the filter route");
+            assert_eq!(blocks_of(&logs), logged_blocks(0, 999));
+            let sizes = nodes.filter_sizes();
+            assert_eq!(sizes[..5], [1000, 500, 250, 125, 62]);
+            assert!(sizes[5..].iter().all(|size| *size <= 62), "{sizes:?}");
+            assert_eq!(nodes.node_window_of(0), 62);
+            assert_eq!(nodes.filter_state(0), FilterLogs::Works);
+            assert_eq!(nodes.window(), CAP);
+            nodes.forget_filter_calls();
+            nodes.read_on(0, 0, 999).unwrap();
+            assert_eq!(
+                nodes.filter_sizes()[0],
+                62,
+                "the next filter read does not start from the smaller size"
+            );
+
+            let nodes = filter_node("GLF28A", &[A]);
+            nodes.set(A, |node| node.filter_accepts = 0);
+            nodes.read_on(0, 0, 999).expect_err("no range is accepted");
+            assert_eq!(nodes.filter_sizes(), DESCENT);
+            assert!(matches!(nodes.filter_state(0), FilterLogs::NotUsable { .. }));
+            assert!(nodes.window.is_refusing(&nodes.name_of(0)));
+        }
+
+        /// T17.8.28, last row: a rate-limit answer, a time bound that ends a request, or a failure of the transport,
+        /// on any of the three requests, leaves the route as it was.
+        #[test]
+        fn t17_8_28_a_rate_limit_a_timeout_or_a_transport_failure_leaves_the_route_as_it_was() {
+            type Failure = fn(&Call) -> Reply;
+            let failures: [(&str, Failure); 3] = [
+                ("a rate limit", |call| {
+                    Reply::Body(error_body(&call.request, -32005, "request rate exceeded"))
+                }),
+                ("a time bound", |_| Reply::Hang),
+                ("a transport failure", |_| Reply::Fail("connection reset".to_owned())),
+            ];
+            let methods = ["eth_newFilter", "eth_getFilterLogs", "eth_uninstallFilter"];
+            for (place, (method, (what, failure))) in methods
+                .into_iter()
+                .flat_map(|method| failures.into_iter().map(move |failure| (method, failure)))
+                .enumerate()
+            {
+                // The exchanges of these nodes end after 5 ms without an answer.
+                let nodes = nodes_with_bound(&format!("GLF28R{place}"), &[A], CAP, 0.005);
+                nodes.set(A, |node| node.accepts = 0);
+                nodes.serve_filters(A);
+                nodes.refuse(0);
+                nodes.cut_no_request();
+                for before in [FilterLogs::Unknown, FilterLogs::Works] {
+                    if before == FilterLogs::Works {
+                        nodes.filter_hook(|_| None);
+                        nodes.read_on(0, 0, 999).unwrap();
+                        nodes.wait_for_uninstalls(nodes.uninstalls().max(1));
+                    }
+                    assert_eq!(nodes.filter_state(0), before);
+                    nodes.filter_hook(move |call| (call.method == method).then(|| failure(call)));
+                    let uninstalls = nodes.uninstalls();
+                    let read = nodes.read_on(0, 0, 999);
+                    if method == "eth_uninstallFilter" {
+                        read.expect("the read does not wait for the uninstall");
+                        nodes.wait_for_uninstalls(uninstalls + 1);
+                    } else {
+                        read.expect_err(what);
+                    }
+                    // A read whose uninstall fails has got its logs: the route works.
+                    let after = if method == "eth_uninstallFilter" {
+                        FilterLogs::Works
+                    } else {
+                        before
+                    };
+                    assert_eq!(nodes.filter_state(0), after, "{what} on {method}");
+                }
+            }
+        }
+
+        /// T17.8.29, first row: two reads on one node at once; the second waits, and no two filters are in flight.
+        #[test]
+        fn t17_8_29_one_filter_read_per_node() {
+            let nodes = filter_node("GLF29", &[A]);
+            nodes.hold_replies(true);
+            let mut first = Box::pin(nodes.querier_on(0).get_logs(H256::zero(), Address::zero(), 0, 999));
+            let mut second = Box::pin(
+                nodes
+                    .querier_on(0)
+                    .get_logs(H256::zero(), Address::zero(), 1_000, 1_999),
+            );
+            block_on(poll_fn(|cx| {
+                assert!(first.as_mut().poll(cx).is_pending());
+                assert!(second.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            }));
+            assert_eq!(nodes.filter_reads(), ["eth_newFilter"], "a second filter in flight");
+            assert!(nodes.window.filter_slot_taken(&nodes.name_of(0)));
+            nodes.hold_replies(false);
+            assert_eq!(nodes.release_held(), [true]);
+            let (first, second) = block_on(join(first, second));
+            assert_eq!(blocks_of(&first.unwrap()), logged_blocks(0, 999));
+            assert_eq!(blocks_of(&second.unwrap()), logged_blocks(1_000, 1_999));
+            assert_eq!(nodes.filter_reads(), [
+                "eth_newFilter",
+                "eth_getFilterLogs",
+                "eth_newFilter",
+                "eth_getFilterLogs"
+            ]);
+            assert!(!nodes.window.filter_slot_taken(&nodes.name_of(0)));
+        }
+
+        /// T17.8.29, last row: after a read whose request went on past its time bound, the slot is free again when
+        /// that request ends; a read that does not get the slot within its own bound fails without a request.
+        #[test]
+        fn t17_8_29_the_slot_is_free_when_a_late_request_ends() {
+            let nodes = filter_node("GLF29L", &[A]);
+            let mut ends = nodes.window.background_ends();
+            nodes.cut_every_open_request();
+            nodes.hold_replies(true);
+            let text = nodes.read_on(0, 0, 999).expect_err("the cutoff ends the read");
+            assert!(text.contains("through a filter within"), "{text}");
+            assert!(nodes.window.has_background(&nodes.name_of(0)));
+            assert!(
+                nodes.window.filter_slot_taken(&nodes.name_of(0)),
+                "the late request does not hold the slot"
+            );
+
+            // Another read does not get the slot within its bound.
+            let text = nodes.read_on(0, 0, 999).expect_err("no turn");
+            assert!(text.contains("no turn for a log read through a filter"), "{text}");
+            assert_eq!(nodes.filter_reads(), ["eth_newFilter"]);
+
+            // The late request ends.
+            nodes.hold_replies(false);
+            assert_eq!(nodes.release_held(), [true]);
+            assert_eq!(block_on(ends.next()), Some(nodes.name_of(0)));
+            assert!(
+                !nodes.window.filter_slot_taken(&nodes.name_of(0)),
+                "the slot is still taken"
+            );
+            assert_eq!(nodes.filter_state(0), FilterLogs::Works);
+            nodes.cut_no_request();
+            nodes.read_on(0, 0, 999).expect("the slot is free");
+        }
+
+        /// A bound of the filter route that ends when the test sends on the channel; every bound the transport names is
+        /// kept.
+        fn scripted_route_bound(nodes: &Nodes) -> (oneshot::Sender<()>, Arc<Mutex<Vec<f64>>>) {
+            let (fire, fired) = oneshot::channel::<()>();
+            let fired = fired.shared();
+            let named: Arc<Mutex<Vec<f64>>> = Arc::default();
+            let into = named.clone();
+            nodes.window.set_route_bound(move |secs| {
+                into.lock().unwrap().push(secs);
+                let fired = fired.clone();
+                Box::pin(async move {
+                    fired.await.ok();
+                })
+            });
+            (fire, named)
+        }
+
+        /// The nodes of a row below: node A is refused, serves filters and never answers `silent`. No bound of the
+        /// transport ends an exchange while the test runs.
+        fn silent_filter_node(ticker: &str, silent: &'static str) -> Nodes {
+            let nodes = nodes_with_bound(ticker, &[A, B], CAP, 1_000.);
+            nodes.set(A, |node| node.accepts = 0);
+            nodes.serve_filters(A);
+            nodes.refuse(0);
+            nodes.filter_hook(move |call| (call.method == silent).then_some(Reply::Hang));
+            nodes
+        }
+
+        /// T17.8.29, last row: the slot of a late read is free at the latest at the bound of the whole route, when the
+        /// node answers neither request, and when it answers `eth_newFilter` alone, whose filter is then uninstalled.
+        /// That end changes no state, and it ends a try: the next read tries again.
+        #[test]
+        fn t17_8_29_the_slot_is_free_at_the_latest_at_the_bound_of_the_route() {
+            for (place, (silent, requests, uninstalls)) in [("eth_newFilter", 1, 0), ("eth_getFilterLogs", 2, 1)]
+                .into_iter()
+                .enumerate()
+            {
+                for try_again in [false, true] {
+                    let nodes = silent_filter_node(&format!("GLF29B{place}{try_again}"), silent);
+                    let name = nodes.name_of(0);
+                    if try_again {
+                        nodes.filter_not_usable(0);
+                        nodes.window.advance_skip_clock(REFUSED_RETRY_S);
+                    }
+                    let before = nodes.filter_state(0);
+                    let (fire, named) = scripted_route_bound(&nodes);
+                    nodes.cut_every_open_request();
+                    nodes.read_on(0, 0, 999).expect_err("the cutoff ends the read");
+                    wait_until("the silent request", || nodes.filter_reads().len() == requests);
+                    assert!(nodes.window.filter_slot_taken(&name), "{silent}");
+                    assert!(nodes.window.has_background(&name), "{silent}");
+                    assert_eq!(nodes.uninstalls(), 0, "{silent}");
+                    if try_again {
+                        assert!(nodes.window.begin_filter_route(&name, None).is_none(), "{silent}");
+                    }
+
+                    fire.send(()).unwrap();
+                    wait_until("the end of the late read", || !nodes.window.has_background(&name));
+                    assert!(!nodes.window.filter_slot_taken(&name), "{silent}: the slot is taken");
+                    nodes.wait_for_uninstalls(uninstalls);
+                    assert_eq!(nodes.uninstalls(), uninstalls, "{silent}");
+                    assert_eq!(nodes.filter_state(0), before, "{silent}: the bound changed the route");
+                    assert!(
+                        nodes.window.begin_filter_route(&name, None).is_some(),
+                        "{silent}: the next read does not try the route"
+                    );
+                    assert_eq!(*named.lock().unwrap(), [1_000.], "not the bound of one exchange");
+                }
+            }
+        }
+
+        /// T17.8.29, last row, on the failover path: the read waits for the refused node, its last one, and ends at the
+        /// bound of the whole route, which frees the slot.
+        #[test]
+        fn t17_8_29_the_slot_is_free_at_the_latest_at_the_bound_on_the_failover_path() {
+            for (place, (silent, requests, uninstalls)) in [("eth_newFilter", 1, 0), ("eth_getFilterLogs", 2, 1)]
+                .into_iter()
+                .enumerate()
+            {
+                let nodes = silent_filter_node(&format!("GLF29F{place}"), silent);
+                nodes.set(B, |node| node.down = true);
+                let (fire, named) = scripted_route_bound(&nodes);
+                let mut read = Box::pin(
+                    LogsQuerier::failover(nodes.failover.clone(), nodes.window.clone(), CAP, nodes.ticker.clone())
+                        .get_logs(H256::zero(), Address::zero(), 0, 999),
+                );
+                block_on(poll_fn(|cx| {
+                    assert!(read.as_mut().poll(cx).is_pending(), "{silent}");
+                    if nodes.filter_reads().len() == requests {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                }));
+                assert!(nodes.window.filter_slot_taken(&nodes.name_of(0)), "{silent}");
+                fire.send(()).unwrap();
+                let text = match block_on(select(read, Timer::sleep(60.))) {
+                    Either::Left((end, _)) => end.expect_err("no node answered"),
+                    Either::Right(_) => panic!("{silent}: the route went on after its bound"),
+                };
+                assert!(text.contains("did not end within"), "{text}");
+                assert!(!nodes.window.filter_slot_taken(&nodes.name_of(0)), "{silent}");
+                nodes.wait_for_uninstalls(uninstalls);
+                assert_eq!(nodes.uninstalls(), uninstalls, "{silent}");
+                assert_eq!(nodes.filter_state(0), FilterLogs::Unknown, "{silent}");
+                // The transport over two nodes keeps an exchange for three times its cutoff.
+                assert_eq!(*named.lock().unwrap(), [3_000.], "not the bound of one exchange");
+            }
+        }
+
+        /// T17.8.28, first row: a refusal of the size on the filter route that comes after the time bound of its read
+        /// lowers the node's size too, whichever request it answers, and the next filter read asks the smaller range.
+        #[test]
+        fn t17_8_28_a_late_refusal_of_the_size_on_the_filter_route_lowers_the_size() {
+            for (place, method) in ["eth_newFilter", "eth_getFilterLogs"].into_iter().enumerate() {
+                let nodes = filter_node(&format!("GLF28L{place}"), &[A]);
+                let (answer, late) = oneshot::channel::<Reply>();
+                let late = Mutex::new(Some(late));
+                let request: Arc<Mutex<Option<Json>>> = Arc::default();
+                let into = request.clone();
+                nodes.filter_hook(move |call| {
+                    let late = (call.method == method).then(|| late.lock().unwrap().take()).flatten()?;
+                    *into.lock().unwrap() = Some(call.request.clone());
+                    Some(Reply::When(late))
+                });
+                let mut ends = nodes.window.background_ends();
+                nodes.cut_every_open_request();
+                nodes.read_on(0, 0, 999).expect_err("the cutoff ends the read");
+                wait_until("the late request", || request.lock().unwrap().is_some());
+                assert_eq!(nodes.next_size_of(0), None, "{method}");
+
+                let request = request.lock().unwrap().take().unwrap();
+                let refusal = Reply::Body(error_body(&request, LIMIT_EXCEEDED_CODE, "limit exceeded"));
+                assert!(answer.send(refusal).is_ok(), "{method}: the late request has ended");
+                assert_eq!(block_on(ends.next()), Some(nodes.name_of(0)));
+                assert_eq!(nodes.next_size_of(0), Some(500), "{method}");
+                assert_eq!(nodes.filter_state(0), FilterLogs::Unknown, "{method}");
+
+                nodes.cut_no_request();
+                nodes.forget_filter_calls();
+                nodes.read_on(0, 0, 999).expect("the smaller range");
+                assert_eq!(nodes.filter_sizes(), [500, 500], "{method}");
+            }
+        }
+
+        /// The INFO lines of the filter route (item 8): once when it first works, once when it becomes not usable,
+        /// once when it works again; no WARN line of the route, and the transport's line of an answer that makes the
+        /// route not usable at DEBUG.
+        #[test]
+        fn t17_8_27_the_lines_of_the_filter_route() {
+            let captured = install_log_capture();
+            let nodes = filter_node("GLF27G", &[A]);
+            let lost = Arc::new(AtomicBool::new(false));
+            let hook = lost.clone();
+            nodes.filter_hook(move |call| {
+                (call.method == "eth_getFilterLogs" && hook.swap(false, AtomicOrdering::SeqCst))
+                    .then(|| Reply::Body(error_body(&call.request, -32000, "filter not found")))
+            });
+            nodes.read_on(0, 0, 999).unwrap();
+            nodes.read_on(0, 0, 999).unwrap();
+            lost.store(true, AtomicOrdering::SeqCst);
+            nodes.read_on(0, 0, 999).expect_err("the filter is lost");
+            nodes.window.advance_skip_clock(REFUSED_RETRY_S);
+            nodes.read_on(0, 0, 999).unwrap();
+            nodes.read_on(0, 0, 999).unwrap();
+            if !captured {
+                return;
+            }
+            let lines: Vec<String> = captured_log_lines()
+                .into_iter()
+                .filter(|line| line.contains("[GLF27G]"))
+                .collect();
+            let count = |level: &str, text: &str| {
+                lines
+                    .iter()
+                    .filter(|line| line.starts_with(level) && line.contains(text))
+                    .count()
+            };
+            assert_eq!(count("INFO", "serves its log reads through a filter"), 1, "{lines:#?}");
+            assert_eq!(
+                count("INFO", "cannot serve log reads through a filter"),
+                1,
+                "{lines:#?}"
+            );
+            assert_eq!(
+                count("INFO", "serves log reads through a filter again"),
+                1,
+                "{lines:#?}"
+            );
+            // The WARN line of the refusal stays; the route writes none.
+            assert_eq!(count("WARN", "does not serve eth_getLogs"), 1, "{lines:#?}");
+            assert_eq!(count("WARN", "filter"), 0, "{lines:#?}");
+            assert_eq!(
+                count(
+                    "DEBUG",
+                    "answered eth_getFilterLogs with error -32000: filter not found"
+                ),
+                1
+            );
         }
     }
 

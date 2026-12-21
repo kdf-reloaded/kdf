@@ -709,6 +709,142 @@ shrinking would hide that.
 > exists. The reference's behavior on these points was not checked. Test
 > rows T17.8.20 to T17.8.25.
 
+> **Status note (2026-12-21, Reloaded-original, clean side).** *Logs through a
+> filter.* Some public nodes refuse every `eth_getLogs` request, even one of
+> one block, but serve the same logs through a filter: `eth_newFilter` with
+> the same range, address and topics, then `eth_getFilterLogs`. Under the note
+> above such a node stays refused. This note adds a second way to read logs
+> from a refused node. Where it differs from the note above, this note holds.
+> No existing sentence is changed.
+>
+> 1. *When.* The filter route is used only for a node whose logs state is
+>    refused (item 3 of the note above). A serving node never sends a filter
+>    request. A refusal of the size of more than one block lowers the node's
+>    size, as before.
+> 2. *The read.* For one log request of the range `from` to `to` on one node:
+>    1. `eth_newFilter` with the same `fromBlock`, `toBlock`, `address` and
+>       `topics` as the `eth_getLogs` request it replaces. Both block numbers
+>       are numbers, never a tag such as `latest`.
+>    2. `eth_getFilterLogs` with the filter id.
+>    3. `eth_uninstallFilter` with the filter id. It is sent after every read
+>       that got an id long enough for item 3, also after a failure of step 2,
+>       and the read does not wait for it. Its answer and its failure are
+>       ignored. It is background work of the coin and ends when the coin is
+>       deactivated or the node is stopped.
+>
+>    All three requests go to the same node, never over the failover path: a
+>    filter exists only on the node that installed it.
+>
+>    For the time bound of item 1 of the note above, the wait for the slot
+>    (item 7), `eth_newFilter` and `eth_getFilterLogs` count together as one
+>    request. A read that goes on after that bound ends 30 s after its start
+>    at the latest, the wait for the slot included, as item 2 of the note
+>    above says for a late request.
+> 3. *The answer is checked before it is used.* A gateway that spreads
+>    requests over several backends can hand a filter id to a backend that
+>    holds another client's filter.
+>    - A filter id with fewer than 16 hex digits after `0x` makes the filter
+>      route of the node *not usable* (item 6), without steps 2 and 3. Such an
+>      id is not uninstalled, because on another backend it can name another
+>      client's filter.
+>    - An answer of `eth_newFilter` that is no `0x` text of hex digits, and an
+>      answer of `eth_getFilterLogs` that is no list, make the route not
+>      usable.
+>    - Every log returned must match the request: its address is the requested
+>      address; at each topic position the request names, its topic is one of
+>      the requested values; its `blockNumber` lies within `from` to `to`; and
+>      `removed` is not true. A log without a `blockNumber` does not match.
+>    - One log that does not match makes the whole answer a failure, and the
+>      filter route of the node not usable.
+>    - Limit: an empty answer of another filter cannot be told apart by these
+>      checks. The length of the id, and the agreement of the nodes in
+>      chapter 51 R100, bound it.
+> 4. *Where.* The route sits inside the read of one node, at the place where
+>    that read would send `eth_getLogs`, with the same `from` and `to`. So
+>    every read of one node uses it: the direct reads of V1 and V2, the agreed
+>    spend read, and the failover path. The agreement of chapter 51 R100, the
+>    tips, the depth and the setting `swap_evidence_allow_single_host` apply
+>    to its answer unchanged. No other path sends `eth_newFilter`. This
+>    changes item 3 of the note above:
+>    - A read that asks a refused node on its own reads it through the filter
+>      route, unless that route is not usable. Only then does the read fail
+>      without a request, and an agreed read count the node as a node without
+>      an answer. The read during which a node becomes refused still fails;
+>      the filter route is used from the next read on.
+>    - The failover path still asks a refused node last. When its turn comes,
+>      its log request goes over the filter route, unless that route is not
+>      usable. When the path ends with a failure of that route, while another
+>      node of the same request refused the size of more than one block, the
+>      descent goes on from the smallest size such a refusal gave, as item 3
+>      of the note above says for a refusal of logs. While the route is not
+>      usable, the node is asked with `eth_getLogs`, as before.
+>    - An answer through the filter route never makes the node serving.
+>    - One hour after the refusal, the read that tries the node's first block
+>      with `eth_getLogs` (item 3 of the note above) is unchanged. When that
+>      try does not make the node serving, the read goes on through the filter
+>      route.
+> 5. *Errors.* An error answer of any of the three requests is sorted in the
+>    order of the note above: lookback, then rate limit, then size, then not
+>    served, then other.
+>    - A lookback answer is an ordinary failure, and sets the node's lookback
+>      as [chapter 35](35-evm-v2-activation-rpcs.md), status note of
+>      2026-12-19 after T35.56, item 4, says for a log read.
+>    - A rate-limit answer is an ordinary failure.
+>    - A refusal of the size of more than one block lowers the node's size by
+>      the descent of the note of 2026-12-11; the filter route reads in the
+>      node's window like `eth_getLogs`. A refusal of the size of one block
+>      makes the filter route not usable.
+>    - A not-served answer, or any other error answer, of `eth_newFilter`
+>      makes the filter route not usable. So does an answer of
+>      `eth_getFilterLogs` whose message names "filter not found", and a
+>      not-served answer of `eth_getFilterLogs`.
+>    - Every other ending is an ordinary failure of that read: another error
+>      answer of `eth_getFilterLogs`, a time bound that ends a request, and a
+>      failure of the transport.
+> 6. *The state of the route.* Each node has a filter state: *unknown*,
+>    *works* or *not usable since* a time. A token shares it with its
+>    platform, like the logs state.
+>    - It starts unknown. It becomes works after an answer of
+>      `eth_getFilterLogs` whose logs pass item 3.
+>    - It becomes not usable on one answer of the kinds of items 3 and 5. A
+>      later answer that works does not undo it within the hour, because a
+>      gateway can answer some filters and lose others.
+>    - One hour after it became not usable, the first read that would use the
+>      route tries it again, one read at a time. A read that works makes it
+>      works. An answer of the kinds of items 3 and 5 keeps it not usable for
+>      another hour. Any other ending leaves it not usable, and the next read
+>      tries again.
+>    - An answer that comes after the time bound of its read sets the state
+>      like any other. An answer of the kinds of items 3 and 5 that comes
+>      while the route is not usable starts its hour again.
+>    - While the node's logs state is serving, the filter state is kept but
+>      not used.
+> 7. *Load.* At most one filter read is in flight per node. Another read on
+>    the same node waits for it within its own time bound. The slot is freed
+>    when the read ends, including a request that goes on after its time
+>    bound (item 2 of the note above). The uninstall does not hold the slot.
+> 8. *Log lines.* All lines are in the form of chapter 35 R35.1.16.
+>    - One INFO line per node and coin session when the filter route first
+>      works for it.
+>    - One INFO line when the route becomes not usable, and one when it works
+>      again after that.
+>    - The route itself writes no WARN line. The WARN line of the refusal of
+>      the note above stays.
+>    - The transport's own error line for an answer that makes the route not
+>      usable, or for a refusal of the size on the route, is written at DEBUG.
+>      For any other error answer, such as a rate limit, it stays a WARN line,
+>      as in item 5 of the note above.
+> 9. *Not in this note.* `eth_getBlockReceipts` and
+>    `eth_getTransactionReceipt` need the block or the transaction first, so
+>    they do not replace a search of logs. They are not used for it. The
+>    `eth_getLogs` request of the transaction history of a token is no swap
+>    read and does not use the filter route.
+>
+> A log line is not peer-visible, and the filter route sends only public
+> methods to a node that already refuses `eth_getLogs`, so no switch exists.
+> The reference's behavior on these points was not checked. Test rows
+> T17.8.26 to T17.8.30.
+
 **R17.8.3. The wait for a payment's spend.** While a node waits for one of its
 own V1 payments to be spent, it searches forward from a cursor.
 - The cursor starts at the block of the payment's receipt when that is known,
@@ -1402,6 +1538,54 @@ ordinary failure. It neither makes the node refused nor shrinks a size.
 while an agreed read is running is skipped by the reads that follow. The
 read that is running goes on with the other nodes, as before.
 
+**T17.8.26. Logs through a filter** (the status note of 2026-12-21 after
+R17.8.2, items 1, 2 and 4). A scripted node refuses `eth_getLogs` for one
+block and serves filters:
+- the swap read finds the log with three requests, `eth_newFilter`,
+  `eth_getFilterLogs` and `eth_uninstallFilter`, all to that node, with
+  number blocks;
+- when `eth_getFilterLogs` fails, the uninstall is still sent;
+- a node that serves `eth_getLogs` sends no filter request;
+- on the failover path, a refused node reached last answers through the
+  filter route;
+- on the failover path, a serving node refuses the size of more than one
+  block and the filter read of the refused node after it fails, by a
+  rate-limit answer and without an answer: the read goes on with the smaller
+  size;
+- the uninstall that is still running ends when the coin is deactivated.
+
+**T17.8.27. An answer that is not used** (items 3 and 6):
+- a gateway that answers "filter not found" once makes the route not usable;
+  no filter request goes to it for an hour; then one read tries it again;
+- a node that hands out the id `0x1` is not usable, without
+  `eth_getFilterLogs` and without `eth_uninstallFilter`;
+- an answer with a log of another address, another topic, a block outside
+  the range, `removed` true, or no block number is a failure and makes the
+  route not usable;
+- a later answer that works within the hour does not make it works.
+
+**T17.8.28. Errors on the filter route** (item 5):
+- a refusal of the size of more than one block lowers the node's size, and
+  the next filter read asks the smaller range, also when the refusal comes
+  after the time bound of its read;
+- a lookback answer sets the node short at that depth;
+- a rate-limit answer, a time bound that ends a request, or a failure of the
+  transport, on any of the three requests, leaves the route as it was.
+
+**T17.8.29. One filter read per node** (item 7):
+- two reads on one node at once: the second waits, and no two filters are in
+  flight;
+- after a read whose request went on past its time bound, the slot is free
+  again when that request ends, and at the latest 30 s after the start of
+  the read, also when the node answers neither request.
+
+**T17.8.30. Agreement over both routes** (item 4):
+- one node read through a filter and one node read by `eth_getLogs` that
+  give the same answer agree;
+- the same pair with different answers does not agree;
+- a coin with one host allowed by `swap_evidence_allow_single_host` gives
+  the same result through the filter route as through `eth_getLogs`.
+
 ---
 
 ## 17.13 Out of scope / known limitations
@@ -1630,3 +1814,12 @@ The chapter relies on one baseline-state claim:
   this repository's own code. The reference's behavior on these points was
   not checked. It takes no forbidden-class input, so chapter 01 R38 is not
   engaged and no gate pass is required. No cleared sentence was edited.
+- *Clean-side addition (2026-12-21) -- the status note of 2026-12-21 after
+  R17.8.2 (logs through a filter) and T17.8.26 to T17.8.30.*
+  Reloaded-original. It records the plan of 2026-12-19 for log reads of
+  EVM nodes and the public answers of two BNB Smart Chain hosts to the
+  filter methods. Written by a session that never read the forbidden
+  corpus, from this repository's own code. The reference's behavior on
+  these points was not checked. It takes no forbidden-class input, so
+  chapter 01 R38 is not engaged and no gate pass is required. No cleared
+  sentence was edited.
