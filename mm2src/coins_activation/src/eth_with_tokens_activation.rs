@@ -595,7 +595,8 @@ enum PlatformFamily {
     Evm,
     /// A TRON platform: a swap contract address in the TRON forms (see [`SwapContractAddr`]). `swaps_available` is
     /// the TRON swap switch, `coins::TRON_SWAPS_AVAILABLE` on the activation routes. While it is `false` the
-    /// platform is a wallet-only coin whatever its coin config says.
+    /// platform is a wallet-only coin whatever its coin config says. TRON has V1 swaps only, so a TRON platform
+    /// is never asked for version-2 contracts, whatever `use_trading_proto_v2` says.
     Tron { swaps_available: bool },
 }
 
@@ -604,9 +605,10 @@ enum PlatformFamily {
 ///
 /// `family` is the family of the platform. An EVM platform, and a TRON platform whose swap switch is on, follow
 /// the swap-contract rule of the coin config: a wallet-only coin accepts and ignores the swap-contract members, a
-/// coin that can trade needs them (CRD ch.21 R21.10B.2, F21.B3, R21.B2). A TRON platform whose swap switch is off
-/// is a wallet-only coin whatever its coin config says: the members are accepted and ignored, none is required,
-/// `swap_v2_contracts` included (CRD ch.21 R21.B3, status note of 2026-11-29).
+/// coin that can trade needs them (CRD ch.21 R21.10B.2, F21.B3, R21.B2); `swap_v2_contracts` is required of an EVM
+/// platform only, while `use_trading_proto_v2` is on, never of a TRON platform (TRON has no version-2 swap). A TRON
+/// platform whose swap switch is off is a wallet-only coin whatever its coin config says: the members are accepted
+/// and ignored, none is required (CRD ch.21 R21.B3, status note of 2026-11-29).
 fn activation_params(
     ctx: &MmArc,
     platform_conf: &Json,
@@ -646,7 +648,12 @@ fn activation_params(
         .transpose()?;
     let tron_without_swaps = matches!(family, PlatformFamily::Tron { swaps_available: false });
     let wallet_only = tron_without_swaps || is_wallet_only_conf(platform_conf);
-    if !wallet_only && request.swap_v2_contracts.is_none() && ctx.conf["use_trading_proto_v2"].as_bool() == Some(true) {
+    // TRON has no version-2 swap: `use_trading_proto_v2` does not make a TRON platform ask for version-2 contracts.
+    if !wallet_only
+        && !tron
+        && request.swap_v2_contracts.is_none()
+        && ctx.conf["use_trading_proto_v2"].as_bool() == Some(true)
+    {
         return MmError::err(ActivationErr::InvalidPayload(
             "swap_v2_contracts is required while trading protocol v2 is enabled".to_owned(),
         ));

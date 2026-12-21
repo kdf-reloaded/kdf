@@ -4989,6 +4989,12 @@ maker's `STAGE-CONFIRM-SPEND` (R133).
 > An implementation shared by both machines is fine when it takes those
 > differences as inputs.
 
+> **Status note (2026-12-20, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-19).** On EVM coins and their tokens a claim that is
+> not mined also gets replacements with a higher fee under its nonce: the
+> third status note of 2026-12-20 at the end of §51.6M (the fee raise). The
+> resend of this rule is unchanged.
+
 **R131.** *How the taker's stage ends (Reloaded-own).*
 
 1. *Confirmed.* The stage emits `MakerPaymentSpendConfirmed` and goes to
@@ -5341,6 +5347,11 @@ current claim again. Those coins are:
 > followed by it as well, and a refusal for the fee leads to a new claim:
 > the status note of 2026-12-17 at the end of §51.6M, item 7. The maker
 > keeps R138 as written.
+
+> **Status note (2026-12-20, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-19).** On an EVM coin a claim that is not mined gets
+> replacements with a higher fee under its nonce (the third status note of
+> 2026-12-20 at the end of §51.6M). The UTXO-based coins keep this rule.
 
 **R139.** *The maker's manual recovery may send again a claim that was mined
 and failed (Reloaded-own; decision LKO).* This rule adds one exception to
@@ -6249,6 +6260,75 @@ without the read of R141, R145 excepted.
 > no event type is added. The reference was not checked for this note. Test
 > row T84a.
 
+> **Status note (2026-12-20, third, Reloaded-original, clean side;
+> maintainer's decisions of 2026-12-19 and 2026-12-21).** *The fee of a
+> pending claim is raised on EVM coins.* While a legacy swap waits for its
+> own claim to be mined (the maker's stage of R133, the taker's stage of
+> R128) on an EVM coin or one of its tokens, the claim gets a replacement
+> with a higher fee under the same nonce. TRON and every other family keep
+> their behavior.
+>
+> 1. *When.* From the send of the claim to the counterparty's refund time
+>    (the maker: the taker payment's lock time; the taker: the maker
+>    payment's lock time), the first raise comes 600 s after the send while
+>    the stage is in the first half of that time, then every 600 s; in the
+>    second half every 180 s, also for a claim sent there. Raising stops
+>    when a variant of the claim is mined, at the cap (item 4), and for good
+>    at the stage's end. The maker's reads on these coins end at the next
+>    raise or look time, as the taker's already do and as R138 does on
+>    UTXO-based coins.
+> 2. *The look first.* Before each raise the stage looks at the payment as
+>    R130 item 2 does. A spend with the swap's secret, also by an older
+>    variant, is adopted as the claim and raising stops; a refund ends the
+>    stage as before; a look without an answer sends nothing that time.
+> 3. *The replacement.* Under the address's nonce lock the variants of this
+>    run are read by hash:
+>    - a variant read as mined: nothing is sent that time; the next look
+>      adopts it, or R130 sends a failed one again;
+>    - a variant known to a node and not mined, at nonce N: the same claim
+>      (same call, secret, key, value, gas limit and transaction type) is
+>      signed again at N, with each fee field raised by at least 10 %,
+>      rounded up, and to at least the coin's current fee;
+>    - no variant known: when the address's pending nonce count is past N,
+>      another transaction may hold N, and a new claim goes out through the
+>      ordinary send with a new nonce; otherwise the send at N is a plain
+>      send.
+>
+>    A node that holds the bytes already counts as a send. A refusal for
+>    the fee sends nothing, and the next raise starts from the refused fee;
+>    a refusal for a nonce that is too low sends nothing. A new claim at a
+>    new nonce can still lose to a late variant at N, then it fails and
+>    pays its fee.
+> 4. *The cap.* The largest fee a variant can cost (its gas limit times its
+>    gas price or fee cap) never exceeds 10 % of the claimed value on the
+>    platform coin. For a token (maintainer's decision of 2026-12-21) it
+>    never exceeds four times the largest fee of the claim's first variant:
+>    the claim the swap's events record, or, after a resend of R130 in the
+>    same run, that resend. The token's coin setting `claim_fee_raise_cap`,
+>    in units of the platform coin and read from the token's own entry,
+>    replaces that cap; 0 means no raise, and a malformed value refuses the
+>    token's activation. When the current fee is more than four times the
+>    first variant's, already the first raise is above the default cap; the
+>    setting is the way to allow raises for such a token. A raise above the
+>    cap is not sent: one warning names the swap and the coin, no further
+>    raise is made in that run, and the looks go on.
+> 5. *Which transaction counts.* The count of the status note of 2026-12-19
+>    above is read only on the variant that the look adopted. A chain
+>    reorganization that removes it before the count sends the stage back
+>    to waiting, and raising may resume.
+> 6. *Trace.* A replacement writes no event (R130 item 5). Each variant of
+>    the claim that the run sends on such a coin (a raise, a new claim of
+>    item 3 or for another reason, a resend of R130) is written to the
+>    swap's recovery record as an accepted entry of origin `swap`; up to 40
+>    such entries are kept per swap, the oldest giving way.
+>    `my_swap_recovery_status` lists them. The taker's limit of five entries
+>    for failed claim sends counts failed sends only. After a restart the
+>    stage starts from the newest variant of the record, and the look
+>    adopts an older one that was mined.
+>
+> No message between the two nodes changes and no event type is added. The
+> reference was not checked for this note. Test row T86.
+
 ## 51.7 Bound Message Contract
 
 **R41.** *Six message kinds, one envelope.* The legacy swap message
@@ -6973,6 +7053,15 @@ pairings where the *other* side is a coin family that has no native
 > note of 2026-11-08 on the EVM leg further below, describes the tree
 > before this note; the TRON payment path will carry the 32-byte value
 > as R72A requires. The cleared text above is unchanged.
+
+> *Status note (2026-12-20, Reloaded-original), the TRON leg of R72A.*
+> The TRON payment path is built and carries the 32-byte value: the
+> payment send, the validation of the counterparty payment and the spend
+> search take the swap's secret hash as 32 bytes and refuse another width
+> with a typed error, before any transaction is built or any node is
+> asked. TRON swaps are switched on from this date (chapter 21, the status
+> notes of 2026-12-20), so the arm above now selects the secret hash of
+> every new swap with a TRON coin.
 
 **R72A.** *Every leg consumes the one shared value; each coin family's
 own construction decides how.* R71's `secret_hash` is computed once per
@@ -8618,6 +8707,34 @@ clock, for both roles:
 4. the preview refuses in the cases of items 2 and 3;
 5. the other cases of the look make no read of the own payment.
 
+**T86.** *The fee of a pending claim is raised on EVM coins (the third
+status note of 2026-12-20 at the end of §51.6M).* With a scripted coin,
+node and clock, for both roles where the stage has the step:
+
+1. the schedule: no raise before 600 s, then every 600 s in the first half
+   and every 180 s in the second, also for a claim sent there; none after
+   the stage's end;
+2. one look before each raise: a found spend, also by an older variant, is
+   adopted; a refund ends the stage; a look without an answer sends
+   nothing;
+3. the replacement keeps the nonce, the gas limit, the call and the
+   transaction type, raises each fee field by at least 10 %, rounded up,
+   and to at least the current fee;
+4. the nonce rule: a mined variant sends nothing; a held variant gives N;
+   no variant known with the count at N gives a plain send at N; a count
+   past N gives a new claim through the ordinary send;
+5. the cap: 10 % of the claimed value on the platform coin; four times
+   the first variant's fee for a token without the setting, also after a
+   restart whose record starts with a raise; the token setting, read from
+   the token's entry, replacing it, 0 without a raise, a malformed value
+   refusing the activation; at the cap one warning and no further raise;
+6. node answers: "already known" counts as sent; a refusal for the fee is
+   the floor of the next raise; a nonce too low sends nothing;
+7. the trace: one accepted entry of origin `swap` per variant, the newest
+   40 kept; a restart starts from the newest; a mined older variant is
+   adopted; the taker's failure limit counts failures only;
+8. a TRON coin and the coins that do not raise behave as before.
+
 ## 51.13 Deferred Work
 
 **D1.** *Migration of the legacy machines onto the chapter-14 runtime.*
@@ -9654,3 +9771,15 @@ reference rows alike.
   Reloaded-original; they follow the review of PR #676 and rest on this
   repository's code. They take no reference input and no forbidden-class
   input and change no sentence of the chapter.
+- *Clean-side addition of 2026-12-20 (TRON swaps on):* the status note of
+  that date after the note on the TRON arm of R72 (the TRON leg of R72A).
+  It rests on this repository's code and on chapter 21. Reloaded-original;
+  it takes no reference input and no forbidden-class input and changes no
+  sentence of the chapter.
+- *Clean-side addition of 2026-12-20 (PR #683):* the third status note of
+  that date at the end of §51.6M (the fee of a pending claim is raised on
+  EVM coins), the notes of that date after R130 and R138 that point at it,
+  and the test row T86. Reloaded-original; they record the maintainer's
+  decisions of 2026-12-19 and 2026-12-21 and rest on this repository's
+  code. They take no reference input and no forbidden-class input and
+  change no sentence of the chapter.

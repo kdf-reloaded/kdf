@@ -167,6 +167,13 @@ No change for any coin. Starts after the FLUX median-time fix (branch `fix/flux-
 
 ### L3. Activation check (v0.6.0)
 
+> **Built (2026-12-21), in PR #684.** CRD ch.37 §37.5.15. Every connected Electrum server of a UTXO, BCH or QTUM
+> coin is asked once at activation; one read activates the coin, and only headers that no step reads, with no read
+> from another server, refuse it. The check of the release gate, run over the 174 such entries of the coins file:
+> 156 read the time, none was refused, and the other 18 have no server that could be connected. BCA reads only by the
+> time-only split and XPM only header by header, as expected before L4. The SPV refusal covers `KRGN` and
+> `bitcoin_atom`, chosen by a method of the layout. Tokens, own daemons and lightwalletd are not checked.
+
 At activation over Electrum, the node reads the current median time with the same function the swaps use.
 
 | Result | What happens |
@@ -202,6 +209,8 @@ Conditions: L4 is published completely, operators had time to update, and the 22
 - A coin without either key reads only 80-byte headers. `header_layout: "detect"` brings the old behavior back for one coin.
 - **The activation check becomes strict:** the selected layout itself must read the headers. If it cannot, activation is
   refused. This covers a manually added coin with a missing or wrong key.
+- When the even split of the time-only read (step 2) gives times outside the range check, step 3 is not tried today,
+  and since L3 that refuses the coin. Before the check becomes strict, decide whether such a list goes on to step 3.
 - The time-only read stays for running swaps, for the case that a chain changes its headers while the node runs.
 - A `QTUM` or `QRC20` entry without a key is no longer read as Qtum. Every such entry of the coins file has the key. This
   replaces the decision of 2026-10-25 to keep that exception.

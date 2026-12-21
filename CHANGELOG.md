@@ -11,6 +11,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Breaking changes and upgrade notes
 
+- **A UTXO coin whose chain time cannot be read is refused at activation.** When a UTXO, BCH or QTUM coin is
+  activated over Electrum, the node now reads the chain's median time past, as a claim or refund of the coin needs
+  it. When no server gives that time and a server served headers that give none, activation fails with
+  "<ticker>: the chain time cannot be read: Electrum server <host:port> served <n> headers as <bytes> bytes, ...".
+  The usual cause is a coin entry without the `header_layout` of its chain. No entry of the shared coins file is
+  refused. A coin that was refused cannot claim or refund a running swap until it is activated again, and the lock
+  times of that swap run on in the meantime.
+  - *What to do:* finish all running swaps before you upgrade, and update your coins file. For an entry of your own
+    that is refused, add the `header_layout` value the message and the coin's chain call for (CRD ch.37 §37.5.14).
+    Detail: PR #684; CRD ch.37 §37.5.15.
+- **The refusal of header verification for a layout without a known block hash has a new text.** `enable_spv_proof`
+  or `spv_conf` is now refused for every layout that cannot name the block hash of each header it reads: `KRGN` as
+  before, and `bitcoin_atom` (whose proof-of-stake headers have no known hash), under either key. The error type is
+  unchanged; the text now reads "<ticker>: 'protocol.<key>' "<value>" selects a header layout that cannot name the
+  block identity hash of every header, so it cannot be combined with <keys>: ...".
+  - *What to do:* a client that matches the old text ("... which is not supported for this chain ...") needs the
+    new one. Detail: PR #684; CRD ch.37 R37.5.15f.
 - **The `chain_variant` values `BTC`, `PPC`, `RICK`, `MORTY` and `RVN` read only their own header forms.** `BTC` and
   `PPC` read only 80-byte headers, `RICK` and `MORTY` only Equihash headers, and `RVN` only the KawPoW header of
   version `0x30000000` and 80-byte headers. Before, these values also recognized other forms by the header's
@@ -27,6 +44,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   history". Nodes not checked yet count, and a running swap is not affected.
   - *What to do:* list at least two hosts whose nodes serve event logs back to the swap depth; `node_status` shows which
     nodes can. Detail: PR #677.
+- **Activating a TRON coin that can trade now needs `swap_contract_address`.** TRON swaps are on in this release (see
+  "Changed" below). A TRX or TRC20 entry of the coins file without `"wallet_only": true` is a coin that can trade.
+  `enable_eth_with_tokens`, `task::enable_eth::init` and the legacy `enable` now refuse its activation without
+  `swap_contract_address`, as for an EVM coin that can trade: `InvalidPayload` (HTTP 400) on the first two, the
+  legacy error body on `enable`. Until this release a TRON coin was wallet-only whatever its entry said, and the
+  member was accepted and ignored. The TRX and USDT-TRC20 entries of the netid 8762 coins file are such entries. The
+  TRON entries of the GLEEC coins file say `"wallet_only": true` and are not affected. The reference requires the
+  member for such an entry too (CRD ch.21 F21.B3).
+  - *What to do:* add `"swap_contract_address": "TGXVt3xLM4771cZii7uGMyWkhogSiykTUw"` to the activation request on
+    mainnet, or `"TTTzsLDg81qoUkiEbeHsKbXZ4rWi1uFpo3"` on Nile. The netid 8762 coins repository lists the mainnet
+    address in its `ethereum/TRX` file and in `utils/coins_config.json`, so a client that takes the swap contract
+    from there already sends it. A wallet that does not trade TRON can instead use a coins entry with
+    `"wallet_only": true`, which accepts and ignores the member.
+  - Detail: PR #679; CRD ch.21 R21.B2, status note of 2026-12-20 at R21.B3.
 - **UTXO coins whose nodes have no unconfirmed-chain limit now stop at the same limit as the others.** Every UTXO
   coin now starts no swap and sends no withdraw when the wallet's chain of unconfirmed transactions has no room (see
   "Changed" below). The limit is 25 for every coin and two places are kept free, so also for BCH, its SLP tokens and
@@ -242,6 +273,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Before the claim is sent again, the node reads its own payment once. When that payment is refunded, or the read
     gives no answer, the call refuses and builds nothing. Detail: PR #682; CRD ch.51, second status note of
     2026-12-20 at the end of §51.6M.
+- **A legacy swap raises the fee of its pending claim on EVM coins.** While the maker's or the taker's claim waits to
+  be mined on an EVM coin, the node signs the same claim again under the same nonce with a higher fee: 10 minutes
+  after the send, then every 10 minutes, and every 3 minutes in the second half of the time before the
+  counterparty can refund. Each raise is at least 10 % and at least the current fee, and follows a look at the
+  payment, so a claim already mined is adopted instead. On the platform coin the fee of a claim never exceeds 10 %
+  of the claimed value; on an ERC20 token it never exceeds four times the fee of the claim's first variant.
+  - A new optional coin setting `claim_fee_raise_cap` replaces a token's cap, in units of the platform coin; 0 means
+    no raise, and a malformed value refuses the token's activation.
+  - Each variant is listed by `my_swap_recovery_status`; the swap's events are unchanged. TRON and the other coin
+    families keep their behavior.
+
+  Detail: PR #683; CRD ch.51, third status note of 2026-12-20 at the end of §51.6M.
 - **A failed send in a legacy swap names its transaction in the swap's events.** Six failure events of a legacy swap
   (`MakerPaymentTransactionFailed`, `TakerPaymentTransactionFailed`, `TakerPaymentSpendFailed`,
   `MakerPaymentSpendFailed`, `MakerPaymentRefundFailed`, `TakerPaymentRefundFailed`) gain the optional member
@@ -272,8 +315,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   node holds (PR #629), once per transaction; the call does not wait for it. TRON coins are not covered. Without
   the member the call works as before. Detail: PR #630; CRD ch.51 §51.6J (status note of 2026-12-14 and its
   addition).
-- **TRON swap steps read the readiness and the own payment from agreeing nodes.** This prepares TRON swaps, which
-  stay off in this release; no order or swap reaches these steps yet. Before a swap with a TRX coin or a TRC20 token
+- **TRON swap steps read the readiness and the own payment from agreeing nodes.** Part of the TRON swaps of this
+  release (see "TRON coins can trade" below). Before a swap with a TRX coin or a TRC20 token
   starts, the readiness check now asks the solidified head block of each node of the platform, one probe per host
   for a platform and its tokens; the coin is ready when nodes on two different hosts answer, or the trusted node.
   The question whether the own payment was sent reads the contract's record at the head of each node, and the nodes
@@ -282,16 +325,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   read answers and nothing is rebroadcast. A swap that this process started and that has not sent its payment does
   not ask, because its TRON swap id is new for each swap; a restored swap asks. Detail: PR #668; CRD ch.21 R21.11D.8
   and R21.11D.9; ch.39, status note of 2026-12-19 after R39.11.27.
-- **A TRON coin checks the code of its swap contract before it trades.** This prepares TRON swaps, which stay off in
-  this release; no TRON coin binds a contract yet. When a TRX coin or a TRC20 token is activated with
+- **A TRON coin checks the code of its swap contract before it trades.** Part of the TRON swaps of this
+  release. When a TRX coin or a TRC20 token is activated with
   `swap_contract_address` (and `fallback_swap_contract`), the code of each contract is read from two nodes on
   different hosts, or from the trusted node, and must be the reviewed build of the public TRON swap contract. The
   activation never fails on it. Code that the nodes agree is something else refuses the coin's swaps for the life of
   the process. While the code is not confirmed, because a node fails or the nodes disagree, the coin's new orders
   and swap starts are not ready, and the readiness check reads it again. A swap that is already running is not
   affected. Detail: PR #672; CRD ch.21, status note of 2026-12-19 at R21.B2.
-- **TRON swap steps that lead to a claim or refund read agreeing nodes.** This prepares TRON swaps, which stay off
-  in this release; no order or swap reaches these steps yet. A TRON transaction now counts as confirmed only when
+- **TRON swap steps that lead to a claim or refund read agreeing nodes.** Part of the TRON swaps of this
+  release. A TRON transaction now counts as confirmed only when
   the nodes agree on its receipt in the same block and the lower of their solidified heads puts it at the depth
   asked; one confirmation therefore means solidified. A node that fails or nodes that disagree make the answer
   undetermined, and the swap waits: when it validates the counterparty's payment, waits for confirmations, reads the
@@ -309,6 +352,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   again with a pause that doubles from its search interval up to one hour, for at most 30 days after the taker
   payment's lock time, and then stops; it renews its entry meanwhile, so that no second watcher starts for the same
   swap. Detail: PR #675; CRD ch.51 §51.6G, status note of 2026-12-20 under R100, and the note after R128 item 4.
+- **TRON coins can trade: TRX and TRC20 tokens have legacy (version-1) swaps.** A TRX coin or a TRC20 token whose
+  coins entry does not say `"wallet_only": true` can now be traded. `setprice`, `buy` and `sell` accept it, it is
+  matched, and it swaps through the public TRON swap contract bound at activation (see the breaking item above). An
+  order with such a coin that was saved earlier is announced and matched again. `trade_preimage`, `max_maker_vol`,
+  `max_taker_vol` and the legacy `get_trade_fee` answer with the coin's TRON fee figures. A TRON entry that says
+  `wallet_only` is still refused by each of them with the wallet-only answer, as before. TRON has version-1 swaps
+  only:
+  - a platform activated while `use_trading_proto_v2` is on is asked for no `swap_v2_contracts`;
+  - a TRON order is matched as a legacy order;
+  - a saved version-2 swap that names a TRON coin is not resumed at startup, and its record is kept.
+  A saved legacy swap with a TRON coin is resumed, and a finished one is looked at again at startup like any other.
+  Every chain read a TRON swap acts on comes from two nodes on different hosts, or from the trusted node of
+  `swap_evidence_node`. List nodes of two different providers: two endpoints of one provider are one operator, even
+  under two host names. The counterparty must run KDF Reloaded from this release on. GLEEC KDF has no TRON swap,
+  and earlier KDF Reloaded releases keep every TRON coin wallet-only. A TRON claim that the chain no longer has is
+  signed again once the nodes agree the payment is unspent and 150 seconds have passed: a TRON transaction expires
+  after 60 seconds, and the nodes' solidified state, which the swap reads, trails the newest block by about a minute.
+  A recovery that finds a TRON transaction an earlier recovery call recorded sends a new one once the recorded one
+  has expired by the same bound. Before that it answers to call it again later. Nothing is broadcast again. The
+  error of an EVM operation refused for a TRON coin now reads "The EVM operation (<name>) is not available for TRON
+  coins". Detail: PR #679; CRD ch.21 R21.B1 to R21.B3, status notes of 2026-12-20.
 
 #### Start-up and configuration
 
@@ -426,6 +490,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   and the new readers gave the same result for the public headers of 122 coins. A header now keeps and stores the
   bytes the server sent instead of a re-encoding of them; the two differ only for byte forms that no node produces,
   and headers served in such a form no longer pass the checks. Detail: PR #669; CRD ch.37 §37.5.13.
+- **A UTXO coin's chain time is read when it is activated.** Every connected Electrum server of a UTXO, BCH or QTUM
+  coin is asked once for its tip and the median-time window, at the same time and within the activation's call
+  budget. One server that gives the time is enough. A time that only the size of the headers gives (the time-only
+  read) counts in this release. When no server answers, the coin is activated as before and one `info` line says
+  that the chain time was not checked; it is read again before a swap starts. Tokens (QRC20, SLP) and coins read
+  through their own daemon are not checked. Detail: PR #684; CRD ch.37 §37.5.15.
 - **Both header keys of a coin entry accept the same layout names.** `protocol.chain_variant` and
   `protocol.header_layout` now accept every name of the header layout table, and a name selects the same layout
   under either key: `detect`, `BTC`, `PPC`, `equihash`, `RICK`, `MORTY`, `auxpow`, `firo`, `flux`, `RVN`, `kawpow`,
@@ -1130,12 +1200,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   payment on one host's answer built for legacy swaps, in PR #678.
 - [`tron-swap-support`](docs/plans/tron-swap-support.md) — note: the existing public deployments of the V1
   contract are used, no own deployment, in PR #667.
+- [`tron-swap-support`](docs/plans/tron-swap-support.md) — note: TRON V1 swaps are switched on, Reloaded-to-Reloaded
+  only, in PR #679.
 - [`hd-account-storage-on-path-change`](docs/plans/hd-account-storage-on-path-change.md) — option (B) chosen;
   P1 and P2 built, in PR #666; status in progress, P3 (the lab row) after the merge.
 - [`utxo-header-layouts`](docs/plans/utxo-header-layouts.md) — new (0.6.0): one file per UTXO header layout, in
   steps L1 to L5; step L1 built, in PR #669.
 - [`utxo-header-layouts`](docs/plans/utxo-header-layouts.md) — step L2 built: both keys accept every layout name,
   the layouts `kawpow`, `bitcoin_atom` and `primecoin`, and the missing-key line, in PR #681.
+- [`utxo-header-layouts`](docs/plans/utxo-header-layouts.md) — step L3 built: the activation check of the chain
+  time and the wider SPV refusal, in PR #684.
 - [`utxo-header-family-selection`](docs/plans/utxo-header-family-selection.md) — replaced by `utxo-header-layouts`,
   which takes over its open steps.
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 17 added and built: the taker
@@ -1146,6 +1220,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   item 1 built: a withdraw's entry expires after three block gaps, in PR #674.
 - [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — part 2 built: the
   recovery of a finished swap looks at its confirmed claim again, in PR #676.
+- [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — part 3 built: the
+  fee of a pending claim is raised on EVM coins, in PR #683.
 
 ### Known limitations
 

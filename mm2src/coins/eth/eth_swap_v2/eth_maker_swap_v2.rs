@@ -166,8 +166,9 @@ impl EthCoin {
                 .await
             },
             // TRON HTLC payments use the dedicated TRON pipeline.
-            // TRON coins are wallet-only while
-            // `TRON_SWAPS_AVAILABLE` is `false` (CRD ch.21 R-D1, R21.B3), so a swap never reaches this branch.
+            // This is the version-2 swap, and TRON has no version-2 swap: a TRON coin is matched on the V1 path
+            // and a stored version-2 TRON swap is not resumed, so a swap does not reach this arm. It refuses
+            // instead of panicking.
             EthCoinType::Tron | EthCoinType::Trc20 { .. } => Err(TransactionErr::Plain(ERRL!(
                 "{}",
                 crate::eth::tron_swaps_unsupported("maker payment")
@@ -214,8 +215,9 @@ impl EthCoin {
                 verify_erc20_maker_calldata(&decoded, &inputs, function, token_addr)
             },
             // TRON HTLC validation uses the dedicated TRON pipeline.
-            // TRON coins are wallet-only while
-            // `TRON_SWAPS_AVAILABLE` is `false` (CRD ch.21 R-D1, R21.B3), so a swap never reaches this branch.
+            // This is the version-2 swap, and TRON has no version-2 swap: a TRON coin is matched on the V1 path
+            // and a stored version-2 TRON swap is not resumed, so a swap does not reach this arm. It refuses
+            // instead of panicking.
             EthCoinType::Tron | EthCoinType::Trc20 { .. } => MmError::err(ValidatePaymentError::InternalError(
                 crate::eth::tron_swaps_unsupported("maker payment validation"),
             )),

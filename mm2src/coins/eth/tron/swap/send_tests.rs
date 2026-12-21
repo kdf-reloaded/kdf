@@ -660,7 +660,7 @@ fn the_trx_dex_fee_transfer_judges_the_head_time_node_by_node() {
         let coin = block_on(crate::eth::tron::tron_coin_from_conf_and_request(
             &ctx,
             "TRX",
-            &json!({}),
+            &json!({ "wallet_only": true }),
             &request,
             &key,
             protocol,
@@ -1531,4 +1531,17 @@ fn the_negotiated_contract_is_the_20_byte_payload() {
         .requests()
         .iter()
         .all(|(path, _)| path == "/wallet/getcontractinfo"));
+}
+
+/// The bound after which a claim sent is no longer waited for is the expiry, the grace and the lag of the solidified
+/// state: 60 + 30 + 60 seconds.
+#[test]
+fn the_claim_expiry_bound_is_the_expiry_plus_the_grace_plus_the_solidification_lag() {
+    assert_eq!(
+        super::send::CLAIM_EXPIRY_BOUND_SECS,
+        crate::eth::tron::proto::DEFAULT_EXPIRATION_SEC
+            + (super::send::EXPIRY_GRACE_MS / 1000) as u64
+            + super::send::SOLIDIFICATION_LAG_SECS
+    );
+    assert_eq!(super::send::CLAIM_EXPIRY_BOUND_SECS, 150);
 }

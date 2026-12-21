@@ -1118,6 +1118,47 @@ fn a_spent_payment_is_found_by_the_block_walk_when_the_event_service_is_down() {
     }
 }
 
+/// The two spend searches of the swap operations, which the claim stage and the look at a finished taker swap
+/// (`reopen_finished`) call through the coin, answer what the TRON search answers, for the coin's own payment and for
+/// the counterparty's: a spent payment is found, and a payment that is still locked is `None`.
+#[test]
+fn the_spend_searches_of_the_swap_operations_are_the_tron_search() {
+    use crate::SwapOps;
+    let me = my_address_of_test_coin();
+    let payment = good_payment(&me);
+    let spend = the_spend(&me);
+    let log = spent_log(&contract(), pay_id(), SECRET);
+    let (a, b) = (
+        discovery_node(0, &me, &payment, &[(&spend, "SUCCESS", log.clone())]),
+        discovery_node(1, &me, &payment, &[(&spend, "SUCCESS", log)]),
+    );
+    let (_ctx, coin) = coin_over(&[&a, &b], None, 1);
+    let (pubkey, other) = (vec![2u8; 33], vec![3u8; 33]);
+    let hash = secret_hash();
+    let (bytes, selected) = (payment.to_bytes(), selected(&contract()));
+    for found in [
+        block_on(coin.search_for_swap_tx_spend_my(LOCK_TIME, &pubkey, &other, &hash, &bytes, 0, &selected)),
+        block_on(coin.search_for_swap_tx_spend_other(LOCK_TIME, &pubkey, &other, &hash, &bytes, 0, &selected)),
+    ] {
+        match found {
+            Ok(Some(FoundSwapTxSpend::Spent(TransactionEnum::TronTransaction(found)))) => assert_eq!(found, spend),
+            other => panic!("expected the spend, got {:?}", other.map(|_| ())),
+        }
+    }
+
+    let (a, b) = (payment_node(0, &payment, &me, 1), payment_node(1, &payment, &me, 1));
+    let (_ctx, coin) = coin_over(&[&a, &b], None, 1);
+    for locked in [
+        block_on(coin.search_for_swap_tx_spend_my(LOCK_TIME, &pubkey, &other, &hash, &bytes, 0, &selected)),
+        block_on(coin.search_for_swap_tx_spend_other(LOCK_TIME, &pubkey, &other, &hash, &bytes, 0, &selected)),
+    ] {
+        assert!(
+            matches!(locked, Ok(None)),
+            "a payment that is still locked is not spent"
+        );
+    }
+}
+
 #[test]
 fn a_payment_that_is_still_locked_is_not_spent_only_on_the_agreed_state() {
     let me = my_address_of_test_coin();

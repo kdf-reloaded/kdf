@@ -273,6 +273,17 @@ impl SwapOps for EthCoin {
         }
     }
 
+    /// An EVM platform coin, and a token whose `claim_fee_raise_cap` is absent or not 0; never TRX or a TRC20 token
+    /// (plan `legacy-claim-finality-and-fee-raise`, part 3).
+    fn raises_pending_claim_fee(&self) -> bool { self.replaces_pending_claim() }
+
+    /// The replacement of a pending legacy claim ([`EthCoin::replace_pending_claim`]).
+    async fn replace_pending_legacy_claim(&self, claim: crate::PendingClaimReplacement<'_>) -> crate::ClaimReplacement {
+        use crate::eth::alloy_compat::assert_send_future;
+
+        assert_send_future(self.replace_pending_claim(claim)).await
+    }
+
     fn send_taker_refunds_payment(
         &self,
         taker_payment_tx: &[u8],
@@ -437,9 +448,9 @@ impl SwapOps for EthCoin {
                         _ => return ERR!("Should have got uint token but got {:?}", decoded_input[1]),
                     }
                 },
-                // V1 ETH/ERC20 fee validation; TRON uses a separate fee validator.
-                // TRON coins are wallet-only while
-                // `TRON_SWAPS_AVAILABLE` is `false` (CRD ch.21 R-D1, R21.B3), so a swap never reaches this branch.
+                // V1 ETH/ERC20 fee validation; TRON uses a separate fee validator. `validate_fee` hands a TRON coin
+                // to `tron_validate_fee` before this match, so a TRON swap does not reach this arm; it refuses
+                // instead of panicking.
                 EthCoinType::Tron | EthCoinType::Trc20 { .. } => {
                     return ERR!("a TRON dex fee is validated by tron::swap::watch before this point");
                 },
@@ -668,6 +679,14 @@ impl SwapOps for EthCoin {
     /// show the maker's own payment as refunded while no node returns the refund's log, so the maker reads it before
     /// it sends a refund. A coin of the TRON family reads its swaps through its own operations.
     fn reads_own_refund_before_refund_send(&self) -> bool { !self.is_tron_family() }
+
+    /// A TRON transaction expires, and the coin has no read of a kept transaction ([`SwapOps::read_kept_transaction`]):
+    /// [`tron::swap::send::CLAIM_EXPIRY_BOUND_SECS`](crate::eth::tron::swap::send::CLAIM_EXPIRY_BOUND_SECS): 60 s of
+    /// expiry, 30 s of grace and 60 s for the solidified state to show a claim mined at the end of its window.
+    fn claim_expiry_bound_secs(&self) -> Option<u64> {
+        self.is_tron_family()
+            .then_some(crate::eth::tron::swap::send::CLAIM_EXPIRY_BOUND_SECS)
+    }
 
     /// CRD ch.51 §51.6J, status note of 2026-12-14, item 4: the recorded bytes go to every node of the coin, nothing
     /// is signed, and a refusal by every node is followed by the read of the state of the transaction

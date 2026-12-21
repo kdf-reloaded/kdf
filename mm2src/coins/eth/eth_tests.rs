@@ -131,6 +131,7 @@ pub(super) fn eth_coin_for_test_with_providers(
         erc20_tokens_infos: Default::default(),
         custom_token: false,
         kept_send_looks: Default::default(),
+        claim_fee_raise_cap: None,
         chain_id: None,
         logs_block_range: DEFAULT_LOGS_BLOCK_RANGE,
         logs_window: Default::default(),
@@ -239,6 +240,7 @@ pub(super) fn eth_hd_coin_for_test_with_providers(
         erc20_tokens_infos: Default::default(),
         custom_token: false,
         kept_send_looks: Default::default(),
+        claim_fee_raise_cap: None,
         chain_id: None,
         logs_block_range: DEFAULT_LOGS_BLOCK_RANGE,
         logs_window: Default::default(),
@@ -426,6 +428,7 @@ fn test_wait_for_payment_spend_timeout() {
         erc20_tokens_infos: Default::default(),
         custom_token: false,
         kept_send_looks: Default::default(),
+        claim_fee_raise_cap: None,
         chain_id: None,
         logs_block_range: DEFAULT_LOGS_BLOCK_RANGE,
         logs_window: Default::default(),
@@ -609,6 +612,7 @@ mod search_for_swap_tx_spend_scripted {
             erc20_tokens_infos: Default::default(),
             custom_token: false,
             kept_send_looks: Default::default(),
+            claim_fee_raise_cap: None,
             chain_id: None,
             logs_block_range,
             logs_window: Default::default(),
@@ -3133,6 +3137,7 @@ fn test_message_hash() {
         erc20_tokens_infos: Default::default(),
         custom_token: false,
         kept_send_looks: Default::default(),
+        claim_fee_raise_cap: None,
         chain_id: None,
         logs_block_range: DEFAULT_LOGS_BLOCK_RANGE,
         logs_window: Default::default(),
@@ -3189,6 +3194,7 @@ fn test_sign_verify_message() {
         erc20_tokens_infos: Default::default(),
         custom_token: false,
         kept_send_looks: Default::default(),
+        claim_fee_raise_cap: None,
         chain_id: None,
         logs_block_range: DEFAULT_LOGS_BLOCK_RANGE,
         logs_window: Default::default(),
@@ -3392,6 +3398,7 @@ pub(super) fn trezor_eth_coin_for_test(coin_type: EthCoinType) -> (MmArc, EthCoi
         erc20_tokens_infos: Default::default(),
         custom_token: false,
         kept_send_looks: Default::default(),
+        claim_fee_raise_cap: None,
         chain_id: Some(1),
         logs_block_range: DEFAULT_LOGS_BLOCK_RANGE,
         logs_window: Default::default(),
@@ -4033,6 +4040,7 @@ mod swap_send_path_wire_form {
             erc20_tokens_infos: Default::default(),
             custom_token: false,
             kept_send_looks: Default::default(),
+            claim_fee_raise_cap: None,
             chain_id: Some(POLYGON_CHAIN_ID),
             logs_block_range: DEFAULT_LOGS_BLOCK_RANGE,
             logs_window: Default::default(),
@@ -5821,7 +5829,7 @@ mod swap_key_agreement_tests {
 #[test]
 fn tron_refusal_text_is_plain() {
     let text = tron_swaps_unsupported("approve");
-    assert_eq!(text, "TRON swaps are not supported in this version (approve)");
+    assert_eq!(text, "The EVM operation (approve) is not available for TRON coins");
     assert!(!text.contains("P10"));
     assert!(!text.contains("pending"));
 }

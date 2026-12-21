@@ -10,10 +10,10 @@
 //!
 //! The V1 swap contract is bound from `swap_contract_address` and the optional `fallback_swap_contract` of the
 //! activation request, by the EVM family's rule (CRD ch.21 R21.B2): required and non-zero for a coin that can
-//! trade, accepted and ignored for a wallet-only coin ([`tron_swap_contracts`]). While
-//! [`crate::TRON_SWAPS_AVAILABLE`] is `false` every TRON coin is wallet-only, so no TRON coin carries a binding:
-//! its swap contract is the zero address, as for an EVM wallet-only coin activated without one. The V2 contracts
-//! are not bound for a TRON coin.
+//! trade, accepted and ignored for a wallet-only coin ([`tron_swap_contracts`]). A wallet-only coin, and every TRON
+//! coin while [`crate::TRON_SWAPS_AVAILABLE`] is `false`, carries no binding: its swap contract is the zero address,
+//! as for an EVM wallet-only coin activated without one. TRON has V1 swaps only, so the V2 contracts are not bound
+//! for a TRON coin.
 
 use super::api::TronApiClient;
 use super::balance::trc20_decimals;
@@ -438,6 +438,7 @@ async fn build_tron_coin(
         erc20_tokens_infos: Default::default(),
         custom_token: false,
         kept_send_looks: Default::default(),
+        claim_fee_raise_cap: None,
     };
     let coin = EthCoin(Arc::new(coin));
     // CRD ch.21 R21.B2: read the code of the bound swap contracts. Each read is bounded by the per-node cutoff, so
@@ -557,6 +558,7 @@ impl EthCoin {
             erc20_tokens_infos: Default::default(),
             custom_token: false,
             kept_send_looks: Default::default(),
+            claim_fee_raise_cap: None,
         };
         Ok(EthCoin(Arc::new(token_impl)))
     }
@@ -731,7 +733,8 @@ mod tests {
     #[tokio::test]
     async fn builds_native_trx_coin_with_tron_api() {
         let ctx = mm2_core::mm_ctx::MmCtxBuilder::new().into_mm_arc();
-        let conf = json::json!({});
+        // A wallet-only entry: the test is about the wallet build, which needs no swap contract.
+        let conf = json::json!({"wallet_only": true});
         let req = json::json!({"urls": ["https://api.trongrid.io"]});
         let coin = tron_coin_from_conf_and_request(&ctx, "TRX", &conf, &req, &priv_key(), CoinProtocol::TRX {
             network: Network::Mainnet,
@@ -750,7 +753,7 @@ mod tests {
     #[tokio::test]
     async fn builds_trc20_coin_with_token_addr() {
         let ctx = mm2_core::mm_ctx::MmCtxBuilder::new().into_mm_arc();
-        let conf = json::json!({"decimals": 6});
+        let conf = json::json!({"decimals": 6, "wallet_only": true});
         let req = json::json!({"urls": ["https://api.trongrid.io"]});
         let coin = tron_coin_from_conf_and_request(&ctx, "USDT-TRC20", &conf, &req, &priv_key(), CoinProtocol::TRC20 {
             platform: "TRX".to_owned(),
@@ -774,7 +777,7 @@ mod tests {
     async fn trc20_without_decimals_reads_them_at_activation() {
         let node = decimals_node(200, decimals_answer(6));
         let ctx = mm2_core::mm_ctx::MmCtxBuilder::new().into_mm_arc();
-        let conf = json::json!({});
+        let conf = json::json!({"wallet_only": true});
         let req = json::json!({"urls": [node.url()]});
         let coin = tron_coin_from_conf_and_request(&ctx, "USDT-TRC20", &conf, &req, &priv_key(), CoinProtocol::TRC20 {
             platform: "TRX".to_owned(),
@@ -790,7 +793,7 @@ mod tests {
     async fn trc20_without_decimals_fails_when_the_read_fails() {
         let node = decimals_node(500, "{}".to_owned());
         let ctx = mm2_core::mm_ctx::MmCtxBuilder::new().into_mm_arc();
-        let conf = json::json!({});
+        let conf = json::json!({"wallet_only": true});
         let req = json::json!({"urls": [node.url()]});
         let err = tron_coin_from_conf_and_request(&ctx, "USDT-TRC20", &conf, &req, &priv_key(), CoinProtocol::TRC20 {
             platform: "TRX".to_owned(),

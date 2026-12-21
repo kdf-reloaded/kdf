@@ -293,6 +293,38 @@ The two nodes are on two hosts, so swap reads of BNB are agreed between them. Th
 further public nodes of each EVM coin are in the `ethereum` folder of the coins repository; take the addresses from
 there for your coin. To trust one node alone, add `"swap_evidence_node":"<one url of nodes>"` to `params`.
 
+### A TRON coin that can trade (TRX)
+
+TRX and USDT-TRC20 in the netid 8762 coins file can trade: their entries do not say `"wallet_only": true`. The
+activation of such a coin needs the swap contract, here the public TRON swap contract on mainnet. The address and
+public nodes are in the `ethereum/TRX` file of the coins repository:
+
+```sh
+curl -s $RPC --data "{\"userpass\":\"$PASS\",\"mmrpc\":\"2.0\",\"method\":\"enable_eth_with_tokens\",
+  \"params\":{\"ticker\":\"TRX\",
+    \"nodes\":[{\"url\":\"https://api.trongrid.io\"},{\"url\":\"https://tron-rpc.publicnode.com\"}],
+    \"swap_contract_address\":\"TGXVt3xLM4771cZii7uGMyWkhogSiykTUw\",
+    \"required_confirmations\":1,
+    \"erc20_tokens_requests\":[{\"ticker\":\"USDT-TRC20\"}]}}"
+```
+
+- **Nodes.** List nodes of two different providers, or your own full node and one public node. Two endpoints of
+  one provider under different host names count as two hosts, but they are one operator. Set `tron_api_key` for
+  TronGrid (see [TRON node list and API key](NETWORK_CONFIG.md#tron-node-list-and-api-key)); keyless public
+  endpoints refuse requests when they are busy.
+- **The contract.** On the Nile testnet the contract is `TTTzsLDg81qoUkiEbeHsKbXZ4rWi1uFpo3`. At activation the node
+  reads the contract's code from the nodes and trades only when it is the reviewed build. While the nodes cannot
+  confirm it, the coin's new orders wait.
+- **Confirmations.** One confirmation of a TRON transaction means its block is solidified, which takes about a
+  minute.
+- **Fees.** A contract call burns TRX for its energy unless the address has staked energy. Keep a TRX reserve for
+  the payment and for a later claim or refund, also when you trade a TRC20 token.
+- **Counterparties.** A TRON swap needs a KDF Reloaded node of version 0.6.0 or later on the other side. GLEEC KDF
+  has no TRON swap.
+
+To keep a TRON coin as a wallet only, add `"wallet_only": true` to its entry in your `coins` file; the activation
+then needs no swap contract.
+
 `get_enabled_coins` lists what is active:
 
 ```sh
@@ -386,7 +418,10 @@ not replace the files under `SWAPS/MY`, and `import_swaps` skips such a copy.
 
 ## 9. Upgrade and downgrade
 
-1. Let running swaps finish (check `my_recent_swaps`), or note them; then stop the node.
+1. Let all running swaps finish (check `my_recent_swaps`); then stop the node. Do not upgrade with swaps still
+   running: a release can refuse a coin at activation that the old version accepted (for example one whose chain
+   time it cannot read), and a swap of a refused coin cannot be claimed or refunded until the coin is activated
+   again, while its lock times run on.
 2. Back up `dbdir` and `MM2.json`, and keep the old binary.
 3. Read [Breaking changes and upgrade notes](../CHANGELOG.md#breaking-changes-and-upgrade-notes) of every release
    between your version and the new one. Some changes cannot be undone by going back, for example a database that

@@ -16,7 +16,7 @@ use common::block_on;
 use ethereum_types::U256;
 use futures::compat::Future01CompatExt;
 use mm2_core::mm_ctx::{MmArc, MmCtxBuilder};
-use serde_json::json;
+use serde_json::{json, Value as Json};
 use std::str::FromStr;
 
 pub(super) const TRC20_CONTRACT: &str = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t";
@@ -35,13 +35,22 @@ fn priv_key() -> [u8; 32] {
 /// A TRX coin activated against `node_url`. The context is returned so that it outlives the coin's use.
 pub(super) async fn trx_coin(node_url: &str) -> (MmArc, EthCoin) { trx_coin_over(&[node_url]).await }
 
+/// The coins-config entry of the coins of these tests, which are about the wallet: an entry that says `wallet_only`
+/// needs no swap contract at activation.
+fn wallet_only_entry() -> Json { json!({ "wallet_only": true }) }
+
 /// A TRX coin activated against the nodes `node_urls`, in this order.
 async fn trx_coin_over(node_urls: &[&str]) -> (MmArc, EthCoin) {
     let ctx = MmCtxBuilder::new().into_mm_arc();
     let req = json!({ "urls": node_urls });
-    let coin = tron_coin_from_conf_and_request(&ctx, "TRX", &json!({}), &req, &priv_key(), CoinProtocol::TRX {
-        network: Network::Nile,
-    })
+    let coin = tron_coin_from_conf_and_request(
+        &ctx,
+        "TRX",
+        &wallet_only_entry(),
+        &req,
+        &priv_key(),
+        CoinProtocol::TRX { network: Network::Nile },
+    )
     .await
     .expect("a TRX coin activates against a stub node");
     (ctx, coin)
@@ -60,7 +69,7 @@ pub(super) async fn trc20_coin_of_decimals(node_url: &str, decimals: u8) -> (MmA
 pub(super) async fn trc20_coin_over(node_urls: &[&str], decimals: u8) -> (MmArc, EthCoin) {
     let ctx = MmCtxBuilder::new().into_mm_arc();
     let req = json!({ "urls": node_urls });
-    let conf = json!({ "decimals": decimals });
+    let conf = json!({ "decimals": decimals, "wallet_only": true });
     let coin = tron_coin_from_conf_and_request(&ctx, "USDT-TRC20", &conf, &req, &priv_key(), CoinProtocol::TRC20 {
         platform: "TRX".to_owned(),
         contract_address: TRC20_CONTRACT.to_owned(),
@@ -299,17 +308,20 @@ fn wallet_only_conf() -> serde_json::Value {
 async fn conf_coin(ctx: &MmArc, ticker: &str) -> EthCoin {
     let conf = crate::coin_conf(ctx, ticker);
     let protocol = CoinProtocol::from_conf_json(conf["protocol"].clone()).expect("a TRON protocol");
-    let req = json!({ "urls": ["http://127.0.0.1:1"] });
+    // A coin that can trade is bound to a swap contract (the Nile deployment); a wallet-only coin accepts and
+    // ignores it.
+    let req = json!({ "urls": ["http://127.0.0.1:1"], "swap_contract_address": "TTTzsLDg81qoUkiEbeHsKbXZ4rWi1uFpo3" });
     tron_coin_from_conf_and_request(ctx, ticker, &conf, &req, &priv_key(), protocol)
         .await
         .expect("a TRON coin builds without a node request")
 }
 
-/// CRD ch.21 R-D1, R21.10B.9, R21.B3: while TRON swaps are switched off a TRX or TRC20 coin is wallet-only whatever
-/// its coins-config entry says; with the switch on the entry decides. An EVM coin follows its entry either way.
+/// CRD ch.21 R-D1, R21.10B.9, R21.B3: with TRON swaps on (this build) the entry of a TRX or TRC20 coin decides
+/// whether it is wallet-only; while they are switched off every TRON coin is wallet-only whatever its entry says (the
+/// gate itself, tested through `wallet_only_with_switch`). An EVM coin follows its entry either way.
 #[test]
-fn a_tron_coin_is_wallet_only_whatever_its_config_says() {
-    const { assert!(!crate::TRON_SWAPS_AVAILABLE) };
+fn a_tron_coin_follows_its_config_with_swaps_on_and_is_wallet_only_with_them_off() {
+    const { assert!(crate::TRON_SWAPS_AVAILABLE) };
     let ctx = MmCtxBuilder::new().with_conf(wallet_only_conf()).into_mm_arc();
     block_on(async {
         for (ticker, config_says) in [
@@ -320,9 +332,14 @@ fn a_tron_coin_is_wallet_only_whatever_its_config_says() {
         ] {
             let coin = conf_coin(&ctx, ticker).await;
             assert!(coin.is_tron_family(), "{ticker}");
-            assert!(MmCoin::wallet_only(&coin, &ctx), "{ticker}: the trait answer");
-            assert!(
+            assert_eq!(
+                MmCoin::wallet_only(&coin, &ctx),
+                config_says,
+                "{ticker}: the trait answer"
+            );
+            assert_eq!(
                 MmCoinEnum::from(coin.clone()).wallet_only(&ctx),
+                config_says,
                 "{ticker}: the enum answer"
             );
             assert!(coin.wallet_only_with_switch(&ctx, false), "{ticker}: switch off");
@@ -352,17 +369,19 @@ fn a_tron_coin_is_wallet_only_whatever_its_config_says() {
     assert!(MmCoin::wallet_only(&jst, &ctx));
 }
 
-/// CRD ch.21 R-D1, R21.B3: while TRON swaps are switched off a TRX or TRC20 coin declines every new match, with
-/// and without counterparty protocol information. An EVM coin accepts every counterparty, as before.
+/// CRD ch.21 R-D1, R21.B3: with TRON swaps on (this build) a TRX or TRC20 coin accepts a match, with and without
+/// counterparty protocol information, like an EVM coin; while they are switched off it declines every new match (the
+/// gate itself, tested through `protocol_supported_with_switch`).
 #[test]
-fn a_tron_coin_declines_every_match_while_tron_swaps_are_off() {
+fn a_tron_coin_accepts_a_match_with_swaps_on_and_declines_it_with_them_off() {
+    const { assert!(crate::TRON_SWAPS_AVAILABLE) };
     let ctx = MmCtxBuilder::new().with_conf(wallet_only_conf()).into_mm_arc();
     let infos = [None, Some(Vec::new()), Some(vec![1u8, 2, 3])];
     block_on(async {
         for ticker in ["TRX", "USDT-TRC20", "TRXW"] {
             let coin = conf_coin(&ctx, ticker).await;
             for info in &infos {
-                assert!(!MmCoin::is_coin_protocol_supported(&coin, info), "{ticker} {info:?}");
+                assert!(MmCoin::is_coin_protocol_supported(&coin, info), "{ticker} {info:?}");
             }
             assert!(!coin.protocol_supported_with_switch(false), "{ticker}");
             assert!(coin.protocol_supported_with_switch(true), "{ticker}");
@@ -1017,7 +1036,7 @@ fn base_coin_balance_is_the_trx_balance_at_6_decimals_for_trx_and_trc20() {
         let token = tron_coin_from_conf_and_request(
             &ctx,
             "USDT-TRC20",
-            &json!({ "decimals": 8 }),
+            &json!({ "decimals": 8, "wallet_only": true }),
             &req,
             &priv_key(),
             CoinProtocol::TRC20 {
@@ -1110,7 +1129,7 @@ fn verify_message_of_a_tron_coin_reads_the_address_with_the_evm_parser() {
         for coin in [{
             let ctx = MmCtxBuilder::new().into_mm_arc();
             let req = json!({ "urls": [node.url()] });
-            let conf = json!({ "sign_message_prefix": "Tron Signed Message:\n" });
+            let conf = json!({ "sign_message_prefix": "Tron Signed Message:\n", "wallet_only": true });
             let coin = tron_coin_from_conf_and_request(&ctx, "TRX", &conf, &req, &priv_key(), CoinProtocol::TRX {
                 network: Network::Nile,
             })

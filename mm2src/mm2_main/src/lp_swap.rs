@@ -95,6 +95,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 #[path = "lp_swap/chain_places.rs"] pub(crate) mod chain_places;
 #[path = "lp_swap/check_balance.rs"] mod check_balance;
+#[path = "lp_swap/claim_fee_raise.rs"] mod claim_fee_raise;
 #[path = "lp_swap/claim_request.rs"] mod claim_request;
 #[path = "lp_swap/claim_retry.rs"] mod claim_retry;
 #[path = "lp_swap/dex_fee.rs"] mod dex_fee;
@@ -2194,7 +2195,8 @@ mod secret_hash_algo_selection_tests {
         fn tron(ctx: &MmArc, ticker: &str, protocol: Json) -> MmCoinEnum {
             let conf = json::json!({ "coin": ticker, "mm2": 1, "decimals": 6, "protocol": protocol });
             let protocol = CoinProtocol::from_conf_json(conf["protocol"].clone()).unwrap();
-            let request = json::json!({ "urls": [NO_NODE] });
+            let request =
+                json::json!({ "urls": [NO_NODE], "swap_contract_address": "TTTzsLDg81qoUkiEbeHsKbXZ4rWi1uFpo3" });
             let coin = block_on(tron_coin_from_conf_and_request(
                 ctx, ticker, &conf, &request, &KEY, protocol,
             ))

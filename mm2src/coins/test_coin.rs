@@ -230,6 +230,17 @@ impl SwapOps for TestCoin {
     // The trait default, listed so a test can mock it (CRD ch.51 R138).
     fn claim_is_utxo_transaction(&self) -> bool { false }
 
+    // The trait default, listed so a test can mock it (plan legacy-claim-finality-and-fee-raise, part 3).
+    fn raises_pending_claim_fee(&self) -> bool { false }
+
+    // The trait default, listed so a test can mock it.
+    async fn replace_pending_legacy_claim(&self, claim: crate::PendingClaimReplacement<'_>) -> crate::ClaimReplacement {
+        crate::ClaimReplacement::NotSent("the coin does not replace a pending claim".to_owned())
+    }
+
+    // The trait default, listed so a test can mock it.
+    fn claim_expiry_bound_secs(&self) -> Option<u64> { None }
+
     fn send_taker_refunds_payment(
         &self,
         taker_payment_tx: &[u8],

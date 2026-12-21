@@ -565,19 +565,25 @@ pub async fn my_recent_swaps_rpc(ctx: MmArc, req: Json) -> Result<Response<Vec<u
     Ok(try_s!(Response::builder().body(res)))
 }
 
-/// The log line for an unfinished saved swap that is not resumed at startup because its maker or taker coin is a
-/// TRON coin (TRX or TRC20, by the coins-config protocol) while [`coins::TRON_SWAPS_AVAILABLE`] is `false`; `None`
-/// when the swap is resumed (CRD ch.21 R-D1, R21.B3). The saved record is left as it is, neither deleted nor marked
-/// failed, so the swap can resume in a build that has TRON swaps. The coins configuration decides, so the coins do
-/// not have to be activated.
-pub(crate) fn tron_swap_skip_message(ctx: &MmArc, uuid: &Uuid, maker_coin: &str, taker_coin: &str) -> Option<String> {
+/// Whether the maker or taker coin of a saved swap is a TRON coin (TRX or TRC20, by the coins-config protocol). The
+/// coins configuration decides, so the coins do not have to be activated.
+fn swap_names_a_tron_coin(ctx: &MmArc, maker_coin: &str, taker_coin: &str) -> bool {
     let is_tron = |ticker: &str| {
         matches!(
             coins::coin_conf(ctx, ticker)["protocol"]["type"].as_str(),
             Some("TRX" | "TRC20")
         )
     };
-    if coins::TRON_SWAPS_AVAILABLE || !(is_tron(maker_coin) || is_tron(taker_coin)) {
+    is_tron(maker_coin) || is_tron(taker_coin)
+}
+
+/// The log line for an unfinished or finished legacy (version-1) saved swap that is not resumed at startup because
+/// its maker or taker coin is a TRON coin while [`coins::TRON_SWAPS_AVAILABLE`] is `false`; `None` when the swap is
+/// resumed, which is every legacy swap once the switch is `true` (CRD ch.21 R-D1, R21.B3). The saved record is left
+/// as it is, neither deleted nor marked failed, so the swap can resume in a build that has TRON swaps. This is the
+/// gate of the legacy callers of the kick-start only; the version-2 callers use [`tron_v2_swap_skip_message`].
+pub(crate) fn tron_swap_skip_message(ctx: &MmArc, uuid: &Uuid, maker_coin: &str, taker_coin: &str) -> Option<String> {
+    if coins::TRON_SWAPS_AVAILABLE || !swap_names_a_tron_coin(ctx, maker_coin, taker_coin) {
         return None;
     }
     Some(format!(
@@ -586,11 +592,46 @@ pub(crate) fn tron_swap_skip_message(ctx: &MmArc, uuid: &Uuid, maker_coin: &str,
     ))
 }
 
+/// The log line for an unfinished version-2 saved swap that is not resumed at startup because its maker or taker
+/// coin is a TRON coin; `None` when the swap is resumed. TRON has no version-2 swap, so this holds whatever
+/// [`coins::TRON_SWAPS_AVAILABLE`] says (CRD ch.21 R-D1, R21.B3). The saved record is left as it is, neither deleted
+/// nor marked failed.
+pub(crate) fn tron_v2_swap_skip_message(
+    ctx: &MmArc,
+    uuid: &Uuid,
+    maker_coin: &str,
+    taker_coin: &str,
+) -> Option<String> {
+    if !swap_names_a_tron_coin(ctx, maker_coin, taker_coin) {
+        return None;
+    }
+    Some(format!(
+        "Not resuming saved swap {uuid} ({maker_coin}/{taker_coin}): TRON has no version-2 swap; \
+         the saved swap is kept"
+    ))
+}
+
+/// The finished legacy taker swap `swap` as a candidate of the look at the start, when it is one at `now` (seconds
+/// since the epoch) and its coins may be asked about: a swap that names a TRON coin is a candidate once the TRON swap
+/// switch is on, like any other, and is left as it is while it is off ([`tron_swap_skip_message`]). The look goes
+/// through the coin's spend search and fee figures, which the TRON coin answers from its own reads.
+pub(crate) fn reopen_candidate_of_the_start(
+    ctx: &MmArc,
+    swap: &SavedSwap,
+    now: u64,
+) -> Option<super::taker_swap::ReopenCandidate> {
+    let candidate = super::taker_swap::reopen_candidate(swap, now)?;
+    tron_swap_skip_message(ctx, swap.uuid(), &candidate.maker_coin, &candidate.taker_coin)
+        .is_none()
+        .then_some(candidate)
+}
+
 /// Find out the swaps that need to be kick-started, continue from the point where swap was interrupted
 /// Return the tickers of coins that must be enabled for swaps to continue.
 ///
-/// An unfinished swap that names a TRON coin is not resumed and its coins are not returned
-/// ([`tron_swap_skip_message`]). An unfinished swap that names a Tendermint coin is resumed although
+/// An unfinished version-2 swap that names a TRON coin is not resumed and its coins are not returned
+/// ([`tron_v2_swap_skip_message`]); a legacy swap that names a TRON coin is resumed unless the TRON swap switch is
+/// off ([`tron_swap_skip_message`]). An unfinished swap that names a Tendermint coin is resumed although
 /// `coins::TENDERMINT_SWAPS_AVAILABLE` is `false`: a swap that has already started still completes or is recovered
 /// (CRD ch.18 and ch.36 beta notes).
 pub async fn swap_kick_starts(ctx: MmArc) -> Result<HashSet<String>, String> {
@@ -610,12 +651,10 @@ pub async fn swap_kick_starts(ctx: MmArc) -> Result<HashSet<String>, String> {
             ));
             // A finished taker swap whose maker payment may still be unclaimed is looked at once more in the
             // background, when its coins are activated; its coins are not among those the start waits for. A TRON
-            // swap is left as it is.
-            if let Some(candidate) = super::taker_swap::reopen_candidate(&swap, now_ms() / 1000) {
-                let (maker, taker) = (&candidate.maker_coin, &candidate.taker_coin);
-                if tron_swap_skip_message(&ctx, swap.uuid(), maker, taker).is_none() {
-                    reopen.push(candidate);
-                }
+            // swap is left as it is while the TRON swap switch is off; with it on, it is looked at like any other,
+            // through the TRON reads.
+            if let Some(candidate) = reopen_candidate_of_the_start(&ctx, &swap, now_ms() / 1000) {
+                reopen.push(candidate);
             }
             continue;
         }
@@ -688,7 +727,7 @@ pub async fn swap_kick_starts(ctx: MmArc) -> Result<HashSet<String>, String> {
                     continue;
                 },
             };
-            if let Some(message) = tron_swap_skip_message(&ctx, &uuid, &repr.maker_coin, &repr.taker_coin) {
+            if let Some(message) = tron_v2_swap_skip_message(&ctx, &uuid, &repr.maker_coin, &repr.taker_coin) {
                 info!("{}", message);
                 continue;
             }
@@ -725,7 +764,7 @@ pub async fn swap_kick_starts(ctx: MmArc) -> Result<HashSet<String>, String> {
                     continue;
                 },
             };
-            if let Some(message) = tron_swap_skip_message(&ctx, &uuid, &repr.maker_coin, &repr.taker_coin) {
+            if let Some(message) = tron_v2_swap_skip_message(&ctx, &uuid, &repr.maker_coin, &repr.taker_coin) {
                 info!("{}", message);
                 continue;
             }

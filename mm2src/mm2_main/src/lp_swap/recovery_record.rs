@@ -26,6 +26,12 @@ pub(super) const MAX_RECOVERY_ENTRIES: usize = 50;
 /// A record holds at most this many claim entries of the taker's own run ([`record_taker_claim_failure`]).
 pub(super) const MAX_TAKER_CLAIM_ENTRIES: usize = 5;
 
+/// A record holds at most this many entries of the variants of a claim that the swap's own run sent while it raised
+/// the claim's fee ([`record_claim_variant`]; plan `legacy-claim-finality-and-fee-raise`, part 3). A 4 h lock time
+/// gives about 52 raises, and the cap of the fee usually stops them sooner; 40 leaves room for the other entries
+/// within [`MAX_RECOVERY_ENTRIES`], and a restart needs only the newest variant.
+pub(super) const MAX_CLAIM_VARIANT_ENTRIES: usize = 40;
+
 /// Whether an attempt may have put a transaction on the network (R101 item 3, R115, R117).
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -532,6 +538,67 @@ fn is_claim_of_run(entry: &RecoveryEntry, coin: &str) -> bool {
         && entry.coin.as_deref() == Some(coin)
 }
 
+/// Whether the entry is a variant of a claim that the swap's own run sent on `coin` ([`record_claim_variant`]).
+fn is_claim_variant_of_run(entry: &RecoveryEntry, coin: &str) -> bool {
+    is_claim_of_run(entry, coin) && entry.broadcast == RecoveryBroadcast::Accepted
+}
+
+/// Whether the entry is a claim of the swap's own run on `coin` other than a variant of [`record_claim_variant`]:
+/// the entries [`record_taker_claim_failure`] counts.
+fn is_other_claim_of_run(entry: &RecoveryEntry, coin: &str) -> bool {
+    is_claim_of_run(entry, coin) && entry.broadcast != RecoveryBroadcast::Accepted
+}
+
+/// Writes `tx`, a variant of the claim on `coin` that the swap's own run sent (a replacement with a higher fee, or a
+/// new claim at another nonce), to the record of `uuid` (plan `legacy-claim-finality-and-fee-raise`, part 3): an entry
+/// of origin `swap` and `broadcast` `accepted`, with its hash and bytes, so that a restart, `my_swap_recovery_status`
+/// and the recovery see every variant. An entry of the same transaction is not written twice. At
+/// [`MAX_CLAIM_VARIANT_ENTRIES`] such entries the oldest of them gives way to the new one.
+pub(super) async fn record_claim_variant(ctx: &MmArc, uuid: &Uuid, coin: &str, tx: &TransactionEnum) {
+    let at = now_ms();
+    let entry = RecoveryEntry {
+        started_at: at,
+        ended_at: at,
+        stage: Some(RecoveryStage::SpendOtherPayment),
+        broadcast: RecoveryBroadcast::Accepted,
+        action: Some(RecoveredSwapAction::SpentOtherPayment),
+        coin: Some(coin.to_owned()),
+        tx_hash: Some(tx.tx_hash()),
+        tx_hex: Some(BytesJson::from(tx.tx_hex())),
+        refused_before: Vec::new(),
+        error: None,
+        repeats: 1,
+        origin: RecoveryOrigin::Swap,
+        confirmed_at: None,
+        sent_on_one_host: false,
+    };
+    change_record(ctx, uuid, |attempts| add_claim_variant_entry(attempts, coin, entry)).await
+}
+
+/// Adds `entry`, a variant of a claim of the swap's own run on `coin`, under the rules of [`record_claim_variant`], and
+/// returns the entry as the record holds it afterwards.
+pub(super) fn add_claim_variant_entry(
+    attempts: &mut Vec<RecoveryEntry>,
+    coin: &str,
+    entry: RecoveryEntry,
+) -> RecoveryEntry {
+    if let Some(held) = attempts.iter().rev().find(|held| held.tx_hash == entry.tx_hash) {
+        return held.clone();
+    }
+    while attempts
+        .iter()
+        .filter(|held| is_claim_variant_of_run(held, coin))
+        .count()
+        >= MAX_CLAIM_VARIANT_ENTRIES
+    {
+        let Some(oldest) = attempts.iter().position(|held| is_claim_variant_of_run(held, coin)) else {
+            break;
+        };
+        attempts.remove(oldest);
+    }
+    add_entry(attempts, entry)
+}
+
 /// [`record_run_send_failure`] for the claim of a taker, which is tried until it is in or the maker's refund is
 /// confirmed. Such a run can fail any number of times, so its entries do not grow with the tries: the same
 /// transaction as in the newest of them updates that entry, and the record holds at most [`MAX_TAKER_CLAIM_ENTRIES`]
@@ -554,15 +621,15 @@ pub(super) async fn record_taker_claim_failure(
 /// Adds `entry`, a failed claim of a taker's own run on `coin`, under the rules of [`record_taker_claim_failure`],
 /// and returns the entry as the record holds it afterwards.
 fn add_taker_claim_entry(attempts: &mut Vec<RecoveryEntry>, coin: &str, entry: RecoveryEntry) -> RecoveryEntry {
-    let newest = attempts.iter_mut().rev().find(|held| is_claim_of_run(held, coin));
+    let newest = attempts.iter_mut().rev().find(|held| is_other_claim_of_run(held, coin));
     if let Some(newest) = newest.filter(|held| held.tx_hex == entry.tx_hex) {
         newest.ended_at = entry.ended_at;
         newest.error = entry.error;
         newest.repeats = newest.repeats.saturating_add(1);
         return newest.clone();
     }
-    while attempts.iter().filter(|held| is_claim_of_run(held, coin)).count() >= MAX_TAKER_CLAIM_ENTRIES {
-        let Some(oldest) = attempts.iter().position(|held| is_claim_of_run(held, coin)) else {
+    while attempts.iter().filter(|held| is_other_claim_of_run(held, coin)).count() >= MAX_TAKER_CLAIM_ENTRIES {
+        let Some(oldest) = attempts.iter().position(|held| is_other_claim_of_run(held, coin)) else {
             break;
         };
         attempts.remove(oldest);
@@ -605,6 +672,24 @@ pub(super) async fn newest_claim_after(
         .filter(|entry| is_claim_on(entry, coin) && entry.tx_hash.as_ref() != Some(recorded) && entry.ended_at > after)
         .find_map(|entry| entry.tx_hex)
         .map(|bytes| bytes.0))
+}
+
+/// [`newest_claim_after`] with the moment the entry ended, in milliseconds since the epoch: the newest variant of a
+/// claim that a stage raising the claim's fee starts from after a restart (plan `legacy-claim-finality-and-fee-raise`,
+/// part 3).
+pub(super) async fn newest_claim_entry_after(
+    ctx: &MmArc,
+    uuid: &Uuid,
+    coin: &str,
+    recorded: &BytesJson,
+    after: u64,
+) -> Result<Option<(Vec<u8>, u64)>, String> {
+    let attempts = store::load(ctx, uuid).await?;
+    Ok(attempts
+        .into_iter()
+        .rev()
+        .filter(|entry| is_claim_on(entry, coin) && entry.tx_hash.as_ref() != Some(recorded) && entry.ended_at > after)
+        .find_map(|entry| entry.tx_hex.map(|bytes| (bytes.0, entry.ended_at))))
 }
 
 /// Notes in the record of `uuid` that the claim `claim` on `coin` is confirmed, at `now` (milliseconds since the
@@ -1505,5 +1590,108 @@ mod tests {
         let pending = unconfirmed_one_host_refunds(&attempts);
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].tx_hash, BytesJson::from(vec![2; 32]));
+    }
+
+    /// A refund that the swap's own run sent on one host's answer, with the outcome `broadcast`.
+    fn one_host_refund_of_run(at: u64, byte: u8, broadcast: RecoveryBroadcast) -> RecoveryEntry {
+        let mut entry = one_host_refund(at, byte);
+        entry.origin = RecoveryOrigin::Swap;
+        entry.broadcast = broadcast;
+        entry
+    }
+
+    fn variant(at: u64, byte: u8) -> RecoveryEntry {
+        claim_entry(at, byte, RecoveryBroadcast::Accepted, RecoveryOrigin::Swap)
+    }
+
+    /// T83 with T86: the limit of the variants of a claim and the limit of the failed claims of the run neither count
+    /// nor drop a refund sent on one host's answer, although the refunds are the oldest entries, are of origin `swap`
+    /// and have the `broadcast` that each limit looks at. The follow-up still finds both refunds.
+    #[test]
+    fn t83_the_limits_of_claim_entries_neither_count_nor_drop_a_one_host_refund() {
+        let refunds = [
+            one_host_refund_of_run(1, 200, RecoveryBroadcast::Accepted),
+            one_host_refund_of_run(2, 201, RecoveryBroadcast::Unknown),
+        ];
+        let mut attempts = refunds.to_vec();
+        for n in 1..=MAX_CLAIM_VARIANT_ENTRIES as u8 + 3 {
+            add_claim_variant_entry(&mut attempts, "RIN", variant(10 + u64::from(n), n));
+        }
+        for n in 100..100 + MAX_TAKER_CLAIM_ENTRIES as u8 + 3 {
+            let failed = claim_entry(u64::from(n), n, RecoveryBroadcast::Unknown, RecoveryOrigin::Swap);
+            add_taker_claim_entry(&mut attempts, "RIN", failed);
+        }
+
+        assert!(
+            attempts[..2] == refunds,
+            "a refund sent on one host's answer was dropped"
+        );
+        let claims = |broadcast| {
+            attempts
+                .iter()
+                .filter(|entry| entry.action == Some(RecoveredSwapAction::SpentOtherPayment))
+                .filter(|entry| entry.broadcast == broadcast)
+                .count()
+        };
+        assert_eq!(claims(RecoveryBroadcast::Accepted), MAX_CLAIM_VARIANT_ENTRIES);
+        assert_eq!(claims(RecoveryBroadcast::Unknown), MAX_TAKER_CLAIM_ENTRIES);
+        assert_eq!(unconfirmed_one_host_refunds(&attempts).len(), 2);
+    }
+
+    /// T83 with T86: beside older and newer variants of a claim, `recovered_later` does not take an unconfirmed
+    /// refund sent on one host's answer, and takes nothing when claims are left out; it takes the refund once its
+    /// confirmation is written.
+    #[test]
+    fn t83_an_unconfirmed_one_host_refund_beside_claim_variants_is_not_shown() {
+        let refund = || one_host_refund_of_run(10, 200, RecoveryBroadcast::Accepted);
+        for (attempts, shown) in [
+            (vec![variant(5, 1), refund()], 1),
+            (vec![refund(), variant(15, 2)], 2),
+            (vec![variant(5, 1), refund(), variant(15, 2)], 2),
+        ] {
+            let mut attempts = attempts;
+            let later = recovered_later_of(&attempts, false).unwrap();
+            assert_eq!(later.action, RecoveredSwapAction::SpentOtherPayment);
+            assert_eq!(later.tx_hash, BytesJson::from(vec![shown; 32]));
+            assert_eq!(recovered_later_of(&attempts, true), None);
+
+            confirm_refund_entry(&mut attempts, "RIN", &refund_tx(200), 700);
+            let later = recovered_later_of(&attempts, false).unwrap();
+            assert_eq!(later.action, RecoveredSwapAction::RefundedMyPayment);
+            assert_eq!(later.tx_hash, BytesJson::from(vec![200; 32]));
+        }
+    }
+
+    /// T83 with T86: the claim that a stage starts from after a restart, and the claims a run asks about, are never a
+    /// refund, also when a refund on the same coin is the newest entry.
+    #[test]
+    fn t83_a_refund_is_never_taken_as_a_variant_of_a_claim() {
+        let dbdir = std::env::temp_dir().join(format!("kdf-recovery-record-{}", Uuid::new_v4()));
+        let ctx = ctx_in(&dbdir);
+        let recorded = claim(9).tx_hash;
+        let newest = |uuid: &Uuid| {
+            common::block_on(async {
+                (
+                    newest_claim_entry_after(&ctx, uuid, "RIN", &recorded, 0).await.unwrap(),
+                    newest_claim_after(&ctx, uuid, "RIN", &recorded, 0).await.unwrap(),
+                    newest_kept_claim(&ctx, uuid, "RIN").await.unwrap(),
+                )
+            })
+        };
+        let refund = || one_host_refund_of_run(20, 200, RecoveryBroadcast::Accepted);
+
+        let uuid = Uuid::new_v4();
+        common::block_on(record_attempt(&ctx, &uuid, refund()));
+        assert_eq!(newest(&uuid), (None, None, None));
+
+        let uuid = Uuid::new_v4();
+        common::block_on(record_attempt(&ctx, &uuid, variant(10, 3)));
+        common::block_on(record_attempt(&ctx, &uuid, refund()));
+        let bytes = variant(10, 3).tx_hex.unwrap().0;
+        assert_eq!(
+            newest(&uuid),
+            (Some((bytes.clone(), 10)), Some(bytes.clone()), Some(bytes))
+        );
+        std::fs::remove_dir_all(&dbdir).ok();
     }
 }
