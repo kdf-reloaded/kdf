@@ -1226,6 +1226,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   recovery of a finished swap looks at its confirmed claim again, in PR #676.
 - [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — part 3 built: the
   fee of a pending claim is raised on EVM coins, in PR #683.
+- [`swap-minimum-for-claim-fee`](docs/plans/swap-minimum-for-claim-fee.md) — new, planning: the smallest swap on a UTXO
+  coin whose fee is read from the network is 40 times its current claim fee, by a new setting, and orders that stay
+  open follow it.
 
 ### Known limitations
 
