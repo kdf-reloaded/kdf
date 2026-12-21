@@ -1796,6 +1796,147 @@ never wait under item 2.
 > since the coin was enabled, the read of a kept fee and of a kept payment does
 > not decide, and the look answers *not made* for both; once that host has passed
 > its check, the read decides and both are broadcast.
+>
+> **Status note (2026-12-19, Reloaded-original, clean side; maintainer
+> decisions of 2026-12-19).** *What each node can do for a swap.* The node set
+> of an EVM platform keeps, for each configured node, what the node has shown
+> it can serve. A short probe after activation fills it, and the node's real
+> answers keep it current. Chapter 51 (status note of 2026-12-19 on hosts that
+> can read the swap history, after the keep-alives note of 2026-12-18 under
+> R100) uses it for the readiness check, and `node_status` (chapter 64, status
+> note of 2026-12-19 after D64.3) reports it. No existing sentence is changed.
+>
+> 1. *The record.* There is one record per node set of a platform, and the
+>    platform's tokens share it (chapter 64 R64.9: a property learned from a
+>    node stays with its family). It has an entry for every configured node.
+>    Each entry holds:
+>    - *Logs and window:* the logs state (serving or refused) and the node's
+>      window, from chapter 17, status note of 2026-12-19 after R17.8.2.
+>    - *Lookback:* unknown; reaches *d*, meaning an answer came from *d*
+>      blocks below the tip; or short at *d*, meaning a request at *d* blocks
+>      below the tip failed with a lookback phrase (chapter 17, the same note,
+>      item 4).
+>    - *Contract call:* unknown, works or failed.
+>    - *Fee calls:* unknown, works or failed, for each fee method the coin
+>      uses.
+>    - *The last probe:* the time it ended.
+>    - *Block time and tip:* the block time the node's last probe measured
+>      (item 2), and the highest tip the node itself has reported.
+>
+>    The hold of chapter 64 is read from the node-health record and is not
+>    copied.
+> 2. *The swap depth.* A swap may need to read *D* blocks below the tip:
+>    twice the longest default lock time of a swap of the coin, as a block
+>    count, plus the reorg margin of 12 blocks.
+>    - The longest default lock time is 31,200 s: the base value of chapter
+>      51 R119 times 4, the factor of the settings form of R122 for a pair
+>      with `BTC`, `BCH`, `BTG` or `SBTC`. The settings form is the one used
+>      between nodes (R120). The factor 12 of a lightning taker coin is not
+>      counted.
+>    - The block time is measured by each node's probe. It reads the
+>      timestamps of the node's newest block and of the block 1,000 below it.
+>    - *D* uses the median of the block times the nodes have measured. With an
+>      even number of them, it uses the smaller of the two middle values, so
+>      that *D* errs toward the deeper side. One node with wrong timestamps
+>      cannot move *D* on its own while three or more nodes have measured;
+>      with two, the shorter block time decides; with one, its block time.
+>    - A block time of 0 or less counts as not read. The node keeps the block
+>      time it measured last.
+>    - A probe that has read the block time asks at the set's *D*, not at the
+>      *D* of its own block time alone.
+>    - When the block time cannot be read, the probe does not ask at depth,
+>      and the lookback stays as it is.
+>    - When the tip is below *D*, the probe does not ask at depth either, and
+>      the lookback stays as it is. A swap read that fails with a lookback
+>      answer still sets the node short.
+> 3. *The probe.* After a platform's activation succeeds, each node is probed
+>    in the background. The activation does not wait for it, and its answer is
+>    unchanged.
+>    - *What it asks:* the two blocks of item 2; an `eth_call` of the swap
+>      contract's payment state for the zero id; `eth_getLogs` of the swap
+>      contract over the newest block; `eth_getLogs` over the one block at *D*
+>      below the tip; and each fee method the coin uses.
+>    - *Bounds:* each request has the per-node cutoff of §35.1.F (10 s), and
+>      the probe of one node takes at most 60 s.
+>    - *Node health:* answers and failures count for node health like any
+>      other answer (chapter 64).
+>    - *A held node:* it is not probed. When its hold ends, it is probed once
+>      after a random delay of up to 60 s.
+>    - *The hourly probe:* each node is probed again once an hour. A node's
+>      first hourly probe comes at a random point of its first hour, so the
+>      probes of a node set are spread.
+>    - *Tokens:* a token's activation starts no probe of its own.
+> 4. *Learning from answers.* Every answer of a node updates its entry, not
+>    only the probe's, whichever swap read sent the request:
+>    - *Lookback:* an answered log read whose range starts *d* blocks below
+>      the tip raises "reaches" to *d*, and a short at or below *d* ends. A
+>      log read at *d* that fails with a lookback phrase sets "short at *d*"
+>      when that is lower than the short the entry has, or when it has none.
+>      A state read (`eth_call`, a balance, a nonce or code at a past block)
+>      teaches nothing about the lookback: a node that keeps only recent
+>      state still serves the logs a swap reads. The depth is counted from
+>      the highest tip the answering node itself has reported, in an answer
+>      to `eth_blockNumber` or to a read of the newest block; a tip another
+>      node reports does not move it. While the node has reported no tip, a
+>      log read teaches nothing, and a read at the tip teaches nothing.
+>    - *Contract call:* an answered `eth_call` of the swap contract sets
+>      "works".
+>    - *Logs and window:* chapter 17's note sets them.
+>    - *Rate limits:* they give a hold, as before.
+>    - *What the probe alone sets:* "failed" for the contract call and for a
+>      fee method, and only when the node answered with an error or with a
+>      result that cannot be read; a request without an answer sets nothing.
+>      A failed swap read of these kinds is too often caused by the request
+>      itself.
+> 5. *Able for swap reads.* A node is *able* when:
+>    - its logs state is serving; and
+>    - its lookback is not short at a depth at or below *D*.
+>
+>    Unknown counts as able, so a node not yet probed is not left out. While
+>    *D* is unknown, a short never makes a node not able. A node's hold does
+>    not change whether it is able; the readiness check of R100 already
+>    counts only hosts that answer.
+> 6. *Log lines.* All lines are in the R35.1.16 form.
+>    - One WARN line per node and coin session when the node first becomes
+>      short at a depth at or below *D*, naming the depth.
+>    - One INFO line when it is no longer short at or below *D*.
+>    - A refused node writes the lines of chapter 17's note.
+>    - A failed contract or fee call found by the probe writes one INFO line
+>      per node and session.
+>
+> A log line is not peer-visible, and the probe adds requests of public
+> methods only, so no switch exists. The reference's behavior was not
+> checked.
+>
+> T35.57 *The probe.* Over scripted nodes, an activation answers before its
+> probe ends. The probe fills each entry. A held node is not probed, and is
+> probed once after its hold ends. Tokens of the platform start no probe. The
+> probe of one node stays within its bounds.
+>
+> T35.58 *Depth.* With a block time of 12 s and a longest default lock time of
+> 7,800 s, both set by the test, *D* is 1,312 blocks. The longest default
+> lock time the probe uses is 31,200 s; with a block time of 12 s it gives a
+> *D* of 5,212 blocks. A node that answers the deep log request reaches *D*.
+> A node that fails it with "missing trie node" is short and not able. When
+> the block time cannot be read, there is no deep request and the lookback
+> stays unknown. Three nodes that measure 12 s, 12 s and 1 s give the *D* of
+> 12 s; two nodes that measure 12 s and 3 s give the *D* of 3 s.
+>
+> T35.59 *Learning.* A swap log read answered at depth *d* raises "reaches"
+> to *d*. A log read that fails with a lookback phrase sets "short". A state
+> read at a past block that fails with "missing trie node" changes nothing.
+> An answered `eth_call` sets "works". A failed swap `eth_call` changes
+> nothing. A log read is counted from the answering node's own tip: a higher
+> tip that another node reports raises no "reaches" and moves no short, and a
+> read from a node that has reported no tip changes nothing.
+>
+> T35.60 *Able.* Serving and unknown is able; serving and reaching *D* is
+> able. Refused is not able; short at *D* or below is not able. A held node
+> is as able as it is without its hold.
+>
+> T35.61 *Log lines.* A node short at *D* writes one WARN line, then one INFO
+> line when it reaches *D* again. A probe that finds a failed fee call writes
+> one INFO line.
 
 R35.1.13 **Token-metadata reads (informative; Reloaded choice).** In both
 reference rows the reads of an ERC-20 contract's `symbol` and `decimals`
@@ -4077,3 +4218,10 @@ is decided together with this item.
   Reloaded-original; it names the status note of that date in chapter 55 and
   states no behavior of its own. No forbidden-class input; it needs no Dirty
   Gate pass. No cleared sentence was edited.
+- *Clean-side addition of 2026-12-19 (PR #677) -- the status note after
+  T35.56 (what each node can do for a swap) with the test rows T35.57 to
+  T35.61.*
+  Reloaded-original; it records the maintainer's decisions of 2026-12-19 and
+  rests on chapters 17, 51 and 64 and on this repository's code. It takes no
+  forbidden-class input, so chapter 01 R38 is not engaged and no gate pass is
+  required. No cleared sentence was edited.

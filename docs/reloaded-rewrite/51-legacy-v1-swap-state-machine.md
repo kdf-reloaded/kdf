@@ -3066,6 +3066,41 @@ interval is not joined by a second one; the schedule rules of items 1 and 2
 hold; a new order on a paused coin created while a round runs gets no
 keep-alive after the round; the check loop ends when the node stops.
 
+*Status note (2026-12-19, clean side; Reloaded-original; maintainer decisions
+of 2026-12-19). Hosts that can read the swap history (EVM).* It adds no
+condition to R100 and changes no sentence above. It adds to item 1 of the
+status note of 2026-11-26, for EVM coins and their tokens.
+
+1. *Ready.* Of the hosts that the notes above count, only those whose nodes
+   are able for swap reads count (chapter 35, status note of 2026-12-19 after
+   T35.56, item 5). A host is able when at least one of its nodes is.
+   - *Two or more able hosts:* ready, as before.
+   - *Listed with two or more hosts:* fewer than two able hosts means not
+     ready, whatever `swap_evidence_allow_single_host` says. The coin's orders
+     pause until a second able host answers. That setting keeps its meaning
+     from the status note of 2026-11-24: it applies only to a coin *listed*
+     with one host, which is then judged by item 2.
+2. *A trusted node.* For a coin with a trusted node (`swap_evidence_node`, or
+   the one host of a coin relaxed by the status note of 2026-11-24), the coin
+   is not ready while that node is not able.
+3. *What this gates.* Only an order's admission and a swap's start, on the
+   existing paths:
+   - a maker declines a request and pauses its orders;
+   - a taker refuses `buy` and `sell`;
+   - a taker swap ends before its fee is sent.
+
+   A running swap is not affected. Its reads keep asking every node, a
+   refused node last on the failover path, and they are never stopped or
+   failed by this count.
+4. *Texts.* The kinds are "fewer than two hosts can read the swap history"
+   and "the trusted node cannot read the swap history". They name no node.
+   Line forms and the refusal text are those of the status notes of
+   2026-11-26 and 2026-11-27.
+5. *Known limits.*
+   - The check does not protect a swap that is already running when nodes
+     stop serving logs.
+   - V2 swaps are not part of this note.
+
 > **Status note (2026-11-27, Reloaded-original, clean side; maintainer
 > decision of 2026-11-27).** The confirmation wait of an EVM coin under
 > the agreed-reads policy is agreed by two nodes for every caller. The
@@ -8338,6 +8373,22 @@ note of 2026-12-19 after R118).*
    is a refund in the chain for the look at the taker payment, as a
    refund with a transaction is.
 
+**T82.** *Hosts that can read the swap history (the status note of
+2026-12-19 after the keep-alives note of 2026-12-18 under R100).* Over
+scripted EVM nodes on three hosts:
+- *Two refused hosts:* with two hosts refused, the coin is not ready, with
+  `swap_evidence_allow_single_host` `true` and with `false`. Then a maker's
+  orders pause, a `buy` is refused with the kind's text, and a taker swap ends
+  before its fee. The orders resume when a second host becomes able.
+- *Listed with one host:* a coin listed with one host and relaxed by the
+  setting is ready while that host is able, and not ready while it is
+  refused.
+- *Three refused hosts:* not ready.
+- *Unknown hosts:* all three unknown is ready.
+- *A trusted node:* it is not ready while the trusted node is short at *D*.
+- *A running swap:* a swap that is running when the count drops below two
+  goes on to its end. Its reads still ask every node.
+
 **T84.** *The recovery looks at a confirmed claim again (the status note of
 2026-12-20 at the end of §51.6M).* With a scripted coin and clock, for both
 roles:
@@ -9371,6 +9422,12 @@ reference rows alike.
   decisions of 2026-12-19 and rests on this repository's code and on the
   swap contract the test suite deploys. It takes no reference input and no
   forbidden-class input and changes no sentence of the chapter.
+- *Clean-side addition of 2026-12-19 (PR #677):* the status note of that date
+  after the keep-alives note of 2026-12-18 under R100 (hosts that can read the
+  swap history) and the test row T82. Reloaded-original; it records the
+  maintainer's decisions of 2026-12-19 and rests on chapter 35 and on this
+  repository's code. It takes no reference input and no forbidden-class input
+  and changes no sentence of the chapter.
 - *Clean-side addition of 2026-12-20 (PR #675):* the status note of that
   date under R100 (an undetermined read of the secret from a found spend),
   the note of that date after R128 item 4 that points at it, and the test row

@@ -939,6 +939,17 @@ impl PlatformWithTokensActivationOps for EthCoin {
         if starts_tron_history(activation_request.tx_history(), reactivation) {
             coins::eth::tron::spawn_platform_history(ctx, ticker);
         }
+        // The probe of what each node of the platform can do for a swap starts once the platform is registered and does
+        // not delay the answer. A re-activation of a passive platform starts none: the platform keeps the one it had
+        // (CRD ch.35, status note of 2026-12-19 after T35.56, item 3). A TRON platform starts none. The hook runs in the
+        // scope of the registered instance, so the probe is work of that instance.
+        let tron = matches!(
+            coins::coin_conf(ctx, ticker)["protocol"]["type"].as_str(),
+            Some("TRX" | "TRC20")
+        );
+        if !reactivation && !tron {
+            coins::eth::spawn_platform_node_probe(ctx, ticker);
+        }
         if activation_request.nft_req.is_none() {
             return;
         }

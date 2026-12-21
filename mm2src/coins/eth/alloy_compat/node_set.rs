@@ -11,6 +11,7 @@
 //!   to the record goes through it.
 //! - [`NonceKind`] — which nonce request a node serves.
 //! - [`CheckOutcome`] / [`CheckFailure`] — how a check ended.
+//! - `NodeSet::capabilities` — what each node can do for a swap (CRD ch.35, status note of 2026-12-19 after T35.56).
 //!
 //! # Invariants
 //!
@@ -20,6 +21,7 @@
 //!   and by `host[:port]` in an error text.
 
 use super::transport::NODE_CUTOFF_S;
+use crate::eth::eth_node_capability::NodeCapabilities;
 use crate::node_health::{FailureOutcome, FailureReason, NodeFailure, NodeHealth, NodeHealthBook, NodeHoldSettings,
                          NodeState};
 use crate::node_url::{host_only, ListedNode, NodeSlot};
@@ -111,6 +113,8 @@ pub(crate) struct NodeSet {
     reports: Mutex<()>,
     /// After how many seconds without an answer an exchange and a check are a `timeout` (items (b) and (c)).
     silence_s: f64,
+    /// What each node can do for a swap (CRD ch.35, status note of 2026-12-19 after T35.56, item 1).
+    capabilities: NodeCapabilities,
 }
 
 impl fmt::Debug for NodeSet {
@@ -140,11 +144,16 @@ impl NodeSet {
             kind_question: Mutex::default(),
             running_check: Mutex::new(None),
         };
+        let names = nodes
+            .iter()
+            .map(|node| node.slot.line("", &host_only(&node.url), ""))
+            .collect();
         Arc::new(NodeSet {
             book: NodeHealthBook::new(nodes.len(), settings),
             nodes: nodes.iter().map(set_node).collect(),
             reports: Mutex::new(()),
             silence_s,
+            capabilities: NodeCapabilities::new(names),
         })
     }
 
@@ -161,6 +170,9 @@ impl NodeSet {
     pub(crate) fn book(&self) -> &NodeHealthBook { &self.book }
 
     pub(crate) fn silence_s(&self) -> f64 { self.silence_s }
+
+    /// What each node can do for a swap; the tokens of the platform share it.
+    pub(crate) fn capabilities(&self) -> &NodeCapabilities { &self.capabilities }
 }
 
 /// One node of a [`NodeSet`].
@@ -180,6 +192,9 @@ impl NodePlace {
 
     /// `host[:port]`, the form in which an error text names the node.
     pub(super) fn name(&self) -> &str { &self.node().name }
+
+    /// The position of the node in the list the activation request gave, from 1 (CRD ch.35 R35.1.16).
+    pub(crate) fn position(&self) -> usize { self.node().slot.position() }
 
     /// What the record knows of the node now.
     pub(crate) fn health(&self) -> Option<NodeHealth> { self.set.book.health(self.index, now_float()) }

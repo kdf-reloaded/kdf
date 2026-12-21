@@ -104,6 +104,7 @@ mod eth_logs_window;
 mod eth_look_after_send;
 mod eth_market_ops;
 mod eth_mm_coin;
+pub(crate) mod eth_node_capability;
 mod eth_nodes;
 mod eth_nonce_round;
 mod eth_saved_fee;
@@ -129,6 +130,8 @@ pub use eth_gas_limit::*;
 pub use eth_impl::*;
 pub(crate) use eth_logs_window::{LogsWindow, PaymentKey, SPEND_WAIT_POLL_S};
 pub use eth_mm_coin::EthTxFeeDetails;
+pub use eth_node_capability::{spawn_platform_node_probe, swap_depth, CallState, Lookback, NodeHold, NodeStatus,
+                              NodeStatusEntry, DEFAULT_SWAP_LOCK_S};
 pub use eth_nodes::EnableWait;
 pub(crate) use eth_nodes::{nodes_to_ask, usable_hosts, with_the_rest};
 pub(crate) use eth_nonce_round::NonceRound;
@@ -162,6 +165,8 @@ pub(crate) use abi::{AbiError, Contract, Function, Token};
 #[cfg(test)] mod abi_golden_tests;
 #[cfg(test)] mod eth_failover_tests;
 #[cfg(test)] mod eth_gas_limit_call_site_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod eth_node_capability_tests;
 // The nonce rule tests reach the NFT withdraw, which is native only.
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod eth_nonce_one_rule_tests;
