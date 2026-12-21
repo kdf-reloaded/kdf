@@ -1,0 +1,1092 @@
+//! What each node of an EVM platform can do for a swap (CRD ch.35, status note of 2026-12-19 after T35.56; test rows
+//! T35.57 to T35.61) and the answer of `node_status` (CRD ch.64, status note of 2026-12-19 after D64.3; test row
+//! T64.9).
+//!
+//! Every node is a stub of the transport tests, so nothing reaches a network. The probe runs on a clock the test
+//! holds: no timer of the probe ends unless the test ends it, and its random delays are fixed. A test waits for the
+//! probe by watching what it asks of the clock, never for a span of time.
+
+use super::alloy_compat::provider::provider_from_transport;
+use super::alloy_compat::transport::test_support::{captured_log_lines_of_this_thread, error_body, install_log_capture,
+                                                   result_body, stub_nodes_of_a_set, Call, Reply, StubNodes};
+use super::alloy_compat::transport::NODE_CUTOFF_S;
+use super::alloy_compat::KdfProvider;
+use super::eth_logs_window::BackgroundOwner;
+use super::eth_node_capability::{AnswerSeen, EntryView, NodeCapabilities, ProbeClock, AFTER_HOLD_DELAY_S, FEE_METHODS,
+                                 PROBE_EVERY_S, PROBE_NODE_BOUND_S};
+use super::eth_tests::eth_coin_for_test_with_providers;
+use super::*;
+use crate::coin_work::CoinWork;
+use crate::node_health::{FailureReason, NodeFailure};
+use crate::rpc_command::node_status::{node_status_rpc, NodeStatusError, NodeStatusRequest};
+use crate::CoinsContext;
+use alloy::providers::Provider as _;
+use common::HttpStatusCode;
+use futures::channel::oneshot;
+use futures::future::BoxFuture;
+use http::StatusCode;
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+const A: &str = "http://a.example:8545";
+const B: &str = "http://b.example:8545";
+const C: &str = "http://c.example:8545";
+
+/// The timestamp of block 0 of every scripted chain.
+const GENESIS_TIME: u64 = 1_600_000_000;
+/// The tip of every scripted chain, above *D*, so that the deep request is a real request below the tip.
+const TIP: u64 = 10_000;
+/// *D* for 12 s blocks and the longest default lock time of 31,200 s: 2 * 31,200 / 12 = 5,200 blocks, plus 12.
+const D: u64 = 5_212;
+/// The point of a node's first hour at which the clock puts its first hourly probe.
+const FIRST_HOUR_S: f64 = 900.;
+/// The random delay the clock gives after a hold.
+const AFTER_HOLD_S: f64 = 7.5;
+
+/// The script of one node.
+#[derive(Clone)]
+struct Script {
+    block_time_s: u64,
+    /// Whether the node serves the blocks below its tip (the probe reads the one 1,000 below it).
+    serves_old_block: bool,
+    /// The error message of an `eth_getLogs` that starts below the tip; `None`: it answers.
+    deep_logs_error: Option<&'static str>,
+    /// Whether an `eth_call` is answered with an error.
+    call_reverts: bool,
+    /// The error message of a state read at a block below the tip; `None`: it answers.
+    past_state_error: Option<&'static str>,
+    /// Whether the fee methods are answered with an error.
+    fees_fail: bool,
+    /// Whether the node never answers.
+    hangs: bool,
+    /// Whether the node answers only when the test releases it ([`Platform::release`]).
+    waits: bool,
+}
+
+impl Default for Script {
+    fn default() -> Self {
+        Script {
+            block_time_s: 12,
+            serves_old_block: true,
+            deep_logs_error: None,
+            call_reverts: false,
+            past_state_error: None,
+            fees_fail: false,
+            hangs: false,
+            waits: false,
+        }
+    }
+}
+
+#[derive(Default)]
+struct World {
+    scripts: Mutex<HashMap<String, Script>>,
+    /// `(host, method, params)` of every request, in arrival order.
+    seen: Mutex<Vec<(String, String, Json)>>,
+    /// The requests that wait for the test to release their node, each with the channel of its answer.
+    waiting: Mutex<Vec<(Call, oneshot::Sender<Reply>)>>,
+}
+
+fn host_of(url: &str) -> String { url.parse::<http::Uri>().unwrap().host().unwrap().to_owned() }
+
+fn block_of(value: &Json) -> u64 { u64::from_str_radix(value.as_str().unwrap().trim_start_matches("0x"), 16).unwrap() }
+
+fn script_of(world: &World, host: &str) -> Script {
+    match world.scripts.lock().unwrap().get(host) {
+        Some(script) => script.clone(),
+        None => panic!("no script for the node {host}"),
+    }
+}
+
+fn answer(world: &World, call: &Call) -> Reply {
+    world
+        .seen
+        .lock()
+        .unwrap()
+        .push((call.host.clone(), call.method.clone(), call.request["params"].clone()));
+    // Taken before the script is read, so that a release cannot pass between the two.
+    let mut waiting = world.waiting.lock().unwrap();
+    let script = script_of(world, &call.host);
+    if script.hangs {
+        return Reply::Hang;
+    }
+    if script.waits {
+        let (sender, receiver) = oneshot::channel();
+        let copy = Call {
+            uri: call.uri.clone(),
+            host: call.host.clone(),
+            method: call.method.clone(),
+            request: call.request.clone(),
+        };
+        waiting.push((copy, sender));
+        return Reply::When(receiver);
+    }
+    drop(waiting);
+    reply_to(&script, call)
+}
+
+/// What the node of `script` answers to `call`.
+fn reply_to(script: &Script, call: &Call) -> Reply {
+    let params = call.request["params"].clone();
+    let error = |code: i64, message: &str| Reply::Body(error_body(&call.request, code, message));
+    let result = match call.method.as_str() {
+        "eth_getBlockByNumber" => {
+            let number = if params[0] == json!("latest") {
+                TIP
+            } else {
+                block_of(&params[0])
+            };
+            if number != TIP && !script.serves_old_block {
+                Json::Null
+            } else {
+                super::eth_swap_evidence_tests::rpc_block(number, GENESIS_TIME + number * script.block_time_s)
+            }
+        },
+        "eth_call" | "eth_getBalance" | "eth_getTransactionCount" | "eth_getCode"
+            if script.past_state_error.is_some()
+                && params[1].as_str().is_some_and(|block| block.starts_with("0x"))
+                && block_of(&params[1]) < TIP =>
+        {
+            return error(-32000, script.past_state_error.unwrap_or_default());
+        },
+        "eth_call" if script.call_reverts => return error(3, "execution reverted"),
+        "eth_call" => json!(format!("0x{}", "00".repeat(96))),
+        "eth_getLogs" => match script.deep_logs_error {
+            Some(message) if block_of(&params[0]["fromBlock"]) < TIP => return error(-32000, message),
+            _ => json!([]),
+        },
+        "eth_gasPrice" | "eth_feeHistory" if script.fees_fail => return error(-32000, "fee data not available"),
+        "eth_gasPrice" => json!("0x3b9aca00"),
+        "eth_feeHistory" => json!({
+            "oldestBlock": "0x1",
+            "baseFeePerGas": ["0x1", "0x1"],
+            "gasUsedRatio": [0.5],
+            "reward": [],
+        }),
+        "eth_blockNumber" => json!(format!("{:#x}", TIP)),
+        "eth_getBalance" | "eth_getTransactionCount" => json!("0x0"),
+        "eth_getCode" => json!("0x"),
+        "eth_chainId" => json!("0x1"),
+        "web3_clientVersion" => json!("Geth/v1"),
+        other => panic!("the scripted node does not serve `{other}`"),
+    };
+    Reply::Body(result_body(&call.request, &result.to_string()))
+}
+
+/// The clock of the probe in a test: now is fixed, the random delays are [`FIRST_HOUR_S`] and [`AFTER_HOLD_S`], and a
+/// timer ends only when the test fires it.
+struct TestClock {
+    now: f64,
+    /// The timers that have not been fired, with their length.
+    pending: PaMutex<Vec<(f64, oneshot::Sender<()>)>>,
+    /// The length of every timer the probe has asked for, in order.
+    asked: PaMutex<Vec<f64>>,
+}
+
+type PaMutex<T> = parking_lot::Mutex<T>;
+
+impl TestClock {
+    fn new() -> Arc<TestClock> {
+        Arc::new(TestClock {
+            now: common::now_float(),
+            pending: PaMutex::new(Vec::new()),
+            asked: PaMutex::new(Vec::new()),
+        })
+    }
+
+    /// How many timers of length `secs` the probe has asked for.
+    fn asked(&self, secs: f64) -> usize { self.asked.lock().iter().filter(|asked| **asked == secs).count() }
+
+    /// The lengths of the timers that have not been fired.
+    fn pending(&self) -> Vec<f64> { self.pending.lock().iter().map(|(secs, _)| *secs).collect() }
+
+    /// Fires every timer `which` picks by its length; the answer is how many.
+    fn fire(&self, which: impl Fn(f64) -> bool) -> usize {
+        let mut pending = self.pending.lock();
+        let (fire, keep): (Vec<_>, Vec<_>) = pending.drain(..).partition(|(secs, _)| which(*secs));
+        *pending = keep;
+        let count = fire.len();
+        for (_, sender) in fire {
+            sender.send(()).ok();
+        }
+        count
+    }
+}
+
+impl ProbeClock for TestClock {
+    fn now(&self) -> f64 { self.now }
+
+    fn random_up_to(&self, bound_s: f64) -> f64 {
+        if bound_s == PROBE_EVERY_S {
+            FIRST_HOUR_S
+        } else {
+            assert_eq!(bound_s, AFTER_HOLD_DELAY_S, "an unknown random delay");
+            AFTER_HOLD_S
+        }
+    }
+
+    fn sleep(&self, secs: f64) -> BoxFuture<'static, ()> {
+        let (sender, receiver) = oneshot::channel();
+        self.pending.lock().push((secs, sender));
+        self.asked.lock().push(secs);
+        Box::pin(async move {
+            receiver.await.ok();
+        })
+    }
+}
+
+/// Waits until `done` holds, while the probe runs on the executor. The real time is only a guard against a test that
+/// would wait for ever; no outcome depends on it.
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(
+            start.elapsed() < Duration::from_secs(120),
+            "the probe never got to: {what}"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// A platform over scripted nodes, with its probe's owner.
+struct Platform {
+    ctx: MmArc,
+    coin: EthCoin,
+    world: Arc<World>,
+    nodes: StubNodes,
+    work: Arc<CoinWork>,
+}
+
+impl Drop for Platform {
+    fn drop(&mut self) { self.work.abort_all(); }
+}
+
+impl Platform {
+    /// The platform ETH over the nodes `urls`, each with its script.
+    fn new(urls: &[&str], scripts: &[Script]) -> Platform {
+        let world = Arc::new(World::default());
+        for (url, script) in urls.iter().zip(scripts) {
+            world.scripts.lock().unwrap().insert(host_of(url), script.clone());
+        }
+        let handler_world = world.clone();
+        let nodes = stub_nodes_of_a_set("ETH", urls, 1_000., move |call| answer(&handler_world, call));
+        let (ctx, coin) = eth_coin_for_test_with_providers(
+            EthCoinType::Eth,
+            provider_from_transport(nodes.failover.clone()),
+            nodes.web3_instances(),
+            None,
+            mm2_net_config::SUPPORTED_NETIDS[0],
+            18,
+        );
+        Platform {
+            ctx,
+            coin,
+            world,
+            nodes,
+            work: CoinWork::new(),
+        }
+    }
+
+    /// Starts the probe on `clock`, as work of this platform.
+    fn start(&self, clock: &Arc<TestClock>) -> bool {
+        let owner = BackgroundOwner::of_work(self.ctx.weak(), self.work.clone());
+        self.coin.start_node_probe_with(clock.clone(), owner)
+    }
+
+    fn capabilities(&self) -> &NodeCapabilities { self.coin.node_capabilities().unwrap() }
+
+    fn index_of(&self, url: &str) -> usize {
+        let mut nodes = self.coin.web3_instances.iter();
+        nodes.find(|node| node.url == url).unwrap().place.index()
+    }
+
+    fn instance(&self, url: &str) -> &Web3Instance {
+        let mut nodes = self.coin.web3_instances.iter();
+        nodes.find(|node| node.url == url).unwrap()
+    }
+
+    fn view(&self, url: &str) -> EntryView { self.capabilities().view(self.index_of(url)).unwrap() }
+
+    fn able(&self, url: &str) -> bool { self.coin.node_is_able(self.instance(url)) }
+
+    /// Lets every node answer: the requests that wait are answered now, and the later ones at once.
+    fn release(&self) {
+        let waiting = {
+            let mut waiting = self.world.waiting.lock().unwrap();
+            for script in self.world.scripts.lock().unwrap().values_mut() {
+                script.waits = false;
+            }
+            std::mem::take(&mut *waiting)
+        };
+        for (call, sender) in waiting {
+            let reply = reply_to(&script_of(&self.world, &call.host), &call);
+            sender.send(reply).ok();
+        }
+    }
+
+    /// The node `url` is on hold.
+    fn hold(&self, url: &str) {
+        let place = &self.instance(url).place;
+        let now = common::now_float();
+        place
+            .set()
+            .book()
+            .failed(place.index(), now, now, NodeFailure::new(FailureReason::Unreachable));
+        assert!(place.health().is_some_and(|health| health.reason.is_some()), "no hold");
+    }
+
+    /// The node `url` refused log reads.
+    fn refuse_logs(&self, url: &str) {
+        self.coin
+            .logs_window
+            .refuse_node_for_test(&self.instance(url).scan_name());
+    }
+
+    /// `(method, params)` of every request the node `url` got.
+    fn asked(&self, url: &str) -> Vec<(String, Json)> {
+        let host = host_of(url);
+        let seen = self.world.seen.lock().unwrap();
+        seen.iter()
+            .filter(|(seen_host, _, _)| *seen_host == host)
+            .map(|(_, method, params)| (method.clone(), params.clone()))
+            .collect()
+    }
+
+    /// The methods of the probe that the node `url` got, without those of its check.
+    fn probe_methods(&self, url: &str) -> Vec<String> {
+        let mut methods: Vec<String> = self.asked(url).into_iter().map(|(method, _)| method).collect();
+        methods.retain(|method| method != "eth_chainId" && method != "web3_clientVersion");
+        methods
+    }
+
+    /// The blocks of every `eth_getLogs` the node `url` got, as `(from, to)`.
+    fn log_ranges(&self, url: &str) -> Vec<(u64, u64)> {
+        self.asked(url)
+            .into_iter()
+            .filter(|(method, _)| method == "eth_getLogs")
+            .map(|(_, params)| (block_of(&params[0]["fromBlock"]), block_of(&params[0]["toBlock"])))
+            .collect()
+    }
+}
+
+/// The hourly timer of every node of the platform has been asked for: the probe of each node has ended.
+fn wait_for_probes(clock: &TestClock, count: usize) {
+    wait_until("the end of the probes", || clock.asked(FIRST_HOUR_S) >= count);
+}
+
+fn works_everywhere() -> BTreeMap<String, CallState> {
+    FEE_METHODS
+        .iter()
+        .map(|method| ((*method).to_owned(), CallState::Works))
+        .collect()
+}
+
+// ---- T35.57 The probe ----
+
+/// T35.57: the start of the probe returns at once, before any node has answered; the probe then fills each entry.
+#[test]
+fn t35_57_the_probe_does_not_delay_the_activation_and_fills_each_entry() {
+    let platform = Platform::new(&[A, B, C], &[Script::default(), Script::default(), Script::default()]);
+    platform
+        .world
+        .scripts
+        .lock()
+        .unwrap()
+        .values_mut()
+        .for_each(|script| script.waits = true);
+    let clock = TestClock::new();
+    assert!(platform.start(&clock), "the platform starts a probe");
+    // Nothing has answered yet, and the start has returned.
+    for url in [A, B, C] {
+        assert_eq!(platform.view(url).last_probe, None);
+    }
+    // Every node now answers, also the requests that waited; the timers of the first round end. A request that waited
+    // is answered here, not cut by a bound of the transport: the check of a node runs on real time, and a check cut so
+    // would hold up the node's next round.
+    platform.release();
+    wait_until("the first requests", || clock.asked(NODE_CUTOFF_S) >= 3);
+    clock.fire(|secs| secs == NODE_CUTOFF_S || secs == PROBE_NODE_BOUND_S);
+    wait_for_probes(&clock, 3);
+    // The second round of probes, once the hourly timers fire, finds the nodes answering.
+    clock.fire(|secs| secs == FIRST_HOUR_S);
+    wait_until("the hourly timers", || clock.asked(PROBE_EVERY_S) >= 3);
+    for url in [A, B, C] {
+        let view = platform.view(url);
+        assert_eq!(view.lookback, Lookback::Reaches { depth: D }, "{url}");
+        assert_eq!(view.contract_call, CallState::Works, "{url}");
+        assert_eq!(view.fee_calls, works_everywhere(), "{url}");
+        assert_eq!(view.last_probe, Some(clock.now as u64), "{url}");
+        assert_eq!(platform.log_ranges(url).last(), Some(&(TIP - D, TIP - D)), "{url}");
+        assert!(platform.log_ranges(url).contains(&(TIP, TIP)), "{url}");
+    }
+    assert_eq!(platform.capabilities().depth(), Some(D));
+}
+
+/// T35.57: a held node is not probed; once its hold ends it is probed once, after the random delay.
+#[test]
+fn t35_57_a_held_node_is_probed_once_after_its_hold_ends() {
+    let platform = Platform::new(&[A, B, C], &[Script::default(), Script::default(), Script::default()]);
+    platform.hold(A);
+    let clock = TestClock::new();
+    assert!(platform.start(&clock));
+    wait_for_probes(&clock, 2);
+    let is_hold_timer = |secs: f64| ![NODE_CUTOFF_S, PROBE_NODE_BOUND_S, FIRST_HOUR_S, PROBE_EVERY_S].contains(&secs);
+    wait_until("the timer of the hold", || {
+        clock.pending().into_iter().any(is_hold_timer)
+    });
+    assert_eq!(platform.probe_methods(A), Vec::<String>::new(), "a held node is probed");
+    assert_eq!(platform.view(A).last_probe, None);
+    let hold_timer = clock.pending().into_iter().find(|secs| is_hold_timer(*secs)).unwrap();
+    let until = platform.instance(A).place.health().unwrap().hold_until.unwrap();
+    assert_eq!(
+        hold_timer,
+        (until - clock.now).max(0.) + AFTER_HOLD_S,
+        "the wait is the hold and the delay"
+    );
+
+    // The hold ends.
+    let place = &platform.instance(A).place;
+    place.set().book().lapse_for_test(place.index());
+    assert_eq!(clock.fire(is_hold_timer), 1);
+    wait_for_probes(&clock, 3);
+    let latest_reads = platform
+        .asked(A)
+        .into_iter()
+        .filter(|(method, params)| method == "eth_getBlockByNumber" && params[0] == json!("latest"))
+        .count();
+    assert_eq!(latest_reads, 1, "the node is probed once");
+    assert_eq!(platform.view(A).lookback, Lookback::Reaches { depth: D });
+}
+
+/// T35.57: a token of the platform starts no probe and sends nothing.
+#[test]
+fn t35_57_a_token_starts_no_probe() {
+    let platform = Platform::new(&[A, B], &[Script::default(), Script::default()]);
+    let (_ctx, token) = eth_coin_for_test_with_providers(
+        EthCoinType::Erc20 {
+            platform: "ETH".to_owned(),
+            token_addr: Address::from_low_u64_be(7),
+        },
+        provider_from_transport(platform.nodes.failover.clone()),
+        platform.coin.web3_instances.clone(),
+        None,
+        mm2_net_config::SUPPORTED_NETIDS[0],
+        18,
+    );
+    let clock = TestClock::new();
+    let owner = BackgroundOwner::of_work(platform.ctx.weak(), platform.work.clone());
+    assert!(!token.start_node_probe_with(clock.clone(), owner));
+    assert!(clock.asked.lock().is_empty(), "the token started a probe");
+    assert!(platform.nodes.sender.calls().is_empty(), "the token sent a request");
+}
+
+/// T35.57: the probe of one node takes at most 60 s and each of its requests at most 10 s, also when the node never
+/// answers.
+#[test]
+fn t35_57_the_probe_of_a_node_stays_within_its_bounds() {
+    let hanging = Script {
+        hangs: true,
+        ..Script::default()
+    };
+    // Each request ends at its own bound.
+    let platform = Platform::new(&[A], &[hanging.clone()]);
+    let clock = TestClock::new();
+    assert!(platform.start(&clock));
+    wait_until("the bound of the node", || clock.asked(PROBE_NODE_BOUND_S) == 1);
+    let mut cut = 0;
+    while clock.asked(FIRST_HOUR_S) == 0 {
+        wait_until("a request or the end", || {
+            clock.pending().contains(&NODE_CUTOFF_S) || clock.asked(FIRST_HOUR_S) == 1
+        });
+        cut += clock.fire(|secs| secs == NODE_CUTOFF_S);
+    }
+    // The newest block, the contract call and the two fee methods; no log read without a tip.
+    assert_eq!(cut, 4, "every request has the bound of 10 s");
+    assert!(platform.log_ranges(A).is_empty());
+    assert!(platform.view(A).last_probe.is_some());
+    for bound in platform.nodes.sender.bounds() {
+        assert!(bound <= NODE_CUTOFF_S, "a request was sent with the bound {bound}");
+    }
+
+    // The whole probe ends at its bound.
+    let platform = Platform::new(&[A], &[hanging]);
+    let clock = TestClock::new();
+    assert!(platform.start(&clock));
+    wait_until("the first request", || clock.asked(NODE_CUTOFF_S) == 1);
+    assert_eq!(clock.fire(|secs| secs == PROBE_NODE_BOUND_S), 1);
+    wait_for_probes(&clock, 1);
+    let asked = platform.nodes.sender.calls().len();
+    assert!(platform.view(A).last_probe.is_some());
+    assert_eq!(clock.asked(NODE_CUTOFF_S), 1, "the probe went on after its bound");
+    assert_eq!(platform.nodes.sender.calls().len(), asked);
+}
+
+// ---- T35.58 Depth ----
+
+/// T35.58: with 12 s blocks, D is 1,312 blocks for the lock time of 7,800 s, and 5,212 blocks for the longest default
+/// lock time of 31,200 s the probe uses.
+#[test]
+fn t35_58_the_swap_depth_of_12_s_blocks_is_1312_for_7800_s_and_5212_for_the_default_lock() {
+    assert_eq!(swap_depth(12., 7_800), Some(1_312));
+    assert_eq!(DEFAULT_SWAP_LOCK_S, 31_200);
+    assert_eq!(swap_depth(12., DEFAULT_SWAP_LOCK_S), Some(5_212));
+    assert_eq!(swap_depth(12., DEFAULT_SWAP_LOCK_S), Some(D));
+    assert_eq!(swap_depth(0., 7_800), None);
+    assert_eq!(swap_depth(f64::NAN, 7_800), None);
+    // Rounded up: 15,600 / 13 = 1,200; 15,600 / 7 = 2,228.57...
+    assert_eq!(swap_depth(13., 7_800), Some(1_212));
+    assert_eq!(swap_depth(7., 7_800), Some(2_241));
+}
+
+/// T35.58: a node that answers the deep log request reaches D; one that fails it with "missing trie node" is short at
+/// D and not able.
+#[test]
+fn t35_58_the_deep_log_request_finds_the_lookback() {
+    let pruned = Script {
+        deep_logs_error: Some("missing trie node 0x1234 (path )"),
+        ..Script::default()
+    };
+    let platform = Platform::new(&[A, B], &[Script::default(), pruned]);
+    let clock = TestClock::new();
+    assert!(platform.start(&clock));
+    wait_for_probes(&clock, 2);
+    assert_eq!(platform.capabilities().depth(), Some(D));
+    assert_eq!(platform.view(A).lookback, Lookback::Reaches { depth: D });
+    assert!(platform.able(A));
+    assert_eq!(platform.view(B).lookback, Lookback::Short { depth: D });
+    assert!(!platform.able(B), "a node short at D is able");
+}
+
+/// T35.58: when the block time cannot be read there is no deep request, and the lookback stays unknown.
+#[test]
+fn t35_58_no_deep_request_without_a_block_time() {
+    let no_old_block = Script {
+        serves_old_block: false,
+        ..Script::default()
+    };
+    let platform = Platform::new(&[A], &[no_old_block]);
+    let clock = TestClock::new();
+    assert!(platform.start(&clock));
+    wait_for_probes(&clock, 1);
+    assert_eq!(platform.capabilities().depth(), None);
+    assert_eq!(
+        platform.log_ranges(A),
+        vec![(TIP, TIP)],
+        "a deep request without a block time"
+    );
+    assert_eq!(platform.view(A).lookback, Lookback::Unknown);
+    assert!(platform.able(A));
+    // The rest of the probe ran.
+    assert_eq!(platform.view(A).contract_call, CallState::Works);
+    assert_eq!(platform.view(A).fee_calls, works_everywhere());
+}
+
+/// The record of the nodes a, b and c, outside any coin.
+fn record_of_three() -> NodeCapabilities { NodeCapabilities::new(vec!["a".to_owned(), "b".to_owned(), "c".to_owned()]) }
+
+/// T35.58: *D* is the swap depth of the median of the block times the nodes have measured; with an even number of
+/// them, of the smaller middle value. A node's next measurement replaces its own and moves *D* by the same rule.
+#[test]
+fn t35_58_the_swap_depth_is_that_of_the_median_block_time() {
+    // 12 s, 12 s and then 1 s: the median is 12 s, whichever node measured last.
+    let caps = record_of_three();
+    assert!(caps.measured_block_time(0, 12.));
+    assert!(caps.measured_block_time(1, 12.));
+    assert!(caps.measured_block_time(2, 1.));
+    assert_eq!(caps.depth(), Some(D));
+    // The next probe of a measures 1 s: the median of 1 s, 12 s and 1 s is 1 s, 2 * 31,200 / 1 + 12.
+    assert!(caps.measured_block_time(0, 1.));
+    assert_eq!(caps.depth(), Some(62_412));
+    // A probe that cannot read a block time keeps the node's last one, and D with it.
+    assert!(!caps.measured_block_time(1, 0.));
+    assert!(!caps.measured_block_time(1, f64::NAN));
+    assert_eq!(caps.depth(), Some(62_412));
+
+    // Two nodes of 12 s and 3 s: the smaller middle value, 3 s, decides, 2 * 31,200 / 3 + 12; in either order.
+    for (first, second) in [(12., 3.), (3., 12.)] {
+        let caps = record_of_three();
+        assert!(caps.measured_block_time(0, first));
+        assert!(caps.measured_block_time(1, second));
+        assert_eq!(caps.depth(), Some(20_812), "{first} s, then {second} s");
+    }
+}
+
+/// T35.58: the probe of each node measures that node's block time, and D follows their median.
+#[test]
+fn t35_58_the_probes_give_the_depth_of_the_median_block_time() {
+    let block_time = |block_time_s| Script {
+        block_time_s,
+        ..Script::default()
+    };
+    let platform = Platform::new(&[A, B, C], &[block_time(12), block_time(12), block_time(1)]);
+    let clock = TestClock::new();
+    assert!(platform.start(&clock));
+    wait_for_probes(&clock, 3);
+    assert_eq!(platform.capabilities().depth(), Some(D));
+
+    let platform = Platform::new(&[A, B], &[block_time(12), block_time(3)]);
+    let clock = TestClock::new();
+    assert!(platform.start(&clock));
+    wait_for_probes(&clock, 2);
+    assert_eq!(platform.capabilities().depth(), Some(20_812));
+}
+
+// ---- T35.59 Learning ----
+
+/// The JSON body of a request `method` with `params`.
+fn body_of(method: &str, params: Json) -> Vec<u8> {
+    json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params })
+        .to_string()
+        .into_bytes()
+}
+
+/// T35.59: a log read is counted from the answering node's own tip. A higher tip another node reports moves neither
+/// "reaches" nor a short, and a read on a node that has reported no tip changes nothing.
+#[test]
+fn t35_59_a_log_read_counts_from_the_answering_nodes_own_tip() {
+    let caps = record_of_three();
+    let (a, b, c) = (0, 1, 2);
+    // a reports the tip 10,000; b reports 20,000, from a read of the newest block.
+    caps.learn(
+        a,
+        "eth_blockNumber",
+        &body_of("eth_blockNumber", json!([])),
+        AnswerSeen::Result("\"0x2710\""),
+    );
+    caps.learn(
+        b,
+        "eth_getBlockByNumber",
+        &body_of("eth_getBlockByNumber", json!(["latest", false])),
+        AnswerSeen::Result(&json!({ "number": "0x4e20" }).to_string()),
+    );
+    assert_eq!(
+        (caps.tip_of(a), caps.tip_of(b), caps.tip_of(c)),
+        (Some(10_000), Some(20_000), None)
+    );
+
+    let logs_from = |from: u64| body_of("eth_getLogs", json!([{ "fromBlock": at(from), "toBlock": "latest" }]));
+    // An answered log read on a from block 9,000: 1,000 below a's tip, not 11,000 below b's.
+    caps.learn(a, "eth_getLogs", &logs_from(9_000), AnswerSeen::Result("[]"));
+    assert_eq!(caps.lookback(a), Lookback::Reaches { depth: 1_000 });
+    // A lookback failure on a from block 9,000: short at 1,000.
+    caps.learn(
+        a,
+        "eth_getLogs",
+        &logs_from(9_000),
+        AnswerSeen::Error("missing trie node 0x1234 (path )"),
+    );
+    assert_eq!(caps.lookback(a), Lookback::Short { depth: 1_000 });
+    // c has reported no tip: neither an answer nor a lookback failure teaches anything.
+    caps.learn(c, "eth_getLogs", &logs_from(9_000), AnswerSeen::Result("[]"));
+    caps.learn(
+        c,
+        "eth_getLogs",
+        &logs_from(9_000),
+        AnswerSeen::Error("missing trie node 0x1234 (path )"),
+    );
+    assert_eq!(caps.lookback(c), Lookback::Unknown);
+}
+
+/// Sends `method` with `params` through `provider`, as a swap read would.
+fn read(provider: &KdfProvider, method: &'static str, params: Json) -> Result<Json, String> {
+    let provider = provider.clone();
+    common::block_on(async move {
+        provider
+            .client()
+            .request::<_, Json>(method, params)
+            .await
+            .map_err(|e| e.to_string())
+    })
+}
+
+fn at(block: u64) -> Json { json!(format!("{:#x}", block)) }
+
+/// T35.59: answers of the coin's own log reads move the lookback, and an answered `eth_call` of the swap contract
+/// sets "works"; a state read at a past block, answered or failed with "missing trie node", and a failed swap
+/// `eth_call` change nothing. A node asked on its own and the failover path both teach the record.
+#[test]
+fn t35_59_every_answer_teaches_the_record() {
+    let platform = Platform::new(&[A, B], &[Script::default(), Script::default()]);
+    let caps = platform.capabilities();
+    caps.add_swap_contracts([platform.coin.swap_contract_address]);
+    let contract = format!("{:#x}", platform.coin.swap_contract_address);
+    let a = platform.instance(A).web3.clone();
+
+    // The tip, from a read of the newest block.
+    read(&a, "eth_blockNumber", json!([])).unwrap();
+    assert_eq!(caps.tip_of(platform.index_of(A)), Some(TIP));
+    assert_eq!(
+        platform.view(A).lookback,
+        Lookback::Unknown,
+        "a read at the tip moves the lookback"
+    );
+
+    // An answered log read at d = 1,000 raises "reaches" to 1,000.
+    let filter = |from: u64| json!([{ "fromBlock": at(from), "toBlock": at(TIP), "address": contract }]);
+    read(&a, "eth_getLogs", filter(TIP - 1_000)).unwrap();
+    assert_eq!(platform.view(A).lookback, Lookback::Reaches { depth: 1_000 });
+    // A shallower answer does not lower it.
+    read(&a, "eth_getLogs", filter(TIP - 10)).unwrap();
+    assert_eq!(platform.view(A).lookback, Lookback::Reaches { depth: 1_000 });
+
+    // A failure with a lookback phrase sets "short", the lowest one stays, and an answer at or below it ends it.
+    platform
+        .world
+        .scripts
+        .lock()
+        .unwrap()
+        .get_mut("a.example")
+        .unwrap()
+        .deep_logs_error = Some("missing trie node");
+    read(&a, "eth_getLogs", filter(TIP - 3_000)).unwrap_err();
+    assert_eq!(platform.view(A).lookback, Lookback::Short { depth: 3_000 });
+    read(&a, "eth_getLogs", filter(TIP - 2_000)).unwrap_err();
+    read(&a, "eth_getLogs", filter(TIP - 2_500)).unwrap_err();
+    assert_eq!(platform.view(A).lookback, Lookback::Short { depth: 2_000 });
+    platform
+        .world
+        .scripts
+        .lock()
+        .unwrap()
+        .get_mut("a.example")
+        .unwrap()
+        .deep_logs_error = None;
+    read(&a, "eth_getLogs", filter(TIP - 2_000)).unwrap();
+    assert_eq!(platform.view(A).lookback, Lookback::Reaches { depth: 2_000 });
+
+    // A state read at a past block teaches nothing about the lookback (a node may keep only recent state and still
+    // serve the logs a swap reads). An answered one does not raise "reaches", on a node asked on its own nor on the
+    // failover path.
+    let other = format!("{:#x}", Address::from_low_u64_be(9));
+    let before = [platform.view(A).lookback, platform.view(B).lookback];
+    read(
+        &platform.coin.web3,
+        "eth_getBalance",
+        json!([contract, at(TIP - 2_200)]),
+    )
+    .unwrap();
+    read(&a, "eth_getBalance", json!([contract, at(TIP - 2_300)])).unwrap();
+    read(&a, "eth_getTransactionCount", json!([contract, at(TIP - 2_400)])).unwrap();
+    read(&a, "eth_getCode", json!([contract, at(TIP - 2_500)])).unwrap();
+    read(&a, "eth_call", json!([{ "to": other, "data": "0x" }, at(TIP - 2_600)])).unwrap();
+    assert_eq!(
+        [platform.view(A).lookback, platform.view(B).lookback],
+        before,
+        "an answered state read moved the lookback"
+    );
+    // One that fails with "missing trie node" at or below D does not set "short": the node stays able.
+    caps.set_depth(D);
+    for url in [A, B] {
+        platform
+            .world
+            .scripts
+            .lock()
+            .unwrap()
+            .get_mut(&host_of(url))
+            .unwrap()
+            .past_state_error = Some("missing trie node 0x5ab1 (path )");
+    }
+    let node_b = platform.instance(B).web3.clone();
+    for node in [&a, &node_b, &platform.coin.web3] {
+        read(node, "eth_getBalance", json!([contract, at(TIP - 1_000)])).unwrap_err();
+        read(node, "eth_getTransactionCount", json!([contract, at(TIP - 1_000)])).unwrap_err();
+        read(node, "eth_getCode", json!([contract, at(TIP - 1_000)])).unwrap_err();
+        read(
+            node,
+            "eth_call",
+            json!([{ "to": other, "data": "0x" }, at(TIP - 1_000)]),
+        )
+        .unwrap_err();
+    }
+    assert_eq!(
+        [platform.view(A).lookback, platform.view(B).lookback],
+        before,
+        "a failed state read moved the lookback"
+    );
+    assert!(
+        platform.able(A) && platform.able(B),
+        "a failed state read made a node not able"
+    );
+    for url in [A, B] {
+        platform
+            .world
+            .scripts
+            .lock()
+            .unwrap()
+            .get_mut(&host_of(url))
+            .unwrap()
+            .past_state_error = None;
+    }
+
+    // An answered `eth_call` of the swap contract sets "works"; a call of another contract does not.
+    let b = platform.instance(B).web3.clone();
+    read(
+        &b,
+        "eth_call",
+        json!([{ "to": format!("{:#x}", Address::from_low_u64_be(9)), "data": "0x" }, "latest"]),
+    )
+    .unwrap();
+    assert_eq!(platform.view(B).contract_call, CallState::Unknown);
+    read(&b, "eth_call", json!([{ "to": contract, "data": "0x" }, "latest"])).unwrap();
+    assert_eq!(platform.view(B).contract_call, CallState::Works);
+    // A failed swap `eth_call` changes nothing: neither "failed" nor the lookback.
+    platform
+        .world
+        .scripts
+        .lock()
+        .unwrap()
+        .get_mut("a.example")
+        .unwrap()
+        .call_reverts = true;
+    let before = platform.view(A);
+    read(
+        &a,
+        "eth_call",
+        json!([{ "to": contract, "data": "0x" }, at(TIP - 4_000)]),
+    )
+    .unwrap_err();
+    assert_eq!(platform.view(A), before);
+    assert_eq!(platform.view(A).contract_call, CallState::Unknown);
+}
+
+// ---- T35.60 Able ----
+
+/// T35.60: serving and unknown, and serving and reaching D, are able; refused is not; short at D or below is not;
+/// short above D is. A hold changes none of it.
+#[test]
+fn t35_60_which_nodes_are_able() {
+    let platform = Platform::new(&[A, B, C], &[Script::default(), Script::default(), Script::default()]);
+    let caps = platform.capabilities();
+    caps.set_depth(D);
+    let (a, b) = (platform.index_of(A), platform.index_of(B));
+
+    assert_eq!(platform.view(A).lookback, Lookback::Unknown);
+    assert!(platform.able(A), "serving and unknown is not able");
+    caps.answered_at(b, D);
+    assert!(platform.able(B), "serving and reaching D is not able");
+    platform.refuse_logs(C);
+    assert!(!platform.able(C), "a refused node is able");
+
+    caps.short_at(a, D);
+    assert!(!platform.able(A), "a node short at D is able");
+    caps.short_at(b, D - 1);
+    assert!(!platform.able(B), "a node short below D is able");
+    assert_eq!(platform.coin.able_hosts(), 0);
+
+    // Short above D: able.
+    let other = Platform::new(&[A, B], &[Script::default(), Script::default()]);
+    other.capabilities().set_depth(D);
+    other.capabilities().short_at(other.index_of(A), D + 1);
+    assert!(other.able(A), "a node short above D is not able");
+
+    // A hold changes nothing.
+    other.hold(A);
+    assert!(other.able(A), "a held node is not able");
+    other.hold(B);
+    assert!(other.able(B), "a held unknown node is not able");
+    assert_eq!(other.coin.able_hosts(), 2);
+    platform.hold(A);
+    assert!(!platform.able(A), "a hold made a short node able");
+}
+
+// ---- T35.61 Log lines ----
+
+/// T35.61: a node short at D writes one WARN line, then one INFO line when it reaches D again; a probe that finds a
+/// failed fee call writes one INFO line.
+#[test]
+fn t35_61_the_log_lines_of_a_short_node_and_a_failed_fee_call() {
+    let captured = install_log_capture();
+    let platform = Platform::new(&[A, B], &[Script::default(), Script::default()]);
+    let caps = platform.capabilities();
+    let a = platform.index_of(A);
+    let name = platform.instance(A).scan_name();
+    let lines_of = |level: &str, text: &str| {
+        captured_log_lines_of_this_thread()
+            .into_iter()
+            .filter(|line| line.starts_with(level) && line.contains(&name) && line.contains(text))
+            .count()
+    };
+
+    caps.set_depth(D);
+    caps.short_at(a, 1_000);
+    caps.short_at(a, 900);
+    caps.short_at(a, 800);
+    caps.answered_at(a, D);
+    caps.short_at(a, 700);
+    caps.probe_fee_call(a, "eth_feeHistory", false);
+    caps.probe_fee_call(a, "eth_feeHistory", false);
+    caps.probe_fee_call(a, "eth_gasPrice", true);
+    if !captured {
+        return;
+    }
+    let warn = lines_of("WARN", "blocks below the tip, within the swap depth of 5212 blocks");
+    assert_eq!(warn, 1, "one WARN line per node and session");
+    assert_eq!(
+        lines_of("WARN", "cannot read 1000 blocks below the tip"),
+        1,
+        "the line names the depth"
+    );
+    assert_eq!(lines_of("INFO", "answers 5212 blocks below the tip again"), 1);
+    assert_eq!(lines_of("INFO", "failed the probe's eth_feeHistory"), 1);
+    assert_eq!(lines_of("INFO", "failed the probe's eth_gasPrice"), 0);
+}
+
+// ---- T64.9 node_status ----
+
+/// A node URL that carries a key in its path and its query.
+const KEYED_A: &str = "https://a.example/v3/SECRETPATHKEY?apikey=SECRETQUERYKEY";
+const KEYED_B: &str = "https://b.example:8545/rpc/SECRETPATHKEY";
+const KEYED_C: &str = "http://c.example:8545/?key=SECRETQUERYKEY";
+
+/// T64.9: three nodes in different states are listed in the configured order with every field; a token answers its
+/// platform's record; no answer holds a key, a path, a query or a node's own error text.
+#[test]
+fn t64_9_node_status_lists_the_nodes_of_an_evm_platform() {
+    let mut platform = Platform::new(&[KEYED_A, KEYED_B, KEYED_C], &[
+        Script::default(),
+        Script::default(),
+        Script::default(),
+    ]);
+    // The coin keeps its nodes in another order than the configured one.
+    Arc::get_mut(&mut platform.coin.0)
+        .expect("the coin is not shared yet")
+        .web3_instances
+        .reverse();
+    let caps = platform.capabilities();
+    caps.set_depth(D);
+    // a: on hold, unknown. b: refused logs, short. c: reaching D, probed.
+    platform.hold(KEYED_A);
+    platform.refuse_logs(KEYED_B);
+    caps.short_at(platform.index_of(KEYED_B), 400);
+    let c = platform.index_of(KEYED_C);
+    caps.answered_at(c, D);
+    caps.probe_contract_call(c, true);
+    caps.probe_fee_call(c, "eth_gasPrice", true);
+    caps.probe_fee_call(c, "eth_feeHistory", false);
+    caps.probe_ended(c, 1_700_000_123);
+
+    let status = serde_json::to_value(platform.coin.node_status()).unwrap();
+    let text = status.to_string();
+    for leak in ["SECRET", "apikey", "/v3", "/rpc", "key=", "method not found"] {
+        assert!(!text.contains(leak), "the answer holds `{leak}`: {text}");
+    }
+    let hold = platform.instance(KEYED_A).place.health().unwrap();
+    let until = hold.hold_until.unwrap().ceil() as u64;
+    let refused_at = platform
+        .coin
+        .logs_window
+        .logs_state(&platform.instance(KEYED_B).scan_name())
+        .refused_at
+        .unwrap();
+    let unknown_fees = json!({ "eth_feeHistory": "unknown", "eth_gasPrice": "unknown" });
+    assert_eq!(
+        status,
+        json!({
+            "family": "evm",
+            "coin": "ETH",
+            "platform": "ETH",
+            "swap_depth_blocks": D,
+            "able_hosts": 2,
+            "nodes": [
+                {
+                    "name": "https://a.example",
+                    "position": 1,
+                    "hold": { "reason": FailureReason::Unreachable.name(), "until": until },
+                    "logs": "serving",
+                    "logs_refused_at": null,
+                    "window": null,
+                    "lookback": { "state": "unknown" },
+                    "contract_call": "unknown",
+                    "fee_calls": unknown_fees,
+                    "last_probe": null,
+                    "able": true,
+                },
+                {
+                    "name": "https://b.example:8545",
+                    "position": 2,
+                    "hold": null,
+                    "logs": "refused",
+                    "logs_refused_at": refused_at,
+                    "window": null,
+                    "lookback": { "state": "short", "depth": 400 },
+                    "contract_call": "unknown",
+                    "fee_calls": unknown_fees,
+                    "last_probe": null,
+                    "able": false,
+                },
+                {
+                    "name": "http://c.example:8545",
+                    "position": 3,
+                    "hold": null,
+                    "logs": "serving",
+                    "logs_refused_at": null,
+                    "window": null,
+                    "lookback": { "state": "reaches", "depth": D },
+                    "contract_call": "works",
+                    "fee_calls": { "eth_feeHistory": "failed", "eth_gasPrice": "works" },
+                    "last_probe": 1_700_000_123u64,
+                    "able": true,
+                },
+            ],
+        })
+    );
+
+    // A token answers its platform's record, under its own ticker.
+    let (_ctx, mut token) = eth_coin_for_test_with_providers(
+        EthCoinType::Erc20 {
+            platform: "ETH".to_owned(),
+            token_addr: Address::from_low_u64_be(7),
+        },
+        provider_from_transport(platform.nodes.failover.clone()),
+        platform.coin.web3_instances.clone(),
+        None,
+        mm2_net_config::SUPPORTED_NETIDS[0],
+        18,
+    );
+    Arc::get_mut(&mut token.0).unwrap().logs_window = platform.coin.logs_window.clone();
+    let token_status = serde_json::to_value(token.node_status()).unwrap();
+    assert_eq!(token_status["coin"], json!("JST"));
+    assert_eq!(token_status["platform"], json!("ETH"));
+    assert_eq!(token_status["nodes"], status["nodes"]);
+    assert_eq!(token_status["able_hosts"], status["able_hosts"]);
+    assert_eq!(token_status["swap_depth_blocks"], status["swap_depth_blocks"]);
+}
+
+fn status_call(ctx: &MmArc, coin: &str) -> Result<Json, NodeStatusError> {
+    let request: NodeStatusRequest = serde_json::from_value(json!({ "coin": coin })).unwrap();
+    common::block_on(node_status_rpc(ctx.clone(), request))
+        .map(|status| serde_json::to_value(status).unwrap())
+        .map_err(|e| e.into_inner())
+}
+
+/// T64.9: the request answers an active EVM coin, `FamilyNotSupported` with the ticker for a UTXO coin, and
+/// `NoSuchCoin` for a ticker that is not active.
+#[test]
+fn t64_9_node_status_answers_and_its_errors() {
+    let ctx = mm2_core::mm_ctx::MmCtxBuilder::default().into_mm_arc();
+    let coins_ctx = CoinsContext::from_ctx(&ctx).unwrap();
+    let platform = Platform::new(&[A], &[Script::default()]);
+    common::block_on(coins_ctx.add_coin(platform.coin.clone().into())).unwrap();
+    common::block_on(coins_ctx.add_coin(crate::utxo::utxo_tests::software_coin_for_test("NATIVE").into())).unwrap();
+
+    let answer = status_call(&ctx, "ETH").unwrap();
+    assert_eq!(answer["family"], json!("evm"));
+    assert_eq!(answer["nodes"][0]["name"], json!("http://a.example:8545"));
+    assert!(platform.nodes.sender.calls().is_empty(), "node_status sent a request");
+
+    let error = status_call(&ctx, "NATIVE").unwrap_err();
+    assert!(
+        matches!(&error, NodeStatusError::FamilyNotSupported(ticker) if ticker == "NATIVE"),
+        "{error}"
+    );
+    assert_eq!(error.status_code(), StatusCode::BAD_REQUEST);
+    let body = serde_json::to_value(&error).unwrap();
+    assert_eq!(
+        body,
+        json!({ "error_type": "FamilyNotSupported", "error_data": "NATIVE" })
+    );
+
+    let error = status_call(&ctx, "NOTACTIVE").unwrap_err();
+    assert!(matches!(error, NodeStatusError::NoSuchCoin(_)), "{error}");
+    assert_eq!(error.status_code(), StatusCode::NOT_FOUND);
+}

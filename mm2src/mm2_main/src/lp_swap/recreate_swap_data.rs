@@ -662,6 +662,9 @@ mod tests {
             ..Default::default()
         });
         mock_secrets();
+        // The read of the maker payment before the claim is sent again: unspent.
+        TestCoin::search_for_swap_tx_spend_my
+            .mock_safe(|_, _, _, _, _, _, _, _| MockResult::Return(Box::pin(futures::future::ready(Ok(None)))));
         let recovered = block_on(swap.recover_funds()).unwrap();
         assert_eq!(recovered.action, RecoveredSwapAction::SpentOtherPayment);
         assert_eq!(recovered.transaction, tx(1001));

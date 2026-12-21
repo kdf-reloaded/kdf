@@ -830,6 +830,17 @@ pub(crate) async fn build_eth_coin(
     // Both keys were judged when the node started (CRD ch.64 R64.5).
     let settings = NodeHoldSettings::from_conf(&ctx.conf).map_to_mm(|e| EthCoinBuildError::Internal(e.to_string()))?;
     let set = NodeSet::new(&nodes, settings);
+    // An answered `eth_call` of one of these contracts shows that a node can serve the swap's state reads (CRD ch.35,
+    // status note of 2026-12-19 after T35.56, item 4).
+    let v2_contracts = swap_v2_contracts
+        .iter()
+        .flat_map(|v2| [v2.maker_swap_v2_contract, v2.taker_swap_v2_contract]);
+    set.capabilities().add_swap_contracts(
+        std::iter::once(swap_contract_address)
+            .chain(fallback_swap_contract)
+            .chain(v2_contracts)
+            .chain(nft_swap_v2_contract),
+    );
     let event_handlers = rpc_event_handlers_for_eth_transport(ctx, ticker.to_string());
     let web3_instances = probe_eth_nodes(&set, &nodes, event_handlers.clone(), params.enable_wait).await?;
     // Every configured node counts, whichever of them answer now (CRD ch.51 R100, status note of 2026-12-16).

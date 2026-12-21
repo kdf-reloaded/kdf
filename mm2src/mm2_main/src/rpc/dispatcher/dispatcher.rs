@@ -57,6 +57,7 @@ use coins::rpc_command::init_get_new_address::{init_get_new_address, init_get_ne
                                                init_get_new_address_status, init_get_new_address_user_action};
 use coins::rpc_command::init_scan_for_new_addresses::{init_scan_for_new_addresses, init_scan_for_new_addresses_status};
 use coins::rpc_command::init_withdraw::{init_withdraw, withdraw_cancel, withdraw_status, withdraw_user_action};
+use coins::rpc_command::node_status::node_status_rpc;
 use coins::rpc_command::swap_gas_fee_policy::{get_swap_gas_fee_policy, set_swap_gas_fee_policy};
 use coins::rpc_command::token_allowance::{approve_token, get_token_allowance};
 use coins::siacoin::SiaCoin;
@@ -333,6 +334,7 @@ async fn dispatcher_v2(request: MmRpcRequest, ctx: MmArc) -> DispatcherResult<Re
         "metrics" => handle_mmrpc(ctx, request, metrics_core).await,
         "min_trading_vol" => handle_mmrpc(ctx, request, min_trading_vol_v2).await,
         "my_tx_history" => handle_mmrpc(ctx, request, my_tx_history_v2_rpc).await,
+        "node_status" => handle_mmrpc(ctx, request, node_status_rpc).await,
         "order_status" => handle_mmrpc(ctx, request, order_status_core).await,
         "orderbook" => handle_mmrpc(ctx, request, orderbook_rpc_v2).await,
         "orderbook_depth" => handle_mmrpc(ctx, request, orderbook_depth_core).await,

@@ -2260,7 +2260,9 @@ mod reactivation {
         // record, not on the node's list.
         assert_eq!(ctx.abort_handlers.lock().unwrap().len(), collectors);
         let work = block_on(coins_ctx(&ctx).coin_work(PLATFORM)).expect("the platform is registered");
-        assert_eq!(work.len(), 1);
+        // The collector and the probe of what each node can do for a swap (CRD ch.35, status note of 2026-12-19 after
+        // T35.56, item 3), which is work of the instance as well.
+        assert_eq!(work.len(), 2);
 
         // Removing the platform ends the collector.
         block_on(coins::disable_platform_with_dependents(&ctx, PLATFORM)).unwrap();

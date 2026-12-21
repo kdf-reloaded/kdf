@@ -653,6 +653,48 @@ pub(super) fn refused_as_input_spent(text: &str) -> bool {
     INPUT_SPENT_OR_IN_CONFLICT.iter().any(|phrase| lowered.contains(phrase))
 }
 
+/// The answer of the read of the node's own payment, `payment` on `ticker`, that the recovery makes before it sends
+/// the claim again after its look found the claimed payment unspent ([`ClaimRecheck::SendAgain`]; follow-up to plan
+/// `legacy-claim-finality-and-fee-raise`, part 2). `read` is the spend search of the own payment within its bound.
+/// The claim goes on when the own payment is unspent or spent by the counterparty. A refund of the own payment, with
+/// its transaction or without, stops it: a node that has its own payment back does not also take the counterparty's.
+/// A read without an answer stops it as well. Nothing is built before this answer.
+pub(super) fn own_payment_allows_claim<E: Display>(
+    ticker: &str,
+    payment: &str,
+    read: Result<Result<Option<FoundSwapTxSpend>, String>, E>,
+) -> Result<(), String> {
+    match read {
+        Ok(Ok(None | Some(FoundSwapTxSpend::Spent(_)))) => Ok(()),
+        Ok(Ok(Some(FoundSwapTxSpend::Refunded(refund)))) => ERR!(
+            "The {} on {} is refunded in {:02x}, so no claim is sent; nothing was built",
+            payment,
+            ticker,
+            refund.tx_hash()
+        ),
+        Ok(Ok(Some(FoundSwapTxSpend::RefundedWithoutTx))) => ERR!(
+            "The {} on {} is refunded (the swap contract shows it; no node returned the refund's transaction), so no \
+             claim is sent; nothing was built",
+            payment,
+            ticker
+        ),
+        Ok(Err(e)) => ERR!(
+            "The state of the {} on {} could not be determined ({}), so no claim is sent; nothing was built, call \
+             again later or on another server",
+            payment,
+            ticker,
+            e
+        ),
+        Err(timeout) => ERR!(
+            "The state of the {} on {} could not be determined (the read did not finish: {}), so no claim is sent; \
+             nothing was built, call again later or on another server",
+            payment,
+            ticker,
+            timeout
+        ),
+    }
+}
+
 /// How the broadcast of the recorded claim's bytes by the recovery ended ([`broadcast_recorded_claim`]).
 pub(super) enum RecordedClaimSent {
     /// A node took the bytes, or answered that it holds them already.
