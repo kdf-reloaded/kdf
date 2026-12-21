@@ -678,6 +678,12 @@ coin layer (§60.5 R60.5.6 rows 3–5 and 8, findings F1 and F2).
 > of a coin that forces it, under the same lifetime. Within the lifetime a check
 > therefore makes no node request for such a coin either.
 
+> **Note (2026-12-21, clean side).** For a UTXO coin whose fee is read from the network, R60.6.9 adds a limit of
+> a multiple of the current claim fee. Item 5's last sentence no longer holds for such a coin: the node follows its
+> open maker orders with that limit. With R60.6.9, `pre_trade_spend_check` (item 7) also changes what peers see:
+> `false` turns that limit off too, so the published minimum and the hiding of an order follow the reference again.
+> R60.6.9 item 9 places that change under the default-side rule.
+
 > **As-built note (2026-10-25, clean-side record).** R60.6.4 and R60.6.7
 > are implemented in PR #73, together with T60.5 and T60.6. The UTXO
 > legacy and version-two spends and refunds, the ZHTLC transparent spend
@@ -774,6 +780,70 @@ because it would cost gossip.
 > default. A Sia leg is excluded by its coin type; no unit test covers it,
 > because the test coins cannot be Sia coins.
 
+> **Note (2026-12-21, clean side).** Where R60.6.9 applies, a maker order also publishes the effective minimum of
+> R60.6.9 item 3, which follows later fee moves (item 1's "does not follow" no longer holds for the published value).
+> An operator-set minimum volume stays stored unchanged (item 2), but the published one can be higher. The record of
+> item 5 then carries the effective minimum.
+
+**R60.6.9** *Minimum swap size for the claim fee (Reloaded-original; the maintainer's decisions of 2026-12-21;
+plan `swap-minimum-for-claim-fee`).* A raise of a pending claim's fee on a UTXO coin stops at 10 % of the claimed value
+(chapter 51, status note of 2026-12-21 at the end of §51.6M). A swap too small for its claim fee can therefore end
+with a claim no node takes. This rule keeps such swaps from starting.
+
+1. *Setting.* `min_volume_claim_fee_multiple`, a whole number of 0 or more.
+   - In `MM2.json` it applies to every UTXO coin whose fee is read from the network (`txfee` 0). Absent or `null` gives
+     40; another value that is not such a number gives 40 and one warning at the start.
+   - In a coin entry of the UTXO families it applies to that coin, whatever its fee policy, and wins over `MM2.json`. A
+     value that is not such a number refuses the activation with an error naming the key.
+   - 0 turns the limit off. A value from 1 to 9 is accepted with one warning, because the claim of the smallest swap
+     then costs more than 10 % of it from the start.
+   - `pre_trade_spend_check: false` turns the limit off for every coin. `spend_safe_min_volume` does not touch it.
+2. *Limit of a coin.* The multiple times the coin's legacy claim fee at the current estimated rate, at least 1000 base
+   units per kilobyte, with the forced minimum relay fee as floor, as the claim pays it. The node keeps one effective
+   limit per coin: a reading above it replaces it at once; one at half of it or less replaces it; any other changes
+   nothing.
+   - A server that has no estimate keeps a known limit. Without a known limit, and two hours after the last real
+     estimate, the limit of the default rate is taken. A failed reading changes nothing.
+   - A reading made inside a request's fee scope that cannot tell the default rate from a real rate of 1000 only sets
+     an unknown limit. The next round reads the coin itself, so a new order can show the limit of the default rate
+     for up to 30 seconds before a higher one replaces it.
+3. *Limit and minimum of an order.* The limit of an order is the larger of the base coin's limit and the rel coin's
+   limit divided by the price. The order's own minimum (operator-set, or the default of R60.4.2 step 3 and R60.6.8)
+   stays stored and is what the balance checks and the restart compare with; a raised limit never cancels an order.
+   The *effective minimum*, the larger of the own minimum and the limit of the order, is published and used for
+   matching: a request below it gets no reservation.
+4. *Hidden order.* When the available volume of an own maker order (without what is reserved) is below its limit, the
+   order leaves the order book without a cancel message: it is taken out of the node's index and trie, so peers drop
+   it when they next synchronize the pair, and a created or updated message still waiting to be sent is dropped. The
+   node keeps the order, matches no request for it, writes one log line, and gives the reason in the `paused_reason`
+   of its own-order answers. The order can be canceled at any time. When the limit is no longer above its volume, the
+   node's step for missing own orders announces it again, with the same uuid.
+5. *Waiting.* While a limit applies to a coin of the order and none is known yet, for example after a restart, the order
+   waits unpublished, for 30 minutes at most. Then it is published with its own minimum and one warning per coin.
+6. *When.* A new or updated order, and a taker order that becomes a maker order, is judged at once. A round every 30
+   seconds reads each coin's limit when none is known or the last reading is 30 minutes old, at the same time as its
+   other checks, and brings each own order in line. A change of an order that only a moved limit causes is published
+   at most once in 30 minutes; a change of the order itself (an update, a released reservation, a lower balance) is
+   not held back. An order with ongoing matches, one whose pair cannot trade, and one paused for another reason are
+   skipped. An update message always carries the effective minimum, not the own one.
+7. *Answers.* `setprice`, `update_maker_order`, `my_orders` and `order_status` keep `min_base_vol` (the own minimum)
+   and carry `published_min_base_vol` when the published minimum differs.
+8. *Not covered here.* New and updated orders are not refused for the limit yet (plan, part 1). Nothing is checked on a
+   received order or request beyond its published minimum, and no started swap is stopped.
+9. *Default side.* The limit changes what peers see: the published minimum and whether an order is published. Under
+   `docs/COMPAT_SWITCHES.md`, "The default-side rule", this is an arm-3 project-team decision: the maintainer chose 40
+   as the default on 2026-12-21.
+
+   > **Compatibility:** for order minimums and an order book matching GLEEC KDF, set
+   > `min_volume_claim_fee_multiple` to `0`, or `pre_trade_spend_check` to `false`.
+
+*Known limit.* When the hidden order was the maker's last one on the pair, the pair is no longer advertised. A peer
+that keeps the last copy while it hears from the maker sends a request that gets no answer.
+
+*Rationale:* the claim is priced at 496 bytes and is about 304 bytes long, so at 40 times the claim fee the rate can
+rise about 6.5 times before a replacement reaches the 10 % cap. The limit is the smallest BTC swap of about 0.0004 BTC
+at 2 sat/vB and 0.005 BTC at 25 sat/vB.
+
 ## 60.7 Tests
 
 **T60.1** *UTXO values.* For coins configured as the public coins file
@@ -862,6 +932,22 @@ carries no minimum volume in its answer). *Lab row L-MINVOL:* a maker on
 a dynamic-fee coin posts a `setprice` without `min_volume`; a second
 node's `orderbook` shows the raised `min_volume`, and with the switch off
 the reference value; a taker request below it gets no reservation (W2).
+
+**T60.9** *R60.6.9.* With a dynamic-fee UTXO coin and the default multiple: (a) the setting absent, 0, 1 to 9 and
+malformed, in `MM2.json` and in a coin entry; the coin's value wins; a fixed-fee coin only with its own value; with
+`pre_trade_spend_check` set to `false` no limit; (b) the limit rises at once, is kept down to just above a half and is
+replaced at a half; a server without an estimate does not lower it; (c) a maker order with a low minimum publishes the
+limit as `min_volume` in its created and updated messages, the stored minimum is unchanged, and an update whose request
+carries a lower minimum still publishes the limit; (d) the rel leg is divided by the price; (e) an order whose available
+volume falls below the limit is hidden, not canceled, gets no cancel message and no entry in the cancellation guard,
+matches no request and can be canceled; (f) two nodes: the peer drops the hidden order after synchronizing and has it
+again, with the same uuid, when it is shown, once with a second order on the pair and once without; (g) a change caused
+by a moved limit waits for the 30 minutes per order, a change of the order does not; (h) after a restart orders wait for
+the first reading, at most 30 minutes, and the announced volume is the one the balance supports; (i) with no limit or
+multiple 0 every message and answer is as before. *Lab row L-CLAIMFEE-MIN:* on a test coin set to `txfee` 0, whose fee
+estimate the lab controls, a second node sees a maker order with a low minimum at the raised minimum after the estimate
+rises, its smaller request gets no reservation, and an order below the limit leaves the second node's order book and
+comes back with the same uuid after the estimate falls.
 
 ## 60.8 Deferred Work
 
@@ -1215,3 +1301,7 @@ the bound value satisfies.
   repository's own behavior and the maintainer's decision of 2026-11-22.
   It was written by a context that never read the forbidden corpus,
   takes no forbidden-class input and needs no Dirty Gate pass.
+- *Reloaded-original addition (2026-12-21), clean side.* R60.6.9, T60.9 and the notes of 2026-12-21 under R60.6.7 and
+  R60.6.8 were written by a context that never read the forbidden corpus, from the maintainer's decisions of
+  2026-12-21, the plan `swap-minimum-for-claim-fee` and this repository's own code. They take no forbidden-class input
+  and need no Dirty Gate pass. Implemented in PR #689.

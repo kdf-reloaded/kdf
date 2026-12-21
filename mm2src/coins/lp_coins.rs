@@ -218,6 +218,7 @@ pub mod activation_locks;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) mod answer_stub;
 pub mod broadcast_watch;
+pub mod claim_fee_limit;
 #[cfg(test)]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) mod closed_port;

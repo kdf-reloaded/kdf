@@ -2,12 +2,14 @@
 
 use super::*;
 use crate::broadcast_watch::{hand_over_built, hand_over_outcome, is_electrum_refusal, outcome_of};
+use crate::claim_fee_limit::{ClaimFeeLimit, ClaimFeeLimitSource};
+use crate::request_fee_scope;
 use crate::saved_fee::{SaveFirst, SaveSignedFee, SavedTx};
 use crate::saved_payment::SwapPaymentArgs;
 use crate::swap_evidence::SwapEvidencePolicy;
 use crate::utxo::claim_fee_raise::{legacy_claim_sequence_and_lock_time, SpendLockTime};
-use crate::utxo::min_fee_retry::{raise_to_kept_rate, send_with_min_fee_retry, BuildFailure, BuiltSend, InputCheck,
-                                 SendRate};
+use crate::utxo::min_fee_retry::{raise_to_kept_rate, read_fee_estimate, send_with_min_fee_retry, BuildFailure,
+                                 BuiltSend, FeeEstimate, InputCheck, SendRate};
 use crate::utxo::rpc_clients::SpentOutputInfo;
 use crate::utxo::zip317::{self, Zip317Bytes};
 use crate::{SpendSafeAmountError, SwapKeyDisagreement};
@@ -156,6 +158,66 @@ pub async fn spend_safe_amount<T: UtxoCommonOps>(coin: &T) -> MmResult<Option<Mm
     Ok(Some(
         big_decimal_from_sat_unsigned(safe_amount, coin.as_ref().decimals).into(),
     ))
+}
+
+/// The multiple of the claim fee that is the least amount of the coin in an own maker order (plan
+/// `swap-minimum-for-claim-fee`): the coin's own `min_volume_claim_fee_multiple`, or `node_multiple` for a coin whose
+/// fee is read from the network. `None` means the coin has no limit (a multiple of 0 included).
+pub(crate) fn claim_fee_multiple(coin: &UtxoCoinFields, node_multiple: u64) -> Option<u64> {
+    let multiple = match (coin.conf.min_volume_claim_fee_multiple, &coin.tx_fee) {
+        (Some(own), _) => own,
+        (None, TxFee::Dynamic(_)) => node_multiple,
+        (None, _) => 0,
+    };
+    (multiple > 0).then_some(multiple)
+}
+
+/// The rate per kilobyte that the coin's dynamic fee takes when the server has no estimate, and the least one the limit
+/// of [`claim_fee_limit`] is computed from.
+const DEFAULT_DYNAMIC_RATE_PER_KB: u64 = 1_000;
+
+/// The coin's limit of [`crate::MmCoin::claim_fee_limit`]: [`claim_fee_multiple`] times the fee the version-one claim
+/// pays, whose dynamic rate is at least [`DEFAULT_DYNAMIC_RATE_PER_KB`]. Inside the fee scope of a request the rate is
+/// the request's own, so that no further request is sent; outside it is read afresh.
+pub(crate) async fn claim_fee_limit<T: UtxoCommonOps>(
+    coin: &T,
+    node_multiple: u64,
+) -> MmResult<Option<ClaimFeeLimit>, SpendSafeAmountError> {
+    let unavailable = SpendSafeAmountError::EstimateUnavailable;
+    let fields = coin.as_ref();
+    let Some(multiple) = claim_fee_multiple(fields, node_multiple) else {
+        return Ok(None);
+    };
+    let (coin_fee, source) = match &fields.tx_fee {
+        TxFee::Dynamic(_) if !request_fee_scope::is_active() => {
+            match read_fee_estimate(fields).await.map_to_mm(unavailable)? {
+                FeeEstimate::Rate(rate) => (ActualTxFee::Dynamic(rate), ClaimFeeLimitSource::Estimate),
+                FeeEstimate::Unknown => (ActualTxFee::Dynamic(0), ClaimFeeLimitSource::NoEstimate),
+            }
+        },
+        _ => {
+            let coin_fee = coin.get_tx_fee().await.mm_err(|e| unavailable(e.to_string()))?;
+            let source = match coin_fee {
+                ActualTxFee::Dynamic(DEFAULT_DYNAMIC_RATE_PER_KB) => ClaimFeeLimitSource::DefaultOrEstimate,
+                _ => ClaimFeeLimitSource::Estimate,
+            };
+            (coin_fee, source)
+        },
+    };
+    let coin_fee = match coin_fee {
+        ActualTxFee::Dynamic(rate) => ActualTxFee::Dynamic(rate.max(DEFAULT_DYNAMIC_RATE_PER_KB)),
+        fixed => fixed,
+    };
+    let fee = htlc_spend_fee_for_shape_at(coin, &coin_fee, DEFAULT_SWAP_TX_SPEND_SIZE, v1_claim_spend_bytes())
+        .await
+        .mm_err(|e| unavailable(e.to_string()))?;
+    let limit = fee
+        .checked_mul(multiple)
+        .or_mm_err(|| unavailable(format!("{multiple} times the claim fee {fee} overflows")))?;
+    Ok(Some(ClaimFeeLimit {
+        limit: big_decimal_from_sat_unsigned(limit, fields.decimals).into(),
+        source,
+    }))
 }
 
 /// CRD ch.16 R14A: the version-two funding-spend / taker-payment-spend spend-fee estimate `S`.

@@ -735,28 +735,74 @@ impl<'a> MinFeePlan<'a> {
 /// own `estimate_fee_blocks` and `estimate_fee_mode`. `None` for an error answer, a value that is not positive,
 /// or a backend that has no estimate (lightwalletd).
 async fn read_estimate(coin: &UtxoCoinFields) -> Option<u64> {
+    estimate_to_base_units(read_raw_estimate(coin).await.ok()??, coin.decimals)
+}
+
+/// What the backend answers when it is asked for the fee rate.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum FeeEstimate {
+    /// The rate in base units per kilobyte; 0 for one below a base unit.
+    Rate(u64),
+    /// The backend has no estimate: an Electrum server and `estimatefee` of a native daemon answer -1,
+    /// `estimatesmartfee` leaves the rate out, and lightwalletd has no such request.
+    Unknown,
+}
+
+/// The backend's fee estimate, read once and afresh like [`read_estimate`], with "no estimate" told from an error.
+///
+/// # Errors
+///
+/// No answer, an error answer, or an estimate that is no usable number. The text can name the server.
+pub(crate) async fn read_fee_estimate(coin: &UtxoCoinFields) -> Result<FeeEstimate, String> {
+    classify_estimate(read_raw_estimate(coin).await?, coin.decimals)
+}
+
+fn classify_estimate(raw: Option<f64>, decimals: u8) -> Result<FeeEstimate, String> {
+    let Some(estimate) = raw.filter(|estimate| estimate.is_nan() || *estimate > 0.) else {
+        return Ok(FeeEstimate::Unknown);
+    };
+    match estimate_to_base_units(estimate, decimals) {
+        Some(rate) => Ok(FeeEstimate::Rate(rate)),
+        None if estimate < 1. => Ok(FeeEstimate::Rate(0)),
+        None => Err(format!("the fee estimate {estimate} is out of range")),
+    }
+}
+
+/// The estimate as the backend answers it, in coins per kilobyte; `None` for a backend without such a request.
+async fn read_raw_estimate(coin: &UtxoCoinFields) -> Result<Option<f64>, String> {
     let blocks = coin.conf.estimate_fee_blocks;
     let mode = &coin.conf.estimate_fee_mode;
     let estimate = match &coin.rpc_client {
-        UtxoRpcClientEnum::Electrum(client) => client.estimate_fee(mode, blocks).compat().await.ok()?,
+        UtxoRpcClientEnum::Electrum(client) => client
+            .estimate_fee(mode, blocks)
+            .compat()
+            .await
+            .map_err(|e| e.to_string())?,
         UtxoRpcClientEnum::Native(client) => {
             let detected;
             let method = match &coin.tx_fee {
                 TxFee::Dynamic(method) => method,
                 _ => {
-                    detected = client.detect_fee_method().compat().await.ok()?;
+                    detected = client.detect_fee_method().compat().await?;
                     &detected
                 },
             };
             match method {
-                EstimateFeeMethod::Standard => client.estimate_fee(blocks).compat().await.ok()?,
-                EstimateFeeMethod::SmartFee => client.estimate_smart_fee(mode, blocks).compat().await.ok()?.fee_rate,
+                EstimateFeeMethod::Standard => client.estimate_fee(blocks).compat().await.map_err(|e| e.to_string())?,
+                EstimateFeeMethod::SmartFee => {
+                    client
+                        .estimate_smart_fee(mode, blocks)
+                        .compat()
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .fee_rate
+                },
             }
         },
         #[cfg(not(target_arch = "wasm32"))]
-        UtxoRpcClientEnum::LightWalletD(_) => return None,
+        UtxoRpcClientEnum::LightWalletD(_) => return Ok(None),
     };
-    estimate_to_base_units(estimate, coin.decimals)
+    Ok(Some(estimate))
 }
 
 #[cfg(test)]
@@ -867,6 +913,18 @@ mod tests {
         assert_eq!(estimate_to_base_units(f64::INFINITY, 8), None);
         assert_eq!(estimate_to_base_units(0.000000001, 8), None);
         assert_eq!(estimate_to_base_units(1e30, 8), None);
+    }
+
+    #[test]
+    fn no_estimate_is_told_from_a_rate_and_from_an_error() {
+        assert_eq!(classify_estimate(Some(0.00053202), 8), Ok(FeeEstimate::Rate(53202)));
+        assert_eq!(classify_estimate(Some(0.000000001), 8), Ok(FeeEstimate::Rate(0)));
+        for none in [None, Some(-1.), Some(0.)] {
+            assert_eq!(classify_estimate(none, 8), Ok(FeeEstimate::Unknown));
+        }
+        for bad in [f64::NAN, f64::INFINITY, 1e30] {
+            assert!(classify_estimate(Some(bad), 8).is_err(), "{bad}");
+        }
     }
 
     fn fixed(named_rate: u64, estimate: Option<u64>) -> RetryDecision {

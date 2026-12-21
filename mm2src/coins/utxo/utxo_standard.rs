@@ -1,4 +1,5 @@
 use super::*;
+use crate::claim_fee_limit::ClaimFeeLimit;
 use crate::coin_balance::{self, EnableCoinBalanceError, HDAccountBalance, HDAddressBalance, HDWalletBalance,
                           HDWalletBalanceOps};
 use crate::hd_pubkey::{ExtractExtendedPubkey, HDExtractPubkeyError, HDXPubExtractor};
@@ -760,6 +761,14 @@ impl MmCoin for UtxoStandardCoin {
 
     async fn spend_safe_amount(&self) -> MmResult<Option<MmNumber>, SpendSafeAmountError> {
         utxo_common::spend_safe_amount(self).await
+    }
+
+    fn claim_fee_limit_applies(&self, node_multiple: u64) -> bool {
+        utxo_common::claim_fee_multiple(self.as_ref(), node_multiple).is_some()
+    }
+
+    async fn claim_fee_limit(&self, node_multiple: u64) -> MmResult<Option<ClaimFeeLimit>, SpendSafeAmountError> {
+        utxo_common::claim_fee_limit(self, node_multiple).await
     }
 
     fn get_receiver_trade_fee(&self, _stage: FeeApproxStage) -> TradePreimageFut<TradeFee> {

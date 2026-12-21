@@ -302,6 +302,13 @@ fn validate_node_settings(conf: &Json) -> Result<(), String> {
     coins::RegisteredTokenPolicy::from_conf(conf).map(|_| ())
 }
 
+/// The warnings about node settings that are doubtful but do not keep the node from running, each logged once at the
+/// start.
+fn node_setting_warnings(conf: &Json) -> Vec<String> {
+    let (_, claim_fee_multiple) = coins::claim_fee_limit::node_claim_fee_multiple(conf);
+    claim_fee_multiple.into_iter().collect()
+}
+
 #[cfg(test)]
 mod node_settings_tests {
     use super::*;
@@ -324,6 +331,26 @@ mod node_settings_tests {
             let err = block_on(lp_main(params, &|_| ())).unwrap_err();
             assert!(err.contains("fee_estimate_cache_secs"), "{bad}: {err}");
         }
+    }
+
+    /// A bad or a low multiple does not refuse the start: it costs one warning.
+    #[test]
+    fn a_doubtful_claim_fee_multiple_is_a_warning() {
+        let key = coins::claim_fee_limit::MIN_VOLUME_CLAIM_FEE_MULTIPLE_KEY;
+        for (value, warnings) in [
+            (json!(null), 0),
+            (json!(0), 0),
+            (json!(40), 0),
+            (json!(9), 1),
+            (json!(-1), 1),
+            (json!("40"), 1),
+        ] {
+            let mut conf = json!({});
+            conf[key] = value;
+            validate_node_settings(&conf).unwrap();
+            assert_eq!(node_setting_warnings(&conf).len(), warnings, "{conf}");
+        }
+        assert!(node_setting_warnings(&json!({})).is_empty());
     }
 
     /// The readiness probe settings (CRD ch.51 R100, readiness retries): optional, with their defaults; a value out of
@@ -421,6 +448,9 @@ pub async fn lp_main(params: LpMainParams, ctx_cb: &dyn Fn(u32)) -> Result<(), S
         .with_log_level(log_filter)
         .with_version(MM_VERSION.into())
         .into_mm_arc();
+    for warning in node_setting_warnings(&ctx.conf) {
+        common::log::warn!("{warning}");
+    }
     ctx_cb(try_s!(ctx.ffi_handle()));
     try_s!(lp_init(ctx).await);
     Ok(())

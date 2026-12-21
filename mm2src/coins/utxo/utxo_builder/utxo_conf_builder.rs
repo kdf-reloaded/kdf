@@ -266,6 +266,17 @@ pub enum UtxoConfError {
         ticker: String,
         reason: &'static str,
     },
+    /// The coin's `min_volume_claim_fee_multiple` is not a whole number of 0 or more (plan
+    /// `swap-minimum-for-claim-fee`).
+    #[display(
+        fmt = "Invalid '{}' {}: expected a whole number of 0 or more (0 for no limit), or omit the key for the \
+               node's value",
+        "crate::claim_fee_limit::MIN_VOLUME_CLAIM_FEE_MULTIPLE_KEY",
+        found
+    )]
+    InvalidMinVolumeClaimFeeMultiple {
+        found: String,
+    },
 }
 
 /// The `MM2.json` key of the node switch that names the coin families whose header reads may fall back
@@ -510,6 +521,14 @@ impl<'a> UtxoConfBuilder<'a> {
             }
         }
 
+        let min_volume_claim_fee_multiple = crate::claim_fee_limit::coin_claim_fee_multiple(self.conf)
+            .map_to_mm(|found| UtxoConfError::InvalidMinVolumeClaimFeeMultiple { found })?;
+        // The callers that read only address-related fields have no orders, so the warning is not for them.
+        if self.unrecognised_enum_policy != UnrecognisedEnumPolicy::NotUsed {
+            let warning = min_volume_claim_fee_multiple.and_then(crate::claim_fee_limit::low_multiple_warning);
+            warnings.extend(warning.map(|warning| format!("{}: {warning}", self.ticker)));
+        }
+
         let conf = UtxoCoinConf {
             ticker: self.ticker.to_owned(),
             is_pos,
@@ -555,6 +574,7 @@ impl<'a> UtxoConfBuilder<'a> {
             min_fee_retry: MinFeeRetry::new(min_fee_retry_enabled(self.conf, self.min_fee_retry_node_switch)),
             unconfirmed_chain_limit,
             claim_replaceable,
+            min_volume_claim_fee_multiple,
         };
         Ok((conf, warnings))
     }
@@ -951,6 +971,57 @@ mod tests {
             let err = build("RIN", json!({"coin": "RIN", "fee_estimate_cache_secs": bad.clone()})).unwrap_err();
             assert!(err.to_string().contains("fee_estimate_cache_secs"), "{bad}: {err}");
         }
+    }
+
+    /// Plan `swap-minimum-for-claim-fee`: the coin's own `min_volume_claim_fee_multiple` is a whole number of 0 or
+    /// more, absent (or `null`) without one, and anything else refuses the activation with an error that names the key.
+    /// 1 to 9 is taken with one warning, which a caller that reads only address fields does not get.
+    #[test]
+    fn min_volume_claim_fee_multiple_of_a_coin_is_a_whole_number_or_absent() {
+        const KEY: &str = "min_volume_claim_fee_multiple";
+        let policy = UnrecognisedEnumPolicy::Fail;
+        let entry = |value: Json| json!({"coin": "RIN", "pubtype": 60, "min_volume_claim_fee_multiple": value});
+        let (absent, warnings) = warnings_of("RIN", json!({"coin": "RIN", "pubtype": 60}), policy);
+        assert_eq!((absent.min_volume_claim_fee_multiple, warnings), (None, Vec::new()));
+        for (value, multiple) in [
+            (json!(null), None),
+            (json!(0), Some(0)),
+            (json!(10), Some(10)),
+            (json!(40), Some(40)),
+        ] {
+            let (conf, warnings) = warnings_of("RIN", entry(value.clone()), policy);
+            assert_eq!(conf.min_volume_claim_fee_multiple, multiple, "{value}");
+            assert_eq!(warnings, Vec::<String>::new(), "{value}");
+        }
+        for low in 1..10 {
+            let (conf, warnings) = warnings_of("RIN", entry(json!(low)), policy);
+            assert_eq!(conf.min_volume_claim_fee_multiple, Some(low));
+            assert_eq!(warnings.len(), 1, "{low}");
+            assert!(warnings[0].starts_with("RIN: ") && warnings[0].contains(KEY));
+            assert!(warnings_of("RIN", entry(json!(low)), UnrecognisedEnumPolicy::NotUsed)
+                .1
+                .is_empty());
+        }
+        for bad in [json!(-1), json!(1.5), json!("40"), json!(true), json!([])] {
+            let err = build_with("RIN", entry(bad.clone()), policy).unwrap_err().into_inner();
+            assert!(
+                matches!(err, UtxoConfError::InvalidMinVolumeClaimFeeMultiple { .. }),
+                "{bad}: {err:?}"
+            );
+            assert!(err.to_string().contains(KEY), "{bad}: {err}");
+        }
+    }
+
+    /// The node's multiple applies to a coin whose fee is read from the network. An entry without `txfee` has a
+    /// fixed fee, so it is not one of them; `txfee: 0` asks for the network's.
+    #[test]
+    fn an_entry_without_txfee_has_a_fixed_fee() {
+        use crate::utxo::utxo_builder::utxo_coin_builder::{classify_tx_fee_conf, TxFeeConfClass};
+        assert!(matches!(classify_tx_fee_conf(&json!({})), TxFeeConfClass::Fixed(_)));
+        assert!(matches!(
+            classify_tx_fee_conf(&json!({"txfee": 0})),
+            TxFeeConfClass::Dynamic
+        ));
     }
 
     /// CRD ch.38 R38.6.1, status note of 2026-12-09: `isPoSV: 1` gives the PoSV setting; without it, or with
