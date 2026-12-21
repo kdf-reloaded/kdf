@@ -531,6 +531,13 @@ another path of the same coin parses with the configured one.
 > those two paths. No read path of the reference is keyed on a block
 > *height* or on a *time* taken from configuration.
 
+> *Status note (2026-12-20, clean side; plan step L2).* The value set of this
+> table is no longer closed at nine: `chain_variant` accepts every layout name
+> of §37.5.14, the same names as `header_layout`. The nine values keep the
+> meaning of this table, and `"BTC"`, `"PPC"`, `"RICK"` and `"MORTY"` now read as
+> the table states (R37.5.14e). Values outside the nine are Reloaded-only;
+> released GLEEC KDF versions refuse a coin that carries one.
+
 ### 37.5.2 Header families and their dictated layouts
 
 R37.5.2 The project shall parse at least the families below, each with the
@@ -787,6 +794,9 @@ the same way as a version-signalled choice under the default family.
   R37.5.9b states. A chain with neither (Primecoin, §37.9 D3) has no
   within-family rule here until a value exists for it; the fallback knows
   no Primecoin layout either.
+
+> *Status note (2026-12-20, clean side).* The Primecoin layout now has the
+> value `primecoin` (§37.5.14); the fallback still knows no Primecoin layout.
 
 ### 37.5.6 Structural-consistency guard against ambiguous version values
 
@@ -1300,6 +1310,13 @@ and they are told apart at a glance from the dictated uppercase
 > observes depends on the key (R37.5.9d), so this is not a divergence in
 > the sense of `docs/COMPAT_SWITCHES.md`'s rule and needs no opt-back and
 > no row in `docs/GLEEC_COMPATIBILITY.md`.
+
+> *Status note (2026-12-20, clean side; plan step L2).* The value set of the
+> key is widened to every layout name of §37.5.14, including the nine
+> `chain_variant` values. The statement that the key is not expected in the
+> shared registry is superseded by the plan's step L4, which adds it there
+> gradually after v0.6.0 is released; the order of that step matters, because
+> earlier Reloaded releases refuse values they do not know.
 
 R37.5.9a **Precedence over `chain_variant`.** When the key is present it
 governs the header layout of that coin on every read path R37.5.1a names —
@@ -2177,6 +2194,127 @@ passes the SPV checks of a header and of a list. (f) A proof-of-node header
 passes the SPV check of a header and of a list, and keeps its 144-byte identity
 after it is stored and read back. (g) The other layout families keep their
 hash. (h) Setting one of the six fields changes neither the bytes nor the hash.
+
+### 37.5.14 Names and keys (clean-room-original)
+
+> **Status (2026-12-20, Reloaded-original, clean side; maintainer decisions of
+> 2026-12-17 recorded in the plan `docs/plans/utxo-header-layouts.md`, step
+> L2).** Written from this repository's code, from the survey of public
+> Electrum servers named in R37.5.13e and from the chains' published header
+> definitions. The forbidden corpus was not consulted, and the section makes no
+> statement about the reference. It changes no sentence above. It widens the
+> closed value sets of R37.5.1 and R37.5.9, builds the exclusivity of R37.5.3
+> for the values that pin the standard and the Equihash-style headers (§37.9
+> D1 steps 2 and 4), and gives the Primecoin layout of §37.5.2 a value.
+
+R37.5.14 **One set of names for both keys.** `chain_variant` (R37.5.1) and
+`header_layout` (R37.5.9) accept the same names: every name of every entry of
+the table of R37.5.13 as widened by the table below. A name selects the same layout under either key. The
+comparison stays exact and case-sensitive. When both keys are present,
+`header_layout` selects the layout; `chain_variant` is still read, and an
+unknown value in it still refuses the coin. An unknown value in either key
+refuses the coin with the configuration error of R37.5.1; the error names the
+ticker, the value and the accepted names. Without either key the order of
+§37.5.8 stays: the Qtum layout for the `QTUM` and `QRC20` protocol types, the
+default otherwise. The name `detect` selects the default's detection by version
+explicitly. It keeps that meaning when the default for an entry without keys
+becomes std-80 (plan step L5), so an entry can return to detection with it.
+
+| Layout | Names, preferred first | How each header is read | Retry as std-80 (R37.5.6) |
+|---|---|---|---|
+| default | `detect` | Unchanged (R37.5.13): the form its version value names. | yes |
+| standard | `BTC`, `PPC` | std-80, whatever the version value (R37.5.3). | not needed |
+| Equihash | `equihash`, `RICK`, `MORTY` | The Equihash form, whatever the version value; Verus version values as under the default. | no |
+| merged mining | `auxpow` | With the merged-mining flag the merged-mining form, as under the default; otherwise std-80. | yes |
+| Firo | `firo` | Version `0x20001000`: the Firo forms by the header's time (R37.5.5); otherwise std-80. | yes |
+| Flux | `flux` | Version 100: the proof-of-node form (R37.5.12); otherwise the Equihash form. | no |
+| KawPoW by version | `RVN` | Version exactly `0x30000000`: the KawPoW form (R37.5.5); otherwise std-80. | yes |
+| KawPoW | `kawpow` | The KawPoW form, whatever the version value. | no |
+| Qtum, LBRY, PIVX, Kerrigan, Riecoin, mixed | `QTUM`, `LBC`, `PIVX`, `KRGN`, `riecoin`, `kawpow_auxpow_mixed` | Unchanged. | unchanged |
+| Bitcoin Atom | `bitcoin_atom` | By height: std-80 below the chain's fork height 505888, std-80 followed by the four-byte flags word from it (R37.5.10 chain facts). | no |
+| Primecoin | `primecoin` | std-80 followed by the prime-chain multiplier as a length-prefixed byte string (§37.5.2); variable length. | no |
+
+R37.5.14a **Identity.** A form keeps the identity it has under every other
+layout (R37.5.13c). The KawPoW form keeps the whole-header hash under `kawpow`
+as under `RVN`. This is the layout's choice of hashed bytes, not a statement
+of the chain's block hash: the KawPoW block hash is not specified (§37.9 D2
+status note), so no linkage check may rely on it. The Bitcoin Atom and
+Primecoin layouts name the identity that
+the chain's published header definition gives and that links every header of
+the surveyed lists to the one before it; where no rule does both, the identity
+is "not known". Where a layout names "not known" for some of its headers only
+(a Bitcoin Atom proof-of-stake header, R37.5.14f), header verification of
+that chain is untested beyond the headers whose identity is known; step L3 of
+the plan refuses SPV settings for such layouts.
+
+R37.5.14b **Kerrigan and SPV.** The refusal of D37.5.11.2 follows the selected
+layout, not the key: an entry whose layout is Kerrigan, by either key, is
+refused with `enable_spv_proof` or `spv_conf`.
+
+R37.5.14c **The fallback switch.** R37.5.9e is unchanged. The fallback runs only
+for an entry without `header_layout`; its family is the `chain_variant` value as
+written, or `"BTC"` when the key is absent; the switch accepts the nine
+spellings of R37.5.1 as before. A `chain_variant` value outside the nine is
+never in the switch, so such an entry reads its layout without fallback.
+
+R37.5.14d **Missing-key message.** For an entry with neither key and the
+default as its layout, when the median-time read finds a header in a form
+other than std-80, one `info` line per activation names the ticker and the
+`header_layout` value to add: `auxpow` for the merged-mining form, `equihash`
+for the Equihash form, `firo` for a Firo form, `flux` for the proof-of-node
+form (alone or beside Equihash headers), `RVN` for the KawPoW form. The
+default reads the KawPoW form only with version `0x30000000`, so `RVN` is the
+right value only when every KawPoW header of the chain carries that version; a
+chain whose KawPoW headers carry other version values too needs `kawpow`, which
+the line cannot tell from a window whose headers all carry `0x30000000`. When the
+window holds forms that no one value reads, the line names the forms and no
+value. The message is decided on the newest headers of the chain, never on an
+older single header, so a chain that changed its form is named by its current
+one. A window that the structural fallback of R37.5.9e read gets only the
+fallback's line. It changes no read.
+
+R37.5.14e **What changes for existing values.** `BTC` and `PPC` read std-80
+only (R37.5.3), so a header whose version value the default would take for
+another form is read as std-80. `RICK` and `MORTY` read the Equihash form for
+every version, a genesis header with version 1 included (R37.5.1). `RVN`
+reads only the KawPoW form and std-80. The structural fallback of R37.5.9e
+still serves `RIC` and `MEWC` under `BTC`.
+
+R37.5.14f **Evidence.** Measured on the survey of R37.5.13e when the step was
+built (2026-12-20). (a) For the 22 entries of the coins file whose
+`chain_variant` is `BTC`, `PPC` or `RVN` and whose chain is in the survey, the
+policy before and after the step read 726 survey headers: 656 the same in
+count, served bytes, fields and hash, and 70 refused on both sides with another
+reason (Bitcoin Atom, SHC, the Evrmore genesis and two early Neurai headers).
+The 120-byte Meowcoin headers of version `0x30000000` are now read through the
+fallback of R37.5.9e instead of by the default, with the same result. No entry
+with `RICK` or `MORTY` is in the survey. (b) Each new name reads every complete
+survey header of the chains the plan assigns to it, except under `RVN` the
+Evrmore genesis (version 4, 120 bytes) and the Neurai headers at heights 1 and
+100 (version `0x20000000`, 120 bytes), as R37.5.14e accepts. (c) Identity: the
+first 80 bytes link every header of the Bitcoin Atom survey list and of a list
+across height 505888 to the one before it (10 of 10 each); the whole header
+links 0 of 10 and 5 of 10. The chain's published definition hashes the first
+80 bytes of a work block and more for a proof-of-stake block, which no sample
+contains, so `bitcoin_atom` names the first 80 bytes for a header without the
+proof-of-stake flag and "not known" for one with it. For Primecoin the whole
+header links 10 of 10 and the first 80 bytes 0 of 10, in agreement with its
+published definition; `primecoin` names the whole header. (d) Missing-key line,
+on the survey windows of the entries without a key: `equihash` for 17 entries,
+`auxpow` for 20, `firo` for two, `flux` for one; Primecoin gets no line, because
+the default does not read its window.
+
+R37.5.14g **Tests.** (a) Both keys accept every name and select the same
+layout; `header_layout` wins; an unknown value is refused in either key, also
+in `chain_variant` beside a valid `header_layout`; names are unique across the
+table. (b) Fixtures for `bitcoin_atom` (a list across height 505888 read as 80
+and 84 bytes), `primecoin` (a list and a single header of varying length) and
+`kawpow` (SHC headers with versions other than `0x30000000`). (c) Under
+`BTC` and `PPC` std-80 headers with the versions `0x30000000`, `0x20001000`,
+`0x00010004`, 4 and with the merged-mining bit read as std-80; under `RICK` an
+Equihash header with version 1 reads as Equihash. (d) The missing-key message:
+once per activation, the value for each form, none for an entry with a key.
+(e) Kerrigan selected by `header_layout` is refused with SPV settings.
 
 ## 37.6 Use in swap confirmation & current MTP
 
@@ -3608,3 +3746,10 @@ before the wait is deferred.
   repository's code and a survey of public Electrum servers (public chain
   headers of 122 coins). The forbidden corpus was not consulted. No cleared
   sentence is changed, and it needs no Dirty Gate pass.
+- *Clean-side addition of 2026-12-20:* §37.5.14 (R37.5.14 to R37.5.14g), names
+  and keys, and the status notes after R37.5.1a, before R37.5.9a and at the end
+  of §37.5.5. Reloaded-original, by the maintainer's decisions of 2026-12-17
+  recorded in `docs/plans/utxo-header-layouts.md` (step L2). *Inputs:* this
+  repository's code, the survey named in R37.5.13e, and the published header
+  definitions of the chains concerned. The forbidden corpus was not consulted.
+  No cleared sentence is changed, and it needs no Dirty Gate pass.
