@@ -1048,6 +1048,18 @@ carrying both the spending transaction and the recovered secret.
 > payment and a later claim go on as before; a stored
 > `TakerPaymentWaitConfirmFailed` still resumes in the refund chain.
 
+> **Status note (2026-12-20, KDF Spec Reader, watcher round; passed the KDF
+> Dirty Gate on 2026-12-20, measure 0.02; attestation in chapter 09
+> §9.15).** At the reference rows `v2.6.0-beta` and `v3.0.0-beta`
+> the taker records `WatcherMessageSent` in `STAGE-SEND-TAKER-PAYMENT`, right
+> after `TakerPaymentSent` and in the same step. That step also publishes the
+> watcher message once. This stage then repeats the publication, the first
+> repeat 600 seconds after the stage begins, and stops when the stage ends.
+> This stage records no `WatcherMessageSent` itself. The conditions, the
+> event's data and the taker's detection of a watcher's action at start-up
+> are in [chapter 09](09-watcher-reward-infrastructure.md) §9.10A, items 7 and
+> 18. R30, R32 and R32A are otherwise unchanged.
+
 **R31.** *Spend maker payment and refund chain.*
 `STAGE-SPEND-MAKER-PAYMENT` MUST broadcast the spend of the maker
 payment using the recovered secret, emitting `MakerPaymentSpent` on
@@ -9341,6 +9353,18 @@ reference rows alike.
   maintainer's decisions of 2026-12-18 and 2026-12-19 and rest on this
   repository's code. They take no reference input and no forbidden-class
   input and change no sentence of the chapter.
+- *Scoped addition (2026-12-20, KDF Spec Reader, watcher round) -- the
+  status note of that date under R30.* **KDF Dirty Gate: PASS on
+  2026-12-20, measure 0.02, no leak findings (chapter 01 R40).** The
+  clearance is complete and not pending. Its scope attestation (extent,
+  method, measure) is recorded in chapter 09 §9.15, in the footer item of
+  2026-12-20. *Inputs:* the forbidden corpus at the rows `v2.6.0-beta` and
+  `v3.0.0-beta` of chapter 02 §2.15A, consulted only to establish in which
+  step the taker records `WatcherMessageSent` and when it publishes the
+  watcher message. This is behavior and public event names only. The
+  record of the same round is chapter 09 §9.10A and its footer item of
+  2026-12-20, which carries the scope for both chapters. The note changes no
+  sentence of this chapter.
 - *Clean-side addition of 2026-12-20 (TRON swaps on):* the status note of
   that date after the note on the TRON arm of R72 (the TRON leg of R72A).
   It rests on this repository's code and on chapter 21. Reloaded-original;
