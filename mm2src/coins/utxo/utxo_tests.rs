@@ -9280,7 +9280,7 @@ pub(crate) mod header_read_path_tests {
             for wanted in [TICKER, "KRGN", keys, "block identity hash"] {
                 assert!(text.contains(wanted), "{wanted}: {text}");
             }
-            assert!(matches!(err.into_inner(), UtxoConfError::KerriganWithSpv { .. }));
+            assert!(matches!(err.into_inner(), UtxoConfError::UnknownIdentityWithSpv { .. }));
         }
         // Another family may enable header verification as before.
         build(json!({ "enable_spv_proof": true, "spv_conf": spv_conf.clone() }), "BTC").unwrap();
@@ -9303,7 +9303,7 @@ pub(crate) mod header_read_path_tests {
             for wanted in [TICKER, "'protocol.header_layout' \"KRGN\"", "'enable_spv_proof'"] {
                 assert!(text.contains(wanted), "{wanted}: {text}");
             }
-            assert!(matches!(err.into_inner(), UtxoConfError::KerriganWithSpv { .. }));
+            assert!(matches!(err.into_inner(), UtxoConfError::UnknownIdentityWithSpv { .. }));
             by_layout(json!({}), protocol).unwrap();
         }
         by_layout(
@@ -9317,6 +9317,58 @@ pub(crate) mod header_read_path_tests {
             .with_unrecognised_enum_policy(UnrecognisedEnumPolicy::NotUsed)
             .build()
             .unwrap();
+    }
+
+    /// CRD ch.37 R37.5.15f, R37.5.15i (g): SPV settings are refused for every layout that can name the block identity
+    /// "not known" (`KRGN`, `bitcoin_atom`), under either key, naming the ticker, the key, the layout and the settings;
+    /// every other name of the table accepts them.
+    #[test]
+    fn spv_settings_are_refused_for_a_layout_with_an_unknown_identity_under_either_key() {
+        let params = UtxoActivationParams::from_legacy_req(&json!({ "method": "enable" })).unwrap();
+        let spv_conf =
+            json!({ "starting_block_header": { "height": 1, "hash": "00".repeat(32), "time": 1, "bits": 1 } });
+        let build = |key: &str, name: &str, extra: Json| -> UtxoConfResult<UtxoCoinConf> {
+            let mut coin_conf = json!({ "coin": TICKER, "protocol": { "type": "UTXO" } });
+            coin_conf["protocol"][key] = json!(name);
+            for (setting, value) in extra.as_object().expect("an object") {
+                coin_conf[setting] = value.clone();
+            }
+            UtxoConfBuilder::new(&coin_conf, &params, TICKER).build()
+        };
+        let mut refused = Vec::new();
+        for name in header_layouts::names() {
+            for key in ["chain_variant", "header_layout"] {
+                build(key, name, json!({})).unwrap();
+                let settings = [
+                    (json!({ "enable_spv_proof": true }), "'enable_spv_proof'"),
+                    (json!({ "spv_conf": spv_conf.clone() }), "'spv_conf'"),
+                ];
+                for (extra, setting) in settings {
+                    match build(key, name, extra) {
+                        Ok(_) => {},
+                        Err(err) => {
+                            let text = err.get_inner().to_string();
+                            let expected = format!(
+                                "{TICKER}: 'protocol.{key}' \"{name}\" selects a header layout that cannot name the \
+                                 block identity hash of every header, so it cannot be combined with {setting}: header \
+                                 verification (SPV) needs that hash; remove {setting} from the coin entry"
+                            );
+                            assert_eq!(text, expected);
+                            assert!(matches!(err.into_inner(), UtxoConfError::UnknownIdentityWithSpv { .. }));
+                            refused.push((name, key, setting));
+                        },
+                    }
+                }
+            }
+        }
+        let mut expected = Vec::new();
+        for name in ["KRGN", "bitcoin_atom"] {
+            for key in ["chain_variant", "header_layout"] {
+                expected.push((name, key, "'enable_spv_proof'"));
+                expected.push((name, key, "'spv_conf'"));
+            }
+        }
+        assert_eq!(refused, expected);
     }
 
     /// The swap-critical case: the median time past of the latest eleven headers is the true
@@ -11369,6 +11421,67 @@ mod header_time_only_tests {
             "{text}"
         );
         assert!(text.contains("79"), "{text}");
+    }
+
+    /// CRD ch.37 R37.5.15a: the typed outcome of the read. The layout's read and each time-only step are told apart; a
+    /// failed request of step 3 is a fetch failure (*no answer*), a short header of step 3 and times that fail the
+    /// range check are unreadable, with whether only the upper bound failed.
+    #[test]
+    fn the_outcome_of_the_read_is_typed() {
+        use crate::utxo::header_time_only::{window_times, TimeOnlyStep, WindowFailure, WindowRead};
+
+        let policy = HeaderReadPolicy::standard();
+        let outcome = |bytes: &[u8], count: usize, singles: Vec<Serve>| {
+            block_on(window_times(&policy, TICKER, bytes, count, FROM, NOW, |height| {
+                let served = singles.get((height - FROM) as usize).cloned().unwrap_or(Serve::Fail);
+                std::future::ready(match served {
+                    Serve::Header(bytes) => Ok(bytes),
+                    Serve::Fail => MmError::err(UtxoRpcError::Internal("no such header".to_owned())),
+                })
+            }))
+        };
+        let times = scrambled_times(11);
+
+        let (bytes, _) = window(&times, &[80; 11]);
+        assert_eq!(outcome(&bytes, 11, vec![]).unwrap().1, WindowRead::Layout);
+        let (bytes, _) = window(&times, &[84; 11]);
+        assert_eq!(
+            outcome(&bytes, 11, vec![]).unwrap().1,
+            WindowRead::TimeOnly(TimeOnlyStep::EvenSplit { stride: 84 })
+        );
+        let (bytes, singles) = window(&times, &[80, 80, 80, 80, 80, 80, 80, 80, 84, 84, 84]);
+        let served: Vec<Serve> = singles.iter().cloned().map(Serve::Header).collect();
+        assert_eq!(
+            outcome(&bytes, 11, served.clone()).unwrap().1,
+            WindowRead::TimeOnly(TimeOnlyStep::Individual)
+        );
+
+        let mut failing = served.clone();
+        failing[4] = Serve::Fail;
+        assert!(matches!(outcome(&bytes, 11, failing), Err(WindowFailure::Fetch(_))));
+        let mut short = served;
+        short[7] = Serve::Header(singles[7][..79].to_vec());
+        assert!(matches!(
+            outcome(&bytes, 11, short),
+            Err(WindowFailure::Unreadable {
+                only_upper_bound: false,
+                ..
+            })
+        ));
+
+        let high = (NOW + CLOCK_SLACK_SECS) as u32 + 1;
+        let low = EARLIEST_PLAUSIBLE_TIME as u32 - 1;
+        for (failing_times, only_upper) in [
+            (vec![high; 11], true),
+            (vec![low; 11], false),
+            ([vec![high; 10], vec![low]].concat(), false),
+        ] {
+            let bytes = list_with_times(&failing_times, 100);
+            match outcome(&bytes, 11, vec![]) {
+                Err(WindowFailure::Unreadable { only_upper_bound, .. }) => assert_eq!(only_upper_bound, only_upper),
+                other => panic!("unreadable expected, got {other:?}"),
+            }
+        }
     }
 
     // ---- range check (R37.5.10d, step 4) ----

@@ -319,6 +319,18 @@ curl -s $RPC --data "{\"userpass\":\"$PASS\",\"mmrpc\":\"2.0\",\"method\":\"enab
   minute.
 - **Fees.** A contract call burns TRX for its energy unless the address has staked energy. Keep a TRX reserve for
   the payment and for a later claim or refund, also when you trade a TRC20 token.
+- **TRX to receive a TRON coin.** The side that only receives TRX or a TRC20 token needs TRX too, because it pays for
+  the claim. Before a swap starts, the node asks for at least 6.5 free TRX to receive TRX, or 15 free TRX to receive a
+  TRC20 token. TRX set aside for other running swaps does not count as free. With less, the order or the swap is
+  refused, for example with `Not enough TRX for swap: available 4.000003, required at least 6.5`. The figure is made
+  of:
+  - a fixed energy estimate for the claim, 65,000 energy for TRX and 150,000 for a TRC20 token, at the network's
+    energy price (6.5 and 15 TRX at 100 SUN per energy);
+  - less the energy that your staked TRX covers;
+  - plus a small bandwidth fee when the address's free or staked bandwidth does not cover the transaction.
+
+  The estimate is higher than the usual cost, because the claim cannot be simulated before the counterparty has paid.
+  A TRX claim on mainnet in December 2026 used 15,252 energy and cost 1.53 TRX. Only the actual cost is spent.
 - **Counterparties.** A TRON swap needs a KDF Reloaded node of version 0.6.0 or later on the other side. GLEEC KDF
   has no TRON swap.
 
@@ -418,7 +430,10 @@ not replace the files under `SWAPS/MY`, and `import_swaps` skips such a copy.
 
 ## 9. Upgrade and downgrade
 
-1. Let running swaps finish (check `my_recent_swaps`), or note them; then stop the node.
+1. Let all running swaps finish (check `my_recent_swaps`); then stop the node. Do not upgrade with swaps still
+   running: a release can refuse a coin at activation that the old version accepted (for example one whose chain
+   time it cannot read), and a swap of a refused coin cannot be claimed or refunded until the coin is activated
+   again, while its lock times run on.
 2. Back up `dbdir` and `MM2.json`, and keep the old binary.
 3. Read [Breaking changes and upgrade notes](../CHANGELOG.md#breaking-changes-and-upgrade-notes) of every release
    between your version and the new one. Some changes cannot be undone by going back, for example a database that

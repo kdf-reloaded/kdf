@@ -102,6 +102,10 @@ Minimal example:
 > is to note the address the new version shows, start the previous version again with the same
 > passphrase, `MM2.json` and activation requests, move the coins to the noted address, and
 > upgrade again. Read the upgrade notes in the [`CHANGELOG`](CHANGELOG.md) before you upgrade.
+>
+> **Finish all running swaps before you upgrade, and update your coins file.** From 0.6.0 a UTXO
+> coin whose chain time the node cannot read is refused at activation, and a swap of a refused coin
+> can be neither claimed nor refunded until the coin is activated again, while its lock times run on.
 
 > **Name lookups.** From 0.6.0 the node looks up every name through your computer's
 > own resolver unless `dns_resolver` says otherwise. Releases 0.4.0 to 0.5.3 used

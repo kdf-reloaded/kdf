@@ -6,7 +6,7 @@ use super::*;
 use crate::swap_evidence::{chain_time_ready_at, evidence_ready, node_name, HostReadiness, ProbePurpose,
                            ReadinessProbes, ReadyMode, ReadyRun, ReadyScope, SwapEvidencePolicy};
 use crate::utxo::header_layout_fallback::HeaderReadPolicy;
-use crate::utxo::header_time_only::read_window_times;
+use crate::utxo::header_time_only::{read_window_times, window_times, WindowFailure, WindowRead};
 #[cfg(not(target_arch = "wasm32"))]
 use common::dns_resolver::connect_tcp;
 use common::jsonrpc_client::process_transport_single_result;
@@ -1075,6 +1075,57 @@ pub(crate) struct DirectedMtp {
     pub(crate) mtp: u32,
 }
 
+/// Why one server gave no median time past (CRD ch.37 R37.5.15a); the text is the error text of
+/// [`ElectrumClient::median_time_past_from`].
+#[derive(Debug)]
+pub(crate) enum DirectedWindowFailure {
+    /// The server served header bytes for the window and no step gave times that pass the range check.
+    Unreadable {
+        /// The headers and the bytes the server served for the window.
+        headers: usize,
+        bytes: usize,
+        /// Whether only the upper bound of the range check failed (CRD ch.37 R37.5.15c).
+        only_upper_bound: bool,
+        text: String,
+    },
+    /// Anything else: a failed request, an answer that is not a tip or a header list, an empty window, or a header
+    /// of the time-only step 3 that could not be fetched.
+    NoAnswer(String),
+}
+
+impl DirectedWindowFailure {
+    /// The error text of the failure.
+    pub(crate) fn into_text(self) -> String {
+        match self {
+            DirectedWindowFailure::Unreadable { text, .. } | DirectedWindowFailure::NoAnswer(text) => text,
+        }
+    }
+}
+
+/// The window of a server whose header bytes gave no chain time (CRD ch.37 R37.5.15a, *unreadable*).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UnreadableWindow {
+    /// The server, as `host:port` (CRD ch.38 R38.6.9a).
+    pub(crate) server: String,
+    /// The headers and the bytes it served for the window.
+    pub(crate) headers: usize,
+    pub(crate) bytes: usize,
+    /// Whether only the upper bound of the range check failed: the times lie later than the node's clock plus one
+    /// day, and none before 2009 (CRD ch.37 R37.5.15c).
+    pub(crate) only_upper_bound: bool,
+}
+
+/// The verdict of the activation check of the chain time (CRD ch.37 R37.5.15b).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ChainTimeVerdict {
+    /// A server read the chain time: the coin is activated.
+    Read,
+    /// No server read it, and this one served a window whose bytes give no time: the coin is refused.
+    Unreadable(UnreadableWindow),
+    /// Every server's outcome was *no answer*: no verdict, the activation goes on.
+    NoVerdict,
+}
+
 /// The error answers of one server to the transaction request, in a row, that a confirmation wait counts as a failure
 /// of that server (CRD ch.38 R38.6.4o item 6, status note of 2026-11-21).
 const WAIT_ERROR_ANSWERS_LIMIT: u32 = 3;
@@ -1240,14 +1291,42 @@ impl ElectrumClient {
         count: NonZeroU64,
         policy: &HeaderReadPolicy,
     ) -> Result<DirectedMtp, String> {
-        let tip = try_s!(self.blockchain_headers_subscribe_from(server).compat().await).block_height();
+        self.directed_window_read(server, count, policy)
+            .await
+            .map(|(read, _)| read)
+            .map_err(DirectedWindowFailure::into_text)
+    }
+
+    /// [`Self::median_time_past_from`] with the outcome typed (CRD ch.37 R37.5.15a): the tip and the median time past
+    /// with how the window was read, or why there is none. A failure is *unreadable* only when the server served
+    /// header bytes for the window and no step gave times that pass the range check; a failed or unreadable answer to
+    /// the tip or the window request, an empty window and a header of the time-only step 3 that could not be fetched
+    /// are *no answer*.
+    pub(crate) async fn directed_window_read(
+        &self,
+        server: &str,
+        count: NonZeroU64,
+        policy: &HeaderReadPolicy,
+    ) -> Result<(DirectedMtp, WindowRead), DirectedWindowFailure> {
+        let no_answer = DirectedWindowFailure::NoAnswer;
+        let tip = self
+            .blockchain_headers_subscribe_from(server)
+            .compat()
+            .await
+            .map_err(|e| no_answer(ERRL!("{}", e)))?
+            .block_height();
         let from = if tip <= count.get() { 0 } else { tip - count.get() + 1 };
-        let res = try_s!(self.blockchain_block_headers_from(server, from, count).compat().await);
+        let res = self
+            .blockchain_block_headers_from(server, from, count)
+            .compat()
+            .await
+            .map_err(|e| no_answer(ERRL!("{}", e)))?;
         if res.count == 0 {
-            return ERR!("the server returned zero headers");
+            return Err(no_answer(ERRL!("the server returned zero headers")));
         }
-        let header_count = try_s!(usize::try_from(res.count));
-        let mut timestamps = read_window_times(
+        let header_count = usize::try_from(res.count).map_err(|e| no_answer(ERRL!("{}", e)))?;
+        let served_len = res.hex.0.len();
+        let (mut timestamps, by) = window_times(
             policy,
             &self.coin_ticker,
             &res.hex.0,
@@ -1263,10 +1342,77 @@ impl ElectrumClient {
             },
         )
         .await
-        .map_err(|e| ERRL!("{:?}", e))?;
+        .map_err(|failure| {
+            // The text of the query is the one of its typed transient error, as before the outcome was typed.
+            let text = |reason: String| ERRL!("{:?}", MmError::new(UtxoRpcError::InvalidResponse(reason)));
+            match failure {
+                WindowFailure::Unreadable {
+                    reason,
+                    only_upper_bound,
+                } => DirectedWindowFailure::Unreadable {
+                    headers: header_count,
+                    bytes: served_len,
+                    only_upper_bound,
+                    text: text(reason),
+                },
+                WindowFailure::Fetch(reason) => no_answer(text(reason)),
+            }
+        })?;
         // The window is not empty, so the median exists.
-        let mtp = median(timestamps.as_mut_slice()).ok_or_else(|| ERRL!("no header times"))?;
-        Ok(DirectedMtp { tip, mtp })
+        let mtp = median(timestamps.as_mut_slice()).ok_or_else(|| no_answer(ERRL!("no header times")))?;
+        Ok((DirectedMtp { tip, mtp }, by))
+    }
+
+    /// The activation check of the chain time (CRD ch.37 R37.5.15, R37.5.15a, R37.5.15b): asks every server that is
+    /// connected now, once and all at the same time, for the median time past over `count` blocks at its own tip,
+    /// read under `policy` as the swaps read it ([`Self::directed_window_read`]). Each read is bounded by the call
+    /// budget *B* of the pool (CRD ch.38 R38.6.4j), the bound of the activation probe; a read that does not end
+    /// within it is *no answer*. The verdict is [`ChainTimeVerdict::Read`] as soon as one server reads the time;
+    /// otherwise the first server in priority order whose window was unreadable, or no verdict when every outcome
+    /// was *no answer*. It neither uses nor fills the records of the readiness check.
+    pub(crate) async fn activation_chain_time(&self, count: NonZeroU64, policy: &HeaderReadPolicy) -> ChainTimeVerdict {
+        let bound = self.pool.timings.call_budget;
+        let mut reads: futures::stream::FuturesUnordered<_> = self
+            .pool
+            .connected_addrs()
+            .into_iter()
+            .enumerate()
+            .map(|(rank, addr)| async move {
+                let read = Box::pin(self.directed_window_read(&addr, count, policy));
+                let outcome = match read.timeout(bound).await {
+                    Ok(Ok(_)) => None,
+                    Ok(Err(DirectedWindowFailure::Unreadable {
+                        headers,
+                        bytes,
+                        only_upper_bound,
+                        ..
+                    })) => Some(Some(UnreadableWindow {
+                        server: self.pool.server_label(&addr),
+                        headers,
+                        bytes,
+                        only_upper_bound,
+                    })),
+                    Ok(Err(DirectedWindowFailure::NoAnswer(_))) | Err(_) => Some(None),
+                };
+                (rank, outcome)
+            })
+            .collect();
+        let mut unreadable: Option<(usize, UnreadableWindow)> = None;
+        while let Some((rank, outcome)) = reads.next().await {
+            match outcome {
+                None => return ChainTimeVerdict::Read,
+                Some(Some(window)) => {
+                    if unreadable.as_ref().map_or(true, |(first, _)| rank < *first) {
+                        unreadable = Some((rank, window));
+                    }
+                },
+                Some(None) => {},
+            }
+        }
+        match unreadable {
+            Some((_, window)) => ChainTimeVerdict::Unreadable(window),
+            None => ChainTimeVerdict::NoVerdict,
+        }
     }
 
     /// CRD ch.51 R100: the first transaction of the history of `script_hash` (hex) on ONE named server, with its

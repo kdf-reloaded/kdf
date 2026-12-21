@@ -10,8 +10,9 @@ use crate::utxo::rpc_clients::electrum_pool::{electrum_block_interval, electrum_
                                               electrum_server_order, electrum_spread_near_factor,
                                               electrum_spread_near_offset_ms, electrum_spread_reads,
                                               electrum_tip_checks};
-use crate::utxo::rpc_clients::{ElectrumClient, ElectrumClientImpl, ElectrumOwner, ElectrumPoolOptions,
-                               ElectrumPoolTimings, ElectrumRpcRequest, EstimateFeeMethod, UtxoRpcClientEnum};
+use crate::utxo::rpc_clients::{ChainTimeVerdict, ElectrumClient, ElectrumClientImpl, ElectrumOwner,
+                               ElectrumPoolOptions, ElectrumPoolTimings, ElectrumRpcRequest, EstimateFeeMethod,
+                               UnreadableWindow, UtxoRpcClientEnum};
 use crate::utxo::tx_cache::{UtxoVerboseCacheOps, UtxoVerboseCacheShared};
 use crate::utxo::utxo_block_header_storage::{BlockHeaderStorage, InitBlockHeaderStorageOps};
 use crate::utxo::utxo_builder::utxo_conf_builder::{header_layout_fallback_families, min_fee_retry_node_switch,
@@ -117,6 +118,11 @@ pub enum UtxoCoinBuildError {
     /// A `swap_evidence_node` outside the coin's node list (CRD ch.51 R100 item 2).
     #[display(fmt = "{}", _0)]
     SwapEvidenceNodeNotInList(SwapEvidenceNodeNotInList),
+    /// No Electrum server gave the chain time at activation, and one served header bytes that give none: the coin
+    /// entry does not describe the chain's headers. The text names the coin, the server, what it served, the layout
+    /// and the key it came from (CRD ch.37 R37.5.15c).
+    #[display(fmt = "{}", _0)]
+    ChainTimeUnreadable(String),
     /// No listed Electrum server can be used: the list is empty, or every listed server was removed before any
     /// connection. The text names the coin and each refused server with its reason (CRD ch.38 status note of
     /// 2026-12-12 after R38.6.4k-R, item (b)).
@@ -219,16 +225,83 @@ pub trait UtxoCoinBuilder:
 
     async fn build(self) -> MmResult<Self::ResultCoin, Self::Error>;
 
+    /// The fields of a UTXO, BCH or QTUM coin, which every build of these coins passes through; a token (QRC20, SLP)
+    /// and a shielded coin build theirs another way. Before the coin is registered, a coin over Electrum is refused
+    /// when its chain time cannot be read from the headers its servers serve (CRD ch.37 R37.5.15).
     async fn build_utxo_fields(&self) -> UtxoCoinBuildResult<UtxoCoinFields> {
-        match self.priv_key_policy() {
+        let fields = match self.priv_key_policy() {
             PrivKeyBuildPolicy::IguanaPrivKey(priv_key) => {
-                self.build_utxo_fields_with_iguana_priv_key(priv_key.as_slice()).await
+                self.build_utxo_fields_with_iguana_priv_key(priv_key.as_slice()).await?
             },
             PrivKeyBuildPolicy::GlobalHDAccount(global_hd_ctx) => {
-                self.build_utxo_fields_with_global_hd(global_hd_ctx).await
+                self.build_utxo_fields_with_global_hd(global_hd_ctx).await?
             },
-            PrivKeyBuildPolicy::Trezor => self.build_utxo_fields_with_trezor().await,
-        }
+            PrivKeyBuildPolicy::Trezor => self.build_utxo_fields_with_trezor().await?,
+        };
+        check_activation_chain_time(&fields).await?;
+        Ok(fields)
+    }
+}
+
+/// The activation check of the chain time (CRD ch.37 R37.5.15): for a coin over Electrum, the median time past is read
+/// from the connected servers as the swaps read it, with the coin's header read policy. The coin is refused with
+/// [`UtxoCoinBuildError::ChainTimeUnreadable`] when no server read it and one served header bytes that give none. When
+/// no server answered, the check gives no verdict and says so at `info`; the readiness check before a swap reads the
+/// time again (CRD ch.51 R100). A coin read through its own daemon is not checked.
+async fn check_activation_chain_time(fields: &UtxoCoinFields) -> UtxoCoinBuildResult<()> {
+    let UtxoRpcClientEnum::Electrum(client) = &fields.rpc_client else {
+        return Ok(());
+    };
+    let conf = &fields.conf;
+    let policy = HeaderReadPolicy::for_conf(conf);
+    match client.activation_chain_time(conf.mtp_block_count, &policy).await {
+        ChainTimeVerdict::Read => Ok(()),
+        ChainTimeVerdict::NoVerdict => {
+            common::log::info!(
+                "{}: the chain time was not checked at activation: no Electrum server answered the header requests; \
+                 it is read again before a swap starts",
+                conf.ticker
+            );
+            Ok(())
+        },
+        ChainTimeVerdict::Unreadable(window) => MmError::err(UtxoCoinBuildError::ChainTimeUnreadable(
+            chain_time_unreadable_text(conf, &window),
+        )),
+    }
+}
+
+/// The text of [`UtxoCoinBuildError::ChainTimeUnreadable`] (CRD ch.37 R37.5.15c): the ticker, the server as
+/// `host:port`, the headers and bytes it served, the layout the coin selects and the key it came from, the clock
+/// clause when only the upper bound of the range check failed, and the advice to set `header_layout`.
+fn chain_time_unreadable_text(conf: &UtxoCoinConf, window: &UnreadableWindow) -> String {
+    let selected = match (conf.header_layout, conf.chain_variant) {
+        (Some(layout), _) => format!("\"{}\" (selected by \"header_layout\")", preferred_name(layout)),
+        (None, Some(value)) => format!("\"{}\" (selected by \"chain_variant\")", value.name),
+        (None, None) => format!(
+            "\"{}\" (the coin entry has neither \"header_layout\" nor \"chain_variant\")",
+            preferred_name(conf.protocol_header_reader)
+        ),
+    };
+    let clock = if window.only_upper_bound {
+        " The block times lie later than this node's clock plus one day: the node's clock may be behind."
+    } else {
+        ""
+    };
+    format!(
+        "{}: the chain time cannot be read: Electrum server {} served {} headers as {} bytes, and they give no valid \
+         block times, neither by the header layout {} nor by their size.{} The coin entry needs the \"header_layout\" \
+         of its chain in its protocol object; without the chain time, swaps of this coin could be neither claimed nor \
+         refunded.",
+        conf.ticker, window.server, window.headers, window.bytes, selected, clock
+    )
+}
+
+/// The preferred name of `layout`: the first of its names, each layout of the table having at least one; its `Debug`
+/// form otherwise.
+fn preferred_name(layout: &dyn chain::HeaderLayout) -> String {
+    match layout.names().first() {
+        Some(name) => (*name).to_owned(),
+        None => format!("{layout:?}"),
     }
 }
 

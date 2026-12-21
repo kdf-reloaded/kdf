@@ -215,20 +215,21 @@ pub enum UtxoConfError {
         ticker: String,
         value: String,
     },
-    /// A coin whose selected layout is Kerrigan asks for header verification (CRD ch.37 D37.5.11.2,
-    /// R37.5.14b).
+    /// A coin whose selected layout can name the block identity "not known" for a header it reads asks for header
+    /// verification (CRD ch.37 D37.5.11.2, R37.5.14b, R37.5.15f): Kerrigan, Bitcoin Atom.
     #[display(
-        fmt = "{}: 'protocol.{}' \"{}\" cannot be combined with {}: header verification (SPV) needs the chain's \
-               block identity hash, which is not supported for this chain; remove {} from the coin entry",
+        fmt = "{}: 'protocol.{}' \"{}\" selects a header layout that cannot name the block identity hash of every \
+               header, so it cannot be combined with {}: header verification (SPV) needs that hash; remove {} from \
+               the coin entry",
         ticker,
         key,
         value,
         keys,
         keys
     )]
-    KerriganWithSpv {
+    UnknownIdentityWithSpv {
         ticker: String,
-        /// The header key that selected the Kerrigan layout: `header_layout` or `chain_variant`.
+        /// The header key that selected the layout: `header_layout` or `chain_variant`.
         key: &'static str,
         /// The key's value, as the entry writes it.
         value: String,
@@ -489,7 +490,7 @@ impl<'a> UtxoConfBuilder<'a> {
         let chain_variant = self.chain_variant()?;
         // The callers that read only address-related fields never verify headers, so the refusal is not for them.
         if self.unrecognised_enum_policy != UnrecognisedEnumPolicy::NotUsed {
-            self.refuse_kerrigan_spv(header_layout, chain_variant, enable_spv_proof)?;
+            self.refuse_unknown_identity_spv(header_layout, chain_variant, enable_spv_proof)?;
         }
         let header_layout = header_layout.map(|value| value.layout);
         let protocol_header_reader = self.protocol_header_reader();
@@ -788,12 +789,13 @@ impl<'a> UtxoConfBuilder<'a> {
 
     fn enable_spv_proof(&self) -> bool { self.conf["enable_spv_proof"].as_bool().unwrap_or(false) }
 
-    /// Refuses header verification for a coin whose selected layout is Kerrigan, by either key (CRD ch.37
-    /// D37.5.11.2, R37.5.14b): `enable_spv_proof` set to true or a non-null `spv_conf`. Header storage,
-    /// proofs and linkage need the chain's X11 block identity hash, which `BlockHeader::hash` does not
-    /// compute for this layout. The selected layout is the one of `header_layout` when that key is present
-    /// (R37.5.9a), else the one of `chain_variant`.
-    fn refuse_kerrigan_spv(
+    /// Refuses header verification for a coin whose selected layout can name the block identity "not known" for a
+    /// header it reads, by either key (CRD ch.37 D37.5.11.2, R37.5.14b, R37.5.15f): `enable_spv_proof` set to true or a
+    /// non-null `spv_conf`. Header storage, proofs and linkage need the chain's block identity hash, which
+    /// `BlockHeader::hash` does not compute for such a header (Kerrigan: every header; Bitcoin Atom: a proof-of-stake
+    /// header). The layout says so itself ([`chain::HeaderLayout::may_name_unknown_identity`]). The selected layout is
+    /// the one of `header_layout` when that key is present (R37.5.9a), else the one of `chain_variant`.
+    fn refuse_unknown_identity_spv(
         &self,
         header_layout: Option<HeaderKeyValue>,
         chain_variant: Option<HeaderKeyValue>,
@@ -804,7 +806,7 @@ impl<'a> UtxoConfBuilder<'a> {
             (None, Some(value)) => ("chain_variant", value),
             (None, None) => return Ok(()),
         };
-        if selected.layout != header_layouts::KERRIGAN {
+        if !selected.layout.may_name_unknown_identity() {
             return Ok(());
         }
         let mut keys = Vec::new();
@@ -817,7 +819,7 @@ impl<'a> UtxoConfBuilder<'a> {
         if keys.is_empty() {
             return Ok(());
         }
-        MmError::err(UtxoConfError::KerriganWithSpv {
+        MmError::err(UtxoConfError::UnknownIdentityWithSpv {
             ticker: self.ticker.to_owned(),
             key,
             value: selected.name.to_owned(),

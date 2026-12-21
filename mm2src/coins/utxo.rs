@@ -137,6 +137,8 @@ pub mod utxo_indexedb_block_header_storage;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod utxo_sql_block_header_storage;
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod activation_chain_time_tests;
 #[cfg(test)] pub mod utxo_common_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) mod utxo_swap_evidence_tests;
