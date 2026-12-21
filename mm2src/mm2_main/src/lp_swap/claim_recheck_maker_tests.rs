@@ -89,6 +89,8 @@ fn swap_of(saved: MakerSavedSwap) -> (MakerSwap, MakerSavedSwap, std::path::Path
 
 fn confirmed_swap() -> (MakerSwap, MakerSavedSwap, std::path::PathBuf) {
     let (swap, saved, dbdir) = swap_of(confirmed_record());
+    // The maker payment is unspent unless a test answers otherwise.
+    answer_own_reads(|| Ok(None));
     assert!(swap.r().taker_payment_spend_confirmed);
     assert!(!saved.is_recoverable(), "the flag of such a record is false");
     (swap, saved, dbdir)
@@ -131,9 +133,20 @@ fn claim_has(count: u64) {
 }
 
 /// The refund of the maker payment and its gate are counted; the maker payment is unspent.
+/// The reads of the node's own maker payment: each is noted as "own" among the operations of the script and answered with
+/// `answer()`.
+fn answer_own_reads(answer: impl Fn() -> Result<Option<FoundSwapTxSpend>, String> + 'static) {
+    TestCoin::search_for_swap_tx_spend_my.mock_safe(move |_, _, _, _, _, _, _, _| {
+        with_chain(|c| c.ops.push("own".to_owned()));
+        MockResult::Return(Box::pin(futures::future::ready(answer())))
+    });
+}
+
+/// How many reads of the own maker payment the script saw.
+fn own_reads() -> usize { ops().iter().filter(|op| *op == "own").count() }
+
 fn count_refunds(refunds: &'static AtomicUsize) {
-    TestCoin::search_for_swap_tx_spend_my
-        .mock_safe(|_, _, _, _, _, _, _, _| MockResult::Return(Box::pin(futures::future::ready(Ok(None)))));
+    answer_own_reads(|| Ok(None));
     TestCoin::send_maker_refunds_payment.mock_safe(move |_, _, _, _, _, _, _| {
         refunds.fetch_add(1, Ordering::SeqCst);
         MockResult::Return(Box::new(futures01::future::ok(tx(77))))
@@ -248,7 +261,11 @@ fn an_unspent_taker_payment_gets_a_new_claim_on_an_evm_coin() {
     assert_eq!(recovered.action, RecoveredSwapAction::SpentOtherPayment);
     assert_eq!(recovered.coin, "ticker");
     assert_eq!(recovered.transaction, tx(1001));
-    assert_eq!(ops(), ["look", "send None"]);
+    assert_eq!(
+        ops(),
+        ["look", "own", "send None"],
+        "the maker payment is read before the send"
+    );
     assert_eq!(sent_steps(), [None]);
     assert!(broadcasts().is_empty());
     assert_record_unchanged(&swap, &saved, dbdir);
@@ -270,7 +287,7 @@ fn an_unspent_taker_payment_gets_the_recorded_bytes_on_a_utxo_coin() {
         let recovered = recover(&swap).unwrap();
         assert_eq!(recovered.action, RecoveredSwapAction::SpentOtherPayment);
         assert_eq!(recovered.transaction, recorded_claim());
-        assert_eq!(ops(), ["look", "broadcast"]);
+        assert_eq!(ops(), ["look", "own", "broadcast"]);
         assert_eq!(broadcasts(), [recorded_claim().tx_hex()]);
         assert!(sent_steps().is_empty(), "nothing is built");
         assert_record_unchanged(&swap, &saved, dbdir);
@@ -290,7 +307,7 @@ fn recorded_bytes_refused_for_their_fee_are_followed_by_a_new_claim() {
     });
     let recovered = recover(&swap).unwrap();
     assert_eq!(recovered.transaction, tx(1001));
-    assert_eq!(ops(), ["look", "broadcast", "send None"]);
+    assert_eq!(ops(), ["look", "own", "broadcast", "send None"]);
     assert_record_unchanged(&swap, &saved, dbdir);
 
     // Bytes the coin cannot read are not broadcast; a new claim is built.
@@ -303,7 +320,7 @@ fn recorded_bytes_refused_for_their_fee_are_followed_by_a_new_claim() {
     });
     let recovered = recover(&swap).unwrap();
     assert_eq!(recovered.transaction, tx(1001));
-    assert_eq!(ops(), ["look", "send None"]);
+    assert_eq!(ops(), ["look", "own", "send None"]);
     assert_record_unchanged(&swap, &saved, dbdir);
 }
 
@@ -359,7 +376,7 @@ fn recorded_bytes_refused_as_spent_are_refused_and_nothing_is_built() {
         );
         assert!(!err.contains("another spend"), "{err}");
         assert!(err.contains("nothing was built"), "{err}");
-        assert_eq!(ops(), ["look", "broadcast"]);
+        assert_eq!(ops(), ["look", "own", "broadcast"]);
         assert!(sent_steps().is_empty(), "nothing is built");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].broadcast, RecoveryBroadcast::Refused, "{refusal}");
@@ -382,7 +399,11 @@ fn the_takers_refund_refunds_the_maker_payment_only_when_confirmed() {
     let recovered = recover(&swap).unwrap();
     assert_eq!(recovered.action, RecoveredSwapAction::RefundedMyPayment);
     assert_eq!(REFUNDS.load(Ordering::SeqCst), 1);
-    assert_eq!(ops(), ["look", "read"], "the taker payment is looked at once");
+    assert_eq!(
+        ops(),
+        ["look", "read", "own"],
+        "the taker payment is looked at once; the maker payment is read by its refund path"
+    );
     assert_eq!(
         with_chain(|c| c.read_args[0].clone().1),
         1,
@@ -597,7 +618,7 @@ fn a_second_call_after_an_unmined_claim_puts_a_claim_on_the_chain_again() {
         1,
         "the recorded claim is broadcast again"
     );
-    assert_eq!(ops(), ["look"]);
+    assert_eq!(ops(), ["look", "own"]);
     assert_record_unchanged(&swap, &saved, dbdir);
 }
 
@@ -622,12 +643,239 @@ fn a_record_without_a_confirmed_claim_answers_as_before() {
     assert!(err.contains("repeat the call"), "{err}");
     assert!(sent_steps().is_empty() && broadcasts().is_empty());
     assert_eq!(REFUNDS.load(Ordering::SeqCst), 0);
-    // R83's look at the taker payment, and R139's read of the recorded claim.
-    assert_eq!(ops(), ["look", "read"]);
+    // The search of the maker payment as before, R83's look at the taker payment, R139's read of the claim.
+    assert_eq!(ops(), ["own", "look", "read"]);
     let now = match block_on(SavedSwap::load_my_swap_from_db(&swap.ctx, swap.uuid)).unwrap() {
         Some(SavedSwap::Maker(now)) => now,
         other => panic!("{other:?}"),
     };
     assert_eq!(now.events, saved.events);
     std::fs::remove_dir_all(dbdir).ok();
+}
+
+// ---- the read of the own payment before the claim is sent again (follow-up to part 2) ----
+
+/// Where `op` is among the operations of the script.
+fn position_of(op: &str) -> Option<usize> { ops().iter().position(|o| o == op) }
+
+/// The own payment unspent, or spent by the counterparty: the claim is sent again as before, after one read of the
+/// own payment made after the look and before the send.
+#[test]
+fn the_claim_is_sent_again_when_the_own_payment_is_unspent_or_spent_by_the_counterparty() {
+    for spent in [false, true] {
+        let (swap, saved, dbdir) = confirmed_swap();
+        TestCoin::claim_is_utxo_transaction.mock_safe(|_| MockResult::Return(false));
+        script(Chain {
+            looks: [Look::Nothing].into(),
+            ..Default::default()
+        });
+        answer_own_reads(move || Ok(spent.then(|| FoundSwapTxSpend::Spent(tx(11)))));
+        let recovered = recover(&swap).unwrap();
+        assert_eq!(recovered.action, RecoveredSwapAction::SpentOtherPayment);
+        assert_eq!(recovered.transaction, tx(1001));
+        assert_eq!(sent_steps(), [None]);
+        assert_eq!(own_reads(), 1, "{:?}", ops());
+        assert!(position_of("look") < position_of("own"), "{:?}", ops());
+        assert!(position_of("own") < position_of("send None"), "{:?}", ops());
+        assert_record_unchanged(&swap, &saved, dbdir);
+    }
+}
+
+/// The own payment refunded, with its transaction or without: the call refuses, names the refund when it is known,
+/// builds and broadcasts nothing (not even the recorded bytes of a UTXO claim), and changes nothing.
+#[test]
+fn a_refunded_own_payment_stops_the_claim_sent_again() {
+    for with_tx in [true, false] {
+        let (swap, saved, dbdir) = confirmed_swap();
+        TestCoin::claim_is_utxo_transaction.mock_safe(|_| MockResult::Return(true));
+        mock_tx_reading();
+        script(Chain {
+            looks: [Look::Nothing].into(),
+            ..Default::default()
+        });
+        answer_own_reads(move || {
+            Ok(Some(match with_tx {
+                true => FoundSwapTxSpend::Refunded(tx(12)),
+                false => FoundSwapTxSpend::RefundedWithoutTx,
+            }))
+        });
+        let (answer, entries) = attempt(&swap, Vec::new());
+        let err = answer.unwrap_err();
+        assert!(err.contains("The maker payment on ticker is refunded"), "{err}");
+        assert!(err.contains("so no claim is sent; nothing was built"), "{err}");
+        assert_eq!(err.contains(&format!("{:02x}", tx(12).tx_hash())), with_tx, "{err}");
+        assert_eq!(own_reads(), 1);
+        assert!(sent_steps().is_empty() && broadcasts().is_empty(), "{:?}", ops());
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].broadcast, RecoveryBroadcast::None);
+        assert_record_unchanged(&swap, &saved, dbdir);
+    }
+}
+
+/// A read of the own payment that fails, or whose nodes do not agree, stops the claim as undetermined; nothing is
+/// built or broadcast.
+#[test]
+fn an_undetermined_own_payment_read_stops_the_claim_sent_again() {
+    for agreed in [true, false] {
+        let (swap, saved, dbdir) = confirmed_swap();
+        TestCoin::claim_is_utxo_transaction.mock_safe(|_| MockResult::Return(true));
+        mock_tx_reading();
+        script(Chain {
+            looks: [Look::Nothing].into(),
+            ..Default::default()
+        });
+        answer_own_reads(move || match agreed {
+            true => Err("the backend did not answer".to_owned()),
+            false => unsure().map(|_| None),
+        });
+        let err = recover(&swap).unwrap_err();
+        assert!(
+            err.contains("The state of the maker payment on ticker could not be determined"),
+            "{err}"
+        );
+        assert!(
+            err.contains("so no claim is sent; nothing was built, call again later or on another server"),
+            "{err}"
+        );
+        assert_eq!(own_reads(), 1);
+        assert!(sent_steps().is_empty() && broadcasts().is_empty(), "{:?}", ops());
+        assert_record_unchanged(&swap, &saved, dbdir);
+    }
+}
+
+/// The preview answers each refused row of the own read as a refusal (`would_refuse`), and sends nothing.
+#[test]
+fn the_preview_refuses_when_the_own_payment_is_refunded_or_unread() {
+    for (row, refusal) in [
+        (0, "is refunded in"),
+        (1, "is refunded (the swap contract shows it"),
+        (2, "could not be determined"),
+    ] {
+        let (swap, saved, dbdir) = confirmed_swap();
+        TestCoin::claim_is_utxo_transaction.mock_safe(|_| MockResult::Return(true));
+        mock_tx_reading();
+        script(Chain {
+            looks: [Look::Nothing].into(),
+            ..Default::default()
+        });
+        answer_own_reads(move || match row {
+            0 => Ok(Some(FoundSwapTxSpend::Refunded(tx(12)))),
+            1 => Ok(Some(FoundSwapTxSpend::RefundedWithoutTx)),
+            _ => unsure().map(|_| None),
+        });
+        let (sends, answer) = preview(&swap);
+        assert_eq!(sends, None, "a refusal, not a send: {answer:?}");
+        let err = answer.unwrap_err();
+        assert!(err.contains(refusal), "{err}");
+        assert_eq!(own_reads(), 1);
+        assert!(sent_steps().is_empty() && broadcasts().is_empty(), "{:?}", ops());
+        assert_record_unchanged(&swap, &saved, dbdir);
+    }
+}
+
+/// The bound of the call ends inside the read of the own payment: the answer names that read's stage and no
+/// broadcast, and nothing is built or broadcast.
+#[test]
+fn an_outer_bound_shorter_than_the_own_read_ends_with_nothing_built() {
+    let (swap, saved, dbdir) = confirmed_swap();
+    TestCoin::claim_is_utxo_transaction.mock_safe(|_| MockResult::Return(true));
+    mock_tx_reading();
+    script(Chain {
+        looks: [Look::Nothing].into(),
+        ..Default::default()
+    });
+    TestCoin::search_for_swap_tx_spend_my.mock_safe(|_, _, _, _, _, _, _, _| {
+        with_chain(|c| c.ops.push("own".to_owned()));
+        MockResult::Return(Box::pin(futures::future::pending()))
+    });
+    let stages = Arc::new(RecoveryStages::for_legacy(Vec::new()));
+    let err = block_on(swap.recover_funds_traced(std::time::Duration::from_millis(300), stages)).unwrap_err();
+    assert!(err.contains("did not finish within"), "{err}");
+    assert!(
+        err.contains("searching for a spend of the payment\" on coin ticker"),
+        "{err}"
+    );
+    assert!(!err.contains("may already have been broadcast"), "{err}");
+    assert_eq!(own_reads(), 1);
+    assert!(sent_steps().is_empty() && broadcasts().is_empty(), "{:?}", ops());
+    assert_record_unchanged(&swap, &saved, dbdir);
+}
+
+/// The rows of the re-check other than the claim sent again make no read of the maker payment of their own: the claim
+/// found (at the swap's count or below it), an undetermined look and an unconfirmed refund refuse without it; the
+/// taker's confirmed refund reads the maker payment once, in the refund path that follows as before.
+#[test]
+fn rows_other_than_the_claim_sent_again_make_no_own_payment_read() {
+    let refusals: Vec<Chain> = vec![
+        Chain {
+            looks: [Look::Spent(tx(5))].into(),
+            reads: [Ok(())].into(),
+            ..Default::default()
+        },
+        Chain {
+            looks: [Look::Spent(tx(5))].into(),
+            ..Default::default()
+        },
+        Chain {
+            looks: [Look::Unanswered].into(),
+            ..Default::default()
+        },
+        Chain {
+            looks: [Look::Refunded(tx(9))].into(),
+            ..Default::default()
+        },
+    ];
+    for chain in refusals {
+        let (swap, saved, dbdir) = confirmed_swap();
+        script(chain);
+        assert!(recover(&swap).is_err());
+        assert_eq!(own_reads(), 0, "{:?}", ops());
+        assert_record_unchanged(&swap, &saved, dbdir);
+    }
+
+    static REFUNDS: AtomicUsize = AtomicUsize::new(0);
+    let (swap, saved, dbdir) = confirmed_swap();
+    script(Chain {
+        looks: [Look::Refunded(tx(9))].into(),
+        reads: [Ok(())].into(),
+        ..Default::default()
+    });
+    count_refunds(&REFUNDS);
+    let recovered = recover(&swap).unwrap();
+    assert_eq!(recovered.action, RecoveredSwapAction::RefundedMyPayment);
+    assert_eq!(own_reads(), 1, "the refund path's own read only: {:?}", ops());
+    assert_record_unchanged(&swap, &saved, dbdir);
+}
+
+/// The answer of the own read by what it found: unspent and spent go on; a refund, a failure and a read that did
+/// not finish within its bound refuse.
+#[test]
+fn the_own_payment_read_is_answered_by_what_it_found() {
+    let answer = |read| own_payment_allows_claim::<&str>("ticker", "maker payment", read);
+    assert_eq!(answer(Ok(Ok(None))), Ok(()));
+    assert_eq!(answer(Ok(Ok(Some(FoundSwapTxSpend::Spent(tx(11)))))), Ok(()));
+    let refunded = answer(Ok(Ok(Some(FoundSwapTxSpend::Refunded(tx(12)))))).unwrap_err();
+    assert!(
+        refunded.contains(&format!("is refunded in {:02x}", tx(12).tx_hash())),
+        "{refunded}"
+    );
+    let without_tx = answer(Ok(Ok(Some(FoundSwapTxSpend::RefundedWithoutTx)))).unwrap_err();
+    assert!(
+        without_tx.contains("is refunded (the swap contract shows it"),
+        "{without_tx}"
+    );
+    let failed = answer(Ok(Err("the backend did not answer".to_owned()))).unwrap_err();
+    assert!(
+        failed.contains("could not be determined (the backend did not answer)"),
+        "{failed}"
+    );
+    let unfinished = answer(Err("120 s passed")).unwrap_err();
+    assert!(
+        unfinished.contains("could not be determined (the read did not finish: 120 s passed)"),
+        "{unfinished}"
+    );
+    assert!(
+        unfinished.contains("call again later or on another server"),
+        "{unfinished}"
+    );
 }

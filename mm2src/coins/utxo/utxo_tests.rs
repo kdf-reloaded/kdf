@@ -221,6 +221,7 @@ pub(crate) fn utxo_coin_fields_for_test(
             header_layout_fallback_families: vec!["BTC".to_owned()],
             header_layout_fallback_logged: Default::default(),
             header_time_only_logged: Default::default(),
+            header_layout_missing_key_logged: Default::default(),
             min_fee_retry: crate::utxo::min_fee_retry::MinFeeRetry::new(true),
             unconfirmed_chain_limit: crate::utxo::chain_room::DEFAULT_UNCONFIRMED_CHAIN_LIMIT,
         },
@@ -7450,20 +7451,18 @@ fn conf_with_header_layout(protocol: Json) -> UtxoConfResult<UtxoCoinConf> {
 fn header_layout_absent_has_no_effect() {
     let conf = conf_with_header_layout(json!({ "type": "UTXO", "chain_variant": "BTC" })).unwrap();
     assert_eq!(conf.header_layout, None);
-    // No header_layout key: the family's reader governs, here "BTC" (the standard reader).
-    assert_eq!(HeaderReadPolicy::for_conf(&conf).layout(), header_layouts::DETECT);
+    // No header_layout key: the layout chain_variant names governs, here "BTC" (std-80 only, R37.5.14e).
+    assert_eq!(HeaderReadPolicy::for_conf(&conf).layout(), header_layouts::BITCOIN);
 }
 
 #[test]
 fn header_layout_values_are_read_beside_type_and_win_over_the_default() {
-    for (value, expected) in [
-        ("riecoin", header_layouts::RIECOIN),
-        ("kawpow_auxpow_mixed", header_layouts::KAWPOW_AUXPOW_MIXED),
-    ] {
+    for name in header_layouts::names() {
+        let expected = header_layouts::by_name(name).unwrap();
         let conf =
-            conf_with_header_layout(json!({ "type": "UTXO", "chain_variant": "BTC", "header_layout": value })).unwrap();
-        assert_eq!(conf.header_layout, Some(expected));
-        assert_eq!(HeaderReadPolicy::for_conf(&conf).layout(), expected);
+            conf_with_header_layout(json!({ "type": "UTXO", "chain_variant": "BTC", "header_layout": name })).unwrap();
+        assert_eq!(conf.header_layout, Some(expected), "{name}");
+        assert_eq!(HeaderReadPolicy::for_conf(&conf).layout(), expected, "{name}");
     }
 }
 
@@ -7486,16 +7485,73 @@ fn header_layout_unknown_value_fails_the_coin_build_naming_the_ticker() {
     }
 }
 
+/// CRD ch.37 R37.5.14g (a): both keys accept every name of the layout table and select the same layout;
+/// `header_layout` wins when both are present; `chain_variant` is still validated beside it.
 #[test]
-fn header_layout_takes_no_other_name_of_the_layout_table() {
-    // The key's values stay the two of R37.5.9: the names of the other table entries are refused.
-    for other in ["BTC", "QTUM", "LBC", "PPC", "RICK", "MORTY", "RVN", "PIVX", "KRGN"] {
-        assert!(header_layouts::by_name(other).is_some(), "{other}");
-        let err = conf_with_header_layout(json!({ "type": "UTXO", "header_layout": other }))
-            .expect_err("a chain_variant spelling is not a header_layout value");
+fn both_keys_accept_every_name_and_select_the_same_layout() {
+    let names: Vec<&str> = header_layouts::names().collect();
+    for name in [
+        "detect",
+        "BTC",
+        "PPC",
+        "equihash",
+        "RICK",
+        "MORTY",
+        "auxpow",
+        "firo",
+        "flux",
+        "RVN",
+        "kawpow",
+        "QTUM",
+        "LBC",
+        "PIVX",
+        "KRGN",
+        "riecoin",
+        "kawpow_auxpow_mixed",
+        "bitcoin_atom",
+        "primecoin",
+    ] {
+        assert!(names.contains(&name), "{name}");
+        let expected = header_layouts::by_name(name).unwrap();
+        let by_variant = conf_with_header_layout(json!({ "type": "UTXO", "chain_variant": name })).unwrap();
+        let by_layout = conf_with_header_layout(json!({ "type": "UTXO", "header_layout": name })).unwrap();
+        assert_eq!(HeaderReadPolicy::for_conf(&by_variant).layout(), expected, "{name}");
+        assert_eq!(HeaderReadPolicy::for_conf(&by_layout).layout(), expected, "{name}");
+        assert_eq!(by_variant.chain_variant.map(|value| value.name), Some(name));
+        // Beside another key, header_layout wins.
+        let both =
+            conf_with_header_layout(json!({ "type": "UTXO", "chain_variant": "LBC", "header_layout": name })).unwrap();
+        assert_eq!(HeaderReadPolicy::for_conf(&both).layout(), expected, "{name}");
+    }
+    assert_eq!(names.len(), 19);
+    // An unknown chain_variant is refused beside a valid header_layout.
+    let err = conf_with_header_layout(json!({ "type": "UTXO", "chain_variant": "auxPoW", "header_layout": "auxpow" }))
+        .expect_err("an unknown chain_variant is refused");
+    assert!(matches!(err.into_inner(), UtxoConfError::InvalidChainVariant { .. }));
+    // An unknown header_layout is refused beside a valid chain_variant.
+    let err = conf_with_header_layout(json!({ "type": "UTXO", "chain_variant": "auxpow", "header_layout": "AuxPoW" }))
+        .expect_err("an unknown header_layout is refused");
+    assert!(matches!(err.into_inner(), UtxoConfError::InvalidHeaderLayout { .. }));
+}
+
+/// Both errors list the accepted names from the layout table, as a coin entry writes them.
+#[test]
+fn the_errors_of_both_keys_list_the_names_of_the_table() {
+    let listed = header_layouts::names()
+        .map(|name| format!("\"{name}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    assert!(
+        listed.starts_with("\"detect\", \"BTC\", \"PPC\", \"equihash\""),
+        "{listed}"
+    );
+    for key in ["chain_variant", "header_layout"] {
+        let err = conf_with_header_layout(json!({ "type": "UTXO", key: "nope" })).expect_err("refused");
+        let text = err.to_string();
+        assert!(text.contains(&listed), "{key}: {text}");
         assert!(
-            matches!(err.into_inner(), UtxoConfError::InvalidHeaderLayout { .. }),
-            "{other}"
+            text.contains("RIC") && text.contains(key) && text.contains("\"nope\""),
+            "{text}"
         );
     }
 }
@@ -7541,6 +7597,179 @@ fn header_layout_ric_entry_yields_the_median_of_the_served_list() {
     assert_eq!(common::median(times.as_mut_slice()), Some(1_792_892_599));
     // Without the key the same list is rejected: the pre-fix behavior.
     assert!(chain::read_header_list(header_layouts::DETECT, &served, 11, 0).is_err());
+}
+
+// ---- the missing-key line (CRD ch.37 R37.5.14d) ---------------------------------------------------
+
+mod missing_key_line_tests {
+    use super::*;
+    use crate::utxo::header_layout_fallback::missing_key_line;
+    use crate::utxo::header_time_only::read_window_times;
+    use crate::utxo::rpc_clients::UtxoRpcError;
+    use std::sync::atomic::Ordering;
+
+    const BTC_LIST: &str = include_str!("../../kdf_chain/src/test_data/survey_2026-12-17/bitcoin_btc_980566_x11.hex");
+    const DOGE_LIST: &str = include_str!("../../kdf_chain/src/test_data/survey_2026-12-17/auxpow_doge_6502665_x11.hex");
+    const KMD_LIST: &str = include_str!("../../kdf_chain/src/test_data/survey_2026-12-17/equihash_kmd_5234056_x11.hex");
+    const FIRO_LIST: &str = include_str!("../../kdf_chain/src/test_data/survey_2026-12-17/firo_firo_1431129_x11.hex");
+    const FLUX_LIST: &str = include_str!("../../kdf_chain/src/test_data/pon_3221263_x11_v100.hex");
+    const FLUX_ACROSS: &str = include_str!("../../kdf_chain/src/test_data/pon_2019995_x11_v4_to_v100.hex");
+    const RVN_LIST: &str = include_str!("../../kdf_chain/src/test_data/survey_2026-12-17/kawpow_rvn_4672784_x11.hex");
+    const NAV_LIST: &str = include_str!("../../kdf_chain/src/test_data/survey_2026-12-17/detect_nav_10970030_x11.hex");
+    const MEWC_MIXED: &str = include_str!("../../kdf_chain/src/test_data/mewc_2124756_x11_9native_2auxpow.hex");
+
+    fn served(hex: &str) -> Vec<u8> { hex::decode(hex.trim()).unwrap() }
+
+    fn by_default(hex: &str) -> Vec<chain::BlockHeader> {
+        chain::read_header_list(header_layouts::DETECT, &served(hex), 11, 0).unwrap()
+    }
+
+    fn conf(protocol: Json) -> UtxoCoinConf {
+        let params = UtxoActivationParams::from_legacy_req(&json!({ "method": "enable" })).unwrap();
+        let coin_conf = json!({ "coin": "TKR", "protocol": protocol });
+        UtxoConfBuilder::new(&coin_conf, &params, "TKR").build().unwrap()
+    }
+
+    /// [`conf`] under the node switch `header_layout_fallback_families` set to `families`.
+    fn conf_with_families(protocol: Json, families: &[&str]) -> UtxoCoinConf {
+        let params = UtxoActivationParams::from_legacy_req(&json!({ "method": "enable" })).unwrap();
+        let coin_conf = json!({ "coin": "TKR", "protocol": protocol });
+        UtxoConfBuilder::new(&coin_conf, &params, "TKR")
+            .with_header_layout_fallback_families(families.iter().map(|family| (*family).to_owned()).collect())
+            .build()
+            .unwrap()
+    }
+
+    /// The median-time read of `hex` under the policy of `conf`, step 1 only: no single header is fetched.
+    fn window(conf: &UtxoCoinConf, hex: &str) -> Vec<u32> {
+        let bytes = served(hex);
+        block_on(read_window_times(
+            &HeaderReadPolicy::for_conf(conf),
+            "TKR",
+            &bytes,
+            11,
+            0,
+            u32::MAX as u64,
+            |_| async {
+                MmError::err(UtxoRpcError::InvalidResponse(
+                    "no single header in this test".to_owned(),
+                ))
+            },
+        ))
+        .unwrap()
+    }
+
+    fn logged(conf: &UtxoCoinConf) -> bool { conf.header_layout_missing_key_logged.load(Ordering::Relaxed) }
+
+    #[test]
+    fn the_line_names_the_value_for_each_form() {
+        for (hex, value) in [
+            (DOGE_LIST, "auxpow"),
+            (KMD_LIST, "equihash"),
+            (FIRO_LIST, "firo"),
+            (FLUX_LIST, "flux"),
+            (FLUX_ACROSS, "flux"),
+            (RVN_LIST, "RVN"),
+        ] {
+            let line = missing_key_line("TKR", &by_default(hex)).expect("a line");
+            assert!(line.starts_with("TKR: "), "{line}");
+            assert!(
+                line.contains(&format!("\"header_layout\": \"{value}\"")),
+                "{value}: {line}"
+            );
+        }
+        // The RVN line also names the other value for KawPoW headers with other version values.
+        let line = missing_key_line("TKR", &by_default(RVN_LIST)).unwrap();
+        assert!(line.contains("\"header_layout\": \"kawpow\""), "{line}");
+        let line = missing_key_line("TKR", &by_default(KMD_LIST)).unwrap();
+        assert!(line.contains("in the Equihash form by"), "{line}");
+        // Standard headers, also with a version value the default takes for another form, give no line.
+        assert_eq!(missing_key_line("TKR", &by_default(BTC_LIST)), None);
+        assert_eq!(missing_key_line("TKR", &by_default(NAV_LIST)), None);
+    }
+
+    #[test]
+    fn forms_no_one_value_reads_are_named_without_a_value() {
+        for (first, second) in [(DOGE_LIST, KMD_LIST), (BTC_LIST, KMD_LIST), (FIRO_LIST, RVN_LIST)] {
+            let mut headers = by_default(first);
+            headers.extend(by_default(second));
+            let line = missing_key_line("TKR", &headers).expect("a line");
+            assert!(line.contains("no single \"header_layout\" value"), "{line}");
+            assert!(!line.contains("\"header_layout\": \""), "{line}");
+        }
+        let mut headers = by_default(DOGE_LIST);
+        headers.extend(by_default(KMD_LIST));
+        let line = missing_key_line("TKR", &headers).unwrap();
+        assert!(line.contains("in the merged-mining and Equihash forms by"), "{line}");
+    }
+
+    #[test]
+    fn the_line_is_logged_once_per_activation_and_never_for_an_entry_with_a_key() {
+        let keyless = conf(json!({ "type": "UTXO" }));
+        window(&keyless, BTC_LIST);
+        assert!(!logged(&keyless), "standard headers: no line");
+        window(&keyless, DOGE_LIST);
+        assert!(logged(&keyless));
+        // Later windows read the same, and the line is not logged again (the flag stays set).
+        window(&keyless, KMD_LIST);
+        assert!(logged(&keyless));
+        // A new activation is a new configuration with its own flag.
+        assert!(!logged(&conf(json!({ "type": "UTXO" }))));
+        // An entry with either key, `detect` included, gets no line; nor does the Qtum protocol type.
+        for protocol in [
+            json!({ "type": "UTXO", "chain_variant": "detect" }),
+            json!({ "type": "UTXO", "header_layout": "detect" }),
+            json!({ "type": "UTXO", "header_layout": "auxpow" }),
+            json!({ "type": "QTUM" }),
+        ] {
+            let keyed = conf(protocol.clone());
+            window(&keyed, DOGE_LIST);
+            assert!(!logged(&keyed), "{protocol}");
+        }
+        let flux = conf(json!({ "type": "UTXO", "chain_variant": "flux" }));
+        window(&flux, FLUX_LIST);
+        assert!(!logged(&flux));
+        // It changes no read: the times are the same with and without the line.
+        let fresh = conf(json!({ "type": "UTXO" }));
+        let keyed = conf(json!({ "type": "UTXO", "header_layout": "auxpow" }));
+        assert_eq!(window(&fresh, DOGE_LIST), window(&keyed, DOGE_LIST));
+    }
+
+    /// A window that the structural fallback reads (CRD ch.37 R37.5.9e) gets only the fallback's line: the
+    /// missing-key line is decided only on a window the coin's own layout read.
+    #[test]
+    fn a_window_the_fallback_reads_gets_no_missing_key_line() {
+        // The real mixed Meowcoin window (nine 120-byte KawPoW headers, two 80-byte merged-mined ones), with
+        // the version of the KawPoW headers rewritten to 0x30000000, so that the default would take them for
+        // the KawPoW form if it read the window.
+        let mixed = chain::read_header_list(header_layouts::KAWPOW_AUXPOW_MIXED, &served(MEWC_MIXED), 11, 0).unwrap();
+        let bytes: Vec<u8> = mixed
+            .iter()
+            .flat_map(|header| {
+                let mut raw = header.raw().to_vec();
+                if raw.len() == 120 {
+                    raw[..4].copy_from_slice(&0x3000_0000u32.to_le_bytes());
+                }
+                raw
+            })
+            .collect();
+        let hex = hex::encode(&bytes);
+        // The default does not read this window; the cascade does, and its headers alone would give a line.
+        assert!(chain::read_header_list(header_layouts::DETECT, &bytes, 11, 0).is_err());
+        let cascade = chain::read_header_list(header_layouts::KAWPOW_AUXPOW_MIXED, &bytes, 11, 0).unwrap();
+        assert!(missing_key_line("TKR", &cascade).is_some());
+        let keyless = conf_with_families(json!({ "type": "UTXO" }), &["BTC"]);
+        let expected: Vec<u32> = cascade.iter().map(|header| header.time).collect();
+        assert_eq!(window(&keyless, &hex), expected);
+        assert!(
+            keyless.header_layout_fallback_logged.load(Ordering::Relaxed),
+            "the fallback read the window"
+        );
+        assert!(!logged(&keyless), "no missing-key line for a window the fallback read");
+        // The flag stays unset, so a later window the default reads still gets its line.
+        window(&keyless, DOGE_LIST);
+        assert!(logged(&keyless));
+    }
 }
 
 // ---- node switch header_layout_fallback_families (CRD ch.37 R37.5.9e) -------------------------
@@ -8034,6 +8263,9 @@ pub(crate) mod header_read_path_tests {
         include_str!("../../kdf_chain/src/test_data/krgn_188820_lone_equihash_192_7.hex");
     /// The median of the eleven times of `KRGN_WINDOW`, read from the chain bytes.
     pub(crate) const KRGN_WINDOW_MEDIAN: u64 = 1_794_970_885;
+    /// Real KMD chain data (see `kdf_chain/src/test_data/README.md`): eleven Equihash headers from 5234056.
+    const KMD_EQUIHASH_LIST: &str =
+        include_str!("../../kdf_chain/src/test_data/survey_2026-12-17/equihash_kmd_5234056_x11.hex");
 
     const TICKER: &str = "PLUMB";
 
@@ -8212,6 +8444,20 @@ pub(crate) mod header_read_path_tests {
                 count: 6,
                 list,
                 time_offset: 68,
+            }
+        }
+
+        /// A real KMD window of eleven Equihash headers, whose time sits at byte 100; the lone header is its
+        /// first header.
+        pub(crate) fn equihash() -> Self {
+            let list = served(KMD_EQUIHASH_LIST);
+            let first = chain::read_header_list(header_layouts::EQUIHASH, &list, 11, 0).unwrap();
+            Fixture {
+                layout: header_layouts::EQUIHASH,
+                lone: first[0].raw().to_vec(),
+                count: 11,
+                list,
+                time_offset: 100,
             }
         }
 
@@ -8816,11 +9062,10 @@ pub(crate) mod header_read_path_tests {
             assert!(text.contains(TICKER), "{text}");
             assert!(text.contains("chain_variant"), "{text}");
             assert!(text.contains(&bad.to_string()), "{text}");
-            // The error lists the nine spellings, the Kerrigan one included.
-            assert!(
-                text.contains("BTC, QTUM, LBC, PPC, RICK, MORTY, RVN, PIVX, KRGN"),
-                "{text}"
-            );
+            // The error lists the names of the layout table, the nine spellings among them.
+            for spelling in ["BTC", "QTUM", "LBC", "PPC", "RICK", "MORTY", "RVN", "PIVX", "KRGN"] {
+                assert!(text.contains(&format!("\"{spelling}\"")), "{spelling}: {text}");
+            }
         }
         // Read and validated even when header_layout pins the layout (R37.5.9a).
         let err = conf_from_protocol(
@@ -9037,7 +9282,34 @@ pub(crate) mod header_read_path_tests {
             assert!(matches!(err.into_inner(), UtxoConfError::KerriganWithSpv { .. }));
         }
         // Another family may enable header verification as before.
-        build(json!({ "enable_spv_proof": true, "spv_conf": spv_conf }), "BTC").unwrap();
+        build(json!({ "enable_spv_proof": true, "spv_conf": spv_conf.clone() }), "BTC").unwrap();
+        // CRD ch.37 R37.5.14b: the refusal follows the selected layout, not the key. Kerrigan selected by
+        // header_layout is refused, naming that key; a KRGN chain_variant beside another header_layout is not.
+        let by_layout = |extra: Json, protocol: Json| -> UtxoConfResult<UtxoCoinConf> {
+            let mut coin_conf = json!({ "coin": TICKER, "protocol": protocol });
+            for (key, value) in extra.as_object().expect("an object") {
+                coin_conf[key] = value.clone();
+            }
+            UtxoConfBuilder::new(&coin_conf, &params, TICKER).build()
+        };
+        for protocol in [
+            json!({ "type": "UTXO", "header_layout": "KRGN" }),
+            json!({ "type": "UTXO", "chain_variant": "BTC", "header_layout": "KRGN" }),
+        ] {
+            let err = by_layout(json!({ "enable_spv_proof": true }), protocol.clone())
+                .expect_err("header verification is refused for the Kerrigan layout");
+            let text = err.to_string();
+            for wanted in [TICKER, "'protocol.header_layout' \"KRGN\"", "'enable_spv_proof'"] {
+                assert!(text.contains(wanted), "{wanted}: {text}");
+            }
+            assert!(matches!(err.into_inner(), UtxoConfError::KerriganWithSpv { .. }));
+            by_layout(json!({}), protocol).unwrap();
+        }
+        by_layout(
+            json!({ "enable_spv_proof": true, "spv_conf": spv_conf }),
+            json!({ "type": "UTXO", "chain_variant": "KRGN", "header_layout": "riecoin" }),
+        )
+        .unwrap();
         // A caller that reads only the address fields never verifies headers and is not refused.
         let coin_conf = json!({ "coin": TICKER, "protocol": utxo(json!("KRGN")), "enable_spv_proof": true });
         UtxoConfBuilder::new(&coin_conf, &params, TICKER)
@@ -9301,18 +9573,27 @@ pub(crate) mod header_read_path_tests {
         }
     }
 
+    /// CRD ch.37 R37.5.14e: `"PPC"` reads std-80 headers as an entry without a key does, and nothing else;
+    /// `"RICK"` and `"MORTY"` read the Equihash form, as an entry without a key does, and not std-80.
     #[test]
-    fn ppc_rick_and_morty_read_standard_80_exactly_like_an_absent_key() {
-        // Plan step H4 (exclusivity, the thresholded rules, the Equihash reading of RICK/MORTY and
-        // PPC's version-4 suppression) is not implemented: these three resolve to the standard reader.
-        let std80 = Fixture::standard();
-        for variant in ["PPC", "RICK", "MORTY"] {
-            for (name, read, expected) in paths() {
+    fn ppc_reads_standard_80_and_rick_and_morty_read_equihash_on_every_path() {
+        let (std80, equihash) = (Fixture::standard(), Fixture::equihash());
+        for (name, read, expected) in paths() {
+            let absent = coin_from_protocol(json!({ "type": "UTXO" }), None);
+            read_ok(name, &absent, &std80, read, expected);
+            let absent = coin_from_protocol(json!({ "type": "UTXO" }), None);
+            read_ok(name, &absent, &equihash, read, expected);
+            let ppc = coin_from_protocol(utxo(json!("PPC")), None);
+            read_ok(name, &ppc, &std80, read, expected);
+            let ppc = coin_from_protocol(utxo(json!("PPC")), None);
+            read_err(name, &ppc, &equihash, read);
+            let ppc = coin_from_protocol(utxo(json!("PPC")), None);
+            read_err(name, &ppc, &Fixture::qtum(), read);
+            for variant in ["RICK", "MORTY"] {
                 let coin = coin_from_protocol(utxo(json!(variant)), None);
-                read_ok(name, &coin, &std80, read, expected);
-                let absent = coin_from_protocol(json!({ "type": "UTXO" }), None);
-                read_ok(name, &absent, &std80, read, expected);
-                read_err(name, &coin, &Fixture::qtum(), read);
+                read_ok(name, &coin, &equihash, read, expected);
+                let coin = coin_from_protocol(utxo(json!(variant)), None);
+                read_err(name, &coin, &std80, read);
             }
         }
     }

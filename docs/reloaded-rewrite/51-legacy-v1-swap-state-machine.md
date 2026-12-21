@@ -1048,6 +1048,18 @@ carrying both the spending transaction and the recovered secret.
 > payment and a later claim go on as before; a stored
 > `TakerPaymentWaitConfirmFailed` still resumes in the refund chain.
 
+> **Status note (2026-12-20, KDF Spec Reader, watcher round; passed the KDF
+> Dirty Gate on 2026-12-20, measure 0.02; attestation in chapter 09
+> §9.15).** At the reference rows `v2.6.0-beta` and `v3.0.0-beta`
+> the taker records `WatcherMessageSent` in `STAGE-SEND-TAKER-PAYMENT`, right
+> after `TakerPaymentSent` and in the same step. That step also publishes the
+> watcher message once. This stage then repeats the publication, the first
+> repeat 600 seconds after the stage begins, and stops when the stage ends.
+> This stage records no `WatcherMessageSent` itself. The conditions, the
+> event's data and the taker's detection of a watcher's action at start-up
+> are in [chapter 09](09-watcher-reward-infrastructure.md) §9.10A, items 7 and
+> 18. R30, R32 and R32A are otherwise unchanged.
+
 **R31.** *Spend maker payment and refund chain.*
 `STAGE-SPEND-MAKER-PAYMENT` MUST broadcast the spend of the maker
 payment using the recovered secret, emitting `MakerPaymentSpent` on
@@ -6176,6 +6188,32 @@ without the read of R141, R145 excepted.
 > No message between the two nodes changes and no event type is added. The
 > reference was not checked for this note. Test row T84.
 
+> **Status note (2026-12-20, second, Reloaded-original, clean side).** *A
+> node whose own payment is refunded does not claim the counterparty's
+> payment.* Where the status note of 2026-12-20 above sends the claim again
+> (its item 2), the call first reads the node's own payment once (the
+> maker: the maker payment; the taker: the taker payment), with the coin's
+> spend search of its own payment, bounded at 120 s, on every coin family.
+> The read uses the HTLC keys the record holds, as the node's own refund
+> does; a payment that these keys do not rebuild reads as unspent, and the
+> claim then goes on as before this note.
+>
+> 1. Unspent, or spent by the counterparty: the claim is sent as that note
+>    states.
+> 2. Refunded, with its transaction or shown refunded without it (the status
+>    note of 2026-12-19 after R118): the call refuses with a text that the
+>    own payment is refunded on that coin and that no claim is sent.
+> 3. A read that fails or does not finish: the call refuses with a text that
+>    the state of the own payment could not be determined, to be called again
+>    later or on another server. When the bound of the whole call ends first,
+>    the call ends with its usual deadline error.
+>
+> In each refusal nothing is built and nothing changes (R76); the preview
+> (R116) answers `would_refuse`. The other cases of item 1 of that note make
+> no read of the own payment. No message between the two nodes changes and
+> no event type is added. The reference was not checked for this note. Test
+> row T84a.
+
 ## 51.7 Bound Message Contract
 
 **R41.** *Six message kinds, one envelope.* The legacy swap message
@@ -8515,6 +8553,20 @@ roles:
 8. a record without a confirmed claim is answered as before; each test
    leaves the saved events and the flag unchanged.
 
+**T84a.** *The own payment is read before a claim is sent again (the second
+status note of 2026-12-20 at the end of §51.6M).* With a scripted coin and
+clock, for both roles:
+
+1. an unspent own payment, and one spent by the counterparty: one read,
+   after the look and before the send, and the claim is sent;
+2. an own payment refunded, with its transaction and without: refused,
+   nothing built, no broadcast, the record unchanged;
+3. a read that fails, and a read that does not finish: refused as
+   undetermined; a bound of the whole call shorter than the read ends the
+   call with nothing built;
+4. the preview refuses in the cases of items 2 and 3;
+5. the other cases of the look make no read of the own payment.
+
 ## 51.13 Deferred Work
 
 **D1.** *Migration of the legacy machines onto the chapter-14 runtime.*
@@ -9525,5 +9577,23 @@ reference rows alike.
   confirmed claim again), the notes of that date after R75 and R135 that
   point at it, and the test row T84. Reloaded-original; they record the
   maintainer's decisions of 2026-12-18 and 2026-12-19 and rest on this
+  repository's code. They take no reference input and no forbidden-class
+  input and change no sentence of the chapter.
+- *Scoped addition (2026-12-20, KDF Spec Reader, watcher round) -- the
+  status note of that date under R30.* **KDF Dirty Gate: PASS on
+  2026-12-20, measure 0.02, no leak findings (chapter 01 R40).** The
+  clearance is complete and not pending. Its scope attestation (extent,
+  method, measure) is recorded in chapter 09 §9.15, in the footer item of
+  2026-12-20. *Inputs:* the forbidden corpus at the rows `v2.6.0-beta` and
+  `v3.0.0-beta` of chapter 02 §2.15A, consulted only to establish in which
+  step the taker records `WatcherMessageSent` and when it publishes the
+  watcher message. This is behavior and public event names only. The
+  record of the same round is chapter 09 §9.10A and its footer item of
+  2026-12-20, which carries the scope for both chapters. The note changes no
+  sentence of this chapter.
+- *Clean-side addition of 2026-12-20 (PR #682):* the second status note of
+  that date at the end of §51.6M (a node whose own payment is refunded does
+  not claim the counterparty's payment) and the test row T84a.
+  Reloaded-original; they follow the review of PR #676 and rest on this
   repository's code. They take no reference input and no forbidden-class
   input and change no sentence of the chapter.

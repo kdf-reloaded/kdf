@@ -1,7 +1,12 @@
 //! The merged-mining (AuxPoW) form (CRD ch.37 R37.5.2): the standard 80-byte header followed by the
 //! merged-mining proof. The proof reader is shared by every layout that reads merged-mined headers.
+//!
+//! As a layout (`auxpow`; CRD ch.37 R37.5.14) a header with the merged-mining flag is read in this
+//! form, as under the default, and any other header as std-80. A header with the flag that the server
+//! served without its proof is read by the retry as plain 80-byte headers (R37.5.6).
 
 use super::bitcoin;
+use crate::header::layout::{HeaderContext, HeaderIdentity, HeaderLayout};
 use crate::header::HeaderFields;
 use crate::raw_header::MIN_RAW_HEADER_SIZE;
 use crate::transaction::{deserialize_tx, TxType};
@@ -39,6 +44,33 @@ impl Deserializable for MerkleBranch {
             branch_side_mask: reader.read()?,
         })
     }
+}
+
+/// The merged-mining layout.
+#[derive(Debug)]
+pub(crate) struct Auxpow;
+
+impl HeaderLayout for Auxpow {
+    fn names(&self) -> &'static [&'static str] { &["auxpow"] }
+
+    fn read(&self, reader: &mut Reader<&[u8]>, _ctx: &HeaderContext) -> Result<HeaderFields, serialization::Error> {
+        let version = reader.read()?;
+        if has_flag(version) {
+            read_after_version(reader, version)
+        } else {
+            bitcoin::read_after_version(reader, version)
+        }
+    }
+
+    fn identity(&self, served: &[u8]) -> HeaderIdentity {
+        if carries_proof(served) {
+            HeaderIdentity::MergedMiningBase
+        } else {
+            HeaderIdentity::WholeHeader
+        }
+    }
+
+    fn retries_as_plain(&self) -> bool { true }
 }
 
 /// Whether `version` carries the merged-mining flag.

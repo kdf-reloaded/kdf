@@ -8,9 +8,10 @@ use super::evidence_wait::{clock_secs, doubling_pause_secs, non_final_retry_text
                            undetermined_refund_deadline, with_fix_hint, Read, WaitLog};
 use super::kept_send_follow::{followed_send, kept_refund_is_held, tx_of_the_failure_event, wait_if_followed,
                               with_wait_end, FollowedStep, KeptSendEnd, KeptSendPacing, KEPT_SEND_PACING};
-use super::legacy_claim_wait::{broadcast_recorded_claim, classify_claim_look, identifier, recheck_confirmed_claim,
-                               secret_of_claim_again, send_legacy_claim, ClaimLook, ClaimRecheck, OwnClaim,
-                               RecheckTexts, RecordedClaimSent, CLAIM_WAIT_PACING};
+use super::legacy_claim_wait::{broadcast_recorded_claim, classify_claim_look, identifier, own_payment_allows_claim,
+                               recheck_confirmed_claim, secret_of_claim_again, send_legacy_claim, ClaimLook,
+                               ClaimRecheck, OwnClaim, RecheckTexts, RecordedClaimSent, CLAIM_WAIT_PACING};
+use super::maker_swap::OWN_REFUND_READ_SECS;
 use super::one_host_followup::{one_host_refund_text, OneHostTry};
 use super::payment_retry::{without_signed_bytes, PaymentRole, SavedPayment};
 use super::pubkey_banning::ban_pubkey_on_failed_swap;
@@ -36,7 +37,7 @@ use crate::mm2::lp_ordermatch::{check_pre_trade_spend_safety, swap_key_mismatch,
                                 OrderConfirmationsSettings, TakerAction, TakerOrderBuilder};
 use crate::mm2::lp_swap::{broadcast_p2p_tx_msg, retried_refund_rejection, tx_helper_topic, NON_FINAL_REFUND_RETRY_SECS};
 use crate::mm2::MM_VERSION;
-use coins::one_host_refund::within;
+use coins::one_host_refund::{within, OneHostScope};
 use coins::request_fee_scope::with_request_fee_scope;
 use coins::saved_payment::SwapPaymentArgs;
 use coins::swap_evidence::is_undetermined;
@@ -3935,6 +3936,57 @@ impl TakerSwap {
         .await
     }
 
+    /// The read of the taker payment `taker_payment` before the recovery sends the claim again after its look found
+    /// the maker payment unspent (follow-up to plan `legacy-claim-finality-and-fee-raise`, part 2): the spend search
+    /// of the taker payment with the inputs of the taker's own refund-time read, bounded to [`OWN_REFUND_READ_SECS`].
+    /// The answer is [`own_payment_allows_claim`]'s.
+    async fn own_payment_before_claim_again(
+        &self,
+        taker_payment: &[u8],
+        stages: &RecoveryStages,
+    ) -> Result<(), String> {
+        let (taker_payment_lock, my_pub, other_pub, secret_hash, start_block, swap_contract_address) = {
+            let r = self.r();
+            (
+                r.data.taker_payment_lock as u32,
+                r.my_taker_coin_htlc_pub,
+                r.other_taker_coin_htlc_pub,
+                r.secret_hash.0.clone(),
+                r.data.taker_coin_start_block,
+                r.data.taker_coin_swap_contract_address.clone(),
+            )
+        };
+        stages.enter(
+            RecoveryStage::SearchSpend,
+            &self.taker_coin,
+            Some(taker_payment),
+            Some(HtlcDetectionParams {
+                time_lock: taker_payment_lock,
+                first_pub: my_pub.to_vec(),
+                second_pub: other_pub.to_vec(),
+                secret_hash: secret_hash.clone(),
+            }),
+        );
+        // The read leads to a claim, so it needs two agreeing hosts also inside the relaxing scope of the recovery:
+        // the scope around it relaxes nothing.
+        let read = within(
+            OneHostScope::watching(),
+            self.taker_coin
+                .search_for_swap_tx_spend_my(
+                    taker_payment_lock,
+                    my_pub.as_slice(),
+                    other_pub.as_slice(),
+                    &secret_hash,
+                    taker_payment,
+                    start_block,
+                    &swap_contract_address,
+                )
+                .timeout_secs(OWN_REFUND_READ_SECS),
+        )
+        .await;
+        own_payment_allows_claim(self.taker_coin.ticker(), "taker payment", read)
+    }
+
     /// Recovers the swap's funds within [`RECOVER_FUNDS_TOTAL_BOUND`] (CRD ch.39 R39.5.5).
     pub async fn recover_funds(&self) -> Result<RecoveredSwap, String> {
         self.recover_funds_within(RECOVER_FUNDS_TOTAL_BOUND).await
@@ -4131,6 +4183,10 @@ impl TakerSwap {
         };
 
         if (claim_again || self.r().taker_payment_spend.is_some()) && !refunds_own_payment {
+            // The taker payment is read before anything is built: its refund stops the claim sent again.
+            if claim_again {
+                self.own_payment_before_claim_again(&taker_payment, stages).await?;
+            }
             let maker_key = maker_payment_key!();
             // The look of a confirmed claim found the maker payment unspent already.
             if !claim_again {
