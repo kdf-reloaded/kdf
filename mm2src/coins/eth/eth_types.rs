@@ -510,6 +510,11 @@ pub struct EthCoinImpl {
     /// The kept transactions for which this instance started a look, and the pace of these looks (CRD ch.35, status
     /// note of 2026-12-14 after R35.1.12, item 2). Session state of the instance; a token has its own.
     pub(crate) kept_send_looks: super::eth_look_after_send::KeptSendLooks,
+    /// The cap of the fee of a replacement of a pending legacy claim of a token, in wei of the platform coin: the
+    /// token's own `claim_fee_raise_cap` setting (plan `legacy-claim-finality-and-fee-raise`, part 3). `None` for a
+    /// token without the setting, whose cap is the default one, and for every coin that is not a token; 0 for a token
+    /// whose pending claim is never replaced.
+    pub(crate) claim_fee_raise_cap: Option<U256>,
 }
 
 // ─── V2 swap types ──────────────────────────────────────────────────────────

@@ -1,0 +1,559 @@
+//! The raise of the fee of the maker's pending claim of the taker payment in `STAGE-CONFIRM-SPEND` (plan
+//! `legacy-claim-finality-and-fee-raise`, part 3). The stub coin answers from the scripted chain of the claim stage;
+//! `Chain::raises_fee` makes it a coin that raises the fee of a pending claim, and `Chain::raises` scripts what the
+//! coin answers to each ask to replace the claim. What the EVM coin does with such an ask is tested in the coin.
+
+use super::maker_swap_tests::SAVED_WITH_SENT_TAKER_PAYMENT_SPEND;
+use super::*;
+use crate::mm2::lp_swap::legacy_claim_wait::scripted::{advance, failed, ident, lines_at, ops, pacing, pending,
+                                                       replaced_by, script, start_clock, times_of, tx, with_chain,
+                                                       Chain, Look, SECRET};
+use crate::mm2::lp_swap::my_swaps_dir;
+use crate::mm2::lp_swap::recovery_record::{load_attempts, record_claim_variant, RecoveryBroadcast, RecoveryEntry,
+                                           RecoveryOrigin};
+use coins::{ClaimReplacement, MarketCoinOps, MmCoin, TestCoin};
+use common::block_on;
+use common::log::log_crate::Level;
+use crypto::privkey::key_pair_from_seed;
+use mm2_core::mm_ctx::MmCtxBuilder;
+use mocktopus::mocking::*;
+
+const SEED: &str = "spice describe gravity federal blast come thank unfair canal monkey style afraid";
+
+/// The maker's recorded claim of the taker payment.
+const CLAIM: u32 = 1;
+
+/// A maker swap in its confirm stage on a node of its own.
+struct Maker {
+    swap: MakerSwap,
+    dir: std::path::PathBuf,
+}
+
+impl Drop for Maker {
+    fn drop(&mut self) { std::fs::remove_dir_all(&self.dir).ok(); }
+}
+
+impl Maker {
+    /// The maker's record holds its claim `tx(CLAIM)`, recorded at `sent_at`, and nothing confirmed. The taker payment
+    /// can be refunded from `taker_lock` on; the stage's deadline is `deadline`.
+    fn new(sent_at: u64, taker_lock: u64, deadline: u64) -> Maker {
+        let dir = std::env::temp_dir().join(format!("kdf-claim-fee-raise-{}", Uuid::new_v4()));
+        let ctx = MmCtxBuilder::default()
+            .with_conf(json!({ "netid": 8762, "dbdir": dir.to_string_lossy() }))
+            .with_secp256k1_key_pair(key_pair_from_seed(SEED).unwrap())
+            .into_mm_arc();
+        let (tx_sender, rx) = futures::channel::mpsc::channel(10);
+        crate::mm2::lp_network::P2PContext::new(tx_sender).store_to_mm_arc(&ctx);
+        Box::leak(Box::new(rx));
+        TestCoin::ticker.mock_safe(|_| MockResult::Return("ticker"));
+        TestCoin::swap_contract_address.mock_safe(|_| MockResult::Return(None));
+        TestCoin::tx_enum_from_bytes.mock_safe(|_, bytes| {
+            // The lock time of a scripted transaction is its number; it is the last four bytes.
+            let number = bytes.len().checked_sub(4).map(|at| {
+                let mut last = [0; 4];
+                last.copy_from_slice(&bytes[at..]);
+                u32::from_le_bytes(last)
+            });
+            let read = number.map(tx).filter(|read| read.tx_hex() == bytes);
+            MockResult::Return(read.ok_or_else(|| "not a transaction of the script".to_owned()))
+        });
+        let mut saved: MakerSavedSwap = json::from_str(SAVED_WITH_SENT_TAKER_PAYMENT_SPEND).unwrap();
+        saved.uuid = Uuid::new_v4();
+        for saved_event in saved.events.iter_mut() {
+            match &mut saved_event.event {
+                MakerSwapEvent::Started(data) => {
+                    data.uuid = saved.uuid;
+                    data.secret = H256Json::from(SECRET.as_slice());
+                    data.secret_hash = None;
+                    data.maker_payment_lock = deadline - 3700;
+                },
+                MakerSwapEvent::Negotiated(data) => data.taker_payment_locktime = taker_lock,
+                MakerSwapEvent::TakerPaymentSpent(claim) => {
+                    *claim = ident(&tx(CLAIM));
+                    saved_event.timestamp = sent_at * 1000;
+                },
+                _ => (),
+            }
+        }
+        let saved = crate::mm2::lp_swap::recorded_by_maker(saved, &ctx);
+        std::fs::create_dir_all(my_swaps_dir(&ctx)).unwrap();
+        let copy: MakerSavedSwap = json::from_value(json::to_value(&saved).unwrap()).unwrap();
+        block_on(SavedSwap::Maker(copy).save_to_db(&ctx)).unwrap();
+        let (swap, _) = MakerSwap::load_from_saved(
+            ctx,
+            MmCoinEnum::Test(TestCoin::default()),
+            MmCoinEnum::Test(TestCoin::default()),
+            saved,
+        )
+        .unwrap();
+        assert_eq!(swap.wait_refund_until(), deadline);
+        assert_eq!(swap.taker_payment_lock.load(Ordering::Relaxed), taker_lock);
+        Maker { swap, dir }
+    }
+
+    fn confirm(&self) -> (Option<MakerSwapCommand>, Vec<MakerSwapEvent>) {
+        block_on(self.swap.confirm_taker_payment_spend(pacing())).unwrap()
+    }
+
+    fn entries(&self) -> Vec<RecoveryEntry> { block_on(load_attempts(&self.swap.ctx, &self.swap.uuid)).unwrap() }
+
+    /// The transactions of the record's entries of origin `swap` that were taken by the nodes.
+    fn variants_of_the_record(&self) -> Vec<Vec<u8>> {
+        let entries = self.entries();
+        let variants = entries
+            .iter()
+            .filter(|entry| entry.origin == RecoveryOrigin::Swap && entry.broadcast == RecoveryBroadcast::Accepted);
+        variants
+            .map(|entry| entry.tx_hex.clone().expect("a variant entry has its bytes").0)
+            .collect()
+    }
+
+    fn uuid(&self) -> String { id_for_log(&self.swap.uuid) }
+}
+
+/// The variants given to each ask to replace the claim.
+fn asked_variants() -> Vec<Vec<Vec<u8>>> { with_chain(|c| c.raise_args.iter().map(|args| args.0.clone()).collect()) }
+
+/// The bytes of each read of the claim.
+fn read_bytes() -> Vec<Vec<u8>> { with_chain(|c| c.read_args.iter().map(|args| args.0.clone()).collect()) }
+
+fn hex_of(n: u32) -> Vec<u8> { tx(n).tx_hex() }
+
+/// Every ask to replace comes right after a look.
+fn every_raise_follows_a_look() {
+    let ops = ops();
+    for (at, op) in ops.iter().enumerate() {
+        if op == "raise" {
+            assert_eq!(ops[at - 1], "look", "a raise without a look before it: {ops:?}");
+        }
+    }
+}
+
+fn ended_at_the_deadline(answer: &(Option<MakerSwapCommand>, Vec<MakerSwapEvent>)) {
+    assert!(
+        matches!(answer.0, Some(MakerSwapCommand::RefundMakerPayment)),
+        "{:?}",
+        answer.0
+    );
+    match answer.1.as_slice() {
+        [MakerSwapEvent::TakerPaymentSpendConfirmFailed(err), MakerSwapEvent::MakerPaymentWaitRefundStarted { .. }] => {
+            assert!(
+                err.error.contains("!wait for taker payment spend confirmations"),
+                "{}",
+                err.error
+            )
+        },
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Brief items 1, 3 (the stage side), 7 and 9: no raise before 600 s; one every 600 s while before the half point
+/// between the send and the taker's refund time; one every 180 s from the half point on; none at or after the
+/// deadline. Each read waits at most until the next raise, each raise follows a look, each replacement is read from
+/// then on, is given with every variant before it, gets one entry of origin `swap` in the record and one info line
+/// with the swap id; no event is written for it.
+#[test]
+fn the_maker_raises_on_the_schedule_until_its_deadline() {
+    let entered = start_clock();
+    let maker = Maker::new(entered, entered + 20_000, entered + 13_700);
+    script(Chain {
+        raises_fee: true,
+        reads_last: true,
+        ..Default::default()
+    });
+    let answer = maker.confirm();
+    ended_at_the_deadline(&answer);
+
+    let early = (1..=16).map(|n| entered + 600 * n);
+    let late = (0..=20).map(|n| entered + 10_000 + 180 * n);
+    let expected: Vec<u64> = early.chain(late).collect();
+    assert_eq!(times_of("raise"), expected);
+    every_raise_follows_a_look();
+    assert_eq!(times_of("look"), expected, "a look only before a raise");
+    assert!(times_of("send None").is_empty() && times_of("broadcast").is_empty());
+
+    // Each read waits until the next raise, or the deadline after the last one.
+    let limits: Vec<u64> = with_chain(|c| c.read_args.iter().map(|args| args.3).collect());
+    let mut bounds = expected.clone();
+    bounds.push(entered + 13_700);
+    assert_eq!(limits, bounds);
+
+    // The replacement of each raise is read from then on and given with the variants before it.
+    let asked = asked_variants();
+    let mut held = vec![hex_of(CLAIM)];
+    for (n, variants) in asked.iter().enumerate() {
+        assert_eq!(*variants, held);
+        held.push(hex_of(2001 + n as u32));
+    }
+    // The first variant of each ask, which sets a token's default cap, is the recorded claim.
+    let firsts = with_chain(|c| c.raise_firsts.clone());
+    assert_eq!(firsts.len(), asked.len());
+    assert!(firsts.iter().all(|first| *first == hex_of(CLAIM)));
+    let reads = read_bytes();
+    assert_eq!(reads[0], hex_of(CLAIM));
+    for (n, bytes) in reads[1..].iter().enumerate() {
+        assert_eq!(*bytes, hex_of(2001 + n as u32));
+    }
+
+    assert_eq!(maker.variants_of_the_record(), held[1..].to_vec());
+    let replaced: Vec<String> = lines_at(Level::Info)
+        .into_iter()
+        .filter(|line| line.contains("it is replaced by"))
+        .collect();
+    assert_eq!(replaced.len(), expected.len());
+    assert!(replaced
+        .iter()
+        .all(|line| line.starts_with(&format!("Swap {}:", maker.uuid()))));
+    assert_eq!(maker.swap.r().taker_payment_spend, Some(ident(&tx(CLAIM))));
+}
+
+/// Brief item 5a: a claim sent at or after the half point gets its first raise 180 s after its send.
+#[test]
+fn a_claim_sent_after_the_half_point_is_first_raised_after_180_s() {
+    let entered = start_clock();
+    let maker = Maker::new(entered, entered + 100, entered + 1_000);
+    script(Chain {
+        raises_fee: true,
+        reads_last: true,
+        ..Default::default()
+    });
+    ended_at_the_deadline(&maker.confirm());
+    assert_eq!(times_of("raise"), [180, 360, 540, 720, 900].map(|secs| entered + secs));
+}
+
+/// Brief items 2 and 6: an unanswered look sends nothing and keeps the schedule; a look that finds the current claim
+/// mined sends nothing, and the claim is read on; one that finds an older variant mined adopts it, and the count is
+/// read on it, not on the newest variant; when a reorganization takes it out again, the raises go on from the variants
+/// held.
+#[test]
+fn a_look_before_each_raise_decides_whether_a_replacement_is_asked_for() {
+    let entered = start_clock();
+    let maker = Maker::new(entered, entered + 100_000, entered + 10_000);
+    script(Chain {
+        raises_fee: true,
+        reads_last: true,
+        looks: [
+            Look::Nothing,
+            Look::Unanswered,
+            Look::Nothing,
+            Look::Spent(tx(2001)),
+            Look::Spent(tx(2001)),
+            Look::Nothing,
+        ]
+        .into(),
+        then_read: Some(Box::new(move |now, _| match now >= entered + 4_000 {
+            true => Ok(()),
+            false => pending(),
+        })),
+        ..Default::default()
+    });
+    let (next, events) = maker.confirm();
+    assert!(matches!(next, Some(MakerSwapCommand::Finish)), "{next:?}");
+    assert!(matches!(events.as_slice(), [
+        MakerSwapEvent::TakerPaymentSpendConfirmed
+    ]));
+    assert_eq!(
+        times_of("look"),
+        [600, 1200, 1800, 2400, 3000, 3600].map(|s| entered + s)
+    );
+    assert_eq!(times_of("raise"), [600, 1800, 3600].map(|s| entered + s));
+    assert_eq!(asked_variants(), [
+        vec![hex_of(CLAIM)],
+        vec![hex_of(CLAIM), hex_of(2001)],
+        vec![hex_of(CLAIM), hex_of(2001), hex_of(2002)],
+    ]);
+    // The reads: the claim, its first replacement twice, the second replacement, the adopted first replacement
+    // twice, and the third replacement after the reorganization.
+    assert_eq!(read_bytes(), [
+        hex_of(CLAIM),
+        hex_of(2001),
+        hex_of(2001),
+        hex_of(2002),
+        hex_of(2001),
+        hex_of(2001),
+        hex_of(2003)
+    ]);
+    let undetermined: Vec<String> = with_chain(|c| c.lines.clone())
+        .into_iter()
+        .filter(|(_, line)| line.contains("before a raise of the claim's fee gave no answer"))
+        .map(|(level, line)| {
+            assert_eq!(level, Level::Debug);
+            line
+        })
+        .collect();
+    assert_eq!(undetermined.len(), 1);
+    assert!(undetermined[0].starts_with(&format!("Swap {}:", maker.uuid())));
+}
+
+/// Brief item 2: a look that finds the taker's refund ends the stage at once, and nothing is asked of the coin.
+#[test]
+fn a_refund_found_before_a_raise_ends_the_stage() {
+    let entered = start_clock();
+    let maker = Maker::new(entered, entered + 100_000, entered + 10_000);
+    script(Chain {
+        raises_fee: true,
+        reads_last: true,
+        looks: [Look::Refunded(tx(9))].into(),
+        ..Default::default()
+    });
+    let (next, events) = maker.confirm();
+    assert!(matches!(next, Some(MakerSwapCommand::RefundMakerPayment)));
+    match events.as_slice() {
+        [MakerSwapEvent::TakerPaymentSpendConfirmFailed(err), MakerSwapEvent::MakerPaymentWaitRefundStarted { .. }] => {
+            assert!(err.error.contains("refunded the taker payment"), "{}", err.error)
+        },
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(ops(), ["read", "look"]);
+}
+
+/// Brief item 4: at the cap one warning with the swap id, nothing sent, and no further ask in the run; the looks go on,
+/// so an older variant that is mined is still adopted.
+#[test]
+fn at_the_cap_nothing_more_is_asked_and_the_looks_go_on() {
+    let entered = start_clock();
+    let maker = Maker::new(entered, entered + 100_000, entered + 10_000);
+    script(Chain {
+        raises_fee: true,
+        reads_last: true,
+        raises: [replaced_by(tx(2001)), ClaimReplacement::AtCap].into(),
+        looks: [Look::Nothing, Look::Nothing, Look::Nothing, Look::Spent(tx(CLAIM))].into(),
+        then_read: Some(Box::new(move |now, bytes| {
+            match bytes == tx(CLAIM).tx_hex() && now > entered + 2_000 {
+                true => Ok(()),
+                false => pending(),
+            }
+        })),
+        ..Default::default()
+    });
+    let (next, _) = maker.confirm();
+    assert!(matches!(next, Some(MakerSwapCommand::Finish)), "{next:?}");
+    assert_eq!(times_of("raise"), [600, 1200].map(|s| entered + s));
+    assert_eq!(times_of("look"), [600, 1200, 1800, 2400].map(|s| entered + s));
+    let warnings = lines_at(Level::Warn);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].starts_with(&format!("Swap {}:", maker.uuid())));
+    assert!(warnings[0].contains("more than the cap"), "{}", warnings[0]);
+    assert_eq!(maker.variants_of_the_record(), [hex_of(2001)]);
+}
+
+/// Brief item 8 (the stage side): a replacement the nodes refused for its fee changes nothing and keeps the schedule,
+/// and the next ask is raised from the refused fee; a replacement that was not sent changes nothing and leaves no
+/// floor; a variant that the coin found mined is read from then on, and nothing is written for it.
+#[test]
+fn a_refused_replacement_is_the_floor_of_the_next_ask() {
+    let entered = start_clock();
+    let maker = Maker::new(entered, entered + 100_000, entered + 10_000);
+    script(Chain {
+        raises_fee: true,
+        reads_last: true,
+        raises: [
+            ClaimReplacement::RefusedForFee(tx(3001)),
+            replaced_by(tx(2001)),
+            ClaimReplacement::NotSent("the nodes answer that the nonce is too low".to_owned()),
+            ClaimReplacement::RefusedForFee(tx(3002)),
+            ClaimReplacement::NotSent("the nonce of the claim could not be read".to_owned()),
+            ClaimReplacement::Mined(tx(CLAIM)),
+        ]
+        .into(),
+        then_read: Some(Box::new(move |now, bytes| {
+            match bytes == tx(CLAIM).tx_hex() && now > entered + 3_000 {
+                true => Ok(()),
+                false => pending(),
+            }
+        })),
+        ..Default::default()
+    });
+    let (next, _) = maker.confirm();
+    assert!(matches!(next, Some(MakerSwapCommand::Finish)), "{next:?}");
+    let floors: Vec<Option<Vec<u8>>> = with_chain(|c| c.raise_args.iter().map(|args| args.1.clone()).collect());
+    assert_eq!(floors, [
+        None,
+        Some(hex_of(3001)),
+        None,
+        None,
+        Some(hex_of(3002)),
+        Some(hex_of(3002))
+    ]);
+    assert_eq!(
+        times_of("raise"),
+        [600, 1200, 1800, 2400, 3000, 3600].map(|s| entered + s)
+    );
+    assert_eq!(maker.variants_of_the_record(), [hex_of(2001)]);
+    assert!(lines_at(Level::Warn).is_empty(), "{:?}", lines_at(Level::Warn));
+    assert_eq!(read_bytes().last(), Some(&hex_of(CLAIM)));
+}
+
+/// Brief item 5 (the stage side): when the coin answers that another transaction may hold the claim's nonce, a new
+/// claim is sent through the ordinary send, written to the record as a variant, read from then on, and first raised
+/// after 600 s, with every variant held.
+#[test]
+fn a_taken_nonce_gets_a_fresh_claim_through_the_ordinary_send() {
+    let entered = start_clock();
+    let maker = Maker::new(entered, entered + 100_000, entered + 10_000);
+    script(Chain {
+        raises_fee: true,
+        reads_last: true,
+        raises: [ClaimReplacement::NonceTaken].into(),
+        sends: [Ok(tx(4001))].into(),
+        then_read: Some(Box::new(move |now, _| match now >= entered + 1_300 {
+            true => Ok(()),
+            false => pending(),
+        })),
+        ..Default::default()
+    });
+    let (next, _) = maker.confirm();
+    assert!(matches!(next, Some(MakerSwapCommand::Finish)), "{next:?}");
+    assert_eq!(ops()[..4].to_vec(), ["read", "look", "raise", "send None"]);
+    assert_eq!(times_of("raise"), [600, 1200].map(|s| entered + s));
+    assert_eq!(asked_variants()[1], [hex_of(CLAIM), hex_of(4001)]);
+    assert_eq!(read_bytes()[1], hex_of(4001));
+    assert_eq!(maker.variants_of_the_record(), [hex_of(4001), hex_of(2002)]);
+    let warnings = lines_at(Level::Warn);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].starts_with(&format!("Swap {}:", maker.uuid())));
+}
+
+/// Brief item 7: a restart starts from the newest variant of the record, gives every variant to the next ask, and
+/// keeps the schedule of that variant's send; when an older variant was mined, the look adopts it.
+#[test]
+fn a_restart_starts_from_the_newest_variant_of_the_record() {
+    let entered = start_clock();
+    let maker = Maker::new(entered - 1_000, entered + 100_000, entered + 10_000);
+    for n in [2001, 2002] {
+        block_on(record_claim_variant(
+            &maker.swap.ctx,
+            &maker.swap.uuid,
+            "ticker",
+            &tx(n),
+        ));
+    }
+    script(Chain {
+        raises_fee: true,
+        reads_last: true,
+        raises: [replaced_by(tx(2003))].into(),
+        looks: [Look::Nothing, Look::Spent(tx(2001))].into(),
+        then_read: Some(Box::new(|_, bytes| match bytes == tx(2001).tx_hex() {
+            true => Ok(()),
+            false => pending(),
+        })),
+        ..Default::default()
+    });
+    let (next, _) = maker.confirm();
+    assert!(matches!(next, Some(MakerSwapCommand::Finish)), "{next:?}");
+    let reads = read_bytes();
+    assert_eq!(reads[0], hex_of(2002), "the newest variant is read first");
+    // The newest variant was written a moment ago, after the stage was entered: its first raise is 600 s on.
+    assert_eq!(times_of("raise"), [entered + 600]);
+    assert_eq!(asked_variants(), [vec![hex_of(CLAIM), hex_of(2002)]]);
+    // After a restart the first variant of the claim is still the recorded claim, not the first one of the record.
+    assert_eq!(with_chain(|c| c.raise_firsts.clone()), [hex_of(CLAIM)]);
+    assert_eq!(reads.last(), Some(&hex_of(2001)));
+    let started = lines_at(Level::Info);
+    assert!(
+        started
+            .iter()
+            .any(|line| line.starts_with(&format!("Swap {}:", maker.uuid()))
+                && line.contains("of the recovery record is the newest variant")),
+        "{started:?}"
+    );
+}
+
+/// Review F1, maker: on a coin that raises, the resend after a claim that was mined and failed (R130) is written to
+/// the record as a variant, so a restart starts from it.
+#[test]
+fn a_restart_starts_from_a_claim_resent_after_a_failed_one() {
+    let entered = start_clock();
+    let maker = Maker::new(entered - 1, entered + 100_000, entered + 300);
+    script(Chain {
+        raises_fee: true,
+        reads_last: true,
+        reads: [failed(&tx(CLAIM))].into(),
+        read_advances: [10].into(),
+        sends: [Ok(tx(4001))].into(),
+        ..Default::default()
+    });
+    ended_at_the_deadline(&maker.confirm());
+    let ops = ops();
+    assert_eq!(ops[..2].to_vec(), ["read", "look"]);
+    assert!(ops[2].starts_with("send "), "{ops:?}");
+    assert!(times_of("raise").is_empty());
+    assert_eq!(read_bytes(), [hex_of(CLAIM), hex_of(4001)]);
+    assert_eq!(maker.variants_of_the_record(), [hex_of(4001)]);
+
+    start_clock();
+    script(Chain {
+        raises_fee: true,
+        reads_last: true,
+        reads: [Ok(())].into(),
+        ..Default::default()
+    });
+    let (next, _) = maker.confirm();
+    assert!(matches!(next, Some(MakerSwapCommand::Finish)), "{next:?}");
+    assert_eq!(read_bytes(), [hex_of(4001)], "the restart starts from the resent claim");
+}
+
+/// Brief item 8b: the record keeps at most 40 variant entries; the oldest give way.
+#[test]
+fn the_record_keeps_the_newest_variants() {
+    let entered = start_clock();
+    let maker = Maker::new(entered, entered + 100_000, entered + 10_000);
+    for n in 0..45 {
+        block_on(record_claim_variant(
+            &maker.swap.ctx,
+            &maker.swap.uuid,
+            "ticker",
+            &tx(5000 + n),
+        ));
+    }
+    // The same transaction is not written twice.
+    block_on(record_claim_variant(
+        &maker.swap.ctx,
+        &maker.swap.uuid,
+        "ticker",
+        &tx(5044),
+    ));
+    let kept: Vec<Vec<u8>> = (5..45).map(|n| hex_of(5000 + n)).collect();
+    assert_eq!(maker.variants_of_the_record(), kept);
+}
+
+/// Brief item 9: on a coin that does not raise the fee of a pending claim, nothing is asked, a read waits until the
+/// deadline, and nothing is looked at, as before.
+#[test]
+fn a_coin_that_does_not_raise_behaves_as_before() {
+    let entered = start_clock();
+    let maker = Maker::new(entered, entered + 100_000, entered + 10_000);
+    script(Chain {
+        reads_last: true,
+        ..Default::default()
+    });
+    ended_at_the_deadline(&maker.confirm());
+    assert_eq!(ops(), ["read"]);
+    assert_eq!(with_chain(|c| c.read_args[0].3), entered + 10_000);
+    assert!(maker.entries().is_empty());
+}
+
+/// A stage entered late, past its first raise time, raises at once and then on the schedule; a stage whose deadline
+/// has passed raises nothing.
+#[test]
+fn a_late_stage_raises_at_once_and_none_after_the_deadline() {
+    let entered = start_clock();
+    let maker = Maker::new(entered - 5_000, entered + 100_000, entered + 1_000);
+    script(Chain {
+        raises_fee: true,
+        reads_last: true,
+        ..Default::default()
+    });
+    ended_at_the_deadline(&maker.confirm());
+    assert_eq!(times_of("raise"), [entered, entered + 600]);
+
+    start_clock();
+    advance(2_000);
+    script(Chain {
+        raises_fee: true,
+        reads_last: true,
+        ..Default::default()
+    });
+    ended_at_the_deadline(&maker.confirm());
+    assert!(times_of("raise").is_empty());
+}

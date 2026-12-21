@@ -72,6 +72,7 @@ fn dev_eth_coin(coin_type: EthCoinType, node: &GethDev, swap_contract: Address) 
         erc20_tokens_infos: Default::default(),
         custom_token: false,
         kept_send_looks: Default::default(),
+        claim_fee_raise_cap: None,
         chain_id: Some(node.chain_id),
         logs_block_range: DEFAULT_LOGS_BLOCK_RANGE,
         logs_window: Default::default(),
