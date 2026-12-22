@@ -6,6 +6,7 @@ use crate::mm2::lp_swap::{MySwapInfo, RecoveredSwap, RecoveredSwapAction, Recove
 use async_trait::async_trait;
 use coins::swap_evidence::strip_node_names;
 use coins::{lp_coinfind, MmCoinEnum};
+use common::log::id_for_log;
 use common::mm_number::BigDecimal;
 use derive_more::Display;
 use mm2_core::mm_ctx::MmArc;
@@ -37,7 +38,8 @@ pub(super) async fn hold_back_for_earlier_refunds(
         },
         Err(e) => log_info(format!(
             "Swap {}: the earlier refunds of the record could not be read, the recovery goes on: {}",
-            uuid, e
+            id_for_log(uuid),
+            e
         )),
     }
 }
