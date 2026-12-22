@@ -11,6 +11,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Breaking changes and upgrade notes
 
+- **From this release on, the data a node stores is not guaranteed to stay readable by other implementations.** KDF
+  Reloaded no longer guarantees that its databases, its saved swap and order records and similar files stay readable
+  by other implementations of the Komodo DeFi Framework, such as Komodo's or GLEEC's. Moving a node to KDF Reloaded
+  stays as seamless as possible. Moving a node from KDF Reloaded to another implementation is not guaranteed to work.
+  Changes to the RPC API stay backward compatible where possible; some of them, for example new states of a swap,
+  need code changes in a wallet application.
+  - *What to do:* nothing for a node that stays on KDF Reloaded. Before you move a node to another implementation,
+    finish its swaps and cancel its orders, because its saved records may not be read there. For a wallet
+    application, read the list of RPC changes of this release.
+  - Detail: [`RELOADED_VS_GLEEC.md`](RELOADED_VS_GLEEC.md), chapter "Compatibility policy and breaking changes of
+    the RPC API".
 - **A UTXO coin whose chain time cannot be read is refused at activation.** When a UTXO, BCH or QTUM coin is
   activated over Electrum, the node now reads the chain's median time past, as a claim or refund of the coin needs
   it. When no server gives that time and a server served headers that give none, activation fails with
@@ -1278,6 +1289,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`swap-minimum-for-claim-fee`](docs/plans/swap-minimum-for-claim-fee.md) — scheduled for 0.6.0, in progress: the
   setting, the published minimum and the hiding of orders that stay open built in PR #689; three later decisions of
   2026-12-21 on low own minimums, taker orders and the check of today; the count of network-fee entries corrected.
+- [`api-reference-html`](docs/plans/api-reference-html.md) — new, planning: HTML pages with the API reference of
+  KDF Reloaded, one page per method; the open questions come first.
 
 ### Known limitations
 
