@@ -7484,6 +7484,101 @@ explicit, documented compatibility boundary. In particular the boolean
 acknowledgement of R33 MUST NOT be widened into a richer refusal type,
 and the 33-byte key width of R62 MUST NOT be relaxed, on either netid.
 
+## 51.10A Reference Saved Record of a Legacy Swap: What a Resuming Node Must Accept (passed the KDF Dirty Gate 2026-12-22)
+
+> **Status note (2026-12-22, KDF Spec Reader; maintainer decision of
+> 2026-12-22; passed the KDF Dirty Gate on 2026-12-22, measure 0.03;
+> attestation in §51.16).** The counterpart of [chapter 52](52-swap-v2-state-machine.md)
+> §52.10A for legacy swaps: a database folder that a reference node wrote
+> is moved to this project with legacy swaps still running, and the node
+> has to load and finish them. This note compares the saved record of the
+> rows `v2.6.0-beta` and `v3.0.0-beta` of
+> [chapter 02](02-baseline-state.md) §2.15A (identical at both, and at
+> the row `PR #2712 (merged 2026-03-04)`) with
+> [chapter 44](44-database-persistence-and-migrations.md) §44.8A and with
+> this project's reader at origin `dev` as of 2026-12-22. Item 3 lists
+> only what this project does not accept or does not keep today. No
+> existing sentence of this chapter or of chapter 44 is changed.
+>
+> **1. Where the record lives.**
+>
+> 1. *Native build.* The role-tagged record of chapter 44 §44.8A is the
+>    per-swap file `SWAPS/MY/<uuid>.json` of chapter 44 R44.9A.10.
+>    The swap's row in `my_swaps` (`swap_type` `0`) holds only `my_coin`,
+>    `other_coin`, `uuid`, `started_at` and `is_finished`, which is set to
+>    `1` when the swap finishes; its `events_json` stays `[]` and its
+>    version-two columns stay null. `swap_version` is `1` in rows that
+>    existed when the migration step `13 -> 14` ran and null in legacy
+>    rows inserted later (all legacy rows of the lab database of
+>    2026-12-22 are null). A reader MUST treat a null `swap_version` in a
+>    legacy row as `1`.
+> 2. *Browser build.* The same JSON record in the object store
+>    `saved_swap` of the IndexedDB database `swap`, with its filter row in
+>    the object store `my_swaps`.
+> 3. *Swap lock.* The per-swap lock file of chapter 44 R44.9A.6 to
+>    R44.9A.9, in the same folder.
+>
+> **2. What matches.** These parts of a reference record read in this
+> project's tree as the reference writes them: the record members `type`,
+> `uuid`, `my_order_uuid`, `events`, `maker_amount`, `maker_coin`,
+> `taker_amount`, `taker_coin`, `gui`, `mm_version`, `success_events`
+> and `error_events`; the event envelope (`timestamp`, and `event` with
+> `type` and `data`); every event type of chapter 44 R44.8A.3 and
+> R44.8A.4; every member of both start events, including the keys
+> `taker` (maker role) and `maker` (taker role) for the counterparty's
+> key, the amounts as decimal strings, the trade-fee objects, the
+> contract-address members (absent when not set), the HTLC public keys,
+> and `p2p_privkey` (an array of 32 byte values, or `null`); both
+> negotiation payloads; the taker's spend-observed payload (the
+> transaction object and the secret); the `wait_until` member of the two
+> refund-wait events; and a payment-instructions event whose `data` is
+> `null`. A build with the optional new database layout adds a
+> `maker_address` member to the record; the release builds the lab ran do
+> not, and a reader that does not know it ignores it. The members this
+> project adds (the start events' HTLC private keys, `failed_tx`,
+> `claim_retry`, `signed_payment`, `signed_taker_fee`) are ignored by the
+> reference readers, which refuse no unknown member.
+>
+> **3. What this project does not accept or does not keep.**
+>
+> 1. *A refund event with a null payload.* `MakerPaymentRefunded` and
+>    `TakerPaymentRefunded` carry `"data": null` when the coin refunds its
+>    payment by itself (at both rows, the Lightning coin). This project's
+>    reader requires a transaction object and refuses the whole record.
+>    Requirement: a reader MUST accept `null` there, meaning the refund
+>    completed without a refund transaction of the node's own, and a
+>    rewrite MUST keep `null`.
+> 2. *The payload of `WatcherMessageSent`.* The reference writes a
+>    two-element array: the maker-payment-spend preimage and the
+>    taker-payment-refund preimage the taker handed to watchers, each an
+>    array of byte values or `null`. This project reads the event, drops
+>    the payload, and when it rewrites the record (chapter 44 R44.8A.6)
+>    writes the event without a `data` member. The reference readers
+>    require the payload of this event, so a record rewritten this way
+>    can no longer be loaded by a reference node, and both preimages are
+>    lost. Requirement: a rewrite MUST keep the payload as read. (V6 left
+>    the payload shape unbound; this item records it.)
+> 3. *The fiat price members.* The record members
+>    `maker_coin_usd_price` and `taker_coin_usd_price` (decimal strings or
+>    `null`) are ignored on read and dropped on rewrite. The reference
+>    sets them when the swap completes, so an unfinished record usually
+>    holds `null`. Requirement: a rewrite MUST keep them as read.
+>
+> A record that this project has rewritten after item 3.2 or 3.3 applied
+> is no longer the record the reference wrote; a user who moves the
+> folder back would meet item 3.2 as a load failure.
+>
+> **4. What a resumed legacy swap needs besides the record.** Everything
+> else the swap needs is in the start event: the maker's secret (or, for
+> the taker, the secret it later reads from the maker's spend and stores
+> in its spend-observed event), the secret hash, the counterparty's keys,
+> the lock times and the contract addresses. The start event stores the
+> node's own HTLC public keys, but at both rows no own HTLC private key:
+> the node derives the key pair again from the activated coin's key and
+> the swap's data, so the resuming node needs the same wallet secret and
+> the same activated account and address for both coins. Migration state
+> and lock are as in item 1.
+
 ## 51.11 Invariants
 
 | Invariant                                                              | Bound by      |
@@ -8905,6 +9000,15 @@ step:
 8. a coin without the setting and the coins that do not raise behave as
    before.
 
+**T89.** *(passed the KDF Dirty Gate with §51.10A on 2026-12-22.)* *A reference legacy record
+reads and is rewritten unchanged.* A maker record holding
+`MakerPaymentRefunded` with `"data": null`, and a taker record holding
+`TakerPaymentRefunded` with `"data": null`, a `WatcherMessageSent` with
+its two-element payload, and both fiat price members, load without
+error. Appending one event and saving keeps the `null` payloads, the
+`WatcherMessageSent` payload and both price members as they were read.
+A legacy `my_swaps` row with a null `swap_version` reads as version `1`.
+
 ## 51.13 Deferred Work
 
 **D1.** *Migration of the legacy machines onto the chapter-14 runtime.*
@@ -9961,3 +10065,33 @@ reference rows alike.
   they record the maintainer's decisions of 2026-12-19 and 2026-12-21 and
   rest on this repository's code. They take no reference input and no
   forbidden-class input and change no sentence of the chapter.
+- *KDF Spec Reader addition of 2026-12-22 (passed the KDF Dirty Gate on
+  2026-12-22, measure 0.03; no leak findings):* §51.10A and the test row T89, on
+  the maintainer's decision of 2026-12-22 that this project must load and
+  finish a swap that a reference node started and saved. Forbidden-class
+  input taken, under the chapter-01 two-team procedure, for the saved
+  record of legacy maker and taker swaps only — its members, the payload
+  of three event types, where the record and its row live, and which own
+  keys are stored — at the rows `v2.6.0-beta` and `v3.0.0-beta`, compared
+  with the row `PR #2712 (merged 2026-03-04)`. Also used: the saved
+  records and database rows of a black-box lab run of 2026-12-22, and
+  this repository's own reader for item 3. No source text, private helper
+  structure, log or error string, or internal decomposition was copied;
+  the names given are persisted member and event names. No sentence of
+  the chapter is changed.
+  Scope attestation of the clearance (one gate pass covering this
+  chapter's §51.10A, chapter 52 §52.10A, the chapter 44 pointers and the
+  chapter 02 row `PR #2712 (merged 2026-03-04)`):
+  - *Extent:* the version-two maker and taker persisted record as
+    written, read back and resumed, in native database and browser
+    storage; the legacy saved-swap record members and payloads; the
+    swap-version migration step; the number reader; the fee columns. The
+    rows `v2.6.0-beta` and `v3.0.0-beta` were read in full for this
+    subject; the row `PR #2712 (merged 2026-03-04)` was compared by
+    difference; about ten source files per state, plus the baseline
+    anchor for the number reader.
+  - *Method:* reading, plus read-only checks of the historical record's
+    reference metadata for the state rows.
+  - *Measure:* 0.03, against the standard that any verbatim body,
+    transcribed control flow, private name that is not stored, or
+    discretionary message text fails.
