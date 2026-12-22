@@ -1,6 +1,6 @@
 use super::claim_fee_minimum::{admits_request, hide_order, hold_missing_order, is_held_back, judge_created,
-                               judge_updated, note_coin, note_coins, note_request_readings, published_min_base_vol,
-                               OrderFacts, UpdateVerdict};
+                               judge_updated, keeps_after_failed_read, note_coin, note_coins, note_request_readings,
+                               published_min_base_vol, OrderFacts, UpdateVerdict};
 use super::*;
 use crate::mm2::lp_swap::chain_places::{check_swap_room, maker_places, release_swap_places, taker_places, SwapLeg};
 use crate::mm2::rpc::legacy_adapter::{legacy_bare, legacy_bare_body, legacy_error, legacy_error_body, legacy_result};
@@ -1540,9 +1540,9 @@ pub(crate) async fn reconcile_missing_own_maker_orders(ctx: &MmArc, ordermatch_c
         missing_orders.push((uuid, order_mutex, base_ticker, rel_ticker, alb_pair, facts));
     }
 
-    // The maximum maker volume of each base coin, or why it could not be had: the balance and the fee are read
-    // once per base coin and pass, with no order lock held.
-    let mut max_vols: HashMap<String, Result<MmNumber, String>> = HashMap::new();
+    // The maximum maker volume of each base coin, or why it could not be had and whether that is a balance too small:
+    // the balance and the fee are read once per base coin and pass, with no order lock held.
+    let mut max_vols: HashMap<String, Result<MmNumber, (String, bool)>> = HashMap::new();
     let mut reads = Vec::new();
     for (uuid, order_mutex, base_ticker, rel_ticker, alb_pair, facts) in missing_orders {
         // CRD ch.60 R60.6.5: an order the startup found untradable costs no lookup and no read.
@@ -1574,10 +1574,10 @@ pub(crate) async fn reconcile_missing_own_maker_orders(ctx: &MmArc, ordermatch_c
                 Ok(current_balance) => {
                     match calc_max_maker_vol(ctx, &base, &current_balance, FeeApproxStage::OrderIssue).await {
                         Ok(info) => Ok(info.volume),
-                        Err(e) => Err(e.to_string()),
+                        Err(e) => Err((e.to_string(), e.get_inner().not_sufficient_balance())),
                     }
                 },
-                Err(e) => Err(e.to_string()),
+                Err(e) => Err((e.to_string(), false)),
             };
             max_vols.insert(base_ticker.clone(), max_vol);
         }
@@ -1601,7 +1601,12 @@ pub(crate) async fn reconcile_missing_own_maker_orders(ctx: &MmArc, ordermatch_c
         }
         let max_vol = match max_vols.get(&base_ticker) {
             Some(Ok(max_vol)) => max_vol.clone(),
-            Some(Err(e)) => {
+            Some(Err((e, too_small))) => {
+                // An order that the claim fee held back, and that is to be announced now, is not cancelled because its
+                // volume could not be read: it stays unannounced and the next pass tries again (`claim_fee_minimum`).
+                if !too_small && keeps_after_failed_read(ordermatch_ctx, uuid) {
+                    continue;
+                }
                 log::info!("Error {} on balance check to kickstart order {}, cancelling", e, uuid);
                 to_cancel.push(uuid);
                 continue;

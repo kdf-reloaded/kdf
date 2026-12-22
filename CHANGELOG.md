@@ -127,7 +127,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     and `paused_reason` says why. It comes back with the same uuid when the fee has fallen. It can be canceled at any
     time.
   - The limit rises with the fee at once and falls only after the fee has fallen to about half. After a restart such
-    an order waits for the first fee reading, for 30 minutes at most.
+    an order waits for the first fee reading, for 30 minutes at most, and a fee that cannot be read never cancels it.
   - The multiple is the setting `min_volume_claim_fee_multiple` in `MM2.json` (40 when absent) and in a coin entry,
     which wins and also brings the limit to a coin with a fixed fee. A value from 1 to 9 gives a warning.
   - *What to do:* nothing for most nodes. To keep the minimum of every order as given, set

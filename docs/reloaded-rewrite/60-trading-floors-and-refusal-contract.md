@@ -820,6 +820,9 @@ with a claim no node takes. This rule keeps such swaps from starting.
    node's step for missing own orders announces it again, with the same uuid.
 5. *Waiting.* While a limit applies to a coin of the order and none is known yet, for example after a restart, the order
    waits unpublished, for 30 minutes at most. Then it is published with its own minimum and one warning per coin.
+   When the node then cannot read the order's volume (its balance or the fee of its payment), the order is not
+   canceled: it stays unannounced, requests for it get no answer, one warning names it, its `paused_reason` says so,
+   and the next pass reads again. A balance too small for the order's own minimum cancels it as before.
 6. *When.* A new or updated order, and a taker order that becomes a maker order, is judged at once. A round every 30
    seconds reads each coin's limit when none is known or the last reading is 30 minutes old, at the same time as its
    other checks, and brings each own order in line. A change of an order that only a moved limit causes is published

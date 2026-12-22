@@ -587,6 +587,80 @@ fn after_a_restart_orders_wait_for_the_first_reading() {
     assert_eq!(lab.state_of(&order.uuid), order);
 }
 
+/// After a restart, a coin whose fee cannot be read: its order waits for 30 minutes and is then to be announced with its
+/// own minimum, but the step for the missing own orders cannot read its volume either, the fee of the payment failing.
+/// The order is not cancelled for that: it stays listed and stored, gets no request, is logged once, and is announced
+/// once the fee can be read. A balance below its own minimum still cancels it.
+#[test]
+fn an_order_whose_volume_cannot_be_read_after_waiting_is_not_cancelled() {
+    for too_small in [false, true] {
+        let mut lab = Lab::inactive(&[("BASE", Answer::Error)], json!({}));
+        let order = order_of(10);
+        lab.node.save(&[&order], &[]);
+        block_on(orders_kick_start(&lab.node.ctx)).unwrap();
+        lab.node.activate(&TEST_COINS);
+        let fee_fails = Arc::new(Mutex::new(true));
+        let shared = fee_fails.clone();
+        TestCoin::get_sender_trade_fee.mock_safe(move |coin, _value, _stage| {
+            let ticker = coin.ticker().to_owned();
+            let answer = match (*shared.lock().unwrap(), too_small) {
+                (false, _) => Ok(coins::TradeFee {
+                    coin: ticker,
+                    amount: MmNumber::from("0.1"),
+                    paid_from_trading_vol: false,
+                }),
+                (true, false) => MmError::err(coins::TradePreimageError::Transport(
+                    "server.example: no fee estimate".to_owned(),
+                )),
+                (true, true) => MmError::err(coins::TradePreimageError::NotSufficientBalance {
+                    coin: ticker,
+                    available: 0.into(),
+                    required: 1.into(),
+                }),
+            };
+            MockResult::Return(Box::pin(async move { answer }))
+        });
+        lab.round();
+        lab.announce_missing();
+        lab.pass_time(WAITING_ENDS_MS);
+        for _ in 0..3 {
+            lab.round();
+            lab.announce_missing();
+        }
+        let listed = lab.octx().maker_orders_ctx.lock().contains_key(&order.uuid);
+        let stored = block_on(MyOrdersStorage::new(lab.node.ctx.clone()).load_active_maker_orders()).unwrap();
+        if too_small {
+            assert!(!listed, "a balance below the own minimum cancels");
+            assert!(stored.is_empty());
+            continue;
+        }
+        assert!(listed, "not cancelled");
+        assert_eq!(stored.len(), 1);
+        let shown = lab.shown(&order.uuid);
+        assert_eq!(shown["uuid"], json!(order.uuid));
+        assert_eq!(shown["paused"], json!(true));
+        assert_eq!(
+            shown["paused_reason"],
+            json!("not announced yet: its volume could not be read; it is tried again")
+        );
+        assert!(lab.node.published().is_empty());
+        assert!(lab.in_book(&order.uuid).is_none());
+        lab.request(request_for(&order));
+        assert!(lab.node.published().is_empty(), "no answer");
+        let lines = lab.lines_of(&order.uuid);
+        assert_eq!(lines.len(), 1, "logged once: {lines:?}");
+        assert!(!lines[0].contains("server.example"));
+
+        *fee_fails.lock().unwrap() = false;
+        lab.announce_missing();
+        let published = lab.node.published();
+        assert_eq!(life_of(&published, &order.uuid), vec!["created"]);
+        assert_eq!(mins(&published), vec![Some(MmNumber::from(1))]);
+        let shown = lab.shown(&order.uuid);
+        assert_eq!((shown.get("paused"), shown.get("paused_reason")), (None, None));
+    }
+}
+
 /// Test 8: when the limit is read, and what a missing answer changes: a coin is read when its limit is not known and
 /// every 30 minutes; one that does not answer keeps its limit and is asked again in the next round; "no estimate" keeps
 /// a known limit for two hours. A coin without own orders is not read.
