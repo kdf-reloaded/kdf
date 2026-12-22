@@ -336,6 +336,21 @@ pub enum TradePreimageRpcError {
         volume: BigDecimal,
         threshold: BigDecimal,
     },
+    /// The volume of the order is below the least one for the claim fee of a coin (plan `swap-minimum-for-claim-fee`,
+    /// part 1). The token, the data and the status are those of [`TradePreimageRpcError::VolumeTooLow`]; the text is
+    /// its own, since such a payment can be claimed.
+    #[display(
+        fmt = "The volume {} of the {} coin is too low, required at least {}: below that, the network fee to claim the payment would take too large a part of it",
+        volume,
+        coin,
+        threshold
+    )]
+    #[serde(rename = "VolumeTooLow")]
+    ClaimFeeLimitVolume {
+        coin: String,
+        volume: BigDecimal,
+        threshold: BigDecimal,
+    },
     #[display(fmt = "No such coin {}", coin)]
     NoSuchCoin { coin: String },
     #[display(fmt = "Coin {} is wallet only", coin)]
@@ -366,6 +381,7 @@ impl HttpStatusCode for TradePreimageRpcError {
             TradePreimageRpcError::NotSufficientBalance { .. }
             | TradePreimageRpcError::NotSufficientBaseCoinBalance { .. }
             | TradePreimageRpcError::VolumeTooLow { .. }
+            | TradePreimageRpcError::ClaimFeeLimitVolume { .. }
             | TradePreimageRpcError::NoSuchCoin { .. }
             | TradePreimageRpcError::CoinIsWalletOnly { .. }
             | TradePreimageRpcError::BaseEqualRel
@@ -457,7 +473,17 @@ impl From<SpendSafetyError> for TradePreimageRpcError {
                 volume,
                 threshold,
             },
+            SpendSafetyError::BelowClaimFeeLimit {
+                coin,
+                volume,
+                threshold,
+            } => TradePreimageRpcError::ClaimFeeLimitVolume {
+                coin,
+                volume,
+                threshold,
+            },
             e @ SpendSafetyError::EstimateUnavailable { .. } => TradePreimageRpcError::Transport(e.to_string()),
+            SpendSafetyError::Internal(e) => TradePreimageRpcError::InternalError(e),
         }
     }
 }
@@ -712,6 +738,42 @@ mod tests {
         assert_eq!(shown["taker_fee"]["amount"], "0.333333");
         assert_eq!(shown["fee_to_send_taker_fee"]["amount"], "0.33333333");
         assert_eq!(shown["total_fees"][0]["required_balance"], "0.33333334");
+    }
+
+    /// Review note N1: the refusal for the least volume for the claim fee answers with the token, the data and the
+    /// status of the volume refusal of the preview, with its own text; the refusal of CRD ch.60 R60.6.7 keeps its text.
+    #[test]
+    fn the_claim_fee_limit_refusal_has_its_own_text_and_the_wire_of_todays() {
+        let (coin, volume, threshold) = ("KMD".to_owned(), BigDecimal::from(1), BigDecimal::from(2));
+        let limit = TradePreimageRpcError::from(SpendSafetyError::BelowClaimFeeLimit {
+            coin: coin.clone(),
+            volume: volume.clone(),
+            threshold: threshold.clone(),
+        });
+        let today = TradePreimageRpcError::from(SpendSafetyError::VolumeTooLow {
+            coin,
+            volume,
+            threshold,
+        });
+        assert!(matches!(limit, TradePreimageRpcError::ClaimFeeLimitVolume { .. }));
+        assert_eq!(
+            limit.to_string(),
+            "The volume 1 of the KMD coin is too low, required at least 2: below that, the network fee to claim the \
+             payment would take too large a part of it"
+        );
+        assert_eq!(
+            today.to_string(),
+            "The volume 1 of the KMD coin less than minimum transaction amount 2"
+        );
+        let (limit_wire, today_wire) = (
+            serde_json::to_value(&limit).unwrap(),
+            serde_json::to_value(&today).unwrap(),
+        );
+        assert_eq!(limit_wire["error_type"], "VolumeTooLow");
+        assert_eq!(limit_wire["error_type"], today_wire["error_type"]);
+        assert_eq!(limit_wire["error_data"], today_wire["error_data"]);
+        assert_eq!(limit.status_code(), StatusCode::BAD_REQUEST);
+        assert_eq!(limit.status_code(), today.status_code());
     }
 
     #[test]

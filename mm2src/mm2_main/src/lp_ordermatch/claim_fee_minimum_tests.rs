@@ -153,13 +153,15 @@ impl Lab {
         json::to_value(block_on(update_maker_order_core(self.node.ctx.clone(), request)).unwrap()).unwrap()
     }
 
-    fn setprice(&self, volume: i32) -> Json {
+    fn setprice(&self, volume: i32) -> Json { self.try_setprice(volume).unwrap() }
+
+    fn try_setprice(&self, volume: i32) -> Result<Json, MmError<SetPriceError>> {
         let request = json::from_value(json!({
             "base": "BASE", "rel": "REL", "price": 1, "volume": volume, "min_volume": 1,
             "cancel_previous": false, "save_in_history": false
         }))
         .unwrap();
-        json::to_value(block_on(set_price_core(self.node.ctx.clone(), request)).unwrap()).unwrap()
+        block_on(set_price_core(self.node.ctx.clone(), request)).map(|answer| json::to_value(answer).unwrap())
     }
 
     /// The order in the answer of `my_orders`; `order_status` says the same.
@@ -747,9 +749,10 @@ fn the_round_skips_matched_paused_and_untradable_orders() {
     assert_eq!(lab.shown(&untradable.uuid).get("paused"), None);
 }
 
-/// `setprice` reads the limit itself: an order below it is saved and answered as paused with the reason, one above it is
-/// announced with the raised minimum, and both answers are what `my_orders` shows. A limit that cannot be read refuses
-/// nothing: the order waits.
+/// `setprice` reads the limit itself: an order above it is announced with the raised minimum, and the answer is what
+/// `my_orders` shows. Since part 1 of the plan an order below it is refused and leaves nothing behind, and so is an
+/// order whose limit cannot be read (CRD ch.60 R60.6.7 item 6); the first is no longer saved as hidden, the second no
+/// longer saved as waiting.
 #[test]
 fn setprice_answers_with_the_published_minimum_or_the_reason() {
     let mut lab = Lab::new(&[("BASE", Answer::Limit("5")), ("REL", Answer::Limit("8"))]);
@@ -758,31 +761,30 @@ fn setprice_answers_with_the_published_minimum_or_the_reason() {
     assert_eq!(large["published_min_base_vol"], json!("8"));
     assert_eq!(large.get("paused"), None);
     assert_eq!(mins(&lab.node.published()), vec![Some(8.into())]);
-    let small = lab.setprice(7);
-    assert_eq!(small["paused"], json!(true));
-    assert_eq!(
-        small["paused_reason"],
-        json!("REL: the order is hidden, its volume is below the least one for the claim fee, 8 BASE now")
-    );
-    assert_eq!(small.get("published_min_base_vol"), None);
-    assert!(lab.node.published().is_empty());
-    for answer in [&large, &small] {
-        let shown = lab.shown(&uuid_of(answer));
-        for member in ["paused", "paused_reason", "min_base_vol", "published_min_base_vol"] {
-            assert_eq!(shown.get(member), answer.get(member), "{member}");
-        }
+    let shown = lab.shown(&uuid_of(&large));
+    for member in ["paused", "paused_reason", "min_base_vol", "published_min_base_vol"] {
+        assert_eq!(shown.get(member), large.get(member), "{member}");
     }
+    let small = lab.try_setprice(7).unwrap_err();
+    assert!(
+        matches!(small.get_inner(), SetPriceError::ClaimFeeLimitVolume { coin, .. } if coin == "REL"),
+        "{small}"
+    );
+    assert!(lab.node.published().is_empty());
+    assert_eq!(lab.octx().maker_orders_ctx.lock().len(), 1);
 
     let mut lab = Lab::new(&[("BASE", Answer::Error)]);
-    let waiting = lab.setprice(100);
-    assert_eq!(
-        waiting["paused_reason"],
-        json!("BASE: the claim fee is not known yet; the order is announced once it is")
+    let unreadable = lab.try_setprice(100).unwrap_err();
+    assert!(
+        unreadable
+            .to_string()
+            .contains("Cannot check the BASE coin spend safety"),
+        "{unreadable}"
     );
     assert!(lab.node.published().is_empty());
+    assert_eq!(lab.octx().maker_orders_ctx.lock().len(), 0);
     lab.set("BASE", Answer::Limit("5"));
-    lab.round();
-    lab.announce_missing();
+    lab.setprice(100);
     assert_eq!(mins(&lab.node.published()), vec![Some(5.into())]);
 }
 
@@ -970,3 +972,6 @@ fn a_second_node_follows_the_hiding_and_the_showing() {
         assert!(held(&order.uuid).is_some());
     }
 }
+
+#[path = "claim_fee_refusal_tests.rs"]
+mod claim_fee_refusal_tests;
