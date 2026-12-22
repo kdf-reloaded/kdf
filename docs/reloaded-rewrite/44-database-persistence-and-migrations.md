@@ -396,6 +396,16 @@ persistence shall set `is_finished` by `uuid`; unfinished-swap recovery shall
 select rows by `is_finished = 0` and `swap_type`. These paths require the
 state-10 schema and are not valid against a lower native migration state.
 
+> **Pointer (2026-12-22, KDF Spec Reader; passed the KDF Dirty Gate with
+> chapter 52 §52.10A on 2026-12-22, measure 0.03).** R44.5.2, R44.5.4, R44.8.3 and R44.8.4 name the version-two
+> columns and say that amounts are text; they do not say which text.
+> [Chapter 52](52-swap-v2-state-machine.md) §52.10A records, for the
+> reference rows, the encoding of every version-two column (the amounts
+> as rational text such as `1/777`, the secret-hash algorithm codes `1`
+> and `2`, the 32-byte key and secret widths), the JSON form of the
+> `events_json` array, and where this project's tree reads or writes
+> another form. No sentence of this chapter is changed.
+
 R44.8.5 Recent-swap filtering shall use `my_swaps.my_coin`,
 `my_swaps.other_coin`, and `my_swaps.started_at`; paging by UUID shall operate
 against `my_swaps.uuid`. The result for each row shall include both `uuid` and
@@ -548,6 +558,17 @@ swap cannot be replayed by this binary.
 > unit refund-start and refund-finish milestones. It also tolerates the known
 > maker refund-start form carrying a `wait_until` payload, preserving that
 > deadline as the wait-refund milestone.
+
+> **Pointer (2026-12-22, KDF Spec Reader; passed the KDF Dirty Gate with
+> chapter 51 §51.10A on 2026-12-22, measure 0.03).** [Chapter 51](51-legacy-v1-swap-state-machine.md) §51.10A
+> compares a reference legacy record with this section and with this
+> project's reader. Three parts of a reference record are not accepted or
+> not kept today: a refund event whose `data` is `null`, the payload of
+> `WatcherMessageSent` (dropped on rewrite), and the two fiat price
+> members of the record (dropped on rewrite). It also records that at the
+> reference rows a legacy record stays in its per-swap file and the
+> native row's `events_json` stays `[]`. No sentence of this chapter is
+> changed.
 
 ## 44.9 Creation/Migration Interaction
 
@@ -1162,3 +1183,22 @@ T44.9B.5 *Unwritable file.* With a read-only `.migration` file holding the
   R44.8A.2 (the optional member `claim_retry` of a saved taker swap). It is
   Reloaded-original, rests only on this repository's own code, takes no
   forbidden-class input, and changes no sentence of the chapter.
+- *KDF Spec Reader addition of 2026-12-22 (passed the KDF Dirty Gate on
+  2026-12-22, measure 0.03; no leak findings):* the pointers of that date after R44.8.4
+  and after the implementation note of §44.8A. They restate facts of
+  [Chapter 52](52-swap-v2-state-machine.md) §52.10A and
+  [Chapter 51](51-legacy-v1-swap-state-machine.md) §51.10A, whose
+  provenance items record the forbidden-class input taken; they change no
+  sentence of the chapter. Scope attestation of the clearance (the same
+  gate pass as chapters 52 and 51): *extent* — the version-two maker and
+  taker persisted record as written, read back and resumed, in native
+  database and browser storage; the legacy saved-swap record members and
+  payloads; the swap-version migration step; the number reader; the fee
+  columns; the rows `v2.6.0-beta` and `v3.0.0-beta` read in full for this
+  subject, the row `PR #2712 (merged 2026-03-04)` compared by difference,
+  about ten source files per state, plus the baseline anchor for the
+  number reader; *method* — reading, plus read-only checks of the
+  historical record's reference metadata for the state rows; *measure* —
+  0.03, against the standard that any verbatim body, transcribed control
+  flow, private name that is not stored, or discretionary message text
+  fails.
