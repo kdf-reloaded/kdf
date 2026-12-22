@@ -1128,11 +1128,16 @@ B3. **Coin methods.** The fee check (R10b), the payment check (item 1), both
     - on a native node the spend search does not use the node's wallet, so
       it does not depend on which addresses that wallet tracks, and it needs
       no transaction index. It first asks whether the output is still
-      unspent (`gettxout`); if so, the answer is "not spent". Otherwise it
-      reads the raw blocks (`getblock` at verbosity 0) from the taker-coin
-      start block on, and on later searches only the blocks it has not read
-      yet, plus the transactions in the node's mempool. The same search
-      serves the wait for a spend of the maker payment (B8);
+      unspent (`gettxout`); if so, the answer is "not spent", and only this
+      answer gives "not spent". Otherwise it reads the blocks from the
+      taker-coin start block on, with their transactions decoded by the node
+      (`getblock` at verbosity 2; where that is missing, the block's
+      transaction identifiers and `getrawtransaction` with the block hash),
+      so no block layout is parsed. On later searches it reads only the
+      blocks it has not read yet. When the blocks hold no spend, it reads the
+      node's mempool. A node that offers neither way to read a block gives
+      undetermined. The same search, from the maker-coin start block, serves
+      the wait for a spend of the maker payment (B8);
     - a lookup that fails is an error or undetermined, never "not spent".
 
 B4. **Switches and configuration.** `is_watcher` (default false) and

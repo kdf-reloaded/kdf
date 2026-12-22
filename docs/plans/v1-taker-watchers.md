@@ -120,8 +120,9 @@ In `WatcherOps`, implemented once in `utxo_common` and wired into the three fami
   secret, `OP_0`, redeem script, and changes nothing else.
 - **Spend search** (item 2.2): the search the node's own swaps use through Electrum. On a native node it does not use
   the node's wallet and needs no transaction index (item 2 finding): it asks `gettxout` first, and an unspent
-  output answers "not spent"; otherwise it reads the raw blocks (`getblock` at verbosity 0) from the taker-coin start
-  block on, on later searches only the new blocks, plus the mempool. The same search serves the wait for a spend of
+  output answers "not spent", and only it does; otherwise it reads the blocks from the taker-coin start block on,
+  decoded by the node (`getblock` at verbosity 2, or the block's transaction identifiers and `getrawtransaction` with
+  the block hash), on later searches only the new blocks, and the mempool when the blocks hold no spend. The same search serves the wait for a spend of
   the maker payment (D3). A failed lookup is an error or undetermined, never "not spent". A spend whose scriptSig
   selects `OP_0` is the claim, `OP_1` the refund.
 
@@ -268,7 +269,7 @@ refused; the deletion after 7 days; the database migration on an existing databa
 
 - Subscription on every activation route (item 12 has only `enable`).
 - A spend search on native nodes that does not depend on the node's wallet or a transaction index: `gettxout`,
-  then a raw-block scan from the taker-coin start block plus the mempool (item 2 finding).
+  then a scan of node-decoded blocks from the start block plus the mempool (item 2 finding).
 - Admission limits (D6), counted after the fee check.
 - The job entry keyed by fee identifier, publishing key and taker-payment identifier (item 16 keys by fee identifier).
 - The job follows the taker payment after its refund and claims the maker payment if the maker's claim wins.
