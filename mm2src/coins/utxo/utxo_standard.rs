@@ -568,9 +568,88 @@ impl SwapOps for UtxoStandardCoin {
     }
 }
 
-// No watcher methods are implemented for this family yet, so it does not opt in to watching (CRD ch.09 R17).
+// The watcher methods of the family (CRD ch.09 §9.10A); the family does not opt in to watching yet (CRD ch.09 R17).
 #[async_trait]
-impl WatcherOps for UtxoStandardCoin {}
+impl WatcherOps for UtxoStandardCoin {
+    fn watcher_validate_taker_fee(
+        &self,
+        input: crate::WatcherValidateTakerFeeInput,
+    ) -> Box<dyn Future<Item = crate::WatcherAnswer<()>, Error = String> + Send> {
+        utxo_common::watcher_validate_taker_fee(self.clone(), input)
+    }
+
+    fn watcher_validate_taker_payment(
+        &self,
+        input: crate::WatcherValidatePaymentInput,
+    ) -> Box<dyn Future<Item = crate::WatcherAnswer<TransactionEnum>, Error = String> + Send> {
+        utxo_common::watcher_validate_taker_payment(self.clone(), self.swap_evidence_policy(), input)
+    }
+
+    fn create_maker_payment_spend_preimage(
+        &self,
+        maker_payment_tx: &[u8],
+        time_lock: u32,
+        maker_pub: &[u8],
+        secret_hash: &[u8],
+        htlc_privkey: &[u8],
+        _swap_unique_data: &[u8],
+    ) -> TransactionFut {
+        utxo_common::create_maker_payment_spend_preimage(
+            self.clone(),
+            maker_payment_tx,
+            time_lock,
+            maker_pub,
+            secret_hash,
+            htlc_privkey,
+        )
+    }
+
+    fn create_taker_payment_refund_preimage(
+        &self,
+        taker_payment_tx: &[u8],
+        time_lock: u32,
+        maker_pub: &[u8],
+        secret_hash: &[u8],
+        htlc_privkey: &[u8],
+        _swap_unique_data: &[u8],
+    ) -> TransactionFut {
+        utxo_common::create_taker_payment_refund_preimage(
+            self.clone(),
+            taker_payment_tx,
+            time_lock,
+            maker_pub,
+            secret_hash,
+            htlc_privkey,
+        )
+    }
+
+    fn watcher_insert_secret_into_claim(&self, claim_template: &[u8], secret: &[u8; 32]) -> Result<Vec<u8>, String> {
+        utxo_common::watcher_insert_secret_into_claim(claim_template, secret)
+    }
+
+    async fn watcher_search_for_swap_tx_spend(
+        &self,
+        input: crate::WatcherSearchForSwapTxSpendInput<'_>,
+    ) -> Result<crate::WatcherSpendSearch, String> {
+        utxo_common::watcher_search_for_taker_payment_spend(self.as_ref(), &self.swap_evidence_policy(), input).await
+    }
+
+    async fn watcher_fetch_maker_payment(
+        &self,
+        maker_payment_hash: [u8; 32],
+    ) -> Result<crate::WatcherAnswer<TransactionEnum>, String> {
+        utxo_common::watcher_fetch_maker_payment(self.as_ref(), maker_payment_hash).await
+    }
+
+    async fn watcher_search_for_maker_payment_spend(
+        &self,
+        input: crate::WatcherSearchMakerPaymentSpendInput<'_>,
+    ) -> Result<crate::WatcherSpendSearch, String> {
+        utxo_common::watcher_search_for_maker_payment_spend(self.as_ref(), &self.swap_evidence_policy(), input).await
+    }
+
+    async fn watcher_tx_index(&self) -> crate::WatcherTxIndex { utxo_common::watcher_tx_index(self.as_ref()).await }
+}
 
 impl MarketCoinOps for UtxoStandardCoin {
     fn ticker(&self) -> &str { &self.utxo_arc.conf.ticker }

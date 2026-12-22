@@ -2671,6 +2671,8 @@ impl TakerSwap {
             maker_pub,
             time_lock,
             my_pub,
+            maker_coin_htlc_secret,
+            taker_coin_htlc_secret,
         ) = {
             let r = self.r();
             let taker_fee_hash = match &r.taker_fee {
@@ -2700,6 +2702,8 @@ impl TakerSwap {
                 r.other_maker_coin_htlc_pub.to_vec(),
                 r.data.taker_payment_lock as u32,
                 r.my_taker_coin_htlc_keypair.public_slice().to_vec(),
+                r.my_maker_coin_htlc_keypair.private().secret,
+                r.my_taker_coin_htlc_keypair.private().secret,
             )
         };
 
@@ -2711,6 +2715,7 @@ impl TakerSwap {
                 time_lock,
                 &maker_pub,
                 &secret_hash,
+                maker_coin_htlc_secret.as_slice(),
                 &[], // swap_unique_data — unused in default/UTXO impls
             )
             .compat()
@@ -2730,6 +2735,7 @@ impl TakerSwap {
                 time_lock,
                 &my_pub,
                 &secret_hash,
+                taker_coin_htlc_secret.as_slice(),
                 &[], // swap_unique_data — unused in default/UTXO impls
             )
             .compat()
