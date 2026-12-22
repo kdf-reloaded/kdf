@@ -797,33 +797,46 @@ pub trait WatcherOps {
     /// Whether this coin supports being monitored by watcher nodes.
     fn is_supported_by_watchers(&self) -> bool { false }
 
-    /// Watcher-specific taker fee validation (retrieves tx from chain by hash).
+    /// The watcher's check of the taker fee (CRD ch.09 R10b, §9.10B B3): one fetch of the fee transaction by its
+    /// identifier, then the checks of R10b. No amount is checked.
+    ///
+    /// # Errors
+    ///
+    /// Fails only when the coin cannot run the check; every answer of the chain is a [`WatcherAnswer`].
     fn watcher_validate_taker_fee(
         &self,
         _input: WatcherValidateTakerFeeInput,
-    ) -> Box<dyn Future<Item = (), Error = String> + Send> {
+    ) -> Box<dyn Future<Item = WatcherAnswer<()>, Error = String> + Send> {
         Box::new(futures01::future::err(
             "watcher_validate_taker_fee not supported".into(),
         ))
     }
 
-    /// Watcher-specific taker payment validation (checks script, amounts, confirmations).
+    /// The watcher's check of the taker payment (CRD ch.09 §9.10A item 1, §9.10B B3): one fetch of the payment by its
+    /// identifier. On a pass it returns the fetched payment, which the spend search takes. No amount is checked.
+    ///
+    /// # Errors
+    ///
+    /// Fails only when the coin cannot run the check; every answer of the chain is a [`WatcherAnswer`].
     fn watcher_validate_taker_payment(
         &self,
         _input: WatcherValidatePaymentInput,
-    ) -> Box<dyn Future<Item = (), Error = String> + Send> {
+    ) -> Box<dyn Future<Item = WatcherAnswer<TransactionEnum>, Error = String> + Send> {
         Box::new(futures01::future::err(
             "watcher_validate_taker_payment not supported".into(),
         ))
     }
 
-    /// Create a preimage transaction that spends the maker payment (watcher executes on success).
+    /// Builds and signs the claim template of the maker payment (CRD ch.09 §9.10A item 3): `maker_pub` is the
+    /// maker's key, the refunding side of the maker payment's HTLC, and `htlc_privkey` the private key of the swap's
+    /// HTLC key pair on this coin, the claiming side. The template is never broadcast.
     fn create_maker_payment_spend_preimage(
         &self,
         _maker_payment_tx: &[u8],
         _time_lock: u32,
         _maker_pub: &[u8],
         _secret_hash: &[u8],
+        _htlc_privkey: &[u8],
         _swap_unique_data: &[u8],
     ) -> TransactionFut {
         Box::new(futures01::future::err(TransactionErr::Plain(
@@ -831,13 +844,16 @@ pub trait WatcherOps {
         )))
     }
 
-    /// Create a preimage transaction that refunds the taker payment (watcher executes on timeout).
+    /// Builds and signs the refund template of the taker payment (CRD ch.09 §9.10A item 3): `maker_pub` is the
+    /// maker's key, the claiming side of the taker payment's HTLC, and `htlc_privkey` the private key of the swap's
+    /// HTLC key pair on this coin, the refunding side. The template is never broadcast.
     fn create_taker_payment_refund_preimage(
         &self,
         _taker_payment_tx: &[u8],
         _time_lock: u32,
         _maker_pub: &[u8],
         _secret_hash: &[u8],
+        _htlc_privkey: &[u8],
         _swap_unique_data: &[u8],
     ) -> TransactionFut {
         Box::new(futures01::future::err(TransactionErr::Plain(
@@ -845,17 +861,59 @@ pub trait WatcherOps {
         )))
     }
 
-    /// Watcher search for how a swap tx was spent (by secret reveal or by refund).
+    /// Puts `secret` into the claim template (CRD ch.09 §9.10A item 4) and returns the transaction to broadcast.
+    ///
+    /// # Errors
+    ///
+    /// Fails for a coin without claim templates and for a template the coin cannot use; the text carries neither the
+    /// secret nor the template's signature.
+    fn watcher_insert_secret_into_claim(&self, _claim_template: &[u8], _secret: &[u8; 32]) -> Result<Vec<u8>, String> {
+        Err("watcher_insert_secret_into_claim not supported".into())
+    }
+
+    /// The watcher's search for a spend of the taker payment (CRD ch.09 §9.10A item 2.2, §9.10B B3): one attempt.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the coin cannot search, for a spend that selects neither branch, and for a lookup that failed and
+    /// is not an undetermined read; a failure is never "not spent".
     async fn watcher_search_for_swap_tx_spend(
         &self,
-        _time_lock: u32,
-        _other_pub: &[u8],
-        _secret_hash: &[u8],
-        _tx: &[u8],
-        _search_from_block: u64,
-    ) -> Result<Option<FoundSwapTxSpend>, String> {
+        _input: WatcherSearchForSwapTxSpendInput<'_>,
+    ) -> Result<WatcherSpendSearch, String> {
         Err("watcher_search_for_swap_tx_spend not supported".into())
     }
+
+    /// The watcher's fetch of the maker payment by its identifier (CRD ch.09 §9.10A items 2.4 and 9, §9.10B B8): one
+    /// attempt, found, not yet or undetermined.
+    ///
+    /// # Errors
+    ///
+    /// Fails only when the coin cannot run the fetch.
+    async fn watcher_fetch_maker_payment(
+        &self,
+        _maker_payment_hash: [u8; 32],
+    ) -> Result<WatcherAnswer<TransactionEnum>, String> {
+        Err("watcher_fetch_maker_payment not supported".into())
+    }
+
+    /// The watcher's search for any spend of the maker payment (CRD ch.09 §9.10A item 2.4, §9.10B B8): one attempt,
+    /// with the answers of [`WatcherOps::watcher_search_for_swap_tx_spend`].
+    ///
+    /// # Errors
+    ///
+    /// As [`WatcherOps::watcher_search_for_swap_tx_spend`].
+    async fn watcher_search_for_maker_payment_spend(
+        &self,
+        _input: WatcherSearchMakerPaymentSpendInput<'_>,
+    ) -> Result<WatcherSpendSearch, String> {
+        Err("watcher_search_for_maker_payment_spend not supported".into())
+    }
+
+    /// Whether the coin can serve the watcher's lookups of a transaction by its identifier (CRD ch.09 §9.10B, status
+    /// note of 2026-12-22); the watcher's admission asks it for both coins of a payload. A coin without the
+    /// detection answers that it cannot, so it never passes the admission by default.
+    async fn watcher_tx_index(&self) -> WatcherTxIndex { WatcherTxIndex::NotKept(WatcherTxIndexGap::NoDetection) }
 }
 /// Operations that coins have independently from the MarketMaker.
 /// That is, things implemented by the coin wallets or public coin services.
