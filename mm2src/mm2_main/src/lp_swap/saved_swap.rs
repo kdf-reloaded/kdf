@@ -1,16 +1,46 @@
 use crate::mm2::lp_swap::display_amounts::DisplayDecimals;
 use crate::mm2::lp_swap::maker_swap::{MakerSavedSwap, MakerSwap, MakerSwapEvent};
+use crate::mm2::lp_swap::recovery_record::{load_attempts, log_info, recorded_transactions};
 use crate::mm2::lp_swap::taker_swap::{TakerSavedSwap, TakerSwap, TakerSwapEvent};
-use crate::mm2::lp_swap::{MySwapInfo, RecoveredSwap, RecoveryStages, RECOVER_FUNDS_TOTAL_BOUND};
+use crate::mm2::lp_swap::{MySwapInfo, RecoveredSwap, RecoveredSwapAction, RecoveryStages, RECOVER_FUNDS_TOTAL_BOUND};
 use async_trait::async_trait;
-use coins::lp_coinfind;
 use coins::swap_evidence::strip_node_names;
+use coins::{lp_coinfind, MmCoinEnum};
 use common::mm_number::BigDecimal;
 use derive_more::Display;
 use mm2_core::mm_ctx::MmArc;
 use mm2_err_handle::prelude::*;
 use std::sync::Arc;
 use uuid::Uuid;
+
+/// CRD ch.51, status note of 2026-12-22 after R117: for a coin whose transactions expire, the recorded refunds of the
+/// node's own payment on `own_coin` hold a new refund back, whatever the option `use_recorded_tx`. For any other coin
+/// the record is not read. A record that cannot be read does not stop the refund.
+pub(super) async fn hold_back_for_earlier_refunds(
+    ctx: &MmArc,
+    uuid: &Uuid,
+    own_coin: &MmCoinEnum,
+    stages: &RecoveryStages,
+) {
+    if own_coin.claim_expiry_bound_secs().is_none() {
+        return;
+    }
+    match load_attempts(ctx, uuid).await {
+        Ok(attempts) => {
+            let refunds = recorded_transactions(&attempts)
+                .into_iter()
+                .filter(|recorded| {
+                    recorded.action == RecoveredSwapAction::RefundedMyPayment && recorded.coin == own_coin.ticker()
+                })
+                .collect();
+            stages.hold_back_for_recorded_refunds(refunds);
+        },
+        Err(e) => log_info(format!(
+            "Swap {}: the earlier refunds of the record could not be read, the recovery goes on: {}",
+            uuid, e
+        )),
+    }
+}
 
 pub type SavedSwapResult<T> = Result<T, MmError<SavedSwapError>>;
 
@@ -117,6 +147,11 @@ impl SavedSwap {
         if let Some(refusal) = stages.use_recorded_tx_refusal(&[&maker_coin, &taker_coin]) {
             return ERR!("{}", refusal);
         }
+        let own_coin = match &self {
+            SavedSwap::Maker(_) => &maker_coin,
+            SavedSwap::Taker(_) => &taker_coin,
+        };
+        hold_back_for_earlier_refunds(&ctx, self.uuid(), own_coin, &stages).await;
         match self {
             SavedSwap::Maker(saved) => {
                 let (maker_swap, _) = try_s!(MakerSwap::load_from_saved(ctx, maker_coin, taker_coin, saved));

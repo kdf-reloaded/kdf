@@ -287,6 +287,13 @@ pub trait SwapOps {
     /// a look that agrees the payment is unspent, and at least this long after it signed the last claim. `None`, the default, for every other coin.
     fn claim_expiry_bound_secs(&self) -> Option<u64> { None }
 
+    /// For a coin whose transactions expire, a TRON coin: until when, in unix milliseconds, the recorded refund
+    /// `tx_hex` still blocks a new refund at the local time `now_ms`, or `None` when it does not (the bytes are not a
+    /// transaction of this coin, the refund can no longer be mined, or the time left is longer than a refund can
+    /// wait for). A repeated recovery signs no new refund before that time (CRD ch.51, status note of 2026-12-22
+    /// after R117). `None`, the default, for every other coin.
+    fn recorded_refund_blocks_until_ms(&self, _tx_hex: &[u8], _now_ms: u64) -> Option<u64> { None }
+
     fn send_taker_refunds_payment(
         &self,
         taker_payment_tx: &[u8],
