@@ -381,6 +381,7 @@ fn live_spend_detection_of_a_redeemed_htlc() {
             secret_hash.as_slice(),
             &tx_bytes,
             funded_at,
+            true,
         )
         .await;
         println!(
@@ -427,6 +428,7 @@ fn live_spend_detection_of_a_redeemed_htlc() {
                 secret_hash.as_slice(),
                 &tx_bytes,
                 funded_at,
+                true,
             )
             .await;
             match result {

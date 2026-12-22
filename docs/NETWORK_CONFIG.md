@@ -472,8 +472,11 @@ the two-host rule while one of them does not answer. The top-level `MM2.json` bo
 until a second host is listed or `swap_evidence_node` is set. The setting covers the bchd servers of
 an SLP token's platform as well: a BCH platform whose `bchd_urls` name exactly one host trusts it
 for the token's reads, its activation answer carries `"swap_evidence_single_bchd_host": true`, and
-one warning names the platform. This is a Reloaded addition; the row in
-[GLEEC_COMPATIBILITY](GLEEC_COMPATIBILITY.md) describes it.
+one warning names the platform. A refund of the node's own payment is sent on one host's answer
+when fewer than two hosts answer, with this setting `true` or `false`; it counts as done only once
+the refund is confirmed by agreed reads (see
+[CRD ch.51 §51.6G](reloaded-rewrite/51-legacy-v1-swap-state-machine.md)). This is a Reloaded
+addition; the row in [GLEEC_COMPATIBILITY](GLEEC_COMPATIBILITY.md) describes it.
 
 ### Swap evidence readiness
 
@@ -500,8 +503,10 @@ hour. It asks for the newest block and an older one, the swap contract's state, 
 at the swap depth, and the fee methods. The swap depth is twice the longest default swap lock time, 2 × 31,200
 seconds, counted in the chain's own blocks, plus 12 blocks. Enabling does not wait for this check. The node's ordinary answers keep what it learned up to date.
 
-A node can read the swap history when it serves `eth_getLogs` and does not answer that the blocks within the swap depth
-are pruned or too old. A node not checked yet counts as able. For a new swap only the hosts with such a node count:
+A node can read the swap history when it serves the swap contract's logs and does not answer that the blocks within the
+swap depth are pruned or too old. It serves the logs by `eth_getLogs` or, when it refuses that request, through a filter
+(`eth_newFilter`, then `eth_getFilterLogs`). A node not checked yet counts as able; a node that refuses `eth_getLogs`
+counts only once the filter has worked. For a new swap only the hosts with such a node count:
 
 - A coin listed with two or more hosts needs two such hosts, whatever `swap_evidence_allow_single_host` says. Until a
   second one is back, its orders pause and a new swap is refused with "fewer than two hosts can read the swap history".
@@ -513,7 +518,9 @@ A running swap is not affected; its reads still ask every node.
 The request `node_status` (mmrpc 2.0, param `coin`) shows this for an EVM coin, per configured node:
 - its host-only name and position;
 - its hold;
-- whether it serves logs, and its log window;
+- whether it serves `eth_getLogs`, and its log window;
+- how its logs are read now (`logs_via`: `get_logs`, `filter`, `none` or `unknown`), and the state of the filter route
+  (`filter_logs`). A filter route that did not work is tried again after an hour;
 - how deep it was seen to read (`lookback`);
 - whether the swap contract and fee calls work;
 - the time of its last check, and whether it is able.
@@ -526,7 +533,8 @@ Another coin family answers `FamilyNotSupported`.
 > [GLEEC compatibility](GLEEC_COMPATIBILITY.md).
 
 Read more: CRD chapter 35 (status note of 2026-12-19 after T35.56), chapter 51 (status note of 2026-12-19 on hosts
-that can read the swap history) and chapter 64 (status note of 2026-12-19 after D64.3).
+that can read the swap history) and chapter 64 (status note of 2026-12-19 after D64.3); for the filter route, chapter 17
+(status note of 2026-12-21 after R17.8.2).
 
 ### Unconfirmed chain limit
 

@@ -27,7 +27,8 @@
 //! - Only the probe sets "failed" for the contract call and a fee method. An answer of any request sets "works" for
 //!   an `eth_call` of a swap contract; only a log read moves the lookback, and its failure with a lookback phrase
 //!   sets "short". A state read never moves the lookback.
-//! - A node that is not yet known counts as able. A hold never changes whether a node is able.
+//! - A node that is not yet known counts as able. A hold never changes whether a node is able. A refused node is able
+//!   only while its filter route works (CRD ch.35, status note of 2026-12-21 after T35.61, item 4).
 //! - No lock here is held across an `.await`, and no line or answer names a node by more than the R35.1.14 host-only
 //!   form; an answer never carries a node's own error text.
 //! - The probe of one node takes at most [`PROBE_NODE_BOUND_S`], each of its requests at most [`NODE_CUTOFF_S`]. A
@@ -37,7 +38,7 @@ use super::alloy_compat::assert_send_future;
 use super::alloy_compat::provider::provider_with_cutoff;
 use super::alloy_compat::transport::NODE_CUTOFF_S;
 #[cfg(test)] use super::eth_logs_window::BackgroundOwner;
-use super::eth_logs_window::{lookback_failure, REORG_MARGIN_BLOCKS};
+use super::eth_logs_window::{lookback_failure, FilterLogs, REORG_MARGIN_BLOCKS};
 use super::*;
 use crate::coin_work::CoinWork;
 use crate::node_health::{HoldReason, NodeState};
@@ -603,11 +604,15 @@ impl EthCoin {
             .map(|instance| instance.place.set().capabilities())
     }
 
-    /// Whether `instance`, a node of this coin, is able for swap reads (item 5): its logs state is serving and its
-    /// lookback is not short at a depth at or below *D*. Nothing that is unknown and no hold makes a node not able.
+    /// Whether `instance`, a node of this coin, is able for swap reads (item 5): its logs state is serving, or it is
+    /// refused and its filter route works (CRD ch.35, status note of 2026-12-21 after T35.61, item 4); and its
+    /// lookback is not short at a depth at or below *D*. Nothing that is unknown and no hold makes a serving node not
+    /// able; a refused node whose filter route is unknown or not usable is not able.
     pub(crate) fn node_is_able(&self, instance: &Web3Instance) -> bool {
-        let serving = !self.logs_window.logs_state(&instance.scan_name()).is_refused();
-        serving
+        let scan_name = instance.scan_name();
+        let reads_logs = !self.logs_window.logs_state(&scan_name).is_refused()
+            || self.logs_window.filter_logs(&scan_name) == FilterLogs::Works;
+        reads_logs
             && instance
                 .place
                 .set()
@@ -646,6 +651,14 @@ impl EthCoin {
                     });
                 let scan_name = instance.scan_name();
                 let logs = self.logs_window.logs_state(&scan_name);
+                let filter_logs = self.logs_window.filter_logs(&scan_name);
+                // How the node's log reads go now (CRD ch.64, status note of 2026-12-21).
+                let logs_via = match (logs.is_refused(), filter_logs) {
+                    (false, _) => "get_logs",
+                    (true, FilterLogs::Works) => "filter",
+                    (true, FilterLogs::Unknown) => "unknown",
+                    (true, FilterLogs::NotUsable { .. }) => "none",
+                };
                 let view = place.set().capabilities().view(place.index());
                 let view = view.unwrap_or(EntryView {
                     lookback: Lookback::Unknown,
@@ -660,6 +673,8 @@ impl EthCoin {
                     logs: if logs.is_refused() { "refused" } else { "serving" },
                     logs_refused_at: logs.refused_at,
                     window: self.logs_window.own_node_window(&scan_name, w),
+                    filter_logs,
+                    logs_via,
                     lookback: view.lookback,
                     contract_call: view.contract_call,
                     fee_calls: view.fee_calls,
@@ -692,7 +707,8 @@ pub struct NodeStatus {
     pub nodes: Vec<NodeStatusEntry>,
 }
 
-/// One node of a [`NodeStatus`]. It names the node by its host-only form and holds no node error text.
+/// One node of a [`NodeStatus`]. It names the node by its host-only form and holds no node error text. `filter_logs`
+/// and `logs_via` are the fields of the filter route (CRD ch.64, status note of 2026-12-21).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct NodeStatusEntry {
     pub name: String,
@@ -701,6 +717,8 @@ pub struct NodeStatusEntry {
     pub logs: &'static str,
     pub logs_refused_at: Option<u64>,
     pub window: Option<u64>,
+    pub filter_logs: FilterLogs,
+    pub logs_via: &'static str,
     pub lookback: Lookback,
     pub contract_call: CallState,
     pub fee_calls: BTreeMap<String, CallState>,

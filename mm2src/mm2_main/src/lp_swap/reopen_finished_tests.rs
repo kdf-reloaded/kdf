@@ -896,6 +896,7 @@ fn a_manual_claim_found_confirmed_gets_its_time() {
         repeats: 1,
         origin: RecoveryOrigin::Recovery,
         confirmed_at: None,
+        sent_on_one_host: false,
     };
     block_on(record_attempt(&node.ctx, &node.uuid, manual.clone()));
     let before = node.recovered_later().unwrap();
@@ -1112,6 +1113,7 @@ fn manual_claim(number: u32) -> RecoveryEntry {
         repeats: 1,
         origin: RecoveryOrigin::Recovery,
         confirmed_at: None,
+        sent_on_one_host: false,
     }
 }
 

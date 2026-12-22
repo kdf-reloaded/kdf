@@ -3497,6 +3497,56 @@ mod r100 {
         assert!(transport.calls.lock().is_empty(), "{:?}", transport.calls.lock());
     }
 
+    /// `read` in a relaxing scope, with the number of reads that took a single answer.
+    async fn relaxed<T>(read: impl std::future::Future<Output = T>) -> (T, usize) {
+        let scope = crate::one_host_refund::OneHostScope::relaxing();
+        let outcome = crate::one_host_refund::within(scope.clone(), read).await;
+        (outcome, scope.single_answers())
+    }
+
+    /// T83: in a relaxing scope the one answering endpoint opens the gate and gives the own payment; a chain time
+    /// before the lock and the counterparty's payment are not taken from it.
+    #[tokio::test]
+    async fn t83_one_answering_endpoint_is_taken_toward_the_refund_only() {
+        let transport = Arc::new(FakeTransport::default());
+        transport.serve("a", payment(b"own", Some(90)));
+        transport.serve("b", healthy(&[]));
+        let backend = agreeing(&transport, &["a", "b"], two_nodes());
+
+        // The median of the endpoint is 1095.
+        assert!(backend.median_time_past_agreed(11, 1_000).await.is_err());
+        let (mtp, singles) = relaxed(backend.median_time_past_agreed(11, 1_000)).await;
+        assert_eq!(mtp, Ok(1_095));
+        assert_eq!(singles, 1);
+        let (mtp, singles) = relaxed(backend.median_time_past_agreed(11, 1_200)).await;
+        assert!(mtp.is_err());
+        assert_eq!(singles, 0);
+
+        let (own, singles) = relaxed(backend.own_payment_agreed([1; 32])).await;
+        assert_eq!(own.unwrap().data, b"own".to_vec());
+        assert_eq!(singles, 1);
+        let (other, singles) = relaxed(backend.payment_agreed([1; 32])).await;
+        assert!(other.is_err());
+        assert_eq!(singles, 0);
+    }
+
+    /// T83: a coin whose list is too short for R100 asks its one endpoint in a relaxing scope only.
+    #[tokio::test]
+    async fn t83_an_insufficient_coin_asks_its_one_endpoint_in_a_relaxing_scope() {
+        let transport = Arc::new(FakeTransport::default());
+        transport.serve("a", payment(b"own", Some(90)));
+        let backend = agreeing(&transport, &["a"], SwapEvidencePolicy::Insufficient { hosts: 1 });
+        assert!(backend.own_payment_agreed([1; 32]).await.is_err());
+        assert!(transport.calls.lock().is_empty(), "{:?}", transport.calls.lock());
+
+        let (mtp, singles) = relaxed(backend.median_time_past_agreed(11, 1_000)).await;
+        assert_eq!(mtp, Ok(1_095));
+        assert_eq!(singles, 1);
+        let (own, singles) = relaxed(backend.own_payment_agreed([1; 32])).await;
+        assert_eq!(own.unwrap().data, b"own".to_vec());
+        assert_eq!(singles, 1);
+    }
+
     fn payment(data: &[u8], height: Option<u64>) -> Script {
         Script {
             transaction: Some(Ok(RawTx {

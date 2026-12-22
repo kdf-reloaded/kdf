@@ -3769,6 +3769,29 @@ impl EthCoin {
         swap_contract_address: Address,
         search_from_block: u64,
     ) -> Result<Option<FoundSwapTxSpend>, String> {
+        self.search_for_swap_tx_spend_of(tx, swap_contract_address, search_from_block, false)
+            .await
+    }
+
+    /// [`Self::search_for_swap_tx_spend`] of the node's own payment, whose "not spent" leads toward the send of its
+    /// refund.
+    pub(crate) async fn search_for_own_swap_tx_spend(
+        &self,
+        tx: &[u8],
+        swap_contract_address: Address,
+        search_from_block: u64,
+    ) -> Result<Option<FoundSwapTxSpend>, String> {
+        self.search_for_swap_tx_spend_of(tx, swap_contract_address, search_from_block, true)
+            .await
+    }
+
+    async fn search_for_swap_tx_spend_of(
+        &self,
+        tx: &[u8],
+        swap_contract_address: Address,
+        search_from_block: u64,
+        own_payment: bool,
+    ) -> Result<Option<FoundSwapTxSpend>, String> {
         let unverified: UnverifiedTransaction = try_s!(rlp::decode(tx));
         let tx = try_s!(SignedEthTx::new(unverified));
 
@@ -3808,7 +3831,14 @@ impl EthCoin {
         // taken from an undetermined read.
         if let Some(policy) = self.agreed_swap_reads() {
             return self
-                .agreed_swap_tx_spend(&policy, &tx, &key.1, swap_contract_address, search_from_block)
+                .agreed_swap_tx_spend(
+                    &policy,
+                    &tx,
+                    &key.1,
+                    swap_contract_address,
+                    search_from_block,
+                    own_payment,
+                )
                 .await;
         }
         let mut current_block = try_s!(assert_send_future(self.current_block().compat()).await);

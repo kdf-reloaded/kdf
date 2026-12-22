@@ -638,8 +638,17 @@ pub async fn swap_kick_starts(ctx: MmArc) -> Result<HashSet<String>, String> {
     let mut coins = HashSet::new();
     let swaps = try_s!(SavedSwap::load_all_my_swaps_from_db(&ctx).await);
     let mut reopen = Vec::new();
+    let mut one_host = Vec::new();
+    let window_secs = super::one_host_followup::FOLLOWUP_PACE.window_secs;
     for swap in swaps {
         if swap.is_finished() {
+            // A refund sent on one host's answer is followed in the background (CRD ch.51 §51.6G, status note of
+            // 2026-12-19, item 10).
+            one_host.extend(super::one_host_followup::followup_candidate(
+                &swap,
+                now_ms() / 1000,
+                window_secs,
+            ));
             // A finished taker swap whose maker payment may still be unclaimed is looked at once more in the
             // background, when its coins are activated; its coins are not among those the start waits for. A TRON
             // swap is left as it is while the TRON swap switch is off; with it on, it is looked at like any other,
@@ -699,6 +708,7 @@ pub async fn swap_kick_starts(ctx: MmArc) -> Result<HashSet<String>, String> {
         });
     }
     super::taker_swap::spawn_reopen_checks(ctx.clone(), reopen);
+    super::one_host_followup::spawn_one_host_followup(ctx.clone(), one_host);
 
     // === V2 maker swaps ===
     #[cfg(not(target_arch = "wasm32"))]
@@ -1104,8 +1114,13 @@ pub(super) async fn recovery_preview(ctx: &MmArc, uuid: Uuid) -> Result<Recovery
                 Some(check) => check,
                 None => {
                     let stages = Arc::new(RecoveryStages::preview_only());
+                    // Read as the call reads: a read toward the refund may take one host's answer.
+                    let relaxing = coins::one_host_refund::OneHostScope::relaxing();
                     let answer = match load_legacy_swap(ctx, uuid).await {
-                        Ok(swap) => legacy_recovery(ctx.clone(), swap, stages.clone()).await,
+                        Ok(swap) => {
+                            let recovery = legacy_recovery(ctx.clone(), swap, stages.clone());
+                            coins::one_host_refund::within(relaxing, recovery).await
+                        },
                         Err(text) => Err(text),
                     };
                     match (stages.would_send(), answer) {

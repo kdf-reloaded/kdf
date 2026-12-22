@@ -27,7 +27,7 @@
 //! an HTLC address is exactly where its spend lives.
 
 use super::*;
-use crate::swap_evidence::SwapEvidencePolicy;
+use crate::swap_evidence::{shown_spent, SwapEvidencePolicy};
 use kdf_crypto::dhash160;
 use kdf_crypto::ChecksumType;
 use keys::hash::H160;
@@ -1012,11 +1012,34 @@ impl LightwalletdBackend {
         from_block: u64,
         log: &DetectionLog<'_>,
     ) -> Result<SpendOutcome, HtlcIndexError> {
+        self.detect_output_spend_toward(output, from_block, log, false).await
+    }
+
+    /// [`Self::detect_output_spend`] of the node's own payment: no spend then leads toward the send of its refund
+    /// (see [`crate::swap_evidence::agree_toward_send`]).
+    pub(crate) async fn detect_own_output_spend(
+        &self,
+        output: &OutputRef,
+        from_block: u64,
+        log: &DetectionLog<'_>,
+    ) -> Result<SpendOutcome, HtlcIndexError> {
+        self.detect_output_spend_toward(output, from_block, log, true).await
+    }
+
+    async fn detect_output_spend_toward(
+        &self,
+        output: &OutputRef,
+        from_block: u64,
+        log: &DetectionLog<'_>,
+        own_payment: bool,
+    ) -> Result<SpendOutcome, HtlcIndexError> {
         let hash = p2sh_hash_of(&output.script_pubkey).ok_or_else(|| {
             HtlcIndexError::Lookup("the watched output's script-pubkey is not pay-to-script-hash".to_owned())
         })?;
         self.note_progress(hash, "endpoint admission, chain tip and funding lookup".to_owned());
-        let result = self.detect_output_spend_of(output, hash, from_block, log).await;
+        let result = self
+            .detect_output_spend_of(output, hash, from_block, log, own_payment)
+            .await;
         // Removed only when the detection ends; a detection dropped by a deadline leaves its last
         // read for the error that reports the deadline (R39.5.5).
         self.detection_progress.lock().remove(&hash);
@@ -1029,9 +1052,12 @@ impl LightwalletdBackend {
         hash: [u8; 20],
         from_block: u64,
         log: &DetectionLog<'_>,
+        own_payment: bool,
     ) -> Result<SpendOutcome, HtlcIndexError> {
         if self.reads_agree() {
-            return self.detect_output_spend_agreed(output, hash, from_block, log).await;
+            return self
+                .detect_output_spend_agreed(output, hash, from_block, log, own_payment)
+                .await;
         }
         let admitted = self
             .admitted_ordered()
@@ -1090,9 +1116,11 @@ impl LightwalletdBackend {
 
     /// The admitted endpoints a read under R100 may ask. Under `Insufficient` only a read whose answer can prove
     /// itself (`proof_possible`: the spend of an HTLC, whose claim reveals the secret) asks them, and then only for
-    /// that proof; any other read asks nothing.
-    async fn evidence_servers(&self, proof_possible: bool) -> Result<Vec<String>, HtlcIndexError> {
-        if !proof_possible && matches!(self.swap_evidence, SwapEvidencePolicy::Insufficient { .. }) {
+    /// that proof, and a read toward the send of a refund inside a relaxing scope of [`crate::one_host_refund`]
+    /// (`toward_send`); any other read asks nothing.
+    async fn evidence_servers(&self, proof_possible: bool, toward_send: bool) -> Result<Vec<String>, HtlcIndexError> {
+        let relaxed = toward_send && crate::one_host_refund::relaxes();
+        if !proof_possible && !relaxed && matches!(self.swap_evidence, SwapEvidencePolicy::Insufficient { .. }) {
             return Ok(Vec::new());
         }
         let admitted = self
@@ -1130,9 +1158,14 @@ impl LightwalletdBackend {
         let forms = self.form_evidence(server, hash, from, to, log).await;
         self.mark_if_no_address_index(server, &forms);
         self.note_encodings(server, &forms);
-        let outcome = decide_spend(output, funding, &forms).map_err(|e| e.to_string())?;
+        // An endpoint that shows a spend it does not deliver, or one it delivers unreadable, answered against the
+        // send of a refund and is not silent (see `SHOWN_SPENT`).
+        let outcome = decide_spend(output, funding, &forms).map_err(|e| match e {
+            HtlcIndexError::SpenderNotDelivered => shown_spent(&e.to_string()),
+            other => other.to_string(),
+        })?;
         let decision =
-            SpendDecision::of(&outcome).ok_or_else(|| "the spending transaction cannot be read".to_owned())?;
+            SpendDecision::of(&outcome).ok_or_else(|| shown_spent("the spending transaction cannot be read"))?;
         let proves_itself = matches!(&outcome, SpendOutcome::Spent(spend) if found_spend_proves_itself(spend, &hash));
         Ok(EndpointSpend {
             outcome,
@@ -1144,13 +1177,14 @@ impl LightwalletdBackend {
 
     /// HTLC spend detection under R100: two endpoints on distinct hosts must agree (or the named trusted
     /// endpoint answers alone); a claim whose secret hashes to the swap's secret hash is taken on one endpoint's
-    /// answer.
+    /// answer. For the node's own payment (`own_payment`) no spend leads toward the send of its refund.
     async fn detect_output_spend_agreed(
         &self,
         output: &OutputRef,
         hash: [u8; 20],
         from_block: u64,
         log: &DetectionLog<'_>,
+        own_payment: bool,
     ) -> Result<SpendOutcome, HtlcIndexError> {
         let step = format!(
             "the spend of the HTLC output {:?}:{} of {}",
@@ -1158,7 +1192,7 @@ impl LightwalletdBackend {
             output.vout,
             log.coin
         );
-        let servers = self.evidence_servers(true).await?;
+        let servers = self.evidence_servers(true, own_payment).await?;
         log.line(format!(
             "HTLC spend detection for {}: output {:?}:{}, {} admitted endpoint(s), {:?}",
             log.coin,
@@ -1168,7 +1202,7 @@ impl LightwalletdBackend {
             self.swap_evidence.kind()
         ));
         let agreement = self
-            .agree_on_with_tips(
+            .agree_on_toward_send(
                 &servers,
                 |server| {
                     let server = server.to_owned();
@@ -1178,6 +1212,7 @@ impl LightwalletdBackend {
                 |answer| answer.proves_itself,
                 |answer| Some(answer.tip),
                 SPEND_READ_MAX_TIP_GAP_BLOCKS,
+                |decision| own_payment && matches!(decision, SpendDecision::NotSpent { .. }),
             )
             .await;
         let result = self
@@ -1214,7 +1249,8 @@ impl LightwalletdBackend {
     }
 
     /// Already-sent detection under R100: two endpoints on distinct hosts must agree on the payment transaction
-    /// or on "not sent" (or the named trusted endpoint answers alone).
+    /// or on "not sent" (or the named trusted endpoint answers alone). A sent payment leads toward the send of its
+    /// refund.
     async fn detect_funding_agreed(
         &self,
         script_pubkey: &[u8],
@@ -1227,7 +1263,7 @@ impl LightwalletdBackend {
             hex::encode(script_pubkey),
             log.coin
         );
-        let servers = self.evidence_servers(false).await?;
+        let servers = self.evidence_servers(false, true).await?;
         log.line(format!(
             "HTLC already-sent detection for {}: payment script {}, {} admitted endpoint(s), {:?}",
             log.coin,
@@ -1236,7 +1272,7 @@ impl LightwalletdBackend {
             self.swap_evidence.kind()
         ));
         let agreement = self
-            .agree_on_with_tips(
+            .agree_on_toward_send(
                 &servers,
                 |server| {
                     let server = server.to_owned();
@@ -1249,6 +1285,7 @@ impl LightwalletdBackend {
                 |_| false,
                 |answer| Some(answer.tip),
                 SPEND_READ_MAX_TIP_GAP_BLOCKS,
+                |decision| matches!(decision, SentDecision::Sent { .. }),
             )
             .await;
         let result = self

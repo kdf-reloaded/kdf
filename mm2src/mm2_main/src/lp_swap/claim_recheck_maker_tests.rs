@@ -879,3 +879,48 @@ fn the_own_payment_read_is_answered_by_what_it_found() {
         "{unfinished}"
     );
 }
+
+/// The reads of the own maker payment from two hosts of which only the first answers "not spent", as a coin makes
+/// them: a "not spent" leads toward the send of the refund, so a relaxing scope would take it from one host. Each read
+/// is noted as "own" among the operations of the script.
+fn own_reads_of_one_host() {
+    use crate::mm2::lp_swap::one_host_followup::read_of_two_hosts;
+    TestCoin::search_for_swap_tx_spend_my.mock_safe(|_, _, _, _, _, _, _, _| {
+        with_chain(|c| c.ops.push("own".to_owned()));
+        MockResult::Return(Box::pin(async {
+            read_of_two_hosts([Some(true), None]).await.map(|_| None)
+        }))
+    });
+}
+
+/// T83 (CRD ch.51 §51.6M, status note "A refund sent on one host's answer", item 3): inside the relaxing scope of
+/// `recover_funds_of_swap`, the read of the maker payment before the claim is sent again is a read of a claim step and
+/// keeps two agreeing hosts. With one host silent, the other's "not spent" is not taken: the call answers that the
+/// state could not be determined, builds, broadcasts and refunds nothing, and its entry has no `sent_on_one_host`.
+#[test]
+fn t83_the_own_payment_read_before_a_claim_sent_again_keeps_two_hosts() {
+    static REFUNDS: AtomicUsize = AtomicUsize::new(0);
+    for utxo in [false, true] {
+        let (swap, saved, dbdir) = confirmed_swap();
+        TestCoin::claim_is_utxo_transaction.mock_safe(move |_| MockResult::Return(utxo));
+        mock_tx_reading();
+        script(Chain {
+            looks: [Look::Nothing].into(),
+            ..Default::default()
+        });
+        count_refunds(&REFUNDS);
+        own_reads_of_one_host();
+        let (answer, entries) = attempt(&swap, Vec::new());
+        let err = answer.unwrap_err();
+        assert!(
+            err.contains("The state of the maker payment on ticker could not be determined"),
+            "{err}"
+        );
+        assert!(err.contains("so no claim is sent; nothing was built"), "{err}");
+        assert_eq!(own_reads(), 1, "{:?}", ops());
+        assert!(sent_steps().is_empty() && broadcasts().is_empty(), "{:?}", ops());
+        assert_eq!(REFUNDS.load(Ordering::SeqCst), 0);
+        assert!(entries.iter().all(|entry| !entry.sent_on_one_host), "{entries:?}");
+        assert_record_unchanged(&swap, &saved, dbdir);
+    }
+}

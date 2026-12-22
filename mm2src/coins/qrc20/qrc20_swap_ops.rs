@@ -357,7 +357,7 @@ impl SwapOps for Qrc20Coin {
     ) -> Result<Option<FoundSwapTxSpend>, String> {
         let tx: UtxoTx = try_s!(deserialize(tx).map_err(|e| ERRL!("{:?}", e)));
 
-        self.search_for_swap_tx_spend(time_lock, secret_hash.to_vec(), tx, search_from_block)
+        self.search_for_swap_tx_spend(time_lock, secret_hash.to_vec(), tx, search_from_block, true)
             .await
     }
 
@@ -373,7 +373,7 @@ impl SwapOps for Qrc20Coin {
     ) -> Result<Option<FoundSwapTxSpend>, String> {
         let tx: UtxoTx = try_s!(deserialize(tx).map_err(|e| ERRL!("{:?}", e)));
 
-        self.search_for_swap_tx_spend(time_lock, secret_hash.to_vec(), tx, search_from_block)
+        self.search_for_swap_tx_spend(time_lock, secret_hash.to_vec(), tx, search_from_block, false)
             .await
     }
 

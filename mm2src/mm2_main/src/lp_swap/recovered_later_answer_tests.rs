@@ -209,6 +209,7 @@ fn a_failed_maker_swap_shows_its_manual_refund() {
         repeats: 1,
         origin: RecoveryOrigin::Recovery,
         confirmed_at: None,
+        sent_on_one_host: false,
     };
     block_on(record_attempt(&case.node.ctx, &uuid, refund));
     let expected = json!({

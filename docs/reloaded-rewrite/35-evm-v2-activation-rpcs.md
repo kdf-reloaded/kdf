@@ -1945,6 +1945,34 @@ never wait under item 2.
 > line when it reaches *D* again. A probe that finds a failed fee call writes
 > one INFO line.
 
+> **Status note (2026-12-21, Reloaded-original, clean side).** *A node that
+> serves logs only through a filter.* Chapter 17, status note of 2026-12-21
+> after R17.8.2, lets a node whose logs state is refused serve log reads
+> through a filter. This note adds that route to the record, the probe and
+> "able" of the note above. No existing sentence is changed.
+>
+> 1. *The record.* The record of a node also covers its filter state of
+>    chapter 17 (unknown, works, or not usable since a time). Like the logs
+>    state, it is kept once per platform and shared by the tokens.
+> 2. *The probe.* For a node whose logs state is refused, the two log
+>    requests of item 3 of the note above, over the newest block and over the
+>    one block at *D* below the tip, go through the filter route, unless that
+>    route is not usable. For a serving node they stay `eth_getLogs`.
+> 3. *Learning.* A log read through the filter route teaches the lookback as
+>    item 4 of the note above says for a log read, counted from the node's
+>    own tip.
+> 4. *Able.* Item 5 of the note above reads: a node is able when its logs
+>    state is serving, or when its logs state is refused and its filter state
+>    is works; and in both cases its lookback is not short at a depth at or
+>    below *D*. A refused node whose filter state is unknown or not usable is
+>    not able, as before.
+>
+> T35.62 *A node that serves logs only through a filter.* A scripted node that
+> refuses `eth_getLogs` and serves filters is probed through the filter route
+> at the tip and at *D*; it becomes works and reaches *D*, and is able. The
+> same node with a short at *D* through the filter route is not able. A
+> refused node whose filter state is unknown or not usable is not able.
+
 R35.1.13 **Token-metadata reads (informative; Reloaded choice).** In both
 reference rows the reads of an ERC-20 contract's `symbol` and `decimals`
 (`get_token_info`, and the on-chain decimals read of R35.1.2 phase 5) do not
@@ -4232,6 +4260,13 @@ is decided together with this item.
   rests on chapters 17, 51 and 64 and on this repository's code. It takes no
   forbidden-class input, so chapter 01 R38 is not engaged and no gate pass is
   required. No cleared sentence was edited.
+- *Clean-side addition of 2026-12-21 (PR #687) -- the status note after
+  T35.61 (a node that serves logs only through a filter) with the test row
+  T35.62.*
+  Reloaded-original; it rests on chapter 17 (status note of 2026-12-21 after
+  R17.8.2) and on this repository's code. It takes no forbidden-class input,
+  so chapter 01 R38 is not engaged and no gate pass is required. No cleared
+  sentence was edited.
 - *Pointer added 2026-12-20 -- the note after the status note "TRON switched
   on" of 2026-11-20.* Reloaded-original; it names the status notes of that
   date in chapter 21 and states no behavior of its own. No forbidden-class

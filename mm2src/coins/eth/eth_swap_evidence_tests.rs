@@ -108,6 +108,13 @@ struct World {
     /// Answers a request in place of the node's script when it returns a reply; the request is noted in `seen`
     /// first.
     hook: Mutex<Option<AnswerHook>>,
+    /// The hosts that serve the filter methods (CRD ch.17, status note of 2026-12-21 after R17.8.2); the others
+    /// answer them with -32601 "Method not found".
+    serves_filters: Mutex<Vec<String>>,
+    /// The filters the nodes have installed, by id, each with the filter object of its `eth_newFilter`.
+    filters: Mutex<HashMap<String, Json>>,
+    /// The number of the last filter id handed out.
+    last_filter: AtomicU64,
 }
 
 type AnswerHook = Arc<dyn Fn(&Call) -> Option<Reply> + Send + Sync>;
@@ -213,12 +220,61 @@ fn answer(world: &World, call: &Call) -> Reply {
     if let Some(reply) = hook.and_then(|hook| hook(call)) {
         return reply;
     }
-    let node = match world.nodes.lock().unwrap().get(&host) {
+    scripted_answer(world, call, &host, false)
+}
+
+/// What the node `host` answers to `call` by its script; `via_filter`: the log request of a filter, which a node that
+/// refuses `eth_getLogs` serves.
+fn scripted_answer(world: &World, call: &Call, host: &str, via_filter: bool) -> Reply {
+    let params = call.request["params"].clone();
+    let node = match world.nodes.lock().unwrap().get(host) {
         Some(node) => node.clone(),
         None => panic!("no script for the node {}", host),
     };
     if node.down {
         return Reply::Fail("connection refused".to_owned());
+    }
+    if call.method.contains("Filter") {
+        if !world
+            .serves_filters
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|serving| serving == host)
+        {
+            return Reply::Body(error_body(&call.request, -32601, "Method not found"));
+        }
+        let result = match call.method.as_str() {
+            "eth_newFilter" => {
+                let id = format!("{:#034x}", world.last_filter.fetch_add(1, AtomicOrdering::SeqCst) + 1);
+                world.filters.lock().unwrap().insert(id.clone(), params[0].clone());
+                json!(id)
+            },
+            "eth_getFilterLogs" => {
+                let filter = world.filters.lock().unwrap().get(params[0].as_str().unwrap()).cloned();
+                let Some(filter) = filter else {
+                    return Reply::Body(error_body(&call.request, -32000, "filter not found"));
+                };
+                let mut request = call.request.clone();
+                request["method"] = json!("eth_getLogs");
+                request["params"] = json!([filter]);
+                let logs_call = Call {
+                    uri: call.uri.clone(),
+                    host: call.host.clone(),
+                    method: "eth_getLogs".to_owned(),
+                    request,
+                };
+                return scripted_answer(world, &logs_call, host, true);
+            },
+            "eth_uninstallFilter" => json!(world
+                .filters
+                .lock()
+                .unwrap()
+                .remove(params[0].as_str().unwrap())
+                .is_some()),
+            other => panic!("the scripted node does not serve `{other}`"),
+        };
+        return Reply::Body(result_body(&call.request, &result.to_string()));
     }
     let payment = world.payment.lock().unwrap().clone().expect("the payment is set");
     if call.method == "eth_sendRawTransaction" {
@@ -298,7 +354,14 @@ fn answer(world: &World, call: &Call) -> Reply {
             None => Json::Null,
         },
         "eth_getLogs" => {
-            if world.refuses_logs.lock().unwrap().contains(&host) {
+            if !via_filter
+                && world
+                    .refuses_logs
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|refusing| refusing == host)
+            {
                 return Reply::Body(error_body(&call.request, -32005, "limit exceeded"));
             }
             let filter = &params[0];
@@ -1024,6 +1087,89 @@ fn t17_8_25_a_node_refused_during_an_agreed_read_is_skipped_by_the_reads_that_fo
     fx.assert_failover_unused();
 }
 
+impl Fixture {
+    /// The node `url` refuses every `eth_getLogs`, is refused in the coin's log state, and serves filters.
+    fn read_through_a_filter(&self, url: &str) {
+        self.refuse_logs(url);
+        self.world.serves_filters.lock().unwrap().push(host_of(url));
+        let instance = self.coin.web3_instances.iter().find(|node| node.url == url).unwrap();
+        self.coin.logs_window.refuse_node_for_test(&instance.scan_name());
+    }
+
+    /// The filter methods the node `url` was asked, in arrival order, without the uninstalls, which run in the
+    /// background.
+    fn filter_reads(&self, url: &str) -> Vec<String> {
+        let asked = self.asked(url).into_iter();
+        asked
+            .filter(|method| method.contains("Filter") && method != "eth_uninstallFilter")
+            .collect()
+    }
+}
+
+/// CRD ch.17 T17.8.30, first row: one node read through a filter and one read by `eth_getLogs` that give the same
+/// answer agree.
+#[test]
+fn t17_8_30_a_node_read_through_a_filter_and_one_read_by_get_logs_agree() {
+    let fx = Fixture::eth(&[A, B], listed(&[A, B]));
+    let refund = fx.refund(95);
+    fx.spent_on(A, REFUNDED, &refund);
+    fx.spent_on(B, REFUNDED, &refund);
+    fx.read_through_a_filter(A);
+    assert_eq!(fx.search(), Ok(refunded(&refund)));
+    assert_eq!(fx.log_ranges(A), []);
+    assert_eq!(fx.filter_reads(A), ["eth_newFilter", "eth_getFilterLogs"]);
+    assert_eq!(fx.log_ranges(B), [(80, 100)]);
+    assert_eq!(fx.filter_reads(B), Vec::<String>::new());
+    fx.assert_failover_unused();
+}
+
+/// CRD ch.17 T17.8.30, second row: the same pair with different answers does not agree.
+#[test]
+fn t17_8_30_a_node_read_through_a_filter_and_one_read_by_get_logs_that_differ_do_not_agree() {
+    let fx = Fixture::eth(&[A, B], listed(&[A, B]));
+    let refund = fx.refund(95);
+    fx.spent_on(A, REFUNDED, &refund);
+    fx.read_through_a_filter(A);
+    // Node B shows the payment as not spent.
+    assert_undetermined(&fx.search().unwrap_err(), "the nodes disagree");
+    assert_eq!(fx.filter_reads(A), ["eth_newFilter", "eth_getFilterLogs"]);
+
+    // And the other way round: the node read through a filter shows it as not spent.
+    let fx = Fixture::eth(&[A, B], listed(&[A, B]));
+    fx.spent_on(B, REFUNDED, &refund);
+    fx.read_through_a_filter(A);
+    assert_undetermined(&fx.search().unwrap_err(), "the nodes disagree");
+    fx.assert_failover_unused();
+}
+
+/// CRD ch.17 T17.8.30, last row: a coin with one host, allowed by `swap_evidence_allow_single_host`, gives the same
+/// result through the filter route as through `eth_getLogs`.
+#[test]
+fn t17_8_30_a_coin_with_one_host_gives_the_same_result_through_a_filter() {
+    let single = || crate::swap_evidence::relax_single_host(listed(&[A]), None, &urls_of(&[A]), true).0;
+    assert!(matches!(single(), SwapEvidencePolicy::Trusted { .. }));
+    let outcomes = |through_a_filter: bool| {
+        let fx = Fixture::eth(&[A], single());
+        if through_a_filter {
+            fx.read_through_a_filter(A);
+        }
+        let not_spent = fx.search();
+        let claim = fx.claim(&OTHER_SECRET, 95);
+        fx.spent_on(A, SPENT, &claim);
+        let claimed = fx.search();
+        let reads = fx.filter_reads(A).len();
+        let ranges = fx.log_ranges(A).len();
+        (not_spent, claimed.map(|found| found.is_some()), reads > 0, ranges > 0)
+    };
+    let by_get_logs = outcomes(false);
+    let through_a_filter = outcomes(true);
+    assert_eq!(by_get_logs.0, Ok(None));
+    assert_eq!(by_get_logs.1, Ok(true));
+    assert_eq!((by_get_logs.2, by_get_logs.3), (false, true));
+    assert_eq!((through_a_filter.0, through_a_filter.1), (by_get_logs.0, by_get_logs.1));
+    assert_eq!((through_a_filter.2, through_a_filter.3), (true, false));
+}
+
 #[test]
 fn spend_state_one_answering_node_never_reads_as_not_spent() {
     let fx = Fixture::eth(&[A, B, C], listed(&[A, B, C]));
@@ -1270,6 +1416,153 @@ fn refund_gate_before_the_lock_time_asks_no_node() {
     let gate = block_on(fx.coin.can_refund_htlc(locktime).compat());
     assert!(matches!(gate, Ok(CanRefundHtlc::HaveToWait(wait)) if (1000..=1002).contains(&wait)));
     assert!(fx.world.seen.lock().unwrap().is_empty());
+}
+
+// ---- T83: a refund sent on one host's answer ----
+
+/// `read` in a relaxing scope, with the number of reads that took a single answer.
+fn relaxed<T>(read: impl std::future::Future<Output = T>) -> (T, usize) {
+    let scope = crate::one_host_refund::OneHostScope::relaxing();
+    let outcome = block_on(crate::one_host_refund::within(scope.clone(), read));
+    (outcome, scope.single_answers())
+}
+
+impl Fixture {
+    async fn own_search(&self) -> Result<Option<FoundSwapTxSpend>, String> {
+        let payment = rlp::encode(&self.payment);
+        self.coin
+            .search_for_own_swap_tx_spend(&payment, self.coin.swap_contract_address, 80)
+            .await
+    }
+
+    async fn other_search(&self) -> Result<Option<FoundSwapTxSpend>, String> {
+        let payment = rlp::encode(&self.payment);
+        self.coin
+            .search_for_swap_tx_spend(&payment, self.coin.swap_contract_address, 80)
+            .await
+    }
+}
+
+#[test]
+fn t83_one_answering_node_opens_the_gate_and_reads_the_own_payment_only_in_a_relaxing_scope() {
+    let fx = Fixture::eth(&[A, B], listed(&[A, B]));
+    let locktime = now_ms() / 1000 - 7200;
+    fx.set(A, |node| node.timestamp = locktime + 100);
+    fx.set(B, |node| node.down = true);
+    assert!(matches!(fx.refund_gate(locktime), Err(e) if is_undetermined(&e)));
+    let (gate, singles) = relaxed(fx.coin.can_refund_htlc(locktime).compat());
+    assert!(matches!(gate, Ok(CanRefundHtlc::CanRefundNow)));
+    assert_eq!(singles, 1);
+
+    assert!(fx.search().is_err());
+    let (found, singles) = relaxed(fx.own_search());
+    assert_eq!(found, Ok(None));
+    assert_eq!(singles, 1);
+    let (state, singles) = relaxed(fx.coin.own_payment_state(fx.coin.swap_contract_address, &fx.id));
+    assert_eq!(state, Ok(crate::eth::eth_swap_evidence::OwnPaymentState::Present));
+    assert_eq!(singles, 1);
+    fx.assert_failover_unused();
+}
+
+#[test]
+fn t83_an_evm_coin_whose_list_is_too_short_asks_its_one_host() {
+    let fx = Fixture::eth(&[A, A2], listed(&[A, A2]));
+    let locktime = now_ms() / 1000 - 7200;
+    fx.set(A, |node| node.timestamp = locktime + 100);
+    assert!(matches!(fx.refund_gate(locktime), Err(e) if is_undetermined(&e)));
+    fx.forget_requests();
+    let (gate, singles) = relaxed(fx.coin.can_refund_htlc(locktime).compat());
+    assert!(matches!(gate, Ok(CanRefundHtlc::CanRefundNow)));
+    assert_eq!(singles, 1);
+    assert!(!fx.asked(A).is_empty(), "the one host was not asked");
+
+    let (found, singles) = relaxed(fx.own_search());
+    assert_eq!(found, Ok(None));
+    assert_eq!(singles, 1);
+    fx.assert_failover_unused();
+}
+
+#[test]
+fn t83_a_single_answer_away_from_the_refund_is_not_taken() {
+    let fx = Fixture::eth(&[A, B], listed(&[A, B]));
+    let locktime = now_ms() / 1000 - 7200;
+    fx.set(B, |node| node.down = true);
+    // The one answering node shows a chain time before the lock.
+    fx.set(A, |node| node.timestamp = locktime - 100);
+    let (gate, singles) = relaxed(fx.coin.can_refund_htlc(locktime).compat());
+    assert!(matches!(gate, Err(e) if is_undetermined(&e)));
+    assert_eq!(singles, 0);
+
+    // The counterparty's side of the same payment: a "not spent" of one node is not taken.
+    let (found, singles) = relaxed(fx.other_search());
+    assert!(matches!(found, Err(e) if is_undetermined(&e)));
+    assert_eq!(singles, 0);
+
+    // A refund or a claim on the one answering node is not taken.
+    let refund = fx.refund(95);
+    fx.spent_on(A, REFUNDED, &refund);
+    let (found, singles) = relaxed(fx.own_search());
+    assert!(matches!(found, Err(e) if is_undetermined(&e)));
+    assert_eq!(singles, 0);
+    let claim = fx.claim(&OTHER_SECRET, 95);
+    fx.spent_on(A, SPENT, &claim);
+    let (found, singles) = relaxed(fx.own_search());
+    assert!(matches!(found, Err(e) if is_undetermined(&e)));
+    assert_eq!(singles, 0);
+}
+
+#[test]
+fn t83_two_nodes_that_differ_are_not_relaxed() {
+    let fx = Fixture::eth(&[A, B], listed(&[A, B]));
+    let refund = fx.refund(95);
+    fx.spent_on(B, REFUNDED, &refund);
+    let (found, singles) = relaxed(fx.own_search());
+    assert!(matches!(found, Err(e) if is_undetermined(&e) && e.contains("disagree")));
+    assert_eq!(singles, 0);
+    // A trusted node that is silent is not replaced by the other node.
+    let fx = Fixture::eth(&[A, B], trusting("b.example:8545", &[A, B]));
+    fx.set(B, |node| node.down = true);
+    let (found, singles) = relaxed(fx.own_search());
+    assert!(matches!(found, Err(e) if is_undetermined(&e)));
+    assert_eq!(singles, 0);
+}
+
+/// A node whose contract state shows the own payment refunded or claimed, and whose log read then fails, answered
+/// against the refund: the "not spent" of the other node is not taken in a relaxing scope. A node that is silent
+/// from the start leaves that "not spent" as the one answer. Here the node's stored payment hash is not the one of the
+/// own payment, so a refund is not answered without its log and the node's read stays an error; the answer of a refund
+/// without a log is tested with the other reads of that answer
+/// (`t83_a_refund_without_a_log_beside_a_single_not_spent_is_undetermined`).
+#[test]
+fn t83_a_node_that_shows_the_payment_spent_and_fails_its_log_read_is_not_silent() {
+    for state in [REFUNDED, SPENT] {
+        let fx = Fixture::eth(&[A, B], listed(&[A, B]));
+        let spend = if state == REFUNDED {
+            fx.refund(95)
+        } else {
+            fx.claim(&OTHER_SECRET, 95)
+        };
+        fx.spent_on(A, state, &spend);
+        fx.refuse_logs(A);
+        let (found, singles) = relaxed(fx.own_search());
+        assert!(
+            matches!(&found, Err(e) if is_undetermined(e) && e.contains("disagree")),
+            "state {state}: {found:?}"
+        );
+        assert_eq!(singles, 0, "state {state}");
+        // Outside the scope the read ends as before: too few answers.
+        let found = block_on(fx.own_search());
+        assert!(
+            matches!(&found, Err(e) if is_undetermined(e) && e.contains("fewer than two")),
+            "state {state}: {found:?}"
+        );
+    }
+
+    let fx = Fixture::eth(&[A, B], listed(&[A, B]));
+    fx.set(A, |node| node.down = true);
+    let (found, singles) = relaxed(fx.own_search());
+    assert_eq!(found, Ok(None));
+    assert_eq!(singles, 1);
 }
 
 // ---- The error form the swap engine recognizes ----

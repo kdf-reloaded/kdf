@@ -31,9 +31,10 @@ use self::discovery::{find_consumer, Caps, Kind, DEFAULT_CAPS};
 use self::evidence::{agreed_chain_time, agreed_claim_read, agreed_payment, agreed_receipt, agreed_receipt_facts,
                      agreed_state, record_of, AgreedReceipt, Receipt};
 use super::send::TronSendError;
-use super::trigger::tron_api;
+use super::trigger::{send_trigger_with, tron_api};
 use super::{call_of, encode_call, encode_payments_query, require_32_byte_hash, tron_payment_hash, tron_swap_id,
             PaymentState, TronSwapCall, TronSwapError, TronSwapEvent, TronSwapTx};
+use crate::broadcast_watch::{hand_over_built, hand_over_outcome, outcome_of};
 use crate::eth::tron::api::{TronApiClient, TronApiError};
 use crate::eth::tron::balance::{trx_balance_sun, TronBalanceError};
 use crate::eth::tron::fee::TRC20_FEE_LIMIT_MAX_SUN;
@@ -563,18 +564,22 @@ pub const PUBLIC_SECRET_CLAIM_FALLBACK_FEE_LIMIT_SUN: u64 = TRC20_FEE_LIMIT_MAX_
 /// the stored lock time.
 pub const REVEALING_CLAIM_LOCK_MARGIN_SECS: u64 = 300;
 
-/// How the `fee_limit` of a sent call is settled.
+/// How the `fee_limit` of a sent call is settled, and whether a recovery attempt is handed the call's transaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SendMode {
-    /// The `fee_limit` of the swap policy; any failure of it is the error.
-    Strict,
-    /// As [`SendMode::Strict`], and the coin's TRX balance must cover the `fee_limit` before the broadcast.
+    /// The refund of our own payment: the `fee_limit` of the swap policy, and any failure of it is the error. The
+    /// signed transaction and the outcome of its broadcast are handed to a recovery attempt of the swap
+    /// ([`crate::broadcast_watch`], CRD ch.51 R114).
+    Refund,
+    /// The `fee_limit` of the swap policy; any failure of it is the error, and the coin's TRX balance must cover the
+    /// `fee_limit` before the broadcast.
     StrictWithBalance,
     /// The `fee_limit` of the swap policy, or [`PUBLIC_SECRET_CLAIM_FALLBACK_FEE_LIMIT_SUN`] when that fails.
     PublicSecret,
 }
 
-/// Sends the call through S2's `send_trigger` under the shared `fee_limit` policy.
+/// Sends the call through S2's `send_trigger` under the shared `fee_limit` policy; a refund goes through
+/// [`send_handed_over`].
 async fn send_swap_call(
     coin: &EthCoin,
     contract: &TronAddress,
@@ -600,7 +605,33 @@ async fn send_swap_call(
             return Err(mismatch("TRX balance"));
         }
     }
+    if mode == SendMode::Refund {
+        return send_handed_over(coin, contract, data, call_value, fee_limit_sun).await;
+    }
     super::send_trigger(coin, contract, data, call_value, fee_limit_sun).await
+}
+
+/// `send_trigger` that hands a recovery attempt of a legacy swap the signed transaction before a node is asked to
+/// broadcast it, and then the outcome of the broadcast (CRD ch.51 R114, R115), so that the attempt keeps the
+/// transaction also when its total bound ends the wait for the receipt. Every broadcast that no node accepted is an
+/// unknown outcome, never a refusal: a TRON node's answer is none of those R114 item 2 counts as one. A call that
+/// fails before it is signed hands over nothing. Outside an attempt nothing is handed over and nothing is waited for.
+async fn send_handed_over(
+    coin: &EthCoin,
+    contract: &TronAddress,
+    data: Vec<u8>,
+    call_value: i64,
+    fee_limit_sun: u64,
+) -> Result<TronSwapTx, TronSwapError> {
+    let sent = send_trigger_with(coin, contract, data, call_value, fee_limit_sun, |tx| {
+        let tx = tx.clone();
+        hand_over_built(move || tx.into())
+    })
+    .await;
+    if matches!(sent, Ok(_) | Err(TronSwapError::Broadcast { .. })) {
+        hand_over_outcome(|| outcome_of(&sent, false));
+    }
+    sent
 }
 
 /// Sends `call` to `contract` and waits for its agreed receipt at the coin's depth (CRD ch.51 R100, ch.21 R21.B5).
@@ -723,7 +754,8 @@ pub(super) async fn spend_payment_with(
 }
 
 /// Refunds our own payment `payment_tx` (A4), after the agreed solidified state says it is still `PaymentSent`. The
-/// time gate of [`tron_can_refund_htlc`] is the caller's.
+/// time gate of [`tron_can_refund_htlc`] is the caller's. Inside a recovery attempt the signed transaction is handed
+/// over before its broadcast, and then the outcome of the broadcast (CRD ch.51 R114).
 pub async fn refund_payment(
     coin: &EthCoin,
     payment_tx: &[u8],
@@ -760,6 +792,7 @@ pub(super) async fn refund_payment_with(
         &my_address(coin),
         &selected,
         &facts.id,
+        true,
     )
     .await
     .map_err(|error| {
@@ -778,7 +811,7 @@ pub(super) async fn refund_payment_with(
         token: facts.token,
         receiver: facts.receiver,
     };
-    send_and_confirm(coin, &selected, &call, SendMode::Strict, waits).await
+    send_and_confirm(coin, &selected, &call, SendMode::Refund, waits).await
 }
 
 /// The fixed text a refund's error carries when the agreed payment state before it was undetermined, so nothing was
@@ -919,12 +952,16 @@ async fn ordinary_state(
 ///
 /// Undetermined evidence, a source that is down or capped, and a state that says spent with the consuming
 /// transaction not (yet) found are errors, never "not spent".
+///
+/// For the node's own payment (`own_payment`) "still locked" leads toward the send of its refund (see
+/// [`crate::swap_evidence::agree_toward_send`]).
 pub async fn search_for_spend(
     coin: &EthCoin,
     payment_tx: &[u8],
     swap_contract: &Option<BytesJson>,
+    own_payment: bool,
 ) -> Result<Option<FoundSwapTxSpend>, TronSwapError> {
-    search_for_spend_with(coin, payment_tx, swap_contract, DEFAULT_CAPS).await
+    search_for_spend_with(coin, payment_tx, swap_contract, DEFAULT_CAPS, own_payment).await
 }
 
 pub(super) async fn search_for_spend_with(
@@ -932,12 +969,14 @@ pub(super) async fn search_for_spend_with(
     payment_tx: &[u8],
     swap_contract: &Option<BytesJson>,
     caps: Caps,
+    own_payment: bool,
 ) -> Result<Option<FoundSwapTxSpend>, TronSwapError> {
     let api = tron_api(coin)?;
     let selected = selected_contract(swap_contract)?;
     let context = payment_context(&api, payment_tx, &selected).await?;
     let id = context.facts.id;
-    let kind = match agreed_state(&api, &coin.swap_evidence_policy(), &my_address(coin), &selected, &id).await? {
+    let policy = coin.swap_evidence_policy();
+    let kind = match agreed_state(&api, &policy, &my_address(coin), &selected, &id, own_payment).await? {
         PaymentState::PaymentSent => return Ok(None),
         PaymentState::Uninitialized => return Err(mismatch("payment state")),
         PaymentState::ReceiverSpent => Kind::Spend,

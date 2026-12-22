@@ -7,8 +7,9 @@
 
 use super::{RecoveredSwap, RecoveredSwapAction, RecoveryStage, RecoveryStages};
 use coins::broadcast_watch::{watch_broadcasts, BroadcastOutcome, BroadcastWatcher};
+use coins::one_host_refund::{within, OneHostScope};
 use coins::TransactionEnum;
-use common::log::{error, info};
+use common::log::{error, id_for_log, info, warn};
 use common::now_ms;
 use futures::future::BoxFuture;
 use mm2_core::mm_ctx::MmArc;
@@ -37,7 +38,7 @@ pub(super) const MAX_CLAIM_VARIANT_ENTRIES: usize = 40;
 pub(super) enum RecoveryBroadcast {
     /// The attempt built and sent nothing.
     None,
-    /// A covered send path handed over its transaction and the attempt has not ended (R115 item 1).
+    /// A send path handed over its transaction and the attempt has not ended (R115 item 1).
     Sending,
     /// The send returned its transaction: a node accepted the broadcast.
     Accepted,
@@ -110,11 +111,18 @@ pub(super) struct RecoveryEntry {
     /// every other entry and in an entry written by an older build.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) confirmed_at: Option<u64>,
+    /// Whether a read of the attempt took the answer of a single host toward the send of the refund of the own
+    /// payment, because fewer than two hosts answered (CRD ch.51 §51.6G, status note of 2026-12-19). Stored only when
+    /// `true`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(super) sent_on_one_host: bool,
 }
+
+fn is_false(value: &bool) -> bool { !*value }
 
 impl RecoveryEntry {
     /// The entry of an attempt that ran from `started_at` to `ended_at` (milliseconds since the epoch), with the
-    /// tracker it ran with and the answer of the call (R101). What a covered send path handed over decides between
+    /// tracker it ran with and the answer of the call (R101). What a send path handed over decides between
     /// `refused` and `unknown`, and gives the transaction when the error kept none (R115 item 3).
     pub(super) fn of_attempt(
         started_at: u64,
@@ -137,6 +145,7 @@ impl RecoveryEntry {
             repeats: 1,
             origin: RecoveryOrigin::Recovery,
             confirmed_at: None,
+            sent_on_one_host: false,
         };
         match answer {
             Ok(recovered) => {
@@ -169,7 +178,7 @@ impl RecoveryEntry {
         entry
     }
 
-    /// The entry written when a covered send path hands over `tx` (R115 item 1): `sending`, with the stage and the
+    /// The entry written when a send path hands over `tx` (R115 item 1): `sending`, with the stage and the
     /// send of `stages`, the transactions it replaced, and the time of the write as `ended_at`.
     fn sending(started_at: u64, stages: &RecoveryStages, tx: &TransactionEnum, refused_before: Vec<RefusedTx>) -> Self {
         let send = stages.send_attempt();
@@ -187,6 +196,7 @@ impl RecoveryEntry {
             repeats: 1,
             origin: RecoveryOrigin::Recovery,
             confirmed_at: None,
+            sent_on_one_host: false,
         }
     }
 
@@ -261,6 +271,12 @@ fn note_logged(_line: &str) {
 pub(super) fn log_info(line: String) {
     note_logged(&line);
     info!("{}", line);
+}
+
+/// Logs `line` at `warn` (and keeps it for the tests).
+pub(super) fn log_warn(line: String) {
+    note_logged(&line);
+    warn!("{}", line);
 }
 
 /// Logs `line` at `error` (and keeps it for the tests).
@@ -346,13 +362,15 @@ pub(super) async fn record_attempt(ctx: &MmArc, uuid: &Uuid, entry: RecoveryEntr
     write_entry(ctx, uuid, entry, None).await
 }
 
-/// The side of an attempt that the covered send paths hand over to (R114, R115). Each built transaction is written
+/// The side of an attempt that the send paths hand over to (R114, R115). Each built transaction is written
 /// as the attempt's `sending` entry before its broadcast; the entry of the end of the attempt takes its place.
 struct AttemptWatcher {
     ctx: MmArc,
     uuid: Uuid,
     started_at: u64,
     stages: Arc<RecoveryStages>,
+    /// The scope of the attempt's reads, which counts the reads that took a single host's answer.
+    one_host: Arc<OneHostScope>,
     /// The entry this attempt last wrote, for the next write to take its place.
     written: Mutex<Option<RecoveryEntry>>,
 }
@@ -360,7 +378,8 @@ struct AttemptWatcher {
 impl BroadcastWatcher for AttemptWatcher {
     fn built(&self, tx: TransactionEnum) -> BoxFuture<'static, ()> {
         let refused_before = self.stages.hand_over_built(tx.clone());
-        let entry = RecoveryEntry::sending(self.started_at, &self.stages, &tx, refused_before);
+        let mut entry = RecoveryEntry::sending(self.started_at, &self.stages, &tx, refused_before);
+        entry.sent_on_one_host = sent_on_one_host(&entry, &self.one_host);
         let replaces = self.written.lock().replace(entry.clone());
         let (ctx, uuid) = (self.ctx.clone(), self.uuid);
         Box::pin(async move { write_entry(&ctx, &uuid, entry, replaces).await })
@@ -369,10 +388,20 @@ impl BroadcastWatcher for AttemptWatcher {
     fn outcome(&self, outcome: BroadcastOutcome) { self.stages.hand_over_outcome(outcome); }
 }
 
+/// Whether `entry` of an attempt whose reads ran in `scope` carries `sent_on_one_host`: only a refund of the own
+/// payment does, sent or not, once a read of the attempt took a single host's answer. A claim, and an attempt that
+/// tried no send, never do.
+fn sent_on_one_host(entry: &RecoveryEntry, scope: &OneHostScope) -> bool {
+    scope.single_answers() > 0 && entry.action == Some(RecoveredSwapAction::RefundedMyPayment)
+}
+
 /// Runs one attempt of `recover_funds_of_swap` for `uuid` with the tracker `stages` and writes its entry before the
-/// answer is given (R101). An attempt of a legacy swap is run with its watcher scoped, so that a covered send path
-/// writes the entry before its broadcast (R115). The answer is the one `work` gives, whether or not an entry could
-/// be written.
+/// answer is given (R101). An attempt of a legacy swap is run with its watcher scoped, so that a send path that
+/// hands over writes the entry before its broadcast (R115), and inside a relaxing scope of
+/// [`coins::one_host_refund`]: a read of the refund of the own payment may take a single host's answer (CRD ch.51
+/// §51.6G, status note of 2026-12-19). The entry of a refund attempt that took one carries `sent_on_one_host`
+/// ([`sent_on_one_host`]), and one warning is logged for every attempt that took one. The answer is the one `work`
+/// gives, whether or not an entry could be written.
 pub(super) async fn recorded_attempt<F, Fut>(
     ctx: &MmArc,
     uuid: Uuid,
@@ -385,23 +414,48 @@ where
 {
     let started_at = now_ms();
     let stages = Arc::new(stages);
+    let one_host = OneHostScope::relaxing();
     let watcher = Arc::new(AttemptWatcher {
         ctx: ctx.clone(),
         uuid,
         started_at,
         stages: stages.clone(),
+        one_host: one_host.clone(),
         written: Mutex::new(None),
     });
     let answer = if stages.watches_broadcasts() {
-        watch_broadcasts(watcher.clone(), work(stages.clone())).await
+        watch_broadcasts(watcher.clone(), within(one_host.clone(), work(stages.clone()))).await
     } else {
         work(stages.clone()).await
     };
-    let entry = RecoveryEntry::of_attempt(started_at, now_ms(), &stages, &answer);
+    let mut entry = RecoveryEntry::of_attempt(started_at, now_ms(), &stages, &answer);
+    entry.sent_on_one_host = sent_on_one_host(&entry, &one_host);
+    if one_host.single_answers() > 0 {
+        warn_one_host(&uuid, entry.coin.as_deref());
+    }
     let replaces = watcher.written.lock().take();
+    let followed = entry.sent_on_one_host;
     write_entry(ctx, &uuid, entry, replaces).await;
+    if followed {
+        super::one_host_followup::note_new_entry(ctx, uuid);
+    }
     answer
 }
+
+/// The text of the warning of an attempt whose reads took a single host's answer: it names the swap, the coin when
+/// the attempt knows it, and how many hosts answered, and no host.
+pub(super) fn one_host_warning(uuid: &Uuid, coin: Option<&str>) -> String {
+    let coin = coin.map(|coin| format!(" on {coin}")).unwrap_or_default();
+    format!(
+        "Swap {}: a read of the refund{} took the answer of one host, the only one that answered where two are \
+         needed; the refund counts as done only once agreed reads confirm it",
+        id_for_log(uuid),
+        coin
+    )
+}
+
+/// Logs the warning of [`one_host_warning`] (and keeps it for the tests).
+pub(super) fn warn_one_host(uuid: &Uuid, coin: Option<&str>) { log_warn(one_host_warning(uuid, coin)) }
 
 /// The entry of a claim or a refund that the swap's own run could not send (R118), when the error kept the built
 /// transaction: written with `origin` `swap` and `broadcast` `unknown`. Without a kept transaction nothing is written.
@@ -417,6 +471,39 @@ pub(super) async fn record_run_send_failure(
         return;
     };
     write_entry(ctx, uuid, entry_of_run(action, coin, &tx, event_text), None).await
+}
+
+/// [`record_run_send_failure`] for a refund of the own payment; its entry carries `sent_on_one_host` when a read of
+/// the attempt took a single host's answer (`sent_on_one_host`).
+pub(super) async fn record_run_refund_failure(
+    ctx: &MmArc,
+    uuid: &Uuid,
+    coin: &str,
+    kept_tx: Option<TransactionEnum>,
+    event_text: &str,
+    sent_on_one_host: bool,
+) {
+    let Some(tx) = kept_tx else {
+        return;
+    };
+    let mut entry = entry_of_run(RecoveredSwapAction::RefundedMyPayment, coin, &tx, event_text);
+    entry.sent_on_one_host = sent_on_one_host;
+    write_entry(ctx, uuid, entry, None).await;
+    if sent_on_one_host {
+        super::one_host_followup::note_new_entry(ctx, *uuid);
+    }
+}
+
+/// The entry of a refund `tx` of the own payment that the swap's own run sent on one host's answer and a server
+/// accepted (CRD ch.51 §51.6G, status note of 2026-12-19, item 8): origin `swap`, `broadcast` `accepted`, with
+/// `sent_on_one_host`. The follow-up of such refunds learns of it at once.
+pub(super) async fn record_run_refund_on_one_host(ctx: &MmArc, uuid: &Uuid, coin: &str, tx: &TransactionEnum) {
+    let mut entry = entry_of_run(RecoveredSwapAction::RefundedMyPayment, coin, tx, "");
+    entry.broadcast = RecoveryBroadcast::Accepted;
+    entry.error = None;
+    entry.sent_on_one_host = true;
+    write_entry(ctx, uuid, entry, None).await;
+    super::one_host_followup::note_new_entry(ctx, *uuid);
 }
 
 /// The entry of a claim or a refund `tx` that the swap's own run could not send.
@@ -440,6 +527,7 @@ fn entry_of_run(action: RecoveredSwapAction, coin: &str, tx: &TransactionEnum, t
         repeats: 1,
         origin: RecoveryOrigin::Swap,
         confirmed_at: None,
+        sent_on_one_host: false,
     }
 }
 
@@ -482,6 +570,7 @@ pub(super) async fn record_claim_variant(ctx: &MmArc, uuid: &Uuid, coin: &str, t
         repeats: 1,
         origin: RecoveryOrigin::Swap,
         confirmed_at: None,
+        sent_on_one_host: false,
     };
     change_record(ctx, uuid, |attempts| add_claim_variant_entry(attempts, coin, entry)).await
 }
@@ -628,6 +717,42 @@ fn confirm_claim_entry(
     claim: &super::TransactionIdentifier,
     now: u64,
 ) -> RecoveryEntry {
+    confirm_entry(attempts, RecoveredSwapAction::SpentOtherPayment, coin, claim, now)
+}
+
+/// Notes in the record of `uuid` that the refund `refund` of the own payment on `coin` is confirmed, at `now`
+/// (milliseconds since the epoch), as [`record_confirmed_claim`] notes a claim: the refund counterpart of it, for a
+/// refund that was sent on one host's answer and is then confirmed under the normal rule (CRD ch.51 §51.6G, status
+/// note of 2026-12-19, item 9). A second write of the same refund changes nothing.
+pub(super) async fn record_confirmed_refund(
+    ctx: &MmArc,
+    uuid: &Uuid,
+    coin: &str,
+    refund: &super::TransactionIdentifier,
+    now: u64,
+) {
+    change_record(ctx, uuid, |attempts| confirm_refund_entry(attempts, coin, refund, now)).await
+}
+
+/// The change of [`record_confirmed_refund`], and the entry as the record holds it afterwards.
+fn confirm_refund_entry(
+    attempts: &mut Vec<RecoveryEntry>,
+    coin: &str,
+    refund: &super::TransactionIdentifier,
+    now: u64,
+) -> RecoveryEntry {
+    confirm_entry(attempts, RecoveredSwapAction::RefundedMyPayment, coin, refund, now)
+}
+
+/// The change of a confirmed claim or refund `tx` of `action` on `coin`: the entry that holds the transaction becomes
+/// `found` with `confirmed_at`, or one of origin `swap` is added.
+fn confirm_entry(
+    attempts: &mut Vec<RecoveryEntry>,
+    action: RecoveredSwapAction,
+    coin: &str,
+    claim: &super::TransactionIdentifier,
+    now: u64,
+) -> RecoveryEntry {
     let held = attempts
         .iter_mut()
         .rev()
@@ -641,12 +766,16 @@ fn confirm_claim_entry(
         entry.confirmed_at.get_or_insert(now);
         return entry.clone();
     }
+    let stage = match action {
+        RecoveredSwapAction::SpentOtherPayment => RecoveryStage::SpendOtherPayment,
+        RecoveredSwapAction::RefundedMyPayment => RecoveryStage::RefundMyPayment,
+    };
     let entry = RecoveryEntry {
         started_at: now,
         ended_at: now,
-        stage: Some(RecoveryStage::SpendOtherPayment),
+        stage: Some(stage),
         broadcast: RecoveryBroadcast::Found,
-        action: Some(RecoveredSwapAction::SpentOtherPayment),
+        action: Some(action),
         coin: Some(coin.to_owned()),
         tx_hash: Some(claim.tx_hash.clone()),
         tx_hex: Some(claim.tx_hex.clone()),
@@ -655,6 +784,7 @@ fn confirm_claim_entry(
         repeats: 1,
         origin: RecoveryOrigin::Swap,
         confirmed_at: Some(now),
+        sent_on_one_host: false,
     };
     add_entry(attempts, entry)
 }
@@ -677,11 +807,12 @@ pub struct RecoveredLater {
 /// The member `recovered_later` from the entries `attempts` of a swap that is finished and failed. With
 /// `without_claims` (a taker whose maker refunded its payment) no claim entry is taken. Of the other entries with an
 /// action, a coin and a transaction, the newest one with `confirmed_at` is taken, otherwise the newest `accepted` or
-/// `found` one; `None` when there is none.
+/// `found` one; `None` when there is none. An entry with `sent_on_one_host` is taken only once it has `confirmed_at`.
 pub(super) fn recovered_later_of(attempts: &[RecoveryEntry], without_claims: bool) -> Option<RecoveredLater> {
     let shown: Vec<&RecoveryEntry> = attempts
         .iter()
         .filter(|entry| !(without_claims && entry.action == Some(RecoveredSwapAction::SpentOtherPayment)))
+        .filter(|entry| !(entry.sent_on_one_host && entry.confirmed_at.is_none()))
         .filter(|entry| entry.action.is_some() && entry.coin.is_some() && entry.tx_hash.is_some())
         .collect();
     let entry = shown
@@ -764,6 +895,18 @@ pub(super) fn recorded_transactions(attempts: &[RecoveryEntry]) -> Vec<RecordedT
             },
         )
         .collect()
+}
+
+/// The refunds of `attempts` that were sent on one host's answer and are not confirmed yet, newest first: entries of
+/// a refund of the own payment with `sent_on_one_host`, a coin and a transaction, and without `confirmed_at`.
+pub(super) fn unconfirmed_one_host_refunds(attempts: &[RecoveryEntry]) -> Vec<RecordedTx> {
+    let pending: Vec<RecoveryEntry> = attempts
+        .iter()
+        .filter(|entry| entry.sent_on_one_host && entry.confirmed_at.is_none())
+        .filter(|entry| entry.action == Some(RecoveredSwapAction::RefundedMyPayment))
+        .cloned()
+        .collect();
+    recorded_transactions(&pending)
 }
 
 /// The entries of the record of `uuid`, oldest first; an empty list when there is no record.
@@ -945,6 +1088,7 @@ mod tests {
             repeats: 1,
             origin: RecoveryOrigin::Recovery,
             confirmed_at: None,
+            sent_on_one_host: false,
         }
     }
 
@@ -963,6 +1107,7 @@ mod tests {
             repeats: 1,
             origin: RecoveryOrigin::Recovery,
             confirmed_at: None,
+            sent_on_one_host: false,
         }
     }
 
@@ -1062,6 +1207,7 @@ mod tests {
             repeats: 1,
             origin: RecoveryOrigin::Recovery,
             confirmed_at: None,
+            sent_on_one_host: false,
         });
 
         stages.send_failed(RecoveredSwapAction::RefundedMyPayment, "RIN", None);
@@ -1353,6 +1499,199 @@ mod tests {
         assert!(entries.iter().any(|e| e.origin == RecoveryOrigin::Swap
             && e.error.as_deref() == Some("the claim failed")
             && e.coin.as_deref() == Some("KMD")));
+        std::fs::remove_dir_all(&dbdir).ok();
+    }
+
+    fn one_host_refund(at: u64, byte: u8) -> RecoveryEntry {
+        let mut entry = refund(at, byte);
+        entry.sent_on_one_host = true;
+        entry
+    }
+
+    /// The identifier of the refund of [`one_host_refund`] with `byte`.
+    fn refund_tx(byte: u8) -> super::super::TransactionIdentifier { claim(byte) }
+
+    /// T83, the run and the task: `recovered_later` does not take a refund sent on one host's answer before its
+    /// confirmation, and takes it once the confirmation is written. An older entry is shown meanwhile.
+    #[test]
+    fn t83_a_one_host_refund_is_shown_only_once_confirmed() {
+        let mut attempts = vec![one_host_refund(10, 4)];
+        assert_eq!(recovered_later_of(&attempts, false), None);
+        let older = claim_entry(5, 1, RecoveryBroadcast::Accepted, RecoveryOrigin::Recovery);
+        attempts.insert(0, older);
+        let shown = recovered_later_of(&attempts, false).unwrap();
+        assert_eq!(shown.action, RecoveredSwapAction::SpentOtherPayment);
+
+        confirm_refund_entry(&mut attempts, "RIN", &refund_tx(4), 700);
+        let shown = recovered_later_of(&attempts, false).unwrap();
+        assert_eq!(
+            (shown.action, shown.tx_hash, shown.confirmed_at),
+            (
+                RecoveredSwapAction::RefundedMyPayment,
+                BytesJson::from(vec![4; 32]),
+                Some(700)
+            )
+        );
+    }
+
+    /// T83, the task: the confirmation of a refund makes its entry `found` with `confirmed_at` and keeps the member;
+    /// a second write of the same refund changes nothing, and a refund no entry holds is added as one of the run.
+    #[test]
+    fn t83_a_confirmed_refund_changes_its_entry_once() {
+        let mut attempts = vec![one_host_refund(10, 4)];
+        let first = confirm_refund_entry(&mut attempts, "RIN", &refund_tx(4), 700);
+        assert_eq!(
+            (
+                first.broadcast,
+                first.confirmed_at,
+                first.ended_at,
+                first.sent_on_one_host
+            ),
+            (RecoveryBroadcast::Found, Some(700), 10, true)
+        );
+        let held = attempts.clone();
+        confirm_refund_entry(&mut attempts, "RIN", &refund_tx(4), 900);
+        assert_eq!(attempts, held);
+
+        confirm_refund_entry(&mut attempts, "RIN", &refund_tx(6), 950);
+        let added = &attempts[1];
+        assert_eq!(
+            (added.action, added.stage, added.origin, added.confirmed_at),
+            (
+                Some(RecoveredSwapAction::RefundedMyPayment),
+                Some(RecoveryStage::RefundMyPayment),
+                RecoveryOrigin::Swap,
+                Some(950)
+            )
+        );
+    }
+
+    /// T83: the member is stored only when it is `true`, and an entry without it loads as `false`.
+    #[test]
+    fn t83_the_member_is_stored_only_when_true() {
+        let stored = serde_json::to_value(refund(1, 2)).unwrap();
+        assert!(stored.get("sent_on_one_host").is_none());
+        let read: RecoveryEntry = serde_json::from_value(stored).unwrap();
+        assert!(!read.sent_on_one_host);
+        assert_eq!(
+            serde_json::to_value(one_host_refund(1, 2)).unwrap()["sent_on_one_host"],
+            true
+        );
+    }
+
+    /// T83, the task: the entries it follows are the refunds with the member and without `confirmed_at`.
+    #[test]
+    fn t83_the_task_follows_unconfirmed_one_host_refunds_only() {
+        let mut confirmed = one_host_refund(3, 3);
+        confirmed.confirmed_at = Some(4);
+        let mut one_host_claim = claim_entry(5, 5, RecoveryBroadcast::Accepted, RecoveryOrigin::Recovery);
+        one_host_claim.sent_on_one_host = true;
+        let attempts = vec![refund(1, 1), one_host_refund(2, 2), confirmed, one_host_claim];
+        let pending = unconfirmed_one_host_refunds(&attempts);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].tx_hash, BytesJson::from(vec![2; 32]));
+    }
+
+    /// A refund that the swap's own run sent on one host's answer, with the outcome `broadcast`.
+    fn one_host_refund_of_run(at: u64, byte: u8, broadcast: RecoveryBroadcast) -> RecoveryEntry {
+        let mut entry = one_host_refund(at, byte);
+        entry.origin = RecoveryOrigin::Swap;
+        entry.broadcast = broadcast;
+        entry
+    }
+
+    fn variant(at: u64, byte: u8) -> RecoveryEntry {
+        claim_entry(at, byte, RecoveryBroadcast::Accepted, RecoveryOrigin::Swap)
+    }
+
+    /// T83 with T86: the limit of the variants of a claim and the limit of the failed claims of the run neither count
+    /// nor drop a refund sent on one host's answer, although the refunds are the oldest entries, are of origin `swap`
+    /// and have the `broadcast` that each limit looks at. The follow-up still finds both refunds.
+    #[test]
+    fn t83_the_limits_of_claim_entries_neither_count_nor_drop_a_one_host_refund() {
+        let refunds = [
+            one_host_refund_of_run(1, 200, RecoveryBroadcast::Accepted),
+            one_host_refund_of_run(2, 201, RecoveryBroadcast::Unknown),
+        ];
+        let mut attempts = refunds.to_vec();
+        for n in 1..=MAX_CLAIM_VARIANT_ENTRIES as u8 + 3 {
+            add_claim_variant_entry(&mut attempts, "RIN", variant(10 + u64::from(n), n));
+        }
+        for n in 100..100 + MAX_TAKER_CLAIM_ENTRIES as u8 + 3 {
+            let failed = claim_entry(u64::from(n), n, RecoveryBroadcast::Unknown, RecoveryOrigin::Swap);
+            add_taker_claim_entry(&mut attempts, "RIN", failed);
+        }
+
+        assert!(
+            attempts[..2] == refunds,
+            "a refund sent on one host's answer was dropped"
+        );
+        let claims = |broadcast| {
+            attempts
+                .iter()
+                .filter(|entry| entry.action == Some(RecoveredSwapAction::SpentOtherPayment))
+                .filter(|entry| entry.broadcast == broadcast)
+                .count()
+        };
+        assert_eq!(claims(RecoveryBroadcast::Accepted), MAX_CLAIM_VARIANT_ENTRIES);
+        assert_eq!(claims(RecoveryBroadcast::Unknown), MAX_TAKER_CLAIM_ENTRIES);
+        assert_eq!(unconfirmed_one_host_refunds(&attempts).len(), 2);
+    }
+
+    /// T83 with T86: beside older and newer variants of a claim, `recovered_later` does not take an unconfirmed
+    /// refund sent on one host's answer, and takes nothing when claims are left out; it takes the refund once its
+    /// confirmation is written.
+    #[test]
+    fn t83_an_unconfirmed_one_host_refund_beside_claim_variants_is_not_shown() {
+        let refund = || one_host_refund_of_run(10, 200, RecoveryBroadcast::Accepted);
+        for (attempts, shown) in [
+            (vec![variant(5, 1), refund()], 1),
+            (vec![refund(), variant(15, 2)], 2),
+            (vec![variant(5, 1), refund(), variant(15, 2)], 2),
+        ] {
+            let mut attempts = attempts;
+            let later = recovered_later_of(&attempts, false).unwrap();
+            assert_eq!(later.action, RecoveredSwapAction::SpentOtherPayment);
+            assert_eq!(later.tx_hash, BytesJson::from(vec![shown; 32]));
+            assert_eq!(recovered_later_of(&attempts, true), None);
+
+            confirm_refund_entry(&mut attempts, "RIN", &refund_tx(200), 700);
+            let later = recovered_later_of(&attempts, false).unwrap();
+            assert_eq!(later.action, RecoveredSwapAction::RefundedMyPayment);
+            assert_eq!(later.tx_hash, BytesJson::from(vec![200; 32]));
+        }
+    }
+
+    /// T83 with T86: the claim that a stage starts from after a restart, and the claims a run asks about, are never a
+    /// refund, also when a refund on the same coin is the newest entry.
+    #[test]
+    fn t83_a_refund_is_never_taken_as_a_variant_of_a_claim() {
+        let dbdir = std::env::temp_dir().join(format!("kdf-recovery-record-{}", Uuid::new_v4()));
+        let ctx = ctx_in(&dbdir);
+        let recorded = claim(9).tx_hash;
+        let newest = |uuid: &Uuid| {
+            common::block_on(async {
+                (
+                    newest_claim_entry_after(&ctx, uuid, "RIN", &recorded, 0).await.unwrap(),
+                    newest_claim_after(&ctx, uuid, "RIN", &recorded, 0).await.unwrap(),
+                    newest_kept_claim(&ctx, uuid, "RIN").await.unwrap(),
+                )
+            })
+        };
+        let refund = || one_host_refund_of_run(20, 200, RecoveryBroadcast::Accepted);
+
+        let uuid = Uuid::new_v4();
+        common::block_on(record_attempt(&ctx, &uuid, refund()));
+        assert_eq!(newest(&uuid), (None, None, None));
+
+        let uuid = Uuid::new_v4();
+        common::block_on(record_attempt(&ctx, &uuid, variant(10, 3)));
+        common::block_on(record_attempt(&ctx, &uuid, refund()));
+        let bytes = variant(10, 3).tx_hex.unwrap().0;
+        assert_eq!(
+            newest(&uuid),
+            (Some((bytes.clone(), 10)), Some(bytes.clone()), Some(bytes))
+        );
         std::fs::remove_dir_all(&dbdir).ok();
     }
 }

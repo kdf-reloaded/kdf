@@ -219,3 +219,23 @@ fn t81_a_refund_send_of_a_refunded_payment_is_refused_as_not_in_the_sent_state()
     assert!(is_not_in_sent_state(&err.get_plain_text_format()), "{err:?}");
     assert!(!fx.asked(A).contains(&"eth_sendRawTransaction".to_owned()));
 }
+
+/// T83 with T81 (CRD ch.51 §51.6G, status note of 2026-12-19, item 3): a node that answers a refund without a log
+/// answers otherwise than "not spent". Beside it, the other node's single "not spent" is not taken in a relaxing scope:
+/// the read is undetermined as a disagreement and the scope counts no single answer. Outside the scope the two answers
+/// disagree as well. When that node is silent instead, the "not spent" is the one answer the scope takes.
+#[test]
+fn t83_a_refund_without_a_log_beside_a_single_not_spent_is_undetermined() {
+    let fx = Fixture::eth(&[A, B], listed(&[A, B]));
+    refunded_without_log_on(&fx, A, REFUND_BLOCK, own_stored_hash(&fx));
+    let (found, singles) = relaxed(fx.own_search());
+    assert_concludes_nothing(found, "disagree");
+    assert_eq!(singles, 0, "a single answer was taken");
+    assert_concludes_nothing(block_on(fx.own_search()), "disagree");
+
+    let fx = Fixture::eth(&[A, B], listed(&[A, B]));
+    fx.set(A, |node| node.down = true);
+    let (found, singles) = relaxed(fx.own_search());
+    assert_eq!(found, Ok(None));
+    assert_eq!(singles, 1);
+}

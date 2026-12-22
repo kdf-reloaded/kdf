@@ -672,7 +672,9 @@ impl SwapOps for EthCoin {
 
     /// CRD ch.51 §51.6J, status note of 2026-12-14, items 3 and 5: the legacy claim and refund of an EVM coin and of
     /// an ERC20 token are sent by a covered send path (`sign_and_send_transaction_priced_impl`). Those of a coin of
-    /// the TRON family are sent by another path, which hands nothing over.
+    /// the TRON family are sent by another path. Its refund hands its transaction to a recovery attempt as well, so
+    /// that the recovery record keeps it, and its claim hands nothing over. The family is not covered all the same:
+    /// a TRON transaction expires, so its recorded bytes are never broadcast again.
     fn legacy_htlc_spend_is_covered(&self) -> bool { !self.is_tron_family() }
 
     /// CRD ch.51, status note of 2026-12-19 after R118, item 4: the swap contract of an EVM coin or an ERC20 token can
@@ -743,12 +745,12 @@ impl SwapOps for EthCoin {
         swap_contract_address: &Option<BytesJson>,
     ) -> Result<Option<FoundSwapTxSpend>, String> {
         if self.is_tron_family() {
-            return tron_watch::search_for_spend(self, tx, swap_contract_address)
+            return tron_watch::search_for_spend(self, tx, swap_contract_address, true)
                 .await
                 .map_err(|e| e.to_string());
         }
         let swap_contract_address = try_s!(swap_contract_address.try_to_address());
-        self.search_for_swap_tx_spend(tx, swap_contract_address, search_from_block)
+        self.search_for_own_swap_tx_spend(tx, swap_contract_address, search_from_block)
             .await
     }
 
@@ -763,7 +765,7 @@ impl SwapOps for EthCoin {
         swap_contract_address: &Option<BytesJson>,
     ) -> Result<Option<FoundSwapTxSpend>, String> {
         if self.is_tron_family() {
-            return tron_watch::search_for_spend(self, tx, swap_contract_address)
+            return tron_watch::search_for_spend(self, tx, swap_contract_address, false)
                 .await
                 .map_err(|e| e.to_string());
         }

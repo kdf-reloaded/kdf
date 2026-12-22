@@ -810,6 +810,67 @@ fn a_single_answering_node_leaves_the_step_waiting() {
     assert!(gate(&coin).is_err());
 }
 
+/// T83 (CRD ch.51 §51.6G, status note of 2026-12-19): inside a relaxing scope the refund gate and the search of the
+/// own payment take one answering node's answer toward the refund: past the lock, and still locked. Before the lock,
+/// a spent payment, and the search of the counterparty's payment stay undetermined.
+#[test]
+fn t83_one_answering_node_opens_the_gate_and_reads_the_own_payment_only_in_a_relaxing_scope() {
+    use crate::one_host_refund::{within, OneHostScope};
+    fn relaxed<F: std::future::Future>(read: F) -> F::Output { block_on(within(OneHostScope::relaxing(), read)) }
+    let lock = i64::from(LOCK_TIME);
+
+    let (a, b) = (gate_node(0, lock + 5, 1), gate_node(1, lock + 5, 1));
+    b.edit(|w| w.solid_time_ms = None);
+    let (_ctx, coin) = coin_over(&[&a, &b], None, 1);
+    assert!(gate(&coin).is_err());
+    let open = relaxed(tron_can_refund_htlc(&coin, u64::from(LOCK_TIME)));
+    assert!(matches!(open, Ok(CanRefundHtlc::CanRefundNow)));
+    // A coin with a single node asks it.
+    let (_ctx, coin) = coin_over(&[&a], None, 1);
+    let open = relaxed(tron_can_refund_htlc(&coin, u64::from(LOCK_TIME)));
+    assert!(matches!(open, Ok(CanRefundHtlc::CanRefundNow)));
+    // One node before the lock: not a wait taken from one node.
+    let early = gate_node(0, lock - 5, 1);
+    let (_ctx, coin) = coin_over(&[&early, &b], None, 1);
+    let shut = relaxed(tron_can_refund_htlc(&coin, u64::from(LOCK_TIME)));
+    assert!(matches!(shut, Err(TronSwapError::Undetermined(_))));
+
+    let me = my_address_of_test_coin();
+    let payment = good_payment(&me);
+    let search_of = |coin: &EthCoin, own_payment: bool| {
+        relaxed(search_for_spend_with(
+            coin,
+            &payment.to_bytes(),
+            &selected(&contract()),
+            CAPS,
+            own_payment,
+        ))
+    };
+    let (locked, silent) = (payment_node(0, &payment, &me, 1), payment_node(1, &payment, &me, 1));
+    silent.edit(|w| w.solid_time_ms = None);
+    let (_ctx, coin) = coin_over(&[&locked, &silent], None, 1);
+    assert!(matches!(search_of(&coin, true), Ok(None)));
+    assert!(matches!(search_of(&coin, false), Err(TronSwapError::Undetermined(_))));
+    let spent = payment_node(0, &payment, &me, 2);
+    let (_ctx, coin) = coin_over(&[&spent, &silent], None, 1);
+    assert!(matches!(search_of(&coin, true), Err(TronSwapError::Undetermined(_))));
+
+    // The receipt that confirms a transaction concludes: one host alone confirms nothing in a relaxing scope too.
+    let (answering, down) = (payment_node(0, &payment, &me, 1), payment_node(1, &payment, &me, 1));
+    down.edit(|w| w.down = true);
+    let (_ctx, coin) = coin_over(&[&answering, &down], None, 1);
+    let wait_until = common::now_ms() / 1000 + 1;
+    let confirmed = relaxed(super::watch::wait_for_confirmations(
+        &coin,
+        &payment.to_bytes(),
+        1,
+        wait_until,
+        1,
+    ));
+    let text = confirmed.expect_err("one host alone confirms a receipt").to_string();
+    assert!(crate::swap_evidence::is_undetermined(&text), "{text}");
+}
+
 /// A node that holds our own payment (to the counterparty) in `PAYMENT_BLOCK` and says `state` for it.
 fn own_payment_node(index: u8, own: &TronSwapTx, state: u8) -> Node {
     Node::start(
@@ -973,7 +1034,44 @@ fn the_secret_of_the_event_is_taken_from_the_agreed_receipt_and_checked_against_
     ));
 }
 
-// ---- discovery (A6) ----------------------------------------------------------------------------------------------
+/// T83 with T85 (CRD ch.51 §51.6G, status notes of 2026-12-19 and 2026-12-20): the read of the secret from a found
+/// spend concludes, so inside a relaxing scope one answering host gives no secret either. The read is undetermined,
+/// which keeps the wait for the secret, and the scope counts no single answer.
+#[test]
+fn t83_one_answering_host_gives_no_secret_from_a_found_spend_in_a_relaxing_scope() {
+    use crate::one_host_refund::{within, OneHostScope};
+    let me = my_address_of_test_coin();
+    // The call carries another secret, so the secret can only come from the receipt's event.
+    let call = TronSwapCall::ReceiverSpend {
+        id: pay_id(),
+        amount: U256::from(UNITS),
+        secret: [0x01; 32],
+        token: None,
+        sender: counterparty().1,
+    };
+    let spend = call_tx(&me, &contract(), &call, 0);
+    let with_logs = |index: u8| {
+        Node::start(
+            index,
+            World::new().with_tx(&spend, 101, "SUCCESS", vec![spent_log(&contract(), pay_id(), SECRET)]),
+        )
+    };
+    let (answering, down) = (with_logs(0), with_logs(1));
+    down.edit(|w| w.down = true);
+    let (_ctx, coin) = coin_over(&[&answering, &down], None, 1);
+    let scope = OneHostScope::relaxing();
+    let read = block_on(within(
+        scope.clone(),
+        extract_secret_from_spend(&coin, &secret_hash(), &spend.to_bytes()),
+    ));
+    match read {
+        Err(TronSwapError::Undetermined(text)) => assert!(crate::swap_evidence::is_undetermined(&text), "{text}"),
+        other => panic!("expected an undetermined read, got {other:?}"),
+    }
+    assert_eq!(scope.single_answers(), 0, "one host's answer was counted");
+}
+
+// ---- discovery (A6)----------------------------------------------------------------------------------------------
 
 /// A node whose chain has the payment in block 100, the spend candidate `spend` in block 101 and a head of 102.
 fn discovery_node(index: u8, me: &TronAddress, payment: &TronSwapTx, candidates: &[(&TronSwapTx, &str, Json)]) -> Node {
@@ -997,6 +1095,7 @@ fn search(coin: &EthCoin, payment: &TronSwapTx, caps: Caps) -> Result<Option<Fou
         &payment.to_bytes(),
         &selected(&contract()),
         caps,
+        false,
     ))
 }
 
@@ -1438,6 +1537,148 @@ fn our_refund_goes_to_the_selected_contract_with_our_own_payment() {
     let (to, _, call) = super::call_of(&tx).unwrap();
     assert_eq!(to, contract());
     assert!(matches!(call, TronSwapCall::SenderRefund { .. }));
+}
+
+// ---- the hand-over of a refund to a recovery attempt --------------------------------------------------------------
+
+/// The transactions, in hex, that the nodes were asked to broadcast, whether they took them or not.
+fn broadcast_requests(nodes: &[&Node]) -> Vec<String> {
+    nodes
+        .iter()
+        .flat_map(|node| node.stub.requests())
+        .filter(|(path, _)| path == "/wallet/broadcasthex")
+        .map(|(_, body)| {
+            let request: Json = serde_json::from_str(&body).expect("a JSON request");
+            request["transaction"].as_str().expect("a transaction").to_owned()
+        })
+        .collect()
+}
+
+/// What a recovery attempt of the refund of `own` over `nodes` is handed, and how the refund ended. Each built
+/// transaction is noted with the number of broadcasts the nodes had been asked for at that moment. The attempt runs in
+/// a relaxing scope, as `recover_funds_of_swap` runs it.
+fn refund_handed_over(
+    nodes: &Arc<(Node, Node)>,
+    own: &TronSwapTx,
+) -> (Vec<String>, Result<TronSwapTx, super::watch::OwnStepFailure>) {
+    use crate::broadcast_watch::{watch_broadcasts, Recorder};
+    use crate::one_host_refund::{within, OneHostScope};
+
+    let (_ctx, coin) = coin_over(&[&nodes.0, &nodes.1], None, 1);
+    let asked = nodes.clone();
+    let recorder = Arc::new(Recorder {
+        at_built: Some(Box::new(move || {
+            format!("{} broadcasts", broadcast_requests(&[&asked.0, &asked.1]).len())
+        })),
+        ..Recorder::default()
+    });
+    let own = own.to_bytes();
+    let (hash, contract) = (secret_hash(), selected(&contract()));
+    let refund = refund_payment_with(&coin, &own, &hash, &contract, FAST);
+    let result = block_on(watch_broadcasts(
+        recorder.clone(),
+        within(OneHostScope::relaxing(), refund),
+    ));
+    let events = recorder.events.lock().clone();
+    (events, result)
+}
+
+/// T83, CRD ch.51 R114: inside a recovery attempt the refund of the own payment hands over its signed transaction
+/// before a node is asked to broadcast it, and then that a node took it. It does so also when the other host is silent,
+/// so that one host's answer sends the refund and its receipt is never agreed: what is handed over is the transaction
+/// of the broadcast.
+#[test]
+fn t83_a_refund_hands_over_its_transaction_before_the_broadcast_and_then_accepted() {
+    let me = my_address_of_test_coin();
+    let own = own_payment(&me);
+    for other_is_silent in [false, true] {
+        let nodes = Arc::new((own_payment_node(0, &own, 1), own_payment_node(1, &own, 1)));
+        link(&[&nodes.0, &nodes.1]);
+        nodes.1.edit(|w| w.down = other_is_silent);
+
+        let (events, result) = refund_handed_over(&nodes, &own);
+
+        let took = nodes.0.world.lock().unwrap().broadcasts.clone();
+        let took: Vec<_> = took
+            .into_iter()
+            .chain(nodes.1.world.lock().unwrap().broadcasts.clone())
+            .collect();
+        assert_eq!(took.len(), 1, "one refund is broadcast");
+        assert!(
+            events
+                == vec![
+                    format!("built {} (0 broadcasts)", hex::encode(took[0].to_bytes())),
+                    "Accepted".to_owned(),
+                ],
+            "the refund that was broadcast is not handed over before its broadcast"
+        );
+        let kept = match result {
+            Ok(tx) if !other_is_silent => tx,
+            Err(failure) if other_is_silent => failure.tx.expect("the refund is kept"),
+            _ => panic!("the refund did not end as its receipt says"),
+        };
+        assert_eq!(txid(&kept), txid(&took[0]));
+    }
+}
+
+/// T83, CRD ch.51 R114 item 2: a refund that no node took is handed over with an unknown outcome and the text of the
+/// failure, also when every node refused it. Its error and the kept transaction are those of a refund that nobody
+/// watches.
+#[test]
+fn t83_a_refund_that_no_node_took_is_handed_over_with_an_unknown_outcome() {
+    let me = my_address_of_test_coin();
+    let own = own_payment(&me);
+    let nodes = Arc::new((own_payment_node(0, &own, 1), own_payment_node(1, &own, 1)));
+    for node in [&nodes.0, &nodes.1] {
+        node.edit(|w| w.broadcast_refused = true);
+    }
+
+    let (events, result) = refund_handed_over(&nodes, &own);
+
+    let failure = result.expect_err("no node took the refund");
+    let kept = failure.tx.clone().expect("the refund is kept");
+    let kept_hex = hex::encode(kept.to_bytes());
+    let asked = broadcast_requests(&[&nodes.0, &nodes.1]);
+    assert!(
+        !asked.is_empty() && asked.iter().all(|tx| *tx == kept_hex),
+        "the kept refund is not the one of the broadcast"
+    );
+    assert_eq!(events.len(), 2, "not one transaction and one outcome");
+    assert!(
+        events[0] == format!("built {kept_hex} (0 broadcasts)"),
+        "the refund is not handed over before its broadcast"
+    );
+    assert!(events[1].starts_with("Unknown("), "{}", events[1]);
+    assert!(events[1].contains("refused"), "{}", events[1]);
+
+    let (_ctx, coin) = coin_over(&[&nodes.0, &nodes.1], None, 1);
+    let (unwatched, unwatched_kept) = refund_text(&coin, &own);
+    assert_eq!(TransactionErr::from(failure).get_plain_text_format(), unwatched);
+    assert!(unwatched_kept);
+}
+
+/// T83, CRD ch.51 R114: a refund that ends before it is signed, and a claim of either kind, hand over nothing.
+#[test]
+fn t83_a_claim_and_an_unsigned_refund_hand_over_nothing() {
+    use crate::broadcast_watch::{watch_broadcasts, Recorder};
+    let me = my_address_of_test_coin();
+    let own = own_payment(&me);
+    let nodes = Arc::new((own_payment_node(0, &own, 2), own_payment_node(1, &own, 2)));
+    let (events, result) = refund_handed_over(&nodes, &own);
+    assert!(result.is_err());
+    assert!(events.is_empty(), "a refund that was not signed is handed over");
+
+    let payment = good_payment(&me);
+    for kind in [ClaimKind::RevealsSecret, ClaimKind::SecretPublic] {
+        let (a, b) = claim_nodes(&payment, &me);
+        let (_ctx, coin) = coin_over(&[&a, &b], None, 1);
+        let recorder = Arc::new(Recorder::default());
+        let (bytes, contract) = (payment.to_bytes(), selected(&contract()));
+        let claim = spend_payment_with(&coin, &bytes, &SECRET, &contract, kind, FAST);
+        block_on(watch_broadcasts(recorder.clone(), claim)).expect("the claim is confirmed");
+        assert_eq!(broadcast_count(&[&a, &b]), 1, "{kind:?}");
+        assert!(recorder.events.lock().is_empty(), "a claim is handed over: {kind:?}");
+    }
 }
 
 // ---- the claim whose secret is public (taker claims the maker payment) -----------------------------------------
