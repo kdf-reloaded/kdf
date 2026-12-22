@@ -19,13 +19,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `TakerPaymentSentAndPreimageSendingSkipped`, `taker_coin_maker_address`, and the counterparty's HTLC keys with the
   suffix `_from_taker` or `_from_maker`. This is the form GLEEC KDF stores and answers.
   - *What to do:* a client that reads the events of a version-two swap reads the new form. Legacy swaps are not
-    affected. Detail: PR #NNN; CRD ch.52 §52.10A.
+    affected. Detail: PR #697; CRD ch.52 §52.10A.
 - **Swap records that KDF Reloaded writes may not load in a GLEEC or Komodo node.** A database folder moves from
   those nodes to KDF Reloaded, with running swaps, as described under "Fixed" below. The way back is not supported:
   a record that KDF Reloaded has written to, such as a version-two swap it resumed, can hold members and reasons
   those nodes do not know.
   - *What to do:* finish the swaps before you move a database folder from KDF Reloaded to a GLEEC or Komodo node.
-    Detail: PR #NNN; CRD ch.52, status note of 2026-12-22 after §52.10A.
+    Detail: PR #697; CRD ch.52, status note of 2026-12-22 after §52.10A.
 - **A UTXO coin whose chain time cannot be read is refused at activation.** When a UTXO, BCH or QTUM coin is
   activated over Electrum, the node now reads the chain's median time past, as a claim or refund of the coin needs
   it. When no server gives that time and a server served headers that give none, activation fails with
@@ -757,7 +757,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   SHA-256, the meaning that code had in rows earlier KDF Reloaded builds wrote. That second meaning is deprecated and
   will be removed in a coming version. The resumed swap keeps writing its events in the same form, and the
   swap-status answers read the stored amounts in both forms. The browser build does not store version-two swaps, so
-  this applies to the native build. Detail: PR #NNN; CRD ch.52 §52.10A and the status note of 2026-12-22 after it.
+  this applies to the native build. Detail: PR #697; CRD ch.52 §52.10A and the status note of 2026-12-22 after it.
 
 #### UTXO coins and Electrum
 
@@ -1312,7 +1312,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **A version-two swap moved from a GLEEC or Komodo node resumes in the native build only.** The browser build still
   has no storage of version-two swaps. The node must run with the same wallet secret, and the same HD account and
   address activated for both coins, as the node that started the swap, since the swap's own HTLC keys are derived
-  again and are not stored. Detail: PR #NNN; CRD ch.52 §52.10A items 1 and 6.
+  again and are not stored. Detail: PR #697; CRD ch.52 §52.10A items 1 and 6.
 - **A refund sent on one host's answer can stay unconfirmed in the records.** The background check confirms TRON and
   QRC20 refunds but never sends them again, and it logs nothing about one that is not mined while the payment is
   unspent. A TRON transaction expires after 60 seconds; to send a new TRON refund, call `recover_funds_of_swap` again.
