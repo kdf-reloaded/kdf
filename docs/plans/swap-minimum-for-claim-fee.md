@@ -1,6 +1,7 @@
 # Plan: a swap is large enough for its claim fee
 
-**Status:** planning — **Last reviewed:** 2026-12-21
+**Status:** in progress (scheduled for 0.6.0; the setting, the effective minimum and part 2 built in PR #689, part 1
+next) — **Last reviewed:** 2026-12-21
 
 **CRD:** ch.60 R60.6.7 and R60.6.8 (Reloaded-original rules), by dated notes only; no cleared sentence is edited.
 Clean side.
@@ -13,7 +14,7 @@ Clean side.
 ## What exists
 
 - A coin with a fixed `txfee` has a minimum trading volume of at least 10 times the fee of a claim (R38.6.6e). A coin
-  with `txfee` 0, whose fee is read from the network (BTC and 25 more entries of the coins file), has 10 times its dust
+  with `txfee` 0, whose fee is read from the network (BTC and 15 more entries of the coins file), has 10 times its dust
   limit only.
 - The pre-trade check (R60.6.7, setting `pre_trade_spend_check`) wants the smallest trade of an order to cover the
   current claim fee plus the dust limit, once. It runs for new and updated own orders and for `trade_preimage`.
@@ -34,6 +35,16 @@ Clean side.
    entry for that coin; the coin entry wins. An order carries no fee field, so an exception per order is not part of
    the plan.
 5. An open order whose whole available volume is below the limit leaves the order book until fees have fallen (part 2).
+6. *Added later on 2026-12-21.* A `min_volume` below the limit is not refused, in a new order or in an update: it stays
+   the order's own minimum and the effective minimum is published. The desktop wallet's automatic price update sends a
+   minimum of 10 % of the order with each new price, and the market-making bot can be set to a percentage; refusing them
+   would leave old prices in the order book or make the bot cancel its order.
+7. *Added later on 2026-12-21.* For a taker order (`buy`, `sell` and the taker preview) the whole volume is compared with
+   the limit, not the smallest trade: a taker's request is matched for its whole amount, and a taker order without its
+   own minimum has the plain coin default (0.0001 BTC), which is below the limit at any fee rate above about 0.5 sat/vB.
+8. *Added later on 2026-12-21.* For a coin with this limit, the check of R60.6.7 item 3 (claim fee plus dust) compares the
+   whole volume of a taker order and the effective minimum of a maker order, for the same reason. From about 19 sat/vB
+   it would otherwise refuse every BTC `buy` without a minimum. Coins without the limit keep that check as it is.
 
 ## The setting
 
@@ -64,15 +75,21 @@ Clean side.
 
 ## Part 1: new and updated orders
 
+*Order of the work:* the setting, the effective minimum and part 2 come first, in one PR; part 1 follows in a second.
+Decisions 6 to 8 replace the first bullet below and the sentence on an update with a too small `min_volume`; they are
+kept for the record.
+
 - For a coin of decision 1 the safe amount of R60.6.7 item 2 becomes the larger of today's value and the effective
   limit. The refusal, its error type and its threshold field stay; the fee reading is the one the request already
-  makes.
+  makes. *(Replaced by decisions 7 and 8: a new order is refused when its whole volume is below the limit on either
+  leg.)*
 - The default minimum of R60.6.8 is the larger of today's value and the limit. The factor 10 is not applied on top of
   the multiple.
 - An update without `min_volume` (a new price, for example from the market-making bot) is not refused for this limit:
   it publishes the effective minimum, or hides the order as in part 2. Otherwise each small rise of the fee would
   refuse such updates, and the bot would cancel its order and create a new one. An update with a `min_volume` below
-  the limit is refused, as a new order is. A note at R60.6.7 items 3 and 4 records this.
+  the limit is refused, as a new order is. *(Replaced by decision 6: it is accepted, and the effective minimum is
+  published.)* A note at R60.6.7 items 3 and 4 records this.
 - Because of that rule the effective minimum and the hiding come with part 1 or before it; part 1 does not ship without
   them.
 - `min_trading_vol` keeps its answer: it does not depend on the network's state. `trade_preimage` shows the refusal
@@ -81,6 +98,19 @@ Clean side.
   stopped.
 
 ## Part 2: orders that stay open
+
+*Built in PR #689* (CRD ch.60 R60.6.9), with the setting and the effective minimum, where the build is more exact than
+this text:
+
+- The node reads a coin's limit when none is known or the last reading is 30 minutes old, in its 30-second round of
+  maker-order checks; `setprice` and `update_maker_order` note the reading of their own request.
+- A server without an estimate keeps a known limit. Without a known limit, and two hours after the last real estimate,
+  the limit of the default rate (1000 base units per kB) is used.
+- The 30 minutes per order hold back only a change that a moved limit causes. A change of the order itself (an update,
+  a released reservation, a lower balance) takes effect at once or in the next round.
+- A hidden order that is published again is announced by the node's step for missing own orders, after its balance
+  read, not by the round itself.
+- The own-order answers keep `min_base_vol` and gain `published_min_base_vol` when the published minimum differs.
 
 - The node compares its own open maker orders with the limit when it has a newer fee reading, at most every 30 minutes.
   An order with ongoing matches is skipped until they end.
@@ -110,7 +140,8 @@ Clean side.
   coin with and without its own value; the two existing switches off.
 - Part 1: the limit on each leg; a fixed-fee coin unchanged; the default minimum without the double factor; no fee
   estimate → refused as today; after a rise of the fee, a price-only update and a bot update go through with the
-  effective minimum; an update with a too small `min_volume` is refused.
+  effective minimum; an update with a too small `min_volume` is refused (replaced by decision 6: accepted, and the
+  effective minimum is published).
 - Part 2: raised at once, no change for small moves, lowered after a fall to half, never below the own minimum; no
   flipping near the limit; the interval; an order with ongoing matches skipped; a raised order that is partly filled
   is hidden, not canceled; a request for a hidden order is not matched; canceled while hidden; hidden over a restart;

@@ -870,6 +870,30 @@ pub(crate) fn delete_my_order(ctx: &MmArc, uuid: Uuid, p2p_privkey: Option<&Seri
     }
 }
 
+/// Takes our own maker order out of the order book while it stays an own order, unlike [`delete_my_order`]: its key
+/// remains among the own ones, since the order is announced again under it. Nothing is done for an order that is not in
+/// the order book.
+pub(crate) fn hide_my_order(ctx: &MmArc, uuid: Uuid) {
+    let ordermatch_ctx = OrdermatchContext::from_ctx(ctx).expect("from_ctx failed");
+
+    // The trie op is queued under the guard of the index change (CRD ch.32 R-T3b item 1).
+    let hidden = {
+        let mut orderbook = ordermatch_ctx.orderbook.lock();
+        let removed = orderbook.index_remove(uuid);
+        removed.map(|(order, op)| {
+            orderbook.queue_trie_ops(&ordermatch_ctx.trie_ops_tx, vec![op]);
+            orderbook_topic_from_base_rel(&order.base, &order.rel)
+        })
+    };
+    if let Some(topic) = hidden {
+        let _ = ctx
+            .event_stream_manager
+            .send_fn(&StreamerId::OrderbookUpdate { topic }, || {
+                orderbook_events::OrderbookItemChangeEvent::RemovedItem(uuid)
+            });
+    }
+}
+
 /// Check if an orderbook entry belongs to this node.
 ///
 /// Privacy coins (ZHTLC) use a random keypair per order, so the order's pubkey

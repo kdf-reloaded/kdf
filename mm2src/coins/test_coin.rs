@@ -1,5 +1,6 @@
 use super::{CoinBalance, HistorySyncState, MarketCoinOps, MmCoin, RawTransactionFut, RawTransactionRequest, SwapOps,
             TradeFee, TransactionEnum, TransactionFut};
+use crate::claim_fee_limit::ClaimFeeLimit;
 use crate::KeptTransactionState;
 use crate::LegacyClaimant;
 use crate::PaymentRebroadcast;
@@ -548,6 +549,12 @@ impl MmCoin for TestCoin {
     }
 
     async fn spend_safe_amount(&self) -> MmResult<Option<MmNumber>, SpendSafeAmountError> { Ok(None) }
+
+    fn claim_fee_limit_applies(&self, node_multiple: u64) -> bool { false }
+
+    async fn claim_fee_limit(&self, node_multiple: u64) -> MmResult<Option<ClaimFeeLimit>, SpendSafeAmountError> {
+        Ok(None)
+    }
 
     fn get_receiver_trade_fee(&self, stage: FeeApproxStage) -> TradePreimageFut<TradeFee> { unimplemented!() }
 

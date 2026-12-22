@@ -225,6 +225,7 @@ pub(crate) fn utxo_coin_fields_for_test(
             min_fee_retry: crate::utxo::min_fee_retry::MinFeeRetry::new(true),
             unconfirmed_chain_limit: crate::utxo::chain_room::DEFAULT_UNCONFIRMED_CHAIN_LIMIT,
             claim_replaceable: false,
+            min_volume_claim_fee_multiple: None,
         },
         decimals: TEST_COIN_DECIMALS,
         dust_amount: UTXO_DUST_AMOUNT,
@@ -17066,6 +17067,10 @@ mod saved_fee_tests;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "claim_fee_raise_tests.rs"]
 mod claim_fee_raise_tests;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "claim_fee_limit_tests.rs"]
+mod claim_fee_limit_tests;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "saved_payment_tests.rs"]

@@ -156,6 +156,10 @@ pub(crate) use sync_log::{classify_sync_request, debug_enabled, pairs_label, Alt
 mod ordermatch_trading;
 pub use ordermatch_trading::*;
 
+#[path = "lp_ordermatch/claim_fee_minimum.rs"]
+mod claim_fee_minimum;
+pub(crate) use claim_fee_minimum::ClaimFeeMinimum;
+
 #[path = "lp_ordermatch/evidence_pause.rs"] mod evidence_pause;
 #[cfg(test)]
 pub(crate) use evidence_pause::PAUSE_JUDGE_TIMEOUT_SECS;
@@ -482,6 +486,9 @@ pub(crate) struct OrdermatchContext {
     /// the pairs that are paused because none of their orders has room (maintainer decisions of 2026-12-14 and
     /// 2026-12-15).
     pub(crate) chain_pause: PaMutex<ChainPause>,
+    /// The least amounts of the coins of the own maker orders for the claim fee, and what was last published for each
+    /// of these orders (plan `swap-minimum-for-claim-fee`).
+    pub(crate) claim_fee_minimum: PaMutex<ClaimFeeMinimum>,
     #[cfg(target_arch = "wasm32")]
     ordermatch_db: ConstructibleDb<OrdermatchDb>,
 }
@@ -522,6 +529,7 @@ impl Default for OrdermatchContext {
             taker_conversions: Default::default(),
             evidence_pause: Default::default(),
             chain_pause: Default::default(),
+            claim_fee_minimum: Default::default(),
             orderbook_tickers: Default::default(),
             original_tickers: Default::default(),
         }
@@ -577,6 +585,7 @@ pub fn init_ordermatch_context(ctx: &MmArc) -> OrdermatchInitResult<()> {
         taker_conversions: Default::default(),
         evidence_pause: Default::default(),
         chain_pause: Default::default(),
+        claim_fee_minimum: Default::default(),
         orderbook_tickers,
         original_tickers,
         #[cfg(target_arch = "wasm32")]
@@ -618,6 +627,7 @@ impl OrdermatchContext {
                 taker_conversions: Default::default(),
                 evidence_pause: Default::default(),
                 chain_pause: Default::default(),
+                claim_fee_minimum: Default::default(),
                 orderbook_tickers: Default::default(),
                 original_tickers: Default::default(),
             })
@@ -652,6 +662,7 @@ impl OrdermatchContext {
                 taker_conversions: Default::default(),
                 evidence_pause: Default::default(),
                 chain_pause: Default::default(),
+                claim_fee_minimum: Default::default(),
                 orderbook_tickers: Default::default(),
                 original_tickers: Default::default(),
                 ordermatch_db: ConstructibleDb::new(&ctx2),

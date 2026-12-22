@@ -117,6 +117,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   public names, or you do not want the resolver of your network or VPN to learn which seeds, coin servers and
   services the node uses. A node that sets the key is not affected. Detail: the entry under Changed, Start-up and
   configuration.
+- **A BTC order that is small for the current network fee leaves the order book until fees fall.** On a UTXO coin
+  whose fee is read from the network (`txfee` 0: BTC, NMC, PPC and 13 more entries of the coins file), a maker order
+  now publishes at least 40 times the coin's current claim fee as its minimum, so that no swap starts whose claim
+  could cost more than 10 % of it later. At 25 sat/vB that is about 0.005 BTC.
+  - An order whose own minimum is lower keeps it stored; peers see the raised minimum, and `my_orders`,
+    `order_status`, `setprice` and `update_maker_order` show it as `published_min_base_vol`.
+  - An order whose available volume is below the limit is hidden, not canceled: peers drop it, it matches no request,
+    and `paused_reason` says why. It comes back with the same uuid when the fee has fallen. It can be canceled at any
+    time.
+  - The limit rises with the fee at once and falls only after the fee has fallen to about half. After a restart such
+    an order waits for the first fee reading, for 30 minutes at most, and a fee that cannot be read never cancels it.
+  - The multiple is the setting `min_volume_claim_fee_multiple` in `MM2.json` (40 when absent) and in a coin entry,
+    which wins and also brings the limit to a coin with a fixed fee. A value from 1 to 9 gives a warning.
+  - *What to do:* nothing for most nodes. To keep the minimum of every order as given, set
+    `"min_volume_claim_fee_multiple": 0`; `"pre_trade_spend_check": false` turns it off too. New orders are not
+    refused for this limit yet.
+  - Detail: PR #689; CRD ch.60 R60.6.9.
 
 ### Changed
 
@@ -1258,6 +1275,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`swap-minimum-for-claim-fee`](docs/plans/swap-minimum-for-claim-fee.md) — new, planning: the smallest swap on a UTXO
   coin whose fee is read from the network is 40 times its current claim fee, by a new setting, and orders that stay
   open follow it.
+- [`swap-minimum-for-claim-fee`](docs/plans/swap-minimum-for-claim-fee.md) — scheduled for 0.6.0, in progress: the
+  setting, the published minimum and the hiding of orders that stay open built in PR #689; three later decisions of
+  2026-12-21 on low own minimums, taker orders and the check of today; the count of network-fee entries corrected.
 
 ### Known limitations
 

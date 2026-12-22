@@ -11,7 +11,8 @@
 //! - [`ChainPause`] — the last judgement and the paused order-book pairs, kept in the `OrdermatchContext`.
 //! - [`refresh_chain_pause`] — the judgement, a step of the check loop.
 //! - [`add_new_maker_order`] — a new order with the judgement made for it.
-//! - [`pair_is_paused`], [`paused_reason`] — the answers for this pause and the evidence pause together.
+//! - [`pair_is_paused`] — the answer for this pause and the evidence pause together; [`paused_reason`] — that for an
+//!   order, with the reason of the claim fee (`claim_fee_minimum`).
 //!
 //! # Invariants
 //!
@@ -159,8 +160,9 @@ pub(crate) fn pair_is_paused(ordermatch_ctx: &OrdermatchContext, alb_pair: &str)
 }
 
 /// Why the own maker order is shown as paused, by the last judgements and without a request: the not-ready texts of its
-/// coins when its pair is paused for them, and the refusal when its pair has no order with room or the order itself has
-/// none, joined by `"; "`. `None` for an order that is not paused.
+/// coins when its pair is paused for them, the refusal when its pair has no order with room or the order itself has
+/// none, and the text of an order that its volume and the claim fee hold back (`claim_fee_minimum`), joined by `"; "`.
+/// `None` for an order that is not paused.
 pub(crate) fn paused_reason(ordermatch_ctx: &OrdermatchContext, order: &MakerOrder) -> Option<String> {
     let alb_pair = order_pair(order);
     let not_ready = ordermatch_ctx
@@ -168,10 +170,9 @@ pub(crate) fn paused_reason(ordermatch_ctx: &OrdermatchContext, order: &MakerOrd
         .lock()
         .reason(&alb_pair, &order.base, &order.rel);
     let no_room = ordermatch_ctx.chain_pause.lock().reason(&alb_pair, &order.uuid);
-    match (not_ready, no_room) {
-        (Some(not_ready), Some(no_room)) => Some(format!("{not_ready}; {no_room}")),
-        (not_ready, no_room) => not_ready.or(no_room),
-    }
+    let held_back = claim_fee_minimum::held_back_reason(ordermatch_ctx, order);
+    let reasons: Vec<String> = [not_ready, no_room, held_back].into_iter().flatten().collect();
+    (!reasons.is_empty()).then(|| reasons.join("; "))
 }
 
 /// Adds a new maker order to the own orders together with the judgement made for it (`no_room`), in one step, so that no

@@ -1,4 +1,5 @@
 use super::*;
+use crate::claim_fee_limit::ClaimFeeLimit;
 use keys::Public;
 
 /// The answer of [`SwapOps::check_payment_pays_htlc`].
@@ -1269,6 +1270,21 @@ pub trait MmCoin: SwapOps + WatcherOps + MarketCoinOps + fmt::Debug + Send + Syn
     /// for a coin whose HTLC spend fee is paid out of the HTLC value. `Ok(None)` means the coin is not covered
     /// by the pre-trade spend-safety check, which is the default.
     async fn spend_safe_amount(&self) -> MmResult<Option<MmNumber>, SpendSafeAmountError> { Ok(None) }
+
+    /// Whether [`MmCoin::claim_fee_limit`] gives this coin a limit under the node's multiple `node_multiple`. It
+    /// sends no request. The default is `false`: the coin has none.
+    fn claim_fee_limit_applies(&self, _node_multiple: u64) -> bool { false }
+
+    /// Plan `swap-minimum-for-claim-fee`: the least amount of this coin that an own maker order offers, a multiple of
+    /// the fee of a claim (the coin's own multiple, or `node_multiple`). `Ok(None)` means the coin has no such limit,
+    /// which is the default. The answer tells a real estimate of the fee rate from the default one.
+    ///
+    /// # Errors
+    ///
+    /// The fee could not be read; what the caller knows from an earlier reading stays valid.
+    async fn claim_fee_limit(&self, _node_multiple: u64) -> MmResult<Option<ClaimFeeLimit>, SpendSafeAmountError> {
+        Ok(None)
+    }
 
     /// Get fee to be paid per 1 swap transaction
     fn get_trade_fee(&self) -> Box<dyn Future<Item = TradeFee, Error = String> + Send>;
