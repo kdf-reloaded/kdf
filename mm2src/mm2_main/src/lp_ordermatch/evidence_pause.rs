@@ -441,7 +441,9 @@ pub(crate) async fn refresh_maker_pauses(ctx: &MmArc, ordermatch_ctx: &Ordermatc
             continue;
         }
         let order = order_mutex.lock().await;
-        if is_not_announced_by_the_round(ordermatch_ctx, &uuid) {
+        // An order kept after a failed read of its volume is left to the step for the missing own orders, which reads
+        // it again before it announces it (`failed_read_keep`).
+        if is_not_announced_by_the_round(ordermatch_ctx, &uuid) || failed_read_keep::is_kept(ordermatch_ctx, &uuid) {
             continue;
         }
         // The order may have been cancelled or filled meanwhile: then it is not announced.
