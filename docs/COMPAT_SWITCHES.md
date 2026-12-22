@@ -1,16 +1,27 @@
 # Compatibility convention
 
-KDF Reloaded is a continuation of the upstream Komodo DeFi Framework and aims to remain operationally compatible with the GLEEC KDF fork wherever practical. When our behaviour intentionally diverges, we follow a **documentation convention** so that every operator and every third-party integration can recover the GLEEC-compatible behaviour by setting one or more configuration values.
+KDF Reloaded is a continuation of the upstream Komodo DeFi Framework and aims to remain operationally compatible with the GLEEC KDF fork wherever practical. When our behaviour intentionally diverges, we follow a **documentation convention** so that an operator or a third-party integration can recover the GLEEC-compatible behaviour by setting one or more configuration values, wherever the divergence has such a setting.
+
+From KDF Reloaded 0.6.0 on, this compatibility is a commitment in one direction: moving a node to KDF Reloaded stays as seamless as possible, and moving a node away from it is not guaranteed to work. The policy is stated in the first chapter of [`../RELOADED_VS_GLEEC.md`](../RELOADED_VS_GLEEC.md); [Scope since 0.6.0](#scope-since-060) below says what it changes in this convention.
 
 This document defines that convention. **It deliberately does not define a common code construct, schema, or JSON object.** Each divergent feature implements its own switch in whatever shape fits that feature best (a config key, an RPC argument, an env var, a Cargo feature, a startup flag, etc.). The unified surface is the *documentation*, not the code.
 
 ## The rule
 
-> Any change to KDF Reloaded that diverges from upstream / GLEEC KDF behaviour in a way that can break an existing third-party integration, change the shape or meaning of an RPC, change order-matching / fee / settlement semantics, surprise an operator who is migrating from GLEEC KDF, or — in the worst case — lead to coin loss, **must ship together with a way to opt back into the original behaviour**, and that opt-in must be documented in both places listed below.
+> Any change to KDF Reloaded that diverges from upstream / GLEEC KDF behaviour in a way that can break an existing third-party integration, change the shape or meaning of an RPC, change order-matching / fee / settlement semantics, surprise an operator who is migrating from GLEEC KDF, or — in the worst case — lead to coin loss, **must ship together with a way to opt back into the original behaviour**, and that opt-in must be documented in both places listed below. The only exceptions are those of [Scope since 0.6.0](#scope-since-060).
 
 For human contributors, this is a **strong recommendation** — the reviewer should push back on any divergent change that fails the rule without a justification.
 
-For AI assistants working on this codebase, this is a **strict, mandatory rule** — divergent changes that omit the opt-in or its documentation must not be proposed or committed.
+For AI assistants working on this codebase, this is a **strict, mandatory rule** — divergent changes that omit the opt-in or its documentation must not be proposed or committed, unless an exception of [Scope since 0.6.0](#scope-since-060) applies and its conditions are met.
+
+### Scope since 0.6.0
+
+The compatibility policy of KDF Reloaded 0.6.0 narrows the rule in two places. Neither is the implementer's choice.
+
+1. **Stored data.** A change to what a node stores (its databases, its saved swap and order records and similar files) needs no opt-back for the sake of another implementation that would read that data afterwards. It must still keep the data of a node that comes from another implementation usable wherever possible, so that moving to KDF Reloaded stays seamless. A change that an older version or another implementation can no longer read gets an item under "Breaking changes and upgrade notes" in `CHANGELOG.md`.
+2. **A divergence without an opt-back.** A change to the RPC API stays backward compatible where possible. Where an opt-back is not practical, for example for a new state of a swap, the change may ship without one **only by a decision of the project team**, never by the implementer's own choice. It is then documented as a breaking change: an item under "Breaking changes and upgrade notes" in `CHANGELOG.md`, an entry under "Behavioural divergences without a compatibility switch" in `RELOADED_VS_GLEEC.md`, and a row in [`docs/GLEEC_COMPATIBILITY.md`](GLEEC_COMPATIBILITY.md) that says no switch exists.
+
+Everything else in this document holds as before.
 
 ## The two documentation locations
 
