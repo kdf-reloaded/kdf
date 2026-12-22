@@ -2,6 +2,71 @@
 
 > The lists below are the public catalogue of differences as of KDF Reloaded 0.3.0-beta.1.
 
+## Compatibility policy and breaking changes of the RPC API
+
+From KDF Reloaded 0.6.0 on, the data a node stores (its databases, its saved swap and order records and similar files) is no longer guaranteed to stay readable by other implementations of the Komodo DeFi Framework, such as Komodo's or GLEEC's. Moving a node to KDF Reloaded stays as seamless as possible. Moving a node from KDF Reloaded to another implementation is not guaranteed to work.
+
+Changes to the RPC API stay backward compatible where possible. Some of them, for example new states of a swap, need code changes in a wallet application to keep the user experience. [`CHANGELOG.md`](CHANGELOG.md) lists such changes for each release under "Breaking changes and upgrade notes", and the sections of this document hold the details.
+
+The tables below name the most important RPC changes of each release, newest first, one line each. They cover what a client sees: swap states and swap answers, how a method is used and behaves, and new errors. Changes to the coins file, to settings and to stored data are in the same CHANGELOG sections and are not repeated here. Releases before 0.4.0 have no such section.
+
+The right column names where the detail is. "CHANGELOG" means the section of that release in [`CHANGELOG.md`](CHANGELOG.md), followed by the group and the first words of the entry. "Divergences" means the entry of that name under [Behavioural divergences without a compatibility switch](#behavioural-divergences-without-a-compatibility-switch) below.
+
+### 0.6.0 (unreleased)
+
+| What a client sees | Detail |
+| --- | --- |
+| A legacy taker swap that cannot send its claim stays unfinished and keeps trying; its status shows `claim_retry`, and `recoverable` can be true for a swap that is not finished. | CHANGELOG, Changed, Swaps: "A taker keeps claiming the maker payment…" and "`recover_funds_of_swap` starts a try at once…" |
+| A swap that ended as failed can get its funds later; `my_swap_status`, `my_recent_swaps` and `my_swap_recovery_status` then show `recovered_later`, and the swap stays a failed one. | CHANGELOG, Changed, Swaps: "The node opens swaps again that ended while the taker could not claim." |
+| A swap can end with `MakerPaymentRefundFailed` or `TakerPaymentRefundFailed` although its refund was sent; the event text names the refund, and `recovered_later` shows it once it is confirmed. | CHANGELOG, Changed, Swaps: "A refund of the node's own payment goes out on one host's answer…"; Divergences: "A refund of the own payment can go out on one host's answer." |
+| Six send-failure events of a legacy swap can carry `failed_tx`, and `MakerPaymentSpendFailed` is written only for a refund. | CHANGELOG, Changed, Swaps: "A failed send in a legacy swap names its transaction…" |
+| `my_swap_recovery_status` answers the bytes of a claim transaction only with `"include_claim_bytes": true`. | CHANGELOG, Breaking changes: "`my_swap_recovery_status` gives the bytes of a claim transaction only on request." |
+| `recover_funds_of_swap` no longer refuses a finished swap for its recorded claim before it looks at the chain, and can send the claim again. | CHANGELOG, Changed, Swaps: "The recovery of a finished legacy swap looks at its confirmed claim again." |
+| An own maker order can be paused or hidden without being canceled; `my_orders`, `order_status`, `setprice` and `update_maker_order` show `paused`, `paused_reason` and `published_min_base_vol`. | CHANGELOG, Breaking changes: "A BTC order that is small for the current network fee…"; Changed: "`my_orders` and `order_status` say why an order is paused." |
+| A UTXO swap is not started, and a UTXO withdraw is refused, when too many of the wallet's transactions wait for a block. | CHANGELOG, Breaking changes: "UTXO coins whose nodes have no unconfirmed-chain limit…" and "A withdraw is refused when it would take a place a running swap needs." |
+| An EVM coin pauses its orders and refuses a new swap while fewer than two of its hosts can read the swap history. | CHANGELOG, Breaking changes: "An EVM coin pauses its orders…"; Divergences: "An EVM swap starts only with hosts that can read the swap history." |
+| Activating a TRON coin that can trade is refused without `swap_contract_address`. | CHANGELOG, Breaking changes: "Activating a TRON coin that can trade now needs `swap_contract_address`." |
+| Activating a UTXO, BCH or QTUM coin over Electrum is refused when its chain time cannot be read. | CHANGELOG, Breaking changes: "A UTXO coin whose chain time cannot be read is refused at activation." |
+| The refusal of header verification for a header layout without a known block hash has a new error text. | CHANGELOG, Breaking changes: "The refusal of header verification…" |
+
+### 0.5.2-beta.1
+
+| What a client sees | Detail |
+| --- | --- |
+| `my_swap_status`, `my_recent_swaps` and `active_swaps` answer a legacy swap record with fields blanked, and `import_swaps` skips a record copied from these answers. | CHANGELOG, Breaking changes: "The answers about a node's own swaps carry a legacy swap record redacted…"; Divergences: "A legacy swap record is answered redacted." |
+| A second `recover_funds_of_swap` call for a swap whose recovery is still running is refused at once. | CHANGELOG, Changed: "Only one recovery of a swap runs at a time."; Divergences: "One recovery of a swap at a time." |
+| A swap on a pair with `BTC-segwit` between this version and an earlier KDF Reloaded version ends in `NegotiateFailed`. | CHANGELOG, Breaking changes: "A swap on a pair with `BTC-segwit`…" |
+
+### 0.5.0-beta.1
+
+| What a client sees | Detail |
+| --- | --- |
+| A new swap needs two nodes of each coin that agree, or a trusted node: `setprice`, `buy` and `sell` can refuse a coin, and the activation field `swap_evidence_node` has the error `SwapEvidenceNodeNotInList`. | CHANGELOG, Breaking changes: "A new swap needs two nodes of the coin that agree…"; Divergences: "Swap chain reads must agree between two nodes." |
+| A refund step whose chain reads do not agree waits, and at its deadline the swap ends with a refund-failed event whose text names the fix. | The same CHANGELOG entry; Divergences: "A swap refund waits for chain reads it can rely on, up to a bound." |
+| The legacy `disable_coin` of a platform coin with active tokens makes it passive and answers `passivized: true`. | CHANGELOG, Breaking changes: "`disable_coin` of a platform coin that has active tokens no longer removes it."; Divergences: "`disable_coin` and the passive platform: what still differs." |
+| A platform-with-tokens activation that names a token registered for another platform is refused. | CHANGELOG, Breaking changes: "A platform-with-tokens activation…" |
+| RPC answers no longer have `<`, `>` and `&` replaced by HTML entities. | CHANGELOG, Breaking changes: "RPC answers no longer have…" |
+| `account_balance` answers `page_balance` as an object keyed by ticker. | CHANGELOG, Breaking changes: "`account_balance` now answers `page_balance`…"; Divergences: "`page_balance` of a page that lists no address…" |
+| The `version` answer is `R<version>-<short commit hash>`, not the bare commit hash. | CHANGELOG, Breaking changes: "The `version` answer is no longer the bare commit hash."; Divergences: "Reported version." |
+| Under an HD login, `priv_key_policy: IguanaPrivKey` selects the node's single internal key for more coin families. | CHANGELOG, Breaking changes: "Under an HD login, `priv_key_policy: IguanaPrivKey`…" |
+| The transaction history of UTXO coins, Qtum, QRC20 tokens, BCH and SLP drops transactions that are no longer on the chain. | CHANGELOG, Breaking changes: "Transaction history now drops transactions…" |
+
+### 0.4.1-beta.1
+
+| What a client sees | Detail |
+| --- | --- |
+| The order book no longer shows ARRR or BC2 orders from nodes that cannot complete such a swap. | CHANGELOG, Changed: "The order book no longer shows ARRR or BC2 orders…" |
+
+### 0.4.0-beta.1
+
+| What a client sees | Detail |
+| --- | --- |
+| A withdrawal that asks for something the coin cannot do answers `UnsupportedError`; this includes an ARRR withdrawal that sets `fee` or `from`. | CHANGELOG, Changed: "A withdrawal refused as unsupported…" and "An ARRR withdrawal that sets `fee` or `from`…" |
+| Without an HD login, a UTXO withdrawal that names `from` is refused with `UnexpectedFromAddress`. | CHANGELOG, Changed: "Under an iguana login (without `enable_hd`)…" |
+| `recover_funds_of_swap` refuses to refund the maker payment once the maker's spend of the taker payment was sent. | CHANGELOG, Fixed: "`recover_funds_of_swap` no longer refunds the maker payment…" |
+| Under an HD login the node has a new identity, so its public key and peer ID differ from those of earlier versions. | CHANGELOG, "Upgrade note: a new node identity under an HD login" |
+| Under an HD login a Tendermint coin shows the standard address of the seed, not the address of earlier versions. | CHANGELOG, "Upgrade note: Tendermint coins under an HD login move to the seed's standard address" |
+
 ## What is KDF Reloaded?
 
 KDF Reloaded is a GPLv2-only continuation of the Komodo DeFi Framework codebase, anchored to upstream commit `c1d46c0c1592faa0860f704008b2b2381bc3840f` (2022-06-03) — the last commit unambiguously distributed under GPLv2-only by upstream. Post-anchor history in this repository contains independently authored work plus selected imported/adapted components from publicly available, license-compatible sources; see [`docs/reloaded-rewrite/34-provenance-ledger.md`](docs/reloaded-rewrite/34-provenance-ledger.md).
