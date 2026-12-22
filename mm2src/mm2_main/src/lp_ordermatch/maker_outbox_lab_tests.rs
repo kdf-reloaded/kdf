@@ -451,14 +451,14 @@ fn run(params: Params) -> Outcome {
     let pair_names: Vec<(String, String)> = (0..params.pairs)
         .map(|i| (format!("LA{i}"), format!("LB{i}")))
         .collect();
-    let mut orders: Vec<(Uuid, String)> = Vec::new();
+    let mut orders: Vec<MakerOrder> = Vec::new();
     let mut order_pairs: Vec<(Uuid, String)> = Vec::new();
     for i in 0..params.orders {
         let (base, rel) = &pair_names[i % params.pairs];
         let order = maker_order(base, rel);
-        orders.push((order.uuid, order.orderbook_topic()));
         order_pairs.push((order.uuid, alb_ordered_pair(base, rel)));
         maker_order_created_p2p_notify(ctx.clone(), &order, vec![], vec![]);
+        orders.push(order);
     }
     let setup_started = Instant::now();
     loop {
@@ -500,11 +500,11 @@ fn run(params: Params) -> Outcome {
             while !stop.load(Ordering::Relaxed) {
                 let target = (t0.elapsed().as_secs_f64() * ups) as u64;
                 while issued.load(Ordering::Relaxed) < target {
-                    let (uuid, topic) = &orders[(rng.next() % orders.len() as u64) as usize];
+                    let order = &orders[(rng.next() % orders.len() as u64) as usize];
                     counter += 1;
-                    let mut message = new_protocol::MakerOrderUpdated::new(*uuid);
+                    let mut message = new_protocol::MakerOrderUpdated::new(order.uuid);
                     message.with_new_price(ratio(counter));
-                    maker_order_updated_p2p_notify(ctx.clone(), topic.clone(), message, None);
+                    maker_order_updated_p2p_notify(ctx.clone(), order, message);
                     issued.fetch_add(1, Ordering::Relaxed);
                 }
                 std::thread::sleep(Duration::from_millis(2));
@@ -599,9 +599,9 @@ fn run(params: Params) -> Outcome {
             let orderbook = octx.orderbook.lock();
             orders
                 .iter()
-                .filter_map(|(uuid, _)| {
-                    orderbook.find_order_by_uuid(uuid).map(|item| {
-                        (*uuid, ModelOrder {
+                .filter_map(|order| {
+                    orderbook.find_order_by_uuid(&order.uuid).map(|item| {
+                        (order.uuid, ModelOrder {
                             price: item.price,
                             max_volume: item.max_volume,
                             min_volume: item.min_volume,

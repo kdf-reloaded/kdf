@@ -11720,6 +11720,70 @@ mod taker_swap_tests {
             assert_eq!(SENDS.load(Ordering::SeqCst), 0);
         }
 
+        // CRD ch.51, status note of 2026-12-22 after R117: a recorded refund that can still be mined holds a new
+        // refund back.
+        mod recorded_refund_wait {
+            use super::*;
+            use std::sync::atomic::Ordering as AtomicOrdering;
+
+            fn mock_sends(refunds: &'static AtomicUsize, claims: &'static AtomicUsize) {
+                TestCoin::send_taker_refunds_payment
+                    .mock_safe(move |_, _, _, _, _, _, _| MockResult::Return(counting(refunds)));
+                TestCoin::send_taker_spends_maker_payment
+                    .mock_safe(move |_, _, _, _, _, _, _| MockResult::Return(counting(claims)));
+            }
+
+            fn refund_ready() -> (TakerSwap, std::path::PathBuf) {
+                let mut swap = taker_swap_before_its_refund();
+                let dbdir = with_a_record_of_its_own(&mut swap);
+                (swap, dbdir)
+            }
+
+            fn refund_found() -> (TakerSwap, std::path::PathBuf) {
+                let mut swap = taker_swap_before_its_refund();
+                TestCoin::search_for_swap_tx_spend_my.mock_safe(|_, _, _, _, _, _, _, _| {
+                    MockResult::Return(Box::pin(futures::future::ready(Ok(Some(FoundSwapTxSpend::Refunded(
+                        eth_tx(),
+                    ))))))
+                });
+                let dbdir = with_a_record_of_its_own(&mut swap);
+                (swap, dbdir)
+            }
+
+            fn claim_ready() -> (TakerSwap, std::path::PathBuf) {
+                let mut swap = taker_swap_before_its_claim();
+                let dbdir = with_a_record_of_its_own(&mut swap);
+                (swap, dbdir)
+            }
+
+            fn run(
+                swap: &TakerSwap,
+                held: Vec<RecordedTx>,
+                recorded: Vec<RecordedTx>,
+            ) -> (Result<RecoveredSwap, String>, Vec<RecoveryEntry>) {
+                let stages = RecoveryStages::for_legacy(recorded);
+                stages.hold_back_for_recorded_refunds(held);
+                let answer = block_on(recorded_attempt(&swap.ctx, swap.uuid, stages, |stages| {
+                    swap.recover_funds_traced(RECOVER_FUNDS_TOTAL_BOUND, stages)
+                }));
+                (answer, entries_of(swap))
+            }
+
+            fn preview(
+                swap: &TakerSwap,
+                held: Vec<RecordedTx>,
+            ) -> (Option<(RecoveredSwapAction, String)>, Result<RecoveredSwap, String>) {
+                let stages = Arc::new(RecoveryStages::preview_only());
+                stages.hold_back_for_recorded_refunds(held);
+                let answer = block_on(swap.recover_funds_traced(RECOVER_FUNDS_TOTAL_BOUND, stages.clone()));
+                (stages.would_send(), answer)
+            }
+
+            fn entries(swap: &TakerSwap) -> Vec<RecoveryEntry> { entries_of(swap) }
+
+            recorded_refund_wait_cases!();
+        }
+
         /// T49 items 2 and 4, taker: a found claim of the maker payment that is recorded is answered as `found`; a
         /// recorded refund that the recovery reaches is broadcast again and, taken, answered as `accepted` in the
         /// stage `send_recorded_again`. Nothing is built.

@@ -12,7 +12,8 @@
 //!   `OrdermatchContext`.
 //! - [`pair_not_ready`] — the text of the first coin of a pair that is not ready.
 //! - [`refresh_maker_pauses`] — the round of the check loop that judges the coins of the own maker orders, and the
-//!   room of the orders (`chain_pause`), and announces again the orders that neither pause holds back any more.
+//!   room of the orders (`chain_pause`), announces again the orders that neither pause holds back any more, and lets
+//!   the orders follow the limits for the claim fee (`claim_fee_minimum`).
 //! - [`PAUSE_JUDGE_TIMEOUT_SECS`] — the longest one coin's judgement may take in a round.
 //! - [`paused_line`], [`resumed_line`], [`taker_refusal_text`] — the user-visible texts.
 //!
@@ -22,6 +23,7 @@
 //! - Nothing is sent to a peer for a declined request: there is no wire change.
 //! - A paused order is never cancelled.
 
+use super::claim_fee_minimum::{bring_orders_in_line, is_not_announced_by_the_round, refresh_limits};
 use super::*;
 use common::custom_futures::FutureTimerExt;
 use futures::future::join_all;
@@ -347,7 +349,8 @@ pub(crate) struct OwnOrder {
 /// orders in the wallet's chains of unconfirmed transactions ([`refresh_chain_pause`]); logs one INFO line per change,
 /// in ticker order; sets the order-book pairs whose keep-alives are skipped; and announces again in full the orders of
 /// a coin that is ready again and every order of a pair that is no longer paused, unless the order's pair is still
-/// paused for either cause. Orders whose coins are not active are left alone.
+/// paused for either cause. Beside the judgements it reads the limits of the coins for the claim fee, and at the end it
+/// brings the orders in line with them (`claim_fee_minimum`). Orders whose coins are not active are left alone.
 pub(crate) async fn refresh_maker_pauses(ctx: &MmArc, ordermatch_ctx: &OrdermatchContext) {
     // Read before the snapshot: a pair paused for a new order after this is kept by the rebuild below.
     let snapshot_generation = ordermatch_ctx.evidence_pause.lock().generation;
@@ -386,9 +389,10 @@ pub(crate) async fn refresh_maker_pauses(ctx: &MmArc, ordermatch_ctx: &Ordermatc
             .swap_evidence_ready_for_pause()
             .timeout_secs(PAUSE_JUDGE_TIMEOUT_SECS)
     }));
-    let (judgements, left_chain_pause) = futures::join!(
+    let (judgements, left_chain_pause, ()) = futures::join!(
         judgements,
-        refresh_chain_pause(ctx, ordermatch_ctx, &own_orders, &coins)
+        refresh_chain_pause(ctx, ordermatch_ctx, &own_orders, &coins),
+        refresh_limits(ctx, ordermatch_ctx, &coins)
     );
 
     // An order is announced again when one of its coins resumed, and every order of a pair whose keep-alives were
@@ -437,6 +441,9 @@ pub(crate) async fn refresh_maker_pauses(ctx: &MmArc, ordermatch_ctx: &Ordermatc
             continue;
         }
         let order = order_mutex.lock().await;
+        if is_not_announced_by_the_round(ordermatch_ctx, &uuid) {
+            continue;
+        }
         // The order may have been cancelled or filled meanwhile: then it is not announced.
         if !ordermatch_ctx.maker_orders_ctx.lock().contains_key(&uuid) {
             continue;
@@ -448,4 +455,6 @@ pub(crate) async fn refresh_maker_pauses(ctx: &MmArc, ordermatch_ctx: &Ordermatc
             rel_coin.coin_protocol_info(),
         );
     }
+
+    bring_orders_in_line(ctx, ordermatch_ctx, &own_orders, &coins).await;
 }

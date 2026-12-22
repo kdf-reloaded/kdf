@@ -1763,6 +1763,329 @@ the three-tier locktime ladder of R15 MUST NOT be re-proportioned; and
 the negotiation acknowledgement MUST NOT be widened beyond the boolean
 plus optional reason that chapter 33 binds.
 
+## 52.10A Reference Persisted Record of a Version-Two Swap, and What a Resuming Node Reads (passed the KDF Dirty Gate 2026-12-22)
+
+> **Status note (2026-12-22, KDF Spec Reader; maintainer decision of
+> 2026-12-22; passed the KDF Dirty Gate on 2026-12-22, measure 0.03;
+> attestation in §52.16).** A user can move a database folder written by a reference node to
+> this project with version-two swaps still running. The node then has to
+> load the stored record of each such swap and finish it. This note
+> records the persisted form at the rows `v2.6.0-beta` and `v3.0.0-beta`
+> of [chapter 02](02-baseline-state.md) §2.15A. The form is the same at
+> both rows, and the same at the row `PR #2712 (merged 2026-03-04)`, the
+> state whose release build wrote the record of a black-box lab run of
+> 2026-12-22 (a version-two taker swap stopped after its taker payment).
+> Every column, member and value named below is persisted interface. No
+> existing sentence of this chapter is changed.
+>
+> **1. Where the record lives.**
+>
+> 1. *Native build.* One row of the `my_swaps` table of
+>    [chapter 44](44-database-persistence-and-migrations.md) §44.5 in the
+>    wallet's `MM2.db`. There is no per-swap file. `swap_type` is `1` for
+>    a maker and `2` for a taker (`0` is a legacy swap, chapter 51). The
+>    migration ledger is at state `15` at both rows; no migration step
+>    concerns version-two rows only.
+> 2. *Browser build.* The IndexedDB database `swap` (schema version 2),
+>    object store `my_swaps` (members `uuid`, `my_coin`, `other_coin`,
+>    `started_at`, `is_finished` as `0`/`1`, `swap_type`; a combined index
+>    on `is_finished` and `swap_type`) plus object store `saved_swap`
+>    (members `uuid` and `saved_swap`, the record of item 5 as one JSON
+>    object). D7 records that this project's browser storage of
+>    version-two swaps is a stub; the browser form is recorded here only
+>    so that a later implementation has it.
+> 3. *Swap lock.* The native exclusion lock of R6 is the per-swap lock
+>    file of chapter 44 R44.9A.6 to R44.9A.9, the same file the legacy
+>    machines use. A reference node that was stopped leaves the file
+>    behind; the resuming node takes it over once it is stale
+>    (R44.9A.8), so the first resume can wait up to one time-to-live.
+>
+> **2. The row of a version-two swap.** A reference node writes every
+> column below when the swap starts (before the first event), writes the
+> events into `events_json`, and sets `is_finished` when the swap ends.
+> All of them are non-null in a version-two row. The reference reader of
+> both rows refuses a version-two row in which a column it reads is null,
+> in which `secret` or `p2p_privkey` is not exactly 32 bytes, or in which
+> `other_p2p_pub` is not a valid point.
+>
+> | Column | Maker row | Taker row | Encoding |
+> | --- | --- | --- | --- |
+> | `my_coin` / `other_coin` | maker coin / taker coin | taker coin / maker coin | ticker text |
+> | `uuid` | swap identifier | swap identifier | hyphenated lowercase text |
+> | `started_at` | own start time | own start time | integer, Unix seconds |
+> | `is_finished` | `0`, then `1` at the end | same | integer `0`/`1` |
+> | `events_json` | event array (item 4) | event array (item 4) | JSON text, `[]` until the first event |
+> | `swap_type` | `1` | `2` | integer |
+> | `maker_volume`, `taker_volume`, `premium` | the swap's amounts | same | rational text (item 3) |
+> | `dex_fee`, `dex_fee_burn` | see item 2.2 | see item 2.2 | rational text (item 3) |
+> | `secret` | the maker's secret | the taker's own secret (the funding's immediate-refund secret) | exactly 32 bytes |
+> | `secret_hash` | hash of that secret | hash of that secret | 20 bytes (algorithm `1`) or 32 bytes (algorithm `2`) |
+> | `secret_hash_algo` | algorithm code | algorithm code | integer: `1` = RIPEMD-160 of SHA-256, `2` = SHA-256; no other value is valid |
+> | `p2p_privkey` | own per-swap peer-to-peer key | same | exactly 32 bytes; 32 zero bytes when the swap has no own per-swap key |
+> | `lock_duration` | negotiated lock duration | same | integer seconds |
+> | `maker_coin_confs`, `taker_coin_confs` | confirmation settings | same | integer |
+> | `maker_coin_nota`, `taker_coin_nota` | notarisation settings | same | integer `0`/`1` |
+> | `other_p2p_pub` | the taker's peer-to-peer key | the maker's peer-to-peer key | 33-byte compressed secp256k1 point |
+> | `swap_version` | negotiated protocol version ([chapter 13](13-swap-version-negotiation.md)) | same | integer; `2` in the lab record |
+>
+> 2.1. *What a resume uses.* On resume the reference rebuilds the machine
+> from the coins, the identifier, the start time, the lock duration, the
+> three amount columns `maker_volume`, `taker_volume` and `premium`, the
+> secret, the algorithm code, the four confirmation columns, the own
+> peer-to-peer key, the counterparty's peer-to-peer key and
+> `swap_version`. It does not use `secret_hash`: it hashes the stored
+> secret again with the stored algorithm. A wrong algorithm code
+> therefore gives a different secret hash than the one the payments were
+> built with.
+>
+> 2.2. *The dex-fee columns.* `dex_fee` holds the part paid to the fee
+> recipient (without the burn part) and `dex_fee_burn` the burn part of
+> the fee descriptor of
+> [chapter 16](16-swap-v2-pre-burn-output.md), as computed when the row
+> was written; `dex_fee_burn` is `0` when the descriptor has no burn part
+> (the standard form and the no-fee case), and both are `0` in the no-fee
+> case. The maker writes the estimate made before it knows the taker's
+> public key, so a maker row can show a fee for a swap whose real fee is
+> waived (chapter 16 R12A). A resume does not use either column: each
+> step that needs the fee recomputes it from the amounts and the public
+> keys. The version-two swap-status answer returns `dex_fee` and does not
+> return `dex_fee_burn`.
+>
+> **3. Number encodings.** Three encodings occur, each in its own place.
+>
+> | Where | Encoding | Examples |
+> | --- | --- | --- |
+> | The five amount columns of item 2 | *Rational text*: the numerator, a slash and the denominator, in lowest terms, the denominator positive; only the numerator when the denominator is 1; a minus sign, if any, before the numerator. Never a decimal point. | `1/777`, `1`, `0` |
+> | The trade-fee `amount` inside events (item 4) | Decimal string, as the arbitrary-precision decimal type of the workspace prints it | `0.00000274` |
+> | Amounts in the browser record (item 5) | The serialised rational: a two-element array of numerator and denominator, each a two-element array of a sign (`-1`, `0` or `1`) and an array of base-2³² digits, least significant first | `[[1,[1]],[1,[777]]]`; zero is `[[0,[]],[1,[1]]]` |
+>
+> The workspace's JSON number reader accepts a decimal string, the
+> serialised rational and an object with string members `numer` and
+> `denom`; it does not accept rational text. A rational-text column read
+> through it fails for every non-integer value — the failure the lab run
+> saw on `dex_fee` (`1/777`). The swap-status answers expose each amount
+> as an object with members `decimal`, `rational` (the serialised
+> rational) and `fraction` (`numer` and `denom` as strings); that is an
+> answer shape, not a stored one.
+>
+> **4. The event array.** `events_json` (and the `events` member of the
+> browser record) is a JSON array in event order. Each element is an
+> object with the member `event_type`, the event name, and the member
+> `event_data`, an object holding the event's members. `Completed` has no
+> `event_data` member. The event names are those of R22 and R36. Shapes
+> that recur:
+>
+> - *transaction*: `{"tx_hex": <hex>, "tx_hash": <hex>}` — the signed
+>   transaction bytes and its identifier, lowercase hex without a prefix.
+>   A resuming node parses the transaction from `tx_hex`.
+> - *preimage*: `{"preimage": <hex>, "signature": <hex>}`.
+> - *trade fee*: `{"coin": <ticker>, "amount": <decimal string>,
+>   "paid_from_trading_vol": <bool>}`; a missing
+>   `paid_from_trading_vol` reads as `false`.
+> - *maker negotiation data*: `taker_payment_locktime`,
+>   `taker_funding_locktime` (integers), `maker_coin_htlc_pub_from_taker`,
+>   `taker_coin_htlc_pub_from_taker`, `taker_secret_hash` (hex), and
+>   `maker_coin_swap_contract`, `taker_coin_swap_contract` (hex or
+>   `null`).
+> - *taker negotiation data*: `maker_payment_locktime` (integer),
+>   `maker_secret_hash` (hex), `taker_coin_maker_address` (the maker's
+>   taker-coin address as text), `maker_coin_htlc_pub_from_maker`,
+>   `taker_coin_htlc_pub_from_maker` (hex), and
+>   `maker_coin_swap_contract`, `taker_coin_swap_contract` (hex or
+>   `null`).
+> - *start blocks*: `maker_coin_start_block`, `taker_coin_start_block`
+>   (integers).
+> - *reason*: the discriminant of the vocabulary named in the tables. A
+>   reason without a value is stored as the bare string of its
+>   discriminant; a reason with a value as a one-member object whose key
+>   is the discriminant (`{"<discriminant>": <value>}`).
+>
+> Maker events (`event_data` members):
+>
+> | `event_type` | Members |
+> | --- | --- |
+> | `Initialized` | start blocks; `maker_payment_trade_fee`, `taker_payment_spend_trade_fee` (trade fee) |
+> | `WaitingForTakerFunding` | start blocks; `negotiation_data` (maker); `maker_payment_trade_fee` (trade fee) |
+> | `TakerFundingReceived` | start blocks; `negotiation_data`; `taker_funding` (transaction); `maker_payment_trade_fee` |
+> | `MakerPaymentSentFundingSpendGenerated` | start blocks; `negotiation_data`; `maker_payment`, `taker_funding` (transaction); `funding_spend_preimage` (preimage) |
+> | `MakerPaymentRefundRequired` | start blocks; `negotiation_data`; `maker_payment` (transaction); `reason` (maker refund reason) |
+> | `MakerPaymentRefunded` | `maker_payment`, `maker_payment_refund` (transaction); `reason` (maker refund reason) |
+> | `TakerPaymentReceived` | start blocks; `negotiation_data`; `maker_payment`, `taker_payment` (transaction) |
+> | `TakerPaymentReceivedAndPreimageValidationSkipped` | as `TakerPaymentReceived` |
+> | `TakerPaymentSpent` | start blocks; `maker_payment`, `taker_payment`, `taker_payment_spend` (transaction); `negotiation_data` |
+> | `Aborted` | `reason` (maker abort reason) |
+> | `Completed` | none |
+>
+> Taker events (`event_data` members):
+>
+> | `event_type` | Members |
+> | --- | --- |
+> | `Initialized` | start blocks; `taker_payment_fee`, `maker_payment_spend_fee` (trade fee) |
+> | `Negotiated` | start blocks; `negotiation_data` (taker); `taker_payment_fee`, `maker_payment_spend_fee` |
+> | `TakerFundingSent` | start blocks; `negotiation_data`; `taker_funding` (transaction) |
+> | `TakerFundingRefundRequired` | start blocks; `negotiation_data`; `taker_funding` (transaction); `reason` (funding refund reason) |
+> | `MakerPaymentAndFundingSpendPreimgReceived` | start blocks; `negotiation_data`; `taker_funding`, `maker_payment` (transaction); `funding_spend_preimage` (preimage) |
+> | `MakerPaymentConfirmed` | as `MakerPaymentAndFundingSpendPreimgReceived` |
+> | `TakerPaymentSent` | start blocks; `taker_payment`, `maker_payment` (transaction); `negotiation_data` |
+> | `TakerPaymentSentAndPreimageSendingSkipped` | as `TakerPaymentSent` |
+> | `TakerPaymentRefundRequired` | `taker_payment` (transaction); `negotiation_data`; `reason` (payment refund reason) |
+> | `TakerPaymentSpent` | start blocks; `maker_payment`, `taker_payment`, `taker_payment_spend` (transaction); `negotiation_data` |
+> | `MakerPaymentSpent` | start blocks; `maker_payment`, `taker_payment`, `taker_payment_spend`, `maker_payment_spend` (transaction); `negotiation_data` |
+> | `TakerFundingRefunded` | `funding_tx`, `funding_tx_refund` (transaction); `reason` (funding refund reason) |
+> | `TakerPaymentRefunded` | `taker_payment`, `taker_payment_refund` (transaction); `reason` (payment refund reason) |
+> | `Aborted` | `reason` (taker abort reason) |
+> | `Completed` | none |
+>
+> Reason vocabularies. The meanings are the ones R22 and R36 give in
+> words, in the same order; "text" is a free-text string, "integer" an
+> unsigned integer, "secret" the 32-byte secret in hex.
+>
+> | Vocabulary | Discriminants (value) |
+> | --- | --- |
+> | maker abort reason | `FailedToGetMakerCoinBlock`, `FailedToGetTakerCoinBlock`, `FailedToGetMakerPaymentFee`, `FailedToGetTakerPaymentSpendFee`, `BalanceCheckFailure`, `DidNotReceiveTakerNegotiation`, `TakerAbortedNegotiation` (text each); `ReceivedInvalidTakerNegotiation` (none); `TooLargeStartedAtDiff`, `TakerProvidedInvalidFundingLocktime`, `TakerProvidedInvalidPaymentLocktime` (integer each); `FailedToParsePubkey`, `DidNotReceiveTakerFundingInfo`, `FailedToParseTakerFunding`, `TakerFundingValidationFailed`, `FailedToGenerateFundingSpend`, `FailedToSendMakerPayment`, `MakerPaymentRefundFailed` (text each) |
+> | maker refund reason | `DidNotGetTakerPayment`, `FailedToParseTakerPayment`, `TakerPaymentNotConfirmedInTime`, `DidNotGetTakerPaymentSpendPreimage`, `TakerPaymentSpendPreimageIsNotValid`, `TakerPaymentSpendNotConfirmedInTime`, `FailedToParseTakerPreimage`, `FailedToParseTakerSignature`, `TakerPaymentSpendBroadcastFailed` (text each); `TakerFundingNotSpentInTime`, `TakerFundingReclaimedTimelock` (none); `TakerFundingReclaimedSecret` (secret); `ErrorOnTakerFundingSpendSearch` (text) |
+> | taker abort reason | `FailedToGetMakerCoinBlock`, `FailedToGetTakerCoinBlock`, `FailedToGetTakerPaymentFee`, `FailedToGetMakerPaymentSpendFee`, `BalanceCheckFailure`, `DidNotReceiveMakerNegotiation` (text each); `TooLargeStartedAtDiff` (integer); `FailedToParsePubkey`, `FailedToParseAddress` (text); `MakerProvidedInvalidLocktime`, `SecretHashUnexpectedLen` (integer); `DidNotReceiveMakerNegotiated`, `MakerDidNotNegotiate`, `FailedToSendTakerFunding`, `CouldNotExtractSecret`, `FailedToSpendMakerPayment`, `TakerFundingRefundFailed`, `TakerPaymentRefundFailed` (text each) |
+> | funding refund reason | `DidNotReceiveMakerPayment`, `FailedToParseFundingSpendPreimg`, `FailedToParseFundingSpendSig`, `FailedToSendTakerPayment`, `MakerPaymentValidationFailed`, `FundingSpendPreimageValidationFailed`, `FailedToParseMakerPayment`, `MakerPaymentNotConfirmedInTime` (text each) |
+> | payment refund reason | `MakerPaymentNotConfirmedInTime`, `MakerPaymentSpendNotConfirmedInTime`, `FailedToGenerateSpendPreimage`, `MakerDidNotSpendInTime` (text each) |
+>
+> **5. The browser record.** The `saved_swap` member is one JSON object
+> with the members `maker_coin`, `maker_volume`, `started_at`,
+> `lock_duration`, `taker_coin`, `taker_volume`, `taker_premium`,
+> `dex_fee_amount`, `dex_fee_burn`, `secret_hash_algo`, `conf_settings`
+> (an object with `maker_coin_confs`, `maker_coin_nota`,
+> `taker_coin_confs`, `taker_coin_nota`), `uuid`, `p2p_keypair`,
+> `events` and `swap_version`, plus, for a maker, `maker_secret`,
+> `maker_secret_hash` and `taker_p2p_pub`, and for a taker,
+> `taker_secret`, `taker_secret_hash` and `maker_p2p_pub`. The amounts use
+> the serialised rational of item 3; the secret and the secret hash are
+> lowercase hex; `secret_hash_algo` is the name `DHASH160` or `SHA256`
+> (not the integer of the native column); `p2p_keypair` is an array of the
+> 32 key bytes as numbers, or `null`; the counterparty's peer-to-peer key
+> is an array of its 33 bytes as numbers; a missing `swap_version` reads
+> as `1`.
+>
+> **6. What else a resumed swap needs from the stored state.**
+>
+> 1. *Own HTLC keys are not stored.* Each role derives its own per-coin
+>    HTLC key again from the activated coin's key and the swap's unique
+>    data: for the maker its secret hash, for the taker the 16 bytes of
+>    the swap identifier (chapter 15 R36). The resuming node must
+>    therefore run with the same wallet secret, and with the same
+>    hierarchical-deterministic account and address activated for both
+>    coins, as the node that started the swap (R7 already waits for both
+>    coins).
+> 2. *The counterparty's keys and address* come from the stored
+>    negotiation data and are parsed with the coin of the field: both HTLC
+>    keys with that coin's public-key parser, the taker's stored maker
+>    address with the taker coin's address parser. A value that does not
+>    parse refuses the resume (R9, fifth case).
+> 3. *Swap-contract members* of the stored negotiation data are written
+>    but not read back at either row: a resumed machine takes the contract
+>    addresses it needs from the coins' configuration. A resuming node
+>    does not need them, and must still accept them.
+> 4. *Secrets.* The maker's own secret and the taker's own secret are in
+>    the row. The maker's secret, which the taker needs for its claim, is
+>    not stored apart: the taker extracts it again from the spend of its
+>    taker payment, which is stored in `TakerPaymentSpent`.
+> 5. *Version markers.* `swap_type` selects the role and the protocol;
+>    `swap_version` the negotiated version. A legacy row
+>    (`swap_type` `0`) can carry a null `swap_version` (chapter 51
+>    §51.10A item 1); a version-two row never does.
+> 6. *Unknown content.* The reference reader of both rows ignores a member
+>    it does not know inside `event_data` and inside the browser record,
+>    and refuses the whole record when the array holds an event name it
+>    does not know or a reason discriminant it does not know.
+>
+> **7. Requirements on this project.** A node of this project that resumes
+> a version-two swap from a database written by a reference node:
+>
+> 1. MUST read the five amount columns as rational text, and MUST write
+>    them as rational text. It MAY also accept a plain decimal in those
+>    columns for rows that earlier builds of this project wrote.
+> 2. MUST read `secret_hash_algo` `1` as RIPEMD-160 of SHA-256 and `2` as
+>    SHA-256, MUST refuse any other value with the parse failure of R9
+>    (fifth case), and MUST write the same codes.
+> 3. MUST read and write each event as an object with `event_type` and
+>    `event_data`, under the event names of R22 and R36.
+> 4. MUST read and write the member shapes of item 4 (transaction,
+>    preimage, trade fee, both negotiation-data forms, reasons) under the
+>    member names given there.
+> 5. MUST read the five reason vocabularies of item 4 in their own event
+>    members. A record whose last event is a refund-required event carries
+>    a refund reason; such a swap has committed funds, and a reader that
+>    refuses the reason leaves those funds without the automatic refund.
+> 6. MUST refuse, with the parse failure of R9 (fifth case), a `secret`
+>    or `p2p_privkey` column that is not exactly 32 bytes and an
+>    `other_p2p_pub` that is not a valid 33-byte point, and MUST NOT
+>    shorten, pad or zero-fill such a value. It MUST read 32 zero bytes in
+>    `p2p_privkey` as "no own key" and MUST write 32 zero bytes for that
+>    case.
+> 7. MUST append each new event in the shape of item 4 to the array it
+>    read, so that one record never mixes two event shapes. It MAY add
+>    members inside `event_data` that the reference does not know. It
+>    MUST NOT write an event name or a reason discriminant outside the
+>    vocabularies of item 4 into a record that a reference node may read
+>    again, or that node can no longer load the swap (item 6.6).
+> 8. MUST read the swap-status columns with the same rules, so that the
+>    swap-status answers of a resumed swap work.
+>
+> **8. Where this project's tree differs today (origin `dev`, as of
+> 2026-12-22).** Read from this repository's own code; each item is a
+> mismatch the requirements of item 7 remove.
+>
+> 1. The native reader of a version-two row hands the five amount columns
+>    to the JSON number reader of item 3, which refuses rational text; the
+>    native writer stores each amount as a decimal, which the reference
+>    reader refuses and which loses the exact value of a fee such as
+>    `1/777`. This is the first error of the lab run.
+> 2. The native writer stores the algorithm code as `0` for RIPEMD-160 of
+>    SHA-256 and `1` for SHA-256, and the reader reads `1` as SHA-256 and
+>    any other value as RIPEMD-160 of SHA-256. A reference row of a UTXO
+>    pair (code `1`) is therefore read as SHA-256, and a reference row of
+>    an EVM pair (code `2`) as RIPEMD-160 of SHA-256; a row this project
+>    writes (code `0`) is refused by the reference.
+> 3. The event types carry no tag and content setting, so an event is
+>    read and written as a one-member object keyed by its name; a
+>    reference event is refused at its first member. This is the second
+>    error of the lab run (V4 recorded the shape difference).
+> 4. Two event names differ (V4): the maker's preimage-skipping received
+>    event and the taker's preimage-skipping sent event lack the
+>    conjunction of the reference names.
+> 5. Every transaction member is a bare hex string instead of the
+>    transaction object.
+> 6. The four trade-fee members are bare numbers instead of the trade-fee
+>    object; the two defaulted members this project added to the
+>    `Initialized` events (the headroom and the reservable part, V5) stand
+>    in for the `coin` and `paid_from_trading_vol` members the reference
+>    stores. V5 resolved the reservation, not the stored shape.
+> 7. The negotiation-data member names differ: the maker form names the
+>    taker's two HTLC keys without the `_from_taker` suffix, and the taker
+>    form names the maker's two HTLC keys without the `_from_maker` suffix
+>    and the maker's address `taker_coin_address`.
+> 8. One shared abort vocabulary is used in every reason member, in place
+>    of the five reference vocabularies; it lacks, among others, every
+>    unit and secret-carrying maker refund reason. The status notes of
+>    this chapter that name the `InternalError` discriminant refer to that
+>    shared vocabulary, which no reference vocabulary contains.
+> 9. The taker's `MakerPaymentSpent` event lacks the `maker_payment` and
+>    `taker_payment_spend` members, which the reference requires.
+> 10. The native writer stores an empty `p2p_privkey` when the swap has
+>     no own key, where the reference requires 32 bytes; the native reader
+>     copies at most 32 bytes of `secret` into a zero-filled value instead
+>     of refusing a wrong width.
+>
+> No version-two swap starts in this project today (the status note of
+> 2026-11-27 after R18), so the only version-two rows in the field are
+> rows that reference nodes wrote. The correction therefore needs no
+> migration of rows this project wrote.
+>
+> **Code-quality finding (informative; this repository's own code).** The
+> reader of the version-two swap-status answer parses the four amount
+> columns it selects as decimals, while its own comment says the columns
+> hold fractions; it fails on the same `1/777` value. Proposed fix: one
+> rational-text reader shared by the resume path and the status path
+> (item 7.1, 7.8).
+
 ## 52.11 Invariants
 
 | Invariant                                                                     | Bound by      |
@@ -1975,7 +2298,39 @@ of 2026-12-15 after R9).* For a maker and for a taker:
    (store and go on, store and end, do not store and end) with its own
    test storage.
 
-**T25.** *A refund sent on one host's answer (the status note of
+**T25.** *(passed the KDF Dirty Gate with §52.10A on 2026-12-22.)* *A reference record resumes.*
+A fixture database holding one maker row and one taker row in the form
+of §52.10A items 2–4 — rational-text amounts including a non-integer
+dex fee, algorithm code `1`, 32 zero bytes of own peer-to-peer key,
+events in the `event_type`/`event_data` form with transaction and
+trade-fee objects — is read into both role machines without error, and
+each resumes at the state named by its last event (R8). A second
+fixture with algorithm code `2` resumes with SHA-256 as its algorithm.
+
+**T26.** *(passed the KDF Dirty Gate with §52.10A on 2026-12-22.)* *Every reference event and
+reason reads.* Each maker and taker event of §52.10A item 4, and each
+discriminant of the five reason vocabularies in its own event member,
+reads from the reference JSON form; an unknown member inside
+`event_data` is ignored.
+
+**T27.** *(passed the KDF Dirty Gate with §52.10A on 2026-12-22.)* *Appends keep the reference
+form.* After a resume from the T25 fixture, every event the node
+appends has the shape of §52.10A item 4, the array holds one shape only,
+and the amount columns and the algorithm code are written as §52.10A
+items 2 and 3 require.
+
+**T28.** *(passed the KDF Dirty Gate with §52.10A on 2026-12-22.)* *Wrong widths refuse.* A row
+whose `secret` or `p2p_privkey` is not 32 bytes, whose `other_p2p_pub`
+is not a valid point, or whose algorithm code is neither `1` nor `2`,
+refuses the resume with the parse failure of R9 (fifth case), records no
+event and takes no reservation.
+
+**T29.** *(passed the KDF Dirty Gate with §52.10A on 2026-12-22.)* *Status of a reference record.*
+The version-two swap-status answer for the T25 rows returns each amount,
+including the `1/777` fee, with its `decimal`, `rational` and
+`fraction` members.
+
+**T30.** *A refund sent on one host's answer (the status note of
 2026-12-22 after R34).* Over scripted nodes:
 
 1. a single answer "not spent" of the funding search and of the taker's
@@ -2206,6 +2561,14 @@ reserving the full persisted estimate, in the newly correct bucket,
 which changes only which bucket a token's send-fee reservation lands in
 on resume, never how much is reserved.
 
+> **Pointer (2026-12-22, KDF Spec Reader; passed the KDF Dirty Gate with
+> §52.10A on 2026-12-22, measure 0.03).**
+> V4 and V5 concern the stored shape of the events. §52.10A records the
+> whole persisted record of the reference rows and lists, in its item 8,
+> every place where this project's tree reads or writes another shape.
+> V5's resolution changed what is reserved; the stored trade-fee members
+> are still bare numbers (§52.10A item 8.6). V4 and V5 are not edited.
+
 **V6.** The present tree's maker machine reaches its terminal abort
 state from the refund state on a failed refund, and its taker machine
 reaches it from the post-spend states, exactly as R21, R32 and R44
@@ -2327,9 +2690,41 @@ divergence rather than resolving it.
   row T24. Reloaded-original; it records the maintainer's decisions of
   2026-12-15 and rests on this repository's code. No forbidden-class
   input.
+- *KDF Spec Reader addition of 2026-12-22 (passed the KDF Dirty Gate on
+  2026-12-22, measure 0.03; no leak findings):* §52.10A, the pointer after V5
+  and the test rows T25–T29, on the maintainer's decision of 2026-12-22
+  that this project must load and finish a version-two swap that a
+  reference node started and saved. Forbidden-class input taken, under
+  the chapter-01 two-team procedure, for the persisted record of the
+  version-two maker and taker swaps only — the row columns and their
+  encodings, the event and reason vocabularies with their member names,
+  the browser record, and which stored values a resume reads — at the
+  rows `v2.6.0-beta` and `v3.0.0-beta`, compared with the row
+  `PR #2712 (merged 2026-03-04)`. Also used: the persisted output of a
+  black-box lab run of 2026-12-22 (a release build of that row; its
+  database rows and its swap-status answer), and this repository's own
+  code for item 8. No source text, private helper structure, log or
+  error string, or internal decomposition was copied; the names given
+  are persisted column, member, event and discriminant names.
+  Scope attestation of the clearance (one gate pass covering this
+  chapter's §52.10A, chapter 51 §51.10A, the chapter 44 pointers and the
+  chapter 02 row `PR #2712 (merged 2026-03-04)`):
+  - *Extent:* the version-two maker and taker persisted record as
+    written, read back and resumed, in native database and browser
+    storage; the legacy saved-swap record members and payloads; the
+    swap-version migration step; the number reader; the fee columns. The
+    rows `v2.6.0-beta` and `v3.0.0-beta` were read in full for this
+    subject; the row `PR #2712 (merged 2026-03-04)` was compared by
+    difference; about ten source files per state, plus the baseline
+    anchor for the number reader.
+  - *Method:* reading, plus read-only checks of the historical record's
+    reference metadata for the state rows.
+  - *Measure:* 0.03, against the standard that any verbatim body,
+    transcribed control flow, private name that is not stored, or
+    discretionary message text fails.
 - *Clean-side addition of 2026-12-22:* the status note of that date
   after R34 (a refund of the node's own payment sent on one host's
   answer, and `recovered_later` for a swap of version two) and the test
-  row T25. Reloaded-original; it records the maintainer's decisions of
+  row T30. Reloaded-original; it records the maintainer's decisions of
   2026-12-19 and 2026-12-22 and rests on this repository's code. No
   forbidden-class input.

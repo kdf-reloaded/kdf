@@ -1592,10 +1592,10 @@ mod swap_v2_reads {
         });
     }
 
-    /// CRD ch.52 T25 (CRD ch.52, the status note of 2026-12-22 after R34, item 3): with one of two servers
+    /// CRD ch.52 T30 (CRD ch.52, the status note of 2026-12-22 after R34, item 3): with one of two servers
     /// answering, the search for the funding spend takes its "not spent" in a relaxing scope only.
     #[test]
-    fn t52_25_a_single_not_spent_of_the_funding_is_taken_only_in_a_relaxing_scope() {
+    fn t52_30_a_single_not_spent_of_the_funding_is_taken_only_in_a_relaxing_scope() {
         block_on(async {
             let servers = start_servers(2).await;
             let swap = Swap::new();
@@ -1612,10 +1612,10 @@ mod swap_v2_reads {
         });
     }
 
-    /// CRD ch.52 T25: a single server's spend of the funding, of any kind without a proof, is not taken in a relaxing
+    /// CRD ch.52 T30: a single server's spend of the funding, of any kind without a proof, is not taken in a relaxing
     /// scope; neither are two servers that disagree, nor a server that showed a spend and failed to deliver it.
     #[test]
-    fn t52_25_a_single_spend_of_the_funding_is_not_taken() {
+    fn t52_30_a_single_spend_of_the_funding_is_not_taken() {
         block_on(async {
             let servers = start_servers(2).await;
             let swap = Swap::new();
@@ -1648,10 +1648,10 @@ mod swap_v2_reads {
         });
     }
 
-    /// CRD ch.52 T25: the look at the taker payment takes one server's "not spent" in a relaxing scope, and its call
+    /// CRD ch.52 T30: the look at the taker payment takes one server's "not spent" in a relaxing scope, and its call
     /// then waits for its limit as after an agreed "not spent"; one server's spend is not taken.
     #[test]
-    fn t52_25_a_single_not_spent_of_the_taker_payment_is_taken_in_a_relaxing_scope() {
+    fn t52_30_a_single_not_spent_of_the_taker_payment_is_taken_in_a_relaxing_scope() {
         block_on(async {
             let servers = start_servers(2).await;
             let swap = Swap::new();

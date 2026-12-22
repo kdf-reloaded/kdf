@@ -3308,11 +3308,11 @@ mod swap_v2_reads {
         (found.map_err(|e| e.into_inner()), singles)
     }
 
-    /// CRD ch.52 T25 (CRD ch.52, the status note of 2026-12-22 after R34, item 3): with one node answering, the
+    /// CRD ch.52 T30 (CRD ch.52, the status note of 2026-12-22 after R34, item 3): with one node answering, the
     /// search for the funding spend takes its "not approved" in a relaxing scope only, under two hosts and under a
     /// coin with one host; a single "approved" is not taken.
     #[test]
-    fn t52_25_a_single_not_spent_of_the_funding_is_taken_only_in_a_relaxing_scope() {
+    fn t52_30_a_single_not_spent_of_the_funding_is_taken_only_in_a_relaxing_scope() {
         let fx = v2_fixture(&[A, B], listed(&[A, B]));
         fx.set(B, |node| node.down = true);
         assert_undetermined(
@@ -3342,11 +3342,11 @@ mod swap_v2_reads {
         assert_eq!(singles, 0);
     }
 
-    /// CRD ch.52 T25: the look at the taker payment takes one node's "not spent" in a relaxing scope and then waits
+    /// CRD ch.52 T30: the look at the taker payment takes one node's "not spent" in a relaxing scope and then waits
     /// for its limit; one node's spend is not taken, and a node that showed the payment spent and failed to name the
     /// spend answers against the refund.
     #[test]
-    fn t52_25_a_single_not_spent_of_the_taker_payment_is_taken_in_a_relaxing_scope() {
+    fn t52_30_a_single_not_spent_of_the_taker_payment_is_taken_in_a_relaxing_scope() {
         let fx = v2_fixture(&[A, B], listed(&[A, B]));
         fx.set(B, |node| node.down = true);
         assert_undetermined(
@@ -3374,11 +3374,11 @@ mod swap_v2_reads {
         assert_eq!(singles, 0);
     }
 
-    /// CRD ch.52 T25: one node that shows the payment uninitialized, spent or refunded gives no send in a relaxing
+    /// CRD ch.52 T30: one node that shows the payment uninitialized, spent or refunded gives no send in a relaxing
     /// scope, in the search for the funding spend and in the look at the taker payment; one node that shows it in a
     /// locked state (sent, or approved for the look) does. Two nodes decide as before.
     #[test]
-    fn t52_25_one_node_gives_a_send_only_on_a_locked_payment() {
+    fn t52_30_one_node_gives_a_send_only_on_a_locked_payment() {
         const V2_UNINITIALIZED: u8 = 0;
         const V2_PAYMENT_SENT: u8 = 1;
         const V2_TAKER_REFUNDED: u8 = 4;

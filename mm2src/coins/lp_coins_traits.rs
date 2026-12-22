@@ -1,4 +1,5 @@
 use super::*;
+use crate::claim_fee_limit::ClaimFeeLimit;
 use keys::Public;
 
 /// The answer of [`SwapOps::check_payment_pays_htlc`].
@@ -286,6 +287,13 @@ pub trait SwapOps {
     /// and the lag of the solidified state that a look reads. The taker's confirm stage signs a new claim only after
     /// a look that agrees the payment is unspent, and at least this long after it signed the last claim. `None`, the default, for every other coin.
     fn claim_expiry_bound_secs(&self) -> Option<u64> { None }
+
+    /// For a coin whose transactions expire, a TRON coin: until when, in unix milliseconds, the recorded refund
+    /// `tx_hex` still blocks a new refund at the local time `now_ms`, or `None` when it does not (the bytes are not a
+    /// transaction of this coin, the refund can no longer be mined, or the time left is longer than a refund can
+    /// wait for). A repeated recovery signs no new refund before that time (CRD ch.51, status note of 2026-12-22
+    /// after R117). `None`, the default, for every other coin.
+    fn recorded_refund_blocks_until_ms(&self, _tx_hex: &[u8], _now_ms: u64) -> Option<u64> { None }
 
     fn send_taker_refunds_payment(
         &self,
@@ -1262,6 +1270,21 @@ pub trait MmCoin: SwapOps + WatcherOps + MarketCoinOps + fmt::Debug + Send + Syn
     /// for a coin whose HTLC spend fee is paid out of the HTLC value. `Ok(None)` means the coin is not covered
     /// by the pre-trade spend-safety check, which is the default.
     async fn spend_safe_amount(&self) -> MmResult<Option<MmNumber>, SpendSafeAmountError> { Ok(None) }
+
+    /// Whether [`MmCoin::claim_fee_limit`] gives this coin a limit under the node's multiple `node_multiple`. It
+    /// sends no request. The default is `false`: the coin has none.
+    fn claim_fee_limit_applies(&self, _node_multiple: u64) -> bool { false }
+
+    /// Plan `swap-minimum-for-claim-fee`: the least amount of this coin that an own maker order offers, a multiple of
+    /// the fee of a claim (the coin's own multiple, or `node_multiple`). `Ok(None)` means the coin has no such limit,
+    /// which is the default. The answer tells a real estimate of the fee rate from the default one.
+    ///
+    /// # Errors
+    ///
+    /// The fee could not be read; what the caller knows from an earlier reading stays valid.
+    async fn claim_fee_limit(&self, _node_multiple: u64) -> MmResult<Option<ClaimFeeLimit>, SpendSafeAmountError> {
+        Ok(None)
+    }
 
     /// Get fee to be paid per 1 swap transaction
     fn get_trade_fee(&self) -> Box<dyn Future<Item = TradeFee, Error = String> + Send>;

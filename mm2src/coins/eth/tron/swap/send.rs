@@ -90,13 +90,19 @@ pub(crate) const SOLIDIFICATION_LAG_SECS: u64 = 60;
 /// and not seen is gone.
 pub(crate) const CLAIM_EXPIRY_BOUND_SECS: u64 =
     DEFAULT_EXPIRATION_SEC + (EXPIRY_GRACE_MS / 1000) as u64 + SOLIDIFICATION_LAG_SECS;
-/// Whether a recorded TRON transaction (a claim or a refund an earlier call sent) can no longer land and, had it been
-/// mined in its window, would already be solidified: `now_ms` is at least its `expiration_ms` plus the grace and the
-/// solidification lag, all in milliseconds. A recovery then goes on with a new transaction.
-pub(crate) fn recorded_transaction_has_lapsed(expiration_ms: i64, now_ms: i64) -> bool {
+/// Until when (unix milliseconds) a recorded TRON refund with the expiration `expiration_ms` can still be mined or, had
+/// it been mined in its window, would not yet show in the solidified state: its expiration plus [`EXPIRY_GRACE_MS`]
+/// plus [`SOLIDIFICATION_LAG_SECS`]. `Some(until)` only while `now_ms` is before `until`, and only when the time left
+/// is within [`CLAIM_EXPIRY_BOUND_SECS`] plus [`SWAP_HEAD_TIME_TOLERANCE_SECS`]: a refund is built only on a head
+/// whose time is within that tolerance of the local time, so a longer time left means the local clock was set back,
+/// and a wrong clock must not hold a refund. Exactly the limit still waits.
+pub(crate) fn recorded_refund_blocks_until_ms(expiration_ms: i64, now_ms: u64) -> Option<u64> {
     // The same three parts as [`CLAIM_EXPIRY_BOUND_SECS`]; the expiration already carries the lifetime.
     let lag_ms = EXPIRY_GRACE_MS.saturating_add(SOLIDIFICATION_LAG_SECS as i64 * 1000);
-    now_ms >= expiration_ms.saturating_add(lag_ms)
+    let until = u64::try_from(expiration_ms.saturating_add(lag_ms)).ok()?;
+    let longest_wait_ms = (CLAIM_EXPIRY_BOUND_SECS + super::trigger::SWAP_HEAD_TIME_TOLERANCE_SECS) * 1000;
+    let left_ms = until.checked_sub(now_ms).filter(|left| *left > 0)?;
+    (left_ms <= longest_wait_ms).then_some(until)
 }
 /// The lifetime of a TRON transaction, counted from the time of the head block it was built on, in milliseconds.
 const TX_LIFETIME_MS: i64 = DEFAULT_EXPIRATION_SEC as i64 * 1000;

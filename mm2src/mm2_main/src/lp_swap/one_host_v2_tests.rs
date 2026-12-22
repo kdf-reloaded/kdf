@@ -1,4 +1,4 @@
-//! CRD ch.52 T25: refunds of the node's own payment of a swap of version two sent on one host's answer (CRD ch.52,
+//! CRD ch.52 T30: refunds of the node's own payment of a swap of version two sent on one host's answer (CRD ch.52,
 //! the status note of 2026-12-22 after R34): the strict branches, the one more attempt at the bound of a refund
 //! step, the entry and the abort of a refund sent on one answer, the kept transaction of a failed send, the
 //! follow-up, and the member `recovered_later` of the answers.
@@ -253,7 +253,7 @@ fn step_read(one_host: &OneHostTry, answers: [Option<bool>; 2]) -> Result<bool, 
 /// answer, also inside a relaxing scope and inside an attempt of `recover_funds_of_swap`; the timelock refund is. The
 /// reasons of the strict branch do not start the one more attempt at the bound.
 #[test]
-fn t52_25_the_funding_refund_before_its_lock_time_is_never_sent_on_one_answer() {
+fn t52_30_the_funding_refund_before_its_lock_time_is_never_sent_on_one_answer() {
     let scope = OneHostScope::relaxing();
     let before_lock = block_on(within(
         scope.clone(),
@@ -309,7 +309,7 @@ fn t52_25_the_funding_refund_before_its_lock_time_is_never_sent_on_one_answer() 
 /// CRD ch.52, the status note of 2026-12-22 after R34, item 3:
 /// the maker's look at the taker payment stays strict inside a relaxing scope, and counts nothing in it.
 #[test]
-fn t52_25_the_makers_look_at_the_taker_payment_stays_strict() {
+fn t52_30_the_makers_look_at_the_taker_payment_stays_strict() {
     let scope = OneHostScope::relaxing();
     let look = block_on(within(scope.clone(), strict(read_of_two_hosts([Some(true), None]))));
     assert!(look.is_err(), "the look took one host's answer");
@@ -334,7 +334,7 @@ fn t52_25_the_makers_look_at_the_taker_payment_stays_strict() {
 /// one more attempt at the bound, once, only when the reads of the last attempt waited for too few
 /// answers; that attempt takes a single answer toward the send.
 #[test]
-fn t52_25_one_more_attempt_at_the_bound_only_after_too_few_answers() {
+fn t52_30_one_more_attempt_at_the_bound_only_after_too_few_answers() {
     let mut one_host = OneHostTry::new();
     assert!(step_read(&one_host, [Some(true), None]).is_err());
     assert!(one_more_attempt_at_bound(&mut one_host, true));
@@ -366,7 +366,7 @@ fn t52_25_one_more_attempt_at_the_bound_only_after_too_few_answers() {
 /// a refund sent in the one more attempt writes its entry (origin `swap`, `accepted`, with
 /// `sent_on_one_host`), logs one warning, and its text names the refund; a refund on agreed reads writes nothing.
 #[test]
-fn t52_25_a_refund_sent_on_one_answer_writes_its_entry_and_names_it_in_the_abort() {
+fn t52_30_a_refund_sent_on_one_answer_writes_its_entry_and_names_it_in_the_abort() {
     let node = Node::new();
     let uuid = Uuid::new_v4();
     let mut one_host = OneHostTry::new();
@@ -421,7 +421,7 @@ fn t52_25_a_refund_sent_on_one_answer_writes_its_entry_and_names_it_in_the_abort
 /// The error of a failed refund send hands its kept transaction to the entry of the attempt (`unknown`); an error
 /// that keeps none gives an entry without a transaction.
 #[test]
-fn t52_25_a_failed_refund_send_keeps_its_transaction_in_the_entry() {
+fn t52_30_a_failed_refund_send_keeps_its_transaction_in_the_entry() {
     let node = Node::new();
     let kept = TransactionErr::TxRecoverable(tx(MY_REFUND), "no server answered the broadcast".to_owned());
     let plain = TransactionErr::Plain("the refund could not be signed".to_owned());
@@ -468,7 +468,7 @@ fn noted_for_followup(node: &Node, uuid: &Uuid) -> bool {
 /// the follow-up, with one warning. Without a kept transaction nothing is written; a failed send on agreed reads
 /// writes nothing.
 #[test]
-fn t52_25_a_failed_refund_send_after_one_answer_writes_the_runs_entry() {
+fn t52_30_a_failed_refund_send_after_one_answer_writes_the_runs_entry() {
     let node = Node::new();
     let kept_error = || TransactionErr::TxRecoverable(tx(MY_REFUND), "no server answered the broadcast".to_owned());
     let single_try = || {
@@ -541,7 +541,7 @@ fn t52_25_a_failed_refund_send_after_one_answer_writes_the_runs_entry() {
 /// the facts of the follow-up of a swap of version two: the ticker of the own payment, the lock time of the
 /// refunded payment, and whether the swap failed by its last event.
 #[test]
-fn t52_25_the_follow_facts_of_a_swap_of_version_two() {
+fn t52_30_the_follow_facts_of_a_swap_of_version_two() {
     let uuid = Uuid::new_v4();
     let started = NOW - DAY;
     let maker = |events| maker_follow_facts(&maker_repr(uuid, "RIN", started, events));
@@ -603,7 +603,7 @@ fn t52_25_the_follow_facts_of_a_swap_of_version_two() {
 /// refunded payment has its lock time within the window; not at a swap that completed, that is not finished, or whose
 /// lock time is older.
 #[test]
-fn t52_25_the_followup_finds_the_failed_swaps_of_version_two_at_start() {
+fn t52_30_the_followup_finds_the_failed_swaps_of_version_two_at_start() {
     let node = Node::new();
     let recent = NOW - DAY;
     let old = NOW - 40 * DAY;
@@ -673,7 +673,7 @@ fn sent_on_one_host(age: u64) -> (Node, Uuid) {
 /// confirmation; while it is not shown confirmed, the recorded bytes are broadcast again. Once confirmed, the swap is
 /// left.
 #[test]
-fn t52_25_the_followup_confirms_a_refund_of_version_two_only_on_its_confirmation() {
+fn t52_30_the_followup_confirms_a_refund_of_version_two_only_on_its_confirmation() {
     let (node, uuid) = sent_on_one_host(HOUR);
     let reads = confirmation_reads(vec![
         Err("Waited too long for the transaction to be confirmed".to_owned()),
@@ -704,7 +704,7 @@ fn t52_25_the_followup_confirms_a_refund_of_version_two_only_on_its_confirmation
 /// CRD ch.52, the status note of 2026-12-22 after R34, item 7:
 /// a refund of version two that was mined and failed gets one warning and is left alone.
 #[test]
-fn t52_25_the_followup_leaves_a_mined_and_failed_refund_of_version_two_alone() {
+fn t52_30_the_followup_leaves_a_mined_and_failed_refund_of_version_two_alone() {
     let (node, uuid) = sent_on_one_host(HOUR);
     let reads = confirmation_reads(vec![failed(&tx(MY_REFUND))]);
     let rebroadcasts = rebroadcasts_counted();
@@ -725,7 +725,7 @@ fn t52_25_the_followup_leaves_a_mined_and_failed_refund_of_version_two_alone() {
 /// a swap of version two whose refunded payment has its lock time more than the window ago is not looked at
 /// again; one whose coin is not enabled is waited for; a refund the run noted is looked at without a restart.
 #[test]
-fn t52_25_the_followup_skips_a_swap_of_version_two_past_its_window_and_waits_for_its_coin() {
+fn t52_30_the_followup_skips_a_swap_of_version_two_past_its_window_and_waits_for_its_coin() {
     let (node, uuid) = sent_on_one_host(31 * DAY);
     let reads = confirmation_reads(Vec::new());
     let mut follow_up = FollowUp::new(pace(), vec![uuid]);
@@ -768,7 +768,7 @@ fn t52_25_the_followup_skips_a_swap_of_version_two_past_its_window_and_waits_for
 /// `recovered_later` of a swap of version two takes a refund sent on one host's answer only once it has
 /// `confirmed_at`.
 #[test]
-fn t52_25_recovered_later_of_version_two_takes_a_one_host_refund_only_once_confirmed() {
+fn t52_30_recovered_later_of_version_two_takes_a_one_host_refund_only_once_confirmed() {
     let mut entry = run_refund_on_one_host("RIN", &refund_tx());
     assert_eq!(recovered_later_of_v2(std::slice::from_ref(&entry)), None);
     entry.confirmed_at = Some(1_800_000_100_000);
@@ -811,7 +811,7 @@ fn shown(node: &Node, uuid: &Uuid) -> Vec<Json> {
 /// confirmed refund as `recovered_later` in every answer that carries it; a swap that completed, and one that is not
 /// finished, show no member.
 #[test]
-fn t52_25_the_answers_of_a_failed_swap_of_version_two_carry_recovered_later() {
+fn t52_30_the_answers_of_a_failed_swap_of_version_two_carry_recovered_later() {
     let node = Node::new();
     let refunded = MakerV2Event::MakerPaymentRefunded {
         maker_payment: BytesJson::from(vec![0xAA]),
@@ -872,7 +872,7 @@ fn t52_25_the_answers_of_a_failed_swap_of_version_two_carry_recovered_later() {
 /// a record that cannot be read gives no member and one log line; the record of a swap that did not fail is
 /// not read.
 #[test]
-fn t52_25_an_unreadable_record_gives_no_member_and_one_log_line() {
+fn t52_30_an_unreadable_record_gives_no_member_and_one_log_line() {
     let node = Node::new();
     let uuid = node.store_maker("DOC", NOW, vec![maker_refund_required(), maker_aborted()], true);
     let path = node.record_path(&uuid);
@@ -924,7 +924,7 @@ fn refund_entry(coin: &str) -> RecoveryEntry {
 /// accepted refund gives no member, and a confirmed one is the member. Without such a claim, refunds are taken as
 /// before.
 #[test]
-fn t52_25_recovered_later_of_version_two_takes_a_claim_only_once_confirmed() {
+fn t52_30_recovered_later_of_version_two_takes_a_claim_only_once_confirmed() {
     let claim = claim_entry("RIN", None);
     assert_eq!(recovered_later_of_v2(std::slice::from_ref(&claim)), None);
     let refund = refund_entry("KMD");
@@ -1003,7 +1003,7 @@ fn one_host_confirmation() -> &'static AtomicUsize {
 /// the agreed read of its own confirmation; one host's answer alone writes nothing, and nothing is broadcast for a
 /// claim. Once confirmed, the claim is the member `recovered_later`, and the swap is left.
 #[test]
-fn t52_25_the_followup_confirms_a_claim_of_version_two_only_by_agreed_reads() {
+fn t52_30_the_followup_confirms_a_claim_of_version_two_only_by_agreed_reads() {
     let (node, uuid) = claim_pending(HOUR);
     let one_host = one_host_confirmation();
     let rebroadcasts = rebroadcasts_counted();
@@ -1039,7 +1039,7 @@ fn t52_25_the_followup_confirms_a_claim_of_version_two_only_by_agreed_reads() {
 /// CRD ch.52, the status note of 2026-12-22 after R34, item 8: a claim of version two that was mined and failed gets
 /// one warning, is left alone and never counts.
 #[test]
-fn t52_25_the_followup_leaves_a_mined_and_failed_claim_of_version_two_alone() {
+fn t52_30_the_followup_leaves_a_mined_and_failed_claim_of_version_two_alone() {
     let (node, uuid) = claim_pending(HOUR);
     let reads = confirmation_reads(vec![failed(&tx(MY_CLAIM))]);
     let rebroadcasts = rebroadcasts_counted();
@@ -1063,7 +1063,7 @@ fn t52_25_the_followup_leaves_a_mined_and_failed_claim_of_version_two_alone() {
 /// own window is not read while the claim is; a claim is read while the taker coin is not enabled, and a refund while
 /// the maker coin is not. A claim of a legacy swap is not read.
 #[test]
-fn t52_25_each_check_of_version_two_has_its_own_window_and_coin() {
+fn t52_30_each_check_of_version_two_has_its_own_window_and_coin() {
     let node = Node::with_coins();
     let reads = confirmation_reads(Vec::new());
     let rebroadcasts = rebroadcasts_counted();
@@ -1120,7 +1120,7 @@ fn t52_25_each_check_of_version_two_has_its_own_window_and_coin() {
 /// CRD ch.52, the status note of 2026-12-22 after R34, item 8: an attempt of `recover_funds_of_swap` of version two
 /// whose entry is a claim notes the swap for the follow-up; a refund on agreed reads is not noted.
 #[test]
-fn t52_25_a_recovery_of_version_two_notes_its_claim_for_the_followup() {
+fn t52_30_a_recovery_of_version_two_notes_its_claim_for_the_followup() {
     let node = Node::new();
     let uuid = Uuid::new_v4();
     let answer = block_on(recorded_attempt(
@@ -1160,7 +1160,7 @@ fn t52_25_a_recovery_of_version_two_notes_its_claim_for_the_followup() {
 /// is a candidate at the start of the node also when the window of its refunded payment is past; a completed one is
 /// not.
 #[test]
-fn t52_25_a_failed_swap_of_version_two_with_a_pending_claim_is_a_candidate() {
+fn t52_30_a_failed_swap_of_version_two_with_a_pending_claim_is_a_candidate() {
     let node = Node::new();
     let started = NOW - 30 * DAY - 2 * LOCK + MINUTE;
     let failed = node.store_taker(
@@ -1192,7 +1192,7 @@ fn maker_source() -> String { squeezed(include_str!("maker_swap_v2.rs")) }
 /// the maker's source answers is the refund of the maker payment, it names no claim and notes no failed send itself,
 /// and the trace of the attempt is used only by the refund's failed send, which notes a refund.
 #[test]
-fn t52_25_the_makers_recovery_of_version_two_never_ends_with_a_claim() {
+fn t52_30_the_makers_recovery_of_version_two_never_ends_with_a_claim() {
     let maker = maker_source();
     assert!(!maker.contains("SpentOtherPayment"), "the maker's source names a claim");
     assert_eq!(maker.matches("RecoveredSwapAction::").count(), 1);
@@ -1214,7 +1214,7 @@ fn t52_25_the_makers_recovery_of_version_two_never_ends_with_a_claim() {
 /// in the source of the step: the branch of the funding refund is decided before the attempt's first read,
 /// and the attempt runs on it.
 #[test]
-fn t52_25_the_branch_of_the_funding_refund_is_decided_before_its_first_read() {
+fn t52_30_the_branch_of_the_funding_refund_is_decided_before_its_first_read() {
     let taker = taker_source();
     let attempt = squeezed(
         "pub(super) async fn refund_attempt(&self, sm: &TakerSwapStateMachine<M, T>) -> FundingRefundAttempt<T::Tx> {
@@ -1232,7 +1232,7 @@ fn t52_25_the_branch_of_the_funding_refund_is_decided_before_its_first_read() {
 /// CRD ch.52, the status note of 2026-12-22 after R34, item 3,
 /// in the source of the step: the maker's look at the taker payment runs strict.
 #[test]
-fn t52_25_the_makers_look_is_strict_in_its_source() {
+fn t52_30_the_makers_look_is_strict_in_its_source() {
     let maker = maker_source();
     let look = squeezed(
         "let look = sm
@@ -1248,7 +1248,7 @@ fn t52_25_the_makers_look_is_strict_in_its_source() {
 /// on one answer ends the step with its existing abort reason, a failed send writes the run's entry after one answer,
 /// and the bound allows the one more attempt.
 #[test]
-fn t52_25_each_refund_step_of_version_two_is_wired_for_one_answer() {
+fn t52_30_each_refund_step_of_version_two_is_wired_for_one_answer() {
     let taker = taker_source();
     let maker = maker_source();
     let sent = |reason: &str| {

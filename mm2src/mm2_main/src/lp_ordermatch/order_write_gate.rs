@@ -153,6 +153,7 @@ impl RemovedMakerOrder {
             .maker_orders_ctx
             .lock()
             .remove_order_with_gate(&order.uuid)?;
+        claim_fee_minimum::forget_order(ordermatch_ctx, &order.uuid);
         Some(RemovedMakerOrder {
             gate,
             order: order.clone(),

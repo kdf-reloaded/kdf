@@ -125,6 +125,10 @@ pub(crate) struct RecoveryStages {
     recorded: Vec<RecordedTx>,
     /// The record of the swap exists and could not be read when the repeated recovery was asked for (R117 item 2).
     record_unreadable: bool,
+    /// The recorded refunds of the node's own payment on a coin whose transactions expire, of any origin and whatever
+    /// the option `use_recorded_tx`. They are not answered; they only hold a new refund back (CRD ch.51, status note
+    /// of 2026-12-22 after R117).
+    recorded_refunds: Mutex<Vec<RecordedTx>>,
 }
 
 /// The error a recovery preview ends its routine with at a send site; the check reads [`RecoveryStages::would_send`].
@@ -173,6 +177,34 @@ impl RecoveryStages {
     /// Whether the attempt's reads run in a relaxing scope: an attempt of a legacy swap (with its watcher) or of a
     /// swap of version two (without one).
     pub(crate) fn relaxes_reads(&self) -> bool { self.watch || self.relax_reads }
+
+    /// Sets the recorded refunds of the own payment that [`RecoveryStages::before_send`] asks the coin about.
+    pub(crate) fn hold_back_for_recorded_refunds(&self, refunds: Vec<RecordedTx>) {
+        *self.recorded_refunds.lock() = refunds;
+    }
+
+    /// The refusal while a recorded refund of the own payment on `coin` can still be mined, `None` when none can
+    /// (CRD ch.51, status note of 2026-12-22 after R117). Each recorded refund is asked of the coin on its own, and
+    /// the latest time that holds a refund back is answered, as an absolute unix time in seconds rounded up.
+    fn recorded_refund_wait(&self, coin: &MmCoinEnum) -> Option<String> {
+        let now_ms = common::now_ms();
+        let refunds = self.recorded_refunds.lock();
+        let (until_ms, refund) = refunds
+            .iter()
+            .filter(|refund| refund.coin == coin.ticker())
+            .filter_map(|refund| {
+                coin.recorded_refund_blocks_until_ms(&refund.tx_hex, now_ms)
+                    .map(|until_ms| (until_ms, refund))
+            })
+            .max_by_key(|(until_ms, _)| *until_ms)?;
+        Some(ERRL!(
+            "Too early to refund again, wait until {}: the refund {:02x} on {} that was signed earlier can still be \
+             mined; nothing was signed",
+            until_ms.div_ceil(1000),
+            refund.tx_hash,
+            refund.coin
+        ))
+    }
 
     /// Notes that a send path built `tx`, and answers the transactions it replaced: the one handed over before
     /// it in this attempt, if any, with the text of its outcome (R115 item 4).
@@ -261,6 +293,15 @@ impl RecoveryStages {
         action: RecoveredSwapAction,
         payment_tx: &[u8],
     ) -> Option<Result<RecoveredSwap, String>> {
+        // CRD ch.51, status note of 2026-12-22 after R117: a refund of the own payment waits for a recorded refund that
+        // can still be mined. Before the preview check, so that the preview answers the same text.
+        if action == RecoveredSwapAction::RefundedMyPayment {
+            if let Some(refusal) = self.recorded_refund_wait(coin) {
+                // The caller's send stage noted a send that never started: the entry is `none`, not `unknown`.
+                *self.send.lock() = None;
+                return Some(Err(refusal));
+            }
+        }
         if self.preview_only {
             *self.would_send.lock() = Some((action, coin.ticker().to_owned()));
             return Some(Err(PREVIEW_STOPS_HERE.to_owned()));

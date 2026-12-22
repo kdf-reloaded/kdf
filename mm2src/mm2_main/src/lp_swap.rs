@@ -111,6 +111,10 @@ pub(crate) use dex_fee::{compute_dex_fee_v2_with_taker_pubkey_from_coin, dex_fee
 #[path = "lp_swap/evidence_wait.rs"] mod evidence_wait;
 #[path = "lp_swap/kept_send_follow.rs"] mod kept_send_follow;
 #[path = "lp_swap/legacy_claim_wait.rs"] mod legacy_claim_wait;
+#[cfg(test)]
+#[macro_use]
+#[path = "lp_swap/recorded_refund_wait_tests.rs"]
+mod recorded_refund_wait_tests;
 #[path = "lp_swap/maker_swap.rs"] mod maker_swap;
 #[path = "lp_swap/maker_swap_v2.rs"] pub mod maker_swap_v2;
 #[path = "lp_swap/max_maker_vol_rpc.rs"] mod max_maker_vol_rpc;

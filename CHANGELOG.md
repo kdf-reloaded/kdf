@@ -117,6 +117,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   public names, or you do not want the resolver of your network or VPN to learn which seeds, coin servers and
   services the node uses. A node that sets the key is not affected. Detail: the entry under Changed, Start-up and
   configuration.
+- **A BTC order that is small for the current network fee leaves the order book until fees fall.** On a UTXO coin
+  whose fee is read from the network (`txfee` 0: BTC, NMC, PPC and 13 more entries of the coins file), a maker order
+  now publishes at least 40 times the coin's current claim fee as its minimum, so that no swap starts whose claim
+  could cost more than 10 % of it later. At 25 sat/vB that is about 0.005 BTC.
+  - An order whose own minimum is lower keeps it stored; peers see the raised minimum, and `my_orders`,
+    `order_status`, `setprice` and `update_maker_order` show it as `published_min_base_vol`.
+  - An order whose available volume is below the limit is hidden, not canceled: peers drop it, it matches no request,
+    and `paused_reason` says why. It comes back with the same uuid when the fee has fallen. It can be canceled at any
+    time.
+  - The limit rises with the fee at once and falls only after the fee has fallen to about half. After a restart such
+    an order waits for the first fee reading, for 30 minutes at most, and a fee that cannot be read never cancels it.
+  - The multiple is the setting `min_volume_claim_fee_multiple` in `MM2.json` (40 when absent) and in a coin entry,
+    which wins and also brings the limit to a coin with a fixed fee. A value from 1 to 9 gives a warning.
+  - *What to do:* nothing for most nodes. To keep the minimum of every order as given, set
+    `"min_volume_claim_fee_multiple": 0`; `"pre_trade_spend_check": false` turns it off too. New orders are not
+    refused for this limit yet.
+  - Detail: PR #689; CRD ch.60 R60.6.9.
 
 ### Changed
 
@@ -409,10 +426,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   has no TRON swap, and earlier KDF Reloaded releases keep every TRON coin wallet-only. A TRON claim that the chain
   no longer has is signed again once the nodes agree the payment is unspent and 150 seconds have passed: a TRON
   transaction expires after 60 seconds, and the nodes' solidified state, which the swap reads, trails the newest
-  block by about a minute. A recovery that finds a TRON transaction an earlier recovery call recorded sends a new one
-  once the recorded one has expired by the same bound. Before that it answers to call it again later. Nothing is
-  broadcast again. The error of an EVM operation refused for a TRON coin now reads "The EVM operation (<name>) is not
-  available for TRON coins". Detail: PR #679; CRD ch.21 R21.B1 to R21.B3, status notes of 2026-12-20.
+  block by about a minute. A repeated `recover_funds_of_swap` signs a new TRON refund only once a refund that an
+  earlier call or the swap's own run recorded can no longer be mined, about two and a half minutes after it was
+  signed; before that it answers until when to wait. A repeated claim does not wait: of two claims the contract
+  accepts one, and the other can cost its fee. The error of an EVM operation refused for a TRON coin now reads "The
+  EVM operation (<name>) is not available for TRON coins". Detail: PR #679; CRD ch.21 R21.B1 to R21.B3, status notes
+  of 2026-12-20 and 2026-12-22; ch.51, status note of 2026-12-22 after R117.
 
 #### Start-up and configuration
 
@@ -1278,18 +1297,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`swap-minimum-for-claim-fee`](docs/plans/swap-minimum-for-claim-fee.md) — new, planning: the smallest swap on a UTXO
   coin whose fee is read from the network is 40 times its current claim fee, by a new setting, and orders that stay
   open follow it.
+- [`swap-minimum-for-claim-fee`](docs/plans/swap-minimum-for-claim-fee.md) — scheduled for 0.6.0, in progress: the
+  setting, the published minimum and the hiding of orders that stay open built in PR #689; three later decisions of
+  2026-12-21 on low own minimums, taker orders and the check of today; the count of network-fee entries corrected.
 
 ### Known limitations
 
 - **A refund sent on one host's answer can stay unconfirmed in the records.** The background check confirms TRON and
   QRC20 refunds but never sends them again, and it logs nothing about one that is not mined while the payment is
-  unspent. A TRON transaction expires after 60 seconds; to send a new TRON refund, call `recover_funds_of_swap`
-  again. That call signs a new refund at once when the nodes still show the payment as not refunded, so wait at least
-  three minutes after the last call ended: of two refunds the contract accepts one, and the other can cost its fee
-  and stays unconfirmed. On an EVM chain a refund that the contract refused was mined and failed, and is not sent
-  again. A manual refund paid to the node's persistent key cannot be checked; the node writes one warning after four
-  failed checks in a row. After the confirmation, `my_swap_recovery_status` still shows the swap as `recoverable`.
-  Detail: PR #678.
+  unspent. A TRON transaction expires after 60 seconds; to send a new TRON refund, call `recover_funds_of_swap` again.
+  While a recorded refund can still be mined, that call signs nothing and answers until when to wait. On an EVM chain a
+  refund that the contract refused was mined and failed, and is not sent again. A manual refund paid to the node's
+  persistent key cannot be checked; the node writes one warning after four failed checks in a row. After the
+  confirmation, `my_swap_recovery_status` still shows the swap as `recoverable`. Detail: PR #678.
 - **A version-two swap whose refund went out on one host's answer can be recovered again.** The swap ends right
   after its refund event, so `recover_funds_of_swap` accepts it and, while the refund is not mined, can sign a
   second one. The chain takes one of the two; on an EVM chain the other can be mined, fail and cost its fee. The

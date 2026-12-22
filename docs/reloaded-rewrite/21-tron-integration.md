@@ -2744,6 +2744,28 @@ R21.B3 holds for a TRON coin whose coins-config entry says
    few minutes. Bytes that are not a TRON transaction are answered as
    unknown, with a text that says nothing was sent.
 
+*Status note (2026-12-22, Reloaded-original, clean-side), item 9
+above.* Item 9 did not describe the code. This replaces it.
+
+1. *A refund.* When the recovery record holds a TRON refund of the own
+   payment, `recover_funds_of_swap` signs a new one only once the
+   recorded one can no longer be mined: its expiration, a grace of 30
+   seconds and the solidification lag of 60 seconds have passed. A
+   refund that the swap's own run signed and recorded counts as well.
+   Before that, the call signs nothing and answers until when to wait
+   (chapter 51, the status note of 2026-12-22 after R117).
+2. *A claim.* A recovery does not look at a TRON claim an earlier call
+   recorded. It signs a new one when the nodes agree the payment is
+   unspent. If the earlier claim can still be mined, the contract
+   accepts one of the two, and the other can cost its fee. The recovery
+   does not wait, because the maker's claim is refused from 300 seconds
+   before the lock time. The recheck of a finished swap's claim is part
+   of the same call and follows the same rule: when its look finds the
+   payment unspent, it reads the node's own payment, and then signs a
+   new claim without looking at a recorded one.
+3. `use_recorded_tx` is refused for a TRON coin (chapter 51 R117 item
+   2). Recorded TRON bytes are never broadcast again.
+
 R21.B1 still holds: the counterparty of a TRON swap is a KDF Reloaded
 node of this tree or later. Neither reference release has a TRON swap,
 and earlier Reloaded releases keep every TRON coin wallet-only.
@@ -4092,3 +4114,9 @@ V3. The address encoding, protobuf transaction/contract formats,
   decisions of 2026-12-19 on the switch-on, on the public coins files of
   both networks as read on 2026-12-20, and on this repository's own code.
   No cleared sentence was edited.
+- *Clean-context addition (2026-12-22, forbidden corpus not consulted):*
+  the status note of this date at R21.B3, after item 9 of the note of
+  2026-12-20 ("item 9 above"), is Reloaded-original. It corrects item 9
+  to what the code does, records the maintainer decision of 2026-12-21
+  on a repeated TRON refund, and rests on chapter 51 and on this
+  repository's own code. No cleared sentence was edited.

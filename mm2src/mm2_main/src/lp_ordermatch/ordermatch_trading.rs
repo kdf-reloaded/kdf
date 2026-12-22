@@ -1,3 +1,6 @@
+use super::claim_fee_minimum::{admits_request, hide_order, hold_missing_order, is_held_back, judge_created,
+                               judge_updated, keeps_after_failed_read, note_coin, note_coins, note_request_readings,
+                               published_min_base_vol, OrderFacts, UpdateVerdict};
 use super::*;
 use crate::mm2::lp_swap::chain_places::{check_swap_room, maker_places, release_swap_places, taker_places, SwapLeg};
 use crate::mm2::rpc::legacy_adapter::{legacy_bare, legacy_bare_body, legacy_error, legacy_error_body, legacy_result};
@@ -107,12 +110,21 @@ pub(crate) fn reannounce_missing_own_order(
     maker_order_created_p2p_notify(ctx.clone(), order, base_protocol_info, rel_protocol_info);
 }
 
+/// Announces our own order: puts it into the own order book and sends the created message, with the effective minimum
+/// volume (`claim_fee_minimum`). An order that is hidden or waiting under the limits of its coins is taken out of the own
+/// order book instead, and nothing is sent. Call it with the order's lock held, once the order's coins are noted
+/// ([`note_coins`]).
 pub(crate) fn maker_order_created_p2p_notify(
     ctx: MmArc,
     order: &MakerOrder,
     base_protocol_info: Vec<u8>,
     rel_protocol_info: Vec<u8>,
 ) {
+    let ordermatch_ctx = OrdermatchContext::from_ctx(&ctx).expect("from_ctx failed");
+    let Some(min_volume) = judge_created(&ordermatch_ctx, order) else {
+        hide_order(&ctx, &ordermatch_ctx, order);
+        return;
+    };
     let topic = order.orderbook_topic();
     let message = new_protocol::MakerOrderCreated {
         uuid: order.uuid.into(),
@@ -120,7 +132,7 @@ pub(crate) fn maker_order_created_p2p_notify(
         rel: order.rel_orderbook_ticker().to_owned(),
         price: order.price.to_ratio(),
         max_volume: order.available_amount().to_ratio(),
-        min_volume: order.min_base_vol.to_ratio(),
+        min_volume: min_volume.to_ratio(),
         conf_settings: order.conf_settings.unwrap(),
         created_at: now_ms() / 1000,
         timestamp: now_ms() / 1000,
@@ -252,18 +264,32 @@ pub(crate) fn process_my_maker_order_updated(ctx: &MmArc, message: &new_protocol
     }
 }
 
+/// Announces a change of our own order. The minimum volume of `message` is always replaced by the effective one
+/// (`claim_fee_minimum`); a message without one gets it when peers know another. An order that is hidden or waiting
+/// under the limits of its coins is taken out of the own order book, and nothing is sent; one that was, and no longer is,
+/// is announced by the step for the missing own orders. Call it with the order's lock held and `order` the state the
+/// message was made for.
 pub(crate) fn maker_order_updated_p2p_notify(
     ctx: MmArc,
-    topic: String,
-    message: new_protocol::MakerOrderUpdated,
-    p2p_privkey: Option<&KeyPair>,
+    order: &MakerOrder,
+    mut message: new_protocol::MakerOrderUpdated,
 ) {
+    let ordermatch_ctx = OrdermatchContext::from_ctx(&ctx).expect("from_ctx failed");
+    match judge_updated(&ordermatch_ctx, order) {
+        UpdateVerdict::Send { min, last_min } => {
+            if message.new_min_volume().is_some() || min != last_min {
+                message.with_new_min_volume(min.into());
+            }
+        },
+        UpdateVerdict::Hide => return hide_order(&ctx, &ordermatch_ctx, order),
+        UpdateVerdict::Skip => return,
+    }
     process_my_maker_order_updated(&ctx, &message);
     publish_maker_order_message(
         &ctx,
-        p2p_privkey,
-        message.uuid(),
-        topic,
+        order.p2p_keypair(),
+        order.uuid,
+        order.orderbook_topic(),
         OutboxMessage::Updated(message),
     );
 }
@@ -287,7 +313,7 @@ pub(crate) fn maker_order_cancelled_p2p_notify(ctx: MmArc, order: &MakerOrder) {
 
 /// The pubkey, as hex, a maker-order message signed with `key_pair` is published under: the per-order key, or
 /// the persistent key of the node.
-fn maker_pubkey_hex(ctx: &MmArc, key_pair: Option<&KeyPair>) -> String {
+pub(crate) fn maker_pubkey_hex(ctx: &MmArc, key_pair: Option<&KeyPair>) -> String {
     match key_pair {
         Some(key_pair) => hex::encode(key_pair.public_slice()),
         None => hex::encode(ctx.secp256k1_key_pair().public_slice()),
@@ -566,6 +592,9 @@ impl BalanceUpdateOrdermatchHandler {
 
         let ordermatch_ctx = OrdermatchContext::from_ctx(&ctx).unwrap();
         let my_maker_orders = ordermatch_ctx.maker_orders_ctx.lock().clone_orders();
+        // The coin whose balance changed is noted here, before any order lock is taken: an update below may hide an
+        // order of it (`claim_fee_minimum`). The rel coin of such an order is known since the order was announced.
+        note_coin(&ctx, &ordermatch_ctx, coin);
 
         for (_, order_mutex) in my_maker_orders {
             // The order's lock is held for the in-memory work and the announcement only; the deletion from
@@ -600,12 +629,7 @@ impl BalanceUpdateOrdermatchHandler {
                     order.max_base_vol = &order.reserved_amount() + &new_volume;
                     let mut update_msg = new_protocol::MakerOrderUpdated::new(order.uuid);
                     update_msg.with_new_max_volume(order.available_amount().into());
-                    maker_order_updated_p2p_notify(
-                        ctx.clone(),
-                        order.orderbook_topic(),
-                        update_msg,
-                        order.p2p_keypair(),
-                    );
+                    maker_order_updated_p2p_notify(ctx.clone(), &order, update_msg);
                 }
                 cancelled
             };
@@ -1465,7 +1489,7 @@ fn release_freed_heap() {}
 /// pair is paused, or one of its coins is, which the next check round turns into a pause of the pair. The locks of
 /// the two pauses are taken one after the other and released at once; call it without the lock of the own maker orders,
 /// which is taken after that of the chain pause elsewhere.
-fn own_order_is_paused(ordermatch_ctx: &OrdermatchContext, alb_pair: &str, base: &str, rel: &str) -> bool {
+pub(crate) fn own_order_is_paused(ordermatch_ctx: &OrdermatchContext, alb_pair: &str, base: &str, rel: &str) -> bool {
     if pair_is_paused(ordermatch_ctx, alb_pair) {
         return true;
     }
@@ -1499,23 +1523,28 @@ pub(crate) async fn reconcile_missing_own_maker_orders(ctx: &MmArc, ordermatch_c
             Some(o) => o.clone(),
             None => continue,
         };
-        let (base_ticker, rel_ticker, alb_pair) = {
+        let (base_ticker, rel_ticker, alb_pair, facts) = {
             let order = order_mutex.lock().await;
             // `setprice` adds a new order to the own orders before it announces it, and holds its lock until then: the
             // scan above can fall in between, so whether the order is missing is decided here.
             if ordermatch_ctx.orderbook.lock().order_set.contains_key(&uuid) {
                 continue;
             }
-            (order.base.clone(), order.rel.clone(), order_pair(&order))
+            (
+                order.base.clone(),
+                order.rel.clone(),
+                order_pair(&order),
+                OrderFacts::from(&*order),
+            )
         };
-        missing_orders.push((uuid, order_mutex, base_ticker, rel_ticker, alb_pair));
+        missing_orders.push((uuid, order_mutex, base_ticker, rel_ticker, alb_pair, facts));
     }
 
-    // The maximum maker volume of each base coin, or why it could not be had: the balance and the fee are read
-    // once per base coin and pass, with no order lock held.
-    let mut max_vols: HashMap<String, Result<MmNumber, String>> = HashMap::new();
+    // The maximum maker volume of each base coin, or why it could not be had and whether that is a balance too small:
+    // the balance and the fee are read once per base coin and pass, with no order lock held.
+    let mut max_vols: HashMap<String, Result<MmNumber, (String, bool)>> = HashMap::new();
     let mut reads = Vec::new();
-    for (uuid, order_mutex, base_ticker, rel_ticker, alb_pair) in missing_orders {
+    for (uuid, order_mutex, base_ticker, rel_ticker, alb_pair, facts) in missing_orders {
         // CRD ch.60 R60.6.5: an order the startup found untradable costs no lookup and no read.
         if ordermatch_ctx.is_kept_untradable(&uuid) {
             continue;
@@ -1534,15 +1563,21 @@ pub(crate) async fn reconcile_missing_own_maker_orders(ctx: &MmArc, ordermatch_c
         if own_order_is_paused(ordermatch_ctx, &alb_pair, base.ticker(), rel.ticker()) {
             continue;
         }
+        // An order that is hidden or waiting for the claim fee of its coins costs no read: this step runs in every
+        // pass of the order loop.
+        note_coins(ctx, ordermatch_ctx, [&base, &rel]);
+        if hold_missing_order(ordermatch_ctx, uuid, &facts) {
+            continue;
+        }
         if !max_vols.contains_key(&base_ticker) {
             let max_vol = match base.my_spendable_balance().compat().await {
                 Ok(current_balance) => {
                     match calc_max_maker_vol(ctx, &base, &current_balance, FeeApproxStage::OrderIssue).await {
                         Ok(info) => Ok(info.volume),
-                        Err(e) => Err(e.to_string()),
+                        Err(e) => Err((e.to_string(), e.get_inner().not_sufficient_balance())),
                     }
                 },
-                Err(e) => Err(e.to_string()),
+                Err(e) => Err((e.to_string(), false)),
             };
             max_vols.insert(base_ticker.clone(), max_vol);
         }
@@ -1557,13 +1592,21 @@ pub(crate) async fn reconcile_missing_own_maker_orders(ctx: &MmArc, ordermatch_c
         if ordermatch_ctx.orderbook.lock().order_set.contains_key(&uuid) {
             continue;
         }
-        // A pause may have started during the reads: then the order is left as it is.
-        if own_order_is_paused(ordermatch_ctx, &order_pair(&order), &order.base, &order.rel) {
+        // A pause may have started during the reads, or the order may have changed or its limit moved so that it is
+        // hidden now: then the order is left as it is.
+        if own_order_is_paused(ordermatch_ctx, &order_pair(&order), &order.base, &order.rel)
+            || hold_missing_order(ordermatch_ctx, uuid, &OrderFacts::from(&*order))
+        {
             continue;
         }
         let max_vol = match max_vols.get(&base_ticker) {
             Some(Ok(max_vol)) => max_vol.clone(),
-            Some(Err(e)) => {
+            Some(Err((e, too_small))) => {
+                // An order that the claim fee held back, and that is to be announced now, is not cancelled because its
+                // volume could not be read: it stays unannounced and the next pass tries again (`claim_fee_minimum`).
+                if !too_small && keeps_after_failed_read(ordermatch_ctx, uuid) {
+                    continue;
+                }
                 log::info!("Error {} on balance check to kickstart order {}, cancelling", e, uuid);
                 to_cancel.push(uuid);
                 continue;
@@ -1600,8 +1643,11 @@ pub(crate) async fn reconcile_missing_own_maker_orders(ctx: &MmArc, ordermatch_c
                 if ordermatch_ctx.orderbook.lock().order_set.contains_key(&uuid) {
                     continue;
                 }
-                // A paused order is never cancelled here, also when its pause started after the decision above.
-                if own_order_is_paused(ordermatch_ctx, &order_pair(&order), &order.base, &order.rel) {
+                // A paused or hidden order is never cancelled here, also when its pause started, or it was hidden, after
+                // the decision above.
+                if own_order_is_paused(ordermatch_ctx, &order_pair(&order), &order.base, &order.rel)
+                    || is_held_back(ordermatch_ctx, &uuid)
+                {
                     continue;
                 }
                 // This checks that the order hasn't been removed by another process
@@ -1781,6 +1827,7 @@ pub(crate) async fn handle_timed_out_taker_orders_with(
             {
                 continue;
             }
+            note_coins(&ctx, ordermatch_ctx, [&base, &rel]);
             maker_order_created_p2p_notify(
                 ctx.clone(),
                 &maker_order,
@@ -1943,15 +1990,11 @@ pub(crate) async fn enforce_floor_on_saved_orders_with(
                             log::info!("{}", line);
                             lines.push(line);
                             if !ordermatch_ctx.order_is_untradable(ctx, "Maker", &order.uuid, &base, &rel) {
+                                note_coins(ctx, ordermatch_ctx, [&base, &rel]);
                                 let mut update_msg = new_protocol::MakerOrderUpdated::new(order.uuid);
                                 update_msg.with_new_min_volume(new_min.into());
                                 update_msg.with_new_max_volume(order.available_amount().into());
-                                maker_order_updated_p2p_notify(
-                                    ctx.clone(),
-                                    order.orderbook_topic(),
-                                    update_msg,
-                                    order.p2p_keypair(),
-                                );
+                                maker_order_updated_p2p_notify(ctx.clone(), &order, update_msg);
                             }
                             Some(Done::Raised(published))
                         },
@@ -2328,6 +2371,19 @@ pub(crate) async fn process_taker_request(ctx: MmArc, from_pubkey: H256Json, tak
                 _ => return, // attempt to match with deactivated coin
             };
 
+            // An order that is hidden or waiting for the claim fee of its coins, or whose effective minimum volume is
+            // above the amount, does not match: another order of ours may.
+            note_coins(&ctx, &ordermatch_ctx, [&base_coin, &rel_coin]);
+            if !admits_request(&ordermatch_ctx, &order, &base_amount) {
+                log::debug!(
+                    "Request {} does not match maker order {}: its amount or the order is below the least volume for \
+                     the claim fee",
+                    id_for_log(&taker_request.uuid),
+                    id_for_log(uuid)
+                );
+                continue;
+            }
+
             // CRD ch.60 R60.6.5: the check of order creation, on the active coins: an order of ours whose pair
             // cannot trade gets no reservation. It is kept, not cancelled.
             if ordermatch_ctx.order_is_untradable(&ctx, "Maker", uuid, &base_coin, &rel_coin) {
@@ -2512,13 +2568,15 @@ pub(crate) async fn process_taker_connect(ctx: MmArc, sender_pubkey: H256Json, c
         my_order.started_swaps.push(order_match.request.uuid);
         lp_connect_start_bob(ctx.clone(), order_match, my_order.clone());
         let topic = my_order.orderbook_topic();
-        broadcast_ordermatch_message(&ctx, vec![topic.clone()], connected.into(), my_order.p2p_keypair());
+        broadcast_ordermatch_message(&ctx, vec![topic], connected.into(), my_order.p2p_keypair());
 
         // If volume is less order will be cancelled a bit later
         if my_order.available_amount() >= my_order.min_base_vol {
             let mut updated_msg = new_protocol::MakerOrderUpdated::new(my_order.uuid);
             updated_msg.with_new_max_volume(my_order.available_amount().into());
-            maker_order_updated_p2p_notify(ctx.clone(), topic, updated_msg, my_order.p2p_keypair());
+            // No coin is noted here, with the order's lock held: the coins of an order that was announced are known
+            // since then, and one the state does not know is noted by the next round (`claim_fee_minimum`).
+            maker_order_updated_p2p_notify(ctx.clone(), &my_order, updated_msg);
         }
         store_negotiated_maker_order(&ctx, &ordermatch_ctx, &my_order).await;
     }
@@ -3309,6 +3367,9 @@ pub(crate) struct MakerOrderForRpc<'a> {
     pub(crate) max_base_vol_rat: &'a MmNumber,
     pub(crate) min_base_vol: RenderedDecimal,
     pub(crate) min_base_vol_rat: &'a MmNumber,
+    /// The minimum volume the order is published with, only when it is not `min_base_vol` (`claim_fee_minimum`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) published_min_base_vol: Option<RenderedDecimal>,
     pub(crate) created_at: u64,
     pub(crate) updated_at: Option<u64>,
     pub(crate) matches: HashMap<Uuid, MakerMatchForRpc<'a>>,
@@ -3332,6 +3393,7 @@ impl<'a> From<&'a MakerOrder> for MakerOrderForRpc<'a> {
             max_base_vol_rat: &order.max_base_vol,
             min_base_vol: order.min_base_vol.to_rendered_decimal(),
             min_base_vol_rat: &order.min_base_vol,
+            published_min_base_vol: None,
             created_at: order.created_at,
             updated_at: order.updated_at,
             matches: order
@@ -3346,6 +3408,13 @@ impl<'a> From<&'a MakerOrder> for MakerOrderForRpc<'a> {
             base_orderbook_ticker: &order.base_orderbook_ticker,
             rel_orderbook_ticker: &order.rel_orderbook_ticker,
         }
+    }
+}
+
+impl MakerOrderForRpc<'_> {
+    fn with_published_min(mut self, published_min: Option<&MmNumber>) -> Self {
+        self.published_min_base_vol = published_min.map(MmNumber::to_rendered_decimal);
+        self
     }
 }
 
@@ -3408,16 +3477,21 @@ async fn get_max_volume_and_balance<E: MakerVolumeError>(
 pub async fn create_maker_order(ctx: &MmArc, req: SetPriceReq) -> Result<MakerOrder, String> {
     with_request_fee_scope(ctx, create_maker_order_impl(ctx, req))
         .await
-        .map(|(order, _paused_reason)| order)
+        .map(|MakerOrderResponse(order, ..)| order)
         .map_err(|e| legacy_error(e))
 }
 
 /// The `result` of `setprice` and `update_maker_order`: the order as the RPC renders it.
 ///
 /// The second member is the `paused_reason` of an order that starts paused, or that is announced but has no room itself
-/// (`setprice` only), as `my_orders` gives it (`chain_pause::paused_reason`). It is not part of the order, which is
-/// saved as it is.
-pub struct MakerOrderResponse(pub(crate) MakerOrder, pub(crate) Option<String>);
+/// (`setprice` only), as `my_orders` gives it (`chain_pause::paused_reason`). The third is the minimum volume the order
+/// is published with when it is not the order's own (`claim_fee_minimum`). Neither is part of the order, which is saved
+/// as it is.
+pub struct MakerOrderResponse(
+    pub(crate) MakerOrder,
+    pub(crate) Option<String>,
+    pub(crate) Option<MmNumber>,
+);
 
 impl serde::Serialize for MakerOrderResponse {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -3433,7 +3507,7 @@ impl serde::Serialize for MakerOrderResponse {
         }
         serde::Serialize::serialize(
             &WithPause {
-                order: MakerOrderForRpc::from(&self.0),
+                order: MakerOrderForRpc::from(&self.0).with_published_min(self.2.as_ref()),
                 paused: self.1.as_ref().map(|_| true),
                 paused_reason: self.1.as_deref(),
             },
@@ -3449,16 +3523,11 @@ impl serde::Serialize for MakerOrderResponse {
 ///
 /// A [`SetPriceError`]: the first check the request fails, or a node or storage failure.
 pub async fn set_price_core(ctx: MmArc, req: SetPriceReq) -> Result<MakerOrderResponse, MmError<SetPriceError>> {
-    with_request_fee_scope(&ctx, create_maker_order_impl(&ctx, req))
-        .await
-        .map(|(order, paused_reason)| MakerOrderResponse(order, paused_reason))
+    with_request_fee_scope(&ctx, create_maker_order_impl(&ctx, req)).await
 }
 
-/// Places the order; the second member is the reason when the order is paused.
-async fn create_maker_order_impl(
-    ctx: &MmArc,
-    req: SetPriceReq,
-) -> Result<(MakerOrder, Option<String>), MmError<SetPriceError>> {
+/// Places the order.
+async fn create_maker_order_impl(ctx: &MmArc, req: SetPriceReq) -> Result<MakerOrderResponse, MmError<SetPriceError>> {
     let base_coin: MmCoinEnum = match lp_coinfind(ctx, &req.base)
         .await
         .map_to_mm(SetPriceError::InternalError)?
@@ -3562,6 +3631,9 @@ async fn create_maker_order_impl(
     }
 
     let ordermatch_ctx = OrdermatchContext::from_ctx(ctx).map_to_mm(SetPriceError::InternalError)?;
+    // The least volume for the claim fee, read from the fees this request has read already. The order is hidden below it,
+    // not refused.
+    note_request_readings(ctx, &ordermatch_ctx, [&base_coin, &rel_coin]).await;
 
     // CRD ch.32 R-GH8a: with `setprice_replace_after_checks` on, every check above has passed and the order is
     // built and saved below before the previous orders are cancelled; off (the default), they are cancelled here
@@ -3636,6 +3708,7 @@ async fn create_maker_order_impl(
     let starts_paused = !not_ready.is_empty() || pair_is_paused(&ordermatch_ctx, &order_pair(&locked_order));
     let paused_reason =
         paused_reason(&ordermatch_ctx, &locked_order).or_else(|| starts_paused.then(|| not_ready.join("; ")));
+    let published_min = published_min_base_vol(&ordermatch_ctx, &locked_order);
     if !starts_paused {
         maker_order_created_p2p_notify(
             ctx.clone(),
@@ -3654,7 +3727,7 @@ async fn create_maker_order_impl(
     }
     drop(locked_order);
     start_maker_balance_watch(ctx, &ordermatch_ctx, &new_order.base, Some(base_balance_read));
-    Ok((new_order, paused_reason))
+    Ok(MakerOrderResponse(new_order, paused_reason, published_min))
 }
 
 /// The legacy `setprice`: decodes the inline body, calls [`set_price_core`] and answers `{"result": <order>}`.
@@ -3705,6 +3778,7 @@ pub(crate) async fn cancel_previous_maker_orders(
 pub async fn update_maker_order(ctx: &MmArc, req: MakerOrderUpdateReq) -> Result<MakerOrder, String> {
     with_request_fee_scope(ctx, update_maker_order_impl(ctx, req))
         .await
+        .map(|MakerOrderResponse(order, ..)| order)
         .map_err(|e| legacy_error(e))
 }
 
@@ -3719,15 +3793,13 @@ pub async fn update_maker_order_core(
     ctx: MmArc,
     req: MakerOrderUpdateReq,
 ) -> Result<MakerOrderResponse, MmError<UpdateMakerOrderError>> {
-    with_request_fee_scope(&ctx, update_maker_order_impl(&ctx, req))
-        .await
-        .map(|order| MakerOrderResponse(order, None))
+    with_request_fee_scope(&ctx, update_maker_order_impl(&ctx, req)).await
 }
 
 async fn update_maker_order_impl(
     ctx: &MmArc,
     req: MakerOrderUpdateReq,
-) -> Result<MakerOrder, MmError<UpdateMakerOrderError>> {
+) -> Result<MakerOrderResponse, MmError<UpdateMakerOrderError>> {
     let ordermatch_ctx = OrdermatchContext::from_ctx(ctx).map_to_mm(UpdateMakerOrderError::InternalError)?;
     let order_mutex = {
         match ordermatch_ctx.maker_orders_ctx.lock().get_order(&req.uuid) {
@@ -3868,6 +3940,9 @@ async fn update_maker_order_impl(
         UpdateMakerOrderError::from_maker_order_build_error(e, base, rel, base_coin.decimals(), rel_coin.decimals())
     })?;
 
+    // The least volume for the claim fee, as `setprice` reads it. An order the update leaves below it is hidden.
+    note_request_readings(ctx, &ordermatch_ctx, [&base_coin, &rel_coin]).await;
+
     let order_mutex = {
         match ordermatch_ctx.maker_orders_ctx.lock().get_order(&req.uuid) {
             Some(order) => order,
@@ -3927,9 +4002,10 @@ async fn update_maker_order_impl(
             update_msg.with_new_conf_settings(conf_settings);
         }
         update_msg.with_new_max_volume(order.available_amount().into());
-        maker_order_updated_p2p_notify(ctx.clone(), order.orderbook_topic(), update_msg, order.p2p_keypair());
+        maker_order_updated_p2p_notify(ctx.clone(), &order, update_msg);
     }
-    Ok(order.clone())
+    let published_min = published_min_base_vol(&ordermatch_ctx, &order);
+    Ok(MakerOrderResponse(order.clone(), None, published_min))
 }
 
 /// Whether an update turned `before` into an order that differs in anything the order-updated
@@ -3965,8 +4041,9 @@ pub(crate) struct OrderForRpcWithCancellationReason<'a> {
 /// bare object (`{"type": ..., "order": ...}`, and for a finished order also `"cancellation_reason"`).
 pub enum OrderStatusResponse {
     /// An active maker order of this node, in the shape of a `my_orders` entry.
-    /// The second member is why the order is paused now, `None` when it is not.
-    Maker(MakerOrder, Option<String>),
+    /// The second member is why the order is paused now, `None` when it is not; the third the minimum volume it is
+    /// published with when that is not its own.
+    Maker(MakerOrder, Option<String>, Option<MmNumber>),
     /// An active taker order of this node.
     Taker(TakerOrder),
     /// An order that is not active any more, read from the order history, with the reason it left.
@@ -3984,10 +4061,12 @@ impl serde::Serialize for OrderStatusResponse {
         }
 
         match self {
-            OrderStatusResponse::Maker(order, paused_reason) => serde::Serialize::serialize(
+            OrderStatusResponse::Maker(order, paused_reason, published_min) => serde::Serialize::serialize(
                 &ActiveOrder {
                     order_type: "Maker",
-                    order: MakerOrderForMyOrdersRpc::from(order).with_paused(paused_reason.clone()),
+                    order: MakerOrderForMyOrdersRpc::from(order)
+                        .with_paused(paused_reason.clone())
+                        .with_published_min(published_min.as_ref()),
                 },
                 serializer,
             ),
@@ -4060,7 +4139,8 @@ async fn own_maker_order_status(ordermatch_ctx: &OrdermatchContext, uuid: &Uuid)
     let order_mutex = ordermatch_ctx.maker_orders_ctx.lock().get_order(uuid)?;
     let order = order_mutex.lock().await.clone();
     let paused_reason = paused_reason(ordermatch_ctx, &order);
-    Some(OrderStatusResponse::Maker(order, paused_reason))
+    let published_min = published_min_base_vol(ordermatch_ctx, &order);
+    Some(OrderStatusResponse::Maker(order, paused_reason, published_min))
 }
 
 /// The legacy `order_status`: decodes the inline body, calls [`order_status_core`] and answers the bare object.
@@ -4409,6 +4489,11 @@ impl MakerOrderForMyOrdersRpc<'_> {
         self.paused_reason = reason;
         self
     }
+
+    fn with_published_min(mut self, published_min: Option<&MmNumber>) -> Self {
+        self.order = self.order.with_published_min(published_min);
+        self
+    }
 }
 
 impl<'a> From<&'a MakerOrder> for MakerOrderForMyOrdersRpc<'a> {
@@ -4487,6 +4572,8 @@ pub struct MyOrdersRpcResponse {
     pub(crate) taker_orders: HashMap<Uuid, TakerOrder>,
     /// The maker orders that are paused now, each with the reason.
     pub(crate) paused: HashMap<Uuid, String>,
+    /// The minimum volumes of the maker orders that are published with another one than their own.
+    pub(crate) published_mins: HashMap<Uuid, MmNumber>,
 }
 
 impl serde::Serialize for MyOrdersRpcResponse {
@@ -4506,7 +4593,9 @@ impl serde::Serialize for MyOrdersRpcResponse {
                     .map(|(uuid, order)| {
                         (
                             uuid,
-                            MakerOrderForMyOrdersRpc::from(order).with_paused(self.paused.get(uuid).cloned()),
+                            MakerOrderForMyOrdersRpc::from(order)
+                                .with_paused(self.paused.get(uuid).cloned())
+                                .with_published_min(self.published_mins.get(uuid)),
                         )
                     })
                     .collect(),
@@ -4546,10 +4635,14 @@ pub async fn my_orders_core(
     };
     let mut maker_orders = HashMap::with_capacity(my_maker_orders.len());
     let mut paused = HashMap::new();
+    let mut published_mins = HashMap::new();
     for (uuid, order_mutex) in my_maker_orders.iter() {
         let order = order_mutex.lock().await.clone();
         if let Some(reason) = paused_reason(&ordermatch_ctx, &order) {
             paused.insert(*uuid, reason);
+        }
+        if let Some(published_min) = published_min_base_vol(&ordermatch_ctx, &order) {
+            published_mins.insert(*uuid, published_min);
         }
         maker_orders.insert(*uuid, order);
     }
@@ -4557,6 +4650,7 @@ pub async fn my_orders_core(
         maker_orders,
         taker_orders,
         paused,
+        published_mins,
     })
 }
 

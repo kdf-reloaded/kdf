@@ -1409,11 +1409,12 @@ fn a_coin_of_the_tron_family_broadcasts_no_recorded_bytes() {
             .expect("the coin is not shared yet")
             .coin_type = coin_type;
 
-        for bytes in [signed_by_the_key.tx_hex(), vec![0x0a, 0x02, 0x01, 0x02]] {
+        let tron_bytes = recorded_tron_bytes(common::now_ms() as i64);
+        for bytes in [signed_by_the_key.tx_hex(), vec![0x0a, 0x02, 0x01, 0x02], tron_bytes] {
             assert_eq!(
                 fx.rebroadcast(&bytes),
                 RecordedRebroadcast::Unknown(
-                    "the recorded TRON transaction cannot be read; nothing was sent".to_owned()
+                    "a coin of the TRON family does not broadcast a recorded transaction; nothing was sent".to_owned()
                 )
             );
         }
@@ -1435,46 +1436,58 @@ fn recorded_tron_bytes(expiration_ms: i64) -> Vec<u8> {
     TronSwapTx::new(raw, vec![7; 65]).to_bytes()
 }
 
-/// A recorded TRON transaction is judged by its own expiration plus the grace and the lag of the solidified state:
-/// one past that can no longer land, and the recovery goes on with a new transaction (a refusal that no server
-/// knows); one within it may still land, and the recovery is told to call again later. Nothing is sent either way.
+/// The recorded refund of a TRON coin blocks until its expiration plus the grace of 30 s plus the lag of 60 s, only
+/// while that time is ahead and at most 180 s away; nothing is sent either way. Both edges of the end of the wait and
+/// of the limit are pinned.
 #[test]
-fn a_recorded_tron_transaction_is_judged_by_its_expiration() {
-    use crate::broadcast_watch::RecordedRebroadcast;
-    use crate::eth::tron::swap::send::{recorded_transaction_has_lapsed, SOLIDIFICATION_LAG_SECS};
-
-    let now = common::now_ms() as i64;
-    let lag_ms = 30_000 + SOLIDIFICATION_LAG_SECS as i64 * 1000;
+fn a_recorded_tron_refund_blocks_until_its_expiration_plus_the_grace_and_the_lag() {
+    let now: u64 = 1_700_000_000_000;
     for coin_type in tron_family() {
         let mut fx = Fixture::of_two(Kind::Coin, Takes::Accepts);
         Arc::get_mut(&mut fx.coin.0)
             .expect("the coin is not shared yet")
             .coin_type = coin_type;
+        let blocks = |expiration_ms: u64| {
+            fx.coin
+                .recorded_refund_blocks_until_ms(&recorded_tron_bytes(expiration_ms as i64), now)
+        };
+        let lag_ms = 90_000;
 
-        // Past the bound: the recovery goes on with a new transaction.
-        assert!(matches!(
-            fx.rebroadcast(&recorded_tron_bytes(now - lag_ms - 1_000)),
-            RecordedRebroadcast::Refused {
-                known_to_server: false,
-                ..
-            }
-        ));
-        // Within it: nothing is sent, and the text says to call again; it does not say that anything was sent.
-        match fx.rebroadcast(&recorded_tron_bytes(now - lag_ms + 60_000)) {
-            RecordedRebroadcast::NotMade(text) => {
-                assert!(text.contains("call the recovery again"), "{text}");
-                assert!(
-                    text.contains("nothing was sent") && !text.contains("was broadcast"),
-                    "{text}"
-                );
-            },
-            other => panic!("{other:?}"),
-        }
+        // The wait ends at expiration + 90 s: one millisecond before it blocks, at it nothing does.
+        assert_eq!(blocks(now + 1 - lag_ms), Some(now + 1));
+        assert_eq!(blocks(now - lag_ms), None);
+        assert_eq!(blocks(now - lag_ms - 1_000), None);
+        // The second that the refusal shows (rounded up) is never refused again.
+        let until = now + 1_001;
+        let shown_ms = until.div_ceil(1000) * 1000;
+        assert_eq!(
+            fx.coin
+                .recorded_refund_blocks_until_ms(&recorded_tron_bytes(until as i64 - lag_ms as i64), shown_ms),
+            None
+        );
+        // The limit: exactly 180 s left still waits, one millisecond more is a clock set back.
+        assert_eq!(blocks(now + 180_000 - lag_ms), Some(now + 180_000));
+        assert_eq!(blocks(now + 180_001 - lag_ms), None);
+        // Bytes that are not a TRON transaction.
+        assert_eq!(
+            fx.coin.recorded_refund_blocks_until_ms(&[0x0a, 0x02, 0x01, 0x02], now),
+            None
+        );
+        assert_eq!(fx.coin.recorded_refund_blocks_until_ms(&[], now), None);
         assert_eq!(fx.broadcasts(), [0, 0], "bytes were sent to a node");
     }
-    // The edge: the bound is reached at expiration + grace + lag.
-    assert!(!recorded_transaction_has_lapsed(1_000, 1_000 + lag_ms - 1));
-    assert!(recorded_transaction_has_lapsed(1_000, 1_000 + lag_ms));
+}
+
+/// An EVM coin and an ERC20 token never hold a refund back, whatever the bytes.
+#[test]
+fn an_evm_coin_and_an_erc20_token_have_no_recorded_refund_wait() {
+    let now: u64 = 1_700_000_000_000;
+    for kind in KINDS {
+        let fx = Fixture::of_two(kind, Takes::Accepts);
+        let tron_bytes = recorded_tron_bytes(now as i64 + 60_000);
+        assert_eq!(fx.coin.recorded_refund_blocks_until_ms(&tron_bytes, now), None);
+        assert_eq!(fx.coin.recorded_refund_blocks_until_ms(&[1, 2, 3], now), None);
+    }
 }
 
 /// T69 item 6: the bytes of a signed legacy transaction and of a signed type-2 transaction are read back as the

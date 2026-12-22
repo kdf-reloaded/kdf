@@ -648,11 +648,11 @@ fn t83_a_manual_attempt_that_ends_in_a_claim_or_in_nothing_has_no_member() {
     assert_eq!(warnings_with(&nothing, "took the answer of one host"), 1);
 }
 
-/// CRD ch.52 T25 (CRD ch.52, the status note of 2026-12-22 after R34, item 1): the attempt of a swap of version two
+/// CRD ch.52 T30 (CRD ch.52, the status note of 2026-12-22 after R34, item 1): the attempt of a swap of version two
 /// runs its reads in a relaxing scope without a watcher: a refund on one host's answer carries the member and one
 /// warning. An attempt with the plain tracker is not relaxed.
 #[test]
-fn t52_25_a_recovery_of_a_swap_of_version_two_is_relaxed_without_a_watcher() {
+fn t52_30_a_recovery_of_a_swap_of_version_two_is_relaxed_without_a_watcher() {
     let node = finished(HOUR);
     let answer = manual_refund(&node, RecoveryStages::for_v2(), [Some(true), None]);
 
