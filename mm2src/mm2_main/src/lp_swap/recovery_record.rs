@@ -443,7 +443,8 @@ where
     let replaces = watcher.written.lock().take();
     // A claim of an attempt of a swap of version two is read by the follow-up until an agreed read shows it
     // confirmed (CRD ch.52, the status note of 2026-12-22 after R34, item 8); the browser build has no such read.
-    let v2_claim = cfg!(not(target_arch = "wasm32")) && stages.relaxes_reads() && is_unconfirmed_claim(&entry);
+    // The claim of an attempt of a legacy swap is not noted: the follow-up reads no claim of a legacy swap.
+    let v2_claim = cfg!(not(target_arch = "wasm32")) && stages.is_v2_attempt() && is_unconfirmed_claim(&entry);
     let followed = entry.sent_on_one_host || v2_claim;
     write_entry(ctx, &uuid, entry, replaces).await;
     if followed {

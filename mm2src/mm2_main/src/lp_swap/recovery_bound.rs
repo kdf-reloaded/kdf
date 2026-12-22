@@ -178,6 +178,9 @@ impl RecoveryStages {
     /// swap of version two (without one).
     pub(crate) fn relaxes_reads(&self) -> bool { self.watch || self.relax_reads }
 
+    /// Whether the tracker is of an attempt of a swap of version two ([`RecoveryStages::for_v2`]).
+    pub(crate) fn is_v2_attempt(&self) -> bool { self.relax_reads }
+
     /// Sets the recorded refunds of the own payment that [`RecoveryStages::before_send`] asks the coin about.
     pub(crate) fn hold_back_for_recorded_refunds(&self, refunds: Vec<RecordedTx>) {
         *self.recorded_refunds.lock() = refunds;

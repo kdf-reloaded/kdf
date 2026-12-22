@@ -1156,6 +1156,37 @@ fn t52_30_a_recovery_of_version_two_notes_its_claim_for_the_followup() {
     assert!(!noted_for_followup(&node, &refunded));
 }
 
+/// CRD ch.52, the status note of 2026-12-22 after R34, item 8: an attempt of `recover_funds_of_swap` of a legacy swap
+/// whose entry is a claim not confirmed yet does not note the swap for the follow-up, which reads claims of swaps of
+/// version two only.
+#[test]
+fn t52_30_a_recovery_of_a_legacy_swap_does_not_note_its_claim_for_the_followup() {
+    let node = Node::new();
+    let uuid = Uuid::new_v4();
+    let answer = block_on(recorded_attempt(
+        &node.ctx,
+        uuid,
+        RecoveryStages::for_legacy(Vec::new()),
+        |_| async move {
+            Ok(RecoveredSwap {
+                action: RecoveredSwapAction::SpentOtherPayment,
+                coin: "RIN".to_owned(),
+                transaction: tx(MY_CLAIM),
+            })
+        },
+    ));
+    assert!(answer.is_ok());
+    let entry = node.the_entry(&uuid);
+    assert_eq!(entry.action, Some(RecoveredSwapAction::SpentOtherPayment));
+    assert!(entry.tx_hex.is_some());
+    assert_eq!(entry.confirmed_at, None);
+    assert!(!entry.sent_on_one_host);
+    assert!(
+        !noted_for_followup(&node, &uuid),
+        "the claim of a legacy swap was noted"
+    );
+}
+
 /// CRD ch.52, the status note of 2026-12-22 after R34, item 8: a failed swap of version two whose claim window is open
 /// is a candidate at the start of the node also when the window of its refunded payment is past; a completed one is
 /// not.
