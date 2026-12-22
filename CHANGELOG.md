@@ -37,13 +37,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     needs the key of its layout (see "Changed" below). With `header_layout_fallback_families` set to `[]`, add
     `"header_layout": "kawpow_auxpow_mixed"` to the MEWC entry. Detail: PR #681; CRD ch.37 R37.5.14e.
 - **An EVM coin pauses its orders while fewer than two of its hosts can read the swap history.** A new swap of an EVM
-  coin or ERC20 token now counts only the hosts with a node that serves `eth_getLogs` and is not too short of history
-  within the swap depth (see "Changed" below). A coin listed with two or more hosts needs two such hosts, also with
-  `swap_evidence_allow_single_host`; a trusted node must be such a node. Otherwise the coin's orders pause and a new
-  swap is refused with "fewer than two hosts can read the swap history" or "the trusted node cannot read the swap
-  history". Nodes not checked yet count, and a running swap is not affected.
+  coin or ERC20 token now counts only the hosts with a node that serves the swap contract's logs, by `eth_getLogs` or
+  through a filter, and is not too short of history within the swap depth (see "Changed" below). A coin listed with two
+  or more hosts needs two such hosts, also with `swap_evidence_allow_single_host`; a trusted node must be such a node.
+  Otherwise the coin's orders pause and a new swap is refused with "fewer than two hosts can read the swap history" or
+  "the trusted node cannot read the swap history". Nodes not checked yet count, and a running swap is not affected.
   - *What to do:* list at least two hosts whose nodes serve event logs back to the swap depth; `node_status` shows which
-    nodes can. Detail: PR #677.
+    nodes can. Detail: PR #677, PR #687.
 - **Activating a TRON coin that can trade now needs `swap_contract_address`.** TRON swaps are on in this release (see
   "Changed" below). A TRX or TRC20 entry of the coins file without `"wallet_only": true` is a coin that can trade.
   `enable_eth_with_tokens`, `task::enable_eth::init` and the legacy `enable` now refuse its activation without
@@ -700,6 +700,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   path, query, key or node error text; another coin family answers `FamilyNotSupported`. Detail: PR #677; CRD ch.35,
   status note of 2026-12-19 after T35.56; ch.51, status note of 2026-12-19 on hosts that can read the swap history;
   ch.64, status note of 2026-12-19 after D64.3.
+
+- **An EVM node that refuses `eth_getLogs` is read through a filter, when it serves one.** Some public nodes, among
+  them BNB Chain's own, refuse every `eth_getLogs` request but return the same logs through `eth_newFilter` and
+  `eth_getFilterLogs`. Such a node now serves the swap reads of V1 and V2, and counts as a host that can read the swap
+  history once that route has worked. Every log that comes back is checked against the request. A node that loses its
+  filters, hands out a filter id that is too short, or returns logs that do not match the request is not read this way
+  for an hour. At most one such read runs per node, and a node that serves `eth_getLogs` gets no filter request.
+  `node_status` gains `logs_via` and `filter_logs` per node. Nothing needs to be done. Detail: PR #687; CRD ch.17, status
+  note of 2026-12-21 after R17.8.2; ch.35, status note of 2026-12-21 after T35.61; ch.64, status note of 2026-12-21.
 
 #### HD wallets
 

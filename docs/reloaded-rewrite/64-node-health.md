@@ -309,6 +309,11 @@ platform's record. No answer holds the path or query of a node URL that
 carries a key. A UTXO coin answers `FamilyNotSupported`, and an unknown ticker
 answers `NoSuchCoin`.
 
+**T64.10** *The filter route in `node_status`.* A serving node shows
+`logs_via` `"get_logs"`. A refused node shows `"filter"`, `"unknown"` or
+`"none"` with its filter state works, unknown or not usable, and
+`filter_logs` with the same state and, when not usable, its time.
+
 ## 64.8 Deferred Work
 
 **D64.1** *Families still to adopt this chapter:* TRON, Tendermint, Solana, Sia
@@ -357,6 +362,20 @@ where it comes from is open with the maintainer.
 >
 > No answer holds a URL, a key or a node's own error text. Test row T64.9.
 
+> **Status note (2026-12-21, Reloaded-original, clean side).** *The filter
+> route in `node_status`.* Chapter 17, status note of 2026-12-21 after
+> R17.8.2, adds a second way to read logs from a node that refuses
+> `eth_getLogs`. Each element of `nodes` of the note above gains two fields.
+> No existing sentence is changed.
+>
+> - `filter_logs`: `{"state": "unknown"}`, `{"state": "works"}` or
+>   `{"state": "not_usable", "since": t}`, with a Unix time in seconds.
+> - `logs_via`: how the node's log reads go now. `"get_logs"` while `logs` is
+>   `"serving"`; otherwise `"filter"` when the filter state is works,
+>   `"unknown"` when it is unknown, and `"none"` when it is not usable.
+>
+> Test row T64.10.
+
 ## 64.9 Baseline Verifications
 
 **V64.1** This chapter replaces behavior that is this repository's own: the
@@ -383,3 +402,8 @@ sentences of those chapters it amends is listed in their status notes.
   Reloaded-original; it records the maintainer's decision of 2026-12-19 and
   rests on chapters 35 and 51 and on this repository's code. The forbidden
   corpus was not consulted, and no sentence of the chapter was changed.
+- *Clean-side addition of 2026-12-21 (PR #687):* the status note after the
+  note of 2026-12-19 after D64.3 (the filter route in `node_status`) and the
+  test row T64.10. Reloaded-original; it rests on chapters 17 and 35 and on this
+  repository's code. The forbidden corpus was not consulted, and no
+  sentence of the chapter was changed.
