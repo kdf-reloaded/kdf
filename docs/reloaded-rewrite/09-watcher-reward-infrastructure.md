@@ -1125,8 +1125,15 @@ B3. **Coin methods.** The fee check (R10b), the payment check (item 1), both
     (item 2.2) behave as §9.10A records. Reloaded differences:
     - a failed fetch of the taker payment is tried again until the swap start
       plus 4/5 of the lock duration (item 1.1 fetches once);
-    - on a native node the spend search imports the HTLC address first, so it
-      does not depend on the node's wallet.
+    - on a native node the spend search does not use the node's wallet, so
+      it does not depend on which addresses that wallet tracks, and it needs
+      no transaction index. It first asks whether the output is still
+      unspent (`gettxout`); if so, the answer is "not spent". Otherwise it
+      reads the raw blocks (`getblock` at verbosity 0) from the taker-coin
+      start block on, and on later searches only the blocks it has not read
+      yet, plus the transactions in the node's mempool. The same search
+      serves the wait for a spend of the maker payment (B8);
+    - a lookup that fails is an error or undetermined, never "not spent".
 
 B4. **Switches and configuration.** `is_watcher` (default false) and
     `use_watchers` (default true) are read as R22 says. `watcher_conf` has
@@ -1229,7 +1236,8 @@ B13. **Tests this section adds** (beside those of the plan). A job received
     before its taker payment exists, whose payment appears later, runs to its
     outcome (B7). A payload with a different taker-payment identifier from a
     running job's starts its own job (B6). An unknown message variant is
-    forwarded once and starts no job (B4).
+    forwarded once and starts no job (B4). On a native node, a claim mined
+    before the job started is found (B3).
 
 ## 9.11 Tests
 

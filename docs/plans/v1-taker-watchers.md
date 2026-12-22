@@ -118,13 +118,17 @@ In `WatcherOps`, implemented once in `utxo_common` and wired into the three fami
   `SIGHASH_ALL` under the coin's own signature-version and fork-id rules.
 - **Secret insertion** (item 4): a new method that rebuilds the claim template's first scriptSig as signature,
   secret, `OP_0`, redeem script, and changes nothing else.
-- **Spend search** (item 2.2): the search the node's own swaps use. On a native node it imports the HTLC address
-  first, so it does not depend on the node's wallet (item 2 finding). A spend whose scriptSig selects `OP_0` is the
-  claim, `OP_1` the refund.
+- **Spend search** (item 2.2): the search the node's own swaps use through Electrum. On a native node it does not use
+  the node's wallet and needs no transaction index (item 2 finding): it asks `gettxout` first, and an unspent
+  output answers "not spent"; otherwise it reads the raw blocks (`getblock` at verbosity 0) from the taker-coin start
+  block on, on later searches only the new blocks, plus the mempool. The same search serves the wait for a spend of
+  the maker payment (D3). A failed lookup is an error or undetermined, never "not spent". A spend whose scriptSig
+  selects `OP_0` is the claim, `OP_1` the refund.
 
 Tests: template bytes pinned (lock time, sequence, scriptSig shape, the single output) for each family and both
 fee kinds; the fee rule at the edges; secret insertion against a pinned transaction; the fee check and the payment
-check with each refusal; the spend search on a scripted Electrum client and a scripted native client.
+check with each refusal; the spend search on a scripted Electrum client and a scripted native client, including a claim mined before the
+job started, found on native.
 
 ### PR 2: the watcher side (still inert)
 
@@ -263,7 +267,8 @@ refused; the deletion after 7 days; the database migration on an existing databa
 ## Reloaded behavior (invisible to peers)
 
 - Subscription on every activation route (item 12 has only `enable`).
-- A spend search that does not depend on the node's wallet (item 2 finding).
+- A spend search on native nodes that does not depend on the node's wallet or a transaction index: `gettxout`,
+  then a raw-block scan from the taker-coin start block plus the mempool (item 2 finding).
 - Admission limits (D6), counted after the fee check.
 - The job entry keyed by fee identifier, publishing key and taker-payment identifier (item 16 keys by fee identifier).
 - The job follows the taker payment after its refund and claims the maker payment if the maker's claim wins.
