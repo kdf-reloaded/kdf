@@ -1093,6 +1093,157 @@ earlier text stays as written (chapter 01).
 - *R23:* the exception of item 20.3.
 - *R6b, R10b, R22 and R24* otherwise agree with this record.
 
+## 9.10B Reloaded Binding for v1 Taker Watchers (2026-12-22)
+
+> **Status note (2026-12-22, Reloaded-original, clean side; maintainer
+> decisions of 2026-12-22).** This section states what Reloaded binds for v1
+> taker watchers and for watcher jobs kept over a restart. The plan
+> `docs/plans/v1-taker-watchers.md` carries the work split and the reasons.
+> The inputs are §9.10A as it passed the KDF Dirty Gate on 2026-12-20, the
+> maintainer's decisions and this workspace's own code. No other reference
+> input was consulted. Where this section and §9.10A agree, the binding is
+> parity. Where they differ, the difference is named and is Reloaded's own.
+> No Dirty Gate pass is needed. Earlier text of this chapter stays as
+> written. Where it disagrees with this section, this section binds for the
+> families of B1.
+
+B1. **Families.** UTXO-standard (when the coin holds its private key: a
+    single key or a software HD key, not a hardware or external signer),
+    BCH and QTUM opt in (items 10 and 11), once their coin methods (B3) exist.
+    No other family opts in. Siacoin's opt-in (R17) is withdrawn until a
+    Siacoin analysis, because it has no claim template.
+
+B2. **Message.** The payload is the 16-position record of item 20, signed
+    with the taker's taker-coin HTLC key (item 6.1). The fee field and both
+    payment fields carry 32-byte identifiers (R6a, R6b). A no-fee swap
+    carries an empty fee field (R10a). The claim template is built on the
+    maker coin and the refund template on the taker coin, as item 3
+    describes them, including the fixed fee for 496 bytes.
+
+B3. **Coin methods.** The fee check (R10b), the payment check (item 1), both
+    templates (item 3), the secret insertion (item 4) and the spend search
+    (item 2.2) behave as §9.10A records. Reloaded differences:
+    - a failed fetch of the taker payment is tried again until the swap start
+      plus 4/5 of the lock duration (item 1.1 fetches once);
+    - on a native node the spend search does not use the node's wallet, so
+      it does not depend on which addresses that wallet tracks, and it needs
+      no transaction index. It first asks whether the output is still
+      unspent (`gettxout`); if so, the answer is "not spent", and only this
+      answer gives "not spent". Otherwise it reads the blocks from the
+      taker-coin start block on, with their transactions decoded by the node
+      (`getblock` at verbosity 2; where that is missing, the block's
+      transaction identifiers and `getrawtransaction` with the block hash),
+      so no block layout is parsed. On later searches it reads only the
+      blocks it has not read yet. When the blocks hold no spend, it reads the
+      node's mempool. A node that offers neither way to read a block gives
+      undetermined. The same search, from the maker-coin start block, serves
+      the wait for a spend of the maker payment (B8);
+    - a lookup that fails is an error or undetermined, never "not spent".
+
+B4. **Switches and configuration.** `is_watcher` (default false) and
+    `use_watchers` (default true) are read as R22 says. `watcher_conf` has
+    the four members of item 8 with their defaults. A member of the wrong
+    type replaces the whole object with the defaults, and unknown members
+    are ignored. Without `is_watcher` a node decodes no watcher message and
+    starts no job. A relay forwards a watcher message as R23 says, whether
+    it is subscribed to the topic or not. A message that does not decode is
+    forwarded once (item 20.3). A watcher is allowed in the browser build.
+
+B5. **Subscription.** A node with `is_watcher` subscribes to
+    `swpwtchr/<TICKER>` for each opting-in coin on every activation route.
+    Item 12 records only the `enable` route; the other routes are Reloaded's
+    own.
+
+B6. **Admission.** In this order: the fee field is 32 bytes; in a release
+    build the lock duration is 7,800, 31,200 or 78,000 s; the swap is not one
+    of the node's own; both coins are enabled and opt in; the limits below;
+    no running job with the same fee identifier, publishing key and
+    taker-payment identifier. Reloaded differences from item 16:
+    - the job entry is keyed by those three values, not by the fee identifier
+      alone;
+    - limits, counted only after a job's fee check has passed: 64 jobs per
+      publishing key and 512 in total; at most 64 fee checks running and 256
+      payloads queued, the rest dropped with one log line per minute.
+
+B7. **A payment not yet on the chain.** A taker publishes once before its
+    payment broadcast (B10). A watcher that receives such a message while the
+    taker payment is not yet on the chain neither refuses nor drops the job.
+    It keeps the job and looks for the payment again at the payment check's
+    poll interval, within the job's bounds: the payment check's limit of B3
+    and the job's end (B9). Admission (B6) does not look at the taker
+    payment.
+
+B8. **The job.** It runs items 1, 2, 4 and 5 with these Reloaded additions:
+    - *The wait for the taker's own claim (item 2.4).* When the claim of the
+      taker payment is found before the taker lock time, the watcher fetches
+      the maker payment and waits for a spend of it until the swap start plus
+      `wait_maker_payment_spend_factor` times the lock duration. A failed
+      fetch is tried again at the search interval until that wait ends; then
+      the watcher claims. Item 2.4 ends the job with an error on a failed
+      fetch.
+    - *After a refund.* The refund does not end the job. The job follows the
+      taker payment's output until one spend of it is final at the swap's
+      confirmation count. If that spend is the maker's claim, the job reads
+      the secret and claims the maker payment for the taker.
+    - *Refused broadcasts.* A claim or refund that the backend refuses is
+      published on the transaction-helper topic (item 19) and then sent again,
+      as the same bytes, at each search interval until it is in the chain,
+      someone else spent the output, or the job ends.
+    - *Outcomes.* The four successful outcomes and the error outcome of item
+      2.5. A watcher's transaction counts as done only at the swap's
+      confirmation count.
+
+B9. **The job's end.** A job ends when it is settled (a final spend of the
+    taker payment, and after a claim the final claim of the maker payment) or
+    at the taker lock time plus 30 days, whichever comes first. A job that
+    reaches that limit unsettled ends with the error outcome. The reference
+    ends a job at the refund or at one refused broadcast.
+
+B10. **Publication.** The taker publishes once after the signed taker payment
+    is saved and before it is broadcast, once right after the broadcast
+    returns, and at once when a swap resumes in the wait for the spend. It
+    then repeats every 60 seconds while it waits for the spend; once watcher
+    jobs are kept over a restart (B12), every 600 seconds. Publication ends
+    when the wait for the spend ends. This replaces the 10-second interval of
+    R13 and R20 for these families. Item 18 publishes once after the
+    broadcast and then every 600 seconds; the copy before the broadcast, the
+    copy on resume and the 60-second interval are Reloaded's own. Each saved
+    version of the payment (a send refused for a fee below the node's minimum
+    is signed again with a new identifier) gets its own copy before its
+    broadcast.
+
+B11. **The taker's record.** `WatcherMessageSent` is recorded right after
+    `TakerPaymentSent`, with both templates (item 7.1), when `use_watchers` is
+    on, both coins opt in and both templates were built. A resumed swap reuses
+    the recorded templates. A record without data resumes and publishes
+    nothing. A watcher's action is recorded as item 7.2 describes, with these
+    Reloaded differences:
+    - the look at start-up has no time bound;
+    - the swap also looks while it runs: a watcher's claim as the node records
+      it today, and a refund of its payment that pays the taker and that the
+      taker did not send, recorded as `TakerPaymentRefundedByWatcher`;
+    - where item 7.2 makes the swap fail to load, the swap logs a warning and
+      resumes as recorded.
+    The `success_events` and `error_events` lists are not changed by this
+    work.
+
+B12. **Jobs over a restart.** Reloaded keeps watcher jobs in the node's swap
+    database on native builds; item 14 keeps none. A job is stored once its
+    fee check has passed, keyed by fee identifier, publishing key and
+    taker-payment identifier. The row holds the job's end (B9) and the
+    furthest check that passed. At start-up a stored job resumes after that
+    check, with deadlines counted from the swap start, and the fee age check
+    of R10b does not refuse it. Templates are stored, never a secret. A job is
+    deleted 7 days after its end. The browser build keeps jobs in memory
+    only.
+
+B13. **Tests this section adds** (beside those of the plan). A job received
+    before its taker payment exists, whose payment appears later, runs to its
+    outcome (B7). A payload with a different taker-payment identifier from a
+    running job's starts its own job (B6). An unknown message variant is
+    forwarded once and starts no job (B4). On a native node, a claim mined
+    before the job started is found (B3).
+
 ## 9.11 Tests
 
 T1. **Topic-shape test.** The substrate shall include a
@@ -1559,3 +1710,8 @@ V3. The publish-subscribe overlay the substrate rides on is
 
   *Not covered.* The two held-back questions (rewards; the second
   swap-protocol version). Nothing was run.
+- *Reloaded-original amendment (2026-12-22): §9.10B.* What Reloaded binds
+  for v1 taker watchers of the UTXO-standard, BCH and QTUM families and for
+  watcher jobs kept over a restart. *Inputs:* §9.10A as cleared on
+  2026-12-20, the maintainer's decisions of 2026-12-22 and this repository's
+  own code. No other reference input was used. It needs no Dirty Gate pass.
