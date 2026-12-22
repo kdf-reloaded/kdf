@@ -1008,7 +1008,9 @@ pub async fn recover_funds_of_swap(ctx: MmArc, req: Json) -> Result<Response<Vec
     let swap = load_legacy_swap(&ctx, uuid).await?;
 
     // R117 items 1 and 2: the recorded transactions; a record that cannot be read refuses the repeated recovery before
-    // its first stage. Without the member the record is not read here (R102 item 6).
+    // its first stage. Without the member the record is not read here (R102 item 6), except that
+    // `SavedSwap::recover_funds_traced` reads the earlier refunds of the own payment on a coin whose transactions
+    // expire (CRD ch.51, status note of 2026-12-22 after R117); they hold a new refund back and are never answered.
     let stages = match options.use_recorded_tx {
         true => match load_attempts(&ctx, &uuid).await {
             Ok(attempts) => RecoveryStages::for_legacy(recorded_transactions(&attempts)),

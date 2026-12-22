@@ -241,6 +241,9 @@ impl SwapOps for TestCoin {
     // The trait default, listed so a test can mock it.
     fn claim_expiry_bound_secs(&self) -> Option<u64> { None }
 
+    // The trait default, listed so a test can mock it.
+    fn recorded_refund_blocks_until_ms(&self, tx_hex: &[u8], now_ms: u64) -> Option<u64> { None }
+
     fn send_taker_refunds_payment(
         &self,
         taker_payment_tx: &[u8],

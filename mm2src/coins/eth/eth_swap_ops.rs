@@ -690,6 +690,18 @@ impl SwapOps for EthCoin {
             .then_some(crate::eth::tron::swap::send::CLAIM_EXPIRY_BOUND_SECS)
     }
 
+    /// The expiration of the recorded TRON transaction plus the grace and the lag of the solidified state
+    /// (`tron::swap::send::recorded_refund_blocks_until_ms`),
+    /// while that time is ahead and within the longest wait a refund can have. Bytes that are not a TRON transaction,
+    /// and a coin outside the TRON family, answer `None`.
+    fn recorded_refund_blocks_until_ms(&self, tx_hex: &[u8], now_ms: u64) -> Option<u64> {
+        if !self.is_tron_family() {
+            return None;
+        }
+        let recorded = crate::eth::tron::swap::TronSwapTx::from_bytes(tx_hex).ok()?;
+        crate::eth::tron::swap::send::recorded_refund_blocks_until_ms(recorded.raw().expiration, now_ms)
+    }
+
     /// CRD ch.51 §51.6J, status note of 2026-12-14, item 4: the recorded bytes go to every node of the coin, nothing
     /// is signed, and a refusal by every node is followed by the read of the state of the transaction
     /// ([`EthCoin::rebroadcast_recorded`]). `known_to_server` of a refusal is `true` when that read answers that
