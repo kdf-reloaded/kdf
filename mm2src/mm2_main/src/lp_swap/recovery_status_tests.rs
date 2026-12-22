@@ -1719,3 +1719,149 @@ fn t68_the_claim_items_of_recorded_by_swap_have_their_bytes_on_request() {
         "the claim item of a swap of version two is not answered without its bytes and without tx_hash"
     );
 }
+
+/// CRD ch.51, status note of 2026-12-22 after R117: what the recovery reads from the record to hold a new refund
+/// back, and what it does when the record is not there to read.
+mod earlier_refunds {
+    use super::saved_swap::hold_back_for_earlier_refunds;
+    use super::*;
+    use coins::SwapOps;
+    use mocktopus::mocking::*;
+
+    const REFUND_HEX: [u8; 2] = [0x0a, 0x01];
+    const REFUND_HASH: [u8; 2] = [0xf1, 0x01];
+
+    fn stub_coin(claim_expiry_bound: Option<u64>) -> coins::MmCoinEnum {
+        coins::TestCoin::claim_expiry_bound_secs.mock_safe(move |_| MockResult::Return(claim_expiry_bound));
+        // The coin holds back every recorded transaction for a minute.
+        coins::TestCoin::recorded_refund_blocks_until_ms
+            .mock_safe(|_, _, now_ms| MockResult::Return(Some(now_ms + 60_000)));
+        coins::MmCoinEnum::Test(coins::TestCoin::new("RIN"))
+    }
+
+    fn recorded(
+        started_at: u64,
+        broadcast: RecoveryBroadcast,
+        origin: RecoveryOrigin,
+        action: RecoveredSwapAction,
+        coin: &str,
+    ) -> RecoveryEntry {
+        RecoveryEntry {
+            action: Some(action),
+            coin: Some(coin.to_owned()),
+            tx_hash: Some(REFUND_HASH.to_vec().into()),
+            tx_hex: Some(REFUND_HEX.to_vec().into()),
+            origin,
+            ..entry(started_at, broadcast, None)
+        }
+    }
+
+    /// What a refund of the own payment on RIN is answered after the record was read for `coin`: the text of the
+    /// refusal, or `None` when the refund goes on.
+    fn refund_answer(
+        coin: &coins::MmCoinEnum,
+        stages: &RecoveryStages,
+        uuid: &Uuid,
+    ) -> Option<Result<RecoveredSwap, String>> {
+        block_on(stages.before_send(uuid, coin, RecoveredSwapAction::RefundedMyPayment, &[]))
+    }
+
+    fn held_back(answer: Option<Result<RecoveredSwap, String>>) -> bool {
+        match answer {
+            Some(Err(text)) => text.contains("Too early to refund again"),
+            _ => false,
+        }
+    }
+
+    /// (c) An entry left as `sending` (node stop) and an entry of the swap's own run hold a refund back as an entry of
+    /// a recovery does; a recorded claim and a refund on another coin do not.
+    #[test]
+    fn sending_entries_and_entries_of_the_run_hold_a_refund_back() {
+        let coin = stub_coin(Some(150));
+        for (broadcast, origin) in [
+            (RecoveryBroadcast::Sending, RecoveryOrigin::Recovery),
+            (RecoveryBroadcast::Unknown, RecoveryOrigin::Swap),
+            (RecoveryBroadcast::Accepted, RecoveryOrigin::Recovery),
+        ] {
+            let node = Node::new();
+            let uuid = Uuid::new_v4();
+            block_on(record_attempt(
+                &node.ctx,
+                &uuid,
+                recorded(10, broadcast, origin, RecoveredSwapAction::RefundedMyPayment, "RIN"),
+            ));
+            let stages = RecoveryStages::for_legacy(Vec::new());
+            block_on(hold_back_for_earlier_refunds(&node.ctx, &uuid, &coin, &stages));
+            assert!(
+                held_back(refund_answer(&coin, &stages, &uuid)),
+                "{broadcast:?} {origin:?}"
+            );
+        }
+
+        // A recorded claim, and a refund on another coin, hold nothing back.
+        let node = Node::new();
+        let uuid = Uuid::new_v4();
+        block_on(record_attempt(
+            &node.ctx,
+            &uuid,
+            recorded(
+                10,
+                RecoveryBroadcast::Sending,
+                RecoveryOrigin::Recovery,
+                RecoveredSwapAction::SpentOtherPayment,
+                "RIN",
+            ),
+        ));
+        block_on(record_attempt(
+            &node.ctx,
+            &uuid,
+            recorded(
+                20,
+                RecoveryBroadcast::Sending,
+                RecoveryOrigin::Recovery,
+                RecoveredSwapAction::RefundedMyPayment,
+                "KMD",
+            ),
+        ));
+        let stages = RecoveryStages::for_legacy(Vec::new());
+        block_on(hold_back_for_earlier_refunds(&node.ctx, &uuid, &coin, &stages));
+        assert!(refund_answer(&coin, &stages, &uuid).is_none());
+    }
+
+    /// (g) A record that cannot be read does not stop the refund: nothing is held back, and the call goes on.
+    #[test]
+    fn a_record_that_cannot_be_read_does_not_hold_the_refund_back() {
+        let coin = stub_coin(Some(150));
+        let node = Node::new();
+        let uuid = Uuid::new_v4();
+        std::fs::create_dir_all(node.ctx.dbdir().join("SWAPS").join("RECOVERY")).unwrap();
+        std::fs::write(node.record_path(&uuid), b"this is not a record").unwrap();
+        assert!(block_on(load_attempts(&node.ctx, &uuid)).is_err());
+        let stages = RecoveryStages::for_legacy(Vec::new());
+        block_on(hold_back_for_earlier_refunds(&node.ctx, &uuid, &coin, &stages));
+        assert!(refund_answer(&coin, &stages, &uuid).is_none());
+    }
+
+    /// (h) A coin without `claim_expiry_bound_secs`: the record is not read, so a recorded refund holds nothing back
+    /// and a record that cannot be read changes nothing.
+    #[test]
+    fn a_coin_without_a_claim_expiry_bound_does_not_read_the_record() {
+        let coin = stub_coin(None);
+        let node = Node::new();
+        let uuid = Uuid::new_v4();
+        block_on(record_attempt(
+            &node.ctx,
+            &uuid,
+            recorded(
+                10,
+                RecoveryBroadcast::Sending,
+                RecoveryOrigin::Recovery,
+                RecoveredSwapAction::RefundedMyPayment,
+                "RIN",
+            ),
+        ));
+        let stages = RecoveryStages::for_legacy(Vec::new());
+        block_on(hold_back_for_earlier_refunds(&node.ctx, &uuid, &coin, &stages));
+        assert!(refund_answer(&coin, &stages, &uuid).is_none());
+    }
+}

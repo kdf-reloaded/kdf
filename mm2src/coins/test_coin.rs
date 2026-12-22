@@ -1,5 +1,6 @@
 use super::{CoinBalance, HistorySyncState, MarketCoinOps, MmCoin, RawTransactionFut, RawTransactionRequest, SwapOps,
             TradeFee, TransactionEnum, TransactionFut};
+use crate::claim_fee_limit::ClaimFeeLimit;
 use crate::KeptTransactionState;
 use crate::LegacyClaimant;
 use crate::PaymentRebroadcast;
@@ -240,6 +241,9 @@ impl SwapOps for TestCoin {
 
     // The trait default, listed so a test can mock it.
     fn claim_expiry_bound_secs(&self) -> Option<u64> { None }
+
+    // The trait default, listed so a test can mock it.
+    fn recorded_refund_blocks_until_ms(&self, tx_hex: &[u8], now_ms: u64) -> Option<u64> { None }
 
     fn send_taker_refunds_payment(
         &self,
@@ -545,6 +549,12 @@ impl MmCoin for TestCoin {
     }
 
     async fn spend_safe_amount(&self) -> MmResult<Option<MmNumber>, SpendSafeAmountError> { Ok(None) }
+
+    fn claim_fee_limit_applies(&self, node_multiple: u64) -> bool { false }
+
+    async fn claim_fee_limit(&self, node_multiple: u64) -> MmResult<Option<ClaimFeeLimit>, SpendSafeAmountError> {
+        Ok(None)
+    }
 
     fn get_receiver_trade_fee(&self, stage: FeeApproxStage) -> TradePreimageFut<TradeFee> { unimplemented!() }
 

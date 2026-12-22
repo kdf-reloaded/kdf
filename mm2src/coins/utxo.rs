@@ -958,6 +958,10 @@ pub struct UtxoCoinConf {
     /// pending claim gets a replacement with a higher fee ([`claim_fee_raise`]). Refused at activation for KMD and for
     /// a coin of the BCH protocol type.
     pub claim_replaceable: bool,
+    /// The coin's own `min_volume_claim_fee_multiple` (plan `swap-minimum-for-claim-fee`), `None` when the entry has
+    /// none: how many times the claim fee an own maker order must offer of this coin at least. It wins over the
+    /// node's value ([`utxo_common::claim_fee_multiple`]); 0 means no limit.
+    pub min_volume_claim_fee_multiple: Option<u64>,
 }
 
 impl UtxoCoinConf {

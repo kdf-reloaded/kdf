@@ -3495,6 +3495,12 @@ restart.*
 > refund entry can get `confirmed_at`: the status note of 2026-12-19 at the
 > end of §51.6G, items 6, 9 and 10. No sentence above is changed.
 
+> **Status note (2026-12-22, Reloaded-original, clean side; maintainer's
+> decision of 2026-12-21).** For the refund of the own payment on a coin
+> whose transactions expire, a call reads the record also without
+> `use_recorded_tx`: the status note of 2026-12-22 after R117. No sentence
+> above is changed.
+
 **R103.** *An attempt runs to its end.* Once an attempt has begun it runs to
 its end, within the total bound of R39.5.5, and writes its entry whether or
 not the caller still waits for the answer.
@@ -4211,6 +4217,38 @@ on the same payment output. Only one of the two can be mined, and both pay
 the same owner. With a coin daemon's own RPC a failed second broadcast is
 always the last case of item 4; a caller that keeps getting that error
 calls again without the member.
+
+> **Status note (2026-12-22, Reloaded-original, clean side; maintainer's
+> decision of 2026-12-21).** A recorded refund on a coin whose transactions
+> expire (today the TRON family).
+>
+> 1. R117 says that without `use_recorded_tx` a call acts as before. For the
+>    refund of the own payment on such a coin the call also reads the
+>    record, with or without the member. Where it would hand the refund to
+>    the coin, and the record holds a refund of the own payment on that coin
+>    that can still be mined, whatever the `origin` and the `broadcast` of
+>    its entry, it signs nothing and answers "Too early to refund again,
+>    wait until <unix seconds>: the refund <hash> on <coin> that was signed
+>    earlier can still be mined; nothing was signed". The time is absolute
+>    and rounded up to the second, so that repeated calls add to one entry
+>    (R102 item 3). The entry is `none`.
+> 2. The wait ends at the expiration of the recorded refund plus 90
+>    seconds: a grace of 30 seconds and the lag of 60 seconds of the
+>    solidified state. It is never longer than 180 seconds; a refund whose
+>    time left is longer comes from a local clock that was set back, does
+>    not hold the call back, and does not cancel the wait of another
+>    recorded refund.
+> 3. The wait comes after the looks of the attempt: a payment found
+>    refunded is answered as before.
+> 4. A record that cannot be read (R102 item 6) does not stop the refund;
+>    the node logs one line that the earlier refunds could not be read.
+> 5. The recovery preview (R116) answers `would_refuse` with the same text.
+> 6. Claims, `use_recorded_tx` and every other coin are unchanged.
+> 7. The sentences on a new TRON refund in the status note of 2026-12-19 at
+>    the end of §51.6G, item 11, from "A new one needs another call" to "the
+>    other can cost its fee", are replaced by items 1 and 2.
+>
+> Test row T88.
 
 **R118.** *The swap's own run records a claim or a refund it could not
 send.* Every entry of the record has the member `origin`: `recovery` for an
@@ -9000,6 +9038,31 @@ step:
 8. a coin without the setting and the coins that do not raise behave as
    before.
 
+**T88.** *A repeated recovery waits for a recorded refund that can still
+be mined (the status note of 2026-12-22 after R117).* With a stub coin
+and record, for both roles:
+
+1. a recorded refund that still blocks: the answer is the text of the
+   note with the time rounded up, no refund is asked of the coin, and the
+   entry is `none`; a second call adds to that entry;
+2. the same record after its time: one refund is sent;
+3. an entry left as `sending`, an `accepted` entry and an entry of origin
+   `swap` hold the refund back; a recorded claim and a refund on another
+   coin do not;
+4. a claim is sent while a recorded refund blocks;
+5. the preview answers `would_refuse` with the same text and writes no
+   entry, and `would_send` after the time;
+6. a payment found refunded is answered as before;
+7. a record that cannot be read, and recorded bytes the coin cannot read,
+   do not hold the refund back; a coin without the wait does not read the
+   record;
+8. a refund past the limit of 180 seconds does not hold the call back and
+   does not cancel the wait of another one;
+9. the coin: TRX and TRC20 wait until the expiration plus 90 seconds,
+   exactly 180 seconds left still waits and 1 ms more does not, a call at
+   the second the text names is not held back, and an EVM coin and an
+   ERC20 token never wait.
+
 **T89.** *(passed the KDF Dirty Gate with §51.10A on 2026-12-22.)* *A reference legacy record
 reads and is rewritten unchanged.* A maker record holding
 `MakerPaymentRefunded` with `"data": null`, and a taker record holding
@@ -10065,6 +10128,12 @@ reference rows alike.
   they record the maintainer's decisions of 2026-12-19 and 2026-12-21 and
   rest on this repository's code. They take no reference input and no
   forbidden-class input and change no sentence of the chapter.
+- *Clean-side addition of 2026-12-22 (TRON refund wait):* the status note
+  of that date after R117 (a recorded refund on a coin whose transactions
+  expire), the note of that date after R102 that points at it, and the
+  test row T88. Reloaded-original; they record the maintainer's decision of
+  2026-12-21 and rest on this repository's code. They take no reference
+  input and no forbidden-class input and change no sentence of the chapter.
 - *KDF Spec Reader addition of 2026-12-22 (passed the KDF Dirty Gate on
   2026-12-22, measure 0.03; no leak findings):* §51.10A and the test row T89, on
   the maintainer's decision of 2026-12-22 that this project must load and

@@ -10269,6 +10269,62 @@ mod maker_swap_tests {
             assert_eq!(SENDS.load(Ordering::SeqCst), 0);
         }
 
+        // CRD ch.51, status note of 2026-12-22 after R117: a recorded refund that can still be mined holds a new
+        // refund back.
+        mod recorded_refund_wait {
+            use super::*;
+            use std::sync::atomic::Ordering as AtomicOrdering;
+
+            fn mock_sends(refunds: &'static AtomicUsize, claims: &'static AtomicUsize) {
+                TestCoin::send_maker_refunds_payment
+                    .mock_safe(move |_, _, _, _, _, _, _| MockResult::Return(counting(refunds)));
+                TestCoin::send_maker_spends_taker_payment
+                    .mock_safe(move |_, _, _, _, _, _, _| MockResult::Return(counting(claims)));
+            }
+
+            fn refund_ready() -> (MakerSwap, std::path::PathBuf) {
+                let mut swap = maker_swap_before_its_refund();
+                let dbdir = with_a_record_of_its_own(&mut swap);
+                (swap, dbdir)
+            }
+
+            fn refund_found() -> (MakerSwap, std::path::PathBuf) { maker_swap_found_refunded() }
+
+            fn claim_ready() -> (MakerSwap, std::path::PathBuf) {
+                let mut swap = maker_swap_before_its_claim();
+                let dbdir = with_a_record_of_its_own(&mut swap);
+                (swap, dbdir)
+            }
+
+            fn run(
+                swap: &MakerSwap,
+                held: Vec<RecordedTx>,
+                recorded: Vec<RecordedTx>,
+            ) -> (Result<RecoveredSwap, String>, Vec<RecoveryEntry>) {
+                ATTEMPT.with(|a| *a.borrow_mut() = Some((swap.ctx.clone(), swap.uuid)));
+                let stages = RecoveryStages::for_legacy(recorded);
+                stages.hold_back_for_recorded_refunds(held);
+                let answer = block_on(recorded_attempt(&swap.ctx, swap.uuid, stages, |stages| {
+                    swap.recover_funds_traced(RECOVER_FUNDS_TOTAL_BOUND, stages)
+                }));
+                (answer, entries(swap))
+            }
+
+            fn preview(
+                swap: &MakerSwap,
+                held: Vec<RecordedTx>,
+            ) -> (Option<(RecoveredSwapAction, String)>, Result<RecoveredSwap, String>) {
+                let stages = Arc::new(RecoveryStages::preview_only());
+                stages.hold_back_for_recorded_refunds(held);
+                let answer = block_on(swap.recover_funds_traced(RECOVER_FUNDS_TOTAL_BOUND, stages.clone()));
+                (stages.would_send(), answer)
+            }
+
+            fn entries(swap: &MakerSwap) -> Vec<RecoveryEntry> { block_on_entries(&swap.ctx, &swap.uuid) }
+
+            recorded_refund_wait_cases!();
+        }
+
         thread_local! {
             static REBROADCAST: RefCell<Option<RecordedRebroadcast>> = const { RefCell::new(None) };
         }
