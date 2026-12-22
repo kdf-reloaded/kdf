@@ -5,7 +5,7 @@ use crate::mm2::lp_ordermatch::lp_bot::price_service::{fetch_combined, parse_pri
 use crate::mm2::lp_ordermatch::lp_bot::{RunningState, StoppedState, StoppingState, TradingBotStarted,
                                         TradingBotStopped, TradingBotStopping, VolumeSettings};
 use crate::mm2::lp_ordermatch::{cancel_all_orders, CancelBy, TradingBotEvent};
-use crate::mm2::{lp_ordermatch::{cancel_order, create_maker_order,
+use crate::mm2::{lp_ordermatch::{cancel_order, create_maker_order_for_bot,
                                  lp_bot::{Provider, SimpleCoinMarketMakerCfg, SimpleMakerBotRegistry,
                                           TradingBotContext, TradingBotState},
                                  lp_bot::{RateInfos, TickerInfosRegistry},
@@ -89,6 +89,9 @@ pub enum OrderProcessingError {
     OrderCreationError(String),
     #[display(fmt = "{}", _0)]
     OrderUpdateError(String),
+    /// The creation was refused because the volume is below the least one for the claim fee.
+    #[display(fmt = "{}", _0)]
+    BelowClaimFeeLimit(String),
     #[display(fmt = "Error when querying swap history: {}", _0)]
     MyRecentSwapsError(String),
     #[display(fmt = "Base balance is less than the min_vol_usd - skipping")]
@@ -654,9 +657,12 @@ async fn create_single_order(
         timeout_in_minutes: None,
     };
 
-    let resp = create_maker_order(&ctx, req)
-        .await
-        .map_to_mm(OrderProcessingError::OrderUpdateError)?;
+    let resp = create_maker_order_for_bot(&ctx, req).await.map_err(|refusal| {
+        MmError::new(match refusal.below_claim_fee_limit {
+            true => OrderProcessingError::BelowClaimFeeLimit(refusal.text),
+            false => OrderProcessingError::OrderUpdateError(refusal.text),
+        })
+    })?;
     info!(
         "Successfully placed order for {} - uuid: {}",
         key_trade_pair,
@@ -665,19 +671,67 @@ async fn create_single_order(
     Ok(true)
 }
 
+/// A line of the bot about the creation of an order.
+#[derive(Debug, PartialEq)]
+pub(super) enum CreationLine {
+    Info(String),
+    Error(String),
+}
+
+/// What the creation of the order of `pair` logs, `refused` being the pairs whose last creation was refused for the
+/// least volume for the claim fee. Such a refusal is logged once when the pair starts being refused and once when its
+/// order is created again, not every round; any other failure is logged every time, as before.
+pub(super) fn creation_line(
+    refused: &mut HashSet<String>,
+    pair: &str,
+    outcome: &OrderProcessingResult,
+) -> Option<CreationLine> {
+    match outcome {
+        Ok(_) => refused.remove(pair).then(|| {
+            CreationLine::Info(format!(
+                "The order for {} is created again: its volume is not below the least one for the claim fee",
+                pair
+            ))
+        }),
+        Err(err) => match err.get_inner() {
+            OrderProcessingError::BelowClaimFeeLimit(_) => refused.insert(pair.to_owned()).then(|| {
+                CreationLine::Info(format!(
+                    "{} - order cannot be created for: {}; it is tried again every round, without this line, until \
+                     it can be",
+                    err, pair
+                ))
+            }),
+            _ => Some(CreationLine::Error(format!(
+                "{} - order cannot be created for: {}",
+                err, pair
+            ))),
+        },
+    }
+}
+
 async fn execute_create_single_order(
     rates: RateInfos,
     cfg: SimpleCoinMarketMakerCfg,
     key_trade_pair: String,
     ctx: &MmArc,
 ) -> bool {
-    match create_single_order(rates, cfg, key_trade_pair.clone(), ctx.clone()).await {
-        Ok(resp) => resp,
-        Err(err) => {
-            error!("{} - order cannot be created for: {}", err, key_trade_pair);
-            false
+    let outcome = create_single_order(rates, cfg, key_trade_pair.clone(), ctx.clone()).await;
+    // The refused pairs of the running bot; a bot that no longer runs keeps none.
+    let line = match TradingBotContext::from_ctx(ctx) {
+        Ok(bot_ctx) => match &mut *bot_ctx.trading_bot_states.lock().await {
+            TradingBotState::Running(running_state) => {
+                creation_line(&mut running_state.claim_fee_refused, &key_trade_pair, &outcome)
+            },
+            _ => creation_line(&mut HashSet::new(), &key_trade_pair, &outcome),
         },
+        Err(_) => creation_line(&mut HashSet::new(), &key_trade_pair, &outcome),
+    };
+    match line {
+        Some(CreationLine::Info(line)) => info!("{}", line),
+        Some(CreationLine::Error(line)) => error!("{}", line),
+        None => {},
     }
+    outcome.unwrap_or(false)
 }
 
 async fn process_bot_logic(ctx: &MmArc) {
@@ -872,6 +926,7 @@ pub async fn start_simple_market_maker_bot(ctx: MmArc, req: StartSimpleMakerBotR
                 trading_bot_cfg: req.cfg,
                 bot_refresh_rate: refresh_rate,
                 price_sources,
+                claim_fee_refused: HashSet::new(),
             }
             .into();
             drop(state);

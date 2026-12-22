@@ -145,6 +145,8 @@ pub(crate) mod utxo_swap_evidence_tests;
 #[cfg(test)] pub mod utxo_tests;
 #[cfg(all(test, target_arch = "wasm32"))]
 pub mod utxo_wasm_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod utxo_watcher_tests;
 
 const KILO_BYTE: u64 = 1000;
 /// https://bitcoin.stackexchange.com/a/77192
