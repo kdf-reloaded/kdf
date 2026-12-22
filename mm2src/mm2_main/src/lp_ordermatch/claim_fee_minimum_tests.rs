@@ -105,7 +105,12 @@ impl Lab {
     /// The step for the missing own orders.
     fn announce_missing(&self) { block_on(reconcile_missing_own_maker_orders(&self.node.ctx, &self.octx())); }
 
-    fn lines(&self) -> Vec<String> { self.octx().claim_fee_minimum.lock().lines() }
+    /// The lines of the claim fee state, then those about orders kept after a failed read (`failed_read_keep`).
+    fn lines(&self) -> Vec<String> {
+        let mut lines = self.octx().claim_fee_minimum.lock().lines();
+        lines.extend(self.octx().failed_read_keep.lock().lines());
+        lines
+    }
 
     /// The lines about the order.
     fn lines_of(&self, uuid: &Uuid) -> Vec<String> {
@@ -661,6 +666,48 @@ fn an_order_whose_volume_cannot_be_read_after_waiting_is_not_cancelled() {
         let shown = lab.shown(&order.uuid);
         assert_eq!((shown.get("paused"), shown.get("paused_reason")), (None, None));
     }
+}
+
+/// With `keep_order_on_failed_read` set to `false`, an order that the claim fee left to the step for the missing own
+/// orders is still kept when its volume cannot be read (the claim fee state has no counterpart in the reference), while
+/// an order of a coin without a limit is cancelled as in the reference.
+#[test]
+fn with_the_switch_off_an_order_left_to_the_step_by_the_claim_fee_is_still_kept() {
+    let mut lab = Lab::inactive(
+        &[("BASE", Answer::Error)],
+        json!({ "keep_order_on_failed_read": false }),
+    );
+    let held = order_of(10);
+    let plain = MakerOrder {
+        base: "OTHER".to_owned(),
+        ..order_of(10)
+    };
+    lab.node.save(&[&held, &plain], &[]);
+    block_on(orders_kick_start(&lab.node.ctx)).unwrap();
+    lab.node.activate(&TEST_COINS);
+    TestCoin::get_sender_trade_fee.mock_safe(|_coin, _value, _stage| {
+        let error = coins::TradePreimageError::Transport("server.example: no fee estimate".to_owned());
+        MockResult::Return(Box::pin(async move { MmError::err(error) }))
+    });
+    lab.round();
+    lab.announce_missing();
+    let listed = |uuid: &Uuid| lab.octx().maker_orders_ctx.lock().contains_key(uuid);
+    assert!(!listed(&plain.uuid), "an order without a limit is cancelled");
+    assert!(listed(&held.uuid), "waiting");
+
+    lab.pass_time(WAITING_ENDS_MS);
+    for _ in 0..3 {
+        lab.round();
+        lab.announce_missing();
+    }
+    assert!(listed(&held.uuid), "not cancelled");
+    let shown = lab.shown(&held.uuid);
+    assert_eq!(
+        shown["paused_reason"],
+        json!("not announced yet: its volume could not be read; it is tried again")
+    );
+    assert!(lab.node.published().is_empty());
+    assert_eq!(lab.lines_of(&held.uuid).len(), 1);
 }
 
 /// Test 8: when the limit is read, and what a missing answer changes: a coin is read when its limit is not known and

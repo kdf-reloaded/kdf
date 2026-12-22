@@ -160,6 +160,10 @@ pub use ordermatch_trading::*;
 mod claim_fee_minimum;
 pub(crate) use claim_fee_minimum::{maker_min_for_check, order_claim_fee_limit, ClaimFeeMinimum};
 
+#[path = "lp_ordermatch/failed_read_keep.rs"]
+mod failed_read_keep;
+pub(crate) use failed_read_keep::FailedReadKeep;
+
 #[path = "lp_ordermatch/evidence_pause.rs"] mod evidence_pause;
 #[cfg(test)]
 pub(crate) use evidence_pause::PAUSE_JUDGE_TIMEOUT_SECS;
@@ -489,6 +493,9 @@ pub(crate) struct OrdermatchContext {
     /// The least amounts of the coins of the own maker orders for the claim fee, and what was last published for each
     /// of these orders (plan `swap-minimum-for-claim-fee`).
     pub(crate) claim_fee_minimum: PaMutex<ClaimFeeMinimum>,
+    /// The own maker orders that the step for the missing own orders keeps although their volume could not be read
+    /// (CRD ch.60 R60.4.6 item 5, switch `keep_order_on_failed_read`).
+    pub(crate) failed_read_keep: PaMutex<FailedReadKeep>,
     #[cfg(target_arch = "wasm32")]
     ordermatch_db: ConstructibleDb<OrdermatchDb>,
 }
@@ -530,6 +537,7 @@ impl Default for OrdermatchContext {
             evidence_pause: Default::default(),
             chain_pause: Default::default(),
             claim_fee_minimum: Default::default(),
+            failed_read_keep: Default::default(),
             orderbook_tickers: Default::default(),
             original_tickers: Default::default(),
         }
@@ -586,6 +594,7 @@ pub fn init_ordermatch_context(ctx: &MmArc) -> OrdermatchInitResult<()> {
         evidence_pause: Default::default(),
         chain_pause: Default::default(),
         claim_fee_minimum: Default::default(),
+        failed_read_keep: Default::default(),
         orderbook_tickers,
         original_tickers,
         #[cfg(target_arch = "wasm32")]
@@ -628,6 +637,7 @@ impl OrdermatchContext {
                 evidence_pause: Default::default(),
                 chain_pause: Default::default(),
                 claim_fee_minimum: Default::default(),
+                failed_read_keep: Default::default(),
                 orderbook_tickers: Default::default(),
                 original_tickers: Default::default(),
             })
@@ -663,6 +673,7 @@ impl OrdermatchContext {
                 evidence_pause: Default::default(),
                 chain_pause: Default::default(),
                 claim_fee_minimum: Default::default(),
+                failed_read_keep: Default::default(),
                 orderbook_tickers: Default::default(),
                 original_tickers: Default::default(),
                 ordermatch_db: ConstructibleDb::new(&ctx2),

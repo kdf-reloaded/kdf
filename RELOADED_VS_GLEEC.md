@@ -1616,6 +1616,9 @@ behavior, except for `swap_key_check`; the row of each switch in
 - `min_volume_claim_fee_multiple: 0` — a maker order on a UTXO coin whose fee is read from the network publishes its
   own minimum and stays in the order book, as on GLEEC KDF. By default it publishes at least 40 times the coin's
   current claim fee, leaves the order book while its volume is below that, and a new order below that is refused.
+- `keep_order_on_failed_read: false` — when a saved maker order is announced again after a restart and its balance
+  or fee cannot be read, the order is canceled, as on GLEEC KDF. By default it is kept out of the order book, shown
+  as paused with the reason, and announced once the read works.
 - `erc20_hd_activation: false` — `enable_erc20` refuses a token whose platform coin is activated
   on an HD wallet, as GLEEC KDF does. By default KDF Reloaded activates the token on the platform's
   enabled address.
