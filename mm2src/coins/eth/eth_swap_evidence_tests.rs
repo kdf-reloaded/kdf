@@ -3144,4 +3144,131 @@ mod swap_v2_reads {
         assert!(error.contains("Waited too long"), "{error}");
         assert!(is_undetermined(&error), "{error}");
     }
+
+    /// What the search for the funding spend answers.
+    type FundingSearch = Result<Option<FundingTxSpend<EthCoin>>, SearchForFundingSpendErr>;
+
+    /// The search for the funding spend in a relaxing scope, with the number of reads that took a single answer.
+    fn relaxed_search_funding(fx: &Fixture) -> (FundingSearch, usize) {
+        let funding = funding_tx(fx);
+        relaxed(fx.coin.search_for_taker_funding_spend(&funding, 80, &[0x55; 20]))
+    }
+
+    /// The look at the taker payment in a relaxing scope, until `wait_secs` from now.
+    fn relaxed_find_spend(fx: &Fixture, wait_secs: i64) -> (Result<SignedEthTx, FindPaymentSpendError>, usize) {
+        let wait_until = ((now_ms() / 1000) as i64 + wait_secs) as u64;
+        let payment = taker_payment_tx(fx);
+        let (found, singles) = relaxed(fx.coin.find_taker_payment_spend_tx(&payment, 80, wait_until));
+        (found.map_err(|e| e.into_inner()), singles)
+    }
+
+    /// CRD ch.52 T25 (CRD ch.52, the status note of 2026-12-22 after R34, item 3): with one node answering, the
+    /// search for the funding spend takes its "not approved" in a relaxing scope only, under two hosts and under a
+    /// coin with one host; a single "approved" is not taken.
+    #[test]
+    fn t52_25_a_single_not_spent_of_the_funding_is_taken_only_in_a_relaxing_scope() {
+        let fx = v2_fixture(&[A, B], listed(&[A, B]));
+        fx.set(B, |node| node.down = true);
+        assert_undetermined(
+            rpc_text(&search_funding(&fx).expect_err("one answer")),
+            "fewer than two nodes answered",
+        );
+        let (found, singles) = relaxed_search_funding(&fx);
+        assert!(matches!(found, Ok(None)));
+        assert_eq!(singles, 1);
+
+        fx.set(A, |node| node.states.push((95, V2_TAKER_APPROVED)));
+        let (found, singles) = relaxed_search_funding(&fx);
+        let error = found.err().expect("one node's approval");
+        assert!(is_undetermined(rpc_text(&error)), "{error}");
+        assert_eq!(singles, 0);
+
+        let fx = v2_fixture(&[A, A2], listed(&[A, A2]));
+        assert!(search_funding(&fx).is_err());
+        assert!(fx.world.seen.lock().unwrap().is_empty(), "a node was asked");
+        let (found, singles) = relaxed_search_funding(&fx);
+        assert!(matches!(found, Ok(None)));
+        assert_eq!(singles, 1);
+        fx.set(A, |node| node.states.push((95, V2_TAKER_APPROVED)));
+        fx.set(A2, |node| node.states.push((95, V2_TAKER_APPROVED)));
+        let (found, singles) = relaxed_search_funding(&fx);
+        assert!(found.is_err(), "one host's approval was taken");
+        assert_eq!(singles, 0);
+    }
+
+    /// CRD ch.52 T25: the look at the taker payment takes one node's "not spent" in a relaxing scope and then waits
+    /// for its limit; one node's spend is not taken, and a node that showed the payment spent and failed to name the
+    /// spend answers against the refund.
+    #[test]
+    fn t52_25_a_single_not_spent_of_the_taker_payment_is_taken_in_a_relaxing_scope() {
+        let fx = v2_fixture(&[A, B], listed(&[A, B]));
+        fx.set(B, |node| node.down = true);
+        assert_undetermined(
+            transport_text(&find_spend(&fx, 60).expect_err("one answer")),
+            "fewer than two nodes answered",
+        );
+        let (found, singles) = relaxed_find_spend(&fx, 1);
+        let error = found.expect_err("no spend in time");
+        assert!(matches!(error, FindPaymentSpendError::Timeout { .. }), "{error}");
+        assert!(singles >= 1, "the single answer was not taken");
+
+        let spend = spend_of_taker_payment(&fx, 95);
+        fx.spent_on(A, V2_MAKER_SPENT, &spend);
+        let (found, singles) = relaxed_find_spend(&fx, 60);
+        let error = found.expect_err("one node's spend");
+        assert!(is_undetermined(transport_text(&error)), "{error}");
+        assert_eq!(singles, 0);
+
+        let fx = v2_fixture(&[A, B], listed(&[A, B]));
+        fx.spent_on(A, V2_MAKER_SPENT, &spend_of_taker_payment(&fx, 95));
+        fx.refuse_logs(A);
+        let (found, singles) = relaxed_find_spend(&fx, 60);
+        let error = found.expect_err("a node that showed a spend");
+        assert_undetermined(transport_text(&error), "the nodes disagree");
+        assert_eq!(singles, 0);
+    }
+
+    /// CRD ch.52 T25: one node that shows the payment uninitialized, spent or refunded gives no send in a relaxing
+    /// scope, in the search for the funding spend and in the look at the taker payment; one node that shows it in a
+    /// locked state (sent, or approved for the look) does. Two nodes decide as before.
+    #[test]
+    fn t52_25_one_node_gives_a_send_only_on_a_locked_payment() {
+        const V2_UNINITIALIZED: u8 = 0;
+        const V2_PAYMENT_SENT: u8 = 1;
+        const V2_TAKER_REFUNDED: u8 = 4;
+        let fx = v2_fixture(&[A, B], listed(&[A, B]));
+        fx.set(B, |node| node.down = true);
+        for state in [V2_UNINITIALIZED, V2_MAKER_SPENT, V2_TAKER_REFUNDED] {
+            fx.set(A, move |node| node.states = vec![(90, state)]);
+            let (found, singles) = relaxed_search_funding(&fx);
+            let error = found.err().expect("the funding search took one node's answer");
+            assert!(is_undetermined(rpc_text(&error)), "{error}");
+            assert_eq!(singles, 0);
+        }
+        for state in [V2_UNINITIALIZED, V2_TAKER_REFUNDED] {
+            fx.set(A, move |node| node.states = vec![(90, state)]);
+            let (found, singles) = relaxed_find_spend(&fx, 60);
+            let error = found.expect_err("the look took one node's answer");
+            assert!(is_undetermined(transport_text(&error)), "{error}");
+            assert_eq!(singles, 0);
+        }
+        fx.set(A, |node| node.states = vec![(90, V2_TAKER_APPROVED)]);
+        let (found, singles) = relaxed_find_spend(&fx, 1);
+        let error = found.expect_err("no spend in time");
+        assert!(matches!(error, FindPaymentSpendError::Timeout { .. }), "{error}");
+        assert!(singles >= 1, "the single answer was not taken");
+        fx.set(A, |node| node.states = vec![(90, V2_PAYMENT_SENT)]);
+        let (found, singles) = relaxed_search_funding(&fx);
+        assert!(matches!(found, Ok(None)));
+        assert_eq!(singles, 1);
+
+        // Two nodes that show the payment refunded agree on "not approved" and "not spent" as before.
+        let fx = v2_fixture(&[A, B], listed(&[A, B]));
+        for url in [A, B] {
+            fx.set(url, |node| node.states = vec![(90, V2_TAKER_REFUNDED)]);
+        }
+        assert!(matches!(search_funding(&fx), Ok(None)));
+        let error = find_spend(&fx, 1).expect_err("no spend in time");
+        assert!(matches!(error, FindPaymentSpendError::Timeout { .. }), "{error}");
+    }
 }

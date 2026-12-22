@@ -475,7 +475,8 @@ for the token's reads, its activation answer carries `"swap_evidence_single_bchd
 one warning names the platform. A refund of the node's own payment is sent on one host's answer
 when fewer than two hosts answer, with this setting `true` or `false`; it counts as done only once
 the refund is confirmed by agreed reads (see
-[CRD ch.51 §51.6G](reloaded-rewrite/51-legacy-v1-swap-state-machine.md)). This is a Reloaded
+[CRD ch.51 §51.6G](reloaded-rewrite/51-legacy-v1-swap-state-machine.md), and for swaps of
+version two [CRD ch.52](reloaded-rewrite/52-swap-v2-state-machine.md) after R34). This is a Reloaded
 addition; the row in [GLEEC_COMPATIBILITY](GLEEC_COMPATIBILITY.md) describes it.
 
 ### Swap evidence readiness

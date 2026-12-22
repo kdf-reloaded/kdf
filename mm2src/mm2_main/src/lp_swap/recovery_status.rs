@@ -7,6 +7,7 @@
 use super::claim_retry::ClaimRetry;
 use super::maker_swap::MakerSwapEvent as LegacyMakerEvent;
 use super::maker_swap_v2::{recoverable_maker_refund, MakerSwapEvent as MakerV2Event};
+use super::one_host_v2::{maker_completed, recovered_later_of_v2, taker_completed, v2_swap_failed};
 use super::recovery_record::{load_attempts, recovered_later_of, refunded_to_the_maker, RecoveredLater, RecoveryEntry};
 use super::swap_v2_common::RecoveryInFlight;
 use super::taker_swap::TakerSwapEvent as LegacyTakerEvent;
@@ -135,8 +136,8 @@ pub struct SwapRecoveryStatus {
     /// The tries to send the claim of a legacy taker swap, as the saved swap holds them; absent when it holds none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claim_retry: Option<ClaimRetry>,
-    /// What a legacy swap that ended as failed got later, from the entries of `attempts` ([`recovered_later_of`]);
-    /// absent for every other swap and when the record holds no such entry.
+    /// What a swap that ended as failed got later, from the entries of `attempts` ([`recovered_later_of`], for a swap
+    /// of version two [`recovered_later_of_v2`]); absent for every other swap and when the record holds no such entry.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recovered_later: Option<RecoveredLater>,
     /// Only with `include_recovery_preview` (R116).
@@ -257,7 +258,8 @@ async fn status_of_request(
                 recorded_by_swap: maker_v2_recorded(row.events(), maker_coin, taker_coin),
                 failed_sends: Vec::new(),
                 claim_retry: None,
-                recovered_later_without_claims: None,
+                recovered_later: v2_swap_failed(row.is_finished(), maker_completed(row.events().last()))
+                    .then_some(RecoveredLaterRule::V2),
             })
             .await;
         }
@@ -275,7 +277,8 @@ async fn status_of_request(
                 recorded_by_swap: taker_v2_recorded(row.events(), maker_coin, taker_coin),
                 failed_sends: Vec::new(),
                 claim_retry: None,
-                recovered_later_without_claims: None,
+                recovered_later: v2_swap_failed(row.is_finished(), taker_completed(row.events().last()))
+                    .then_some(RecoveredLaterRule::V2),
             })
             .await;
         }
@@ -300,8 +303,9 @@ async fn status_of_request(
             SavedSwap::Maker(_) => None,
             SavedSwap::Taker(saved) => saved.claim_retry.clone(),
         },
-        recovered_later_without_claims: (swap.is_finished() && !swap.is_finished_and_success())
-            .then(|| refunded_to_the_maker(&swap)),
+        recovered_later: (swap.is_finished() && !swap.is_finished_and_success()).then(|| RecoveredLaterRule::Legacy {
+            without_claims: refunded_to_the_maker(&swap),
+        }),
     };
     let role = match swap {
         SavedSwap::Maker(_) => SwapRole::Maker,
@@ -335,9 +339,16 @@ struct StatusFacts {
     recorded_by_swap: Vec<RecordedTransaction>,
     failed_sends: Vec<FailedSend>,
     claim_retry: Option<ClaimRetry>,
-    /// For a legacy swap that is finished and failed: whether `recovered_later` leaves the claims out (a taker whose
-    /// maker refunded its payment). `None` gives no member.
-    recovered_later_without_claims: Option<bool>,
+    /// For a swap that is finished and failed: the rule of its member `recovered_later`. `None` gives no member.
+    recovered_later: Option<RecoveredLaterRule>,
+}
+
+/// The rule of the member `recovered_later` of a finished swap that failed.
+enum RecoveredLaterRule {
+    /// A legacy swap: whether the claims are left out (a taker whose maker refunded its payment).
+    Legacy { without_claims: bool },
+    /// A swap of version two ([`recovered_later_of_v2`]).
+    V2,
 }
 
 async fn status(
@@ -348,9 +359,10 @@ async fn status(
     facts: StatusFacts,
 ) -> Result<SwapRecoveryStatus, MmError<SwapRecoveryStatusError>> {
     let attempts = load_attempts(ctx, &uuid).await.map_err(internal)?;
-    let recovered_later = facts
-        .recovered_later_without_claims
-        .and_then(|without_claims| recovered_later_of(&attempts, without_claims));
+    let recovered_later = facts.recovered_later.and_then(|rule| match rule {
+        RecoveredLaterRule::Legacy { without_claims } => recovered_later_of(&attempts, without_claims),
+        RecoveredLaterRule::V2 => recovered_later_of_v2(&attempts),
+    });
     Ok(SwapRecoveryStatus {
         uuid,
         role,

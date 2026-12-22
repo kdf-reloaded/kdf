@@ -13,19 +13,28 @@
 //!     [`FAILED_LOOKS_BEFORE_WARNING`] rounds in a row gets one warning in this run of the node, and is still looked
 //!     at.
 //!
+//!   A refund of a swap of version two is confirmed only by the agreed read of its own confirmation; when that read
+//!   does not show it confirmed, it is handled as a refund whose own payment is not spent (CRD ch.52, the status
+//!   note of 2026-12-22 after R34, item 7).
+//!
+//!   A claim of a swap of version two that failed is read the same way until an agreed read shows it confirmed; only
+//!   then does it count in `recovered_later` (item 8). Nothing is sent for a claim, and a claim that was mined and
+//!   failed gets one warning and is left alone.
+//!
 //!   The task needs only the coin of the refund and waits while it is not enabled. A check holds the mark of a running
 //!   recovery and not the swap lock, and writes only the recovery record. An entry whose own payment has a lock time
 //!   more than the window ago is not looked at.
 
-use super::recovery_record::{load_attempts, log_info, log_warn, record_confirmed_refund, unconfirmed_one_host_refunds,
-                             warn_one_host, RecordedTx};
+use super::one_host_v2::{load_v2_follow_facts, v2_swap_type};
+use super::recovery_record::{load_attempts, log_info, log_warn, record_confirmed_claim, record_confirmed_refund,
+                             unconfirmed_claims, unconfirmed_one_host_refunds, warn_one_host, RecordedTx};
 use super::swap_v2_common::RecoveryInFlight;
 use super::taker_swap::spend_is_final;
 use super::{lock_ignoring_poison, MakerSwap, MakerSwapEvent, SavedSwap, SavedSwapIo, SwapsContext, TakerSwap,
-            TakerSwapEvent, TransactionIdentifier};
+            TakerSwapEvent, TransactionIdentifier, WAIT_CONFIRM_INTERVAL};
 use coins::broadcast_watch::RecordedRebroadcast;
 use coins::one_host_refund::{within, OneHostScope};
-use coins::swap_evidence::is_failed_send_nonce_unused;
+use coins::swap_evidence::{is_failed_send_nonce_unused, is_mined_and_failed};
 use coins::{lp_coinfind, FoundSwapTxSpend, KeptTransactionState, MmCoinEnum};
 use common::executor::Timer;
 use common::log::{debug, id_for_log};
@@ -126,8 +135,8 @@ pub(super) fn one_host_refund_text(ticker: &str, tx_hash: &BytesJson) -> String 
     )
 }
 
-/// Tells the follow-up of `ctx` that the record of `uuid` got a refund sent on one host's answer; the next round
-/// looks at it.
+/// Tells the follow-up of `ctx` that the record of `uuid` got a refund sent on one host's answer, or a claim of a swap
+/// of version two that is not confirmed yet; the next round looks at it.
 pub(super) fn note_new_entry(ctx: &MmArc, uuid: Uuid) {
     match SwapsContext::from_ctx(ctx) {
         Ok(swaps_ctx) => {
@@ -212,6 +221,23 @@ enum SwapEnd {
     Done,
 }
 
+/// What is known of a refund that [`FollowUp::not_spent`] handles; it sets the text of its log lines.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum NotShown {
+    /// A legacy refund whose own payment is not spent: no host knows the refund.
+    Unknown,
+    /// A refund of a swap of version two whose agreed read does not show it confirmed yet; nothing else is known.
+    NotConfirmed,
+}
+
+/// What the follow-up reads of a swap of version two: its unconfirmed refunds sent on one host's answer and its
+/// unconfirmed claims, both without those left alone.
+#[derive(Clone, Copy)]
+struct V2Pending<'a> {
+    refunds: &'a [RecordedTx],
+    claims: &'a [RecordedTx],
+}
+
 /// The own side of a swap, loaded with the coin of its own payment only.
 enum OwnSide {
     Maker(Box<MakerSwap>),
@@ -259,6 +285,9 @@ impl OwnSide {
 /// The number of rounds in a row whose look at the own payment of a refund ended in an error, at which the refund
 /// gets its warning that it cannot be checked.
 const FAILED_LOOKS_BEFORE_WARNING: u32 = 4;
+
+/// How long one read of the confirmation of a refund of a swap of version two may wait, in seconds.
+const V2_CONFIRMATION_READ_SECS: u64 = 60;
 
 /// The state of the follow-up in this run of the node.
 pub(crate) struct FollowUp {
@@ -332,15 +361,30 @@ impl FollowUp {
                 return SwapEnd::Again;
             },
         };
+        let not_left = |tx: &RecordedTx| !self.left_alone.contains(&(uuid, tx.tx_hash.clone()));
         let pending: Vec<RecordedTx> = unconfirmed_one_host_refunds(&attempts)
             .into_iter()
-            .filter(|refund| !self.left_alone.contains(&(uuid, refund.tx_hash.clone())))
+            .filter(not_left)
             .collect();
-        if pending.is_empty() {
+        // The claims are read for a swap of version two only (CRD ch.52, the status note of 2026-12-22 after R34,
+        // item 8).
+        let claims: Vec<RecordedTx> = unconfirmed_claims(&attempts).into_iter().filter(not_left).collect();
+        if pending.is_empty() && claims.is_empty() {
             return SwapEnd::Done;
         }
         let saved = match SavedSwap::load_my_swap_from_db(ctx, uuid).await {
             Ok(Some(saved)) if !saved.is_redacted_copy() => saved,
+            // A swap of version two has no legacy record (CRD ch.52, the status note of 2026-12-22 after R34, item 7).
+            Ok(None) => match v2_swap_type(ctx, &uuid).await {
+                Some(swap_type) => {
+                    let pending = V2Pending {
+                        refunds: &pending,
+                        claims: &claims,
+                    };
+                    return self.check_v2_swap(ctx, uuid, swap_type, pending).await;
+                },
+                None => return SwapEnd::Done,
+            },
             Ok(_) => return SwapEnd::Done,
             Err(e) => {
                 debug!(
@@ -351,6 +395,10 @@ impl FollowUp {
                 return SwapEnd::Again;
             },
         };
+        // A legacy swap is followed for its refunds only.
+        if pending.is_empty() {
+            return SwapEnd::Done;
+        }
         let Ok(ticker) = OwnSide::ticker(&saved) else {
             return SwapEnd::Done;
         };
@@ -424,7 +472,7 @@ impl FollowUp {
                     refund.tx_hash
                 ));
             },
-            Ok(None) => self.not_spent(uuid, coin, refund).await,
+            Ok(None) => self.not_spent(uuid, coin, refund, NotShown::Unknown).await,
             Err(e) => {
                 debug!(
                     "Swap {}: the look at the own payment on {} gave no answer, so the refund is looked at in the \
@@ -455,9 +503,141 @@ impl FollowUp {
         }
     }
 
-    /// The own payment is not spent: the refund is read when the coin can read a kept transaction, and its recorded
-    /// bytes are broadcast again when no host knows it.
-    async fn not_spent(&mut self, uuid: Uuid, coin: &MmCoinEnum, refund: &RecordedTx) {
+    /// One look at the unconfirmed refunds and claims `pending` of the swap of version two `uuid` of `swap_type` (CRD
+    /// ch.52, the status note of 2026-12-22 after R34, items 7 and 8).
+    ///
+    /// - No read of a swap of version two answers "refunded", so a refund is confirmed only by the agreed read of its
+    ///   own confirmation; a refund that is not confirmed is read or broadcast again as a legacy refund whose own
+    ///   payment is not spent ([`FollowUp::not_spent`], with its own log texts [`NotShown::NotConfirmed`]).
+    /// - A claim is confirmed only by the agreed read of its own confirmation as well ([`FollowUp::check_v2_claim`]).
+    ///
+    /// Each check has its own window and waits for its own coin: the refunds count from the lock time of the refunded
+    /// payment, on the own coin; the claims from the lock time of the maker payment, on the counterparty's coin. The
+    /// swap is not looked at again once neither has anything pending within its window.
+    async fn check_v2_swap(&mut self, ctx: &MmArc, uuid: Uuid, swap_type: u8, pending: V2Pending<'_>) -> SwapEnd {
+        let facts = match load_v2_follow_facts(ctx, uuid, swap_type).await {
+            Ok(facts) => facts,
+            Err(e) => {
+                debug!(
+                    "Swap {}: the saved swap could not be read, so it is looked at in the next round: {}",
+                    id_for_log(&uuid),
+                    e
+                );
+                return SwapEnd::Again;
+            },
+        };
+        // CRD ch.51 R104: a check holds the mark of a running recovery, and a recovery that runs puts it off.
+        let Ok(_in_flight) = RecoveryInFlight::enter(uuid) else {
+            return SwapEnd::Again;
+        };
+        let now = (self.pace.now_secs)();
+        let within = |lock: u64| lock.saturating_add(self.pace.window_secs) >= now;
+        let refunds = if within(facts.lock) { pending.refunds } else { &[] };
+        let claims = if within(facts.claim_lock) { pending.claims } else { &[] };
+        if refunds.is_empty() && claims.is_empty() {
+            return SwapEnd::Done;
+        }
+        // The coin of the refunds is waited for.
+        if !refunds.is_empty() {
+            if let Some(coin) = lp_coinfind(ctx, &facts.ticker).await.ok().flatten() {
+                for refund in refunds.iter().filter(|refund| refund.coin == facts.ticker) {
+                    self.check_v2_refund(ctx, uuid, &coin, refund).await;
+                }
+            }
+        }
+        // The coin of the claims is waited for, also while the coin of the refunds is not enabled.
+        if !claims.is_empty() {
+            if let Some(coin) = lp_coinfind(ctx, &facts.claim_ticker).await.ok().flatten() {
+                for claim in claims.iter().filter(|claim| claim.coin == facts.claim_ticker) {
+                    self.check_v2_claim(ctx, uuid, &coin, claim).await;
+                }
+            }
+        }
+        SwapEnd::Again
+    }
+
+    /// One look at the claim `claim` of a swap of version two on `coin`: the agreed read of its own confirmation, at
+    /// one confirmation, as for a refund. A claim is never sent again, built or signed here.
+    ///
+    /// - Confirmed: the entry gets `confirmed_at`, and the claim counts in `recovered_later`.
+    /// - Mined and failed: one warning, and the claim is left alone until the node stops; it never counts.
+    /// - Any other answer, also an answer of one host alone: nothing is written, and the claim is read again in the
+    ///   next round.
+    async fn check_v2_claim(&mut self, ctx: &MmArc, uuid: Uuid, coin: &MmCoinEnum, claim: &RecordedTx) {
+        let ticker = coin.ticker();
+        let wait_until = (self.pace.now_secs)().saturating_add(V2_CONFIRMATION_READ_SECS);
+        let read = coin.wait_for_confirmations(&claim.tx_hex.0, 1, false, wait_until, WAIT_CONFIRM_INTERVAL);
+        match read.compat().await {
+            Ok(()) => {
+                let identifier = TransactionIdentifier {
+                    tx_hex: claim.tx_hex.clone(),
+                    tx_hash: claim.tx_hash.clone(),
+                };
+                record_confirmed_claim(ctx, &uuid, ticker, &identifier, now_ms()).await;
+                log_info(format!(
+                    "Swap {}: the claim {:02x} on {} is confirmed by agreed reads; it is shown as recovered_later",
+                    id_for_log(&uuid),
+                    claim.tx_hash,
+                    ticker
+                ));
+            },
+            Err(e) if is_mined_and_failed(&e) => {
+                self.left_alone.insert((uuid, claim.tx_hash.clone()));
+                log_warn(format!(
+                    "Swap {}: the claim {:02x} on {} was mined and failed; it did not take the payment and is not \
+                     shown as recovered_later",
+                    id_for_log(&uuid),
+                    claim.tx_hash,
+                    ticker
+                ));
+            },
+            Err(e) => debug!(
+                "Swap {}: the claim {:02x} on {} is not shown confirmed yet, so it is read again in the next round: {}",
+                id_for_log(&uuid),
+                claim.tx_hash,
+                ticker,
+                e
+            ),
+        }
+    }
+
+    /// One look at `refund` of a swap of version two on `coin`: the agreed read of its own confirmation, one
+    /// confirmation on a UTXO-based coin as on every other coin. Confirmed: the entry gets `confirmed_at`. Mined and
+    /// failed: one warning, and the refund is left alone. Any other answer: [`FollowUp::not_spent`] with
+    /// [`NotShown::NotConfirmed`].
+    async fn check_v2_refund(&mut self, ctx: &MmArc, uuid: Uuid, coin: &MmCoinEnum, refund: &RecordedTx) {
+        let ticker = coin.ticker();
+        let wait_until = (self.pace.now_secs)().saturating_add(V2_CONFIRMATION_READ_SECS);
+        let read = coin.wait_for_confirmations(&refund.tx_hex.0, 1, false, wait_until, WAIT_CONFIRM_INTERVAL);
+        match read.compat().await {
+            Ok(()) => confirm_refund(ctx, uuid, ticker, refund, "").await,
+            Err(e) if is_mined_and_failed(&e) => {
+                self.left_alone.insert((uuid, refund.tx_hash.clone()));
+                log_warn(format!(
+                    "Swap {}: the refund {:02x} on {}, sent on one host's answer, was mined and failed; the own \
+                     payment is not refunded, see recover_funds_of_swap",
+                    id_for_log(&uuid),
+                    refund.tx_hash,
+                    ticker
+                ));
+            },
+            Err(e) => {
+                debug!(
+                    "Swap {}: the refund {:02x} on {}, sent on one host's answer, is not shown confirmed: {}",
+                    id_for_log(&uuid),
+                    refund.tx_hash,
+                    ticker,
+                    e
+                );
+                self.not_spent(uuid, coin, refund, NotShown::NotConfirmed).await;
+            },
+        }
+    }
+
+    /// The own payment is not spent (legacy), or the refund is not shown confirmed yet (version two, `shown`): the
+    /// refund is read when the coin can read a kept transaction, and its recorded bytes are broadcast again when no
+    /// host knows it. `shown` sets the text of the log lines only.
+    async fn not_spent(&mut self, uuid: Uuid, coin: &MmCoinEnum, refund: &RecordedTx, shown: NotShown) {
         let ticker = coin.ticker();
         if let Ok(kept) = coin.tx_enum_from_bytes(&refund.tx_hex.0) {
             if let Some(read) = coin.read_kept_transaction(&kept) {
@@ -475,7 +655,23 @@ impl FollowUp {
                         ));
                         return;
                     },
-                    Ok(KeptTransactionState::Held | KeptTransactionState::Gone) => return,
+                    Ok(state @ (KeptTransactionState::Held | KeptTransactionState::Gone)) => {
+                        if shown == NotShown::NotConfirmed {
+                            let what = match state {
+                                KeptTransactionState::Held => "a node returns its transaction",
+                                _ => "no node returns its transaction and its nonce is used",
+                            };
+                            debug!(
+                                "Swap {}: the refund {:02x} on {}, sent on one host's answer, is not shown confirmed \
+                                 yet; its recorded transaction was read: {}",
+                                id_for_log(&uuid),
+                                refund.tx_hash,
+                                ticker,
+                                what
+                            );
+                        }
+                        return;
+                    },
                     Err(e) if is_failed_send_nonce_unused(&e) => (),
                     Err(_) => return,
                 }
@@ -490,14 +686,24 @@ impl FollowUp {
             RecordedRebroadcast::Unknown(reason) => format!("its outcome is not known: {reason}"),
             RecordedRebroadcast::NotMade(reason) => format!("it was not made: {reason}"),
         };
-        log_info(format!(
-            "Swap {}: no host knows the refund {:02x} on {}, sent on one host's answer; its recorded bytes were \
-             broadcast again and {}",
-            id_for_log(&uuid),
-            refund.tx_hash,
-            ticker,
-            outcome
-        ));
+        match shown {
+            NotShown::Unknown => log_info(format!(
+                "Swap {}: no host knows the refund {:02x} on {}, sent on one host's answer; its recorded bytes were \
+                 broadcast again and {}",
+                id_for_log(&uuid),
+                refund.tx_hash,
+                ticker,
+                outcome
+            )),
+            NotShown::NotConfirmed => log_info(format!(
+                "Swap {}: the refund {:02x} on {}, sent on one host's answer, is not shown confirmed yet; its recorded \
+                 bytes were broadcast again and {}",
+                id_for_log(&uuid),
+                refund.tx_hash,
+                ticker,
+                outcome
+            )),
+        }
     }
 }
 

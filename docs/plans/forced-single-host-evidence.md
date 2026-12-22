@@ -1,6 +1,6 @@
 # Plan: forced single-host evidence for swaps
 
-**Status:** in progress (the refund part of section 6 is built for legacy swaps, version-two swaps follow; the flag and the order-book mark are to be discussed, and no code for them may start before that discussion ends) — **Last reviewed:** 2026-12-20
+**Status:** in progress (the refund part of section 6 is built for legacy and version-two swaps; the flag and the order-book mark are to be discussed, and no code for them may start before that discussion ends) — **Last reviewed:** 2026-12-20
 
 > **To be discussed.** This plan is a design proposal for discussion with wallet
 > maintainers, market makers and the maintainer. The refund part of section 6
@@ -325,7 +325,8 @@ still refuses the call, as today.
    automatic refunds after their normal wait, with the state between sending
    and conclusion. Legacy swaps in one PR, swaps of version two in a second.
    The legacy part is built (CRD ch.51, status note of 2026-12-19 at the end
-   of §51.6G).
+   of §51.6G). The part for swaps of version two is built too (CRD ch.52,
+   status note of 2026-12-22 after R34).
 2. The flag on orders and swaps (section 2), with the saved record, the log
    line and the status fields: one PR.
 3. The order-book mark, the refuse setting and the answer fields (section 3),

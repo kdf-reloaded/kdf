@@ -573,6 +573,10 @@ impl EthCoin {
             getter: EthPaymentType::TakerPayments.as_str(),
             state_index: TAKER_PAYMENT_STATE_INDEX,
             spent_state: TakerPaymentStateV2::MakerSpent as u8,
+            locked_states: &[
+                TakerPaymentStateV2::PaymentSent as u8,
+                TakerPaymentStateV2::TakerApproved as u8,
+            ],
             spent_event: EVT_TAKER_PAYMENT_SPENT,
         }
     }

@@ -112,6 +112,9 @@ pub(crate) struct RecoveryStages {
     send: Mutex<Option<SendAttempt>>,
     /// Whether the attempt is of a legacy swap, whose send paths hand over (R114).
     watch: bool,
+    /// Whether the attempt's reads run in a relaxing scope of `coins::one_host_refund` without the watcher of
+    /// `watch`: an attempt of a swap of version two (CRD ch.52, the status note of 2026-12-22 after R34, item 1).
+    relax_reads: bool,
     handed: Mutex<HandedOver>,
     /// Set when the answer is a recorded transaction (R117 items 3 and 4).
     found_recorded: Mutex<bool>,
@@ -156,7 +159,20 @@ impl RecoveryStages {
         }
     }
 
+    /// The tracker of an attempt of a swap of version two: no watcher, since its send paths enter no stage, and its
+    /// reads in a relaxing scope, so that a read of the refund of the own payment may take a single host's answer.
+    pub(crate) fn for_v2() -> Self {
+        RecoveryStages {
+            relax_reads: true,
+            ..Default::default()
+        }
+    }
+
     pub(crate) fn watches_broadcasts(&self) -> bool { self.watch }
+
+    /// Whether the attempt's reads run in a relaxing scope: an attempt of a legacy swap (with its watcher) or of a
+    /// swap of version two (without one).
+    pub(crate) fn relaxes_reads(&self) -> bool { self.watch || self.relax_reads }
 
     /// Notes that a send path built `tx`, and answers the transactions it replaced: the one handed over before
     /// it in this attempt, if any, with the text of its outcome (R115 item 4).

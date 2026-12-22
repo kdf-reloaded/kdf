@@ -26,6 +26,7 @@
 //!   `TakerPaymentRefundRequired → TakerPaymentRefunded`.
 //! - Abort path: any pre-funding state → `Aborted`.
 
+use coins::one_host_refund::within;
 use coins::swap_evidence::is_undetermined;
 use coins::{CanRefundHtlc, FeeApproxStage, FindPaymentSpendError, FundingTxSpend, GenTakerFundingSpendArgs,
             GenTakerPaymentSpendArgs, MakerCoinSwapOpsV2, MmCoin, RefundFundingSecretArgs, RefundTakerPaymentArgs,
@@ -49,6 +50,9 @@ use uuid::Uuid;
 
 use super::display_amounts::{display_rounded_up, display_truncated};
 use super::evidence_wait::{recovery_unanswered_text, Read};
+use super::one_host_followup::OneHostTry;
+use super::one_host_v2::{on_funding_branch, one_more_attempt_at_bound, refund_send_failed_on_one_host,
+                         refund_sent_on_one_host, FailedRefundSend};
 use super::swap_lock::SwapLock;
 use super::swap_step_stop::{answer_for_transition, V2Transition, WalletSendFailure};
 use super::swap_v2_common::*;
@@ -2667,9 +2671,18 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for T
         // The refund is broadcast only after the search for the spend of the funding answered "not spent"; it
         // takes the timelock branch once the funding locktime has passed (CRD ch.52 R34; ch.51 §51.6G R100).
         let mut undetermined_wait = UndeterminedWait::new(sm.taker_funding_locktime());
+        // The scope of the attempts, and the one more attempt on one host's answer at the bound of the wait (CRD
+        // ch.52, the status note of 2026-12-22 after R34, items 1 and 5).
+        let mut one_host = OneHostTry::new();
         loop {
-            let (read, text) = match self.refund_attempt(sm).await {
+            let (read, text) = match within(one_host.scope_for_read(), self.refund_attempt(sm)).await {
                 FundingRefundAttempt::Refunded(refund_tx) => {
+                    let ticker = sm.taker_coin.ticker();
+                    let sent = refund_sent_on_one_host(&sm.ctx, &sm.uuid, ticker, &mut one_host, &refund_tx).await;
+                    if let Some(text) = sent {
+                        let reason = AbortReason::TakerFundingRefundFailed(text);
+                        return Self::change_state(Aborted::new(reason), sm).await;
+                    }
                     log_refund_step(&sm.uuid, &format!("funding refunded: {:?}", refund_tx.tx_hash()));
                     let next = TakerFundingRefunded::new(
                         self.taker_funding.clone(),
@@ -2711,12 +2724,20 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for T
                 FundingRefundAttempt::RefundFailed(reason) => {
                     return Self::change_state(Aborted::new(reason), sm).await;
                 },
+                FundingRefundAttempt::SendFailed(failed) => {
+                    let ticker = sm.taker_coin.ticker();
+                    refund_send_failed_on_one_host(&sm.ctx, &sm.uuid, ticker, &mut one_host, &failed).await;
+                    return Self::change_state(Aborted::new(failed.reason), sm).await;
+                },
                 FundingRefundAttempt::Unanswered(read, text) => (read, text),
             };
             let ticker = sm.taker_coin.ticker();
             if let Some(reason) =
                 wait_after_unanswered(&mut undetermined_wait, &sm.uuid, ticker, read, &text, false).await
             {
+                if one_more_attempt_at_bound(&mut one_host, true) {
+                    continue;
+                }
                 return Self::change_state(Aborted::new(reason), sm).await;
             }
         }
@@ -2737,15 +2758,31 @@ pub(super) enum FundingRefundAttempt<Tx> {
     GateFailed(String),
     /// A read the refund rests on gave no answer the step may act on (the text is for the log only).
     Unanswered(CappedRead, String),
-    /// The refund could not be built or broadcast.
+    /// The refund could not be built.
     RefundFailed(AbortReason),
+    /// The send of the refund failed, with the transaction its error kept.
+    SendFailed(Box<FailedRefundSend>),
 }
 
 impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> TakerFundingRefundRequired<M, T> {
     /// One attempt of the funding refund: the search for the spend of the funding, then, before the funding
     /// locktime, the refund that reveals the taker's own secret, and after it the refund gate and the timelock
     /// refund (CRD ch.52 R34; ch.51 §51.6G R100). The state repeats it; the manual recovery makes it once.
+    ///
+    /// The branch is decided before the first read. The attempt of the refund that reveals the secret runs strict,
+    /// also inside a relaxing scope: it is never sent on one host's answer (CRD ch.52, the status note of 2026-12-22
+    /// after R34, item 4).
     pub(super) async fn refund_attempt(&self, sm: &TakerSwapStateMachine<M, T>) -> FundingRefundAttempt<T::Tx> {
+        let branch = funding_refund_branch(now_ms() / 1000, sm.taker_funding_locktime());
+        on_funding_branch(&branch, self.refund_attempt_on(sm, &branch)).await
+    }
+
+    /// [`Self::refund_attempt`] on the decided `branch`.
+    async fn refund_attempt_on(
+        &self,
+        sm: &TakerSwapStateMachine<M, T>,
+        branch: &FundingRefundBranch,
+    ) -> FundingRefundAttempt<T::Tx> {
         let unique_data = sm.unique_data();
         let taker_secret_hash = sm.taker_secret_hash();
 
@@ -2771,8 +2808,7 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> TakerFundin
             Err(e) => return FundingRefundAttempt::Unanswered(CappedRead::FundingRefundSearch, e.to_string()),
         }
 
-        let branch = funding_refund_branch(now_ms() / 1000, sm.taker_funding_locktime());
-        let after_locktime = branch == FundingRefundBranch::Timelock;
+        let after_locktime = *branch == FundingRefundBranch::Timelock;
         if after_locktime {
             match sm
                 .taker_coin
@@ -2855,7 +2891,7 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> TakerFundin
             Ok(refund_tx) => FundingRefundAttempt::Refunded(refund_tx),
             Err(e) => {
                 error!("Swap {}: failed to refund taker funding: {:?}", id_for_log(&sm.uuid), e);
-                FundingRefundAttempt::RefundFailed(AbortReason::TakerFundingRefundFailed(format!("{:?}", e)))
+                FundingRefundAttempt::SendFailed(FailedRefundSend::of(&e, AbortReason::TakerFundingRefundFailed))
             },
         }
     }
@@ -2879,9 +2915,25 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for T
         // Neither the gate nor the look is ever read as "refundable" while it gives no answer the step may act
         // on: the attempt is repeated up to the bound of the wait (CRD ch.51 R100 items 3 and 9).
         let mut undetermined_wait = UndeterminedWait::new(sm.taker_payment_locktime());
+        // The scope of the attempts, and the one more attempt on one host's answer at the bound of the wait (CRD
+        // ch.52, the status note of 2026-12-22 after R34, items 1 and 5).
+        let mut one_host = OneHostTry::new();
         loop {
-            let (read, text, history_lacks_inputs) = match self.refund_attempt(sm, claim_inputs.as_ref()).await {
+            let attempt = within(
+                one_host.scope_for_read(),
+                self.refund_attempt(sm, claim_inputs.as_ref()),
+            );
+            // Only a plain unanswered read may start the one more attempt at the bound; a spend without the secret
+            // and saved events without the read's inputs end the step as before.
+            let mut plain_unanswered = false;
+            let (read, text, history_lacks_inputs) = match attempt.await {
                 TakerRefundAttempt::Refunded(refund_tx) => {
+                    let ticker = sm.taker_coin.ticker();
+                    let sent = refund_sent_on_one_host(&sm.ctx, &sm.uuid, ticker, &mut one_host, &refund_tx).await;
+                    if let Some(text) = sent {
+                        let reason = AbortReason::TakerPaymentRefundFailed(text);
+                        return Self::change_state(Aborted::new(reason), sm).await;
+                    }
                     log_refund_step(&sm.uuid, &format!("taker payment refunded: {:?}", refund_tx.tx_hash()));
                     let next = TakerPaymentRefunded::new(
                         self.taker_payment.clone(),
@@ -2924,7 +2976,15 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for T
                 TakerRefundAttempt::RefundFailed(reason) => {
                     return Self::change_state(Aborted::new(reason), sm).await;
                 },
-                TakerRefundAttempt::Unanswered(read, text) => (read, text, false),
+                TakerRefundAttempt::SendFailed(failed) => {
+                    let ticker = sm.taker_coin.ticker();
+                    refund_send_failed_on_one_host(&sm.ctx, &sm.uuid, ticker, &mut one_host, &failed).await;
+                    return Self::change_state(Aborted::new(failed.reason), sm).await;
+                },
+                TakerRefundAttempt::Unanswered(read, text) => {
+                    plain_unanswered = true;
+                    (read, text, false)
+                },
                 TakerRefundAttempt::SpentWithoutSecret => {
                     (CappedRead::TakerRefundLook, SPEND_NOT_ACTED_ON.to_owned(), false)
                 },
@@ -2943,6 +3003,9 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for T
             )
             .await
             {
+                if one_more_attempt_at_bound(&mut one_host, plain_unanswered) {
+                    continue;
+                }
                 return Self::change_state(Aborted::new(reason), sm).await;
             }
         }
@@ -3055,9 +3118,10 @@ where
                     recovery_unanswered_text(&ticker, read.read_kind(), &e, "taker funding")
                 )
             },
-            FundingRefundAttempt::RefundFailed(reason) => {
-                note_failed_refund_send(trace, &reason, &ticker);
-                return ERR!("{}", reason);
+            FundingRefundAttempt::RefundFailed(reason) => return ERR!("{}", reason),
+            FundingRefundAttempt::SendFailed(failed) => {
+                failed.note_in(trace, &ticker);
+                return ERR!("{}", failed.reason);
             },
         },
     };
@@ -3107,22 +3171,13 @@ where
         TakerRefundAttempt::HistoryLacksInputs => {
             ERR!("{}", history_lacks_inputs_reason(CappedRead::TakerRefundLook, &ticker))
         },
-        TakerRefundAttempt::RefundFailed(reason) => {
-            note_failed_refund_send(trace, &reason, &ticker);
-            ERR!("{}", reason)
+        TakerRefundAttempt::RefundFailed(reason) => ERR!("{}", reason),
+        // CRD ch.51 R101 item 3: the entry of the attempt holds the transaction the error of the send kept; the
+        // answer keeps only the text of the error.
+        TakerRefundAttempt::SendFailed(failed) => {
+            failed.note_in(trace, &ticker);
+            ERR!("{}", failed.reason)
         },
-    }
-}
-
-/// Notes in `trace` a refund whose send failed (CRD ch.51 R101 item 3): the abort reasons of the two refund sends. A
-/// refund that failed before its send (`InternalError`) built nothing. The answer keeps only the text of the send's
-/// error, not the transaction.
-fn note_failed_refund_send(trace: &super::RecoveryStages, reason: &AbortReason, ticker: &str) {
-    if matches!(
-        reason,
-        AbortReason::TakerPaymentRefundFailed(_) | AbortReason::TakerFundingRefundFailed(_)
-    ) {
-        trace.send_failed(super::RecoveredSwapAction::RefundedMyPayment, ticker, None);
     }
 }
 
@@ -3283,8 +3338,10 @@ pub(super) enum TakerRefundAttempt<Tx> {
     SpentWithoutSecret,
     /// The look cannot run, because the saved events do not hold the maker payment or the start blocks.
     HistoryLacksInputs,
-    /// The refund could not be built or broadcast.
+    /// The refund could not be built.
     RefundFailed(AbortReason),
+    /// The send of the refund failed, with the transaction its error kept.
+    SendFailed(Box<FailedRefundSend>),
 }
 
 impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> TakerPaymentRefundRequired<M, T> {
@@ -3391,7 +3448,7 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> TakerPaymen
             Ok(refund_tx) => TakerRefundAttempt::Refunded(refund_tx),
             Err(e) => {
                 error!("Swap {}: failed to refund taker payment: {:?}", id_for_log(&sm.uuid), e);
-                TakerRefundAttempt::RefundFailed(AbortReason::TakerPaymentRefundFailed(format!("{:?}", e)))
+                TakerRefundAttempt::SendFailed(FailedRefundSend::of(&e, AbortReason::TakerPaymentRefundFailed))
             },
         }
     }

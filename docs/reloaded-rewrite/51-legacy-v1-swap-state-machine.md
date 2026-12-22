@@ -3306,6 +3306,13 @@ mined and costs its fee.
   request, and a claim hands nothing over. A call ended by its bound leaves an
   `unknown` entry with the transaction, and the task confirms it.
 
+*Status note (2026-12-22, clean side; Reloaded-original; maintainer decisions
+of 2026-12-22). Swaps of version two.* The refunds of the node's own payment in
+a swap of version two follow the status note of 2026-12-19 above, with the
+changes of chapter 52, the status note of 2026-12-22 after R34. Item 1 of the
+note above no longer leaves a swap of version two unchanged, and its item 11 no
+longer says that one is not covered. No other sentence above is changed.
+
 > **Status note (2026-11-27, Reloaded-original, clean side; maintainer
 > decision of 2026-11-27).** The confirmation wait of an EVM coin under
 > the agreed-reads policy is agreed by two nodes for every caller. The

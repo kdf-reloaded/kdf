@@ -17,6 +17,8 @@ use mm2_state_machine::storable_state_machine::StateMachineStorage;
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 
+#[path = "one_host_v2_tests.rs"] mod one_host_v2;
+
 /// A node with an in-memory swap index and a directory for the swap records, removed when it is dropped.
 struct Node {
     ctx: MmArc,

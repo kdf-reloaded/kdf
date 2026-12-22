@@ -708,6 +708,8 @@ pub async fn swap_kick_starts(ctx: MmArc) -> Result<HashSet<String>, String> {
         });
     }
     super::taker_swap::spawn_reopen_checks(ctx.clone(), reopen);
+    // The finished swaps of version two join it (CRD ch.52, the status note of 2026-12-22 after R34, item 7).
+    one_host.extend(super::one_host_v2::v2_followup_candidates(&ctx, now_ms() / 1000, window_secs).await);
     super::one_host_followup::spawn_one_host_followup(ctx.clone(), one_host);
 
     // === V2 maker swaps ===
@@ -981,7 +983,9 @@ pub async fn recover_funds_of_swap(ctx: MmArc, req: Json) -> Result<Response<Vec
     if let Ok(Some(swap_type)) = super::swap_v2_rpcs::get_swap_type(&ctx, &uuid).await {
         if swap_type == super::MAKER_SWAP_V2_TYPE || swap_type == super::TAKER_SWAP_V2_TYPE {
             let _in_flight = RecoveryInFlight::enter(uuid)?;
-            let recover_data = recorded_attempt(&ctx, uuid, RecoveryStages::default(), |trace| {
+            // Its reads run in a relaxing scope, without a watcher (CRD ch.52, the status note of 2026-12-22 after
+            // R34, item 1).
+            let recover_data = recorded_attempt(&ctx, uuid, RecoveryStages::for_v2(), |trace| {
                 let ctx = ctx.clone();
                 async move {
                     if options.use_recorded_tx {
