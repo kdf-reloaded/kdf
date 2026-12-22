@@ -142,9 +142,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - The multiple is the setting `min_volume_claim_fee_multiple` in `MM2.json` (40 when absent) and in a coin entry,
     which wins and also brings the limit to a coin with a fixed fee. A value from 1 to 9 gives a warning.
   - *What to do:* nothing for most nodes. To keep the minimum of every order as given, set
-    `"min_volume_claim_fee_multiple": 0`; `"pre_trade_spend_check": false` turns it off too. New orders are not
-    refused for this limit yet.
+    `"min_volume_claim_fee_multiple": 0`; `"pre_trade_spend_check": false` turns it off too. New orders below the
+    limit are refused; see the next item.
   - Detail: PR #689; CRD ch.60 R60.6.9.
+- **A new order on BTC and the other coins with a network fee is refused when it is small for that fee.** On the same
+  coins, `buy`, `sell`, `setprice` and `trade_preimage` refuse a volume below 40 times the coin's current claim fee
+  (the rel leg divided by the price). The error is the existing volume-too-low error, with the coin and the limit as
+  the threshold; its text says that below that the network fee to claim the payment would take too large a part of it.
+  - `update_maker_order` is never refused for it; an order that an update leaves below the limit is hidden, as above.
+  - A `min_volume` below the limit is accepted: it stays stored, and the order publishes the limit.
+  - The check of claim fee plus dust now compares the whole volume of a taker order and the published minimum of a
+    maker order on these coins, so a `buy` or `sell` without its own minimum is no longer refused for a small default
+    minimum at a high fee.
+  - The market-making bot logs a pair refused for the limit once, not every round, and once more when its order is
+    created again.
+  - *What to do:* a client that offers small BTC orders should read the threshold of the refusal, or call
+    `trade_preimage` first. The settings of the previous item turn it off. Detail: PR #696; CRD ch.60 R60.6.10.
 
 ### Changed
 
@@ -1300,6 +1313,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`swap-minimum-for-claim-fee`](docs/plans/swap-minimum-for-claim-fee.md) — scheduled for 0.6.0, in progress: the
   setting, the published minimum and the hiding of orders that stay open built in PR #689; three later decisions of
   2026-12-21 on low own minimums, taker orders and the check of today; the count of network-fee entries corrected.
+- [`swap-minimum-for-claim-fee`](docs/plans/swap-minimum-for-claim-fee.md) — part 1, the refusal of new orders below
+  the limit, built in PR #696; a note that the default minimum of R60.6.8 is not raised in storage.
 - [`api-reference-html`](docs/plans/api-reference-html.md) — new, planning: HTML pages with the API reference of
   KDF Reloaded, one page per method; the open questions come first.
 

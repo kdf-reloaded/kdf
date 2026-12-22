@@ -114,7 +114,17 @@ macro_rules! impl_common_order_error_conversions {
                         volume,
                         threshold,
                     },
+                    SpendSafetyError::BelowClaimFeeLimit {
+                        coin,
+                        volume,
+                        threshold,
+                    } => $error::ClaimFeeLimitVolume {
+                        coin,
+                        volume,
+                        threshold,
+                    },
                     error @ SpendSafetyError::EstimateUnavailable { .. } => $error::Transport(error.to_string()),
+                    SpendSafetyError::Internal(error) => $error::InternalError(error),
                 }
             }
         }
@@ -268,6 +278,22 @@ pub enum SetPriceError {
         volume: BigDecimal,
         threshold: BigDecimal,
     },
+    /// The volume of the order is below the least one for the claim fee of a coin (plan `swap-minimum-for-claim-fee`,
+    /// part 1). The token, the data and the status are those of [`SetPriceError::SpendUnsafeVolume`]; the text is its
+    /// own, since such a payment can be claimed. The variant also lets the market-making bot tell this refusal from the
+    /// others.
+    #[display(
+        fmt = "The volume {} of the {} coin is too low, required at least {}: below that, the network fee to claim the payment would take too large a part of it",
+        volume,
+        coin,
+        threshold
+    )]
+    #[serde(rename = "VolumeTooLow")]
+    ClaimFeeLimitVolume {
+        coin: String,
+        volume: BigDecimal,
+        threshold: BigDecimal,
+    },
     /// The maximum base volume is below the minimum trading volume of the base coin.
     #[display(fmt = "Max base vol {} is too low, required: {}", volume, threshold)]
     #[serde(rename = "VolumeTooLow")]
@@ -388,6 +414,7 @@ impl HttpStatusCode for SetPriceError {
             | SetPriceError::VolumeTooLow { .. }
             | SetPriceError::PreimageAmountTooSmall { .. }
             | SetPriceError::SpendUnsafeVolume { .. }
+            | SetPriceError::ClaimFeeLimitVolume { .. }
             | SetPriceError::MaxBaseVolTooLow { .. }
             | SetPriceError::RelVolTooLow { .. }
             | SetPriceError::MinBaseVolTooLow { .. }
@@ -442,6 +469,22 @@ pub enum UpdateMakerOrderError {
     )]
     #[serde(rename = "VolumeTooLow")]
     SpendUnsafeVolume {
+        coin: String,
+        volume: BigDecimal,
+        threshold: BigDecimal,
+    },
+    /// The volume of the order is below the least one for the claim fee of a coin (plan `swap-minimum-for-claim-fee`,
+    /// part 1). The token, the data and the status are those of [`UpdateMakerOrderError::SpendUnsafeVolume`]; the
+    /// text is its own, since such a payment can be claimed.
+    /// An update is never refused for the limit; the variant is there for the conversion the order errors share.
+    #[display(
+        fmt = "The volume {} of the {} coin is too low, required at least {}: below that, the network fee to claim the payment would take too large a part of it",
+        volume,
+        coin,
+        threshold
+    )]
+    #[serde(rename = "VolumeTooLow")]
+    ClaimFeeLimitVolume {
         coin: String,
         volume: BigDecimal,
         threshold: BigDecimal,
@@ -616,6 +659,7 @@ impl HttpStatusCode for UpdateMakerOrderError {
             | UpdateMakerOrderError::PriceTooLow { .. }
             | UpdateMakerOrderError::MinBaseVolTooLow { .. }
             | UpdateMakerOrderError::SpendUnsafeVolume { .. }
+            | UpdateMakerOrderError::ClaimFeeLimitVolume { .. }
             | UpdateMakerOrderError::NewVolumeNotPositive { .. }
             | UpdateMakerOrderError::NewVolumeBelowReserved { .. }
             | UpdateMakerOrderError::NotSufficientBalance { .. }
@@ -808,6 +852,21 @@ pub enum TakerOrderError {
         volume: BigDecimal,
         threshold: BigDecimal,
     },
+    /// The volume of the order is below the least one for the claim fee of a coin (plan `swap-minimum-for-claim-fee`,
+    /// part 1). The token, the data and the status are those of [`TakerOrderError::SpendUnsafeVolume`]; the
+    /// text is its own, since such a payment can be claimed.
+    #[display(
+        fmt = "The volume {} of the {} coin is too low, required at least {}: below that, the network fee to claim the payment would take too large a part of it",
+        volume,
+        coin,
+        threshold
+    )]
+    #[serde(rename = "VolumeTooLow")]
+    ClaimFeeLimitVolume {
+        coin: String,
+        volume: BigDecimal,
+        threshold: BigDecimal,
+    },
     /// The price is below the lowest a taker order accepts. The text carries the fixed minimum, which is also the
     /// `threshold`.
     #[display(fmt = "Price is too low, minimum is 0.00000001")]
@@ -931,6 +990,7 @@ impl HttpStatusCode for TakerOrderError {
             | TakerOrderError::VolumeTooLow { .. }
             | TakerOrderError::OrderNotMatchableMissingCapability { .. }
             | TakerOrderError::SpendUnsafeVolume { .. }
+            | TakerOrderError::ClaimFeeLimitVolume { .. }
             | TakerOrderError::PriceTooLow { .. }
             | TakerOrderError::RelCoinSameAsBase
             | TakerOrderError::BaseAmountTooLow { .. }

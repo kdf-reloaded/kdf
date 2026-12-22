@@ -706,6 +706,16 @@ coin layer (§60.5 R60.5.6 rows 3–5 and 8, findings F1 and F2).
 > `false` turns that limit off too, so the published minimum and the hiding of an order follow the reference again.
 > R60.6.9 item 9 places that change under the default-side rule.
 
+> **Amendment (2026-12-22, clean side; the maintainer's decisions of 2026-12-21).** Where the limit of R60.6.9
+> applies to a coin of the order, item 3 compares another volume than the smallest trade: for a taker order (`buy`,
+> `sell`, the taker `trade_preimage`) its whole volume, and for a maker order (`setprice`, `update_maker_order`, the
+> maker `trade_preimage`) its effective minimum of R60.6.9 item 3, the larger of the own or default minimum and the
+> limit. The check of R60.6.10 runs immediately before it. A taker's request is matched for its whole amount, and
+> without this a BTC `buy` with the plain coin default as its minimum would be refused from about 19 sat/vB. Item 4
+> therefore refuses no low operator-set minimum volume where that limit covers it; with a multiple from 1 to 9 the
+> effective minimum can still be below `S`, and item 4 then refuses as written. Where no limit applies, items 3 and 4
+> hold unchanged.
+
 > **As-built note (2026-10-25, clean-side record).** R60.6.4 and R60.6.7
 > are implemented in PR #73, together with T60.5 and T60.6. The UTXO
 > legacy and version-two spends and refunds, the ZHTLC transparent spend
@@ -807,6 +817,11 @@ because it would cost gossip.
 > An operator-set minimum volume stays stored unchanged (item 2), but the published one can be higher. The record of
 > item 5 then carries the effective minimum.
 
+> **Note (2026-12-22, clean side).** The default minimum that this rule stores is not raised to the limit of R60.6.9:
+> the effective minimum of R60.6.9 item 3 is already the larger of that default and the limit, and it follows the fee,
+> while a stored value would keep the fee of the moment the order was created. The factor `k` is not applied to the
+> limit.
+
 **R60.6.9** *Minimum swap size for the claim fee (Reloaded-original; the maintainer's decisions of 2026-12-21;
 plan `swap-minimum-for-claim-fee`).* A raise of a pending claim's fee on a UTXO coin stops at 10 % of the claimed value
 (chapter 51, status note of 2026-12-21 at the end of §51.6M). A swap too small for its claim fee can therefore end
@@ -868,6 +883,41 @@ that keeps the last copy while it hears from the maker sends a request that gets
 *Rationale:* the claim is priced at 496 bytes and is about 304 bytes long, so at 40 times the claim fee the rate can
 rise about 6.5 times before a replacement reaches the 10 % cap. The limit is the smallest BTC swap of about 0.0004 BTC
 at 2 sat/vB and 0.005 BTC at 25 sat/vB.
+
+> **Note (2026-12-22, clean side).** The first sentence of item 8 no longer holds: new orders are refused for the
+> limit by R60.6.10. Updates are still never refused for it.
+
+**R60.6.10** *New orders below the claim-fee limit (Reloaded-original; the maintainer's decisions of 2026-12-21; plan
+`swap-minimum-for-claim-fee`, part 1).* Where the limit of R60.6.9 applies to a coin of a request, the node refuses
+a new order of its own that is too small for it.
+
+1. *Limit of a request.* For each coin of the request with a limit, the larger of the limit read inside the request's
+   fee scope (no further node request) and the coin's effective limit of R60.6.9 item 2; the rel coin's limit is
+   divided by the price. The limit of the request is the larger of the two, as a base volume. A reading error refuses
+   the request with the error of R60.6.7 item 6; a server without an estimate is not an error, and the default-rate or
+   known limit of R60.6.9 item 2 is used.
+2. *Where.* `buy`, `sell` and the taker `trade_preimage` are refused when the order's volume is below the limit.
+   `setprice` and the maker `trade_preimage` are refused when the volume is below it, for a `max` order after the
+   balance read. `update_maker_order` is never refused for the limit; an update that leaves the order below it is
+   accepted, and the order is hidden by R60.6.9 item 4. A minimum volume below the limit is not refused: it stays the
+   order's own minimum, and the effective minimum is published (R60.6.9 item 3).
+3. *Order of checks.* The check runs immediately before the check of R60.6.7 item 3 and before the order is built, so
+   a request below both the builder's floor and the limit gets this refusal. A request with an invalid price, or one
+   whose own minimum the builder would refuse, gets the builder's error as before. Nothing else moves.
+4. *Refusal.* The volume-too-low refusal of R60.6.7 item 4, naming the coin of the leg that sets the limit, that leg's
+   volume, and that coin's own limit as threshold. Its text says that below the threshold the network fee to claim the
+   payment would take too large a part of it. The error type and its fields are those of R60.6.7 item 4, so no new
+   error type is visible to a caller.
+5. *Fee readings.* A request reads each coin's fee at most once (R60.6.7 item 8).
+6. *Market-making bot.* A pair whose order is refused for the limit gets one log line when the refusal begins and one
+   when the order is created again, not one per round; the record is cleared when the bot stops or its configuration
+   is loaded again. Other refusals keep their line per round.
+7. *Off.* Without a limit (multiple 0, a fixed-fee coin without its own value, or `pre_trade_spend_check: false`)
+   every call is as before.
+8. *Not covered.* Nothing changes for a received order or request, and no message between nodes changes. A
+   good-till-cancelled taker order that becomes a maker order is judged by R60.6.9 from then on. Its own minimum
+   volume was compared only as part of its whole volume (the amendment of 2026-12-22 under R60.6.7). A leg without a
+   limit but covered by R60.6.7 is then not checked again for a partial match at that minimum.
 
 ## 60.7 Tests
 
@@ -986,6 +1036,19 @@ multiple 0 every message and answer is as before. *Lab row L-CLAIMFEE-MIN:* on a
 estimate the lab controls, a second node sees a maker order with a low minimum at the raised minimum after the estimate
 rises, its smaller request gets no reservation, and an order below the limit leaves the second node's order book and
 comes back with the same uuid after the estimate falls.
+
+**T60.10** *R60.6.10.* With a dynamic-fee UTXO coin and the default multiple: (a) each of the five calls with a volume
+just below, at and above the limit, on the base leg and on the rel leg with a price, with the coin and the threshold
+of the refusal; (b) a taker order without a minimum and with a volume above the limit is accepted at a fee where the
+check of R60.6.7 item 3 with the plain default minimum would refuse it; (c) a `setprice` with a minimum below the limit
+is accepted, stored as given and published at the limit; (d) after a rise of the fee, a price-only update, one with a
+low minimum and one that leaves the volume below the limit are accepted, the last one hiding the order; (e) a `max`
+`setprice` with a balance below the limit is refused after the balance read; (f) the default minimum of R60.6.8 is not
+stored as the limit; (g) a reading error refuses with the error of R60.6.7 item 6, and a server without an estimate
+uses the default-rate or known limit; (h) multiple 0, a fixed-fee coin without its own value and
+`pre_trade_spend_check: false` leave every call as before; (i) the bot logs one line for three refused rounds and one
+when the order is created again; (j) with a multiple of 5, the check of R60.6.7 item 3 still refuses a maker order
+whose effective minimum is below `S`; (k) one fee reading per coin per request.
 
 ## 60.8 Deferred Work
 
@@ -1347,3 +1410,7 @@ the bound value satisfies.
   a context that never read the forbidden corpus, from the maintainer's decisions of 2026-12-22, R60.4.6 item 5 as
   cleared and this repository's own code. They take no forbidden-class input and need no Dirty Gate pass.
   Implemented in PR #695.
+- *Reloaded-original addition (2026-12-22), clean side.* R60.6.10, T60.10 and the notes of 2026-12-22 under R60.6.7,
+  R60.6.8 and R60.6.9 were written by a context that never read the forbidden corpus, from the maintainer's decisions
+  of 2026-12-21, the plan `swap-minimum-for-claim-fee` and this repository's own code. They take no forbidden-class
+  input and need no Dirty Gate pass. Implemented in PR #696.

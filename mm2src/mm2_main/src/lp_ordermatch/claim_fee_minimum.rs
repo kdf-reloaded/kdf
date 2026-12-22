@@ -19,6 +19,9 @@
 //!   announced; such an order is kept when its volume cannot be read (`failed_read_keep`).
 //! - [`held_back_reason`], [`published_min_base_vol`]: what the RPC answers show.
 //! - [`refresh_limits`], [`bring_orders_in_line`]: the step of the check loop.
+//! - [`order_claim_fee_limit`], [`OrderClaimFeeLimit`], [`maker_min_for_check`]: the limit of a request that places or
+//!   updates an order, which refuses a new order below it (part 1 of the plan), and the minimum volume the pre-trade
+//!   check of CRD ch.60 R60.6.7 sees under it.
 //!
 //! # Invariants
 //!
@@ -39,7 +42,7 @@
 
 use super::evidence_pause::PAUSE_JUDGE_TIMEOUT_SECS;
 use super::*;
-use crate::mm2::lp_swap::display_amounts::display_rounded_up;
+use crate::mm2::lp_swap::display_amounts::{display_rounded_up, display_truncated};
 use coins::claim_fee_limit::{node_claim_fee_multiple, ClaimFeeLimit, ClaimFeeLimitSource};
 use common::custom_futures::FutureTimerExt;
 use common::log::id_for_log;
@@ -223,7 +226,6 @@ impl ClaimFeeMinimum {
     pub(crate) fn lines(&self) -> Vec<String> { self.lines.clone() }
 
     /// The known limit of `ticker`.
-    #[cfg(test)]
     pub(crate) fn limit_of(&self, ticker: &str) -> Option<MmNumber> { self.coins.get(ticker)?.as_ref()?.limit.clone() }
 
     /// Whether the state holds a record of the order.
@@ -588,6 +590,149 @@ pub(crate) async fn note_request_readings(ctx: &MmArc, ordermatch_ctx: &Ordermat
     for coin in coins {
         let reading = coin.claim_fee_limit(multiple).await;
         note_answer(ordermatch_ctx, coin.ticker(), reading.ok().flatten());
+    }
+}
+
+/// The limit of a request that places or updates an own order (plan `swap-minimum-for-claim-fee`, part 1): the least
+/// base volume of the order for the claim fee of its coins, and the leg that sets it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct OrderClaimFeeLimit {
+    /// The larger of the base coin's limit and the rel coin's limit divided by the price.
+    least: MmNumber,
+    /// The coin of the leg that sets [`OrderClaimFeeLimit::least`].
+    coin: String,
+    decimals: u8,
+    /// That coin's own limit, in that coin.
+    coin_limit: MmNumber,
+    /// The price of the order when the rel leg sets the limit.
+    rel_price: Option<MmNumber>,
+}
+
+impl OrderClaimFeeLimit {
+    /// The least base volume.
+    pub(crate) fn least(&self) -> &MmNumber { &self.least }
+
+    /// Refuses a base `volume` below the limit with the data and rounding of the volume-too-low refusal of CRD
+    /// ch.60 R60.6.7 item 4, but with its own text: the coin of the leg that sets the limit, the volume of that leg
+    /// truncated and that coin's own limit rounded up, at the coin's decimals. For the rel leg the volume is the base
+    /// volume times the price and the threshold the rel coin's own limit, so no second rounding enters.
+    ///
+    /// # Errors
+    ///
+    /// [`SpendSafetyError::BelowClaimFeeLimit`] when `volume` is below the limit.
+    pub(crate) fn check_volume(&self, volume: &MmNumber) -> Result<(), SpendSafetyError> {
+        if *volume >= self.least {
+            return Ok(());
+        }
+        let leg_volume = match &self.rel_price {
+            Some(price) => volume * price,
+            None => volume.clone(),
+        };
+        Err(SpendSafetyError::BelowClaimFeeLimit {
+            coin: self.coin.clone(),
+            volume: display_truncated(&leg_volume.to_decimal(), self.decimals),
+            threshold: display_rounded_up(&self.coin_limit.to_decimal(), self.decimals),
+        })
+    }
+}
+
+/// The limit of a request that places or updates an own order at `price`, `None` when `pre_trade_spend_check` is off,
+/// when no limit applies to either coin, and when the price is one the order builder refuses (its refusal comes first).
+///
+/// Each coin with a limit reads it inside the fee scope of the request, which has read or will read the coin's fee for
+/// its other checks, so the reading costs no further node request (CRD ch.60 R60.6.7 item 8). The reading is noted in the
+/// state as [`note_request_readings`] notes it, and the coin's limit is the larger of the reading and the state's
+/// effective limit after it. A server without an estimate is no error: the reading is that of the default rate, or the
+/// known limit stays. Called before any lock of the order is taken.
+///
+/// # Errors
+///
+/// [`SpendSafetyError::EstimateUnavailable`] when the limit of a coin cannot be read (CRD ch.60 R60.6.7 item 6), and
+/// [`SpendSafetyError::Internal`] when the node's order state cannot be had.
+pub(crate) async fn order_claim_fee_limit(
+    ctx: &MmArc,
+    base: &MmCoinEnum,
+    rel: &MmCoinEnum,
+    price: &MmNumber,
+) -> Result<Option<OrderClaimFeeLimit>, SpendSafetyError> {
+    let Some(multiple) = node_multiple(ctx) else {
+        return Ok(None);
+    };
+    let legs =
+        [(base, false), (rel, true)].map(|(coin, is_rel)| (coin, is_rel, coin.claim_fee_limit_applies(multiple)));
+    if legs.iter().all(|(_, _, applies)| !applies) || validate_price(price.clone()).is_err() {
+        return Ok(None);
+    }
+    let ordermatch_ctx = OrdermatchContext::from_ctx(ctx).map_err(SpendSafetyError::Internal)?;
+    note_coins(ctx, &ordermatch_ctx, [base, rel]);
+    let mut order_limit: Option<OrderClaimFeeLimit> = None;
+    for (coin, is_rel, applies) in legs {
+        if !applies {
+            continue;
+        }
+        let ticker = coin.ticker();
+        let reading = coin
+            .claim_fee_limit(multiple)
+            .await
+            .map_err(|e| SpendSafetyError::EstimateUnavailable {
+                coin: ticker.to_owned(),
+                error: e.to_string(),
+            })?;
+        let Some(reading) = reading else {
+            continue;
+        };
+        let read = reading.limit.clone();
+        note_answer(&ordermatch_ctx, ticker, Some(reading));
+        let known = ordermatch_ctx.claim_fee_minimum.lock().limit_of(ticker);
+        let coin_limit = match known {
+            Some(known) if known > read => known,
+            _ => read,
+        };
+        let least = if is_rel {
+            &coin_limit / price
+        } else {
+            coin_limit.clone()
+        };
+        if order_limit.as_ref().is_none_or(|larger| least > larger.least) {
+            order_limit = Some(OrderClaimFeeLimit {
+                least,
+                coin: ticker.to_owned(),
+                decimals: coin.decimals(),
+                coin_limit,
+                rel_price: is_rel.then(|| price.clone()),
+            });
+        }
+    }
+    Ok(order_limit)
+}
+
+/// The minimum volume that the pre-trade check of CRD ch.60 R60.6.7 sees for a maker order under `limit` (the
+/// maintainer's decision of 2026-12-21: where a limit applies, the check compares the effective minimum): the larger of
+/// the order's own minimum (`own`, `None` for the default of R60.4.2 step 3) and the limit. Without a limit, and for an
+/// own minimum that the order builder refuses anyway, `own` as it is, so the check and the builder answer as without a
+/// limit.
+///
+/// The default minimum of R60.6.8 is not raised to the limit in the order: the effective minimum, which is published,
+/// already meets the plan's rule (the larger of that default and the limit, without its factor 10) and follows the fee,
+/// while a stored default would keep the limit of the moment the order was placed.
+pub(crate) fn maker_min_for_check(
+    base: &MmCoinEnum,
+    rel: &MmCoinEnum,
+    price: &MmNumber,
+    own: Option<MmNumber>,
+    limit: Option<&OrderClaimFeeLimit>,
+) -> Option<MmNumber> {
+    let Some(limit) = limit else {
+        return own;
+    };
+    match validate_and_get_min_vol(
+        base.min_trading_vol(),
+        rel.min_trading_vol(),
+        own.clone(),
+        price.clone(),
+    ) {
+        Ok(own_or_default) => Some(own_or_default.max(limit.least.clone())),
+        Err(_) => own,
     }
 }
 

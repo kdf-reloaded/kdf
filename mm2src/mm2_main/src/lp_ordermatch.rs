@@ -158,7 +158,7 @@ pub use ordermatch_trading::*;
 
 #[path = "lp_ordermatch/claim_fee_minimum.rs"]
 mod claim_fee_minimum;
-pub(crate) use claim_fee_minimum::ClaimFeeMinimum;
+pub(crate) use claim_fee_minimum::{maker_min_for_check, order_claim_fee_limit, ClaimFeeMinimum};
 
 #[path = "lp_ordermatch/failed_read_keep.rs"]
 mod failed_read_keep;

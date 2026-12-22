@@ -1,6 +1,6 @@
 # Plan: a swap is large enough for its claim fee
 
-**Status:** in progress (scheduled for 0.6.0; the setting, the effective minimum and part 2 built in PR #689, part 1 next) — **Last reviewed:** 2026-12-21
+**Status:** in progress (scheduled for 0.6.0; the setting, the effective minimum and part 2 built in PR #689, part 1 in PR #696) — **Last reviewed:** 2026-12-22
 
 **CRD:** ch.60 R60.6.7 and R60.6.8 (Reloaded-original rules), by dated notes only; no cleared sentence is edited.
 Clean side.
@@ -78,12 +78,15 @@ Clean side.
 Decisions 6 to 8 replace the first bullet below and the sentence on an update with a too small `min_volume`; they are
 kept for the record.
 
+*Built in PR #696* (CRD ch.60 R60.6.10, with dated notes under R60.6.7, R60.6.8 and R60.6.9).
+
 - For a coin of decision 1 the safe amount of R60.6.7 item 2 becomes the larger of today's value and the effective
   limit. The refusal, its error type and its threshold field stay; the fee reading is the one the request already
   makes. *(Replaced by decisions 7 and 8: a new order is refused when its whole volume is below the limit on either
   leg.)*
 - The default minimum of R60.6.8 is the larger of today's value and the limit. The factor 10 is not applied on top of
-  the multiple.
+  the multiple. *(As built: the effective minimum of part 2 already is the larger of the default and the limit and is
+  published, so the stored default is not changed; storing the limit would keep the fee of the creation.)*
 - An update without `min_volume` (a new price, for example from the market-making bot) is not refused for this limit:
   it publishes the effective minimum, or hides the order as in part 2. Otherwise each small rise of the fee would
   refuse such updates, and the bot would cancel its order and create a new one. An update with a `min_volume` below
