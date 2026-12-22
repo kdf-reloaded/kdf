@@ -1963,6 +1963,54 @@ plus optional reason that chapter 33 binds.
 > rational-text reader shared by the resume path and the status path
 > (item 7.1, 7.8).
 
+> *Status note (2026-12-22, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-22). What this project builds of §52.10A item 7.*
+>
+> 1. *Built.* Items 7.1 to 7.6 and 7.8, and item 7.7 with the change of
+>    item 3 below, in the native build. The browser storage stays a stub
+>    (D7).
+> 2. *Every version is read.* Besides the reference forms, the reader
+>    takes this project's older forms: a decimal in an amount column;
+>    algorithm code `0`; an empty `p2p_privkey`, read as "no own key";
+>    the event as a one-member object keyed by its name; a transaction as
+>    bare hex; a trade fee as a bare number, read with the coin that pays
+>    the fee (the platform of the leg's coin) and `paid_from_trading_vol`
+>    `false`; the older member names and the two older event names.
+> 3. *The newest version is written.* The writer uses the forms of items
+>    2 to 4 and adds this project's own parts: the reason `InternalError`,
+>    which no reference vocabulary has, and two members of the
+>    `Initialized` events (the headroom and the reservable part of a
+>    fee). The last sentence of item 7.7 does not hold here: a record this
+>    project writes need not stay readable by a reference node, since the
+>    move is one way. At the next append the whole event array is written
+>    in the newest form; the row's other columns stay as they were.
+> 4. *Secret-hash check.* Before a resume the stored secret is hashed with
+>    the stored code read as item 2 gives it. When the result is not the
+>    stored `secret_hash`, the code is read in this project's older
+>    meaning: `0` RIPEMD-160 of SHA-256, `1` SHA-256. When neither matches,
+>    or the code has neither meaning, the resume is refused with the parse
+>    failure of R9 (fifth case). A reference row always matches the first
+>    meaning, so the check never refuses one. The older meaning is
+>    deprecated and is to be removed in a coming version. In T28, "neither
+>    `1` nor `2`" reads accordingly: also not `0` with a matching hash.
+> 5. *Reservation of a resumed reference swap.* The headroom is 0; the
+>    reservable part of a fee is 0 when `paid_from_trading_vol` is true,
+>    and the fee's amount otherwise.
+> 6. *A secret in a reason.* The value of `TakerFundingReclaimedSecret` is
+>    shown in the status answers as stored; it is public on chain after
+>    that refund. No log line prints it.
+> 7. *Status answers.* The `decimal` member of an amount is cut at the
+>    coin's decimals, as for every other amount of these answers;
+>    `rational` and `fraction` are exact. The event stream of a swap
+>    carries the events in the written form of item 3.
+> 8. *Known limits.* An older record of this project whose taker event
+>    `MakerPaymentSpent` lacks `maker_payment` and `taker_payment_spend`
+>    is rewritten without them. This project's writer of a new row, which
+>    runs only when a swap starts here, stores `dex_fee` and
+>    `dex_fee_burn` as `0`, unlike item 2.2.
+>
+> Test row T31.
+
 ## 52.11 Invariants
 
 | Invariant                                                                     | Bound by      |
@@ -2206,6 +2254,19 @@ event and takes no reservation.
 The version-two swap-status answer for the T25 rows returns each amount,
 including the `1/777` fee, with its `decimal`, `rational` and
 `fraction` members.
+
+**T31.** *Older forms, the secret-hash check and the reservation (the
+status note of 2026-12-22 after §52.10A).* A row of this project's older
+form (decimal amounts, code `0`, older event form) reads, and at the next
+append its events are written in the newest form with the transaction
+hashes filled in from its coins, while its columns stay. Code `1` with a
+RIPEMD-160 hash reads as RIPEMD-160 of SHA-256, code `1` with a SHA-256
+hash as SHA-256, code `0` as RIPEMD-160 of SHA-256, code `2` as SHA-256,
+and a hash that matches neither refuses. An older bare-number trade fee
+reads with the platform coin of its leg. A resumed reference swap
+reserves by `paid_from_trading_vol`. The value of
+`TakerFundingReclaimedSecret` reads, shows in the status answer, and is
+printed by no log line.
 
 ## 52.13 Deferred Work
 
@@ -2568,3 +2629,10 @@ divergence rather than resolving it.
   - *Measure:* 0.03, against the standard that any verbatim body,
     transcribed control flow, private name that is not stored, or
     discretionary message text fails.
+- *Clean-side addition of 2026-12-22, a second one:* the status note of
+  that date after §52.10A (what this project builds of item 7, with the
+  maintainer's decisions of 2026-12-22 on the reason `InternalError`, the
+  one-way move, the reading of every version and the secret-hash check)
+  and the test row T31. Reloaded-original; it rests on §52.10A and on
+  this repository's code. No forbidden-class input. No sentence of
+  §52.10A is changed.
