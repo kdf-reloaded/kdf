@@ -15,7 +15,8 @@
 //! - [`judge_created`], [`judge_updated`]: what a created or an updated message of an own order becomes.
 //! - [`hold_missing_order`], [`is_held_back`], [`is_not_announced_by_the_round`]: which orders the announcements skip.
 //! - [`admits_request`]: whether a taker's request can match an own order.
-//! - [`keeps_after_failed_read`]: whether an order whose volume could not be read stays without being cancelled.
+//! - [`is_to_announce`]: whether an order was held back and is left to the step for the missing own orders to be
+//!   announced; such an order is kept when its volume cannot be read (`failed_read_keep`).
 //! - [`held_back_reason`], [`published_min_base_vol`]: what the RPC answers show.
 //! - [`refresh_limits`], [`bring_orders_in_line`]: the step of the check loop.
 //!
@@ -43,7 +44,7 @@ use coins::claim_fee_limit::{node_claim_fee_multiple, ClaimFeeLimit, ClaimFeeLim
 use common::custom_futures::FutureTimerExt;
 use common::log::id_for_log;
 use futures::future::join_all;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 const MINUTE_MS: u64 = 60 * 1000;
 /// The age at which the limit of a coin is read again.
@@ -54,8 +55,6 @@ pub(crate) const ORDER_PACE_MS: u64 = 30 * MINUTE_MS;
 pub(crate) const WAITING_ENDS_MS: u64 = 30 * MINUTE_MS;
 /// How long a limit from a real estimate is kept while the server says that it has none.
 pub(crate) const ESTIMATE_KEPT_MS: u64 = 120 * MINUTE_MS;
-/// Why an order that [`keeps_after_failed_read`] keeps is not announced, as the RPC answers show it.
-const FAILED_READ_REASON: &str = "not announced yet: its volume could not be read; it is tried again";
 /// The decimals of a volume in a text.
 const TEXT_DECIMALS: u8 = 8;
 
@@ -201,9 +200,6 @@ pub(crate) struct ClaimFeeMinimum {
     /// By ticker; `None` for a coin without a limit.
     coins: HashMap<String, Option<CoinLimit>>,
     orders: HashMap<Uuid, OrderRecord>,
-    /// The orders left to the step for the missing own orders whose announcement failed because their volume could not
-    /// be read, and was logged once; an order leaves the set once it is announced, held back again or gone.
-    failed_reads: HashSet<Uuid>,
     /// The lines to log once the lock is released.
     pending_lines: Vec<LogLine>,
     /// The lines logged since the node started, in order.
@@ -386,9 +382,6 @@ impl ClaimFeeMinimum {
 
     /// Records what is shown of the order from now on, `view` being its view.
     fn record(&mut self, uuid: Uuid, facts: &OrderFacts, view: &View, shown: Shown, now: u64) {
-        if shown != Shown::ToAnnounce {
-            self.failed_reads.remove(&uuid);
-        }
         let last = self.orders.get(&uuid);
         let was_hidden = last.is_some_and(|last| last.shown.is_hidden());
         let limit_changed_at = match last {
@@ -653,13 +646,12 @@ pub(crate) fn admits_request(ordermatch_ctx: &OrdermatchContext, order: &MakerOr
 }
 
 /// Why the order is not announced, `None` when it is not held back by this module: from what was recorded for the
-/// order (an order whose volume could not be read since it was to be announced included), or, for one that was not
-/// judged yet, from the limits known now.
+/// order, or, for one that was not judged yet, from the limits known now. An order left to the step for the missing own
+/// orders whose volume could not be read has the reason of `failed_read_keep`.
 pub(crate) fn held_back_reason(ordermatch_ctx: &OrdermatchContext, order: &MakerOrder) -> Option<String> {
     let state = ordermatch_ctx.claim_fee_minimum.lock();
     match state.orders.get(&order.uuid).map(|record| &record.shown) {
         Some(Shown::HeldBack(held)) => held.reason(),
-        Some(Shown::ToAnnounce) if state.failed_reads.contains(&order.uuid) => Some(FAILED_READ_REASON.to_owned()),
         Some(Shown::Published(_) | Shown::ToAnnounce) => None,
         None => state.view(&OrderFacts::from(order)).reason(),
     }
@@ -679,31 +671,20 @@ pub(crate) fn published_min_base_vol(ordermatch_ctx: &OrdermatchContext, order: 
     (published != order.min_base_vol).then_some(published)
 }
 
-/// Forgets an order that left the own orders.
+/// Forgets an order that left the own orders; its keep after a failed read ends too (`failed_read_keep`).
 pub(crate) fn forget_order(ordermatch_ctx: &OrdermatchContext, uuid: &Uuid) {
-    let mut state = ordermatch_ctx.claim_fee_minimum.lock();
-    state.orders.remove(uuid);
-    state.failed_reads.remove(uuid);
+    ordermatch_ctx.claim_fee_minimum.lock().orders.remove(uuid);
+    failed_read_keep::release(ordermatch_ctx, uuid);
 }
 
-/// Whether an order that this module held back, and that the step for the missing own orders was to announce, stays as
-/// it is although its volume could not be read (the fee or the balance): it is not cancelled for that, it stays out of
-/// the order book, and the step tries again on its next pass. The first failure of an order is logged once. `false`
-/// for any other order, which the step treats as without this module.
-pub(crate) fn keeps_after_failed_read(ordermatch_ctx: &OrdermatchContext, uuid: Uuid) -> bool {
-    with_state(ordermatch_ctx, |state, _| {
-        let to_announce = state
-            .orders
-            .get(&uuid)
-            .is_some_and(|record| record.shown == Shown::ToAnnounce);
-        if to_announce && state.failed_reads.insert(uuid) {
-            state.pending_lines.push(LogLine::Warn(format!(
-                "Maker order {} is not announced yet: its volume could not be read; it is tried again",
-                id_for_log(&uuid)
-            )));
-        }
-        to_announce
-    })
+/// Whether this module held the order back and left it to the step for the missing own orders to be announced. Such an
+/// order is kept when the step cannot read its volume, whatever `keep_order_on_failed_read` says (`failed_read_keep`).
+pub(crate) fn is_to_announce(ordermatch_ctx: &OrdermatchContext, uuid: &Uuid) -> bool {
+    let state = ordermatch_ctx.claim_fee_minimum.lock();
+    matches!(
+        state.orders.get(uuid).map(|record| &record.shown),
+        Some(Shown::ToAnnounce)
+    )
 }
 
 /// Takes an own order out of the own order book without a message to peers, and drops a message of the order that still

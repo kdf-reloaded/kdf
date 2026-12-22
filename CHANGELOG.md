@@ -148,6 +148,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+#### Orders
+
+- **A failed balance or fee read no longer cancels a saved maker order after a restart.** When the node announces
+  an own maker order that is missing from the order book, as every saved order is on the first pass after start, a
+  balance or fee read that fails for another cause than a balance too small now keeps the order instead of canceling
+  it. The order stays out of the order book and answers no request; `my_orders` and `order_status` show it with
+  `paused: true` and the reason "not announced yet: its volume could not be read; it is tried again". The next pass
+  reads again and announces it with the same uuid, lowers it, or cancels it for a balance too small. It can be
+  canceled at any time. Set `"keep_order_on_failed_read": false` in `MM2.json` for the earlier cancellation. Detail:
+  PR #695; CRD ch.60 R60.4.6.
+
 #### Swaps
 
 - **A refund of the node's own payment goes out on one host's answer when fewer than two hosts answer.** This

@@ -314,6 +314,28 @@ authored by the KDF Spec Reader 2026-10-27, passed the KDF Dirty Gate on 2026-10
 > Its cancellation step deletes the order's record only after the order's lock
 > is released, as every cancel path does under ch.12 R7a (PR #149).
 
+> **Reloaded divergence (2026-12-22, clean side).** In this repository a failed
+> read no longer cancels the order by default; item 5 as written above stays the
+> baseline and the reference behavior. With the top-level `MM2.json` boolean
+> `keep_order_on_failed_read` at its default `true`, a balance read that fails,
+> or a recomputation that fails for another cause than a balance too small, does
+> not cancel the order. The order stays stored, out of the order book and
+> unannounced; nothing about it is published, a request for it gets no answer,
+> and `my_orders` and `order_status` show it with `paused: true` and the reason
+> "not announced yet: its volume could not be read; it is tried again". One
+> warning is logged per order, with the shortened order id and without error or
+> server text. The order can be canceled, and the cancellation is published. An
+> update of a kept order publishes nothing, and the announcement at the end of a
+> pause skips it. The next maintenance pass reads again and then lowers, cancels
+> or announces the order as item 5 binds; the announcement is the ordinary
+> created message with the same uuid. A balance too small, and an available
+> amount below the minimum volume, still cancel the order. Only a JSON `false`
+> restores item 5 as written; an order that the claim-fee state of R60.6.9 hands
+> to this step is kept with the switch off too (R60.6.9 item 5). With the
+> switch `false`, a node restarted while a coin's fee reading fails cancels every maker
+> order of that coin. Messages between nodes are unchanged. Maintainer's
+> decisions of 2026-12-22. Tests: T60.7 (h).
+
 ## 60.5 Refusal and failure map — what a peer observes
 
 This section answers whether a floor is a wire parameter. It is, in two
@@ -912,6 +934,19 @@ amount plus the supported maximum; one whose supported maximum is below
 its minimum volume is canceled with the insufficient-balance reason and
 not announced.
 
+**T60.7 (h)** *(added 2026-12-22, clean side; the divergence note under
+R60.4.6).* With `keep_order_on_failed_read` at its default: (1) a restored
+order whose fee read fails, and one whose balance read fails, on three passes
+is kept, shown paused with the reason, answers no request and is logged once;
+once the read works it is announced as created with the same uuid and figures;
+(2) a balance too small, and an available amount below the minimum, cancel it
+as before; (3) with the switch `false` it is canceled as before, while an order
+held by the claim-fee state of R60.6.9 is still kept; (4) an update of a kept
+order, a lowering by the balance watch and a raised minimum publish nothing,
+and the later announcement carries the updated figures; (5) a kept order can
+be canceled and the cancellation is published; (6) the end of a pause does not
+announce a kept order.
+
 **T60.8** *R60.6.8.* With `spend_safe_min_volume` at its default and the
 dynamic-fee coin of T60.6 (a) (`S` = 10,920 base units) as base:
 (a) a `setprice` without `min_volume`, with a maximum volume of 1 and a
@@ -1308,3 +1343,7 @@ the bound value satisfies.
   R60.6.8 were written by a context that never read the forbidden corpus, from the maintainer's decisions of
   2026-12-21, the plan `swap-minimum-for-claim-fee` and this repository's own code. They take no forbidden-class input
   and need no Dirty Gate pass. Implemented in PR #689.
+- *Reloaded divergence (2026-12-22), clean side.* The note of 2026-12-22 under R60.4.6 and T60.7 (h) were written by
+  a context that never read the forbidden corpus, from the maintainer's decisions of 2026-12-22, R60.4.6 item 5 as
+  cleared and this repository's own code. They take no forbidden-class input and need no Dirty Gate pass.
+  Implemented in PR #695.

@@ -1,6 +1,7 @@
 use super::claim_fee_minimum::{admits_request, hide_order, hold_missing_order, is_held_back, judge_created,
-                               judge_updated, keeps_after_failed_read, note_coin, note_coins, note_request_readings,
-                               published_min_base_vol, OrderFacts, UpdateVerdict};
+                               judge_updated, note_coin, note_coins, note_request_readings, published_min_base_vol,
+                               OrderFacts, UpdateVerdict};
+use super::failed_read_keep::{self, keeps_after_failed_read};
 use super::*;
 use crate::mm2::lp_swap::chain_places::{check_swap_room, maker_places, release_swap_places, taker_places, SwapLeg};
 use crate::mm2::rpc::legacy_adapter::{legacy_bare, legacy_bare_body, legacy_error, legacy_error_body, legacy_result};
@@ -112,8 +113,8 @@ pub(crate) fn reannounce_missing_own_order(
 
 /// Announces our own order: puts it into the own order book and sends the created message, with the effective minimum
 /// volume (`claim_fee_minimum`). An order that is hidden or waiting under the limits of its coins is taken out of the own
-/// order book instead, and nothing is sent. Call it with the order's lock held, once the order's coins are noted
-/// ([`note_coins`]).
+/// order book instead, and nothing is sent. Either way the order is no longer kept after a failed read
+/// (`failed_read_keep`). Call it with the order's lock held, once the order's coins are noted ([`note_coins`]).
 pub(crate) fn maker_order_created_p2p_notify(
     ctx: MmArc,
     order: &MakerOrder,
@@ -121,6 +122,7 @@ pub(crate) fn maker_order_created_p2p_notify(
     rel_protocol_info: Vec<u8>,
 ) {
     let ordermatch_ctx = OrdermatchContext::from_ctx(&ctx).expect("from_ctx failed");
+    failed_read_keep::release(&ordermatch_ctx, &order.uuid);
     let Some(min_volume) = judge_created(&ordermatch_ctx, order) else {
         hide_order(&ctx, &ordermatch_ctx, order);
         return;
@@ -267,7 +269,8 @@ pub(crate) fn process_my_maker_order_updated(ctx: &MmArc, message: &new_protocol
 /// Announces a change of our own order. The minimum volume of `message` is always replaced by the effective one
 /// (`claim_fee_minimum`); a message without one gets it when peers know another. An order that is hidden or waiting
 /// under the limits of its coins is taken out of the own order book, and nothing is sent; one that was, and no longer is,
-/// is announced by the step for the missing own orders. Call it with the order's lock held and `order` the state the
+/// is announced by the step for the missing own orders. So is an order kept after a failed read (`failed_read_keep`): its
+/// change is not sent, and its announcement carries it. Call it with the order's lock held and `order` the state the
 /// message was made for.
 pub(crate) fn maker_order_updated_p2p_notify(
     ctx: MmArc,
@@ -276,6 +279,7 @@ pub(crate) fn maker_order_updated_p2p_notify(
 ) {
     let ordermatch_ctx = OrdermatchContext::from_ctx(&ctx).expect("from_ctx failed");
     match judge_updated(&ordermatch_ctx, order) {
+        UpdateVerdict::Send { .. } if failed_read_keep::is_kept(&ordermatch_ctx, &order.uuid) => return,
         UpdateVerdict::Send { min, last_min } => {
             if message.new_min_volume().is_some() || min != last_min {
                 message.with_new_min_volume(min.into());
@@ -1339,6 +1343,7 @@ pub(crate) async fn cancel_expired_maker_orders(ctx: &MmArc, ordermatch_ctx: &Or
     let expired = ordermatch_ctx.maker_orders_ctx.lock().drop_expired();
     for (uuid, order_mutex, gate) in expired {
         log::info!("Order '{}' is expired, cancelling", uuid);
+        failed_read_keep::release(ordermatch_ctx, &uuid);
         let expired = {
             let order = order_mutex.lock().await;
             maker_order_cancelled_p2p_notify(ctx.clone(), &order);
@@ -1564,9 +1569,11 @@ pub(crate) async fn reconcile_missing_own_maker_orders(ctx: &MmArc, ordermatch_c
             continue;
         }
         // An order that is hidden or waiting for the claim fee of its coins costs no read: this step runs in every
-        // pass of the order loop.
+        // pass of the order loop. The claim fee explains why it is not announced, so it is no longer kept after a
+        // failed read.
         note_coins(ctx, ordermatch_ctx, [&base, &rel]);
         if hold_missing_order(ordermatch_ctx, uuid, &facts) {
+            failed_read_keep::release(ordermatch_ctx, &uuid);
             continue;
         }
         if !max_vols.contains_key(&base_ticker) {
@@ -1594,17 +1601,20 @@ pub(crate) async fn reconcile_missing_own_maker_orders(ctx: &MmArc, ordermatch_c
         }
         // A pause may have started during the reads, or the order may have changed or its limit moved so that it is
         // hidden now: then the order is left as it is.
-        if own_order_is_paused(ordermatch_ctx, &order_pair(&order), &order.base, &order.rel)
-            || hold_missing_order(ordermatch_ctx, uuid, &OrderFacts::from(&*order))
-        {
+        if own_order_is_paused(ordermatch_ctx, &order_pair(&order), &order.base, &order.rel) {
+            continue;
+        }
+        if hold_missing_order(ordermatch_ctx, uuid, &OrderFacts::from(&*order)) {
+            failed_read_keep::release(ordermatch_ctx, &uuid);
             continue;
         }
         let max_vol = match max_vols.get(&base_ticker) {
             Some(Ok(max_vol)) => max_vol.clone(),
             Some(Err((e, too_small))) => {
-                // An order that the claim fee held back, and that is to be announced now, is not cancelled because its
-                // volume could not be read: it stays unannounced and the next pass tries again (`claim_fee_minimum`).
-                if !too_small && keeps_after_failed_read(ordermatch_ctx, uuid) {
+                // An order whose volume could not be read for another cause than a balance too small is not cancelled
+                // (switch `keep_order_on_failed_read`, or an order the claim fee left to this step): it stays
+                // unannounced and the next pass reads again (`failed_read_keep`).
+                if !too_small && keeps_after_failed_read(ctx, ordermatch_ctx, uuid) {
                     continue;
                 }
                 log::info!("Error {} on balance check to kickstart order {}, cancelling", e, uuid);
@@ -2371,6 +2381,17 @@ pub(crate) async fn process_taker_request(ctx: MmArc, from_pubkey: H256Json, tak
                 _ => return, // attempt to match with deactivated coin
             };
 
+            // An order kept after a failed read is not announced: a peer may still hold a copy of it from before, and
+            // its request gets no answer. Another order of ours may match.
+            if failed_read_keep::is_kept(&ordermatch_ctx, uuid) {
+                log::debug!(
+                    "Request {} does not match maker order {}: the order is not announced yet, its volume could not be \
+                     read",
+                    id_for_log(&taker_request.uuid),
+                    id_for_log(uuid)
+                );
+                continue;
+            }
             // An order that is hidden or waiting for the claim fee of its coins, or whose effective minimum volume is
             // above the amount, does not match: another order of ours may.
             note_coins(&ctx, &ordermatch_ctx, [&base_coin, &rel_coin]);
