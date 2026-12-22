@@ -257,9 +257,13 @@ pub(super) fn taker_completed(event: Option<&TakerSwapEvent>) -> bool {
 /// the status note of 2026-12-22 after R34, item 8).
 ///
 /// The claim filter of a swap of version two is this one place. A claim counts only once an agreed read showed it
-/// confirmed (`confirmed_at`, set by the follow-up): only then did it take the counterparty's payment. A claim is sent
-/// only after the counterparty spent the node's own payment, so a record that holds a claim with a recorded
-/// transaction, whatever its `broadcast`, shows only a confirmed claim, and never a refund. Without such a claim the
+/// confirmed (`confirmed_at`, set by the follow-up): only then did it take the counterparty's payment.
+///
+/// The filter rests on this premise: only the taker's recovery of version two sends a claim, the claim of the maker
+/// payment, and only after the maker spent the taker payment; the maker's recovery of version two sends refunds only
+/// (a test pins it in the source of the maker's recovery). So a record that holds a claim with a recorded
+/// transaction, whatever its `broadcast`, shows only a confirmed claim, and never a refund: every refund of that swap
+/// lost. A change that lets the maker's recovery claim must change this filter too. Without such a claim the
 /// entries are taken as for a legacy swap ([`recovered_later_of`]): the newest confirmed one, else the newest
 /// `accepted` or `found` one; an entry with `sent_on_one_host` only once it has `confirmed_at`.
 pub(super) fn recovered_later_of_v2(attempts: &[RecoveryEntry]) -> Option<RecoveredLater> {

@@ -1186,6 +1186,30 @@ fn taker_source() -> String { squeezed(include_str!("taker_swap_v2.rs")) }
 
 fn maker_source() -> String { squeezed(include_str!("maker_swap_v2.rs")) }
 
+/// CRD ch.52, the status note of 2026-12-22 after R34, item 8: the premise of the claim filter of version two
+/// ([`recovered_later_of_v2`]), that the maker's recovery of version two never ends with a claim. The stub coin has no
+/// operations of version two, so the maker's recovery is not run and its source is checked instead. The only action
+/// the maker's source answers is the refund of the maker payment, it names no claim and notes no failed send itself,
+/// and the trace of the attempt is used only by the refund's failed send, which notes a refund.
+#[test]
+fn t52_25_the_makers_recovery_of_version_two_never_ends_with_a_claim() {
+    let maker = maker_source();
+    assert!(!maker.contains("SpentOtherPayment"), "the maker's source names a claim");
+    assert_eq!(maker.matches("RecoveredSwapAction::").count(), 1);
+    assert_eq!(maker.matches("RecoveredSwap{").count(), 1);
+    assert!(maker.contains(&squeezed(
+        "MakerRefundAttempt::Refunded(refund_tx) => Ok(super::RecoveredSwap {
+            action: super::RecoveredSwapAction::RefundedMyPayment,"
+    )));
+    assert_eq!(maker.matches("send_failed(").count(), 0);
+    assert_eq!(maker.matches("trace").count(), 2);
+    // The parameter is the last one: its trailing comma is squeezed away.
+    assert!(maker.contains("trace:&super::RecoveryStages)"));
+    assert!(maker.contains("failed.note_in(trace,sm.maker_coin.ticker());"));
+    let v2 = squeezed(include_str!("one_host_v2.rs"));
+    assert!(v2.contains("trace.send_failed(RecoveredSwapAction::RefundedMyPayment,ticker,self.kept.clone());"));
+}
+
 /// CRD ch.52, the status note of 2026-12-22 after R34, item 4,
 /// in the source of the step: the branch of the funding refund is decided before the attempt's first read,
 /// and the attempt runs on it.
