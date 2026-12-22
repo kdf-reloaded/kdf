@@ -31,7 +31,8 @@ HTML pages that describe the API of KDF Reloaded itself, one page per method.
 
 These decisions are made. The reference states each of them on its
 introduction page, and each method page follows them. They are recorded in
-the plan [`mmrpc-v2-completion`](mmrpc-v2-completion.md) (Part 2).
+the plan [`mmrpc-v2-completion`](mmrpc-v2-completion.md) (Part 2), except the
+rule for the legacy error body in decision 4, which is new.
 
 1. **Unknown members inside `params` are accepted and ignored.** In a request
    with `mmrpc: "2.0"`, a member inside `params` that the method does not know
@@ -42,8 +43,10 @@ the plan [`mmrpc-v2-completion`](mmrpc-v2-completion.md) (Part 2).
    legacy form.
 3. **The versioned `order_status` answers the legacy object unchanged under
    `result`.**
-4. **Typed errors for all methods.** Every failure of a versioned form has an
-   `error_type`, an `error_data` and an HTTP status.
+4. **Typed errors for all methods.** Every failure of a versioned
+   (`mmrpc: "2.0"`) form has an `error_type`, an `error_data` and an HTTP
+   status. The error body of a legacy form is documented as it is (decided
+   2026-12-22).
 5. **All method groups get versioned forms.** The methods that stay
    legacy-only by decision are named in the plan above; the reference marks
    them as such.
@@ -165,15 +168,12 @@ of the node.
    existing documents?
 7. **Examples.** Are the examples written by hand, or recorded from a node in
    the test lab and then checked by a test?
-8. **Errors of the legacy forms.** Decision 4 is read here as a rule for the
-   versioned forms, with the legacy error body described as it is. Is that
-   the intended reading?
-9. **Order of the groups.** Is the order of section 8 right, with swaps and
+8. **Order of the groups.** Is the order of section 8 right, with swaps and
    orders first?
-10. **The error redesign.** The plan
-    [`rpc-error-redesign`](rpc-error-redesign.md) can change error names
-    later. Does the reference wait for it, or describe the errors as they are
-    and mark the change when it comes?
+9. **The error redesign.** The plan
+   [`rpc-error-redesign`](rpc-error-redesign.md) can change error names
+   later. Does the reference wait for it, or describe the errors as they are
+   and mark the change when it comes?
 
 ## 10. Related plans
 

@@ -1,6 +1,6 @@
-# KDF Reloaded 0.3.0-beta.1 — Comparison to GLEEC KDF 3.0.0-beta
+# KDF Reloaded — Comparison to GLEEC KDF 3.0.0-beta
 
-> The lists below are the public catalogue of differences as of KDF Reloaded 0.3.0-beta.1.
+> The lists below are the public catalogue of differences. They are kept current with the development branch, so they include the changes of a release that is not published yet.
 
 ## Compatibility policy and breaking changes of the RPC API
 
@@ -1819,10 +1819,12 @@ An activation is refused, with a message that names the swaps and says what to d
 are not finished were started with another key, and when a wallet file of the coin cannot be read while a swap
 still has to send its payment or fee. Changing the HD `account` alone is allowed.
 
-## Forward-compatibility commitment
+## Compatibility commitment
 
-KDF Reloaded commits to following GLEEC KDF's evolution:
+From KDF Reloaded 0.6.0 on, compatibility with other implementations of the Komodo DeFi Framework is a commitment in one direction. The first chapter of this document, [Compatibility policy and breaking changes of the RPC API](#compatibility-policy-and-breaking-changes-of-the-rpc-api), states the policy; this section says what follows from it.
 
-- We monitor GLEEC KDF releases and incorporate compatible changes when they are legally and technically feasible.
-- For changes we *cannot* incorporate verbatim (licensing, project-direction, or quality reasons), we still expose a per-setting opt-in so the GLEEC-equivalent behaviour remains reachable, and we list that setting in [`docs/GLEEC_COMPATIBILITY.md`](docs/GLEEC_COMPATIBILITY.md).
-- The only exception is a behaviour that would either violate GPLv2 or directly contradict the project's principle of free, open trading at reasonable cost. In that case the divergent setting defaults to the KDF Reloaded behaviour and the original-compatible value is gated behind an explicit acknowledgement with a runtime warning. See the developer rule in [`docs/COMPAT_SWITCHES.md`](docs/COMPAT_SWITCHES.md).
+- **Moving a node to KDF Reloaded stays as seamless as possible.** A step that such a move needs is named in the upgrade notes of [`CHANGELOG.md`](CHANGELOG.md).
+- **Moving a node away from KDF Reloaded is not guaranteed to work.** The data a node stores (its databases, its saved swap and order records and similar files) is not guaranteed to stay readable by another implementation.
+- **The RPC API stays backward compatible where possible.** Some changes, for example new states of a swap, need code changes in a wallet application.
+- **Breaking changes are documented.** Each release lists them under "Breaking changes and upgrade notes" in [`CHANGELOG.md`](CHANGELOG.md), and the first chapter of this document names the most important ones for the RPC API.
+- **Settings that restore the behavior of GLEEC KDF are listed.** Where such a setting exists, [`docs/GLEEC_COMPATIBILITY.md`](docs/GLEEC_COMPATIBILITY.md) names it. Not every difference has one: those without are listed under [Behavioural divergences without a compatibility switch](#behavioural-divergences-without-a-compatibility-switch). The rule for contributors is in [`docs/COMPAT_SWITCHES.md`](docs/COMPAT_SWITCHES.md).
