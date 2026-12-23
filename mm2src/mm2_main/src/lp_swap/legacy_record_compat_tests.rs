@@ -1348,10 +1348,30 @@ fn t51_90_a_column_price_reads_as_a_non_negative_decimal() {
         );
         assert!(is_column_price(own), "the node's own price string passes");
     }
-    for text in ["0", "1.25", "0.000001", "1e-5", "2.5E3"] {
+    for text in ["0", "1.25", "0.000001", "1e-5", "2.5E3", "1e9999", "1E-9999", "1e+5"] {
         assert!(is_column_price(text), "a non-negative decimal passes");
     }
-    for text in ["-1", "-0.5", "abc", "", " 1", "1 ", "+1", "NaN", "inf", "1_0", "-1e5"] {
+    let failing = [
+        "-1",
+        "-0.5",
+        "abc",
+        "",
+        " 1",
+        "1 ",
+        "+1",
+        "NaN",
+        "inf",
+        "1_0",
+        "-1e5",
+        "1.5e-9223372036854775807",
+        "1e-9223372036854775808",
+        "1e99999",
+        "1e",
+        "1e+",
+        "1e5e5",
+        "1e-5.0",
+    ];
+    for text in failing {
         assert!(
             !is_column_price(text),
             "a text that is not a non-negative decimal fails"

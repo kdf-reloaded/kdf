@@ -122,17 +122,28 @@ fn snapshot_prices(snapshot: Option<&FiatPriceSnapshot>) -> Option<(String, Stri
 /// Whether a carried price `text` may fill a price column of the statistics index (CRD ch.51 R50D item 4; the status
 /// note of 2026-12-22 after §51.10A, item 5): it reads as a non-negative decimal number, that is, it parses as the
 /// decimal type of the node's own prices and is not negative, with no surrounding whitespace and no sign. It starts
-/// with a digit and holds only digits, a decimal point and an exponent (`e` or `E`, with an optional sign), so a text
-/// that parses is never negative: the leading digit leaves no room for a minus sign of the number. The node's
-/// own price strings are plain digits with an optional fractional part and never use an exponent; an exponent form
-/// passes because the decimal type reads it.
+/// with a digit and holds only digits and a decimal point, then at most one exponent part: `e` or `E`, an optional
+/// `+` or `-`, and one to four digits; an exponent of more than four digits or of any other form fails. A text that
+/// parses is never negative: the leading digit leaves no room for a minus sign of the number. The node's own price
+/// strings are plain digits with an optional fractional part and never use an exponent; an exponent form within the
+/// bound passes because the decimal type reads it.
 #[cfg(not(target_arch = "wasm32"))]
 fn is_column_price(text: &str) -> bool {
-    let starts_with_digit = text.bytes().next().is_some_and(|first| first.is_ascii_digit());
-    let plain_chars = text
-        .bytes()
-        .all(|byte| byte.is_ascii_digit() || matches!(byte, b'.' | b'e' | b'E' | b'+' | b'-'));
-    starts_with_digit && plain_chars && text.parse::<BigDecimal>().is_ok()
+    let (mantissa, exponent) = match text.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, Some(exponent)),
+        None => (text, None),
+    };
+    let starts_with_digit = mantissa.bytes().next().is_some_and(|first| first.is_ascii_digit());
+    let plain_mantissa = mantissa.bytes().all(|byte| byte.is_ascii_digit() || byte == b'.');
+    starts_with_digit && plain_mantissa && exponent.is_none_or(is_short_exponent) && text.parse::<BigDecimal>().is_ok()
+}
+
+/// Whether `exponent`, the text after the exponent marker of a carried price, is an optional `+` or `-` followed by
+/// one to four digits and nothing else.
+#[cfg(not(target_arch = "wasm32"))]
+fn is_short_exponent(exponent: &str) -> bool {
+    let digits = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
+    (1..=4).contains(&digits.len()) && digits.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 /// The price columns that a received record fills when the node's own fetch yields no rate: the prices the report
