@@ -793,6 +793,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+#### Orders
+
+- **A fully reserved maker order is no longer canceled while its match runs.** When a coin's pause ended, a maker
+  order whose whole volume one match reserved was announced with no volume left, the order book dropped it, and the
+  node could then cancel it for an insufficient balance before the taker connected. Now the end of a pause announces
+  no order whose available volume is below its own minimum, and the step that announces missing own orders leaves an
+  order alone while it has a match that is not connected yet. Once the match connects or times out, the order is
+  judged as before: announced again with the same uuid, or canceled when its swap has taken all of it. No message
+  format changes, and there is no switch for it. Detail: PR #702; CRD ch.60 R60.4.6, ch.51 §51.6G.
+
 #### UTXO coins and Electrum
 
 - **FLUX claims and refunds work again, over Electrum and with a FLUX node.** Since block 2020000 the Flux chain's block
@@ -1363,6 +1373,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   2026-12-21 on low own minimums, taker orders and the check of today; the count of network-fee entries corrected.
 - [`swap-minimum-for-claim-fee`](docs/plans/swap-minimum-for-claim-fee.md) — part 1, the refusal of new orders below
   the limit, built in PR #696; a note that the default minimum of R60.6.8 is not raised in storage.
+- [`swap-minimum-for-claim-fee`](docs/plans/swap-minimum-for-claim-fee.md) — done: both parts are built, in
+  PRs #689 and #696.
 - [`api-reference-html`](docs/plans/api-reference-html.md) — new, planning: HTML pages with the API reference of
   KDF Reloaded, one page per method; the open questions come first.
 
