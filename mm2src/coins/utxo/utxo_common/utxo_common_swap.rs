@@ -1839,7 +1839,10 @@ where
 ///   fail on).
 ///
 /// Errors on any other width: R65's wire contract admits only these two.
-fn htlc_hash160_comparator(secret_hash: &[u8]) -> Result<H160, String> {
+///
+/// The version-two script builders of `swap_proto_v2_scripts` derive their
+/// embedded value with this same rule (CRD ch.15, the status note after R6).
+pub(crate) fn htlc_hash160_comparator(secret_hash: &[u8]) -> Result<H160, String> {
     match secret_hash.len() {
         20 => Ok(H160::from(secret_hash)),
         32 => Ok(ripemd160(secret_hash)),
@@ -2685,8 +2688,11 @@ where
 }
 
 /// §15.5.15 — Recover the 32-byte protocol secret from a spend transaction
-/// by walking its input[0] script_sig instructions and matching the push
-/// whose `dhash160` equals `secret_hash`.
+/// by walking its input[0] script_sig instructions and matching the 32-byte
+/// push that is the secret of `secret_hash` (CRD ch.15, the status note after
+/// R6): `dhash160(push)` equals a 20-byte hash, or `sha256(push)` equals a
+/// 32-byte hash. A hash of any other width matches no push, so the result is
+/// the "not found" error.
 pub fn extract_secret_v2(secret_hash: &[u8], spend_tx: &UtxoTx) -> Result<[u8; 32], String> {
     let input = spend_tx
         .inputs
@@ -2701,7 +2707,7 @@ pub fn extract_secret_v2(secret_hash: &[u8], spend_tx: &UtxoTx) -> Result<[u8; 3
             Some(d) if d.len() == 32 => d,
             _ => continue,
         };
-        if dhash160(push).as_slice() == secret_hash {
+        if crypto::secret_hash_algo::secret_matches_hash(push, secret_hash) == Ok(true) {
             let mut out = [0u8; 32];
             out.copy_from_slice(push);
             return Ok(out);
