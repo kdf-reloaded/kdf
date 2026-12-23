@@ -787,6 +787,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   was saved again; and the two fiat price members `maker_coin_usd_price` and `taker_coin_usd_price`, which were
   dropped too. `my_swap_status` and `my_recent_swaps` show them as stored. Detail: PR #704; CRD ch.51 §51.10A item 3.
 
+#### Orders
+
+- **A fully reserved maker order is no longer canceled while its match runs.** When a coin's pause ended, a maker
+  order whose whole volume one match reserved was announced with no volume left, the order book dropped it, and the
+  node could then cancel it for an insufficient balance before the taker connected. Now the end of a pause announces
+  no order whose available volume is below its own minimum, and the step that announces missing own orders leaves an
+  order alone while it has a match that is not connected yet. Once the match connects or times out, the order is
+  judged as before: announced again with the same uuid, or canceled when its swap has taken all of it. No message
+  format changes, and there is no switch for it. Detail: PR #702; CRD ch.60 R60.4.6, ch.51 §51.6G.
+
 #### UTXO coins and Electrum
 
 - **FLUX claims and refunds work again, over Electrum and with a FLUX node.** Since block 2020000 the Flux chain's block
@@ -915,6 +925,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   decides nothing. A finished swap with the empty refund shows it in `my_swap_status` and the other status
   answers. `recover_funds_of_swap` answers for it as for any refunded swap. This applies to ETH and ERC20 tokens.
   Detail: PR #670; CRD ch.51, status note of 2026-12-19 after R118.
+
+#### Swaps
+
+- **A running version-two swap now keeps the fee to send its own payment, also when the fee is paid in the
+  trading coin.** From its start until its own payment is sent, a version-two swap holds back its volume and the
+  fee to send its payment, so that other swaps and orders cannot spend them. When the fee was paid in the trading
+  coin itself, as for UTXO coins and a native EVM coin, only the volume was held back: the fee entry was taken for
+  a second copy of the volume entry and dropped. Two such swaps, or a swap and a new order, could then together
+  need more of the coin than the wallet had, and the later payment could fail for lack of funds. The fee is now
+  held back as its own entry in the same coin and released with the volume when the payment is sent. A fee paid in
+  another coin, such as the gas of an ERC20 token, was held back already and is not changed. Legacy swaps are not
+  affected. Detail: PR #701; CRD ch.52, status note of 2026-12-22 after R58, test row T32.
+- **A running version-two taker swap now also holds back its dex fee, and checks for it at its start.** The taker
+  held back its volume and the premium, but not the dex fee it pays from the same coin, and the balance check at
+  the start of the swap left the dex fee out too. A swap could then start without the funds for its dex fee, and
+  two swaps or a swap and a new order could together need more of the coin than the wallet had. The dex fee is
+  now part of the amount held back and of the amount the balance check requires. A pair without a dex fee is not
+  changed. Detail: PR #701; CRD ch.52, status note of 2026-12-22 after R58, items 5 and 6,
+  test row T33.
 
 ### Fixed
 
@@ -1336,6 +1365,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   2026-12-21 on low own minimums, taker orders and the check of today; the count of network-fee entries corrected.
 - [`swap-minimum-for-claim-fee`](docs/plans/swap-minimum-for-claim-fee.md) — part 1, the refusal of new orders below
   the limit, built in PR #696; a note that the default minimum of R60.6.8 is not raised in storage.
+- [`swap-minimum-for-claim-fee`](docs/plans/swap-minimum-for-claim-fee.md) — done: both parts are built, in
+  PRs #689 and #696.
 - [`api-reference-html`](docs/plans/api-reference-html.md) — new, planning: HTML pages with the API reference of
   KDF Reloaded, one page per method; the open questions come first.
 

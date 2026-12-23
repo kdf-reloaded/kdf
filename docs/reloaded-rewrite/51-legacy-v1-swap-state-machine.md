@@ -3398,6 +3398,20 @@ it, also during a long pause; a watcher still waiting after 6 hours keeps a
 second one from starting; the end of an old watcher does not remove a newer
 one's entry.
 
+> **Status note (2026-12-22, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-22).** When a coin is ready again (item 2 of the status
+> note of 2026-11-26), a maker order of it is not announced again while its
+> available amount is below its own minimum volume, for example while one
+> match reserves all of it. An order in the order book keeps the copy it last
+> announced; one that is not there is announced by the step for missing own
+> orders (chapter 60 R60.4.6, second divergence note of 2026-12-22) once its
+> match has connected or timed out, or canceled there when what is left is
+> below its minimum. Before this, such an order was announced
+> with no volume left, and the order book dropped it. No sentence above is
+> changed. Tests: chapter 60 T60.7 (i), and the end of a pause that publishes
+> nothing for a fully reserved order and announces an order left with exactly
+> its minimum.
+
 ## 51.6H Bound Recovery Record and Recovery Status
 
 > **Scope and provenance (2026-12-06).** Reloaded-original, clean side;
@@ -10384,12 +10398,17 @@ reference rows alike.
   test row T88. Reloaded-original; they record the maintainer's decision of
   2026-12-21 and rest on this repository's code. They take no reference
   input and no forbidden-class input and change no sentence of the chapter.
+- *Clean-side addition of 2026-12-22 (announcement at the end of a pause):*
+  the status note of that date at the end of §51.6G. Reloaded-original; it
+  records the maintainer's decisions of 2026-12-22 and rests on this
+  repository's code. It takes no reference input and no forbidden-class input
+  and changes no sentence of the chapter. Implemented in PR #702.
 - *Clean-side addition of 2026-12-22 (legacy swap records):* the status
   note of that date after §51.10A (what this project builds of its item 3
   and of §51.7A). Reloaded-original; it records the maintainer's decisions
   of 2026-12-22 and 2026-12-23 and rests on §51.10A, §51.7A and this
-  repository's code. It
-  takes no forbidden-class input and changes no sentence of the chapter.
+  repository's code. It takes no forbidden-class input and changes no
+  sentence of the chapter.
 - *KDF Spec Reader addition of 2026-12-22 (passed the KDF Dirty Gate on
   2026-12-22, measure 0.03; no leak findings):* §51.10A and the test row T89, on
   the maintainer's decision of 2026-12-22 that this project must load and
