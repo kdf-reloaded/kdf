@@ -352,7 +352,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Each variant is listed by `my_swap_recovery_status`; the swap's events are unchanged. TRON and the other coin
     families keep their behavior.
 
-  Detail: PR #683 and PR #706 (the cap); CRD ch.51, third status note of 2026-12-20 and status note of 2026-12-23 at
+  Detail: PR #683 and PR #707 (the cap); CRD ch.51, third status note of 2026-12-20 and status note of 2026-12-23 at
   the end of §51.6M.
 - **A legacy swap raises the fee of its pending claim on UTXO coins that are marked for it.** A new optional coin
   setting `claim_replaceable` (off by default; no coin is enabled) makes every claim of a legacy swap on a UTXO coin
@@ -1361,7 +1361,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — part 4 built: the
   fee of a pending claim is raised on UTXO coins with the setting `claim_replaceable`, in PR #688.
 - [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — part 3: at the cap
-  one EVM replacement at exactly the cap, and the raises go on, in PR #706.
+  one EVM replacement at exactly the cap, and the raises go on, in PR #707.
 - [`swap-minimum-for-claim-fee`](docs/plans/swap-minimum-for-claim-fee.md) — new, planning: the smallest swap on a UTXO
   coin whose fee is read from the network is 40 times its current claim fee, by a new setting, and orders that stay
   open follow it.

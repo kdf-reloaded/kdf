@@ -10458,7 +10458,7 @@ reference rows alike.
   date to test row T86. Reloaded-original; they record the maintainer's
   decision of 2026-12-23 and rest on this repository's code. They take no
   reference input and no forbidden-class input and change no sentence of
-  the chapter. Implemented in PR #706.
+  the chapter. Implemented in PR #707.
 - *KDF Spec Reader addition of 2026-12-22 (passed the KDF Dirty Gate on
   2026-12-22, measure 0.03; no leak findings):* §51.10A and the test row T89, on
   the maintainer's decision of 2026-12-22 that this project must load and
