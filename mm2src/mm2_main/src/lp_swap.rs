@@ -75,7 +75,6 @@ use kdf_crypto::sha256;
 use mm2_core::mm_ctx::{from_ctx, MmArc};
 use mm2_err_handle::prelude::*;
 use mm2_p2p::{decode_signed, encode_and_sign, pub_sub_topic, TopicPrefix};
-use parking_lot::Mutex as PaMutex;
 use primitives::hash::{H160, H264};
 use rpc::v1::types::{Bytes as BytesJson, H256 as H256Json};
 use secp256k1::ecdsa::Signature;
@@ -205,9 +204,6 @@ pub const LEGACY_SWAP_TYPE: u8 = 0;
 pub const MAKER_SWAP_V2_TYPE: u8 = 1;
 /// Swap type discriminant for taker V2 swaps in the DB.
 pub const TAKER_SWAP_V2_TYPE: u8 = 2;
-
-/// Simple map for watcher deduplication. Key: taker_fee_hash, Value: expiry timestamp (seconds).
-pub type WatcherEntryMap = HashMap<Vec<u8>, u64>;
 
 cfg_wasm32! {
     use mm2_db::indexed_db::{ConstructibleDb, DbLocked};
@@ -415,9 +411,9 @@ struct SwapsContext {
     /// The coins through which each swap reserved places in the chains of unconfirmed transactions
     /// (`chain_places`), so that the swap's end releases them all.
     chain_place_holders: Mutex<HashMap<Uuid, Vec<MmCoinEnum>>>,
-    /// Deduplication map for taker swap watchers. Key = taker_fee_hash, value = expiry timestamp.
-    /// Prevents multiple watchers from running for the same swap simultaneously.
-    pub taker_swap_watchers: PaMutex<WatcherEntryMap>,
+    /// The node's watcher jobs: their entries, which keep a second job of the same swap from starting while one runs,
+    /// and the limits of the fee checks and the jobs (CRD ch.09 §9.10B B6).
+    pub(crate) watcher_jobs: Arc<swap_watcher::WatcherJobs>,
     /// The swaps whose recovery record got a refund sent on one host's answer since the follow-up of such refunds
     /// last looked (`one_host_followup`).
     one_host_refunds: Mutex<HashSet<Uuid>>,
@@ -455,7 +451,7 @@ impl SwapsContext {
                 active_swaps_v2: Mutex::new(Vec::new()),
                 locked_amounts_v2: Mutex::new(HashMap::new()),
                 chain_place_holders: Mutex::new(HashMap::new()),
-                taker_swap_watchers: PaMutex::new(HashMap::new()),
+                watcher_jobs: Arc::default(),
                 one_host_refunds: Mutex::new(HashSet::new()),
                 #[cfg(target_arch = "wasm32")]
                 swap_db: ConstructibleDb::new(ctx),
