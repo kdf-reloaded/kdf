@@ -336,6 +336,17 @@ authored by the KDF Spec Reader 2026-10-27, passed the KDF Dirty Gate on 2026-10
 > order of that coin. Messages between nodes are unchanged. Maintainer's
 > decisions of 2026-12-22. Tests: T60.7 (h).
 
+> **Reloaded divergence (2026-12-22, clean side; a second note).** An own maker order with a match that is not
+> connected yet, so that the match can still time out and give its amount back, is left alone by item 5 on that pass:
+> it is not lowered, not canceled and not announced, whatever the balance read gave. The order's lock decides it in
+> the step that applies the reads, and the cancellation is checked again just before it is made. The first pass after
+> the match connects or times out judges the order as item 5 binds; a fully reserved order whose swap has started is
+> then canceled as before. Before this, an order taken out of the order book while fully reserved was canceled with
+> the insufficient-balance reason while its match ran, and the taker's connect could then find no order. The order of the
+> calls in the maintenance pass drops a timed-out match before this step, so a restored order with an old unconnected
+> match is announced on the first pass. There is no switch: no message format changes, and no case was found
+> in which the cancellation during a match is wanted. Maintainer's decisions of 2026-12-22. Tests: T60.7 (i).
+
 ## 60.5 Refusal and failure map — what a peer observes
 
 This section answers whether a floor is a wire parameter. It is, in two
@@ -947,6 +958,17 @@ and the later announcement carries the updated figures; (5) a kept order can
 be canceled and the cancellation is published; (6) the end of a pause does not
 announce a kept order.
 
+**T60.7 (i)** *(added 2026-12-22, clean side; the second divergence note under
+R60.4.6).* (1) A fully reserved order missing from the order book while its
+unconnected match runs is neither lowered, canceled nor announced on four
+passes, with a working read, a balance below its minimum, a too-small balance
+reported by the fee read and a failed read, and is not kept as after a failed
+read; (2) once the match times out, the next pass announces it with its full
+volume and the same uuid; (3) once the match connects and the swap starts, the
+next pass cancels it; (4) a match that arrives while the balance is read, or
+between the decision and the cancellation, keeps the order; (5) a restored order
+with an old unconnected match is announced on the first pass.
+
 **T60.8** *R60.6.8.* With `spend_safe_min_volume` at its default and the
 dynamic-fee coin of T60.6 (a) (`S` = 10,920 base units) as base:
 (a) a `setprice` without `min_volume`, with a maximum volume of 1 and a
@@ -1347,3 +1369,7 @@ the bound value satisfies.
   a context that never read the forbidden corpus, from the maintainer's decisions of 2026-12-22, R60.4.6 item 5 as
   cleared and this repository's own code. They take no forbidden-class input and need no Dirty Gate pass.
   Implemented in PR #695.
+- *Reloaded divergence (2026-12-22, second), clean side.* The second note of 2026-12-22 under R60.4.6 and T60.7 (i)
+  were written by a context that never read the forbidden corpus, from the maintainer's decisions of 2026-12-22,
+  R60.4.6 item 5 as cleared and this repository's own code. They take no forbidden-class input and need no Dirty Gate
+  pass. Implemented in PR #702.

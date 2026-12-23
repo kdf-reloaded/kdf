@@ -109,6 +109,48 @@ impl Lab {
     /// One pass of the step for the missing own orders.
     fn pass(&self) { block_on(reconcile_missing_own_maker_orders(&self.node.ctx, &self.octx())); }
 
+    /// The two steps of a pass of the order loop that this file is about, in the loop's order: the matches that timed
+    /// out are dropped, then the step for the missing own orders runs.
+    fn order_loop_pass(&self) {
+        block_on(handle_timed_out_maker_matches(self.node.ctx.clone(), &self.octx()));
+        self.pass();
+    }
+
+    /// Makes every match of the order older than [`ORDER_MATCH_TIMEOUT`].
+    fn age_matches(&self) {
+        let order = self.octx().maker_orders_ctx.lock().get_order(&self.uuid()).unwrap();
+        let mut order = block_on(order.lock());
+        for order_match in order.matches.values_mut() {
+            order_match.last_updated = now_ms() - (ORDER_MATCH_TIMEOUT + 1) * 1000;
+        }
+    }
+
+    /// Removes the order from the own order book, as the order book can lose it.
+    fn remove_from_book(&self) {
+        let octx = self.octx();
+        let mut orderbook = octx.orderbook.lock();
+        let (_, op) = orderbook.index_remove(self.uuid()).unwrap();
+        orderbook.queue_trie_ops(&octx.trie_ops_tx, vec![op]);
+    }
+
+    /// The maximum volume of the order's entry in the own order book.
+    fn book_volume(&self) -> MmNumber {
+        let volume = self.octx().orderbook.lock().order_set[&self.uuid()].max_volume.clone();
+        MmNumber::from(volume)
+    }
+
+    /// A pause of the pair BASE:REL, by the coin REL, and its end: two rounds of the check loop.
+    fn pause_and_resume(&self) {
+        let (ctx, octx) = (self.node.ctx.clone(), self.octx());
+        let not_ready = mock_rel_readiness();
+        block_on(refresh_maker_pauses(&ctx, &octx));
+        assert!(pair_is_paused(&octx, "BASE:REL"));
+        *not_ready.lock().unwrap() = false;
+        block_on(refresh_maker_pauses(&ctx, &octx));
+        assert!(!pair_is_paused(&octx, "BASE:REL"));
+        octx.wait_trie_ops_flushed();
+    }
+
     fn listed(&self) -> bool { self.octx().maker_orders_ctx.lock().contains_key(&self.uuid()) }
 
     fn stored(&self) -> bool {
@@ -294,12 +336,12 @@ fn with_the_switch_off_a_failed_read_cancels() {
     }
 }
 
-/// Test 5: an order fully reserved by a match, which the end of a pause announces with a maximum volume of 0, is
-/// refused by the own order book and reaches the step for the missing own orders: a failed read keeps it, as in test 1.
+/// Test 5: the end of a pause does not announce an order fully reserved by a match, and the step for the missing own
+/// orders leaves the order alone while the match has not connected, so a failed read does not keep it then. Once the
+/// match has timed out, the order, which the order book has lost meanwhile, is kept after a failed read, as in test 1.
 #[test]
-fn an_order_the_book_refused_with_no_volume_left_is_kept_too() {
+fn a_fully_reserved_order_is_kept_after_a_failed_read_once_its_match_timed_out() {
     let mut lab = Lab::restarted(json!({}));
-    let (ctx, octx) = (lab.node.ctx.clone(), lab.octx());
     lab.pass();
     assert_eq!(life_of(&lab.node.published(), &lab.uuid()), vec!["created"]);
     lab.request();
@@ -310,22 +352,27 @@ fn an_order_the_book_refused_with_no_volume_left_is_kept_too() {
     );
     assert_eq!(lab.state().available_amount(), MmNumber::from(0));
 
-    // A pause of the pair, and its end, which announces the order again with what it has left.
-    let not_ready = mock_rel_readiness();
-    block_on(refresh_maker_pauses(&ctx, &octx));
-    assert!(pair_is_paused(&octx, "BASE:REL"));
-    *not_ready.lock().unwrap() = false;
-    block_on(refresh_maker_pauses(&ctx, &octx));
-    octx.wait_trie_ops_flushed();
-    let created = created_of(&lab.node.published());
-    assert_eq!(MmNumber::from(created.max_volume), MmNumber::from(0));
-    assert!(!lab.in_book(), "the book refuses an order without volume");
+    lab.pause_and_resume();
+    assert!(
+        lab.node.published().is_empty(),
+        "the end of the pause announces nothing"
+    );
+    assert!(lab.in_book());
 
+    lab.remove_from_book();
     lab.fail(Failing::Fee);
     for _ in 0..3 {
         lab.pass();
     }
-    lab.assert_kept("refused by the book");
+    assert!(lab.listed() && lab.stored() && !lab.in_book());
+    assert!(!failed_read_keep::is_kept(&lab.octx(), &lab.uuid()));
+    assert!(lab.lines().is_empty());
+    assert!(lab.node.published().is_empty());
+
+    lab.age_matches();
+    lab.order_loop_pass();
+    assert!(lab.state().matches.is_empty(), "the match timed out");
+    lab.assert_kept("after the match timed out");
     assert_eq!(lab.lines().len(), 1);
 }
 
@@ -421,3 +468,7 @@ fn the_end_of_a_pause_leaves_a_kept_order_to_the_step() {
     assert!(life_of(&published, &lab.uuid()).is_empty());
     lab.assert_kept("after the pause");
 }
+
+/// The step for the missing own orders and the end of a pause, for an order with a match that has not connected.
+#[path = "ongoing_match_tests.rs"]
+mod ongoing_match_tests;
