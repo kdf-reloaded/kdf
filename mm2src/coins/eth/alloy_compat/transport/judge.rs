@@ -25,6 +25,10 @@ pub(super) struct Judged {
     /// The node definitely refused the request (item (c)): a JSON-RPC error that is no failure of the node, or a 4xx
     /// status other than 408 and 429 that names no time to wait.
     pub(super) refusal: bool,
+    /// The status of an answer that failed by its status alone: outside 2xx, with no JSON-RPC error in its body that is
+    /// handed on (CRD ch.35, status note of 2026-12-23 after T35.62, item 2). `None` for every other answer and for no
+    /// answer.
+    pub(super) bare_failure_status: Option<http::StatusCode>,
 }
 
 impl Judged {
@@ -34,6 +38,7 @@ impl Judged {
             outcome: Err(NodeFailure::Transport(text)),
             verdict: Verdict::Failure(HealthFailure::new(FailureReason::Unreachable)),
             refusal: false,
+            bare_failure_status: None,
         }
     }
 
@@ -43,6 +48,7 @@ impl Judged {
             outcome: Err(NodeFailure::Cutoff),
             verdict: Verdict::Failure(HealthFailure::new(FailureReason::Timeout)),
             refusal: false,
+            bare_failure_status: None,
         }
     }
 }
@@ -71,6 +77,7 @@ pub(super) fn judge(answer: &NodeAnswer, is_batch: bool, to: AnswerTo) -> Judged
             outcome,
             verdict,
             refusal,
+            bare_failure_status: None,
         };
     }
     let (code, retry_after) = (status.as_u16(), retry_after.as_deref());
@@ -85,12 +92,14 @@ pub(super) fn judge(answer: &NodeAnswer, is_batch: bool, to: AnswerTo) -> Judged
                     http_status: Some(*status),
                 }),
                 verdict,
+                bare_failure_status: None,
             }
         },
         None => Judged {
             outcome: Err(NodeFailure::Transport(format!("HTTP {status}"))),
             verdict,
             refusal: status.is_client_error() && !matches!(code, 408 | 429) && retry_after.is_none(),
+            bare_failure_status: Some(*status),
         },
     }
 }
