@@ -20,7 +20,7 @@
 | Step 0: this plan, CRD notes, the lab rows, watcher seed nodes | a v1 maker job |
 | Step 1: v1 taker watchers for UTXO-standard, BCH, QTUM | other families: ARRR, Siacoin, EVM, QRC20, SLP, TRON |
 | Step 2: watcher jobs kept in the database and run again after a restart | v2 watchers; a watcher announcement; choosing or paying a watcher (protocol v3) |
-| | extra trailing fields in the taker's message (item 20 allows them; each needs a lab check against a reference watcher first) |
+| | extra trailing fields in the taker's message beyond the maker's taker-coin key of PR 3 (item 20 allows them; each needs a lab check against a reference watcher first) |
 
 In v1 every watcher that receives a taker's message acts on its own. Nobody chooses a watcher and nobody
 acknowledges. A taker cannot know whether anyone watches its swap.
@@ -204,6 +204,9 @@ In `taker_swap.rs`, with the hook below in the coin's save step:
 - The templates are asked of the right coins: the claim of the maker coin, the refund of the taker coin.
 - The payload carries 32-byte identifiers in the fee and both payment fields (R6a, R6b), and the maker's maker-coin
   HTLC key. A no-fee swap carries an empty fee field (R10a).
+- The payload appends a 17th position, the maker's taker-coin HTLC key (ch.09 §9.10B, the second status note of
+  2026-12-23). A Reloaded watcher uses it for the taker-coin HTLC; without it, the maker-coin key serves both coins
+  (item 6.3).
 - The envelope is signed with the taker's taker-coin HTLC key (item 6.1).
 - `WatcherMessageSent` is recorded in the payment step, right after `TakerPaymentSent`. Its data holds both
   templates as arrays of byte values (item 7.1). The event is recorded only when `use_watchers` is on, both coins
@@ -213,18 +216,25 @@ In `taker_swap.rs`, with the hook below in the coin's save step:
 - D2 (c)'s copy before the broadcast needs the signed payment, which exists only inside the coin's save step
   (`payment_retry.rs` and the UTXO send that saves before it broadcasts). PR 3 adds a hook from that step back to
   the taker, called for each saved version of the payment, so that the templates are built and the copy is
-  published before each broadcast. So PR 3 also touches `coins/utxo` and `payment_retry.rs`, not only
-  `taker_swap.rs`.
-- When the maker's two HTLC keys differ, the taker logs one INFO line per swap that no watcher can accept this swap
-  (see Risks). It is not a warning: the taker cannot do anything about it.
+  published before each broadcast. So PR 3 also touches `payment_retry.rs`, not only `taker_swap.rs`. `coins` needs
+  no change: on each UTXO family the save already runs before the broadcast. A failed build is tried again at the
+  next copy (once before and once after each version's broadcast) and warns once per run. A swap whose builds all
+  fail records no data and has no watchers.
+- When the maker's two HTLC keys differ, the taker logs one INFO line per run that only watchers that read the 17th
+  position can accept this swap (see Risks). It is not a warning: the taker cannot do anything about it.
 - The taker records a watcher's action per D9. At start-up, when the record holds `WatcherMessageSent` and both
   coins opt in, it looks by the resume stage as item 7.2 says:
   - at the spend wait, a claim of its payment gives `TakerPaymentSpent` with the secret. Then a claim of the maker
     payment paying the taker gives `MakerPaymentSpentByWatcher`, and the swap resumes at the claim confirmation. An
     unclaimed maker payment resumes at the claim. A refund of its payment paying the taker gives
     `TakerPaymentRefundedByWatcher`, and the swap finishes;
-  - at the claim stage, the same look at the maker payment;
-  - at the refund stages, a refund paying the taker gives `TakerPaymentRefundedByWatcher`.
+  - at the claim stage, the same look at the maker payment. The claim stage after a failed send of the taker's own
+    claim gets no look: a swap never resumes there at start-up, only the refund stages hand over to it;
+  - at the refund stages, a refund paying the taker gives `TakerPaymentRefundedByWatcher`. A claim of its payment
+    found there whose id equals the recorded `TakerPaymentSpent` is no fail case.
+
+  As in item 7.2, a transaction that pays the taker counts whoever broadcast it. So the taker's own claim or refund
+  from an earlier run whose event was not saved is recorded as a watcher's; only the label differs.
 
   Where item 7.2 fails the load, the swap logs a warning and resumes as recorded (D9 (b)). While the swap runs, the
   claim stays recorded as dev records it today, and a refund of its payment that pays the taker and that the taker
@@ -293,6 +303,8 @@ refused; the deletion after 7 days; the database migration on an existing databa
 - The secret is checked against the hash; the refund needs a determined "not spent"; an unreadable secret is read
   again for 30 days (all already on dev).
 - Publication interval D1, and the immediate publication when a swap resumes (D2).
+- The maker's taker-coin key as a 17th position of the payload, used by Reloaded watchers (ch.09 §9.10B, the second
+  status note of 2026-12-23); invisible to reference watchers, which ignore trailing positions.
 - Stored jobs (step 2).
 
 ## Lab
@@ -306,9 +318,12 @@ Three nodes on netid 8762, RIN/LTC first:
 3. As row 2, with the watcher restarted while the taker is offline, after start + 4/5 of the lock duration
    (PR 5 only). The watcher still refunds.
 4. A reference watcher (release binary, black box) with a Reloaded taker, and a Reloaded watcher with a reference
-   taker. The reference watcher subscribes only for coins activated with `enable`.
+   taker. The reference watcher subscribes only for coins activated with `enable`. With the Reloaded taker the payload
+   has the 17th position, so this row also shows that a reference watcher ignores it.
 5. As row 1, but the taker and the watcher are connected only through a Reloaded relay without `is_watcher`. The
    watcher still receives the message.
+6. As row 1, with an HD maker whose two HTLC keys differ. A Reloaded watcher claims for the taker; a reference
+   watcher on the same network does not act.
 
 Row 4's results reach a pull request only through the orchestrator and the Dirty Gate.
 
@@ -322,7 +337,7 @@ Row 4's results reach a pull request only through the orchestrator and the Dirty
 | A reference watcher refuses Reloaded's lock durations | ch.51 §51.6K uses the same three values; tested in PR 2 |
 | Someone floods a watcher with invented payloads | D6 limits, counted after the fee check; fee checks in flight bounded. The cost is bounded, but invented payloads under fresh keys can fill the fee-check slots and the queue, and a real taker's copy is then dropped until a later repeat (D1). Accepted for step 1 |
 | Someone publishes the real fee identifier first, with invented templates | the job entry is keyed by fee identifier, publishing key and taker-payment identifier (PR 2); a job is stored only after its fee check (PR 5) |
-| An HD maker whose two HTLC keys differ: the payload carries only the maker-coin key, and the watcher uses it for the taker-coin HTLC too (item 6.3 finding), so every watcher refuses the swap | step 1 accepts this; the taker logs one INFO line per swap ("no watcher can accept this swap"); a unit case pins it. How often this happens for Reloaded HD makers is checked against ch.51 R74 in PR 3. If it is the normal case under HD, the maker's taker-coin key as a trailing field is the first follow-up |
+| An HD maker whose two HTLC keys differ: the payload carries only the maker-coin key, and the watcher uses it for the taker-coin HTLC too (item 6.3 finding), so before PR 3 every watcher refuses the swap | under ch.51 R74 this is the normal case under HD. Decided on 2026-12-23: PR 3 appends the maker's taker-coin key as a 17th position, which Reloaded watchers use (ch.09 §9.10B, the second status note of 2026-12-23); reference watchers still refuse such swaps. A lab check against a reference watcher (lab rows 4 and 6) runs on a lab-only build before PR 3 is marked ready |
 | The claim template's fee is fixed when it is built, and it may be broadcast hours later. Sending the same bytes again does not help a fee that is too low | accepted, as at the reference; further fee levels as trailing fields are a later change |
 | The taker stops in the gap between the broadcast and the publication | D2 (c): published before the broadcast too; immediate publication on resume |
 | PR 3 conflicts with other work in `taker_swap.rs` | PR 3 merges current dev before review |
@@ -335,5 +350,5 @@ Row 4's results reach a pull request only through the orchestrator and the Dirty
 | 1 | UTXO coin methods | PR 0 | L, about 900–1,300 lines with tests |
 | 2 | watcher side | PR 0; can run beside PR 1 | M–L, about 600–900 lines |
 | 3 | taker side | PR 1 | M, about 400–600 lines |
-| 4 | switch on, docs, lab | PR 1–3 | S code, lab rows 1, 2, 4, 5 |
+| 4 | switch on, docs, lab | PR 1–3 | S code, lab rows 1, 2, 4, 5, 6 |
 | 5 (6) | stored jobs, job view | PR 4 | M, about 500–800 lines; lab row 3 |
