@@ -968,6 +968,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   now part of the amount held back and of the amount the balance check requires. A pair without a dex fee is not
   changed. Detail: PR #701; CRD ch.52, status note of 2026-12-22 after R58, items 5 and 6,
   test row T33.
+- **A version-two swap between two UTXO coins now builds its scripts with the swap's secret hash as it is.** The
+  taker funding, taker payment and maker payment scripts hashed the 20-byte secret hash of such a pair once more,
+  so the script given in a refund or a spend did not match a payment output built with the hash as it is, and the
+  coin's node refused the transaction. A 20-byte secret hash is now used as it is and a 32-byte one is hashed once,
+  as in legacy swaps; reading the secret back from a spend accepts both widths. No release of this project starts a
+  fresh version-two swap (a fresh swap is always a legacy swap, and a version-two swap is only resumed from
+  storage), so no release of this project built a payment with the older script, and only the new one is built.
+  Detail: PR #NNN; CRD ch.15, status note of 2026-12-23 after R6.
 
 ### Fixed
 

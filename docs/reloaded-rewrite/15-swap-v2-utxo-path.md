@@ -157,6 +157,27 @@ is `OP_HASH160(secret) == RIPEMD-160(SHA-256(secret))` (the
 chapter-bound double-hash form). The 32-byte width MUST match the
 chapter-bound argument types.
 
+> *Status note (clean-side amendment, 2026-12-23):* R6 is read with the
+> rule of chapter 51 R72A. The secret hash a version-two swap carries is
+> the one value chapter 51 R71 and R72 select for the coin pair: 20 bytes
+> (RIPEMD-160 of SHA-256, the value for a pair of UTXO coins) or 32 bytes
+> (SHA-256). Chapter 52 §52.10A records the same two widths in a stored
+> swap, and R30 already compares a 20-byte value. Each script builder of
+> R8–R10 MUST derive the 20 bytes it pushes before `OP_EQUALVERIFY` as
+> follows: a 20-byte secret hash is pushed unchanged; a 32-byte secret
+> hash is hashed once with RIPEMD-160. For any other width a builder logs
+> an error and pushes 20 zero bytes, which no secret satisfies, as the
+> version-one builder does. The on-chain check stays `OP_HASH160` of the
+> revealed secret against that value, so one secret satisfies either
+> width. R30 MUST accept both widths the same way: a 32-byte push is the
+> secret when its RIPEMD-160 of SHA-256 equals a 20-byte secret hash, or
+> when its SHA-256 equals a 32-byte secret hash. Earlier builds of this
+> project applied RIPEMD-160 to a 20-byte secret hash as well; no release
+> of this project starts a fresh version-two swap, so no release funded
+> an output in that form, and only the form above is built. The 32-byte
+> wording of R6 and of the builder parameters in R8 and R9 is read with
+> this note; those rows are not edited.
+
 **R7.** Locktimes MUST be encoded as 4-byte little-endian pushes,
 matching the existing version-one UTXO swap-script convention.
 Argument types carry locktimes as 64-bit values for cross-protocol
@@ -1008,3 +1029,15 @@ non-participation noted in chapter 16 R23.
   **Passed the KDF Dirty Gate** with chapter 39 §39.11.4W on 2026-11-18,
   measure 0.03, no findings; the attestation is in chapter 39 §39.9. R21 --
   R23 are unchanged.
+- *Clean-side amendment (2026-12-23) -- the status note after R6.* It
+  reads the secret-hash width of the script builders and of R30 with
+  chapter 51 R72A and chapter 52 §52.10A. It records the maintainer's
+  decision of 2026-12-23 that no older form is kept, because no release
+  of this project starts a fresh version-two swap (checked for every
+  release tag from `v0.1.0-beta.1` to `v0.5.3-beta.1`: a fresh swap is
+  always a legacy swap, and a version-two swap is only resumed from
+  storage). Written by a context that never
+  read the forbidden corpus, from this repository's own version-two
+  script code and the cleared chapters it names. It takes no
+  forbidden-class input and needs no Dirty Gate pass. R6 and R8–R10 are
+  unchanged.
