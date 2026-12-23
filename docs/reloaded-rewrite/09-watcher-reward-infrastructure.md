@@ -1244,6 +1244,36 @@ B13. **Tests this section adds** (beside those of the plan). A job received
     forwarded once and starts no job (B4). On a native node, a claim mined
     before the job started is found (B3).
 
+> **Status note (2026-12-22, Reloaded-original, clean side; maintainer
+> decision of 2026-12-22).** This note adds to B3 and B6; their text stays
+> as written. The payment check (item 1) and the fetch of the maker payment
+> (B8) look a transaction up by its identifier, as item 1.1 records. A
+> coin's own daemon answers that lookup for a mined transaction only when it
+> keeps a transaction index. So a coin read through its own daemon takes
+> watcher jobs only when that daemon keeps one:
+>
+> - *Detection.* The node asks the daemon which indexes it keeps
+>   (`getindexinfo`), where the daemon has that call. A transaction index
+>   that is present and synced counts as kept. Where the call is missing,
+>   the node looks up, by identifier alone, a transaction mined some blocks
+>   below the tip none of whose outputs is unspent (an older daemon serves a
+>   transaction that still has an unspent output without any index). A
+>   served transaction counts as kept, and a refusal as not kept; the search
+>   for such a transaction is bounded. Any other answer,
+>   including an index that is not yet synced or a lookup that fails or is
+>   unclear, counts as not kept. The answer is kept for a while and asked
+>   again later, so a daemon that finishes building its index starts taking
+>   jobs without a restart. A coin read through Electrum needs no detection.
+> - *Admission.* In B6, after "both coins are enabled and opt in", a payload
+>   is refused when either coin is read through a daemon that does not keep
+>   a transaction index. The refusal is logged with the coin and this reason,
+>   at most once per coin per hour.
+> - *Spend searches.* B3's search of the spends stays as written; it needs
+>   no transaction index.
+> - *Operators.* The operator documentation of the release that switches
+>   watchers on states that a watcher on a coin's own daemon needs that
+>   daemon to keep a transaction index.
+
 ## 9.11 Tests
 
 T1. **Topic-shape test.** The substrate shall include a

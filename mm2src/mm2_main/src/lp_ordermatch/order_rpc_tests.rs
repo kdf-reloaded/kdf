@@ -1933,6 +1933,58 @@ fn orderbook_depth_and_orders_history_error_wire_forms() {
     );
 }
 
+/// Review note N1: the refusal for the least volume for the claim fee answers with the token, the data and the status of
+/// the refusal of CRD ch.60 R60.6.7 on each order method, with its own text; the refusal of R60.6.7 keeps its text.
+#[test]
+fn the_claim_fee_limit_refusal_has_its_own_text_and_the_wire_of_todays() {
+    let limit = || SpendSafetyError::BelowClaimFeeLimit {
+        coin: "KMD".into(),
+        volume: bd("1"),
+        threshold: bd("2"),
+    };
+    let today = || SpendSafetyError::VolumeTooLow {
+        coin: "KMD".into(),
+        volume: bd("1"),
+        threshold: bd("2"),
+    };
+    let limit_text =
+        "The volume 1 of the KMD coin is too low, required at least 2: below that, the network fee to claim \
+                      the payment would take too large a part of it";
+    let today_text =
+        "The volume 1 of the KMD coin is too low, required at least 2: a payment of that size could not be spent or refunded";
+    assert!(limit().to_string() == limit_text, "the text of the limit");
+    assert!(today().to_string() == today_text, "the text of R60.6.7");
+    let data = |error: Json| error["error_data"].clone();
+
+    let (set_price, set_price_today) = (SetPriceError::from(limit()), SetPriceError::from(today()));
+    assert!(matches!(set_price, SetPriceError::ClaimFeeLimitVolume { .. }));
+    assert_wire(&set_price, "VolumeTooLow", Some("object"), 400, limit_text);
+    assert_wire(&set_price_today, "VolumeTooLow", Some("object"), 400, today_text);
+    assert_eq!(
+        data(json::to_value(&set_price).unwrap()),
+        data(json::to_value(&set_price_today).unwrap())
+    );
+
+    let (update, update_today) = (
+        UpdateMakerOrderError::from(limit()),
+        UpdateMakerOrderError::from(today()),
+    );
+    assert_wire(&update, "VolumeTooLow", Some("object"), 400, limit_text);
+    assert_wire(&update_today, "VolumeTooLow", Some("object"), 400, today_text);
+    assert_eq!(
+        data(json::to_value(&update).unwrap()),
+        data(json::to_value(&update_today).unwrap())
+    );
+
+    let (taker, taker_today) = (TakerOrderError::from(limit()), TakerOrderError::from(today()));
+    assert_wire(&taker, "VolumeTooLow", Some("object"), 400, limit_text);
+    assert_wire(&taker_today, "VolumeTooLow", Some("object"), 400, today_text);
+    assert_eq!(
+        data(json::to_value(&taker).unwrap()),
+        data(json::to_value(&taker_today).unwrap())
+    );
+}
+
 #[test]
 fn taker_order_conversions_keep_their_text_and_are_classified() {
     /// Converts `source` and checks that the typed error has the text of the source and the token.

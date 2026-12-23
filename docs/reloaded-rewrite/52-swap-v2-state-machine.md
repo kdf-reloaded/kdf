@@ -1449,6 +1449,18 @@ no watcher-outcome events and its persisted log MUST NOT contain any.
 > that chapter 51 R50A item 1 records. A version-two swap's outcome
 > therefore reaches no counterparty-statistics store by that path.
 
+> **Pointer (added 2026-12-22 with chapter 51 §51.7A; KDF Spec Reader;
+> passed the KDF Dirty Gate on 2026-12-22, measure 0.03).** Re-checked at the rows `v2.6.0-beta` and
+> `v3.0.0-beta`: there is still no version-two status report, so chapter
+> 51 R50C to R50E have no version-two counterpart. A reference node
+> decodes a message on the version-two topic only as a signed version-two
+> swap message for a swap it is running, with no status fallback. A
+> version-two record placed in a status object on the legacy topic would
+> not decode either, since a reference receiver accepts only the legacy
+> maker and taker record shapes there (chapter 51 R50D item 2.1). A
+> version-two status report would therefore be a Reloaded-original
+> addition that no reference node reads.
+
 ## 52.8 Bound Reserved-Funds Semantics
 
 **R57.** *Reservation lives in a per-coin ledger, not the legacy
@@ -1509,6 +1521,48 @@ This is not the role's only reservation: R64 binds a further one, on the
 coin that pays for spending the *incoming* payment, with a longer
 window. The removal above MUST remove only the two entries of this rule,
 because all three can share a ledger bucket.
+
+> **Status note (2026-12-22, Reloaded-original, clean side).** *Two entries
+> in one bucket.* The code of this project kept at most one entry per swap,
+> kind and coin, and filed the volume and the send fee of this rule under
+> one kind. When the fee's coin was the trading coin, as for a UTXO coin or
+> the native coin of an EVM chain, the second entry was dropped, and the
+> swap reserved its volume without the fee to send it. The taker's volume
+> entry also left out the dex fee, and so did the taker's balance check at
+> initialisation. This note states how the entries are told apart and what
+> the taker's volume entry holds. No existing sentence is changed.
+>
+> 1. *Three kinds of entry.* Each entry of a swap is one of three kinds:
+>    the volume (entry 1 of this rule), the send fee (entry 2) and the
+>    fee headroom (R64). The kind is part of the entry, whatever bucket
+>    it lands in.
+> 2. *Idempotency.* Re-creating an entry (R63) is a no-op when the swap
+>    already holds an entry of the same kind in the same bucket. Two
+>    entries of different kinds never stand in for each other, also when
+>    they share a bucket.
+> 3. *Removal.* The removal point of this rule removes the volume entry and
+>    the send-fee entry of the swap, in whichever buckets they landed, and
+>    no other entry. R59 still removes every entry.
+> 4. *Totals.* A bucket that holds both entries of this rule counts both
+>    amounts. A send-fee entry with the amount zero (R62) counts nothing.
+> 5. *The taker's dex fee.* The taker's volume entry is the taker volume
+>    plus the total dex-fee spend plus the premium, as the table of this
+>    rule says. The total dex-fee spend is the whole amount the taker pays
+>    for the dex fee, a burn part included, and zero when no dex fee
+>    applies to the pair. It is computed from the same inputs as the dex
+>    fee of the taker's funding step (the network's configuration, the
+>    taker coin, the maker coin, the taker volume and the taker's public
+>    key for the swap), each time the entry is created or re-created. No
+>    new value is persisted, and a resumed swap reserves the same amount.
+>    If it cannot be computed when the entry is re-created on resume, the
+>    entry holds the taker volume plus the premium and an error is logged.
+> 6. *The taker's balance check.* The balance check at the taker's
+>    initialisation adds the total dex-fee spend of item 5 to the amount
+>    it requires. Nothing else in the check changes. If the dex fee cannot
+>    be computed there, the swap aborts with an internal error before its
+>    initialisation event, so no entry is created.
+>
+> The reference was not checked for this note. Test rows T32 and T33.
 
 **R59.** *Unconditional release on every exit path.* When the run
 terminates for any reason — completion, abort, either refund terminal,
@@ -2370,6 +2424,32 @@ including the `1/777` fee, with its `decimal`, `rational` and
     broadcasts no claim, keeps a window and a coin wait per check, and
     gets the swap of a recovery that sent a claim.
 
+**T32.** *Volume and send fee in one bucket (the status note of
+2026-12-22 after R58).* For each role, with a sender-fee descriptor whose
+coin is the trading coin and whose reservable amount is not zero:
+- after the initialisation event the trading coin's total is the amount
+  of the role's volume entry plus that amount;
+- re-applying the initialisation event, and resuming at each event of the
+  R63 window, leaves the total the same;
+- the removal event of R58 removes both amounts and leaves the fee
+  headroom of R64 in the same bucket standing;
+- with a reservable amount of zero, the total is the volume alone;
+- termination removes every entry.
+
+**T33.** *The taker's dex fee (the status note of 2026-12-22 after R58,
+items 5 and 6).* For the taker:
+- with a dex fee that is not zero, after the initialisation event the
+  taker coin's volume entry is the taker volume plus the total dex-fee
+  spend plus the premium;
+- resuming at each event of the R63 window re-creates the same amount;
+- for a pair to which no dex fee applies, the entry is the taker volume
+  plus the premium;
+- when the dex fee cannot be computed on resume, the entry is the taker
+  volume plus the premium;
+- the amount the balance check at initialisation requires is the volume,
+  the premium, the send fee and the dex fee; when the dex fee cannot be
+  computed, the required amount is an error, not a smaller amount.
+
 ## 52.13 Deferred Work
 
 **D1.** *A structured refusal taxonomy.* R38 and R39 bind seven
@@ -2731,6 +2811,22 @@ divergence rather than resolving it.
   - *Measure:* 0.03, against the standard that any verbatim body,
     transcribed control flow, private name that is not stored, or
     discretionary message text fails.
+- *KDF Spec Reader addition of 2026-12-22 (passed the KDF Dirty Gate on
+  2026-12-22, measure 0.03, no leak findings, in one pass with chapter 51
+  §51.7A; scope attestation in chapter 51 §51.16):* the second pointer after the version-two message contract (no
+  version-two status report; no status fallback on the version-two topic),
+  written with chapter 51 §51.7A. Forbidden-class input taken, under the
+  chapter-01 two-team procedure, for the version-two topic's receive path
+  and the absence of a version-two status publish only, at the rows
+  `v2.6.0-beta` and `v3.0.0-beta`. No source text, private helper
+  structure, log or error string, or internal decomposition was copied. No
+  sentence of the chapter is changed.
+- *Clean-side addition of 2026-12-22:* the status note of that date after
+  R58 (the volume and the send fee in one bucket; the taker's dex fee) and
+  the test rows T32 and T33.
+  Reloaded-original; it rests on R58, R63 and this repository's code. No
+  forbidden-class input, so chapter 01 R38 is not engaged and no gate pass
+  is required. No cleared sentence was edited.
 - *Clean-side addition of 2026-12-22:* the status note of that date
   after R34 (a refund of the node's own payment sent on one host's
   answer, and `recovered_later` for a swap of version two) and the test

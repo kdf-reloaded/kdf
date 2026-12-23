@@ -314,16 +314,39 @@ impl State for ValidateTakerFee {
     type Result = WatcherResult;
 
     async fn on_changed(self: Box<Self>, ctx: &mut Self::Ctx) -> StateResult<Self::Ctx, Self::Result> {
+        let taker_fee_hash = match <[u8; 32]>::try_from(ctx.data.taker_fee_hash.as_slice()) {
+            Ok(hash) => hash,
+            Err(_) => {
+                return Self::change_state(Stopped {
+                    result: WatcherResult::StoppedOnError(format!(
+                        "Watcher {}: the taker fee identifier is not 32 bytes",
+                        ctx.data.uuid
+                    )),
+                })
+            },
+        };
         let input = coins::WatcherValidateTakerFeeInput {
-            taker_fee_hash: ctx.data.taker_fee_hash.clone(),
+            taker_fee_hash,
             sender_pubkey: ctx.verified_pub.clone(),
             min_block_number: ctx.data.taker_coin_start_block,
-            fee_addr: vec![], // Watcher doesn't need to re-derive fee addr; coin impl checks on-chain
+            // The DEX fee address of the active network (CRD ch.16 R14, ch.08 R16), which the coin does not know.
+            fee_addr: mm2_net_config::net_config_or_panic(ctx.ctx.netid())
+                .dex_fee_addr_raw_pubkey()
+                .to_vec(),
             lock_duration: ctx.data.lock_duration,
         };
 
         for attempt in 1..=TAKER_FEE_VALIDATION_ATTEMPTS {
-            match ctx.taker_coin.watcher_validate_taker_fee(input.clone()).compat().await {
+            let answer = match ctx.taker_coin.watcher_validate_taker_fee(input.clone()).compat().await {
+                Ok(coins::WatcherAnswer::Passed(())) => Ok(()),
+                Ok(
+                    coins::WatcherAnswer::NotYet(e)
+                    | coins::WatcherAnswer::Refused(e)
+                    | coins::WatcherAnswer::Undetermined(e),
+                ) => Err(e),
+                Err(e) => Err(e),
+            };
+            match answer {
                 Ok(()) => {
                     info!(
                         "Watcher {}: taker fee validated (attempt {})",
@@ -379,19 +402,39 @@ impl State for ValidateTakerPayment {
             }
 
             // Try to get the taker payment tx from chain
+            let payment_tx_hash = match <[u8; 32]>::try_from(ctx.data.taker_payment_hash.as_slice()) {
+                Ok(hash) => hash,
+                Err(_) => {
+                    return Self::change_state(Stopped {
+                        result: WatcherResult::StoppedOnError(format!(
+                            "Watcher {}: the taker payment identifier is not 32 bytes",
+                            ctx.data.uuid
+                        )),
+                    })
+                },
+            };
             let input = coins::WatcherValidatePaymentInput {
-                payment_tx: ctx.data.taker_payment_hash.clone(),
+                payment_tx_hash,
                 taker_payment_refund_preimage: ctx.data.taker_payment_refund_preimage.clone(),
                 time_lock: ctx.taker_locktime() as u32,
                 taker_pub: ctx.verified_pub.clone(),
                 maker_pub: ctx.data.maker_pub.clone(),
                 secret_hash: ctx.data.secret_hash.clone(),
-                amount: Default::default(), // Watcher doesn't re-check amount from data
                 confirmations: ctx.data.taker_payment_confirmations,
+                requires_notarization: ctx.data.taker_payment_requires_nota == Some(true),
                 min_block_number: ctx.data.taker_coin_start_block,
             };
 
-            match ctx.taker_coin.watcher_validate_taker_payment(input).compat().await {
+            let answer = match ctx.taker_coin.watcher_validate_taker_payment(input).compat().await {
+                Ok(coins::WatcherAnswer::Passed(_)) => Ok(()),
+                Ok(
+                    coins::WatcherAnswer::NotYet(e)
+                    | coins::WatcherAnswer::Refused(e)
+                    | coins::WatcherAnswer::Undetermined(e),
+                ) => Err(e),
+                Err(e) => Err(e),
+            };
+            match answer {
                 Ok(()) => {
                     info!("Watcher {}: taker payment validated", id_for_log(&ctx.data.uuid));
                     return Self::change_state(WaitForTakerPaymentSpend);
@@ -419,20 +462,35 @@ impl State for WaitForTakerPaymentSpend {
         let search_interval = ctx.conf.search_interval;
         // CRD ch.51 §51.6G R100 items 3 and 9: one WARN for a search that could not be determined.
         let mut search_log = WaitLog::new();
+        // The position a search on the coin's own daemon returns, passed back to the next search.
+        let mut cursor = None;
 
         loop {
             // Search for taker payment spend
-            match ctx
-                .taker_coin
-                .watcher_search_for_swap_tx_spend(
-                    ctx.taker_locktime() as u32,
-                    &ctx.data.maker_pub,
-                    &ctx.data.secret_hash,
-                    &ctx.data.taker_payment_hash,
-                    ctx.data.taker_coin_start_block,
-                )
-                .await
-            {
+            let input = coins::WatcherSearchForSwapTxSpendInput {
+                time_lock: ctx.taker_locktime() as u32,
+                taker_pub: &ctx.verified_pub,
+                maker_pub: &ctx.data.maker_pub,
+                secret_hash: &ctx.data.secret_hash,
+                tx: &ctx.data.taker_payment_hash,
+                search_from_block: ctx.data.taker_coin_start_block,
+                cursor,
+            };
+            let found = match ctx.taker_coin.watcher_search_for_swap_tx_spend(input).await {
+                Ok(search) => {
+                    cursor = search.cursor;
+                    match search.spend {
+                        coins::WatcherSpend::Claimed(tx) => Ok(Some(coins::FoundSwapTxSpend::Spent(tx))),
+                        coins::WatcherSpend::Refunded(tx) => Ok(Some(coins::FoundSwapTxSpend::Refunded(tx))),
+                        coins::WatcherSpend::NotSpent => Ok(None),
+                        coins::WatcherSpend::NotYet(e)
+                        | coins::WatcherSpend::Refused(e)
+                        | coins::WatcherSpend::Undetermined(e) => Err(e),
+                    }
+                },
+                Err(e) => Err(e),
+            };
+            match found {
                 Ok(Some(coins::FoundSwapTxSpend::Spent(spend_tx))) => {
                     info!(
                         "Watcher {}: taker payment was spent, extracting secret",

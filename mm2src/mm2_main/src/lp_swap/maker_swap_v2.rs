@@ -295,8 +295,8 @@ where
     /// Reserve both halves of the short-lived (R58) reservation: the maker's
     /// own outgoing volume, and the fee to send it — which may land in the same
     /// bucket as the volume or, for a token maker coin, in a different one.
-    /// Both share the `Volume` kind and are released together by
-    /// `release_maker_payment_volume`.
+    /// They are two entries, of the kinds `Volume` and `SendFee`, also in one
+    /// bucket, and are released together by `release_maker_payment_volume`.
     fn reserve_maker_payment_volume(&self) {
         super::reserve_v2_amount(
             &self.ctx,
@@ -308,14 +308,14 @@ where
         super::reserve_v2_amount(
             &self.ctx,
             self.uuid,
-            super::LockedAmountV2Kind::Volume,
+            super::LockedAmountV2Kind::SendFee,
             self.maker_payment_trade_fee_coin(),
             self.maker_payment_trade_fee_reservable.clone(),
         );
     }
 
     /// Release both halves reserved by `reserve_maker_payment_volume`, in
-    /// whichever bucket(s) they ended up in.
+    /// whichever bucket(s) they ended up in, and not the spend headroom (R64).
     fn release_maker_payment_volume(&self) {
         super::release_v2_amount(
             &self.ctx,
@@ -326,7 +326,7 @@ where
         super::release_v2_amount(
             &self.ctx,
             &self.uuid,
-            super::LockedAmountV2Kind::Volume,
+            super::LockedAmountV2Kind::SendFee,
             self.maker_payment_trade_fee_coin(),
         );
     }

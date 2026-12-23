@@ -15,9 +15,13 @@
 //! - [`judge_created`], [`judge_updated`]: what a created or an updated message of an own order becomes.
 //! - [`hold_missing_order`], [`is_held_back`], [`is_not_announced_by_the_round`]: which orders the announcements skip.
 //! - [`admits_request`]: whether a taker's request can match an own order.
-//! - [`keeps_after_failed_read`]: whether an order whose volume could not be read stays without being cancelled.
+//! - [`is_to_announce`]: whether an order was held back and is left to the step for the missing own orders to be
+//!   announced; such an order is kept when its volume cannot be read (`failed_read_keep`).
 //! - [`held_back_reason`], [`published_min_base_vol`]: what the RPC answers show.
 //! - [`refresh_limits`], [`bring_orders_in_line`]: the step of the check loop.
+//! - [`order_claim_fee_limit`], [`OrderClaimFeeLimit`], [`maker_min_for_check`]: the limit of a request that places or
+//!   updates an order, which refuses a new order below it (part 1 of the plan), and the minimum volume the pre-trade
+//!   check of CRD ch.60 R60.6.7 sees under it.
 //!
 //! # Invariants
 //!
@@ -38,12 +42,12 @@
 
 use super::evidence_pause::PAUSE_JUDGE_TIMEOUT_SECS;
 use super::*;
-use crate::mm2::lp_swap::display_amounts::display_rounded_up;
+use crate::mm2::lp_swap::display_amounts::{display_rounded_up, display_truncated};
 use coins::claim_fee_limit::{node_claim_fee_multiple, ClaimFeeLimit, ClaimFeeLimitSource};
 use common::custom_futures::FutureTimerExt;
 use common::log::id_for_log;
 use futures::future::join_all;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 const MINUTE_MS: u64 = 60 * 1000;
 /// The age at which the limit of a coin is read again.
@@ -54,8 +58,6 @@ pub(crate) const ORDER_PACE_MS: u64 = 30 * MINUTE_MS;
 pub(crate) const WAITING_ENDS_MS: u64 = 30 * MINUTE_MS;
 /// How long a limit from a real estimate is kept while the server says that it has none.
 pub(crate) const ESTIMATE_KEPT_MS: u64 = 120 * MINUTE_MS;
-/// Why an order that [`keeps_after_failed_read`] keeps is not announced, as the RPC answers show it.
-const FAILED_READ_REASON: &str = "not announced yet: its volume could not be read; it is tried again";
 /// The decimals of a volume in a text.
 const TEXT_DECIMALS: u8 = 8;
 
@@ -201,9 +203,6 @@ pub(crate) struct ClaimFeeMinimum {
     /// By ticker; `None` for a coin without a limit.
     coins: HashMap<String, Option<CoinLimit>>,
     orders: HashMap<Uuid, OrderRecord>,
-    /// The orders left to the step for the missing own orders whose announcement failed because their volume could not
-    /// be read, and was logged once; an order leaves the set once it is announced, held back again or gone.
-    failed_reads: HashSet<Uuid>,
     /// The lines to log once the lock is released.
     pending_lines: Vec<LogLine>,
     /// The lines logged since the node started, in order.
@@ -227,7 +226,6 @@ impl ClaimFeeMinimum {
     pub(crate) fn lines(&self) -> Vec<String> { self.lines.clone() }
 
     /// The known limit of `ticker`.
-    #[cfg(test)]
     pub(crate) fn limit_of(&self, ticker: &str) -> Option<MmNumber> { self.coins.get(ticker)?.as_ref()?.limit.clone() }
 
     /// Whether the state holds a record of the order.
@@ -386,9 +384,6 @@ impl ClaimFeeMinimum {
 
     /// Records what is shown of the order from now on, `view` being its view.
     fn record(&mut self, uuid: Uuid, facts: &OrderFacts, view: &View, shown: Shown, now: u64) {
-        if shown != Shown::ToAnnounce {
-            self.failed_reads.remove(&uuid);
-        }
         let last = self.orders.get(&uuid);
         let was_hidden = last.is_some_and(|last| last.shown.is_hidden());
         let limit_changed_at = match last {
@@ -598,6 +593,149 @@ pub(crate) async fn note_request_readings(ctx: &MmArc, ordermatch_ctx: &Ordermat
     }
 }
 
+/// The limit of a request that places or updates an own order (plan `swap-minimum-for-claim-fee`, part 1): the least
+/// base volume of the order for the claim fee of its coins, and the leg that sets it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct OrderClaimFeeLimit {
+    /// The larger of the base coin's limit and the rel coin's limit divided by the price.
+    least: MmNumber,
+    /// The coin of the leg that sets [`OrderClaimFeeLimit::least`].
+    coin: String,
+    decimals: u8,
+    /// That coin's own limit, in that coin.
+    coin_limit: MmNumber,
+    /// The price of the order when the rel leg sets the limit.
+    rel_price: Option<MmNumber>,
+}
+
+impl OrderClaimFeeLimit {
+    /// The least base volume.
+    pub(crate) fn least(&self) -> &MmNumber { &self.least }
+
+    /// Refuses a base `volume` below the limit with the data and rounding of the volume-too-low refusal of CRD
+    /// ch.60 R60.6.7 item 4, but with its own text: the coin of the leg that sets the limit, the volume of that leg
+    /// truncated and that coin's own limit rounded up, at the coin's decimals. For the rel leg the volume is the base
+    /// volume times the price and the threshold the rel coin's own limit, so no second rounding enters.
+    ///
+    /// # Errors
+    ///
+    /// [`SpendSafetyError::BelowClaimFeeLimit`] when `volume` is below the limit.
+    pub(crate) fn check_volume(&self, volume: &MmNumber) -> Result<(), SpendSafetyError> {
+        if *volume >= self.least {
+            return Ok(());
+        }
+        let leg_volume = match &self.rel_price {
+            Some(price) => volume * price,
+            None => volume.clone(),
+        };
+        Err(SpendSafetyError::BelowClaimFeeLimit {
+            coin: self.coin.clone(),
+            volume: display_truncated(&leg_volume.to_decimal(), self.decimals),
+            threshold: display_rounded_up(&self.coin_limit.to_decimal(), self.decimals),
+        })
+    }
+}
+
+/// The limit of a request that places or updates an own order at `price`, `None` when `pre_trade_spend_check` is off,
+/// when no limit applies to either coin, and when the price is one the order builder refuses (its refusal comes first).
+///
+/// Each coin with a limit reads it inside the fee scope of the request, which has read or will read the coin's fee for
+/// its other checks, so the reading costs no further node request (CRD ch.60 R60.6.7 item 8). The reading is noted in the
+/// state as [`note_request_readings`] notes it, and the coin's limit is the larger of the reading and the state's
+/// effective limit after it. A server without an estimate is no error: the reading is that of the default rate, or the
+/// known limit stays. Called before any lock of the order is taken.
+///
+/// # Errors
+///
+/// [`SpendSafetyError::EstimateUnavailable`] when the limit of a coin cannot be read (CRD ch.60 R60.6.7 item 6), and
+/// [`SpendSafetyError::Internal`] when the node's order state cannot be had.
+pub(crate) async fn order_claim_fee_limit(
+    ctx: &MmArc,
+    base: &MmCoinEnum,
+    rel: &MmCoinEnum,
+    price: &MmNumber,
+) -> Result<Option<OrderClaimFeeLimit>, SpendSafetyError> {
+    let Some(multiple) = node_multiple(ctx) else {
+        return Ok(None);
+    };
+    let legs =
+        [(base, false), (rel, true)].map(|(coin, is_rel)| (coin, is_rel, coin.claim_fee_limit_applies(multiple)));
+    if legs.iter().all(|(_, _, applies)| !applies) || validate_price(price.clone()).is_err() {
+        return Ok(None);
+    }
+    let ordermatch_ctx = OrdermatchContext::from_ctx(ctx).map_err(SpendSafetyError::Internal)?;
+    note_coins(ctx, &ordermatch_ctx, [base, rel]);
+    let mut order_limit: Option<OrderClaimFeeLimit> = None;
+    for (coin, is_rel, applies) in legs {
+        if !applies {
+            continue;
+        }
+        let ticker = coin.ticker();
+        let reading = coin
+            .claim_fee_limit(multiple)
+            .await
+            .map_err(|e| SpendSafetyError::EstimateUnavailable {
+                coin: ticker.to_owned(),
+                error: e.to_string(),
+            })?;
+        let Some(reading) = reading else {
+            continue;
+        };
+        let read = reading.limit.clone();
+        note_answer(&ordermatch_ctx, ticker, Some(reading));
+        let known = ordermatch_ctx.claim_fee_minimum.lock().limit_of(ticker);
+        let coin_limit = match known {
+            Some(known) if known > read => known,
+            _ => read,
+        };
+        let least = if is_rel {
+            &coin_limit / price
+        } else {
+            coin_limit.clone()
+        };
+        if order_limit.as_ref().is_none_or(|larger| least > larger.least) {
+            order_limit = Some(OrderClaimFeeLimit {
+                least,
+                coin: ticker.to_owned(),
+                decimals: coin.decimals(),
+                coin_limit,
+                rel_price: is_rel.then(|| price.clone()),
+            });
+        }
+    }
+    Ok(order_limit)
+}
+
+/// The minimum volume that the pre-trade check of CRD ch.60 R60.6.7 sees for a maker order under `limit` (the
+/// maintainer's decision of 2026-12-21: where a limit applies, the check compares the effective minimum): the larger of
+/// the order's own minimum (`own`, `None` for the default of R60.4.2 step 3) and the limit. Without a limit, and for an
+/// own minimum that the order builder refuses anyway, `own` as it is, so the check and the builder answer as without a
+/// limit.
+///
+/// The default minimum of R60.6.8 is not raised to the limit in the order: the effective minimum, which is published,
+/// already meets the plan's rule (the larger of that default and the limit, without its factor 10) and follows the fee,
+/// while a stored default would keep the limit of the moment the order was placed.
+pub(crate) fn maker_min_for_check(
+    base: &MmCoinEnum,
+    rel: &MmCoinEnum,
+    price: &MmNumber,
+    own: Option<MmNumber>,
+    limit: Option<&OrderClaimFeeLimit>,
+) -> Option<MmNumber> {
+    let Some(limit) = limit else {
+        return own;
+    };
+    match validate_and_get_min_vol(
+        base.min_trading_vol(),
+        rel.min_trading_vol(),
+        own.clone(),
+        price.clone(),
+    ) {
+        Ok(own_or_default) => Some(own_or_default.max(limit.least.clone())),
+        Err(_) => own,
+    }
+}
+
 /// Records the answer of a reading of `ticker`'s limit, `None` when there was none.
 fn note_answer(ordermatch_ctx: &OrdermatchContext, ticker: &str, reading: Option<ClaimFeeLimit>) {
     match reading {
@@ -653,13 +791,12 @@ pub(crate) fn admits_request(ordermatch_ctx: &OrdermatchContext, order: &MakerOr
 }
 
 /// Why the order is not announced, `None` when it is not held back by this module: from what was recorded for the
-/// order (an order whose volume could not be read since it was to be announced included), or, for one that was not
-/// judged yet, from the limits known now.
+/// order, or, for one that was not judged yet, from the limits known now. An order left to the step for the missing own
+/// orders whose volume could not be read has the reason of `failed_read_keep`.
 pub(crate) fn held_back_reason(ordermatch_ctx: &OrdermatchContext, order: &MakerOrder) -> Option<String> {
     let state = ordermatch_ctx.claim_fee_minimum.lock();
     match state.orders.get(&order.uuid).map(|record| &record.shown) {
         Some(Shown::HeldBack(held)) => held.reason(),
-        Some(Shown::ToAnnounce) if state.failed_reads.contains(&order.uuid) => Some(FAILED_READ_REASON.to_owned()),
         Some(Shown::Published(_) | Shown::ToAnnounce) => None,
         None => state.view(&OrderFacts::from(order)).reason(),
     }
@@ -679,31 +816,20 @@ pub(crate) fn published_min_base_vol(ordermatch_ctx: &OrdermatchContext, order: 
     (published != order.min_base_vol).then_some(published)
 }
 
-/// Forgets an order that left the own orders.
+/// Forgets an order that left the own orders; its keep after a failed read ends too (`failed_read_keep`).
 pub(crate) fn forget_order(ordermatch_ctx: &OrdermatchContext, uuid: &Uuid) {
-    let mut state = ordermatch_ctx.claim_fee_minimum.lock();
-    state.orders.remove(uuid);
-    state.failed_reads.remove(uuid);
+    ordermatch_ctx.claim_fee_minimum.lock().orders.remove(uuid);
+    failed_read_keep::release(ordermatch_ctx, uuid);
 }
 
-/// Whether an order that this module held back, and that the step for the missing own orders was to announce, stays as
-/// it is although its volume could not be read (the fee or the balance): it is not cancelled for that, it stays out of
-/// the order book, and the step tries again on its next pass. The first failure of an order is logged once. `false`
-/// for any other order, which the step treats as without this module.
-pub(crate) fn keeps_after_failed_read(ordermatch_ctx: &OrdermatchContext, uuid: Uuid) -> bool {
-    with_state(ordermatch_ctx, |state, _| {
-        let to_announce = state
-            .orders
-            .get(&uuid)
-            .is_some_and(|record| record.shown == Shown::ToAnnounce);
-        if to_announce && state.failed_reads.insert(uuid) {
-            state.pending_lines.push(LogLine::Warn(format!(
-                "Maker order {} is not announced yet: its volume could not be read; it is tried again",
-                id_for_log(&uuid)
-            )));
-        }
-        to_announce
-    })
+/// Whether this module held the order back and left it to the step for the missing own orders to be announced. Such an
+/// order is kept when the step cannot read its volume, whatever `keep_order_on_failed_read` says (`failed_read_keep`).
+pub(crate) fn is_to_announce(ordermatch_ctx: &OrdermatchContext, uuid: &Uuid) -> bool {
+    let state = ordermatch_ctx.claim_fee_minimum.lock();
+    matches!(
+        state.orders.get(uuid).map(|record| &record.shown),
+        Some(Shown::ToAnnounce)
+    )
 }
 
 /// Takes an own order out of the own order book without a message to peers, and drops a message of the order that still

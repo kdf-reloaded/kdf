@@ -83,14 +83,16 @@ pub struct NativeMempoolEntry {
 
 /// Whether `error`, the error of a `getmempoolentry` request, is the daemon's answer that the transaction is not in
 /// its mempool (JSON-RPC error code -5): a transaction this node sent that the daemon no longer holds was mined.
-pub(crate) fn is_not_in_mempool_error(error: &JsonRpcError) -> bool {
-    const NOT_FOUND_CODE: i64 = -5;
+pub(crate) fn is_not_in_mempool_error(error: &JsonRpcError) -> bool { is_daemon_error_code(error, -5) }
+
+/// Whether `error` is the daemon's JSON-RPC error answer with the error code `code`.
+pub(crate) fn is_daemon_error_code(error: &JsonRpcError, code: i64) -> bool {
     match &error.error {
-        JsonRpcErrorType::Response(_, answer) => answer["code"].as_i64() == Some(NOT_FOUND_CODE),
+        JsonRpcErrorType::Response(_, answer) => answer["code"].as_i64() == Some(code),
         // A daemon that answers the error with an HTTP error status reaches the client as the text of
         // `failed_answer_text`, which names the daemon's error code.
         JsonRpcErrorType::Transport(text) => {
-            let marker = format!("daemon error code {NOT_FOUND_CODE}");
+            let marker = format!("daemon error code {code}");
             text.match_indices(&marker).any(|(at, _)| {
                 !text[at + marker.len()..]
                     .chars()
@@ -257,6 +259,9 @@ pub struct NativeClientImpl {
     pub event_handlers: Vec<RpcTransportEventHandlerShared>,
     pub request_id: AtomicU64,
     pub list_unspent_concurrent_map: ConcurrentRequestMap<ListUnspentArgs, Vec<NativeUnspent>>,
+    /// The last answer of the watcher's transaction-index detection, when it was taken and how long it is kept
+    /// (both in seconds) (CRD ch.09 §9.10B, status note of 2026-12-22).
+    pub(crate) watcher_tx_index: std::sync::Mutex<Option<(crate::WatcherTxIndex, u64, u64)>>,
 }
 
 /// The debug form shows the daemon in its host-only form and the credentials as set, never their value (CRD ch.38
@@ -293,6 +298,7 @@ impl Default for NativeClientImpl {
             event_handlers: vec![],
             request_id: Default::default(),
             list_unspent_concurrent_map: ConcurrentRequestMap::new(),
+            watcher_tx_index: Default::default(),
         }
     }
 }
@@ -816,6 +822,52 @@ impl NativeClientImpl {
     pub fn get_raw_transaction_bytes(&self, txid: &H256Json) -> RpcRes<BytesJson> {
         let verbose = 0;
         rpc_func!(self, "getrawtransaction", txid, verbose)
+    }
+
+    /// https://developer.bitcoin.org/reference/rpc/getrawtransaction.html
+    /// Returns the bytes of a transaction that the daemon is told sits in `block_hash`, so that a
+    /// daemon without a transaction index can still serve it.
+    pub fn get_raw_transaction_bytes_in_block(&self, txid: &H256Json, block_hash: &H256Json) -> RpcRes<BytesJson> {
+        let verbose = 0;
+        rpc_func!(self, "getrawtransaction", txid, verbose, block_hash)
+    }
+
+    /// https://developer.bitcoin.org/reference/rpc/gettxout.html
+    /// The mempool is included: an output spent by a mempool transaction is reported as spent.
+    /// `None` means that the output is spent or does not exist.
+    pub fn get_tx_out(&self, txid: &H256Json, vout: u32) -> RpcRes<Option<Json>> {
+        let include_mempool = true;
+        rpc_func!(self, "gettxout", txid, vout, include_mempool)
+    }
+
+    /// https://developer.bitcoin.org/reference/rpc/gettxout.html
+    /// The chain state alone (the mempool is not included): an output spent only by a mempool transaction is
+    /// reported as unspent. `None` means that the output is spent in a block or does not exist.
+    pub fn get_tx_out_in_chain(&self, txid: &H256Json, vout: u32) -> RpcRes<Option<Json>> {
+        let include_mempool = false;
+        rpc_func!(self, "gettxout", txid, vout, include_mempool)
+    }
+
+    /// https://developer.bitcoin.org/reference/rpc/getblock.html
+    /// Asks for the block with decoded transactions (verbosity 2). A daemon that does not know
+    /// verbosity 2 may answer with an error or with transaction ids only; the caller handles both.
+    pub fn get_block_decoded(&self, hash: &H256Json) -> RpcRes<Json> {
+        let verbosity = 2;
+        rpc_func!(self, "getblock", hash, verbosity)
+    }
+
+    /// `getindexinfo`: the indexes the daemon keeps and whether each is synced. Older daemons do not know this method
+    /// and answer with an error.
+    pub fn get_index_info(&self) -> RpcRes<Json> { rpc_func!(self, "getindexinfo") }
+
+    /// https://developer.bitcoin.org/reference/rpc/getrawmempool.html
+    pub fn get_raw_mempool(&self) -> RpcRes<Vec<H256Json>> { rpc_func!(self, "getrawmempool") }
+
+    /// `gettxspendingprevout`: the mempool transaction that spends the given output, if any.
+    /// Older daemons do not know this method and answer with an error.
+    pub fn get_tx_spending_prevout(&self, txid: &H256Json, vout: u32) -> RpcRes<Vec<Json>> {
+        let outputs = json!([{ "txid": txid, "vout": vout }]);
+        rpc_func!(self, "gettxspendingprevout", outputs)
     }
 
     /// https://developer.bitcoin.org/reference/rpc/estimatefee.html
