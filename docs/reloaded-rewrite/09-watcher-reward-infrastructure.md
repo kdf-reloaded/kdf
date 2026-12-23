@@ -1293,6 +1293,32 @@ B13. **Tests this section adds** (beside those of the plan). A job received
 >   output, or the job ends. The transaction is not published on the
 >   transaction-helper topic again.
 
+> **Status note (2026-12-23, Reloaded-original, clean side; maintainer
+> decision of 2026-12-23).** This note adds to B2 and B8; their text stays
+> as written. Under an HD login a maker's HTLC key on each coin is the key
+> at that coin's own path (chapter 51 R74), so its two keys differ when the
+> coins use different derivation paths, which is the normal case. The
+> payload of item 20 carries only the maker-coin key, and a watcher that
+> uses it for the taker-coin HTLC too (item 6.3) refuses every such swap.
+>
+> - *A 17th position (B2).* A Reloaded taker appends one position to the
+>   record of item 20: the maker's **taker-coin** HTLC key, the claiming
+>   side of the taker payment. Positions 1 to 16 stay as item 20 lists
+>   them. Item 20.2 records that a reference watcher ignores trailing
+>   positions; a lab check against a reference watcher confirms this before
+>   the taker side that fills the 17th position is merged.
+> - *The watcher's use (B8).* A Reloaded watcher that receives the 17th
+>   position uses it as the maker's key wherever the taker-coin HTLC is
+>   built or checked: the check of the taker payment, the search for its
+>   spend and the refund. The maker-coin key of position 14 stays the
+>   maker's key on the maker coin. A payload without the 17th position (a
+>   reference taker, or a Reloaded taker before this note) is handled as
+>   item 6.3 says, with the maker-coin key on both coins. A 17th position
+>   that is not a usable key fails the check of the taker payment.
+> - *Who covers which swap.* A swap whose maker holds two different keys
+>   is covered by Reloaded watchers only; a reference watcher still refuses
+>   it. A swap whose maker holds one key is covered by both.
+
 ## 9.11 Tests
 
 T1. **Topic-shape test.** The substrate shall include a

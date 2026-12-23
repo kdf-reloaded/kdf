@@ -46,8 +46,10 @@ use uuid::Uuid;
 /// Gossipsub topic prefix for watcher messages.
 pub const WATCHER_PREFIX: TopicPrefix = "swpwtchr";
 
-/// Interval between watcher message re-broadcasts (seconds).
-pub const WATCHER_MSG_INTERVAL: f64 = 10.0;
+/// The interval at which a taker publishes its watcher payload again while it waits for the spend of its payment, in
+/// seconds (CRD ch.09 §9.10B B10, plan D1 (b)). The change that keeps watcher jobs over a restart (B12) moves it to 600
+/// seconds.
+pub const TAKER_WATCHER_REPEAT_SECS: f64 = 60.0;
 
 /// Maximum number of retries when validating the taker fee.
 const TAKER_FEE_VALIDATION_ATTEMPTS: u32 = 6;
@@ -171,10 +173,19 @@ pub struct TakerSwapWatcherData {
     /// Hash of maker payment tx.
     pub maker_payment_hash: Vec<u8>,
     pub maker_coin_start_block: u64,
+    /// Position 17 (CRD ch.09 §9.10B, the second status note of 2026-12-23): the maker's HTLC public key on the taker
+    /// coin, the claiming side of the taker payment. A Reloaded taker always writes it; a payload of 16 positions (a
+    /// reference taker) and a nil at this position decode as absent, and then `maker_pub` serves both coins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maker_taker_coin_pub: Option<Vec<u8>>,
 }
 
 impl TakerSwapWatcherData {
     fn taker_locktime(&self) -> u64 { self.swap_started_at.saturating_add(self.lock_duration) }
+
+    /// The maker's key wherever the taker-coin HTLC is built or checked: position 17 when the payload carries it, and
+    /// otherwise position 14, which then serves both coins (CRD ch.09 §9.10B, the second status note of 2026-12-23).
+    fn maker_taker_coin_key(&self) -> &[u8] { self.maker_taker_coin_pub.as_deref().unwrap_or(&self.maker_pub) }
 
     /// The job's end (CRD ch.09 §9.10B B9): the taker lock time plus 30 days, the limit the secret read already uses.
     fn job_end(&self) -> u64 { secret_wait_limit(self.taker_locktime()) }
@@ -186,8 +197,9 @@ impl TakerSwapWatcherData {
 /// and runs jobs, and subscribes to the watcher topic of each coin that opts in.
 pub fn is_watcher(ctx: &MmArc) -> bool { ctx.conf["is_watcher"].as_bool().unwrap_or(false) }
 
-/// The top-level `MM2.json` boolean `use_watchers` (default `true`): the node, as a taker, publishes watcher payloads.
-/// The taker's use of it is a later change; this reads it.
+/// The top-level `MM2.json` boolean `use_watchers` (default `true`): the node, as a taker, publishes watcher payloads
+/// for the swaps whose two coins opt in (CRD ch.09 R16, §9.10B B4). Off, the taker builds no template, publishes nothing
+/// and records no `WatcherMessageSent`.
 pub fn use_watchers(ctx: &MmArc) -> bool { ctx.conf["use_watchers"].as_bool().unwrap_or(true) }
 
 // ── Watcher Configuration ────────────────────────────────────────────
@@ -1143,7 +1155,7 @@ impl WatcherStateMachineCtx {
         WatcherSearchForSwapTxSpendInput {
             time_lock: self.taker_locktime() as u32,
             taker_pub: &self.publisher,
-            maker_pub: &self.data.maker_pub,
+            maker_pub: self.data.maker_taker_coin_key(),
             secret_hash: &self.data.secret_hash,
             tx: payment,
             search_from_block: self.data.taker_coin_start_block,
@@ -1418,6 +1430,16 @@ impl State for ValidateTakerPayment {
         let Ok(payment_tx_hash) = <[u8; 32]>::try_from(ctx.data.taker_payment_hash.as_slice()) else {
             return stop::<Self>("the taker payment identifier is not 32 bytes".to_owned());
         };
+        // Position 17 that is not a usable key fails the payment check (CRD ch.09 §9.10B, the second status note of
+        // 2026-12-23).
+        if let Some(key) = &ctx.data.maker_taker_coin_pub {
+            if secp256k1::PublicKey::from_slice(key).is_err() {
+                return stop::<Self>(
+                    "the taker payment check refused: the maker's taker-coin key of the payload is not a valid public key"
+                        .to_owned(),
+                );
+            }
+        }
         let limit = ctx.payment_check_limit();
         // A payment that is not found, not confirmed or not readable is looked at again until the limit (B3, B7); an
         // undetermined read (CRD ch.51 §51.6G R100 items 3 and 9) is logged once at WARN.
@@ -1428,7 +1450,7 @@ impl State for ValidateTakerPayment {
                 taker_payment_refund_preimage: ctx.data.taker_payment_refund_preimage.clone(),
                 time_lock: ctx.taker_locktime() as u32,
                 taker_pub: ctx.publisher.clone(),
-                maker_pub: ctx.data.maker_pub.clone(),
+                maker_pub: ctx.data.maker_taker_coin_key().to_vec(),
                 secret_hash: ctx.data.secret_hash.clone(),
                 confirmations: ctx.data.taker_payment_confirmations,
                 requires_notarization: ctx.data.taker_payment_requires_nota == Some(true),
@@ -2272,6 +2294,7 @@ mod tests {
             maker_pub: vec![5u8; 33],
             maker_payment_hash: vec![6u8; 32],
             maker_coin_start_block: 3_000_000,
+            maker_taker_coin_pub: None,
         }
     }
 
@@ -2439,6 +2462,11 @@ mod tests {
         finality: Script<bool>,
         /// Transactions that never become final.
         never_final: Mutex<Vec<Vec<u8>>>,
+        /// The maker's key that the taker payment's HTLC names: when set, the payment check refuses another key, as
+        /// the coin's check of the payment's script does.
+        htlc_maker_key: Option<Vec<u8>>,
+        /// The maker's key of each payment check and each search of the taker payment, in order.
+        maker_keys_asked: Mutex<Vec<Vec<u8>>>,
     }
 
     fn spend(spend: Spend) -> Result<SpendSearch, String> { Ok(SpendSearch { spend, cursor: None }) }
@@ -2471,6 +2499,8 @@ mod tests {
                 sent: Mutex::default(),
                 finality: script(|_, _| true),
                 never_final: Mutex::default(),
+                htlc_maker_key: None,
+                maker_keys_asked: Mutex::default(),
             }
         }
 
@@ -2508,8 +2538,14 @@ mod tests {
 
         async fn validate_taker_payment(
             &self,
-            _input: WatcherValidatePaymentInput,
+            input: WatcherValidatePaymentInput,
         ) -> Result<WatcherAnswer<Vec<u8>>, String> {
+            self.maker_keys_asked.lock().unwrap().push(input.maker_pub.clone());
+            if self.htlc_maker_key.as_ref().is_some_and(|key| *key != input.maker_pub) {
+                return Ok(WatcherAnswer::Refused(
+                    "the payment's script names another maker key".to_owned(),
+                ));
+            }
             let hang = *self.payment_hangs_until.lock().unwrap();
             if let Some(until) = hang {
                 self.clock.set(until);
@@ -2527,6 +2563,7 @@ mod tests {
             &self,
             input: WatcherSearchForSwapTxSpendInput<'_>,
         ) -> Result<SpendSearch, String> {
+            self.maker_keys_asked.lock().unwrap().push(input.maker_pub.to_vec());
             let calls = {
                 let mut searched = self.searched_payments.lock().unwrap();
                 searched.push(input.tx.to_vec());
@@ -3890,5 +3927,283 @@ mod tests {
         assert_eq!(sent[1].0 - sent[0].0, 900);
         assert!(sent.iter().all(|(_, tx)| tx == REFUND_TEMPLATE));
         assert_eq!(node.env.published().len(), 1, "published once");
+    }
+
+    // ── Position 17: the maker's taker-coin key (CRD ch.09 §9.10B, the second status note of 2026-12-23) ──
+
+    /// The payload's 16 positions of CRD ch.09 §9.10A item 20.1, as a reference taker writes them.
+    #[derive(Serialize)]
+    struct SixteenPositions {
+        uuid: Uuid,
+        secret_hash: Vec<u8>,
+        maker_payment_spend_preimage: Vec<u8>,
+        taker_payment_refund_preimage: Vec<u8>,
+        swap_started_at: u64,
+        lock_duration: u64,
+        taker_coin: String,
+        taker_fee_hash: Vec<u8>,
+        taker_payment_hash: Vec<u8>,
+        taker_coin_start_block: u64,
+        taker_payment_confirmations: u64,
+        taker_payment_requires_nota: Option<bool>,
+        maker_coin: String,
+        maker_pub: Vec<u8>,
+        maker_payment_hash: Vec<u8>,
+        maker_coin_start_block: u64,
+    }
+
+    /// The message envelope of a reference taker.
+    #[derive(Serialize)]
+    enum ReferenceMsg {
+        TakerSwapWatcherMsg(SixteenPositions),
+    }
+
+    fn sixteen_positions(data: &TakerSwapWatcherData) -> SixteenPositions {
+        SixteenPositions {
+            uuid: data.uuid,
+            secret_hash: data.secret_hash.clone(),
+            maker_payment_spend_preimage: data.maker_payment_spend_preimage.clone(),
+            taker_payment_refund_preimage: data.taker_payment_refund_preimage.clone(),
+            swap_started_at: data.swap_started_at,
+            lock_duration: data.lock_duration,
+            taker_coin: data.taker_coin.clone(),
+            taker_fee_hash: data.taker_fee_hash.clone(),
+            taker_payment_hash: data.taker_payment_hash.clone(),
+            taker_coin_start_block: data.taker_coin_start_block,
+            taker_payment_confirmations: data.taker_payment_confirmations,
+            taker_payment_requires_nota: data.taker_payment_requires_nota,
+            maker_coin: data.maker_coin.clone(),
+            maker_pub: data.maker_pub.clone(),
+            maker_payment_hash: data.maker_payment_hash.clone(),
+            maker_coin_start_block: data.maker_coin_start_block,
+        }
+    }
+
+    /// The MessagePack bytes of the envelope of a payload whose positions are `positions`, written as an array: a map
+    /// of one entry, the variant 0, then the array (of 16 to 18 positions, an array 16 header).
+    fn positional(positions: &[Vec<u8>]) -> Vec<u8> {
+        let mut bytes = vec![0x81, 0x00, 0xdc, 0x00, positions.len() as u8];
+        for position in positions {
+            bytes.extend_from_slice(position);
+        }
+        bytes
+    }
+
+    /// The MessagePack bytes of each of the 16 positions of `data`, in order.
+    fn encoded_positions(data: &TakerSwapWatcherData) -> Vec<Vec<u8>> {
+        fn one<T: Serialize>(value: &T) -> Vec<u8> { mm2_p2p::encode_message(value).unwrap() }
+        vec![
+            one(&data.uuid),
+            one(&data.secret_hash),
+            one(&data.maker_payment_spend_preimage),
+            one(&data.taker_payment_refund_preimage),
+            one(&data.swap_started_at),
+            one(&data.lock_duration),
+            one(&data.taker_coin),
+            one(&data.taker_fee_hash),
+            one(&data.taker_payment_hash),
+            one(&data.taker_coin_start_block),
+            one(&data.taker_payment_confirmations),
+            one(&data.taker_payment_requires_nota),
+            one(&data.maker_coin),
+            one(&data.maker_pub),
+            one(&data.maker_payment_hash),
+            one(&data.maker_coin_start_block),
+        ]
+    }
+
+    fn decoded(bytes: &[u8]) -> TakerSwapWatcherData {
+        match mm2_p2p::decode_message::<SwapWatcherMsg>(bytes).expect("the payload decodes") {
+            SwapWatcherMsg::TakerSwapWatcherMsg(data) => data,
+        }
+    }
+
+    /// The maker's taker-coin key of the tests: a usable compressed public key (the curve's generator point).
+    const MAKER_TAKER_COIN_KEY: [u8; 33] = [
+        0x02, 0x79, 0xbe, 0x66, 0x7e, 0xf9, 0xdc, 0xbb, 0xac, 0x55, 0xa0, 0x62, 0x95, 0xce, 0x87, 0x0b, 0x07, 0x02,
+        0x9b, 0xfc, 0xdb, 0x2d, 0xce, 0x28, 0xd9, 0x59, 0xf2, 0x81, 0x5b, 0x16, 0xf8, 0x17, 0x98,
+    ];
+
+    /// A Reloaded payload has 17 positions: positions 1 to 16 as a reference taker writes them, position 17 the
+    /// maker's taker-coin key.
+    #[test]
+    fn position_17_is_written_after_the_16_positions() {
+        let mut data = payload();
+        data.maker_taker_coin_pub = Some(MAKER_TAKER_COIN_KEY.to_vec());
+        let bytes = mm2_p2p::encode_message(&SwapWatcherMsg::TakerSwapWatcherMsg(data.clone())).unwrap();
+        let mut positions = encoded_positions(&data);
+        positions.push(mm2_p2p::encode_message(&MAKER_TAKER_COIN_KEY.to_vec()).unwrap());
+        assert!(bytes == positional(&positions), "17 positions");
+        let reference = mm2_p2p::encode_message(&ReferenceMsg::TakerSwapWatcherMsg(sixteen_positions(&data))).unwrap();
+        assert!(reference == positional(&encoded_positions(&data)), "16 positions");
+        assert!(
+            decoded(&bytes).maker_taker_coin_pub == Some(MAKER_TAKER_COIN_KEY.to_vec()),
+            "position 17 decodes"
+        );
+    }
+
+    /// A payload of 16 positions, a reference taker's, decodes with position 17 absent; without it the payload is
+    /// written with 16 positions.
+    #[test]
+    fn a_payload_of_16_positions_decodes_with_position_17_absent() {
+        let data = payload();
+        let reference = mm2_p2p::encode_message(&ReferenceMsg::TakerSwapWatcherMsg(sixteen_positions(&data))).unwrap();
+        let decoded = decoded(&reference);
+        assert!(decoded.maker_taker_coin_pub.is_none(), "position 17 is absent");
+        assert!(decoded.maker_pub == data.maker_pub, "position 14 decodes");
+        assert_eq!(decoded.maker_coin_start_block, data.maker_coin_start_block);
+        let written = mm2_p2p::encode_message(&SwapWatcherMsg::TakerSwapWatcherMsg(data)).unwrap();
+        assert!(written == reference, "written with 16 positions");
+    }
+
+    /// A nil at position 17 decodes as absent.
+    #[test]
+    fn a_nil_at_position_17_decodes_as_absent() {
+        let data = payload();
+        let mut positions = encoded_positions(&data);
+        positions.push(mm2_p2p::encode_message(&None::<Vec<u8>>).unwrap());
+        assert_eq!(positions[16], [0xc0], "a nil");
+        assert!(
+            decoded(&positional(&positions)).maker_taker_coin_pub.is_none(),
+            "a nil is absent"
+        );
+    }
+
+    /// A payload of 18 positions decodes (CRD ch.09 §9.10A item 20.2): the trailing position is ignored.
+    #[test]
+    fn a_payload_of_18_positions_decodes() {
+        let data = payload();
+        let mut positions = encoded_positions(&data);
+        positions.push(mm2_p2p::encode_message(&MAKER_TAKER_COIN_KEY.to_vec()).unwrap());
+        positions.push(mm2_p2p::encode_message(&42u64).unwrap());
+        let decoded = decoded(&positional(&positions));
+        assert!(
+            decoded.maker_taker_coin_pub == Some(MAKER_TAKER_COIN_KEY.to_vec()),
+            "position 17 decodes"
+        );
+        assert!(decoded.maker_pub == data.maker_pub, "position 14 decodes");
+    }
+
+    /// A node whose taker payment's HTLC names the maker's taker-coin key, which differs from position 14.
+    fn node_with_two_maker_keys() -> Node {
+        node_with(
+            |taker| taker.htlc_maker_key = Some(MAKER_TAKER_COIN_KEY.to_vec()),
+            |_| (),
+        )
+    }
+
+    fn with_position_17(key: &[u8]) -> TakerSwapWatcherData {
+        let mut data = payload();
+        data.maker_taker_coin_pub = Some(key.to_vec());
+        data
+    }
+
+    /// A job whose payload carries position 17 uses it for the taker-coin HTLC and runs to the watcher's claim.
+    #[test]
+    fn a_job_with_two_maker_keys_and_position_17_is_claimed_by_the_watcher() {
+        let node = node_with_two_maker_keys();
+        *node.taker.taker_search.lock().unwrap() = Box::new(|now, _| {
+            if now >= TAKER_LOCK {
+                claimed(MAKERS_CLAIM)
+            } else {
+                spend(Spend::NotSpent)
+            }
+        });
+        let claim = claim_with_secret();
+        *node.maker.maker_search.lock().unwrap() = Box::new(move |_, _| claimed(&claim));
+        let outcome = node.watch(with_position_17(&MAKER_TAKER_COIN_KEY), &PUBLISHER);
+        assert_eq!(outcome, Some(WatcherResult::ClaimedByWatcher));
+        assert!(node.maker.sent() == [claim_with_secret()], "the claim is sent");
+        let asked = node.taker.maker_keys_asked.lock().unwrap().clone();
+        assert!(
+            !asked.is_empty() && asked.iter().all(|key| *key == MAKER_TAKER_COIN_KEY.to_vec()),
+            "the taker coin is asked with position 17"
+        );
+    }
+
+    /// The same job runs to the watcher's refund.
+    #[test]
+    fn a_job_with_two_maker_keys_and_position_17_is_refunded_by_the_watcher() {
+        let node = node_with_two_maker_keys();
+        refund_sent_once_found(&node);
+        let outcome = node.watch(with_position_17(&MAKER_TAKER_COIN_KEY), &PUBLISHER);
+        assert_eq!(outcome, Some(WatcherResult::RefundedByWatcher));
+        assert!(node.taker.sent() == [REFUND_TEMPLATE.to_vec()], "the refund is sent");
+        let asked = node.taker.maker_keys_asked.lock().unwrap().clone();
+        assert!(
+            !asked.is_empty() && asked.iter().all(|key| *key == MAKER_TAKER_COIN_KEY.to_vec()),
+            "the taker coin is asked with position 17"
+        );
+    }
+
+    /// Without position 17, position 14 serves the taker coin too, and the payment check refuses the swap of a maker
+    /// with two keys.
+    #[test]
+    fn a_job_with_two_maker_keys_without_position_17_ends_in_the_payment_check_refusal() {
+        let node = node_with_two_maker_keys();
+        match node.run() {
+            Some(WatcherResult::StoppedOnError(text)) => {
+                assert!(
+                    text.starts_with("the taker payment check refused"),
+                    "the payment check refused"
+                )
+            },
+            _ => panic!("not the payment check's refusal"),
+        }
+        assert!(
+            *node.taker.maker_keys_asked.lock().unwrap() == [payload().maker_pub],
+            "the taker coin is asked with position 14"
+        );
+        assert!(node.taker.sent().is_empty() && node.maker.sent().is_empty());
+    }
+
+    /// A position 17 that is not a usable key makes the payment check refuse, before the coin is asked.
+    #[test]
+    fn a_position_17_of_5_bytes_makes_the_payment_check_refuse() {
+        let node = node();
+        match node.watch(with_position_17(&[2; 5]), &PUBLISHER) {
+            Some(WatcherResult::StoppedOnError(text)) => {
+                assert!(
+                    text.starts_with("the taker payment check refused"),
+                    "the payment check refused"
+                )
+            },
+            _ => panic!("not the payment check's refusal"),
+        }
+        assert!(
+            node.taker.payment_calls.lock().unwrap().is_empty(),
+            "the coin is not asked"
+        );
+        assert_eq!(
+            node.taker.fee_calls.load(Ordering::SeqCst),
+            1,
+            "the fee check ran as before"
+        );
+    }
+
+    /// A position 17 equal to position 14 (a maker with one key) runs as a payload without it.
+    #[test]
+    fn a_position_17_equal_to_position_14_runs_as_without_it() {
+        let single_key = MAKER_TAKER_COIN_KEY.to_vec();
+        let one_key = |position_17: bool| {
+            let mut data = payload();
+            data.maker_pub = single_key.clone();
+            if position_17 {
+                data.maker_taker_coin_pub = Some(single_key.clone());
+            }
+            data
+        };
+        let run = |data: TakerSwapWatcherData| {
+            let node = node_with(|taker| taker.htlc_maker_key = Some(single_key.clone()), |_| ());
+            refund_sent_once_found(&node);
+            let outcome = node.watch(data, &PUBLISHER);
+            let asked = node.taker.maker_keys_asked.lock().unwrap().clone();
+            let sent = node.taker.sent.lock().unwrap().clone();
+            (outcome, asked, sent)
+        };
+        let without = run(one_key(false));
+        let with = run(one_key(true));
+        assert_eq!(without.0, Some(WatcherResult::RefundedByWatcher));
+        assert!(with == without, "the same run with and without position 17");
     }
 }

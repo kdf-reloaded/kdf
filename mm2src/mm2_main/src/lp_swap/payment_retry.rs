@@ -15,6 +15,9 @@
 //!    ([`coins::SwapOps::is_saved_payment_dead`]) and the already-sent question finds no payment;
 //! 4. every answer that decides nothing keeps the wait going.
 //!
+//! A taker that publishes a watcher payload hands each saved version to [`CopyBeforeBroadcast`] after its save and
+//! before its broadcast (CRD ch.09 §9.10B B10).
+//!
 //! The run of a swap can end at any await. At the next start the step finds the saved bytes in the record and goes on
 //! with the wait; it signs nothing before one pass of it. While the node is stopping, no failed event of the step
 //! carries a transaction, so the run loop does not save it (`swap_step_stop.rs`) and the swap resumes the same way.
@@ -25,11 +28,13 @@ use super::swap_rpc::SwapError;
 use coins::saved_fee::SaveSignedFee;
 use coins::saved_payment::{refused_for_unconfirmed_chain, SwapPaymentArgs};
 use coins::{MmCoinEnum, TransactionEnum, TransactionErr};
+use common::custom_futures::FutureTimerExt;
 use common::executor::Timer;
 use common::log::log_crate::Level;
-use common::log::{id_for_log, warn};
+use common::log::{debug, id_for_log, warn};
 use common::now_ms;
 use futures::compat::Future01CompatExt;
+use futures::future::BoxFuture;
 use mm2_core::mm_ctx::MmArc;
 use parking_lot::Mutex as PaMutex;
 use std::future::Future;
@@ -41,6 +46,10 @@ use uuid::Uuid;
 pub(super) const HEIGHT_POLL_SECS: f64 = 10.;
 #[cfg(test)]
 pub(super) const HEIGHT_POLL_SECS: f64 = 0.02;
+
+/// The longest wait of a broadcast for the watcher copy of its version (CRD ch.09 §9.10B B10, plan D2 (c)), in seconds:
+/// past it the broadcast goes on and the copy is dropped.
+pub(super) const WATCHER_COPY_BOUND_SECS: f64 = 20.;
 
 /// What stands in an error text in place of a signed payment.
 const SIGNED_PAYMENT_PLACEHOLDER: &str = "<signed payment transaction>";
@@ -143,6 +152,41 @@ struct Versions {
     saved: Option<Vec<u8>>,
     /// Whether the saved payment was shown to be dead.
     dead: bool,
+    /// Every version whose copy this run handed to [`CopyBeforeBroadcast`]: at most one copy per version and run.
+    copied: Vec<Vec<u8>>,
+}
+
+/// What publishes a copy of the payment before each broadcast of a saved version (CRD ch.09 §9.10B B10, plan D2 (c)):
+/// the taker's watcher payload. It is called with the saved bytes of a version: after each successful save and before
+/// the coin broadcasts that version, and once for bytes loaded from the record before their first broadcast in a run;
+/// never for the broadcast of the same version after a new block. The broadcast waits for it at most `bound_secs`;
+/// past that the copy is dropped with one DEBUG line.
+#[derive(Clone)]
+pub(super) struct CopyBeforeBroadcast {
+    pub publish: Arc<dyn Fn(Vec<u8>) -> BoxFuture<'static, ()> + Send + Sync>,
+    pub bound_secs: f64,
+}
+
+impl CopyBeforeBroadcast {
+    /// Publishes the copy of `bytes` unless this run copied that version already, waiting at most the bound.
+    async fn publish_once(&self, versions: &PaMutex<Versions>, bytes: Vec<u8>, uuid: &Uuid, role: PaymentRole) {
+        {
+            let mut versions = versions.lock();
+            if versions.copied.contains(&bytes) {
+                return;
+            }
+            versions.copied.push(bytes.clone());
+        }
+        if (self.publish)(bytes).timeout_secs(self.bound_secs).await.is_err() {
+            debug!(
+                "Swap {}: the watcher copy of the {} payment did not finish within {} s; the payment is broadcast \
+                 without it",
+                id_for_log(uuid),
+                role.name(),
+                self.bound_secs
+            );
+        }
+    }
 }
 
 /// The payment of one role in one swap, on a coin that saves it before the broadcast.
@@ -152,6 +196,8 @@ pub(super) struct SavedPayment<'a> {
     pub role: PaymentRole,
     pub coin: &'a MmCoinEnum,
     pub payment: SwapPaymentArgs,
+    /// The copy published before each broadcast of a saved version, when the swap publishes one.
+    pub copy_before_broadcast: Option<CopyBeforeBroadcast>,
 }
 
 impl SavedPayment<'_> {
@@ -184,8 +230,9 @@ impl SavedPayment<'_> {
             signed: loaded.iter().cloned().collect(),
             saved: loaded.clone(),
             dead: false,
+            copied: Vec::new(),
         }));
-        if loaded.is_some() {
+        if let Some(loaded) = loaded {
             say(
                 Level::Info,
                 format!(
@@ -196,6 +243,10 @@ impl SavedPayment<'_> {
                     id_for_log(&self.uuid)
                 ),
             );
+            // The loaded bytes get their copy once, before their first broadcast in this run.
+            if let Some(copy) = &self.copy_before_broadcast {
+                copy.publish_once(&versions, loaded, &self.uuid, self.role).await;
+            }
             return self.wait_for_block(&versions, None, deadline_passed, ask_sent).await;
         }
         if let Some(text) = deadline_passed(now_ms() / 1000) {
@@ -251,6 +302,7 @@ impl SavedPayment<'_> {
         dead: Option<&[u8]>,
     ) -> Result<TransactionEnum, TransactionErr> {
         let (ctx, uuid, role, versions) = (self.ctx.clone(), self.uuid, self.role, versions.clone());
+        let copy = self.copy_before_broadcast.clone();
         let replaceable = PaMutex::new(dead.map(<[u8]>::to_vec).into_iter().collect::<Vec<_>>());
         let save: SaveSignedFee = Arc::new(move |bytes: Vec<u8>| {
             let may_replace = {
@@ -260,12 +312,18 @@ impl SavedPayment<'_> {
                 before
             };
             versions.lock().signed.push(bytes.clone());
-            let (ctx, versions) = (ctx.clone(), versions.clone());
+            let (ctx, versions, copy) = (ctx.clone(), versions.clone(), copy.clone());
             Box::pin(async move {
                 save_signed_payment(&ctx, uuid, role, bytes.clone(), &may_replace).await?;
-                let mut versions = versions.lock();
-                versions.saved = Some(bytes);
-                versions.dead = false;
+                {
+                    let mut versions = versions.lock();
+                    versions.saved = Some(bytes.clone());
+                    versions.dead = false;
+                }
+                // A saved version gets its copy before the coin broadcasts it; a failed save publishes nothing.
+                if let Some(copy) = copy {
+                    copy.publish_once(&versions, bytes, &uuid, role).await;
+                }
                 Ok(())
             })
         });

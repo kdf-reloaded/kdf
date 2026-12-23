@@ -48,6 +48,8 @@ enum Ask {
     Broadcast(u32),
     Resend(u32),
     Dead(u32),
+    /// The copy published before the broadcast of a payment (CRD ch.09 §9.10B B10).
+    Copy(u32),
 }
 
 type Action = Box<dyn FnOnce(&mut World)>;
@@ -1392,4 +1394,251 @@ fn the_placeholder_replaces_signed_bytes() {
         format!("lower {PLACEHOLDER}, upper {PLACEHOLDER}, other abce")
     );
     assert_eq!(without_signed_bytes("abc".to_owned(), &[], PLACEHOLDER), "abc");
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// The copy before each broadcast (CRD ch.09 §9.10B B10, plan D2 (c))
+// ---------------------------------------------------------------------------------------------------------
+
+/// The taker payment of `swap` on the scripted coin, with `copy` before each broadcast.
+fn taker_payment_with<'a>(swap: &'a Swap, coin: &'a MmCoinEnum, copy: CopyBeforeBroadcast) -> SavedPayment<'a> {
+    SavedPayment {
+        ctx: &swap.ctx,
+        uuid: swap.uuid,
+        role: PaymentRole::Taker,
+        coin,
+        payment: SwapPaymentArgs {
+            time_lock: 1_000,
+            my_pub: vec![2; 33],
+            other_pub: vec![3; 33],
+            secret_hash: vec![0x5e; 20],
+            amount: "2.5".parse().unwrap(),
+            swap_contract_address: None,
+            search_from_block: 12,
+        },
+        copy_before_broadcast: Some(copy),
+    }
+}
+
+/// A copy that notes the payment it was given.
+fn noting_copy() -> CopyBeforeBroadcast {
+    CopyBeforeBroadcast {
+        publish: Arc::new(|bytes: Vec<u8>| {
+            world(|w| {
+                let number = w
+                    .number_of(&bytes)
+                    .expect("the copy gets the bytes of a signed payment");
+                w.asks.push(Ask::Copy(number));
+            });
+            Box::pin(futures::future::ready(()))
+        }),
+        bound_secs: 5.,
+    }
+}
+
+fn pay_with(swap: &Swap, copy: CopyBeforeBroadcast) -> Result<TransactionEnum, SwapError> {
+    let coin = MmCoinEnum::Test(TestCoin::default());
+    block_on(taker_payment_with(swap, &coin, copy).pay(|_| None, || futures::future::ready(question())))
+}
+
+/// Each saved version gets one copy, after its save and before its broadcast: a version signed again after a
+/// refusal for its fee gets its own.
+#[test]
+fn each_saved_version_gets_one_copy_before_its_broadcast() {
+    let swap = Swap::new(Role::Taker, IN_TIME);
+    world(|w| w.versions = 2);
+    let sent = pay_with(&swap, noting_copy()).unwrap();
+    assert_eq!(world(|w| w.number_of(&sent.tx_hex())), Some(2));
+    assert_eq!(asks(), [
+        Ask::Sign(1),
+        Ask::Copy(1),
+        Ask::Broadcast(1),
+        Ask::Sign(2),
+        Ask::Copy(2),
+        Ask::Broadcast(2)
+    ]);
+}
+
+/// Bytes loaded from the record after a restart get one copy before their first broadcast in the run, and none at
+/// the broadcasts after the next blocks.
+#[test]
+fn loaded_bytes_get_one_copy_before_their_first_broadcast_only() {
+    let swap = Swap::new(Role::Taker, IN_TIME);
+    let number = world(World::sign);
+    block_on(save_signed_payment(
+        &swap.ctx,
+        swap.uuid,
+        PaymentRole::Taker,
+        bytes(number),
+        &[],
+    ))
+    .unwrap();
+    refuse(CHAIN_REFUSAL);
+    block(|_| ());
+    block(|w| w.refusal = None);
+    let sent = pay_with(&swap, noting_copy()).unwrap();
+    assert_eq!(world(|w| w.number_of(&sent.tx_hex())), Some(1));
+    let asked = asks();
+    assert_eq!(asked.iter().filter(|ask| **ask == Ask::Copy(1)).count(), 1, "one copy");
+    assert_eq!(
+        asked.iter().filter(|ask| **ask == Ask::Resend(1)).count(),
+        3,
+        "three resends"
+    );
+    let first_resend = asked.iter().position(|ask| *ask == Ask::Resend(1)).unwrap();
+    assert!(
+        asked[..first_resend].contains(&Ask::Copy(1)),
+        "the copy before the first resend"
+    );
+}
+
+/// A copy that never returns delays the broadcast by its bound and no more; the payment is broadcast.
+#[test]
+fn a_copy_that_never_returns_delays_the_broadcast_by_its_bound() {
+    let swap = Swap::new(Role::Taker, IN_TIME);
+    let hanging = CopyBeforeBroadcast {
+        publish: Arc::new(|_| Box::pin(futures::future::pending())),
+        bound_secs: 0.3,
+    };
+    let started = now_ms();
+    let sent = pay_with(&swap, hanging).unwrap();
+    let elapsed = now_ms() - started;
+    assert_eq!(world(|w| w.number_of(&sent.tx_hex())), Some(1));
+    assert_eq!(asks(), [Ask::Sign(1), Ask::Broadcast(1)]);
+    assert!(elapsed >= 300, "the broadcast waited for the copy");
+    assert!(elapsed < 10_000, "the broadcast waited no longer than the bound");
+}
+
+/// A save that fails publishes no copy, and nothing is broadcast.
+#[test]
+fn a_failed_save_publishes_no_copy() {
+    let swap = Swap::new(Role::Taker, IN_TIME);
+    let path = super::super::my_swap_file_path(&swap.ctx, &swap.uuid);
+    world(|w| {
+        w.before_save
+            .insert(1, Box::new(move |_| std::fs::remove_file(path).unwrap()))
+    });
+    assert!(pay_with(&swap, noting_copy()).is_err());
+    assert_eq!(asks(), [Ask::Sign(1)]);
+}
+
+thread_local! {
+    static PUBLISHED: RefCell<Option<futures::channel::mpsc::Receiver<mm2_p2p::atomicdex_behaviour::AdexBehaviourCmd>>> =
+        const { RefCell::new(None) };
+}
+
+/// The watcher payloads published on the P2P layer since the last call.
+fn published_payloads() -> Vec<super::super::TakerSwapWatcherData> {
+    use mm2_p2p::atomicdex_behaviour::AdexBehaviourCmd;
+    PUBLISHED.with(|published| {
+        let mut published = published.borrow_mut();
+        let published = published.as_mut().expect("the test has a P2P layer");
+        let mut payloads = Vec::new();
+        while let Ok(cmd) = published.try_recv() {
+            let msg = match cmd {
+                AdexBehaviourCmd::PublishMsg { topics, msg, .. }
+                | AdexBehaviourCmd::PublishMsgFrom { topics, msg, .. }
+                    if topics[0].starts_with(super::super::WATCHER_PREFIX) =>
+                {
+                    msg
+                },
+                _ => continue,
+            };
+            let (super::super::SwapWatcherMsg::TakerSwapWatcherMsg(data), _, _) =
+                mm2_p2p::decode_signed::<super::super::SwapWatcherMsg>(&msg).unwrap();
+            payloads.push(data);
+        }
+        payloads
+    })
+}
+
+/// The taker's payment step with watchers: each saved version is published before its broadcast with its own
+/// payment identifier, and the copy after the step and the recorded event carry the templates of the copy before the
+/// broadcast that was accepted. The templates are built once per version.
+#[test]
+fn the_taker_publishes_each_saved_version_before_its_broadcast() {
+    use super::super::taker_swap::{watcher_coin_opts_in, watcher_template, WatcherMessageData, WatcherTemplate};
+
+    let swap = Swap::new(Role::Taker, IN_TIME);
+    world(|w| w.versions = 2);
+    let (sender, receiver) = futures::channel::mpsc::channel(100);
+    crate::mm2::lp_network::P2PContext::new(sender).store_to_mm_arc(&swap.ctx);
+    PUBLISHED.with(|published| *published.borrow_mut() = Some(receiver));
+    watcher_coin_opts_in.mock_safe(|_| MockResult::Return(true));
+    static TEMPLATES_BUILT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    watcher_template.mock_safe(|_, template, payment, _, _, _, _| {
+        TEMPLATES_BUILT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let marker = 5_000 + payment.len() as u32 + if template == WatcherTemplate::Claim { 0 } else { 1 };
+        MockResult::Return(Box::new(futures01::future::ok(tx(marker))))
+    });
+    thread_local! {
+        static BEFORE: RefCell<Vec<(u32, super::super::TakerSwapWatcherData)>> = const { RefCell::new(Vec::new()) };
+    }
+    for number in [1, 2] {
+        world(|w| {
+            w.after_save.insert(
+                number,
+                Box::new(move |_| {
+                    let copies = published_payloads();
+                    assert_eq!(copies.len(), 1, "one copy before the broadcast");
+                    BEFORE.with(|before| before.borrow_mut().push((number, copies[0].clone())));
+                }),
+            )
+        });
+    }
+
+    let (events, _) = block_on(TakerSwap::run_saved_payment_step(
+        &swap.ctx,
+        MmCoinEnum::Test(TestCoin::default()),
+        MmCoinEnum::Test(TestCoin::default()),
+        &swap.uuid,
+        PACING,
+    ));
+
+    let before = BEFORE.with(|before| before.borrow().clone());
+    assert_eq!(before.len(), 2);
+    for (number, copy) in &before {
+        assert_eq!(
+            copy.taker_payment_hash,
+            tx(*number).tx_hash().0,
+            "the identifier of its version"
+        );
+    }
+    let after = published_payloads();
+    assert_eq!(after.len(), 1, "one copy after the broadcast");
+    assert_eq!(after[0].taker_payment_hash, tx(2).tx_hash().0);
+    assert!(
+        after[0].maker_payment_spend_preimage == before[1].1.maker_payment_spend_preimage,
+        "the claim template of the copy before the broadcast"
+    );
+    assert!(
+        after[0].taker_payment_refund_preimage == before[1].1.taker_payment_refund_preimage,
+        "the refund template of the copy before the broadcast"
+    );
+    match events.as_slice() {
+        [TakerSwapEvent::TakerPaymentSent(sent), TakerSwapEvent::WatcherMessageSent(Some(data))] => {
+            assert!(sent.tx_hex.0 == bytes(2), "the second version is sent");
+            assert!(
+                *data
+                    == WatcherMessageData {
+                        claim: Some(before[1].1.maker_payment_spend_preimage.clone()),
+                        refund: Some(before[1].1.taker_payment_refund_preimage.clone()),
+                    },
+                "the templates of the copy before the broadcast"
+            );
+        },
+        _ => panic!("not the events of a payment with watchers"),
+    }
+    assert_eq!(asks(), [
+        Ask::Question,
+        Ask::Sign(1),
+        Ask::Broadcast(1),
+        Ask::Sign(2),
+        Ask::Broadcast(2)
+    ]);
+    assert_eq!(
+        TEMPLATES_BUILT.load(std::sync::atomic::Ordering::SeqCst),
+        4,
+        "built once per version"
+    );
 }
