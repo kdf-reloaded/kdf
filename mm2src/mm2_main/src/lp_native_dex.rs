@@ -48,6 +48,7 @@ use crate::mm2::lp_network::{lp_network_ports, p2p_event_process_loop, subscribe
 use crate::mm2::lp_ordermatch::{broadcast_maker_orders_keep_alive_loop, clean_memory_loop, init_ordermatch_context,
                                 lp_ordermatch_loop, maker_outbox_loop, maker_pause_check_loop, orders_kick_start,
                                 BalanceUpdateOrdermatchHandler, OrdermatchInitError};
+use crate::mm2::lp_swap::swap_watcher::register_watcher_subscription;
 use crate::mm2::lp_swap::unfinished_swaps_view::register_for_node as register_unfinished_swaps_view_for_node;
 use crate::mm2::lp_swap::{clear_running_swaps, swap_kick_starts};
 use crate::mm2::rpc::spawn_rpc;
@@ -551,6 +552,10 @@ pub async fn lp_init_continue(ctx: MmArc) -> MmInitResult<()> {
     init_ordermatch_context(&ctx).mm_err(Into::into)?;
     init_message_service(&ctx).await.mm_err(Into::into)?;
     init_p2p(ctx.clone()).await.mm_err(Into::into)?;
+    // Every activation route subscribes a watcher to the watcher topic of a coin that opts in (CRD ch.09 §9.10B B5).
+    register_watcher_subscription(&ctx)
+        .await
+        .map_to_mm(MmInitError::Internal)?;
 
     let balance_update_ordermatch_handler = BalanceUpdateOrdermatchHandler::new(ctx.clone());
     register_balance_update_handler(ctx.clone(), Box::new(balance_update_ordermatch_handler)).await;

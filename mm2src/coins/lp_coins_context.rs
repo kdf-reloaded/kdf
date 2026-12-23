@@ -144,6 +144,9 @@ impl MmCoinEnum {
 #[derive(Default)]
 pub(crate) struct CoinRegistry {
     entries: HashMap<String, MmCoinEnum>,
+    /// What the node does with each coin that joins the registry, on every activation route; the swap layer's watcher
+    /// subscription (CRD ch.09 §9.10B B5). `None` until the node registers it.
+    registered_hook: Option<CoinRegisteredHook>,
     /// The background work of each registered instance, by ticker; its id is the identity of the instance (CRD ch.43
     /// R43.1E.5 item 4, ch.55 R55.4.9). A ticker is a key here exactly when it is a key of `entries`.
     work: HashMap<String, Arc<CoinWork>>,
@@ -151,6 +154,9 @@ pub(crate) struct CoinRegistry {
     passive: HashSet<String>,
     dependents: HashMap<String, BTreeSet<String>>,
 }
+/// What the node does with a coin that joins the registry (CRD ch.09 §9.10B B5). It runs while the registry is held,
+/// so it must not wait and must not read the registry.
+pub type CoinRegisteredHook = Arc<dyn Fn(&MmCoinEnum) + Send + Sync>;
 /// The coins that are registered and not passive: what every method that needs an active coin sees (CRD ch.43
 /// R43.1E.6 item 1).
 pub(crate) struct ActiveCoins<'a>(&'a CoinRegistry);
@@ -201,6 +207,9 @@ impl CoinRegistry {
     ) -> Option<MmCoinEnum> {
         if let Some(replaced) = self.work.insert(ticker.clone(), work) {
             replaced.abort_all();
+        }
+        if let Some(hook) = &self.registered_hook {
+            hook(&coin);
         }
         self.entries.insert(ticker, coin)
     }
@@ -385,6 +394,12 @@ impl CoinsContext {
 
     pub(crate) fn is_single_bchd_host_relaxed(&self, ticker: &str) -> bool {
         self.single_bchd_host_relaxed.lock().contains(ticker)
+    }
+
+    /// Registers what the node does with each coin that joins the registry (CRD ch.09 §9.10B B5). A second
+    /// registration replaces the first.
+    pub(crate) async fn set_coin_registered_hook(&self, hook: CoinRegisteredHook) {
+        self.coins.lock().await.registered_hook = Some(hook);
     }
 
     pub(crate) fn has_unfinished_swaps_view(&self) -> bool { self.unfinished_swaps_view.lock().is_some() }

@@ -431,8 +431,8 @@ pub(crate) async fn process_p2p_message(
                 }
             },
             Some(lp_swap::WATCHER_PREFIX) => {
-                lp_swap::process_watcher_msg(ctx.clone(), &message.data).await;
-                to_propagate = true;
+                // CRD ch.09 R23, §9.10B B4: the handler answers at once; the admission and job run in a task.
+                to_propagate = lp_swap::process_watcher_msg(&ctx, &message.data);
             },
             None | Some(_) => (),
         }

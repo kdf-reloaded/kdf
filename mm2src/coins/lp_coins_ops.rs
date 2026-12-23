@@ -1077,6 +1077,16 @@ pub fn register_unfinished_swaps_view(
     coins_ctx.set_unfinished_swaps_view(view);
     Ok(())
 }
+/// Registers what the node does with each coin that joins the registry, whatever route activated it: the swap
+/// layer's watcher subscription (CRD ch.09 §9.10B B5). A second registration replaces the first.
+///
+/// # Errors
+///
+/// Returns the reason when the coins context cannot be created.
+pub async fn register_coin_registered_hook(ctx: &MmArc, hook: CoinRegisteredHook) -> Result<(), String> {
+    CoinsContext::from_ctx(ctx)?.set_coin_registered_hook(hook).await;
+    Ok(())
+}
 /// Whether a reader of the unfinished swaps is registered in this context.
 ///
 /// # Errors
