@@ -7,29 +7,38 @@
 ///   1. Validate the taker fee on-chain
 ///   2. Validate the taker payment on-chain
 ///   3. Wait for the taker payment to be spent (normal completion)
-///   4. If spent → extract secret → broadcast maker payment spend preimage
+///   4. If spent → extract secret → put it into the claim template and broadcast it
 ///   5. If timeout → broadcast taker payment refund preimage
 ///
 /// The watcher carries **precomputed** spend/refund transactions so it never
 /// needs the taker's private key.
+///
+/// The node acts as a watcher only with `is_watcher` (CRD ch.09 R22, §9.10B B4). A payload passes the admission of
+/// §9.10B B6 before its job runs; the job runs items 1, 2, 4 and 5 of §9.10A with the additions of B7–B9.
+use crate::mm2::lp_network::{broadcast_p2p_msg, subscribe_to_topic};
 use crate::mm2::lp_swap::evidence_wait::{clock_secs, doubling_pause_secs, watcher_secret_limit_text, Read, WaitLog,
                                          SECRET_REREAD_CAP_SECS};
 use crate::mm2::lp_swap::taker_swap::{spend_secret, REOPEN_LOOKBACK_SECS};
-use crate::mm2::lp_swap::SwapsContext;
+use crate::mm2::lp_swap::{lock_ignoring_poison, tx_helper_topic, SavedSwap, SavedSwapIo, SwapsContext};
 use coins::swap_evidence::is_undetermined;
-use coins::{lp_coinfind, MmCoinEnum};
-use common::executor::Timer;
+use coins::{lp_coinfind, CanRefundHtlc, MmCoinEnum, WatcherAnswer, WatcherSearchCursor,
+            WatcherSearchForSwapTxSpendInput, WatcherSearchMakerPaymentSpendInput, WatcherSpend, WatcherSpendSearch,
+            WatcherTxIndex, WatcherTxIndexGap, WatcherValidatePaymentInput, WatcherValidateTakerFeeInput};
+use common::executor::{spawn, Timer};
 use common::log::{debug, error, id_for_log, info, warn};
-use common::now_ms;
 use common::state_machine::prelude::*;
+use futures::channel::oneshot;
 use futures::compat::Future01CompatExt;
-use futures::future::BoxFuture;
+use futures::future::{select, BoxFuture, Either};
 use futures::FutureExt;
 use mm2_core::mm_ctx::MmArc;
 use mm2_p2p::TopicPrefix;
+use parking_lot::Mutex as PaMutex;
 use serde::{Deserialize, Serialize};
+use serde_json::Value as Json;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -50,6 +59,10 @@ const TAKER_FEE_VALIDATION_RETRY_SECS: f64 = 10.0;
 /// Default seconds to wait for taker payment to appear on-chain.
 const WAIT_TAKER_PAYMENT_DEFAULT_SECS: f64 = 60.0;
 
+/// Default factor of the lock duration until which the watcher waits for the taker's own claim of the maker payment
+/// (CRD ch.09 §9.10A items 2.4 and 8): 1.0, the taker lock time.
+const WAIT_MAKER_PAYMENT_SPEND_FACTOR_DEFAULT: f64 = 1.0;
+
 /// Default poll interval when searching for taker payment spend (seconds).
 const SEARCH_INTERVAL_DEFAULT_SECS: f64 = 300.0;
 
@@ -57,8 +70,67 @@ const SEARCH_INTERVAL_DEFAULT_SECS: f64 = 300.0;
 /// refund_start = swap_started_at + (lock_duration * REFUND_START_FACTOR)
 const REFUND_START_FACTOR: f64 = 1.5;
 
-/// Duration (seconds) that a taker swap watcher lock stays active.
-const TAKER_SWAP_WATCHER_ENTRY_TIMEOUT_SECS: u64 = 21600; // 6 hours
+/// The poll interval of the taker-payment check (CRD ch.09 §9.10A item 1.2, §9.10B B7): a payment that is not found,
+/// not confirmed or not readable is looked at again after this many seconds.
+const PAYMENT_CHECK_POLL_SECS: f64 = 15.0;
+
+/// The taker-payment check gives up at the swap start plus this fraction of the lock duration (CRD ch.09 §9.10A item
+/// 1.2, §9.10B B3): four fifths.
+const PAYMENT_CHECK_LIMIT_NUMERATOR: u64 = 4;
+const PAYMENT_CHECK_LIMIT_DENOMINATOR: u64 = 5;
+
+/// The pause after a refundability check that failed (CRD ch.09 §9.10A item 5), in seconds.
+const REFUND_GATE_RETRY_SECS: f64 = 30.0;
+
+/// The length of the fee field a payload must carry (CRD ch.09 R6a, §9.10B B6).
+const FEE_FIELD_LEN: usize = 32;
+
+/// The lock durations a release build admits (CRD ch.09 §9.10A item 16, §9.10B B6): the standard payment lock
+/// duration and its fourfold and tenfold multiples, in seconds.
+const RELEASE_LOCK_DURATIONS: [u64; 3] = [7_800, 31_200, 78_000];
+
+/// Whether this build admits any lock duration: test builds and the `custom-swap-locktime` feature, which the docker
+/// and lab runs use with short lock durations and which is never on in a release build.
+const ANY_LOCK_DURATION: bool = cfg!(any(test, feature = "custom-swap-locktime"));
+
+/// The admission refuses a payload whose swap start lies more than this many seconds ahead of the node's clock (CRD
+/// ch.09 §9.10B B6, the step after the lock duration): a start far ahead would move every deadline of the job.
+const MAX_START_SKEW_SECS: u64 = 600;
+
+/// At most this many fee checks run at once (plan D6): only a passed fee check ties a publishing key to a real fee.
+const MAX_RUNNING_FEE_CHECKS: usize = 64;
+
+/// At most this many admitted payloads wait for a fee-check slot (plan D6); a payload beyond that is dropped.
+const MAX_QUEUED_FEE_CHECKS: usize = 256;
+
+/// At most this many jobs per publishing key, counted once their fee check passed (plan D6): the open swaps of one
+/// busy taker on one coin.
+const MAX_JOBS_PER_KEY: usize = 64;
+
+/// At most this many jobs in total, counted once their fee check passed (plan D6).
+const MAX_JOBS_TOTAL: usize = 512;
+
+/// A drop over one limit is logged at most once in this many seconds (plan D6), with the count of the drops since the
+/// last line.
+const DROP_LOG_INTERVAL_SECS: u64 = 60;
+
+/// A payload refused because a coin's daemon keeps no transaction index is logged at most once per coin in this many
+/// seconds (CRD ch.09 §9.10B, status note of 2026-12-22).
+const TX_INDEX_REFUSAL_LOG_INTERVAL_SECS: u64 = 3600;
+
+/// At most this many payloads per coin wait for, or run, the transaction-index detection of that coin; a payload
+/// beyond that is refused at that step. The detection can take hundreds of daemon calls; a taker repeats its payload,
+/// so a refused copy is picked up from a later one once the answer is cached.
+const MAX_TX_INDEX_WAITERS: usize = 16;
+
+/// The shortest `search_interval` the watcher uses, in seconds: a smaller setting would search back to back.
+const MIN_SEARCH_INTERVAL_SECS: f64 = 1.0;
+
+/// The shortest wait the watcher uses, in seconds: a negative setting does not make a wait negative.
+const MIN_WAIT_SECS: f64 = 0.0;
+
+/// The longest step in which the job's end is waited for, in seconds; the clock is read after each step.
+const JOB_END_STEP_SECS: f64 = 3600.0;
 
 // ── Wire Protocol ────────────────────────────────────────────────────
 
@@ -99,66 +171,784 @@ pub struct TakerSwapWatcherData {
     pub maker_coin_start_block: u64,
 }
 
+impl TakerSwapWatcherData {
+    fn taker_locktime(&self) -> u64 { self.swap_started_at.saturating_add(self.lock_duration) }
+
+    /// The job's end (CRD ch.09 §9.10B B9): the taker lock time plus 30 days, the limit the secret read already uses.
+    fn job_end(&self) -> u64 { secret_wait_limit(self.taker_locktime()) }
+}
+
+// ── Node switches (CRD ch.09 R22, §9.10B B4) ─────────────────────────
+
+/// The top-level `MM2.json` boolean `is_watcher` (default `false`): the node decodes watcher messages, admits payloads
+/// and runs jobs, and subscribes to the watcher topic of each coin that opts in.
+pub fn is_watcher(ctx: &MmArc) -> bool { ctx.conf["is_watcher"].as_bool().unwrap_or(false) }
+
+/// The top-level `MM2.json` boolean `use_watchers` (default `true`): the node, as a taker, publishes watcher payloads.
+/// The taker's use of it is a later change; this reads it.
+pub fn use_watchers(ctx: &MmArc) -> bool { ctx.conf["use_watchers"].as_bool().unwrap_or(true) }
+
 // ── Watcher Configuration ────────────────────────────────────────────
 
-/// Per-coin watcher timing overrides (from coin config JSON).
-#[derive(Clone, Debug, Deserialize)]
+/// The watcher's timing settings, the `MM2.json` object `watcher_conf` (CRD ch.09 §9.10A item 8, §9.10B B4). A
+/// missing member takes its default and unknown members are ignored; a member of the wrong type replaces the whole
+/// object with the defaults ([`WatcherConf::from_node_conf`]). It is read when a job starts and applies to that job.
+/// `wait_taker_payment` is at least [`MIN_WAIT_SECS`] and `search_interval` at least [`MIN_SEARCH_INTERVAL_SECS`]; a
+/// smaller setting takes that floor.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct WatcherConf {
+    /// Seconds the job waits once before its first check of the taker payment.
     #[serde(default = "default_wait_taker_payment")]
     pub wait_taker_payment: f64,
-    #[serde(default = "default_search_interval")]
-    pub search_interval: f64,
+    /// The factor of the lock duration until which the job waits for the taker's own claim of the maker payment.
+    #[serde(default = "default_wait_maker_payment_spend_factor")]
+    pub wait_maker_payment_spend_factor: f64,
+    /// The factor of the lock duration at which the refund starts.
     #[serde(default = "default_refund_start_factor")]
     pub refund_start_factor: f64,
+    /// Seconds between two searches for a spend.
+    #[serde(default = "default_search_interval")]
+    pub search_interval: f64,
 }
 
 impl Default for WatcherConf {
     fn default() -> Self {
         WatcherConf {
             wait_taker_payment: WAIT_TAKER_PAYMENT_DEFAULT_SECS,
-            search_interval: SEARCH_INTERVAL_DEFAULT_SECS,
+            wait_maker_payment_spend_factor: WAIT_MAKER_PAYMENT_SPEND_FACTOR_DEFAULT,
             refund_start_factor: REFUND_START_FACTOR,
+            search_interval: SEARCH_INTERVAL_DEFAULT_SECS,
+        }
+    }
+}
+
+impl WatcherConf {
+    /// The `watcher_conf` member of the node's configuration `conf`: the defaults when it is absent, and when any of
+    /// its members has the wrong type (or the member is no object); the waits take their floors.
+    pub fn from_node_conf(conf: &Json) -> WatcherConf {
+        let read: WatcherConf = match conf.get("watcher_conf") {
+            None => WatcherConf::default(),
+            Some(value) => serde_json::from_value(value.clone()).unwrap_or_default(),
+        };
+        WatcherConf {
+            wait_taker_payment: read.wait_taker_payment.max(MIN_WAIT_SECS),
+            search_interval: read.search_interval.max(MIN_SEARCH_INTERVAL_SECS),
+            ..read
         }
     }
 }
 
 fn default_wait_taker_payment() -> f64 { WAIT_TAKER_PAYMENT_DEFAULT_SECS }
+fn default_wait_maker_payment_spend_factor() -> f64 { WAIT_MAKER_PAYMENT_SPEND_FACTOR_DEFAULT }
 fn default_search_interval() -> f64 { SEARCH_INTERVAL_DEFAULT_SECS }
 fn default_refund_start_factor() -> f64 { REFUND_START_FACTOR }
 
-// ── Watcher State Machine Context ────────────────────────────────────
-
-/// Shared context accessible by all watcher states.
-pub struct WatcherStateMachineCtx {
-    /// MmArc context — used when watcher needs to query node state.
-    #[allow(dead_code)]
-    pub ctx: MmArc,
-    pub data: TakerSwapWatcherData,
-    pub conf: WatcherConf,
-    pub taker_coin: MmCoinEnum,
-    pub maker_coin: MmCoinEnum,
-    /// Public key of the watcher node's own P2P identity (from verified message signature).
-    pub verified_pub: Vec<u8>,
-    /// The entry that keeps a second watcher of the swap from starting; it is held for the whole run.
-    lock: SwapWatcherLock,
+/// `start` plus `factor` times `lock_duration`, in seconds.
+fn start_plus_factor(start: u64, factor: f64, lock_duration: u64) -> u64 {
+    start.saturating_add((factor * lock_duration as f64) as u64)
 }
 
-impl WatcherStateMachineCtx {
-    fn taker_locktime(&self) -> u64 { self.data.swap_started_at + self.data.lock_duration }
+// ── What a job uses of a coin and of the node ────────────────────────
 
-    fn refund_start_time(&self) -> u64 {
-        let factor = self.conf.refund_start_factor;
-        self.data.swap_started_at + (factor * self.data.lock_duration as f64) as u64
+/// How a search found the output of a payment (CRD ch.09 §9.10B B3), with the transactions as bytes.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Spend {
+    NotSpent,
+    NotYet(String),
+    Claimed(Vec<u8>),
+    Refunded(Vec<u8>),
+    Refused(String),
+    Undetermined(String),
+}
+
+/// One answer of a spend search, with the position the next search of the same job passes back.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SpendSearch {
+    pub(crate) spend: Spend,
+    pub(crate) cursor: Option<WatcherSearchCursor>,
+}
+
+impl From<WatcherSpendSearch> for SpendSearch {
+    fn from(search: WatcherSpendSearch) -> Self {
+        let spend = match search.spend {
+            WatcherSpend::NotSpent => Spend::NotSpent,
+            WatcherSpend::NotYet(e) => Spend::NotYet(e),
+            WatcherSpend::Claimed(tx) => Spend::Claimed(tx.tx_hex()),
+            WatcherSpend::Refunded(tx) => Spend::Refunded(tx.tx_hex()),
+            WatcherSpend::Refused(e) => Spend::Refused(e),
+            WatcherSpend::Undetermined(e) => Spend::Undetermined(e),
+        };
+        SpendSearch {
+            spend,
+            cursor: search.cursor,
+        }
+    }
+}
+
+/// One coin as a watcher's admission and job use it. Each call is one attempt (the coin methods of CRD ch.09 §9.10B
+/// B3); the job owns the retries, waits and deadlines.
+#[async_trait::async_trait]
+pub(crate) trait WatcherCoin: Send + Sync {
+    fn coin_ticker(&self) -> &str;
+    /// Whether the coin opts in to watchers (CRD ch.09 R16).
+    fn opts_in(&self) -> bool;
+    async fn tx_index(&self) -> WatcherTxIndex;
+    async fn validate_taker_fee(&self, input: WatcherValidateTakerFeeInput) -> Result<WatcherAnswer<()>, String>;
+    /// On a pass, the payment as the check returned it.
+    async fn validate_taker_payment(
+        &self,
+        input: WatcherValidatePaymentInput,
+    ) -> Result<WatcherAnswer<Vec<u8>>, String>;
+    async fn search_taker_payment_spend(
+        &self,
+        input: WatcherSearchForSwapTxSpendInput<'_>,
+    ) -> Result<SpendSearch, String>;
+    async fn fetch_maker_payment(&self, maker_payment_hash: [u8; 32]) -> Result<WatcherAnswer<Vec<u8>>, String>;
+    async fn search_maker_payment_spend(
+        &self,
+        input: WatcherSearchMakerPaymentSpendInput<'_>,
+    ) -> Result<SpendSearch, String>;
+    /// The secret of the claim `spend`, checked against `secret_hash`.
+    async fn spend_secret(&self, secret_hash: &[u8], spend: &[u8]) -> Result<Vec<u8>, String>;
+    fn insert_secret(&self, claim_template: &[u8], secret: &[u8; 32]) -> Result<Vec<u8>, String>;
+    /// The redeem script of the maker payment's HTLC: the second push of the claim template's first scriptSig.
+    fn claim_redeem_script(&self, claim_template: &[u8]) -> Result<Vec<u8>, String>;
+    async fn can_refund(&self, locktime: u64) -> Result<CanRefundHtlc, String>;
+    async fn send_raw(&self, tx: &[u8]) -> Result<String, String>;
+    /// Whether `tx` has `confirmations` (notarized when `requires_nota`) now.
+    async fn is_final(&self, tx: &[u8], confirmations: u64, requires_nota: bool) -> bool;
+    /// The coin's own confirmation settings, for a transaction of the maker coin, of which the payload carries none.
+    fn own_confirmations(&self) -> (u64, bool);
+    /// The identifier of the transaction `tx`, or `None` when the coin cannot read it.
+    fn tx_id(&self, tx: &[u8]) -> Option<Vec<u8>>;
+}
+
+#[async_trait::async_trait]
+impl WatcherCoin for MmCoinEnum {
+    fn coin_ticker(&self) -> &str { (**self).ticker() }
+
+    fn opts_in(&self) -> bool { (**self).is_supported_by_watchers() }
+
+    async fn tx_index(&self) -> WatcherTxIndex { (**self).watcher_tx_index().await }
+
+    async fn validate_taker_fee(&self, input: WatcherValidateTakerFeeInput) -> Result<WatcherAnswer<()>, String> {
+        (**self).watcher_validate_taker_fee(input).compat().await
     }
 
-    /// Until when the watcher reads again the secret of a found spend whose read stays undetermined, in seconds
-    /// since the epoch (CRD ch.51 §51.6G R100 items 3 and 9). The spend is found, so the taker payment is the
-    /// maker's, and the watcher's claim of the maker payment can still help: also when the maker and the taker
-    /// are both offline for days, the maker cannot refund then.
-    fn secret_wait_limit(&self) -> u64 { secret_wait_limit(self.taker_locktime()) }
+    async fn validate_taker_payment(
+        &self,
+        input: WatcherValidatePaymentInput,
+    ) -> Result<WatcherAnswer<Vec<u8>>, String> {
+        let answer = (**self).watcher_validate_taker_payment(input).compat().await?;
+        Ok(match answer {
+            WatcherAnswer::Passed(tx) => WatcherAnswer::Passed(tx.tx_hex()),
+            WatcherAnswer::NotYet(e) => WatcherAnswer::NotYet(e),
+            WatcherAnswer::Refused(e) => WatcherAnswer::Refused(e),
+            WatcherAnswer::Undetermined(e) => WatcherAnswer::Undetermined(e),
+        })
+    }
+
+    async fn search_taker_payment_spend(
+        &self,
+        input: WatcherSearchForSwapTxSpendInput<'_>,
+    ) -> Result<SpendSearch, String> {
+        (**self)
+            .watcher_search_for_swap_tx_spend(input)
+            .await
+            .map(SpendSearch::from)
+    }
+
+    async fn fetch_maker_payment(&self, maker_payment_hash: [u8; 32]) -> Result<WatcherAnswer<Vec<u8>>, String> {
+        let answer = (**self).watcher_fetch_maker_payment(maker_payment_hash).await?;
+        Ok(match answer {
+            WatcherAnswer::Passed(tx) => WatcherAnswer::Passed(tx.tx_hex()),
+            WatcherAnswer::NotYet(e) => WatcherAnswer::NotYet(e),
+            WatcherAnswer::Refused(e) => WatcherAnswer::Refused(e),
+            WatcherAnswer::Undetermined(e) => WatcherAnswer::Undetermined(e),
+        })
+    }
+
+    async fn search_maker_payment_spend(
+        &self,
+        input: WatcherSearchMakerPaymentSpendInput<'_>,
+    ) -> Result<SpendSearch, String> {
+        (**self)
+            .watcher_search_for_maker_payment_spend(input)
+            .await
+            .map(SpendSearch::from)
+    }
+
+    async fn spend_secret(&self, secret_hash: &[u8], spend: &[u8]) -> Result<Vec<u8>, String> {
+        spend_secret(self, secret_hash, spend).await
+    }
+
+    fn insert_secret(&self, claim_template: &[u8], secret: &[u8; 32]) -> Result<Vec<u8>, String> {
+        (**self).watcher_insert_secret_into_claim(claim_template, secret)
+    }
+
+    fn claim_redeem_script(&self, claim_template: &[u8]) -> Result<Vec<u8>, String> {
+        // The parser the coin's insertion of the secret uses (UTXO templates, CRD ch.09 §9.10A item 3.3).
+        coins::utxo::utxo_common::watcher_claim_redeem_script(claim_template)
+    }
+
+    async fn can_refund(&self, locktime: u64) -> Result<CanRefundHtlc, String> {
+        (**self).can_refund_htlc(locktime).compat().await
+    }
+
+    async fn send_raw(&self, tx: &[u8]) -> Result<String, String> { (**self).send_raw_tx_bytes(tx).compat().await }
+
+    async fn is_final(&self, tx: &[u8], confirmations: u64, requires_nota: bool) -> bool {
+        // One look: the wait ends at once and answers whether the count is reached now. The deadline is a second
+        // ahead, so that a second ticking over before the coin reads the clock still leaves one look at the chain.
+        (**self)
+            .wait_for_confirmations(tx, confirmations, requires_nota, clock_secs() + 1, 1)
+            .compat()
+            .await
+            .is_ok()
+    }
+
+    fn own_confirmations(&self) -> (u64, bool) { ((**self).required_confirmations(), (**self).requires_notarization()) }
+
+    fn tx_id(&self, tx: &[u8]) -> Option<Vec<u8>> { (**self).tx_enum_from_bytes(tx).ok().map(|tx| tx.tx_hash().0) }
 }
 
-/// [`WatcherStateMachineCtx::secret_wait_limit`] from the taker payment's lock time.
+/// Whether `found` is the transaction `ours` on `coin`: the same identifier, or the same bytes when the coin cannot
+/// read either.
+fn same_tx(coin: &dyn WatcherCoin, ours: &[u8], found: &[u8]) -> bool {
+    match (coin.tx_id(ours), coin.tx_id(found)) {
+        (Some(ours), Some(found)) => ours == found,
+        _ => ours == found,
+    }
+}
+
+/// What a watcher's admission and job use of the node: its clock, its coins, its own swaps and its transport.
+#[async_trait::async_trait]
+pub(crate) trait WatcherEnv: Send + Sync {
+    /// Seconds since the epoch.
+    fn now(&self) -> u64;
+    fn sleep(&self, secs: f64) -> BoxFuture<'static, ()>;
+    /// Resolves once [`WatcherEnv::now`] has reached `until`.
+    fn sleep_until(&self, until: u64) -> BoxFuture<'static, ()>;
+    fn is_stopping(&self) -> bool;
+    /// Whether the admission takes any lock duration ([`ANY_LOCK_DURATION`] on the node).
+    fn any_lock_duration(&self) -> bool;
+    /// The node's `watcher_conf`, read now.
+    fn watcher_conf(&self) -> WatcherConf;
+    /// The raw public key of the active network's DEX fee address.
+    fn fee_addr(&self) -> Result<Vec<u8>, String>;
+    /// Whether the swap `uuid` is one of the node's own swaps.
+    async fn is_own_swap(&self, uuid: &Uuid) -> Result<bool, String>;
+    /// The enabled coin `ticker`.
+    async fn find_coin(&self, ticker: &str) -> Result<Option<Arc<dyn WatcherCoin>>, String>;
+    /// Publishes `tx` on the transaction-helper topic of `ticker`, signed with the node key (CRD ch.09 R24 item 5,
+    /// §9.10A item 19).
+    fn publish_tx_helper(&self, ticker: &str, tx: &[u8]);
+}
+
+/// The node as a watcher sees it.
+struct NodeEnv {
+    ctx: MmArc,
+}
+
+#[async_trait::async_trait]
+impl WatcherEnv for NodeEnv {
+    fn now(&self) -> u64 { clock_secs() }
+
+    // A negative setting does not make a pause negative.
+    fn sleep(&self, secs: f64) -> BoxFuture<'static, ()> { Timer::sleep(secs.max(0.)).boxed() }
+
+    fn sleep_until(&self, until: u64) -> BoxFuture<'static, ()> {
+        async move {
+            loop {
+                let now = clock_secs();
+                if now >= until {
+                    return;
+                }
+                Timer::sleep(((until - now) as f64).min(JOB_END_STEP_SECS)).await;
+            }
+        }
+        .boxed()
+    }
+
+    fn is_stopping(&self) -> bool { self.ctx.is_stopping() }
+
+    fn any_lock_duration(&self) -> bool { ANY_LOCK_DURATION }
+
+    fn watcher_conf(&self) -> WatcherConf { WatcherConf::from_node_conf(&self.ctx.conf) }
+
+    fn fee_addr(&self) -> Result<Vec<u8>, String> {
+        // The DEX fee address of the active network (CRD ch.16 R14, ch.08 R16), which the coin does not know.
+        mm2_net_config::net_config_for(self.ctx.netid())
+            .map(|config| config.dex_fee_addr_raw_pubkey().to_vec())
+            .ok_or_else(|| format!("no network configuration for netid {}", self.ctx.netid()))
+    }
+
+    async fn is_own_swap(&self, uuid: &Uuid) -> Result<bool, String> {
+        let swap_ctx = SwapsContext::from_ctx(&self.ctx)?;
+        if lock_ignoring_poison(&swap_ctx.running_swaps).contains_key(uuid) {
+            return Ok(true);
+        }
+        SavedSwap::load_my_swap_from_db(&self.ctx, *uuid)
+            .await
+            .map(|saved| saved.is_some())
+            .map_err(|e| e.to_string())
+    }
+
+    async fn find_coin(&self, ticker: &str) -> Result<Option<Arc<dyn WatcherCoin>>, String> {
+        Ok(lp_coinfind(&self.ctx, ticker)
+            .await?
+            .map(|coin| Arc::new(coin) as Arc<dyn WatcherCoin>))
+    }
+
+    fn publish_tx_helper(&self, ticker: &str, tx: &[u8]) {
+        let node_key = self.ctx.secp256k1_key_pair().private().secret.take();
+        match mm2_p2p::encode_and_sign(&tx.to_vec(), &node_key) {
+            Ok(message) => broadcast_p2p_msg(&self.ctx, vec![tx_helper_topic(ticker)], message, None),
+            Err(e) => error!(
+                "Watcher: the transaction-helper message for {} cannot be signed: {}",
+                ticker, e
+            ),
+        }
+    }
+}
+
+// ── Subscription (CRD ch.09 §9.10B B5) ───────────────────────────────
+
+/// The watcher topic a node subscribes to for `coin`: with `is_watcher`, the topic of a coin that opts in; none
+/// otherwise.
+fn watcher_subscription(is_watcher: bool, coin: &dyn WatcherCoin) -> Option<String> {
+    (is_watcher && coin.opts_in()).then(|| watcher_topic(coin.coin_ticker()))
+}
+
+/// Subscribes the node to the watcher topic of `coin` when it is a watcher and the coin opts in (CRD ch.09 §9.10B
+/// B5). Every activation route reaches it through the hook of the coin registry ([`register_watcher_subscription`]).
+pub(crate) fn subscribe_watcher_topic(ctx: &MmArc, coin: &dyn WatcherCoin) {
+    if let Some(topic) = watcher_subscription(is_watcher(ctx), coin) {
+        subscribe_to_topic(ctx, topic);
+    }
+}
+
+/// Registers [`subscribe_watcher_topic`] as the hook the coin registry runs for each coin it registers, so that every
+/// activation route subscribes (CRD ch.09 §9.10B B5). The node's start calls it once its P2P context exists.
+///
+/// # Errors
+///
+/// Returns the reason when the coins context cannot be created.
+pub(crate) async fn register_watcher_subscription(ctx: &MmArc) -> Result<(), String> {
+    let weak = ctx.weak();
+    coins::register_coin_registered_hook(
+        ctx,
+        Arc::new(move |coin: &MmCoinEnum| {
+            if let Some(ctx) = MmArc::from_weak(&weak) {
+                subscribe_watcher_topic(&ctx, coin);
+            }
+        }),
+    )
+    .await
+}
+
+// ── The node's watcher jobs: entries and limits (CRD ch.09 §9.10B B6, plan D6) ──
+
+/// The key of a job's entry (CRD ch.09 §9.10B B6): the fee identifier, the publishing key and the taker-payment
+/// identifier.
+type JobKey = (Vec<u8>, Vec<u8>, Vec<u8>);
+
+/// The limits of plan D6 and of the transaction-index detection, each with its own drop log.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum Limit {
+    /// The fee-check slots and their queue are full.
+    FeeChecks,
+    /// The publishing key has [`MAX_JOBS_PER_KEY`] jobs.
+    JobsPerKey,
+    /// The node has [`MAX_JOBS_TOTAL`] jobs.
+    JobsTotal,
+    /// [`MAX_TX_INDEX_WAITERS`] payloads already wait for the coin's transaction-index detection.
+    TxIndexWaiters,
+}
+
+impl Limit {
+    fn text(self) -> &'static str {
+        match self {
+            Limit::FeeChecks => "the fee checks running and queued are at their limit",
+            Limit::JobsPerKey => "the publishing key has the most jobs one key may have",
+            Limit::JobsTotal => "the node runs the most watcher jobs it takes",
+            Limit::TxIndexWaiters => "too many payloads wait for a coin's transaction-index detection",
+        }
+    }
+}
+
+/// The drops over one limit since its last log line.
+#[derive(Default)]
+struct DropLog {
+    last_line: Option<u64>,
+    unlogged: u64,
+    lines: u64,
+}
+
+#[derive(Default)]
+struct JobsState {
+    entries: HashSet<JobKey>,
+    running_fee_checks: usize,
+    /// The payloads that wait for a fee-check slot, in order, each with its ticket number.
+    queue: VecDeque<(u64, oneshot::Sender<FeeCheckSlot>)>,
+    next_ticket: u64,
+    jobs_per_key: HashMap<Vec<u8>, usize>,
+    jobs_total: usize,
+    drops: HashMap<Limit, DropLog>,
+    /// When the transaction-index refusal of each coin was logged last, and how many lines were logged.
+    tx_index_refusals: HashMap<String, (u64, u64)>,
+}
+
+/// The waiters of one coin's transaction-index detection: one detection at a time, the others wait for its answer and
+/// then read it from the coin's cache.
+#[derive(Default)]
+struct TxIndexLane {
+    lock: futures::lock::Mutex<()>,
+    waiters: AtomicUsize,
+}
+
+/// The node's watcher jobs: their entries, the fee-check slots and queue, the job counts and the drop logs.
+#[derive(Default)]
+pub(crate) struct WatcherJobs {
+    state: PaMutex<JobsState>,
+    tx_index_lanes: PaMutex<HashMap<String, Arc<TxIndexLane>>>,
+}
+
+/// A running fee check's slot. Its drop hands the slot to the first payload still waiting, or frees it.
+pub(crate) struct FeeCheckSlot {
+    jobs: Arc<WatcherJobs>,
+    armed: bool,
+}
+
+impl Drop for FeeCheckSlot {
+    fn drop(&mut self) {
+        if self.armed {
+            self.jobs.release_fee_check();
+        }
+    }
+}
+
+/// A queued payload's place; its drop takes the payload out of the queue if it is still there.
+pub(crate) struct QueueTicket {
+    jobs: Arc<WatcherJobs>,
+    ticket: u64,
+}
+
+impl Drop for QueueTicket {
+    fn drop(&mut self) {
+        self.jobs
+            .state
+            .lock()
+            .queue
+            .retain(|(ticket, _)| *ticket != self.ticket);
+    }
+}
+
+/// What step 6 of the admission reserved: a fee-check slot, or a place in its queue.
+pub(crate) enum FeeCheckReservation {
+    Slot(FeeCheckSlot),
+    Queued(QueueTicket, oneshot::Receiver<FeeCheckSlot>),
+}
+
+/// A job's entry; its drop removes it.
+pub(crate) struct JobEntry {
+    jobs: Arc<WatcherJobs>,
+    key: JobKey,
+}
+
+impl Drop for JobEntry {
+    fn drop(&mut self) { self.jobs.state.lock().entries.remove(&self.key); }
+}
+
+/// A job's place in the job counts, taken when its fee check passed; its drop gives it back.
+pub(crate) struct JobCount {
+    jobs: Arc<WatcherJobs>,
+    key: Vec<u8>,
+}
+
+impl Drop for JobCount {
+    fn drop(&mut self) {
+        let mut state = self.jobs.state.lock();
+        state.jobs_total = state.jobs_total.saturating_sub(1);
+        if let Some(count) = state.jobs_per_key.get_mut(&self.key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                state.jobs_per_key.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// A payload's place among the waiters of a coin's detection; its drop gives it back.
+struct TxIndexWaiter(Arc<TxIndexLane>);
+
+impl Drop for TxIndexWaiter {
+    fn drop(&mut self) { self.0.waiters.fetch_sub(1, Ordering::SeqCst); }
+}
+
+impl WatcherJobs {
+    /// Step 6: a fee-check slot when fewer than [`MAX_RUNNING_FEE_CHECKS`] run, else a place in the queue when fewer
+    /// than [`MAX_QUEUED_FEE_CHECKS`] wait; `None` when both are full.
+    fn reserve_fee_check(self: &Arc<Self>) -> Option<FeeCheckReservation> {
+        let mut state = self.state.lock();
+        if state.running_fee_checks < MAX_RUNNING_FEE_CHECKS {
+            state.running_fee_checks += 1;
+            return Some(FeeCheckReservation::Slot(FeeCheckSlot {
+                jobs: self.clone(),
+                armed: true,
+            }));
+        }
+        if state.queue.len() >= MAX_QUEUED_FEE_CHECKS {
+            return None;
+        }
+        let ticket = state.next_ticket;
+        state.next_ticket += 1;
+        let (sender, receiver) = oneshot::channel();
+        state.queue.push_back((ticket, sender));
+        Some(FeeCheckReservation::Queued(
+            QueueTicket {
+                jobs: self.clone(),
+                ticket,
+            },
+            receiver,
+        ))
+    }
+
+    /// Hands a freed fee-check slot to the first payload that still waits, or frees it.
+    fn release_fee_check(self: &Arc<Self>) {
+        loop {
+            let next = {
+                let mut state = self.state.lock();
+                match state.queue.pop_front() {
+                    Some((_, sender)) => sender,
+                    None => {
+                        state.running_fee_checks = state.running_fee_checks.saturating_sub(1);
+                        return;
+                    },
+                }
+            };
+            let slot = FeeCheckSlot {
+                jobs: self.clone(),
+                armed: true,
+            };
+            match next.send(slot) {
+                Ok(()) => return,
+                // The waiter is gone; the slot goes on to the next one.
+                Err(mut slot) => slot.armed = false,
+            }
+        }
+    }
+
+    /// Step 7: the entry of `key`, unless a job holds it.
+    fn take_entry(self: &Arc<Self>, key: JobKey) -> Option<JobEntry> {
+        if !self.state.lock().entries.insert(key.clone()) {
+            return None;
+        }
+        Some(JobEntry {
+            jobs: self.clone(),
+            key,
+        })
+    }
+
+    /// Counts a job whose fee check passed, for the publishing key `key` (plan D6), at `now`: both counts at once,
+    /// or the limit it is over, logged.
+    fn take_job_count(self: &Arc<Self>, key: &[u8], now: u64) -> Result<JobCount, Limit> {
+        let mut state = self.state.lock();
+        let of_key = state.jobs_per_key.get(key).copied().unwrap_or(0);
+        let over = if of_key >= MAX_JOBS_PER_KEY {
+            Some(Limit::JobsPerKey)
+        } else if state.jobs_total >= MAX_JOBS_TOTAL {
+            Some(Limit::JobsTotal)
+        } else {
+            None
+        };
+        if let Some(limit) = over {
+            note_drop(&mut state, limit, now);
+            return Err(limit);
+        }
+        *state.jobs_per_key.entry(key.to_vec()).or_insert(0) += 1;
+        state.jobs_total += 1;
+        Ok(JobCount {
+            jobs: self.clone(),
+            key: key.to_vec(),
+        })
+    }
+
+    /// Notes a payload dropped over `limit` at `now`; returns whether a log line went out.
+    fn note_drop(&self, limit: Limit, now: u64) -> bool { note_drop(&mut self.state.lock(), limit, now) }
+
+    /// Notes a payload refused because `ticker` keeps no transaction index (`gap`) at `now`; the refusal is logged at
+    /// most once per coin per [`TX_INDEX_REFUSAL_LOG_INTERVAL_SECS`]. Returns whether a line went out.
+    fn note_tx_index_refusal(&self, ticker: &str, gap: WatcherTxIndexGap, now: u64) -> bool {
+        let mut state = self.state.lock();
+        let (last, lines) = state.tx_index_refusals.get(ticker).copied().unwrap_or((0, 0));
+        if lines > 0 && now < last.saturating_add(TX_INDEX_REFUSAL_LOG_INTERVAL_SECS) {
+            return false;
+        }
+        state.tx_index_refusals.insert(ticker.to_owned(), (now, lines + 1));
+        warn!(
+            "Watcher: payloads with {} are refused: {}; a watcher on a coin's own daemon needs that daemon to keep a \
+             transaction index",
+            ticker,
+            gap.reason()
+        );
+        true
+    }
+
+    /// Step 5 for one coin: its transaction-index answer, one detection at a time per coin. `None` when
+    /// [`MAX_TX_INDEX_WAITERS`] payloads already wait for that coin.
+    async fn tx_index_of(&self, coin: &dyn WatcherCoin) -> Option<WatcherTxIndex> {
+        let lane = self
+            .tx_index_lanes
+            .lock()
+            .entry(coin.coin_ticker().to_owned())
+            .or_default()
+            .clone();
+        if lane.waiters.fetch_add(1, Ordering::SeqCst) >= MAX_TX_INDEX_WAITERS {
+            lane.waiters.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        let waiter = TxIndexWaiter(lane);
+        let _detection = waiter.0.lock.lock().await;
+        Some(coin.tx_index().await)
+    }
+}
+
+/// Notes a drop over `limit` at `now`: one line per [`DROP_LOG_INTERVAL_SECS`] per limit, with the count of the drops
+/// since the last line. Returns whether a line went out.
+fn note_drop(state: &mut JobsState, limit: Limit, now: u64) -> bool {
+    let log = state.drops.entry(limit).or_default();
+    log.unlogged += 1;
+    if log
+        .last_line
+        .is_some_and(|last| now < last.saturating_add(DROP_LOG_INTERVAL_SECS))
+    {
+        return false;
+    }
+    warn!(
+        "Watcher: {} watcher payload(s) dropped: {}",
+        std::mem::take(&mut log.unlogged),
+        limit.text()
+    );
+    log.last_line = Some(now);
+    log.lines += 1;
+    true
+}
+
+// ── Admission (CRD ch.09 §9.10B B6 and its status note of 2026-12-22) ──
+
+/// Why the admission refused a payload, by the step that refused it.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Refusal {
+    /// Step 1: the fee field is not 32 bytes.
+    FeeField,
+    /// Step 2: the lock duration is not one a release build admits.
+    LockDuration,
+    /// The step after step 2: the swap start lies more than [`MAX_START_SKEW_SECS`] ahead of the node's clock.
+    StartAhead,
+    /// Step 3: the swap is one of the node's own, or that cannot be ruled out.
+    OwnSwap,
+    /// Step 4: a coin is not enabled or does not opt in.
+    Coins,
+    /// Step 5: a coin's daemon keeps no transaction index.
+    TxIndex(String, WatcherTxIndexGap),
+    /// Step 5: too many payloads wait for a coin's detection.
+    TxIndexBusy(String),
+    /// Step 6: the fee-check slots and queue are full.
+    FeeChecks,
+    /// Step 7: a job with the same key runs.
+    Running,
+}
+
+/// An admitted payload: its coins, its entry and its fee-check reservation.
+pub(crate) struct Admitted {
+    taker_coin: Arc<dyn WatcherCoin>,
+    maker_coin: Arc<dyn WatcherCoin>,
+    entry: JobEntry,
+    reservation: FeeCheckReservation,
+}
+
+/// Whether the admission takes the lock duration `secs` (step 2).
+fn lock_duration_admitted(secs: u64, any_lock_duration: bool) -> bool {
+    any_lock_duration || RELEASE_LOCK_DURATIONS.contains(&secs)
+}
+
+/// The admission of a payload signed by `publisher`, in the order of CRD ch.09 §9.10B B6: the fee field, the lock
+/// duration, a swap start at most [`MAX_START_SKEW_SECS`] ahead, not an own swap, both coins enabled and opted in, the transaction index of a coin read through its own
+/// daemon, the fee-check slots and queue, no running job with the same key. It never looks at the taker payment
+/// (B7).
+pub(crate) async fn admit(
+    env: &dyn WatcherEnv,
+    jobs: &Arc<WatcherJobs>,
+    data: &TakerSwapWatcherData,
+    publisher: &[u8],
+) -> Result<Admitted, Refusal> {
+    if data.taker_fee_hash.len() != FEE_FIELD_LEN {
+        return Err(Refusal::FeeField);
+    }
+    if !lock_duration_admitted(data.lock_duration, env.any_lock_duration()) {
+        return Err(Refusal::LockDuration);
+    }
+    // It reads only the payload and the clock, before any lookup.
+    if data.swap_started_at > env.now().saturating_add(MAX_START_SKEW_SECS) {
+        return Err(Refusal::StartAhead);
+    }
+    match env.is_own_swap(&data.uuid).await {
+        Ok(false) => (),
+        Ok(true) => return Err(Refusal::OwnSwap),
+        Err(e) => {
+            debug!(
+                "Watcher {}: whether the swap is the node's own cannot be read: {}",
+                id_for_log(&data.uuid),
+                e
+            );
+            return Err(Refusal::OwnSwap);
+        },
+    }
+    let (taker_coin, maker_coin) = match (
+        env.find_coin(&data.taker_coin).await,
+        env.find_coin(&data.maker_coin).await,
+    ) {
+        (Ok(Some(taker)), Ok(Some(maker))) if taker.opts_in() && maker.opts_in() => (taker, maker),
+        _ => return Err(Refusal::Coins),
+    };
+    for coin in [&taker_coin, &maker_coin] {
+        match jobs.tx_index_of(coin.as_ref()).await {
+            Some(WatcherTxIndex::Kept) => (),
+            Some(WatcherTxIndex::NotKept(gap)) => {
+                jobs.note_tx_index_refusal(coin.coin_ticker(), gap, env.now());
+                return Err(Refusal::TxIndex(coin.coin_ticker().to_owned(), gap));
+            },
+            None => {
+                jobs.note_drop(Limit::TxIndexWaiters, env.now());
+                return Err(Refusal::TxIndexBusy(coin.coin_ticker().to_owned()));
+            },
+        }
+    }
+    let Some(reservation) = jobs.reserve_fee_check() else {
+        jobs.note_drop(Limit::FeeChecks, env.now());
+        return Err(Refusal::FeeChecks);
+    };
+    let key = (
+        data.taker_fee_hash.clone(),
+        publisher.to_vec(),
+        data.taker_payment_hash.clone(),
+    );
+    let Some(entry) = jobs.take_entry(key) else {
+        return Err(Refusal::Running);
+    };
+    Ok(Admitted {
+        taker_coin,
+        maker_coin,
+        entry,
+        reservation,
+    })
+}
+
+// ── Secret wait ──────────────────────────────────────────────────────
+
+/// [`WatcherStateMachineCtx::job_end`] from the taker payment's lock time: the look-back of a finished swap's claim
+/// (30 days) after it.
 fn secret_wait_limit(taker_locktime: u64) -> u64 { taker_locktime.saturating_add(REOPEN_LOOKBACK_SECS) }
 
 /// The pause after the undetermined read number `round` (counted from 1) of the secret: `first_secs`, doubled
@@ -180,27 +970,26 @@ enum SecretWait {
     Stopping,
 }
 
-/// The clock and the pauses of [`wait_for_secret`], which a test replaces.
-struct SecretWaitPace {
+/// The clock and the pauses of [`wait_for_secret`].
+struct SecretWaitPace<'a> {
     /// The pause after the first undetermined read, and the longest step in which a pause is slept.
     first_pause_secs: f64,
-    now_secs: fn() -> u64,
-    sleep: fn(f64) -> BoxFuture<'static, ()>,
+    now_secs: &'a (dyn Fn() -> u64 + Sync),
+    sleep: &'a (dyn Fn(f64) -> BoxFuture<'static, ()> + Sync),
 }
 
 /// Reads the secret of a found spend with `read` until it is read, the read fails otherwise, the node is stopping
 /// (`is_stopping`), or `limit_secs` (seconds since the epoch) has passed with the read still undetermined (CRD
 /// ch.51 §51.6G R100 items 3 and 9). The pause between two reads doubles with each round up to
 /// [`SECRET_REREAD_CAP_SECS`], and never runs past the limit; it is slept in steps of at most the first pause, with
-/// a check for a stop of the node before each step. Before each pause `renew` gets its length, so that the watcher's
-/// entry of the swap outlives it. The first undetermined read is logged at WARN, the later ones at DEBUG.
+/// a check for a stop of the node before each step. The first undetermined read is logged at WARN, the later ones at
+/// DEBUG.
 async fn wait_for_secret<F, Fut>(
-    uuid: &Uuid,
+    swap_id: &Uuid,
     ticker: &str,
     limit_secs: u64,
-    pace: &SecretWaitPace,
+    pace: &SecretWaitPace<'_>,
     is_stopping: impl Fn() -> bool,
-    renew: impl Fn(f64),
     mut read: F,
 ) -> SecretWait
 where
@@ -224,15 +1013,14 @@ where
         }
         round = round.saturating_add(1);
         let (level, line) = log.next_line(ticker, Read::SpendSecret, &reason);
-        common::log::log_crate::log!(level, "Watcher {}: {}", id_for_log(uuid), line);
+        common::log::log_crate::log!(level, "Watcher {}: {}", id_for_log(swap_id), line);
         debug!(
             "Watcher {}: the secret read on {}: {}",
-            id_for_log(uuid),
+            id_for_log(swap_id),
             ticker,
             reason
         );
         let mut left = secret_reread_pause_secs(pace.first_pause_secs, round).min((limit_secs - now) as f64);
-        renew(left);
         while left > 0. {
             if is_stopping() {
                 return SecretWait::Stopping;
@@ -248,50 +1036,286 @@ where
     }
 }
 
-/// Terminal result of the watcher state machine run.
-#[derive(Clone, Debug)]
+// ── Outcomes ─────────────────────────────────────────────────────────
+
+/// How a watcher job ended (CRD ch.09 §9.10A item 2.5, §9.10B B8): four successful outcomes and the error outcome.
+/// A watcher's own transaction counts only once it has the swap's confirmation count.
+#[derive(Clone, Debug, PartialEq)]
 pub enum WatcherResult {
-    /// Watcher successfully spent maker payment after observing taker payment spend.
-    MakerPaymentSpent,
-    /// Watcher successfully refunded taker payment after timeout.
-    TakerPaymentRefunded,
-    /// Watcher determined the swap completed normally (taker payment already spent).
-    CompletedNormally,
-    /// Watcher stopped due to validation failure or an error.
+    /// The watcher's claim of the maker payment for the taker is final.
+    ClaimedByWatcher,
+    /// The watcher's refund of the taker payment is final.
+    RefundedByWatcher,
+    /// The taker claimed the maker payment itself.
+    ClaimedByTaker,
+    /// The taker refunded its payment itself.
+    RefundedByTaker,
+    /// The job stopped with an error.
     StoppedOnError(String),
+}
+
+// ── Watcher State Machine Context ────────────────────────────────────
+
+/// Shared context accessible by all watcher states.
+pub(crate) struct WatcherStateMachineCtx {
+    env: Arc<dyn WatcherEnv>,
+    jobs: Arc<WatcherJobs>,
+    data: TakerSwapWatcherData,
+    conf: WatcherConf,
+    taker_coin: Arc<dyn WatcherCoin>,
+    maker_coin: Arc<dyn WatcherCoin>,
+    /// The key that signed the payload: the taker's taker-coin HTLC key (CRD ch.09 §9.10A item 6.1).
+    publisher: Vec<u8>,
+    /// The fee-check slot, held until the fee check ends.
+    fee_check_slot: Option<FeeCheckSlot>,
+    /// The job's place in the job counts, from its passed fee check to its end.
+    job_count: Option<JobCount>,
+    /// The position the searches of the taker payment and of the maker payment carry from call to call.
+    taker_cursor: Option<WatcherSearchCursor>,
+    maker_cursor: Option<WatcherSearchCursor>,
+    /// The entry that keeps a second job of the same key from starting; it is held for the whole run.
+    _entry: JobEntry,
+}
+
+impl WatcherStateMachineCtx {
+    /// The swap's identifier for a log line, through [`id_for_log`].
+    fn log_id(&self) -> String { id_for_log(&self.data.uuid) }
+
+    fn taker_locktime(&self) -> u64 { self.data.taker_locktime() }
+
+    fn refund_start_time(&self) -> u64 {
+        start_plus_factor(
+            self.data.swap_started_at,
+            self.conf.refund_start_factor,
+            self.data.lock_duration,
+        )
+    }
+
+    /// The end of the wait for the taker's own claim of the maker payment (CRD ch.09 §9.10B B8).
+    fn maker_spend_wait_end(&self) -> u64 {
+        start_plus_factor(
+            self.data.swap_started_at,
+            self.conf.wait_maker_payment_spend_factor,
+            self.data.lock_duration,
+        )
+    }
+
+    /// When the taker-payment check gives up (CRD ch.09 §9.10A item 1.2, §9.10B B3).
+    fn payment_check_limit(&self) -> u64 {
+        self.data.swap_started_at.saturating_add(
+            self.data.lock_duration.saturating_mul(PAYMENT_CHECK_LIMIT_NUMERATOR) / PAYMENT_CHECK_LIMIT_DENOMINATOR,
+        )
+    }
+
+    /// The job's end (CRD ch.09 §9.10B B9), also the limit of the secret read (CRD ch.51 §51.6G R100 items 3 and 9).
+    fn job_end(&self) -> u64 { self.data.job_end() }
+
+    /// The swap's confirmation count for a transaction of the taker coin: the payload's count and notarization flag.
+    fn taker_finality(&self) -> (u64, bool) {
+        (
+            self.data.taker_payment_confirmations,
+            self.data.taker_payment_requires_nota == Some(true),
+        )
+    }
+
+    async fn taker_tx_final(&self, tx: &[u8]) -> bool {
+        let (confirmations, nota) = self.taker_finality();
+        self.taker_coin.is_final(tx, confirmations, nota).await
+    }
+
+    async fn maker_tx_final(&self, tx: &[u8]) -> bool {
+        let (confirmations, nota) = self.maker_coin.own_confirmations();
+        self.maker_coin.is_final(tx, confirmations, nota).await
+    }
+
+    /// A pause of `secs`; `false`, without a pause, when the node is stopping.
+    async fn pause(&self, secs: f64) -> bool {
+        if self.env.is_stopping() {
+            return false;
+        }
+        self.env.sleep(secs).await;
+        true
+    }
+
+    fn taker_search_input<'a>(&'a self, payment: &'a [u8]) -> WatcherSearchForSwapTxSpendInput<'a> {
+        WatcherSearchForSwapTxSpendInput {
+            time_lock: self.taker_locktime() as u32,
+            taker_pub: &self.publisher,
+            maker_pub: &self.data.maker_pub,
+            secret_hash: &self.data.secret_hash,
+            tx: payment,
+            search_from_block: self.data.taker_coin_start_block,
+            cursor: self.taker_cursor,
+        }
+    }
+
+    /// One search for the spend of the taker payment, carrying the cursor.
+    async fn search_taker_payment(&mut self, payment: &[u8]) -> Result<Spend, String> {
+        let search = self
+            .taker_coin
+            .search_taker_payment_spend(self.taker_search_input(payment))
+            .await?;
+        self.taker_cursor = search.cursor;
+        Ok(search.spend)
+    }
+
+    /// One search for a spend of the maker payment, carrying the cursor.
+    async fn search_maker_payment(&mut self, maker_payment: &[u8], redeem_script: &[u8]) -> Result<Spend, String> {
+        let input = WatcherSearchMakerPaymentSpendInput {
+            maker_payment_tx: maker_payment,
+            redeem_script,
+            search_from_block: self.data.maker_coin_start_block,
+            cursor: self.maker_cursor,
+        };
+        let search = self.maker_coin.search_maker_payment_spend(input).await?;
+        self.maker_cursor = search.cursor;
+        Ok(search.spend)
+    }
+
+    /// One fetch of the maker payment by the payload's identifier: the payment, or `None` to try again. `Err` is a
+    /// refusal, which stops the job.
+    async fn fetch_maker_payment(&self) -> Result<Option<Vec<u8>>, String> {
+        let Ok(hash) = <[u8; 32]>::try_from(self.data.maker_payment_hash.as_slice()) else {
+            debug!(
+                "Watcher {}: the maker-payment identifier is not 32 bytes and cannot be fetched",
+                self.log_id()
+            );
+            return Ok(None);
+        };
+        match self.maker_coin.fetch_maker_payment(hash).await {
+            Ok(WatcherAnswer::Passed(tx)) => Ok(Some(tx)),
+            Ok(WatcherAnswer::Refused(e)) => Err(e),
+            Ok(WatcherAnswer::NotYet(e) | WatcherAnswer::Undetermined(e)) | Err(e) => {
+                debug!("Watcher {}: the maker payment is not fetched yet: {}", self.log_id(), e);
+                Ok(None)
+            },
+        }
+    }
+
+    fn claim_redeem_script(&self) -> Result<Vec<u8>, String> {
+        self.maker_coin
+            .claim_redeem_script(&self.data.maker_payment_spend_preimage)
+    }
+
+    /// Sends `tx` on `coin`, publishes it once on the coin's transaction-helper topic whatever the backend answered
+    /// (CRD ch.09 R24, §9.10A item 19), and returns whether the backend refused it. The backend's text goes to DEBUG
+    /// only, after the publication: it is the operator's clue to a refusal, and the transaction it may quote is
+    /// public by then.
+    async fn send_and_publish(&self, on_maker_coin: bool, tx: &[u8], what: &str) -> bool {
+        let coin = if on_maker_coin {
+            &self.maker_coin
+        } else {
+            &self.taker_coin
+        };
+        let refused = match coin.send_raw(tx).await {
+            Ok(txid) => {
+                info!("Watcher {}: {} broadcast: {}", self.log_id(), what, txid);
+                None
+            },
+            Err(e) => Some(e),
+        };
+        self.env.publish_tx_helper(coin.coin_ticker(), tx);
+        let Some(e) = refused else {
+            return false;
+        };
+        warn!(
+            "Watcher {}: the backend of {} refused the {}; it is sent again at each search interval",
+            self.log_id(),
+            coin.coin_ticker(),
+            what
+        );
+        debug!("Watcher {}: the refusal of the {}: {}", self.log_id(), what, e);
+        true
+    }
+
+    /// Sends `tx` again as the same bytes (plan D7).
+    async fn resend(&self, on_maker_coin: bool, tx: &[u8], what: &str) {
+        let coin = if on_maker_coin {
+            &self.maker_coin
+        } else {
+            &self.taker_coin
+        };
+        match coin.send_raw(tx).await {
+            Ok(txid) => info!("Watcher {}: {} sent again: {}", self.log_id(), what, txid),
+            Err(e) => debug!("Watcher {}: the {} was refused again: {}", self.log_id(), what, e),
+        }
+    }
+}
+
+/// The error outcome with the job's text.
+fn stop<S>(text: String) -> StateResult<WatcherStateMachineCtx, WatcherResult>
+where
+    Stopped: TransitionFrom<S>,
+    S: State<Ctx = WatcherStateMachineCtx, Result = WatcherResult>,
+{
+    S::change_state(Stopped {
+        result: WatcherResult::StoppedOnError(text),
+        quiet: false,
+    })
+}
+
+/// The end of a job whose node is stopping.
+fn stopping<S>() -> StateResult<WatcherStateMachineCtx, WatcherResult>
+where
+    Stopped: TransitionFrom<S>,
+    S: State<Ctx = WatcherStateMachineCtx, Result = WatcherResult>,
+{
+    stop::<S>("the node is stopping".to_owned())
 }
 
 // ── States ───────────────────────────────────────────────────────────
 
-/// State 1: Validate the taker fee transaction on-chain.
-pub struct ValidateTakerFee;
+/// Checks the taker fee (CRD ch.09 R10b) with the retry budget, then counts the job (plan D6).
+pub(crate) struct ValidateTakerFee;
 
-/// State 2: Wait for and validate the taker payment on-chain.
-pub struct ValidateTakerPayment;
+/// Checks the taker payment (CRD ch.09 §9.10A item 1, §9.10B B7).
+pub(crate) struct ValidateTakerPayment;
 
-/// Whether the watcher moves on to the refund: the refund start time has come and the latest search of the taker
-/// payment was a determined "not spent" (CRD ch.51 §51.6G R100 item 3). A search that failed or was undetermined
-/// keeps the watcher searching.
-fn refund_may_start(now_secs: u64, refund_start_secs: u64, latest_search_found_not_spent: bool) -> bool {
-    now_secs >= refund_start_secs && latest_search_found_not_spent
+/// Searches for the spend of the taker payment until the refund start (CRD ch.09 §9.10A item 2).
+pub(crate) struct WaitForTakerPaymentSpend {
+    payment: Vec<u8>,
 }
 
-/// State 3: Wait for the taker payment to be spent or timeout.
-pub struct WaitForTakerPaymentSpend;
-
-/// State 4a: Taker payment was spent → extract secret → spend maker payment.
-pub struct SpendMakerPayment {
-    /// Extracted secret from taker payment spend — retained for logging/auditing.
-    #[allow(dead_code)]
-    pub secret: Vec<u8>,
+/// The claim of the taker payment was found before the taker lock time: waits for the taker's own claim of the maker
+/// payment (CRD ch.09 §9.10B B8, plan D3).
+pub(crate) struct WaitForTakerClaim {
+    taker_spend: Vec<u8>,
 }
 
-/// State 4b: Timeout reached → refund taker payment using preimage.
-pub struct RefundTakerPayment;
+/// Reads the secret from the claim of the taker payment, puts it into the claim template and broadcasts it (CRD ch.09
+/// §9.10A item 4).
+pub(crate) struct SpendMakerPayment {
+    taker_spend: Vec<u8>,
+    maker_payment: Option<Vec<u8>>,
+}
+
+/// Follows the maker payment until a claim of it and the claim of the taker payment are final (CRD ch.09 §9.10B B8,
+/// B9), sending a refused claim again (plan D7).
+pub(crate) struct ConfirmMakerPaymentSpend {
+    taker_spend: Vec<u8>,
+    maker_payment: Option<Vec<u8>>,
+    our_claim: Option<Vec<u8>>,
+    refused: bool,
+}
+
+/// Waits for the refundability of the taker payment and broadcasts the refund template (CRD ch.09 §9.10A item 5).
+pub(crate) struct RefundTakerPayment {
+    payment: Vec<u8>,
+}
+
+/// Follows the taker payment's output until one spend of it is final (CRD ch.09 §9.10B B8), sending a refused refund
+/// again (plan D7).
+pub(crate) struct FollowTakerPayment {
+    payment: Vec<u8>,
+    refund: Option<Vec<u8>>,
+    refused: bool,
+}
 
 /// Terminal state: watcher is done.
-pub struct Stopped {
-    pub result: WatcherResult,
+pub(crate) struct Stopped {
+    result: WatcherResult,
+    /// A job dropped over a limit ends without a line of its own; the drop log has it.
+    quiet: bool,
 }
 
 // ── Transitions ──────────────────────────────────────────────────────
@@ -300,11 +1324,22 @@ impl TransitionFrom<ValidateTakerFee> for ValidateTakerPayment {}
 impl TransitionFrom<ValidateTakerFee> for Stopped {}
 impl TransitionFrom<ValidateTakerPayment> for WaitForTakerPaymentSpend {}
 impl TransitionFrom<ValidateTakerPayment> for Stopped {}
+impl TransitionFrom<WaitForTakerPaymentSpend> for WaitForTakerClaim {}
 impl TransitionFrom<WaitForTakerPaymentSpend> for SpendMakerPayment {}
 impl TransitionFrom<WaitForTakerPaymentSpend> for RefundTakerPayment {}
+impl TransitionFrom<WaitForTakerPaymentSpend> for FollowTakerPayment {}
 impl TransitionFrom<WaitForTakerPaymentSpend> for Stopped {}
+impl TransitionFrom<WaitForTakerClaim> for SpendMakerPayment {}
+impl TransitionFrom<WaitForTakerClaim> for ConfirmMakerPaymentSpend {}
+impl TransitionFrom<WaitForTakerClaim> for Stopped {}
+impl TransitionFrom<SpendMakerPayment> for ConfirmMakerPaymentSpend {}
 impl TransitionFrom<SpendMakerPayment> for Stopped {}
+impl TransitionFrom<ConfirmMakerPaymentSpend> for Stopped {}
+impl TransitionFrom<RefundTakerPayment> for FollowTakerPayment {}
 impl TransitionFrom<RefundTakerPayment> for Stopped {}
+impl TransitionFrom<FollowTakerPayment> for SpendMakerPayment {}
+impl TransitionFrom<FollowTakerPayment> for RefundTakerPayment {}
+impl TransitionFrom<FollowTakerPayment> for Stopped {}
 
 // ── State Implementations ────────────────────────────────────────────
 
@@ -314,68 +1349,57 @@ impl State for ValidateTakerFee {
     type Result = WatcherResult;
 
     async fn on_changed(self: Box<Self>, ctx: &mut Self::Ctx) -> StateResult<Self::Ctx, Self::Result> {
-        let taker_fee_hash = match <[u8; 32]>::try_from(ctx.data.taker_fee_hash.as_slice()) {
-            Ok(hash) => hash,
-            Err(_) => {
-                return Self::change_state(Stopped {
-                    result: WatcherResult::StoppedOnError(format!(
-                        "Watcher {}: the taker fee identifier is not 32 bytes",
-                        ctx.data.uuid
-                    )),
-                })
-            },
+        let Ok(taker_fee_hash) = <[u8; 32]>::try_from(ctx.data.taker_fee_hash.as_slice()) else {
+            return stop::<Self>("the taker fee identifier is not 32 bytes".to_owned());
         };
-        let input = coins::WatcherValidateTakerFeeInput {
+        let fee_addr = match ctx.env.fee_addr() {
+            Ok(fee_addr) => fee_addr,
+            Err(e) => return stop::<Self>(format!("the DEX fee address is not known: {e}")),
+        };
+        let input = WatcherValidateTakerFeeInput {
             taker_fee_hash,
-            sender_pubkey: ctx.verified_pub.clone(),
+            sender_pubkey: ctx.publisher.clone(),
             min_block_number: ctx.data.taker_coin_start_block,
-            // The DEX fee address of the active network (CRD ch.16 R14, ch.08 R16), which the coin does not know.
-            fee_addr: mm2_net_config::net_config_or_panic(ctx.ctx.netid())
-                .dex_fee_addr_raw_pubkey()
-                .to_vec(),
+            fee_addr,
             lock_duration: ctx.data.lock_duration,
         };
 
         for attempt in 1..=TAKER_FEE_VALIDATION_ATTEMPTS {
-            let answer = match ctx.taker_coin.watcher_validate_taker_fee(input.clone()).compat().await {
-                Ok(coins::WatcherAnswer::Passed(())) => Ok(()),
-                Ok(
-                    coins::WatcherAnswer::NotYet(e)
-                    | coins::WatcherAnswer::Refused(e)
-                    | coins::WatcherAnswer::Undetermined(e),
-                ) => Err(e),
-                Err(e) => Err(e),
+            let reason = match ctx.taker_coin.validate_taker_fee(input.clone()).await {
+                Ok(WatcherAnswer::Passed(())) => {
+                    // The fee check is over: its slot goes to the next payload, and the job counts from now on.
+                    ctx.fee_check_slot = None;
+                    info!("Watcher {}: taker fee validated (attempt {})", ctx.log_id(), attempt);
+                    return match ctx.jobs.take_job_count(&ctx.publisher, ctx.env.now()) {
+                        Ok(count) => {
+                            ctx.job_count = Some(count);
+                            Self::change_state(ValidateTakerPayment)
+                        },
+                        Err(limit) => Self::change_state(Stopped {
+                            result: WatcherResult::StoppedOnError(format!("dropped: {}", limit.text())),
+                            quiet: true,
+                        }),
+                    };
+                },
+                Ok(WatcherAnswer::Refused(e)) => return stop::<Self>(format!("the taker fee check refused: {e}")),
+                Ok(WatcherAnswer::NotYet(e) | WatcherAnswer::Undetermined(e)) | Err(e) => e,
             };
-            match answer {
-                Ok(()) => {
-                    info!(
-                        "Watcher {}: taker fee validated (attempt {})",
-                        id_for_log(&ctx.data.uuid),
-                        attempt
-                    );
-                    return Self::change_state(ValidateTakerPayment);
-                },
-                Err(e) => {
-                    warn!(
-                        "Watcher {}: taker fee validation attempt {}/{} failed: {}",
-                        id_for_log(&ctx.data.uuid),
-                        attempt,
-                        TAKER_FEE_VALIDATION_ATTEMPTS,
-                        e
-                    );
-                    if attempt < TAKER_FEE_VALIDATION_ATTEMPTS {
-                        Timer::sleep(TAKER_FEE_VALIDATION_RETRY_SECS).await;
-                    }
-                },
+            warn!(
+                "Watcher {}: taker fee validation attempt {}/{} failed: {}",
+                ctx.log_id(),
+                attempt,
+                TAKER_FEE_VALIDATION_ATTEMPTS,
+                reason
+            );
+            if attempt < TAKER_FEE_VALIDATION_ATTEMPTS && !ctx.pause(TAKER_FEE_VALIDATION_RETRY_SECS).await {
+                return stopping::<Self>();
             }
         }
 
-        Self::change_state(Stopped {
-            result: WatcherResult::StoppedOnError(format!(
-                "Watcher {}: taker fee validation failed after {} attempts",
-                ctx.data.uuid, TAKER_FEE_VALIDATION_ATTEMPTS
-            )),
-        })
+        stop::<Self>(format!(
+            "taker fee validation failed after {} attempts",
+            TAKER_FEE_VALIDATION_ATTEMPTS
+        ))
     }
 }
 
@@ -385,68 +1409,55 @@ impl State for ValidateTakerPayment {
     type Result = WatcherResult;
 
     async fn on_changed(self: Box<Self>, ctx: &mut Self::Ctx) -> StateResult<Self::Ctx, Self::Result> {
-        // Wait for taker payment to appear on-chain
-        let deadline = now_ms() / 1000 + ctx.conf.wait_taker_payment as u64;
-        // Every error is read again until the deadline; an undetermined read (CRD ch.51 §51.6G R100 items 3
-        // and 9) is logged once at WARN.
+        // Item 1.1: one wait before the first check.
+        if !ctx.pause(ctx.conf.wait_taker_payment).await {
+            return stopping::<Self>();
+        }
+        let Ok(payment_tx_hash) = <[u8; 32]>::try_from(ctx.data.taker_payment_hash.as_slice()) else {
+            return stop::<Self>("the taker payment identifier is not 32 bytes".to_owned());
+        };
+        let limit = ctx.payment_check_limit();
+        // A payment that is not found, not confirmed or not readable is looked at again until the limit (B3, B7); an
+        // undetermined read (CRD ch.51 §51.6G R100 items 3 and 9) is logged once at WARN.
         let mut validate_log = WaitLog::new();
         loop {
-            let now = now_ms() / 1000;
-            if now > deadline {
-                return Self::change_state(Stopped {
-                    result: WatcherResult::StoppedOnError(format!(
-                        "Watcher {}: taker payment not found within {}s",
-                        ctx.data.uuid, ctx.conf.wait_taker_payment
-                    )),
-                });
-            }
-
-            // Try to get the taker payment tx from chain
-            let payment_tx_hash = match <[u8; 32]>::try_from(ctx.data.taker_payment_hash.as_slice()) {
-                Ok(hash) => hash,
-                Err(_) => {
-                    return Self::change_state(Stopped {
-                        result: WatcherResult::StoppedOnError(format!(
-                            "Watcher {}: the taker payment identifier is not 32 bytes",
-                            ctx.data.uuid
-                        )),
-                    })
-                },
-            };
-            let input = coins::WatcherValidatePaymentInput {
+            let input = WatcherValidatePaymentInput {
                 payment_tx_hash,
                 taker_payment_refund_preimage: ctx.data.taker_payment_refund_preimage.clone(),
                 time_lock: ctx.taker_locktime() as u32,
-                taker_pub: ctx.verified_pub.clone(),
+                taker_pub: ctx.publisher.clone(),
                 maker_pub: ctx.data.maker_pub.clone(),
                 secret_hash: ctx.data.secret_hash.clone(),
                 confirmations: ctx.data.taker_payment_confirmations,
                 requires_notarization: ctx.data.taker_payment_requires_nota == Some(true),
                 min_block_number: ctx.data.taker_coin_start_block,
             };
-
-            let answer = match ctx.taker_coin.watcher_validate_taker_payment(input).compat().await {
-                Ok(coins::WatcherAnswer::Passed(_)) => Ok(()),
-                Ok(
-                    coins::WatcherAnswer::NotYet(e)
-                    | coins::WatcherAnswer::Refused(e)
-                    | coins::WatcherAnswer::Undetermined(e),
-                ) => Err(e),
-                Err(e) => Err(e),
-            };
-            match answer {
-                Ok(()) => {
-                    info!("Watcher {}: taker payment validated", id_for_log(&ctx.data.uuid));
-                    return Self::change_state(WaitForTakerPaymentSpend);
+            match ctx.taker_coin.validate_taker_payment(input).await {
+                Ok(WatcherAnswer::Passed(payment)) => {
+                    info!("Watcher {}: taker payment validated", ctx.log_id());
+                    return Self::change_state(WaitForTakerPaymentSpend { payment });
                 },
-                Err(e) => {
-                    if is_undetermined(&e) {
-                        validate_log.note(&ctx.data.uuid, ctx.taker_coin.ticker(), Read::TakerPaymentCheck, &e);
-                    } else {
-                        debug!("Watcher {}: taker payment not yet valid: {}", ctx.data.uuid, e);
-                    }
-                    Timer::sleep(10.0).await;
+                Ok(WatcherAnswer::Refused(e)) => return stop::<Self>(format!("the taker payment check refused: {e}")),
+                Ok(WatcherAnswer::Undetermined(e)) => {
+                    validate_log.note(
+                        &ctx.data.uuid,
+                        ctx.taker_coin.coin_ticker(),
+                        Read::TakerPaymentCheck,
+                        &e,
+                    );
                 },
+                Ok(WatcherAnswer::NotYet(e)) | Err(e) => {
+                    debug!("Watcher {}: taker payment not yet valid: {}", ctx.log_id(), e);
+                },
+            }
+            if ctx.env.now() >= limit {
+                return stop::<Self>(
+                    "the taker payment check gave up at the swap start plus four fifths of the lock duration"
+                        .to_owned(),
+                );
+            }
+            if !ctx.pause(PAYMENT_CHECK_POLL_SECS).await {
+                return stopping::<Self>();
             }
         }
     }
@@ -458,114 +1469,125 @@ impl State for WaitForTakerPaymentSpend {
     type Result = WatcherResult;
 
     async fn on_changed(self: Box<Self>, ctx: &mut Self::Ctx) -> StateResult<Self::Ctx, Self::Result> {
-        let refund_deadline = ctx.refund_start_time();
-        let search_interval = ctx.conf.search_interval;
+        let refund_start = ctx.refund_start_time();
         // CRD ch.51 §51.6G R100 items 3 and 9: one WARN for a search that could not be determined.
         let mut search_log = WaitLog::new();
-        // The position a search on the coin's own daemon returns, passed back to the next search.
-        let mut cursor = None;
-
+        let mut error_log = WaitLog::new();
         loop {
-            // Search for taker payment spend
-            let input = coins::WatcherSearchForSwapTxSpendInput {
-                time_lock: ctx.taker_locktime() as u32,
-                taker_pub: &ctx.verified_pub,
-                maker_pub: &ctx.data.maker_pub,
-                secret_hash: &ctx.data.secret_hash,
-                tx: &ctx.data.taker_payment_hash,
-                search_from_block: ctx.data.taker_coin_start_block,
-                cursor,
-            };
-            let found = match ctx.taker_coin.watcher_search_for_swap_tx_spend(input).await {
-                Ok(search) => {
-                    cursor = search.cursor;
-                    match search.spend {
-                        coins::WatcherSpend::Claimed(tx) => Ok(Some(coins::FoundSwapTxSpend::Spent(tx))),
-                        coins::WatcherSpend::Refunded(tx) => Ok(Some(coins::FoundSwapTxSpend::Refunded(tx))),
-                        coins::WatcherSpend::NotSpent => Ok(None),
-                        coins::WatcherSpend::NotYet(e)
-                        | coins::WatcherSpend::Refused(e)
-                        | coins::WatcherSpend::Undetermined(e) => Err(e),
+            match ctx.search_taker_payment(&self.payment).await {
+                Ok(Spend::Claimed(taker_spend)) => {
+                    // Item 2.4 and B8: before the taker lock time the taker may still claim for itself.
+                    if ctx.env.now() < ctx.taker_locktime() {
+                        info!(
+                            "Watcher {}: the taker payment was claimed before the taker lock time; waiting for the \
+                             taker's own claim",
+                            ctx.log_id()
+                        );
+                        return Self::change_state(WaitForTakerClaim { taker_spend });
                     }
-                },
-                Err(e) => Err(e),
-            };
-            match found {
-                Ok(Some(coins::FoundSwapTxSpend::Spent(spend_tx))) => {
                     info!(
-                        "Watcher {}: taker payment was spent, extracting secret",
-                        id_for_log(&ctx.data.uuid)
+                        "Watcher {}: the taker payment was claimed; claiming for the taker",
+                        ctx.log_id()
                     );
-                    let spend_hex = spend_tx.tx_hex();
-                    let pace = SecretWaitPace {
-                        first_pause_secs: search_interval,
-                        now_secs: clock_secs,
-                        sleep: |secs| Timer::sleep(secs).boxed(),
-                    };
-                    let ended = wait_for_secret(
-                        &ctx.data.uuid,
-                        ctx.taker_coin.ticker(),
-                        ctx.secret_wait_limit(),
-                        &pace,
-                        || ctx.ctx.is_stopping(),
-                        |pause| ctx.lock.renew(pause),
-                        || spend_secret(&ctx.taker_coin, &ctx.data.secret_hash, &spend_hex),
-                    )
-                    .await;
-                    let uuid = id_for_log(&ctx.data.uuid);
-                    let stopped = |text: String| {
-                        Self::change_state(Stopped {
-                            result: WatcherResult::StoppedOnError(format!("Watcher {}: {}", uuid, text)),
-                        })
-                    };
-                    return match ended {
-                        SecretWait::Read(secret) => Self::change_state(SpendMakerPayment { secret }),
-                        SecretWait::Failed(e) => stopped(format!("failed to extract secret: {e}")),
-                        SecretWait::AtLimit(reason) => {
-                            stopped(watcher_secret_limit_text(ctx.taker_coin.ticker(), &reason))
-                        },
-                        SecretWait::Stopping => {
-                            stopped("the node is stopping; the wait for the secret of the spend ends".to_owned())
-                        },
-                    };
-                },
-                Ok(Some(coins::FoundSwapTxSpend::Refunded(_) | coins::FoundSwapTxSpend::RefundedWithoutTx)) => {
-                    info!(
-                        "Watcher {}: taker payment already refunded, stopping",
-                        id_for_log(&ctx.data.uuid)
-                    );
-                    return Self::change_state(Stopped {
-                        result: WatcherResult::CompletedNormally,
+                    return Self::change_state(SpendMakerPayment {
+                        taker_spend,
+                        maker_payment: None,
                     });
                 },
-                Ok(None) => {
-                    // The refund starts only on a determined "not spent" (CRD ch.51 §51.6G R100 item 3).
-                    if refund_may_start(now_ms() / 1000, refund_deadline, true) {
-                        info!(
-                            "Watcher {}: refund deadline reached, refunding taker payment",
-                            ctx.data.uuid
-                        );
-                        return Self::change_state(RefundTakerPayment);
-                    }
-                    debug!(
-                        "Watcher {}: taker payment not yet spent, checking again in {}s",
-                        id_for_log(&ctx.data.uuid),
-                        search_interval
-                    );
+                Ok(Spend::Refunded(_)) => {
+                    info!("Watcher {}: the taker payment is refunded; following it", ctx.log_id());
+                    return Self::change_state(FollowTakerPayment {
+                        payment: self.payment,
+                        refund: None,
+                        refused: false,
+                    });
                 },
-                Err(e) => {
-                    if is_undetermined(&e) {
-                        search_log.note(&ctx.data.uuid, ctx.taker_coin.ticker(), Read::Look, &e);
-                    } else {
-                        warn!(
-                            "Watcher {}: error searching for taker payment spend: {}",
-                            ctx.data.uuid, e
+                Ok(Spend::NotSpent) => {
+                    // The refund starts only on a determined "not spent" (CRD ch.51 §51.6G R100 item 3).
+                    if refund_may_start(ctx.env.now(), refund_start, true) {
+                        info!(
+                            "Watcher {}: refund start reached, refunding taker payment",
+                            ctx.log_id()
                         );
+                        return Self::change_state(RefundTakerPayment { payment: self.payment });
                     }
+                },
+                Ok(Spend::Refused(e)) => return stop::<Self>(format!("the search of the taker payment refused: {e}")),
+                Ok(Spend::Undetermined(e)) => {
+                    search_log.note(&ctx.data.uuid, ctx.taker_coin.coin_ticker(), Read::Look, &e);
+                },
+                Ok(Spend::NotYet(e)) => debug!("Watcher {}: the spend is not readable yet: {}", ctx.log_id(), e),
+                Err(e) => {
+                    error_log.note(&ctx.data.uuid, ctx.taker_coin.coin_ticker(), Read::Look, &e);
                 },
             }
+            if !ctx.pause(ctx.conf.search_interval).await {
+                return stopping::<Self>();
+            }
+        }
+    }
+}
 
-            Timer::sleep(search_interval).await;
+#[async_trait::async_trait]
+impl State for WaitForTakerClaim {
+    type Ctx = WatcherStateMachineCtx;
+    type Result = WatcherResult;
+
+    async fn on_changed(self: Box<Self>, ctx: &mut Self::Ctx) -> StateResult<Self::Ctx, Self::Result> {
+        let wait_end = ctx.maker_spend_wait_end();
+        let redeem_script = match ctx.claim_redeem_script() {
+            Ok(script) => script,
+            Err(e) => return stop::<Self>(format!("the claim template cannot be used: {e}")),
+        };
+        let mut maker_payment = None;
+        loop {
+            let now = ctx.env.now();
+            if now >= wait_end {
+                info!(
+                    "Watcher {}: the taker did not claim the maker payment in time; claiming for it",
+                    ctx.log_id()
+                );
+                return Self::change_state(SpendMakerPayment {
+                    taker_spend: self.taker_spend,
+                    maker_payment,
+                });
+            }
+            // B8: a failed fetch is tried again at the search interval until the wait ends.
+            if maker_payment.is_none() {
+                match ctx.fetch_maker_payment().await {
+                    Ok(fetched) => maker_payment = fetched,
+                    Err(e) => return stop::<Self>(format!("the fetch of the maker payment refused: {e}")),
+                }
+            }
+            if let Some(payment) = maker_payment.clone() {
+                match ctx.search_maker_payment(&payment, &redeem_script).await {
+                    Ok(Spend::Claimed(_) | Spend::Refunded(_)) => {
+                        info!(
+                            "Watcher {}: the maker payment is spent; following its spend",
+                            ctx.log_id()
+                        );
+                        return Self::change_state(ConfirmMakerPaymentSpend {
+                            taker_spend: self.taker_spend,
+                            maker_payment: Some(payment),
+                            our_claim: None,
+                            refused: false,
+                        });
+                    },
+                    Ok(Spend::Refused(e)) => {
+                        return stop::<Self>(format!("the search of the maker payment refused: {e}"))
+                    },
+                    Ok(Spend::NotSpent | Spend::NotYet(_) | Spend::Undetermined(_)) => (),
+                    Err(e) => debug!(
+                        "Watcher {}: the search of the maker payment failed: {}",
+                        ctx.log_id(),
+                        e
+                    ),
+                }
+            }
+            let step = ctx.conf.search_interval.min((wait_end - now) as f64);
+            if !ctx.pause(step).await {
+                return stopping::<Self>();
+            }
         }
     }
 }
@@ -576,34 +1598,130 @@ impl State for SpendMakerPayment {
     type Result = WatcherResult;
 
     async fn on_changed(self: Box<Self>, ctx: &mut Self::Ctx) -> StateResult<Self::Ctx, Self::Result> {
-        // The maker_payment_spend_preimage is a fully-signed tx that just needs
-        // to be broadcast. The watcher broadcasts it on behalf of the taker.
-        match ctx
+        let env = ctx.env.clone();
+        let now = || env.now();
+        let sleep = |secs: f64| env.sleep(secs);
+        let pace = SecretWaitPace {
+            first_pause_secs: ctx.conf.search_interval,
+            now_secs: &now,
+            sleep: &sleep,
+        };
+        let ended = wait_for_secret(
+            &ctx.data.uuid,
+            ctx.taker_coin.coin_ticker(),
+            ctx.job_end(),
+            &pace,
+            || ctx.env.is_stopping(),
+            || ctx.taker_coin.spend_secret(&ctx.data.secret_hash, &self.taker_spend),
+        )
+        .await;
+        let secret = match ended {
+            SecretWait::Read(secret) => secret,
+            SecretWait::Failed(e) => return stop::<Self>(format!("failed to extract secret: {e}")),
+            SecretWait::AtLimit(reason) => {
+                return stop::<Self>(watcher_secret_limit_text(ctx.taker_coin.coin_ticker(), &reason))
+            },
+            SecretWait::Stopping => {
+                return stop::<Self>("the node is stopping; the wait for the secret of the spend ends".to_owned())
+            },
+        };
+        let Ok(secret) = <[u8; 32]>::try_from(secret.as_slice()) else {
+            return stop::<Self>("the secret is not 32 bytes".to_owned());
+        };
+        let claim = match ctx
             .maker_coin
-            .send_raw_tx_bytes(&ctx.data.maker_payment_spend_preimage)
-            .compat()
-            .await
+            .insert_secret(&ctx.data.maker_payment_spend_preimage, &secret)
         {
-            Ok(txid) => {
-                info!(
-                    "Watcher {}: maker payment spend broadcast successfully: {}",
-                    id_for_log(&ctx.data.uuid),
-                    txid
-                );
-                Self::change_state(Stopped {
-                    result: WatcherResult::MakerPaymentSpent,
-                })
-            },
-            Err(e) => {
-                error!(
-                    "Watcher {}: failed to broadcast maker payment spend: {}",
-                    id_for_log(&ctx.data.uuid),
+            Ok(claim) => claim,
+            Err(e) => return stop::<Self>(format!("the claim template cannot take the secret: {e}")),
+        };
+        let refused = ctx.send_and_publish(true, &claim, "claim of the maker payment").await;
+        Self::change_state(ConfirmMakerPaymentSpend {
+            taker_spend: self.taker_spend,
+            maker_payment: self.maker_payment,
+            our_claim: Some(claim),
+            refused,
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl State for ConfirmMakerPaymentSpend {
+    type Ctx = WatcherStateMachineCtx;
+    type Result = WatcherResult;
+
+    async fn on_changed(self: Box<Self>, ctx: &mut Self::Ctx) -> StateResult<Self::Ctx, Self::Result> {
+        let redeem_script = match ctx.claim_redeem_script() {
+            Ok(script) => script,
+            Err(e) => return stop::<Self>(format!("the claim template cannot be used: {e}")),
+        };
+        let mut maker_payment = self.maker_payment;
+        // The first round follows the send at once; a refused claim is sent again from the next round on.
+        let mut first_round = true;
+        // A reorganization that replaces the claim of the taker payment with a refund leaves this wait running to the
+        // job's end (rare, and bounded by B9).
+        loop {
+            if maker_payment.is_none() {
+                match ctx.fetch_maker_payment().await {
+                    Ok(fetched) => maker_payment = fetched,
+                    Err(e) => return stop::<Self>(format!("the fetch of the maker payment refused: {e}")),
+                }
+            }
+            let found = match maker_payment.clone() {
+                Some(payment) => Some(ctx.search_maker_payment(&payment, &redeem_script).await),
+                None => None,
+            };
+            let mut resend = self.refused && found.is_none() && !first_round;
+            match found {
+                Some(Ok(Spend::Claimed(spend))) => {
+                    if ctx.maker_tx_final(&spend).await && ctx.taker_tx_final(&self.taker_spend).await {
+                        let ours = self.our_claim.as_deref();
+                        let result = if ours.is_some_and(|ours| same_tx(ctx.maker_coin.as_ref(), ours, &spend)) {
+                            WatcherResult::ClaimedByWatcher
+                        } else {
+                            WatcherResult::ClaimedByTaker
+                        };
+                        return Self::change_state(Stopped { result, quiet: false });
+                    }
+                },
+                Some(Ok(Spend::Refunded(spend))) => {
+                    if ctx.maker_tx_final(&spend).await {
+                        return stop::<Self>("the maker payment was refunded".to_owned());
+                    }
+                },
+                // A determined "not spent" in a later round: the claim is sent again, refused or accepted (an accepted
+                // claim can be dropped from the backend's mempool).
+                Some(Ok(Spend::NotSpent)) => resend = !first_round,
+                Some(Ok(Spend::Refused(e))) => {
+                    return stop::<Self>(format!("the search of the maker payment refused: {e}"))
+                },
+                Some(Ok(Spend::NotYet(_) | Spend::Undetermined(_))) => (),
+                Some(Err(e)) => debug!(
+                    "Watcher {}: the search of the maker payment failed: {}",
+                    ctx.log_id(),
                     e
-                );
-                Self::change_state(Stopped {
-                    result: WatcherResult::StoppedOnError(format!("Maker payment spend broadcast failed: {}", e)),
-                })
-            },
+                ),
+                None => (),
+            }
+            // The watcher's own claim settles the job once final, also when the maker payment was never fetched (the
+            // claim after D3's wait) and its spend cannot be searched; a final claim also ends D7's resend.
+            if let Some(claim) = self.our_claim.as_deref() {
+                if ctx.maker_tx_final(claim).await && ctx.taker_tx_final(&self.taker_spend).await {
+                    return Self::change_state(Stopped {
+                        result: WatcherResult::ClaimedByWatcher,
+                        quiet: false,
+                    });
+                }
+            }
+            // Plan D7 and the resend after acceptance: the claim is sent again until it is in the chain, someone else
+            // spent the output or the job ends; it is not published again.
+            if let (true, Some(claim)) = (resend, self.our_claim.as_deref()) {
+                ctx.resend(true, claim, "claim of the maker payment").await;
+            }
+            first_round = false;
+            if !ctx.pause(ctx.conf.search_interval).await {
+                return stopping::<Self>();
+            }
         }
     }
 }
@@ -620,53 +1738,106 @@ impl State for RefundTakerPayment {
         // determined, with one WARN (CRD ch.51 §51.6G R100 item 3).
         let mut gate_log = WaitLog::new();
         loop {
-            match ctx.taker_coin.can_refund_htlc(locktime).compat().await {
-                Ok(coins::CanRefundHtlc::CanRefundNow) => break,
-                Ok(coins::CanRefundHtlc::HaveToWait(secs)) => {
-                    debug!(
-                        "Watcher {}: waiting {}s before refund is possible",
-                        id_for_log(&ctx.data.uuid),
-                        secs
-                    );
-                    Timer::sleep(secs as f64).await;
+            let pause = match ctx.taker_coin.can_refund(locktime).await {
+                Ok(CanRefundHtlc::CanRefundNow) => break,
+                Ok(CanRefundHtlc::HaveToWait(secs)) => {
+                    debug!("Watcher {}: waiting {}s before refund is possible", ctx.log_id(), secs);
+                    secs as f64
                 },
                 Err(e) => {
                     if is_undetermined(&e) {
-                        gate_log.note(&ctx.data.uuid, ctx.taker_coin.ticker(), Read::Gate, &e);
+                        gate_log.note(&ctx.data.uuid, ctx.taker_coin.coin_ticker(), Read::Gate, &e);
                     } else {
-                        error!("Watcher {}: can_refund_htlc error: {}", ctx.data.uuid, e);
+                        error!("Watcher {}: can_refund_htlc error: {}", ctx.log_id(), e);
                     }
-                    Timer::sleep(30.0).await;
+                    REFUND_GATE_RETRY_SECS
                 },
+            };
+            if !ctx.pause(pause).await {
+                return stopping::<Self>();
             }
         }
 
-        match ctx
-            .taker_coin
-            .send_raw_tx_bytes(&ctx.data.taker_payment_refund_preimage)
-            .compat()
-            .await
-        {
-            Ok(txid) => {
-                info!(
-                    "Watcher {}: taker payment refund broadcast successfully: {}",
-                    id_for_log(&ctx.data.uuid),
-                    txid
-                );
-                Self::change_state(Stopped {
-                    result: WatcherResult::TakerPaymentRefunded,
-                })
-            },
-            Err(e) => {
-                error!(
-                    "Watcher {}: failed to broadcast taker payment refund: {}",
-                    id_for_log(&ctx.data.uuid),
+        let refund = ctx.data.taker_payment_refund_preimage.clone();
+        let refused = ctx
+            .send_and_publish(false, &refund, "refund of the taker payment")
+            .await;
+        Self::change_state(FollowTakerPayment {
+            payment: self.payment,
+            refund: Some(refund),
+            refused,
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl State for FollowTakerPayment {
+    type Ctx = WatcherStateMachineCtx;
+    type Result = WatcherResult;
+
+    async fn on_changed(self: Box<Self>, ctx: &mut Self::Ctx) -> StateResult<Self::Ctx, Self::Result> {
+        let mut search_log = WaitLog::new();
+        // The first round follows the send at once; a refused refund is sent again from the next round on.
+        let mut first_round = true;
+        loop {
+            let mut resend = false;
+            match ctx.search_taker_payment(&self.payment).await {
+                Ok(Spend::Refunded(spend)) => {
+                    if ctx.taker_tx_final(&spend).await {
+                        let ours = self.refund.as_deref();
+                        let result = if ours.is_some_and(|ours| same_tx(ctx.taker_coin.as_ref(), ours, &spend)) {
+                            WatcherResult::RefundedByWatcher
+                        } else {
+                            WatcherResult::RefundedByTaker
+                        };
+                        return Self::change_state(Stopped { result, quiet: false });
+                    }
+                },
+                // B8: once the maker's claim is final it has won, and the watcher claims the maker payment for the
+                // taker. Before that the claim can still lose to the refund, and a claim of the maker payment then
+                // would give the taker both payments: the watcher keeps following (and resending its refund).
+                Ok(Spend::Claimed(taker_spend)) => {
+                    if ctx.taker_tx_final(&taker_spend).await {
+                        info!(
+                            "Watcher {}: the taker payment was claimed after all; claiming for the taker",
+                            ctx.log_id()
+                        );
+                        return Self::change_state(SpendMakerPayment {
+                            taker_spend,
+                            maker_payment: None,
+                        });
+                    }
+                    resend = self.refused && !first_round;
+                },
+                Ok(Spend::NotSpent) => match self.refund {
+                    // A determined "not spent" in a later round: the refund is sent again, refused or accepted.
+                    Some(_) => resend = !first_round,
+                    // The taker's refund that was seen is gone: the watcher refunds once the refund may start.
+                    None if refund_may_start(ctx.env.now(), ctx.refund_start_time(), true) => {
+                        return Self::change_state(RefundTakerPayment { payment: self.payment });
+                    },
+                    None => (),
+                },
+                Ok(Spend::Refused(e)) => return stop::<Self>(format!("the search of the taker payment refused: {e}")),
+                Ok(Spend::Undetermined(e)) => {
+                    search_log.note(&ctx.data.uuid, ctx.taker_coin.coin_ticker(), Read::Look, &e);
+                },
+                Ok(Spend::NotYet(_)) => (),
+                Err(e) => debug!(
+                    "Watcher {}: the search of the taker payment failed: {}",
+                    ctx.log_id(),
                     e
-                );
-                Self::change_state(Stopped {
-                    result: WatcherResult::StoppedOnError(format!("Taker payment refund broadcast failed: {}", e)),
-                })
-            },
+                ),
+            }
+            // Plan D7 and the resend after acceptance: the refund is sent again until it is in the chain, someone else
+            // spent the output or the job ends; it is not published again.
+            if let (true, Some(refund)) = (resend, self.refund.as_deref()) {
+                ctx.resend(false, refund, "refund of the taker payment").await;
+            }
+            first_round = false;
+            if !ctx.pause(ctx.conf.search_interval).await {
+                return stopping::<Self>();
+            }
         }
     }
 }
@@ -678,97 +1849,32 @@ impl LastState for Stopped {
 
     async fn on_changed(self: Box<Self>, ctx: &mut Self::Ctx) -> Self::Result {
         match &self.result {
-            WatcherResult::MakerPaymentSpent => {
+            WatcherResult::ClaimedByWatcher => {
                 info!(
-                    "Watcher {}: completed — maker payment spent",
-                    id_for_log(&ctx.data.uuid)
-                );
+                    "Watcher {}: completed — the watcher claimed the maker payment",
+                    ctx.log_id()
+                )
             },
-            WatcherResult::TakerPaymentRefunded => {
+            WatcherResult::RefundedByWatcher => {
                 info!(
-                    "Watcher {}: completed — taker payment refunded",
-                    id_for_log(&ctx.data.uuid)
-                );
+                    "Watcher {}: completed — the watcher refunded the taker payment",
+                    ctx.log_id()
+                )
             },
-            WatcherResult::CompletedNormally => {
-                info!("Watcher {}: swap completed normally", id_for_log(&ctx.data.uuid));
-            },
-            WatcherResult::StoppedOnError(e) => {
-                warn!("Watcher {}: stopped with error: {}", id_for_log(&ctx.data.uuid), e);
-            },
+            WatcherResult::ClaimedByTaker => info!("Watcher {}: completed — the taker claimed", ctx.log_id()),
+            WatcherResult::RefundedByTaker => info!("Watcher {}: completed — the taker refunded", ctx.log_id()),
+            WatcherResult::StoppedOnError(e) if self.quiet => debug!("Watcher {}: {}", ctx.log_id(), e),
+            WatcherResult::StoppedOnError(e) => warn!("Watcher {}: stopped with error: {}", ctx.log_id(), e),
         }
         self.result
     }
 }
 
-// ── Watcher Lock ─────────────────────────────────────────────────────
-
-/// Prevents duplicate watchers from running for the same swap.
-/// Uses the taker fee hash as the deduplication key. The entry holds its expiry; a holder knows the expiry it wrote
-/// last, so it renews and removes only its own entry, never the entry of a later holder that took over an expired
-/// one.
-pub(super) struct SwapWatcherLock {
-    swap_ctx: Arc<SwapsContext>,
-    fee_hash: Vec<u8>,
-    /// The expiry this holder wrote last, in seconds since the epoch.
-    expiry: AtomicU64,
-}
-
-impl SwapWatcherLock {
-    /// Attempt to acquire a watcher lock for the given fee hash.
-    /// Returns `None` if a watcher is already running (and not expired) for this swap.
-    fn try_lock(swap_ctx: Arc<SwapsContext>, fee_hash: Vec<u8>) -> Option<Self> {
-        Self::try_lock_at(swap_ctx, fee_hash, now_ms() / 1000)
-    }
-
-    /// [`Self::try_lock`] at `now_sec`.
-    fn try_lock_at(swap_ctx: Arc<SwapsContext>, fee_hash: Vec<u8>, now_sec: u64) -> Option<Self> {
-        let expiry = now_sec + TAKER_SWAP_WATCHER_ENTRY_TIMEOUT_SECS;
-        {
-            let mut watchers = swap_ctx.taker_swap_watchers.lock();
-            // Prune expired entry if present
-            if let Some(&held_until) = watchers.get(&fee_hash) {
-                if held_until > now_sec {
-                    return None; // still active
-                }
-                watchers.remove(&fee_hash);
-            }
-            watchers.insert(fee_hash.clone(), expiry);
-        } // lock guard dropped before moving swap_ctx
-        Some(SwapWatcherLock {
-            swap_ctx,
-            fee_hash,
-            expiry: AtomicU64::new(expiry),
-        })
-    }
-
-    /// Moves the expiry of this holder's entry to at least [`TAKER_SWAP_WATCHER_ENTRY_TIMEOUT_SECS`] and at least
-    /// twice `pause_secs` from now, the pause the watcher is about to make (CRD ch.51 §51.6G R100 items 3 and 9: the
-    /// wait for an undetermined secret may outlast the first expiry). An entry that is not this holder's any more
-    /// is left as it is.
-    fn renew(&self, pause_secs: f64) { self.renew_at(pause_secs, now_ms() / 1000) }
-
-    /// [`Self::renew`] at `now_sec`.
-    fn renew_at(&self, pause_secs: f64, now_sec: u64) {
-        let span = TAKER_SWAP_WATCHER_ENTRY_TIMEOUT_SECS.max((2. * pause_secs).ceil() as u64);
-        let mut watchers = self.swap_ctx.taker_swap_watchers.lock();
-        if let Some(held_until) = watchers.get_mut(&self.fee_hash) {
-            if *held_until == self.expiry.load(Ordering::SeqCst) {
-                *held_until = now_sec + span;
-                self.expiry.store(*held_until, Ordering::SeqCst);
-            }
-        }
-    }
-}
-
-impl Drop for SwapWatcherLock {
-    fn drop(&mut self) {
-        let mut watchers = self.swap_ctx.taker_swap_watchers.lock();
-        // Only this holder's own entry is removed.
-        if watchers.get(&self.fee_hash) == Some(&self.expiry.load(Ordering::SeqCst)) {
-            watchers.remove(&self.fee_hash);
-        }
-    }
+/// Whether the watcher moves on to the refund: the refund start time has come and the latest search of the taker
+/// payment was a determined "not spent" (CRD ch.51 §51.6G R100 item 3). A search that failed or was undetermined
+/// keeps the watcher searching.
+fn refund_may_start(now_secs: u64, refund_start_secs: u64, latest_search_found_not_spent: bool) -> bool {
+    now_secs >= refund_start_secs && latest_search_found_not_spent
 }
 
 // ── Entry Points ─────────────────────────────────────────────────────
@@ -776,115 +1882,116 @@ impl Drop for SwapWatcherLock {
 /// Build the gossipsub topic for watcher messages of a given coin.
 pub fn watcher_topic(coin_ticker: &str) -> String { mm2_p2p::pub_sub_topic(WATCHER_PREFIX, coin_ticker) }
 
-/// Process an incoming watcher gossipsub message.
-/// Verifies the message signature, extracts watcher data, and spawns the
-/// watcher state machine if both coins are enabled and support watchers.
-pub async fn process_watcher_msg(ctx: MmArc, msg: &[u8]) {
-    let (watcher_msg, _raw, verified_pubkey) = match mm2_p2p::decode_signed::<SwapWatcherMsg>(msg) {
-        Ok(m) => m,
+/// Handles a received watcher message and answers whether a relay passes it on with its propagate call (CRD ch.09
+/// R23, §9.10B B4). Without `is_watcher` the message is not decoded and is passed on. With it, a message that does
+/// not decode starts no job and is not passed on, so a relay forwards it once, on receipt (§9.10A item 20.3); a
+/// message that decodes is passed on, and its admission and job run in a task of their own, so the answer never waits
+/// for them.
+pub fn process_watcher_msg(ctx: &MmArc, msg: &[u8]) -> bool { handle_watcher_msg(ctx, msg, spawn) }
+
+/// [`process_watcher_msg`] with the spawner of the admission and job task.
+fn handle_watcher_msg(ctx: &MmArc, msg: &[u8], spawn_job: impl FnOnce(BoxFuture<'static, ()>)) -> bool {
+    if !is_watcher(ctx) {
+        return true;
+    }
+    let (data, publisher) = match mm2_p2p::decode_signed::<SwapWatcherMsg>(msg) {
+        Ok((SwapWatcherMsg::TakerSwapWatcherMsg(data), _raw, publisher)) => (data, publisher.to_bytes().to_vec()),
         Err(e) => {
-            warn!("Failed to decode watcher message: {:?}", e);
-            return;
+            // Later message variants pass through a watcher routinely.
+            debug!("A watcher message does not decode: {:?}", e);
+            return false;
         },
     };
+    let jobs = match SwapsContext::from_ctx(ctx) {
+        Ok(swaps) => swaps.watcher_jobs.clone(),
+        Err(e) => {
+            error!("Watcher {}: SwapsContext error: {}", id_for_log(&data.uuid), e);
+            return true;
+        },
+    };
+    let env: Arc<dyn WatcherEnv> = Arc::new(NodeEnv { ctx: ctx.clone() });
+    spawn_job(
+        async move {
+            let _ = watch_payload(env, jobs, data, publisher).await;
+        }
+        .boxed(),
+    );
+    true
+}
 
-    match watcher_msg {
-        SwapWatcherMsg::TakerSwapWatcherMsg(data) => {
-            spawn_taker_swap_watcher(ctx, data, verified_pubkey.to_bytes().to_vec()).await;
+/// Admits the payload and runs its job, all under the job's end (CRD ch.09 §9.10B B9): a coin call that never answers
+/// does not hold the entry or the counts past it. `None`: the admission refused the payload.
+pub(crate) async fn watch_payload(
+    env: Arc<dyn WatcherEnv>,
+    jobs: Arc<WatcherJobs>,
+    data: TakerSwapWatcherData,
+    publisher: Vec<u8>,
+) -> Option<WatcherResult> {
+    let swap_id = data.uuid;
+    let end = data.job_end();
+    let job = admit_and_run(env.clone(), jobs, data, publisher).boxed();
+    match select(job, env.sleep_until(end)).await {
+        Either::Left((result, _)) => result,
+        Either::Right(((), job)) => {
+            // Dropping the job releases its entry, its fee-check slot or queue place and its counts.
+            drop(job);
+            let text = "the job reached its end (the taker lock time plus 30 days) unsettled".to_owned();
+            warn!("Watcher {}: stopped with error: {}", id_for_log(&swap_id), text);
+            Some(WatcherResult::StoppedOnError(text))
         },
     }
 }
 
-/// Spawn a watcher state machine for a taker swap.
-async fn spawn_taker_swap_watcher(ctx: MmArc, data: TakerSwapWatcherData, verified_pub: Vec<u8>) {
-    let uuid = data.uuid;
-
-    // Look up both coins; skip if not enabled
-    let taker_coin = match lp_coinfind(&ctx, &data.taker_coin).await {
-        Ok(Some(c)) => c,
-        Ok(None) => {
+async fn admit_and_run(
+    env: Arc<dyn WatcherEnv>,
+    jobs: Arc<WatcherJobs>,
+    data: TakerSwapWatcherData,
+    publisher: Vec<u8>,
+) -> Option<WatcherResult> {
+    let admitted = match admit(env.as_ref(), &jobs, &data, &publisher).await {
+        Ok(admitted) => admitted,
+        Err(refusal) => {
             debug!(
-                "Watcher {}: taker coin {} not enabled, skipping",
-                id_for_log(&uuid),
-                data.taker_coin
+                "Watcher {}: payload not admitted: {:?}",
+                id_for_log(&data.uuid),
+                refusal
             );
-            return;
-        },
-        Err(e) => {
-            error!("Watcher {}: error finding taker coin: {}", id_for_log(&uuid), e);
-            return;
+            return None;
         },
     };
-
-    let maker_coin = match lp_coinfind(&ctx, &data.maker_coin).await {
-        Ok(Some(c)) => c,
-        Ok(None) => {
-            debug!(
-                "Watcher {}: maker coin {} not enabled, skipping",
-                id_for_log(&uuid),
-                data.maker_coin
-            );
-            return;
-        },
-        Err(e) => {
-            error!("Watcher {}: error finding maker coin: {}", id_for_log(&uuid), e);
-            return;
-        },
+    let Admitted {
+        taker_coin,
+        maker_coin,
+        entry,
+        reservation,
+    } = admitted;
+    // The entry is held while the payload waits for its fee-check slot.
+    let slot = match reservation {
+        FeeCheckReservation::Slot(slot) => slot,
+        FeeCheckReservation::Queued(_ticket, receiver) => receiver.await.ok()?,
     };
-
-    // Both coins must support watchers
-    if !taker_coin.is_supported_by_watchers() || !maker_coin.is_supported_by_watchers() {
-        debug!(
-            "Watcher {}: coin pair {}/{} not supported by watchers",
-            id_for_log(&uuid),
-            data.taker_coin,
-            data.maker_coin
-        );
-        return;
-    }
-
-    // Acquire lock — only one watcher per swap
-    let swap_ctx = match SwapsContext::from_ctx(&ctx) {
-        Ok(sc) => sc,
-        Err(e) => {
-            error!("Watcher {}: SwapsContext error: {}", id_for_log(&uuid), e);
-            return;
-        },
-    };
-
-    let lock = match SwapWatcherLock::try_lock(swap_ctx, data.taker_fee_hash.clone()) {
-        Some(l) => l,
-        None => {
-            debug!("Watcher {}: already being watched, skipping", id_for_log(&uuid));
-            return;
-        },
-    };
-
     info!(
         "Watcher {}: starting watcher for {}/{} swap",
-        id_for_log(&uuid),
+        id_for_log(&data.uuid),
         data.taker_coin,
         data.maker_coin
     );
-
+    let conf = env.watcher_conf();
     let machine_ctx = WatcherStateMachineCtx {
-        ctx,
+        env,
+        jobs,
         data,
-        conf: WatcherConf::default(),
+        conf,
         taker_coin,
         maker_coin,
-        verified_pub,
-        lock,
+        publisher,
+        fee_check_slot: Some(slot),
+        job_count: None,
+        taker_cursor: None,
+        maker_cursor: None,
+        _entry: entry,
     };
-
-    let machine = StateMachine::from_ctx(machine_ctx);
-    let result = machine.run(ValidateTakerFee).await;
-
-    info!(
-        "Watcher {}: state machine finished with result: {:?}",
-        id_for_log(&uuid),
-        result
-    );
+    Some(StateMachine::from_ctx(machine_ctx).run(ValidateTakerFee).await)
 }
 
 // ── Unit Tests ───────────────────────────────────────────────────────
@@ -893,7 +2000,11 @@ async fn spawn_taker_swap_watcher(ctx: MmArc, data: TakerSwapWatcherData, verifi
 mod tests {
     use super::*;
     use common::block_on;
+    use futures::task::{Context, Poll, Waker};
     use std::cell::{Cell, RefCell};
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::sync::Mutex;
 
     thread_local! {
         static NOW: Cell<u64> = const { Cell::new(1_000_000) };
@@ -909,10 +2020,10 @@ mod tests {
         futures::future::ready(()).boxed()
     }
 
-    const TEST_PACE: SecretWaitPace = SecretWaitPace {
+    const TEST_PACE: SecretWaitPace<'static> = SecretWaitPace {
         first_pause_secs: 300.,
-        now_secs: test_now,
-        sleep: test_sleep,
+        now_secs: &test_now,
+        sleep: &test_sleep,
     };
 
     fn undetermined_read() -> String {
@@ -924,8 +2035,6 @@ mod tests {
         end: SecretWait,
         /// The seconds from the start at each read.
         read_at: Vec<u64>,
-        /// The pauses handed to the renewal of the watcher's entry, one per round.
-        renewals: Vec<f64>,
         /// The steps in which the pauses were slept.
         slices: Vec<f64>,
         /// The seconds from the start when the wait ended.
@@ -942,14 +2051,12 @@ mod tests {
         SLICES.with(|slices| slices.borrow_mut().clear());
         let start = test_now();
         let read_at = RefCell::new(Vec::new());
-        let renewals = RefCell::new(Vec::new());
         let end = block_on(wait_for_secret(
             &Uuid::nil(),
             "BTC",
             start + limit_secs,
             &TEST_PACE,
             || stopping(read_at.borrow().len(), test_now() - start),
-            |pause| renewals.borrow_mut().push(pause),
             || {
                 let n = read_at.borrow().len();
                 read_at.borrow_mut().push(test_now() - start);
@@ -959,7 +2066,6 @@ mod tests {
         WaitRun {
             end,
             read_at: read_at.into_inner(),
-            renewals: renewals.into_inner(),
             slices: SLICES.with(|slices| slices.borrow().clone()),
             ended_at: test_now() - start,
         }
@@ -978,16 +2084,14 @@ mod tests {
         assert_eq!(secret_reread_pause_secs(7200., 1), SECRET_REREAD_CAP_SECS);
     }
 
-    /// The watcher reads an undetermined secret again with doubling pauses, never past its limit, renews its entry
-    /// before each pause, and stops at the limit with the last error; the stop text names the read, the kind and the
-    /// fix, and no node.
+    /// The watcher reads an undetermined secret again with doubling pauses, never past its limit, and stops at the
+    /// limit with the last error; the stop text names the read, the kind and the fix, and no node.
     #[test]
     fn r100_an_undetermined_secret_is_read_again_until_the_limit_and_the_watcher_stops_there() {
         let run = run_wait(10_000, never, |_| Err(undetermined_read()));
 
         assert_eq!(run.end, SecretWait::AtLimit(undetermined_read()));
         assert_eq!(run.read_at, [0, 300, 900, 2100, 4500, 8100, 10_000]);
-        assert_eq!(run.renewals, [300., 600., 1200., 2400., 3600., 1900.]);
         assert!(run.slices.iter().all(|slice| *slice <= 300.), "{:?}", run.slices);
 
         let text = watcher_secret_limit_text("BTC", &undetermined_read());
@@ -1018,7 +2122,6 @@ mod tests {
 
         assert_eq!(run.end, SecretWait::Read(vec![7; 32]));
         assert_eq!(run.read_at, [0, 300, 900, 2100]);
-        assert_eq!(run.renewals, [300., 600., 1200.]);
     }
 
     /// An error that is not an undetermined read ends the wait at once, as before; a stop of the node seen after a
@@ -1052,67 +2155,8 @@ mod tests {
         assert_eq!(run.end, SecretWait::Stopping);
         assert_eq!(run.read_at, [0, 300, 900]);
         // The third pause is 1200 s; the stop comes after its first step.
-        assert_eq!(run.renewals, [300., 600., 1200.]);
         assert_eq!(run.ended_at, 1200);
         assert_eq!(run.slices, [300., 300., 300., 300.]);
-    }
-
-    fn test_swaps_ctx() -> Arc<SwapsContext> {
-        let ctx = mm2_core::mm_ctx::MmCtxBuilder::default().into_mm_arc();
-        SwapsContext::from_ctx(&ctx).unwrap()
-    }
-
-    const HOUR: u64 = 3600;
-
-    /// CRD ch.51 §51.6G R100 items 3 and 9: a watcher that is still waiting for the secret after the first expiry
-    /// of its entry has renewed it, so a second watcher of the same swap does not start.
-    #[test]
-    fn r100_a_watcher_still_waiting_after_six_hours_blocks_a_second_watcher() {
-        let swaps = test_swaps_ctx();
-        let t0 = 1_700_000_000;
-        let first = SwapWatcherLock::try_lock_at(swaps.clone(), vec![1], t0).expect("the first watcher starts");
-        assert_eq!(TAKER_SWAP_WATCHER_ENTRY_TIMEOUT_SECS, 6 * HOUR);
-
-        // A round of the wait at 5 h with a pause of 1 h.
-        first.renew_at(3600., t0 + 5 * HOUR);
-        assert!(SwapWatcherLock::try_lock_at(swaps.clone(), vec![1], t0 + 6 * HOUR + 1).is_none());
-        assert!(SwapWatcherLock::try_lock_at(swaps.clone(), vec![1], t0 + 11 * HOUR - 1).is_none());
-
-        // A long pause keeps the entry for twice its length.
-        first.renew_at(4. * 3600., t0 + 10 * HOUR);
-        assert!(SwapWatcherLock::try_lock_at(swaps.clone(), vec![1], t0 + 17 * HOUR).is_none());
-        drop(first);
-        assert!(SwapWatcherLock::try_lock_at(swaps, vec![1], t0 + 10 * HOUR).is_some());
-    }
-
-    /// The drop of an old holder whose entry expired and was taken over removes neither the newer holder's entry
-    /// nor renews it.
-    #[test]
-    fn r100_the_drop_of_an_old_watcher_does_not_remove_a_newer_watchers_entry() {
-        let swaps = test_swaps_ctx();
-        let t0 = 1_700_000_000;
-        let old = SwapWatcherLock::try_lock_at(swaps.clone(), vec![2], t0).expect("the first watcher starts");
-        let newer = SwapWatcherLock::try_lock_at(swaps.clone(), vec![2], t0 + 6 * HOUR).expect("the entry expired");
-        let newer_expiry = t0 + 12 * HOUR;
-        assert_eq!(
-            swaps.taker_swap_watchers.lock().get([2u8].as_slice()),
-            Some(&newer_expiry)
-        );
-
-        old.renew_at(300., t0 + 7 * HOUR);
-        assert_eq!(
-            swaps.taker_swap_watchers.lock().get([2u8].as_slice()),
-            Some(&newer_expiry)
-        );
-        drop(old);
-        assert_eq!(
-            swaps.taker_swap_watchers.lock().get([2u8].as_slice()),
-            Some(&newer_expiry)
-        );
-        assert!(SwapWatcherLock::try_lock_at(swaps.clone(), vec![2], t0 + 7 * HOUR).is_none());
-
-        drop(newer);
-        assert!(swaps.taker_swap_watchers.lock().get([2u8].as_slice()).is_none());
     }
 
     #[test]
@@ -1135,25 +2179,7 @@ mod tests {
 
     #[test]
     fn test_watcher_data_serialization() {
-        let data = TakerSwapWatcherData {
-            uuid: Uuid::new_v4(),
-            secret_hash: vec![0u8; 20],
-            maker_payment_spend_preimage: vec![1u8; 100],
-            taker_payment_refund_preimage: vec![2u8; 100],
-            swap_started_at: 1700000000,
-            lock_duration: 7500,
-            taker_coin: "BTC".to_string(),
-            taker_fee_hash: vec![3u8; 32],
-            taker_payment_hash: vec![4u8; 32],
-            taker_coin_start_block: 800000,
-            taker_payment_confirmations: 1,
-            taker_payment_requires_nota: None,
-            maker_coin: "KMD".to_string(),
-            maker_pub: vec![5u8; 33],
-            maker_payment_hash: vec![6u8; 32],
-            maker_coin_start_block: 3000000,
-        };
-
+        let data = payload();
         let msg = SwapWatcherMsg::TakerSwapWatcherMsg(data.clone());
         let serialized = serde_json::to_string(&msg).unwrap();
         let deserialized: SwapWatcherMsg = serde_json::from_str(&serialized).unwrap();
@@ -1161,9 +2187,9 @@ mod tests {
         match deserialized {
             SwapWatcherMsg::TakerSwapWatcherMsg(d) => {
                 assert_eq!(d.uuid, data.uuid);
-                assert_eq!(d.taker_coin, "BTC");
-                assert_eq!(d.maker_coin, "KMD");
-                assert_eq!(d.lock_duration, 7500);
+                assert_eq!(d.taker_coin, "TAKER");
+                assert_eq!(d.maker_coin, "MAKER");
+                assert_eq!(d.lock_duration, LOCK);
             },
         }
     }
@@ -1174,39 +2200,19 @@ mod tests {
         assert_eq!(conf.wait_taker_payment, 60.0);
         assert_eq!(conf.search_interval, 300.0);
         assert!((conf.refund_start_factor - 1.5).abs() < f64::EPSILON);
+        assert!((conf.wait_maker_payment_spend_factor - 1.0).abs() < f64::EPSILON);
     }
 
     #[test]
     fn test_refund_start_time_calculation() {
         // With lock_duration=7500 and refund_factor=1.5:
         // refund_start = 1700000000 + (1.5 * 7500) = 1700000000 + 11250 = 1700011250
-        let data = TakerSwapWatcherData {
-            uuid: Uuid::nil(),
-            secret_hash: vec![],
-            maker_payment_spend_preimage: vec![],
-            taker_payment_refund_preimage: vec![],
-            swap_started_at: 1_700_000_000,
-            lock_duration: 7500,
-            taker_coin: String::new(),
-            taker_fee_hash: vec![],
-            taker_payment_hash: vec![],
-            taker_coin_start_block: 0,
-            taker_payment_confirmations: 1,
-            taker_payment_requires_nota: None,
-            maker_coin: String::new(),
-            maker_pub: vec![],
-            maker_payment_hash: vec![],
-            maker_coin_start_block: 0,
-        };
         let conf = WatcherConf::default();
-
-        // taker_locktime = swap_started_at + lock_duration
-        let taker_locktime = data.swap_started_at + data.lock_duration;
-        assert_eq!(taker_locktime, 1_700_000_000 + 7500);
-
-        // refund_start_time = swap_started_at + (refund_start_factor * lock_duration)
-        let refund_start = data.swap_started_at + (conf.refund_start_factor * data.lock_duration as f64) as u64;
-        assert_eq!(refund_start, 1_700_000_000 + 11250);
+        assert_eq!(start_plus_factor(1_700_000_000, 1.0, 7500), 1_700_000_000 + 7500);
+        assert_eq!(
+            start_plus_factor(1_700_000_000, conf.refund_start_factor, 7500),
+            1_700_000_000 + 11250
+        );
     }
 
     /// CRD ch.28 R16a, T4a (a): the watcher message the node sends passes the bounds check.
@@ -1214,24 +2220,9 @@ mod tests {
     fn t4a_a_watcher_message_nests_within_half_the_bound() {
         use common::msgpack_bounds::{check_msgpack_bounds, max_nesting_depth, MAX_PEER_NESTING};
 
-        let msg = SwapWatcherMsg::TakerSwapWatcherMsg(TakerSwapWatcherData {
-            uuid: Uuid::new_v4(),
-            secret_hash: vec![0u8; 20],
-            maker_payment_spend_preimage: vec![1u8; 100],
-            taker_payment_refund_preimage: vec![2u8; 100],
-            swap_started_at: 1_700_000_000,
-            lock_duration: 7500,
-            taker_coin: "BTC".to_string(),
-            taker_fee_hash: vec![3u8; 32],
-            taker_payment_hash: vec![4u8; 32],
-            taker_coin_start_block: 800_000,
-            taker_payment_confirmations: 1,
-            taker_payment_requires_nota: Some(false),
-            maker_coin: "KMD".to_string(),
-            maker_pub: vec![5u8; 33],
-            maker_payment_hash: vec![6u8; 32],
-            maker_coin_start_block: 3_000_000,
-        });
+        let mut data = payload();
+        data.taker_payment_requires_nota = Some(false);
+        let msg = SwapWatcherMsg::TakerSwapWatcherMsg(data);
         let payload = mm2_p2p::encode_message(&msg).unwrap();
         let envelope = mm2_p2p::encode_and_sign(&msg, &[3; 32]).unwrap();
         for (what, encoded) in [("payload", &payload), ("envelope", &envelope)] {
@@ -1241,5 +2232,1661 @@ mod tests {
             assert!(depth <= MAX_PEER_NESTING / 2, "{what}: depth {depth}");
         }
         mm2_p2p::decode_signed::<SwapWatcherMsg>(&envelope).unwrap();
+    }
+
+    // ── The scripted clock, node and coins ─────────────────────────
+
+    const START: u64 = 1_700_000_000;
+    const LOCK: u64 = 7_800;
+    const TAKER_LOCK: u64 = START + LOCK;
+    const PUBLISHER: [u8; 33] = [2; 33];
+    const CLAIM_TEMPLATE: &[u8] = b"claim-template";
+    const REFUND_TEMPLATE: &[u8] = b"refund-template";
+    const PAYMENT: &[u8] = b"taker-payment-as-checked";
+    const MAKER_PAYMENT: &[u8] = b"maker-payment";
+    const SECRET: [u8; 32] = [0x5e; 32];
+    const MAKERS_CLAIM: &[u8] = b"makers-claim-of-the-taker-payment";
+    const TAKERS_CLAIM: &[u8] = b"takers-own-claim-of-the-maker-payment";
+    const TAKERS_REFUND: &[u8] = b"takers-own-refund";
+
+    /// The claim the scripted maker coin builds from the template and the secret.
+    fn claim_with_secret() -> Vec<u8> { [CLAIM_TEMPLATE, &SECRET[..]].concat() }
+
+    fn payload() -> TakerSwapWatcherData {
+        TakerSwapWatcherData {
+            uuid: Uuid::from_bytes([9; 16]),
+            secret_hash: vec![0u8; 20],
+            maker_payment_spend_preimage: CLAIM_TEMPLATE.to_vec(),
+            taker_payment_refund_preimage: REFUND_TEMPLATE.to_vec(),
+            swap_started_at: START,
+            lock_duration: LOCK,
+            taker_coin: "TAKER".to_string(),
+            taker_fee_hash: vec![3u8; 32],
+            taker_payment_hash: vec![4u8; 32],
+            taker_coin_start_block: 800_000,
+            taker_payment_confirmations: 1,
+            taker_payment_requires_nota: None,
+            maker_coin: "MAKER".to_string(),
+            maker_pub: vec![5u8; 33],
+            maker_payment_hash: vec![6u8; 32],
+            maker_coin_start_block: 3_000_000,
+        }
+    }
+
+    /// The test clock: a pause moves it on and wakes the waits for a moment.
+    #[derive(Default)]
+    struct Clock {
+        now: AtomicU64,
+        wakers: Mutex<Vec<Waker>>,
+    }
+
+    impl Clock {
+        fn now(&self) -> u64 { self.now.load(Ordering::SeqCst) }
+
+        fn set(&self, now: u64) {
+            self.now.store(now, Ordering::SeqCst);
+            for waker in std::mem::take(&mut *self.wakers.lock().unwrap()) {
+                waker.wake();
+            }
+        }
+
+        fn advance(&self, secs: f64) { self.set(self.now() + secs.max(0.).ceil() as u64) }
+    }
+
+    /// Pending once, so that the job yields to its end at each pause.
+    struct YieldOnce(bool);
+
+    impl Future for YieldOnce {
+        type Output = ();
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+            if self.0 {
+                return Poll::Ready(());
+            }
+            self.0 = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    }
+
+    /// Resolves once the clock reaches the moment.
+    struct Until {
+        clock: Arc<Clock>,
+        until: u64,
+    }
+
+    impl Future for Until {
+        type Output = ();
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+            if self.clock.now() >= self.until {
+                return Poll::Ready(());
+            }
+            self.clock.wakers.lock().unwrap().push(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+
+    struct TestEnv {
+        clock: Arc<Clock>,
+        any_lock_duration: AtomicBool,
+        conf: Mutex<Json>,
+        own_swaps: Mutex<HashSet<Uuid>>,
+        own_swap_read_fails: AtomicBool,
+        coins: Mutex<HashMap<String, Arc<TestCoin>>>,
+        published: Mutex<Vec<(String, Vec<u8>)>>,
+        stopping: AtomicBool,
+    }
+
+    impl TestEnv {
+        fn new(clock: Arc<Clock>) -> Arc<TestEnv> {
+            Arc::new(TestEnv {
+                clock,
+                any_lock_duration: AtomicBool::new(false),
+                conf: Mutex::new(serde_json::json!({})),
+                own_swaps: Mutex::default(),
+                own_swap_read_fails: AtomicBool::new(false),
+                coins: Mutex::default(),
+                published: Mutex::default(),
+                stopping: AtomicBool::new(false),
+            })
+        }
+
+        fn add(&self, coin: Arc<TestCoin>) { self.coins.lock().unwrap().insert(coin.ticker.clone(), coin); }
+
+        fn published(&self) -> Vec<(String, Vec<u8>)> { self.published.lock().unwrap().clone() }
+    }
+
+    #[async_trait::async_trait]
+    impl WatcherEnv for TestEnv {
+        fn now(&self) -> u64 { self.clock.now() }
+
+        fn sleep(&self, secs: f64) -> BoxFuture<'static, ()> {
+            self.clock.advance(secs);
+            YieldOnce(false).boxed()
+        }
+
+        fn sleep_until(&self, until: u64) -> BoxFuture<'static, ()> {
+            Until {
+                clock: self.clock.clone(),
+                until,
+            }
+            .boxed()
+        }
+
+        fn is_stopping(&self) -> bool { self.stopping.load(Ordering::SeqCst) }
+
+        fn any_lock_duration(&self) -> bool { self.any_lock_duration.load(Ordering::SeqCst) }
+
+        fn watcher_conf(&self) -> WatcherConf { WatcherConf::from_node_conf(&self.conf.lock().unwrap()) }
+
+        fn fee_addr(&self) -> Result<Vec<u8>, String> { Ok(vec![0xfe; 33]) }
+
+        async fn is_own_swap(&self, uuid: &Uuid) -> Result<bool, String> {
+            if self.own_swap_read_fails.load(Ordering::SeqCst) {
+                return Err("the saved swaps cannot be read".to_owned());
+            }
+            Ok(self.own_swaps.lock().unwrap().contains(uuid))
+        }
+
+        async fn find_coin(&self, ticker: &str) -> Result<Option<Arc<dyn WatcherCoin>>, String> {
+            Ok(self
+                .coins
+                .lock()
+                .unwrap()
+                .get(ticker)
+                .cloned()
+                .map(|coin| coin as Arc<dyn WatcherCoin>))
+        }
+
+        fn publish_tx_helper(&self, ticker: &str, tx: &[u8]) {
+            self.published.lock().unwrap().push((ticker.to_owned(), tx.to_vec()));
+        }
+    }
+
+    /// An answer of a scripted method from the time of the call and the number of calls before it.
+    type Script<T> = Mutex<Box<dyn FnMut(u64, usize) -> T + Send>>;
+
+    fn script<T: 'static>(f: impl FnMut(u64, usize) -> T + Send + 'static) -> Script<T> { Mutex::new(Box::new(f)) }
+
+    /// A coin whose answers are scripted; it notes its calls.
+    struct TestCoin {
+        ticker: String,
+        opts_in: bool,
+        clock: Arc<Clock>,
+        tx_index: Script<WatcherTxIndex>,
+        /// The detection is pending while this is set.
+        tx_index_blocked: AtomicBool,
+        tx_index_cached: AtomicBool,
+        detections: AtomicUsize,
+        fee: Script<Result<WatcherAnswer<()>, String>>,
+        fee_calls: AtomicUsize,
+        payment: Script<Result<WatcherAnswer<Vec<u8>>, String>>,
+        payment_calls: Mutex<Vec<u64>>,
+        /// The payment check never answers and the clock jumps to this moment.
+        payment_hangs_until: Mutex<Option<u64>>,
+        taker_search: Script<Result<SpendSearch, String>>,
+        searched_payments: Mutex<Vec<Vec<u8>>>,
+        /// When each search of the taker payment ran.
+        search_at: Mutex<Vec<u64>>,
+        fetch: Script<Result<WatcherAnswer<Vec<u8>>, String>>,
+        fetch_calls: Mutex<Vec<u64>>,
+        maker_search: Script<Result<SpendSearch, String>>,
+        secret: Script<Result<Vec<u8>, String>>,
+        can_refund: Script<Result<CanRefundHtlc, String>>,
+        send: Script<Result<String, String>>,
+        sent: Mutex<Vec<(u64, Vec<u8>)>>,
+        finality: Script<bool>,
+        /// Transactions that never become final.
+        never_final: Mutex<Vec<Vec<u8>>>,
+    }
+
+    fn spend(spend: Spend) -> Result<SpendSearch, String> { Ok(SpendSearch { spend, cursor: None }) }
+
+    impl TestCoin {
+        /// A coin that opts in, keeps an index, passes every check and finds nothing spent.
+        fn new(ticker: &str, clock: Arc<Clock>) -> TestCoin {
+            TestCoin {
+                ticker: ticker.to_owned(),
+                opts_in: true,
+                clock,
+                tx_index: script(|_, _| WatcherTxIndex::Kept),
+                tx_index_blocked: AtomicBool::new(false),
+                tx_index_cached: AtomicBool::new(false),
+                detections: AtomicUsize::new(0),
+                fee: script(|_, _| Ok(WatcherAnswer::Passed(()))),
+                fee_calls: AtomicUsize::new(0),
+                payment: script(|_, _| Ok(WatcherAnswer::Passed(PAYMENT.to_vec()))),
+                payment_calls: Mutex::default(),
+                payment_hangs_until: Mutex::new(None),
+                taker_search: script(|_, _| spend(Spend::NotSpent)),
+                searched_payments: Mutex::default(),
+                search_at: Mutex::default(),
+                fetch: script(|_, _| Ok(WatcherAnswer::Passed(MAKER_PAYMENT.to_vec()))),
+                fetch_calls: Mutex::default(),
+                maker_search: script(|_, _| spend(Spend::NotSpent)),
+                secret: script(|_, _| Ok(SECRET.to_vec())),
+                can_refund: script(|_, _| Ok(CanRefundHtlc::CanRefundNow)),
+                send: script(|_, _| Ok("txid".to_owned())),
+                sent: Mutex::default(),
+                finality: script(|_, _| true),
+                never_final: Mutex::default(),
+            }
+        }
+
+        fn sent(&self) -> Vec<Vec<u8>> { self.sent.lock().unwrap().iter().map(|(_, tx)| tx.clone()).collect() }
+    }
+
+    fn call<T>(script: &Script<T>, now: u64, calls: usize) -> T { (script.lock().unwrap())(now, calls) }
+
+    /// A future that is pending once and then ready, so that a second caller can run meanwhile.
+    fn yield_now() -> YieldOnce { YieldOnce(false) }
+
+    #[async_trait::async_trait]
+    impl WatcherCoin for TestCoin {
+        fn coin_ticker(&self) -> &str { &self.ticker }
+
+        fn opts_in(&self) -> bool { self.opts_in }
+
+        async fn tx_index(&self) -> WatcherTxIndex {
+            // A detection on a cold cache asks the daemon; a warm cache answers at once.
+            if !self.tx_index_cached.load(Ordering::SeqCst) {
+                self.detections.fetch_add(1, Ordering::SeqCst);
+                while self.tx_index_blocked.load(Ordering::SeqCst) {
+                    futures::future::pending::<()>().await;
+                }
+                yield_now().await;
+                self.tx_index_cached.store(true, Ordering::SeqCst);
+            }
+            call(&self.tx_index, self.clock.now(), 0)
+        }
+
+        async fn validate_taker_fee(&self, _input: WatcherValidateTakerFeeInput) -> Result<WatcherAnswer<()>, String> {
+            let calls = self.fee_calls.fetch_add(1, Ordering::SeqCst);
+            call(&self.fee, self.clock.now(), calls)
+        }
+
+        async fn validate_taker_payment(
+            &self,
+            _input: WatcherValidatePaymentInput,
+        ) -> Result<WatcherAnswer<Vec<u8>>, String> {
+            let hang = *self.payment_hangs_until.lock().unwrap();
+            if let Some(until) = hang {
+                self.clock.set(until);
+                futures::future::pending::<()>().await;
+            }
+            let calls = {
+                let mut at = self.payment_calls.lock().unwrap();
+                at.push(self.clock.now());
+                at.len() - 1
+            };
+            call(&self.payment, self.clock.now(), calls)
+        }
+
+        async fn search_taker_payment_spend(
+            &self,
+            input: WatcherSearchForSwapTxSpendInput<'_>,
+        ) -> Result<SpendSearch, String> {
+            let calls = {
+                let mut searched = self.searched_payments.lock().unwrap();
+                searched.push(input.tx.to_vec());
+                self.search_at.lock().unwrap().push(self.clock.now());
+                searched.len() - 1
+            };
+            call(&self.taker_search, self.clock.now(), calls)
+        }
+
+        async fn fetch_maker_payment(&self, _hash: [u8; 32]) -> Result<WatcherAnswer<Vec<u8>>, String> {
+            let calls = {
+                let mut at = self.fetch_calls.lock().unwrap();
+                at.push(self.clock.now());
+                at.len() - 1
+            };
+            call(&self.fetch, self.clock.now(), calls)
+        }
+
+        async fn search_maker_payment_spend(
+            &self,
+            input: WatcherSearchMakerPaymentSpendInput<'_>,
+        ) -> Result<SpendSearch, String> {
+            assert_eq!(
+                input.redeem_script, b"redeem-script",
+                "the redeem script of the claim template"
+            );
+            call(&self.maker_search, self.clock.now(), 0)
+        }
+
+        async fn spend_secret(&self, _secret_hash: &[u8], spend: &[u8]) -> Result<Vec<u8>, String> {
+            assert_eq!(
+                spend, MAKERS_CLAIM,
+                "the secret is read from the claim of the taker payment"
+            );
+            call(&self.secret, self.clock.now(), 0)
+        }
+
+        fn insert_secret(&self, claim_template: &[u8], secret: &[u8; 32]) -> Result<Vec<u8>, String> {
+            Ok([claim_template, &secret[..]].concat())
+        }
+
+        fn claim_redeem_script(&self, claim_template: &[u8]) -> Result<Vec<u8>, String> {
+            assert_eq!(claim_template, CLAIM_TEMPLATE);
+            Ok(b"redeem-script".to_vec())
+        }
+
+        async fn can_refund(&self, _locktime: u64) -> Result<CanRefundHtlc, String> {
+            call(&self.can_refund, self.clock.now(), 0)
+        }
+
+        async fn send_raw(&self, tx: &[u8]) -> Result<String, String> {
+            let calls = {
+                let mut sent = self.sent.lock().unwrap();
+                sent.push((self.clock.now(), tx.to_vec()));
+                sent.len() - 1
+            };
+            call(&self.send, self.clock.now(), calls)
+        }
+
+        async fn is_final(&self, tx: &[u8], _confirmations: u64, _requires_nota: bool) -> bool {
+            if self.never_final.lock().unwrap().iter().any(|never| never == tx) {
+                return false;
+            }
+            call(&self.finality, self.clock.now(), 0)
+        }
+
+        fn own_confirmations(&self) -> (u64, bool) { (2, false) }
+
+        /// The identifier is the transaction up to a `|`; what follows stands for witness data, outside it.
+        fn tx_id(&self, tx: &[u8]) -> Option<Vec<u8>> { tx.split(|byte| *byte == b'|').next().map(<[u8]>::to_vec) }
+    }
+
+    /// A node with an opted-in taker coin and maker coin, both scripted by the test.
+    struct Node {
+        clock: Arc<Clock>,
+        env: Arc<TestEnv>,
+        jobs: Arc<WatcherJobs>,
+        taker: Arc<TestCoin>,
+        maker: Arc<TestCoin>,
+    }
+
+    fn node_with(taker: impl FnOnce(&mut TestCoin), maker: impl FnOnce(&mut TestCoin)) -> Node {
+        let clock = Arc::new(Clock::default());
+        clock.set(START + 10);
+        let env = TestEnv::new(clock.clone());
+        let mut taker_coin = TestCoin::new("TAKER", clock.clone());
+        taker(&mut taker_coin);
+        let mut maker_coin = TestCoin::new("MAKER", clock.clone());
+        maker(&mut maker_coin);
+        let (taker, maker) = (Arc::new(taker_coin), Arc::new(maker_coin));
+        env.add(taker.clone());
+        env.add(maker.clone());
+        Node {
+            clock,
+            env,
+            jobs: Arc::new(WatcherJobs::default()),
+            taker,
+            maker,
+        }
+    }
+
+    fn node() -> Node { node_with(|_| (), |_| ()) }
+
+    impl Node {
+        fn watch(&self, data: TakerSwapWatcherData, publisher: &[u8]) -> Option<WatcherResult> {
+            block_on(watch_payload(
+                self.env.clone(),
+                self.jobs.clone(),
+                data,
+                publisher.to_vec(),
+            ))
+        }
+
+        fn run(&self) -> Option<WatcherResult> { self.watch(payload(), &PUBLISHER) }
+
+        fn admit(&self, data: &TakerSwapWatcherData, publisher: &[u8]) -> Result<Admitted, Refusal> {
+            block_on(admit(self.env.as_ref(), &self.jobs, data, publisher))
+        }
+
+        fn state(&self) -> parking_lot::MutexGuard<'_, JobsState> { self.jobs.state.lock() }
+    }
+
+    fn claimed(tx: &[u8]) -> Result<SpendSearch, String> { spend(Spend::Claimed(tx.to_vec())) }
+    fn refunded(tx: &[u8]) -> Result<SpendSearch, String> { spend(Spend::Refunded(tx.to_vec())) }
+
+    // ── Switches, decoding and forwarding (CRD ch.09 R22, R23, §9.10B B4) ──
+
+    fn ctx_with(conf: Json) -> MmArc {
+        let ctx = mm2_core::mm_ctx::MmCtxBuilder::new().with_conf(conf).into_mm_arc();
+        ctx.init_metrics().unwrap();
+        ctx
+    }
+
+    fn envelope(msg: &impl Serialize) -> Vec<u8> { mm2_p2p::encode_and_sign(msg, &[3; 32]).unwrap() }
+
+    /// A later message variant, at index 1 of the envelope's enum.
+    #[derive(Serialize)]
+    enum LaterWatcherMsg {
+        #[allow(dead_code)]
+        Taker(Box<TakerSwapWatcherData>),
+        Later(u8),
+    }
+
+    #[test]
+    fn the_switches_take_their_defaults_and_read_booleans_only() {
+        let ctx = ctx_with(serde_json::json!({}));
+        assert!(!is_watcher(&ctx));
+        assert!(use_watchers(&ctx));
+        let ctx = ctx_with(serde_json::json!({"is_watcher": true, "use_watchers": false}));
+        assert!(is_watcher(&ctx));
+        assert!(!use_watchers(&ctx));
+        let ctx = ctx_with(serde_json::json!({"is_watcher": "true", "use_watchers": 0}));
+        assert!(!is_watcher(&ctx), "not a boolean");
+        assert!(use_watchers(&ctx), "not a boolean");
+    }
+
+    /// Without `is_watcher` the node decodes nothing, starts no job and passes the message on, whatever it holds.
+    #[test]
+    fn without_is_watcher_no_job_starts_and_the_message_is_passed_on() {
+        let ctx = ctx_with(serde_json::json!({}));
+        for msg in [
+            envelope(&SwapWatcherMsg::TakerSwapWatcherMsg(payload())),
+            envelope(&LaterWatcherMsg::Later(1)),
+            vec![1, 2, 3],
+        ] {
+            let mut spawned = 0;
+            assert!(handle_watcher_msg(&ctx, &msg, |_| spawned += 1));
+            assert_eq!(spawned, 0);
+        }
+    }
+
+    /// With `is_watcher`, a message with an unknown variant index, or one that does not decode, starts no job and is
+    /// not passed on (item 20.3); a payload that decodes is passed on at once, before its job has run at all.
+    #[test]
+    fn with_is_watcher_an_unknown_variant_is_not_passed_on_and_a_payload_is_passed_on_at_once() {
+        let ctx = ctx_with(serde_json::json!({"is_watcher": true}));
+        for msg in [envelope(&LaterWatcherMsg::Later(1)), vec![1, 2, 3]] {
+            let mut spawned = 0;
+            assert!(!handle_watcher_msg(&ctx, &msg, |_| spawned += 1));
+            assert_eq!(spawned, 0);
+        }
+
+        let mut job = None;
+        let msg = envelope(&SwapWatcherMsg::TakerSwapWatcherMsg(payload()));
+        assert!(handle_watcher_msg(&ctx, &msg, |spawned| job = Some(spawned)));
+        // The job was handed to its own task and has not run; the answer did not wait for it.
+        assert!(job.is_some());
+    }
+
+    /// A relay passes a watcher message on through the P2P transport as the handler answers: without `is_watcher`
+    /// always, subscribed to the topic or not; with it, a payload at once and an unknown variant never (the relay's
+    /// forward on receipt is the one copy).
+    #[test]
+    fn a_relay_forwards_as_the_handler_answers() {
+        use crate::mm2::lp_network::{process_p2p_message, P2PContext};
+        use mm2_p2p::atomicdex_behaviour::AdexBehaviourCmd;
+
+        let relay = |conf: Json| {
+            let ctx = ctx_with(conf);
+            let (tx, rx) = futures::channel::mpsc::channel(100);
+            P2PContext::new(tx).store_to_mm_arc(&ctx);
+            (ctx, rx)
+        };
+        let message = |data: Vec<u8>| mm2_p2p::GossipsubMessage {
+            source: None,
+            data,
+            sequence_number: Some(1),
+            topic: libp2p::gossipsub::TopicHash::from_raw(watcher_topic("TAKER")),
+        };
+        let deliver = |ctx: &MmArc, data: Vec<u8>| {
+            block_on(process_p2p_message(
+                ctx.clone(),
+                mm2_p2p::PeerId::random(),
+                mm2_p2p::MessageId::from(vec![1]),
+                message(data),
+                true,
+            ))
+        };
+        let propagated = |rx: &mut futures::channel::mpsc::Receiver<AdexBehaviourCmd>| {
+            let mut propagated = false;
+            while let Ok(cmd) = rx.try_recv() {
+                propagated |= matches!(cmd, AdexBehaviourCmd::PropagateMessage { .. });
+            }
+            propagated
+        };
+        let taker_payload = envelope(&SwapWatcherMsg::TakerSwapWatcherMsg(payload()));
+        let later = envelope(&LaterWatcherMsg::Later(1));
+
+        for subscribed in [false, true] {
+            let (ctx, mut rx) = relay(serde_json::json!({}));
+            if subscribed {
+                subscribe_to_topic(&ctx, watcher_topic("TAKER"));
+            }
+            deliver(&ctx, taker_payload.clone());
+            assert!(propagated(&mut rx), "subscribed {subscribed}");
+            deliver(&ctx, later.clone());
+            assert!(
+                propagated(&mut rx),
+                "an unknown variant without is_watcher, subscribed {subscribed}"
+            );
+        }
+
+        let (ctx, mut rx) = relay(serde_json::json!({"is_watcher": true}));
+        deliver(&ctx, taker_payload);
+        assert!(propagated(&mut rx), "a payload is passed on right after its receipt");
+        deliver(&ctx, later);
+        assert!(!propagated(&mut rx), "an unknown variant is forwarded once, on receipt");
+    }
+
+    // ── Subscription (CRD ch.09 §9.10B B5) ───────────────────────────
+
+    /// The shared helper subscribes a watcher to the topic of a coin that opts in, and nothing else; every activation
+    /// route reaches it through the registry's hook (the routes are covered by the coins crate's test of the hook).
+    #[test]
+    fn the_subscription_helper_subscribes_a_watcher_to_an_opted_in_coin_only() {
+        use crate::mm2::lp_network::P2PContext;
+        use mm2_p2p::atomicdex_behaviour::AdexBehaviourCmd;
+
+        let clock = Arc::new(Clock::default());
+        let opted_in = TestCoin::new("TAKER", clock.clone());
+        let mut opted_out = TestCoin::new("OTHER", clock);
+        opted_out.opts_in = false;
+        for (is_watcher, coin, expected) in [
+            (true, &opted_in, Some("swpwtchr/TAKER")),
+            (true, &opted_out, None),
+            (false, &opted_in, None),
+            (false, &opted_out, None),
+        ] {
+            let ctx = ctx_with(serde_json::json!({ "is_watcher": is_watcher }));
+            let (tx, mut rx) = futures::channel::mpsc::channel(10);
+            P2PContext::new(tx).store_to_mm_arc(&ctx);
+            subscribe_watcher_topic(&ctx, coin);
+            let topic = match rx.try_recv() {
+                Ok(AdexBehaviourCmd::Subscribe { topic }) => Some(topic),
+                _ => None,
+            };
+            assert_eq!(topic.as_deref(), expected, "is_watcher {is_watcher}, {}", coin.ticker);
+        }
+    }
+
+    /// The node's hook in the coin registry runs the helper for a coin registered on any route; a coin that opts out
+    /// (every coin of this build) gets no subscription.
+    #[test]
+    fn the_node_registers_the_subscription_hook_in_the_coin_registry() {
+        use crate::mm2::lp_network::P2PContext;
+
+        let ctx = ctx_with(serde_json::json!({"is_watcher": true}));
+        let (tx, mut rx) = futures::channel::mpsc::channel(10);
+        P2PContext::new(tx).store_to_mm_arc(&ctx);
+        block_on(register_watcher_subscription(&ctx)).unwrap();
+        let coins_ctx = coins::CoinsContext::from_ctx(&ctx).unwrap();
+        block_on(coins_ctx.add_coin(MmCoinEnum::Test(coins::TestCoin::new("TST")))).unwrap();
+        assert!(rx.try_recv().is_err(), "an opted-out coin is not subscribed");
+    }
+
+    // ── watcher_conf (item 8, B4) ────────────────────────────────────
+
+    #[test]
+    fn watcher_conf_takes_defaults_ignores_unknown_members_and_resets_on_a_wrong_type() {
+        let read = |conf: Json| WatcherConf::from_node_conf(&conf);
+        assert_eq!(read(serde_json::json!({})), WatcherConf::default());
+        assert_eq!(read(serde_json::json!({"watcher_conf": {}})), WatcherConf::default());
+
+        let partial = read(serde_json::json!({"watcher_conf": {"search_interval": 30, "unknown": "x"}}));
+        assert_eq!(partial.search_interval, 30.);
+        assert_eq!(partial.wait_taker_payment, 60.);
+        assert_eq!(partial.wait_maker_payment_spend_factor, 1.);
+        assert_eq!(partial.refund_start_factor, 1.5);
+
+        let full = read(serde_json::json!({"watcher_conf": {
+            "wait_taker_payment": 5,
+            "wait_maker_payment_spend_factor": 0.5,
+            "refund_start_factor": 2.0,
+            "search_interval": 7.5
+        }}));
+        assert_eq!(full, WatcherConf {
+            wait_taker_payment: 5.,
+            wait_maker_payment_spend_factor: 0.5,
+            refund_start_factor: 2.,
+            search_interval: 7.5,
+        });
+
+        for wrong in [
+            serde_json::json!({"watcher_conf": {"search_interval": 30, "refund_start_factor": "2"}}),
+            serde_json::json!({"watcher_conf": {"search_interval": null}}),
+            serde_json::json!({"watcher_conf": 5}),
+        ] {
+            assert_eq!(read(wrong.clone()), WatcherConf::default(), "{wrong}");
+        }
+    }
+
+    /// The taker coin's search finds the watcher's refund once it was sent, and nothing before.
+    fn refund_sent_once_found(node: &Node) {
+        let taker = node.taker.clone();
+        *node.taker.taker_search.lock().unwrap() = Box::new(move |_, _| match taker.sent.lock().unwrap().is_empty() {
+            true => spend(Spend::NotSpent),
+            false => refunded(REFUND_TEMPLATE),
+        });
+    }
+
+    /// The configuration is read when a job starts: a job uses the value of its start, a later job the new value.
+    #[test]
+    fn watcher_conf_is_read_when_a_job_starts() {
+        let node = node();
+        refund_sent_once_found(&node);
+        *node.env.conf.lock().unwrap() = serde_json::json!({"watcher_conf": {"refund_start_factor": 2.0}});
+        // The configuration changes while the job runs.
+        let env = node.env.clone();
+        *node.taker.payment.lock().unwrap() = Box::new(move |_, _| {
+            *env.conf.lock().unwrap() = serde_json::json!({"watcher_conf": {"refund_start_factor": 3.0}});
+            Ok(WatcherAnswer::Passed(PAYMENT.to_vec()))
+        });
+        assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
+        let refund_at = node.taker.sent.lock().unwrap()[0].0;
+        assert!(refund_at >= START + 2 * LOCK, "{refund_at}");
+        assert!(
+            refund_at < START + 3 * LOCK,
+            "the change during the job does not apply to it"
+        );
+
+        // A new job reads the new value.
+        node.taker.sent.lock().unwrap().clear();
+        node.clock.set(START + 10);
+        assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
+        assert!(node.taker.sent.lock().unwrap()[0].0 >= START + 3 * LOCK);
+    }
+
+    // ── Admission, step by step (CRD ch.09 §9.10B B6) ────────────────
+
+    /// A payload that fails every step from `from` on is refused at the first of them.
+    fn failing_from(node: &Node, from: u8) -> TakerSwapWatcherData {
+        let mut data = payload();
+        if from <= 1 {
+            data.taker_fee_hash = vec![3; 31];
+        }
+        if from <= 2 {
+            data.lock_duration = 7_801;
+        }
+        if from <= 3 {
+            node.env.own_swaps.lock().unwrap().insert(data.uuid);
+        }
+        if from <= 4 {
+            data.maker_coin = "NOT-ENABLED".to_owned();
+        }
+        data
+    }
+
+    #[test]
+    fn admission_step_1_refuses_a_fee_field_that_is_not_32_bytes() {
+        let node = node();
+        let data = failing_from(&node, 1);
+        assert_eq!(node.admit(&data, &PUBLISHER).err(), Some(Refusal::FeeField));
+        let mut empty = payload();
+        empty.taker_fee_hash = vec![];
+        assert_eq!(
+            node.admit(&empty, &PUBLISHER).err(),
+            Some(Refusal::FeeField),
+            "a no-fee swap (R10a)"
+        );
+    }
+
+    #[test]
+    fn admission_step_2_refuses_a_lock_duration_a_release_build_does_not_take() {
+        let node = node();
+        let data = failing_from(&node, 2);
+        assert_eq!(node.admit(&data, &PUBLISHER).err(), Some(Refusal::LockDuration));
+        for secs in RELEASE_LOCK_DURATIONS {
+            assert!(lock_duration_admitted(secs, false));
+        }
+        assert!(!lock_duration_admitted(7_801, false));
+        assert!(
+            lock_duration_admitted(120, true),
+            "a test or custom-swap-locktime build"
+        );
+        const { assert!(ANY_LOCK_DURATION, "this test build takes any lock duration") };
+        node.env.own_swaps.lock().unwrap().clear();
+        node.env.any_lock_duration.store(true, Ordering::SeqCst);
+        let mut short = payload();
+        short.lock_duration = 120;
+        assert!(node.admit(&short, &PUBLISHER).is_ok());
+    }
+
+    #[test]
+    fn admission_step_3_refuses_an_own_swap_and_a_swap_it_cannot_rule_out() {
+        let node = node();
+        let data = failing_from(&node, 3);
+        assert_eq!(node.admit(&data, &PUBLISHER).err(), Some(Refusal::OwnSwap));
+        node.env.own_swaps.lock().unwrap().clear();
+        node.env.own_swap_read_fails.store(true, Ordering::SeqCst);
+        assert_eq!(node.admit(&payload(), &PUBLISHER).err(), Some(Refusal::OwnSwap));
+    }
+
+    #[test]
+    fn admission_step_4_refuses_a_coin_that_is_not_enabled_or_does_not_opt_in() {
+        let node = node();
+        let data = failing_from(&node, 4);
+        assert_eq!(node.admit(&data, &PUBLISHER).err(), Some(Refusal::Coins));
+        let node = node_with(|_| (), |maker| maker.opts_in = false);
+        assert_eq!(node.admit(&payload(), &PUBLISHER).err(), Some(Refusal::Coins));
+    }
+
+    /// Step 5: a coin whose daemon keeps no transaction index refuses the payload; the refusal is logged once per coin
+    /// per hour.
+    #[test]
+    fn admission_step_5_refuses_a_coin_without_a_transaction_index_and_logs_it_once_an_hour() {
+        let node = node_with(
+            |_| (),
+            |maker| maker.tx_index = script(|_, _| WatcherTxIndex::NotKept(WatcherTxIndexGap::NoIndex)),
+        );
+        let refused = Some(Refusal::TxIndex("MAKER".to_owned(), WatcherTxIndexGap::NoIndex));
+        assert_eq!(node.admit(&payload(), &PUBLISHER).err(), refused);
+        assert_eq!(node.state().tx_index_refusals["MAKER"].1, 1);
+        node.clock.advance(3599.);
+        assert_eq!(node.admit(&payload(), &PUBLISHER).err(), refused);
+        assert_eq!(node.state().tx_index_refusals["MAKER"].1, 1, "within the hour");
+        node.clock.advance(1.);
+        assert_eq!(node.admit(&payload(), &PUBLISHER).err(), refused);
+        assert_eq!(node.state().tx_index_refusals["MAKER"].1, 2, "an hour later");
+        assert!(node.state().entries.is_empty() && node.state().running_fee_checks == 0);
+    }
+
+    /// Step 5: two payloads for one coin on a cold cache cause one detection; the second waits for its answer.
+    #[test]
+    fn two_payloads_on_a_cold_transaction_index_cache_cause_one_detection() {
+        let node = node();
+        let mut second = payload();
+        second.taker_payment_hash = vec![8; 32];
+        let (a, b) = block_on(futures::future::join(
+            admit(node.env.as_ref(), &node.jobs, &payload(), &PUBLISHER),
+            admit(node.env.as_ref(), &node.jobs, &second, &PUBLISHER),
+        ));
+        assert!(a.is_ok() && b.is_ok());
+        assert_eq!(node.taker.detections.load(Ordering::SeqCst), 1);
+        assert_eq!(node.maker.detections.load(Ordering::SeqCst), 1);
+    }
+
+    /// Step 5: while a coin's detection runs, at most [`MAX_TX_INDEX_WAITERS`] payloads wait for it; the next one is
+    /// refused at once and its drop is logged once a minute.
+    #[test]
+    fn the_waiters_of_a_running_detection_are_bounded() {
+        let node = node();
+        node.taker.tx_index_blocked.store(true, Ordering::SeqCst);
+        block_on(async {
+            let payloads: Vec<TakerSwapWatcherData> = (0..=MAX_TX_INDEX_WAITERS)
+                .map(|i| {
+                    let mut data = payload();
+                    data.taker_payment_hash = vec![i as u8; 32];
+                    data
+                })
+                .collect();
+            let mut waiting: Vec<_> = payloads
+                .iter()
+                .map(|data| Box::pin(admit(node.env.as_ref(), &node.jobs, data, &PUBLISHER)))
+                .collect();
+            let last = waiting.pop().unwrap();
+            for admission in waiting.iter_mut() {
+                assert!(futures::poll!(admission).is_pending(), "it waits for the detection");
+            }
+            assert_eq!(last.await.err(), Some(Refusal::TxIndexBusy("TAKER".to_owned())));
+            assert_eq!(node.state().drops[&Limit::TxIndexWaiters].lines, 1);
+            drop(waiting);
+        });
+        // The waiters gave their places back.
+        node.taker.tx_index_blocked.store(false, Ordering::SeqCst);
+        assert!(node.admit(&payload(), &PUBLISHER).is_ok());
+    }
+
+    /// Step 6: at most 64 fee checks run and 256 payloads wait for a slot; the next one is dropped, with one log
+    /// line per minute.
+    #[test]
+    fn admission_step_6_bounds_the_fee_checks_and_their_queue_and_logs_drops_once_a_minute() {
+        let node = node();
+        let mut held = Vec::new();
+        for i in 0..(MAX_RUNNING_FEE_CHECKS + MAX_QUEUED_FEE_CHECKS) {
+            let mut data = payload();
+            data.taker_payment_hash = (i as u32).to_be_bytes().repeat(8);
+            let admitted = node.admit(&data, &PUBLISHER).unwrap();
+            let queued = matches!(admitted.reservation, FeeCheckReservation::Queued(..));
+            assert_eq!(queued, i >= MAX_RUNNING_FEE_CHECKS, "payload {i}");
+            held.push(admitted);
+        }
+        assert_eq!(node.state().running_fee_checks, 64);
+        assert_eq!(node.state().queue.len(), 256);
+
+        let mut over = payload();
+        over.taker_payment_hash = vec![0xff; 32];
+        assert_eq!(node.admit(&over, &PUBLISHER).err(), Some(Refusal::FeeChecks));
+        assert_eq!(node.admit(&over, &PUBLISHER).err(), Some(Refusal::FeeChecks));
+        assert_eq!(node.state().drops[&Limit::FeeChecks].lines, 1, "one line in the minute");
+        node.clock.advance(60.);
+        assert_eq!(node.admit(&over, &PUBLISHER).err(), Some(Refusal::FeeChecks));
+        assert_eq!(node.state().drops[&Limit::FeeChecks].lines, 2);
+        assert!(!node
+            .state()
+            .entries
+            .contains(&(vec![3; 32], PUBLISHER.to_vec(), vec![0xff; 32])));
+
+        // A freed slot goes to the first queued payload; the queue moves on.
+        let first_queued = held.remove(MAX_RUNNING_FEE_CHECKS);
+        drop(held.remove(0));
+        let FeeCheckReservation::Queued(_ticket, mut receiver) = first_queued.reservation else {
+            panic!("queued")
+        };
+        let handed_on = receiver.try_recv().unwrap();
+        assert!(handed_on.is_some(), "the slot is handed on");
+        assert_eq!(node.state().queue.len(), 255);
+        assert_eq!(node.state().running_fee_checks, 64);
+        drop(handed_on);
+        drop(held);
+        assert_eq!(node.state().queue.len(), 0);
+        assert_eq!(node.state().running_fee_checks, 0);
+    }
+
+    /// Step 7: a payload is refused while a job with the same fee identifier, publishing key and taker-payment
+    /// identifier runs; another publishing key or another payment identifier is a job of its own.
+    #[test]
+    fn admission_step_7_keys_the_entry_by_fee_publisher_and_payment() {
+        let node = node();
+        let first = node.admit(&payload(), &PUBLISHER).unwrap();
+        assert_eq!(node.admit(&payload(), &PUBLISHER).err(), Some(Refusal::Running));
+        assert_eq!(
+            node.state().running_fee_checks,
+            1,
+            "the refused payload gave its slot back"
+        );
+
+        let other_key = node
+            .admit(&payload(), &[7; 33])
+            .expect("same fee, another publishing key");
+        let mut replaced = payload();
+        replaced.taker_payment_hash = vec![0xaa; 32];
+        let other_payment = node.admit(&replaced, &PUBLISHER).expect("another payment identifier");
+        assert_eq!(node.state().entries.len(), 3);
+        drop((first, other_key, other_payment));
+        assert!(node.state().entries.is_empty());
+    }
+
+    /// A queued payload holds its entry: a repeat of the same swap while the first waits in the queue is refused at
+    /// step 7.
+    #[test]
+    fn a_queued_payload_holds_its_entry() {
+        let node = node();
+        let slots: Vec<_> = (0..MAX_RUNNING_FEE_CHECKS)
+            .map(|_| node.jobs.reserve_fee_check().unwrap())
+            .collect();
+        let queued = node.admit(&payload(), &PUBLISHER).unwrap();
+        assert!(matches!(queued.reservation, FeeCheckReservation::Queued(..)));
+        assert_eq!(node.admit(&payload(), &PUBLISHER).err(), Some(Refusal::Running));
+        drop(slots);
+    }
+
+    // ── Limits after the fee check (plan D6) ─────────────────────────
+
+    #[test]
+    fn the_job_counts_are_taken_after_the_fee_check_per_key_and_in_total() {
+        let jobs = Arc::new(WatcherJobs::default());
+        let per_key: Vec<_> = (0..MAX_JOBS_PER_KEY)
+            .map(|_| jobs.take_job_count(&[1], 0).unwrap())
+            .collect();
+        assert_eq!(jobs.take_job_count(&[1], 0).err(), Some(Limit::JobsPerKey));
+        let mut others = Vec::new();
+        for key in 2..=8u8 {
+            for _ in 0..MAX_JOBS_PER_KEY {
+                others.push(jobs.take_job_count(&[key], 0).unwrap());
+            }
+        }
+        assert_eq!(jobs.state.lock().jobs_total, MAX_JOBS_TOTAL);
+        assert_eq!(jobs.take_job_count(&[9], 0).err(), Some(Limit::JobsTotal));
+        assert_eq!(jobs.state.lock().drops[&Limit::JobsPerKey].lines, 1);
+        assert_eq!(jobs.state.lock().drops[&Limit::JobsTotal].lines, 1);
+        drop(per_key);
+        assert!(jobs.take_job_count(&[1], 0).is_ok());
+        drop(others);
+    }
+
+    /// A job whose fee check fails never counts.
+    #[test]
+    fn a_failing_fee_check_does_not_count() {
+        let node = node_with(
+            |taker| taker.fee = script(|_, _| Ok(WatcherAnswer::Refused("not the taker's fee".into()))),
+            |_| (),
+        );
+        assert!(matches!(node.run(), Some(WatcherResult::StoppedOnError(_))));
+        assert_eq!(node.state().jobs_total, 0);
+        assert_eq!(
+            node.taker.fee_calls.load(Ordering::SeqCst),
+            1,
+            "a refusal is not retried"
+        );
+        assert!(node.state().entries.is_empty() && node.state().running_fee_checks == 0);
+    }
+
+    /// 65 payloads of one key whose fee checks pass together leave 64 jobs; the 65th is dropped.
+    #[test]
+    fn sixty_five_payloads_of_one_key_leave_sixty_four_jobs() {
+        let node = node();
+        // The payment check never answers, so the jobs stay; the clock does not move.
+        let (env, jobs) = (node.env.clone(), node.jobs.clone());
+        *node.taker.payment_hangs_until.lock().unwrap() = Some(START + 10);
+        block_on(async {
+            let mut running = Vec::new();
+            let mut ended = Vec::new();
+            for i in 0..=MAX_JOBS_PER_KEY {
+                let mut data = payload();
+                data.taker_payment_hash = vec![i as u8; 32];
+                let mut job = Box::pin(watch_payload(env.clone(), jobs.clone(), data, PUBLISHER.to_vec()));
+                for _ in 0..10 {
+                    if let Poll::Ready(result) = futures::poll!(&mut job) {
+                        ended.push(result);
+                        break;
+                    }
+                }
+                running.push(job);
+            }
+            assert_eq!(ended.len(), 1);
+            assert!(matches!(&ended[0], Some(WatcherResult::StoppedOnError(text)) if text.contains("dropped")));
+            assert_eq!(jobs.state.lock().jobs_total, MAX_JOBS_PER_KEY);
+            assert_eq!(jobs.state.lock().drops[&Limit::JobsPerKey].lines, 1);
+            drop(running);
+        });
+        assert_eq!(node.state().jobs_total, 0);
+        assert!(node.state().entries.is_empty());
+    }
+
+    // ── The job (items 1, 2, 4, 5; B7–B9) ────────────────────────────
+
+    /// The watcher claims the maker payment for the taker: the secret goes into the claim template before the
+    /// broadcast, the claim is published once on the maker coin's transaction-helper topic, and the outcome comes once
+    /// the claim is final.
+    #[test]
+    fn claimed_by_the_watcher_with_the_secret_inserted_before_the_broadcast() {
+        let node = node_with(
+            |taker| {
+                taker.taker_search = script(|now, _| {
+                    if now >= TAKER_LOCK {
+                        claimed(MAKERS_CLAIM)
+                    } else {
+                        spend(Spend::NotSpent)
+                    }
+                })
+            },
+            |maker| {
+                let claim = claim_with_secret();
+                maker.maker_search = script(move |_, _| claimed(&claim));
+            },
+        );
+        assert_eq!(node.run(), Some(WatcherResult::ClaimedByWatcher));
+        assert_eq!(node.maker.sent(), [claim_with_secret()]);
+        assert_eq!(node.env.published(), [("MAKER".to_owned(), claim_with_secret())]);
+        assert!(node.taker.sent().is_empty());
+        assert!(node.state().entries.is_empty() && node.state().jobs_total == 0);
+    }
+
+    /// The watcher refunds once the refund may start and the refundability check passes; the refund is published
+    /// once on the taker coin's topic and the outcome comes once it is final.
+    #[test]
+    fn refunded_by_the_watcher_at_the_refund_start() {
+        let node = node();
+        refund_sent_once_found(&node);
+        assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
+        let sent = node.taker.sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].0 >= START + LOCK * 3 / 2, "at start + 1.5 × lock");
+        assert_eq!(sent[0].1, REFUND_TEMPLATE);
+        assert_eq!(node.env.published(), [("TAKER".to_owned(), REFUND_TEMPLATE.to_vec())]);
+    }
+
+    /// The refund waits for the coin's refundability check.
+    #[test]
+    fn the_refund_waits_for_the_refundability_check() {
+        let node = node_with(
+            |taker| {
+                taker.can_refund = script(|now, _| match now < START + 2 * LOCK {
+                    true => Ok(CanRefundHtlc::HaveToWait(600)),
+                    false => Ok(CanRefundHtlc::CanRefundNow),
+                })
+            },
+            |_| (),
+        );
+        refund_sent_once_found(&node);
+        assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
+        assert!(node.taker.sent.lock().unwrap()[0].0 >= START + 2 * LOCK);
+    }
+
+    /// A claim of the taker payment found before the taker lock time, then the taker's own claim of the maker payment:
+    /// "claimed by the taker", and the watcher broadcasts nothing.
+    #[test]
+    fn claimed_by_the_taker_before_the_taker_lock_time() {
+        let node = node_with(
+            |taker| taker.taker_search = script(|_, _| claimed(MAKERS_CLAIM)),
+            |maker| maker.maker_search = script(|_, _| claimed(TAKERS_CLAIM)),
+        );
+        assert_eq!(node.run(), Some(WatcherResult::ClaimedByTaker));
+        assert!(node.maker.sent().is_empty() && node.taker.sent().is_empty());
+        assert!(node.env.published().is_empty());
+    }
+
+    /// The taker's own refund, final: "refunded by the taker", and the watcher broadcasts nothing.
+    #[test]
+    fn refunded_by_the_taker() {
+        let node = node_with(
+            |taker| taker.taker_search = script(|_, _| refunded(TAKERS_REFUND)),
+            |_| (),
+        );
+        assert_eq!(node.run(), Some(WatcherResult::RefundedByTaker));
+        assert!(node.taker.sent().is_empty() && node.env.published().is_empty());
+    }
+
+    /// A refund that is not final yet is followed until it is.
+    #[test]
+    fn a_watchers_refund_counts_only_once_final() {
+        let node = node_with(
+            |taker| taker.finality = script(|now, _| now >= START + 3 * LOCK),
+            |_| (),
+        );
+        refund_sent_once_found(&node);
+        assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
+        assert!(node.clock.now() >= START + 3 * LOCK);
+    }
+
+    /// D3: without a spend of the maker payment, the watcher claims at the end of the wait (start + 1.0 × lock).
+    #[test]
+    fn without_the_takers_claim_the_watcher_claims_at_the_end_of_the_wait() {
+        let node = node_with(
+            |taker| taker.taker_search = script(|_, _| claimed(MAKERS_CLAIM)),
+            |maker| {
+                let claim = claim_with_secret();
+                maker.maker_search = script(move |now, _| match now >= TAKER_LOCK {
+                    true => claimed(&claim),
+                    false => spend(Spend::NotSpent),
+                });
+            },
+        );
+        assert_eq!(node.run(), Some(WatcherResult::ClaimedByWatcher));
+        let sent = node.maker.sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].0 >= TAKER_LOCK, "not before the end of the wait");
+    }
+
+    /// D3 (b): a failed fetch of the maker payment is tried again at the search interval until the wait ends; then
+    /// the watcher claims.
+    #[test]
+    fn a_failed_fetch_of_the_maker_payment_is_retried_and_then_the_watcher_claims() {
+        let node = node_with(
+            |taker| taker.taker_search = script(|_, _| claimed(MAKERS_CLAIM)),
+            |maker| {
+                maker.fetch = script(|now, _| match now < TAKER_LOCK + 1_000 {
+                    true => Ok(WatcherAnswer::NotYet("not known".into())),
+                    false => Ok(WatcherAnswer::Passed(MAKER_PAYMENT.to_vec())),
+                });
+                let claim = claim_with_secret();
+                maker.maker_search = script(move |_, _| claimed(&claim));
+            },
+        );
+        assert_eq!(node.run(), Some(WatcherResult::ClaimedByWatcher));
+        let fetches = node.maker.fetch_calls.lock().unwrap().clone();
+        assert!(fetches.len() > 2);
+        let before_end: Vec<_> = fetches.iter().filter(|at| **at < TAKER_LOCK).collect();
+        for pair in before_end.windows(2) {
+            assert_eq!(pair[1] - pair[0], 300, "at the search interval");
+        }
+        assert!(node.maker.sent.lock().unwrap()[0].0 >= TAKER_LOCK);
+    }
+
+    /// A claim of the taker payment found at or after the taker lock time is claimed for at once, without the wait for
+    /// the taker's own claim.
+    #[test]
+    fn a_claim_found_at_the_taker_lock_time_is_claimed_for_at_once() {
+        let node = node_with(
+            |taker| taker.taker_search = script(|_, _| claimed(MAKERS_CLAIM)),
+            |maker| {
+                let claim = claim_with_secret();
+                maker.maker_search = script(move |_, _| claimed(&claim));
+            },
+        );
+        // The job starts at the taker lock time and its payment check passes at once.
+        node.clock.set(TAKER_LOCK);
+        *node.env.conf.lock().unwrap() = serde_json::json!({"watcher_conf": {"wait_taker_payment": 0}});
+        assert_eq!(node.run(), Some(WatcherResult::ClaimedByWatcher));
+        assert_eq!(node.maker.sent.lock().unwrap()[0].0, TAKER_LOCK);
+    }
+
+    /// The factor of the wait for the taker's own claim comes from `watcher_conf`.
+    #[test]
+    fn the_wait_factor_comes_from_watcher_conf() {
+        let node = node_with(
+            |taker| taker.taker_search = script(|_, _| claimed(MAKERS_CLAIM)),
+            |maker| {
+                let claim = claim_with_secret();
+                maker.maker_search = script(move |now, _| match now >= START + 2 * LOCK {
+                    true => claimed(&claim),
+                    false => spend(Spend::NotSpent),
+                });
+            },
+        );
+        *node.env.conf.lock().unwrap() = serde_json::json!({"watcher_conf": {"wait_maker_payment_spend_factor": 2.0}});
+        assert_eq!(node.run(), Some(WatcherResult::ClaimedByWatcher));
+        assert!(node.maker.sent.lock().unwrap()[0].0 >= START + 2 * LOCK);
+    }
+
+    /// B8: after the watcher's refund, the maker's claim of the taker payment becomes final; the watcher reads the
+    /// secret and claims the maker payment for the taker, after the refund start.
+    #[test]
+    fn a_refund_followed_by_a_final_claim_of_the_maker_leads_to_the_watchers_claim() {
+        let node = node_with(
+            |_| (),
+            |maker| {
+                let claim = claim_with_secret();
+                maker.maker_search = script(move |_, _| claimed(&claim));
+            },
+        );
+        let taker = node.taker.clone();
+        *node.taker.taker_search.lock().unwrap() = Box::new(move |_, _| match taker.sent.lock().unwrap().is_empty() {
+            true => spend(Spend::NotSpent),
+            false => claimed(MAKERS_CLAIM),
+        });
+        assert_eq!(node.run(), Some(WatcherResult::ClaimedByWatcher));
+        assert_eq!(node.taker.sent(), [REFUND_TEMPLATE.to_vec()]);
+        assert_eq!(node.maker.sent(), [claim_with_secret()]);
+        assert!(node.maker.sent.lock().unwrap()[0].0 >= START + LOCK * 3 / 2);
+        assert_eq!(node.env.published(), [
+            ("TAKER".to_owned(), REFUND_TEMPLATE.to_vec()),
+            ("MAKER".to_owned(), claim_with_secret()),
+        ]);
+    }
+
+    /// D7: a claim the backend refuses is published once and sent again as the same bytes at each search interval
+    /// until the search finds it; then the sends stop.
+    #[test]
+    fn a_refused_claim_is_sent_again_until_it_is_in_the_chain() {
+        let node = node_with(
+            |taker| taker.taker_search = script(|_, _| claimed(MAKERS_CLAIM)),
+            |maker| {
+                maker.send = script(|_, calls| match calls {
+                    0 => Err("min relay fee not met".into()),
+                    _ => Ok("txid".into()),
+                });
+                maker.finality = script(|now, _| now >= TAKER_LOCK + 3 * 300);
+                let claim = claim_with_secret();
+                maker.maker_search = script(move |now, _| match now >= TAKER_LOCK + 3 * 300 {
+                    true => claimed(&claim),
+                    false => spend(Spend::NotSpent),
+                });
+            },
+        );
+        assert_eq!(node.run(), Some(WatcherResult::ClaimedByWatcher));
+        let sent = node.maker.sent.lock().unwrap().clone();
+        assert!(sent.len() >= 3, "{}", sent.len());
+        assert!(sent.iter().all(|(_, tx)| *tx == claim_with_secret()), "the same bytes");
+        for pair in sent.windows(2) {
+            assert_eq!(pair[1].0 - pair[0].0, 300);
+        }
+        assert!(
+            sent.last().unwrap().0 < TAKER_LOCK + 3 * 300,
+            "no send once it is found"
+        );
+        assert_eq!(node.env.published().len(), 1, "published once");
+    }
+
+    /// D7: the resend of a refused refund stops when someone else spent the output.
+    #[test]
+    fn a_refused_refund_is_sent_again_until_someone_else_spends_the_output() {
+        let node = node_with(|taker| taker.send = script(|_, _| Err("refused".into())), |_| ());
+        let taker = node.taker.clone();
+        *node.taker.taker_search.lock().unwrap() = Box::new(move |_, _| {
+            let sends = taker.sent.lock().unwrap().len();
+            match sends {
+                0..=2 => spend(Spend::NotSpent),
+                _ => refunded(TAKERS_REFUND),
+            }
+        });
+        assert_eq!(node.run(), Some(WatcherResult::RefundedByTaker));
+        let sent = node.taker.sent();
+        assert_eq!(sent.len(), 3);
+        assert!(sent.iter().all(|tx| tx == REFUND_TEMPLATE));
+        assert_eq!(node.env.published(), [("TAKER".to_owned(), REFUND_TEMPLATE.to_vec())]);
+    }
+
+    /// D7, B9: a refused refund that never gets in is sent again until the job's end, which ends it with the error
+    /// outcome.
+    #[test]
+    fn a_refused_refund_is_sent_again_until_the_job_ends_unsettled() {
+        let node = node_with(|taker| taker.send = script(|_, _| Err("refused".into())), |_| ());
+        assert!(matches!(node.run(), Some(WatcherResult::StoppedOnError(text)) if text.contains("unsettled")));
+        assert!(node.taker.sent().len() > 100);
+        assert!(node.clock.now() >= payload().job_end());
+        assert!(node.state().entries.is_empty() && node.state().jobs_total == 0);
+    }
+
+    /// B9: a job that is not settled at the taker lock time plus 30 days ends with the error outcome.
+    #[test]
+    fn a_job_unsettled_at_its_end_ends_with_the_error_outcome() {
+        let node = node_with(
+            |taker| taker.taker_search = script(|_, _| spend(Spend::NotYet("spent, not readable yet".into()))),
+            |_| (),
+        );
+        assert!(matches!(node.run(), Some(WatcherResult::StoppedOnError(text)) if text.contains("unsettled")));
+        assert!(node.clock.now() >= TAKER_LOCK + REOPEN_LOOKBACK_SECS);
+    }
+
+    /// B9: a coin method that never returns ends at the job's end, which releases the entry and the counts.
+    #[test]
+    fn a_coin_method_that_never_returns_ends_at_the_jobs_end() {
+        let node = node();
+        *node.taker.payment_hangs_until.lock().unwrap() = Some(payload().job_end());
+        assert!(matches!(node.run(), Some(WatcherResult::StoppedOnError(text)) if text.contains("unsettled")));
+        let state = node.state();
+        assert!(state.entries.is_empty());
+        assert_eq!((state.jobs_total, state.running_fee_checks), (0, 0));
+    }
+
+    /// B7: a job received before its taker payment exists looks again at the poll interval and runs to its outcome
+    /// once the payment appears.
+    #[test]
+    fn a_job_received_before_its_payment_exists_runs_to_its_outcome() {
+        let node = node_with(
+            |taker| {
+                taker.payment = script(|now, _| match now < START + 1_000 {
+                    true => Ok(WatcherAnswer::NotYet("not found".into())),
+                    false => Ok(WatcherAnswer::Passed(PAYMENT.to_vec())),
+                });
+                taker.taker_search = script(|_, _| refunded(TAKERS_REFUND));
+            },
+            |_| (),
+        );
+        assert_eq!(node.run(), Some(WatcherResult::RefundedByTaker));
+        assert!(node.taker.payment_calls.lock().unwrap().len() > 10);
+    }
+
+    /// Item 1.2: the confirmation wait polls every 15 s.
+    #[test]
+    fn the_confirmation_wait_polls_every_fifteen_seconds() {
+        let node = node_with(
+            |taker| {
+                taker.payment = script(|_, calls| match calls < 5 {
+                    true => Ok(WatcherAnswer::NotYet("one confirmation missing".into())),
+                    false => Ok(WatcherAnswer::Passed(PAYMENT.to_vec())),
+                });
+                taker.taker_search = script(|_, _| refunded(TAKERS_REFUND));
+            },
+            |_| (),
+        );
+        assert_eq!(node.run(), Some(WatcherResult::RefundedByTaker));
+        let at = node.taker.payment_calls.lock().unwrap().clone();
+        assert_eq!(at.len(), 6);
+        assert_eq!(at[0], START + 10 + 60, "after the one wait of wait_taker_payment");
+        for pair in at.windows(2) {
+            assert_eq!(pair[1] - pair[0], 15);
+        }
+    }
+
+    /// Item 1.2, B3: the payment check gives up at the swap start plus four fifths of the lock duration.
+    #[test]
+    fn the_payment_check_gives_up_at_four_fifths_of_the_lock_duration() {
+        let node = node_with(
+            |taker| taker.payment = script(|_, _| Err("the server does not answer".into())),
+            |_| (),
+        );
+        assert!(matches!(node.run(), Some(WatcherResult::StoppedOnError(text)) if text.contains("four fifths")));
+        let last = *node.taker.payment_calls.lock().unwrap().last().unwrap();
+        assert!(
+            (START + LOCK * 4 / 5..START + LOCK * 4 / 5 + 15).contains(&last),
+            "{last}"
+        );
+        assert!(node.taker.searched_payments.lock().unwrap().is_empty());
+    }
+
+    /// `Undetermined` is looked at again within the bounds; at the refund start an undetermined search does not
+    /// refund.
+    #[test]
+    fn an_undetermined_answer_is_looked_at_again() {
+        let node = node_with(
+            |taker| {
+                taker.payment = script(|_, calls| match calls < 3 {
+                    true => Ok(WatcherAnswer::Undetermined(undetermined_read())),
+                    false => Ok(WatcherAnswer::Passed(PAYMENT.to_vec())),
+                });
+                taker.taker_search = script(|now, _| match now < START + 2 * LOCK {
+                    true => spend(Spend::Undetermined(undetermined_read())),
+                    false => refunded(TAKERS_REFUND),
+                });
+            },
+            |_| (),
+        );
+        assert_eq!(node.run(), Some(WatcherResult::RefundedByTaker));
+        assert!(node.taker.sent().is_empty(), "no refund on an undetermined search");
+    }
+
+    /// `Refused` from a coin method stops the job; the spend search receives the payment bytes the check returned.
+    #[test]
+    fn refused_stops_the_job_and_the_search_gets_the_checked_payment() {
+        let node = node_with(
+            |taker| taker.taker_search = script(|_, _| spend(Spend::Refused("not the expected HTLC".into()))),
+            |_| (),
+        );
+        assert!(matches!(node.run(), Some(WatcherResult::StoppedOnError(text)) if text.contains("refused")));
+        assert_eq!(*node.taker.searched_payments.lock().unwrap(), [PAYMENT.to_vec()]);
+
+        let node = node_with(
+            |taker| taker.payment = script(|_, _| Ok(WatcherAnswer::Refused("output 0 is not the HTLC".into()))),
+            |_| (),
+        );
+        assert!(matches!(node.run(), Some(WatcherResult::StoppedOnError(_))));
+        assert_eq!(node.taker.payment_calls.lock().unwrap().len(), 1);
+    }
+
+    /// A spend of the maker payment that is neither the watcher's claim nor another claim (the maker's refund, final)
+    /// ends the job with the error outcome.
+    #[test]
+    fn a_spend_that_is_neither_the_expected_claim_nor_refund_is_the_error_outcome() {
+        let node = node_with(
+            |taker| {
+                taker.taker_search = script(|now, _| {
+                    if now >= TAKER_LOCK {
+                        claimed(MAKERS_CLAIM)
+                    } else {
+                        spend(Spend::NotSpent)
+                    }
+                })
+            },
+            |maker| maker.maker_search = script(|_, _| refunded(b"makers-refund")),
+        );
+        assert!(matches!(node.run(), Some(WatcherResult::StoppedOnError(text)) if text.contains("refunded")));
+    }
+
+    /// Two payloads with the same fee identifier and different publishing keys run as two jobs; a payload whose
+    /// payment identifier differs from a running job's runs as its own job.
+    #[test]
+    fn same_fee_with_another_key_or_payment_runs_as_its_own_job() {
+        let node = node_with(
+            |taker| taker.taker_search = script(|_, _| refunded(TAKERS_REFUND)),
+            |_| (),
+        );
+        let (env, jobs) = (node.env.clone(), node.jobs.clone());
+        let mut replaced = payload();
+        replaced.taker_payment_hash = vec![0xaa; 32];
+        let results = block_on(futures::future::join3(
+            watch_payload(env.clone(), jobs.clone(), payload(), PUBLISHER.to_vec()),
+            watch_payload(env.clone(), jobs.clone(), payload(), vec![7; 33]),
+            watch_payload(env, jobs, replaced, PUBLISHER.to_vec()),
+        ));
+        assert_eq!(results.0, Some(WatcherResult::RefundedByTaker));
+        assert_eq!(results.1, Some(WatcherResult::RefundedByTaker));
+        assert_eq!(results.2, Some(WatcherResult::RefundedByTaker));
+        assert_eq!(node.taker.fee_calls.load(Ordering::SeqCst), 3);
+    }
+
+    /// The entry is held until the job ends, however long that takes; then a repeat of the swap starts a new job.
+    #[test]
+    fn the_entry_is_held_until_the_job_ends() {
+        let node = node();
+        *node.taker.payment_hangs_until.lock().unwrap() = Some(START + 10);
+        let (env, jobs) = (node.env.clone(), node.jobs.clone());
+        block_on(async {
+            let mut job = Box::pin(watch_payload(env.clone(), jobs.clone(), payload(), PUBLISHER.to_vec()));
+            for _ in 0..10 {
+                assert!(futures::poll!(&mut job).is_pending());
+            }
+            assert_eq!(node.state().jobs_total, 1, "the job runs its payment check");
+            // Days later the job still runs, and a repeat is refused.
+            node.clock.set(START + 6 * 3600 + 1);
+            let repeat = admit(env.as_ref(), &jobs, &payload(), &PUBLISHER).await;
+            assert_eq!(repeat.err(), Some(Refusal::Running));
+            node.clock.set(TAKER_LOCK + 10 * 24 * 3600);
+            let repeat = admit(env.as_ref(), &jobs, &payload(), &PUBLISHER).await;
+            assert_eq!(repeat.err(), Some(Refusal::Running));
+            drop(job);
+        });
+        assert!(
+            node.admit(&payload(), &PUBLISHER).is_ok(),
+            "a new job for an ended swap"
+        );
+    }
+
+    // ── Round 2: finality of the maker's claim after a refund, the own claim without a fetch, floors, identifiers ──
+
+    /// B8: after the watcher's refund, a claim of the taker payment that is found but never becomes final does not lead
+    /// to a claim of the maker payment; the refused refund is still sent again, and the job ends at its end.
+    #[test]
+    fn after_the_refund_a_claim_that_never_becomes_final_leads_to_no_claim_of_the_maker_payment() {
+        let node = node_with(|taker| taker.send = script(|_, _| Err("refused".into())), |_| ());
+        node.taker.never_final.lock().unwrap().push(MAKERS_CLAIM.to_vec());
+        let taker = node.taker.clone();
+        *node.taker.taker_search.lock().unwrap() = Box::new(move |_, _| match taker.sent.lock().unwrap().is_empty() {
+            true => spend(Spend::NotSpent),
+            false => claimed(MAKERS_CLAIM),
+        });
+        assert!(matches!(node.run(), Some(WatcherResult::StoppedOnError(text)) if text.contains("unsettled")));
+        assert!(node.maker.sent().is_empty(), "no claim of the maker payment");
+        assert!(node.taker.sent().len() > 2, "the refund is sent again");
+        assert!(node.env.published().iter().all(|(ticker, _)| ticker == "TAKER"));
+    }
+
+    /// B8: after the watcher's refund, a claim of the taker payment that does not become final and is then replaced by
+    /// the refund ends with the refund once it is final.
+    #[test]
+    fn after_the_refund_a_claim_replaced_by_the_refund_ends_with_the_refund() {
+        let node = node();
+        node.taker.never_final.lock().unwrap().push(MAKERS_CLAIM.to_vec());
+        let taker = node.taker.clone();
+        *node.taker.taker_search.lock().unwrap() = Box::new(move |now, _| {
+            let sent_at = taker.sent.lock().unwrap().first().map(|(at, _)| *at);
+            match sent_at {
+                None => spend(Spend::NotSpent),
+                Some(at) if now < at + 3_000 => claimed(MAKERS_CLAIM),
+                Some(_) => refunded(REFUND_TEMPLATE),
+            }
+        });
+        assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
+        assert!(node.maker.sent().is_empty());
+    }
+
+    /// B8: after the watcher's refund, the maker's claim of the taker payment leads to the watcher's claim of the maker
+    /// payment only once it is final.
+    #[test]
+    fn after_the_refund_the_maker_payment_is_claimed_once_the_makers_claim_is_final() {
+        let final_from = START + 2 * LOCK;
+        let node = node_with(
+            |taker| taker.finality = script(move |now, _| now >= final_from),
+            |maker| {
+                let claim = claim_with_secret();
+                maker.maker_search = script(move |_, _| claimed(&claim));
+            },
+        );
+        let taker = node.taker.clone();
+        *node.taker.taker_search.lock().unwrap() = Box::new(move |_, _| match taker.sent.lock().unwrap().is_empty() {
+            true => spend(Spend::NotSpent),
+            false => claimed(MAKERS_CLAIM),
+        });
+        assert_eq!(node.run(), Some(WatcherResult::ClaimedByWatcher));
+        let claims = node.maker.sent.lock().unwrap().clone();
+        assert_eq!(claims.len(), 1);
+        assert!(claims[0].0 >= final_from, "not before the maker's claim is final");
+        assert!(node.taker.sent.lock().unwrap()[0].0 < final_from);
+    }
+
+    /// D3: the maker payment cannot be fetched; the watcher's claim after the wait settles the job once it is final.
+    #[test]
+    fn the_watchers_final_claim_settles_without_a_fetched_maker_payment() {
+        let final_from = TAKER_LOCK + 600;
+        let node = node_with(
+            |taker| taker.taker_search = script(|_, _| claimed(MAKERS_CLAIM)),
+            |maker| {
+                maker.fetch = script(|_, _| Ok(WatcherAnswer::NotYet("not known".into())));
+                maker.finality = script(move |now, _| now >= final_from);
+            },
+        );
+        assert_eq!(node.run(), Some(WatcherResult::ClaimedByWatcher));
+        assert_eq!(node.maker.sent(), [claim_with_secret()]);
+        assert!(node.clock.now() >= final_from && node.clock.now() < final_from + 300);
+        assert!(node.maker.fetch_calls.lock().unwrap().len() > 2);
+    }
+
+    /// D3, D7: a refused claim of a maker payment that cannot be fetched is sent again until it is mined and final;
+    /// no send follows.
+    #[test]
+    fn a_refused_claim_without_a_fetched_maker_payment_is_sent_again_until_it_is_final() {
+        let final_from = TAKER_LOCK + 900;
+        let node = node_with(
+            |taker| taker.taker_search = script(|_, _| claimed(MAKERS_CLAIM)),
+            |maker| {
+                maker.fetch = script(|_, _| Ok(WatcherAnswer::NotYet("not known".into())));
+                maker.send = script(|_, calls| match calls {
+                    0 => Err("min relay fee not met".into()),
+                    _ => Ok("txid".into()),
+                });
+                maker.finality = script(move |now, _| now >= final_from);
+            },
+        );
+        assert_eq!(node.run(), Some(WatcherResult::ClaimedByWatcher));
+        let sent: Vec<u64> = node.maker.sent.lock().unwrap().iter().map(|(at, _)| *at).collect();
+        assert_eq!(sent, [TAKER_LOCK, TAKER_LOCK + 300, TAKER_LOCK + 600]);
+    }
+
+    /// A `search_interval` of 0 searches once per second, not back to back; a negative wait is no wait.
+    #[test]
+    fn the_watcher_conf_waits_take_their_floors() {
+        let conf = WatcherConf::from_node_conf(&serde_json::json!({"watcher_conf": {
+            "wait_taker_payment": -5,
+            "search_interval": 0
+        }}));
+        assert_eq!((conf.wait_taker_payment, conf.search_interval), (0., 1.));
+        assert_eq!((MIN_WAIT_SECS, MIN_SEARCH_INTERVAL_SECS), (0., 1.));
+
+        let node = node_with(
+            |taker| {
+                taker.taker_search = script(|now, _| match now < START + 200 {
+                    true => spend(Spend::NotSpent),
+                    false => refunded(TAKERS_REFUND),
+                })
+            },
+            |_| (),
+        );
+        *node.env.conf.lock().unwrap() =
+            serde_json::json!({"watcher_conf": {"search_interval": 0, "wait_taker_payment": -5}});
+        assert_eq!(node.run(), Some(WatcherResult::RefundedByTaker));
+        // The searches while the payment is not spent; the refund found at the end is followed at once.
+        let at: Vec<u64> = node
+            .taker
+            .search_at
+            .lock()
+            .unwrap()
+            .iter()
+            .copied()
+            .filter(|at| *at < START + 200)
+            .collect();
+        assert_eq!(at[0], START + 10, "no wait before the payment check");
+        assert!(at.len() > 100);
+        for pair in at.windows(2) {
+            assert_eq!(pair[1] - pair[0], 1);
+        }
+    }
+
+    /// The watcher's own claim and refund are recognized by their identifier, not byte for byte (a found transaction
+    /// may carry other witness data).
+    #[test]
+    fn the_outcome_compares_the_watchers_transactions_by_identifier() {
+        let node = node_with(
+            |taker| {
+                taker.taker_search = script(|now, _| match now >= TAKER_LOCK {
+                    true => claimed(MAKERS_CLAIM),
+                    false => spend(Spend::NotSpent),
+                })
+            },
+            |maker| {
+                let found = [claim_with_secret(), b"|other witness".to_vec()].concat();
+                maker.maker_search = script(move |_, _| claimed(&found));
+                // Only the search's answer can settle the job here.
+                maker.never_final.lock().unwrap().push(claim_with_secret());
+            },
+        );
+        assert_eq!(node.run(), Some(WatcherResult::ClaimedByWatcher));
+
+        let node = node_with(|_| (), |_| ());
+        let taker = node.taker.clone();
+        *node.taker.taker_search.lock().unwrap() = Box::new(move |_, _| match taker.sent.lock().unwrap().is_empty() {
+            true => spend(Spend::NotSpent),
+            false => refunded(&[REFUND_TEMPLATE, b"|other witness"].concat()),
+        });
+        assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
+        assert!(same_tx(node.taker.as_ref(), b"tx|a", b"tx|b"));
+        assert!(!same_tx(node.taker.as_ref(), b"tx-1", b"tx-2"));
+    }
+
+    // ── Round 2 additions: the swap start ahead of the clock, the resend after acceptance ──
+
+    /// A swap start more than [`MAX_START_SKEW_SECS`] ahead of the node's clock is refused right after the lock
+    /// duration, before the own-swap check and any coin call; a start 9 minutes ahead is admitted.
+    #[test]
+    fn a_swap_start_more_than_ten_minutes_ahead_is_refused_before_any_lookup() {
+        assert_eq!(MAX_START_SKEW_SECS, 600);
+        let node = node();
+        let mut ahead = payload();
+        ahead.swap_started_at = node.clock.now() + 11 * 60;
+        // Also an own swap: the start is checked first.
+        node.env.own_swaps.lock().unwrap().insert(ahead.uuid);
+        assert_eq!(node.admit(&ahead, &PUBLISHER).err(), Some(Refusal::StartAhead));
+        assert_eq!(node.taker.detections.load(Ordering::SeqCst), 0);
+        assert_eq!(node.maker.detections.load(Ordering::SeqCst), 0);
+        assert!(node.state().entries.is_empty() && node.state().running_fee_checks == 0);
+
+        node.env.own_swaps.lock().unwrap().clear();
+        let mut near = payload();
+        near.swap_started_at = node.clock.now() + 9 * 60;
+        assert!(node.admit(&near, &PUBLISHER).is_ok());
+    }
+
+    /// An accepted claim whose output a later round finds determined "not spent" is sent again with the same bytes and
+    /// not published again; a round that finds it not readable or undetermined sends nothing.
+    #[test]
+    fn an_accepted_claim_found_not_spent_later_is_sent_again() {
+        let node = node_with(
+            |taker| {
+                taker.taker_search = script(|now, _| match now >= TAKER_LOCK {
+                    true => claimed(MAKERS_CLAIM),
+                    false => spend(Spend::NotSpent),
+                })
+            },
+            |_| (),
+        );
+        // Rounds counted from the claim's send; the claim is final from the last of them.
+        let maker = node.maker.clone();
+        let since_send = move |now: u64| maker.sent.lock().unwrap().first().map(|(at, _)| now - at);
+        let since = since_send.clone();
+        *node.maker.finality.lock().unwrap() = Box::new(move |now, _| since(now).is_some_and(|secs| secs >= 1_200));
+        let claim = claim_with_secret();
+        *node.maker.maker_search.lock().unwrap() = Box::new(move |now, _| match since_send(now) {
+            None | Some(0) => spend(Spend::NotSpent),
+            Some(300) => spend(Spend::NotYet("not readable yet".into())),
+            Some(600) => spend(Spend::Undetermined(undetermined_read())),
+            Some(900) => spend(Spend::NotSpent),
+            Some(_) => claimed(&claim),
+        });
+        assert_eq!(node.run(), Some(WatcherResult::ClaimedByWatcher));
+        let sent = node.maker.sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[1].0 - sent[0].0, 900);
+        assert!(sent.iter().all(|(_, tx)| *tx == claim_with_secret()), "the same bytes");
+        assert_eq!(node.env.published().len(), 1, "published once");
+    }
+
+    /// An accepted refund whose output a later round finds determined "not spent" is sent again with the same bytes;
+    /// a round that finds it not readable or undetermined sends nothing.
+    #[test]
+    fn an_accepted_refund_found_not_spent_later_is_sent_again() {
+        let node = node();
+        let taker = node.taker.clone();
+        *node.taker.taker_search.lock().unwrap() = Box::new(move |now, _| {
+            let sent_at = taker.sent.lock().unwrap().first().map(|(at, _)| *at);
+            match sent_at.map(|at| now - at) {
+                None | Some(0) => spend(Spend::NotSpent),
+                Some(300) => spend(Spend::NotYet("not readable yet".into())),
+                Some(600) => spend(Spend::Undetermined(undetermined_read())),
+                Some(900) => spend(Spend::NotSpent),
+                Some(_) => refunded(REFUND_TEMPLATE),
+            }
+        });
+        assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
+        let sent = node.taker.sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[1].0 - sent[0].0, 900);
+        assert!(sent.iter().all(|(_, tx)| tx == REFUND_TEMPLATE));
+        assert_eq!(node.env.published().len(), 1, "published once");
     }
 }

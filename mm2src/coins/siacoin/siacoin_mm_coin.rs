@@ -10,14 +10,11 @@ use crate::{WatcherAnswer, WatcherSearchForSwapTxSpendInput, WatcherSpend, Watch
 // Sia's HTLC is a native spend policy (§20.6), not a UTXO/EVM script or
 // contract. Feasibility was judged per method against that model:
 //
-// - `is_supported_by_watchers` -> `true`. This mirrors the existing
-//   precedent of `utxo_standard`/`bch`/`qtum` in this crate: the flag gates
-//   p2p topic subscription and the per-swap watcher-data broadcast/receive
-//   path (`taker_swap.rs`, `swap_watcher.rs`), not full six-method coverage
-//   -- those coins ship `true` today with *none* of the other methods
-//   overridden, relying entirely on the trait's own graceful-error
-//   defaults for the rest. Sia's impl below covers strictly more of the
-//   six than that existing precedent does.
+// - `is_supported_by_watchers` keeps the trait's default, `false`: Sia's
+//   opt-in is withdrawn until a Siacoin analysis, because a watcher cannot
+//   finish a Sia job without a claim template (CRD ch.09 §9.10B B1, plan
+//   `docs/plans/v1-taker-watchers.md` D5). The methods below stay for that
+//   analysis; no watcher job reaches them while the coin opts out.
 // - `watcher_validate_taker_fee`, `watcher_validate_taker_payment`,
 //   `watcher_search_for_swap_tx_spend`, `create_taker_payment_refund_preimage`
 //   are genuinely implementable: none of them need any information a
@@ -153,8 +150,6 @@ impl SiaCoin {
 
 #[async_trait]
 impl WatcherOps for SiaCoin {
-    fn is_supported_by_watchers(&self) -> bool { true }
-
     /// Real, but partial: `WatcherValidateTakerFeeInput` carries neither a
     /// dex-fee amount nor the swap uuid (unlike `ValidateFeeArgs`, which
     /// `SwapOps::validate_fee` uses for the full R-S1/R-S5 check), so this

@@ -452,6 +452,30 @@ where
     Box::new(fut.boxed().compat())
 }
 
+/// The claim template read: the transaction, and the first two pushes of its first input's scriptSig (the signature
+/// and the redeem script of the maker payment's HTLC). Shared by [`watcher_insert_secret_into_claim`] and
+/// [`watcher_claim_redeem_script`].
+///
+/// # Errors
+///
+/// A template that cannot be read, that does not serialize back to its own bytes, that has no input, or whose first
+/// scriptSig has fewer than two pushes. No text carries the template's bytes.
+fn claim_template_parts(claim_template: &[u8]) -> Result<(UtxoTx, Vec<u8>, Vec<u8>), String> {
+    let tx: UtxoTx =
+        read_utxo_tx(claim_template).map_err(|_| "the claim template is not a readable transaction".to_owned())?;
+    if serialize(&tx).take() != claim_template {
+        return Err("the claim template does not serialize back to its own bytes".to_owned());
+    }
+    let input = tx.inputs.first().ok_or("the claim template has no input")?;
+    let script: Script = input.script_sig.clone().into();
+    // An unreadable scriptSig has no pushes to keep.
+    let mut pushes = script_pushes(&script).unwrap_or_default().into_iter();
+    match (pushes.next(), pushes.next()) {
+        (Some(Some(signature)), Some(Some(redeem_script))) => Ok((tx, signature, redeem_script)),
+        _ => Err("the claim template's first scriptSig has fewer than two pushes".to_owned()),
+    }
+}
+
 /// Puts `secret` into the claim template (CRD ch.09 §9.10A item 4): the first input's scriptSig becomes the
 /// template's first push (the signature), the secret, `OP_0` and the template's second push (the redeem script). Any
 /// further element is dropped; nothing else changes.
@@ -461,26 +485,25 @@ where
 /// A template that cannot be read, that does not serialize back to its own bytes, that has no input, or whose first
 /// scriptSig has fewer than two pushes. No text carries the secret or the signature.
 pub fn watcher_insert_secret_into_claim(claim_template: &[u8], secret: &[u8; 32]) -> Result<Vec<u8>, String> {
-    let mut tx: UtxoTx =
-        read_utxo_tx(claim_template).map_err(|_| "the claim template is not a readable transaction".to_owned())?;
-    if serialize(&tx).take() != claim_template {
-        return Err("the claim template does not serialize back to its own bytes".to_owned());
-    }
+    let (mut tx, signature, redeem_script) = claim_template_parts(claim_template)?;
     let input = tx.inputs.first_mut().ok_or("the claim template has no input")?;
-    let script: Script = input.script_sig.clone().into();
-    // An unreadable scriptSig has no pushes to keep.
-    let pushes = script_pushes(&script).unwrap_or_default();
-    let (signature, redeem_script) = match (pushes.first(), pushes.get(1)) {
-        (Some(Some(signature)), Some(Some(redeem_script))) => (signature, redeem_script),
-        _ => return Err("the claim template's first scriptSig has fewer than two pushes".to_owned()),
-    };
     input.script_sig = Builder::default()
-        .push_data(signature)
+        .push_data(&signature)
         .push_data(secret)
         .push_opcode(Opcode::OP_0)
-        .push_data(redeem_script)
+        .push_data(&redeem_script)
         .into_bytes();
     Ok(serialize(&tx).take())
+}
+
+/// The redeem script of the maker payment's HTLC, read from the claim template (CRD ch.09 §9.10A item 3.3): the second
+/// push of its first input's scriptSig. The watcher's search for a spend of the maker payment takes it.
+///
+/// # Errors
+///
+/// As [`watcher_insert_secret_into_claim`] for the template.
+pub fn watcher_claim_redeem_script(claim_template: &[u8]) -> Result<Vec<u8>, String> {
+    claim_template_parts(claim_template).map(|(_, _, redeem_script)| redeem_script)
 }
 
 /// A search answer without a spend.

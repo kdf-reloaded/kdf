@@ -370,6 +370,38 @@ fn the_secret_is_inserted_into_the_claim_template() {
     assert_eq!(error, "the claim template's first scriptSig has fewer than two pushes");
 }
 
+/// T: the redeem script the watcher's search for a spend of the maker payment takes is the claim template's second
+/// push, read by the same parser as the insertion of the secret; extra pushes do not change it.
+#[test]
+fn the_redeem_script_is_the_second_push_of_the_claim_template() {
+    let signature = [0x30; 71];
+    let redeem = [0x63; 97];
+    for script_sig in [
+        Builder::default().push_data(&signature).push_data(&redeem).into_bytes(),
+        Builder::default()
+            .push_data(&signature)
+            .push_data(&redeem)
+            .push_data(&[9; 4])
+            .into_bytes(),
+    ] {
+        let template = serialize(&pinned_template(script_sig)).take();
+        assert_eq!(
+            utxo_common::watcher_claim_redeem_script(&template).unwrap(),
+            redeem.to_vec()
+        );
+    }
+
+    let one_push = serialize(&pinned_template(Builder::default().push_data(&signature).into_bytes())).take();
+    assert_eq!(
+        utxo_common::watcher_claim_redeem_script(&one_push).unwrap_err(),
+        "the claim template's first scriptSig has fewer than two pushes"
+    );
+    assert_eq!(
+        utxo_common::watcher_claim_redeem_script(&[1, 2, 3]).unwrap_err(),
+        "the claim template is not a readable transaction"
+    );
+}
+
 /// The coinbase transaction of the Bitcoin genesis block and its displayed transaction id.
 const GENESIS_TX: &str = "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff4d04ffff001d0104455468652054696d65732030332f4a616e2f32303039204368616e63656c6c6f72206f6e206272696e6b206f66207365636f6e64206261696c6f757420666f722062616e6b73ffffffff0100f2052a01000000434104678afdb0fe5548271967f1a67130b7105cd6a828e03909a67962e0ea1f61deb649f6bc3f4cef38c4f35504e51ec112de5c384df7ba0b8d578a4c702b6bf11d5fac00000000";
 const GENESIS_TXID: &str = "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b";
