@@ -82,7 +82,7 @@ const NOT_REPLACEABLE_PHRASE: &str = "non-bip125-replaceable";
 
 /// The phrase of an Electrum server whose node does not know a transaction asked for by its id (a native daemon
 /// answers with the code [`is_not_in_mempool_error`] reads).
-const UNKNOWN_TRANSACTION_PHRASE: &str = "no such mempool or blockchain transaction";
+pub(crate) const UNKNOWN_TRANSACTION_PHRASE: &str = "no such mempool or blockchain transaction";
 
 /// Reads [`CLAIM_REPLACEABLE_KEY`] of a coin entry: `false` when the key is absent (or JSON `null`).
 ///

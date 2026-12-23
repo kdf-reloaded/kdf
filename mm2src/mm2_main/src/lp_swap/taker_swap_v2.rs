@@ -410,30 +410,81 @@ where
     /// the coin makes when it reports the fee (ch.52 R58, R62).
     fn taker_payment_trade_fee_coin(&self) -> &str { self.taker_coin.platform_ticker() }
 
+    /// The whole amount the taker pays for the dex fee, a burn part included, and zero when no dex fee applies to
+    /// the pair (ch.52, the status note after R58, item 5). Computed from the same inputs as the dex fee of the
+    /// funding step, so a resumed swap gets the same amount without anything new being persisted.
+    ///
+    /// # Errors
+    ///
+    /// When the node's netid has no network configuration, or the taker coin cannot derive its public key for the
+    /// swap.
+    fn taker_dex_fee_total_spend(&self) -> Result<MmNumber, String> {
+        let taker_coin_htlc_pub = self
+            .taker_coin
+            .try_derive_htlc_pubkey_v2_bytes(&self.unique_data())
+            .map_err(|e| format!("Failed to derive taker-coin V2 HTLC pubkey: {}", e))?;
+        let net_config = mm2_net_config::net_config_for(self.ctx.netid())
+            .ok_or_else(|| format!("No net config for netid {}", self.ctx.netid()))?;
+        let dex_fee = super::compute_dex_fee_v2_with_taker_pubkey_from_coin(
+            net_config,
+            &self.taker_coin,
+            self.maker_coin.ticker(),
+            &self.taker_volume,
+            &taker_coin_htlc_pub,
+        );
+        Ok(dex_fee.total_spend_amount())
+    }
+
+    /// The balance the taker needs at initialisation: the volume, the total dex-fee spend, the premium and the fee
+    /// to send the taker payment (ch.52, the status note after R58, item 6).
+    ///
+    /// # Errors
+    ///
+    /// When the dex fee cannot be computed (see `taker_dex_fee_total_spend`).
+    pub(super) fn taker_start_required_balance(&self, taker_payment_fee: &MmNumber) -> Result<MmNumber, String> {
+        let dex_fee = self.taker_dex_fee_total_spend()?;
+        Ok(&(&(&self.taker_volume + &dex_fee) + &self.taker_premium) + taker_payment_fee)
+    }
+
     /// Reserve both halves of the short-lived (R58) reservation: the taker's
-    /// own outgoing volume (plus premium), and the fee to send it — which may
+    /// own outgoing volume (plus dex fee and premium), and the fee to send it — which may
     /// land in the same bucket as the volume or, for a token taker coin, in a
-    /// different one. Both share the `Volume` kind and are released together by
-    /// `release_taker_payment_volume`.
+    /// different one. They are two entries, of the kinds `Volume` and
+    /// `SendFee`, also in one bucket, and are released together by
+    /// `release_taker_payment_volume`. The volume entry holds the taker volume,
+    /// the total dex-fee spend and the premium; if the dex fee cannot be
+    /// computed, it holds the volume and the premium and the error is logged
+    /// (ch.52, the status note after R58, item 5).
     fn reserve_taker_payment_volume(&self) {
+        let volume_entry = match self.taker_dex_fee_total_spend() {
+            Ok(dex_fee) => &(&self.taker_volume + &dex_fee) + &self.taker_premium,
+            Err(e) => {
+                error!(
+                    "Swap {}: the dex fee cannot be computed, so the volume reservation leaves it out: {}",
+                    id_for_log(&self.uuid),
+                    e
+                );
+                &self.taker_volume + &self.taker_premium
+            },
+        };
         super::reserve_v2_amount(
             &self.ctx,
             self.uuid,
             super::LockedAmountV2Kind::Volume,
             self.taker_coin.ticker(),
-            &self.taker_volume + &self.taker_premium,
+            volume_entry,
         );
         super::reserve_v2_amount(
             &self.ctx,
             self.uuid,
-            super::LockedAmountV2Kind::Volume,
+            super::LockedAmountV2Kind::SendFee,
             self.taker_payment_trade_fee_coin(),
             self.taker_payment_fee_reservable.clone(),
         );
     }
 
     /// Release both halves reserved by `reserve_taker_payment_volume`, in
-    /// whichever bucket(s) they ended up in.
+    /// whichever bucket(s) they ended up in, and not the spend headroom (R64).
     fn release_taker_payment_volume(&self) {
         super::release_v2_amount(
             &self.ctx,
@@ -444,7 +495,7 @@ where
         super::release_v2_amount(
             &self.ctx,
             &self.uuid,
-            super::LockedAmountV2Kind::Volume,
+            super::LockedAmountV2Kind::SendFee,
             self.taker_payment_trade_fee_coin(),
         );
     }
@@ -1700,7 +1751,8 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for I
             },
         };
 
-        // Inline balance check: taker needs to cover volume + premium + dex_fee + payment_fee.
+        // Inline balance check: taker needs to cover volume + total dex-fee spend + premium + payment fee
+        // (`taker_start_required_balance`). A dex fee that cannot be computed aborts before `Initialized`.
         let spendable = match sm.taker_coin.my_spendable_balance().compat().await {
             Ok(b) => b,
             Err(e) => {
@@ -1708,8 +1760,13 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for I
                 return Self::change_state(Aborted::new(reason), sm).await;
             },
         };
-        let required =
-            sm.taker_volume.to_decimal() + sm.taker_premium.to_decimal() + taker_payment_trade_fee.amount.to_decimal();
+        let required = match sm.taker_start_required_balance(&taker_payment_trade_fee.amount) {
+            Ok(required) => required.to_decimal(),
+            Err(e) => {
+                let reason = AbortReason::InternalError(format!("Failed to compute the dex fee: {}", e));
+                return Self::change_state(Aborted::new(reason), sm).await;
+            },
+        };
         if spendable < required {
             let reason = AbortReason::InternalError(format!(
                 "Insufficient balance: need {} but have {}",

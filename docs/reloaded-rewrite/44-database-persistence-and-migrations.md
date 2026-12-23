@@ -746,6 +746,14 @@ directories: `SWAPS/MY/<uuid>.json` for the node's own swaps,
 `SWAPS/STATS/MAKER/<uuid>.json` and `SWAPS/STATS/TAKER/<uuid>.json` for swap
 statistics. The content is the saved-swap JSON of §44.8A.
 
+> **Pointer (added 2026-12-22 with chapter 51 §51.7A; KDF Spec Reader;
+> passed the KDF Dirty Gate on 2026-12-22, measure 0.03).** A statistics file is written from a
+> received or self-published terminal status report. What it holds is the
+> writer's own re-encoding of the record it decoded, so a member the writer
+> does not know is not kept, and a later report of the same role and
+> identifier overwrites the file; see
+> [Chapter 51](51-legacy-v1-swap-state-machine.md) R50D item 4.
+
 R44.9A.11 *Which files the reference reads.* A single swap is read by its
 exact path; an absent file means "no such record", and a file that does not
 parse is an error for that one read. A whole directory is read only by the
@@ -1202,3 +1210,12 @@ T44.9B.5 *Unwritable file.* With a read-only `.migration` file holding the
   0.03, against the standard that any verbatim body, transcribed control
   flow, private name that is not stored, or discretionary message text
   fails.
+- *KDF Spec Reader addition of 2026-12-22 (passed the KDF Dirty Gate on
+  2026-12-22, measure 0.03, no leak findings, in one pass with chapter 51
+  §51.7A; scope attestation in chapter 51 §51.16):*
+  the pointer after R44.9A.10, written with chapter 51 §51.7A.
+  Forbidden-class input taken, under the chapter-01 two-team procedure,
+  for how a statistics file is written from a terminal status report
+  only, at the rows `v2.6.0-beta` and `v3.0.0-beta`. No source text,
+  private helper structure, log or error string, or internal
+  decomposition was copied. No sentence of the chapter is changed.

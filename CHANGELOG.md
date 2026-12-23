@@ -157,11 +157,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - The multiple is the setting `min_volume_claim_fee_multiple` in `MM2.json` (40 when absent) and in a coin entry,
     which wins and also brings the limit to a coin with a fixed fee. A value from 1 to 9 gives a warning.
   - *What to do:* nothing for most nodes. To keep the minimum of every order as given, set
-    `"min_volume_claim_fee_multiple": 0`; `"pre_trade_spend_check": false` turns it off too. New orders are not
-    refused for this limit yet.
+    `"min_volume_claim_fee_multiple": 0`; `"pre_trade_spend_check": false` turns it off too. New orders below the
+    limit are refused; see the next item.
   - Detail: PR #689; CRD ch.60 R60.6.9.
+- **A new order on BTC and the other coins with a network fee is refused when it is small for that fee.** On the same
+  coins, `buy`, `sell`, `setprice` and `trade_preimage` refuse a volume below 40 times the coin's current claim fee
+  (the rel leg divided by the price). The error is the existing volume-too-low error, with the coin and the limit as
+  the threshold; its text says that below that the network fee to claim the payment would take too large a part of it.
+  - `update_maker_order` is never refused for it; an order that an update leaves below the limit is hidden, as above.
+  - A `min_volume` below the limit is accepted: it stays stored, and the order publishes the limit.
+  - The check of claim fee plus dust now compares the whole volume of a taker order and the published minimum of a
+    maker order on these coins, so a `buy` or `sell` without its own minimum is no longer refused for a small default
+    minimum at a high fee.
+  - The market-making bot logs a pair refused for the limit once, not every round, and once more when its order is
+    created again.
+  - *What to do:* a client that offers small BTC orders should read the threshold of the refusal, or call
+    `trade_preimage` first. The settings of the previous item turn it off. Detail: PR #696; CRD ch.60 R60.6.10.
 
 ### Changed
+
+#### Orders
+
+- **A failed balance or fee read no longer cancels a saved maker order after a restart.** When the node announces
+  an own maker order that is missing from the order book, as every saved order is on the first pass after start, a
+  balance or fee read that fails for another cause than a balance too small now keeps the order instead of canceling
+  it. The order stays out of the order book and answers no request; `my_orders` and `order_status` show it with
+  `paused: true` and the reason "not announced yet: its volume could not be read; it is tried again". The next pass
+  reads again and announces it with the same uuid, lowers it, or cancels it for a balance too small. It can be
+  canceled at any time. Set `"keep_order_on_failed_read": false` in `MM2.json` for the earlier cancellation. Detail:
+  PR #695; CRD ch.60 R60.4.6.
 
 #### Swaps
 
@@ -899,6 +923,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   answers. `recover_funds_of_swap` answers for it as for any refunded swap. This applies to ETH and ERC20 tokens.
   Detail: PR #670; CRD ch.51, status note of 2026-12-19 after R118.
 
+#### Swaps
+
+- **A running version-two swap now keeps the fee to send its own payment, also when the fee is paid in the
+  trading coin.** From its start until its own payment is sent, a version-two swap holds back its volume and the
+  fee to send its payment, so that other swaps and orders cannot spend them. When the fee was paid in the trading
+  coin itself, as for UTXO coins and a native EVM coin, only the volume was held back: the fee entry was taken for
+  a second copy of the volume entry and dropped. Two such swaps, or a swap and a new order, could then together
+  need more of the coin than the wallet had, and the later payment could fail for lack of funds. The fee is now
+  held back as its own entry in the same coin and released with the volume when the payment is sent. A fee paid in
+  another coin, such as the gas of an ERC20 token, was held back already and is not changed. Legacy swaps are not
+  affected. Detail: PR #701; CRD ch.52, status note of 2026-12-22 after R58, test row T32.
+- **A running version-two taker swap now also holds back its dex fee, and checks for it at its start.** The taker
+  held back its volume and the premium, but not the dex fee it pays from the same coin, and the balance check at
+  the start of the swap left the dex fee out too. A swap could then start without the funds for its dex fee, and
+  two swaps or a swap and a new order could together need more of the coin than the wallet had. The dex fee is
+  now part of the amount held back and of the amount the balance check requires. A pair without a dex fee is not
+  changed. Detail: PR #701; CRD ch.52, status note of 2026-12-22 after R58, items 5 and 6,
+  test row T33.
+
 ### Fixed
 
 #### RPC interface
@@ -1317,6 +1360,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`swap-minimum-for-claim-fee`](docs/plans/swap-minimum-for-claim-fee.md) — scheduled for 0.6.0, in progress: the
   setting, the published minimum and the hiding of orders that stay open built in PR #689; three later decisions of
   2026-12-21 on low own minimums, taker orders and the check of today; the count of network-fee entries corrected.
+- [`swap-minimum-for-claim-fee`](docs/plans/swap-minimum-for-claim-fee.md) — part 1, the refusal of new orders below
+  the limit, built in PR #696; a note that the default minimum of R60.6.8 is not raised in storage.
 - [`api-reference-html`](docs/plans/api-reference-html.md) — new, planning: HTML pages with the API reference of
   KDF Reloaded, one page per method; the open questions come first.
 

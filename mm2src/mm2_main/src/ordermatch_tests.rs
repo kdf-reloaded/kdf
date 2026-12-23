@@ -10812,7 +10812,11 @@ mod tendermint_saved_orders {
                     MockResult::Return(Box::new(futures01::future::result(MmError::err(error))))
                 });
             }
-            let mut node = Restart::new(conf_with_a_wallet_only_test_coin());
+            // A balance that cannot be read cancels an order only with `keep_order_on_failed_read` off.
+            let mut node = Restart::with_conf(json::json!({
+                "coins": conf_with_a_wallet_only_test_coin(),
+                "keep_order_on_failed_read": false,
+            }));
             node.activate(&TEST_COINS);
             let orders = [announceable("BASE", "REL"), announceable("BASE", "REL")];
             node.save(&[&orders[0], &orders[1]], &[]);
@@ -12656,6 +12660,7 @@ fn ordermatch_ctx_without_worker() -> (Arc<OrdermatchContext>, mpsc::UnboundedRe
         evidence_pause: Default::default(),
         chain_pause: Default::default(),
         claim_fee_minimum: Default::default(),
+        failed_read_keep: Default::default(),
         orderbook_tickers: Default::default(),
         original_tickers: Default::default(),
     };
@@ -15714,13 +15719,19 @@ mod t60_7_maker_balance_watch_tests {
         )]);
         assert!(!ordermatch_ctx.maker_orders_ctx.lock().contains_key(&too_small.uuid));
 
-        // A balance read that fails cancels the order as well.
+        // A balance read that fails leaves the order stored and unannounced: `keep_order_on_failed_read` is on by
+        // default. With the switch off it cancels the order, as in the reference (`failed_read_keep_tests`).
         probe.script(&[None]);
         let unreadable = own_order("BASE", "REL", "10", "1");
         store(&ctx, &unreadable);
         block_on(reconcile_missing_own_maker_orders(&ctx, &ordermatch_ctx));
-        assert!(!ordermatch_ctx.maker_orders_ctx.lock().contains_key(&unreadable.uuid));
+        assert!(ordermatch_ctx.maker_orders_ctx.lock().contains_key(&unreadable.uuid));
         assert_eq!(published(&mut p2p_rx), 0);
+        assert_eq!(
+            cancelled.lock().unwrap().len(),
+            1,
+            "only the order of the balance too small"
+        );
     }
 
     /// A coin that is only activated, or only appears as rel, is never polled.
@@ -16686,7 +16697,7 @@ mod t12_7_order_lock_io_tests {
     use crate::mm2::database::my_orders::CREATE_MY_ORDERS_TABLE;
     use crate::mm2::lp_ordermatch::my_orders_storage::{write_maker_order_state, MyOrdersError};
     use crate::mm2::lp_ordermatch::order_write_gate::PublishedState;
-    use coins::{BalanceError, CoinsContext, MarketCoinOps, MmCoinEnum, TradeFee};
+    use coins::{CoinBalance, CoinsContext, MarketCoinOps, MmCoinEnum, TradeFee};
     use futures::future::poll_fn;
     use futures::{FutureExt, TryFutureExt};
     use std::future::Future;
@@ -17089,11 +17100,9 @@ mod t12_7_order_lock_io_tests {
     fn t7_reconciliation_cancel_deletes_outside_the_lock() {
         let node = Node::new();
         let (order, handle) = node.add_order(false, false);
-        TestCoin::my_balance.mock_safe(|_| {
-            MockResult::Return(Box::new(futures01::future::result(MmError::err(
-                BalanceError::Transport("down".to_owned()),
-            ))))
-        });
+        // A balance that supports less than the order's minimum of 1 cancels it (CRD ch.60 R60.4.6 item 5).
+        TestCoin::my_balance
+            .mock_safe(|_| MockResult::Return(Box::new(futures01::future::ok(CoinBalance::new(bd("0.5"))))));
         let probe = mock_delete_probing(handle);
 
         block_on(reconcile_missing_own_maker_orders(&node.ctx, &node.ordermatch_ctx()));
@@ -25054,3 +25063,7 @@ mod t51_lock_duration_orderbook_ticker_tests {
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "lp_ordermatch/claim_fee_minimum_tests.rs"]
 mod claim_fee_minimum_tests;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "lp_ordermatch/failed_read_keep_tests.rs"]
+mod failed_read_keep_tests;
