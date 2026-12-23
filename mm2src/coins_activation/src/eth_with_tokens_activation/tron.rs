@@ -23,6 +23,7 @@ use super::*;
 use coins::eth::tron::nodes::{parse_nodes, TronApiKey, TronNode, TronNodeConfigError};
 use coins::eth::tron::{tron_coin_from_params, tron_coin_from_params_with_global_hd, tron_required_confirmations,
                        tron_swap_contracts, GasFreeBinding, TronCoinParams};
+use coins::node_headers::HostHeaders;
 
 /// What the request says about its signing policy, reduced to the facts the TRON rules read. A separate value so
 /// that the rules can be tested on a native build, where the browser-only MetaMask policy does not exist.
@@ -106,13 +107,14 @@ impl EthWithTokensActivationRequest {
 }
 
 /// The node list of the request as TRON nodes (CRD ch.21 R21.10B.2, R-N9): each entry's `url`, its optional
-/// `headers`, and the `tron_api_key` of `MM2.json` for the TronGrid hosts. `komodo_proxy` is parsed with the request
+/// `headers`, the `node_headers` of `MM2.json` for the `https` nodes of its hosts (CRD ch.35 R35.1.18), and the
+/// `tron_api_key` of `MM2.json` for the TronGrid hosts. `komodo_proxy` is parsed with the request
 /// and, as on the EVM route, does not sign requests (CRD ch.35). No node is contacted.
 ///
 /// # Errors
 ///
 /// `AtLeastOneNodeRequired` for an empty or absent list; `InvalidPayload` for an unparsable URL, a scheme other
-/// than `http` and `https`, or a header that is not valid; `Internal` for an invalid `tron_api_key`. No error
+/// than `http` and `https`, or a header that is not valid; `Internal` for an invalid `node_headers` or `tron_api_key`. No error
 /// renders a URL beyond its host, a header, or the key.
 pub(super) fn tron_nodes(
     ctx: &MmArc,
@@ -131,8 +133,11 @@ pub(super) fn tron_nodes(
             Json::Object(entry)
         })
         .collect();
+    // The `node_headers` of `MM2.json` (CRD ch.35 R35.1.18 items 5 and 6): refused as `tron_api_key` is, naming the
+    // key only.
+    let host_headers = HostHeaders::from_conf(&ctx.conf).map_to_mm(|e| ActivationErr::Internal(e.to_string()))?;
     let api_key = TronApiKey::from_conf(&ctx.conf).map_to_mm(|e| ActivationErr::Internal(e.to_string()))?;
-    parse_nodes(&Json::Array(entries), api_key.as_ref()).map_to_mm(|e| match &e {
+    parse_nodes(&Json::Array(entries), host_headers.as_ref(), api_key.as_ref()).map_to_mm(|e| match &e {
         TronNodeConfigError::NoNodes => ActivationErr::AtLeastOneNodeRequired(e.to_string()),
         TronNodeConfigError::BadEntry { position } => ActivationErr::InvalidPayload(format!(
             "TRON node {position} has a 'headers' value that is not an object of header names and values"
