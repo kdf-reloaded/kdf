@@ -631,8 +631,10 @@ the mmrpc 2.0 route (R21.10B.2).
 R35.1.18 also applies to the nodes of a TRON platform coin. For each header
 name the order is: a header of the node's own entry, then `node_headers`,
 then `tron_api_key`. A TronGrid node that gets `TRON-PRO-API-KEY` from
-`node_headers` counts as keyed. The sentences above are left as written;
-R35.1.18 states the rule.
+`node_headers` counts as keyed. The header names `Host`, `Content-Length`,
+`Transfer-Encoding` and `Connection` are refused in a TRON node entry too
+(R35.1.18 item 1). The sentences above are left as written; R35.1.18 states
+the rule.
 
 > **Binding scope (R36).** The endpoint paths and their JSON
 > request/response shapes are the dictated public Tron node API.

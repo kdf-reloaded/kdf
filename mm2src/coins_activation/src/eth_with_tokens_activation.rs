@@ -698,7 +698,7 @@ fn activation_params(
 /// # Errors
 ///
 /// `InvalidPayload` for a `headers` value that is not an object (or `null`), a name that is not a valid HTTP header
-/// name, or a value that is not a string that is a valid HTTP header value. The text names the node by its position
+/// name or describes the request itself (`Host`, `Content-Length`, `Transfer-Encoding`, `Connection`), or a value that is not a string that is a valid HTTP header value. The text names the node by its position
 /// in the list and its host-only form, and repeats no header name or value.
 fn evm_node_headers(request: &EthWithTokensActivationRequest) -> Result<Vec<HeaderMap>, MmError<ActivationErr>> {
     request
@@ -713,7 +713,10 @@ fn evm_node_headers(request: &EthWithTokensActivationRequest) -> Result<Vec<Head
                     HeaderObjectError::NotAnObject => {
                         "a 'headers' value that is not an object of header names and values"
                     },
-                    HeaderObjectError::BadName => "a header name that is not a valid HTTP header name",
+                    HeaderObjectError::BadName => {
+                        "a header name that is not a valid HTTP header name, or a name that describes the request \
+                         itself"
+                    },
                     HeaderObjectError::BadValue => {
                         "a header value that is not a string that is a valid HTTP header value"
                     },

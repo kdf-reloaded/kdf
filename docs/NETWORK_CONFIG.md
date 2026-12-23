@@ -562,7 +562,8 @@ Some node providers want an API key. There are three ways to send one:
   node's own one wins. The other names of the host are still added.
 
 The host is a bare name or IP address, with no `https://`, port or path. A header name must be a valid HTTP header
-name and a value a valid HTTP header value given as a string. Otherwise the coin does not activate, and the error
+name and a value a valid HTTP header value given as a string. The names `Host`, `Content-Length`, `Transfer-Encoding`
+and `Connection` describe the request itself and are refused. Otherwise the coin does not activate, and the error
 names the node's position and host, or `node_headers`, without repeating the header.
 
 `node_headers` applies to EVM coins and to TRON coins. For a TRON node, the order is the node's own header, then
@@ -709,7 +710,7 @@ The two forms can be mixed in one `urls` list. On the mmrpc route an empty or ab
 refused with `AtLeastOneNodeRequired`, and a URL that does not parse or has a scheme other than
 `http` or `https` with `InvalidPayload`, before any node is contacted. `tron_api_key` and the
 `headers` rules below apply to the entries of both lists. A header name must be a valid HTTP header name and a value a
-valid HTTP header value; an invalid entry refuses the activation with an error that does not repeat
+valid HTTP header value, and `Host`, `Content-Length`, `Transfer-Encoding` and `Connection` are refused; an invalid entry refuses the activation with an error that does not repeat
 the header. A key in the object other than `url` and `headers` is refused too, so a misspelled
 `headers` is not silently dropped.
 

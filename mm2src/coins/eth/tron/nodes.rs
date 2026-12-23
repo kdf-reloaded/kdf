@@ -53,7 +53,8 @@ pub enum TronNodeConfigError {
     #[display(fmt = "TRON node {} has a URL with a scheme other than http or https", position)]
     BadScheme { position: usize },
     #[display(
-        fmt = "TRON node {} has a header name that is not a valid HTTP header name",
+        fmt = "TRON node {} has a header name that is not a valid HTTP header name, or a name that describes the \
+               request itself",
         position
     )]
     BadHeaderName { position: usize },
@@ -488,6 +489,40 @@ mod tests {
             assert!(!text.contains(secret), "{text} renders a secret");
         }
         assert!(format!("{:?}", TronNode::plain("https://x.example".to_owned())).contains("headers: <none>"));
+    }
+
+    /// T35.63: a request name such as `Content-Length`, in any letter case, refuses a TRON node entry with
+    /// `BadHeaderName` for the position of that entry; the text repeats no header name or value.
+    #[test]
+    fn t35_63_a_request_name_in_a_tron_node_entry_is_refused_as_a_bad_header_name() {
+        for name in [
+            "Content-Length",
+            "content-length",
+            "CONTENT-LENGTH",
+            "Host",
+            "transfer-encoding",
+            "Connection",
+        ] {
+            let err = parse_nodes(
+                &json!([
+                    "https://ok.example",
+                    {"url": "https://a.example", "headers": {"X-A": "fine"}},
+                    {"url": "https://b.example", "headers": {"X-B": "fine", name: "T3563-TRON-VALUE"}},
+                ]),
+                None,
+                None,
+            )
+            .expect_err("a request name was accepted");
+            assert_eq!(
+                err,
+                TronNodeConfigError::BadHeaderName { position: 3 },
+                "the refusal is not a bad header name of node 3"
+            );
+            let text = err.to_string().to_lowercase();
+            for secret in ["t3563-tron-value", "length", "encoding", "connection", "example"] {
+                assert!(!text.contains(secret), "the error repeats a configured string");
+            }
+        }
     }
 
     /// The `node_headers` of the T35.65 tests: a key and another header for a TronGrid host, a header for a TRON host

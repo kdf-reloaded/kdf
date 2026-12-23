@@ -109,15 +109,20 @@ fn t35_63_an_entry_with_headers_activates_and_every_request_to_it_carries_them()
     );
 }
 
-/// T35.63: an invalid name, an invalid value, a value that is not a string and a `headers` that is not an object each
-/// refuse the activation before any node is asked. The error names the position and the host, and contains no header
-/// name or value and no other part of the URL.
+/// T35.63: an invalid name, a name that describes the request itself (`Transfer-Encoding`, `Connection`, letter case
+/// ignored), an invalid value, a value that is not a string and a `headers` that is not an object each refuse the
+/// activation before any node is asked. The error names the position and the host, and contains no header name or
+/// value and no other part of the URL.
 #[test]
 fn t35_63_invalid_headers_refuse_the_activation_naming_position_and_host() {
     let ctx = iguana_ctx();
     let (node, to_node) = spawn_node_seeing(healthy);
     for headers in [
         json!({ "bad name X-T3563-Probe": "v" }),
+        json!({ OWN_NAME: "v", "Transfer-Encoding": "chunked" }),
+        json!({ OWN_NAME: "v", "transfer-ENCODING": "chunked" }),
+        json!({ OWN_NAME: "v", "Connection": "keep-alive" }),
+        json!({ OWN_NAME: "v", "cOnNeCtIoN": "keep-alive" }),
         json!({ OWN_NAME: "T3563-OWN-SECRET\r\nInjected: 1" }),
         json!({ OWN_NAME: 5 }),
         json!(["T3563-OWN-SECRET"]),
@@ -134,7 +139,17 @@ fn t35_63_invalid_headers_refuse_the_activation_naming_position_and_host() {
             "the error does not name the position and the host"
         );
         assert!(
-            !shows_any(&text, &["x-t3563", OWN_VALUE, "Injected", "T3563PW", "T3563KEY"]),
+            !shows_any(&text, &[
+                "x-t3563",
+                OWN_VALUE,
+                "Injected",
+                "T3563PW",
+                "T3563KEY",
+                "transfer-encoding",
+                "chunked",
+                "connection",
+                "keep-alive"
+            ]),
             "the error shows a header or a credential"
         );
     }

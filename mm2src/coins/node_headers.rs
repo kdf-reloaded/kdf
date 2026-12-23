@@ -19,6 +19,9 @@
 //! - Header names and values are credentials (CRD ch.35 R35.1.17): no debug form, error text or log line built here
 //!   renders one, nor a host name of `node_headers`.
 //! - Every value is marked sensitive when it is parsed.
+//! - The names `Host`, `Content-Length`, `Transfer-Encoding` and `Connection` (letter case ignored) describe the request
+//!   itself and are refused like an invalid name, in every headers object: a node's own `headers` of either family and
+//!   each host's object in `node_headers` (CRD ch.35 R35.1.18 item 1).
 //! - A host of `node_headers` matches a node only when the node URL's scheme is `https` and its host equals the host
 //!   name exactly, letter case ignored, whatever the port: never a prefix, suffix, subdomain or substring, never the
 //!   userinfo of a URL.
@@ -26,7 +29,7 @@
 
 use crate::node_url::SECRET_SET;
 use derive_more::Display;
-use http::header::{HeaderName, HeaderValue};
+use http::header::{HeaderName, HeaderValue, CONNECTION, CONTENT_LENGTH, HOST, TRANSFER_ENCODING};
 /// The type the parsed headers of a node are held in.
 pub use http::HeaderMap;
 use serde_json::Value as Json;
@@ -38,12 +41,17 @@ use std::sync::Arc;
 /// The top-level `MM2.json` key of host-matched node headers.
 const NODE_HEADERS_KEY: &str = "node_headers";
 
+/// The header names that describe the request itself and are refused like an invalid name (CRD ch.35 R35.1.18 item 1).
+/// A parsed [`HeaderName`] is lower case, so comparing with these ignores letter case.
+const REQUEST_NAMES: [HeaderName; 4] = [HOST, CONTENT_LENGTH, TRANSFER_ENCODING, CONNECTION];
+
 /// Why a `headers` object of a node entry is refused. No variant carries a configured string.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HeaderObjectError {
     /// The value is neither absent, `null` nor an object.
     NotAnObject,
-    /// A member name is not a valid HTTP header name.
+    /// A member name is not a valid HTTP header name, or is one of the names that describe the request itself
+    /// (`Host`, `Content-Length`, `Transfer-Encoding`, `Connection`).
     BadName,
     /// A member value is not a string, or not a valid HTTP header value.
     BadValue,
@@ -54,8 +62,9 @@ pub enum HeaderObjectError {
 ///
 /// # Errors
 ///
-/// A [`HeaderObjectError`] when the value is not an object, a name is not a valid HTTP header name, or a value is not a
-/// string that is a valid HTTP header value.
+/// A [`HeaderObjectError`] when the value is not an object, a name is not a valid HTTP header name or is one of `Host`,
+/// `Content-Length`, `Transfer-Encoding` and `Connection` (letter case ignored), or a value is not a string that is a
+/// valid HTTP header value.
 pub fn parse_header_object(value: &Json) -> Result<HeaderMap, HeaderObjectError> {
     match value {
         Json::Null => Ok(HeaderMap::new()),
@@ -64,7 +73,9 @@ pub fn parse_header_object(value: &Json) -> Result<HeaderMap, HeaderObjectError>
     }
 }
 
-/// The headers of the members of a `headers` object; see [`parse_header_object`].
+/// The headers of the members of a `headers` object; see [`parse_header_object`]. Every family of node headers (an EVM
+/// node's own `headers`, a TRON node entry's `headers`, each host's object in `node_headers`) is parsed here, so the
+/// names that describe the request itself are refused in one place.
 ///
 /// # Errors
 ///
@@ -73,6 +84,9 @@ pub fn parse_header_entries(entries: &serde_json::Map<String, Json>) -> Result<H
     let mut headers = HeaderMap::new();
     for (name, value) in entries {
         let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| HeaderObjectError::BadName)?;
+        if REQUEST_NAMES.contains(&name) {
+            return Err(HeaderObjectError::BadName);
+        }
         let value = value.as_str().ok_or(HeaderObjectError::BadValue)?;
         let mut value = HeaderValue::from_str(value).map_err(|_| HeaderObjectError::BadValue)?;
         value.set_sensitive(true);
@@ -361,6 +375,75 @@ mod tests {
         ] {
             HostHeaders::from_conf(&conf).expect("an absent or empty setting is refused");
         }
+    }
+
+    /// The four names that describe the request itself, each in two letter cases.
+    const REQUEST_NAMES: [&str; 8] = [
+        "Host",
+        "hOsT",
+        "Content-Length",
+        "CONTENT-length",
+        "Transfer-Encoding",
+        "transfer-ENCODING",
+        "Connection",
+        "CONNECTION",
+    ];
+
+    /// T35.63: `Host`, `Content-Length`, `Transfer-Encoding` and `Connection`, letter case ignored, are refused in a
+    /// node's own headers object like an invalid name; a near name is still accepted.
+    #[test]
+    fn t35_63_the_four_request_names_are_refused_in_an_own_headers_object() {
+        for name in REQUEST_NAMES {
+            assert_eq!(
+                parse_header_object(&json!({ "X-Fine": "v", name: "T3563-VALUE" })),
+                Err(HeaderObjectError::BadName),
+                "a request name was not refused as a bad name"
+            );
+        }
+        for name in [
+            "X-Host",
+            "Hosts",
+            "Host-X",
+            "X-Content-Length",
+            "Connections",
+            "Keep-Alive",
+        ] {
+            let headers = parse_header_object(&json!({ name: "T3563-VALUE" })).expect("a near name is refused");
+            assert_eq!(headers.len(), 1, "a near name was lost");
+        }
+    }
+
+    /// T35.64: one of the four request names in a headers object of `node_headers` refuses the setting, and the error
+    /// names `node_headers` only.
+    #[test]
+    fn t35_64_the_four_request_names_refuse_node_headers_naming_the_key_only() {
+        for name in REQUEST_NAMES {
+            let conf = json!({ "node_headers": { "rpc.example.org": { NAME: VALUE, name: "T3564-REQUEST" } } });
+            let text = HostHeaders::from_conf(&conf)
+                .expect_err("a request name was accepted")
+                .to_string();
+            assert!(text.contains("'node_headers'"), "the error does not name node_headers");
+            for secret in [
+                "rpc.example.org",
+                "X-T3564",
+                VALUE,
+                "T3564-REQUEST",
+                "length",
+                "encoding",
+                "connection",
+            ] {
+                assert!(
+                    !text.to_lowercase().contains(&secret.to_lowercase()),
+                    "the error repeats a configured string"
+                );
+            }
+        }
+        let near = json!({ "node_headers": { "rpc.example.org": { "X-Host": "h", "Hosts": "h" } } });
+        assert_eq!(
+            headers_for("https://rpc.example.org", &near).len(),
+            2,
+            "a near name in node_headers was not accepted"
+        );
     }
 
     /// T35.66: the debug forms of the setting and of the headers of a node show `<set>` and no header name or value.

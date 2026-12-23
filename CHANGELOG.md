@@ -158,6 +158,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     created again.
   - *What to do:* a client that offers small BTC orders should read the threshold of the refusal, or call
     `trade_preimage` first. The settings of the previous item turn it off. Detail: PR #696; CRD ch.60 R60.6.10.
+- **A TRON node entry that sets `Host`, `Content-Length`, `Transfer-Encoding` or `Connection` in its `headers` is
+  refused.** These names describe the HTTP request itself, and a wrong one breaks every request to the node. The
+  activation now fails with the existing error for an invalid header name, which names the node's position. The
+  same names are refused in EVM node headers and in `node_headers`.
+  - *What to do:* remove these names from the `headers` of your TRON node entries. Detail: PR #705; CRD ch.35
+    R35.1.18 item 1.
 
 ### Added
 

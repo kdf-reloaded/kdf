@@ -2261,7 +2261,11 @@ body, is added.
    `headers`: an object whose members are header names, each with a string
    value. The members of an absent `headers`, of `null` and of an empty
    object are none. Every name MUST be a valid HTTP header name and every
-   value a valid HTTP header value. Otherwise, and when `headers` or a value
+   value a valid HTTP header value. The names `Host`, `Content-Length`,
+   `Transfer-Encoding` and `Connection` (letter case ignored) describe the
+   request itself and are refused like an invalid name; this holds for every
+   headers object of this rule and for the `headers` of a TRON node entry
+   (R-N9). Otherwise, and when `headers` or a value
    has another type, the activation is refused before any node is asked. The
    error names the node by its list position and host-only form (R35.1.14),
    and repeats no header name or value. The legacy `enable` method takes its
@@ -2326,8 +2330,10 @@ additive input that changes nothing for a request without it needs no switch
 > sender sees the headers on every request to that node: through the
 > failover, and on the direct request of a node check. A second node of the
 > same host and a node of another host get none. A `Content-Type` among them
-> is replaced. An invalid name, an invalid value, a value that is not a
-> string and a `headers` that is not an object each refuse the activation. The
+> is replaced. An invalid name, each of the four request names of item 1 in
+> any letter case (also in `node_headers` and in a TRON node entry), an
+> invalid value, a value that is not a string and a `headers` that is not an
+> object each refuse the activation. The
 > error names the position and the host, and contains no header name or value.
 >
 > T35.64 *`node_headers`.* The headers of a host go to an `https` node of that
