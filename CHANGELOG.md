@@ -975,7 +975,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   as in legacy swaps; reading the secret back from a spend accepts both widths. No release of this project starts a
   fresh version-two swap (a fresh swap is always a legacy swap, and a version-two swap is only resumed from
   storage), so no release of this project built a payment with the older script, and only the new one is built.
-  Detail: PR #NNN; CRD ch.15, status note of 2026-12-23 after R6.
+  Detail: PR #710; CRD ch.15, status note of 2026-12-23 after R6.
 
 ### Fixed
 
