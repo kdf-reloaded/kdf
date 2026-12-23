@@ -418,6 +418,22 @@ aggregate statistics store, publish without storing, and never fetch the
 snapshot. The snapshot has no staleness test: a record with any non-zero
 timestamp is accepted however old.
 
+> **Correction note (2026-12-22, KDF Spec Reader with chapter 51 §51.7A;
+> passed the KDF Dirty Gate on 2026-12-22, measure 0.03).** It removes no sentence above and corrects
+> R62.7.2 and R62.7.3 for one case. At the rows `v2.6.0-beta` and
+> `v3.0.0-beta`, a receiver whose receive-time fetch yields no rate keeps
+> the prices the received report carried: the publisher's completion
+> prices for a successful swap, none for a failed one. Those are written to
+> the statistics record and to the two price columns. "Replaces whatever
+> prices the report carried" (R62.7.2) and "the two values stay absent and
+> the two columns are not written" (R62.7.3) therefore hold for a received
+> report only when its own carried prices are absent or the fetch yields a
+> rate; for an own swap R62.7.3 holds as written. Reloaded follows the
+> reference in this case (maintainer decision of 2026-12-22, recorded under
+> D62.7 in §62.10; it supersedes the reading of 2026-11-07 that a received
+> report's prices are never used). Chapter 51 R50D item 4 states the
+> receiver side in full.
+
 > **Code-quality finding F1 (informative; Reloaded's own tree).** *(The tree
 > before PR #287, merged 2026-11-08; the line numbers are of that tree. The
 > status update of §62.9 records the fix.)* Reloaded's
@@ -759,6 +775,22 @@ conflict that D62.2 leaves unpriced (the `refuse` value of `price_conflict`);
 under the default value the ticker is priced from the first source and the swap
 is stored with prices.
 
+*Amended 2026-12-22 (maintainer decision of 2026-12-22; supersedes part of
+the paragraph above).* The decision above was taken as parity on the wording of
+R62.7.2 and R62.7.3 at that time. The correction note after R62.7.4 records
+that the reference keeps a received report's own prices when its receive-time
+fetch yields no rate. The new decision follows the reference: a received report
+is still priced at receive time, whether or not the reported swap succeeded,
+and a fetch that yields a rate replaces the prices the report carried; a fetch
+that yields none (a failed fetch, a missing ticker, or a conflict left unpriced
+under D62.2) keeps the prices the report carried and stores them in the
+statistics file and the two price columns. Only a report that carried no prices
+is then stored without prices. This supersedes the reading that whatever a
+received report carried is never used, and the received-report part of "a
+failed fetch stores the swap without prices". The own-swap rules of the
+paragraph above are unchanged. Chapter 51 R50D item 4 and T90 item 5 bind the
+receiver side.
+
 ## 62.11 Cross-chapter consequences
 
 - [Chapter 42](42-price-service-and-makerbot.md): §42.4 is consistent with
@@ -878,3 +910,17 @@ is stored with prices.
   Gate pass.
 - *Authorship:* KDF Spec Reader, round 0.4.0-4, 2026-11-07; cleared by the
   KDF Dirty Gate on 2026-11-07.
+- *KDF Spec Reader addition of 2026-12-22 (passed the KDF Dirty Gate on
+  2026-12-22, measure 0.03, no leak findings, in one pass with chapter 51
+  §51.7A; scope attestation in chapter 51 §51.16):* the
+  correction note after R62.7.4, written with chapter 51 §51.7A.
+  Forbidden-class input taken, under the chapter-01 two-team procedure, for
+  the receiver's price setting and the statistics fill of a received report
+  only, at the rows `v2.6.0-beta` and `v3.0.0-beta`. No source text, private
+  helper structure, log or error string, or internal decomposition was
+  copied. No sentence of the chapter is removed.
+- *Maintainer decision of 2026-12-22 (the "Amended 2026-12-22" paragraph
+  under D62.7 and the last two sentences of the correction note after
+  R62.7.4):* Reloaded follows the reference on the prices a receiver keeps
+  when its receive-time fetch yields no rate. The decision takes no reference
+  input beyond the gated correction note.
