@@ -150,6 +150,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 #### Swaps
 
+- **A finished legacy swap keeps its fiat prices, and its swap report carries the whole record.** When a legacy swap
+  finishes with success, the node now writes `maker_coin_usd_price` and `taker_coin_usd_price` into the saved record,
+  as decimal strings from its price sources or `null` when no price is known, so `my_swap_status` and
+  `my_recent_swaps` show them. The report of a finished swap that the node sends to the network now carries the
+  whole saved record after the usual blanking of keys and the secret: both price members in every report (`null`
+  for a failed swap) and, in a taker's record, the watcher payload, written as `[null, null]` when the record has
+  none. The node stores the same copy in its statistics before it publishes, and publishes nothing when that store
+  fails. A node that receives such a report stores its own prices when it has a rate, and otherwise the prices the
+  report carried; a carried price fills the statistics' price columns only when it reads as a non-negative decimal
+  number. GLEEC and Komodo nodes read these reports. Detail: PR #NNN; CRD ch.51 §51.7A R50C to R50E.
 - **A refund of the node's own payment goes out on one host's answer when fewer than two hosts answer.** This
   applies to legacy swaps on every coin under the agreed chain reads. `recover_funds_of_swap` builds and sends the
   refund on the one answer. An automatic refund does the same once its wait for agreeing hosts has run out; the
@@ -741,6 +751,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   safe for logging. The query stays on for everything else. The log text does not change. Detail: PR #612.
 
 ### Fixed
+
+#### Swaps
+
+- **A legacy swap that a GLEEC or Komodo node saved now loads and keeps its whole record.** When their database
+  folder is moved to KDF Reloaded with legacy swaps still running, three parts of the saved record now load and stay
+  as they were written: a refund event with `"data": null` (a coin that refunds its payment by itself, such as a
+  Lightning coin), which before made the whole record fail to load and now means the refund is done; the payload of
+  `WatcherMessageSent` (the two transactions the taker gave to watchers), which before was dropped when the record
+  was saved again; and the two fiat price members `maker_coin_usd_price` and `taker_coin_usd_price`, which were
+  dropped too. `my_swap_status` and `my_recent_swaps` show them as stored. Detail: PR #NNN; CRD ch.51 §51.10A item 3.
 
 #### UTXO coins and Electrum
 

@@ -122,6 +122,8 @@ async fn save_my_maker_swap_event(ctx: &MmArc, swap: &MakerSwap, event: MakerSav
             success_events: MAKER_SUCCESS_EVENTS.iter().map(|event| event.to_string()).collect(),
             error_events: MAKER_ERROR_EVENTS.iter().map(|event| event.to_string()).collect(),
             signed_payment: None,
+            maker_coin_usd_price: None,
+            taker_coin_usd_price: None,
         }),
         Err(e) => return ERR!("{}", e),
     };
@@ -719,7 +721,11 @@ impl MakerSwap {
             },
             MakerSwapEvent::MakerPaymentWaitRefundStarted { .. } => (),
             MakerSwapEvent::MakerPaymentRefundStarted => (),
-            MakerSwapEvent::MakerPaymentRefunded(tx) => self.w().maker_payment_refund = Some(tx),
+            // CRD ch.51 §51.10A item 3.1: a null payload is a refund without a transaction of the node's own, which the
+            // swap holds as the empty identifier of R14.
+            MakerSwapEvent::MakerPaymentRefunded(tx) => {
+                self.w().maker_payment_refund = Some(tx.unwrap_or_else(TransactionIdentifier::empty))
+            },
             MakerSwapEvent::MakerPaymentRefundFailed(err) => self.errors.lock().push(err),
             MakerSwapEvent::MakerPaymentRefundFinished => (),
             MakerSwapEvent::Finished => self.finished_at.store(now_ms() / 1000, Ordering::Relaxed),
@@ -2266,7 +2272,7 @@ impl MakerSwap {
                 return None;
             },
         };
-        Some(vec![MakerSwapEvent::MakerPaymentRefunded(refund)])
+        Some(vec![MakerSwapEvent::MakerPaymentRefunded(Some(refund))])
     }
 
     async fn refund_maker_payment(&self) -> Result<(Option<MakerSwapCommand>, Vec<MakerSwapEvent>), String> {
@@ -2604,7 +2610,7 @@ impl MakerSwap {
         };
 
         Ok((Some(MakerSwapCommand::Finish), vec![
-            MakerSwapEvent::MakerPaymentRefunded(tx_ident),
+            MakerSwapEvent::MakerPaymentRefunded(Some(tx_ident)),
         ]))
     }
 
@@ -3388,6 +3394,9 @@ pub enum MakerSwapCommand {
     Finish,
 }
 
+/// `MakerPaymentRefunded(None)` is the event with `"data": null`: the coin refunded the payment by itself, with no
+/// refund transaction of the node's own (CRD ch.51 §51.10A item 3.1). The swap itself writes a transaction or the
+/// empty identifier of R14.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "type", content = "data")]
 #[allow(clippy::large_enum_variant)]
@@ -3415,7 +3424,7 @@ pub enum MakerSwapEvent {
     TakerPaymentSpendConfirmFailed(SwapError),
     MakerPaymentWaitRefundStarted { wait_until: u64 },
     MakerPaymentRefundStarted,
-    MakerPaymentRefunded(TransactionIdentifier),
+    MakerPaymentRefunded(Option<TransactionIdentifier>),
     MakerPaymentRefundFailed(SwapError),
     MakerPaymentRefundFinished,
     Finished,
@@ -3607,7 +3616,7 @@ enum MakerSwapEventDeser {
     TakerPaymentSpendConfirmFailed(SwapError),
     MakerPaymentWaitRefundStarted { wait_until: u64 },
     MakerPaymentRefundStarted,
-    MakerPaymentRefunded(TransactionIdentifier),
+    MakerPaymentRefunded(Option<TransactionIdentifier>),
     MakerPaymentRefundFailed(SwapError),
     MakerPaymentRefundFinished,
     Finished,
@@ -3910,6 +3919,22 @@ pub struct MakerSavedSwap {
     /// ([`SavedSwap::hide_secrets`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signed_payment: Option<BytesJson>,
+    /// The fiat price members (CRD ch.51 §51.10A item 3.3): absent, `null` or a decimal text, kept exactly as read.
+    /// A swap that finishes with success sets both from the completion prices, the decimal strings or `null` each
+    /// (CRD ch.51 R50C item 1.1). The swap-status report to the network carries both, with `null` for an absent
+    /// member (R50A item 2, R50C item 1.1); the stored record keeps an absent member absent.
+    #[serde(
+        default,
+        deserialize_with = "super::saved_swap::kept_as_read",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub maker_coin_usd_price: Option<Json>,
+    #[serde(
+        default,
+        deserialize_with = "super::saved_swap::kept_as_read",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub taker_coin_usd_price: Option<Json>,
 }
 
 #[cfg(test)]
@@ -3966,6 +3991,8 @@ impl MakerSavedSwap {
             success_events: vec![],
             error_events: vec![],
             signed_payment: None,
+            maker_coin_usd_price: None,
+            taker_coin_usd_price: None,
         }
     }
 }
@@ -8374,7 +8401,9 @@ mod maker_swap_tests {
 
         assert!(matches!(next, Some(MakerSwapCommand::Finish)), "{next:?}");
         match events.as_slice() {
-            [MakerSwapEvent::MakerPaymentRefunded(refund)] => assert_eq!(*refund, TransactionIdentifier::empty()),
+            [MakerSwapEvent::MakerPaymentRefunded(refund)] => {
+                assert_eq!(*refund, Some(TransactionIdentifier::empty()))
+            },
             other => panic!("expected the refund event with the empty identifier, got {other:?}"),
         }
         assert_eq!(READS.load(Ordering::SeqCst), 1);
@@ -8412,7 +8441,7 @@ mod maker_swap_tests {
             tx_hash: refund.tx_hash(),
         };
         match events.as_slice() {
-            [MakerSwapEvent::MakerPaymentRefunded(found)] => assert_eq!(*found, expected),
+            [MakerSwapEvent::MakerPaymentRefunded(found)] => assert_eq!(*found, Some(expected)),
             other => panic!("expected the refund event with the log's transaction, got {other:?}"),
         }
         assert_eq!(SENDS.load(Ordering::SeqCst), 0, "no refund is sent");
@@ -8460,7 +8489,9 @@ mod maker_swap_tests {
         let (_, events) = block_on(maker_swap.refund_maker_payment_retrying(0.01)).unwrap();
 
         match events.as_slice() {
-            [MakerSwapEvent::MakerPaymentRefunded(refund)] => assert_eq!(*refund, TransactionIdentifier::empty()),
+            [MakerSwapEvent::MakerPaymentRefunded(refund)] => {
+                assert_eq!(*refund, Some(TransactionIdentifier::empty()))
+            },
             other => panic!("expected the refund event with the empty identifier, got {other:?}"),
         }
         assert_eq!(SENDS.load(Ordering::SeqCst), 1);
@@ -8514,7 +8545,7 @@ mod maker_swap_tests {
         assert!(matches!(finished.event, MakerSwapEvent::Finished));
         saved.events.push(MakerSavedEvent {
             timestamp: finished.timestamp,
-            event: MakerSwapEvent::MakerPaymentRefunded(TransactionIdentifier::empty()),
+            event: MakerSwapEvent::MakerPaymentRefunded(Some(TransactionIdentifier::empty())),
         });
         saved.events.push(finished);
         let saved = crate::mm2::lp_swap::recorded_by_maker(saved, &ctx);
@@ -8561,6 +8592,89 @@ mod maker_swap_tests {
             0,
             "no confirmation wait takes the empty identifier"
         );
+    }
+
+    /// T89 (CRD ch.51 §51.10A item 3.1): a saved maker swap of a reference node whose refund event has `"data": null`
+    /// and which holds both fiat price members. `my_swap_status` shows the null payload; the swap read again holds
+    /// the payment as refunded, with the empty identifier of R14; `recover_funds_of_swap` answers as for a refunded
+    /// swap and looks up, builds and sends nothing.
+    #[test]
+    fn t51_89_a_saved_maker_swap_with_a_null_refund_is_refunded_and_not_recovered() {
+        use crate::mm2::lp_swap::my_swaps_dir;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEARCHES: AtomicUsize = AtomicUsize::new(0);
+        static SENDS: AtomicUsize = AtomicUsize::new(0);
+        static WAITS: AtomicUsize = AtomicUsize::new(0);
+        let dbdir = std::env::temp_dir().join(format!("kdf-t51-89-maker-{}", Uuid::new_v4()));
+        let key_pair =
+            key_pair_from_seed("spice describe gravity federal blast come thank unfair canal monkey style afraid")
+                .unwrap();
+        let ctx = MmCtxBuilder::default()
+            .with_conf(json!({ "netid": 8762, "dbdir": dbdir.to_string_lossy() }))
+            .with_secp256k1_key_pair(key_pair)
+            .into_mm_arc();
+        std::fs::create_dir_all(my_swaps_dir(&ctx)).unwrap();
+        let mut saved: MakerSavedSwap = json::from_str(MAKER_SAVED_PAYMENT_ERRORED_BUT_SENT).unwrap();
+        let finished = saved.events.pop().unwrap();
+        assert!(matches!(finished.event, MakerSwapEvent::Finished));
+        let saved = crate::mm2::lp_swap::recorded_by_maker(saved, &ctx);
+        let uuid = saved.uuid;
+        let mut record = json::to_value(SavedSwap::Maker(saved)).unwrap();
+        let events = record["events"].as_array_mut().unwrap();
+        let refunded = json!({ "type": "MakerPaymentRefunded", "data": null });
+        events.push(json!({ "timestamp": finished.timestamp, "event": refunded }));
+        events.push(json!({ "timestamp": finished.timestamp, "event": { "type": "Finished" } }));
+        record["maker_coin_usd_price"] = json!("0.5");
+        record["taker_coin_usd_price"] = json!(null);
+        let path = crate::mm2::lp_swap::my_swap_file_path(&ctx, &uuid);
+        std::fs::write(path, json::to_vec(&record).unwrap()).unwrap();
+
+        let answer = block_on(crate::mm2::lp_swap::my_swap_status(
+            ctx.clone(),
+            json!({ "params": { "uuid": uuid } }),
+        ))
+        .unwrap();
+        let body: json::Value = json::from_slice(answer.body()).unwrap();
+        let refund = body["result"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["event"]["type"] == "MakerPaymentRefunded")
+            .expect("the answer holds the refund event");
+        assert!(
+            refund["event"].get("data") == Some(&json::Value::Null),
+            "the answer shows the null payload"
+        );
+
+        TestCoin::ticker.mock_safe(|_| MockResult::Return("ticker"));
+        TestCoin::swap_contract_address.mock_safe(|_| MockResult::Return(None));
+        TestCoin::search_for_swap_tx_spend_my.mock_safe(|_, _, _, _, _, _, _, _| {
+            SEARCHES.fetch_add(1, Ordering::SeqCst);
+            MockResult::Return(Box::pin(futures::future::ready(Ok(None))))
+        });
+        mock_refund_rejected_then_accepted(0, NOT_IN_SENT_STATE_TEXT, &SENDS);
+        mock_confirmation_waits_counting(&WAITS);
+        let (swap, _) = block_on(MakerSwap::load_from_db_by_uuid(
+            ctx.clone(),
+            MmCoinEnum::Test(TestCoin::default()),
+            MmCoinEnum::Test(TestCoin::default()),
+            &uuid,
+        ))
+        .unwrap();
+        assert!(
+            swap.r().maker_payment_refund == Some(TransactionIdentifier::empty()),
+            "the null refund marks the payment refunded"
+        );
+
+        let err = block_on(swap.recover_funds()).expect_err("a refunded swap is not recovered");
+        assert!(
+            err.contains("Maker payment is refunded"),
+            "the answer of a refunded swap"
+        );
+        assert_eq!(SEARCHES.load(Ordering::SeqCst), 0, "nothing is looked up");
+        assert_eq!(SENDS.load(Ordering::SeqCst), 0, "nothing is built or sent");
+        assert_eq!(WAITS.load(Ordering::SeqCst), 0, "no confirmation wait is asked");
+        let _ = std::fs::remove_dir_all(&dbdir);
     }
 
     /// T39.5.f: `recover_funds_of_swap` before the gate opens reports "too early", names the chain time it
@@ -10829,7 +10943,7 @@ mod maker_swap_tests {
         fn run_refund(script: Coin, err: TransactionErr, follow: KeptSendPacing) -> StepRun {
             let (swap, dbdir, events) = refund_step_with(script, err, follow);
             let (sent, stored) = match events.as_slice() {
-                [MakerSwapEvent::MakerPaymentRefunded(refund)] => (Some(refund.tx_hash.0.clone()), None),
+                [MakerSwapEvent::MakerPaymentRefunded(Some(refund))] => (Some(refund.tx_hash.0.clone()), None),
                 [MakerSwapEvent::MakerPaymentRefundFailed(err)] => (None, Some(err.error.clone())),
                 _ => panic!("the refund step ended with other events than its success or its failure"),
             };
@@ -11086,7 +11200,7 @@ mod maker_swap_tests {
                 "the refund step is not followed by the finish"
             );
             let end = match events.as_slice() {
-                [MakerSwapEvent::MakerPaymentRefunded(refund)] => End::Sent(refund.tx_hash.0.clone()),
+                [MakerSwapEvent::MakerPaymentRefunded(Some(refund))] => End::Sent(refund.tx_hash.0.clone()),
                 [MakerSwapEvent::MakerPaymentRefundFailed(error)] => failed_end(error),
                 [MakerSwapEvent::TakerPaymentSpent(claim), MakerSwapEvent::TakerPaymentSpendConfirmed] => {
                     assert!(

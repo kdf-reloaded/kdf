@@ -373,7 +373,7 @@ fn maker_events_without_an_error() -> Vec<MakerSwapEvent> {
             wait_until: 1_700_003_700,
         },
         MakerSwapEvent::MakerPaymentRefundStarted,
-        MakerSwapEvent::MakerPaymentRefunded(failed_tx(3)),
+        MakerSwapEvent::MakerPaymentRefunded(Some(failed_tx(3))),
         MakerSwapEvent::MakerPaymentRefundFinished,
         MakerSwapEvent::Finished,
     ]);
@@ -394,7 +394,7 @@ fn taker_events_without_an_error() -> Vec<TakerSwapEvent> {
         TakerSwapEvent::MakerPaymentWaitConfirmStarted,
         TakerSwapEvent::MakerPaymentValidatedAndConfirmed,
         TakerSwapEvent::TakerPaymentSent(failed_tx(2)),
-        TakerSwapEvent::WatcherMessageSent,
+        TakerSwapEvent::WatcherMessageSent(None),
         TakerSwapEvent::TakerPaymentSpent(TakerPaymentSpentData {
             transaction: failed_tx(2),
             secret: "cd".repeat(32).parse().unwrap(),
@@ -406,7 +406,7 @@ fn taker_events_without_an_error() -> Vec<TakerSwapEvent> {
             wait_until: 1_700_003_700,
         },
         TakerSwapEvent::TakerPaymentRefundStarted,
-        TakerSwapEvent::TakerPaymentRefunded(failed_tx(3)),
+        TakerSwapEvent::TakerPaymentRefunded(Some(failed_tx(3))),
         TakerSwapEvent::TakerPaymentRefundFinished,
         TakerSwapEvent::TakerPaymentRefundedByWatcher(failed_tx(3)),
         TakerSwapEvent::Finished,
