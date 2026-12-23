@@ -34,7 +34,7 @@ fn zero_32() -> String { "00".repeat(32) }
 fn zero_33() -> String { "00".repeat(33) }
 
 /// The canned price-service response: the three coins of the tests, from a recognized provider.
-fn price_response() -> String {
+pub(super) fn price_response() -> String {
     price_document(&[
         ("ARRR", "1.5", "binance", 1_794_066_000),
         ("RIN", "0.02", "livecoinwatch", 1_794_066_000),
@@ -362,6 +362,8 @@ pub(crate) fn record(
             success_events,
             error_events,
             signed_payment: Some(signed_payment().into()),
+            maker_coin_usd_price: None,
+            taker_coin_usd_price: None,
         }),
         Role::Taker => SavedSwap::Taker(TakerSavedSwap {
             uuid,
@@ -379,6 +381,8 @@ pub(crate) fn record(
             claim_retry: None,
             signed_payment: Some(signed_payment().into()),
             maker_payment_settled: None,
+            maker_coin_usd_price: None,
+            taker_coin_usd_price: None,
         }),
     }
 }
@@ -394,7 +398,9 @@ impl TestNode {
     pub(super) fn new() -> TestNode { TestNode::with_conf(json!({})) }
 
     /// A node whose `MM2.json` sets the key `price_urls` to `price_urls`.
-    fn with_price_urls(price_urls: Value) -> TestNode { TestNode::with_conf(json!({ "price_urls": price_urls })) }
+    pub(super) fn with_price_urls(price_urls: Value) -> TestNode {
+        TestNode::with_conf(json!({ "price_urls": price_urls }))
+    }
 
     pub(super) fn with_conf(extra: Value) -> TestNode {
         let dir = std::env::temp_dir().join(format!("kdf-terminal-report-{}", Uuid::new_v4()));
@@ -422,9 +428,11 @@ impl TestNode {
     /// The node's own persisted record, as the run loop leaves it before the terminal report.
     pub(super) fn store_own_record(&self, swap: &SavedSwap) { block_on(swap.save_to_db(&self.ctx)).unwrap(); }
 
-    /// Makes the terminal report exactly as [`broadcast_my_swap_status`] does (load and redact, store natively,
-    /// publish); the live path's price fetch is replaced by the canned price-service response.
-    fn report(&self, uuid: Uuid) {
+    /// Makes the terminal report as [`broadcast_my_swap_status`] does (load and redact, store natively, publish);
+    /// the live path's price fetch is replaced by the canned price-service response, and the live path's write of the
+    /// prices into the saved record (CRD ch.51 §51.10A item 3.3) is left out: the tests of that write use
+    /// [`TestNode::report_for_real`].
+    pub(super) fn report(&self, uuid: Uuid) {
         block_on(async {
             let status = load_redacted_my_swap(&self.ctx, uuid).await.unwrap();
             let fiat = fiat_snapshot_from_price_response(&status, &price_response());
@@ -436,10 +444,10 @@ impl TestNode {
     }
 
     /// Makes the terminal report with the real [`broadcast_my_swap_status`], which prices a successful swap once.
-    fn report_for_real(&self, uuid: Uuid) { block_on(broadcast_my_swap_status(&self.ctx, uuid)).unwrap(); }
+    pub(super) fn report_for_real(&self, uuid: Uuid) { block_on(broadcast_my_swap_status(&self.ctx, uuid)).unwrap(); }
 
     /// Everything published since the last call, as `(topics, payload)`.
-    fn published(&mut self) -> Vec<(Vec<String>, Vec<u8>)> {
+    pub(super) fn published(&mut self) -> Vec<(Vec<String>, Vec<u8>)> {
         let mut published = vec![];
         while let Ok(cmd) = self.rx.try_recv() {
             match cmd {
@@ -459,7 +467,7 @@ impl TestNode {
 
     /// `(maker_pubkey, taker_pubkey, maker_coin_usd_price, taker_coin_usd_price)` of the row for `uuid`.
     #[allow(clippy::type_complexity)]
-    fn stats_row(&self, uuid: Uuid) -> (Option<String>, Option<String>, Option<String>, Option<String>) {
+    pub(super) fn stats_row(&self, uuid: Uuid) -> (Option<String>, Option<String>, Option<String>, Option<String>) {
         self.ctx
             .sqlite_connection()
             .query_row(
@@ -476,7 +484,15 @@ impl TestNode {
     fn receive(&self, payload: &[u8]) {
         let status: SwapStatus = json::from_slice(payload).unwrap();
         let fiat = fiat_snapshot_from_price_response(&status.data, &price_response());
-        block_on(save_stats_swap_with_snapshot(&self.ctx, &status.data, fiat.as_ref())).unwrap();
+        let mut data = status.data;
+        let fiat = match snapshot_prices(fiat.as_ref()) {
+            Some(prices) => {
+                data.set_usd_prices(Some(prices));
+                fiat
+            },
+            None => carried_snapshot(&data),
+        };
+        block_on(save_stats_swap_with_snapshot(&self.ctx, &data, fiat.as_ref())).unwrap();
     }
 }
 
@@ -484,7 +500,7 @@ impl Drop for TestNode {
     fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.dir); }
 }
 
-fn only_publication(published: Vec<(Vec<String>, Vec<u8>)>, uuid: Uuid) -> Vec<u8> {
+pub(super) fn only_publication(published: Vec<(Vec<String>, Vec<u8>)>, uuid: Uuid) -> Vec<u8> {
     assert_eq!(published.len(), 1, "exactly one report per termination");
     let (topics, payload) = published.into_iter().next().unwrap();
     assert_eq!(topics, vec![swap_topic(&uuid)]);
@@ -639,6 +655,26 @@ pub(super) fn with_redaction_set_blanked(stored: &Value, role: Role, ephemeral: 
         for saved in events {
             if let Some(tx_hex) = saved.pointer_mut("/event/data/failed_tx/tx_hex") {
                 *tx_hex = json!("");
+            }
+        }
+    }
+    expected
+}
+
+/// The JSON of the terminal report's copy of `stored`: [`with_redaction_set_blanked`], with both fiat price keys
+/// present, as stored or `null` when the record holds none (CRD ch.51 R50C item 1.1), and a `WatcherMessageSent`
+/// without `data` written with two `null` slots (R50D item 2.4).
+pub(super) fn report_form(stored: &Value, role: Role, ephemeral: bool) -> Value {
+    let mut expected = with_redaction_set_blanked(stored, role, ephemeral);
+    if let Some(record) = expected.as_object_mut() {
+        for member in ["maker_coin_usd_price", "taker_coin_usd_price"] {
+            record.entry(member).or_insert(Value::Null);
+        }
+    }
+    if let Some(events) = expected.pointer_mut("/events").and_then(Value::as_array_mut) {
+        for saved in events {
+            if saved["event"]["type"] == "WatcherMessageSent" && saved["event"].get("data").is_none() {
+                saved["event"]["data"] = json!([null, null]);
             }
         }
     }
@@ -929,7 +965,7 @@ fn a_received_report_is_priced_at_receive_time_whatever_the_outcome() {
         let (source, hits) = serve(OK, price_response());
         let receiver = TestNode::with_price_urls(json!([source]));
         let status: SwapStatus = json::from_slice(&report).unwrap();
-        block_on(save_stats_swap(&receiver.ctx, &status.data)).unwrap();
+        block_on(save_stats_swap(&receiver.ctx, status.data)).unwrap();
 
         assert_eq!(
             hits.load(Ordering::SeqCst),
@@ -1197,7 +1233,7 @@ fn t68_the_report_keeps_the_id_and_holds_no_bytes_of_a_failed_send() {
                 // emptied and the node names of the error texts replaced.
                 let mut stripped = record(uuid, role, "RIN", "KMD", outcome, ephemeral);
                 set_error_texts(&mut stripped, STRIPPED_ERROR);
-                let expected = with_redaction_set_blanked(&json::to_value(&stripped).unwrap(), role, ephemeral);
+                let expected = report_form(&json::to_value(&stripped).unwrap(), role, ephemeral);
 
                 let Ok(report) = String::from_utf8(only_publication(node.published(), uuid)) else {
                     panic!("the report is UTF-8");
@@ -1318,5 +1354,5 @@ fn every_error_event_variant_is_redacted() {
     assert!(M::Finished.error_text_mut().is_none());
     assert!(M::TakerPaymentWaitConfirmStarted.error_text_mut().is_none());
     assert!(T::Finished.error_text_mut().is_none());
-    assert!(T::WatcherMessageSent.error_text_mut().is_none());
+    assert!(T::WatcherMessageSent(None).error_text_mut().is_none());
 }
