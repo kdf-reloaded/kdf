@@ -93,6 +93,8 @@ fn recreate_maker_swap(ctx: MmArc, taker_swap: TakerSavedSwap) -> RecreateSwapRe
         success_events: MAKER_SUCCESS_EVENTS.iter().map(|event| event.to_string()).collect(),
         error_events: MAKER_ERROR_EVENTS.iter().map(|event| event.to_string()).collect(),
         signed_payment: None,
+        maker_coin_usd_price: None,
+        taker_coin_usd_price: None,
     };
 
     let mut event_it = taker_swap.events.into_iter();
@@ -274,7 +276,7 @@ fn convert_taker_to_maker_events(
             | TakerSwapEvent::TakerPaymentRefundedByWatcher(_)
             | TakerSwapEvent::TakerPaymentRefundFailed(_)
             | TakerSwapEvent::TakerPaymentInstructionsReceived(_)
-            | TakerSwapEvent::WatcherMessageSent
+            | TakerSwapEvent::WatcherMessageSent(_)
             | TakerSwapEvent::Finished => {}
         }
     }
@@ -298,6 +300,8 @@ async fn recreate_taker_swap(ctx: MmArc, maker_swap: MakerSavedSwap) -> Recreate
         claim_retry: None,
         signed_payment: None,
         maker_payment_settled: None,
+        maker_coin_usd_price: None,
+        taker_coin_usd_price: None,
     };
 
     let mut event_it = maker_swap.events.into_iter();

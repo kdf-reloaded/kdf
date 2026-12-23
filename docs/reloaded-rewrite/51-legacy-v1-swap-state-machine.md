@@ -7852,6 +7852,46 @@ and the 33-byte key width of R62 MUST NOT be relaxed, on either netid.
 > the same activated account and address for both coins. Migration state
 > and lock are as in item 1.
 
+> *Status note (2026-12-22, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-22 and 2026-12-23). What this project builds of
+> item 3, and of §51.7A.* No sentence above or in §51.7A is changed.
+>
+> 1. *A refund with a null payload.* `MakerPaymentRefunded` and
+>    `TakerPaymentRefunded` read `"data": null` and write it back. Inside
+>    the swap it means what the empty transaction identifier of R14
+>    means: the payment is refunded, recovery sends nothing, and the
+>    recovery status lists the refund as it lists that identifier. The
+>    swap's own writers keep writing a transaction or the empty
+>    identifier.
+> 2. *The watcher payload.* `WatcherMessageSent` keeps its payload in the
+>    form of §51.7A R50C item 1.2, `[null, null]` included. A record
+>    without the payload, as earlier builds of this project wrote it,
+>    keeps it absent; a payload of any other shape reads as absent. This
+>    project does not fill the payload yet; the taker side of the watcher
+>    work (chapter 09 §9.10B) will. Until then T90 item 1 is tested over a
+>    stored record that holds the event.
+> 3. *The price members.* Both are kept as read: absent, `null`, or the
+>    stored value unchanged. When a swap ends with success, both are set
+>    from the completion prices the node fetches once for its statistics,
+>    a decimal string each or `null` without a rate (R50C item 1.1).
+> 4. *The report.* The published copy, and the copy the node stores in
+>    its own statistics first, is taken after item 3 has set the prices.
+>    It carries both price keys, `null` where the record has none, and a
+>    `WatcherMessageSent` without payload as `"data": [null, null]`, so
+>    that no reference receiver refuses it (R50D items 2.4 and 5). The
+>    node's own statistics copy is the published copy (R50A item 2) and
+>    carries the same form; the node's own record and the RPC answers keep
+>    the event as stored.
+> 5. *The receiver.* As R50D item 4. A received price fills its price
+>    column only when it is a string of plain digits with at most one
+>    decimal point, digits on both sides of it, and no sign or exponent.
+>    Any other value is kept in the statistics file as received and fills
+>    no price column.
+> 6. *Null `swap_version`.* No reader of a legacy row reads the column;
+>    a row with null is listed and loaded as any legacy row.
+>
+> Test rows T89 and T90.
+
 ## 51.11 Invariants
 
 | Invariant                                                              | Bound by      |
@@ -10400,6 +10440,12 @@ reference rows alike.
   records the maintainer's decisions of 2026-12-22 and rests on this
   repository's code. It takes no reference input and no forbidden-class input
   and changes no sentence of the chapter. Implemented in PR #702.
+- *Clean-side addition of 2026-12-22 (legacy swap records):* the status
+  note of that date after §51.10A (what this project builds of its item 3
+  and of §51.7A). Reloaded-original; it records the maintainer's decisions
+  of 2026-12-22 and 2026-12-23 and rests on §51.10A, §51.7A and this
+  repository's code. It takes no forbidden-class input and changes no
+  sentence of the chapter.
 - *Clean-side addition of 2026-12-23 (one host's "not yet"):* the status
   note of that date after T83 (the wait of the one more attempt on one
   host's "not yet" of the refund gate, and its end). Reloaded-original; it

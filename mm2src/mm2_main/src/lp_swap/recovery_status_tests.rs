@@ -1628,7 +1628,7 @@ fn t68_the_claim_items_of_recorded_by_swap_have_their_bytes_on_request() {
         let at = saved.events.len() - 1;
         saved.events.insert(at, MakerSavedEvent {
             timestamp: 1_700_000_500_000,
-            event: MakerSwapEvent::MakerPaymentRefunded(tx_id("b1b2", "b3b4")),
+            event: MakerSwapEvent::MakerPaymentRefunded(Some(tx_id("b1b2", "b3b4"))),
         });
     }
     block_on(swap.save_to_db(&node.ctx)).unwrap();
@@ -1653,7 +1653,7 @@ fn t68_the_claim_items_of_recorded_by_swap_have_their_bytes_on_request() {
         });
         saved.events.insert(at + 1, TakerSavedEvent {
             timestamp: 1_700_000_501_000,
-            event: TakerSwapEvent::TakerPaymentRefunded(tx_id("b5b6", "b7b8")),
+            event: TakerSwapEvent::TakerPaymentRefunded(Some(tx_id("b5b6", "b7b8"))),
         });
     }
     block_on(swap.save_to_db(&node.ctx)).unwrap();
@@ -1865,5 +1865,76 @@ mod earlier_refunds {
         let stages = RecoveryStages::for_legacy(Vec::new());
         block_on(hold_back_for_earlier_refunds(&node.ctx, &uuid, &coin, &stages));
         assert!(refund_answer(&coin, &stages, &uuid).is_none());
+    }
+}
+
+/// T89 (CRD ch.51 §51.10A item 3.1): the status of a legacy record whose refund event has `"data": null` equals that
+/// of the same record whose refund event carries the empty identifier of R14, for a maker record and a taker record:
+/// the refund is listed with an empty `tx_hash` and an empty `tx_hex`, in the typed form and in the legacy form.
+#[test]
+fn t51_89_the_status_of_a_null_refund_equals_that_of_the_empty_identifier() {
+    use super::maker_swap::{MakerSavedEvent, MakerSwapEvent};
+    let node = Node::new();
+    let with_refund = |role: Role, refund: Option<TransactionIdentifier>| {
+        let uuid = Uuid::new_v4();
+        let mut swap = record(uuid, role, "RIN", "KMD", Outcome::Success, false);
+        match &mut swap {
+            SavedSwap::Maker(saved) => {
+                let at = saved.events.len() - 1;
+                saved.events.insert(at, MakerSavedEvent {
+                    timestamp: 1_700_000_500_000,
+                    event: MakerSwapEvent::MakerPaymentRefunded(refund),
+                });
+            },
+            SavedSwap::Taker(saved) => {
+                let at = saved.events.len() - 1;
+                saved.events.insert(at, TakerSavedEvent {
+                    timestamp: 1_700_000_500_000,
+                    event: TakerSwapEvent::TakerPaymentRefunded(refund),
+                });
+            },
+        }
+        block_on(swap.save_to_db(&node.ctx)).unwrap();
+        uuid
+    };
+    let legacy_recorded = |uuid: Uuid| {
+        let Ok(body) = node.legacy_status(json!({ "uuid": uuid })) else {
+            panic!("the legacy form answers the status of a saved swap");
+        };
+        body["result"]["recorded_by_swap"].clone()
+    };
+    for role in [Role::Maker, Role::Taker] {
+        let null = with_refund(role, None);
+        let empty = with_refund(role, Some(TransactionIdentifier::empty()));
+        let (null_status, empty_status) = (node.status(&null).unwrap(), node.status(&empty).unwrap());
+        assert!(
+            null_status.recorded_by_swap == empty_status.recorded_by_swap,
+            "the null refund is listed as the empty identifier"
+        );
+        assert!(
+            null_status
+                .recorded_by_swap
+                .iter()
+                .any(|item| item.action == RecoveredSwapAction::RefundedMyPayment
+                    && item.tx_hash.as_ref().is_some_and(|hash| hash.0.is_empty())
+                    && item.tx_hex.0.is_empty()),
+            "the refund is listed with an empty hash and no bytes"
+        );
+        assert!(
+            (
+                null_status.finished,
+                null_status.recoverable,
+                null_status.refund_not_before
+            ) == (
+                empty_status.finished,
+                empty_status.recoverable,
+                empty_status.refund_not_before
+            ),
+            "the other members of the status are equal"
+        );
+        assert!(
+            legacy_recorded(null) == legacy_recorded(empty),
+            "the legacy form lists the two refunds alike"
+        );
     }
 }

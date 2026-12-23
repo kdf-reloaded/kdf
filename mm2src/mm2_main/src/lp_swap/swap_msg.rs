@@ -134,8 +134,9 @@ pub async fn process_msg(ctx: MmArc, topic: &str, msg: &[u8]) {
             #[cfg(not(target_arch = "wasm32"))]
             match json::from_slice::<SwapStatus>(msg) {
                 Ok(status) => {
-                    if let Err(e) = save_stats_swap(&ctx, &status.data).await {
-                        error!("Error saving the swap {} status: {}", id_for_log(status.data.uuid()), e);
+                    let uuid = *status.data.uuid();
+                    if let Err(e) = save_stats_swap(&ctx, status.data).await {
+                        error!("Error saving the swap {} status: {}", id_for_log(&uuid), e);
                     }
                 },
                 Err(swap_status_err) => {

@@ -410,17 +410,22 @@ fn legacy_tx(
     }
 }
 
-/// The claims and refunds of a legacy swap's events, in the order of the events.
+/// The claims and refunds of a legacy swap's events, in the order of the events. A refund event with a null payload
+/// (CRD ch.51 §51.10A item 3.1) is listed as one with the empty identifier of R14.
 fn legacy_recorded(swap: &SavedSwap, maker_coin: &str, taker_coin: &str) -> Vec<RecordedTransaction> {
     use RecordedSource::{Swap, Watcher};
     use RecoveredSwapAction::{RefundedMyPayment, SpentOtherPayment};
+    let refund = |coin: &str, id: &Option<TransactionIdentifier>| match id {
+        Some(id) => legacy_tx(RefundedMyPayment, coin, id, Swap),
+        None => legacy_tx(RefundedMyPayment, coin, &TransactionIdentifier::empty(), Swap),
+    };
     match swap {
         SavedSwap::Maker(saved) => saved
             .events
             .iter()
             .filter_map(|e| match &e.event {
                 LegacyMakerEvent::TakerPaymentSpent(id) => Some(legacy_tx(SpentOtherPayment, taker_coin, id, Swap)),
-                LegacyMakerEvent::MakerPaymentRefunded(id) => Some(legacy_tx(RefundedMyPayment, maker_coin, id, Swap)),
+                LegacyMakerEvent::MakerPaymentRefunded(id) => Some(refund(maker_coin, id)),
                 _ => None,
             })
             .collect(),
@@ -432,7 +437,7 @@ fn legacy_recorded(swap: &SavedSwap, maker_coin: &str, taker_coin: &str) -> Vec<
                 LegacyTakerEvent::MakerPaymentSpentByWatcher(id) => {
                     Some(legacy_tx(SpentOtherPayment, maker_coin, id, Watcher))
                 },
-                LegacyTakerEvent::TakerPaymentRefunded(id) => Some(legacy_tx(RefundedMyPayment, taker_coin, id, Swap)),
+                LegacyTakerEvent::TakerPaymentRefunded(id) => Some(refund(taker_coin, id)),
                 LegacyTakerEvent::TakerPaymentRefundedByWatcher(id) => {
                     Some(legacy_tx(RefundedMyPayment, taker_coin, id, Watcher))
                 },

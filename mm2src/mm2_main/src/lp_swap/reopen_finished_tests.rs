@@ -221,7 +221,9 @@ fn the_records_that_the_start_looks_at() {
         (
             "a refund of the taker payment",
             &send_failed,
-            Box::new(insert_before_end(TakerSwapEvent::TakerPaymentRefunded(ident(&tx(5))))),
+            Box::new(insert_before_end(TakerSwapEvent::TakerPaymentRefunded(Some(ident(
+                &tx(5),
+            ))))),
         ),
         (
             "a refund of the taker payment by a watcher",
@@ -297,7 +299,7 @@ fn a_record_with_a_broken_condition_is_not_looked_at() {
     let changes: [(&str, RecordChange); 3] = [
         ("refunded taker payment", |record| {
             let at = record.events.len() - 2;
-            let event = TakerSwapEvent::TakerPaymentRefunded(ident(&tx(5)));
+            let event = TakerSwapEvent::TakerPaymentRefunded(Some(ident(&tx(5))));
             record.events.insert(at, TakerSavedEvent { timestamp: 0, event });
         }),
         ("settled", |record| {
@@ -1352,7 +1354,7 @@ fn a_refunded_maker_payment_with_an_unspent_taker_payment_reopens_the_swap_for_i
             assert_eq!(
                 node.restart(followed::QUICK),
                 [
-                    TakerSwapEvent::TakerPaymentRefunded(ident(&tx(MY_REFUND))),
+                    TakerSwapEvent::TakerPaymentRefunded(Some(ident(&tx(MY_REFUND)))),
                     TakerSwapEvent::Finished
                 ],
                 "{case}"

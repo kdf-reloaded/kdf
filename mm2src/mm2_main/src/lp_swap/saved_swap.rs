@@ -44,6 +44,15 @@ pub(super) async fn hold_back_for_earlier_refunds(
     }
 }
 
+/// Reads a record member that is kept exactly as read (CRD ch.51 §51.10A item 3.3): a present member is `Some`, its
+/// value `null` included, and a member the record does not hold is `None` through `#[serde(default)]`. The member is
+/// written back only when it is `Some`, so absent stays absent, `null` stays `null` and a text keeps its form.
+pub(crate) fn kept_as_read<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    <serde_json::Value as serde::Deserialize>::deserialize(deserializer).map(Some)
+}
+
 pub type SavedSwapResult<T> = Result<T, MmError<SavedSwapError>>;
 
 #[derive(Debug, Display, Deserialize, Serialize)]
@@ -89,6 +98,44 @@ impl SavedSwap {
             SavedSwap::Maker(swap) => swap.is_finished(),
             SavedSwap::Taker(swap) => swap.is_finished(),
         }
+    }
+
+    /// Sets both fiat price members (CRD ch.51 §51.10A item 3.3, R50A items 2 and 4): the decimal strings of `prices`
+    /// (maker coin, taker coin), or `null` each when no price is known. Both members are set, never left out.
+    pub(crate) fn set_usd_prices(&mut self, prices: Option<(String, String)>) {
+        let (maker_price, taker_price) = match prices {
+            Some((maker_price, taker_price)) => (
+                serde_json::Value::String(maker_price),
+                serde_json::Value::String(taker_price),
+            ),
+            None => (serde_json::Value::Null, serde_json::Value::Null),
+        };
+        let (maker_member, taker_member) = match self {
+            SavedSwap::Maker(swap) => (&mut swap.maker_coin_usd_price, &mut swap.taker_coin_usd_price),
+            SavedSwap::Taker(swap) => (&mut swap.maker_coin_usd_price, &mut swap.taker_coin_usd_price),
+        };
+        *maker_member = Some(maker_price);
+        *taker_member = Some(taker_price);
+    }
+
+    /// The two fiat price members as read (maker coin, taker coin): `None` for an absent member.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn usd_prices(&self) -> (Option<&serde_json::Value>, Option<&serde_json::Value>) {
+        match self {
+            SavedSwap::Maker(swap) => (swap.maker_coin_usd_price.as_ref(), swap.taker_coin_usd_price.as_ref()),
+            SavedSwap::Taker(swap) => (swap.maker_coin_usd_price.as_ref(), swap.taker_coin_usd_price.as_ref()),
+        }
+    }
+
+    /// Sets each absent fiat price member to `null`, so that both keys are present (CRD ch.51 R50C item 1.1); a
+    /// member that is present keeps its value.
+    pub(crate) fn fill_absent_usd_prices(&mut self) {
+        let (maker_member, taker_member) = match self {
+            SavedSwap::Maker(swap) => (&mut swap.maker_coin_usd_price, &mut swap.taker_coin_usd_price),
+            SavedSwap::Taker(swap) => (&mut swap.maker_coin_usd_price, &mut swap.taker_coin_usd_price),
+        };
+        maker_member.get_or_insert(serde_json::Value::Null);
+        taker_member.get_or_insert(serde_json::Value::Null);
     }
 
     pub fn uuid(&self) -> &Uuid {

@@ -195,6 +195,8 @@ async fn save_my_taker_swap_event(ctx: &MmArc, swap: &TakerSwap, event: TakerSav
             claim_retry: None,
             signed_payment: None,
             maker_payment_settled: None,
+            maker_coin_usd_price: None,
+            taker_coin_usd_price: None,
         }),
         Err(e) => return ERR!("{}", e),
     };
@@ -316,7 +318,7 @@ impl TakerSavedEvent {
             TakerSwapEvent::MakerPaymentValidateFailed(_) => Some(TakerSwapCommand::Finish),
             TakerSwapEvent::MakerPaymentWaitConfirmFailed(_) => Some(TakerSwapCommand::Finish),
             TakerSwapEvent::TakerPaymentSent(_) => Some(TakerSwapCommand::WaitForTakerPaymentSpend),
-            TakerSwapEvent::WatcherMessageSent => Some(TakerSwapCommand::WaitForTakerPaymentSpend),
+            TakerSwapEvent::WatcherMessageSent(_) => Some(TakerSwapCommand::WaitForTakerPaymentSpend),
             TakerSwapEvent::TakerPaymentTransactionFailed(_) => Some(TakerSwapCommand::Finish),
             TakerSwapEvent::TakerPaymentDataSendFailed(_) => Some(TakerSwapCommand::RefundTakerPayment),
             TakerSwapEvent::TakerPaymentSpent(_) => Some(TakerSwapCommand::SpendMakerPayment),
@@ -376,6 +378,22 @@ pub struct TakerSavedSwap {
     /// record, in a record written by an older build, and in the swap-status report to the network.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub maker_payment_settled: Option<MakerPaymentSettled>,
+    /// The fiat price members (CRD ch.51 §51.10A item 3.3): absent, `null` or a decimal text, kept exactly as read.
+    /// A swap that finishes with success sets both from the completion prices, the decimal strings or `null` each
+    /// (CRD ch.51 R50C item 1.1). The swap-status report to the network carries both, with `null` for an absent
+    /// member (R50A item 2, R50C item 1.1); the stored record keeps an absent member absent.
+    #[serde(
+        default,
+        deserialize_with = "super::saved_swap::kept_as_read",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub maker_coin_usd_price: Option<Json>,
+    #[serde(
+        default,
+        deserialize_with = "super::saved_swap::kept_as_read",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub taker_coin_usd_price: Option<Json>,
 }
 
 impl TakerSavedSwap {
@@ -961,8 +979,41 @@ impl MakerNegotiationData {
     fn other_taker_coin_htlc_pub(&self) -> H264 { self.taker_coin_htlc_pubkey.unwrap_or(self.maker_pubkey).into() }
 }
 
+/// The payload of `WatcherMessageSent` in a saved record (CRD ch.51 §51.10A item 3.2): the maker-payment-spend
+/// preimage and the taker-payment-refund preimage the taker handed to watchers, each the bytes of the preimage or
+/// absent. Its JSON form is a two-element array, the claim preimage first, each slot an array of byte values or `null`.
+/// This build fills and reads none of it; a record that holds it keeps it when it is rewritten. The swap-status report
+/// writes an event without it as two `null` slots (CRD ch.51 R50D item 2.4); the stored record keeps it without.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WatcherMessageData {
+    pub claim: Option<Vec<u8>>,
+    pub refund: Option<Vec<u8>>,
+}
+
+impl serde::Serialize for WatcherMessageData {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serde::Serialize::serialize(&(&self.claim, &self.refund), serializer)
+    }
+}
+
+/// Reads exactly the two-element form; any other shape is an error, which the reader of the event turns into an
+/// event without payload.
+impl<'de> Deserialize<'de> for WatcherMessageData {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let (claim, refund) = <(Option<Vec<u8>>, Option<Vec<u8>>)>::deserialize(deserializer)?;
+        Ok(WatcherMessageData { claim, refund })
+    }
+}
+
+/// `WatcherMessageSent(None)` is the event without `data`, as older builds of this project wrote it (CRD ch.51
+/// §51.10A item 3.2). `TakerPaymentRefunded(None)` is the event with `"data": null`: the coin refunded the payment by
+/// itself, with no refund transaction of the node's own (§51.10A item 3.1). The swap itself writes a transaction or
+/// the empty identifier of R14.
+// `remote = "Self"` turns the derived `serialize` into an inherent function; the `Serialize` impl below calls it for
+// every event but `WatcherMessageSent` without payload, which is written without a `data` member (CRD ch.51 §51.10A
+// item 3.2).
 #[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(tag = "type", content = "data")]
+#[serde(remote = "Self", tag = "type", content = "data")]
 #[allow(clippy::large_enum_variant)]
 pub enum TakerSwapEvent {
     Started(TakerSwapData),
@@ -978,7 +1029,7 @@ pub enum TakerSwapEvent {
     MakerPaymentValidateFailed(SwapError),
     MakerPaymentWaitConfirmFailed(SwapError),
     TakerPaymentSent(TransactionIdentifier),
-    WatcherMessageSent,
+    WatcherMessageSent(Option<WatcherMessageData>),
     TakerPaymentTransactionFailed(SwapError),
     TakerPaymentDataSendFailed(SwapError),
     TakerPaymentWaitConfirmFailed(SwapError),
@@ -991,11 +1042,23 @@ pub enum TakerSwapEvent {
     MakerPaymentSpendFailed(SwapError),
     TakerPaymentWaitRefundStarted { wait_until: u64 },
     TakerPaymentRefundStarted,
-    TakerPaymentRefunded(TransactionIdentifier),
+    TakerPaymentRefunded(Option<TransactionIdentifier>),
     TakerPaymentRefundFinished,
     TakerPaymentRefundedByWatcher(TransactionIdentifier),
     TakerPaymentRefundFailed(SwapError),
     Finished,
+}
+
+impl serde::Serialize for TakerSwapEvent {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if let TakerSwapEvent::WatcherMessageSent(None) = self {
+            use serde::ser::SerializeStruct;
+            let mut event = serializer.serialize_struct("TakerSwapEvent", 1)?;
+            event.serialize_field("type", "WatcherMessageSent")?;
+            return event.end();
+        }
+        TakerSwapEvent::serialize(self, serializer)
+    }
 }
 
 impl TakerSwapEvent {
@@ -1040,7 +1103,7 @@ impl TakerSwapEvent {
             | TakerSwapEvent::MakerPaymentWaitConfirmStarted
             | TakerSwapEvent::MakerPaymentValidatedAndConfirmed
             | TakerSwapEvent::TakerPaymentSent(_)
-            | TakerSwapEvent::WatcherMessageSent
+            | TakerSwapEvent::WatcherMessageSent(_)
             | TakerSwapEvent::TakerPaymentSpent(_)
             | TakerSwapEvent::MakerPaymentSpent(_)
             | TakerSwapEvent::MakerPaymentSpendConfirmed
@@ -1086,7 +1149,7 @@ impl TakerSwapEvent {
             | TakerSwapEvent::MakerPaymentWaitConfirmStarted
             | TakerSwapEvent::MakerPaymentValidatedAndConfirmed
             | TakerSwapEvent::TakerPaymentSent(_)
-            | TakerSwapEvent::WatcherMessageSent
+            | TakerSwapEvent::WatcherMessageSent(_)
             | TakerSwapEvent::TakerPaymentSpent(_)
             | TakerSwapEvent::MakerPaymentSpent(_)
             | TakerSwapEvent::MakerPaymentSpendConfirmed
@@ -1126,7 +1189,7 @@ impl TakerSwapEvent {
             | TakerSwapEvent::MakerPaymentWaitConfirmStarted
             | TakerSwapEvent::MakerPaymentValidatedAndConfirmed
             | TakerSwapEvent::TakerPaymentSent(_)
-            | TakerSwapEvent::WatcherMessageSent
+            | TakerSwapEvent::WatcherMessageSent(_)
             | TakerSwapEvent::TakerPaymentSpent(_)
             | TakerSwapEvent::MakerPaymentSpent(_)
             | TakerSwapEvent::MakerPaymentSpendConfirmed
@@ -1208,7 +1271,6 @@ enum TakerSwapEventDeser {
     MakerPaymentValidateFailed(SwapError),
     MakerPaymentWaitConfirmFailed(SwapError),
     TakerPaymentSent(TransactionIdentifier),
-    WatcherMessageSent,
     TakerPaymentTransactionFailed(SwapError),
     TakerPaymentDataSendFailed(SwapError),
     TakerPaymentWaitConfirmFailed(SwapError),
@@ -1221,7 +1283,7 @@ enum TakerSwapEventDeser {
     MakerPaymentSpendFailed(SwapError),
     TakerPaymentWaitRefundStarted { wait_until: u64 },
     TakerPaymentRefundStarted,
-    TakerPaymentRefunded(TransactionIdentifier),
+    TakerPaymentRefunded(Option<TransactionIdentifier>),
     TakerPaymentRefundFinished,
     TakerPaymentRefundedByWatcher(TransactionIdentifier),
     TakerPaymentRefundFailed(SwapError),
@@ -1248,7 +1310,6 @@ impl From<TakerSwapEventDeser> for TakerSwapEvent {
                 TakerSwapEvent::MakerPaymentWaitConfirmFailed(err)
             },
             TakerSwapEventDeser::TakerPaymentSent(tx) => TakerSwapEvent::TakerPaymentSent(tx),
-            TakerSwapEventDeser::WatcherMessageSent => TakerSwapEvent::WatcherMessageSent,
             TakerSwapEventDeser::TakerPaymentTransactionFailed(err) => {
                 TakerSwapEvent::TakerPaymentTransactionFailed(err)
             },
@@ -1287,8 +1348,15 @@ impl<'de> Deserialize<'de> for TakerSwapEvent {
     {
         let value = Json::deserialize(deserializer)?;
         match value.get("type").and_then(Json::as_str) {
-            // Historical files have been observed with and without payloads on these milestone events.
-            Some("WatcherMessageSent") => return Ok(TakerSwapEvent::WatcherMessageSent),
+            // CRD ch.51 §51.10A item 3.2: the two-element payload is kept as read. Without `data`, or with a payload
+            // of any other shape, the event still reads, without payload.
+            Some("WatcherMessageSent") => {
+                let payload = value
+                    .get("data")
+                    .and_then(|data| json::from_value::<WatcherMessageData>(data.clone()).ok());
+                return Ok(TakerSwapEvent::WatcherMessageSent(payload));
+            },
+            // Historical files have been observed with and without payloads on this milestone event.
             Some("MakerPaymentSpendConfirmed") => return Ok(TakerSwapEvent::MakerPaymentSpendConfirmed),
             Some("TakerPaymentInstructionsReceived") if value.get("data").is_none() => {
                 return Ok(TakerSwapEvent::TakerPaymentInstructionsReceived(None));
@@ -1362,7 +1430,7 @@ impl TakerSwapEvent {
                 "Maker payment wait for confirmation failed...".to_owned()
             },
             TakerSwapEvent::TakerPaymentSent(_) => "Taker payment sent...".to_owned(),
-            TakerSwapEvent::WatcherMessageSent => "Watcher message sent...".to_owned(),
+            TakerSwapEvent::WatcherMessageSent(_) => "Watcher message sent...".to_owned(),
             TakerSwapEvent::TakerPaymentTransactionFailed(_) => "Taker payment transaction failed...".to_owned(),
             TakerSwapEvent::TakerPaymentDataSendFailed(_) => "Taker payment data send failed...".to_owned(),
             TakerSwapEvent::TakerPaymentWaitConfirmFailed(_) => {
@@ -1409,7 +1477,7 @@ impl TakerSwapEvent {
                 | TakerSwapEvent::MakerPaymentWaitConfirmStarted
                 | TakerSwapEvent::MakerPaymentValidatedAndConfirmed
                 | TakerSwapEvent::TakerPaymentSent(_)
-                | TakerSwapEvent::WatcherMessageSent
+                | TakerSwapEvent::WatcherMessageSent(_)
                 | TakerSwapEvent::TakerPaymentSpent(_)
                 | TakerSwapEvent::MakerPaymentSpent(_)
                 | TakerSwapEvent::MakerPaymentSpendConfirmed
@@ -1562,7 +1630,7 @@ impl TakerSwap {
             TakerSwapEvent::MakerPaymentValidateFailed(err) => self.errors.lock().push(err),
             TakerSwapEvent::MakerPaymentWaitConfirmFailed(err) => self.errors.lock().push(err),
             TakerSwapEvent::TakerPaymentSent(tx) => self.w().taker_payment = Some(tx),
-            TakerSwapEvent::WatcherMessageSent => (),
+            TakerSwapEvent::WatcherMessageSent(_) => (),
             TakerSwapEvent::TakerPaymentTransactionFailed(err) => self.errors.lock().push(err),
             TakerSwapEvent::TakerPaymentDataSendFailed(err) => self.errors.lock().push(err),
             TakerSwapEvent::TakerPaymentWaitConfirmFailed(err) => self.errors.lock().push(err),
@@ -1580,7 +1648,11 @@ impl TakerSwap {
             TakerSwapEvent::MakerPaymentSpendFailed(err) => self.errors.lock().push(err),
             TakerSwapEvent::TakerPaymentWaitRefundStarted { .. } => (),
             TakerSwapEvent::TakerPaymentRefundStarted => (),
-            TakerSwapEvent::TakerPaymentRefunded(tx) => self.w().taker_payment_refund = Some(tx),
+            // CRD ch.51 §51.10A item 3.1: a null payload is a refund without a transaction of the node's own, which the
+            // swap holds as the empty identifier of R14.
+            TakerSwapEvent::TakerPaymentRefunded(tx) => {
+                self.w().taker_payment_refund = Some(tx.unwrap_or_else(TransactionIdentifier::empty))
+            },
             TakerSwapEvent::TakerPaymentRefundFinished => (),
             TakerSwapEvent::TakerPaymentRefundedByWatcher(tx) => self.w().taker_payment_refund = Some(tx),
             TakerSwapEvent::TakerPaymentRefundFailed(err) => {
@@ -3443,7 +3515,7 @@ impl TakerSwap {
         };
 
         Ok((Some(TakerSwapCommand::Finish), vec![
-            TakerSwapEvent::TakerPaymentRefunded(tx_ident),
+            TakerSwapEvent::TakerPaymentRefunded(Some(tx_ident)),
         ]))
     }
 
@@ -3600,10 +3672,10 @@ impl TakerSwap {
                 let tx_hash = tx.tx_hash();
                 log!({"Swap {}: the taker payment is already refunded in {:02x}", self.uuid, tx_hash});
                 return RefundChainLook::Outcome(Some(TakerSwapCommand::Finish), vec![
-                    TakerSwapEvent::TakerPaymentRefunded(TransactionIdentifier {
+                    TakerSwapEvent::TakerPaymentRefunded(Some(TransactionIdentifier {
                         tx_hex: tx.tx_hex().into(),
                         tx_hash,
-                    }),
+                    })),
                 ]);
             },
             // CRD ch.51, status note of 2026-12-19 after R118, item 3: the contract shows the taker payment refunded
@@ -3612,7 +3684,7 @@ impl TakerSwap {
             Ok(Ok(Some(FoundSwapTxSpend::RefundedWithoutTx))) => {
                 log!({"Swap {}: the swap contract shows the taker payment refunded; no node returned the refund's transaction", id_for_log(&self.uuid)});
                 return RefundChainLook::Outcome(Some(TakerSwapCommand::Finish), vec![
-                    TakerSwapEvent::TakerPaymentRefunded(TransactionIdentifier::empty()),
+                    TakerSwapEvent::TakerPaymentRefunded(Some(TransactionIdentifier::empty())),
                 ]);
             },
             Ok(Err(e)) => {
@@ -8705,7 +8777,7 @@ mod taker_swap_tests {
         let event: TakerSavedEvent =
             json::from_str(r#"{"timestamp":1,"event":{"type":"WatcherMessageSent","data":{"ignored":true}}}"#).unwrap();
 
-        assert_eq!(event.event, TakerSwapEvent::WatcherMessageSent);
+        assert_eq!(event.event, TakerSwapEvent::WatcherMessageSent(None));
         assert!(event.event.is_success());
         assert!(matches!(
             event.get_command(),
@@ -10024,7 +10096,9 @@ mod taker_swap_tests {
 
         assert!(matches!(next, Some(TakerSwapCommand::Finish)), "{next:?}");
         match events.as_slice() {
-            [TakerSwapEvent::TakerPaymentRefunded(refund)] => assert_eq!(*refund, TransactionIdentifier::empty()),
+            [TakerSwapEvent::TakerPaymentRefunded(refund)] => {
+                assert_eq!(*refund, Some(TransactionIdentifier::empty()))
+            },
             other => panic!("expected the refund event with the empty identifier, got {other:?}"),
         }
         assert_eq!(SEARCHES.load(Ordering::SeqCst), 1);
@@ -10065,7 +10139,7 @@ mod taker_swap_tests {
         assert!(matches!(finished.event, TakerSwapEvent::Finished));
         saved.events.push(TakerSavedEvent {
             timestamp: finished.timestamp,
-            event: TakerSwapEvent::TakerPaymentRefunded(TransactionIdentifier::empty()),
+            event: TakerSwapEvent::TakerPaymentRefunded(Some(TransactionIdentifier::empty())),
         });
         saved.events.push(finished);
         let saved = crate::mm2::lp_swap::recorded_by_taker(saved, &ctx);
@@ -10112,6 +10186,100 @@ mod taker_swap_tests {
             0,
             "no confirmation wait takes the empty identifier"
         );
+    }
+
+    /// T89 (CRD ch.51 §51.10A items 3.1 to 3.3): a saved taker swap of a reference node whose refund event has
+    /// `"data": null`, with the payload of `WatcherMessageSent` and both fiat price members. `my_swap_status` shows
+    /// them; the swap read again holds the payment as refunded, with the empty identifier of R14;
+    /// `recover_funds_of_swap` answers as for a refunded swap and looks up, builds and sends nothing.
+    #[test]
+    fn t51_89_a_saved_taker_swap_with_a_null_refund_is_refunded_and_not_recovered() {
+        use crate::mm2::lp_swap::my_swaps_dir;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEARCHES: AtomicUsize = AtomicUsize::new(0);
+        static SENDS: AtomicUsize = AtomicUsize::new(0);
+        static WAITS: AtomicUsize = AtomicUsize::new(0);
+        let dbdir = std::env::temp_dir().join(format!("kdf-t51-89-taker-{}", Uuid::new_v4()));
+        let ctx = MmCtxBuilder::default()
+            .with_conf(json!({ "netid": 8762, "dbdir": dbdir.to_string_lossy() }))
+            .with_secp256k1_key_pair(key_pair_from_seed(SEED).unwrap())
+            .into_mm_arc();
+        std::fs::create_dir_all(my_swaps_dir(&ctx)).unwrap();
+        let mut saved: TakerSavedSwap = json::from_str(SAVED_WITH_TAKER_COIN_HTLC_PUB).unwrap();
+        let finished = saved.events.pop().unwrap();
+        assert!(matches!(finished.event, TakerSwapEvent::Finished));
+        let saved = crate::mm2::lp_swap::recorded_by_taker(saved, &ctx);
+        let uuid = saved.uuid;
+        let mut record = json::to_value(SavedSwap::Taker(saved)).unwrap();
+        let events = record["events"].as_array_mut().unwrap();
+        let watcher = json!({ "type": "WatcherMessageSent", "data": [[1, 2, 3], null] });
+        events.push(json!({ "timestamp": finished.timestamp, "event": watcher }));
+        let refunded = json!({ "type": "TakerPaymentRefunded", "data": null });
+        events.push(json!({ "timestamp": finished.timestamp, "event": refunded }));
+        events.push(json!({ "timestamp": finished.timestamp, "event": { "type": "Finished" } }));
+        record["maker_coin_usd_price"] = json!("0.5");
+        record["taker_coin_usd_price"] = json!(null);
+        let path = crate::mm2::lp_swap::my_swap_file_path(&ctx, &uuid);
+        std::fs::write(path, json::to_vec(&record).unwrap()).unwrap();
+
+        let answer = block_on(crate::mm2::lp_swap::my_swap_status(
+            ctx.clone(),
+            json!({ "params": { "uuid": uuid } }),
+        ))
+        .unwrap();
+        let body: Json = json::from_slice(answer.body()).unwrap();
+        let event_of = |name: &str| {
+            body["result"]["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["event"]["type"] == name)
+                .map(|e| e["event"].clone())
+                .expect("the answer holds the event")
+        };
+        assert!(
+            event_of("TakerPaymentRefunded").get("data") == Some(&Json::Null),
+            "the answer shows the null payload"
+        );
+        assert!(
+            event_of("WatcherMessageSent")["data"] == json!([[1, 2, 3], null]),
+            "the answer shows the watcher payload"
+        );
+        assert!(
+            body["result"]["maker_coin_usd_price"] == json!("0.5")
+                && body["result"].get("taker_coin_usd_price") == Some(&Json::Null),
+            "the answer shows the price members"
+        );
+
+        TestCoin::ticker.mock_safe(|_| MockResult::Return("ticker"));
+        TestCoin::swap_contract_address.mock_safe(|_| MockResult::Return(None));
+        TestCoin::search_for_swap_tx_spend_my.mock_safe(|_, _, _, _, _, _, _, _| {
+            SEARCHES.fetch_add(1, Ordering::SeqCst);
+            MockResult::Return(Box::pin(futures::future::ready(Ok(None))))
+        });
+        mock_refund_rejected_then_accepted(0, NON_FINAL_TEXT, &SENDS);
+        mock_confirmation_waits_counting(&WAITS);
+        let (swap, _) = block_on(TakerSwap::load_from_db_by_uuid(
+            ctx.clone(),
+            MmCoinEnum::Test(TestCoin::default()),
+            MmCoinEnum::Test(TestCoin::default()),
+            &uuid,
+        ))
+        .unwrap();
+        assert!(
+            swap.r().taker_payment_refund == Some(TransactionIdentifier::empty()),
+            "the null refund marks the payment refunded"
+        );
+
+        let err = block_on(swap.recover_funds()).expect_err("a refunded swap is not recovered");
+        assert!(
+            err.contains("Taker payment is refunded"),
+            "the answer of a refunded swap"
+        );
+        assert_eq!(SEARCHES.load(Ordering::SeqCst), 0, "nothing is looked up");
+        assert_eq!(SENDS.load(Ordering::SeqCst), 0, "nothing is built or sent");
+        assert_eq!(WAITS.load(Ordering::SeqCst), 0, "no confirmation wait is asked");
+        let _ = std::fs::remove_dir_all(&dbdir);
     }
 
     /// The other servers of an Electrum-backed taker coin (CRD ch.51 R31a, status note of 2026-11-21): the first
@@ -11473,7 +11641,7 @@ mod taker_swap_tests {
                 "the refund step is not followed by the finish"
             );
             let (sent, stored) = match events.as_slice() {
-                [TakerSwapEvent::TakerPaymentRefunded(refund)] => (Some(refund.tx_hash.0.clone()), None),
+                [TakerSwapEvent::TakerPaymentRefunded(Some(refund))] => (Some(refund.tx_hash.0.clone()), None),
                 [TakerSwapEvent::TakerPaymentRefundFailed(err)] => (None, Some(err.error.clone())),
                 _ => panic!("the refund step ended with other events than its success or its failure"),
             };
@@ -11552,7 +11720,7 @@ mod taker_swap_tests {
             };
             let (next, events) = block_on(swap.refund_taker_payment_following(pacing, QUICK)).unwrap();
             let end = match events.as_slice() {
-                [TakerSwapEvent::TakerPaymentRefunded(refund)] => End::Sent(refund.tx_hash.0.clone()),
+                [TakerSwapEvent::TakerPaymentRefunded(Some(refund))] => End::Sent(refund.tx_hash.0.clone()),
                 [TakerSwapEvent::TakerPaymentRefundFailed(error)] => End::Failed(
                     error.error.clone(),
                     error.failed_tx.as_ref().map(|tx| tx.tx_hash.0.clone()),
@@ -12644,7 +12812,7 @@ mod taker_swap_tests {
 
             let saved = TakerSavedEvent {
                 timestamp: 0,
-                event: TakerSwapEvent::TakerPaymentRefunded(ident(&tx(1))),
+                event: TakerSwapEvent::TakerPaymentRefunded(Some(ident(&tx(1)))),
             };
             assert!(matches!(saved.get_command(), Some(TakerSwapCommand::Finish)));
             let saved = TakerSavedEvent {
