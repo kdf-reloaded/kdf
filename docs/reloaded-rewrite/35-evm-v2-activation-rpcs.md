@@ -2266,7 +2266,9 @@ body, is added.
    error names the node by its list position and host-only form (R35.1.14),
    and repeats no header name or value. The legacy `enable` method takes its
    nodes as plain URL strings, so its nodes have no own headers; `node_headers`
-   (item 4) applies to them as to any other EVM node.
+   (item 4) applies to them as to any other EVM node. The own headers of a
+   node whose URL is `http` are sent too, unencrypted; operator documentation
+   advises `https` for a node with headers.
 2. *Where the headers go.* The headers of an entry go with every HTTP request
    to that node, whatever reads it: the requests through the coin's failover
    transport, the direct requests of the node checks, and any other request

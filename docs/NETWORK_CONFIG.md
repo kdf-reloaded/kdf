@@ -545,7 +545,8 @@ Some node providers want an API key. There are three ways to send one:
 - **In a node's own `headers`.** An entry of the `nodes` list may carry an object of request headers that go to that
   node only, for example
   `{"url": "https://rpc.example.org/ethereum", "headers": {"X-API-Key": "YOUR_KEY"}}`. The legacy `enable` method
-  takes plain URL strings, so there use the URL or `node_headers`.
+  takes plain URL strings, so there use the URL or `node_headers`. The headers of an `http` node travel unencrypted, so
+  use `https` for a node with a key.
 - **For every node of one host, with `node_headers`.** The optional top-level `MM2.json` key `node_headers` maps a host
   name to request headers:
 
