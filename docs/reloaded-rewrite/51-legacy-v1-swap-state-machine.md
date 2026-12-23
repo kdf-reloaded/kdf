@@ -6511,6 +6511,39 @@ without the read of R141, R145 excepted.
 > of 2026-12-20. No message between the two nodes changes and no event type
 > is added. The reference was not checked for this note. Test row T87.
 
+> **Status note (2026-12-23, Reloaded-original, clean side; maintainer's
+> decision of 2026-12-23).** *The cap of an EVM raise does not end the
+> raising.* Item 4 of the third status note of 2026-12-20 above holds with
+> the following change to its last sentence; the cap itself is unchanged.
+>
+> 1. *At the cap.* When the fee of item 3 there would make a replacement
+>    cost more than the cap, one replacement with the fee at exactly the
+>    cap is signed at the same nonce: the gas price, or the fee cap of a
+>    type-2 transaction, is the cap divided by the gas limit, rounded down,
+>    and a type-2 tip is not above that fee cap. It is sent only when each
+>    of its fee fields is still at least 10 % above the same field of the
+>    pending variant, or of the refused fee after a refusal for the fee;
+>    it need not reach the current fee. Otherwise nothing is sent. No
+>    replacement costs more than the cap.
+> 2. *Raising goes on.* Reaching the cap no longer ends the raises of the
+>    run: each later raise reads and computes everything anew, and after a
+>    raise that sends nothing at the cap the next one starts again from
+>    the pending variant, without the earlier refused fee. The looks go on
+>    as before, and the warning of the cap is written once per run. A
+>    replacement at the cap that the nodes refused for its fee is sent
+>    again on every second raise: the raise after the refusal finds no fee
+>    a step above the refused one and sends nothing. Once a replacement at
+>    the cap is held, later raises send nothing new.
+> 3. *The log.* The info line of a replacement at the cap ends with "at
+>    the cap of the coin".
+>
+> A new claim at another nonce (item 3 there) is sent through the ordinary
+> send, as before, and this cap does not apply to it, as on UTXO-based
+> coins. TRON coins, and a token whose `claim_fee_raise_cap` is 0, still
+> raise nothing. No message between the two nodes changes and no event type
+> is added. The reference was not checked for this note. Test row T86,
+> addition of 2026-12-23.
+
 ## 51.7 Bound Message Contract
 
 **R41.** *Six message kinds, one envelope.* The legacy swap message
@@ -9197,6 +9230,17 @@ node and clock, for both roles where the stage has the step:
    adopted; the taker's failure limit counts failures only;
 8. a TRON coin and the coins that do not raise behave as before.
 
+*Addition of 2026-12-23 to item 5 (the status note of that date at the end
+of §51.6M).* Above the cap one replacement whose fee is at exactly the cap,
+rounded down, on a legacy and on a type-2 claim, with the tip not above
+the fee cap, sent only when each field is a step above the base; a token
+with its setting and a token on the default cap alike; nothing sent when
+the cap is not a step above; no replacement above the cap, also after a
+refusal for the fee; raising goes on after the cap, a refused replacement
+at the cap going out again on every second raise; one warning per run; a
+token whose setting is 0 never raising; the info line of a replacement at
+the cap saying so.
+
 **T87.** *The fee of a pending claim is raised on UTXO-based coins that are
 marked for it (the status note of 2026-12-21 at the end of §51.6M).* With a
 scripted coin, backend and clock, for both roles where the stage has the
@@ -10363,6 +10407,12 @@ reference rows alike.
   records the maintainer's decisions of 2026-12-22 and rests on this
   repository's code. It takes no reference input and no forbidden-class input
   and changes no sentence of the chapter. Implemented in PR #702.
+- *Clean-side addition of 2026-12-23 (the cap of an EVM raise):* the
+  status note of that date at the end of §51.6M and the addition of that
+  date to test row T86. Reloaded-original; they record the maintainer's
+  decision of 2026-12-23 and rest on this repository's code. They take no
+  reference input and no forbidden-class input and change no sentence of
+  the chapter. Implemented in PR #706.
 - *KDF Spec Reader addition of 2026-12-22 (passed the KDF Dirty Gate on
   2026-12-22, measure 0.03; no leak findings):* §51.10A and the test row T89, on
   the maintainer's decision of 2026-12-22 that this project must load and

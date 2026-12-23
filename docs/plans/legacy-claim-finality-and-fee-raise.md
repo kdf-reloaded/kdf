@@ -1,6 +1,6 @@
 # Plan: a legacy swap's claim is final, survives a reorganization and is mined in time
 
-**Status:** in progress (all four parts built: PRs #665, #676, #683 and #688) — **Last reviewed:** 2026-12-21
+**Status:** in progress (all four parts built: PRs #665, #676, #683 and #688) — **Last reviewed:** 2026-12-23
 
 **CRD:** ch.51, new Reloaded-original status notes at the end of §51.6M, one per part, with their test rows. They
 change R75 item 1, R82 item 1, R130 (item 1, the trigger of a resend, and item 5, no event), R133, R135 item 3 and
@@ -106,6 +106,8 @@ below: part 1 first, because parts 2 and 3 read "confirmed" as part 1 defines it
 
    *Built in PR #683.* A token's cap is four times the fee of the claim's first variant (maintainer's decision of
    2026-12-21); the coin setting `claim_fee_raise_cap` replaces it, and 0 means no raise.
+   At the cap one replacement at exactly the cap is sent where that is still a step above the pending fee, and
+   raising goes on, as in part 4 (maintainer's decision of 2026-12-23; built in PR #706).
 4. **The fee of a pending claim is raised, UTXO (both roles).** The same rules on UTXO-based coins whose nodes
    accept a replacement:
    - A claim on such a coin is built with an input sequence that signals replaceability (BIP 125). The claim

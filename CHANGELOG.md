@@ -333,13 +333,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   after the send, then every 10 minutes, and every 3 minutes in the second half of the time before the
   counterparty can refund. Each raise is at least 10 % and at least the current fee, and follows a look at the
   payment, so a claim already mined is adopted instead. On the platform coin the fee of a claim never exceeds 10 %
-  of the claimed value; on an ERC20 token it never exceeds four times the fee of the claim's first variant.
+  of the claimed value; on an ERC20 token it never exceeds four times the fee of the claim's first variant. When a
+  raise would cost more, one replacement at exactly the cap is sent if that is still a step of 10 %, and the raises
+  go on on their schedule; the log line of such a replacement says it is at the cap.
   - A new optional coin setting `claim_fee_raise_cap` replaces a token's cap, in units of the platform coin; 0 means
     no raise, and a malformed value refuses the token's activation.
   - Each variant is listed by `my_swap_recovery_status`; the swap's events are unchanged. TRON and the other coin
     families keep their behavior.
 
-  Detail: PR #683; CRD ch.51, third status note of 2026-12-20 at the end of §51.6M.
+  Detail: PR #683 and PR #706 (the cap); CRD ch.51, third status note of 2026-12-20 and status note of 2026-12-23 at
+  the end of §51.6M.
 - **A legacy swap raises the fee of its pending claim on UTXO coins that are marked for it.** A new optional coin
   setting `claim_replaceable` (off by default; no coin is enabled) makes every claim of a legacy swap on a UTXO coin
   signal replaceability (BIP 125) with the lock time 0. While such a claim waits to be mined, the node replaces it
@@ -1336,6 +1339,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   fee of a pending claim is raised on EVM coins, in PR #683.
 - [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — part 4 built: the
   fee of a pending claim is raised on UTXO coins with the setting `claim_replaceable`, in PR #688.
+- [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — part 3: at the cap
+  one EVM replacement at exactly the cap, and the raises go on, in PR #706.
 - [`swap-minimum-for-claim-fee`](docs/plans/swap-minimum-for-claim-fee.md) — new, planning: the smallest swap on a UTXO
   coin whose fee is read from the network is 40 times its current claim fee, by a new setting, and orders that stay
   open follow it.
