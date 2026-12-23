@@ -146,7 +146,8 @@ In `swap_watcher.rs`, `lp_network.rs` and the activation code:
 - `watcher_conf` (item 8): four members with their defaults; a member of the wrong type replaces the whole object
   with the defaults; unknown members are ignored; read when a job starts.
 - Admission (item 16), in this order, before the job's entry is taken: the fee field is 32 bytes; the lock
-  duration is 7,800, 31,200 or 78,000 s in a release build (any value in a test build); the swap is not one of the
+  duration is 7,800, 31,200 or 78,000 s in a release build (any value in a test build); the swap start is not more
+  than 10 minutes in the future (ch.09 §9.10B, status note of 2026-12-23); the swap is not one of the
   node's own swaps; both coins are enabled and opt in; a coin read through its own daemon keeps a transaction index
   (ch.09 §9.10B, status note of 2026-12-22; detected by a coin method of PR 1); the limits of D6; no running job for the same fee identifier,
   publishing key and taker-payment identifier. The reference keys its entry by the fee identifier alone. With the
@@ -181,7 +182,8 @@ In `swap_watcher.rs`, `lp_network.rs` and the activation code:
   error.
 - The watcher's claim and refund are published on the transaction-helper topic of their coin, signed with the node
   key (item 19, R24).
-- D7's resend.
+- D7's resend, and the same resend whenever a later round finds the output determined not spent (ch.09 §9.10B,
+  status note of 2026-12-23).
 
 Tests: each admission refusal; the configuration rules; each outcome on a scripted coin and clock; the wait for the
 taker's own claim on both sides of the taker lock time, with a spend of the maker payment, without one, and with
@@ -279,7 +281,10 @@ refused; the deletion after 7 days; the database migration on an existing databa
 - The job follows the taker payment after its refund and claims the maker payment if the maker's claim wins.
 - A job ends when settled or at the taker lock time plus 30 days, whichever comes first (the reference ends at
   the refund or at one failed broadcast).
-- Resending a refused claim or refund (D7).
+- Resending a refused claim or refund (D7), and resending an accepted one whenever its output is later found not
+  spent (ch.09 §9.10B, status note of 2026-12-23).
+- A payload whose swap start lies more than 10 minutes in the future is refused at admission (ch.09 §9.10B,
+  status note of 2026-12-23).
 - A failed fetch of the taker payment is tried again until start + 4/5 of the lock duration (item 1.1 stops).
 - A failed fetch of the maker payment in the wait for the taker's own claim is tried again (D3; item 2.4 stops).
 - The taker's record of a watcher's action (D9): also while the swap runs, no time bound at start-up, and a warning
