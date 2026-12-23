@@ -12,7 +12,8 @@
 ///
 /// The watcher carries **precomputed** spend/refund transactions so it never
 /// needs the taker's private key.
-use crate::mm2::lp_swap::evidence_wait::{clock_secs, doubling_pause_secs, watcher_secret_limit_text, Read, WaitLog};
+use crate::mm2::lp_swap::evidence_wait::{clock_secs, doubling_pause_secs, watcher_secret_limit_text, Read, WaitLog,
+                                         SECRET_REREAD_CAP_SECS};
 use crate::mm2::lp_swap::taker_swap::{spend_secret, REOPEN_LOOKBACK_SECS};
 use crate::mm2::lp_swap::SwapsContext;
 use coins::swap_evidence::is_undetermined;
@@ -55,9 +56,6 @@ const SEARCH_INTERVAL_DEFAULT_SECS: f64 = 300.0;
 /// Factor applied to lock_duration to compute refund deadline.
 /// refund_start = swap_started_at + (lock_duration * REFUND_START_FACTOR)
 const REFUND_START_FACTOR: f64 = 1.5;
-
-/// The longest pause between two reads of the secret of a found spend while the read stays undetermined (seconds).
-const SECRET_REREAD_CAP_SECS: f64 = 3600.0;
 
 /// Duration (seconds) that a taker swap watcher lock stays active.
 const TAKER_SWAP_WATCHER_ENTRY_TIMEOUT_SECS: u64 = 21600; // 6 hours

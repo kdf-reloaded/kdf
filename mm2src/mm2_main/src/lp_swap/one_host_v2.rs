@@ -9,6 +9,8 @@
 //!   the reads of its last attempt waited for too few answers ([`one_more_attempt_at_bound`]). A refund sent in it
 //!   ends the run with its existing abort reason, whose text names the refund ([`refund_sent_on_one_host`]); a send
 //!   in it that failed with a kept transaction writes the entry of a legacy run ([`refund_send_failed_on_one_host`]).
+//!   A refund gate that one host answers with "not yet" in that attempt is a wait with growing pauses, until 30 days
+//!   after the lock time of the refunded payment ([`waited_on_single_not_yet`]).
 //! - The follow-up looks at such refunds of finished swaps of version two too, and at their claims until an agreed
 //!   read shows them confirmed ([`V2FollowFacts`]).
 //! - `recovered_later` is given for a finished swap of version two that failed; a claim counts only once confirmed
@@ -18,11 +20,13 @@ use super::maker_swap_v2::{MakerSwapDbRepr, MakerSwapEvent};
 use super::one_host_followup::{one_host_refund_text, OneHostTry};
 use super::recovery_record::{load_attempts, log_error, record_run_refund_failure, recovered_later_of,
                              run_refund_on_one_host, write_run_refund_on_one_host, RecoveredLater, RecoveryEntry};
-use super::swap_v2_common::{AbortReason, FundingRefundBranch, MakerSwapStorage, TakerSwapStorage};
+use super::swap_v2_common::{AbortReason, CappedRead, FundingRefundBranch, MakerSwapStorage, TakerSwapStorage,
+                            REFUND_RETRY_SECS};
 use super::taker_swap_v2::{TakerSwapDbRepr, TakerSwapEvent};
 use super::{RecoveredSwapAction, RecoveryStages, MAKER_SWAP_V2_TYPE, TAKER_SWAP_V2_TYPE};
 use coins::one_host_refund::{within, OneHostScope};
 use coins::{Transaction, TransactionEnum, TransactionErr};
+use common::executor::Timer;
 use common::log::id_for_log;
 use mm2_core::mm_ctx::MmArc;
 use mm2_state_machine::storable_state_machine::StateMachineStorage;
@@ -52,6 +56,41 @@ pub(super) async fn on_funding_branch<F: Future>(branch: &FundingRefundBranch, a
 /// end the step as before.
 pub(super) fn one_more_attempt_at_bound(one_host: &mut OneHostTry, plain_unanswered: bool) -> bool {
     plain_unanswered && one_host.start_at_cap()
+}
+
+/// Asked by a refund step of a swap's run after an attempt whose read `read` gave no answer the step may act on,
+/// before the step counts it toward its bound; `lock_time` is the lock time of the payment the step refunds. `true`,
+/// after a pause, when `read` is the refund gate and its single host's "not yet" is a wait of the one more attempt
+/// ([`OneHostTry::waits_on_single_not_yet`], which logs it naming the swap `uuid` and `ticker`): the step then makes
+/// its next attempt in the same relaxing scope. The first pause is [`REFUND_RETRY_SECS`], as for the step's other
+/// waits, and the later ones grow. A pause is slept in steps of [`REFUND_RETRY_SECS`]; once the node of `ctx` is
+/// stopping, it ends after its current step, so the step reads no less often than its other waits do. `false`: the
+/// step goes on as before, also once the wait has reached its end.
+pub(super) async fn waited_on_single_not_yet(
+    ctx: &MmArc,
+    one_host: &mut OneHostTry,
+    read: CappedRead,
+    uuid: &Uuid,
+    ticker: &str,
+    lock_time: u64,
+) -> bool {
+    if !read.is_gate() {
+        return false;
+    }
+    let step = REFUND_RETRY_SECS as f64;
+    let Some(mut left) = one_host.waits_on_single_not_yet(uuid, ticker, lock_time, common::now_ms() / 1000, step)
+    else {
+        return false;
+    };
+    while left > 0. {
+        let slice = left.min(step);
+        Timer::sleep(slice).await;
+        left -= slice;
+        if ctx.is_stopping() {
+            break;
+        }
+    }
+    true
 }
 
 /// Asked by a refund step of a swap's run after the refund `refund` on `ticker` was sent and a server accepted it.

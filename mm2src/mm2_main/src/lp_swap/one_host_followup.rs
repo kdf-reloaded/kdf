@@ -2,7 +2,8 @@
 //!
 //! - [`OneHostTry`] is the scope of the reads of a swap's refund step. At the cap of the step, when its reads waited
 //!   only because too few hosts answered, it allows one more attempt in which a read toward the send may take a single
-//!   host's answer.
+//!   host's answer. Inside that attempt, a refund gate that one host answers with "not yet" is a wait with growing
+//!   pauses, which ends 30 days after the lock time of the refunded payment.
 //! - The follow-up is one task of the node. Every round it looks at the refunds of legacy swaps that were sent on one
 //!   host's answer and are not confirmed yet ([`unconfirmed_one_host_refunds`]):
 //!   - a refund that agreed reads show confirmed gets `confirmed_at`;
@@ -25,11 +26,12 @@
 //!   recovery and not the swap lock, and writes only the recovery record. An entry whose own payment has a lock time
 //!   more than the window ago is not looked at.
 
+use super::evidence_wait::{doubling_pause_secs, SECRET_REREAD_CAP_SECS};
 use super::one_host_v2::{load_v2_follow_facts, v2_swap_type};
 use super::recovery_record::{load_attempts, log_info, log_warn, record_confirmed_claim, record_confirmed_refund,
                              unconfirmed_claims, unconfirmed_one_host_refunds, warn_one_host, RecordedTx};
 use super::swap_v2_common::RecoveryInFlight;
-use super::taker_swap::spend_is_final;
+use super::taker_swap::{spend_is_final, REOPEN_LOOKBACK_SECS};
 use super::{lock_ignoring_poison, MakerSwap, MakerSwapEvent, SavedSwap, SavedSwapIo, SwapsContext, TakerSwap,
             TakerSwapEvent, TransactionIdentifier, WAIT_CONFIRM_INTERVAL};
 use coins::broadcast_watch::RecordedRebroadcast;
@@ -54,6 +56,26 @@ pub(super) struct OneHostTry {
     tried: bool,
     /// Whether the warning of a single answer is logged.
     warned: bool,
+    /// The number of pauses so far of the one more attempt's wait on one host's "not yet" of the refund gate: 1 with
+    /// the first wait of the attempt, 0 before it.
+    not_yet_round: u32,
+    /// Whether that wait reached its end ([`single_not_yet_wait_ends`]).
+    not_yet_ended: bool,
+}
+
+/// Whether the wait of the one more attempt on one host's "not yet" of the refund gate
+/// ([`OneHostTry::waits_on_single_not_yet`]) ends at `now`: at and after [`REOPEN_LOOKBACK_SECS`] (30 days) after
+/// `lock_time`, the lock time of the payment the step refunds (both in seconds since the epoch). It is measured from
+/// the lock time and not from the start of the wait, so a restart of the node does not move it. This is the one place
+/// that decides the end of that wait; before it, the wait ends only when the gate opens or a read ends in another way.
+pub(super) fn single_not_yet_wait_ends(lock_time: u64, now: u64) -> bool {
+    now >= lock_time.saturating_add(REOPEN_LOOKBACK_SECS)
+}
+
+/// The pause after the wait number `round` (counted from 1) on one host's "not yet" of the refund gate: `first_secs`,
+/// the pause of the step's other waits on that gate, doubled with each round, and at most [`SECRET_REREAD_CAP_SECS`].
+pub(super) fn single_not_yet_pause_secs(first_secs: f64, round: u32) -> f64 {
+    doubling_pause_secs(first_secs, round, SECRET_REREAD_CAP_SECS)
 }
 
 impl OneHostTry {
@@ -63,7 +85,64 @@ impl OneHostTry {
             scope: OneHostScope::watching(),
             tried: false,
             warned: false,
+            not_yet_round: 0,
+            not_yet_ended: false,
         }
+    }
+
+    /// Asked by a refund step at the time `now` (seconds) after a read of its refund gate that gave no answer the step
+    /// may act on; `lock_time` is the lock time of the payment the step refunds, and `first_pause_secs` the pause of
+    /// the step's other waits on its gate. `Some(pause)` when the read belongs to the one more attempt and ended
+    /// undetermined only because exactly one host answered, with no answer against it, and that host said that the
+    /// lock time has not passed: inside the one more attempt that is a wait, as a determined "not yet" is (CRD ch.51
+    /// §51.6G, status note of 2026-12-19, item 2, which CRD ch.52, the status note of 2026-12-22 after R34, keeps).
+    /// The step then sleeps `pause` seconds and reads the gate again in the relaxing scope, and does not end at its
+    /// bound. The pauses grow ([`single_not_yet_pause_secs`]) and never run past the end of the wait. The first wait
+    /// of the step is logged at info, naming the swap `uuid` and `coin`, the later ones at debug.
+    ///
+    /// `None`: the step goes on as without that wait. So it does once the wait has reached its end
+    /// ([`single_not_yet_wait_ends`]): it then ends as at the end of its one more attempt. That end is logged once at
+    /// info.
+    pub(super) fn waits_on_single_not_yet(
+        &mut self,
+        uuid: &Uuid,
+        coin: &str,
+        lock_time: u64,
+        now: u64,
+        first_pause_secs: f64,
+    ) -> Option<f64> {
+        if self.not_yet_ended
+            || !self.tried
+            || !self.scope.one_answer_not_toward_send()
+            || !self.scope.only_too_few_answers()
+        {
+            return None;
+        }
+        if single_not_yet_wait_ends(lock_time, now) {
+            self.not_yet_ended = true;
+            log_info(format!(
+                "Swap {}: the wait on the answer of one host that the lock time of the refund on {} has not passed \
+                 ended {} days after that lock time; the step ends as at the end of its one more attempt",
+                id_for_log(uuid),
+                coin,
+                REOPEN_LOOKBACK_SECS / (24 * 60 * 60)
+            ));
+            return None;
+        }
+        self.not_yet_round = self.not_yet_round.saturating_add(1);
+        let line = format!(
+            "Swap {}: the lock time of the refund on {} has not passed yet, by the answer of one host, the only one \
+             that answered; the step waits and reads the refund gate again",
+            id_for_log(uuid),
+            coin
+        );
+        if self.not_yet_round == 1 {
+            log_info(line);
+        } else {
+            debug!("{}", line);
+        }
+        let left = lock_time.saturating_add(REOPEN_LOOKBACK_SECS).saturating_sub(now) as f64;
+        Some(single_not_yet_pause_secs(first_pause_secs, self.not_yet_round).min(left))
     }
 
     /// The scope of the next read, with the reasons noted by the reads before it forgotten.

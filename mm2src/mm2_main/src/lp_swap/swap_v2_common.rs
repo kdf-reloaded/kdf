@@ -485,6 +485,9 @@ impl CappedRead {
     /// The kind of the read, for a text that names it.
     pub(super) fn read_kind(self) -> Read { self.logged_as() }
 
+    /// Whether the read is a refund gate.
+    pub(super) fn is_gate(self) -> bool { matches!(self.logged_as(), Read::Gate) }
+
     /// How the read is named in the log line of its wait.
     fn logged_as(self) -> Read {
         match self {

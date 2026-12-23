@@ -1673,4 +1673,73 @@ mod swap_v2_reads {
             assert_eq!(singles, 0);
         });
     }
+
+    /// CRD ch.52 T30 (the status note of 2026-12-22 after R34 keeps item 2 of the ch.51 §51.6G status note of
+    /// 2026-12-19): a read of the refund gate with one of two servers failing, by a refused connection or by no answer
+    /// before its time-out, ends undetermined for too few answers only, so the one more attempt at the bound may start.
+    /// In a relaxing scope the other server's "past the lock" is taken; its "not past" is not, and the scope notes it
+    /// as a single answer that does not lead toward the send. The summary of the answering server names its median
+    /// time past and its tip.
+    #[test]
+    fn t52_30_a_gate_read_with_one_failing_server_waits_for_too_few_answers_only() {
+        use crate::one_host_refund::{within, OneHostScope};
+        let not_past = format!("false (median time past {}, tip 30)", TIME_LOCK - 5_000);
+        for fault in [StubBehavior::Down, StubBehavior::BlackHoleRequests] {
+            block_on(async {
+                let servers = start_servers(2).await;
+                show_chain(&servers[0], 30, TIME_LOCK - 5_000);
+                show_chain(&servers[1], 30, TIME_LOCK - 5_000);
+                let coin = utxo_coin(&[&servers[0], &servers[1]], None);
+                servers[1].set_behavior(fault).await;
+
+                let watching = OneHostScope::watching();
+                let error = within(watching.clone(), can_refund(&coin))
+                    .await
+                    .expect_err("one server answers");
+                assert!(error.contains("fewer than two"), "{fault:?}: {error}");
+                assert!(error.contains(&not_past), "{fault:?}: {error}");
+                assert!(watching.only_too_few_answers(), "{fault:?}");
+                assert!(!watching.one_answer_not_toward_send(), "{fault:?}");
+
+                let relaxing = OneHostScope::relaxing();
+                let error = within(relaxing.clone(), can_refund(&coin))
+                    .await
+                    .expect_err("one server's \"not past\"");
+                assert!(error.contains("fewer than two"), "{fault:?}: {error}");
+                assert_eq!(relaxing.single_answers(), 0, "{fault:?}");
+                assert!(relaxing.only_too_few_answers(), "{fault:?}");
+                assert!(relaxing.one_answer_not_toward_send(), "{fault:?}");
+
+                show_chain(&servers[0], 30, TIME_LOCK + 5_000);
+                relaxing.clear_reasons();
+                let gate = within(relaxing.clone(), can_refund(&coin)).await;
+                assert_eq!(gate, Ok(true), "{fault:?}");
+                assert_eq!(relaxing.single_answers(), 1, "{fault:?}");
+                assert!(!relaxing.one_answer_not_toward_send(), "{fault:?}");
+            });
+        }
+    }
+
+    /// CRD ch.52 T30: two servers whose answers differ are a disagreement in a relaxing scope too; the scope notes no
+    /// single answer, and the summary names each server's median time past and tip.
+    #[test]
+    fn t52_30_two_gate_answers_that_differ_note_no_single_answer() {
+        use crate::one_host_refund::{within, OneHostScope};
+        block_on(async {
+            let servers = start_servers(2).await;
+            show_chain(&servers[0], 30, TIME_LOCK + 5_000);
+            show_chain(&servers[1], 31, TIME_LOCK - 5_000);
+            let coin = utxo_coin(&[&servers[0], &servers[1]], None);
+            let relaxing = OneHostScope::relaxing();
+            let error = within(relaxing.clone(), can_refund(&coin))
+                .await
+                .expect_err("the servers differ");
+            assert!(error.contains("disagree"), "{error}");
+            let past = format!("true (median time past {}, tip 30)", TIME_LOCK + 5_000);
+            let not_past = format!("false (median time past {}, tip 31)", TIME_LOCK - 5_000);
+            assert!(error.contains(&past) && error.contains(&not_past), "{error}");
+            assert!(!relaxing.one_answer_not_toward_send());
+            assert_eq!(relaxing.single_answers(), 0);
+        });
+    }
 }

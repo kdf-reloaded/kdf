@@ -10,16 +10,19 @@
 use super::*;
 use crate::mm2::lp_swap::legacy_claim_wait::scripted::{failed, tx};
 use crate::mm2::lp_swap::maker_swap_v2::{MakerSwapDbRepr, SerializableKeypairBytes};
-use crate::mm2::lp_swap::one_host_followup::{read_of_two_hosts, FollowUp, FollowUpPace, OneHostTry};
+use crate::mm2::lp_swap::one_host_followup::{read_of_two_hosts, single_not_yet_pause_secs, single_not_yet_wait_ends,
+                                             FollowUp, FollowUpPace, OneHostTry};
 use crate::mm2::lp_swap::one_host_v2::{maker_completed, maker_follow_facts, on_funding_branch,
                                        one_more_attempt_at_bound, recovered_later_for_v2_answer,
                                        recovered_later_of_v2, refund_send_failed_on_one_host, refund_sent_on_one_host,
                                        strict, taker_completed, taker_follow_facts, v2_followup_candidate,
-                                       v2_followup_candidates, v2_swap_failed, FailedRefundSend, V2FollowFacts};
+                                       v2_followup_candidates, v2_swap_failed, waited_on_single_not_yet,
+                                       FailedRefundSend, V2FollowFacts};
 use crate::mm2::lp_swap::recovery_record::{recorded_attempt, run_refund_on_one_host};
-use crate::mm2::lp_swap::swap_v2_common::{FundingRefundBranch, StoredMakerNegotiationData, StoredTakerNegotiationData,
-                                          TakerSwapStorage};
+use crate::mm2::lp_swap::swap_v2_common::{CappedRead, FundingRefundBranch, StoredMakerNegotiationData,
+                                          StoredTakerNegotiationData, TakerSwapStorage};
 use crate::mm2::lp_swap::swap_v2_rpcs;
+use crate::mm2::lp_swap::taker_swap::REOPEN_LOOKBACK_SECS;
 use crate::mm2::lp_swap::taker_swap_v2::{TakerSwapDbRepr, TakerSwapEvent as TakerV2Event};
 use crate::mm2::lp_swap::{RecoveredSwap, RecoveredSwapAction, RecoveryStages};
 use coins::broadcast_watch::RecordedRebroadcast;
@@ -360,6 +363,206 @@ fn t52_30_one_more_attempt_at_the_bound_only_after_too_few_answers() {
     let mut agreed = OneHostTry::new();
     assert_eq!(step_read(&agreed, [Some(true), Some(true)]), Ok(true));
     assert!(!one_more_attempt_at_bound(&mut agreed, true));
+}
+
+/// The text of the info line of a step that waits on one host's "not yet" of its refund gate.
+const NOT_YET_WAIT: &str = "has not passed yet, by the answer of one host";
+
+/// CRD ch.52, the status note of 2026-12-22 after R34, which keeps item 2 of the ch.51 §51.6G status note of
+/// 2026-12-19: in the one more attempt, a read of the refund gate whose one answering host says "not yet" is a wait:
+/// the step reads again in the relaxing scope, logs the wait once at info, and a later "open" of one host is taken.
+/// Before the one more attempt, for two hosts that differ, for no answer at all and for a read that is not the gate,
+/// nothing waits.
+#[test]
+fn t52_30_a_single_not_yet_of_the_gate_in_the_one_more_attempt_is_a_wait() {
+    let node = Node::new();
+    let uuid = Uuid::new_v4();
+    // The lock time of the refunded payment, an hour before the clock of the test.
+    let lock = NOW - HOUR;
+    let mut one_host = OneHostTry::new();
+    assert!(step_read(&one_host, [Some(false), None]).is_err());
+    assert_eq!(
+        one_host.waits_on_single_not_yet(&uuid, "RIN", lock, NOW, 30.),
+        None,
+        "a wait before the one more attempt"
+    );
+    assert!(one_more_attempt_at_bound(&mut one_host, true));
+    for later in 0..3 {
+        assert!(step_read(&one_host, [Some(false), None]).is_err());
+        assert!(one_host
+            .waits_on_single_not_yet(&uuid, "RIN", lock, NOW + later * HOUR, 30.)
+            .is_some());
+    }
+    assert_eq!(warnings_with(&uuid, NOT_YET_WAIT), 1, "the wait is logged once at info");
+    assert_eq!(step_read(&one_host, [Some(true), None]), Ok(true));
+    assert!(one_host.took_single(&uuid, "RIN"));
+    assert_eq!(
+        one_host.waits_on_single_not_yet(&uuid, "RIN", lock, NOW + 3 * HOUR, 30.),
+        None
+    );
+
+    for answers in [[Some(false), Some(true)], [None, None]] {
+        let mut one_host = OneHostTry::new();
+        assert!(step_read(&one_host, answers).is_err());
+        one_more_attempt_at_bound(&mut one_host, true);
+        assert!(step_read(&one_host, answers).is_err());
+        assert_eq!(
+            one_host.waits_on_single_not_yet(&uuid, "RIN", lock, NOW, 30.),
+            None,
+            "{answers:?} is a wait"
+        );
+    }
+
+    // The wait is asked for the gate only; for any other read the step goes on as before, without a sleep.
+    let mut one_host = OneHostTry::new();
+    assert!(step_read(&one_host, [Some(false), None]).is_err());
+    assert!(one_more_attempt_at_bound(&mut one_host, true));
+    assert!(step_read(&one_host, [Some(false), None]).is_err());
+    for read in [
+        CappedRead::TakerRefundLook,
+        CappedRead::MakerRefundLook,
+        CappedRead::FundingRefundSearch,
+    ] {
+        assert!(!read.is_gate());
+        let waited = waited_on_single_not_yet(&node.ctx, &mut one_host, read, &uuid, "RIN", lock);
+        assert!(!block_on(waited));
+    }
+    for gate in [
+        CappedRead::TakerRefundGate,
+        CappedRead::MakerRefundGate,
+        CappedRead::FundingRefundGate,
+    ] {
+        assert!(gate.is_gate());
+    }
+}
+
+/// CRD ch.52, the status note of 2026-12-22 after R34, item 2 of the ch.51 §51.6G status note kept, in the source of
+/// the three refund steps: after an attempt whose read gave no answer, the wait on one host's "not yet" is asked before
+/// the read counts toward the bound, with the lock time of the payment the step refunds. Once that wait has reached its
+/// end, the read counts toward the bound, which has passed, and the step ends as at the end of its one more attempt.
+#[test]
+fn t52_30_each_refund_step_of_version_two_waits_on_a_single_not_yet() {
+    let wait = |lock: &str| {
+        format!(
+            "let lock = sm.{lock}(); if waited_on_single_not_yet(&sm.ctx, &mut one_host, read, &sm.uuid, ticker, \
+             lock).await {{ continue; }}"
+        )
+    };
+    let after = "if let Some(reason) = wait_after_unanswered(";
+    for lock in ["taker_funding_locktime", "taker_payment_locktime"] {
+        let taker_wait = squeezed(&format!("{} {after}", wait(lock)));
+        assert_eq!(taker_source().matches(&taker_wait).count(), 1, "{lock}");
+    }
+    let maker_wait = squeezed(&format!(
+        "{} let bound = wait_after_unanswered(",
+        wait("maker_payment_locktime")
+    ));
+    assert_eq!(maker_source().matches(&maker_wait).count(), 1);
+    let at_bound = squeezed(
+        "if one_more_attempt_at_bound(&mut one_host, plain_unanswered) { continue; } return \
+         Self::change_state(Aborted::new(reason), sm).await;",
+    );
+    assert_eq!(taker_source().matches(&at_bound).count(), 1);
+}
+
+/// CRD ch.51 §51.6G, status note of 2026-12-19, item 2, as the maintainer decided its end: the wait of the one more
+/// attempt on one host's "not yet" of the refund gate ends at and after 30 days after the lock time of the payment the
+/// step refunds, and not before.
+#[test]
+fn t52_30_the_wait_on_a_single_not_yet_ends_30_days_after_the_lock_time() {
+    assert_eq!(REOPEN_LOOKBACK_SECS, 30 * DAY);
+    let lock = NOW - HOUR;
+    assert!(!single_not_yet_wait_ends(lock, lock));
+    assert!(!single_not_yet_wait_ends(lock, lock + 30 * DAY - 1));
+    assert!(single_not_yet_wait_ends(lock, lock + 30 * DAY));
+    assert!(single_not_yet_wait_ends(lock, lock + 30 * DAY + 1));
+    assert!(single_not_yet_wait_ends(lock, lock + 300 * DAY));
+}
+
+/// The pauses of the wait on one host's "not yet": the first pause of the step's other waits on its gate, doubled with
+/// each wait of the attempt, held at an hour, and never past the end of the wait.
+#[test]
+fn t52_30_the_pauses_of_the_wait_on_a_single_not_yet_double_up_to_an_hour() {
+    let pauses: Vec<f64> = (1..=6).map(|round| single_not_yet_pause_secs(900., round)).collect();
+    assert_eq!(pauses, [900., 1800., 3600., 3600., 3600., 3600.]);
+    assert_eq!(single_not_yet_pause_secs(30., 1), 30.);
+    assert_eq!(single_not_yet_pause_secs(30., 7), 1920.);
+    assert_eq!(single_not_yet_pause_secs(30., 8), 3600.);
+    assert_eq!(single_not_yet_pause_secs(30., u32::MAX), 3600.);
+
+    // The rounds belong to the wait of the step and start at 1 with its first wait.
+    let uuid = Uuid::new_v4();
+    let lock = NOW - HOUR;
+    let mut one_host = OneHostTry::new();
+    assert!(step_read(&one_host, [Some(false), None]).is_err());
+    assert!(one_more_attempt_at_bound(&mut one_host, true));
+    let mut waited = Vec::new();
+    for later in 0..5 {
+        assert!(step_read(&one_host, [Some(false), None]).is_err());
+        waited.push(one_host.waits_on_single_not_yet(&uuid, "RIN", lock, NOW + later * HOUR, 900.));
+    }
+    assert_eq!(waited, [Some(900.), Some(1800.), Some(3600.), Some(3600.), Some(3600.)]);
+
+    // The last pause ends at the end of the wait.
+    let mut one_host = OneHostTry::new();
+    assert!(step_read(&one_host, [Some(false), None]).is_err());
+    assert!(one_more_attempt_at_bound(&mut one_host, true));
+    assert!(step_read(&one_host, [Some(false), None]).is_err());
+    let near_the_end = lock + 30 * DAY - 100;
+    assert_eq!(
+        one_host.waits_on_single_not_yet(&uuid, "RIN", lock, near_the_end, 900.),
+        Some(100.)
+    );
+}
+
+/// The text of the info line of a step whose wait on one host's "not yet" reached its end.
+const NOT_YET_END: &str = "ended 30 days after that lock time; the step ends as at the end of its one more attempt";
+
+/// The wait on one host's "not yet" goes on while the clock passes the lock time by less than 30 days, also when the
+/// one more attempt started long after the lock time, and ends at 30 days after it, with one info line and without
+/// the text of a node: the step then goes on as without that wait, at its bound, which has passed, and no second one
+/// more attempt starts, so the step ends Aborted as at the end of its one more attempt and sends nothing. A wait that
+/// starts after the end ends at once: a restart does not move the end.
+#[test]
+fn t52_30_the_wait_on_a_single_not_yet_ends_the_step_30_days_after_the_lock_time() {
+    let uuid = Uuid::new_v4();
+    let lock = NOW - 30 * DAY + 2 * HOUR;
+    let mut one_host = OneHostTry::new();
+    assert!(step_read(&one_host, [Some(false), None]).is_err());
+    assert!(one_more_attempt_at_bound(&mut one_host, true));
+    for now in [NOW, NOW + HOUR, NOW + 2 * HOUR - 1] {
+        assert!(step_read(&one_host, [Some(false), None]).is_err());
+        assert!(one_host.waits_on_single_not_yet(&uuid, "RIN", lock, now, 30.).is_some());
+    }
+    for now in [NOW + 2 * HOUR, NOW + 3 * HOUR] {
+        assert!(step_read(&one_host, [Some(false), None]).is_err());
+        assert_eq!(one_host.waits_on_single_not_yet(&uuid, "RIN", lock, now, 30.), None);
+    }
+    assert_eq!(warnings_with(&uuid, NOT_YET_END), 1, "the end is logged once at info");
+    assert!(
+        !one_more_attempt_at_bound(&mut one_host, true),
+        "a second one more attempt"
+    );
+    assert!(!one_host.took_single(&uuid, "RIN"), "a single answer was taken");
+    let end_line = logged_lines_naming(&uuid)
+        .into_iter()
+        .find(|line| line.contains(NOT_YET_END))
+        .unwrap();
+    assert!(!end_line.contains("no answer"), "{end_line}");
+
+    // A one more attempt that starts after the end of the wait does not wait.
+    let restarted = Uuid::new_v4();
+    let mut one_host = OneHostTry::new();
+    assert!(step_read(&one_host, [Some(false), None]).is_err());
+    assert!(one_more_attempt_at_bound(&mut one_host, true));
+    assert!(step_read(&one_host, [Some(false), None]).is_err());
+    let after_the_end = lock + 30 * DAY + DAY;
+    assert_eq!(
+        one_host.waits_on_single_not_yet(&restarted, "RIN", lock, after_the_end, 30.),
+        None
+    );
+    assert_eq!(warnings_with(&restarted, NOT_YET_END), 1);
+    assert_eq!(warnings_with(&restarted, NOT_YET_WAIT), 0);
 }
 
 /// CRD ch.52, the status note of 2026-12-22 after R34, item 5:

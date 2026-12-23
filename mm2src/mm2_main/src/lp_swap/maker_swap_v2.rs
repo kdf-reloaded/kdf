@@ -52,7 +52,7 @@ use super::display_amounts::{display_rounded_up, display_truncated};
 use super::evidence_wait::{recovery_unanswered_text, Read};
 use super::one_host_followup::OneHostTry;
 use super::one_host_v2::{one_more_attempt_at_bound, refund_send_failed_on_one_host, refund_sent_on_one_host, strict,
-                         FailedRefundSend};
+                         waited_on_single_not_yet, FailedRefundSend};
 use super::swap_lock::SwapLock;
 use super::swap_step_stop::{answer_for_transition, V2Transition, WalletSendFailure};
 use super::swap_v2_common::*;
@@ -2423,6 +2423,10 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for M
                 CappedRead::MakerRefundGate => sm.maker_coin.ticker(),
                 _ => sm.taker_coin.ticker(),
             };
+            let lock = sm.maker_payment_locktime();
+            if waited_on_single_not_yet(&sm.ctx, &mut one_host, read, &sm.uuid, ticker, lock).await {
+                continue;
+            }
             let bound = wait_after_unanswered(
                 &mut undetermined_wait,
                 &sm.uuid,

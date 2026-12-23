@@ -601,10 +601,31 @@ pub(crate) async fn agreed_confirmed(
     }
 }
 
+/// The decision of one server's read of the median time past: whether it is past the lock, with the time and the
+/// server's tip, which the per-server summary of an undetermined read shows at debug level. Two decisions are the
+/// same when they agree on `past`; the time and the tip are not compared.
+#[derive(Clone, Copy)]
+struct PastTheLock {
+    past: bool,
+    mtp: u32,
+    tip: u64,
+}
+
+impl PartialEq for PastTheLock {
+    fn eq(&self, other: &Self) -> bool { self.past == other.past }
+}
+
+impl std::fmt::Debug for PastTheLock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} (median time past {}, tip {})", self.past, self.mtp, self.tip)
+    }
+}
+
 /// The median time past agreed on the servers, each read at its server's own tip; two tips more than
 /// [`servers.tip_gap`] apart are undetermined. The decision of a node is `is_past(mtp)`; the answer is the
 /// first agreeing node's tip and median time past. A time past the lock leads toward the send of the refund (see
-/// [`agree_toward_send`]).
+/// [`agree_toward_send`]). The summary of each server in the text of an undetermined read names its decision, its
+/// median time past and its tip.
 pub(crate) async fn agreed_mtp(
     coin: &UtxoCoinFields,
     policy: &SwapEvidencePolicy,
@@ -628,11 +649,15 @@ pub(crate) async fn agreed_mtp(
                     .map_err(|e| ask_error("the median time past", &node_name(&addr), e))
             }
         },
-        |read| is_past(read.mtp),
+        |read| PastTheLock {
+            past: is_past(read.mtp),
+            mtp: read.mtp,
+            tip: read.tip,
+        },
         |_| false,
         |read| Some(read.tip),
         servers.tip_gap,
-        |past| *past,
+        |decision| decision.past,
     )
     .await;
     match agreement {
