@@ -33,8 +33,9 @@ use super::{broadcast_my_swap_status, broadcast_swap_message_every, check_other_
             SavedSwapIo, SavedTradeFee, SwapConfirmationsSettings, SwapError, SwapMsg, SwapsContext,
             TransactionIdentifier, SWAP_WIRE_SECRET_HASH_MIN_LEN, WAIT_CONFIRM_INTERVAL};
 use crate::mm2::lp_network::subscribe_to_topic;
-use crate::mm2::lp_ordermatch::{check_pre_trade_spend_safety, swap_key_mismatch, untradable_coin_ticker, MatchBy,
-                                OrderConfirmationsSettings, TakerAction, TakerOrderBuilder};
+use crate::mm2::lp_ordermatch::{check_pre_trade_spend_safety, order_claim_fee_limit, swap_key_mismatch,
+                                untradable_coin_ticker, MatchBy, OrderConfirmationsSettings, TakerAction,
+                                TakerOrderBuilder};
 use crate::mm2::lp_swap::{broadcast_p2p_tx_msg, retried_refund_rejection, tx_helper_topic, NON_FINAL_REFUND_RETRY_SECS};
 use crate::mm2::MM_VERSION;
 use coins::one_host_refund::{within, OneHostScope};
@@ -2671,6 +2672,8 @@ impl TakerSwap {
             maker_pub,
             time_lock,
             my_pub,
+            maker_coin_htlc_secret,
+            taker_coin_htlc_secret,
         ) = {
             let r = self.r();
             let taker_fee_hash = match &r.taker_fee {
@@ -2700,6 +2703,8 @@ impl TakerSwap {
                 r.other_maker_coin_htlc_pub.to_vec(),
                 r.data.taker_payment_lock as u32,
                 r.my_taker_coin_htlc_keypair.public_slice().to_vec(),
+                r.my_maker_coin_htlc_keypair.private().secret,
+                r.my_taker_coin_htlc_keypair.private().secret,
             )
         };
 
@@ -2711,6 +2716,7 @@ impl TakerSwap {
                 time_lock,
                 &maker_pub,
                 &secret_hash,
+                maker_coin_htlc_secret.as_slice(),
                 &[], // swap_unique_data — unused in default/UTXO impls
             )
             .compat()
@@ -2730,6 +2736,7 @@ impl TakerSwap {
                 time_lock,
                 &my_pub,
                 &secret_hash,
+                taker_coin_htlc_secret.as_slice(),
                 &[], // swap_unique_data — unused in default/UTXO impls
             )
             .compat()
@@ -4680,9 +4687,22 @@ pub async fn taker_swap_trade_preimage(
         });
     }
 
+    // Plan `swap-minimum-for-claim-fee`, part 1: the preview refuses what `buy` and `sell` refuse, a whole volume below
+    // the least one for the claim fee of the coins.
+    let claim_fee_limit = order_claim_fee_limit(ctx, &base_coin, &rel_coin, &req.price)
+        .await
+        .map_to_mm(TradePreimageRpcError::from)?;
+    let min_volume_checked = match &claim_fee_limit {
+        Some(limit) => {
+            limit.check_volume(&req.volume).map_to_mm(TradePreimageRpcError::from)?;
+            Some(req.volume.clone())
+        },
+        None => None,
+    };
     // CRD ch.60 R60.6.7 item 3: the preview applies the pre-trade spend-safety check of an order with the
-    // default minimum volume, as the order the preview describes would carry.
-    check_pre_trade_spend_safety(ctx, &base_coin, &rel_coin, None, &req.price)
+    // default minimum volume, as the order the preview describes would carry; where a limit applies, of the whole
+    // volume.
+    check_pre_trade_spend_safety(ctx, &base_coin, &rel_coin, min_volume_checked, &req.price)
         .await
         .map_to_mm(TradePreimageRpcError::from)?;
 

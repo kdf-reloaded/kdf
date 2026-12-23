@@ -476,9 +476,26 @@ pub(crate) enum SpendSafetyError {
         volume: BigDecimal,
         threshold: BigDecimal,
     },
+    /// The volume of a new order is below the least one for the claim fee of a coin (plan
+    /// `swap-minimum-for-claim-fee`, part 1). Such a payment can be claimed; the claim fee would take too large a part
+    /// of it.
+    #[display(
+        fmt = "The volume {} of the {} coin is too low, required at least {}: below that, the network fee to claim the payment would take too large a part of it",
+        volume,
+        coin,
+        threshold
+    )]
+    BelowClaimFeeLimit {
+        coin: String,
+        volume: BigDecimal,
+        threshold: BigDecimal,
+    },
     /// The dynamic-fee estimate of a covered coin could not be obtained.
     #[display(fmt = "Cannot check the {} coin spend safety: {}", coin, error)]
     EstimateUnavailable { coin: String, error: String },
+    /// The node's order state could not be had. The payload is the text.
+    #[display(fmt = "{}", _0)]
+    Internal(String),
 }
 
 /// CRD ch.60 R60.6.7 items 2 to 6: the pre-trade spend-safety check of an order of this node's own.

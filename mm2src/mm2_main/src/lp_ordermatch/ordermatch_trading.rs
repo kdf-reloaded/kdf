@@ -3097,8 +3097,21 @@ async fn place_taker_order(
             return MmError::err(TakerOrderError::from(refusal));
         }
     }
-    // CRD ch.60 R60.6.7 item 3: the smallest trade the order can produce must be spendable on both legs.
-    check_pre_trade_spend_safety(ctx, base_coin, rel_coin, req.min_volume.clone(), &req.price)
+    // Plan `swap-minimum-for-claim-fee`, part 1: a taker request is matched for its whole volume, so the whole volume
+    // is compared with the least one for the claim fee of the coins (the maintainer's decisions of 2026-12-21).
+    let claim_fee_limit = order_claim_fee_limit(ctx, base_coin, rel_coin, &req.price)
+        .await
+        .map_to_mm(TakerOrderError::from)?;
+    let min_volume_checked = match &claim_fee_limit {
+        Some(limit) => {
+            limit.check_volume(&req.volume).map_to_mm(TakerOrderError::from)?;
+            Some(req.volume.clone())
+        },
+        None => req.min_volume.clone(),
+    };
+    // CRD ch.60 R60.6.7 item 3: the smallest trade the order can produce must be spendable on both legs. Where a limit
+    // applies, that is the whole volume.
+    check_pre_trade_spend_safety(ctx, base_coin, rel_coin, min_volume_checked, &req.price)
         .await
         .map_to_mm(TakerOrderError::from)?;
     let ordermatch_ctx = OrdermatchContext::from_ctx(ctx).map_to_mm(TakerOrderError::InternalError)?;
@@ -3511,6 +3524,28 @@ pub async fn create_maker_order(ctx: &MmArc, req: SetPriceReq) -> Result<MakerOr
         .map_err(|e| legacy_error(e))
 }
 
+/// A failure of [`create_maker_order_for_bot`]: the legacy text, and whether the volume was below the least one for the
+/// claim fee.
+pub(crate) struct BotCreationRefusal {
+    pub(crate) text: String,
+    pub(crate) below_claim_fee_limit: bool,
+}
+
+/// [`create_maker_order`] for the market-making bot, which tells a refusal for the least volume for the claim fee from
+/// the other failures. The texts are those of [`create_maker_order`].
+pub(crate) async fn create_maker_order_for_bot(
+    ctx: &MmArc,
+    req: SetPriceReq,
+) -> Result<MakerOrder, BotCreationRefusal> {
+    with_request_fee_scope(ctx, create_maker_order_impl(ctx, req))
+        .await
+        .map(|MakerOrderResponse(order, ..)| order)
+        .map_err(|e| BotCreationRefusal {
+            below_claim_fee_limit: matches!(e.get_inner(), SetPriceError::ClaimFeeLimitVolume { .. }),
+            text: legacy_error(e),
+        })
+}
+
 /// The `result` of `setprice` and `update_maker_order`: the order as the RPC renders it.
 ///
 /// The second member is the `paused_reason` of an order that starts paused, or that is announced but has no room itself
@@ -3620,7 +3655,22 @@ async fn create_maker_order_impl(ctx: &MmArc, req: SetPriceReq) -> Result<MakerO
             )
         })
     });
-    // CRD ch.60 R60.6.7 item 3: the smallest trade the order can produce must be spendable on both legs.
+    // Plan `swap-minimum-for-claim-fee`, part 1: an order whose volume is below the least one for the claim fee of its
+    // coins is refused; a `max` order once its volume is known. A minimum volume below it is not refused: it stays the
+    // order's own, and the effective minimum is published.
+    let claim_fee_limit = order_claim_fee_limit(ctx, &base_coin, &rel_coin, &req.price).await?;
+    if let (false, Some(limit)) = (req.max, &claim_fee_limit) {
+        limit.check_volume(&req.volume)?;
+    }
+    let min_volume_checked = maker_min_for_check(
+        &base_coin,
+        &rel_coin,
+        &req.price,
+        min_volume_checked,
+        claim_fee_limit.as_ref(),
+    );
+    // CRD ch.60 R60.6.7 item 3: the smallest trade the order can produce must be spendable on both legs. Where a limit
+    // applies, that is the effective minimum.
     check_pre_trade_spend_safety(ctx, &base_coin, &rel_coin, min_volume_checked, &req.price).await?;
 
     #[cfg(feature = "ibc-routing-for-swaps")]
@@ -3655,14 +3705,18 @@ async fn create_maker_order_impl(ctx: &MmArc, req: SetPriceReq) -> Result<MakerO
     // CRD ch.60 R60.6.8 item 3 with R60.6.7: a `max` order's volume is known only now; the default it carries is
     // the raised one capped at that volume, and that is what must be spendable. Never stricter than the check
     // above for a plain default, which the capped default is not below.
+    if let (true, Some(limit)) = (req.max, &claim_fee_limit) {
+        limit.check_volume(&volume)?;
+    }
     if let (true, Some(term)) = (req.max, raised_default_term.as_ref()) {
         let capped = raised_default_for_check(&base_coin, &rel_coin, &req.price, term, Some(&volume));
+        let capped = maker_min_for_check(&base_coin, &rel_coin, &req.price, capped, claim_fee_limit.as_ref());
         check_pre_trade_spend_safety(ctx, &base_coin, &rel_coin, capped, &req.price).await?;
     }
 
     let ordermatch_ctx = OrdermatchContext::from_ctx(ctx).map_to_mm(SetPriceError::InternalError)?;
-    // The least volume for the claim fee, read from the fees this request has read already. The order is hidden below it,
-    // not refused.
+    // The least volume for the claim fee, read from the fees this request has read already. A volume below it was refused
+    // above; one that a later reading leaves below it is hidden.
     note_request_readings(ctx, &ordermatch_ctx, [&base_coin, &rel_coin]).await;
 
     // CRD ch.32 R-GH8a: with `setprice_replace_after_checks` on, every check above has passed and the order is
@@ -3915,10 +3969,21 @@ async fn update_maker_order_impl(
     // both legs, whatever the update changes. The fee-rate input may come from the short cache (ch.38 R38.6.6j
     // item 2, R38.6.6k), so within its lifetime the check makes no node request. The minimum volume checked is
     // the requested one, else the one the order already carries.
+    // Plan `swap-minimum-for-claim-fee`, part 1: an update is never refused for the least volume for the claim fee (the
+    // order is hidden while its volume is below it), but the check sees the effective minimum after the update. A limit
+    // that cannot be read refuses the update with the error of R60.6.7 item 6.
     let min_volume_after_update = req
         .min_volume
         .clone()
         .or_else(|| Some(order_before_update.min_base_vol.clone()));
+    let claim_fee_limit = order_claim_fee_limit(ctx, &base_coin, &rel_coin, &new_price).await?;
+    let min_volume_after_update = maker_min_for_check(
+        &base_coin,
+        &rel_coin,
+        &new_price,
+        min_volume_after_update,
+        claim_fee_limit.as_ref(),
+    );
     check_pre_trade_spend_safety(ctx, &base_coin, &rel_coin, min_volume_after_update, &new_price).await?;
 
     // Calculate order volume and add to update_msg if new_volume is found in the request

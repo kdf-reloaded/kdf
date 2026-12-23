@@ -1317,6 +1317,18 @@ no watcher-outcome events and its persisted log MUST NOT contain any.
 > that chapter 51 R50A item 1 records. A version-two swap's outcome
 > therefore reaches no counterparty-statistics store by that path.
 
+> **Pointer (added 2026-12-22 with chapter 51 §51.7A; KDF Spec Reader;
+> passed the KDF Dirty Gate on 2026-12-22, measure 0.03).** Re-checked at the rows `v2.6.0-beta` and
+> `v3.0.0-beta`: there is still no version-two status report, so chapter
+> 51 R50C to R50E have no version-two counterpart. A reference node
+> decodes a message on the version-two topic only as a signed version-two
+> swap message for a swap it is running, with no status fallback. A
+> version-two record placed in a status object on the legacy topic would
+> not decode either, since a reference receiver accepts only the legacy
+> maker and taker record shapes there (chapter 51 R50D item 2.1). A
+> version-two status report would therefore be a Reloaded-original
+> addition that no reference node reads.
+
 ## 52.8 Bound Reserved-Funds Semantics
 
 **R57.** *Reservation lives in a per-coin ledger, not the legacy
@@ -2568,3 +2580,13 @@ divergence rather than resolving it.
   - *Measure:* 0.03, against the standard that any verbatim body,
     transcribed control flow, private name that is not stored, or
     discretionary message text fails.
+- *KDF Spec Reader addition of 2026-12-22 (passed the KDF Dirty Gate on
+  2026-12-22, measure 0.03, no leak findings, in one pass with chapter 51
+  §51.7A; scope attestation in chapter 51 §51.16):* the second pointer after the version-two message contract (no
+  version-two status report; no status fallback on the version-two topic),
+  written with chapter 51 §51.7A. Forbidden-class input taken, under the
+  chapter-01 two-team procedure, for the version-two topic's receive path
+  and the absence of a version-two status publish only, at the rows
+  `v2.6.0-beta` and `v3.0.0-beta`. No source text, private helper
+  structure, log or error string, or internal decomposition was copied. No
+  sentence of the chapter is changed.

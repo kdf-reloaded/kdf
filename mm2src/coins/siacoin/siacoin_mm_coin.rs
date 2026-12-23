@@ -2,7 +2,8 @@
 
 use super::*;
 use crate::SpendSafeAmountError;
-use crate::{WatcherValidatePaymentInput, WatcherValidateTakerFeeInput};
+use crate::{WatcherAnswer, WatcherSearchForSwapTxSpendInput, WatcherSpend, WatcherSpendSearch,
+            WatcherValidatePaymentInput, WatcherValidateTakerFeeInput};
 
 // ── WatcherOps (CRD ch.20 §20.10 D7) ──────────────────────────────────
 //
@@ -60,6 +61,10 @@ fn htlc_output_from_tx(tx: &SiaTransaction) -> Result<&SiacoinOutput, String> {
 /// method (which only adds byte/hex parsing around this) so it is
 /// unit-testable without any futures01/async machinery, mirroring
 /// `classify_htlc_spend`'s (`siacoin_swap_ops.rs`) testing style.
+///
+/// The watcher's payment check no longer reaches it: its input carries neither the payment nor its amount (CRD
+/// ch.09 §9.10A item 1). Only the tests below use it until the coin's opt-in is withdrawn.
+#[cfg_attr(not(test), allow(dead_code))]
 fn check_taker_payment_output(
     payment_tx: &SiaTransaction,
     time_lock: u32,
@@ -165,7 +170,7 @@ impl WatcherOps for SiaCoin {
     fn watcher_validate_taker_fee(
         &self,
         input: WatcherValidateTakerFeeInput,
-    ) -> Box<dyn Future<Item = (), Error = String> + Send> {
+    ) -> Box<dyn Future<Item = WatcherAnswer<()>, Error = String> + Send> {
         let coin = self.clone();
         let fut = async move {
             let fee_txid = Hash256::try_from(input.taker_fee_hash.as_slice()).map_err(|e| e.to_string())?;
@@ -203,42 +208,23 @@ impl WatcherOps for SiaCoin {
                 )),
                 None => Err(format!("fee tx {} has no outputs", fee_txid)),
             }
+            .map(WatcherAnswer::Passed)
         };
         Box::new(fut.boxed().compat())
     }
 
-    /// Real: reconstructs the taker-payment HTLC address from the caller-
-    /// supplied `maker_pub`/`taker_pub` (maker holds the success key, taker
-    /// the refund key -- the role assignment `send_taker_payment` itself
-    /// builds, §20.6) and checks the payment tx's fixed-position output
-    /// (R-H1) against it, the same check `validate_htlc_payment` makes for
-    /// `SwapOps::validate_taker_payment` -- but without needing this node's
-    /// own key, since a watcher has no stake of its own in the swap.
+    /// Not available: the watcher's payment check now takes the payment's identifier and no amount (CRD ch.09
+    /// §9.10A item 1), while the Sia check compares the payment's HTLC output, amount included
+    /// ([`check_taker_payment_output`]).
     fn watcher_validate_taker_payment(
         &self,
-        input: WatcherValidatePaymentInput,
-    ) -> Box<dyn Future<Item = (), Error = String> + Send> {
-        let fut = async move {
-            let payment_tx = SiaTransaction::try_from(input.payment_tx.as_slice()).map_err(|e| e.to_string())?;
-
-            if input.taker_pub.len() != 33 || input.maker_pub.len() != 33 {
-                return Err("taker_pub and maker_pub must each be the 33-byte swap HTLC pubkey field".to_string());
-            }
-            let taker_public_key = PublicKey::from_bytes(&input.taker_pub[..32]).map_err(|e| e.to_string())?;
-            let maker_public_key = PublicKey::from_bytes(&input.maker_pub[..32]).map_err(|e| e.to_string())?;
-            let secret_hash = Hash256::try_from(input.secret_hash.as_slice()).map_err(|e| e.to_string())?;
-            let amount = siacoin_to_hastings(input.amount).map_err(|e| e.to_string())?;
-
-            check_taker_payment_output(
-                &payment_tx,
-                input.time_lock,
-                &taker_public_key,
-                &maker_public_key,
-                &secret_hash,
-                amount,
-            )
-        };
-        Box::new(fut.boxed().compat())
+        _input: WatcherValidatePaymentInput,
+    ) -> Box<dyn Future<Item = WatcherAnswer<TransactionEnum>, Error = String> + Send> {
+        Box::new(futures01::future::err(
+            "the Sia watcher payment check needs the payment transaction and its amount, which the input no longer \
+             carries"
+                .to_owned(),
+        ))
     }
 
     // `create_maker_payment_spend_preimage` is judged INFEASIBLE for Sia and
@@ -287,6 +273,7 @@ impl WatcherOps for SiaCoin {
         time_lock: u32,
         maker_pub: &[u8],
         secret_hash: &[u8],
+        _htlc_privkey: &[u8],
         _swap_unique_data: &[u8],
     ) -> TransactionFut {
         let coin = self.clone();
@@ -313,11 +300,26 @@ impl WatcherOps for SiaCoin {
     /// D3's paginated `fetch_all_events`, which is private to that file.
     async fn watcher_search_for_swap_tx_spend(
         &self,
-        _time_lock: u32,
-        _other_pub: &[u8],
+        input: WatcherSearchForSwapTxSpendInput<'_>,
+    ) -> Result<WatcherSpendSearch, String> {
+        let spend = match self.watcher_spend_of_payment(input.secret_hash, input.tx).await? {
+            Some(FoundSwapTxSpend::Spent(tx)) => WatcherSpend::Claimed(tx),
+            Some(FoundSwapTxSpend::Refunded(tx)) => WatcherSpend::Refunded(tx),
+            Some(FoundSwapTxSpend::RefundedWithoutTx) => {
+                return Err("a refund without its transaction is not a Sia answer".to_owned())
+            },
+            None => WatcherSpend::NotSpent,
+        };
+        Ok(WatcherSpendSearch { spend, cursor: None })
+    }
+}
+
+impl SiaCoin {
+    /// The search of `watcher_search_for_swap_tx_spend` (above).
+    async fn watcher_spend_of_payment(
+        &self,
         secret_hash: &[u8],
         tx: &[u8],
-        _search_from_block: u64,
     ) -> Result<Option<FoundSwapTxSpend>, String> {
         let payment_tx = SiaTransaction::try_from(tx).map_err(|e| e.to_string())?;
         let htlc_output_id = SiacoinOutputId::new(payment_tx.txid(), HTLC_VOUT_INDEX);

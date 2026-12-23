@@ -147,7 +147,8 @@ In `swap_watcher.rs`, `lp_network.rs` and the activation code:
   with the defaults; unknown members are ignored; read when a job starts.
 - Admission (item 16), in this order, before the job's entry is taken: the fee field is 32 bytes; the lock
   duration is 7,800, 31,200 or 78,000 s in a release build (any value in a test build); the swap is not one of the
-  node's own swaps; both coins are enabled and opt in; the limits of D6; no running job for the same fee identifier,
+  node's own swaps; both coins are enabled and opt in; a coin read through its own daemon keeps a transaction index
+  (ch.09 §9.10B, status note of 2026-12-22; detected by a coin method of PR 1); the limits of D6; no running job for the same fee identifier,
   publishing key and taker-payment identifier. The reference keys its entry by the fee identifier alone. With the
   key added, a payload that someone else publishes first with the real fee identifier and invented templates cannot
   block the taker's own payload; such a job fails the fee check on the input signatures. With the payment
@@ -237,7 +238,8 @@ case of item 7.2 by resume stage, including the cases where the reference fails 
 - `is_supported_by_watchers` is true for UTXO-standard when the coin holds its private key (a single key or a
   software HD key; not a hardware or external signer), and for BCH and QTUM.
 - CHANGELOG, `docs/GLEEC_COMPATIBILITY.md` (watchers now work between both implementations; Reloaded differences),
-  the operator documentation of `is_watcher`, `use_watchers` and `watcher_conf`.
+  the operator documentation of `is_watcher`, `use_watchers` and `watcher_conf`, including that a watcher on a coin's
+  own daemon needs that daemon to keep a transaction index.
 - The lab rows run on this build before the PR is marked ready.
 
 ## Step 2: jobs that survive a restart
@@ -271,6 +273,8 @@ refused; the deletion after 7 days; the database migration on an existing databa
 - A spend search on native nodes that does not depend on the node's wallet or a transaction index: `gettxout`,
   then a scan of node-decoded blocks from the start block plus the mempool (item 2 finding).
 - Admission limits (D6), counted after the fee check.
+- A coin read through its own daemon takes watcher jobs only when that daemon keeps a transaction index (ch.09
+  §9.10B, status note of 2026-12-22).
 - The job entry keyed by fee identifier, publishing key and taker-payment identifier (item 16 keys by fee identifier).
 - The job follows the taker payment after its refund and claims the maker payment if the maker's claim wins.
 - A job ends when settled or at the taker lock time plus 30 days, whichever comes first (the reference ends at
