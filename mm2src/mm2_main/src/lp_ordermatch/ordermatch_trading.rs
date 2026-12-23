@@ -1503,7 +1503,8 @@ pub(crate) fn own_order_is_paused(ordermatch_ctx: &OrdermatchContext, alb_pair: 
 }
 
 /// The maintenance step for the own maker orders that are absent from the local orderbook (CRD ch.60 R60.4.6
-/// item 5, ch.59 R59.6.7): reconcile each with a fresh balance read, then re-announce it or cancel it.
+/// item 5, ch.59 R59.6.7): reconcile each with a fresh balance read, then re-announce it or cancel it. An order with
+/// a match that has not connected yet is neither, until the match connects or times out.
 ///
 /// The reads (the pair lookup, the base coin's spendable balance and the maximum maker volume, which reads a
 /// fee) take network round trips, so no order's lock is held across them: the lock is taken briefly to copy the
@@ -1608,6 +1609,13 @@ pub(crate) async fn reconcile_missing_own_maker_orders(ctx: &MmArc, ordermatch_c
             failed_read_keep::release(ordermatch_ctx, &uuid);
             continue;
         }
+        // A match that has not connected may still time out and give its volume back
+        // (`handle_timed_out_maker_matches`), so the order is left as it is, whatever the read gave: the first pass after
+        // the match connects or is dropped judges it. Checked here, on the locked order, as a match can arrive during
+        // the reads.
+        if order.has_ongoing_matches() {
+            continue;
+        }
         let max_vol = match max_vols.get(&base_ticker) {
             Some(Ok(max_vol)) => max_vol.clone(),
             Some(Err((e, too_small))) => {
@@ -1654,9 +1662,10 @@ pub(crate) async fn reconcile_missing_own_maker_orders(ctx: &MmArc, ordermatch_c
                     continue;
                 }
                 // A paused or hidden order is never cancelled here, also when its pause started, or it was hidden, after
-                // the decision above.
+                // the decision above. Nor is an order with a match that has not connected, which may have arrived since.
                 if own_order_is_paused(ordermatch_ctx, &order_pair(&order), &order.base, &order.rel)
                     || is_held_back(ordermatch_ctx, &uuid)
+                    || order.has_ongoing_matches()
                 {
                     continue;
                 }
