@@ -3313,6 +3313,36 @@ changes of chapter 52, the status note of 2026-12-22 after R34. Item 1 of the
 note above no longer leaves a swap of version two unchanged, and its item 11 no
 longer says that one is not covered. No other sentence above is changed.
 
+*Status note (2026-12-23, clean side; Reloaded-original; maintainer decisions
+of 2026-12-22 and 2026-12-23). One host's "not yet" of the refund gate.* It
+makes precise the last sentence of item 2 of the status note of 2026-12-19
+above, for the refund steps of a legacy swap and, through the status note of
+2026-12-22 above, for those of a swap of version two. No other sentence above
+is changed.
+
+1. *The wait.* In the one more attempt of a refund step, a read of the refund
+   gate to which exactly one host answers "not yet", while the other host
+   gives no answer, is a wait. The step reads the gate again and keeps taking a
+   single answer toward the send. When that answer turns to "open", the refund
+   goes out on it as item 2 allows.
+2. *The pauses.* They start at the step's short retry pause and double after
+   each read, up to one hour. A pause is slept in short steps, as the step's
+   other waits are.
+3. *The end.* The wait ends 30 days after the lock time of the payment being
+   refunded. The step then ends with its refund-failed event, as at the end of
+   the one more attempt, and `recover_funds_of_swap` can then be called. The
+   end counts from the lock time, so a restart of the node does not move it.
+4. *Unchanged.* Two hosts that differ, and a gate that no host answers, end
+   the one more attempt as before. `recover_funds_of_swap` makes one attempt
+   and does not wait: a single "not yet" leaves its read undetermined, and its
+   answer says so, as before.
+
+Tests: over scripted nodes, for the maker and the taker step of a legacy swap,
+a single "not yet" in the one more attempt is a wait, a later "open" sends the
+refund on one host's answer, and past 30 days after the lock time the step
+ends with its refund-failed event and sends nothing. For version two, the same
+decisions are tested on the shared parts and the three refund loops.
+
 > **Status note (2026-11-27, Reloaded-original, clean side; maintainer
 > decision of 2026-11-27).** The confirmation wait of an EVM coin under
 > the agreed-reads policy is agreed by two nodes for every caller. The
@@ -10141,6 +10171,12 @@ reference rows alike.
   test row T88. Reloaded-original; they record the maintainer's decision of
   2026-12-21 and rest on this repository's code. They take no reference
   input and no forbidden-class input and change no sentence of the chapter.
+- *Clean-side addition of 2026-12-23 (one host's "not yet"):* the status
+  note of that date after T83 (the wait of the one more attempt on one
+  host's "not yet" of the refund gate, and its end). Reloaded-original; it
+  records the maintainer's decisions of 2026-12-22 and 2026-12-23 and rests
+  on this repository's code. It takes no reference input and no
+  forbidden-class input and changes no sentence of the chapter.
 - *KDF Spec Reader addition of 2026-12-22 (passed the KDF Dirty Gate on
   2026-12-22, measure 0.03; no leak findings):* §51.10A and the test row T89, on
   the maintainer's decision of 2026-12-22 that this project must load and

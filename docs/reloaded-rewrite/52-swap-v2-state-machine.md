@@ -1158,6 +1158,15 @@ is the whole purpose of the two-stage taker flow.
 >     - A maker whose look stays undetermined sends no refund this way.
 >     - The task makes no claim.
 
+> *Status note (2026-12-23, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-22 and 2026-12-23). One host's "not yet" of the
+> refund gate.* The status note of 2026-12-23 after T83 in chapter 51
+> holds for the three refund steps of item 1 above: in the one more
+> attempt, a single "not yet" of the refund gate is a wait with doubling
+> pauses of up to one hour, which ends 30 days after the lock time of the
+> refunded payment. `recover_funds_of_swap` does not wait. No sentence
+> above is changed.
+
 **R35.** *No refund state is reachable from a state whose funds are not
 yet committed.* `TakerFundingRefundRequired` MUST be reachable only from
 `TakerFundingSent`, `MakerPaymentAndFundingSpendPreimgReceived` and
@@ -2728,3 +2737,7 @@ divergence rather than resolving it.
   row T30. Reloaded-original; it records the maintainer's decisions of
   2026-12-19 and 2026-12-22 and rests on this repository's code. No
   forbidden-class input.
+- *Clean-side addition of 2026-12-23:* the status note of that date
+  before R35 (one host's "not yet" of the refund gate), which points at
+  chapter 51. Reloaded-original; it records the maintainer's decisions of
+  2026-12-22 and 2026-12-23. No forbidden-class input.

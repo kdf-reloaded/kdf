@@ -163,6 +163,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   locked in the swap contract. The record, the warning in the log, the background check and the member
   `"sent_on_one_host": true` work as for legacy swaps. Detail: PR #692; CRD ch.52, status note of 2026-12-22
   after R34.
+- **A refund step whose one answering host says the refund cannot go out yet keeps waiting.** When a refund step of a
+  legacy or version-two swap makes its one more attempt on one host's answer and that host answers that the payment's
+  lock time has not passed yet, the step reads again with growing pauses of up to one hour and sends the refund as
+  soon as the answer changes. If it never changes, the step ends with its usual refund-failed reason 30 days after
+  the payment's lock time, and `recover_funds_of_swap` can then be called. That call itself does not wait: on such
+  an answer it reports, as before, that the read stayed undetermined, and it can be called again. Detail: PR #692;
+  CRD ch.51, status note of 2026-12-23 after T83.
 - **`recovered_later` is given for version-two swaps too.** `my_swap_status`, `my_recent_swaps` and
   `my_swap_recovery_status` now carry the member for a finished version-two swap whose last event is not
   `Completed` and whose recovery record holds a refund or claim that went out later. A claim shows there only once
