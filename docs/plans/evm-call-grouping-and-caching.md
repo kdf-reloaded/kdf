@@ -354,7 +354,7 @@ The candidates, checked against the code at 4ccbc0128:
 |---|---|---|---|---|
 | A | Persist the block where the payment was first seen sent, and use it as the lower bound of later spend searches | Only the in-memory receipt block. Searches start at the persisted swap start block. | Lower bound only, minus the reorg margin. On the agreed path "not spent" still comes from the state read, and a miss falls back to the start block. | **Small gain:** the swap start block is close to the payment block, and the bulk of a search lies between the payment and the tip. Not safe on the non-agreed path, which today concludes "not spent" from logs alone. A higher floor there would narrow that conclusion. Only together with E (decision D10). |
 | B | Bisect the historical payment state over the block range, then read logs of one block | Reads at any block exist, but are used only at the tip or the confirmed block. A state read reports a pruned-state error as an opaque string. | A miss or a pruned-state error falls back to the scan. | **Not planned.** It needs archive state, a new error class for pruned state and an archive flag per node. It costs about log2(range) `eth_call` per node, times the agreeing nodes, against one windowed log read. The log family is 0.6 % of measured calls. |
-| C | Read the own payment by its saved transaction hash (receipt, then the `PaymentSent` event and id in it) before scanning | The hash is saved after a successful send and in the failure event. For EVM it is not saved before broadcast. On restart the own payment is found by a forward `PaymentSent` scan from the swap start block. | A found receipt whose log carries the swap id is positive evidence. A missing receipt stays undetermined, as today. A miss, or a replaced transaction with the same nonce and another hash, falls back to the scan. | **Planned (decision D11).** Saves a ranged scan on every restart check of an own payment. Saving the hash before broadcast is a separate question, outside this plan. |
+| C | After a failed send, read the kept transaction's receipt before scanning for the own payment | The own-payment search runs only when the swap record holds no payment transaction. A successful send records it, so then no search runs. A plain restart has no hash to read, because for EVM the hash is not saved before broadcast. The only case with a hash is the check after a failed send, which keeps the signed transaction. There, state "absent" already reads the kept transaction's fate by hash. State "present" (the send went through after all) runs a forward `PaymentSent` scan from the swap start block. | Positive evidence needs all of: receipt status success; a `PaymentSent` log emitted by the swap contract address with the swap id; and the same agreement policy as the failed-send fate (two nodes at their own tips, or the trusted node). A receipt from one node alone does not adopt the payment. A missing receipt stays undetermined, as today. Any miss falls back to the scan. | **Small gain; build only because it is cheap (decision D11).** It covers one narrow case: a failed send that went through after all. The plain restart path gains nothing unless the hash is saved before broadcast, which is a separate question outside this plan. |
 | D | Read a spend's receipt directly when another party delivered its hash | No message carries an EVM spend hash: v1 and v2 swap messages carry none, EVM has no watchers, and received helper transactions are only rebroadcast. | The hash is untrusted: check the receipt, the event and the id. A mismatch falls back to the scan. Never used for "not spent". | **Not planned.** It needs a new swap message on both sides, and older peers do not send it. Recorded only. |
 | E | State first on the non-agreed spend paths (own-daemon and not-adopted policies, TRON family) | These paths scan spend and refund logs and conclude "not spent" from logs alone. The payment state is not read, or read only for a WARN. | The conclusion moves from logs to contract state, as on the agreed path. A scan, when state says spent or refunded, looks for the one named event. | **Optional (decision D12).** It changes how those modes conclude "not spent", so it is a correctness choice as much as a saving. It may belong in the swap chain-reading plans instead. Low priority: those paths are less used. |
 
@@ -362,8 +362,11 @@ Each candidate that goes ahead gets a test where the hint is wrong or stale and 
 still reaches the correct result:
 
 - **A:** a floor above the real spend block.
-- **C:** a saved hash whose receipt is missing, or that was replaced by another
-  transaction with the same nonce.
+- **C:** each of these must fall back to the scan:
+  - a kept transaction whose receipt is missing;
+  - one replaced by another transaction with the same nonce;
+  - a receipt whose status is failed (reverted);
+  - a receipt whose `PaymentSent` log comes from another contract.
 
 ### Chain-specific signal sources (assessed, not planned)
 
@@ -404,7 +407,7 @@ Indicative provider prices for 10–15 million calls a month, from public price 
 5. Stage 1 item 7c: WebSocket transport with reconnect, resubscribe and gap fill. This is
    the largest piece. It also lifts the activation refusal of `ws://`/`wss://` node URLs,
    which is a user-visible change with its own CHANGELOG entry.
-6. Hint C (own payment by saved hash), if D11 says build. It is independent of the
+6. Hint C (after a failed send, the kept transaction's receipt first), if D11 says build. It is independent of the
    caches and can come at any point.
 7. Measure after each step against the baseline. Stop once the target holds.
 
@@ -468,8 +471,9 @@ Indicative provider prices for 10–15 million calls a month, from public price 
   matching and is not part of the repeating bot load.
 - **D10 — hint A (persisted "first seen sent" block).** Options: drop / build together with
   E. Recommended: drop unless E is taken; the gain is small.
-- **D11 — hint C (own payment read by its saved hash).** Options: build / leave out.
-  Recommended: build, with the scan as fallback.
+- **D11 — hint C (after a failed send, the kept transaction's receipt first).** Options:
+  build / leave out. Recommended: build. The gain is small, since it covers only a failed
+  send that went through after all, but it is cheap and keeps the scan as fallback.
 - **D12 — E (state first on the non-agreed spend paths).** Options: in this plan / in the
   swap chain-reading plans / leave out. Recommended: move it to the swap chain-reading
   plans, since it changes how "not spent" is concluded.
