@@ -959,7 +959,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   while the node answers the check's other requests, the node is not able until one of its log reads succeeds.
   `node_status` shows it in the new field `log_probe_failed` (`null`, or the reason `slow_down` or `http_status`
   and the time), and one WARN line names the node by host. The hold such an answer gives is unchanged. Detail: PR
-  #N; CRD ch.35, status note of 2026-12-23 after T35.62, test row T35.67; ch.64, status note of 2026-12-23.
+  #708; CRD ch.35, status note of 2026-12-23 after T35.62, test row T35.67; ch.64, status note of 2026-12-23.
 
 #### Swaps
 
