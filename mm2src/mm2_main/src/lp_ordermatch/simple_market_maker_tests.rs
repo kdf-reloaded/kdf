@@ -434,3 +434,85 @@ mod price_source_tests {
         assert_eq!(rates.base_provider, Provider::Configured);
     }
 }
+
+/// Plan `swap-minimum-for-claim-fee`, part 1: a creation that the least volume for the claim fee refuses is logged once
+/// when the pair starts being refused and once when its order is created again, not every round.
+mod claim_fee_refusal_lines {
+    use crate::mm2::lp_ordermatch::lp_bot::simple_market_maker_bot::{creation_line, CreationLine,
+                                                                     OrderProcessingError, OrderProcessingResult};
+    use mm2_err_handle::prelude::MmError;
+    use std::collections::HashSet;
+
+    fn below_limit() -> OrderProcessingResult {
+        MmError::err(OrderProcessingError::BelowClaimFeeLimit(
+            "The volume 0.001 of the BTC coin is too low, required at least 0.004".to_owned(),
+        ))
+    }
+
+    fn other_failure() -> OrderProcessingResult {
+        MmError::err(OrderProcessingError::OrderUpdateError("busy".to_owned()))
+    }
+
+    fn lines(refused: &mut HashSet<String>, pair: &str, outcomes: Vec<OrderProcessingResult>) -> Vec<CreationLine> {
+        outcomes
+            .iter()
+            .filter_map(|outcome| creation_line(refused, pair, outcome))
+            .collect()
+    }
+
+    /// Test 9: three rounds refused for the limit give one line, the creation after them one line, and a creation that was
+    /// never refused none.
+    #[test]
+    fn three_refused_rounds_give_one_line_and_the_creation_one() {
+        let mut refused = HashSet::new();
+        let refusals = lines(&mut refused, "BTC/KMD", vec![
+            below_limit(),
+            below_limit(),
+            below_limit(),
+        ]);
+        assert_eq!(refusals.len(), 1, "{refusals:?}");
+        assert!(
+            matches!(&refusals[0], CreationLine::Info(line) if line.contains("BTC/KMD") && line.contains("0.004")),
+            "{refusals:?}"
+        );
+        // Another pair has a state of its own.
+        assert_eq!(lines(&mut refused, "LTC/KMD", vec![below_limit()]).len(), 1);
+        let created = lines(&mut refused, "BTC/KMD", vec![Ok(true), Ok(true)]);
+        assert_eq!(created.len(), 1, "{created:?}");
+        assert!(
+            matches!(&created[0], CreationLine::Info(line) if line.contains("BTC/KMD") && line.contains("created again")),
+            "{created:?}"
+        );
+        assert!(lines(&mut refused, "BTC/KMD", vec![below_limit()]).len() == 1);
+    }
+
+    /// Any other failure is logged every round, as an error, and does not touch the state of the refusal.
+    #[test]
+    fn other_failures_are_logged_every_round() {
+        let mut refused = HashSet::new();
+        let failures = lines(&mut refused, "BTC/KMD", vec![other_failure(), other_failure()]);
+        assert_eq!(failures.len(), 2);
+        assert!(failures
+            .iter()
+            .all(|line| matches!(line, CreationLine::Error(line) if line.contains("busy"))));
+        let mixed = lines(&mut refused, "BTC/KMD", vec![
+            below_limit(),
+            other_failure(),
+            below_limit(),
+        ]);
+        assert_eq!(mixed.len(), 2, "{mixed:?}");
+        assert!(matches!(mixed[1], CreationLine::Error(_)), "{mixed:?}");
+    }
+
+    /// The state lives in the running bot: a bot started again, with an empty one, logs the first refusal again.
+    #[test]
+    fn a_restarted_bot_logs_the_first_refusal_again() {
+        let mut refused = HashSet::new();
+        assert_eq!(
+            lines(&mut refused, "BTC/KMD", vec![below_limit(), below_limit()]).len(),
+            1
+        );
+        let mut restarted = HashSet::new();
+        assert_eq!(lines(&mut restarted, "BTC/KMD", vec![below_limit()]).len(), 1);
+    }
+}

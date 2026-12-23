@@ -610,27 +610,149 @@ pub struct ValidatePaymentInput {
     pub try_spv_proof_until: u64,
     pub confirmations: u64,
 }
-/// Input for watcher-side taker fee validation.
+/// Input for watcher-side taker fee validation (CRD ch.09 R10b, §9.10B B3).
 #[derive(Clone, Debug)]
 pub struct WatcherValidateTakerFeeInput {
-    pub taker_fee_hash: Vec<u8>,
+    /// The fee transaction's 32-byte identifier in the orientation of CRD ch.09 R6b: for a UTXO coin the displayed
+    /// transaction id, the bytes the coin's raw-transaction lookup takes.
+    pub taker_fee_hash: [u8; 32],
+    /// The key that signed the watcher payload: every input of the fee transaction must be signed by it.
     pub sender_pubkey: Vec<u8>,
+    /// The taker-coin start block: the fee transaction must not be confirmed before it.
     pub min_block_number: u64,
+    /// The raw public key of the active network's DEX fee address (`NetConfig::dex_fee_addr_raw_pubkey`), which the
+    /// coin does not know.
     pub fee_addr: Vec<u8>,
     pub lock_duration: u64,
 }
-/// Input for watcher-side taker payment validation.
+/// Input for watcher-side taker payment validation (CRD ch.09 §9.10A item 1, §9.10B B3).
 #[derive(Clone, Debug)]
 pub struct WatcherValidatePaymentInput {
-    pub payment_tx: Vec<u8>,
+    /// The taker payment's 32-byte identifier in the orientation of CRD ch.09 R6b.
+    pub payment_tx_hash: [u8; 32],
     pub taker_payment_refund_preimage: Vec<u8>,
     pub time_lock: u32,
     pub taker_pub: Vec<u8>,
     pub maker_pub: Vec<u8>,
     pub secret_hash: Vec<u8>,
-    pub amount: BigDecimal,
+    /// The confirmation count of the payload; the check requires the smaller of it and one.
     pub confirmations: u64,
+    /// The payload's `taker_payment_requires_nota`; an absent value means not required.
+    pub requires_notarization: bool,
     pub min_block_number: u64,
+}
+/// One answer of a watcher's chain check or fetch (CRD ch.09 §9.10B B3). Each call makes one attempt; the caller owns
+/// retries, waits and deadlines.
+#[derive(Clone, Debug, PartialEq)]
+pub enum WatcherAnswer<T> {
+    /// The check passed, or the transaction was found.
+    Passed(T),
+    /// Not found, or not yet confirmed, notarized or provable: the caller looks again.
+    NotYet(String),
+    /// A check failed for good: the caller stops.
+    Refused(String),
+    /// The read could not be determined; the text carries the marker of CRD ch.51 R100
+    /// ([`crate::swap_evidence::is_undetermined`]).
+    Undetermined(String),
+}
+/// Where a watcher's search for a spend on the coin's own daemon stopped reading blocks (CRD ch.09 §9.10B B3): the
+/// next height to read, and the hash of the last block read. A later search of the same job passes it back and reads
+/// only the blocks after it. A search finds the carried block replaced by a reorganization and then reads again from
+/// the start block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WatcherSearchCursor {
+    pub next_height: u64,
+    /// The hash of the block at `next_height - 1`, in the byte order of the daemon's answers.
+    pub last_block_hash: [u8; 32],
+}
+/// How a watcher's search found the output of a swap payment (CRD ch.09 §9.10A item 2.2, §9.10B B3).
+#[derive(Debug, PartialEq)]
+pub enum WatcherSpend {
+    /// The output is not spent. Only a determined read gives this answer; a failed lookup never does.
+    NotSpent,
+    /// The output is spent, and the spend is not readable yet: the caller looks again.
+    NotYet(String),
+    /// Spent by a spend whose scriptSig selects `OP_0`: the claim.
+    Claimed(TransactionEnum),
+    /// Spent by a spend whose scriptSig selects `OP_1`: the refund.
+    Refunded(TransactionEnum),
+    /// The payment's output does not pay the expected HTLC: the caller stops.
+    Refused(String),
+    /// The read could not be determined; the text carries the marker of CRD ch.51 R100.
+    Undetermined(String),
+}
+/// Whether a coin can serve the watcher's lookups of a transaction by its identifier (CRD ch.09 §9.10B, status note of
+/// 2026-12-22): a coin read through Electrum can; a coin read through its own daemon can when the daemon keeps a
+/// transaction index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WatcherTxIndex {
+    /// The lookups by identifier are served.
+    Kept,
+    /// They are not, for the given cause.
+    NotKept(WatcherTxIndexGap),
+}
+/// Why a coin cannot serve the watcher's lookups by identifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WatcherTxIndexGap {
+    /// The daemon keeps no transaction index.
+    NoIndex,
+    /// The daemon's transaction index is not synced yet.
+    IndexNotSynced,
+    /// The detection failed or its answer was unclear.
+    DetectionFailed,
+    /// The coin has no transaction-index detection.
+    NoDetection,
+}
+impl WatcherTxIndexGap {
+    /// The fixed short reason, without any text of the daemon.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            WatcherTxIndexGap::NoIndex => "the coin's daemon keeps no transaction index",
+            WatcherTxIndexGap::IndexNotSynced => "the coin's daemon has not synced its transaction index yet",
+            WatcherTxIndexGap::DetectionFailed => "the detection of the coin's transaction index failed",
+            WatcherTxIndexGap::NoDetection => "the coin has no transaction-index detection",
+        }
+    }
+}
+/// The answer of a watcher's spend search, with the position a later search of the same job passes back (used only
+/// on a coin read through its own daemon; `None` otherwise).
+#[derive(Debug, PartialEq)]
+pub struct WatcherSpendSearch {
+    pub spend: WatcherSpend,
+    pub cursor: Option<WatcherSearchCursor>,
+}
+/// Input of the watcher's search for the spend of the taker payment (CRD ch.09 §9.10A item 2.2). Neither key is the
+/// node's own.
+#[derive(Clone, Copy, Debug)]
+pub struct WatcherSearchForSwapTxSpendInput<'a> {
+    /// The taker lock time.
+    pub time_lock: u32,
+    /// The taker's key, which signed the payload: the refunding side of the HTLC.
+    pub taker_pub: &'a [u8],
+    /// The payload's maker key: the claiming side of the HTLC.
+    pub maker_pub: &'a [u8],
+    pub secret_hash: &'a [u8],
+    /// The taker payment as the payment check returned it.
+    pub tx: &'a [u8],
+    /// The payload's taker-coin start block.
+    pub search_from_block: u64,
+    /// The position a previous search of the same job returned.
+    pub cursor: Option<WatcherSearchCursor>,
+}
+/// Input of the watcher's search for any spend of the maker payment on the maker coin (CRD ch.09 §9.10A item 2.4,
+/// §9.10B B8).
+#[derive(Clone, Copy, Debug)]
+pub struct WatcherSearchMakerPaymentSpendInput<'a> {
+    /// The maker payment as the watcher fetched it.
+    pub maker_payment_tx: &'a [u8],
+    /// The redeem script of the maker payment's HTLC: the second push of the claim template's first scriptSig. Its
+    /// refunding side is the payload's maker key; its claiming side is the taker's maker-coin key, which the payload
+    /// does not carry.
+    pub redeem_script: &'a [u8],
+    /// The payload's maker-coin start block.
+    pub search_from_block: u64,
+    /// The position a previous search of the same job returned.
+    pub cursor: Option<WatcherSearchCursor>,
 }
 #[derive(Debug, Deserialize, PartialEq)]
 #[serde(tag = "type")]

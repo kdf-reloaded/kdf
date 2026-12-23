@@ -105,7 +105,12 @@ impl Lab {
     /// The step for the missing own orders.
     fn announce_missing(&self) { block_on(reconcile_missing_own_maker_orders(&self.node.ctx, &self.octx())); }
 
-    fn lines(&self) -> Vec<String> { self.octx().claim_fee_minimum.lock().lines() }
+    /// The lines of the claim fee state, then those about orders kept after a failed read (`failed_read_keep`).
+    fn lines(&self) -> Vec<String> {
+        let mut lines = self.octx().claim_fee_minimum.lock().lines();
+        lines.extend(self.octx().failed_read_keep.lock().lines());
+        lines
+    }
 
     /// The lines about the order.
     fn lines_of(&self, uuid: &Uuid) -> Vec<String> {
@@ -153,13 +158,15 @@ impl Lab {
         json::to_value(block_on(update_maker_order_core(self.node.ctx.clone(), request)).unwrap()).unwrap()
     }
 
-    fn setprice(&self, volume: i32) -> Json {
+    fn setprice(&self, volume: i32) -> Json { self.try_setprice(volume).unwrap() }
+
+    fn try_setprice(&self, volume: i32) -> Result<Json, MmError<SetPriceError>> {
         let request = json::from_value(json!({
             "base": "BASE", "rel": "REL", "price": 1, "volume": volume, "min_volume": 1,
             "cancel_previous": false, "save_in_history": false
         }))
         .unwrap();
-        json::to_value(block_on(set_price_core(self.node.ctx.clone(), request)).unwrap()).unwrap()
+        block_on(set_price_core(self.node.ctx.clone(), request)).map(|answer| json::to_value(answer).unwrap())
     }
 
     /// The order in the answer of `my_orders`; `order_status` says the same.
@@ -661,6 +668,48 @@ fn an_order_whose_volume_cannot_be_read_after_waiting_is_not_cancelled() {
     }
 }
 
+/// With `keep_order_on_failed_read` set to `false`, an order that the claim fee left to the step for the missing own
+/// orders is still kept when its volume cannot be read (the claim fee state has no counterpart in the reference), while
+/// an order of a coin without a limit is cancelled as in the reference.
+#[test]
+fn with_the_switch_off_an_order_left_to_the_step_by_the_claim_fee_is_still_kept() {
+    let mut lab = Lab::inactive(
+        &[("BASE", Answer::Error)],
+        json!({ "keep_order_on_failed_read": false }),
+    );
+    let held = order_of(10);
+    let plain = MakerOrder {
+        base: "OTHER".to_owned(),
+        ..order_of(10)
+    };
+    lab.node.save(&[&held, &plain], &[]);
+    block_on(orders_kick_start(&lab.node.ctx)).unwrap();
+    lab.node.activate(&TEST_COINS);
+    TestCoin::get_sender_trade_fee.mock_safe(|_coin, _value, _stage| {
+        let error = coins::TradePreimageError::Transport("server.example: no fee estimate".to_owned());
+        MockResult::Return(Box::pin(async move { MmError::err(error) }))
+    });
+    lab.round();
+    lab.announce_missing();
+    let listed = |uuid: &Uuid| lab.octx().maker_orders_ctx.lock().contains_key(uuid);
+    assert!(!listed(&plain.uuid), "an order without a limit is cancelled");
+    assert!(listed(&held.uuid), "waiting");
+
+    lab.pass_time(WAITING_ENDS_MS);
+    for _ in 0..3 {
+        lab.round();
+        lab.announce_missing();
+    }
+    assert!(listed(&held.uuid), "not cancelled");
+    let shown = lab.shown(&held.uuid);
+    assert_eq!(
+        shown["paused_reason"],
+        json!("not announced yet: its volume could not be read; it is tried again")
+    );
+    assert!(lab.node.published().is_empty());
+    assert_eq!(lab.lines_of(&held.uuid).len(), 1);
+}
+
 /// Test 8: when the limit is read, and what a missing answer changes: a coin is read when its limit is not known and
 /// every 30 minutes; one that does not answer keeps its limit and is asked again in the next round; "no estimate" keeps
 /// a known limit for two hours. A coin without own orders is not read.
@@ -747,9 +796,10 @@ fn the_round_skips_matched_paused_and_untradable_orders() {
     assert_eq!(lab.shown(&untradable.uuid).get("paused"), None);
 }
 
-/// `setprice` reads the limit itself: an order below it is saved and answered as paused with the reason, one above it is
-/// announced with the raised minimum, and both answers are what `my_orders` shows. A limit that cannot be read refuses
-/// nothing: the order waits.
+/// `setprice` reads the limit itself: an order above it is announced with the raised minimum, and the answer is what
+/// `my_orders` shows. Since part 1 of the plan an order below it is refused and leaves nothing behind, and so is an
+/// order whose limit cannot be read (CRD ch.60 R60.6.7 item 6); the first is no longer saved as hidden, the second no
+/// longer saved as waiting.
 #[test]
 fn setprice_answers_with_the_published_minimum_or_the_reason() {
     let mut lab = Lab::new(&[("BASE", Answer::Limit("5")), ("REL", Answer::Limit("8"))]);
@@ -758,31 +808,30 @@ fn setprice_answers_with_the_published_minimum_or_the_reason() {
     assert_eq!(large["published_min_base_vol"], json!("8"));
     assert_eq!(large.get("paused"), None);
     assert_eq!(mins(&lab.node.published()), vec![Some(8.into())]);
-    let small = lab.setprice(7);
-    assert_eq!(small["paused"], json!(true));
-    assert_eq!(
-        small["paused_reason"],
-        json!("REL: the order is hidden, its volume is below the least one for the claim fee, 8 BASE now")
-    );
-    assert_eq!(small.get("published_min_base_vol"), None);
-    assert!(lab.node.published().is_empty());
-    for answer in [&large, &small] {
-        let shown = lab.shown(&uuid_of(answer));
-        for member in ["paused", "paused_reason", "min_base_vol", "published_min_base_vol"] {
-            assert_eq!(shown.get(member), answer.get(member), "{member}");
-        }
+    let shown = lab.shown(&uuid_of(&large));
+    for member in ["paused", "paused_reason", "min_base_vol", "published_min_base_vol"] {
+        assert_eq!(shown.get(member), large.get(member), "{member}");
     }
+    let small = lab.try_setprice(7).unwrap_err();
+    assert!(
+        matches!(small.get_inner(), SetPriceError::ClaimFeeLimitVolume { coin, .. } if coin == "REL"),
+        "{small}"
+    );
+    assert!(lab.node.published().is_empty());
+    assert_eq!(lab.octx().maker_orders_ctx.lock().len(), 1);
 
     let mut lab = Lab::new(&[("BASE", Answer::Error)]);
-    let waiting = lab.setprice(100);
-    assert_eq!(
-        waiting["paused_reason"],
-        json!("BASE: the claim fee is not known yet; the order is announced once it is")
+    let unreadable = lab.try_setprice(100).unwrap_err();
+    assert!(
+        unreadable
+            .to_string()
+            .contains("Cannot check the BASE coin spend safety"),
+        "{unreadable}"
     );
     assert!(lab.node.published().is_empty());
+    assert_eq!(lab.octx().maker_orders_ctx.lock().len(), 0);
     lab.set("BASE", Answer::Limit("5"));
-    lab.round();
-    lab.announce_missing();
+    lab.setprice(100);
     assert_eq!(mins(&lab.node.published()), vec![Some(5.into())]);
 }
 
@@ -970,3 +1019,6 @@ fn a_second_node_follows_the_hiding_and_the_showing() {
         assert!(held(&order.uuid).is_some());
     }
 }
+
+#[path = "claim_fee_refusal_tests.rs"]
+mod claim_fee_refusal_tests;

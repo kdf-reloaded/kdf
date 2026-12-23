@@ -1118,6 +1118,7 @@ pub trait UtxoCoinBuilderCommonOps {
             event_handlers,
             request_id: 0u64.into(),
             list_unspent_concurrent_map: ConcurrentRequestMap::new(),
+            watcher_tx_index: Default::default(),
         });
 
         Ok(NativeClient(client))

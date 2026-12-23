@@ -13,7 +13,8 @@ use mm2_core::{event_dispatcher::{EventListener, EventUniqueId},
 #[cfg(test)] use mocktopus::macros::*;
 use std::any::TypeId;
 use std::ops::Deref;
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::{HashMap, HashSet},
+          sync::Arc};
 
 #[path = "price_service.rs"] pub mod price_service;
 #[path = "simple_market_maker.rs"] mod simple_market_maker_bot;
@@ -97,6 +98,9 @@ pub struct RunningState {
     trading_bot_cfg: SimpleMakerBotRegistry,
     bot_refresh_rate: f64,
     price_sources: Vec<PriceSource>,
+    /// The pairs whose order the last creation refused for the least volume for the claim fee. A new configuration
+    /// starts without any, and the set ends when the bot stops.
+    claim_fee_refused: HashSet<String>,
 }
 
 pub struct StoppingState {

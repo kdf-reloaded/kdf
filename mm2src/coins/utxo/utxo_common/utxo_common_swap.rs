@@ -77,9 +77,7 @@ async fn apply_min_relay_fee_to_htlc_spend<T: UtxoCommonOps>(
     mut fee: u64,
 ) -> UtxoRpcResult<u64> {
     if coin.as_ref().conf.force_min_relay_fee {
-        let relay_fee = get_min_relay_fee(coin.as_ref()).await?;
-        let relay_rate = sat_from_big_decimal(&relay_fee, coin.as_ref().decimals).mm_err(Into::into)?;
-        let relay_component = ActualTxFee::Dynamic(relay_rate).fee_for_shape(tx_size, Zip317Bytes::default());
+        let relay_component = min_relay_fee_floor(coin, tx_size).await?;
         if fee < relay_component {
             fee = relay_component;
         }
@@ -87,10 +85,17 @@ async fn apply_min_relay_fee_to_htlc_spend<T: UtxoCommonOps>(
     Ok(fee)
 }
 
+/// The node's minimum relay fee for a transaction of `tx_size` bytes: `floor(relay_rate * tx_size / 1000)`.
+pub(crate) async fn min_relay_fee_floor<T: UtxoCommonOps>(coin: &T, tx_size: u64) -> UtxoRpcResult<u64> {
+    let relay_fee = get_min_relay_fee(coin.as_ref()).await?;
+    let relay_rate = sat_from_big_decimal(&relay_fee, coin.as_ref().decimals).mm_err(Into::into)?;
+    Ok(ActualTxFee::Dynamic(relay_rate).fee_for_shape(tx_size, Zip317Bytes::default()))
+}
+
 /// The length of the redeem script of a version-one HTLC payment ([`payment_script`]).
 const V1_HTLC_REDEEM_SCRIPT_LEN: usize = 107;
 /// The `script_data` of a version-one claim: a push of the 32-byte secret (33 bytes) and `OP_0`.
-const V1_CLAIM_SCRIPT_DATA_LEN: usize = 34;
+pub(crate) const V1_CLAIM_SCRIPT_DATA_LEN: usize = 34;
 
 /// The transparent bytes ZIP 317 counts for an HTLC spend or refund of one P2SH input and outputs of
 /// `output_bytes` bytes. The input is the signed spend as `p2sh_spend_with_signature` assembles it: a signature
