@@ -186,8 +186,10 @@ fn a_taken_nonce_gets_a_fresh_taker_claim() {
     ]);
 }
 
-/// Brief items 4 and 8, taker: a refusal for the fee is the floor of the next ask, with the minimum it named; at the cap one warning, and no
-/// further ask in the run while the looks go on.
+/// Brief items 4 and 8, taker, with the raise at the cap of 2026-12-23 (items g and h): a refusal for the fee is the
+/// floor of the next ask, with the minimum it named; an answer at the cap writes one warning, clears that floor and
+/// that minimum, and the next scheduled raise asks the coin again, from the pending variant; its replacement is
+/// recorded.
 #[test]
 fn the_floor_and_the_cap_for_the_taker() {
     let entered = start_clock();
@@ -202,27 +204,103 @@ fn the_floor_and_the_cap_for_the_taker() {
                 named_min_rate: Some(77_000),
             },
             ClaimReplacement::AtCap { node_answered: false },
+            replaced_by(tx(2003)),
         ]
         .into(),
-        then_read: Some(Box::new(move |now, _| match now >= entered + 3_000 {
-            true => Ok(()),
-            false => pending(),
+        then_read: Some(Box::new(move |now, bytes| {
+            match bytes == tx(2003).tx_hex() && now >= entered + 2_000 {
+                true => Ok(()),
+                false => pending(),
+            }
         })),
         ..Default::default()
     });
     assert_eq!(node.run(followed::QUICK), CONFIRMED);
-    assert_eq!(times_of("raise"), [600, 1200].map(|s| entered + s));
-    assert!(times_of("look").len() >= 4, "the looks go on at the cap: {:?}", ops());
+    assert_eq!(times_of("raise"), [600, 1200, 1800].map(|s| entered + s));
+    every_raise_follows_a_look();
     let floors: Vec<Option<Vec<u8>>> = with_chain(|c| c.raise_args.iter().map(|args| args.1.clone()).collect());
-    assert_eq!(floors, [None, Some(hex_of(3001))]);
-    assert_eq!(with_chain(|c| c.raise_rates.clone()), [None, Some(77_000)]);
+    assert_eq!(floors, [None, Some(hex_of(3001)), None]);
+    assert_eq!(with_chain(|c| c.raise_rates.clone()), [None, Some(77_000), None]);
     let cap: Vec<String> = lines_at(Level::Warn)
         .into_iter()
         .filter(|line| line.contains("more than the cap"))
         .collect();
     assert_eq!(cap.len(), 1);
     assert!(cap[0].starts_with(&format!("Swap {}:", node.uuid)));
+    assert_eq!(variants_of_the_record(&node), [hex_of(2003)]);
+    assert_eq!(read_bytes().last(), Some(&hex_of(2003)));
+}
+
+/// The raise at the cap, items h and i2, taker: on a coin whose claim is not a UTXO transaction and that answers at
+/// the cap on every raise, each scheduled raise follows a look and asks the coin again, nothing is broadcast and no
+/// new claim is sent, and one warning is written in the run.
+#[test]
+fn a_taker_coin_that_stays_at_the_cap_is_asked_on_every_raise_and_warned_about_once() {
+    let entered = start_clock();
+    let node = node_with_claim_at(entered + 100_000, entered);
+    held_claim();
+    script(Chain {
+        raises_fee: true,
+        reads_last: true,
+        then_raise: Some(Box::new(|_, _| ClaimReplacement::AtCap { node_answered: false })),
+        then_read: Some(Box::new(move |now, _| match now >= entered + 2_900 {
+            true => Ok(()),
+            false => pending(),
+        })),
+        ..Default::default()
+    });
+    assert_eq!(node.run(followed::QUICK), CONFIRMED);
+    let expected = [600, 1200, 1800, 2400].map(|s| entered + s);
+    assert_eq!(times_of("raise"), expected);
+    assert_eq!(times_of("look"), expected);
+    every_raise_follows_a_look();
+    assert!(times_of("broadcast").is_empty(), "{:?}", ops());
+    assert!(times_of(SEND).is_empty(), "{:?}", ops());
     assert!(variants_of_the_record(&node).is_empty());
+    assert!(with_chain(|c| c.raise_args.iter().all(|args| args.1.is_none())));
+    assert_eq!(
+        lines_at(Level::Warn)
+            .iter()
+            .filter(|line| line.contains("more than the cap"))
+            .count(),
+        1
+    );
+}
+
+/// The raise at the cap, item j, taker (review N1): a version at the cap that the nodes refuse for its fee is the floor
+/// of the next ask, which answers at the cap and clears it; the ask after that starts again without a floor, so the
+/// version at the cap is asked for on every second scheduled raise until one is sent.
+#[test]
+fn a_refused_version_at_the_cap_is_asked_for_on_every_second_raise_of_the_taker() {
+    let entered = start_clock();
+    let node = node_with_claim_at(entered + 100_000, entered);
+    held_claim();
+    let at_cap = || ClaimReplacement::AtCap { node_answered: false };
+    script(Chain {
+        raises_fee: true,
+        reads_last: true,
+        raises: [
+            refused_for_fee(tx(3001)),
+            at_cap(),
+            refused_for_fee(tx(3002)),
+            at_cap(),
+            replaced_by(tx(2001)),
+        ]
+        .into(),
+        then_read: Some(Box::new(move |now, bytes| {
+            match bytes == tx(2001).tx_hex() && now >= entered + 3_100 {
+                true => Ok(()),
+                false => pending(),
+            }
+        })),
+        ..Default::default()
+    });
+    assert_eq!(node.run(followed::QUICK), CONFIRMED);
+    assert_eq!(times_of("raise"), [600, 1200, 1800, 2400, 3000].map(|s| entered + s));
+    let floors: Vec<Option<Vec<u8>>> = with_chain(|c| c.raise_args.iter().map(|args| args.1.clone()).collect());
+    assert_eq!(floors, [None, Some(hex_of(3001)), None, Some(hex_of(3002)), None]);
+    assert_eq!(variants_of_the_record(&node), [hex_of(2001)]);
+    assert!(times_of(SEND).is_empty(), "{:?}", ops());
 }
 
 /// Brief item 7, taker: a restart starts from the newest variant of the record and gives every variant to the next

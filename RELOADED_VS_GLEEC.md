@@ -453,6 +453,13 @@ The developer-facing rule (mandatory for AI assistants, strong recommendation fo
   its last check, and whether it can read the swap history; plus the swap depth and the number of able hosts. It is
   read-only and sends nothing to a node. GLEEC KDF has no such request. Contract: CRD ch.64, status note of 2026-12-19
   after D64.3; ch.35, status note of 2026-12-19 after T35.56; for the filter route, ch.64, status note of 2026-12-21.
+- **API keys in request headers for EVM nodes, and request headers by host.** An entry of an EVM `nodes` list may
+  carry a `headers` object that goes to that node only, as a TRON entry already can. The top-level `MM2.json` key
+  `node_headers` maps a host to headers that go to every `https` node of exactly that host, on EVM and TRON coins; a
+  node's own header wins per name, and for TRON `tron_api_key` comes last. The values are secrets: never logged or
+  shown, never sent after a redirect, and in the browser build they need the provider to allow the header (CORS). A
+  key in the URL still works. GLEEC KDF ignores both inputs; a request without them is served as before, so no
+  switch exists. CRD ch.35 R35.1.18.
 
 ### Behavioural divergences without a compatibility switch
 

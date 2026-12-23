@@ -1022,6 +1022,37 @@ fn node_entries_take_headers_and_refuse_bad_ones_without_echoing_them() {
     assert!(!err.to_string().contains("SECRET"));
 }
 
+/// T35.64, T35.65: the node list of a TRON platform reads the `node_headers` of `MM2.json`; an invalid setting refuses
+/// the activation as an invalid `tron_api_key` does, naming `node_headers` only (CRD ch.35 R35.1.18 items 5 and 6).
+#[test]
+fn t35_65_the_tron_node_list_reads_node_headers_and_refuses_an_invalid_one() {
+    let urls = ["https://api.trongrid.io".to_owned(), "http://127.0.0.1:1".to_owned()];
+    let req: Req = serde_json::from_value(request_json("TRX", &urls, json!({}))).expect("a request");
+    let ctx = tron_ctx_with(json!({
+        "node_headers": { "api.trongrid.io": { "TRON-PRO-API-KEY": "T3565-HOST-KEY" } },
+        "tron_api_key": "T3565-API-KEY",
+    }));
+    let nodes = tron_nodes(&ctx, &req.request).expect("a valid setting");
+    assert_eq!(nodes.len(), 2, "a node is missing");
+    for setting in [
+        json!("T3565-HOST-SECRET"),
+        json!({ "https://api.trongrid.io": { "X-T3565": "T3565-HOST-SECRET" } }),
+        json!({ "api.trongrid.io": { "X-T3565": 5 } }),
+    ] {
+        let ctx = tron_ctx_with(json!({ "node_headers": setting }));
+        let err = tron_nodes(&ctx, &req.request).expect_err("an invalid setting was accepted");
+        assert!(
+            matches!(err.get_inner(), ActivationErr::Internal(_)),
+            "the refusal is not Internal"
+        );
+        let text = err.to_string();
+        assert!(text.contains("'node_headers'"), "the error does not name node_headers");
+        for secret in ["trongrid", "X-T3565", "T3565-HOST-SECRET"] {
+            assert!(!text.contains(secret), "the error repeats a configured string");
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // T21.10B.9, D21.10B.3 (b): key policies
 // ---------------------------------------------------------------------------------------------------------------

@@ -241,6 +241,7 @@ pub mod one_host_refund;
 #[cfg(test)] mod lp_coins_dependents_tests;
 pub mod my_tx_history_v2;
 pub mod nft;
+pub mod node_headers;
 pub mod node_health;
 pub mod node_url;
 pub mod qrc20;
