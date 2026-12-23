@@ -1325,6 +1325,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   2026-12-21 on low own minimums, taker orders and the check of today; the count of network-fee entries corrected.
 - [`swap-minimum-for-claim-fee`](docs/plans/swap-minimum-for-claim-fee.md) — part 1, the refusal of new orders below
   the limit, built in PR #696; a note that the default minimum of R60.6.8 is not raised in storage.
+- [`swap-minimum-for-claim-fee`](docs/plans/swap-minimum-for-claim-fee.md) — done: both parts are built, in
+  PRs #689 and #696.
 - [`api-reference-html`](docs/plans/api-reference-html.md) — new, planning: HTML pages with the API reference of
   KDF Reloaded, one page per method; the open questions come first.
 
