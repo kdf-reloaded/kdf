@@ -626,6 +626,14 @@ works; the node is still named host-only everywhere (R-N1). The `headers` object
 and `tron_api_key` of this rule also apply to the entries of the `nodes` list of
 the mmrpc 2.0 route (R21.10B.2).
 
+*Status note (2026-12-23), request headers by host.* The top-level
+`MM2.json` key `node_headers` of [chapter 35](35-evm-v2-activation-rpcs.md)
+R35.1.18 also applies to the nodes of a TRON platform coin. For each header
+name the order is: a header of the node's own entry, then `node_headers`,
+then `tron_api_key`. A TronGrid node that gets `TRON-PRO-API-KEY` from
+`node_headers` counts as keyed. The sentences above are left as written;
+R35.1.18 states the rule.
+
 > **Binding scope (R36).** The endpoint paths and their JSON
 > request/response shapes are the dictated public Tron node API.
 > The client struct, its node-storage representation, and the
@@ -4120,3 +4128,8 @@ V3. The address encoding, protobuf transaction/contract formats,
   to what the code does, records the maintainer decision of 2026-12-21
   on a repeated TRON refund, and rests on chapter 51 and on this
   repository's own code. No cleared sentence was edited.
+- *Clean-context addition (2026-12-23, forbidden corpus not consulted):*
+  the status note of this date after R-N9 (request headers by host) is
+  Reloaded-original. It points to chapter 35 R35.1.18, records the
+  maintainer's decisions of 2026-12-23 and rests on this repository's own
+  code. No cleared sentence was edited.

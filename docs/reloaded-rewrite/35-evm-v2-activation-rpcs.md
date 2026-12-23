@@ -2247,6 +2247,109 @@ weaken security. It is recorded in `docs/GLEEC_COMPATIBILITY.md` with
 > features. The `mm2_net` tests cover each spelling. The wasm-target test
 > compiles but has not run, because the build host has no browser driver.
 
+R35.1.18 **Request headers of an EVM node, and request headers by host
+(Reloaded; clean-room original; maintainer decisions of 2026-12-23; no
+switch).** Some node providers take an API key in a request header. This rule
+lets a node entry carry request headers, as a TRON node entry already can
+([chapter 21](21-tron-integration.md) R-N9), and adds one `MM2.json` setting
+that gives headers to every node of one host. A key in the path or query of a
+node URL keeps working as before. No other form, such as a key in the request
+body, is added.
+
+1. *A node's own headers.* An entry of the `nodes` list of an EVM platform
+   coin (R35.1.1), on every activation route that takes that list, may carry
+   `headers`: an object whose members are header names, each with a string
+   value. The members of an absent `headers`, of `null` and of an empty
+   object are none. Every name MUST be a valid HTTP header name and every
+   value a valid HTTP header value. Otherwise, and when `headers` or a value
+   has another type, the activation is refused before any node is asked. The
+   error names the node by its list position and host-only form (R35.1.14),
+   and repeats no header name or value. The legacy `enable` method takes its
+   nodes as plain URL strings, so its nodes have no own headers; `node_headers`
+   (item 4) applies to them as to any other EVM node.
+2. *Where the headers go.* The headers of an entry go with every HTTP request
+   to that node, whatever reads it: the requests through the coin's failover
+   transport, the direct requests of the node checks, and any other request
+   to the node's URL. They go to no other node, also not to another node of
+   the same host. A `Content-Type` header among them is replaced by the one
+   the request needs.
+3. *No redirect.* A request that carries a header from this rule never
+   follows a redirect, so the header cannot reach another URL. On the native
+   build the shared HTTP client follows no redirect. On the browser build the
+   request is made with manual redirect handling: a redirect answer is a
+   failed attempt at that node, and the failover moves on as for any other
+   failed attempt.
+4. *`node_headers`.* The optional top-level `MM2.json` key `node_headers` is
+   an object whose members are host names, each with a headers object of
+   the form of item 1. A host name is a bare host: a DNS name or an IP
+   address, with no scheme, port, path or userinfo. The headers of a host go
+   to a node when the node URL's scheme is `https` and the URL's host equals
+   that host name exactly, letter case ignored. The port does not matter.
+   A prefix, suffix, subdomain or substring never matches, and neither does
+   the userinfo of a URL. A node whose URL is `http` gets nothing from
+   `node_headers`; the headers of its own entry still go with its requests.
+   For each header name (letter case ignored), a header of the node's own
+   entry wins over the same name from `node_headers`.
+5. *Which nodes.* `node_headers` applies to the nodes of an EVM platform coin
+   and to the nodes of a TRON platform coin. For a TRON node the order is: a
+   header of the node's own entry, then `node_headers`, then `tron_api_key`
+   (R-N9), which still goes only to the TronGrid hosts of R-N9 and only when
+   neither of the first two sets `TRON-PRO-API-KEY`. A TronGrid node that gets
+   `TRON-PRO-API-KEY` from `node_headers` counts as keyed wherever chapter 21
+   asks whether a node carries that header. No other coin family reads
+   `node_headers`.
+6. *An invalid setting.* When `node_headers` is not an object, a host name is
+   not a bare host, or a headers object breaks item 1, the activation of an
+   EVM or TRON platform coin is refused. The error names `node_headers` only,
+   and repeats no host name, header name or value. Other coin families
+   start as before.
+7. *Secrets.* The headers of both sources are credentials under R35.1.17. No
+   log line, error text, RPC answer or debug output shows a header name or
+   value from them; a debug form says `headers: <set>` and
+   `node_headers: <set>`. A node is named in the host-only form of R35.1.14.
+   No peer sees the headers.
+8. *Browser build.* Before a request, a browser asks the provider in a CORS
+   preflight which request headers the page may send. On the browser build a
+   node with headers therefore works only when its provider allows those
+   headers from the page's origin. Otherwise the node fails like a node that
+   does not answer.
+9. *Agreement.* A header does not change how nodes count for the agreement
+   between hosts: two hosts of one provider are still one operator.
+
+A reference client never sends either form, and GLEEC KDF ignores both. An
+additive input that changes nothing for a request without it needs no switch
+(the second arm of the default-side rule, `docs/COMPAT_SWITCHES.md`).
+
+> T35.63 *A node's own headers.* An entry with headers activates. A scripted
+> sender sees the headers on every request to that node: through the
+> failover, and on the direct request of a node check. A second node of the
+> same host and a node of another host get none. A `Content-Type` among them
+> is replaced. An invalid name, an invalid value, a value that is not a
+> string and a `headers` that is not an object each refuse the activation. The
+> error names the position and the host, and contains no header name or value.
+>
+> T35.64 *`node_headers`.* The headers of a host go to an `https` node of that
+> host in any letter case and on any port. They go neither to an `http` node
+> of that host nor to a node whose host only ends with, starts with or
+> contains the host name, nor to a URL whose userinfo carries it. A node's own
+> header wins per name and the other names of the host are added. A setting
+> that is not an object, a host name with a scheme, port or path, and an
+> invalid header each refuse the activation of an EVM coin. The error names
+> `node_headers` only.
+>
+> T35.65 *TRON order.* For a TronGrid node over `https`: a node's own
+> `TRON-PRO-API-KEY` wins over `node_headers`, which wins over
+> `tron_api_key`. A TronGrid node keyed only through `node_headers` counts
+> as keyed. A non-TronGrid TRON host listed in `node_headers` gets its
+> headers, and no `tron_api_key`.
+>
+> T35.66 *Secrets and redirects.* With headers from both sources, the debug
+> forms of the node entry, the transport and the configuration show `<set>`.
+> These texts contain no header name or value: an error answer of the node, a
+> timeout, a refused activation and the error after every node failed. The
+> browser-build request of a node with headers is built with manual redirect
+> handling.
+
 ---
 
 ## 35.2 `enable_erc20` -- single token on an active platform (and `enable_nft`)
@@ -4267,6 +4370,13 @@ is decided together with this item.
   R17.8.2) and on this repository's code. It takes no forbidden-class input,
   so chapter 01 R38 is not engaged and no gate pass is required. No cleared
   sentence was edited.
+- *Clean-side addition of 2026-12-23 -- the rule R35.1.18 (request headers of
+  an EVM node, and request headers by host) with the test rows T35.63 to
+  T35.66.*
+  Reloaded-original; it records the maintainer's decisions of 2026-12-23 and
+  rests on R35.1.14, R35.1.17, chapter 21 R-N9 and this repository's code. It
+  takes no forbidden-class input, so chapter 01 R38 is not engaged and no
+  gate pass is required. No cleared sentence was edited.
 - *Pointer added 2026-12-20 -- the note after the status note "TRON switched
   on" of 2026-11-20.* Reloaded-original; it names the status notes of that
   date in chapter 21 and states no behavior of its own. No forbidden-class

@@ -536,6 +536,53 @@ Read more: CRD chapter 35 (status note of 2026-12-19 after T35.56), chapter 51 (
 that can read the swap history) and chapter 64 (status note of 2026-12-19 after D64.3); for the filter route, chapter 17
 (status note of 2026-12-21 after R17.8.2).
 
+### EVM node API keys
+
+Some node providers want an API key. There are three ways to send one:
+
+- **In the URL.** Put the key in the URL's path or query, if the provider takes it there, for example
+  `https://rpc.example.org/v1/YOUR_KEY` or `https://rpc.example.org/?key=YOUR_KEY`. This works as before.
+- **In a node's own `headers`.** An entry of the `nodes` list may carry an object of request headers that go to that
+  node only, for example
+  `{"url": "https://rpc.example.org/ethereum", "headers": {"X-API-Key": "YOUR_KEY"}}`. The legacy `enable` method
+  takes plain URL strings, so there use the URL or `node_headers`.
+- **For every node of one host, with `node_headers`.** The optional top-level `MM2.json` key `node_headers` maps a host
+  name to request headers:
+
+  ```json
+  "node_headers": {
+    "rpc.example.org": {"X-API-Key": "YOUR_KEY"}
+  }
+  ```
+
+  The headers go to every node whose URL is `https` and whose host is exactly that name, in any letter case and on
+  any port. A longer or shorter name never matches, so `rpc.example.org` does not match `eu.rpc.example.org`. A node
+  whose URL is `http` gets nothing from `node_headers`. When a node's own `headers` has a header of the same name, the
+  node's own one wins. The other names of the host are still added.
+
+The host is a bare name or IP address, with no `https://`, port or path. A header name must be a valid HTTP header
+name and a value a valid HTTP header value given as a string. Otherwise the coin does not activate, and the error
+names the node's position and host, or `node_headers`, without repeating the header.
+
+`node_headers` applies to EVM coins and to TRON coins. For a TRON node, the order is the node's own header, then
+`node_headers`, then `tron_api_key` (see [TRON node list and API key](#tron-node-list-and-api-key)).
+
+Header values are secrets. No log line, error text, RPC answer or debug output shows them, they go to no other node,
+and no peer sees them. A request that carries a header does not follow a redirect, so the header never reaches
+another URL. A node is shown by its host only.
+
+In the browser (WASM) build, the browser first asks the provider, in a CORS preflight, which request headers the page
+may send. The node works only when its provider allows that header from the page's origin. Otherwise the node fails
+like a node that does not answer.
+
+A key does not change how nodes count for the agreement between hosts (see "Swap evidence from one host"). Two host
+names of one provider are still one operator, so list nodes of two different providers.
+
+> **Compatibility:** Komodo DeFi Framework and GLEEC KDF ignore the `headers` member of an EVM `nodes` entry and
+> `node_headers`; a client written for them never sends either. See [GLEEC compatibility](GLEEC_COMPATIBILITY.md).
+
+Read more: CRD chapter 35, R35.1.18.
+
 ### Unconfirmed chain limit
 
 Nodes derived from Bitcoin Core refuse a transaction that would have more than 25 unconfirmed transactions in its
@@ -670,7 +717,9 @@ to TronGrid only: the hosts `api.trongrid.io`, `nile.trongrid.io` and `api.shast
 matched exactly (letter case ignored), and only over HTTPS. A TronGrid host given as `http://` gets
 no key; the headers of its own entry are still sent, as configured. The key is never sent to another
 host of the same list, so a list can mix TronGrid with other providers. A header of the same name on a node's own entry wins over
-`tron_api_key` for that node.
+`tron_api_key` for that node. The top-level `node_headers` setting of [EVM node API keys](#evm-node-api-keys) applies
+to TRON nodes too. It comes after a node's own header and before `tron_api_key`, and a TronGrid node that gets
+`TRON-PRO-API-KEY` from it counts as keyed for the history below.
 
 The key also decides whether a TRON coin has a transaction history. With `tx_history: true` in the
 activation request, the history runs only when the node list has a TronGrid host over HTTPS that

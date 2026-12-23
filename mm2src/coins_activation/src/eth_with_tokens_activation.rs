@@ -18,6 +18,7 @@ use coins::hd_pubkey::HDXPubExtractor;
 use coins::hd_wallet::HDAddressId;
 use coins::my_tx_history_v2::TxHistoryStorage;
 use coins::nft::{fetch_and_store_owned_nfts, Chain, ChainTicker, EnableNftError, NftCtx, NftInfo, NftProvider};
+use coins::node_headers::{parse_header_object, HeaderMap, HeaderObjectError};
 use coins::node_url::{host_only, ServiceUrl};
 use coins::rpc_command::get_my_address::PathToAddress;
 use coins::{is_wallet_only_conf, BalanceError, CoinBalance, CoinProtocol, MarketCoinOps, UnexpectedDerivationMethod};
@@ -66,8 +67,8 @@ pub struct EthNode {
     #[serde(default)]
     #[allow(dead_code)]
     pub komodo_proxy: bool,
-    /// The request headers of this node, for a TRON platform only (CRD ch.21 R-N9): an object of header names and
-    /// values, kept raw so that an EVM request that carries one is unchanged. A secret: never rendered.
+    /// The request headers of this node (CRD ch.35 R35.1.18 item 1, ch.21 R-N9): an object of header names and
+    /// values, kept raw here and validated by the activation of the platform's family. A secret: never rendered.
     #[serde(default)]
     headers: Json,
 }
@@ -661,8 +662,11 @@ fn activation_params(
 
     let (swap_gas_fee_policy, swap_gas_fee_policy_source) =
         coins::eth::resolve_swap_gas_fee_policy(request.swap_gas_fee_policy, platform_conf);
+    // A TRON platform reads the headers of its nodes with its own node list (`tron::tron_nodes`).
+    let own_headers = if tron { Vec::new() } else { evm_node_headers(request)? };
     let params = EthCoinActivationParams {
         urls: request.nodes.iter().flatten().map(|node| node.url.clone()).collect(),
+        own_headers,
         swap_contract_address,
         fallback_swap_contract,
         swap_v2_contracts: swap_v2_contracts.as_ref().map(|(contracts, _)| *contracts),
@@ -686,6 +690,38 @@ fn activation_params(
             .mm_err(ActivationErr::from)?;
     }
     Ok(params)
+}
+
+/// The headers of each entry of the request's `nodes` of an EVM platform, in the order of the list (CRD ch.35 R35.1.18
+/// item 1). No node is contacted.
+///
+/// # Errors
+///
+/// `InvalidPayload` for a `headers` value that is not an object (or `null`), a name that is not a valid HTTP header
+/// name, or a value that is not a string that is a valid HTTP header value. The text names the node by its position
+/// in the list and its host-only form, and repeats no header name or value.
+fn evm_node_headers(request: &EthWithTokensActivationRequest) -> Result<Vec<HeaderMap>, MmError<ActivationErr>> {
+    request
+        .nodes
+        .iter()
+        .flatten()
+        .enumerate()
+        .map(|(index, node)| {
+            parse_header_object(&node.headers).map_to_mm(|e| {
+                let (position, host) = (index + 1, host_only(&node.url));
+                let what = match e {
+                    HeaderObjectError::NotAnObject => {
+                        "a 'headers' value that is not an object of header names and values"
+                    },
+                    HeaderObjectError::BadName => "a header name that is not a valid HTTP header name",
+                    HeaderObjectError::BadValue => {
+                        "a header value that is not a string that is a valid HTTP header value"
+                    },
+                };
+                ActivationErr::InvalidPayload(format!("EVM node {position} ({host}) has {what}"))
+            })
+        })
+        .collect()
 }
 
 /// The bounds of the wait for the first usable node of an EVM platform (CRD ch.35, status note of 2026-12-16 after
@@ -1236,4 +1272,6 @@ fn eth_activation_trezor_connect_processor(
     .with_pin_timeout(TREZOR_PIN_TIMEOUT)
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod node_headers_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))] mod tests;

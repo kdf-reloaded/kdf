@@ -159,6 +159,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - *What to do:* a client that offers small BTC orders should read the threshold of the refusal, or call
     `trade_preimage` first. The settings of the previous item turn it off. Detail: PR #696; CRD ch.60 R60.6.10.
 
+### Added
+
+#### EVM nodes
+
+- **An EVM node can be sent an API key in a request header.** Some node providers take the key only in a header.
+  An entry of an EVM `nodes` list may now carry a `headers` object, for example
+  `{"url": "https://rpc.example.org/ethereum", "headers": {"X-API-Key": "..."}}`, whose headers go to that node only.
+  Until now `headers` was read for TRON nodes only. The new top-level `MM2.json` key `node_headers` maps a host name
+  to headers that go to every node of exactly that host over HTTPS, on EVM and TRON coins. A node's own header wins
+  over `node_headers` for the same name, and for TRON `tron_api_key` comes last. An invalid header refuses the
+  activation without repeating it. The values are secrets: no log line, error text, RPC answer or debug output shows
+  them, they go to no other node, and a request that carries one does not follow a redirect. In the browser build a
+  custom header needs the provider to allow it (a CORS preflight). A key in the URL works as before. Detail: PR #N;
+  CRD ch.35 R35.1.18; ch.21, status note of 2026-12-23 after R-N9.
+
 ### Changed
 
 #### Orders
