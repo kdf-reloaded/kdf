@@ -182,8 +182,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   for a failed swap) and, in a taker's record, the watcher payload, written as `[null, null]` when the record has
   none. The node stores the same copy in its statistics before it publishes, and publishes nothing when that store
   fails. A node that receives such a report stores its own prices when it has a rate, and otherwise the prices the
-  report carried; a carried price fills the statistics' price columns only when it reads as a non-negative decimal
-  number. GLEEC and Komodo nodes read these reports. Detail: PR #704; CRD ch.51 §51.7A R50C to R50E.
+  report carried; a carried price fills the statistics' price columns only when it is plain digits with at most one
+  decimal point and digits on both sides of it, with no sign and no exponent. GLEEC and Komodo nodes read these
+  reports. Detail: PR #704; CRD ch.51 §51.7A R50C to R50E.
 - **A refund of the node's own payment goes out on one host's answer when fewer than two hosts answer.** This
   applies to legacy swaps on every coin under the agreed chain reads. `recover_funds_of_swap` builds and sends the
   refund on the one answer. An automatic refund does the same once its wait for agreeing hosts has run out; the

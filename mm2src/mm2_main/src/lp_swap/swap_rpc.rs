@@ -120,30 +120,17 @@ fn snapshot_prices(snapshot: Option<&FiatPriceSnapshot>) -> Option<(String, Stri
 }
 
 /// Whether a carried price `text` may fill a price column of the statistics index (CRD ch.51 R50D item 4; the status
-/// note of 2026-12-22 after §51.10A, item 5): it reads as a non-negative decimal number, that is, it parses as the
-/// decimal type of the node's own prices and is not negative, with no surrounding whitespace and no sign. It starts
-/// with a digit and holds only digits and a decimal point, then at most one exponent part: `e` or `E`, an optional
-/// `+` or `-`, and one to four digits; an exponent of more than four digits or of any other form fails. A text that
-/// parses is never negative: the leading digit leaves no room for a minus sign of the number. The node's own price
-/// strings are plain digits with an optional fractional part and never use an exponent; an exponent form within the
-/// bound passes because the decimal type reads it.
+/// note of 2026-12-22 after §51.10A, item 5): it is a plain decimal number, that is, ASCII digits with at most one
+/// decimal point and digits on both sides of the point. No sign, no exponent, no whitespace and no other character:
+/// `"1."` and `".5"` fail, and so does an empty text. Leading and trailing zeros are allowed. This is the form of the
+/// node's own price strings.
 #[cfg(not(target_arch = "wasm32"))]
 fn is_column_price(text: &str) -> bool {
-    let (mantissa, exponent) = match text.split_once(['e', 'E']) {
-        Some((mantissa, exponent)) => (mantissa, Some(exponent)),
-        None => (text, None),
-    };
-    let starts_with_digit = mantissa.bytes().next().is_some_and(|first| first.is_ascii_digit());
-    let plain_mantissa = mantissa.bytes().all(|byte| byte.is_ascii_digit() || byte == b'.');
-    starts_with_digit && plain_mantissa && exponent.is_none_or(is_short_exponent) && text.parse::<BigDecimal>().is_ok()
-}
-
-/// Whether `exponent`, the text after the exponent marker of a carried price, is an optional `+` or `-` followed by
-/// one to four digits and nothing else.
-#[cfg(not(target_arch = "wasm32"))]
-fn is_short_exponent(exponent: &str) -> bool {
-    let digits = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
-    (1..=4).contains(&digits.len()) && digits.bytes().all(|byte| byte.is_ascii_digit())
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    match text.split_once('.') {
+        Some((whole, fraction)) => digits(whole) && digits(fraction),
+        None => digits(text),
+    }
 }
 
 /// The price columns that a received record fills when the node's own fetch yields no rate: the prices the report
@@ -174,9 +161,9 @@ fn carried_snapshot(swap: &SavedSwap) -> Option<FiatPriceSnapshot> {
 /// (CRD ch.62 R62.7.2), as the node's own re-encoding of the decoded record: members it does not know are not kept.
 /// When its own fetch yields a rate, the node sets its own prices as decimal strings in the two price members,
 /// replacing the carried ones, and fills the price columns of the index from them. When it yields none, the record
-/// keeps the prices the report carried, unchanged, and a carried price fills its column only when it reads as a
-/// non-negative decimal number ([`is_column_price`]); a report that carried none is stored without prices (CRD ch.51
-/// R50D item 4; the status note of 2026-12-22 after §51.10A, item 5).
+/// keeps the prices the report carried, unchanged, and a carried price fills its column only when it is a plain
+/// decimal number ([`is_column_price`]); a report that carried none is stored without prices (CRD ch.51 R50D item 4;
+/// the status note of 2026-12-22 after §51.10A, item 5).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) async fn save_stats_swap(ctx: &MmArc, mut swap: SavedSwap) -> Result<(), String> {
     let fetched = fetch_completion_fiat_snapshot(ctx, &swap).await;

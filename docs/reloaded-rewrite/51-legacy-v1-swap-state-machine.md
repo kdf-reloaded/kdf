@@ -7832,9 +7832,10 @@ and the 33-byte key width of R62 MUST NOT be relaxed, on either netid.
 >    carries the same form; the node's own record and the RPC answers keep
 >    the event as stored.
 > 5. *The receiver.* As R50D item 4. A received price fills its price
->    column only when it is a string that reads as a non-negative
->    decimal number. Any other value is kept in the statistics file as
->    received and fills no price column.
+>    column only when it is a string of plain digits with at most one
+>    decimal point, digits on both sides of it, and no sign or exponent.
+>    Any other value is kept in the statistics file as received and fills
+>    no price column.
 > 6. *Null `swap_version`.* No reader of a legacy row reads the column;
 >    a row with null is listed and loaded as any legacy row.
 >

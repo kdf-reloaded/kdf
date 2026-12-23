@@ -13,7 +13,7 @@
 use super::swap_status_answer_tests::{legacy_body, parsed};
 use super::terminal_report_tests::{only_publication, price_response, record, report_form, Outcome, Role, TestNode};
 use super::*;
-use crate::mm2::lp_ordermatch::price_service::stub_server::{dead_url, serve, OK};
+use crate::mm2::lp_ordermatch::price_service::stub_server::{dead_url, price_document, serve, OK};
 use crate::mm2::lp_swap::swap_v2_rpcs;
 use crate::mm2::lp_swap::taker_swap::{TakerSavedEvent, TakerSwapEvent, WatcherMessageData};
 use common::block_on;
@@ -1323,8 +1323,8 @@ fn t51_90_5_a_received_reference_report_is_stored_with_the_right_prices() {
 }
 
 /// CRD ch.51 R50D item 4 and the status note of 2026-12-22 after §51.10A, item 5: a carried price fills a column only
-/// when it reads as a non-negative decimal number. Every form of the node's own price strings passes; those forms
-/// are plain digits with an optional fractional part, never an exponent.
+/// when it is a plain decimal number: digits with at most one decimal point and digits on both sides of it. Every
+/// form of the node's own price strings passes; those forms are plain digits with an optional fractional part.
 #[test]
 fn t51_90_a_column_price_reads_as_a_non_negative_decimal() {
     use common::mm_number::{BigRational, MmNumber};
@@ -1348,21 +1348,15 @@ fn t51_90_a_column_price_reads_as_a_non_negative_decimal() {
         );
         assert!(is_column_price(own), "the node's own price string passes");
     }
-    for text in ["0", "1.25", "0.000001", "1e-5", "2.5E3", "1e9999", "1E-9999", "1e+5"] {
-        assert!(is_column_price(text), "a non-negative decimal passes");
+    for text in ["0", "1.25", "0.000001", "00012.5000"] {
+        assert!(is_column_price(text), "a plain decimal passes");
     }
     let failing = [
-        "-1",
-        "-0.5",
-        "abc",
-        "",
-        " 1",
-        "1 ",
-        "+1",
-        "NaN",
-        "inf",
-        "1_0",
-        "-1e5",
+        "1e-5",
+        "2.5E3",
+        "1e9999",
+        "1E-9999",
+        "1e+5",
         "1.5e-9223372036854775807",
         "1e-9223372036854775808",
         "1e99999",
@@ -1370,17 +1364,72 @@ fn t51_90_a_column_price_reads_as_a_non_negative_decimal() {
         "1e+",
         "1e5e5",
         "1e-5.0",
+        "-1",
+        "-0.5",
+        "+1",
+        "-1e5",
+        " 1",
+        "1 ",
+        "1 .5",
+        "1.",
+        ".5",
+        ".",
+        "1.2.3",
+        "",
+        "1_0",
+        "abc",
+        "NaN",
+        "inf",
     ];
     for text in failing {
-        assert!(
-            !is_column_price(text),
-            "a text that is not a non-negative decimal fails"
-        );
+        assert!(!is_column_price(text), "a text that is not a plain decimal fails");
+    }
+}
+
+/// The node's own writer (CRD ch.51 R50C item 1.1, R50D item 4): a successful swap whose completion prices are a very
+/// small and a very large value, as the price service yields them, writes both as plain decimals into its saved
+/// record, its published report and its statistics copy: each passes [`is_column_price`], holds no exponent and reads
+/// back as the same value.
+#[test]
+fn t51_90_the_own_writer_writes_a_tiny_and_a_huge_price_as_plain_decimals() {
+    const TINY: &str = "0.00000001234";
+    const HUGE: &str = "123456789012345678901234567890.5";
+    let response = price_document(&[
+        ("RIN", TINY, "livecoinwatch", 1_794_066_000),
+        ("KMD", HUGE, "coingecko", 1_794_066_000),
+    ]);
+    for role in [Role::Maker, Role::Taker] {
+        let (source, _) = serve(OK, response.clone());
+        let mut node = TestNode::with_price_urls(json!([source]));
+        let uuid = Uuid::new_v4();
+        node.store_own_record(&record(uuid, role, "RIN", "KMD", Outcome::Success, false));
+
+        node.report_for_real(uuid);
+
+        let written = read_record_file(&node, uuid);
+        let (published, stats) = report_and_stats(&mut node, uuid, role);
+        for (copy, what) in [
+            (&written, "the saved record"),
+            (&published, "the publication"),
+            (&stats, "the statistics file"),
+        ] {
+            for (member, expected) in [("maker_coin_usd_price", TINY), ("taker_coin_usd_price", HUGE)] {
+                let Some(text) = copy.get(member).and_then(Value::as_str) else {
+                    panic!("{what}: the price member is a string");
+                };
+                assert!(is_column_price(text), "{what}: the price is a plain decimal");
+                assert!(!text.contains(['e', 'E']), "{what}: the price holds no exponent");
+                assert!(
+                    text.parse::<BigDecimal>().unwrap() == expected.parse::<BigDecimal>().unwrap(),
+                    "{what}: the price reads back as the same value"
+                );
+            }
+        }
     }
 }
 
 /// CRD ch.51 R50D item 4 and the status note of 2026-12-22 after §51.10A, item 5: with no rate of the receiver's
-/// own, a carried price fills its column only when it reads as a non-negative decimal number; a failing price
+/// own, a carried price fills its column only when it is a plain decimal number; a failing price
 /// leaves its column empty, the other column is still filled, and the statistics file keeps both carried members
 /// as received.
 #[test]
@@ -1417,7 +1466,7 @@ fn t51_90_a_received_price_that_is_not_a_non_negative_decimal_fills_no_column() 
             assert!(
                 maker_column.as_deref() == Some(*maker_column_expected)
                     && taker_column.as_deref() == Some(*taker_column_expected),
-                "only a non-negative decimal fills its price column"
+                "only a plain decimal fills its price column"
             );
         }
     }
