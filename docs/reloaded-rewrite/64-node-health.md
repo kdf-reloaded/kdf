@@ -386,7 +386,8 @@ where it comes from is open with the maintainer.
 >   of `"slow_down"` and `"http_status"` and `t` a Unix time in seconds. While
 >   it is not `null`, `able` is `false`.
 >
-> Test row T35.67 of chapter 35.
+> Test row T35.67 of chapter 35. The expected answer of test row T64.9 now
+> carries `"log_probe_failed": null` for each of its nodes.
 
 ## 64.9 Baseline Verifications
 

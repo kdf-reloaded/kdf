@@ -507,7 +507,8 @@ A node can read the swap history when it serves the swap contract's logs and doe
 swap depth are pruned or too old. It serves the logs by `eth_getLogs` or, when it refuses that request, through a filter
 (`eth_newFilter`, then `eth_getFilterLogs`). A node not checked yet counts as able; a node that refuses `eth_getLogs`
 counts only once the filter has worked. A node whose log reads in the hourly check get HTTP 429 or another failure
-status, while it answers its other requests, does not count until a log read of it succeeds. For a new swap only the hosts with such a node count:
+status, while it answers its other requests, does not count until a log read of it succeeds. For a new swap only the
+hosts with such a node count:
 
 - A coin listed with two or more hosts needs two such hosts, whatever `swap_evidence_allow_single_host` says. Until a
   second one is back, its orders pause and a new swap is refused with "fewer than two hosts can read the swap history".
