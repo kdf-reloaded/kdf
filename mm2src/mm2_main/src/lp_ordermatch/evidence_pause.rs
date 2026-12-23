@@ -349,7 +349,7 @@ pub(crate) struct OwnOrder {
 /// orders in the wallet's chains of unconfirmed transactions ([`refresh_chain_pause`]); logs one INFO line per change,
 /// in ticker order; sets the order-book pairs whose keep-alives are skipped; and announces again in full the orders of
 /// a coin that is ready again and every order of a pair that is no longer paused, unless the order's pair is still
-/// paused for either cause. Beside the judgements it reads the limits of the coins for the claim fee, and at the end it
+/// paused for either cause or its matches leave less than its minimum available. Beside the judgements it reads the limits of the coins for the claim fee, and at the end it
 /// brings the orders in line with them (`claim_fee_minimum`). Orders whose coins are not active are left alone.
 pub(crate) async fn refresh_maker_pauses(ctx: &MmArc, ordermatch_ctx: &OrdermatchContext) {
     // Read before the snapshot: a pair paused for a new order after this is kept by the rebuild below.
@@ -448,6 +448,11 @@ pub(crate) async fn refresh_maker_pauses(ctx: &MmArc, ordermatch_ctx: &Ordermatc
         }
         // The order may have been cancelled or filled meanwhile: then it is not announced.
         if !ordermatch_ctx.maker_orders_ctx.lock().contains_key(&uuid) {
+            continue;
+        }
+        // Nor is an order whose matches leave less than its minimum: in the order book it keeps the copy last
+        // announced, and one that is not there is left to the step for the missing own orders.
+        if order.available_amount() < order.min_base_vol {
             continue;
         }
         maker_order_created_p2p_notify(

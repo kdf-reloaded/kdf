@@ -1,6 +1,6 @@
 # Plan: a swap is large enough for its claim fee
 
-**Status:** in progress (scheduled for 0.6.0; the setting, the effective minimum and part 2 built in PR #689, part 1 in PR #696) — **Last reviewed:** 2026-12-22
+**Status:** done (PRs #689, #696; ships in 0.6.0) — **Last reviewed:** 2026-12-23
 
 **CRD:** ch.60 R60.6.7 and R60.6.8 (Reloaded-original rules), by dated notes only; no cleared sentence is edited.
 Clean side.
