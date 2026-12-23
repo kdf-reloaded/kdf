@@ -10,16 +10,17 @@
 //! finds there is adopted as on every coin, joins the variants held, and the raise goes on: the coin answers when a
 //! variant is mined. When a raise is due it runs in the place of the broadcast of R138, which follows all the same when
 //! the raise broadcast nothing, and while the raise has stopped for the run ([`RaiseStop`]) the broadcasts of R138 go on
-//! alone. The cap does not stop the raises of such a coin. A broadcast of R138 that the servers refuse
-//! for its fee tells the raise the minimum they name, and on the taker's side gets an attempt of its own
-//! ([`RaiseAsk::BroadcastRefused`]).
+//! alone. A broadcast of R138 that the servers refuse for its fee tells the raise the minimum they name, and on the
+//! taker's side gets an attempt of its own ([`RaiseAsk::BroadcastRefused`]).
 //!
 //! The schedule: the first look and raise comes [`ClaimWaitPacing::raise_first_secs`] after the send of the claim,
 //! then one every [`ClaimWaitPacing::raise_every_secs`], while the next one is before the half point between the send
 //! of the first variant and the counterparty's refund time; from the half point on, one every
 //! [`ClaimWaitPacing::raise_late_secs`]. A look that finds a spend with the swap's secret adopts it and nothing is
 //! sent; a look without an agreed answer sends nothing; the schedule goes on either way. Raising ends for good at the
-//! stage's deadline, and at the cap of the coin, after which the looks go on without raises.
+//! stage's deadline. The cap of the coin does not end it, on any coin: above the cap the coin sends one replacement at
+//! exactly the cap when that is enough for the nodes, and otherwise nothing that time ([`ClaimReplacement::AtCap`]);
+//! each later raise computes everything again, and the cap is warned about once per run.
 //!
 //! A replacement writes no swap event. It is written to the swap's recovery record as an entry of origin `swap`
 //! ([`record_claim_variant`]), so a restart starts from the newest variant.
@@ -60,8 +61,6 @@ pub(super) struct ClaimRaise {
 /// Why the scheduled raises of a run ended.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum RaiseStop {
-    /// A replacement would cost more than the cap, on a coin whose claim is not a UTXO transaction.
-    AtCap,
     /// Another transaction of the node spends the output of the claim.
     OutputSpent,
     /// The claim cannot be replaced.
@@ -354,14 +353,11 @@ pub(super) async fn raise_pending_claim<C: OwnClaim + ?Sized>(
         },
         ClaimReplacement::NonceTaken => RaiseEnd::FreshClaimDue,
         ClaimReplacement::AtCap { node_answered } => {
-            if party.claim_coin().claim_is_utxo_transaction() {
-                // The next raise computes everything again, so a minimum a node named no longer counts once it has
-                // fallen; while it has not, the node names it again.
-                raise.fee_floor = None;
-                raise.named_min_rate = None;
-            } else {
-                raise.stop(RaiseStop::AtCap);
-            }
+            // The cap ends no raise, on any coin: the next raise computes everything again from the pending variant,
+            // so a refused fee or a minimum a node named no longer counts once fees have fallen; while they have not,
+            // the nodes refuse or name it again.
+            raise.fee_floor = None;
+            raise.named_min_rate = None;
             if !std::mem::replace(&mut raise.cap_warned, true) {
                 report(
                     Level::Warn,

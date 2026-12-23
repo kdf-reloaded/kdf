@@ -102,9 +102,8 @@ pub enum ClaimReplacement {
     /// No node knows a variant of the claim, and the address's pending nonce count is past the claim's nonce, so
     /// another transaction may hold it: nothing was sent, and the swap sends a new claim through its ordinary send.
     NonceTaken,
-    /// The replacement would cost more than the cap allows: it was not sent. On a coin whose claim is not a UTXO
-    /// transaction no replacement is tried again in this run; on a UTXO coin the next raise on the schedule computes
-    /// everything again (part 4).
+    /// The replacement would cost more than the cap allows, and a replacement at the cap would not be enough for the
+    /// nodes: it was not sent. The next raise on the schedule computes everything again, on every coin.
     AtCap {
         /// Whether a node answered a broadcast of this attempt before: it refused a cheaper replacement for its fee.
         node_answered: bool,

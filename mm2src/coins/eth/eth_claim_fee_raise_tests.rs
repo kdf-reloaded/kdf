@@ -268,10 +268,15 @@ impl Fixture {
 
     /// A legacy variant of the claim at `nonce` and `gas_price` (in gwei).
     fn legacy_variant(&self, nonce: u64, gas_price: u64) -> SignedEthTx {
+        self.legacy_variant_at(nonce, gwei(gas_price))
+    }
+
+    /// A legacy variant of the claim at `nonce` and `gas_price` (in wei).
+    fn legacy_variant_at(&self, nonce: u64, gas_price: U256) -> SignedEthTx {
         self.coin
             .sign_tx_for_send(UnSignedEthTx {
                 nonce: nonce.into(),
-                gas_price: U256::from(gas_price * GWEI),
+                gas_price,
                 gas: GAS.into(),
                 action: Action::Call(self.coin.swap_contract_address),
                 value: U256::zero(),
@@ -362,15 +367,44 @@ fn same_claim(sent: &SignedEthTx, pending: &SignedEthTx) {
 }
 
 fn sent_one(answer: ClaimReplacement) -> (SignedEthTx, u64) {
+    let (tx, nonce, _) = sent_with_text(answer);
+    (tx, nonce)
+}
+
+/// [`sent_one`] with the fee text of the answer.
+fn sent_with_text(answer: ClaimReplacement) -> (SignedEthTx, u64, String) {
     match answer {
         ClaimReplacement::Sent {
             tx: TransactionEnum::SignedEthTx(tx),
             nonce: Some(nonce),
-            ..
-        } => (tx, nonce),
+            fee,
+        } => (tx, nonce, fee),
         other => panic!("{other:?}"),
     }
 }
+
+/// The cap of a platform coin's claim of 1 coin: a tenth of it, in wei.
+const PLATFORM_CAP: u64 = 100_000_000_000_000_000;
+
+/// The cap of the token setting of these tests: 0.002 coin, in wei.
+const TOKEN_CAP: u64 = 2_000_000_000_000_000;
+
+/// The gas price of a legacy replacement built at `cap` for the claim's gas limit: `cap / GAS`, rounded down.
+fn price_at_cap(cap: u64) -> U256 { U256::from(cap / GAS) }
+
+/// The worst case of a fee per gas of `per_gas` is exactly the cap `cap`, rounded down: at most the cap, and less
+/// than one gas limit below it.
+fn exactly_the_cap(per_gas: U256, cap: u64) {
+    let worst = U256::from(GAS) * per_gas;
+    assert!(worst <= U256::from(cap), "{worst} is above the cap {cap}");
+    assert!(
+        worst > U256::from(cap - GAS),
+        "{worst} is more than rounded down from the cap {cap}"
+    );
+}
+
+/// The fee text of a replacement built at the cap ends with these words (brief item 6).
+const AT_CAP_WORDS: &str = ", at the cap of the coin";
 
 /// Brief items 3 and 5: a variant that the node holds and that is not mined is replaced at its nonce N with the same
 /// gas limit and type; the gas price is raised by at least 10 %, and to the coin's current price, as the send path
@@ -507,50 +541,155 @@ fn the_answers_of_the_nodes_to_the_send() {
     assert_eq!(tx.gas_price(), Some(gwei(11)));
 }
 
-/// Brief item 4: the cap of a platform coin is a tenth of the claimed value; a token's cap is its own setting. At the
-/// cap nothing is sent.
+/// Brief item 4: the cap of a platform coin is a tenth of the claimed value; a token's cap is its own setting. Below
+/// the cap the wanted fee is sent as it is. Above it (the maintainer's decision of 2026-12-23) one replacement at
+/// exactly the cap is sent, since the cap is still a step above the pending variant: the gas price is the cap divided
+/// by the gas limit, rounded down, and everything else is the pending variant's (items a, e and f of the raise at the
+/// cap).
 #[test]
 fn the_cap_of_the_fee() {
     // The platform's cap is 0.1 coin, a tenth of the claimed 1 coin: 150 000 gas at the current price, which is above
     // the raised one here, is below it at a node price of 500 gwei and above it at 700 gwei.
-    let platform_cap = U256::from(100_000_000_000_000_000u64);
+    let platform_cap = U256::from(PLATFORM_CAP);
     let fixture = Fixture::eth();
     fixture.change(|s| s.gas_price = 500 * GWEI);
     assert!(U256::from(GAS) * fixture.current_price() <= platform_cap);
     let pending = fixture.legacy_variant(N, 10);
     fixture.know(&pending, Known::Pending);
-    sent_one(fixture.replace(&[&pending], None));
+    let (tx, _, text) = sent_with_text(fixture.replace(&[&pending], None));
+    assert_eq!(tx.gas_price(), Some(fixture.current_price()));
+    assert!(!text.ends_with(AT_CAP_WORDS), "{text}");
     let fixture = Fixture::eth();
     fixture.change(|s| s.gas_price = 700 * GWEI);
     assert!(U256::from(GAS) * fixture.current_price() > platform_cap);
     let pending = fixture.legacy_variant(N, 10);
     fixture.know(&pending, Known::Pending);
-    assert!(matches!(fixture.replace(&[&pending], None), ClaimReplacement::AtCap {
-        node_answered: false
-    }));
-    assert!(fixture.sent().is_empty());
+    let (tx, nonce) = sent_one(fixture.replace(&[&pending], None));
+    assert_eq!(nonce, N);
+    same_claim(&tx, &pending);
+    assert_eq!(tx.gas_price(), Some(price_at_cap(PLATFORM_CAP)));
+    exactly_the_cap(tx.gas_price().unwrap(), PLATFORM_CAP);
+    assert_eq!(fixture.sent(), [tx]);
 
     // A token with a cap of 0.002 coin: 150 000 gas at the raised 11 gwei is 0.00165; at a node price of 20 gwei the
-    // current price makes it more than 0.003.
-    let cap = U256::from(2_000_000_000_000_000u64);
+    // current price makes it more than 0.003, and the replacement goes out at the cap.
+    let cap = U256::from(TOKEN_CAP);
     let fixture = Fixture::token(Some(cap));
     assert!(fixture.coin.raises_pending_claim_fee());
     let pending = fixture.legacy_variant(N, 10);
     fixture.know(&pending, Known::Pending);
-    sent_one(fixture.replace(&[&pending], None));
+    let (tx, _) = sent_one(fixture.replace(&[&pending], None));
+    assert_eq!(tx.gas_price(), Some(gwei(11)));
     let fixture = Fixture::token(Some(cap));
     fixture.change(|s| s.gas_price = 20 * GWEI);
     assert!(U256::from(GAS) * fixture.current_price() > cap);
     let pending = fixture.legacy_variant(N, 10);
     fixture.know(&pending, Known::Pending);
-    assert!(matches!(fixture.replace(&[&pending], None), ClaimReplacement::AtCap {
-        node_answered: false
-    }));
-    assert!(fixture.sent().is_empty());
+    let (tx, _) = sent_one(fixture.replace(&[&pending], None));
+    same_claim(&tx, &pending);
+    assert_eq!(tx.gas_price(), Some(price_at_cap(TOKEN_CAP)));
+    exactly_the_cap(tx.gas_price().unwrap(), TOKEN_CAP);
+    assert_eq!(fixture.sent(), [tx]);
+}
+
+/// Item b of the raise at the cap: a type-2 claim above the cap is replaced as type 2 with its fee cap at exactly the
+/// cap, rounded down, and a tip that is not above that fee cap; both fields are a step above the pending variant's.
+#[test]
+fn a_type_2_claim_above_the_cap_is_replaced_at_the_cap() {
+    let fixture = Fixture::eth();
+    fixture.change(|s| s.gas_price = 2_000 * GWEI);
+    let pending = fixture.typed_variant(N, 20, 2);
+    fixture.know(&pending, Known::Pending);
+    let (tx, nonce, text) = sent_with_text(fixture.replace(&[&pending], None));
+    assert_eq!(nonce, N);
+    same_claim(&tx, &pending);
+    match &tx.kind {
+        TxKind::Typed(typed) => {
+            assert_eq!(typed.tx_type, 2);
+            let max = typed.max_fee_per_gas.unwrap();
+            let tip = typed.max_priority_fee_per_gas.unwrap();
+            assert_eq!(max, price_at_cap(PLATFORM_CAP));
+            exactly_the_cap(max, PLATFORM_CAP);
+            assert!(tip <= max, "the tip {tip} is above the fee cap {max}");
+            assert!(max >= gwei(22) && tip >= U256::from(2_200_000_000u64), "{max} {tip}");
+        },
+        other => panic!("{other:?}"),
+    }
+    assert!(text.ends_with(AT_CAP_WORDS), "{text}");
+}
+
+/// Items c and e2 of the raise at the cap: when the cap is not a step above the pending variant, as when the version
+/// at the cap is the one held already, nothing is sent and the answer is `AtCap`; the fee text of a version at the
+/// cap ends with the words of the cap, and the one of an ordinary replacement does not.
+#[test]
+fn a_cap_that_is_not_a_step_above_the_pending_variant_sends_nothing() {
+    for pending_price in [price_at_cap(PLATFORM_CAP), gwei(610)] {
+        let fixture = Fixture::eth();
+        fixture.change(|s| s.gas_price = 700 * GWEI);
+        let pending = fixture.legacy_variant_at(N, pending_price);
+        fixture.know(&pending, Known::Pending);
+        assert!(matches!(fixture.replace(&[&pending], None), ClaimReplacement::AtCap {
+            node_answered: false
+        }));
+        assert!(fixture.sent().is_empty());
+    }
+
+    // 606 gwei raised by the step is 666.6 gwei, just below the cap's 666.67 gwei: the version at the cap goes out.
+    let fixture = Fixture::eth();
+    fixture.change(|s| s.gas_price = 700 * GWEI);
+    let pending = fixture.legacy_variant(N, 606);
+    fixture.know(&pending, Known::Pending);
+    let (tx, _, text) = sent_with_text(fixture.replace(&[&pending], None));
+    assert_eq!(tx.gas_price(), Some(price_at_cap(PLATFORM_CAP)));
+    assert_eq!(
+        text,
+        format!("gas price {} wei{AT_CAP_WORDS}", price_at_cap(PLATFORM_CAP))
+    );
+
+    let fixture = Fixture::eth();
+    let pending = fixture.legacy_variant(N, 10);
+    fixture.know(&pending, Known::Pending);
+    let (_, _, text) = sent_with_text(fixture.replace(&[&pending], None));
+    assert_eq!(text, format!("gas price {} wei", gwei(11)));
+}
+
+/// Items d and j of the raise at the cap: the version at the cap that the nodes refuse for its fee is the floor of the
+/// next ask, which answers `AtCap` and sends nothing, as the cap is not a step above it; the ask after that, which the
+/// stage makes without the floor, sends the version at the cap again. Nothing above the cap is ever sent.
+#[test]
+fn a_version_at_the_cap_refused_for_its_fee_is_sent_again_after_one_at_cap() {
+    let fixture = Fixture::eth();
+    fixture.change(|s| {
+        s.gas_price = 700 * GWEI;
+        s.refusals = vec!["replacement transaction underpriced".to_owned()];
+    });
+    let pending = fixture.legacy_variant(N, 10);
+    fixture.know(&pending, Known::Pending);
+    let refused = match fixture.replace(&[&pending], None) {
+        ClaimReplacement::RefusedForFee {
+            tx: TransactionEnum::SignedEthTx(refused),
+            named_min_rate: None,
+        } => refused,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(refused.gas_price(), Some(price_at_cap(PLATFORM_CAP)));
+    assert!(matches!(
+        fixture.replace(&[&pending], Some(&refused)),
+        ClaimReplacement::AtCap { node_answered: false }
+    ));
+    assert_eq!(fixture.sent().len(), 1);
+    let (tx, _) = sent_one(fixture.replace(&[&pending], None));
+    assert_eq!(tx.gas_price(), refused.gas_price());
+    assert_eq!(fixture.sent().len(), 2);
+    assert!(fixture
+        .sent()
+        .iter()
+        .all(|sent| U256::from(GAS) * sent.gas_price().unwrap() <= U256::from(PLATFORM_CAP)));
 }
 
 /// A token without `claim_fee_raise_cap` replaces its claim up to four times the worst-case fee of the claim's first
-/// variant, whichever variant is pending; above that nothing is sent.
+/// variant, whichever variant is pending; above that one version at exactly that cap is sent when the cap is a step
+/// above the pending variant, and nothing otherwise.
 #[test]
 fn a_token_without_the_setting_raises_up_to_four_times_the_first_fee() {
     assert_eq!(TOKEN_DEFAULT_CAP_MULTIPLE, 4);
@@ -566,7 +705,7 @@ fn a_token_without_the_setting_raises_up_to_four_times_the_first_fee() {
     assert_eq!(tx.gas_price(), Some(U256::from(39_600_000_000u64)));
     assert!(U256::from(GAS) * tx.gas_price().unwrap() <= cap);
 
-    // The raised 40.7 gwei is above the cap.
+    // The raised 40.7 gwei is above the cap, and so the cap is not a step above the pending 37 gwei.
     let fixture = Fixture::token(None);
     let (first, pending) = (fixture.legacy_variant(N, 10), fixture.legacy_variant(N, 37));
     fixture.know(&first, Known::Pending);
@@ -585,16 +724,18 @@ fn a_token_without_the_setting_raises_up_to_four_times_the_first_fee() {
     let (tx, _) = sent_one(fixture.replace_from(&pending, &[&pending], None));
     assert_eq!(tx.gas_price(), Some(U256::from(40_700_000_000u64)));
 
-    // A current price above the cap leaves the claim as it is.
+    // A current price above the cap gets the version at the cap, 40 gwei, a step above the pending 10 gwei (item e of
+    // the raise at the cap).
     let fixture = Fixture::token(None);
     fixture.change(|s| s.gas_price = 45 * GWEI);
     assert!(U256::from(GAS) * fixture.current_price() > cap);
     let first = fixture.legacy_variant(N, 10);
     fixture.know(&first, Known::Pending);
-    assert!(matches!(fixture.replace(&[&first], None), ClaimReplacement::AtCap {
-        node_answered: false
-    }));
-    assert!(fixture.sent().is_empty());
+    let (tx, _, text) = sent_with_text(fixture.replace(&[&first], None));
+    same_claim(&tx, &first);
+    assert_eq!(tx.gas_price(), Some(gwei(40)));
+    assert_eq!(U256::from(GAS) * tx.gas_price().unwrap(), cap);
+    assert!(text.ends_with(AT_CAP_WORDS), "{text}");
 }
 
 /// A token's `claim_fee_raise_cap` replaces the default cap: it can be above or below it, and 0 means that the claim
@@ -620,16 +761,22 @@ fn a_tokens_setting_replaces_the_default_cap() {
     ));
     assert!(fixture.sent().is_empty());
 
-    // 0: the coin does not raise, and an ask sends nothing.
-    let fixture = Fixture::token(Some(U256::zero()));
-    assert!(!fixture.coin.raises_pending_claim_fee());
-    let pending = fixture.legacy_variant(N, 10);
-    fixture.know(&pending, Known::Pending);
-    assert!(matches!(
-        fixture.replace(&[&pending], None),
-        ClaimReplacement::NotSent(_)
-    ));
-    assert!(fixture.sent().is_empty());
+    // 0: the coin does not raise, so a swap never asks it; an ask all the same answers `NotSent`, not `AtCap`, also
+    // with a current fee far above any cap, and sends nothing (item i2 of the raise at the cap).
+    for node_price in [5, 2_000] {
+        let fixture = Fixture::token(Some(U256::zero()));
+        fixture.change(|s| s.gas_price = node_price * GWEI);
+        assert!(!fixture.coin.raises_pending_claim_fee());
+        let pending = fixture.legacy_variant(N, 10);
+        fixture.know(&pending, Known::Pending);
+        match fixture.replace(&[&pending], None) {
+            ClaimReplacement::NotSent(reason) => {
+                assert_eq!(reason, "the coin does not replace a pending claim")
+            },
+            other => panic!("{other:?}"),
+        }
+        assert!(fixture.sent().is_empty());
+    }
 }
 
 /// A newest variant that is not this swap's claim is never replaced.
