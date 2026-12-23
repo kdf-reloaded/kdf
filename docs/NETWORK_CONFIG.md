@@ -506,7 +506,8 @@ seconds, counted in the chain's own blocks, plus 12 blocks. Enabling does not wa
 A node can read the swap history when it serves the swap contract's logs and does not answer that the blocks within the
 swap depth are pruned or too old. It serves the logs by `eth_getLogs` or, when it refuses that request, through a filter
 (`eth_newFilter`, then `eth_getFilterLogs`). A node not checked yet counts as able; a node that refuses `eth_getLogs`
-counts only once the filter has worked. For a new swap only the hosts with such a node count:
+counts only once the filter has worked. A node whose log reads in the hourly check get HTTP 429 or another failure
+status, while it answers its other requests, does not count until a log read of it succeeds. For a new swap only the hosts with such a node count:
 
 - A coin listed with two or more hosts needs two such hosts, whatever `swap_evidence_allow_single_host` says. Until a
   second one is back, its orders pause and a new swap is refused with "fewer than two hosts can read the swap history".
@@ -521,7 +522,8 @@ The request `node_status` (mmrpc 2.0, param `coin`) shows this for an EVM coin, 
 - whether it serves `eth_getLogs`, and its log window;
 - how its logs are read now (`logs_via`: `get_logs`, `filter`, `none` or `unknown`), and the state of the filter route
   (`filter_logs`). A filter route that did not work is tried again after an hour;
-- how deep it was seen to read (`lookback`);
+- how deep it was seen to read (`lookback`), and whether its log reads in the hourly check failed at the HTTP level
+  (`log_probe_failed`: `null`, or the reason `slow_down` or `http_status` and the time);
 - whether the swap contract and fee calls work;
 - the time of its last check, and whether it is able.
 

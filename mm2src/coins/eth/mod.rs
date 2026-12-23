@@ -132,8 +132,8 @@ pub use eth_impl::*;
 pub use eth_logs_window::FilterLogs;
 pub(crate) use eth_logs_window::{LogsWindow, PaymentKey, SPEND_WAIT_POLL_S};
 pub use eth_mm_coin::EthTxFeeDetails;
-pub use eth_node_capability::{spawn_platform_node_probe, swap_depth, CallState, Lookback, NodeHold, NodeStatus,
-                              NodeStatusEntry, DEFAULT_SWAP_LOCK_S};
+pub use eth_node_capability::{spawn_platform_node_probe, swap_depth, CallState, LogProbeFailed, LogProbeFailure,
+                              Lookback, NodeHold, NodeStatus, NodeStatusEntry, DEFAULT_SWAP_LOCK_S};
 pub use eth_nodes::EnableWait;
 pub(crate) use eth_nodes::{nodes_to_ask, usable_hosts, with_the_rest};
 pub(crate) use eth_nonce_round::NonceRound;

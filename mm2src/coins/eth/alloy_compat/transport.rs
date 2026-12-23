@@ -82,7 +82,8 @@ use self::check::Gate;
 use self::judge::{judge, ExchangeReport, Judged};
 use super::node_set::{outcome_of, CheckFailure, CheckWait, NodePlace, NodeSet};
 use crate::eth::eth_logs_window::{FilterAnswer, FilterEnd, FilterRoute, FilterSend};
-use crate::node_health::{AnswerTo, FAILURE_BODY_BOUND};
+use crate::eth::eth_node_capability::LogProbeFailure;
+use crate::node_health::{classify_json_rpc, AnswerTo, FailureReason, FAILURE_BODY_BOUND};
 use crate::node_url::{host_only, scrub_node_url, ListedNode, NodeSlot};
 use crate::{RpcTransportEventHandler, RpcTransportEventHandlerShared};
 
@@ -127,6 +128,9 @@ struct Inner {
     /// `Some` for a transport made by [`AlloyTransport::for_log_reads`]: the log read whose `eth_getLogs` request it
     /// carries.
     log_reads: Option<Arc<dyn LogReadNodes>>,
+    /// `Some` for a transport made by [`AlloyTransport::noting_log_failures`]: what its last `eth_getLogs` request ended
+    /// with, for the probe of a node.
+    log_failure_note: Option<LogFailureNote>,
 }
 
 /// What the `eth_getLogs` request of a log read tells the transport that carries it, and learns from it (CRD ch.17,
@@ -193,6 +197,11 @@ impl fmt::Display for NotedFailure {
 
 /// The node failures of a transport made by [`AlloyTransport::with_failures_noted`], in the order they ended.
 pub(crate) type FailureNotes = Arc<Mutex<Vec<NotedFailure>>>;
+
+/// What the last `eth_getLogs` request of a transport made by [`AlloyTransport::noting_log_failures`] ended with, read
+/// directly or through a filter (CRD ch.35, status note of 2026-12-23 after T35.62, item 2): the reason it sets the
+/// mark *log probe failed* for, or `None`.
+pub(crate) type LogFailureNote = Arc<Mutex<Option<LogProbeFailure>>>;
 
 #[derive(Clone)]
 struct Node {
@@ -332,6 +341,7 @@ impl AlloyTransport {
                 noted_failures: None,
                 check_first: true,
                 log_reads: None,
+                log_failure_note: None,
             }),
         })
     }
@@ -347,6 +357,7 @@ impl AlloyTransport {
             noted_failures: self.inner.noted_failures.clone(),
             check_first: self.inner.check_first,
             log_reads: self.inner.log_reads.clone(),
+            log_failure_note: self.inner.log_failure_note.clone(),
         };
         change(&mut inner);
         Self { inner: Arc::new(inner) }
@@ -372,6 +383,16 @@ impl AlloyTransport {
     pub(crate) fn with_failures_noted(&self) -> (Self, FailureNotes) {
         let notes = FailureNotes::default();
         (self.derived(|inner| inner.noted_failures = Some(notes.clone())), notes)
+    }
+
+    /// A transport over the same nodes, from this transport's current order, that notes what each of its `eth_getLogs`
+    /// requests ended with, with the note (CRD ch.35, status note of 2026-12-23 after T35.62, item 2): an HTTP status
+    /// outside 2xx whose body holds no JSON-RPC error that is handed on, or a JSON-RPC error that ch.64 reads as
+    /// `slow_down`, on `eth_getLogs` itself or on the request of a filter route that ended the read. A transport made
+    /// from it notes into the same note. Only the probe of a node uses it, so a swap read sets no mark.
+    pub(crate) fn noting_log_failures(&self) -> (Self, LogFailureNote) {
+        let note = LogFailureNote::default();
+        (self.derived(|inner| inner.log_failure_note = Some(note.clone())), note)
     }
 
     /// A transport over the same nodes for the `eth_getLogs` request of the log read `reads` (CRD ch.17, status note
@@ -605,6 +626,9 @@ fn start_exchange<'a>(
         )
         .await;
         learn_from_answer(node, method, is_batch, body, &judged.outcome);
+        if let (Some(note), false, "eth_getLogs") = (&inner.log_failure_note, is_batch, method) {
+            note_log_failure(note, log_failure_of(&judged));
+        }
         (position, judged.outcome)
     })
 }
@@ -626,8 +650,17 @@ fn start_filter_read<'a>(
     Box::pin(async move {
         let request = serde_json::from_slice::<serde_json::Value>(body).unwrap_or_default();
         let id = request["id"].clone();
-        let send = filter_sender(inner.clone(), index, id.clone());
+        let status_failure = Arc::new(Mutex::new(None));
+        let send = filter_sender(inner.clone(), index, id.clone(), status_failure.clone());
         let end = route.run(request["params"].clone(), send, inner.exchange_bound_s).await;
+        if let Some(note) = &inner.log_failure_note {
+            let failure = match &end {
+                FilterEnd::Logs(_) => None,
+                FilterEnd::Error { code, message, .. } => rate_failure(*code, message),
+                FilterEnd::Failed(_) => status_failure.lock().unwrap_or_else(PoisonError::into_inner).take(),
+            };
+            note_log_failure(note, failure);
+        }
         let node = &inner.nodes[index];
         let outcome = match end {
             FilterEnd::Logs(logs) => {
@@ -665,10 +698,17 @@ fn start_filter_read<'a>(
 
 /// How a filter route sends one request to the node `index` of `inner`, with the id `id`: an exchange with that node
 /// alone, never the failover path, bounded as one exchange of the transport, and told to the node's health record. A
-/// failure without an answer is logged at DEBUG here; the route decides the line of an error answer.
-fn filter_sender(inner: Arc<Inner>, index: usize, id: serde_json::Value) -> FilterSend {
+/// failure without an answer is logged at DEBUG here; the route decides the line of an error answer. An answer of
+/// `eth_newFilter` or `eth_getFilterLogs` that failed by its status alone puts its reason into `status_failure`, for the
+/// note of a transport made by [`AlloyTransport::noting_log_failures`].
+fn filter_sender(
+    inner: Arc<Inner>,
+    index: usize,
+    id: serde_json::Value,
+    status_failure: Arc<Mutex<Option<LogProbeFailure>>>,
+) -> FilterSend {
     Arc::new(move |method: &'static str, params: serde_json::Value| {
-        let (inner, id) = (inner.clone(), id.clone());
+        let (inner, id, status_failure) = (inner.clone(), id.clone(), status_failure.clone());
         Box::pin(async move {
             let node = &inner.nodes[index];
             let body = serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
@@ -685,6 +725,9 @@ fn filter_sender(inner: Arc<Inner>, index: usize, id: serde_json::Value) -> Filt
                 Some(report),
             )
             .await;
+            if let ("eth_newFilter" | "eth_getFilterLogs", Some(failure)) = (method, status_failure_of(&judged)) {
+                *status_failure.lock().unwrap_or_else(PoisonError::into_inner) = Some(failure);
+            }
             match judged.outcome {
                 Ok(ResponsePacket::Single(response)) => match response.payload.as_success() {
                     Some(result) => FilterAnswer::Result(result.get().to_owned()),
@@ -733,6 +776,38 @@ fn learn_from_answer(
         _ => return,
     };
     place.set().capabilities().learn(place.index(), method, body, answer);
+}
+
+/// The reason the answer `judged` to a log request sets the mark *log probe failed* for, when the probe sent it (CRD
+/// ch.35, status note of 2026-12-23 after T35.62, item 2): a JSON-RPC error that ch.64 reads as `slow_down`, or a failure
+/// by the status alone. `None` for a result, for any other error and for no answer.
+fn log_failure_of(judged: &Judged) -> Option<LogProbeFailure> {
+    match &judged.outcome {
+        Err(NodeFailure::JsonRpc { payload, .. }) => rate_failure(payload.code, &payload.message),
+        _ => status_failure_of(judged),
+    }
+}
+
+/// The reason of an answer that failed by its status alone: `slow_down` for 429, `http_status` for any other status.
+fn status_failure_of(judged: &Judged) -> Option<LogProbeFailure> {
+    judged.bare_failure_status.map(|status| {
+        if status == http::StatusCode::TOO_MANY_REQUESTS {
+            LogProbeFailure::SlowDown
+        } else {
+            LogProbeFailure::HttpStatus
+        }
+    })
+}
+
+/// `slow_down` for a JSON-RPC error that ch.64 reads as `slow_down` (the code 429 or a rate phrase, R64.3).
+fn rate_failure(code: i64, message: &str) -> Option<LogProbeFailure> {
+    classify_json_rpc(code, message, AnswerTo::Request)
+        .filter(|failure| failure.reason == FailureReason::SlowDown)
+        .map(|_| LogProbeFailure::SlowDown)
+}
+
+fn note_log_failure(note: &LogFailureNote, failure: Option<LogProbeFailure>) {
+    *note.lock().unwrap_or_else(PoisonError::into_inner) = failure;
 }
 
 /// What one request knows about the nodes it has asked.

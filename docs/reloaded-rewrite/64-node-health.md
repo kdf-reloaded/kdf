@@ -376,6 +376,18 @@ where it comes from is open with the maintainer.
 >
 > Test row T64.10.
 
+> **Status note (2026-12-23, Reloaded-original, clean side).** *A failed log
+> probe in `node_status`.* Chapter 35, status note of 2026-12-23 after T35.62,
+> adds the mark *log probe failed* to the record of a node. Each element of
+> `nodes` of the note of 2026-12-19 above gains one field. No existing
+> sentence is changed.
+>
+> - `log_probe_failed`: `null`, or `{"reason": r, "since": t}` with `r` one
+>   of `"slow_down"` and `"http_status"` and `t` a Unix time in seconds. While
+>   it is not `null`, `able` is `false`.
+>
+> Test row T35.67 of chapter 35.
+
 ## 64.9 Baseline Verifications
 
 **V64.1** This chapter replaces behavior that is this repository's own: the
@@ -407,3 +419,8 @@ sentences of those chapters it amends is listed in their status notes.
   test row T64.10. Reloaded-original; it rests on chapters 17 and 35 and on this
   repository's code. The forbidden corpus was not consulted, and no
   sentence of the chapter was changed.
+- *Clean-side addition of 2026-12-23:* the status note after the note of
+  2026-12-21 after D64.3 (a failed log probe in `node_status`). Reloaded-original;
+  it rests on chapter 35 (status note of 2026-12-23 after T35.62) and on this
+  repository's code. The forbidden corpus was not consulted, and no sentence
+  of the chapter was changed.
