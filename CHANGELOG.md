@@ -183,7 +183,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   none. The node stores the same copy in its statistics before it publishes, and publishes nothing when that store
   fails. A node that receives such a report stores its own prices when it has a rate, and otherwise the prices the
   report carried; a carried price fills the statistics' price columns only when it reads as a non-negative decimal
-  number. GLEEC and Komodo nodes read these reports. Detail: PR #NNN; CRD ch.51 §51.7A R50C to R50E.
+  number. GLEEC and Komodo nodes read these reports. Detail: PR #704; CRD ch.51 §51.7A R50C to R50E.
 - **A refund of the node's own payment goes out on one host's answer when fewer than two hosts answer.** This
   applies to legacy swaps on every coin under the agreed chain reads. `recover_funds_of_swap` builds and sends the
   refund on the one answer. An automatic refund does the same once its wait for agreeing hosts has run out; the
@@ -784,7 +784,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   Lightning coin), which before made the whole record fail to load and now means the refund is done; the payload of
   `WatcherMessageSent` (the two transactions the taker gave to watchers), which before was dropped when the record
   was saved again; and the two fiat price members `maker_coin_usd_price` and `taker_coin_usd_price`, which were
-  dropped too. `my_swap_status` and `my_recent_swaps` show them as stored. Detail: PR #NNN; CRD ch.51 §51.10A item 3.
+  dropped too. `my_swap_status` and `my_recent_swaps` show them as stored. Detail: PR #704; CRD ch.51 §51.10A item 3.
 
 #### UTXO coins and Electrum
 
