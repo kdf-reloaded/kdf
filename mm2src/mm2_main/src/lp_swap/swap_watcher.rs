@@ -987,7 +987,7 @@ struct SecretWaitPace<'a> {
 /// a check for a stop of the node before each step. The first undetermined read is logged at WARN, the later ones at
 /// DEBUG.
 async fn wait_for_secret<F, Fut>(
-    uuid: &Uuid,
+    swap_id: &Uuid,
     ticker: &str,
     limit_secs: u64,
     pace: &SecretWaitPace<'_>,
@@ -1015,10 +1015,10 @@ where
         }
         round = round.saturating_add(1);
         let (level, line) = log.next_line(ticker, Read::SpendSecret, &reason);
-        common::log::log_crate::log!(level, "Watcher {}: {}", id_for_log(uuid), line);
+        common::log::log_crate::log!(level, "Watcher {}: {}", id_for_log(swap_id), line);
         debug!(
             "Watcher {}: the secret read on {}: {}",
-            id_for_log(uuid),
+            id_for_log(swap_id),
             ticker,
             reason
         );
@@ -1080,7 +1080,8 @@ pub(crate) struct WatcherStateMachineCtx {
 }
 
 impl WatcherStateMachineCtx {
-    fn uuid(&self) -> String { id_for_log(&self.data.uuid).to_string() }
+    /// The swap's identifier for a log line, through [`id_for_log`].
+    fn log_id(&self) -> String { id_for_log(&self.data.uuid) }
 
     fn taker_locktime(&self) -> u64 { self.data.taker_locktime() }
 
@@ -1179,7 +1180,7 @@ impl WatcherStateMachineCtx {
         let Ok(hash) = <[u8; 32]>::try_from(self.data.maker_payment_hash.as_slice()) else {
             debug!(
                 "Watcher {}: the maker-payment identifier is not 32 bytes and cannot be fetched",
-                self.uuid()
+                self.log_id()
             );
             return Ok(None);
         };
@@ -1187,7 +1188,7 @@ impl WatcherStateMachineCtx {
             Ok(WatcherAnswer::Passed(tx)) => Ok(Some(tx)),
             Ok(WatcherAnswer::Refused(e)) => Err(e),
             Ok(WatcherAnswer::NotYet(e) | WatcherAnswer::Undetermined(e)) | Err(e) => {
-                debug!("Watcher {}: the maker payment is not fetched yet: {}", self.uuid(), e);
+                debug!("Watcher {}: the maker payment is not fetched yet: {}", self.log_id(), e);
                 Ok(None)
             },
         }
@@ -1210,7 +1211,7 @@ impl WatcherStateMachineCtx {
         };
         let refused = match coin.send_raw(tx).await {
             Ok(txid) => {
-                info!("Watcher {}: {} broadcast: {}", self.uuid(), what, txid);
+                info!("Watcher {}: {} broadcast: {}", self.log_id(), what, txid);
                 None
             },
             Err(e) => Some(e),
@@ -1221,11 +1222,11 @@ impl WatcherStateMachineCtx {
         };
         warn!(
             "Watcher {}: the backend of {} refused the {}; it is sent again at each search interval",
-            self.uuid(),
+            self.log_id(),
             coin.coin_ticker(),
             what
         );
-        debug!("Watcher {}: the refusal of the {}: {}", self.uuid(), what, e);
+        debug!("Watcher {}: the refusal of the {}: {}", self.log_id(), what, e);
         true
     }
 
@@ -1237,8 +1238,8 @@ impl WatcherStateMachineCtx {
             &self.taker_coin
         };
         match coin.send_raw(tx).await {
-            Ok(txid) => info!("Watcher {}: {} sent again: {}", self.uuid(), what, txid),
-            Err(e) => debug!("Watcher {}: the {} was refused again: {}", self.uuid(), what, e),
+            Ok(txid) => info!("Watcher {}: {} sent again: {}", self.log_id(), what, txid),
+            Err(e) => debug!("Watcher {}: the {} was refused again: {}", self.log_id(), what, e),
         }
     }
 }
@@ -1370,7 +1371,7 @@ impl State for ValidateTakerFee {
                 Ok(WatcherAnswer::Passed(())) => {
                     // The fee check is over: its slot goes to the next payload, and the job counts from now on.
                     ctx.fee_check_slot = None;
-                    info!("Watcher {}: taker fee validated (attempt {})", ctx.uuid(), attempt);
+                    info!("Watcher {}: taker fee validated (attempt {})", ctx.log_id(), attempt);
                     return match ctx.jobs.take_job_count(&ctx.publisher, ctx.env.now()) {
                         Ok(count) => {
                             ctx.job_count = Some(count);
@@ -1387,7 +1388,7 @@ impl State for ValidateTakerFee {
             };
             warn!(
                 "Watcher {}: taker fee validation attempt {}/{} failed: {}",
-                ctx.uuid(),
+                ctx.log_id(),
                 attempt,
                 TAKER_FEE_VALIDATION_ATTEMPTS,
                 reason
@@ -1435,7 +1436,7 @@ impl State for ValidateTakerPayment {
             };
             match ctx.taker_coin.validate_taker_payment(input).await {
                 Ok(WatcherAnswer::Passed(payment)) => {
-                    info!("Watcher {}: taker payment validated", ctx.uuid());
+                    info!("Watcher {}: taker payment validated", ctx.log_id());
                     return Self::change_state(WaitForTakerPaymentSpend { payment });
                 },
                 Ok(WatcherAnswer::Refused(e)) => return stop::<Self>(format!("the taker payment check refused: {e}")),
@@ -1448,7 +1449,7 @@ impl State for ValidateTakerPayment {
                     );
                 },
                 Ok(WatcherAnswer::NotYet(e)) | Err(e) => {
-                    debug!("Watcher {}: taker payment not yet valid: {}", ctx.uuid(), e);
+                    debug!("Watcher {}: taker payment not yet valid: {}", ctx.log_id(), e);
                 },
             }
             if ctx.env.now() >= limit {
@@ -1482,13 +1483,13 @@ impl State for WaitForTakerPaymentSpend {
                         info!(
                             "Watcher {}: the taker payment was claimed before the taker lock time; waiting for the \
                              taker's own claim",
-                            ctx.uuid()
+                            ctx.log_id()
                         );
                         return Self::change_state(WaitForTakerClaim { taker_spend });
                     }
                     info!(
                         "Watcher {}: the taker payment was claimed; claiming for the taker",
-                        ctx.uuid()
+                        ctx.log_id()
                     );
                     return Self::change_state(SpendMakerPayment {
                         taker_spend,
@@ -1496,7 +1497,7 @@ impl State for WaitForTakerPaymentSpend {
                     });
                 },
                 Ok(Spend::Refunded(_)) => {
-                    info!("Watcher {}: the taker payment is refunded; following it", ctx.uuid());
+                    info!("Watcher {}: the taker payment is refunded; following it", ctx.log_id());
                     return Self::change_state(FollowTakerPayment {
                         payment: self.payment,
                         refund: None,
@@ -1506,7 +1507,10 @@ impl State for WaitForTakerPaymentSpend {
                 Ok(Spend::NotSpent) => {
                     // The refund starts only on a determined "not spent" (CRD ch.51 §51.6G R100 item 3).
                     if refund_may_start(ctx.env.now(), refund_start, true) {
-                        info!("Watcher {}: refund start reached, refunding taker payment", ctx.uuid());
+                        info!(
+                            "Watcher {}: refund start reached, refunding taker payment",
+                            ctx.log_id()
+                        );
                         return Self::change_state(RefundTakerPayment { payment: self.payment });
                     }
                 },
@@ -1514,7 +1518,7 @@ impl State for WaitForTakerPaymentSpend {
                 Ok(Spend::Undetermined(e)) => {
                     search_log.note(&ctx.data.uuid, ctx.taker_coin.coin_ticker(), Read::Look, &e);
                 },
-                Ok(Spend::NotYet(e)) => debug!("Watcher {}: the spend is not readable yet: {}", ctx.uuid(), e),
+                Ok(Spend::NotYet(e)) => debug!("Watcher {}: the spend is not readable yet: {}", ctx.log_id(), e),
                 Err(e) => {
                     error_log.note(&ctx.data.uuid, ctx.taker_coin.coin_ticker(), Read::Look, &e);
                 },
@@ -1543,7 +1547,7 @@ impl State for WaitForTakerClaim {
             if now >= wait_end {
                 info!(
                     "Watcher {}: the taker did not claim the maker payment in time; claiming for it",
-                    ctx.uuid()
+                    ctx.log_id()
                 );
                 return Self::change_state(SpendMakerPayment {
                     taker_spend: self.taker_spend,
@@ -1562,7 +1566,7 @@ impl State for WaitForTakerClaim {
                     Ok(Spend::Claimed(_) | Spend::Refunded(_)) => {
                         info!(
                             "Watcher {}: the maker payment is spent; following its spend",
-                            ctx.uuid()
+                            ctx.log_id()
                         );
                         return Self::change_state(ConfirmMakerPaymentSpend {
                             taker_spend: self.taker_spend,
@@ -1575,7 +1579,11 @@ impl State for WaitForTakerClaim {
                         return stop::<Self>(format!("the search of the maker payment refused: {e}"))
                     },
                     Ok(Spend::NotSpent | Spend::NotYet(_) | Spend::Undetermined(_)) => (),
-                    Err(e) => debug!("Watcher {}: the search of the maker payment failed: {}", ctx.uuid(), e),
+                    Err(e) => debug!(
+                        "Watcher {}: the search of the maker payment failed: {}",
+                        ctx.log_id(),
+                        e
+                    ),
                 }
             }
             let step = ctx.conf.search_interval.min((wait_end - now) as f64);
@@ -1690,7 +1698,11 @@ impl State for ConfirmMakerPaymentSpend {
                     return stop::<Self>(format!("the search of the maker payment refused: {e}"))
                 },
                 Some(Ok(Spend::NotYet(_) | Spend::Undetermined(_))) => (),
-                Some(Err(e)) => debug!("Watcher {}: the search of the maker payment failed: {}", ctx.uuid(), e),
+                Some(Err(e)) => debug!(
+                    "Watcher {}: the search of the maker payment failed: {}",
+                    ctx.log_id(),
+                    e
+                ),
                 None => (),
             }
             // The watcher's own claim settles the job once final, also when the maker payment was never fetched (the
@@ -1731,14 +1743,14 @@ impl State for RefundTakerPayment {
             let pause = match ctx.taker_coin.can_refund(locktime).await {
                 Ok(CanRefundHtlc::CanRefundNow) => break,
                 Ok(CanRefundHtlc::HaveToWait(secs)) => {
-                    debug!("Watcher {}: waiting {}s before refund is possible", ctx.uuid(), secs);
+                    debug!("Watcher {}: waiting {}s before refund is possible", ctx.log_id(), secs);
                     secs as f64
                 },
                 Err(e) => {
                     if is_undetermined(&e) {
                         gate_log.note(&ctx.data.uuid, ctx.taker_coin.coin_ticker(), Read::Gate, &e);
                     } else {
-                        error!("Watcher {}: can_refund_htlc error: {}", ctx.uuid(), e);
+                        error!("Watcher {}: can_refund_htlc error: {}", ctx.log_id(), e);
                     }
                     REFUND_GATE_RETRY_SECS
                 },
@@ -1790,7 +1802,7 @@ impl State for FollowTakerPayment {
                     if ctx.taker_tx_final(&taker_spend).await {
                         info!(
                             "Watcher {}: the taker payment was claimed after all; claiming for the taker",
-                            ctx.uuid()
+                            ctx.log_id()
                         );
                         return Self::change_state(SpendMakerPayment {
                             taker_spend,
@@ -1813,7 +1825,11 @@ impl State for FollowTakerPayment {
                     search_log.note(&ctx.data.uuid, ctx.taker_coin.coin_ticker(), Read::Look, &e);
                 },
                 Ok(Spend::NotYet(_)) => (),
-                Err(e) => debug!("Watcher {}: the search of the taker payment failed: {}", ctx.uuid(), e),
+                Err(e) => debug!(
+                    "Watcher {}: the search of the taker payment failed: {}",
+                    ctx.log_id(),
+                    e
+                ),
             }
             // Plan D7 and the resend after acceptance: the refund is sent again until it is in the chain, someone else
             // spent the output or the job ends; it is not published again.
@@ -1838,19 +1854,19 @@ impl LastState for Stopped {
             WatcherResult::ClaimedByWatcher => {
                 info!(
                     "Watcher {}: completed — the watcher claimed the maker payment",
-                    ctx.uuid()
+                    ctx.log_id()
                 )
             },
             WatcherResult::RefundedByWatcher => {
                 info!(
                     "Watcher {}: completed — the watcher refunded the taker payment",
-                    ctx.uuid()
+                    ctx.log_id()
                 )
             },
-            WatcherResult::ClaimedByTaker => info!("Watcher {}: completed — the taker claimed", ctx.uuid()),
-            WatcherResult::RefundedByTaker => info!("Watcher {}: completed — the taker refunded", ctx.uuid()),
-            WatcherResult::StoppedOnError(e) if self.quiet => debug!("Watcher {}: {}", ctx.uuid(), e),
-            WatcherResult::StoppedOnError(e) => warn!("Watcher {}: stopped with error: {}", ctx.uuid(), e),
+            WatcherResult::ClaimedByTaker => info!("Watcher {}: completed — the taker claimed", ctx.log_id()),
+            WatcherResult::RefundedByTaker => info!("Watcher {}: completed — the taker refunded", ctx.log_id()),
+            WatcherResult::StoppedOnError(e) if self.quiet => debug!("Watcher {}: {}", ctx.log_id(), e),
+            WatcherResult::StoppedOnError(e) => warn!("Watcher {}: stopped with error: {}", ctx.log_id(), e),
         }
         self.result
     }
@@ -1913,7 +1929,7 @@ pub(crate) async fn watch_payload(
     data: TakerSwapWatcherData,
     publisher: Vec<u8>,
 ) -> Option<WatcherResult> {
-    let uuid = data.uuid;
+    let swap_id = data.uuid;
     let end = data.job_end();
     let job = admit_and_run(env.clone(), jobs, data, publisher).boxed();
     match select(job, env.sleep_until(end)).await {
@@ -1922,7 +1938,7 @@ pub(crate) async fn watch_payload(
             // Dropping the job releases its entry, its fee-check slot or queue place and its counts.
             drop(job);
             let text = "the job reached its end (the taker lock time plus 30 days) unsettled".to_owned();
-            warn!("Watcher {}: stopped with error: {}", id_for_log(&uuid), text);
+            warn!("Watcher {}: stopped with error: {}", id_for_log(&swap_id), text);
             Some(WatcherResult::StoppedOnError(text))
         },
     }
