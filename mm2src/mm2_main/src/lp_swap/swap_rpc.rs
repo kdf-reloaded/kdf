@@ -108,24 +108,86 @@ pub async fn insert_new_swap_to_db_with_type(
         .map_err(|e| ERRL!("{}", e))
 }
 
-/// Stores a received swap report in the statistics store, priced at receive time whether the swap succeeded or not;
-/// the prices the report might carry are not used (CRD ch.62 R62.7.2).
+/// The two prices of `snapshot` as decimal strings (maker coin, taker coin).
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) async fn save_stats_swap(ctx: &MmArc, swap: &SavedSwap) -> Result<(), String> {
-    let fiat_snapshot = fetch_completion_fiat_snapshot(ctx, swap).await;
-    save_stats_swap_with_snapshot(ctx, swap, fiat_snapshot.as_ref()).await
+fn snapshot_prices(snapshot: Option<&FiatPriceSnapshot>) -> Option<(String, String)> {
+    snapshot.map(|snapshot| {
+        (
+            snapshot.maker_coin_usd_price.clone(),
+            snapshot.taker_coin_usd_price.clone(),
+        )
+    })
 }
 
-/// Stores the report of the node's own finished swap in the statistics store. The prices are fetched here, once,
-/// and only for a successful swap: a failed swap is stored without prices (CRD ch.62 R62.7.1).
+/// Whether a carried price `text` may fill a price column of the statistics index (CRD ch.51 R50D item 4; the status
+/// note of 2026-12-22 after §51.10A, item 5): it is a plain decimal number, that is, ASCII digits with at most one
+/// decimal point and digits on both sides of the point. No sign, no exponent, no whitespace and no other character:
+/// `"1."` and `".5"` fail, and so does an empty text. Leading and trailing zeros are allowed. This is the form of the
+/// node's own price strings.
 #[cfg(not(target_arch = "wasm32"))]
-async fn save_own_stats_swap(ctx: &MmArc, swap: &SavedSwap) -> Result<(), String> {
-    let fiat_snapshot = if swap.is_finished_and_success() {
-        fetch_completion_fiat_snapshot(ctx, swap).await
-    } else {
-        None
+fn is_column_price(text: &str) -> bool {
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    match text.split_once('.') {
+        Some((whole, fraction)) => digits(whole) && digits(fraction),
+        None => digits(text),
+    }
+}
+
+/// The price columns that a received record fills when the node's own fetch yields no rate: the prices the report
+/// carried, each string that passes [`is_column_price`] as it is, and any other value, a failing string included, as
+/// no price for its column only (CRD ch.51 R50D item 4; the status note of 2026-12-22 after §51.10A, item 5). `None`
+/// when no carried price passes. The record itself keeps both carried members as received.
+#[cfg(not(target_arch = "wasm32"))]
+fn carried_snapshot(swap: &SavedSwap) -> Option<FiatPriceSnapshot> {
+    let text = |price: Option<&Json>| {
+        price
+            .and_then(Json::as_str)
+            .filter(|text| is_column_price(text))
+            .unwrap_or_default()
+            .to_owned()
     };
-    save_stats_swap_with_snapshot(ctx, swap, fiat_snapshot.as_ref()).await
+    let (maker_price, taker_price) = swap.usd_prices();
+    let snapshot = FiatPriceSnapshot {
+        maker_coin_usd_price: text(maker_price),
+        taker_coin_usd_price: text(taker_price),
+    };
+    if snapshot.maker_coin_usd_price.is_empty() && snapshot.taker_coin_usd_price.is_empty() {
+        return None;
+    }
+    Some(snapshot)
+}
+
+/// Stores a received swap report in the statistics store, priced at receive time whether the swap succeeded or not
+/// (CRD ch.62 R62.7.2), as the node's own re-encoding of the decoded record: members it does not know are not kept.
+/// When its own fetch yields a rate, the node sets its own prices as decimal strings in the two price members,
+/// replacing the carried ones, and fills the price columns of the index from them. When it yields none, the record
+/// keeps the prices the report carried, unchanged, and a carried price fills its column only when it is a plain
+/// decimal number ([`is_column_price`]); a report that carried none is stored without prices (CRD ch.51 R50D item 4;
+/// the status note of 2026-12-22 after §51.10A, item 5).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) async fn save_stats_swap(ctx: &MmArc, mut swap: SavedSwap) -> Result<(), String> {
+    let fetched = fetch_completion_fiat_snapshot(ctx, &swap).await;
+    let fiat_snapshot = match snapshot_prices(fetched.as_ref()) {
+        Some(prices) => {
+            swap.set_usd_prices(Some(prices));
+            fetched
+        },
+        None => carried_snapshot(&swap),
+    };
+    save_stats_swap_with_snapshot(ctx, &swap, fiat_snapshot.as_ref()).await
+}
+
+/// Writes the two fiat price members into `swap`, the saved record of the node's own swap that finished with success
+/// (CRD ch.51 §51.10A item 3.3, R50A item 2), and saves it: the decimal strings of `prices` (maker coin, taker coin),
+/// or `null` each when no price is known. Both members are written, never left out. The record is written back whole.
+async fn save_completion_prices(
+    ctx: &MmArc,
+    mut swap: SavedSwap,
+    prices: Option<(String, String)>,
+) -> Result<(), String> {
+    swap.set_usd_prices(prices);
+    try_s!(swap.save_to_db(ctx).await);
+    Ok(())
 }
 
 /// Stores the record in the statistics store with the given fiat reference prices.
@@ -333,14 +395,29 @@ pub(crate) struct SwapStatus {
 /// In the copy, the member `failed_tx` of every event that carries a swap error keeps the id and holds no bytes (CRD
 /// ch.51, status note of 2026-12-14 after R50A, item 3); the same copy is the one stored in the node's own statistics
 /// store.
+/// The copy keeps the two fiat price members and the payload of `WatcherMessageSent` as the record holds them (CRD
+/// ch.51 R50A item 2, §51.10A items 3.2 and 3.3). A `WatcherMessageSent` without payload, as this project writes it,
+/// is written in the copy as the two-element payload with both slots `null`, the form a reference receiver reads
+/// (§51.10A item 3.2, R50D item 2.4); the stored record and the RPC answers keep the event without `data`. Both price
+/// keys are present in every copy, of both roles: an absent member is written as `null` (R50C item 1.1); the stored
+/// record keeps it absent.
 async fn load_redacted_my_swap(ctx: &MmArc, uuid: Uuid) -> Result<SavedSwap, String> {
     let mut status = match try_s!(SavedSwap::load_my_swap_secrets_hidden(ctx, uuid).await) {
         Some(status) => status,
         None => return ERR!("swap data is not found"),
     };
+    status.fill_absent_usd_prices();
     if let SavedSwap::Taker(ref mut taker) = status {
         taker.claim_retry = None;
         taker.maker_payment_settled = None;
+        for saved in taker.events.iter_mut() {
+            if let TakerSwapEvent::WatcherMessageSent(payload) = &mut saved.event {
+                payload.get_or_insert(super::taker_swap::WatcherMessageData {
+                    claim: None,
+                    refund: None,
+                });
+            }
+        }
     }
     status.strip_node_names();
     Ok(status)
@@ -357,15 +434,50 @@ fn publish_swap_status(ctx: &MmArc, status: SavedSwap) {
     broadcast_p2p_msg(ctx, vec![swap_topic(&uuid)], msg, None);
 }
 
-/// Makes the terminal swap-status report of the node's own swap (CRD ch.51 R48, R50A): loads and redacts the
-/// record, stores it (with the USD prices of a successful swap, fetched once) in the node's own statistics store on
-/// a native build, then publishes it to the P2P network.
+/// Makes the terminal swap-status report of the node's own swap (CRD ch.51 R48, R50A): loads the record, fetches the
+/// USD prices of a successful swap once (a native build only) and writes them into the node's own saved record (CRD
+/// ch.51 §51.10A item 3.3), then loads and redacts the record as it is now stored, stores that copy in the node's own
+/// statistics store with the same prices in its index on a native build, and publishes the copy to the P2P network
+/// (R50A item 2): the saved record, the statistics record and the publication carry the same prices. A failed swap
+/// gets no prices and no fetch (CRD ch.62 R62.7.1); its saved record is not written again and the copy carries the
+/// price members as read.
 /// The caller makes the report for every legacy swap termination, whatever the coins or the outcome.
 pub(crate) async fn broadcast_my_swap_status(ctx: &MmArc, uuid: Uuid) -> Result<(), String> {
+    let saved = match try_s!(SavedSwap::load_my_swap_from_db(ctx, uuid).await) {
+        Some(saved) => saved,
+        None => return ERR!("swap data is not found"),
+    };
+    let success = saved.is_finished_and_success();
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let fiat_snapshot = if success {
+        fetch_completion_fiat_snapshot(ctx, &saved).await
+    } else {
+        None
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let prices = snapshot_prices(fiat_snapshot.as_ref());
+    // The browser build has no price source: a successful swap gets `null` for both prices.
+    #[cfg(target_arch = "wasm32")]
+    let prices = None;
+
+    // A failed write of the prices leaves the record as the swap saved it; the report is still made, from the record
+    // as stored.
+    if success {
+        if let Err(e) = save_completion_prices(ctx, saved, prices).await {
+            error!(
+                "Swap {}: the fiat prices could not be saved in the record: {}",
+                id_for_log(&uuid),
+                e
+            );
+        }
+    }
+
+    // The copy is taken after the prices are written (CRD ch.51 R50A item 2).
     let status = try_s!(load_redacted_my_swap(ctx, uuid).await);
 
     #[cfg(not(target_arch = "wasm32"))]
-    try_s!(save_own_stats_swap(ctx, &status).await);
+    try_s!(save_stats_swap_with_snapshot(ctx, &status, fiat_snapshot.as_ref()).await);
 
     // The publication reuses the record as stored: it makes no price request of its own.
     publish_swap_status(ctx, status);
@@ -1845,6 +1957,10 @@ mod failed_send_event_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "amount_display_tests.rs"]
 mod amount_display_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "legacy_record_compat_tests.rs"]
+mod legacy_record_compat_tests;
 
 /// The reference prices recorded at swap completion (CRD ch.62 R62.5.1, R62.7): the saved answers of both default
 /// price services, the combination of the sources and the refusals. The services are loopback servers that answer
