@@ -1,0 +1,439 @@
+# Plan: fewer EVM node calls (grouping, caching and change signals)
+
+**Status:** planning — **Last reviewed:** 2026-12-23
+
+**CRD:** none yet. The work will bind its behavior in ch.35 (EVM node capability), ch.57
+(EVM fee inputs) and ch.64 (node health) as dated status notes. The swap-critical reads it
+must leave alone are the agreed reads of ch.51 §51.6G R100 and the EVM swap paths of ch.17.
+Reloaded-original, clean side.
+
+> **Context:** written on 2026-12-23. A market-making user reported about 42,000 EVM node
+> calls in about two hours, which comes to roughly 10–15 million calls a month. At the
+> large providers' public prices that costs about $50–190 a month. A lab run of a bot loop
+> against the current `dev` was then measured (below). This plan covers the work only. The
+> code comes after the 0.6.0 release.
+
+## Goal
+
+Cut the number of EVM JSON-RPC calls a busy market-making node sends in steady state by
+**at least 80 %**, measured on the bot loop described under *Current state*. Do this
+without changing any swap protocol, wire format or netid `8762`/`6133` behavior, and without
+weakening any read a swap decision depends on.
+
+Hard rules that hold in every stage:
+
+1. **Swap-critical reads are never served from a cache.** That covers:
+   - the agreed reads (ch.51 R100) and everything under them;
+   - payment state, spend and refund searches, and confirmation waits;
+   - the nonce;
+   - the allowance and fee readings taken right before a broadcast;
+   - the balance checks at swap start.
+
+   Only the paths listed under *What may be cached* use the new caches. The split must
+   come from the types, not from a convention (see *Design*, item 1).
+2. **A signal never decides anything.** A change signal (a new block, a log, a feed
+   message) only makes the node read again from a trusted node through the normal path.
+   A missed or forged signal can delay noticing a change by at most the fallback
+   maximum age. It cannot make the node believe something false.
+3. **Everything works behind an outbound SOCKS5 proxy**, the planned node-wide Tor/Arti
+   mode, where names are resolved by the proxy, nothing falls back to a direct connection,
+   and proxy credentials isolate streams. That means TCP only: no UDP, so no devp2p or
+   discv4/discv5 discovery and no QUIC. HTTP polling stays the fallback for every signal
+   source.
+
+## Current state
+
+### Measured load
+
+A lab run on `dev` at f569b58b1 used BNB and five BEP-20 tokens, five nodes and 20 maker
+orders. A 30 s loop ran for 60 minutes; each pass called `my_balance` ×6, `orderbook` ×3,
+`update_maker_order` ×20 and `trade_preimage` ×2.
+
+| Measure | Value |
+|---|---|
+| Calls | 2,023 in 60 min = 33.7 per minute (about 16.9 per 30 s pass) |
+| `eth_call` | 20.1 per minute |
+| `eth_getBalance` | 12.0 per minute |
+| Log family (`eth_getLogs`, filters) | 0.6 % of calls |
+| Background (no client request) | 12.7 %; `eth_blockNumber` 40 calls, all on one node |
+| Share sent to one node | 96 % |
+| Attributed to the `my_balance` passes | about 8.2 `eth_call` + 3.8 `eth_getBalance` per pass |
+| `orderbook`, `update_maker_order`, `trade_preimage` | 0.5 calls or fewer per client request |
+
+The user's report had a different mix: `eth_call` 46 %, `eth_getBalance` 25 % and
+`eth_feeHistory` 23 %. Their bot also asks fee and trade-preview questions, which the lab
+loop asked only twice a pass.
+
+### Where the calls come from (code read at 237aacadb)
+
+There is **no timed poller for EVM balances, tips or fees**. Steady-state traffic comes from
+client requests and two background loops.
+
+- **A balance read** is one call: `eth_getBalance` for the platform coin, or an `eth_call`
+  of `balanceOf` for a token. Nothing caches it.
+- **A token's swap-side balance check costs three reads**:
+  - its `balanceOf`;
+  - an `allowance` `eth_call` on the swap contract, because the token's sender-fee path
+    reads the allowance on every call;
+  - an `eth_getBalance` of the platform coin, because the fee is paid in BNB.
+
+  Nothing shares the platform read across tokens or orders. This applies to the balance
+  checks of `setprice`/`trade_preimage`, to `update_maker_order` with `max` or
+  `volume_delta`, and to the maximum-volume calculation.
+- **The maker balance watch** runs one task per base coin with maker orders. Every 30 s it
+  reads that coin's balance. When the balance changed, it runs the maximum-volume
+  calculation once per coin, which is the three-read pattern above.
+- **The capability probe** (ch.35) sends a handful of requests per platform node per hour.
+  **The readiness probe before pauses** (ch.51 R100) sends an occasional `eth_blockNumber`.
+  Both are small; together with the probe they are most of the 12.7 % background.
+- **Fees**: a legacy gas price read inside a request goes through the request fee scope.
+  That scope caches across requests per platform with an adaptive lifetime (ch.57). Not
+  cached:
+  - the EIP-1559 estimate;
+  - the "fresh" estimate used before every gas estimate;
+  - fee reads made outside a request scope.
+
+  Each legacy fee reading sends `eth_gasPrice` and `eth_feeHistory` together, which
+  explains a large `eth_feeHistory` share for any client that asks for fee previews often.
+- **A price-only `update_maker_order` sends nothing**, and `orderbook` sends nothing. This
+  agrees with the measured 0.5 calls or fewer per request.
+- **Possible hot spot (from the code, not measured):** the order loop reconciles own maker
+  orders missing from the local orderbook. It reads balances and fees about every 0.8 s
+  for as long as an order stays missing, outside any fee scope.
+- **No grouping exists**:
+  - no Multicall;
+  - no JSON-RPC batch sender (the transport can carry a batch, but nothing builds one);
+  - no WebSocket transport (`ws://` and `wss://` node URLs are refused at activation);
+  - no `eth_subscribe`.
+
+**Open in the attribution.** By the code paths above, six `my_balance` calls cost 5
+`eth_call` + 1 `eth_getBalance`, not the 8.2 + 3.8 attributed to them. The excess per pass
+is about 3.2 `eth_call` and 2.8 `eth_getBalance`, and it is unexplained.
+
+- The balance watch and the balance-changed recalculation cannot explain it alone. The
+  recalculation sends two `eth_call` for each `eth_getBalance`, and the watch adds at most
+  one `eth_getBalance` per 30 s.
+- So some source that reads only `eth_getBalance` also takes part. One candidate from the
+  code, not measured, is the platform-balance read in the token balance checks.
+- It is also not recorded whether the measured "background" share counts the balance
+  watch or the per-pass attribution does.
+
+Stage 0 decides with counters by caller.
+
+## Design
+
+Stage 0 measures. Stage 1 is the main work: caching and grouping with changes noticed from
+signals, plus a fallback maximum age. Stage 2 (a local index) is assessed and not
+recommended. The alternatives that replace or supplement the provider follow at the end.
+
+### Stage 0 — counters by method and caller
+
+- Count every outgoing EVM request by platform, node, method and **caller tag**, where a
+  tag is a short static name set where the read starts (`my_balance`, `balance_watch`,
+  `max_maker_vol`, `trade_preimage`, `fee`, `probe`, `readiness`, `swap`). Show the
+  counters in `node_status`, or as a periodic INFO line (decision D7).
+- Turn the bot loop above into a repeatable test: a mock transport counting calls in
+  process, plus the lab run on a real chain. Its result is the baseline for the 80 % target.
+
+### Stage 1 — caching and grouping, with changes noticed from signals
+
+**1. Two kinds of read in the types.** Reads that may be cached go through a new
+`CachedReads` handle per platform. Everything else reads fresh.
+
+Today the order-time checks and the swap-start checks share their functions:
+
+- `check_balance_for_maker_swap` serves `setprice` and `update_maker_order`, and also the
+  maker swap start.
+- `check_balance_for_taker_swap` serves `buy`/`sell`, and also the taker swap start.
+- Under both sit the same coin methods: `my_balance`, `base_coin_balance` and
+  `get_sender_trade_fee` with its allowance read.
+
+So the split cannot stay at the primitives. The shared checks must take the way they read
+as an input: a reads handle passed down, either fresh or cached, with the swap-start
+callers always passing fresh. Two separate entry points per check would also work.
+
+A test lists the swap-critical entry points and asserts that none of them reaches
+`CachedReads`. A later edit that routes one through the cache then fails a test, not a
+review. The list includes:
+
+- the maker and taker v1 swap-start balance checks;
+- the v2 `StartSwap` fee and balance reads of the maker and taker state machines;
+- the agreed reads and the other paths named under hard rule 1.
+
+The order-placement check of `buy`/`sell` is open (decision D9). The taker check runs
+right before matching, so a cached answer saves little there.
+
+**2. Balance cache, invalidated by events, with a fallback maximum age.** This is the core
+of stage 1.
+
+- Key: platform, own address, and asset (native, or token contract).
+- Value: amount, time read, and the tip it was read at when known.
+- An entry is dropped:
+  - **on own sends**: any transaction this node broadcasts from the address drops every
+    entry of that address on that platform. A token send also spends native gas. Swap steps
+    are sends, so they are covered;
+  - **on a change signal** (item 7): a log naming the address, or a new block when the
+    signal source can say nothing finer;
+  - **at the maximum age**, so a missed signal is noticed late, never not at all. The
+    default and the per-coin key are decision D1.
+- Served to:
+  - `my_balance`;
+  - the balance watch;
+  - the maximum-volume calculation;
+  - the balance checks of `setprice`, `update_maker_order` and `trade_preimage`;
+  - `max_maker_vol` and `max_taker_vol`.
+
+  Not served to the swap-start balance checks, which stay fresh (hard rule 1). The
+  `buy`/`sell` order-placement check waits on decision D9.
+- A swap still starts only after its own fresh check, so a cached balance can at worst
+  let an order be placed with a volume the swap start then refuses. That is the same
+  outcome as a balance spent between placing and matching today.
+- `my_balance` gains an optional `fresh: true` parameter that skips the cache (decision D8).
+
+**3. Allowance cache.** An allowance changes only through an own `approve` or through the
+swap contract spending it during an own payment. Both are own sends, which drop the entry.
+It gets a long maximum age (minutes). The allowance read right before a payment
+broadcast stays uncached.
+
+**4. Shared platform balance.** The platform-coin balance that every token check reads
+for gas comes from the same balance cache, so it is read once per platform, not once per
+token per order.
+
+**5. Fee cache across all ordinary callers.**
+
+- Extend the existing per-platform fee cache (ch.57) to the EIP-1559 estimate and to
+  ordinary reads outside a request scope. One reading serves every coin and token of the
+  platform.
+- The readings at swap start and before a broadcast stay fresh, as do the paths that
+  already discard a reading after a fee-cap rejection.
+- Bound the order loop's reconciliation reads (item 9).
+
+**6. Single-flight.** Identical concurrent cache misses (same key) share one request in
+flight instead of sending one each.
+
+**7. Change signals: the indicator model.** An untrusted signal source tells the node that
+something *may* have changed. The node then reads from its trusted nodes through the
+normal path. A slow reconciliation poll (the maximum age) covers anything the signal
+missed. Signal sources, in the order to build them:
+
+- **a. A tip tracker per platform.** One task notes the tip from `eth_blockNumber` answers
+  the node already gets, and polls at a low rate only when nothing else is reading.
+  It feeds block-based invalidation and gives ordinary callers a shared "current block".
+  Swap callers keep reading their own tip. On fast chains (BSC, Arbitrum, Base) a cache
+  keyed purely by block number would expire almost at once, so the tip only marks entries
+  "possibly stale". It never forces a read per block.
+- **b. HTTP log filter for tokens.** `eth_newFilter` on the `Transfer` topic with the own
+  address as the indexed recipient (and a second filter for the sender), then
+  `eth_getFilterChanges` at a low rate. One call per poll covers every token of the
+  platform. The capability probe already exercises the filter route.
+  - Risks: filters live on one backend and expire after a few minutes idle; behind a load
+    balancer the filter can vanish. On a "filter not found" answer, create it again and
+    read the gap with `eth_getLogs` from the last seen block.
+  - Native-coin receipts emit no log. They are seen through own-send invalidation and the
+    maximum age, or through item c.
+- **c. WebSocket `eth_subscribe`.**
+  - What it needs:
+    - a WebSocket transport, which does not exist yet;
+    - `newHeads`, plus `logs` filtered to the `Transfer` topic with the own address;
+    - reconnect with back-off, resubscribe, and **fill the gap** from the last seen block
+      over HTTP (`eth_getLogs` over a bounded window; native balances by a fresh read).
+  - Over SOCKS5, WebSocket is plain TCP+TLS and works, but circuits drop, so
+    reconnecting is normal operation, not an error path. On reorgs, logs come again with
+    `removed: true`; with this model that simply triggers another read.
+  - Some providers close idle sockets after about an hour (reported for one provider).
+    A node that falls behind may be cut off by the server (geth closes at a buffer of
+    10,000 notifications).
+- **d. Chain-specific sources** are compared below, and none is recommended for stage 1.
+
+**What a block scan would catch.** A source that delivers whole blocks with their
+transactions (the Arbitrum feed, gossip) allows a calldata scan. That scan catches:
+
+- own transactions;
+- plain native transfers to the address;
+- swap-contract calls that name the address.
+
+It misses token transfers made through other contracts (routers, aggregators, batch
+senders) and native value sent by internal calls. For tokens, a log filter catches every
+`Transfer` regardless of the caller, so logs are the better signal and a block scan adds
+little.
+
+**8. Grouping.**
+
+- **Multicall3 `aggregate3`.** One `eth_call` carries `getEthBalance` plus `balanceOf` and
+  `allowance` for each token of the platform, with `allowFailure = true`.
+  - Providers bill one `eth_call` flat however many inner calls it carries, so this cuts
+    billed units, not only round trips.
+  - Each platform checks the canonical address `0xcA11bde05977b3631167028862bE2a173976CA11`
+    with `eth_getCode` once per session. The contract was present with identical bytecode
+    on Ethereum, BSC, Polygon, Arbitrum One, Base, Optimism and Avalanche C-Chain when
+    checked on 2026-12-23.
+  - A coin's config may give another address or switch it off (decision D2).
+  - Any failure, or a missing contract, falls back to single calls. The answer comes from
+    the same node a single call would have used, so trust is unchanged.
+  - Grouping points are explicit, not timer windows: the balance watch reads all watched
+    assets of a platform in one call, and a cache miss for one token fills the whole
+    platform group.
+  - Multicall3 is MIT-licensed. Its deployer key is publicly reported as compromised.
+    Existing deployments are unaffected, but a new chain needs its bytecode checked, not
+    only its presence.
+- **JSON-RPC batch** saves round trips only. Every provider checked bills each inner call
+  (one adds one unit per batch), and public endpoints cap batch size (10 on one, 100 on
+  another) or count each item against a per-second limit. Not in stage 1 (decision D3).
+
+**9. Block-driven order loops.**
+
+- Replace the per-base-coin 30 s balance watch with one watch per platform. It reads every
+  watched asset in one grouped call, either when a signal says something changed or when
+  the maximum age ends.
+- Bound the order loop's reconciliation of missing own orders: once per coin per
+  maximum-age window, inside a fee scope.
+
+### Expected effect on the measured loop
+
+Rough estimate, to be replaced by stage 0 counters:
+
+| Stage | Calls per 30 s pass | Share of baseline |
+|---|---|---|
+| Baseline | ~16.9 | 100 % |
+| Background (probes, readiness) | ~2.1 | unchanged |
+| Balance cache, 60 s maximum age + one grouped call per platform per window | ~0.5 | |
+| Fee cache across callers (from `trade_preimage` ×2) | ≤ 0.5 | |
+| **Total** | **≈ 3** | **≈ 18 % (about 82 % fewer)** |
+
+With a working signal source, the maximum age can grow (for example to 5 minutes) without
+delaying deposits, and the total falls toward the background floor. Without a signal source
+and with a 30 s maximum age, the estimate is about 79 % fewer (≈ 3.6 per pass), so the 80 % target assumes
+either a signal or a maximum age above the bot's loop period.
+
+### Stage 2 — local 30-day index of own addresses and swap contracts
+
+**Not recommended.** On the measured loop the log family is 0.6 % of calls, so an index
+could save at most that share in steady state. In swaps, the spend and refund searches are
+swap-critical and must read the chain anyway. An index could only make them start from a
+hint, not skip them. The cost includes:
+
+- a backfill of 30 days of logs per platform (hundreds of thousands to millions of blocks
+  on the fast chains);
+- storage;
+- reorg handling;
+- another kind of state to keep correct.
+
+Keep the item recorded here. Revisit it only if stage 0 shows the log family above a few
+percent, or if another reason appears, such as fast history for wallets (decision D6).
+
+### Chain-specific signal sources (assessed, not planned)
+
+| Source | ETH L1 | BSC | Polygon PoS | Arbitrum One | Base | Behind SOCKS5 / Tor | Licence fit (GPL-2.0-only tree) | Assessment |
+|---|---|---|---|---|---|---|---|---|
+| Provider WebSocket `eth_subscribe` | yes | yes | yes | yes (no official public WS) | yes (no official public WS) | yes (TCP) | alloy, MIT OR Apache-2.0: fine | **Planned** (item 7c) |
+| HTTP log filter | yes | yes | yes | yes | yes | yes | no new code needed | **Planned** (item 7b) |
+| Arbitrum sequencer feed (`wss://arb1-feed.arbitrum.io/feed`) | n/a | n/a | n/a | yes, whole blocks | n/a | yes (TCP); Tor not checked | Reference reader is BUSL-1.1 (not usable); a third-party Rust reader shows inconsistent licence metadata | Later at most. The feed's operator advises relays, not direct fleets, and only a block scan is possible (sees no token logs) |
+| OP Stack unsafe-block gossip | n/a | n/a | n/a | n/a | yes | static peers only: discovery is discv5 over UDP | rust-libp2p MIT: fine; discv5 crate Apache-2.0 only: **not** compatible | Not planned. Static peers may drop a gossip-only peer (not checked) |
+| Beacon block gossip | yes, until the payload moves to its own topic (Gloas/ePBS) | n/a | n/a | n/a | n/a | static TCP peers only: discovery is UDP, QUIC preferred | as above; Lighthouse Apache-2.0 only | Not planned. Heavy, and its format changes with Glamsterdam |
+| devp2p `NewBlock` | no (removed after the Merge) | yes | yes | n/a | n/a | static enodes only: discovery is UDP | reth network crates MIT OR Apache-2.0: fine; bsc/bor code LGPL/GPL-3: not usable | Not planned. Gossip-only peers are likely dropped |
+
+Effort and bandwidth of the P2P sources are high: a libp2p or RLPx stack, peer management,
+full-block bandwidth, and fork-specific formats. All of that buys a signal the provider
+WebSocket already gives through the same proxy.
+
+## Alternatives to cutting calls
+
+| Alternative | Cost | Trust | Effort | Per chain |
+|---|---|---|---|---|
+| **a. Light clients** | still needs a provider | better: verifies answers | high | **Helios** (MIT, HTTP only, works through SOCKS5): Ethereum and OP Stack chains including Base. It needs an `eth_getProof`-capable provider, so it *adds* calls. Base mode depends on an HTTP server run by the Helios team. **Portal network**: UDP (discv5), main client unmaintained, spec preliminary. **LES**: removed from geth in 2023. BSC, Polygon, Arbitrum: no usable light client found. A trust improvement, not a cost cut. |
+| **b. The operator's own full node** as the trusted node | hardware and bandwidth; terabyte-scale storage for Ethereum and BSC | best | low for the code (it is a node URL today) | Any chain. Call volume stops costing money. Caching stays harmless. Worth documenting as the recommended setup for heavy bots. |
+| **c. Free WebSocket tiers** | free within limits | the provider's | low once item 7c exists | Keyless WSS for all five chains from one public provider worked on 2026-12-23, including an unfiltered log stream. One large provider's free tier has WS (100 connections, billed by bandwidth); another's free plan has WS; one has no WS below premium. Good as a signal source. |
+| **d. Rotating free endpoints** | free | each node's; swap reads still use agreement | medium | Spreads load (96 % went to one node in the lab run) but meets per-endpoint limits (25 requests/s on one official endpoint, batch caps, keys disabled on another). It also shows the own address to more operators. Possible as an ordinary-read policy in the node set (decision D5). |
+
+Indicative provider prices for 10–15 million calls a month, from public price pages on
+2026-12-23: about $50–300 across six providers, about $100–225 at the three largest. An
+80 % cut puts a typical bot within entry plans.
+
+## Sequencing
+
+1. Stage 0 counters and the repeatable bot-loop test. Small; can land alone.
+2. Stage 1 items 1–6 and 9 (types, caches, single-flight, fee cache, loop bounds), with own
+   sends and the maximum age as the only invalidation. HTTP only, so it works behind
+   SOCKS5 unchanged.
+3. Stage 1 item 8: Multicall3 with the per-chain check and fallback.
+4. Stage 1 item 7a–b: tip tracker and HTTP log filter.
+5. Stage 1 item 7c: WebSocket transport with reconnect, resubscribe and gap fill. This is
+   the largest piece. It also lifts the activation refusal of `ws://`/`wss://` node URLs,
+   which is a user-visible change with its own CHANGELOG entry.
+6. Measure after each step against the baseline. Stop once the target holds.
+
+## Risks
+
+- **Stale answers to clients.** `my_balance` may be up to one maximum age old for an
+  incoming deposit when no signal exists. Document it, and keep `fresh: true` available.
+- **A swap-critical read routed through the cache by a later edit.** Covered by the type
+  split and the entry-point test (item 1).
+- **Wrong invalidation after own sends** (a send from another wallet using the same key
+  is not an own send). Covered by the maximum age, which is why it never goes away.
+- **Allowance changes that are not own sends.** A signed permit (EIP-2612) used by
+  someone else, or an `approve` sent from another wallet holding the same key, changes the
+  allowance without this node sending anything. The maximum age covers it, as for
+  balances, and the allowance read before a payment broadcast stays fresh.
+- **Multicall on a chain where the address holds something else.** Covered by checking the
+  bytecode, not only that code exists.
+- **Filter or subscription loss** (load balancers, idle timeouts, Tor circuit changes).
+  Treated as normal: re-create and fill the gap.
+- **Privacy.** A log filter or subscription names the own address to the node, as balance
+  reads already do. Spreading reads over more nodes (D5) widens who sees it.
+
+## Testing
+
+- Unit tests:
+  - cache keys, invalidation on own send, maximum age, and the `fresh` bypass;
+  - single-flight sharing;
+  - fee-cache sharing across tokens of one platform;
+  - Multicall3 encoding and decoding, partial failure, and the fallback to single calls;
+  - the tip tracker's "possibly stale" marking.
+- The entry-point test of item 1: no swap-critical path reaches the cache.
+- The bot-loop test with a counting mock transport. It asserts the call count against the
+  stage 0 baseline, at least 80 % fewer.
+- A dev-chain test with a Multicall3 contract at a configured address, and one with it
+  absent (fallback).
+- A WebSocket test against a mock server: drop the connection mid-stream, resubscribe, fill
+  the gap, and handle `removed: true`. A SOCKS5 run through a local proxy.
+- A lab rerun of the same bot loop on a real chain with the counters on. Its numbers go
+  into the pull request.
+
+## Open decisions
+
+- **D1 — balance maximum age.** Options: 30 s / 60 s / 120 s default, with a per-coin key.
+  Recommended: 60 s default, per-coin key, longer automatically while a signal source is
+  healthy.
+- **D2 — Multicall3 default.** Options: on by default after the bytecode check / opt-in per
+  coin. Recommended: on by default with the check, plus a per-coin off switch and address
+  override.
+- **D3 — JSON-RPC batch.** Options: leave out / add for round trips. Recommended: leave out
+  of stage 1.
+- **D4 — signal sources.** Options: HTTP log filter only / WebSocket only / both.
+  Recommended: both, filter first.
+- **D5 — spreading ordinary reads over nodes.** Options: keep the sticky last-good order /
+  spread ordinary reads. Recommended: keep the current order. Revisit after stage 1.
+- **D6 — stage 2 index.** Options: drop / keep parked. Recommended: keep it recorded here as
+  not planned, and revisit only on new evidence.
+- **D7 — where the counters show.** Options: `node_status` / periodic log line / both.
+- **D8 — `fresh: true` on `my_balance`.** Options: add / leave out. Recommended: add.
+- **D9 — the `buy`/`sell` order-placement balance check.** Options: cached like the maker
+  order checks / always fresh. Recommended: always fresh, since it runs right before
+  matching and is not part of the repeating bot load.
+
+## References
+
+- ch.35 — EVM node capability probe and log refusal.
+- ch.57 — EVM fee inputs and the fee cache lifetime.
+- ch.64 — node health, holds and node order.
+- ch.51 §51.6G R100 — agreed reads before swap decisions.
+- ch.17 — swap v2 EVM path.
+- [`swap-v2-chain-read-agreement`](swap-v2-chain-read-agreement.md) — the agreement rules
+  this plan must not touch.
+- Multicall3: https://github.com/mds1/multicall3 (MIT; deployments list and source).
+- geth pub/sub semantics: https://geth.ethereum.org/docs/interacting-with-geth/rpc/pubsub
+- Helios: https://github.com/a16z/helios
+- OP Stack p2p: https://specs.optimism.io/protocol/rollup-node-p2p.html
+- Arbitrum feed: https://docs.arbitrum.io/run-arbitrum-node/sequencer/read-sequencer-feed
+- Consensus p2p: https://github.com/ethereum/consensus-specs/blob/master/specs/phase0/p2p-interface.md
+- EIP-3675 (devp2p block propagation removed): https://eips.ethereum.org/EIPS/eip-3675
