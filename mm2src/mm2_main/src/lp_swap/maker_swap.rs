@@ -2355,6 +2355,26 @@ impl MakerSwap {
                     Err(e) => {
                         // CRD ch.51 §51.6G R100 items 3 and 9: an undetermined chain time is read again.
                         if is_undetermined(&e) {
+                            // CRD ch.51 §51.6G, status note of 2026-12-19, item 2: one host's "not yet" in the one
+                            // more attempt is a wait with growing pauses, read again in the relaxing scope; it ends
+                            // the step only 30 days after the lock time. A pause is slept in steps, so that a stop of
+                            // the node cuts it short.
+                            let ticker = self.maker_coin.ticker();
+                            let step = non_final_retry_secs;
+                            let single =
+                                one_host.waits_on_single_not_yet(&self.uuid, ticker, locktime, now_secs(), step);
+                            if let Some(mut left) = single {
+                                while left > 0. {
+                                    let slice = if step > 0. { left.min(step) } else { left };
+                                    sleep_observing_tip(&self.maker_coin, &self.uuid, slice, &mut stale_tip_watch)
+                                        .await;
+                                    left -= slice;
+                                    if self.ctx.is_stopping() {
+                                        break;
+                                    }
+                                }
+                                continue;
+                            }
                             // The cap of every read a refund step rests on, counted from the first moment the
                             // refund could act.
                             let now = now_secs();
@@ -9077,6 +9097,127 @@ mod maker_swap_tests {
         });
     }
 
+    /// The refund gate read from two hosts whose answers change from read to read: the read with the index `read`,
+    /// counted from zero, gets `answers(read)`. An undetermined answer takes [`UNDETERMINED_ANSWER_SECS`] on the test
+    /// clock.
+    fn mock_gate_of_two_hosts_by_read(answers: fn(usize) -> [Option<bool>; 2], gates: &'static AtomicUsize) {
+        use futures::{FutureExt, TryFutureExt};
+        TestCoin::can_refund_htlc.mock_safe(move |_, _| {
+            let index = gates.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let read = async move {
+                let past = read_of_two_hosts(answers(index)).await;
+                if past.is_err() {
+                    advance_test_clock();
+                }
+                past.map(|past| match past {
+                    true => CanRefundHtlc::CanRefundNow,
+                    false => CanRefundHtlc::HaveToWait(1),
+                })
+            };
+            MockResult::Return(Box::new(read.boxed().compat()))
+        });
+    }
+
+    /// The gate answers of a run whose one answering host says "the lock time has not passed" up to the read with
+    /// the index 7, and "it has passed" from then on: five reads up to the cap, the one more attempt (index 5), two
+    /// more reads of it that wait, and the read that opens the gate.
+    fn not_yet_then_open(read: usize) -> [Option<bool>; 2] {
+        match read {
+            0..=7 => [Some(false), None],
+            _ => [Some(true), None],
+        }
+    }
+
+    /// CRD ch.51 §51.6G, status note of 2026-12-19, item 2 (T83): in the one more attempt, one host's answer that the
+    /// lock time has not passed is a wait: the gate is read again in the relaxing scope until it opens on one host's
+    /// answer, and the refund then goes out as in the one more attempt. Before the cap the same reads wait as before.
+    #[test]
+    fn t83_a_single_not_yet_of_the_maker_gate_in_the_one_more_attempt_is_a_wait() {
+        use std::sync::atomic::Ordering;
+        static GATES: AtomicUsize = AtomicUsize::new(0);
+        static SENDS: AtomicUsize = AtomicUsize::new(0);
+        let (mut maker_swap, _published) = maker_swap_ready_to_refund(3_701);
+        recovery_stage_two::with_a_record_of_its_own(&mut maker_swap);
+        start_test_clock();
+        mock_gate_of_two_hosts_by_read(not_yet_then_open, &GATES);
+        mock_refund_counting(&SENDS);
+        // The wait reads the tip between its sleeps, as the wait for a determined "not yet" does.
+        TestCoin::current_block.mock_safe(|_| MockResult::Return(Box::new(futures01::future::ok(700))));
+
+        let (next, events) = block_on(maker_swap.refund_maker_payment_paced(0.01, test_clock)).unwrap();
+        let entries = block_on(load_attempts(&maker_swap.ctx, &maker_swap.uuid)).unwrap();
+
+        assert!(matches!(next, Some(MakerSwapCommand::Finish)));
+        let text = refund_failed_text(&events);
+        assert!(text.contains("was sent on one host's answer"), "{text}");
+        assert_eq!(
+            GATES.load(Ordering::SeqCst),
+            9,
+            "five reads up to the cap, the one more, two that wait and the one that opens"
+        );
+        assert_eq!(SENDS.load(Ordering::SeqCst), 1);
+        let [entry] = entries.as_slice() else {
+            panic!("the record does not hold exactly one entry");
+        };
+        assert!(entry.sent_on_one_host);
+        assert_eq!(entry.broadcast, RecoveryBroadcast::Accepted);
+        let waits = logged_lines_naming(&maker_swap.uuid)
+            .into_iter()
+            .filter(|line| line.contains("has not passed yet, by the answer of one host"))
+            .count();
+        assert_eq!(waits, 1, "the wait is logged once at info");
+    }
+
+    /// The gate answers of a run whose one answering host says "the lock time has not passed" up to the read with
+    /// the index 11, and "it has passed" from then on: more reads than a run whose wait ends 7_500 s after the start
+    /// of the test clock makes.
+    fn not_yet_past_the_end(read: usize) -> [Option<bool>; 2] {
+        match read {
+            0..=11 => [Some(false), None],
+            _ => [Some(true), None],
+        }
+    }
+
+    /// CRD ch.51 §51.6G, status note of 2026-12-19, item 2, as the maintainer decided its end (T83): the wait of the
+    /// one more attempt on one host's "not yet" ends 30 days after the lock time of the maker payment; the step then
+    /// ends as at the end of its one more attempt, with the same failure, nothing sent and one info line of the end.
+    #[test]
+    fn t83_the_wait_on_a_single_not_yet_of_the_maker_gate_ends_30_days_after_the_lock_time() {
+        use crate::mm2::lp_swap::taker_swap::REOPEN_LOOKBACK_SECS;
+        use std::sync::atomic::Ordering;
+        static GATES: AtomicUsize = AtomicUsize::new(0);
+        static SENDS: AtomicUsize = AtomicUsize::new(0);
+        // The wait ends 7_500 s after the start of the test clock: after the second wait of the one more attempt.
+        let (mut maker_swap, _published) = maker_swap_ready_to_refund(REOPEN_LOOKBACK_SECS - 7_500);
+        recovery_stage_two::with_a_record_of_its_own(&mut maker_swap);
+        start_test_clock();
+        mock_gate_of_two_hosts_by_read(not_yet_past_the_end, &GATES);
+        mock_refund_counting(&SENDS);
+        TestCoin::current_block.mock_safe(|_| MockResult::Return(Box::new(futures01::future::ok(700))));
+
+        let (next, events) = block_on(maker_swap.refund_maker_payment_paced(0.01, test_clock)).unwrap();
+        let entries = block_on(load_attempts(&maker_swap.ctx, &maker_swap.uuid)).unwrap();
+
+        assert!(matches!(next, Some(MakerSwapCommand::Finish)));
+        let text = refund_failed_text(&events);
+        assert!(text.contains("the refundability check on ticker"), "{text}");
+        assert_eq!(
+            GATES.load(Ordering::SeqCst),
+            8,
+            "five reads up to the cap, the one more, two that wait and the one at the end"
+        );
+        assert_eq!(SENDS.load(Ordering::SeqCst), 0);
+        assert!(entries.is_empty());
+        let lines = logged_lines_naming(&maker_swap.uuid);
+        let count = |words: &str| lines.iter().filter(|line| line.contains(words)).count();
+        assert_eq!(count("has not passed yet, by the answer of one host"), 1);
+        assert_eq!(
+            count("ended 30 days after that lock time; the step ends as at the end of its one more attempt"),
+            1,
+            "the end is logged once at info"
+        );
+    }
+
     /// The refund step of a maker swap past its refund deadline, with a record of its own, whose gate reads two hosts
     /// that say `answers`. Returns the swap, what follows the step, its events, the number of gate reads and of sends,
     /// and the entries of the record.
@@ -9170,10 +9311,12 @@ mod maker_swap_tests {
         assert_eq!(NO_ANSWER_SENDS.load(Ordering::SeqCst), 0);
         assert!(entries.is_empty());
 
-        // The one answering host says the lock time has not passed.
-        let (_, _, events, entries) = maker_refund_step_with_gate([Some(false), None], &AWAY_GATES, &AWAY_SENDS);
+        // One answering host that says the lock time has not passed is a wait in the one more attempt (see
+        // `t83_a_single_not_yet_of_the_maker_gate_in_the_one_more_attempt_is_a_wait`); two hosts that differ about
+        // it, one of which says so, end the step as above.
+        let (_, _, events, entries) = maker_refund_step_with_gate([Some(false), Some(true)], &AWAY_GATES, &AWAY_SENDS);
         assert!(refund_failed_text(&events).contains("the refundability check on ticker"));
-        assert_eq!(AWAY_GATES.load(Ordering::SeqCst), 6);
+        assert_eq!(AWAY_GATES.load(Ordering::SeqCst), 5, "no read after the cap");
         assert_eq!(AWAY_SENDS.load(Ordering::SeqCst), 0);
         assert!(entries.is_empty());
 
