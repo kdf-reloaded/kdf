@@ -1274,6 +1274,25 @@ B13. **Tests this section adds** (beside those of the plan). A job received
 >   watchers on states that a watcher on a coin's own daemon needs that
 >   daemon to keep a transaction index.
 
+> **Status note (2026-12-23, Reloaded-original, clean side; maintainer
+> decisions of 2026-12-23).** This note adds to B6 and B8; their text stays
+> as written.
+>
+> - *A start in the future (B6).* Right after the lock-duration step, a
+>   payload is refused when its swap start time lies more than 10 minutes
+>   ahead of the node's clock. The start time sets the payment check's limit
+>   and the job's end (B9), so without this step a payload with a start far
+>   in the future would hold a job, and its place in the limits, for as long
+>   as the start says. The step reads only the payload.
+> - *Sending again after acceptance (B8).* Besides a claim or refund that
+>   the backend refused, the watcher sends its claim or refund again, as the
+>   same bytes, whenever a later round finds the output it spends determined
+>   not spent (a transaction the backend accepted can still leave the
+>   mempool). This ends under the same conditions as the resend of a refused
+>   transaction: the transaction is in the chain, someone else spent the
+>   output, or the job ends. The transaction is not published on the
+>   transaction-helper topic again.
+
 ## 9.11 Tests
 
 T1. **Topic-shape test.** The substrate shall include a

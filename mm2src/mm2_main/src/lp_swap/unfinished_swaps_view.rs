@@ -243,6 +243,8 @@ mod tests {
                 claim_retry: None,
                 signed_payment: None,
                 maker_payment_settled: None,
+                maker_coin_usd_price: None,
+                taker_coin_usd_price: None,
             }
         };
 
@@ -346,6 +348,8 @@ mod tests {
             claim_retry: None,
             signed_payment: None,
             maker_payment_settled: None,
+            maker_coin_usd_price: None,
+            taker_coin_usd_price: None,
         };
         assert!(taker_leg(&empty, "ARRR").is_err());
     }

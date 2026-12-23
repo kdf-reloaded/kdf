@@ -1886,7 +1886,7 @@ fn a_later_event_keeps_the_state_of_the_tries_and_the_end_of_the_stage_removes_i
     };
     let claim = || ident(&tx(1));
     let cases = [
-        (TakerSwapEvent::WatcherMessageSent, true),
+        (TakerSwapEvent::WatcherMessageSent(None), true),
         (TakerSwapEvent::Finished, true),
         (TakerSwapEvent::MakerPaymentSpent(claim()), false),
         (TakerSwapEvent::MakerPaymentSpentByWatcher(claim()), false),
@@ -2239,7 +2239,7 @@ fn an_unspent_taker_payment_is_refunded_after_the_maker_refund() {
             assert_eq!(
                 events[1..],
                 [
-                    TakerSwapEvent::TakerPaymentRefunded(ident(&tx(MY_REFUND))),
+                    TakerSwapEvent::TakerPaymentRefunded(Some(ident(&tx(MY_REFUND)))),
                     TakerSwapEvent::Finished
                 ],
                 "{case}"
@@ -2295,7 +2295,7 @@ fn a_look_without_an_answer_leaves_the_decision_to_the_refund_stage() {
         match refunded {
             true => {
                 assert_eq!(events[1..], [
-                    TakerSwapEvent::TakerPaymentRefunded(ident(&tx(MY_REFUND))),
+                    TakerSwapEvent::TakerPaymentRefunded(Some(ident(&tx(MY_REFUND)))),
                     TakerSwapEvent::Finished
                 ]);
                 assert_eq!(refunds.get(), 1);
@@ -2500,7 +2500,7 @@ fn a_resume_after_the_failure_event_refunds() {
         let (_, command) = node.load();
         assert!(matches!(command, TakerSwapCommand::RefundTakerPayment), "{command:?}");
         assert_eq!(node.restart(followed::QUICK), [
-            TakerSwapEvent::TakerPaymentRefunded(ident(&tx(MY_REFUND))),
+            TakerSwapEvent::TakerPaymentRefunded(Some(ident(&tx(MY_REFUND)))),
             TakerSwapEvent::Finished
         ]);
         assert_eq!((looks.get(), refunds.get()), (2, 1), "confirm stage {confirm_stage}");
@@ -2580,7 +2580,7 @@ fn the_flag_of_a_record_whose_maker_payment_was_refunded() {
         (
             "refunded",
             with(
-                vec![TakerSwapEvent::TakerPaymentRefunded(ident(&tx(MY_REFUND)))],
+                vec![TakerSwapEvent::TakerPaymentRefunded(Some(ident(&tx(MY_REFUND))))],
                 refunded,
             ),
             false,
