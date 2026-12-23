@@ -309,7 +309,8 @@ curl -s $RPC --data "{\"userpass\":\"$PASS\",\"mmrpc\":\"2.0\",\"method\":\"enab
 ```
 
 - **Nodes.** List nodes of two different providers, or your own full node and one public node. Two endpoints of
-  one provider under different host names count as two hosts, but they are one operator. Set `tron_api_key` for
+  one provider under different host names count as two hosts, but they are one operator. An API key does not change
+  that. Set `tron_api_key` for
   TronGrid (see [TRON node list and API key](NETWORK_CONFIG.md#tron-node-list-and-api-key)); keyless public
   endpoints refuse requests when they are busy.
 - **The contract.** On the Nile testnet the contract is `TTTzsLDg81qoUkiEbeHsKbXZ4rWi1uFpo3`. At activation the node

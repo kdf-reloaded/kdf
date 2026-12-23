@@ -16,8 +16,9 @@ use crate::eth::eth_hd_wallet::{EthHDAccount, EthHDWallet};
 use crate::hd_wallet::{HDAccountsMap, HDAccountsMutex};
 use crate::hd_wallet_storage::{HDWalletCoinStorage, HDWalletStorageKeyPolicy};
 use crate::is_wallet_only_conf;
+use crate::node_headers::{node_request_headers, HostHeaders, RequestHeaders};
 use crate::node_health::NodeHoldSettings;
-use crate::node_url::{host_only, listed_nodes, scrub_node_url, ListedNode};
+use crate::node_url::{host_only, listed_nodes_with_headers, scrub_node_url, ListedNode};
 use crate::rpc_command::get_my_address::PathToAddress;
 use crate::swap_evidence::{swap_evidence_policy_from, SwapEvidenceNodeNotInList};
 use alloy::providers::Provider as _;
@@ -81,6 +82,10 @@ pub enum Erc20BuildError {
 pub struct EthCoinActivationParams {
     /// The EVM JSON-RPC endpoints (HTTP or HTTPS).
     pub urls: Vec<String>,
+    /// The headers of each node's own entry (CRD R35.1.18 item 1), validated, at the position of its URL in
+    /// [`Self::urls`]; a URL without an entry here has none. Empty on the legacy `enable` route, whose `urls` are plain
+    /// strings. Secrets: the debug form says only whether there are any.
+    pub own_headers: Vec<http::HeaderMap>,
     /// The v1 swap contract. `None` is accepted only for a wallet-only coin.
     pub swap_contract_address: Option<Address>,
     /// The fallback v1 swap contract.
@@ -119,8 +124,14 @@ pub struct EthCoinActivationParams {
 impl fmt::Debug for EthCoinActivationParams {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let nodes: Vec<String> = self.urls.iter().map(|url| host_only(url)).collect();
+        let headers = if self.own_headers.iter().all(http::HeaderMap::is_empty) {
+            "<none>"
+        } else {
+            crate::node_url::SECRET_SET
+        };
         f.debug_struct("EthCoinActivationParams")
             .field("urls", &nodes)
+            .field("headers", &format_args!("{headers}"))
             .field("swap_contract_address", &self.swap_contract_address)
             .field("fallback_swap_contract", &self.fallback_swap_contract)
             .field("swap_v2_contracts", &self.swap_v2_contracts)
@@ -310,6 +321,7 @@ impl EthCoinActivationParams {
         let (swap_gas_fee_policy, swap_gas_fee_policy_source) = resolve_swap_gas_fee_policy(requested_policy, conf);
         Ok(EthCoinActivationParams {
             urls,
+            own_headers: Vec::new(),
             swap_contract_address,
             fallback_swap_contract,
             swap_v2_contracts: None,
@@ -668,7 +680,7 @@ pub(super) async fn probe_eth_nodes(
         })
     }
     let first_failure = |index: usize, failure: &CheckFailure| {
-        let ListedNode { url, slot } = &nodes[index];
+        let ListedNode { url, slot, .. } = &nodes[index];
         let after = format!(", {}", failure.text);
         log!((slot.line("Couldn't get client version for node ", &host_only(url), &after)));
     };
@@ -694,11 +706,30 @@ pub(super) async fn probe_eth_nodes(
 }
 
 /// The nodes of the request in the random order activation uses (CRD ch.35 R35.1.7). Each node keeps the position
-/// the request gave it (R35.1.16), whatever order is drawn.
-fn shuffled_listed_nodes<R: rand::Rng + ?Sized>(ticker: &str, urls: Vec<String>, rng: &mut R) -> Vec<ListedNode> {
-    let mut nodes = listed_nodes(ticker, urls);
+/// the request gave it (R35.1.16) and its headers (R35.1.18), whatever order is drawn.
+fn shuffled_listed_nodes<R: rand::Rng + ?Sized>(mut nodes: Vec<ListedNode>, rng: &mut R) -> Vec<ListedNode> {
     nodes.as_mut_slice().shuffle(rng);
     nodes
+}
+
+/// The nodes `urls` of the coin `ticker` in the order of the request, each with its headers (CRD R35.1.18 item 4): the
+/// headers of its own entry, `own_headers` at its position, then those `host_headers` gives its host.
+fn nodes_with_headers(
+    ticker: &str,
+    urls: Vec<String>,
+    own_headers: &[http::HeaderMap],
+    host_headers: Option<&HostHeaders>,
+) -> Vec<ListedNode> {
+    let nodes = urls
+        .into_iter()
+        .enumerate()
+        .map(|(i, url)| {
+            let own = own_headers.get(i).cloned().unwrap_or_default();
+            let headers = RequestHeaders::from(node_request_headers(&url, own, host_headers));
+            (url, headers)
+        })
+        .collect();
+    listed_nodes_with_headers(ticker, nodes)
 }
 
 /// Default confirmations of the legacy `enable`/`electrum` EVM methods when neither the request nor the coin
@@ -822,8 +853,14 @@ pub(crate) async fn build_eth_coin(
         swap_evidence_policy_from(ticker, Some(field), &urls)
             .map_err(|e| MmError::new(EthCoinBuildError::SwapEvidenceNodeNotInList(e)))?;
     }
+    // The `node_headers` of `MM2.json` (CRD R35.1.18 items 4 and 6): an invalid setting refuses the activation before
+    // any node is contacted, and the error names the key only.
+    let host_headers = HostHeaders::from_conf(&ctx.conf).map_to_mm(|e| EthCoinBuildError::Internal(e.to_string()))?;
     let configured_urls = urls.clone();
-    let nodes = shuffled_listed_nodes(ticker, urls, &mut small_rng());
+    let nodes = shuffled_listed_nodes(
+        nodes_with_headers(ticker, urls, &params.own_headers, host_headers.as_ref()),
+        &mut small_rng(),
+    );
 
     let my_address = signer.address();
 
@@ -974,6 +1011,7 @@ pub async fn find_active_erc20_by_contract(ctx: &MmArc, platform: &str, token_ad
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::node_url::listed_nodes;
     use serde_json::json;
 
     const SWAP_CONTRACT: &str = "0x24ABE4c71FC658C91313b6552cd40cD808b3Ea80";
@@ -1428,7 +1466,7 @@ mod tests {
         let urls: Vec<String> = (1..=4).map(|i| format!("http://node{i}.example/key{i}")).collect();
         let mut orders = std::collections::HashSet::new();
         for seed in 0..64 {
-            let nodes = shuffled_listed_nodes("ETC", urls.clone(), &mut SmallRng::seed_from_u64(seed));
+            let nodes = shuffled_listed_nodes(listed_nodes("ETC", urls.clone()), &mut SmallRng::seed_from_u64(seed));
             assert_eq!(nodes.len(), 4);
             orders.insert(nodes.iter().map(|n| n.url.clone()).collect::<Vec<_>>());
             for node in &nodes {
@@ -1453,7 +1491,7 @@ mod tests {
         let urls: Vec<String> = (1..=4)
             .map(|i| format!("http://127.0.0.1:1/path{i}/SECRET{i}"))
             .collect();
-        let nodes = shuffled_listed_nodes("T3534PROBE", urls, &mut SmallRng::seed_from_u64(7));
+        let nodes = shuffled_listed_nodes(listed_nodes("T3534PROBE", urls), &mut SmallRng::seed_from_u64(7));
         let err = common::block_on(probe(&nodes)).unwrap_err();
         assert!(matches!(err.get_inner(), EthCoinBuildError::Transport(_)), "{err}");
         if !capturing {
@@ -1506,5 +1544,89 @@ mod tests {
         for secret in ["user", "secret", "/v3/", "APIKEY", "GASKEY", "token=", "key=Y"] {
             assert!(!rendered.contains(secret), "a credential part is rendered");
         }
+    }
+
+    /// The headers of a node of the activation's node list: its own, then the `node_headers` of its host.
+    fn header_of(node: &ListedNode, name: &str) -> Option<String> {
+        node.headers
+            .map()
+            .get(name)
+            .map(|value| value.to_str().expect("visible ASCII").to_owned())
+    }
+
+    /// T35.64: the node list the activation builds gives the headers of a host to its `https` nodes in any letter case
+    /// and on any port, and to no `http` node and no other host; a node's own header wins per name and the other
+    /// names of the host are added. Every node keeps its headers through the shuffle.
+    #[test]
+    fn t35_64_the_node_list_of_the_activation_takes_the_headers_of_a_host() {
+        use rand::rngs::SmallRng;
+        use rand::SeedableRng;
+
+        let conf = json!({ "node_headers": { "rpc.example.org": { "X-T3564-Probe": "T3564-HOST", "X-Other": "o" } } });
+        let host_headers = HostHeaders::from_conf(&conf).expect("a valid setting");
+        let urls: Vec<String> = [
+            "https://RPC.example.org:8545/v3/key",
+            "http://rpc.example.org",
+            "https://rpc.example.org.evil.example",
+            "https://rpc.example.org",
+        ]
+        .iter()
+        .map(|url| (*url).to_owned())
+        .collect();
+        let mut own = vec![http::HeaderMap::new(); 3];
+        own.push(
+            crate::node_headers::parse_header_object(&json!({ "x-t3564-probe": "T3564-OWN" })).expect("valid headers"),
+        );
+        let nodes = shuffled_listed_nodes(
+            nodes_with_headers("T3564", urls, &own, host_headers.as_ref()),
+            &mut SmallRng::seed_from_u64(3),
+        );
+        let at = |position: usize| {
+            nodes
+                .iter()
+                .find(|node| node.slot.position() == position)
+                .expect("every position is kept")
+        };
+        assert_eq!(
+            header_of(at(1), "x-t3564-probe").as_deref(),
+            Some("T3564-HOST"),
+            "an https node of the host lacks the header"
+        );
+        assert_eq!(at(1).headers.map().len(), 2, "an https node of the host lacks a header");
+        assert!(at(2).headers.is_empty(), "an http node got a header of its host");
+        assert!(at(3).headers.is_empty(), "another host got a header");
+        assert_eq!(
+            header_of(at(4), "x-t3564-probe").as_deref(),
+            Some("T3564-OWN"),
+            "the own header did not win"
+        );
+        assert_eq!(
+            header_of(at(4), "x-other").as_deref(),
+            Some("o"),
+            "the other header of the host was not added"
+        );
+    }
+
+    /// T35.66: the debug form of the activation parameters says that the nodes have headers and shows none of them.
+    #[test]
+    fn t35_66_the_debug_form_of_the_parameters_shows_no_header() {
+        let own = crate::node_headers::parse_header_object(&json!({ "X-T3566-Probe": "T3566-OWN-SECRET" }))
+            .expect("valid headers");
+        let params = EthCoinActivationParams {
+            urls: vec!["https://rpc.example.org".to_owned()],
+            own_headers: vec![own],
+            ..Default::default()
+        };
+        let rendered = format!("{params:?}");
+        assert!(rendered.contains("headers: <set>"), "the parameters do not say <set>");
+        assert!(
+            !rendered.to_lowercase().contains("x-t3566") && !rendered.contains("T3566-OWN-SECRET"),
+            "the parameters render a header"
+        );
+        let rendered = format!("{:?}", EthCoinActivationParams::default());
+        assert!(
+            rendered.contains("headers: <none>"),
+            "the parameters without headers do not say <none>"
+        );
     }
 }

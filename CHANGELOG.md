@@ -158,6 +158,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     created again.
   - *What to do:* a client that offers small BTC orders should read the threshold of the refusal, or call
     `trade_preimage` first. The settings of the previous item turn it off. Detail: PR #696; CRD ch.60 R60.6.10.
+- **A TRON node entry that sets `Host`, `Content-Length`, `Transfer-Encoding` or `Connection` in its `headers` is
+  refused.** These names describe the HTTP request itself, and a wrong one breaks every request to the node. The
+  activation now fails with the existing error for an invalid header name, which names the node's position. The
+  same names are refused in EVM node headers and in `node_headers`.
+  - *What to do:* remove these names from the `headers` of your TRON node entries. Detail: PR #705; CRD ch.35
+    R35.1.18 item 1.
+
+### Added
+
+#### EVM nodes
+
+- **An EVM node can be sent an API key in a request header.** Some node providers take the key only in a header.
+  An entry of an EVM `nodes` list may now carry a `headers` object, for example
+  `{"url": "https://rpc.example.org/ethereum", "headers": {"X-API-Key": "..."}}`, whose headers go to that node only.
+  Until now `headers` was read for TRON nodes only. The new top-level `MM2.json` key `node_headers` maps a host name
+  to headers that go to every node of exactly that host over HTTPS, on EVM and TRON coins. A node's own header wins
+  over `node_headers` for the same name, and for TRON `tron_api_key` comes last. An invalid header refuses the
+  activation without repeating it. The values are secrets: no log line, error text, RPC answer or debug output shows
+  them, they go to no other node, and a request that carries one does not follow a redirect. In the browser build a
+  custom header needs the provider to allow it (a CORS preflight). A key in the URL works as before. Detail: PR #705;
+  CRD ch.35 R35.1.18; ch.21, status note of 2026-12-23 after R-N9.
 
 ### Changed
 
@@ -344,13 +365,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   after the send, then every 10 minutes, and every 3 minutes in the second half of the time before the
   counterparty can refund. Each raise is at least 10 % and at least the current fee, and follows a look at the
   payment, so a claim already mined is adopted instead. On the platform coin the fee of a claim never exceeds 10 %
-  of the claimed value; on an ERC20 token it never exceeds four times the fee of the claim's first variant.
+  of the claimed value; on an ERC20 token it never exceeds four times the fee of the claim's first variant. When a
+  raise would cost more, one replacement at exactly the cap is sent if that is still a step of 10 %, and the raises
+  go on on their schedule; the log line of such a replacement says it is at the cap.
   - A new optional coin setting `claim_fee_raise_cap` replaces a token's cap, in units of the platform coin; 0 means
     no raise, and a malformed value refuses the token's activation.
   - Each variant is listed by `my_swap_recovery_status`; the swap's events are unchanged. TRON and the other coin
     families keep their behavior.
 
-  Detail: PR #683; CRD ch.51, third status note of 2026-12-20 at the end of §51.6M.
+  Detail: PR #683 and PR #707 (the cap); CRD ch.51, third status note of 2026-12-20 and status note of 2026-12-23 at
+  the end of §51.6M.
 - **A legacy swap raises the fee of its pending claim on UTXO coins that are marked for it.** A new optional coin
   setting `claim_replaceable` (off by default; no coin is enabled) makes every claim of a legacy swap on a UTXO coin
   signal replaceability (BIP 125) with the lock time 0. While such a claim waits to be mined, the node replaces it
@@ -1368,6 +1392,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   fee of a pending claim is raised on EVM coins, in PR #683.
 - [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — part 4 built: the
   fee of a pending claim is raised on UTXO coins with the setting `claim_replaceable`, in PR #688.
+- [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — part 3: at the cap
+  one EVM replacement at exactly the cap, and the raises go on, in PR #707.
 - [`swap-minimum-for-claim-fee`](docs/plans/swap-minimum-for-claim-fee.md) — new, planning: the smallest swap on a UTXO
   coin whose fee is read from the network is 40 times its current claim fee, by a new setting, and orders that stay
   open follow it.

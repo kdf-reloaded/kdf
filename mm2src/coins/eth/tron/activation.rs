@@ -20,6 +20,7 @@ use super::balance::trc20_decimals;
 use super::gasfree::binding::{CoinGasFree, GasFreeBinding, TokenGasless, TronTokenGaslessRequest};
 use super::nodes::{parse_nodes, TronApiKey, TronNode};
 use super::{Network, TronAddress, TRX_DECIMALS};
+use crate::node_headers::HostHeaders;
 
 use crate::eth::{build_eth_hd_wallet, derive_eth_hd_activation_key, rpc_event_handlers_for_eth_transport,
                  Erc20BuildError, EthCoin, EthCoinBuildError, EthCoinImpl, EthCoinType, EthGasLimit, EthGasLimitV2,
@@ -229,11 +230,12 @@ pub(crate) async fn tron_coin_from_conf_and_request_with_switch(
     protocol: CoinProtocol,
     swaps_available: bool,
 ) -> Result<EthCoin, String> {
-    // Each entry of `urls` is a URL string or an object with the node's own request headers; `tron_api_key`
-    // reaches the TronGrid hosts only (CRD ch.21 R-N9). Misconfiguration surfaces here, and no error echoes a
-    // configured string.
+    // Each entry of `urls` is a URL string or an object with the node's own request headers; `node_headers` reaches
+    // the `https` nodes of its hosts and `tron_api_key` the TronGrid hosts only (CRD ch.21 R-N9 and its status note
+    // of 2026-12-23, ch.35 R35.1.18). Misconfiguration surfaces here, and no error echoes a configured string.
+    let host_headers = HostHeaders::from_conf(&ctx.conf).map_err(|e| e.to_string())?;
     let api_key = TronApiKey::from_conf(&ctx.conf).map_err(|e| e.to_string())?;
-    let nodes = parse_nodes(&req["urls"], api_key.as_ref()).map_err(|e| e.to_string())?;
+    let nodes = parse_nodes(&req["urls"], host_headers.as_ref(), api_key.as_ref()).map_err(|e| e.to_string())?;
 
     let swap_contracts = legacy_swap_contracts(ticker, conf, req, swaps_available)?;
     let params = TronCoinParams {

@@ -11,8 +11,9 @@
 //! # Public exports
 //!
 //! - [`host_only`] — the host-only form of one configured URL.
-//! - [`NodeSlot`] / [`ListedNode`] / [`listed_nodes`] — the ticker and list position (R35.1.16) that travel with a
-//!   node URL, and the one place that renders a node log line.
+//! - [`NodeSlot`] / [`ListedNode`] / [`listed_nodes`] / [`listed_nodes_with_headers`] — the ticker and list position
+//!   (R35.1.16) and the request headers (R35.1.18) that travel with a node URL, and the one place that renders a node
+//!   log line.
 //! - [`scrub_node_url`] — rewrites a lower-layer message so that it no longer carries that URL.
 //! - [`scrub_urls_in_text`] — rewrites every URL found in a message, for texts whose configured URL is not at hand.
 //! - [`redact_urls_in_text`] — keeps the scheme, host and port of every URL found in a text and marks the rest
@@ -30,6 +31,7 @@
 //! - Pure functions; no I/O and no logging.
 //! - An input that is not an absolute URL with a host is never echoed: it renders as [`UNNAMED_NODE`].
 
+use crate::node_headers::RequestHeaders;
 use http::Uri;
 /// [`host_only`] and [`scrub_node_url`] are defined in `mm2_net`, which the shared HTTP layer names hosts with, and
 /// shared from here, together with [`UNNAMED_NODE`], the text that stands in for a node URL that has no scheme or
@@ -73,22 +75,35 @@ impl NodeSlot {
     pub(crate) fn position(&self) -> usize { self.position }
 }
 
-/// A configured node URL together with its [`NodeSlot`].
+/// A configured node URL together with its [`NodeSlot`] and the headers every request to it carries (CRD ch.35
+/// R35.1.18), which travel with it through every reordering of the list.
 #[derive(Clone, Debug)]
 pub struct ListedNode {
     pub url: String,
     pub slot: NodeSlot,
+    /// A secret: its debug form is `<set>` or `<none>`.
+    pub headers: RequestHeaders,
 }
 
 /// The nodes of a coin's activation request in the order the request gave them: node `i` of `n` is at position
-/// `i` (1-based) and keeps it wherever the returned vector is shuffled or sliced afterwards.
+/// `i` (1-based) and keeps it wherever the returned vector is shuffled or sliced afterwards. No node has headers.
 pub fn listed_nodes(ticker: &str, urls: Vec<String>) -> Vec<ListedNode> {
+    listed_nodes_with_headers(
+        ticker,
+        urls.into_iter().map(|url| (url, RequestHeaders::default())).collect(),
+    )
+}
+
+/// [`listed_nodes`] for nodes that each carry the headers of its requests.
+pub fn listed_nodes_with_headers(ticker: &str, nodes: Vec<(String, RequestHeaders)>) -> Vec<ListedNode> {
     let ticker: Arc<str> = Arc::from(ticker);
-    let of = urls.len();
-    urls.into_iter()
+    let of = nodes.len();
+    nodes
+        .into_iter()
         .enumerate()
-        .map(|(i, url)| ListedNode {
+        .map(|(i, (url, headers))| ListedNode {
             url,
+            headers,
             slot: NodeSlot {
                 ticker: ticker.clone(),
                 position: i + 1,
