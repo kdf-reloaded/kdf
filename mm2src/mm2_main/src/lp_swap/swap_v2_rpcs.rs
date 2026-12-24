@@ -36,7 +36,7 @@ use super::taker_swap_v2::TakerSwapEvent;
 use super::{active_swaps, active_swaps_using_coin, MySwapsFilter, SavedSwap, SavedSwapError, LEGACY_SWAP_TYPE,
             MAKER_SWAP_V2_TYPE, TAKER_SWAP_V2_TYPE};
 use common::log::{error, id_for_log, warn};
-use common::mm_number::{BigDecimal, MmNumber, MmNumberMultiRepr};
+use common::mm_number::MmNumberMultiRepr;
 use common::{calc_total_pages, HttpStatusCode, PagingOptions};
 use derive_more::Display;
 use http::StatusCode;
@@ -45,10 +45,10 @@ use mm2_err_handle::prelude::*;
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
-use std::str::FromStr;
 use uuid::Uuid;
 
 cfg_native!(
+    use super::swap_v2_record::{amount_from_text, events_from_json, FeeCoins};
     use crate::mm2::database::my_swaps::SELECT_MY_SWAP_V2_FOR_RPC_BY_UUID;
     use common::async_blocking;
     use db_common::sqlite::query_single_row;
@@ -195,32 +195,41 @@ impl<T> MySwapForRpc<T> {
 impl<T: DeserializeOwned> MySwapForRpc<T> {
     /// Decodes one row of the joined `my_swaps` × `my_swaps_v2` view.
     ///
-    /// SQLite stores volumes as fraction strings (e.g. `"3/2"`) for
-    /// exactness; this routine widens each one back into the multi-repr
-    /// numeric form GUI clients expect.
-    fn from_row(row: &Row) -> SqlResult<Self> {
-        let read_decimal_column = |idx: usize| -> SqlResult<MmNumberMultiRepr> {
+    /// The amount columns hold rational text (e.g. `"3/2"`), or a decimal in this project's older rows; this
+    /// routine widens each one back into the multi-repr numeric form GUI clients expect. The events read in any
+    /// form they were stored in (CRD ch.52 §52.10A items 7.1, 7.3, 7.8; the status note of 2026-12-22 after §52.10A,
+    /// item 2). `row_is_maker` says whether `my_coin` is
+    /// the maker coin.
+    fn from_row(ctx: &MmArc, row_is_maker: bool, row: &Row) -> SqlResult<Self> {
+        let read_amount_column = |idx: usize| -> SqlResult<MmNumberMultiRepr> {
             let raw: String = row.get(idx)?;
-            let decimal = BigDecimal::from_str(&raw)
-                .map_err(|e| SqlError::FromSqlConversionFailure(idx, SqlType::Text, Box::new(e)))?;
-            Ok(MmNumberMultiRepr::from(MmNumber::from(decimal)))
+            let amount =
+                amount_from_text(&raw).map_err(|e| SqlError::FromSqlConversionFailure(idx, SqlType::Text, e.into()))?;
+            Ok(MmNumberMultiRepr::from(amount))
+        };
+        let my_coin: String = row.get(0)?;
+        let other_coin: String = row.get(1)?;
+        let fee_coins = if row_is_maker {
+            FeeCoins::from_conf(ctx, &my_coin, &other_coin)
+        } else {
+            FeeCoins::from_conf(ctx, &other_coin, &my_coin)
         };
 
         Ok(Self {
-            my_coin: row.get(0)?,
-            other_coin: row.get(1)?,
             uuid: row
                 .get::<_, String>(2)?
                 .parse()
                 .map_err(|e| SqlError::FromSqlConversionFailure(2, SqlType::Text, Box::new(e)))?,
             started_at: row.get(3)?,
             is_finished: row.get(4)?,
-            events: serde_json::from_str(&row.get::<_, String>(5)?)
-                .map_err(|e| SqlError::FromSqlConversionFailure(5, SqlType::Text, Box::new(e)))?,
-            maker_volume: read_decimal_column(6)?,
-            taker_volume: read_decimal_column(7)?,
-            premium: read_decimal_column(8)?,
-            dex_fee: read_decimal_column(9)?,
+            events: events_from_json(&row.get::<_, String>(5)?, &fee_coins)
+                .map_err(|e| SqlError::FromSqlConversionFailure(5, SqlType::Text, e.into()))?,
+            my_coin,
+            other_coin,
+            maker_volume: read_amount_column(6)?,
+            taker_volume: read_amount_column(7)?,
+            premium: read_amount_column(8)?,
+            dex_fee: read_amount_column(9)?,
             lock_duration: row.get(10)?,
             maker_coin_confs: row.get(11)?,
             maker_coin_nota: row.get(12)?,
@@ -240,7 +249,7 @@ pub(super) async fn get_maker_swap_data_for_rpc(
     ctx: &MmArc,
     uuid: &Uuid,
 ) -> MmResult<Option<MySwapForRpc<MakerSwapEvent>>, SqlError> {
-    query_v2_swap_row(ctx, uuid).await
+    query_v2_swap_row(ctx, uuid, true).await
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -248,7 +257,7 @@ pub(super) async fn get_taker_swap_data_for_rpc(
     ctx: &MmArc,
     uuid: &Uuid,
 ) -> MmResult<Option<MySwapForRpc<TakerSwapEvent>>, SqlError> {
-    query_v2_swap_row(ctx, uuid).await
+    query_v2_swap_row(ctx, uuid, false).await
 }
 
 /// Generic native row read — both maker and taker rows live in the
@@ -257,6 +266,7 @@ pub(super) async fn get_taker_swap_data_for_rpc(
 async fn query_v2_swap_row<T: DeserializeOwned + Send + 'static>(
     ctx: &MmArc,
     uuid: &Uuid,
+    row_is_maker: bool,
 ) -> MmResult<Option<MySwapForRpc<T>>, SqlError> {
     let ctx = ctx.clone();
     let uuid_str = uuid.to_string();
@@ -266,7 +276,7 @@ async fn query_v2_swap_row<T: DeserializeOwned + Send + 'static>(
             &ctx.sqlite_connection(),
             SELECT_MY_SWAP_V2_FOR_RPC_BY_UUID,
             &[uuid_str.as_str()],
-            MySwapForRpc::from_row,
+            |row| MySwapForRpc::from_row(&ctx, row_is_maker, row),
         )?;
         Ok(row)
     })

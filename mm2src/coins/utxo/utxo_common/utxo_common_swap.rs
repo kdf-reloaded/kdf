@@ -1839,7 +1839,10 @@ where
 ///   fail on).
 ///
 /// Errors on any other width: R65's wire contract admits only these two.
-fn htlc_hash160_comparator(secret_hash: &[u8]) -> Result<H160, String> {
+///
+/// The version-two script builders of `swap_proto_v2_scripts` derive their
+/// embedded value with this same rule (CRD ch.15, the status note after R6).
+pub(crate) fn htlc_hash160_comparator(secret_hash: &[u8]) -> Result<H160, String> {
     match secret_hash.len() {
         20 => Ok(H160::from(secret_hash)),
         32 => Ok(ripemd160(secret_hash)),
@@ -2191,28 +2194,43 @@ where
     T: UtxoCommonOps + GetUtxoListOps,
 {
     let htlc_pub = try_tx_s!(get_htlc_pubkey_v2(&coin, args.swap_unique_data));
-    let redeem = maker_payment_script(
+    let redeem = try_tx_s!(maker_payment_script(
         args.time_lock as u32,
         args.maker_secret_hash,
         args.taker_secret_hash,
         &htlc_pub,
         args.taker_pub,
-    );
+    ));
     let amount_sat = try_tx_s!(sat_from_big_decimal(&args.amount, coin.as_ref().decimals));
+    let outputs = maker_payment_v2_outputs(&redeem, amount_sat, args.maker_secret_hash, args.taker_secret_hash);
+    send_outputs_from_my_address_impl(coin, outputs).await
+}
+
+/// The outputs of the version-two maker payment, in order: the P2SH output of `redeem` carrying `amount_sat`, then
+/// a zero-value `OP_RETURN` output with one data push of the maker's secret hash directly followed by the taker's,
+/// both in the negotiated form and not reduced: 40 bytes for two 20-byte hashes, 64 for two 32-byte ones (CRD ch.15,
+/// the status note after R6, item 8, and maintainer decision 3 after the note after R30). The two widths are not
+/// compared with each other, so a mixed pair gives a 52-byte push (the note after R6, item 7). No validator reads
+/// the data output.
+pub(crate) fn maker_payment_v2_outputs(
+    redeem: &Script,
+    amount_sat: u64,
+    maker_secret_hash: &[u8],
+    taker_secret_hash: &[u8],
+) -> Vec<TransactionOutput> {
     let htlc_out = TransactionOutput {
         value: amount_sat,
-        script_pubkey: Builder::build_p2sh(&dhash160(&redeem).into()).into(),
+        script_pubkey: Builder::build_p2sh(&dhash160(redeem).into()).into(),
     };
-    // Mirror the V1 OP_RETURN convention: record the maker_secret_hash on-chain
-    // so wallet recovery flows can locate swap outputs without out-of-band data.
+    let both_hashes = [maker_secret_hash, taker_secret_hash].concat();
     let op_return = TransactionOutput {
         value: 0,
         script_pubkey: Builder::default()
             .push_opcode(Opcode::OP_RETURN)
-            .push_bytes(args.maker_secret_hash)
+            .push_data(&both_hashes)
             .into_bytes(),
     };
-    send_outputs_from_my_address_impl(coin, vec![htlc_out, op_return]).await
+    vec![htlc_out, op_return]
 }
 
 /// §15.4.2 — Validate a received maker-payment V2 transaction.
@@ -2237,7 +2255,9 @@ where
         maker_secret_hash: args.maker_secret_hash,
         taker_secret_hash: args.taker_secret_hash,
     };
-    let expected_redeem = tx_type.redeem_script(args.time_lock as u32, args.maker_pub, &taker_htlc_pub);
+    let expected_redeem = tx_type
+        .redeem_script(args.time_lock as u32, args.maker_pub, &taker_htlc_pub)
+        .map_to_mm(ValidateSwapV2TxError::WrongSecretHash)?;
     let expected_script_pubkey: Bytes = Builder::build_p2sh(&dhash160(&expected_redeem).into()).into();
 
     let actual = args
@@ -2329,9 +2349,10 @@ where
     // Use the dispatch table — both branches of the V2 redeem script live in
     // `SwapTxTypeWithSecretHash::redeem_script` so refund paths share the
     // script construction with `validate_*`.
-    let redeem = args
-        .tx_type_with_secret_hash
-        .redeem_script(args.time_lock as u32, htlc_kp.public(), &taker_pub);
+    let redeem =
+        try_tx_s!(args
+            .tx_type_with_secret_hash
+            .redeem_script(args.time_lock as u32, htlc_kp.public(), &taker_pub));
     let script_data = Builder::default().push_opcode(Opcode::OP_1).into_script();
     build_and_broadcast_maker_v2_spend(
         coin,
@@ -2358,7 +2379,7 @@ where
         maker_secret_hash: args.maker_secret_hash,
         taker_secret_hash: args.taker_secret_hash,
     };
-    let redeem = tx_type.redeem_script(args.time_lock as u32, htlc_kp.public(), args.taker_pub);
+    let redeem = try_tx_s!(tx_type.redeem_script(args.time_lock as u32, htlc_kp.public(), args.taker_pub));
     // Selects the maker-refund-with-taker-secret branch (outer ELSE → inner ELSE).
     let script_data = Builder::default()
         .push_data(args.taker_secret.as_slice())
@@ -2381,13 +2402,13 @@ where
     // Note: in this branch the taker is the spender, the maker provided the
     // payment. The script's `(first_pub, second_pub)` for `MakerPaymentV2` is
     // `(maker_pub, taker_pub)`, so:
-    let redeem = maker_payment_script(
+    let redeem = try_tx_s!(maker_payment_script(
         args.time_lock as u32,
         args.maker_secret_hash,
         args.taker_secret_hash,
         args.maker_pub,
         htlc_kp.public(),
-    );
+    ));
     // Selects the taker-spends-with-maker-secret branch (outer ELSE → inner IF).
     let script_data = Builder::default()
         .push_data(&args.maker_secret)
@@ -2438,12 +2459,12 @@ where
 {
     let htlc_pub = try_tx_s!(get_htlc_pubkey_v2(&coin, args.swap_unique_data));
     let maker_pub = try_tx_s!(Public::from_slice(args.maker_pub));
-    let redeem = taker_funding_script(
+    let redeem = try_tx_s!(taker_funding_script(
         args.funding_time_lock as u32,
         args.taker_secret_hash,
         &htlc_pub,
         &maker_pub,
-    );
+    ));
     // CRD ch.15 R16: funding value is trading amount + premium + the dex-fee
     // *total spend amount* (fee plus burn for `WithBurn`, zero for `NoFee`) --
     // not `fee_amount()` alone, which would silently omit the burn leg.
@@ -2480,7 +2501,8 @@ where
         args.taker_secret_hash,
         args.taker_pub,
         &maker_htlc_pub,
-    );
+    )
+    .map_to_mm(ValidateSwapV2TxError::WrongSecretHash)?;
     let expected_script_pubkey: Bytes = Builder::build_p2sh(&dhash160(&expected_redeem).into()).into();
 
     // CRD ch.15 R17: same total-spend-amount formula as the builder (R16).
@@ -2538,9 +2560,10 @@ where
     let htlc_kp = try_tx_s!(get_htlc_key_pair_v2(coin, args.swap_unique_data));
     let maker_pub = try_tx_s!(Public::from_slice(args.maker_pub));
     // `TakerFunding` redeem-script dispatch uses (taker_pub, maker_pub).
-    let redeem = args
-        .tx_type_with_secret_hash
-        .redeem_script(args.time_lock as u32, htlc_kp.public(), &maker_pub);
+    let redeem =
+        try_tx_s!(args
+            .tx_type_with_secret_hash
+            .redeem_script(args.time_lock as u32, htlc_kp.public(), &maker_pub));
     // Outer-IF true arm selects the timelock branch.
     let script_data = Builder::default()
         .push_opcode(Opcode::OP_1)
@@ -2567,12 +2590,12 @@ where
     T: UtxoCommonOps,
 {
     let htlc_kp = try_tx_s!(get_htlc_key_pair_v2(coin, args.swap_unique_data));
-    let redeem = taker_funding_script(
+    let redeem = try_tx_s!(taker_funding_script(
         args.funding_time_lock as u32,
         args.taker_secret_hash,
         htlc_kp.public(),
         args.maker_pubkey,
-    );
+    ));
     // Outer-ELSE / inner-ELSE branch: reveal taker secret then prove ownership.
     let script_data = Builder::default()
         .push_data(args.taker_secret.as_slice())
@@ -2685,9 +2708,18 @@ where
 }
 
 /// §15.5.15 — Recover the 32-byte protocol secret from a spend transaction
-/// by walking its input[0] script_sig instructions and matching the push
-/// whose `dhash160` equals `secret_hash`.
+/// by walking its input[0] script_sig instructions and matching the 32-byte
+/// push that is the secret of `secret_hash` (CRD ch.15, the status note after
+/// R6): `dhash160(push)` equals a 20-byte hash, or `sha256(push)` equals a
+/// 32-byte hash. A hash of any other width is refused with an error before
+/// the transaction is read (CRD ch.15, the status note after R30, item 1).
 pub fn extract_secret_v2(secret_hash: &[u8], spend_tx: &UtxoTx) -> Result<[u8; 32], String> {
+    if !matches!(secret_hash.len(), 20 | 32) {
+        return Err(format!(
+            "extract_secret_v2: a secret hash of {} bytes is neither 20 nor 32 bytes",
+            secret_hash.len()
+        ));
+    }
     let input = spend_tx
         .inputs
         .first()
@@ -2701,7 +2733,7 @@ pub fn extract_secret_v2(secret_hash: &[u8], spend_tx: &UtxoTx) -> Result<[u8; 3
             Some(d) if d.len() == 32 => d,
             _ => continue,
         };
-        if dhash160(push).as_slice() == secret_hash {
+        if crypto::secret_hash_algo::secret_matches_hash(push, secret_hash) == Ok(true) {
             let mut out = [0u8; 32];
             out.copy_from_slice(push);
             return Ok(out);
@@ -2915,13 +2947,15 @@ where
         args.maker_secret_hash,
         args.taker_pub,
         args.maker_pub,
-    );
+    )
+    .map_to_mm(TxGenError::Other)?;
     let funding_redeem = taker_funding_script(
         args.funding_time_lock as u32,
         args.taker_secret_hash,
         args.taker_pub,
         args.maker_pub,
-    );
+    )
+    .map_to_mm(TxGenError::Other)?;
     // CRD ch.15 R21 / ch.16 R14A: the version-two funding-spend fee estimate
     // (496 bytes, proportional, not rounded up to a whole kilobyte).
     let fee = get_v2_swap_spend_fee(coin, V2_SWAP_SPEND_TX_SIZE)
@@ -2988,7 +3022,8 @@ where
         gen_args.maker_secret_hash,
         gen_args.taker_pub,
         gen_args.maker_pub,
-    );
+    )
+    .map_to_mm(ValidateTakerFundingSpendPreimageError::InternalError)?;
     let expected_script_pubkey: Bytes = Builder::build_p2sh(&dhash160(&taker_payment_redeem).into()).into();
     if signer.outputs[0].script_pubkey != expected_script_pubkey {
         return MmError::err(ValidateTakerFundingSpendPreimageError::InvalidPreimage(
@@ -3019,7 +3054,8 @@ where
         gen_args.taker_secret_hash,
         gen_args.taker_pub,
         gen_args.maker_pub,
-    );
+    )
+    .map_to_mm(ValidateTakerFundingSpendPreimageError::InternalError)?;
     let sighash_type = 1u32 | coin.as_ref().conf.fork_id;
     let digest = signer
         .signature_hash(
@@ -3053,12 +3089,12 @@ where
     T: UtxoCommonOps,
 {
     let htlc_kp = try_tx_s!(get_htlc_key_pair_v2(coin, swap_unique_data));
-    let funding_redeem = taker_funding_script(
+    let funding_redeem = try_tx_s!(taker_funding_script(
         args.funding_time_lock as u32,
         args.taker_secret_hash,
         args.taker_pub,
         args.maker_pub,
-    );
+    ));
     let funding_output = match args.funding_tx.outputs.get(DEFAULT_SWAP_VOUT) {
         Some(output) => output,
         None => return TX_PLAIN_ERR!("funding tx has no output 0"),
@@ -3116,9 +3152,10 @@ where
     let maker_pub = try_tx_s!(Public::from_slice(args.maker_pub));
     // Dispatch table for `TakerPaymentV2` produces the same script as
     // `taker_payment_script(time_lock, maker_secret_hash, first_pub=taker, second_pub=maker)`.
-    let redeem = args
-        .tx_type_with_secret_hash
-        .redeem_script(args.time_lock as u32, htlc_kp.public(), &maker_pub);
+    let redeem =
+        try_tx_s!(args
+            .tx_type_with_secret_hash
+            .redeem_script(args.time_lock as u32, htlc_kp.public(), &maker_pub));
     // The taker-payment script has only one OP_IF — `OP_1` selects the
     // timelock-refund branch.
     let script_data = Builder::default().push_opcode(Opcode::OP_1).into_script();
@@ -3405,7 +3442,8 @@ where
         args.maker_secret_hash,
         args.taker_pub,
         args.maker_pub,
-    );
+    )
+    .map_to_mm(TxGenError::Other)?;
     let taker_output = args.taker_tx.outputs.get(DEFAULT_SWAP_VOUT).ok_or_else(|| {
         MmError::new(TxGenError::PrevTxIsNotValid(
             "taker-payment tx has no output 0".to_string(),
@@ -3502,7 +3540,8 @@ where
         gen_args.maker_secret_hash,
         gen_args.taker_pub,
         gen_args.maker_pub,
-    );
+    )
+    .map_to_mm(ValidateTakerPaymentSpendPreimageError::InternalError)?;
     let digest = signer
         .signature_hash(
             DEFAULT_SWAP_VOUT,
@@ -3547,12 +3586,12 @@ where
         None => return TX_PLAIN_ERR!("UTXO sign_and_broadcast_taker_payment_spend requires Some(preimage)"),
     };
     let htlc_kp = try_tx_s!(get_htlc_key_pair_v2(coin, swap_unique_data));
-    let taker_payment_redeem = taker_payment_script(
+    let taker_payment_redeem = try_tx_s!(taker_payment_script(
         gen_args.time_lock as u32,
         gen_args.maker_secret_hash,
         gen_args.taker_pub,
         gen_args.maker_pub,
-    );
+    ));
 
     // CRD ch.16 R15: the taker's flag is SINGLE for `Standard`, ALL for
     // `WithBurn`/`NoFee`. R18: the maker's OWN signature is always ALL,

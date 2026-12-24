@@ -681,6 +681,19 @@ transaction" diagnostic.
 >    after R6, item 3) become a numbered rule, in chapter 52 or
 >    chapter 13, rather than stay recorded in status notes only?
 
+> *Implementation note (clean-side amendment, 2026-12-23; shortened and
+> moved here on 2026-12-24).* This project's builders of R8–R10 and its
+> `extract_secret_v2` follow the requirements of the status notes after
+> R6 and after R30 and the decided questions 1 and 3 above: a 20-byte
+> secret hash is pushed unchanged, a 32-byte one is reduced by one
+> RIPEMD-160, any other width is refused with an error, and the
+> maker-payment data output carries both secret hashes. Extraction reads
+> the input it read before, while question 2 is open. Earlier builds of
+> this project applied RIPEMD-160 to a 20-byte secret hash as well. No
+> release of this project starts a fresh version-two swap, so no release
+> funded an output in that form; only the form above is built, and no
+> reading of the older form is kept.
+
 **R31–R35** are reserved here for the chapter-bound trait-method
 ordering required by a clean-room implementer: the methods
 listed in R16–R30 cover the fourteen asynchronous methods plus
@@ -1230,3 +1243,14 @@ non-participation noted in chapter 16 R23.
   fix); questions 2 and 4 stay open. They add no fact about the reference
   and take no forbidden-class input, so chapter 01 R38 is not engaged. No
   cleared sentence was edited.
+- *Clean-side amendment (2026-12-23; shortened and moved on 2026-12-24) --
+  the implementation note after the maintainer questions after R30.* It
+  records how this project meets the status notes after R6 and R30 and
+  the decided questions 1 and 3, and the maintainer's decision of
+  2026-12-23 that no older form is kept, because no release of this
+  project starts a fresh version-two swap (checked for every release tag
+  from `v0.1.0-beta.1` to `v0.5.3-beta.1`: a fresh swap is always a legacy
+  swap, and a version-two swap is only resumed from storage). Written by a
+  context that never read the forbidden corpus, from this repository's own
+  code and the cleared notes it names. It takes no forbidden-class input
+  and needs no Dirty Gate pass. No cleared sentence was edited.
