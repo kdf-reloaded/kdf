@@ -20,17 +20,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - *What to do:* nothing for a node that stays on KDF Reloaded. Before you move a node to another implementation,
     finish its swaps and cancel its orders, because its saved records may not be read there. For a wallet
     application, read the list of RPC changes of this release.
-  - Detail: [`RELOADED_VS_GLEEC.md`](RELOADED_VS_GLEEC.md), chapter "Compatibility policy and breaking changes of
-    the RPC API".
-- **The events of a version-two swap have a new form in the answers.** In `my_swap_status`, `my_recent_swaps`,
-  `active_swaps` and the swap-status event stream, each event of a version-two swap is now an object with
-  `event_type` (its name) and `event_data` (its members); `Completed` has no `event_data`. A transaction is an object
-  with `tx_hex` and `tx_hash`, a trade fee an object with `coin`, `amount` and `paid_from_trading_vol`, and some
-  members and two events have new names: `TakerPaymentReceivedAndPreimageValidationSkipped`,
-  `TakerPaymentSentAndPreimageSendingSkipped`, `taker_coin_maker_address`, and the counterparty's HTLC keys with the
-  suffix `_from_taker` or `_from_maker`. This is the form GLEEC KDF stores and answers.
-  - *What to do:* a client that reads the events of a version-two swap reads the new form. Legacy swaps are not
-    affected. Detail: PR #697; CRD ch.52 §52.10A.
+  - Detail: PR #694; [`RELOADED_VS_GLEEC.md`](RELOADED_VS_GLEEC.md), chapter "Compatibility policy and breaking
+    changes of the RPC API".
+- **Name lookups go to your computer's resolver by default. To keep Google Public DNS, set
+  `"dns_resolver": "google"`.** A node whose `MM2.json` has no `dns_resolver` key now looks every name up through
+  the computer's own resolver, as other programs do. From 0.4.0 to 0.5.3 it asked Google Public DNS. Most nodes need
+  no step. Set `"dns_resolver": "google"` before you upgrade in two cases: the computer's resolver cannot resolve
+  public names, or you do not want the resolver of your network or VPN to learn which seeds, coin servers and
+  services the node uses. A node that sets the key is not affected. Detail: PR #617; the entry under Changed,
+  Start-up and configuration.
+- **A database directory last used by a newer version is refused at start-up.** The node keeps a small marker file,
+  `.migration`, in its database directory, next to `MM2.db`. When that file holds a value above the highest one this
+  build knows (1), start-up now stops with an error that names the file and both values, instead of running on a
+  directory a newer version has changed. The check comes before the database migrations, so a refused start runs no
+  database migration and leaves the file unchanged. No KDF Reloaded release writes a value above 1, and neither does
+  any GLEEC KDF release published with source, so this matters only for a directory that a later version or an
+  unreleased development build has used. A marker file that is missing, empty or of the wrong length is replaced with
+  the value 1, as before.
+  - *What to do:* start the version that last used the directory.
+  - Detail: PR #609; CRD ch.44 §44.9B (R44.9B.7).
 - **Swap records that KDF Reloaded writes may not load in a GLEEC or Komodo node.** A database folder moves from
   those nodes to KDF Reloaded, with running swaps, as described under "Fixed" below. The way back is not supported:
   a record that KDF Reloaded has written to, such as a version-two swap it resumed, can hold members and reasons
@@ -62,28 +70,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - *What to do:* a coin entry of your own that relied on the recognition by version under one of these values
     needs the key of its layout (see "Changed" below). With `header_layout_fallback_families` set to `[]`, add
     `"header_layout": "kawpow_auxpow_mixed"` to the MEWC entry. Detail: PR #681; CRD ch.37 R37.5.14e.
-- **An EVM coin pauses its orders while fewer than two of its hosts can read the swap history.** A new swap of an EVM
-  coin or ERC20 token now counts only the hosts with a node that serves the swap contract's logs, by `eth_getLogs` or
-  through a filter, and is not too short of history within the swap depth (see "Changed" below). A coin listed with two
-  or more hosts needs two such hosts, also with `swap_evidence_allow_single_host`; a trusted node must be such a node.
-  Otherwise the coin's orders pause and a new swap is refused with "fewer than two hosts can read the swap history" or
-  "the trusted node cannot read the swap history". Nodes not checked yet count, and a running swap is not affected.
-  - *What to do:* list at least two hosts whose nodes serve event logs back to the swap depth; `node_status` shows which
-    nodes can. Detail: PR #677, PR #687.
-- **Activating a TRON coin that can trade now needs `swap_contract_address`.** TRON swaps are on in this release (see
-  "Changed" below). A TRX or TRC20 entry of the coins file without `"wallet_only": true` is a coin that can trade.
-  `enable_eth_with_tokens`, `task::enable_eth::init` and the legacy `enable` now refuse its activation without
-  `swap_contract_address`, as for an EVM coin that can trade: `InvalidPayload` (HTTP 400) on the first two, the
-  legacy error body on `enable`. Until this release a TRON coin was wallet-only whatever its entry said, and the
-  member was accepted and ignored. The TRX and USDT-TRC20 entries of the netid 8762 coins file are such entries. The
-  TRON entries of the GLEEC coins file say `"wallet_only": true` and are not affected. The reference requires the
-  member for such an entry too (CRD ch.21 F21.B3).
-  - *What to do:* add `"swap_contract_address": "TGXVt3xLM4771cZii7uGMyWkhogSiykTUw"` to the activation request on
-    mainnet, or `"TTTzsLDg81qoUkiEbeHsKbXZ4rWi1uFpo3"` on Nile. The netid 8762 coins repository lists the mainnet
-    address in its `ethereum/TRX` file and in `utils/coins_config.json`, so a client that takes the swap contract
-    from there already sends it. A wallet that does not trade TRON can instead use a coins entry with
-    `"wallet_only": true`, which accepts and ignores the member.
-  - Detail: PR #679; CRD ch.21 R21.B2, status note of 2026-12-20 at R21.B3.
 - **UTXO coins whose nodes have no unconfirmed-chain limit now stop at the same limit as the others.** Every UTXO
   coin now starts no swap and sends no withdraw when the wallet's chain of unconfirmed transactions has no room (see
   "Changed" below). The limit is 25 for every coin and two places are kept free, so also for BCH, its SLP tokens and
@@ -97,52 +83,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   wallet's transactions are waiting for a block (<n> of <limit>); wait for the next block and try again" when it
   would leave them no room. This also applies to `withdraw` with `max`.
   - *What to do:* wait for the next block, or until the running swaps have sent their payments. Detail: PR #636.
-- **`my_swap_recovery_status` gives the bytes of a claim transaction only on request.** Since 0.5.2 the answer held
-  `tx_hex` of every transaction in `attempts` and in `recorded_by_swap`. From this release an entry or an item of a
-  claim (`"action": "SpentOtherPayment"`) has its `tx_hash` and an empty `tx_hex`, and so has each item of the
-  entry's `refused_before`, unless the request sets `"include_claim_bytes": true`. The bytes of a claim hold the
-  swap's secret. An entry of `attempts` that holds a transaction and names no action is answered like a claim. An
-  entry or an item of a refund answers as before, and the record file on disk is unchanged.
-  - *What to do:* a client that reads the bytes of a claim from this answer adds `"include_claim_bytes": true` to
-    the request. A client that reads the id only changes nothing.
-  - Detail: PR #627; CRD ch.51, status note of 2026-12-14 after R105 (items 10 and 11).
-- **To change the nodes of a platform coin, remove the platform and its tokens first.** Nothing changes in this
-  release: this note states a rule of 0.5.0 that is easy to miss. Activating a platform again does not always apply
-  the `nodes` of the request, and the answer does not say so.
-  - *After the legacy `disable_coin` without `force_disable`:* a platform with active tokens is passive, not
-    removed, and the answer says `"passivized": true`. `enable_eth_with_tokens` and the other
-    platform-with-tokens methods then activate the same instance again and answer success. The request's nodes
-    are not applied: the platform and its tokens keep the nodes they had. The same holds for the request's signing
-    policy, swap-contract settings, required confirmations and `tx_history`.
-  - *After the `mmrpc: "2.0"` `disable_coin`:* the platform is removed and its tokens stay registered. The next
-    activation builds the platform with the request's nodes and keeps the registered tokens. A kept EVM token goes
-    on using the nodes of the removed platform.
-  - *What to do:* send the legacy `disable_coin` with `"force_disable": true`. A token activated by the legacy
-    `enable` is not removed with its platform: disable it by itself. Check that the answer says
-    `"passivized": false` and that `get_enabled_coins` lists neither the platform nor its tokens, then activate
-    the platform with the new nodes. The forced call is refused if the platform or one of its tokens has a running
-    swap or an order that is being matched.
-  - *Without `force_disable`:* disable every token first and the platform last. A platform that is already
-    passive is removed only by the forced call.
-  - Detail: PR #571; CRD ch.43 §43.1E and §43.1F (R43.1E.5, R43.1F.2, R43.1F.4).
-- **A database directory last used by a newer version is refused at start-up.** The node keeps a small marker file,
-  `.migration`, in its database directory, next to `MM2.db`. When that file holds a value above the highest one this
-  build knows (1), start-up now stops with an error that names the file and both values, instead of running on a
-  directory a newer version has changed. The check comes before the database migrations, so a refused start runs no
-  database migration and leaves the file unchanged. No KDF Reloaded release writes a value above 1, and neither does
-  any GLEEC KDF release published with source, so this matters only for a directory that a later version or an
-  unreleased development build has used. A marker file that is missing, empty or of the wrong length is replaced with
-  the value 1, as before.
-  - *What to do:* start the version that last used the directory.
-  - Detail: PR #609; CRD ch.44 §44.9B (R44.9B.7).
-
-- **Name lookups go to your computer's resolver by default. To keep Google Public DNS, set
-  `"dns_resolver": "google"`.** A node whose `MM2.json` has no `dns_resolver` key now looks every name up through
-  the computer's own resolver, as other programs do. From 0.4.0 to 0.5.3 it asked Google Public DNS. Most nodes need
-  no step. Set `"dns_resolver": "google"` before you upgrade in two cases: the computer's resolver cannot resolve
-  public names, or you do not want the resolver of your network or VPN to learn which seeds, coin servers and
-  services the node uses. A node that sets the key is not affected. Detail: the entry under Changed, Start-up and
-  configuration.
 - **A BTC order that is small for the current network fee leaves the order book until fees fall.** On a UTXO coin
   whose fee is read from the network (`txfee` 0: BTC, NMC, PPC and 13 more entries of the coins file), a maker order
   now publishes at least 40 times the coin's current claim fee as its minimum, so that no swap starts whose claim
@@ -173,14 +113,140 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     created again.
   - *What to do:* a client that offers small BTC orders should read the threshold of the refusal, or call
     `trade_preimage` first. The settings of the previous item turn it off. Detail: PR #696; CRD ch.60 R60.6.10.
+- **The events of a version-two swap have a new form in the answers.** In `my_swap_status`, `my_recent_swaps`,
+  `active_swaps` and the swap-status event stream, each event of a version-two swap is now an object with
+  `event_type` (its name) and `event_data` (its members); `Completed` has no `event_data`. A transaction is an object
+  with `tx_hex` and `tx_hash`, a trade fee an object with `coin`, `amount` and `paid_from_trading_vol`, and some
+  members and two events have new names: `TakerPaymentReceivedAndPreimageValidationSkipped`,
+  `TakerPaymentSentAndPreimageSendingSkipped`, `taker_coin_maker_address`, and the counterparty's HTLC keys with the
+  suffix `_from_taker` or `_from_maker`. This is the form GLEEC KDF stores and answers.
+  - *What to do:* a client that reads the events of a version-two swap reads the new form. Legacy swaps are not
+    affected. Detail: PR #697; CRD ch.52 §52.10A.
+- **`my_swap_recovery_status` gives the bytes of a claim transaction only on request.** Since 0.5.2 the answer held
+  `tx_hex` of every transaction in `attempts` and in `recorded_by_swap`. From this release an entry or an item of a
+  claim (`"action": "SpentOtherPayment"`) has its `tx_hash` and an empty `tx_hex`, and so has each item of the
+  entry's `refused_before`, unless the request sets `"include_claim_bytes": true`. The bytes of a claim hold the
+  swap's secret. An entry of `attempts` that holds a transaction and names no action is answered like a claim. An
+  entry or an item of a refund answers as before, and the record file on disk is unchanged.
+  - *What to do:* a client that reads the bytes of a claim from this answer adds `"include_claim_bytes": true` to
+    the request. A client that reads the id only changes nothing.
+  - Detail: PR #627; CRD ch.51, status note of 2026-12-14 after R105 (items 10 and 11).
+- **An EVM coin pauses its orders while fewer than two of its hosts can read the swap history.** A new swap of an EVM
+  coin or ERC20 token now counts only the hosts with a node that serves the swap contract's logs, by `eth_getLogs` or
+  through a filter, and is not too short of history within the swap depth (see "Changed" below). A coin listed with two
+  or more hosts needs two such hosts, also with `swap_evidence_allow_single_host`; a trusted node must be such a node.
+  Otherwise the coin's orders pause and a new swap is refused with "fewer than two hosts can read the swap history" or
+  "the trusted node cannot read the swap history". Nodes not checked yet count, and a running swap is not affected.
+  - *What to do:* list at least two hosts whose nodes serve event logs back to the swap depth; `node_status` shows which
+    nodes can. Detail: PR #677, PR #687.
+- **Activating a TRON coin that can trade now needs `swap_contract_address`.** TRON swaps are on in this release (see
+  "Changed" below). A TRX or TRC20 entry of the coins file without `"wallet_only": true` is a coin that can trade.
+  `enable_eth_with_tokens`, `task::enable_eth::init` and the legacy `enable` now refuse its activation without
+  `swap_contract_address`, as for an EVM coin that can trade: `InvalidPayload` (HTTP 400) on the first two, the
+  legacy error body on `enable`. Until this release a TRON coin was wallet-only whatever its entry said, and the
+  member was accepted and ignored. The TRX and USDT-TRC20 entries of the netid 8762 coins file are such entries. The
+  TRON entries of the GLEEC coins file say `"wallet_only": true` and are not affected. The reference requires the
+  member for such an entry too (CRD ch.21 F21.B3).
+  - *What to do:* add `"swap_contract_address": "TGXVt3xLM4771cZii7uGMyWkhogSiykTUw"` to the activation request on
+    mainnet, or `"TTTzsLDg81qoUkiEbeHsKbXZ4rWi1uFpo3"` on Nile. The netid 8762 coins repository lists the mainnet
+    address in its `ethereum/TRX` file and in `utils/coins_config.json`, so a client that takes the swap contract
+    from there already sends it. A wallet that does not trade TRON can instead use a coins entry with
+    `"wallet_only": true`, which accepts and ignores the member.
+  - Detail: PR #679; CRD ch.21 R21.B2, status note of 2026-12-20 at R21.B3.
 - **A TRON node entry that sets `Host`, `Content-Length`, `Transfer-Encoding` or `Connection` in its `headers` is
   refused.** These names describe the HTTP request itself, and a wrong one breaks every request to the node. The
   activation now fails with the existing error for an invalid header name, which names the node's position. The
   same names are refused in EVM node headers and in `node_headers`.
   - *What to do:* remove these names from the `headers` of your TRON node entries. Detail: PR #705; CRD ch.35
     R35.1.18 item 1.
+- **To change the nodes of a platform coin, remove the platform and its tokens first.** Nothing changes in this
+  release: this note states a rule of 0.5.0 that is easy to miss. Activating a platform again does not always apply
+  the `nodes` of the request, and the answer does not say so.
+  - *After the legacy `disable_coin` without `force_disable`:* a platform with active tokens is passive, not
+    removed, and the answer says `"passivized": true`. `enable_eth_with_tokens` and the other
+    platform-with-tokens methods then activate the same instance again and answer success. The request's nodes
+    are not applied: the platform and its tokens keep the nodes they had. The same holds for the request's signing
+    policy, swap-contract settings, required confirmations and `tx_history`.
+  - *After the `mmrpc: "2.0"` `disable_coin`:* the platform is removed and its tokens stay registered. The next
+    activation builds the platform with the request's nodes and keeps the registered tokens. A kept EVM token goes
+    on using the nodes of the removed platform.
+  - *What to do:* send the legacy `disable_coin` with `"force_disable": true`. A token activated by the legacy
+    `enable` is not removed with its platform: disable it by itself. Check that the answer says
+    `"passivized": false` and that `get_enabled_coins` lists neither the platform nor its tokens, then activate
+    the platform with the new nodes. The forced call is refused if the platform or one of its tokens has a running
+    swap or an order that is being matched.
+  - *Without `force_disable`:* disable every token first and the platform last. A platform that is already
+    passive is removed only by the forced call.
+  - Detail: PR #571; CRD ch.43 §43.1E and §43.1F (R43.1E.5, R43.1F.2, R43.1F.4).
+
+### Highlights
+
+The most important changes of this release in short.
+
+What is new:
+
+- **Swap watchers work for UTXO coins, BCH and QTUM: a watcher can finish or refund a taker's legacy swap while
+  the taker's node is offline, keeps its jobs over a restart, and lists them with the new method
+  `watcher::jobs`.** PRs #698, #703, #706, #712, #713, #715.
+- **TRON coins can trade: TRX and TRC20 tokens have legacy swaps with counterparties that run KDF Reloaded 0.6.0
+  or later.** PRs #679, #690.
+- **A taker keeps claiming the maker payment until the claim is in or the maker's refund is confirmed, and swaps
+  that ended while the taker could not claim are opened again.** PRs #649, #658.
+- **A refund of the node's own payment goes out on one host's answer when fewer than two hosts answer, in legacy
+  and version-two swaps.** PRs #678, #692.
+- **A pending claim gets a higher fee: on EVM coins by default, on UTXO coins whose entry sets
+  `claim_replaceable`.** PRs #683, #688, #707.
+- **EVM nodes can be sent an API key in a request header, the node checks what each EVM node can do for a swap,
+  and a node that refuses `eth_getLogs` is read through a filter.** PRs #677, #687, #705.
+- **A maker order can be paused instead of canceled, and `my_orders` and `order_status` say why.** PR #640.
+
+The main fixes:
+
+- **A version-two swap that a GLEEC or Komodo node started and saved now loads and finishes.** When their database
+  folder is moved to KDF Reloaded with version-two swaps still running, the node now reads each swap's stored row
+  and resumes it: amounts stored as exact fractions such as `1/777`, the secret-hash algorithm codes `1` and `2`, the
+  event form of their records, every reason they store, and the 32-byte keys and secrets. Before, such a swap was not
+  loaded, so its funds got no automatic refund. Before resuming, the node checks that the stored secret hash belongs
+  to the stored secret, and refuses the swap otherwise; a code `1` whose hash matches SHA-256 instead reads as
+  SHA-256, the meaning that code had in rows earlier KDF Reloaded builds wrote. That second meaning is deprecated and
+  will be removed in a coming version. The resumed swap keeps writing its events in the same form, and the
+  swap-status answers read the stored amounts in both forms. The browser build does not store version-two swaps, so
+  this applies to the native build. Detail: PR #697; CRD ch.52 §52.10A and the status note of 2026-12-22 after it.
+- **Legacy and version-two swaps that a GLEEC or Komodo node saved now load and keep their whole record; a
+  version-two swap resumes and finishes.** PRs #697, #704.
+- **Orders are no longer canceled by mistake, lost or brought back when they change state at the wrong moment.**
+  PRs #642, #645, #646, #702.
+- **FLUX claims and refunds work again, and merged-mined coins get their real block hash in header checks.** PRs
+  #656, #669.
+- **Shielded sends no longer fail while the wallet scan runs, their change stays spendable, and orders of a
+  shielded coin pause while its scan is behind.** PRs #622, #651, #653.
+- **Passwords and texts with `<`, `>` or `&` no longer make every RPC call fail.** PR #604.
+- **A failing Electrum server or WalletConnect relay is no longer connected once per second.** PRs #601, #608.
+
+Warnings:
+
+- **Read the breaking changes above before you upgrade.** From this release on, the data a node stores is not
+  guaranteed to stay readable by other implementations, and a database directory last used by a newer version is
+  refused at start-up.
+- **The events of a version-two swap have a new form in the answers, and swap records that KDF Reloaded writes may
+  not load in a GLEEC or Komodo node.** Finish the swaps before a database folder moves back.
+- **Name lookups go to the computer's own resolver by default; set `dns_resolver` to keep Google Public DNS.**
+- **A TRON coin that can trade needs `swap_contract_address`, and an EVM coin pauses its orders while fewer than
+  two of its hosts can read the swap history.** List nodes of two different providers.
+- **See the known limitations at the end of this section.** Among them, a taker cannot see whether a watcher took
+  its swap, and a taker swap whose claim can never be sent stays unfinished.
 
 ### Added
+
+#### Swaps
+
+- **A watcher's stored jobs can be listed.** The new method `watcher::jobs` (mmrpc 2.0, native builds only) lists
+  the watcher jobs kept in `RELOADED_WATCHER_JOBS.db`, one page at a time (`limit`, default 50, at most 500;
+  `page_number`; `include_ended`, default `true`). Each job shows its swap `uuid`, its coins, how far it got, its time
+  limit, when and how it ended, and the id of the watcher's own claim or refund. No swap data, signed transaction or
+  key is shown. The method only reads the file and never creates it, so a node that never was a watcher gets an
+  empty list. Errors: `InvalidLimit` (400), `NewerLayout` and `StoreReadError` (500). Settings and details:
+  [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PR #715; CRD ch.09 §9.10B B12.
 
 #### EVM nodes
 
@@ -195,28 +261,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   custom header needs the provider to allow it (a CORS preflight). A key in the URL works as before. Detail: PR #705;
   CRD ch.35 R35.1.18; ch.21, status note of 2026-12-23 after R-N9.
 
-#### Swaps
-
-- **A watcher's stored jobs can be listed.** The new method `watcher::jobs` (mmrpc 2.0, native builds only) lists
-  the watcher jobs kept in `RELOADED_WATCHER_JOBS.db`, one page at a time (`limit`, default 50, at most 500;
-  `page_number`; `include_ended`, default `true`). Each job shows its swap `uuid`, its coins, how far it got, its time
-  limit, when and how it ended, and the id of the watcher's own claim or refund. No swap data, signed transaction or
-  key is shown. The method only reads the file and never creates it, so a node that never was a watcher gets an
-  empty list. Errors: `InvalidLimit` (400), `NewerLayout` and `StoreReadError` (500). Settings and details:
-  [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PR #715; CRD ch.09 §9.10B B12.
-
 ### Changed
-
-#### Orders
-
-- **A failed balance or fee read no longer cancels a saved maker order after a restart.** When the node announces
-  an own maker order that is missing from the order book, as every saved order is on the first pass after start, a
-  balance or fee read that fails for another cause than a balance too small now keeps the order instead of canceling
-  it. The order stays out of the order book and answers no request; `my_orders` and `order_status` show it with
-  `paused: true` and the reason "not announced yet: its volume could not be read; it is tried again". The next pass
-  reads again and announces it with the same uuid, lowers it, or cancels it for a balance too small. It can be
-  canceled at any time. Set `"keep_order_on_failed_read": false` in `MM2.json` for the earlier cancellation. Detail:
-  PR #695; CRD ch.60 R60.4.6.
 
 #### Swaps
 
@@ -239,9 +284,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     only KDF Reloaded watchers can finish the swap.
   - *For wallet applications:* a taker swap of these coins now has the event `WatcherMessageSent` in its list of
     events. No transaction of the swap changes.
-
-  Settings and details: [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PR #712 (with the earlier
-  inert steps PR #691, PR #698, PR #703 and PR #706); CRD ch.09 §9.10B and its status notes.
 - **A watcher keeps its jobs over a restart.** A watcher node stores each job once the swap's trading fee was
   checked, in a file of its own, `RELOADED_WATCHER_JOBS.db`, next to `MM2.db` in the wallet's folder. After a restart
   each stored job continues once both of its coins are activated, so a swap whose taker went offline is still claimed
@@ -249,17 +291,120 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   job. The file belongs to the wallet that took the jobs; back it up with the rest of `dbdir`. `MM2.db` and its
   migration state do not change. The browser build keeps jobs in memory only. Settings and details:
   [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PR #713; CRD ch.09 §9.10B B12 and its status notes.
-- **A finished legacy swap keeps its fiat prices, and its swap report carries the whole record.** When a legacy swap
-  finishes with success, the node now writes `maker_coin_usd_price` and `taker_coin_usd_price` into the saved record,
-  as decimal strings from its price sources or `null` when no price is known, so `my_swap_status` and
-  `my_recent_swaps` show them. The report of a finished swap that the node sends to the network now carries the
-  whole saved record after the usual blanking of keys and the secret: both price members in every report (`null`
-  for a failed swap) and, in a taker's record, the watcher payload, written as `[null, null]` when the record has
-  none. The node stores the same copy in its statistics before it publishes, and publishes nothing when that store
-  fails. A node that receives such a report stores its own prices when it has a rate, and otherwise the prices the
-  report carried; a carried price fills the statistics' price columns only when it is plain digits with at most one
-  decimal point and digits on both sides of it, with no sign and no exponent. GLEEC and Komodo nodes read these
-  reports. Detail: PR #704; CRD ch.51 §51.7A R50C to R50E.
+
+  Settings and details: [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PR #712 (with the earlier
+  inert steps PR #691, PR #698, PR #703 and PR #706); CRD ch.09 §9.10B and its status notes.
+
+- **A taker keeps claiming the maker payment until the claim is in or the maker's refund is confirmed.** In a legacy
+  swap the taker gave up after three failed sends of its claim, or at a deadline, and the swap then needed
+  `recover_funds_of_swap`. Now the node keeps trying by itself, also after a restart. What changes:
+  - After three quick tries the pauses grow from 1 to 15 minutes. Near the lock time of the maker payment they are at
+    most 5 minutes, and from 24 hours after it the node tries once an hour.
+  - A claim that was sent is watched without a deadline until it is confirmed. It is sent again, or replaced by a new
+    claim, when it failed, when no node holds it any more, or when the servers refuse its fee.
+  - The swap ends as failed only when the maker's refund is confirmed on the chain.
+  - On UTXO coins the claim is also sent when the servers do not agree on the state of the maker payment: such a claim
+    costs nothing when the payment is already spent. EVM and other coins still wait for an agreed answer.
+  - From the third failed try on, `my_swap_status`, `my_recent_swaps`, `active_swaps` with `include_status` and
+    `my_swap_recovery_status` show the new member `claim_retry`: the number of failed tries, the times of the first,
+    the last and the next one (seconds since the epoch), and the kind of the last error.
+  - The recovery record keeps the newest five failed claims of the swap's own run. The event
+    `MakerPaymentSpendFailed` names no failed transaction any more, because it is written only for a refund.
+
+  A swap whose claim can never be sent, and whose maker never takes the refund, stays unfinished; see "Known
+  limitations". The maker's claim and the refunds of both sides are unchanged. This applies to every coin family.
+  The first retries in the same run came with PR #625. Detail: PR #625, PR #649; CRD ch.51, status note of
+  2026-12-17 at the end of §51.6M; ch.44, status note of 2026-12-17 after
+  R44.8A.2.
+
+- **`recover_funds_of_swap` starts a try at once for a taker swap that is still claiming.** The call used to refuse a
+  swap that was not finished. For a legacy taker swap that cannot send its claim of the maker payment, it now ends the
+  pause between two tries, waits for the try and answers with its result: the claim, or why nothing was sent and when
+  the node tries again by itself. The call sends nothing itself, so it cannot lead to two claims at the same time. A
+  claim that was already sent is named in the answer. The node's own tries keep their times, however often the method
+  is called.
+  - The member `recoverable` of the swap status is now also true for such a swap once its claim has failed three times,
+    although the swap is not finished. A wallet that offers the recovery by this member offers it then as well.
+  - The recovery preview of `my_swap_recovery_status` answers `would_send` for such a swap without a look at the chain.
+  - `use_recorded_tx` is refused for such a swap: the node handles its recorded claims itself.
+
+  Other unfinished swaps are refused as before. Detail: PR #654; CRD ch.51, second status note of 2026-12-17 at the
+  end of §51.6M.
+
+- **The node opens swaps again that ended while the taker could not claim.** A legacy taker swap that ended after the
+  maker had taken the taker payment, but without the taker's claim of the maker payment, is looked at again when the
+  node starts and both coins are enabled. When the maker payment is still unspent, the swap goes on and the node claims
+  it by itself. This covers swaps that ended before the claim was tried until it is in, up to 30 days after the maker
+  payment's lock time. The log names each such swap at the start.
+  - The saved taker swap can hold the new member `maker_payment_settled` (`claimed` or `refunded`). The node then does
+    not look at the swap again, and `recoverable` is false.
+  - The answers of `my_swap_status`, `my_recent_swaps` and `my_swap_recovery_status` have the new optional member
+    `recovered_later` for a swap that ended as failed and got its funds later: the action, the coin, the transaction
+    and when it was sent and confirmed. The swap itself stays a failed one.
+
+  Detail: PR #658; CRD ch.51, status note of 2026-12-18 at the end of §51.6M.
+
+- **The taker refunds its payment when the maker took its own payment back and the taker payment is still unspent.**
+  When the taker had seen the maker's spend of the taker payment, but that spend never got into the chain, a swap that
+  ended on the maker's refund left the taker payment where it was. Now the swap goes on into its refund steps and
+  refunds the taker payment. Swaps that ended this way in older versions are refunded too, by the start-up check of
+  finished swaps, up to 30 days after the maker payment's lock time.
+  - `recoverable` is true for such a swap when its refund failed, and `recover_funds_of_swap` then refunds the taker
+    payment.
+
+  Detail: PR #659; CRD ch.51, second status note of 2026-12-18 at the end of §51.6M.
+
+- **A legacy swap's claim counts as confirmed only at the swap's own confirmation count.** The maker waits for as
+  many confirmations of its claim of the taker payment as the swap's setting for the taker coin asks for, not for
+  one. The taker already waited for the maker-coin setting. The same count applies when the maker finds its claim
+  before a refund, and when the node's check at start-up finds the taker's claim of a swap that ended as failed:
+  a claim below the count is not recorded as confirmed and is looked at again. A swap on a coin with a setting above
+  one shows as running for longer. Detail: PR #665; CRD ch.51, status note of 2026-12-19 at the end of §51.6M.
+- **The recovery of a finished legacy swap looks at its confirmed claim again.** `recover_funds_of_swap` no longer
+  refuses a swap whose record holds its own confirmed claim before it looks at the chain. A claim found with the
+  swap's confirmation count is refused as before. When the claimed payment is unspent, for example after a chain
+  reorganization removed the claim, the claim is sent again: on a UTXO-based coin the recorded claim is broadcast
+  first, and a new claim is built when a node does not take it for its fee or its bytes. When the counterparty's
+  refund of that payment is final, the node's own payment is refunded. Every other finding is refused and nothing
+  is built. The recovery preview answers the same; `recoverable` stays false for such a swap.
+  Detail: PR #676; CRD ch.51, status note of 2026-12-20 at the end of §51.6M.
+  - Before the claim is sent again, the node reads its own payment once. When that payment is refunded, or the read
+    gives no answer, the call refuses and builds nothing. Detail: PR #682; CRD ch.51, second status note of
+    2026-12-20 at the end of §51.6M.
+- **A legacy swap raises the fee of its pending claim on EVM coins.** While the maker's or the taker's claim waits to
+  be mined on an EVM coin, the node signs the same claim again under the same nonce with a higher fee: 10 minutes
+  after the send, then every 10 minutes, and every 3 minutes in the second half of the time before the
+  counterparty can refund. Each raise is at least 10 % and at least the current fee, and follows a look at the
+  payment, so a claim already mined is adopted instead. On the platform coin the fee of a claim never exceeds 10 %
+  of the claimed value; on an ERC20 token it never exceeds four times the fee of the claim's first variant. When a
+  raise would cost more, one replacement at exactly the cap is sent if that is still a step of 10 %, and the raises
+  go on on their schedule; the log line of such a replacement says it is at the cap.
+  - A new optional coin setting `claim_fee_raise_cap` replaces a token's cap, in units of the platform coin; 0 means
+    no raise, and a malformed value refuses the token's activation.
+  - Each variant is listed by `my_swap_recovery_status`; the swap's events are unchanged. TRON and the other coin
+    families keep their behavior.
+
+  Detail: PR #683 and PR #707 (the cap); CRD ch.51, third status note of 2026-12-20 and status note of 2026-12-23 at
+  the end of §51.6M.
+
+- **A legacy swap raises the fee of its pending claim on UTXO coins that are marked for it.** A new optional coin
+  setting `claim_replaceable` (off by default; no coin is enabled) makes every claim of a legacy swap on a UTXO coin
+  signal replaceability (BIP 125) with the lock time 0. While such a claim waits to be mined, the node replaces it
+  on the schedule of the EVM raise, paying the higher fee out of the claimed amount: at least 10 % more, at least the
+  node's minimum for a replacement, and at least the current fee. A replacement never pays more than 10 % of the
+  claimed value: where more would be needed, one is sent at exactly that limit if it is enough, and the node keeps
+  trying, so that the claim follows when the fees fall.
+  - A replacement also pays the minimum fee a server names when it refuses one, by a second attempt at once.
+  - Before each raise the node checks whether the output of the pending claim is already spent by its own wallet; such
+    a claim is not replaced.
+  - A due raise takes the place of the rebroadcast of a pending UTXO claim; otherwise the newest variant is
+    rebroadcast. When the taker's rebroadcast is refused for its fee, the claim is replaced, not built anew.
+  - `true` refuses the activation of KMD and of a coin of the BCH protocol type; a value that is not a boolean
+    refuses any activation. Refunds, payments and coins without the setting are unchanged.
+
+  Detail: PR #688; CRD ch.51, status note of 2026-12-21 at the end of §51.6M. Both settings are described in
+  [`docs/NETWORK_CONFIG.md`](docs/NETWORK_CONFIG.md#claim-fee-raises), "Claim fee raises".
+
 - **A refund of the node's own payment goes out on one host's answer when fewer than two hosts answer.** This
   applies to legacy swaps on every coin under the agreed chain reads. `recover_funds_of_swap` builds and sends the
   refund on the one answer. An automatic refund does the same once its wait for agreeing hosts has run out; the
@@ -301,6 +446,53 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **A failed refund send of a version-two swap keeps its transaction in the recovery record.** When
   `recover_funds_of_swap` builds a refund and its send fails, the `unknown` entry in `my_swap_recovery_status` now
   holds the transaction the failed send kept, as for a legacy swap. Detail: PR #692.
+- **A failed send in a legacy swap names its transaction in the swap's events.** Five failure events of a legacy swap
+  (`MakerPaymentTransactionFailed`, `TakerPaymentTransactionFailed`, `TakerPaymentSpendFailed`,
+  `MakerPaymentRefundFailed`, `TakerPaymentRefundFailed`) gain the optional member `failed_tx` with `tx_hash` and
+  `tx_hex`, set when the send's error kept the signed transaction; `MakerPaymentSpendFailed` does not carry it (see "A
+  taker keeps claiming the maker payment…" above). The stored swap record holds both. `my_swap_status`,
+  `my_recent_swaps`, `active_swaps` with `include_status`, the swap-status event stream and the published swap report
+  give the id with an empty `tx_hex`. `my_swap_recovery_status` lists each of them in the new member `failed_sends`:
+  the id always, the bytes of a payment or a refund always, and the bytes of a claim when the request sets
+  `"include_claim_bytes": true`. That new optional request member, false when absent, decides the same for `attempts`
+  with `refused_before` and for `recorded_by_swap`, which changes a released answer: see the breaking changes above.
+  An event without a kept transaction has no such key, and a record stored by an earlier version reads as before.
+  Detail: PR #627; CRD ch.51, status notes of 2026-12-14 after R50A, after R105 and in §51.6I; ch.44, status note of
+  2026-12-14 after R44.8A.2; ch.43, addition of 2026-12-14.
+- **The recovery record and the repeated recovery cover ETH and ERC20 tokens.** A `recover_funds_of_swap` call for
+  a legacy swap on an EVM coin now writes its entry with the signed transaction and `"broadcast": "sending"`
+  before a node is asked to broadcast it, as it already did on UTXO and shielded coins. When the attempt ends,
+  the entry reads `accepted`, `refused` or `unknown`; `refused` means that every asked node answered an error
+  that refuses the transaction. `"use_recorded_tx": true` is no longer refused for such a coin: where the
+  recovery finds its payment claimed or refunded by a recorded transaction, the call answers that transaction;
+  and where it would sign a new claim or refund, the recorded bytes go to every node of the coin again and
+  nothing is signed. The call answers the recorded transaction when a node takes it or already has it, and when
+  every node refuses it while a node returns it or it is mined and succeeded. When every node refuses it and it
+  is mined and failed, or no node returns it, the recovery goes on and signs a new transaction. When the outcome
+  is not known, the call answers an error and signs nothing. A recorded transaction that a node takes or already
+  has, or that a node returns unmined after every node refused it, gets the look for a kept transaction that a
+  node holds (PR #629), once per transaction; the call does not wait for it. TRON coins are not covered. Without
+  the member the call works as before. Detail: PR #630; CRD ch.51 §51.6J (status note of 2026-12-14 and its
+  addition).
+- **A taker fee, a claim or a refund on an EVM coin whose broadcast failed is followed before the step fails.** When
+  no node accepted the signed transaction of a taker fee, a claim or a refund of a legacy swap, the step used to
+  fail at once. The swap now keeps the signed transaction and asks the coin's nodes about it every 30 seconds. When
+  a node holds it, or it is mined, the step counts as sent and the swap goes on with it. While no node returns it
+  and its nonce is unused, the same signed bytes go to every node again for 120 seconds; nothing new is signed. A
+  send that every node refused is not sent again. The wait ends after 600 seconds at most, or at the step's own
+  deadline, and the step then fails as before, with the same events. This applies to ETH and ERC20 tokens; TRON
+  coins and the other coin families are not covered. Detail: PR #625; CRD ch.51 §51.6M (R140 to R144); ch.35,
+  status note of 2026-12-13 after R35.1.12.
+- **A swap waits when the secret cannot yet be read from the maker's spend.** When the taker has found the maker's
+  spend of its payment but the read of the secret from that spend is undetermined, because the nodes disagree or too
+  few answer, the swap no longer ends. It reads the secret again from the same spend, with a pause that doubles from
+  10 seconds up to 10 minutes and no time limit, and claims once the secret is read. Each round also looks at the
+  maker payment: a watcher's claim found there is recorded (`MakerPaymentSpentByWatcher`) and confirmed, and nothing
+  is sent; a final refund by the maker of its own payment ends the swap with `TakerPaymentWaitForSpendFailed`, since
+  no claim can succeed then. A node stop saves no event, and the next start reads again. A watcher reads the secret
+  again with a pause that doubles from its search interval up to one hour, for at most 30 days after the taker
+  payment's lock time, and then stops; it renews its entry meanwhile, so that no second watcher starts for the same
+  swap. Detail: PR #675; CRD ch.51 §51.6G, status note of 2026-12-20 under R100, and the note after R128 item 4.
 - **A UTXO coin starts a swap only when its chain time can be read.** A claim takes its lock time from the median
   time past of the last blocks, and a refund waits for it. The readiness check before a swap now also reads that
   value, from as many servers as a refund needs: two servers on different hosts, the trusted server, or the own
@@ -313,6 +505,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   meantime, so one slow server pauses nothing while enough others can be read. The log names such a server with
   "gives no chain time". A swap start can now wait up to about 15 seconds, instead of 6, when no read counts.
   Detail: PR #656; CRD ch.51, second status note of 2026-12-17 under R100.
+- **An EVM swap payment that the contract shows as sent is checked again when a node does not return its
+  transaction.** Behind a load-balanced endpoint, one request can see the payment while the next one lands on a
+  server that does not return the transaction yet. The validation used to fail the swap at that point, although the
+  payment was good. It now treats the read as undetermined, and the swap reads again until the step's deadline. A
+  transaction that is returned but does not match the swap is still refused at once. This applies to ETH and ERC20
+  tokens. Detail: PR #602; CRD ch.51 R28, R100.
+- **A taker no longer fails a swap because its own payment's confirmations could not be read in time.** In a legacy
+  swap, the taker waits for its own payment to confirm before it looks for the maker's claim. If that wait failed,
+  for example because a server lagged or did not answer, the swap went into the taker's refund chain and the record
+  showed a failure, even when the maker had already claimed. Now the taker looks for the maker's claim from the
+  start, alongside the wait. A claim that is found ends the wait, and the taker claims the maker's payment at once. A
+  failed wait is only logged, and the search goes on until the payment's lock time, as it did before after a
+  successful wait. A swap stored with the old failure still finishes through the refund chain. Detail: PR #606; CRD
+  ch.51 R30.
 - **A maker's keep-alives no longer wait for the checks of its coins.** Before each keep-alive round, the node checked
   every coin of its orders, one after another. A coin whose servers were slow or whose chain time could not be read took
   up to about 12 seconds, so with several such coins the keep-alives could come more than 90 seconds apart, and peers
@@ -335,12 +541,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   one hour and 100 seconds after the payment's lock time; after that the refund fails as before and needs
   `recover_funds_of_swap`. The shielded coin already did this. Any other rejection still ends the refund at once.
   Detail: PR #600; CRD ch.51 R88, ch.39 R39.5.13.
-- **An EVM swap payment that the contract shows as sent is checked again when a node does not return its
-  transaction.** Behind a load-balanced endpoint, one request can see the payment while the next one lands on a
-  server that does not return the transaction yet. The validation used to fail the swap at that point, although the
-  payment was good. It now treats the read as undetermined, and the swap reads again until the step's deadline. A
-  transaction that is returned but does not match the swap is still refused at once. This applies to ETH and ERC20
-  tokens. Detail: PR #602; CRD ch.51 R28, R100.
 - **Swap amounts are shown with the decimal places of their coin.** A swap amount is an exact fraction. One that does
   not end as a decimal was written with about 100 decimal places in log lines, RPC answers, error data and the
   swap-status stream. These now show it with the decimal places its coin has. An amount, a balance or a fee is cut
@@ -353,157 +553,48 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   a decimal (`rational`, `fraction`, `_rat`, `_fraction`) are not changed. Not changed: the saved swap records, the
   statistics, the peer-to-peer messages, the orderbook and order answers, and prices. A swap that fails its balance
   check at the start saves the shorter text from now on; older records keep theirs. A coin that is not active is
-  shown at the decimals of the coins configuration, a coin in neither at 24 places. No switch. CRD ch.51 (status
-  note of 2026-12-12 under §51.6I) and ch.43 (status note under R43.1C.5).
-- **A taker fee, a claim or a refund on an EVM coin whose broadcast failed is followed before the step fails.** When
-  no node accepted the signed transaction of a taker fee, a claim or a refund of a legacy swap, the step used to
-  fail at once. The swap now keeps the signed transaction and asks the coin's nodes about it every 30 seconds. When
-  a node holds it, or it is mined, the step counts as sent and the swap goes on with it. While no node returns it
-  and its nonce is unused, the same signed bytes go to every node again for 120 seconds; nothing new is signed. A
-  send that every node refused is not sent again. The wait ends after 600 seconds at most, or at the step's own
-  deadline, and the step then fails as before, with the same events. This applies to ETH and ERC20 tokens; TRON
-  coins and the other coin families are not covered. Detail: PR #625; CRD ch.51 §51.6M (R140 to R144); ch.35,
-  status note of 2026-12-13 after R35.1.12.
-- **A taker whose claim of the maker payment could not be sent tries again in the same run.** A failed send of the
-  taker's claim in a running swap used to end the swap, and the claim then needed a restart or
-  `recover_funds_of_swap`. The taker now looks at the chain for a spend or a refund of the maker payment and sends
-  the claim again, with at most three sends inside the deadline of the claim stage, as it already did after a
-  restart. This applies to every coin family. The limit of three sends and the deadline are gone since PR #649: see
-  the next entry. Detail: PR #625; CRD ch.51 §51.6M (R145).
-- **A taker keeps claiming the maker payment until the claim is in or the maker's refund is confirmed.** In a legacy
-  swap the taker gave up after three failed sends of its claim, or at a deadline, and the swap then needed
-  `recover_funds_of_swap`. Now the node keeps trying by itself, also after a restart. What changes:
-  - After three quick tries the pauses grow from 1 to 15 minutes. Near the lock time of the maker payment they are at
-    most 5 minutes, and from 24 hours after it the node tries once an hour.
-  - A claim that was sent is watched without a deadline until it is confirmed. It is sent again, or replaced by a new
-    claim, when it failed, when no node holds it any more, or when the servers refuse its fee.
-  - The swap ends as failed only when the maker's refund is confirmed on the chain.
-  - On UTXO coins the claim is also sent when the servers do not agree on the state of the maker payment: such a claim
-    costs nothing when the payment is already spent. EVM and other coins still wait for an agreed answer.
-  - From the third failed try on, `my_swap_status`, `my_recent_swaps`, `active_swaps` with `include_status` and
-    `my_swap_recovery_status` show the new member `claim_retry`: the number of failed tries, the times of the first,
-    the last and the next one (seconds since the epoch), and the kind of the last error.
-  - The recovery record keeps the newest five failed claims of the swap's own run. The event
-    `MakerPaymentSpendFailed` names no failed transaction any more, because it is written only for a refund.
+  shown at the decimals of the coins configuration, a coin in neither at 24 places. No switch. Detail: PR #613;
+  CRD ch.51 (status note of 2026-12-12 under §51.6I) and ch.43 (status note under R43.1C.5).
+- **A finished legacy swap keeps its fiat prices, and its swap report carries the whole record.** When a legacy swap
+  finishes with success, the node now writes `maker_coin_usd_price` and `taker_coin_usd_price` into the saved record,
+  as decimal strings from its price sources or `null` when no price is known, so `my_swap_status` and
+  `my_recent_swaps` show them. The report of a finished swap that the node sends to the network now carries the
+  whole saved record after the usual blanking of keys and the secret: both price members in every report (`null`
+  for a failed swap) and, in a taker's record, the watcher payload, written as `[null, null]` when the record has
+  none. The node stores the same copy in its statistics before it publishes, and publishes nothing when that store
+  fails. A node that receives such a report stores its own prices when it has a rate, and otherwise the prices the
+  report carried; a carried price fills the statistics' price columns only when it is plain digits with at most one
+  decimal point and digits on both sides of it, with no sign and no exponent. GLEEC and Komodo nodes read these
+  reports. Detail: PR #704; CRD ch.51 §51.7A R50C to R50E.
 
-  A swap whose claim can never be sent, and whose maker never takes the refund, stays unfinished; see "Known
-  limitations". The maker's claim and the refunds of both sides are unchanged. This applies to every coin family.
-  Detail: PR #649; CRD ch.51, status note of 2026-12-17 at the end of §51.6M; ch.44, status note of 2026-12-17 after
-  R44.8A.2.
-- **`recover_funds_of_swap` starts a try at once for a taker swap that is still claiming.** The call used to refuse a
-  swap that was not finished. For a legacy taker swap that cannot send its claim of the maker payment, it now ends the
-  pause between two tries, waits for the try and answers with its result: the claim, or why nothing was sent and when
-  the node tries again by itself. The call sends nothing itself, so it cannot lead to two claims at the same time. A
-  claim that was already sent is named in the answer. The node's own tries keep their times, however often the method
-  is called.
-  - The member `recoverable` of the swap status is now also true for such a swap once its claim has failed three times,
-    although the swap is not finished. A wallet that offers the recovery by this member offers it then as well.
-  - The recovery preview of `my_swap_recovery_status` answers `would_send` for such a swap without a look at the chain.
-  - `use_recorded_tx` is refused for such a swap: the node handles its recorded claims itself.
+#### TRON coins
 
-  Other unfinished swaps are refused as before. Detail: PR #654; CRD ch.51, second status note of 2026-12-17 at the
-  end of §51.6M.
-- **The node opens swaps again that ended while the taker could not claim.** A legacy taker swap that ended after the
-  maker had taken the taker payment, but without the taker's claim of the maker payment, is looked at again when the
-  node starts and both coins are enabled. When the maker payment is still unspent, the swap goes on and the node claims
-  it by itself. This covers swaps that ended before the claim was tried until it is in, up to 30 days after the maker
-  payment's lock time. The log names each such swap at the start.
-  - The saved taker swap can hold the new member `maker_payment_settled` (`claimed` or `refunded`). The node then does
-    not look at the swap again, and `recoverable` is false.
-  - The answers of `my_swap_status`, `my_recent_swaps` and `my_swap_recovery_status` have the new optional member
-    `recovered_later` for a swap that ended as failed and got its funds later: the action, the coin, the transaction
-    and when it was sent and confirmed. The swap itself stays a failed one.
-
-  Detail: PR #658; CRD ch.51, status note of 2026-12-18 at the end of §51.6M.
-- **The taker refunds its payment when the maker took its own payment back and the taker payment is still unspent.**
-  When the taker had seen the maker's spend of the taker payment, but that spend never got into the chain, a swap that
-  ended on the maker's refund left the taker payment where it was. Now the swap goes on into its refund steps and
-  refunds the taker payment. Swaps that ended this way in older versions are refunded too, by the start-up check of
-  finished swaps, up to 30 days after the maker payment's lock time.
-  - `recoverable` is true for such a swap when its refund failed, and `recover_funds_of_swap` then refunds the taker
-    payment.
-
-  Detail: PR #659; CRD ch.51, second status note of 2026-12-18 at the end of §51.6M.
-- **A legacy swap's claim counts as confirmed only at the swap's own confirmation count.** The maker waits for as
-  many confirmations of its claim of the taker payment as the swap's setting for the taker coin asks for, not for
-  one. The taker already waited for the maker-coin setting. The same count applies when the maker finds its claim
-  before a refund, and when the node's check at start-up finds the taker's claim of a swap that ended as failed:
-  a claim below the count is not recorded as confirmed and is looked at again. A swap on a coin with a setting above
-  one shows as running for longer. Detail: PR #665; CRD ch.51, status note of 2026-12-19 at the end of §51.6M.
-- **The recovery of a finished legacy swap looks at its confirmed claim again.** `recover_funds_of_swap` no longer
-  refuses a swap whose record holds its own confirmed claim before it looks at the chain. A claim found with the
-  swap's confirmation count is refused as before. When the claimed payment is unspent, for example after a chain
-  reorganization removed the claim, the claim is sent again: on a UTXO-based coin the recorded claim is broadcast
-  first, and a new claim is built when a node does not take it for its fee or its bytes. When the counterparty's
-  refund of that payment is final, the node's own payment is refunded. Every other finding is refused and nothing
-  is built. The recovery preview answers the same; `recoverable` stays false for such a swap.
-  Detail: PR #676; CRD ch.51, status note of 2026-12-20 at the end of §51.6M.
-  - Before the claim is sent again, the node reads its own payment once. When that payment is refunded, or the read
-    gives no answer, the call refuses and builds nothing. Detail: PR #682; CRD ch.51, second status note of
-    2026-12-20 at the end of §51.6M.
-- **A legacy swap raises the fee of its pending claim on EVM coins.** While the maker's or the taker's claim waits to
-  be mined on an EVM coin, the node signs the same claim again under the same nonce with a higher fee: 10 minutes
-  after the send, then every 10 minutes, and every 3 minutes in the second half of the time before the
-  counterparty can refund. Each raise is at least 10 % and at least the current fee, and follows a look at the
-  payment, so a claim already mined is adopted instead. On the platform coin the fee of a claim never exceeds 10 %
-  of the claimed value; on an ERC20 token it never exceeds four times the fee of the claim's first variant. When a
-  raise would cost more, one replacement at exactly the cap is sent if that is still a step of 10 %, and the raises
-  go on on their schedule; the log line of such a replacement says it is at the cap.
-  - A new optional coin setting `claim_fee_raise_cap` replaces a token's cap, in units of the platform coin; 0 means
-    no raise, and a malformed value refuses the token's activation.
-  - Each variant is listed by `my_swap_recovery_status`; the swap's events are unchanged. TRON and the other coin
-    families keep their behavior.
-
-  Detail: PR #683 and PR #707 (the cap); CRD ch.51, third status note of 2026-12-20 and status note of 2026-12-23 at
-  the end of §51.6M.
-- **A legacy swap raises the fee of its pending claim on UTXO coins that are marked for it.** A new optional coin
-  setting `claim_replaceable` (off by default; no coin is enabled) makes every claim of a legacy swap on a UTXO coin
-  signal replaceability (BIP 125) with the lock time 0. While such a claim waits to be mined, the node replaces it
-  on the schedule of the EVM raise, paying the higher fee out of the claimed amount: at least 10 % more, at least the
-  node's minimum for a replacement, and at least the current fee. A replacement never pays more than 10 % of the
-  claimed value: where more would be needed, one is sent at exactly that limit if it is enough, and the node keeps
-  trying, so that the claim follows when the fees fall.
-  - A replacement also pays the minimum fee a server names when it refuses one, by a second attempt at once.
-  - Before each raise the node checks whether the output of the pending claim is already spent by its own wallet; such
-    a claim is not replaced.
-  - A due raise takes the place of the rebroadcast of a pending UTXO claim; otherwise the newest variant is
-    rebroadcast. When the taker's rebroadcast is refused for its fee, the claim is replaced, not built anew.
-  - `true` refuses the activation of KMD and of a coin of the BCH protocol type; a value that is not a boolean
-    refuses any activation. Refunds, payments and coins without the setting are unchanged.
-
-  Detail: PR #688; CRD ch.51, status note of 2026-12-21 at the end of §51.6M.
-- **A failed send in a legacy swap names its transaction in the swap's events.** Six failure events of a legacy swap
-  (`MakerPaymentTransactionFailed`, `TakerPaymentTransactionFailed`, `TakerPaymentSpendFailed`,
-  `MakerPaymentSpendFailed`, `MakerPaymentRefundFailed`, `TakerPaymentRefundFailed`) gain the optional member
-  `failed_tx` with `tx_hash` and `tx_hex`, set when the send's error kept the signed transaction. (Since PR #649
-  `MakerPaymentSpendFailed` no longer gets it: see the entry above.) The stored swap record holds both. `my_swap_status`, `my_recent_swaps`, `active_swaps` with `include_status`, the swap-status
-  event stream and the published swap report give the id with an empty `tx_hex`. `my_swap_recovery_status` lists
-  each of them in the new member `failed_sends`: the id always, the bytes of a payment or a refund always, and
-  the bytes of a claim when the request sets `"include_claim_bytes": true`. An event without a kept transaction
-  has no such key, and a record stored by an earlier version reads as before. Detail: PR #627; CRD ch.51, status
-  notes of 2026-12-14 after R50A, after R105 and in §51.6I; ch.44, status note of 2026-12-14 after R44.8A.2.
-- **`my_swap_recovery_status` takes `include_claim_bytes`.** The optional boolean request member, false when
-  absent, decides whether the answer holds the bytes of a claim transaction: in `failed_sends`, in `attempts` with
-  `refused_before`, and in `recorded_by_swap`. Without it a claim is answered with its id and an empty `tx_hex`.
-  For `attempts` and `recorded_by_swap` this changes a released answer: see the breaking changes above. Detail:
-  PR #627; CRD ch.51, status note of 2026-12-14 after R105 (items 10 and 11); ch.43, addition of 2026-12-14.
-- **The recovery record and the repeated recovery cover ETH and ERC20 tokens.** A `recover_funds_of_swap` call for
-  a legacy swap on an EVM coin now writes its entry with the signed transaction and `"broadcast": "sending"`
-  before a node is asked to broadcast it, as it already did on UTXO and shielded coins. When the attempt ends,
-  the entry reads `accepted`, `refused` or `unknown`; `refused` means that every asked node answered an error
-  that refuses the transaction. `"use_recorded_tx": true` is no longer refused for such a coin: where the
-  recovery finds its payment claimed or refunded by a recorded transaction, the call answers that transaction;
-  and where it would sign a new claim or refund, the recorded bytes go to every node of the coin again and
-  nothing is signed. The call answers the recorded transaction when a node takes it or already has it, and when
-  every node refuses it while a node returns it or it is mined and succeeded. When every node refuses it and it
-  is mined and failed, or no node returns it, the recovery goes on and signs a new transaction. When the outcome
-  is not known, the call answers an error and signs nothing. A recorded transaction that a node takes or already
-  has, or that a node returns unmined after every node refused it, gets the look for a kept transaction that a
-  node holds (PR #629), once per transaction; the call does not wait for it. TRON coins are not covered. Without
-  the member the call works as before. Detail: PR #630; CRD ch.51 §51.6J (status note of 2026-12-14 and its
-  addition).
+- **TRON coins can trade: TRX and TRC20 tokens have legacy (version-1) swaps.** A TRX coin or a TRC20 token whose
+  coins entry does not say `"wallet_only": true` can now be traded. `setprice`, `buy` and `sell` accept it, it is
+  matched, and it swaps through the public TRON swap contract bound at activation (see the breaking item above). An
+  order with such a coin that was saved earlier is announced and matched again. `trade_preimage`, `max_maker_vol`,
+  `max_taker_vol` and the legacy `get_trade_fee` answer with the coin's TRON fee figures. A TRON entry that says
+  `wallet_only` is still refused by each of them with the wallet-only answer, as before. TRON has version-1 swaps
+  only:
+  - a platform activated while `use_trading_proto_v2` is on is asked for no `swap_v2_contracts`;
+  - a TRON order is matched as a legacy order;
+  - a saved version-2 swap that names a TRON coin is not resumed at startup, and its record is kept.
+  A saved legacy swap with a TRON coin is resumed, and a finished one is looked at again at startup like any other.
+  Every chain read a TRON swap acts on comes from two nodes on different hosts, or from the trusted node of
+  `swap_evidence_node`. The one exception is a refund of the node's own payment, which can go out on one node's
+  answer when fewer than two answer (PR #678). List nodes of two different providers: two endpoints of one provider
+  are one operator, even under two host names. The counterparty must run KDF Reloaded from this release on. GLEEC KDF
+  has no TRON swap, and earlier KDF Reloaded releases keep every TRON coin wallet-only. A TRON claim that the chain
+  no longer has is signed again once the nodes agree the payment is unspent and 150 seconds have passed: a TRON
+  transaction expires after 60 seconds, and the nodes' solidified state, which the swap reads, trails the newest
+  block by about a minute. A repeated `recover_funds_of_swap` signs a new TRON refund only once a refund that an
+  earlier call or the swap's own run recorded can no longer be mined, about two and a half minutes after it was
+  signed; before that it answers until when to wait. A repeated claim does not wait: of two claims the contract
+  accepts one, and the other can cost its fee. The error of an EVM operation refused for a TRON coin now reads "The
+  EVM operation (<name>) is not available for TRON coins". Detail: PR #679, PR #690 (the repeated refund); CRD
+  ch.21 R21.B1 to R21.B3, status notes of 2026-12-20 and 2026-12-22; ch.51, status note of 2026-12-22 after R117.
 - **TRON swap steps read the readiness and the own payment from agreeing nodes.** Part of the TRON swaps of this
-  release (see "TRON coins can trade" below). Before a swap with a TRX coin or a TRC20 token
+  release (see the entry above). Before a swap with a TRX coin or a TRC20 token
   starts, the readiness check now asks the solidified head block of each node of the platform, one probe per host
   for a platform and its tokens; the coin is ready when nodes on two different hosts answer, or the trusted node.
   The question whether the own payment was sent reads the contract's record at the head of each node, and the nodes
@@ -529,40 +620,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   through the refund gate. A claim or refund that the nodes agree was mined and failed ends with the error text the
   swap recognizes for such a transaction. A TRC20 token approval and the validation of the DEX fee now wait for a
   solidified receipt. Detail: PR #673; CRD ch.21 R21.11D.10, status note of 2026-12-19 at R21.B5.
-- **A swap waits when the secret cannot yet be read from the maker's spend.** When the taker has found the maker's
-  spend of its payment but the read of the secret from that spend is undetermined, because the nodes disagree or too
-  few answer, the swap no longer ends. It reads the secret again from the same spend, with a pause that doubles from
-  10 seconds up to 10 minutes and no time limit, and claims once the secret is read. Each round also looks at the
-  maker payment: a watcher's claim found there is recorded (`MakerPaymentSpentByWatcher`) and confirmed, and nothing
-  is sent; a final refund by the maker of its own payment ends the swap with `TakerPaymentWaitForSpendFailed`, since
-  no claim can succeed then. A node stop saves no event, and the next start reads again. A watcher reads the secret
-  again with a pause that doubles from its search interval up to one hour, for at most 30 days after the taker
-  payment's lock time, and then stops; it renews its entry meanwhile, so that no second watcher starts for the same
-  swap. Detail: PR #675; CRD ch.51 §51.6G, status note of 2026-12-20 under R100, and the note after R128 item 4.
-- **TRON coins can trade: TRX and TRC20 tokens have legacy (version-1) swaps.** A TRX coin or a TRC20 token whose
-  coins entry does not say `"wallet_only": true` can now be traded. `setprice`, `buy` and `sell` accept it, it is
-  matched, and it swaps through the public TRON swap contract bound at activation (see the breaking item above). An
-  order with such a coin that was saved earlier is announced and matched again. `trade_preimage`, `max_maker_vol`,
-  `max_taker_vol` and the legacy `get_trade_fee` answer with the coin's TRON fee figures. A TRON entry that says
-  `wallet_only` is still refused by each of them with the wallet-only answer, as before. TRON has version-1 swaps
-  only:
-  - a platform activated while `use_trading_proto_v2` is on is asked for no `swap_v2_contracts`;
-  - a TRON order is matched as a legacy order;
-  - a saved version-2 swap that names a TRON coin is not resumed at startup, and its record is kept.
-  A saved legacy swap with a TRON coin is resumed, and a finished one is looked at again at startup like any other.
-  Every chain read a TRON swap acts on comes from two nodes on different hosts, or from the trusted node of
-  `swap_evidence_node`. The one exception is a refund of the node's own payment, which can go out on one node's
-  answer when fewer than two answer (PR #678). List nodes of two different providers: two endpoints of one provider
-  are one operator, even under two host names. The counterparty must run KDF Reloaded from this release on. GLEEC KDF
-  has no TRON swap, and earlier KDF Reloaded releases keep every TRON coin wallet-only. A TRON claim that the chain
-  no longer has is signed again once the nodes agree the payment is unspent and 150 seconds have passed: a TRON
-  transaction expires after 60 seconds, and the nodes' solidified state, which the swap reads, trails the newest
-  block by about a minute. A repeated `recover_funds_of_swap` signs a new TRON refund only once a refund that an
-  earlier call or the swap's own run recorded can no longer be mined, about two and a half minutes after it was
-  signed; before that it answers until when to wait. A repeated claim does not wait: of two claims the contract
-  accepts one, and the other can cost its fee. The error of an EVM operation refused for a TRON coin now reads "The
-  EVM operation (<name>) is not available for TRON coins". Detail: PR #679; CRD ch.21 R21.B1 to R21.B3, status notes
-  of 2026-12-20 and 2026-12-22; ch.51, status note of 2026-12-22 after R117.
+
+#### Orders
+
+- **A failed balance or fee read no longer cancels a saved maker order after a restart.** When the node announces
+  an own maker order that is missing from the order book, as every saved order is on the first pass after start, a
+  balance or fee read that fails for another cause than a balance too small now keeps the order instead of canceling
+  it. The order stays out of the order book and answers no request; `my_orders` and `order_status` show it with
+  `paused: true` and the reason "not announced yet: its volume could not be read; it is tried again". The next pass
+  reads again and announces it with the same uuid, lowers it, or cancels it for a balance too small. It can be
+  canceled at any time. Set `"keep_order_on_failed_read": false` in `MM2.json` for the earlier cancellation. Detail:
+  PR #695; CRD ch.60 R60.4.6.
 
 #### Start-up and configuration
 
@@ -586,6 +654,124 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
   The line the node logs at start says which resolver is used. Detail: PR #617; CRD ch.45 R45.6B.2 (status note of
   2026-12-13); [Network configuration](docs/NETWORK_CONFIG.md#dns-resolver).
+
+#### UTXO coins and Electrum
+
+- **Each UTXO block header layout has its own reader.** The readers of all header layouts sat in one file and were
+  chosen in several places; each now has its own file behind one interface and one table, and one driver reads single
+  headers and lists for all of them with each header's block height. Every coin reads its headers as before: the old
+  and the new readers gave the same result for the public headers of 122 coins. A header now keeps and stores the
+  bytes the server sent instead of a re-encoding of them; the two differ only for byte forms that no node produces,
+  and headers served in such a form no longer pass the checks. Detail: PR #669; CRD ch.37 §37.5.13.
+- **A UTXO coin's chain time is read when it is activated.** Every connected Electrum server of a UTXO, BCH or QTUM
+  coin is asked once for its tip and the median-time window, at the same time and within the activation's call
+  budget. One server that gives the time is enough. A time that only the size of the headers gives (the time-only
+  read) counts in this release. When no server answers, the coin is activated as before and one `info` line says
+  that the chain time was not checked; it is read again before a swap starts. Tokens (QRC20, SLP) and coins read
+  through their own daemon are not checked. Detail: PR #684; CRD ch.37 §37.5.15.
+- **Both header keys of a coin entry accept the same layout names.** `protocol.chain_variant` and
+  `protocol.header_layout` now accept every name of the header layout table, and a name selects the same layout under
+  either key: `detect`, `BTC`, `PPC`, `equihash`, `RICK`, `MORTY`, `auxpow`, `firo`, `flux`, `RVN`, `kawpow`, `QTUM`,
+  `LBC`, `PIVX`, `KRGN`, `riecoin`, `kawpow_auxpow_mixed`, `bitcoin_atom` and `primecoin`. `header_layout` wins when
+  both are present; an unknown value in either key still refuses the coin, and the error lists the accepted names. New
+  layouts: `kawpow` reads the 120-byte KawPoW header whatever its version (Sharecoin), `bitcoin_atom` reads the
+  80-byte header and, from block 505888, its four-byte flags word, and `primecoin` reads the header with its
+  prime-chain multiplier. `BTC` and `PPC` now read only 80-byte headers, `RICK` and `MORTY` read the Equihash form for
+  every header, and `RVN` reads only the KawPoW form of version `0x30000000` and 80-byte headers (see "Breaking
+  changes"); `RIC` and `MEWC` under `BTC` are read by the fallback, as `RIC` was before. An entry without either key
+  reads as before. A `chain_variant` value other than the nine known before is refused by released GLEEC KDF versions
+  and by earlier Reloaded releases, and a `header_layout` value other than `riecoin` and `kawpow_auxpow_mixed` by
+  earlier Reloaded releases (GLEEC KDF ignores that key). Header verification (`enable_spv_proof`, `spv_conf`) is
+  refused for the Kerrigan layout whichever key selects it. Detail: PR #681; CRD ch.37 §37.5.14.
+- **A coin entry without a header key is told which key to add.** When the median-time read of such a coin finds
+  the newest headers of its chain in a form other than the plain 80-byte header, one `info` line per activation
+  names the coin and the `header_layout` value to add (`auxpow`, `equihash`, `firo`, `flux` or `RVN`), or names the
+  forms when no one value reads them. It changes no read. Detail: PR #681; CRD ch.37 R37.5.14d.
+- **UTXO coins spend confirmed outputs first.** The inputs of a send were chosen by value only, smallest first, so a
+  send could spend unconfirmed change while confirmed outputs would have covered it. Each send then added one more
+  link to a chain of unconfirmed transactions, and nodes derived from Bitcoin Core refuse a transaction once that
+  chain gets too long (`too-long-mempool-chain`). Now confirmed outputs come first, then outputs whose state the
+  server does not tell, then unconfirmed ones, each group smallest first; unconfirmed outputs are spent only when the
+  confirmed ones do not cover the amount and the fee. This applies to swap payments, the taker fee, withdraws, fee
+  estimates, QRC20 and QTUM delegation sends, Lightning channel opens and UTXO merges; a withdraw with `max` still
+  spends everything. The answers of `fetch_utxos` and the `consolidated_utxos` list of `consolidate_utxos` stay in
+  value order. Detail: PR #635; CRD ch.38, status note of 2026-12-15 after R38.5B.4.
+- **A UTXO swap starts only when the wallet's chain of unconfirmed transactions has room for it.** Nodes derived from
+  Bitcoin Core refuse a transaction with more than 25 unconfirmed transactions in its chain. A swap could start, the
+  taker could pay its fee, and then a payment was refused and the swap ended, with the fee lost. Now a coin counts the
+  unconfirmed transactions behind the outputs a send would spend, the places running swaps have reserved, and the
+  sends of the new swap (a taker 2, a maker 1, one more on QTUM for a QRC20 swap), and keeps two places free. Without
+  room, `buy` and `sell` are refused with the text above, a maker declines a request without an answer, and a taker
+  swap ends before its fee. A withdraw is checked the same way and reserves nothing. The chain is measured through the
+  daemon's ancestor counts, or through Electrum's mempool list of the address; when it cannot be measured, only the
+  node's own sends since its start count. Among unconfirmed outputs, those with the shortest chain are spent first.
+  The limit is 25; `unconfirmed_chain_limit` in a coin's entry sets another one, and `0` turns the check off; a QRC20
+  or SLP token uses the value of its platform's entry. After a restart, the places of unfinished swaps count from the
+  start, before the swaps resume. ZHTLC and coins that are not UTXO coins are not checked. Detail: CRD ch.51, status
+  note of 2026-12-15 before §51.7; PR #636; [Network configuration](docs/NETWORK_CONFIG.md#unconfirmed-chain-limit).
+- **A swap payment that a node refuses because of a long unconfirmed chain is sent again after the next block.** The
+  check above prevents most of these refusals, but not all: another wallet with the same seed can make the chain
+  longer at any time. Until now the refusal (`too-long-mempool-chain`) ended the swap. Now the swap keeps the signed
+  payment and sends the same transaction again after each new block, until the time for the payment is over. It signs
+  a new payment only when a block shows that the old one can no longer be mined, so that a swap does not pay twice. This
+  applies to both payments of legacy swaps on UTXO coins, BCH, QTUM, QRC20 and SLP tokens, not to shielded coins.
+
+  **Every payment of these coins is now saved in the swap's own record before it is sent**, also without a refusal. If
+  the record cannot be written, for example on a full disk, nothing is sent and the swap ends without a payment. The
+  saved copy is in no RPC answer.
+
+  **Limits:** a maker has at most 10 minutes after the taker fee, so a slow chain may have no block in time. When
+  several payments wait for the same output, some need more than one block. Detail: PR #648; CRD ch.51, status note of
+  2026-12-17 after R29.
+
+- **A maker's orders are paused when the wallet's chain of unconfirmed transactions has no room for any of them.**
+  Before, the maker declined such requests while its orders stayed in the order book, so takers kept matching orders
+  that nobody answered. Now all own orders of a pair are paused when none of them has room for its minimum volume.
+  They are announced again by the next order refresh once one of them has room, for example after a new block. While
+  at least one has room, all stay visible, and a request that is too large is declined as before. Paused orders stay
+  saved, and nothing is canceled. Detail: CRD ch.51, second status note of 2026-12-15 before §51.7; PR #640.
+- **`my_orders` and `order_status` say why an order is paused.** An own maker order with `"paused": true` now also has
+  `"paused_reason"`: the text of the coin that cannot give the agreed chain reads, the text that too many of the
+  wallet's transactions are waiting for a block, or both. An order that has no room itself is shown as paused even
+  while another order keeps its pair visible; the `setprice` answer says the same for a new order. When an order is
+  not paused, both members are left out, as before. Detail: CRD ch.51, second status note of 2026-12-15 before §51.7;
+  PR #640.
+
+#### Electrum and lightwalletd servers
+
+- **A failing server is set aside for at most one hour, by one rule for both kinds.** Electrum servers and the
+  `lightwalletd` endpoints of a shielded coin were set aside for 20 seconds, doubling up to 12 hours. The time now
+  doubles up to one hour, so a server is used again sooner after a long outage, and only while at least three servers
+  of the coin are free; with one or two servers it is always 20 seconds. Failures at the same moment count once. A
+  server that asks the node to slow down is left alone for at least 5 minutes. A setting can change both lengths, see
+  the next entry. Detail: PR #643; CRD ch.64; ch.38 and ch.39, status notes of 2026-12-15.
+- **Two new settings for these times, checked at start-up.** The optional `MM2.json` keys `node_hold_start_s` (the
+  first time, default 20) and `node_hold_cap_s` (the longest time, default 3600) are whole numbers of seconds above
+  0, the first not above the second. Any other value stops the node at start with an error that names the key.
+  Detail: PR #643; CRD ch.64 R64.5; [Network Configuration](docs/NETWORK_CONFIG.md#when-a-coins-server-fails).
+- **An Electrum server that rejects the protocol version is tried again.** Such a server used to be dropped until
+  the coin was enabled again, also when it was only being restarted or updated. It is now set aside like any other
+  failing server and asked again after its hold. Until it accepts the version, no request uses it, and
+  `electrum_servers` no longer shows it as `removed`. Detail: PR #643; CRD ch.38, status note of 2026-12-15 before
+  R38.6.4g, item (d).
+- **Enabling a UTXO coin gives its Electrum servers up to three tries.** When no server of the list can be
+  connected, the node asks them again after 2 seconds, and once more after that, before the activation fails. The
+  error still names every server with its last failure. With no server reachable the failure can take up to about
+  34 seconds. Detail: PR #643; CRD ch.38, the same note, item (f).
+- **`electrum_servers` says why a server is set aside.** Each server has the new field `hold_reason`, for example
+  `timeout`, `slow_down` or `wrong_kind`, and `null` for a server that is not set aside. Detail: PR #643; CRD ch.38,
+  the same note, item (g).
+- **A `lightwalletd` connection that breaks during a call counts as a failure of the endpoint.** Most such breaks
+  were taken for an answer, so the endpoint stayed first in the order. Any answer of an endpoint now ends its time
+  aside, also one that reports an error about the request; a request to slow down is the exception. Detail:
+  PR #643; CRD ch.39, status note of 2026-12-15 after R39.11.31, items (b) and (c).
+- **Enabling a shielded coin asks its `lightwalletd` endpoints again when none answers.** The node tries up to three
+  times, 2 seconds apart, before the activation fails with the same error as before. Detail: PR #643; CRD ch.39,
+  the same note, item (e).
+- **A `lightwalletd` endpoint that was down is used as soon as the others fail.** The node checks the endpoints of a
+  shielded coin every 5 minutes and uses only those that passed. An endpoint that did not answer that check stayed
+  unused until the next one, also when every endpoint in use had failed meanwhile. The check is now repeated at the
+  next attempt in that case. Detail: PR #643; CRD ch.39, the same note, item (g).
 
 #### EVM coins and ERC20 tokens
 
@@ -672,124 +858,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
   Detail: PR #633; CRD ch.35, status note of 2026-12-14 after T35.41.
 
-#### UTXO coins and Electrum
-
-- **Each UTXO block header layout has its own reader.** The readers of all header layouts sat in one file and were
-  chosen in several places; each now has its own file behind one interface and one table, and one driver reads single
-  headers and lists for all of them with each header's block height. Every coin reads its headers as before: the old
-  and the new readers gave the same result for the public headers of 122 coins. A header now keeps and stores the
-  bytes the server sent instead of a re-encoding of them; the two differ only for byte forms that no node produces,
-  and headers served in such a form no longer pass the checks. Detail: PR #669; CRD ch.37 §37.5.13.
-- **A UTXO coin's chain time is read when it is activated.** Every connected Electrum server of a UTXO, BCH or QTUM
-  coin is asked once for its tip and the median-time window, at the same time and within the activation's call
-  budget. One server that gives the time is enough. A time that only the size of the headers gives (the time-only
-  read) counts in this release. When no server answers, the coin is activated as before and one `info` line says
-  that the chain time was not checked; it is read again before a swap starts. Tokens (QRC20, SLP) and coins read
-  through their own daemon are not checked. Detail: PR #684; CRD ch.37 §37.5.15.
-- **Both header keys of a coin entry accept the same layout names.** `protocol.chain_variant` and
-  `protocol.header_layout` now accept every name of the header layout table, and a name selects the same layout
-  under either key: `detect`, `BTC`, `PPC`, `equihash`, `RICK`, `MORTY`, `auxpow`, `firo`, `flux`, `RVN`, `kawpow`,
-  `QTUM`, `LBC`, `PIVX`, `KRGN`, `riecoin`, `kawpow_auxpow_mixed`, `bitcoin_atom` and `primecoin`. `header_layout`
-  wins when both are present; an unknown value in either key still refuses the coin, and the error lists the
-  accepted names. New layouts: `kawpow` reads the 120-byte KawPoW header whatever its version (Sharecoin),
-  `bitcoin_atom` reads the 80-byte header and, from block 505888, its four-byte flags word, and `primecoin` reads the
-  header with its prime-chain multiplier. `BTC` and `PPC` now read only 80-byte headers, `RICK` and `MORTY` read the
-  Equihash form for every header, and `RVN` reads only the KawPoW form of version `0x30000000` and 80-byte headers
-  (see "Breaking changes"); `RIC` and `MEWC` under `BTC` are read by the fallback, as `RIC` was before. An entry without either key reads as before. A
-  `chain_variant` value other than the nine known before is refused by released GLEEC KDF versions and by earlier
-  Reloaded releases, and a `header_layout` value other than `riecoin` and `kawpow_auxpow_mixed` by earlier Reloaded
-  releases (GLEEC KDF ignores that key). Header verification (`enable_spv_proof`, `spv_conf`) is refused for the Kerrigan layout
-  whichever key selects it. Detail: PR #681; CRD ch.37 §37.5.14.
-- **A coin entry without a header key is told which key to add.** When the median-time read of such a coin finds
-  the newest headers of its chain in a form other than the plain 80-byte header, one `info` line per activation
-  names the coin and the `header_layout` value to add (`auxpow`, `equihash`, `firo`, `flux` or `RVN`), or names the
-  forms when no one value reads them. It changes no read. Detail: PR #681; CRD ch.37 R37.5.14d.
-- **UTXO coins spend confirmed outputs first.** The inputs of a send were chosen by value only, smallest first, so a
-  send could spend unconfirmed change while confirmed outputs would have covered it. Each send then added one more
-  link to a chain of unconfirmed transactions, and nodes derived from Bitcoin Core refuse a transaction once that
-  chain gets too long (`too-long-mempool-chain`). Now confirmed outputs come first, then outputs whose state the
-  server does not tell, then unconfirmed ones, each group smallest first; unconfirmed outputs are spent only when the
-  confirmed ones do not cover the amount and the fee. This applies to swap payments, the taker fee, withdraws, fee
-  estimates, QRC20 and QTUM delegation sends, Lightning channel opens and UTXO merges; a withdraw with `max` still
-  spends everything. The answers of `fetch_utxos` and the `consolidated_utxos` list of `consolidate_utxos` stay in
-  value order. Detail: PR #635; CRD ch.38, status note of 2026-12-15 after R38.5B.4.
-- **A UTXO swap starts only when the wallet's chain of unconfirmed transactions has room for it.** Nodes derived
-  from Bitcoin Core refuse a transaction with more than 25 unconfirmed transactions in its chain. A swap could start,
-  the taker could pay its fee, and then a payment was refused and the swap ended, with the fee lost. Now a coin
-  counts the unconfirmed transactions behind the outputs a send would spend, the places running swaps have reserved,
-  and the sends of the new swap (a taker 2, a maker 1, one more on QTUM for a QRC20 swap), and keeps two places free.
-  Without room, `buy` and `sell` are refused with the text above, a maker declines a request without an answer, and
-  a taker swap ends before its fee. A withdraw is checked the same way and reserves nothing. The chain is measured
-  through the daemon's ancestor counts, or through Electrum's mempool list of the address; when it cannot be
-  measured, only the node's own sends since its start count. Among unconfirmed outputs, those with the shortest chain are spent
-  first. The limit is 25; `unconfirmed_chain_limit` in a coin's entry sets another one, and `0` turns the check off;
-  a QRC20 or SLP token uses the value of its platform's entry. After a restart, the places of unfinished swaps count
-  from the start, before the swaps resume.
-  ZHTLC and coins that are not UTXO coins are not checked. Detail: CRD ch.51, status note of 2026-12-15 before
-  §51.7; PR #636; [Network configuration](docs/NETWORK_CONFIG.md#unconfirmed-chain-limit).
-- **A swap payment that a node refuses because of a long unconfirmed chain is sent again after the next block.** The
-  check above prevents most of these refusals, but not all: another wallet with the same seed can make the chain
-  longer at any time. Until now the refusal (`too-long-mempool-chain`) ended the swap. Now the swap keeps the signed
-  payment and sends the same transaction again after each new block, until the time for the payment is over. It signs
-  a new payment only when a block shows that the old one can no longer be mined, so that a swap does not pay twice. This
-  applies to both payments of legacy swaps on UTXO coins, BCH, QTUM, QRC20 and SLP tokens, not to shielded coins.
-
-  **Every payment of these coins is now saved in the swap's own record before it is sent**, also without a refusal. If
-  the record cannot be written, for example on a full disk, nothing is sent and the swap ends without a payment. The
-  saved copy is in no RPC answer.
-
-  **Limits:** a maker has at most 10 minutes after the taker fee, so a slow chain may have no block in time. When
-  several payments wait for the same output, some need more than one block. Detail: PR #648; CRD ch.51, status note of
-  2026-12-17 after R29.
-- **A maker's orders are paused when the wallet's chain of unconfirmed transactions has no room for any of them.**
-  Before, the maker declined such requests while its orders stayed in the order book, so takers kept matching orders
-  that nobody answered. Now all own orders of a pair are paused when none of them has room for its minimum volume.
-  They are announced again by the next order refresh once one of them has room, for example after a new block. While
-  at least one has room, all stay visible, and a request that is too large is declined as before. Paused orders stay
-  saved, and nothing is cancelled. Detail: CRD ch.51, second status note of 2026-12-15 before §51.7; PR #640.
-- **`my_orders` and `order_status` say why an order is paused.** An own maker order with `"paused": true` now also has
-  `"paused_reason"`: the text of the coin that cannot give the agreed chain reads, the text that too many of the
-  wallet's transactions are waiting for a block, or both. An order that has no room itself is shown as paused even
-  while another order keeps its pair visible; the `setprice` answer says the same for a new order. When an order is
-  not paused, both members are left out, as before. Detail: CRD ch.51, second status note of 2026-12-15 before §51.7;
-  PR #640.
-- **An Electrum server that rejects the protocol version is tried again.** Such a server used to be dropped until
-  the coin was enabled again, also when it was only being restarted or updated. It is now set aside like any other
-  failing server and asked again after its hold. Until it accepts the version, no request uses it, and
-  `electrum_servers` no longer shows it as `removed`. Detail: PR #643; CRD ch.38, status note of 2026-12-15 before
-  R38.6.4g, item (d).
-- **Enabling a UTXO coin gives its Electrum servers up to three tries.** When no server of the list can be
-  connected, the node asks them again after 2 seconds, and once more after that, before the activation fails. The
-  error still names every server with its last failure. With no server reachable the failure can take up to about
-  34 seconds. Detail: PR #643; CRD ch.38, the same note, item (f).
-- **`electrum_servers` says why a server is set aside.** Each server has the new field `hold_reason`, for example
-  `timeout`, `slow_down` or `wrong_kind`, and `null` for a server that is not set aside. Detail: PR #643; CRD ch.38,
-  the same note, item (g).
-
-#### Electrum and lightwalletd servers
-
-- **A failing server is set aside for at most one hour, by one rule for both kinds.** Electrum servers and the
-  `lightwalletd` endpoints of a shielded coin were set aside for 20 seconds, doubling up to 12 hours. The time now
-  doubles up to one hour, so a server is used again sooner after a long outage, and only while at least three servers
-  of the coin are free; with one or two servers it is always 20 seconds. Failures at the same moment count once. A
-  server that asks the node to slow down is left alone for at least 5 minutes. A setting can change both lengths, see
-  the next entry. Detail: PR #643; CRD ch.64; ch.38 and ch.39, status notes of 2026-12-15.
-- **Two new settings for these times, checked at start-up.** The optional `MM2.json` keys `node_hold_start_s` (the
-  first time, default 20) and `node_hold_cap_s` (the longest time, default 3600) are whole numbers of seconds above
-  0, the first not above the second. Any other value stops the node at start with an error that names the key.
-  Detail: PR #643; CRD ch.64 R64.5; [Network Configuration](docs/NETWORK_CONFIG.md#when-a-coins-server-fails).
-- **A `lightwalletd` connection that breaks during a call counts as a failure of the endpoint.** Most such breaks
-  were taken for an answer, so the endpoint stayed first in the order. Any answer of an endpoint now ends its time
-  aside, also one that reports an error about the request; a request to slow down is the exception. Detail:
-  PR #643; CRD ch.39, status note of 2026-12-15 after R39.11.31, items (b) and (c).
-- **Enabling a shielded coin asks its `lightwalletd` endpoints again when none answers.** The node tries up to three
-  times, 2 seconds apart, before the activation fails with the same error as before. Detail: PR #643; CRD ch.39,
-  the same note, item (e).
-- **A `lightwalletd` endpoint that was down is used as soon as the others fail.** The node checks the endpoints of a
-  shielded coin every 5 minutes and uses only those that passed. An endpoint that did not answer that check stayed
-  unused until the next one, also when every endpoint in use had failed meanwhile. The check is now repeated at the
-  next attempt in that case. Detail: PR #643; CRD ch.39, the same note, item (g).
-
 #### EVM nodes
 
 - **An EVM node that was down when the coin was enabled is used again when it is back.** Such a node used to be left
@@ -838,27 +906,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   This applies to ETH, ERC20 tokens and the other EVM coins, and to the V1 and V2 swap reads. Nothing needs to be
   done. Detail: PR #671; CRD ch.17, status note of 2026-12-19 after R17.8.2.
 
-- **The node checks what each EVM node can do for a swap, and `node_status` shows it.** After an EVM platform is enabled,
-  each of its nodes is asked in the background, and again once an hour, for the newest block and an older one, the swap
-  contract's state, the contract's logs at the tip and at the swap depth, and the fee methods. The swap depth is
-  twice the longest default swap lock time (2 × 31,200 s) in the chain's blocks, plus 12 blocks. Enabling does not
-  wait for it, a node on hold is checked once its hold ends, and the node's ordinary answers keep what was learned
-  current. One warning names a node the first time it cannot read back to the swap depth. The
-  new mmrpc 2.0 request `node_status` (param `coin`) answers, per configured node of an EVM coin or token, its name and
-  position, hold, log state and window, lookback, contract and fee calls, last check and whether it can read the swap
-  history, plus the swap depth and the number of able hosts. It is read-only, sends nothing to a node, and holds no URL
-  path, query, key or node error text; another coin family answers `FamilyNotSupported`. Detail: PR #677; CRD ch.35,
-  status note of 2026-12-19 after T35.56; ch.51, status note of 2026-12-19 on hosts that can read the swap history;
-  ch.64, status note of 2026-12-19 after D64.3.
-
+- **The node checks what each EVM node can do for a swap, and `node_status` shows it.** After an EVM platform is
+  enabled, each of its nodes is asked in the background, and again once an hour, for the newest block and an older
+  one, the swap contract's state, the contract's logs at the tip and at the swap depth, and the fee methods. The swap
+  depth is twice the longest default swap lock time (2 × 31,200 s) in the chain's blocks, plus 12 blocks. Enabling
+  does not wait for it, a node on hold is checked once its hold ends, and the node's ordinary answers keep what was
+  learned current. One warning names a node the first time it cannot read back to the swap depth. The new mmrpc 2.0
+  request `node_status` (param `coin`) answers, per configured node of an EVM coin or token, its name and position,
+  hold, log state and window, lookback, contract and fee calls, last check and whether it can read the swap history,
+  plus the swap depth and the number of able hosts. It is read-only, sends nothing to a node, and holds no URL path,
+  query, key or node error text; another coin family answers `FamilyNotSupported`. Detail: PR #677; CRD ch.35, status
+  note of 2026-12-19 after T35.56; ch.51, status note of 2026-12-19 on hosts that can read the swap history; ch.64,
+  status note of 2026-12-19 after D64.3.
 - **An EVM node that refuses `eth_getLogs` is read through a filter, when it serves one.** Some public nodes, among
   them BNB Chain's own, refuse every `eth_getLogs` request but return the same logs through `eth_newFilter` and
   `eth_getFilterLogs`. Such a node now serves the swap reads of V1 and V2, and counts as a host that can read the swap
   history once that route has worked. Every log that comes back is checked against the request. A node that loses its
   filters, hands out a filter id that is too short, or returns logs that do not match the request is not read this way
   for an hour. At most one such read runs per node, and a node that serves `eth_getLogs` gets no filter request.
-  `node_status` gains `logs_via` and `filter_logs` per node. Nothing needs to be done. Detail: PR #687; CRD ch.17, status
-  note of 2026-12-21 after R17.8.2; ch.35, status note of 2026-12-21 after T35.61; ch.64, status note of 2026-12-21.
+  `node_status` gains `logs_via` and `filter_logs` per node. Nothing needs to be done. Detail: PR #687; CRD ch.17,
+  status note of 2026-12-21 after R17.8.2; ch.35, status note of 2026-12-21 after T35.61; ch.64, status note of
+  2026-12-21.
 
 #### HD wallets
 
@@ -884,16 +952,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 #### Swaps
 
-- **A version-two swap that a GLEEC or Komodo node started and saved now loads and finishes.** When their database
-  folder is moved to KDF Reloaded with version-two swaps still running, the node now reads each swap's stored row
-  and resumes it: amounts stored as exact fractions such as `1/777`, the secret-hash algorithm codes `1` and `2`, the
-  event form of their records, every reason they store, and the 32-byte keys and secrets. Before, such a swap was not
-  loaded, so its funds got no automatic refund. Before resuming, the node checks that the stored secret hash belongs
-  to the stored secret, and refuses the swap otherwise; a code `1` whose hash matches SHA-256 instead reads as
-  SHA-256, the meaning that code had in rows earlier KDF Reloaded builds wrote. That second meaning is deprecated and
-  will be removed in a coming version. The resumed swap keeps writing its events in the same form, and the
-  swap-status answers read the stored amounts in both forms. The browser build does not store version-two swaps, so
-  this applies to the native build. Detail: PR #697; CRD ch.52 §52.10A and the status note of 2026-12-22 after it.
 - **A legacy swap that a GLEEC or Komodo node saved now loads and keeps its whole record.** When their database
   folder is moved to KDF Reloaded with legacy swaps still running, three parts of the saved record now load and stay
   as they were written: a refund event with `"data": null` (a coin that refunds its payment by itself, such as a
@@ -901,6 +959,81 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `WatcherMessageSent` (the two transactions the taker gave to watchers), which before was dropped when the record
   was saved again; and the two fiat price members `maker_coin_usd_price` and `taker_coin_usd_price`, which were
   dropped too. `my_swap_status` and `my_recent_swaps` show them as stored. Detail: PR #704; CRD ch.51 §51.10A item 3.
+- **`import_swaps` no longer replaces the record of a running swap.** The call stored every record it was given,
+  also one for a swap that was running on the node, and so replaced the record that swap works with. Such a record
+  is now listed in `skipped` with the text "the swap is running on this node; its record is not replaced", and the
+  other records of the call are imported as before. A swap that still waits for its coins after a start does not
+  count as running yet, so do not import a record for it. Detail: PR #639; CRD ch.51 §51.6I (status note of
+  2026-12-16).
+- **A taker's fee is signed once per swap.** The taker's fee step built, signed and broadcast the fee in one
+  call and saved its event afterwards, and a fee step that ran again signed a new fee. Now the signed fee is
+  saved in the swap's own record before it is broadcast, and a fee step that runs again broadcasts the saved
+  transaction and signs nothing. This holds for standard UTXO coins, BCH, QTUM and shielded coins in Light mode
+  (ARRR); the other coin families send their fee as before. The swap's events and the RPC answers are unchanged,
+  and the new field of the record is in no RPC answer. A saved fee that the network no longer takes ends the
+  swap at the fee step. Detail: PR #622; CRD ch.51 R27a.
+- **The taker fee of more coins is saved before it is broadcast.** A taker swap that was cut off after its fee was
+  sent could sign and pay a second fee after a restart. For ETH and ERC20 tokens, QRC20 and SLP tokens and Siacoin
+  the fee is now saved in the swap's own record before it is broadcast, and a fee step that runs again sends the
+  saved transaction and signs nothing, as for the coins of PR #622. TRON coins are not covered. Nothing needs to be
+  done. Detail: PR #637; CRD ch.51 (status note of 2026-12-16 after R27a).
+- **A swap transaction of an EVM coin is sent again only when its nonce is still free.** After a failed send, a swap
+  and `recover_funds_of_swap` send the same signed transaction again. Meanwhile another transaction of the address
+  could have taken its nonce, and only one of the two can be mined. The node now looks at the nonce first, while no
+  other send of the address runs. A fee or a payment is sent again only when the nonce is free. A claim or a refund
+  is also sent when the nodes do not agree, but not to a node that reports a later nonce. When another transaction
+  has the nonce of the maker's claim or of either side's refund, the step checks the swap again and signs and sends
+  once more, so the swap no longer needs `recover_funds_of_swap` for that. A fee and a payment are never signed a
+  second time. This applies to ETH and ERC20 tokens. Nothing needs to be done. Detail: PR #637; CRD ch.35 (status
+  note of 2026-12-16 after R35.1.12), ch.51 (the note of the same day at the end of §51.6M).
+- **The error of a refused SLP transaction no longer prints the transaction.** When the check of the bchd server
+  refused an SLP transaction, the error held the whole signed transaction as a list of numbers, also in logs and RPC
+  answers. It now names only the server and the reason. A script that matches the old text needs the new one: "The
+  transaction is not valid with reason ...". Detail: PR #637.
+- **A swap step that fails while the node is stopping no longer ends the swap.** A step that was running when
+  the node was asked to stop could fail because of the stop, and the swap saved that failure as if it were real:
+  a payment step ended the swap, a claim turned to the refund path, a refund was left for
+  `recover_funds_of_swap`. Now, while the node is stopping, the failure of a step is not saved, the swap starts
+  no further step, and at the next start it continues at that step. A payment step then first looks whether its
+  payment is already on chain. Some failures are still saved. They are: a failed send that kept its signed
+  transaction; a swap that could not start; a failed taker fee, when a second fee could be signed after the
+  restart; and in a version-two swap a failed maker payment or taker funding, after which a payment may be out.
+  The last two are not saved when the error says that nothing was signed because the node is stopping.
+  An EVM send that waits for another send of the same address when the node is stopping now ends with such an
+  error and signs nothing; before, it went on and signed. Nothing needs to be done. Detail: PR #637; CRD ch.51
+  (status note of 2026-12-15 after R58B), ch.52 (after R9), ch.35 (after T35.41).
+- **A taker's refund that could not be sent is recorded in one more case.** After a failed refund the taker looks at
+  the chain once more. When no server gave a usable answer until the time limit of that look, the swap ended without
+  a record of the signed refund, and `recover_funds_of_swap` signed a new one. The refund is now in the swap's
+  recovery record in this case too. Nothing needs to be done. Detail: PR #650; CRD ch.51 (status note of 2026-12-17
+  before §51.6K).
+- **A running version-two swap now keeps the fee to send its own payment, also when the fee is paid in the
+  trading coin.** From its start until its own payment is sent, a version-two swap holds back its volume and the
+  fee to send its payment, so that other swaps and orders cannot spend them. When the fee was paid in the trading
+  coin itself, as for UTXO coins and a native EVM coin, only the volume was held back: the fee entry was taken for
+  a second copy of the volume entry and dropped. Two such swaps, or a swap and a new order, could then together
+  need more of the coin than the wallet had, and the later payment could fail for lack of funds. The fee is now
+  held back as its own entry in the same coin and released with the volume when the payment is sent. A fee paid in
+  another coin, such as the gas of an ERC20 token, was held back already and is not changed. Legacy swaps are not
+  affected. Detail: PR #701; CRD ch.52, status note of 2026-12-22 after R58, test row T32.
+- **A running version-two taker swap now also holds back its dex fee, and checks for it at its start.** The taker
+  held back its volume and the premium, but not the dex fee it pays from the same coin, and the balance check at
+  the start of the swap left the dex fee out too. A swap could then start without the funds for its dex fee, and
+  two swaps or a swap and a new order could together need more of the coin than the wallet had. The dex fee is
+  now part of the amount held back and of the amount the balance check requires. A pair without a dex fee is not
+  changed. Detail: PR #701; CRD ch.52, status note of 2026-12-22 after R58, items 5 and 6,
+  test row T33.
+- **A version-two swap between two UTXO coins now builds its scripts with the swap's secret hash as it is.** The
+  taker funding, taker payment and maker payment scripts hashed the 20-byte secret hash of such a pair once more,
+  so the script given in a refund or a spend did not match a payment output built with the hash as it is, and the
+  coin's node refused the transaction. A 20-byte secret hash is now used as it is and a 32-byte one is hashed once,
+  as in legacy swaps; reading the secret back from a spend accepts both widths. A secret hash of any other width is
+  now refused with an error, and no script is built for it. The data output of the maker payment now carries both
+  secret hashes, the maker's followed by the taker's, instead of the maker's alone. No release of this project
+  starts a fresh version-two swap (a fresh swap is always a legacy swap, and a version-two swap is only resumed
+  from storage), so no release of this project built a payment with the older script, and only the new one is built.
+  Detail: PR #710; CRD ch.15, the status notes after R6 and R30 (added by PR #711) and the implementation note
+  after them.
 
 #### Orders
 
@@ -911,6 +1044,60 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   order alone while it has a match that is not connected yet. Once the match connects or times out, the order is
   judged as before: announced again with the same uuid, or canceled when its swap has taken all of it. No message
   format changes, and there is no switch for it. Detail: PR #702; CRD ch.60 R60.4.6, ch.51 §51.6G.
+- **A taker order whose coin was not active once can be matched again.** A taker order waits 3 seconds after the
+  first reservation from a maker, then chooses the cheapest one. If one of its coins was not active at that moment,
+  the reservations stayed behind, and every later reservation for the order was ignored, also after the coin was
+  enabled, so the order could never be matched as a taker order. The reservations are
+  now dropped whenever the choice ends, and the next reservation starts a new one. Detail: PR #652; CRD ch.59,
+  status note of 2026-12-17 after R59.3.2.
+- **An order that is canceled while the node creates it from a taker order stays canceled.** A taker order that
+  finds no match in time becomes a maker order. An order canceled at that moment could be announced to other nodes
+  after its cancellation, so they went on showing an order that no longer existed. Its saved record could also be
+  written again, and an order placed with `save_in_history: false` then came back at the next start. Now the
+  cancellation waits until the order is saved and announced, and then removes it everywhere. Detail: PR #642; CRD ch.12,
+  status note of 2026-12-16 after R7b.
+- **An order is no longer canceled by mistake when its pause ends.** While the node announced a paused order again,
+  the periodic check for orders missing from the order book could take it for a missing one. It then announced the order
+  a second time, or canceled it when the balance could not be read at that moment. Detail: PR #642; CRD ch.12,
+  status note of 2026-12-16 after R7b.
+- **An order that was just replaced or canceled no longer starts a swap.** `setprice` with `cancel_previous`, and the
+  removal of an order for lack of balance, also remove an order that a taker is being matched with. The taker's next
+  message could arrive at that moment and still start the swap, at the old price. A taker's first request could in the
+  same way still be answered for an order that was gone; the places it reserved for the swap's transactions, among
+  those that wait for a confirmation, then stayed reserved until a restart. Both messages are now checked against the
+  orders that exist, and a request goes on to the next order that can match. A change of the balance no longer
+  announces a new volume for an order that was removed. Detail: PR #645; CRD ch.12, second status note of 2026-12-16
+  after R7b.
+- **`cancel_order`, `cancel_all_orders` and `disable_coin` find an order that is just becoming a maker order.** Called
+  at the moment the node turned a taker order into a maker order, `cancel_all_orders` and `disable_coin` answered
+  success and `cancel_order` answered that the order does not exist, while the order stayed live. Detail: PR #645;
+  CRD ch.12, second status note of 2026-12-16 after R7b.
+- **A pause that starts during the balance check is respected.** The periodic check for orders missing from the order
+  book looked for a pause only before it read the balance. An order whose pause started during the read could be
+  announced or canceled. Detail: PR #645; CRD ch.12, second status note of 2026-12-16 after R7b.
+- **An order whose own timeout ends while it is being canceled stays canceled.** For an order placed with
+  `timeout_in_minutes`, the cancellation answered success when the timeout ended at that moment, but it was not
+  announced and the saved order was not deleted, so the order came back at the next start with its full timeout.
+  Detail: PR #645; CRD ch.12, second status note of 2026-12-16 after R7b.
+- **A taker order that becomes a maker order is no longer lost when the node stops at that moment or the disk
+  refuses.** A taker order that finds no match in time becomes a maker order. Its saved taker order was deleted before
+  the maker order was written, so a stop in between lost it. A maker order that could not be written, on a full disk for
+  example, worked until the next start and was then gone. Now the maker order is written first. If a stop leaves both
+  on the disk, the next start restores the maker order and deletes the saved taker order.
+
+  **What changes while the disk refuses:** the order stays a taker order. It is not announced, `my_orders` lists it and
+  it can be canceled, but it cannot be matched. The node tries again every 60 seconds, with one warning per attempt,
+  until the order has become a maker order. Until now such an order was announced, and lost at the next start.
+  Detail: PR #646; CRD ch.12, status note of 2026-12-16 after R7c.
+
+- **A finished taker order no longer comes back when the disk refuses to delete it.** When a taker order was canceled,
+  filled or timed out, its saved order was deleted in one attempt, and a failure was only logged. The next start then
+  restored the finished order. Now the node makes three attempts, and after that tries again every 60 seconds until the
+  saved order is gone. If the node stops before that, the order can still come back. Detail: PR #646; CRD ch.12, status
+  note of 2026-12-16 after R7c.
+- **`my_orders` and `order_status` no longer miss an order that is just becoming a maker order.** Called at that moment,
+  `my_orders` left the order out and `order_status` answered that it does not exist. Detail: PR #646; CRD ch.12,
+  status note of 2026-12-16 after R7c.
 
 #### UTXO coins and Electrum
 
@@ -992,6 +1179,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
   Nothing needs to be done. Detail: PR #634; CRD ch.38 R38.6.4o item 6 (status note of 2026-12-14) and the status
   note of 2026-12-14 before R38.6.4g.
+
 - **The error of a failed broadcast no longer prints the signed transaction.** When a server or a full node refused a
   transaction of a UTXO coin, BCH, QTUM, or an SLP or QRC20 token, or did not answer, the error could hold the whole
   transaction as hex, in logs, swap events and RPC answers. It now shows `<signed transaction>` in its place; the
@@ -1009,6 +1197,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   transactions, or after a switch to another server, a withdraw still waiting in the mempool can have its inputs
   offered again after its entry expires; a second send of them then fails or one of the two sends confirms. Detail:
   PR #674; CRD ch.38 R38.5B.10.
+- **A withdraw on RDD and POT builds a transaction the network accepts, and their history shows the chain's
+  transaction IDs.** These coins (marked `isPoSV` in the coins file) put a time field after the lock time of every
+  transaction of version 2 or later. KDF Reloaded did not read or write that field, so a withdraw built a transaction
+  the network rejected, and transactions in the history were shown with IDs that differ from the chain's. Balances
+  were correct. Both coins remain wallet-only. Detail: PR #611; CRD ch.38 R38.6.1.
 
 #### EVM coins and ERC20 tokens
 
@@ -1051,234 +1244,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `node_status` shows it in the new field `log_probe_failed` (`null`, or the reason `slow_down` or `http_status`
   and the time), and one WARN line names the node by host. The hold such an answer gives is unchanged. Detail: PR
   #708; CRD ch.35, status note of 2026-12-23 after T35.62, test row T35.67; ch.64, status note of 2026-12-23.
-
-#### Swaps
-
-- **A running version-two swap now keeps the fee to send its own payment, also when the fee is paid in the
-  trading coin.** From its start until its own payment is sent, a version-two swap holds back its volume and the
-  fee to send its payment, so that other swaps and orders cannot spend them. When the fee was paid in the trading
-  coin itself, as for UTXO coins and a native EVM coin, only the volume was held back: the fee entry was taken for
-  a second copy of the volume entry and dropped. Two such swaps, or a swap and a new order, could then together
-  need more of the coin than the wallet had, and the later payment could fail for lack of funds. The fee is now
-  held back as its own entry in the same coin and released with the volume when the payment is sent. A fee paid in
-  another coin, such as the gas of an ERC20 token, was held back already and is not changed. Legacy swaps are not
-  affected. Detail: PR #701; CRD ch.52, status note of 2026-12-22 after R58, test row T32.
-- **A running version-two taker swap now also holds back its dex fee, and checks for it at its start.** The taker
-  held back its volume and the premium, but not the dex fee it pays from the same coin, and the balance check at
-  the start of the swap left the dex fee out too. A swap could then start without the funds for its dex fee, and
-  two swaps or a swap and a new order could together need more of the coin than the wallet had. The dex fee is
-  now part of the amount held back and of the amount the balance check requires. A pair without a dex fee is not
-  changed. Detail: PR #701; CRD ch.52, status note of 2026-12-22 after R58, items 5 and 6,
-  test row T33.
-- **A version-two swap between two UTXO coins now builds its scripts with the swap's secret hash as it is.** The
-  taker funding, taker payment and maker payment scripts hashed the 20-byte secret hash of such a pair once more,
-  so the script given in a refund or a spend did not match a payment output built with the hash as it is, and the
-  coin's node refused the transaction. A 20-byte secret hash is now used as it is and a 32-byte one is hashed once,
-  as in legacy swaps; reading the secret back from a spend accepts both widths. A secret hash of any other width is
-  now refused with an error, and no script is built for it. The data output of the maker payment now carries both
-  secret hashes, the maker's followed by the taker's, instead of the maker's alone. No release of this project
-  starts a fresh version-two swap (a fresh swap is always a legacy swap, and a version-two swap is only resumed
-  from storage), so no release of this project built a payment with the older script, and only the new one is built.
-  Detail: PR #710; CRD ch.15, the status notes after R6 and R30 (added by PR #711) and the implementation note
-  after them.
-
-### Fixed
-
-#### RPC interface
-
-- **Passwords and texts with `<`, `>` or `&` no longer make every RPC call fail.** Until now the node refused a
-  whole request whose body contained one of these characters anywhere, before reading it, with HTTP 500 and the
-  text "Invalid input". An RPC password with `&` was accepted at start-up, and then every call that sent it was
-  refused. The same happened to a wallet password, a memo, a message to sign, a label or a node URL with a query
-  string. The refusal also lacked the CORS origin header, so a browser-hosted client saw only a failed request.
-  The node now reads every request body as JSON, as GLEEC KDF does. A body that is not valid JSON gets HTTP 500
-  with an `error` member and the CORS origin header, as other malformed bodies already did. Answers were already
-  sent unchanged.
-  Detail: PR #604; CRD ch.43 §43.1G (D43.1G.1).
-
-#### Coin activation
-
-- **A cancelled activation no longer leaves its coin active.** The `cancel` of a task activation
-  (`task::enable_utxo::cancel`, `task::enable_eth::cancel`, `task::enable_erc20::cancel` and the others of the
-  standalone-coin, platform-with-tokens, token and layer-2 families) answered success also when the activation was
-  just registering its coin. A platform coin with its tokens (EVM, Tendermint) then stayed active. A standalone coin,
-  a token or a layer-2 coin was removed again shortly after the answer, so it was active for a moment. Now a cancel
-  either wins or is refused. Until right before the registration, the cancel stops the activation and nothing is
-  registered. From then on, `cancel` answers `TaskFinished` (HTTP 409), as for a finished task, and the activation
-  completes; `status` gives its result as usual. A cancelled re-activation of a passive platform leaves the
-  platform's token list as it was. A client that answers `TaskFinished` after a cancel by reading the status needs
-  nothing else. Detail: PR #657; CRD ch.55, status note of 2026-12-17 after R55.2.16.
-
-#### Hardware wallets and MetaMask
-
-- **A failed MetaMask connection no longer blocks the next one.** In a browser build, a
-  `task::connect_metamask::init` whose connection failed (no MetaMask, a refused request or signature) left the
-  session marked as connecting, so every later `init` failed with `MetamaskInitializingAlready` until a `cancel` or
-  a restart. A failed connection now leaves no session behind, and the next `init` starts cleanly.
-  Detail: PR #660; CRD ch.47, status note of 2026-12-18 after R47.4.3.
-- **A cancel of one Trezor or MetaMask initialization no longer resets another one.** The `cancel` of
-  `task::init_trezor` cleaned the hardware-wallet context up only after the cancelled task had stopped, and could
-  then reset an initialization that another task had started in the meantime. The `cancel` of
-  `task::connect_metamask` always reset the session, also one that another task was connecting or a ready one of an
-  earlier connection. Now a cancel resets only what its own task started,
-  and does so before it answers; a cancel of a task that had not started yet changes nothing. With `device_pubkey`,
-  a Trezor that does not match is also no longer the ready context for a moment before the task fails with
-  `FoundUnexpectedDevice`. Detail: PR #660; CRD ch.55, status note of 2026-12-18 after R55.11.8.
-
-### Changed
-
-#### Swaps
-
-- **A taker no longer fails a swap because its own payment's confirmations could not be read in time.** In a legacy
-  swap, the taker waits for its own payment to confirm before it looks for the maker's claim. If that wait failed,
-  for example because a server lagged or did not answer, the swap went into the taker's refund chain and the record
-  showed a failure, even when the maker had already claimed. Now the taker looks for the maker's claim from the
-  start, alongside the wait. A claim that is found ends the wait, and the taker claims the maker's payment at once. A
-  failed wait is only logged, and the search goes on until the payment's lock time, as it did before after a
-  successful wait. A swap stored with the old failure still finishes through the refund chain. Detail: PR #606; CRD
-  ch.51 R30.
-
-### Fixed
-
-#### WalletConnect
-
-- **A failing WalletConnect relay is no longer connected once per second.** After a lost relay connection the
-  node waited one second and connected again, and it waited longer only while the attempts themselves failed. A
-  relay that accepted the connection and closed it at once was connected again every second, without end, and
-  each round wrote two lines to the log. Now the wait grows with every failure in a row, whether the attempt
-  failed or the new connection was lost again: 1, 2, 4, 8, 16 and 32 seconds, then 60 seconds each time. A
-  connection counts as working once it has been open for 30 seconds; after that a lost connection is opened again
-  after one second, as before. From the third failure in a row on, the rounds are no longer logged one by one. One
-  warning says that the relay keeps failing; it is repeated at most every 5 minutes and then less often. One line
-  says when the connection is restored. A connection that was lost again while the node was still subscribing to
-  its pairings and sessions could go unnoticed, and the node then did not connect again by itself; such a loss is
-  now counted and the node connects again. Nothing needs to be done. Detail: PR #608; CRD ch.22 §22.5.2 (status
-  note of 2026-12-12).
-
-### Fixed
-
-#### Peer-to-peer network
-
-- **Each peer address is dialed once, and a failed dial says why.** A peer address that other nodes hand out both
-  with and without its trailing peer identifier is stored and dialed once instead of twice. The line that reports a
-  failed outgoing connection names each address and the cause in plain words, "connection refused", "no answer
-  within 20 s" or "timed out", instead of the transport library's text about protocol negotiation; how often such a
-  line is a warning is unchanged.
-  Detail: PR #595; CRD ch.28, status notes of 2026-12-12 after R8c, after R27 and under R27a item 1.
-- **An address that keeps refusing or not answering is held off.** After two refused or unanswered dials in a row,
-  an address that other nodes handed out is not dialed again for 10 minutes, then for twice as long after each
-  further failure, up to 6 hours; a connection through it clears the hold-off. The regular request for more peers goes
-  to a connected relay when one is connected, otherwise to a known peer that is not held off, and a failed request no
-  longer dials one peer after another. Configured seed nodes are never held off. Together with the item above, this
-  settles the known limitation of 0.4.0-beta.1 "The log warns repeatedly about peer addresses that cannot be
-  reached". Detail: PR #607; CRD ch.28 R27d and the status note of 2026-12-12 after R23.
-
-#### Orders
-
-- **A taker order whose coin was not active once can be matched again.** A taker order waits 3 seconds after the
-  first reservation from a maker, then chooses the cheapest one. If one of its coins was not active at that moment,
-  the reservations stayed behind, and every later reservation for the order was ignored, also after the coin was
-  enabled, so the order could never be matched as a taker order. The reservations are
-  now dropped whenever the choice ends, and the next reservation starts a new one. Detail: PR #652; CRD ch.59,
-  status note of 2026-12-17 after R59.3.2.
-- **An order that is cancelled while the node creates it from a taker order stays cancelled.** A taker order that
-  finds no match in time becomes a maker order. An order cancelled at that moment could be announced to other nodes
-  after its cancellation, so they went on showing an order that no longer existed. Its saved record could also be
-  written again, and an order placed with `save_in_history: false` then came back at the next start. Now the
-  cancellation waits until the order is saved and announced, and then removes it everywhere. Detail: PR #642; CRD ch.12,
-  status note of 2026-12-16 after R7b.
-- **An order is no longer cancelled by mistake when its pause ends.** While the node announced a paused order again,
-  the periodic check for orders missing from the order book could take it for a missing one. It then announced the order
-  a second time, or cancelled it when the balance could not be read at that moment. Detail: PR #642; CRD ch.12,
-  status note of 2026-12-16 after R7b.
-- **An order that was just replaced or cancelled no longer starts a swap.** `setprice` with `cancel_previous`, and the
-  removal of an order for lack of balance, also remove an order that a taker is being matched with. The taker's next
-  message could arrive at that moment and still start the swap, at the old price. A taker's first request could in the
-  same way still be answered for an order that was gone; the places it reserved for the swap's transactions, among
-  those that wait for a confirmation, then stayed reserved until a restart. Both messages are now checked against the
-  orders that exist, and a request goes on to the next order that can match. A change of the balance no longer
-  announces a new volume for an order that was removed. Detail: PR #645; CRD ch.12, second status note of 2026-12-16
-  after R7b.
-- **`cancel_order`, `cancel_all_orders` and `disable_coin` find an order that is just becoming a maker order.** Called
-  at the moment the node turned a taker order into a maker order, `cancel_all_orders` and `disable_coin` answered
-  success and `cancel_order` answered that the order does not exist, while the order stayed live. Detail: PR #645;
-  CRD ch.12, second status note of 2026-12-16 after R7b.
-- **A pause that starts during the balance check is respected.** The periodic check for orders missing from the order
-  book looked for a pause only before it read the balance. An order whose pause started during the read could be
-  announced or cancelled. Detail: PR #645; CRD ch.12, second status note of 2026-12-16 after R7b.
-- **An order whose own timeout ends while it is being cancelled stays cancelled.** For an order placed with
-  `timeout_in_minutes`, the cancellation answered success when the timeout ended at that moment, but it was not
-  announced and the saved order was not deleted, so the order came back at the next start with its full timeout.
-  Detail: PR #645; CRD ch.12, second status note of 2026-12-16 after R7b.
-- **A taker order that becomes a maker order is no longer lost when the node stops at that moment or the disk
-  refuses.** A taker order that finds no match in time becomes a maker order. Its saved taker order was deleted before
-  the maker order was written, so a stop in between lost it. A maker order that could not be written, on a full disk for
-  example, worked until the next start and was then gone. Now the maker order is written first. If a stop leaves both
-  on the disk, the next start restores the maker order and deletes the saved taker order.
-
-  **What changes while the disk refuses:** the order stays a taker order. It is not announced, `my_orders` lists it and
-  it can be cancelled, but it cannot be matched. The node tries again every 60 seconds, with one warning per attempt,
-  until the order has become a maker order. Until now such an order was announced, and lost at the next start.
-  Detail: PR #646; CRD ch.12, status note of 2026-12-16 after R7c.
-- **A finished taker order no longer comes back when the disk refuses to delete it.** When a taker order was cancelled,
-  filled or timed out, its saved order was deleted in one attempt, and a failure was only logged. The next start then
-  restored the finished order. Now the node makes three attempts, and after that tries again every 60 seconds until the
-  saved order is gone. If the node stops before that, the order can still come back. Detail: PR #646; CRD ch.12, status
-  note of 2026-12-16 after R7c.
-- **`my_orders` and `order_status` no longer miss an order that is just becoming a maker order.** Called at that moment,
-  `my_orders` left the order out and `order_status` answered that it does not exist. Detail: PR #646; CRD ch.12,
-  status note of 2026-12-16 after R7c.
-
-#### Swaps
-
-- **`import_swaps` no longer replaces the record of a running swap.** The call stored every record it was given,
-  also one for a swap that was running on the node, and so replaced the record that swap works with. Such a record
-  is now listed in `skipped` with the text "the swap is running on this node; its record is not replaced", and the
-  other records of the call are imported as before. A swap that still waits for its coins after a start does not
-  count as running yet, so do not import a record for it. Detail: PR #639; CRD ch.51 §51.6I (status note of
-  2026-12-16).
-- **A taker's fee is signed once per swap.** The taker's fee step built, signed and broadcast the fee in one
-  call and saved its event afterwards, and a fee step that ran again signed a new fee. Now the signed fee is
-  saved in the swap's own record before it is broadcast, and a fee step that runs again broadcasts the saved
-  transaction and signs nothing. This holds for standard UTXO coins, BCH, QTUM and shielded coins in Light mode
-  (ARRR); the other coin families send their fee as before. The swap's events and the RPC answers are unchanged,
-  and the new field of the record is in no RPC answer. A saved fee that the network no longer takes ends the
-  swap at the fee step. Detail: PR #622; CRD ch.51 R27a.
-- **The taker fee of more coins is saved before it is broadcast.** A taker swap that was cut off after its fee was
-  sent could sign and pay a second fee after a restart. For ETH and ERC20 tokens, QRC20 and SLP tokens and Siacoin
-  the fee is now saved in the swap's own record before it is broadcast, and a fee step that runs again sends the
-  saved transaction and signs nothing, as for the coins of PR #622. TRON coins are not covered. Nothing needs to be
-  done. Detail: PR #637; CRD ch.51 (status note of 2026-12-16 after R27a).
-- **A swap transaction of an EVM coin is sent again only when its nonce is still free.** After a failed send, a swap
-  and `recover_funds_of_swap` send the same signed transaction again. Meanwhile another transaction of the address
-  could have taken its nonce, and only one of the two can be mined. The node now looks at the nonce first, while no
-  other send of the address runs. A fee or a payment is sent again only when the nonce is free. A claim or a refund
-  is also sent when the nodes do not agree, but not to a node that reports a later nonce. When another transaction
-  has the nonce of the maker's claim or of either side's refund, the step checks the swap again and signs and sends
-  once more, so the swap no longer needs `recover_funds_of_swap` for that. A fee and a payment are never signed a
-  second time. This applies to ETH and ERC20 tokens. Nothing needs to be done. Detail: PR #637; CRD ch.35 (status
-  note of 2026-12-16 after R35.1.12), ch.51 (the note of the same day at the end of §51.6M).
-- **The error of a refused SLP transaction no longer prints the transaction.** When the check of the bchd server
-  refused an SLP transaction, the error held the whole signed transaction as a list of numbers, also in logs and RPC
-  answers. It now names only the server and the reason. A script that matches the old text needs the new one: "The
-  transaction is not valid with reason ...". Detail: PR #637.
-- **A swap step that fails while the node is stopping no longer ends the swap.** A step that was running when
-  the node was asked to stop could fail because of the stop, and the swap saved that failure as if it were real:
-  a payment step ended the swap, a claim turned to the refund path, a refund was left for
-  `recover_funds_of_swap`. Now, while the node is stopping, the failure of a step is not saved, the swap starts
-  no further step, and at the next start it continues at that step. A payment step then first looks whether its
-  payment is already on chain. Some failures are still saved. They are: a failed send that kept its signed
-  transaction; a swap that could not start; a failed taker fee, when a second fee could be signed after the
-  restart; and in a version-two swap a failed maker payment or taker funding, after which a payment may be out.
-  The last two are not saved when the error says that nothing was signed because the node is stopping.
-  An EVM send that waits for another send of the same address when the node is stopping now ends with such an
-  error and signs nothing; before, it went on and signed. Nothing needs to be done. Detail: PR #637; CRD ch.51
-  (status note of 2026-12-15 after R58B), ch.52 (after R9), ch.35 (after T35.41).
-- **A taker's refund that could not be sent is recorded in one more case.** After a failed refund the taker looks at
-  the chain once more. When no server gave a usable answer until the time limit of that look, the swap ended without
-  a record of the signed refund, and `recover_funds_of_swap` signed a new one. The refund is now in the swap's
-  recovery record in this case too. Nothing needs to be done. Detail: PR #650; CRD ch.51 (status note of 2026-12-17
-  before §51.6K).
 
 #### Shielded coins
 
@@ -1338,30 +1303,80 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   which the node has found an incoming payment is never among them, so the payment stays shown as pending. Nothing
   needs to be done. Detail: PR #655; CRD ch.39, status note of 2026-12-17 on `Exclude`.
 
-### Fixed
+#### RPC interface
 
-#### UTXO coins and Electrum
+- **Passwords and texts with `<`, `>` or `&` no longer make every RPC call fail.** Until now the node refused a
+  whole request whose body contained one of these characters anywhere, before reading it, with HTTP 500 and the
+  text "Invalid input". An RPC password with `&` was accepted at start-up, and then every call that sent it was
+  refused. The same happened to a wallet password, a memo, a message to sign, a label or a node URL with a query
+  string. The refusal also lacked the CORS origin header, so a browser-hosted client saw only a failed request.
+  The node now reads every request body as JSON, as GLEEC KDF does. A body that is not valid JSON gets HTTP 500
+  with an `error` member and the CORS origin header, as other malformed bodies already did. Answers were already
+  sent unchanged.
+  Detail: PR #604; CRD ch.43 §43.1G (D43.1G.1).
 
-- **A withdraw on RDD and POT builds a transaction the network accepts, and their history shows the chain's
-  transaction IDs.** These coins (marked `isPoSV` in the coins file) put a time field after the lock time of every
-  transaction of version 2 or later. KDF Reloaded did not read or write that field, so a withdraw built a transaction
-  the network rejected, and transactions in the history were shown with IDs that differ from the chain's. Balances
-  were correct. Both coins remain wallet-only. Detail: PR #611; CRD ch.38 R38.6.1.
+#### Coin activation
+
+- **A canceled activation no longer leaves its coin active.** The `cancel` of a task activation
+  (`task::enable_utxo::cancel`, `task::enable_eth::cancel`, `task::enable_erc20::cancel` and the others of the
+  standalone-coin, platform-with-tokens, token and layer-2 families) answered success also when the activation was
+  just registering its coin. A platform coin with its tokens (EVM, Tendermint) then stayed active. A standalone coin,
+  a token or a layer-2 coin was removed again shortly after the answer, so it was active for a moment. Now a cancel
+  either wins or is refused. Until right before the registration, the cancel stops the activation and nothing is
+  registered. From then on, `cancel` answers `TaskFinished` (HTTP 409), as for a finished task, and the activation
+  completes; `status` gives its result as usual. A canceled re-activation of a passive platform leaves the
+  platform's token list as it was. A client that answers `TaskFinished` after a cancel by reading the status needs
+  nothing else. Detail: PR #657; CRD ch.55, status note of 2026-12-17 after R55.2.16.
+
+#### Hardware wallets and MetaMask
+
+- **A failed MetaMask connection no longer blocks the next one.** In a browser build, a
+  `task::connect_metamask::init` whose connection failed (no MetaMask, a refused request or signature) left the
+  session marked as connecting, so every later `init` failed with `MetamaskInitializingAlready` until a `cancel` or
+  a restart. A failed connection now leaves no session behind, and the next `init` starts cleanly.
+  Detail: PR #660; CRD ch.47, status note of 2026-12-18 after R47.4.3.
+- **A cancel of one Trezor or MetaMask initialization no longer resets another one.** The `cancel` of
+  `task::init_trezor` cleaned the hardware-wallet context up only after the canceled task had stopped, and could
+  then reset an initialization that another task had started in the meantime. The `cancel` of
+  `task::connect_metamask` always reset the session, also one that another task was connecting or a ready one of an
+  earlier connection. Now a cancel resets only what its own task started,
+  and does so before it answers; a cancel of a task that had not started yet changes nothing. With `device_pubkey`,
+  a Trezor that does not match is also no longer the ready context for a moment before the task fails with
+  `FoundUnexpectedDevice`. Detail: PR #660; CRD ch.55, status note of 2026-12-18 after R55.11.8.
+
+#### WalletConnect
+
+- **A failing WalletConnect relay is no longer connected once per second.** After a lost relay connection the
+  node waited one second and connected again, and it waited longer only while the attempts themselves failed. A
+  relay that accepted the connection and closed it at once was connected again every second, without end, and
+  each round wrote two lines to the log. Now the wait grows with every failure in a row, whether the attempt
+  failed or the new connection was lost again: 1, 2, 4, 8, 16 and 32 seconds, then 60 seconds each time. A
+  connection counts as working once it has been open for 30 seconds; after that a lost connection is opened again
+  after one second, as before. From the third failure in a row on, the rounds are no longer logged one by one. One
+  warning says that the relay keeps failing; it is repeated at most every 5 minutes and then less often. One line
+  says when the connection is restored. A connection that was lost again while the node was still subscribing to
+  its pairings and sessions could go unnoticed, and the node then did not connect again by itself; such a loss is
+  now counted and the node connects again. Nothing needs to be done. Detail: PR #608; CRD ch.22 §22.5.2 (status
+  note of 2026-12-12).
+
+#### Peer-to-peer network
+
+- **Each peer address is dialed once, and a failed dial says why.** A peer address that other nodes hand out both
+  with and without its trailing peer identifier is stored and dialed once instead of twice. The line that reports a
+  failed outgoing connection names each address and the cause in plain words, "connection refused", "no answer
+  within 20 s" or "timed out", instead of the transport library's text about protocol negotiation; how often such a
+  line is a warning is unchanged.
+  Detail: PR #595; CRD ch.28, status notes of 2026-12-12 after R8c, after R27 and under R27a item 1.
+- **An address that keeps refusing or not answering is held off.** After two refused or unanswered dials in a row,
+  an address that other nodes handed out is not dialed again for 10 minutes, then for twice as long after each
+  further failure, up to 6 hours; a connection through it clears the hold-off. The regular request for more peers goes
+  to a connected relay when one is connected, otherwise to a known peer that is not held off, and a failed request no
+  longer dials one peer after another. Configured seed nodes are never held off. Together with the item above, this
+  settles the known limitation of 0.4.0-beta.1 "The log warns repeatedly about peer addresses that cannot be
+  reached". Detail: PR #607; CRD ch.28 R27d and the status note of 2026-12-12 after R23.
 
 ### Tests
 
-- **The local `geth --dev` test harness no longer fails or hangs when tests run in parallel.** The harness picked
-  a free port, released it and then started geth on it; another test could take the port in between. It then
-  either accepted the other test's server as its node or waited without limit for an answer. It now checks that
-  the node on the port is the one it started, takes a new port when it is not, and bounds every call. In 20
-  parallel runs next to tests that open many ports, the geth-based tests hung or failed in 9 runs before and in
-  none after. The harness has its own tests now; the `evm-geth-tests` job runs them. Test support code only.
-- **Five QRC20 swap-evidence tests and one shielded-coin test no longer fail on a heavily loaded host.** The QRC20
-  tests set a test server's error answer after the token was activated; when the first probe came before it, the
-  server answered it, and the test waited for a failure that could not come any more. The error answer is now in
-  place before the activation. The shielded-coin note-lock test gave a waiting send 300 seconds to build its
-  proof, which a heavily loaded host exceeds; that limit only bounds the wait and is now one hour. What the tests
-  check is the same. No production code changes.
 - **Unit tests that no CI job ran now run in CI.** Most test jobs select their tests by name, so a test whose name
   matched no job's filter ran nowhere: 744 of the 1,724 library tests of `mm2_main`, 115 of the 122 tests of the
   peer-to-peer crate, and the tests of 38 smaller crates. Three new jobs are catch-alls, so a new test runs in CI
@@ -1371,18 +1386,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   were built for that target too and did not compile. One hostname-lookup test of that crate failed now and then
   when many tests ran at once, because it relied on the order of two things the runtime does not order; it no
   longer does, and a new test checks the one-at-a-time rule where the order is fixed. No production code changes.
-  The tests of `coins` are still selected by name; about half of them match no job's filter yet.
+  Detail: PR #597.
 - **The remaining `coins` unit tests run in CI too.** 1,960 of the 3,881 library tests of `coins` matched no job's
   filter. A fourth catch-all job runs them, so every library test of `coins` now runs in some job, and a new
   test runs without a change to the workflow. Three tests of that set failed now and then on a loaded host,
   because each assumed how fast the host is: two swap-evidence readiness tests looked at a state between two
   timed attempts, and one Electrum test counted on all three test servers measuring as equally fast. They now
   hold the attempt until the test lets it go, wait for the state they look at, or fix the order by construction;
-  what they check is the same. No production code changes.
+  what they check is the same. No production code changes. Detail: PR #603.
+- **The local `geth --dev` test harness no longer fails or hangs when tests run in parallel.** The harness picked a
+  free port, released it and then started geth on it; another test could take the port in between. It then either
+  accepted the other test's server as its node or waited without limit for an answer. It now checks that the node on
+  the port is the one it started, takes a new port when it is not, and bounds every call. In 20 parallel runs next to
+  tests that open many ports, the geth-based tests hung or failed in 9 runs before and in none after. The harness has
+  its own tests now; the `evm-geth-tests` job runs them. Test support code only. Detail: PR #610.
 - **Two maker-refund tests no longer depend on timing.** They expected a repeat inside the last second before the
   refund deadline on the wall clock, which a busy host could miss. The refund step's two deadline checks that read
   the wall clock now read the clock the step is given, which is the wall clock in production, so behavior does not
-  change; the tests drive a test clock and check exact counts.
+  change; the tests drive a test clock and check exact counts. Detail: PR #615.
 - **Electrum pool tests no longer assume how fast the host is.** Tests of the Electrum connection pool failed now
   and then on a loaded host: a fixed pause stood for "the other task has finished", an elapsed time had to fall
   between two bounds 100 ms apart, or a reply delay stood for the order in which servers answer. Twenty tests now
@@ -1390,7 +1411,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   that the thing that must not be waited for is still pending; what they check is the same. A test server that is
   switched off now keeps its port without a moment in which another test could be given it. With two copies of the
   module side by side on two cores, 51 of 220 runs failed before and 0 of 60 after. Five tests of the dial gap
-  still measure wall-clock time and can fail on a host loaded that heavily. No production code changes.
+  still measure wall-clock time and can fail on a host loaded that heavily. No production code changes. Detail:
+  PR #618.
+- **Five QRC20 swap-evidence tests and one shielded-coin test no longer fail on a heavily loaded host.** The QRC20
+  tests set a test server's error answer after the token was activated; when the first probe came before it, the
+  server answered it, and the test waited for a failure that could not come any more. The error answer is now in
+  place before the activation. The shielded-coin note-lock test gave a waiting send 300 seconds to build its
+  proof, which a heavily loaded host exceeds; that limit only bounds the wait and is now one hour. What the tests
+  check is the same. No production code changes. Detail: PR #619.
+- **Two more tests no longer fail on a loaded host.** A swap-evidence readiness test closed a test server's
+  connection and started the check before the client had seen that connection end. The check then failed at once
+  over the dead connection and never waited for the silent server. The test now waits until the client has seen
+  the connection end. A maker-refund recovery test gave an attempt 50 ms in all, which the write of the recovery
+  record to stable storage used up on a busy disk before the broadcast began. The test now gives it 5 seconds, and
+  it also checks that the time bound ended the attempt in the refund step. With eight copies side by side on two
+  cores, the readiness test failed in 12 of 56 runs before and in none of 408 after. The recovery test failed in 1
+  of 304 runs before, and its module in 40 of 56 runs next to a build; after, the test passed all 408 runs and
+  the module all 168. No production code changes. Detail: PR #628.
+- **Seven QRC20 and SLP docker tests work again, and CI runs them now.** No CI job ran them before, so they had
+  fallen behind the node. The `docker-tests` job now runs every QRC20 and SLP docker test that is not ignored.
+  Four QTUM tests started their node with a coin entry without `dust`, which made the smallest trade of an order too
+  small to be accepted; they now use the value of the public coins file. A QRC20 swap test compared the swap status
+  with an old list of event names, and a unit test now keeps that list equal to the node's. The two swap tests of an
+  SLP token named no bchd node, which such a swap needs; they now start a small one that validates the tokens against
+  the test chain. The node itself is unchanged. Detail: PR #641.
 - **Three more tests no longer depend on how fast the host is.** The test that a search for a spend asks every
   Electrum server relied on the server with the spend not being the fastest; that server now answers only after the
   two others were asked. A QRC20 subscription test gave a repeated placement 5 seconds; the test server now holds its
@@ -1403,22 +1447,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   package source, and when it refused, `apt-get update` failed and the job stopped. Every "Install protoc" step now
   runs `scripts/install-protoc.sh`, which removes that source first. protoc comes from the Ubuntu archive, as before.
   Detail: PR #644.
-- **Two more tests no longer fail on a loaded host.** A swap-evidence readiness test closed a test server's
-  connection and started the check before the client had seen that connection end. The check then failed at once
-  over the dead connection and never waited for the silent server. The test now waits until the client has seen
-  the connection end. A maker-refund recovery test gave an attempt 50 ms in all, which the write of the recovery
-  record to stable storage used up on a busy disk before the broadcast began. The test now gives it 5 seconds, and
-  it also checks that the time bound ended the attempt in the refund step. With eight copies side by side on two
-  cores, the readiness test failed in 12 of 56 runs before and in none of 408 after. The recovery test failed in 1
-  of 304 runs before, and its module in 40 of 56 runs next to a build; after, the test passed all 408 runs and
-  the module all 168. No production code changes.
-- **Seven QRC20 and SLP docker tests work again, and CI runs them now.** No CI job ran them before, so they had
-  fallen behind the node. The `docker-tests` job now runs every QRC20 and SLP docker test that is not ignored.
-  Four QTUM tests started their node with a coin entry without `dust`, which made the smallest trade of an order too
-  small to be accepted; they now use the value of the public coins file. A QRC20 swap test compared the swap status
-  with an old list of event names, and a unit test now keeps that list equal to the node's. The two swap tests of an
-  SLP token named no bchd node, which such a swap needs; they now start a small one that validates the tokens against
-  the test chain. The node itself is unchanged. Detail: PR #641.
 - **An Electrum test of the confirmation wait no longer fails on a heavily loaded host.** The test let a server
   answer the wait's request and then took the server down. Depending on what the wait saw first, it left the server
   for one of two valid reasons, and the test expected one of them. The server now leaves the request open until it
@@ -1427,94 +1455,65 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Plans touched
 
-- [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-8 built, in PR #596.
-- [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-4 built, in PR #600.
-- [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-3a built, in PR #602.
-- [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item B-6 built, in PR #611.
-- [`p2p-dialing-and-discovery`](docs/plans/p2p-dialing-and-discovery.md) — item P5: the default resolver is
-  the system resolver, in PR #617.
-- [`p2p-dialing-and-discovery`](docs/plans/p2p-dialing-and-discovery.md) — item P5: lookups through the system
-  resolver are bounded, shared per name and retried once, in PR #623.
+- [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — items built: A-8 in PR #596, A-4 in PR #600,
+  A-3a in PR #602, A-1c (option 2) in PR #606 and B-6 in PR #611; a status note on B-3 in PR #684.
+- [`p2p-dialing-and-discovery`](docs/plans/p2p-dialing-and-discovery.md) — in progress: P9 part A (one form per
+  address, the cause in the failed-dial line) in PR #595 and part B (the hold-off for unreachable addresses, the
+  peer-exchange target) in PR #607; item P5: the default resolver is the system resolver, in PR #617, and lookups
+  through it are bounded, shared per name and retried once, in PR #623.
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — new, planning (0.6.0): the EVM
   transaction after a send, the recovery record for the other coin families and one rule for the EVM nonce reads,
-  built in parts; part 1 built, in PR #616.
-- [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 11 added and built: the log
-  search of an EVM node asked on its own, in PR #624.
-- [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 2 built: the fee, the claims
-  and the refunds of a legacy swap after a failed send, in PR #625.
-- [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 4, legacy swaps, built: the
-  transaction of a failed send in the swap events, in PR #627.
-- [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 13 added and built: the look
-  for a kept transaction that a node holds, in PR #629.
-- [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 12 added and built: a log
-  window per EVM node, in PR #631.
-- [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 5 built: EVM coins and ERC20
-  tokens in the recovery record, in PR #630.
+  built in parts. Built: part 1 in PR #616; part 2, the fee, the claims and the refunds of a legacy swap after a
+  failed send, in PR #625; part 4, legacy swaps, the transaction of a failed send in the swap events, in PR #627;
+  part 5, EVM coins and ERC20 tokens in the recovery record, in PR #630; part 10, one rule for every EVM nonce read,
+  in PR #633. Added and built: part 11, the log search of an EVM node asked on its own, in PR #624; part 12, a log
+  window per EVM node, in PR #631; part 13, the look for a kept transaction that a node holds, in PR #629; part 14,
+  the taker claims until the claim is in or the maker's refund is confirmed, in PR #649; part 15,
+  `recover_funds_of_swap` for a swap that is still claiming, in PR #654; part 16, swaps that ended while the taker
+  could not claim are opened again, in PR #658; part 17, the taker refunds its payment when the maker's refund is
+  confirmed and the taker payment is unspent, in PR #659.
 - [`swap-confirmation-wait-failover`](docs/plans/swap-confirmation-wait-failover.md) — step 4 added and built: the
   wait leaves a server that is not kept connected and asks two servers every 5 minutes, in PR #634.
-- [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 10 built: one rule for every
-  EVM nonce read, in PR #633.
-- [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 14 added and built: the taker
-  claims until the claim is in or the maker's refund is confirmed, in PR #649.
-- [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 15 added and built:
-  `recover_funds_of_swap` for a swap that is still claiming, in PR #654.
-- [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 16 added and built: swaps that
-  ended while the taker could not claim are opened again, in PR #658.
 - [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — new, planning
   (0.6.0): a legacy swap's claim is confirmed at the swap's own count, the recovery of a finished swap looks at its
-  claim again, and the fee of a pending claim is raised on EVM and UTXO coins, in four parts.
+  claim again, and the fee of a pending claim is raised on EVM and UTXO coins, in four parts, in PR #662. Built:
+  part 1, the claim is confirmed at the swap's own count, in PR #665; part 2, the recovery of a finished swap looks
+  at its confirmed claim again, in PR #676; part 3, the fee of a pending claim is raised on EVM coins, in PR #683,
+  and at the cap one replacement at exactly the cap while the raises go on, in PR #707; part 4, the fee of a pending
+  claim is raised on UTXO coins with the setting `claim_replaceable`, in PR #688.
 - [`forced-single-host-evidence`](docs/plans/forced-single-host-evidence.md) — new, planning: for a coin with one
-  answering host, refunds that go out through one host (decided, built first), and a flag on orders and swaps
-  with a mark in the order book (to be discussed).
-- [`forced-single-host-evidence`](docs/plans/forced-single-host-evidence.md) — section 6: refunds of the own
-  payment on one host's answer built for legacy swaps, in PR #678.
-- [`forced-single-host-evidence`](docs/plans/forced-single-host-evidence.md) — section 6: refunds of the own
-  payment on one host's answer built for version-two swaps, in PR #692.
-- [`tron-swap-support`](docs/plans/tron-swap-support.md) — note: the existing public deployments of the V1
-  contract are used, no own deployment, in PR #667.
-- [`tron-swap-support`](docs/plans/tron-swap-support.md) — note: TRON V1 swaps are switched on, Reloaded-to-Reloaded
-  only, in PR #679.
-- [`hd-account-storage-on-path-change`](docs/plans/hd-account-storage-on-path-change.md) — option (B) chosen;
-  P1 and P2 built, in PR #666; status in progress, P3 (the lab row) after the merge.
+  answering host, refunds that go out through one host (decided, built first), and a flag on orders and swaps with
+  a mark in the order book (to be discussed), in PR #663; section 6, refunds of the own payment on one host's answer,
+  built for legacy swaps in PR #678 and for version-two swaps in PR #692.
+- [`tron-swap-support`](docs/plans/tron-swap-support.md) — notes: the existing public deployments of the V1 contract
+  are used, no own deployment, in PR #667; TRON V1 swaps are switched on, Reloaded-to-Reloaded only, in PR #679.
+- [`hd-account-storage-on-path-change`](docs/plans/hd-account-storage-on-path-change.md) — option (B) chosen; P1 and
+  P2 built, in PR #666; status in progress, P3, a test on a test network, after the merge.
 - [`utxo-header-layouts`](docs/plans/utxo-header-layouts.md) — new (0.6.0): one file per UTXO header layout, in
-  steps L1 to L5; step L1 built, in PR #669.
-- [`utxo-header-layouts`](docs/plans/utxo-header-layouts.md) — step L2 built: both keys accept every layout name,
-  the layouts `kawpow`, `bitcoin_atom` and `primecoin`, and the missing-key line, in PR #681.
-- [`utxo-header-layouts`](docs/plans/utxo-header-layouts.md) — step L3 built: the activation check of the chain
+  steps L1 to L5. Built: step L1 in PR #669; step L2, both keys accept every layout name, the layouts `kawpow`,
+  `bitcoin_atom` and `primecoin`, and the missing-key line, in PR #681; step L3, the activation check of the chain
   time and the wider SPV refusal, in PR #684.
 - [`utxo-header-family-selection`](docs/plans/utxo-header-family-selection.md) — replaced by `utxo-header-layouts`,
-  which takes over its open steps.
-- [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 17 added and built: the taker
-  refunds its payment when the maker's refund is confirmed and the taker payment is unspent, in PR #659.
-- [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — part 1 built: a
-  legacy swap's claim is confirmed at the swap's own count, in PR #665.
+  which takes over its open steps, in PR #669.
 - [`withdraw-entry-expiry-by-block-time`](docs/plans/withdraw-entry-expiry-by-block-time.md) — design §1a added and
   item 1 built: a withdraw's entry expires after three block gaps, in PR #674.
-- [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — part 2 built: the
-  recovery of a finished swap looks at its confirmed claim again, in PR #676.
-- [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — part 3 built: the
-  fee of a pending claim is raised on EVM coins, in PR #683.
-- [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — part 4 built: the
-  fee of a pending claim is raised on UTXO coins with the setting `claim_replaceable`, in PR #688.
-- [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — part 3: at the cap
-  one EVM replacement at exactly the cap, and the raises go on, in PR #707.
-- [`swap-minimum-for-claim-fee`](docs/plans/swap-minimum-for-claim-fee.md) — new, planning: the smallest swap on a UTXO
-  coin whose fee is read from the network is 40 times its current claim fee, by a new setting, and orders that stay
-  open follow it.
-- [`swap-minimum-for-claim-fee`](docs/plans/swap-minimum-for-claim-fee.md) — scheduled for 0.6.0, in progress: the
-  setting, the published minimum and the hiding of orders that stay open built in PR #689; three later decisions of
-  2026-12-21 on low own minimums, taker orders and the check of today; the count of network-fee entries corrected.
-- [`swap-minimum-for-claim-fee`](docs/plans/swap-minimum-for-claim-fee.md) — part 1, the refusal of new orders below
-  the limit, built in PR #696; a note that the default minimum of R60.6.8 is not raised in storage.
-- [`swap-minimum-for-claim-fee`](docs/plans/swap-minimum-for-claim-fee.md) — done: both parts are built, in
-  PRs #689 and #696.
+- [`swap-minimum-for-claim-fee`](docs/plans/swap-minimum-for-claim-fee.md) — done: both parts are built (the
+  setting, the published minimum and the hiding of orders that stay open in PR #689; the refusal of new orders below
+  the limit in PR #696). The plan came in PR #686: the smallest swap on a UTXO coin whose fee is read from the
+  network is 40 times its current claim fee, by a new setting, and orders that stay open follow it. PR #689 added
+  three later decisions of 2026-12-21 on low own minimums, taker orders and the check of today, and corrected the
+  count of network-fee entries; PR #696 added a note that the default minimum of R60.6.8 is not raised in storage.
+- [`rpc-api-reference-wire-parity`](docs/plans/rpc-api-reference-wire-parity.md) — the row on request bodies with
+  `<`, `>` or `&` closed, and the row on escaped responses marked closed as of 2026-11-18, in PR #604.
 - [`api-reference-html`](docs/plans/api-reference-html.md) — new, planning: HTML pages with the API reference of
-  KDF Reloaded, one page per method; the open questions come first.
+  KDF Reloaded, one page per method; the open questions come first; in PR #694.
 - [`v1-taker-watchers`](docs/plans/v1-taker-watchers.md) — new, planning: v1 taker watchers for UTXO-standard, BCH
   and QTUM, and watcher jobs kept over a restart, in PR #691; PR 1 to PR 3 built (inert) in PRs #698, #703 and #706;
   PR 4, the switch on, built in PR #712, with the key condition on all three families (maintainer's decision of
   2026-12-23); PR 5, watcher jobs kept over a restart, built in PR #713; PR 6, the RPC that lists the stored jobs,
   built in PR #715.
+- [`evm-call-grouping-and-caching`](docs/plans/evm-call-grouping-and-caching.md) — new, planning: fewer EVM node
+  calls by grouping, caching and change signals; the code comes after this release; in PR #709.
 
 ### Known limitations
 
@@ -1622,16 +1621,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     warned about.
 
   Other requests to that node are not affected. Detail: PR #594; CRD ch.17 R17.8.2, status note of 2026-12-11.
-
-### Plans touched
-
-- [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-1c built (option 2), in PR #606.
-
-### Plans touched
-
-- [`p2p-dialing-and-discovery`](docs/plans/p2p-dialing-and-discovery.md) — in progress: P9 part A (one form per
-  address, the cause in the failed-dial line) in PR #595; part B (the hold-off for unreachable addresses, the
-  peer-exchange target) in PR #607.
 
 ## [0.5.2-beta.1] — 2026-12-11
 
