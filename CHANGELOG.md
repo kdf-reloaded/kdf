@@ -988,8 +988,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   secret hashes, the maker's followed by the taker's, instead of the maker's alone. No release of this project
   starts a fresh version-two swap (a fresh swap is always a legacy swap, and a version-two swap is only resumed
   from storage), so no release of this project built a payment with the older script, and only the new one is built.
-  Detail: PR #710; CRD ch.15, the status notes after R6 and R30 (added by #711) and the implementation note after
-  them.
+  Detail: PR #710; CRD ch.15, the status notes after R6 and R30 (added by PR #711) and the implementation note
+  after them.
 
 ### Fixed
 
