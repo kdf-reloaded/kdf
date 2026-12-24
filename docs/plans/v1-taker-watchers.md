@@ -287,6 +287,24 @@ refused; the deletion after 7 days; an existing file is opened as it is, and a n
 
 Built in PR #713.
 
+### PR 6: listing the stored jobs
+
+- The RPC `watcher::jobs` (mmrpc 2.0, native builds only) lists the stored jobs one page at a time: swap id,
+  coins, state, end time, when and how the job ended, and the id of the watcher's own claim or refund. It shows no
+  payload, no transaction bytes and no key.
+- It opens the file read-only and never creates it, so a node that is not a watcher creates no file; without a
+  file the list is empty.
+- `limit` (default 50, at most 500, 0 for the count only), `page_number`, `include_ended` (default `true`). The
+  jobs not ended come first, then the ended ones, latest first. A stored row this build cannot show is skipped with
+  one warning per call, and `total` still counts it.
+- Errors: a `limit` above 500 (400); a file of a newer layout, and a file that cannot be read (500).
+
+Tests: every field and outcome; the order and the filter; paging, `total` and the request defaults; the limit; a
+missing file, which is not created; the rows of an earlier run on a node without `is_watcher`; a newer layout; a file
+that cannot be read; a row this build cannot show; no payload, key, fee or payment identifier in the answer.
+
+Built in PR #715.
+
 ## Reloaded behavior (invisible to peers)
 
 - Subscription on every activation route (item 12 has only `enable`).

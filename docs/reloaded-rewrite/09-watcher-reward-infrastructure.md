@@ -1363,6 +1363,20 @@ B13. **Tests this section adds** (beside those of the plan). A job received
 > - *The interval (B10).* With jobs kept over a restart, the taker repeats its
 >   payload every 600 seconds.
 
+> **Status note (2026-12-24, Reloaded-original, clean side): listing the
+> stored jobs.** This note adds to B12; its text stays as written.
+>
+> - The method `watcher::jobs` (mmrpc 2.0, native builds only) lists the
+>   stored jobs one page at a time: swap id, coins, state, the job's end,
+>   when and how it ended, and the id of the watcher's own claim or refund.
+>   It shows no payload, no template, no key and neither the fee nor the
+>   payment identifier.
+> - It opens the file read-only and never creates it, so it works on any
+>   node, and a node that is not a watcher still creates no file. A missing
+>   file gives an empty list; a newer layout and an unreadable file are
+>   errors. A row this build cannot show is skipped with one warning per
+>   call, and the count of the list still includes it.
+
 ## 9.11 Tests
 
 T1. **Topic-shape test.** The substrate shall include a
@@ -1845,3 +1859,7 @@ V3. The publish-subscribe overlay the substrate rides on is
   interval. *Inputs:* chapter 44 R44.9.5, the maintainer's decision of
   2026-12-24 and this repository's own code. No reference input was used.
   It needs no Dirty Gate pass.
+- *Reloaded-original addition (2026-12-24): listing the stored jobs
+  (§9.10B B12).* A second status note of this date, at the end of §9.10B,
+  records the method `watcher::jobs`. *Inputs:* this repository's own code
+  and plan. No reference input was used. It needs no Dirty Gate pass.

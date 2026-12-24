@@ -160,6 +160,10 @@ pub(crate) mod unfinished_swaps_view;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "lp_swap/v2_send_fee_reservation_tests.rs"]
 mod v2_send_fee_reservation_tests;
+// The browser build keeps no stored watcher jobs (plan D8 (a)), so the listing is native-only.
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "lp_swap/watcher_jobs_rpc.rs"]
+pub(crate) mod watcher_jobs_rpc;
 
 #[cfg(target_arch = "wasm32")]
 #[path = "lp_swap/swap_wasm_db.rs"]

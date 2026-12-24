@@ -9,9 +9,14 @@
 //! A row holds the job's key, the swap's identifier and coins, the payload with its templates (never a secret), the
 //! furthest check the job passed, the job's end, and, once known, when the job ended, its outcome as a kind only and
 //! the identifier of the watcher's own claim or refund.
+//!
+//! The RPC `watcher::jobs` lists the rows through [`list_stored_jobs`], which opens the file read-only and never
+//! creates it.
 
 use crate::mm2::lp_swap::swap_watcher::{JobKey, StoredCheck, StoredJob, StoredOutcome, UnreadableJob, WatcherStore};
+use db_common::sqlite::rusqlite::types::FromSql;
 use db_common::sqlite::rusqlite::{params, Connection, OptionalExtension, Result as SqlResult, Row};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
@@ -66,6 +71,19 @@ const SELECT_NOT_ENDED: &str = "SELECT fee_id, publisher, taker_payment_id, swap
                                 WHERE ended_at IS NULL";
 
 const DELETE_ENDED_BEFORE: &str = "DELETE FROM reloaded_watcher_jobs WHERE ended_at IS NOT NULL AND ended_at < ?1";
+
+/// The number of stored jobs the listing shows: every job with `?1` true, else the jobs not ended.
+const COUNT_LISTED: &str = "SELECT COUNT(*) FROM reloaded_watcher_jobs WHERE ?1 OR ended_at IS NULL";
+
+/// One page of the listing, with the filter of [`COUNT_LISTED`]: the jobs not ended first, latest job end first; then
+/// the ended jobs, latest end first; the key breaks ties, so that the pages are stable. `?2` rows from row `?3`.
+const SELECT_LISTED: &str = "SELECT swap_id, taker_coin, maker_coin, furthest_check, job_end, ended_at, outcome, \
+                             own_tx_id FROM reloaded_watcher_jobs WHERE ?1 OR ended_at IS NULL ORDER BY ended_at IS \
+                             NOT NULL, CASE WHEN ended_at IS NULL THEN job_end ELSE ended_at END DESC, fee_id, \
+                             publisher, taker_payment_id LIMIT ?2 OFFSET ?3";
+
+/// How long a read of the listing waits for a write of the node's store to finish.
+const LISTING_BUSY_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Creates the table of the stored watcher jobs when it does not exist.
 ///
@@ -259,6 +277,192 @@ pub(crate) fn delete_ended_before(conn: &Connection, before: u64) -> SqlResult<u
     // A cut beyond SQLite's integers deletes every ended job.
     let before = i64::try_from(before).unwrap_or(i64::MAX);
     conn.execute(DELETE_ENDED_BEFORE, params![before])
+}
+
+// ── The listing of the stored jobs (RPC `watcher::jobs`) ─────────────
+
+/// How far a listed job got.
+pub(crate) enum ListedProgress {
+    /// The job has not ended; the furthest check it passed.
+    Running(StoredCheck),
+    /// The job ended at `at`, in seconds since the epoch, with `outcome`.
+    Ended { at: u64, outcome: StoredOutcome },
+}
+
+/// A stored job as the listing shows it: no key, no payload and no template, which stay internal.
+pub(crate) struct ListedJob {
+    pub(crate) swap_id: Uuid,
+    pub(crate) taker_coin: String,
+    pub(crate) maker_coin: String,
+    pub(crate) progress: ListedProgress,
+    /// The job's end (B9), in seconds since the epoch.
+    pub(crate) job_end: u64,
+    /// The identifier of the watcher's own claim or refund, as stored.
+    pub(crate) own_tx_id: Option<Vec<u8>>,
+}
+
+/// The rows of a page that this build cannot show: how many, and the name of the column that stopped the reading of
+/// each. No value of a row is kept.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct SkippedRows {
+    pub(crate) count: usize,
+    pub(crate) columns: BTreeSet<&'static str>,
+}
+
+/// One page of the listing, the number of jobs that pass its filter, and the rows of the page that were skipped.
+pub(crate) struct ListedPage {
+    pub(crate) total: u64,
+    pub(crate) jobs: Vec<ListedJob>,
+    pub(crate) skipped: SkippedRows,
+}
+
+/// Why the listing cannot be read. No reason carries a value of the file.
+#[derive(Debug, PartialEq)]
+pub(crate) enum ListingError {
+    /// The file has a layout newer than this build's.
+    NewerLayout(i64),
+    /// The file exists and cannot be opened or read.
+    Read(String),
+}
+
+/// A plain reason for the SQLite error `e`: the error code without SQLite's message, which can quote SQL text, or the
+/// column of a value this build does not write, never the value.
+fn plain_reason(e: &db_common::sqlite::rusqlite::Error) -> String {
+    use db_common::sqlite::rusqlite::Error;
+
+    match e {
+        Error::SqliteFailure(code, _) => code.to_string(),
+        Error::InvalidColumnType(..) | Error::FromSqlConversionFailure(..) => e.to_string(),
+        _ => "an unexpected SQLite error".to_owned(),
+    }
+}
+
+/// The value of the column `name` of a row of [`SELECT_LISTED`], or `name` when the value is not of the column's type.
+fn listed_column<T: FromSql>(row: &Row<'_>, name: &'static str) -> Result<T, &'static str> {
+    row.get(name).map_err(|_| name)
+}
+
+/// The time in the column `name` of a row of [`SELECT_LISTED`], or `name` when it is not a time.
+fn listed_time(row: &Row<'_>, name: &'static str) -> Result<u64, &'static str> {
+    let time: i64 = listed_column(row, name)?;
+    u64::try_from(time).map_err(|_| name)
+}
+
+/// A row of [`SELECT_LISTED`] as the listing shows it, or the name of the first column that this build cannot show.
+/// A job whose end is stored has ended, so its check is not read: its state does not depend on that column.
+fn listed_job_from_row(row: &Row<'_>) -> Result<ListedJob, &'static str> {
+    let swap_id: String = listed_column(row, "swap_id")?;
+    let swap_id = Uuid::parse_str(&swap_id).map_err(|_| "swap_id")?;
+    let progress = match listed_column::<Option<i64>>(row, "ended_at")? {
+        None => {
+            let check = listed_column(row, "furthest_check")?;
+            ListedProgress::Running(StoredCheck::from_code(check).ok_or("furthest_check")?)
+        },
+        Some(at) => {
+            let at = u64::try_from(at).map_err(|_| "ended_at")?;
+            let outcome = listed_column::<Option<i64>>(row, "outcome")?
+                .and_then(StoredOutcome::from_code)
+                .ok_or("outcome")?;
+            ListedProgress::Ended { at, outcome }
+        },
+    };
+    Ok(ListedJob {
+        swap_id,
+        taker_coin: listed_column(row, "taker_coin")?,
+        maker_coin: listed_column(row, "maker_coin")?,
+        progress,
+        job_end: listed_time(row, "job_end")?,
+        own_tx_id: listed_column(row, "own_tx_id")?,
+    })
+}
+
+/// Reads one page of the listing from the open file `conn`: `limit` jobs after the first `offset`, every job with
+/// `include_ended`, else the jobs not ended, and the number of jobs that pass that filter. The count and the page are
+/// read in one transaction, so that they agree. A file with layout version 0 was never prepared and holds no job.
+///
+/// A row of the page that this build cannot show is skipped and noted in [`ListedPage::skipped`]; it still counts in
+/// the total, which is read without reading the rows. A failure of a statement fails the whole read.
+fn read_listing(
+    conn: &mut Connection,
+    include_ended: bool,
+    limit: i64,
+    offset: i64,
+) -> Result<ListedPage, ListingError> {
+    let read = |e: db_common::sqlite::rusqlite::Error| ListingError::Read(plain_reason(&e));
+    let tx = conn.transaction().map_err(read)?;
+    match layout_version(&tx).map_err(read)? {
+        0 => {
+            return Ok(ListedPage {
+                total: 0,
+                jobs: Vec::new(),
+                skipped: SkippedRows::default(),
+            })
+        },
+        WATCHER_JOBS_VERSION => (),
+        newer if newer > WATCHER_JOBS_VERSION => return Err(ListingError::NewerLayout(newer)),
+        _ => {
+            return Err(ListingError::Read(
+                "the file has a layout version this build does not write".to_owned(),
+            ))
+        },
+    }
+    let total: i64 = tx
+        .query_row(COUNT_LISTED, params![include_ended], |row| row.get(0))
+        .map_err(read)?;
+    let total = u64::try_from(total).map_err(|_| ListingError::Read("a negative count of jobs".to_owned()))?;
+    let mut jobs = Vec::new();
+    let mut skipped = SkippedRows::default();
+    if limit > 0 {
+        let mut stmt = tx.prepare(SELECT_LISTED).map_err(read)?;
+        let mut rows = stmt.query(params![include_ended, limit, offset]).map_err(read)?;
+        while let Some(row) = rows.next().map_err(read)? {
+            match listed_job_from_row(row) {
+                Ok(job) => jobs.push(job),
+                Err(column) => {
+                    skipped.count += 1;
+                    skipped.columns.insert(column);
+                },
+            }
+        }
+    }
+    Ok(ListedPage { total, jobs, skipped })
+}
+
+/// Reads one page of the stored jobs from [`WATCHER_JOBS_FILE`] in the wallet's database directory `dbdir`, as
+/// [`read_listing`] describes, without creating the file: a missing file is an empty listing, and an existing file is
+/// opened read-only, with no change of its layout. A node that never was a watcher never gets the file this way.
+///
+/// # Errors
+///
+/// [`ListingError::NewerLayout`] for a file whose layout is newer than this build's; [`ListingError::Read`] when the
+/// file exists and cannot be opened or read.
+pub(crate) fn list_stored_jobs(
+    dbdir: &Path,
+    include_ended: bool,
+    limit: i64,
+    offset: i64,
+) -> Result<ListedPage, ListingError> {
+    use db_common::sqlite::rusqlite::OpenFlags;
+
+    let path = dbdir.join(WATCHER_JOBS_FILE);
+    let exists = path
+        .try_exists()
+        .map_err(|_| ListingError::Read("the file cannot be looked up".to_owned()))?;
+    if !exists {
+        return Ok(ListedPage {
+            total: 0,
+            jobs: Vec::new(),
+            skipped: SkippedRows::default(),
+        });
+    }
+    let read = |e: db_common::sqlite::rusqlite::Error| ListingError::Read(plain_reason(&e));
+    let mut conn = Connection::open_with_flags(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(read)?;
+    conn.busy_timeout(LISTING_BUSY_WAIT).map_err(read)?;
+    read_listing(&mut conn, include_ended, limit, offset)
 }
 
 /// The node's store of the watcher jobs: the table above on the connection to [`WATCHER_JOBS_FILE`].
