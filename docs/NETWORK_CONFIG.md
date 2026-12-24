@@ -653,10 +653,12 @@ fee of the claim's first variant, only one replacement goes out, at the cap and 
 
 With `true`, every claim of a legacy swap on the coin signals replaceability (BIP 125) and carries the lock time 0, and
 a replacement pays its higher fee out of the claimed amount. A replacement also pays at least the node's minimum for a
-replacement, and the minimum a server names when it refuses one, but never more than 10 % of the claimed value. Set it only for a coin whose nodes relay replacements. `true` is refused at activation for KMD, whose claim
-carries a lock time for its interest, and for a coin of the BCH protocol type; a value that is not a boolean is refused
-too. The setting changes the claims of the standard UTXO coins and of QTUM; shielded coins, SLP tokens and QRC20 tokens
-are not changed.
+replacement, and the minimum a server names when it refuses one, but never more than 10 % of the claimed value. Set it
+only for a coin whose nodes accept BIP 125 replacements; without that, every replacement is refused and the first claim
+stays the only one. Some daemons accept them only with an option that is off by default: Rincoin Community Core, for
+example, needs `-mempoolreplacement=1`. `true` is refused at activation for KMD, whose claim carries a lock time for its
+interest, and for a coin of the BCH protocol type; a value that is not a boolean is refused too. The setting changes the
+claims of the standard UTXO coins and of QTUM; shielded coins, SLP tokens and QRC20 tokens are not changed.
 
 GLEEC compatibility: both settings are Reloaded-original; the reference was not checked, so no GLEEC-compatible value is
 named. See [`GLEEC_COMPATIBILITY.md`](GLEEC_COMPATIBILITY.md).
