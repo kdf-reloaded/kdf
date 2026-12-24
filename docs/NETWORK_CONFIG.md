@@ -819,13 +819,61 @@ watcher claimed or refunded for it, the swap shows that in `my_swap_status`, als
 - A watcher also runs in the browser build. There it keeps its jobs in memory only, so they are not kept over a
   restart.
 
+**Listing a watcher's jobs.** The method `watcher::jobs` (mmrpc 2.0, native builds only) lists the stored jobs
+of the wallet's folder, one page at a time. It reads the file without changing it, and never creates it. A node
+that never was a watcher has no file and gets an empty list. A node that was a watcher in an earlier run still
+lists its jobs while `is_watcher` is off. Every member of `params` is optional:
+
+| Member | Default | Meaning |
+|---|---|---|
+| `limit` | `50` | Jobs per page, at most 500. `0` gives only `total`. |
+| `page_number` | `1` | The page, counted from 1. |
+| `include_ended` | `true` | `false` lists only the jobs that have not ended. |
+
+```json
+{"userpass": "...", "mmrpc": "2.0", "method": "watcher::jobs", "params": {"limit": 10, "include_ended": true}}
+```
+
+```json
+{"mmrpc": "2.0", "result": {"total": 2, "limit": 10, "page_number": 1, "jobs": [
+  {"uuid": "5b0d3c84-9a43-4a6c-9f53-2d1e7c4b8a10", "taker_coin": "RIN", "maker_coin": "LTC",
+   "state": "payment_checked", "job_end": 1801234567, "ended_at": null, "outcome": null, "own_tx_hash": null},
+  {"uuid": "0f6e2a1b-7c3d-4e5f-8a9b-1c2d3e4f5a6b", "taker_coin": "LTC", "maker_coin": "RIN",
+   "state": "ended", "job_end": 1800000000, "ended_at": 1797500000, "outcome": "refunded_by_watcher",
+   "own_tx_hash": "<transaction id>"}]}}
+```
+
+- Jobs that have not ended come first, the latest `job_end` first, then the ended jobs, the latest `ended_at`
+  first.
+- `state` is how far a job got: `fee_checked`, `payment_checked` or `ended`.
+- `job_end` is the time limit of the job and `ended_at` the time it ended, both in seconds since the epoch.
+- `outcome` is one of `claimed_by_watcher`, `refunded_by_watcher`, `claimed_by_taker`, `refunded_by_taker` or
+  `stopped_on_error`, or `null` while the job runs.
+- `own_tx_hash` is the id of the watcher's own claim or refund, or `null` when it sent none.
+- The list shows no swap data, no signed transaction and no key.
+- `total` counts the stored jobs that pass `include_ended`, on every page alike. It also counts a job that this
+  build cannot show: such a job is left out of the page, so a page can be shorter than `limit`, and the node logs
+  one warning for each call whose page leaves such a job out.
+
+Errors:
+
+| `error_type` | HTTP status | When |
+|---|---|---|
+| `InvalidLimit` | 400 | `limit` is above 500. |
+| `NewerLayout` | 500 | The file was written by a newer version with a layout this build does not read. The file is left as it is. |
+| `StoreReadError` | 500 | The file exists but cannot be read, or a write of the watcher kept it locked for more than a second. |
+
+A `page_number` of 0, or a member of the wrong type, is refused like any malformed request, before the method
+runs. The method opens the file read-only. If a watcher run was cut off during a write, a node that is not a
+watcher can get `StoreReadError` until it runs as a watcher once, which finishes the cut-off write.
+
 **Mixed setups.** A KDF Reloaded taker works with GLEEC KDF watchers and the other way round. A GLEEC KDF watcher
 listens only for coins activated with the `enable` method. When the maker of a swap holds different keys on its two
 coins, which is the usual case under an HD wallet, only KDF Reloaded watchers can finish that swap.
 
 > **Compatibility:** the settings mean the same as in GLEEC KDF. KDF Reloaded adds the per-key and total job
-> limits, the transaction-index rule, the copies before the payment and on resume, jobs kept over a restart and
-> the extra key for HD makers. See [GLEEC compatibility](GLEEC_COMPATIBILITY.md).
+> limits, the transaction-index rule, the copies before the payment and on resume, jobs kept over a restart, the
+> method `watcher::jobs` and the extra key for HD makers. See [GLEEC compatibility](GLEEC_COMPATIBILITY.md).
 
 Read more: CRD chapter 09, §9.10A and §9.10B with its status notes; the plan
 [`v1-taker-watchers`](plans/v1-taker-watchers.md).

@@ -195,6 +195,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   custom header needs the provider to allow it (a CORS preflight). A key in the URL works as before. Detail: PR #705;
   CRD ch.35 R35.1.18; ch.21, status note of 2026-12-23 after R-N9.
 
+#### Swaps
+
+- **A watcher's stored jobs can be listed.** The new method `watcher::jobs` (mmrpc 2.0, native builds only) lists
+  the watcher jobs kept in `RELOADED_WATCHER_JOBS.db`, one page at a time (`limit`, default 50, at most 500;
+  `page_number`; `include_ended`, default `true`). Each job shows its swap `uuid`, its coins, how far it got, its time
+  limit, when and how it ended, and the id of the watcher's own claim or refund. No swap data, signed transaction or
+  key is shown. The method only reads the file and never creates it, so a node that never was a watcher gets an
+  empty list. Errors: `InvalidLimit` (400), `NewerLayout` and `StoreReadError` (500). Settings and details:
+  [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PR #715; CRD ch.09 §9.10B B12.
+
 ### Changed
 
 #### Orders
@@ -1474,8 +1484,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`v1-taker-watchers`](docs/plans/v1-taker-watchers.md) — new, planning: v1 taker watchers for UTXO-standard, BCH
   and QTUM, and watcher jobs kept over a restart, in PR #691; PR 1 to PR 3 built (inert) in PRs #698, #703 and #706;
   PR 4, the switch on, built in PR #712, with the key condition on all three families (maintainer's decision of
-  2026-12-23); PR 5, watcher jobs kept over a restart, built in PR #713; the RPC that lists the stored jobs moved
-  to a PR 6.
+  2026-12-23); PR 5, watcher jobs kept over a restart, built in PR #713; PR 6, the RPC that lists the stored jobs,
+  built in PR #715.
 
 ### Known limitations
 
