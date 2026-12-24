@@ -165,18 +165,18 @@ chapter-bound argument types.
 > swap, and R30 already compares a 20-byte value. Each script builder of
 > R8–R10 MUST derive the 20 bytes it pushes before `OP_EQUALVERIFY` as
 > follows: a 20-byte secret hash is pushed unchanged; a 32-byte secret
-> hash is hashed once with RIPEMD-160. For any other width a builder logs
-> an error and pushes 20 zero bytes, which no secret satisfies, as the
-> version-one builder does. The on-chain check stays `OP_HASH160` of the
-> revealed secret against that value, so one secret satisfies either
-> width. R30 MUST accept both widths the same way: a 32-byte push is the
-> secret when its RIPEMD-160 of SHA-256 equals a 20-byte secret hash, or
-> when its SHA-256 equals a 32-byte secret hash. Earlier builds of this
-> project applied RIPEMD-160 to a 20-byte secret hash as well; no release
-> of this project starts a fresh version-two swap, so no release funded
-> an output in that form, and only the form above is built. The 32-byte
-> wording of R6 and of the builder parameters in R8 and R9 is read with
-> this note; those rows are not edited.
+> hash is hashed once with RIPEMD-160. For any other width a builder
+> MUST refuse with an error and build no script. The on-chain check stays
+> `OP_HASH160` of the revealed secret against that value, so one secret
+> satisfies either width. R30 MUST accept both widths the same way: a
+> 32-byte push is the secret when its RIPEMD-160 of SHA-256 equals a
+> 20-byte secret hash, or when its SHA-256 equals a 32-byte secret hash;
+> it MUST refuse any other width before it reads the transaction.
+> Earlier builds of this project applied RIPEMD-160 to a 20-byte secret
+> hash as well; no release of this project starts a fresh version-two
+> swap, so no release funded an output in that form, and only the form
+> above is built. The 32-byte wording of R6 and of the builder parameters
+> in R8 and R9 is read with this note; those rows are not edited.
 
 **R7.** Locktimes MUST be encoded as 4-byte little-endian pushes,
 matching the existing version-one UTXO swap-script convention.
