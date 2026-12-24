@@ -602,6 +602,13 @@ RELOADED-only persistence need shall use the existing state-15 schema, a
 non-`MM2.db` storage location, or a deliberately documented incompatible
 lineage with a conversion rule.
 
+> **Reloaded status update (2026-12-24, Reloaded-original; informative).**
+> The watcher jobs kept over a restart (chapter 09 §9.10B B12) use a storage
+> location outside `MM2.db` under this rule: the file
+> `RELOADED_WATCHER_JOBS.db` in the same per-wallet directory, with its own
+> layout version in SQLite's `user_version`. `MM2.db` and its ledger are not
+> touched, and a file with a newer layout is refused and left as it is.
+
 R44.9.6 Future migrations shall not retroactively alter the state-1, state-3,
 state-6, or state-7 creation schemas, nor any state-15-era column-addition
 lists, unless the project intentionally defines a new incompatible migration

@@ -796,7 +796,7 @@ A missing member takes its default, and unknown members are ignored. A member of
 string instead of a number, makes the node use the defaults for the whole object.
 
 **What a taker does.** It hands its swap data once before it sends its payment, once right after, and then every
-60 seconds while it waits for the maker's claim. A swap that resumes after a restart hands it again at once. A
+600 seconds while it waits for the maker's claim. A swap that resumes after a restart hands it again at once. A
 taker cannot know whether any watcher took its swap, so keep your node running anyway where you can. When a
 watcher claimed or refunded for it, the swap shows that in `my_swap_status`, also while it is still running.
 
@@ -808,18 +808,24 @@ watcher claimed or refunded for it, the swap shows that in `my_swap_status`, als
   is complete. A coin read through Electrum needs nothing.
 - The node takes at most 64 jobs from one taker key and 512 in total, counted after the swap's trading fee was
   checked. A job ends when its swap is settled, or 30 days after the taker's lock time.
-- Jobs are not kept over a restart yet. A watcher that restarts picks up a swap again only when its taker hands it
-  again.
+- Jobs are kept over a restart. A job is stored once the swap's trading fee was checked, in the file
+  `RELOADED_WATCHER_JOBS.db` next to `MM2.db` in the wallet's folder under `dbdir`. After a restart each stored job
+  continues once both of its coins are activated, with its deadlines counted from the swap's start, so a swap whose
+  taker went offline is still claimed or refunded. The file belongs to the wallet that took the jobs: a node started
+  with another wallet does not continue them. Back the file up with the rest of `dbdir`.
+- A job's record is kept for 7 days after the job ended. Until then the same swap data starts no new job, even when
+  the taker hands it again.
 - A watcher does not watch a coin it activated with a hardware wallet, although a watcher signs nothing.
-- A watcher also runs in the browser build.
+- A watcher also runs in the browser build. There it keeps its jobs in memory only, so they are not kept over a
+  restart.
 
 **Mixed setups.** A KDF Reloaded taker works with GLEEC KDF watchers and the other way round. A GLEEC KDF watcher
 listens only for coins activated with the `enable` method. When the maker of a swap holds different keys on its two
 coins, which is the usual case under an HD wallet, only KDF Reloaded watchers can finish that swap.
 
 > **Compatibility:** the settings mean the same as in GLEEC KDF. KDF Reloaded adds the per-key and total job
-> limits, the transaction-index rule, the repeat every 60 seconds and the extra key for HD makers. See
-> [GLEEC compatibility](GLEEC_COMPATIBILITY.md).
+> limits, the transaction-index rule, the copies before the payment and on resume, jobs kept over a restart and
+> the extra key for HD makers. See [GLEEC compatibility](GLEEC_COMPATIBILITY.md).
 
 Read more: CRD chapter 09, §9.10A and §9.10B with its status notes; the plan
 [`v1-taker-watchers`](plans/v1-taker-watchers.md).

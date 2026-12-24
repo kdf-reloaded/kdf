@@ -426,7 +426,8 @@ the swap, so keep your node running anyway. To run a watcher yourself, set `is_w
 - **Data.** Everything else lives under `dbdir` (default `DB` in the start directory):
   - `<dbdir>/<identity>/`: one folder per wallet identity, named by a hexadecimal identifier. It holds `MM2.db`, the
     swap and order database, the swap files under `SWAPS/` (`SWAPS/MY` for your swaps, `SWAPS/STATS` for
-    statistics), the saved orders under `ORDERS/` and the transaction history under `TRANSACTIONS/`;
+    statistics), the saved orders under `ORDERS/`, the transaction history under `TRANSACTIONS/` and, on a watcher,
+    `RELOADED_WATCHER_JOBS.db` with its stored watcher jobs;
   - `<dbdir>/` itself holds wallet files that do not belong to one identity.
 
 Back up the whole `dbdir` while the node is stopped. The seed phrase alone restores the funds, but not the record of
