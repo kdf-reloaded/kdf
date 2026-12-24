@@ -157,6 +157,115 @@ is `OP_HASH160(secret) == RIPEMD-160(SHA-256(secret))` (the
 chapter-bound double-hash form). The 32-byte width MUST match the
 chapter-bound argument types.
 
+> *Status note (2026-12-23, KDF Spec Reader; maintainer request of
+> 2026-12-23; passed the KDF Dirty Gate on 2026-12-23, measure 0.03;
+> attestation in §15.18).* This note records which
+> bytes go into the secret-hash slots of the three scripts of R8–R10 at
+> the rows `v2.6.0-beta` and `v3.0.0-beta` of
+> [chapter 02](02-baseline-state.md) §2.15A. The two rows do not differ
+> on anything below, and the row `main (as of 2026-10-07)` does not
+> differ from them either. At those rows the first sentence of R6 (every
+> secret hash is a 32-byte SHA-256 digest) and the width "(32 bytes)" in
+> R8 do not hold: a secret hash reaches the builders in either of two
+> widths. Items 3 to 5 correct R6 and R8 without removing them; the
+> shapes in the tables of R8–R10 stay correct for both widths once
+> `<ripemd160(…)>` there is read as the 20-byte value of item 5.
+>
+> 1. *The slots.* The taker-funding script (R8) has one slot, the
+>    taker's secret hash, in its secret-reveal refund branch. The
+>    taker-payment script (R9) has one slot, the maker's secret hash; its
+>    builder takes no taker secret hash. The maker-payment script (R10)
+>    has two slots: the maker's secret hash in the branch where the taker
+>    claims, and the taker's secret hash in the branch where the maker
+>    refunds at once. No script has any other secret-hash slot.
+> 2. *The script check.* Every slot sits in the same check: the
+>    revealed value MUST be exactly 32 bytes long (`OP_SIZE`, a one-byte
+>    data push of the value `0x20`, `OP_EQUALVERIFY`), then `OP_HASH160`
+>    (RIPEMD-160 of SHA-256) is applied to it and the result is compared
+>    with the 20-byte push of the slot (`OP_EQUALVERIFY`). No version-two
+>    UTXO script uses `OP_SHA256` or any other hash opcode, for either
+>    algorithm code.
+> 3. *What the builders receive.* A builder receives a secret hash in
+>    the form the swap negotiated: the bytes the swap's secret-hash
+>    algorithm produced from the secret (algorithm code `1` gives the
+>    20-byte RIPEMD-160 of SHA-256, code `2` the 32-byte SHA-256;
+>    [chapter 52](52-swap-v2-state-machine.md) §52.10A item 2). Both
+>    secrets of one swap, the maker's and the taker's, are hashed with
+>    the same algorithm. At these rows only the standard UTXO coin type of
+>    R1 and EVM coins (an EVM platform coin or one of its tokens) implement
+>    the version-two swap operations, and the algorithm follows the pair: code `1` when both coins
+>    are UTXO coins, code `2` when at least one coin is an EVM coin. A
+>    UTXO leg therefore receives 20-byte hashes in a UTXO-to-UTXO swap and
+>    32-byte hashes in a UTXO-to-EVM swap.
+> 4. *Width 20 (code `1`).* The builder pushes the 20 bytes unchanged.
+>    It does not hash them again. Because the value already is RIPEMD-160
+>    of SHA-256 of the secret, the check of item 2 accepts the secret.
+> 5. *Width 32 (code `2`).* The builder applies RIPEMD-160 once to the
+>    32 bytes and pushes the 20-byte result; the opcode stays
+>    `OP_HASH160`. Because the value is SHA-256 of the secret, the push is
+>    RIPEMD-160 of SHA-256 of the secret, the same 20 bytes code `1` gives
+>    for the same secret. Code `2` does reach the version-two UTXO scripts
+>    (in a UTXO-to-EVM swap), and it is reduced to 20 bytes there; a
+>    32-byte value is never pushed into a slot. For one secret, each
+>    script is byte-identical under either code.
+> 6. *The rule.* The builders decide by width, not by algorithm code,
+>    and take no algorithm code: a 32-byte input is reduced by one
+>    RIPEMD-160; an input of any other width is pushed as it is.
+> 7. *Width checks.* The builders do not check the width and have no
+>    way to refuse: a value that is neither 20 nor 32 bytes is pushed
+>    unchanged, and the secret branch of that slot can then never be
+>    satisfied, because `OP_HASH160` always yields 20 bytes (the timelock
+>    branch still works). Validation of a received taker funding (R17) or
+>    maker payment (R12) rebuilds the script from the same negotiated
+>    bytes and compares the output with the pay-to-script-hash form of
+>    that script, so it does not catch a wrong width either. At these rows the only width checks
+>    on the way into the scripts are the taker's check of the maker's
+>    secret hash on negotiation (20 or 32 bytes, chapter 52 R25 check 3)
+>    and the extraction of R30 (the note after R30). The maker does not
+>    check the width of the taker's secret hash there; chapter 52 R71
+>    adds that check in this project. Neither side checks that a
+>    received width matches the algorithm it selected itself.
+> 8. *The data output next to the script (informative).* The
+>    taker-funding transaction (R16) and the maker-payment transaction
+>    (R11) each carry, after the pay-to-script-hash output, a zero-value
+>    `OP_RETURN` output with one data push of secret-hash bytes in the
+>    negotiated form, not reduced: the taker's secret hash for the
+>    funding (20 or 32 bytes), and the maker's secret hash directly
+>    followed by the taker's for the maker payment (40 or 64 bytes). No
+>    validation on either side reads that output. The taker payment, the
+>    output of the funding spend (R21), has no such output.
+> 9. *Requirements on this project.* The builders of R8–R10 MUST push a
+>    20-byte secret hash unchanged and MUST push RIPEMD-160 of a 32-byte
+>    secret hash, and MUST NOT hash a 20-byte value again. They MUST
+>    accept both widths, because a resumed reference record of a
+>    UTXO-to-UTXO swap carries code `1` (chapter 52 §52.10A) and a
+>    UTXO-to-EVM swap carries code `2`. A width other than 20 or 32
+>    reaches no builder of this project once chapter 52 R25 check 3 and
+>    R71 hold; a builder MAY refuse such a width, since a refusal there is
+>    not visible to a reference peer.
+>
+> **Code-quality finding (informative; this repository's own code).** The
+> script-builder module of R5 applies RIPEMD-160 to every secret hash it
+> receives, whatever its width, and its own documentation assumes 32-byte
+> inputs only. For a 20-byte hash it therefore builds a script that
+> differs from the reference script. No version-two swap starts in this
+> project today, so the only version-two swaps it runs are resumed
+> reference records (chapter 52 §52.10A), and those of a UTXO-to-UTXO
+> swap carry code `1`. The counterparty's secret hash comes from the
+> stored negotiation data in 20 bytes, so the rebuilt script for that
+> slot does not match the output the reference built: validating the
+> counterparty's payment fails, and a spend or refund of an own output
+> whose script carries that hash names a script the output does not
+> commit to. The own secret hash is rebuilt from the stored secret; with
+> the algorithm-code reading of chapter 52 §52.10A item 8.2 it comes out
+> as a 32-byte SHA-256 and is reduced correctly by accident, and once that
+> reading is fixed it comes out as 20 bytes and is hashed again as well.
+> Proposed fix: apply the width rule of item 6 in the builders, in the
+> same change as the code fix of chapter 52 §52.10A item 8.2. Separately,
+> the maker-payment data output of this repository pushes only the
+> maker's secret hash where the reference pushes both (item 8); no
+> validator reads it, so this is an observable but harmless difference.
+
 **R7.** Locktimes MUST be encoded as 4-byte little-endian pushes,
 matching the existing version-one UTXO swap-script convention.
 Argument types carry locktimes as 64-bit values for cross-protocol
@@ -502,6 +611,75 @@ against the secret-hash argument (itself the double-hash of the
 protocol secret). On match, MUST return the 32 raw bytes;
 otherwise MUST return a chapter-bound "secret not found in spend
 transaction" diagnostic.
+
+> *Status note (2026-12-23, KDF Spec Reader; maintainer request of
+> 2026-12-23; passed the KDF Dirty Gate on 2026-12-23, measure 0.03;
+> attestation in §15.18).* Secret extraction at the
+> rows `v2.6.0-beta` and `v3.0.0-beta` of chapter 02 §2.15A (no
+> difference between them). R30 states the argument as the double hash
+> of the secret; that holds only for algorithm code `1`. At those rows:
+>
+> 1. *The expected value.* The extraction takes the secret hash in the
+>    negotiated form (the note after R6, item 3). For a 32-byte argument
+>    the expected value is RIPEMD-160 of the argument; for a 20-byte
+>    argument it is the argument itself. Any other width is refused with
+>    an error before the transaction is read.
+> 2. *The search.* It looks at every input of the spend transaction,
+>    not only the bound default input index of R40, and in each input's
+>    script-sig at every 32-byte data push (`OP_PUSHBYTES_32`). For each
+>    such push it computes RIPEMD-160 of SHA-256 and compares with the
+>    expected value; the first push that matches is returned as the
+>    secret. No match is an error.
+> 3. *The width rule is the builders' rule.* The expected value is
+>    exactly the 20-byte push the builders of R8–R10 put into the slot
+>    (the note after R6, items 4 to 6), so extraction succeeds for a
+>    spend of a script built from the same negotiated hash under either
+>    algorithm code.
+> 4. *The funding's secret refund (R20).* The maker's classification of
+>    a funding spend takes the 32-byte push at script-sig instruction one
+>    as the taker's secret and does not compare it with the taker's
+>    secret hash. In a valid spend that position holds a 32-byte push only
+>    in the secret-refund branch of R8, whose script has already checked
+>    the value against the slot of the taker's secret hash.
+>
+> *Requirements on this project.* `extract_secret_v2` MUST accept a
+> 20-byte and a 32-byte secret hash and MUST derive the expected value
+> as item 1 states; comparing the double hash of a push directly with a
+> 32-byte argument never matches and MUST NOT be done. It MUST refuse
+> any other width. It SHOULD search every input as item 2 states: the
+> spends this project and the reference build (R28) have the payment as
+> their only input, but a spend built by another implementation may
+> carry more inputs.
+>
+> **Code-quality finding (informative; this repository's own code).** The
+> extraction of this repository compares the double hash of each 32-byte
+> push of the first input directly with the argument, so it works only
+> for a 20-byte argument, while the builders work only for a 32-byte one
+> (the finding after R6). Proposed fix: derive the expected value by the
+> width rule of item 1 and search every input, in the same change as the
+> builder fix.
+
+> *Maintainer questions on the two notes above (raised 2026-12-23;
+> clean-side; questions 1 and 3 decided by the maintainer on 2026-12-23,
+> questions 2 and 4 open).*
+>
+> 1. *Decided.* The builders of R8–R10 in this project MUST refuse a
+>    secret hash that is neither 20 nor 32 bytes, instead of pushing it
+>    unchanged as the reference does. This settles the MAY of the note
+>    after R6, item 9; the refusal is not visible to a peer.
+> 2. *Open.* Should `extract_secret_v2` search every input of the spend
+>    (the note after R30 states this as SHOULD), or is the first input
+>    enough for this project?
+> 3. *Decided.* The data output of this project's maker payment MUST
+>    carry, as the reference does (the note after R6, item 8), the
+>    maker's secret hash directly followed by the taker's, in one data
+>    push, instead of the maker's hash alone. This change ships together
+>    with the version-two script fix of the code-quality finding after
+>    R6.
+> 4. *Open.* Should the version-two secret-hash algorithm choice (code `1` for a
+>    UTXO-to-UTXO pair, code `2` when an EVM coin takes part; the note
+>    after R6, item 3) become a numbered rule, in chapter 52 or
+>    chapter 13, rather than stay recorded in status notes only?
 
 **R31–R35** are reserved here for the chapter-bound trait-method
 ordering required by a clean-room implementer: the methods
@@ -1008,3 +1186,47 @@ non-participation noted in chapter 16 R23.
   **Passed the KDF Dirty Gate** with chapter 39 §39.11.4W on 2026-11-18,
   measure 0.03, no findings; the attestation is in chapter 39 §39.9. R21 --
   R23 are unchanged.
+- *Scoped addition (2026-12-23, KDF Spec Reader; maintainer request of
+  2026-12-23; passed the KDF Dirty Gate on 2026-12-23) -- the status notes
+  after R6 and after R30, each with a code-quality finding.* They record which
+  secret-hash bytes the three version-two scripts carry for a 20-byte and
+  a 32-byte hash, the width checks, the data output next to the script,
+  and the secret extraction, at the rows `v2.6.0-beta` and `v3.0.0-beta`
+  of chapter 02 §2.15A (`main (as of 2026-10-07)` compared by difference,
+  no difference). Forbidden-class input taken, under the chapter-01
+  two-team procedure, for the version-two script builders, the
+  secret-hash algorithm selection of version-two swaps, the version-two
+  payment output construction, the extraction and the funding-spend
+  classification only. The findings read this repository's own code.
+  Behavior, opcode names and public wire forms only; no source text,
+  private helper structure, log or error string, or internal
+  decomposition was copied. R6, R8 and R30 are unchanged; the notes
+  correct them by addition.
+  **Passed the KDF Dirty Gate** on 2026-12-23, measure 0.03, PASS, no leak
+  findings, in one pass with the additions of the same date in chapter 52
+  (the status note after R70 and the pointer after §52.10A), chapter 33 (the
+  status note after R6) and chapter 05 (the status note after R27); those
+  chapters point here for the attestation.
+  Scope attestation of the clearance:
+  - *Extent:* the secret-hash slots of the version-two UTXO scripts (taker
+    funding, taker payment, maker payment) and how 20-byte and 32-byte
+    hashes enter them; the data-carrier output of the version-two payment
+    transactions; secret extraction and the funding-spend classification;
+    the version-two algorithm choice and the width checks on negotiated
+    hashes. Compared at the rows `v2.6.0-beta` and `v3.0.0-beta`; the row
+    `main (as of 2026-10-07)` was compared by difference, which does not
+    touch the subject. About nine corpus source units were examined.
+  - *Method:* reading the candidate and the corpus at each tabled state,
+    plus mechanical row-to-row differences. No code-block comparison tool
+    was run, since the candidate has no code blocks. Opcodes and byte
+    layouts were judged forced by the on-chain script format.
+  - *Measure:* 0.03, PASS, no leak findings, dated 2026-12-23.
+- *Clean-side addition (2026-12-23, after the gate pass; updated
+  2026-12-24) -- the maintainer questions after the status note after
+  R30.* They restate, as questions, choices the cleared notes leave open,
+  and record the maintainer's decisions of 2026-12-23 on questions 1 (the
+  builders refuse a width other than 20 or 32 bytes) and 3 (the
+  maker-payment data output carries both secret hashes, with the script
+  fix); questions 2 and 4 stay open. They add no fact about the reference
+  and take no forbidden-class input, so chapter 01 R38 is not engaged. No
+  cleared sentence was edited.

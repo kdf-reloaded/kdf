@@ -1319,6 +1319,21 @@ B13. **Tests this section adds** (beside those of the plan). A job received
 >   is covered by Reloaded watchers only; a reference watcher still refuses
 >   it. A swap whose maker holds one key is covered by both.
 
+> **Status note (2026-12-23, Reloaded-original, clean side; maintainer
+> decision of 2026-12-23).** This note adds to B1 and B5; their text stays
+> as written.
+>
+> - *The key condition covers all three families (B1).* A coin of the
+>   UTXO-standard, BCH or QTUM family opts in only when it holds its private
+>   key: a single key or a software HD key. A coin signed by a hardware or
+>   external signer does not opt in, whichever of the three families it
+>   belongs to. B1's wording attached the condition to UTXO-standard alone.
+> - *The watcher role (B5).* The same opt-in decides a watcher's
+>   subscription and its admission (B6, "both coins are enabled and opt
+>   in"). A watcher node therefore does not watch a coin it activated with a
+>   hardware signer, although a watcher signs nothing. This is accepted for
+>   step 1.
+
 ## 9.11 Tests
 
 T1. **Topic-shape test.** The substrate shall include a
@@ -1790,3 +1805,8 @@ V3. The publish-subscribe overlay the substrate rides on is
   watcher jobs kept over a restart. *Inputs:* §9.10A as cleared on
   2026-12-20, the maintainer's decisions of 2026-12-22 and this repository's
   own code. No other reference input was used. It needs no Dirty Gate pass.
+- *Reloaded-original addition (2026-12-23): the key condition of §9.10B B1.*
+  A status note at the end of §9.10B extends B1's key condition to BCH and
+  QTUM and states that it also decides the watcher role. *Inputs:* the
+  maintainer's decision of 2026-12-23 and this repository's own code. No
+  reference input was used. It needs no Dirty Gate pass.

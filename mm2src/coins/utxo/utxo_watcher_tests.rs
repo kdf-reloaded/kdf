@@ -1538,12 +1538,12 @@ fn native_mempool_transaction_that_left_is_skipped() {
     );
 }
 
-/// The families do not opt in to watching while their methods exist (CRD ch.09 R17; PR 4 switches it on).
+/// A coin of the family that holds its private key opts in to watching (CRD ch.09 §9.10B B1).
 #[test]
-fn the_families_answer_the_watcher_methods_without_opting_in() {
+fn the_families_answer_the_watcher_methods_and_opt_in() {
     let (client, _server) = fee_server(|_| {});
     let coin = utxo_coin_from_fields(family_fields(Family::Utxo, client));
-    assert!(!coin.is_supported_by_watchers());
+    assert!(coin.is_supported_by_watchers());
 }
 
 // ---------- the transaction-index detection ----------

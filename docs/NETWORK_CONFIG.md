@@ -764,6 +764,66 @@ your own full node.
 
 Read more: CRD chapter 21, §21.4 (status note of 2026-11-17) and §21.9 (R-N3 to R-N9), R21.10B.2.
 
+### Swap watchers
+
+A watcher is a node that finishes a legacy swap for a taker that went offline. The taker hands it two transactions
+it signed in advance: a claim of the maker payment and a refund of its own payment. When the maker claims, the
+watcher puts the swap's secret into the claim and sends it, so the taker gets its coins. When nobody claims, the
+watcher sends the refund after the lock time. A watcher never holds the taker's keys and is paid nothing.
+
+Watching works for UTXO coins, BCH and QTUM when the coin holds its own private key: a single key or a software HD
+wallet. A coin signed by a hardware wallet does not take part, and other coin families do not take part yet. Both
+coins of a swap must take part.
+
+All three settings are optional top-level members of `MM2.json`:
+
+| Setting | Default | What it does |
+|---|---|---|
+| `is_watcher` | `false` | `true` makes the node a watcher. It listens for the swap data of the coins it has activated and runs a job for each swap it receives. It needs both coins of a swap activated. |
+| `use_watchers` | `true` | As a taker, the node hands the data of each swap whose two coins take part to watchers. `false` sends nothing, builds no transactions for watchers and records no `WatcherMessageSent`. |
+| `watcher_conf` | see below | The watcher's timing, read when a job starts. |
+
+`watcher_conf` has four members:
+
+| Member | Default | Meaning |
+|---|---|---|
+| `wait_taker_payment` | `60` | Seconds the job waits before it first looks for the taker payment (at least 0). |
+| `wait_maker_payment_spend_factor` | `1.0` | How long the job waits for the taker's own claim, as a factor of the swap's lock duration. |
+| `refund_start_factor` | `1.5` | When the refund starts, as a factor of the lock duration. |
+| `search_interval` | `300` | Seconds between two looks for a claim or refund (at least 1). |
+
+A missing member takes its default, and unknown members are ignored. A member of the wrong type, for example a
+string instead of a number, makes the node use the defaults for the whole object.
+
+**What a taker does.** It hands its swap data once before it sends its payment, once right after, and then every
+60 seconds while it waits for the maker's claim. A swap that resumes after a restart hands it again at once. A
+taker cannot know whether any watcher took its swap, so keep your node running anyway where you can. When a
+watcher claimed or refunded for it, the swap shows that in `my_swap_status`, also while it is still running.
+
+**What a watcher needs.**
+
+- For a coin read through its own daemon, the daemon must keep a transaction index (`txindex=1`). Without it the
+  node takes no jobs for that coin and logs this once an hour. While the daemon is still building its index, the
+  coin counts as having none. No restart is needed: the node takes jobs within about 5 minutes after the index
+  is complete. A coin read through Electrum needs nothing.
+- The node takes at most 64 jobs from one taker key and 512 in total, counted after the swap's trading fee was
+  checked. A job ends when its swap is settled, or 30 days after the taker's lock time.
+- Jobs are not kept over a restart yet. A watcher that restarts picks up a swap again only when its taker hands it
+  again.
+- A watcher does not watch a coin it activated with a hardware wallet, although a watcher signs nothing.
+- A watcher also runs in the browser build.
+
+**Mixed setups.** A KDF Reloaded taker works with GLEEC KDF watchers and the other way round. A GLEEC KDF watcher
+listens only for coins activated with the `enable` method. When the maker of a swap holds different keys on its two
+coins, which is the usual case under an HD wallet, only KDF Reloaded watchers can finish that swap.
+
+> **Compatibility:** the settings mean the same as in GLEEC KDF. KDF Reloaded adds the per-key and total job
+> limits, the transaction-index rule, the repeat every 60 seconds and the extra key for HD makers. See
+> [GLEEC compatibility](GLEEC_COMPATIBILITY.md).
+
+Read more: CRD chapter 09, §9.10A and §9.10B with its status notes; the plan
+[`v1-taker-watchers`](plans/v1-taker-watchers.md).
+
 ## Adding a New Network
 
 1. Create `mm2src/mm2_net_config/src/netid_XXXX.rs`
