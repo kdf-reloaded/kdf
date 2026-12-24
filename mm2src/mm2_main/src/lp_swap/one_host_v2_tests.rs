@@ -20,7 +20,7 @@ use crate::mm2::lp_swap::one_host_v2::{maker_completed, maker_follow_facts, on_f
                                        FailedRefundSend, V2FollowFacts};
 use crate::mm2::lp_swap::recovery_record::{recorded_attempt, run_refund_on_one_host};
 use crate::mm2::lp_swap::swap_v2_common::{CappedRead, FundingRefundBranch, StoredMakerNegotiationData,
-                                          StoredTakerNegotiationData, TakerSwapStorage};
+                                          StoredTakerNegotiationData, StoredTx, TakerSwapStorage};
 use crate::mm2::lp_swap::swap_v2_rpcs;
 use crate::mm2::lp_swap::taker_swap::REOPEN_LOOKBACK_SECS;
 use crate::mm2::lp_swap::taker_swap_v2::{TakerSwapDbRepr, TakerSwapEvent as TakerV2Event};
@@ -107,7 +107,10 @@ fn maker_repr(uuid: Uuid, coin: &str, started_at: u64, events: Vec<MakerV2Event>
         maker_coin: coin.into(),
         maker_volume: MmNumber::from("10"),
         maker_secret: H256Json::from([0xABu8; 32]),
-        maker_secret_hash: BytesJson::from(vec![1u8; 20]),
+        // A stored record is read only when its secret hash is the hash of its secret (CRD ch.52 §52.10A).
+        maker_secret_hash: crypto::secret_hash_algo::SecretHashAlgo::DHASH160
+            .hash_secret(&[0xABu8; 32])
+            .into(),
         secret_hash_algo: crypto::secret_hash_algo::SecretHashAlgo::DHASH160,
         started_at,
         lock_duration: LOCK,
@@ -131,7 +134,9 @@ fn taker_repr(uuid: Uuid, coin: &str, started_at: u64, events: Vec<TakerV2Event>
         maker_coin: "MARTY".into(),
         maker_volume: MmNumber::from("10"),
         taker_secret: H256Json::from([0xCDu8; 32]),
-        taker_secret_hash: BytesJson::from(vec![2u8; 20]),
+        taker_secret_hash: crypto::secret_hash_algo::SecretHashAlgo::SHA256
+            .hash_secret(&[0xCDu8; 32])
+            .into(),
         secret_hash_algo: crypto::secret_hash_algo::SecretHashAlgo::SHA256,
         started_at,
         lock_duration: LOCK,
@@ -144,7 +149,8 @@ fn taker_repr(uuid: Uuid, coin: &str, started_at: u64, events: Vec<TakerV2Event>
         uuid,
         p2p_keypair: None,
         events,
-        maker_p2p_pub: BytesJson::from(vec![0x03; 33]),
+        // A valid compressed point, as a stored record must hold (the maker's fixture uses the same bytes).
+        maker_p2p_pub: BytesJson::from(vec![0x02; 33]),
         swap_version: 2,
     }
 }
@@ -154,14 +160,14 @@ fn maker_refund_required() -> MakerV2Event {
         maker_coin_start_block: 1,
         taker_coin_start_block: 2,
         negotiation_data: maker_negotiation(),
-        maker_payment: BytesJson::from(vec![0xAA]),
+        maker_payment: StoredTx::with_fixed_hash(vec![0xAA]),
         reason: AbortReason::InternalError("the taker did not pay".to_owned()),
     }
 }
 
 fn taker_payment_refund_required() -> TakerV2Event {
     TakerV2Event::TakerPaymentRefundRequired {
-        taker_payment: BytesJson::from(vec![0xBB]),
+        taker_payment: StoredTx::with_fixed_hash(vec![0xBB]),
         negotiation_data: taker_negotiation(),
         reason: AbortReason::InternalError("the maker did not spend".to_owned()),
     }
@@ -172,7 +178,7 @@ fn taker_funding_refund_required() -> TakerV2Event {
         maker_coin_start_block: 1,
         taker_coin_start_block: 2,
         negotiation_data: taker_negotiation(),
-        taker_funding: BytesJson::from(vec![0xCC]),
+        taker_funding: StoredTx::with_fixed_hash(vec![0xCC]),
         reason: AbortReason::InternalError("the maker did not pay".to_owned()),
     }
 }
@@ -1017,8 +1023,8 @@ fn shown(node: &Node, uuid: &Uuid) -> Vec<Json> {
 fn t52_30_the_answers_of_a_failed_swap_of_version_two_carry_recovered_later() {
     let node = Node::new();
     let refunded = MakerV2Event::MakerPaymentRefunded {
-        maker_payment: BytesJson::from(vec![0xAA]),
-        maker_payment_refund: BytesJson::from(vec![0x01]),
+        maker_payment: StoredTx::with_fixed_hash(vec![0xAA]),
+        maker_payment_refund: StoredTx::with_fixed_hash(vec![0x01]),
         reason: AbortReason::InternalError("the taker did not pay".to_owned()),
     };
     let swaps = [
