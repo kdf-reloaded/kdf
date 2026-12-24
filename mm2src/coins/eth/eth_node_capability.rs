@@ -15,6 +15,8 @@
 //!
 //! - [`NodeCapabilities`] — the record of one node set; [`NodeSet`](super::alloy_compat::node_set::NodeSet) holds it.
 //! - [`Lookback`], [`CallState`], [`AnswerSeen`] — what the record says, and what the transport tells it.
+//! - [`LogProbeFailed`], [`LogProbeFailure`] — the mark *log probe failed* (CRD ch.35, status note of 2026-12-23 after
+//!   T35.62).
 //! - [`swap_depth`] — the swap depth *D* from a block time and a lock time (item 2).
 //! - [`ProbeClock`] — the clock, the random source and the timers of the probe; production uses the system's.
 //! - [`spawn_platform_node_probe`] — the probe of a platform (item 3).
@@ -29,14 +31,16 @@
 //!   sets "short". A state read never moves the lookback.
 //! - A node that is not yet known counts as able. A hold never changes whether a node is able. A refused node is able
 //!   only while its filter route works (CRD ch.35, status note of 2026-12-21 after T35.61, item 4).
+//! - Only the probe sets the mark *log probe failed*, and any log read of the node answered with a result ends it; while
+//!   it is set the node is not able (CRD ch.35, status note of 2026-12-23 after T35.62, items 2 to 4).
 //! - No lock here is held across an `.await`, and no line or answer names a node by more than the R35.1.14 host-only
 //!   form; an answer never carries a node's own error text.
 //! - The probe of one node takes at most [`PROBE_NODE_BOUND_S`], each of its requests at most [`NODE_CUTOFF_S`]. A
 //!   token starts no probe; the probe of a platform ends with the platform's instance and when the node stops.
 
 use super::alloy_compat::assert_send_future;
-use super::alloy_compat::provider::provider_with_cutoff;
-use super::alloy_compat::transport::NODE_CUTOFF_S;
+use super::alloy_compat::provider::{provider_noting_log_failures, provider_with_cutoff};
+use super::alloy_compat::transport::{LogFailureNote, NODE_CUTOFF_S};
 #[cfg(test)] use super::eth_logs_window::BackgroundOwner;
 use super::eth_logs_window::{lookback_failure, FilterLogs, REORG_MARGIN_BLOCKS};
 use super::*;
@@ -52,7 +56,7 @@ use futures::future::{abortable, BoxFuture};
 use parking_lot::Mutex as PlMutex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future as StdFuture;
-use std::sync::Weak;
+use std::sync::{PoisonError, Weak};
 
 /// The fee methods every EVM coin uses: the legacy gas price reads both, and the EIP-1559 estimator the second.
 pub(crate) const FEE_METHODS: [&str; 2] = ["eth_gasPrice", "eth_feeHistory"];
@@ -110,6 +114,42 @@ pub enum CallState {
     Failed,
 }
 
+/// Why the probe's log requests of a node failed (CRD ch.35, status note of 2026-12-23 after T35.62, items 1 and 2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogProbeFailure {
+    /// HTTP 429 with no JSON-RPC error in its body, or a JSON-RPC error that ch.64 reads as `slow_down`.
+    SlowDown,
+    /// Any other HTTP status outside 2xx, with no JSON-RPC error in its body.
+    HttpStatus,
+}
+
+impl LogProbeFailure {
+    fn name(self) -> &'static str {
+        match self {
+            LogProbeFailure::SlowDown => "slow_down",
+            LogProbeFailure::HttpStatus => "http_status",
+        }
+    }
+
+    fn meaning(self) -> &'static str {
+        match self {
+            LogProbeFailure::SlowDown => "HTTP 429 or a rate limit",
+            LogProbeFailure::HttpStatus => "an HTTP failure status",
+        }
+    }
+}
+
+/// The mark *log probe failed* of a node (CRD ch.35, status note of 2026-12-23 after T35.62, item 1), as `node_status`
+/// shows it (item 6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct LogProbeFailed {
+    /// The reason of the latest probe that failed so.
+    pub reason: LogProbeFailure,
+    /// Since when the mark is set, UNIX seconds.
+    pub since: u64,
+}
+
 /// What the transport saw of one exchange with a node, for [`NodeCapabilities::learn`].
 pub(crate) enum AnswerSeen<'a> {
     /// The node answered with this result, as JSON text.
@@ -141,6 +181,10 @@ struct Entry {
     block_time: Option<f64>,
     /// The highest tip the node itself has reported (item 4).
     tip: Option<u64>,
+    /// The mark *log probe failed* (CRD ch.35, status note of 2026-12-23 after T35.62, item 1).
+    log_probe_failed: Option<LogProbeFailed>,
+    /// Whether the node has had its WARN line of the mark in this session (the same note, item 7).
+    warned_log_probe: bool,
 }
 
 impl Default for Entry {
@@ -157,6 +201,8 @@ impl Default for Entry {
             fee_failures_told: BTreeSet::new(),
             block_time: None,
             tip: None,
+            log_probe_failed: None,
+            warned_log_probe: false,
         }
     }
 }
@@ -202,6 +248,7 @@ pub(crate) struct EntryView {
     pub(crate) contract_call: CallState,
     pub(crate) fee_calls: BTreeMap<String, CallState>,
     pub(crate) last_probe: Option<u64>,
+    pub(crate) log_probe_failed: Option<LogProbeFailed>,
 }
 
 impl NodeCapabilities {
@@ -341,6 +388,64 @@ impl NodeCapabilities {
         }
     }
 
+    /// The probe found that its log requests of the node `index` failed with `reason` at `at`, UNIX seconds (CRD ch.35,
+    /// status note of 2026-12-23 after T35.62, items 1, 2 and 7): the mark is set, or a set mark takes the reason and
+    /// keeps its time. The first mark of the node in the session writes one WARN line, a later one a DEBUG line.
+    pub(crate) fn log_probe_failed(&self, index: usize, reason: LogProbeFailure, at: f64) {
+        let first = {
+            let mut entries = self.entries.lock();
+            let Some(entry) = entries.get_mut(index) else {
+                return;
+            };
+            match &mut entry.log_probe_failed {
+                Some(mark) => {
+                    mark.reason = reason;
+                    return;
+                },
+                None => {
+                    entry.log_probe_failed = Some(LogProbeFailed {
+                        reason,
+                        since: at.max(0.) as u64,
+                    });
+                    !std::mem::replace(&mut entry.warned_log_probe, true)
+                },
+            }
+        };
+        let name = &self.names[index];
+        if first {
+            warn!(
+                "{name} failed its log probe with {}: the probe's log requests got {}; it does not count for the \
+                 readiness of a swap until it answers a log read",
+                reason.name(),
+                reason.meaning()
+            );
+        } else {
+            debug!("{name} failed its log probe with {} again", reason.name());
+        }
+    }
+
+    /// A log read of the node `index` was answered with a result (the same note, item 3): the mark ends, with one INFO
+    /// line. The lookback stays as it is.
+    fn log_read_answered(&self, index: usize) {
+        let ended = self
+            .entries
+            .lock()
+            .get_mut(index)
+            .and_then(|entry| entry.log_probe_failed.take())
+            .is_some();
+        if ended {
+            info!(
+                "{} answered a log read; its failed log probe has ended",
+                self.names[index]
+            );
+        }
+    }
+
+    /// The mark *log probe failed* of the node `index`.
+    pub(crate) fn log_probe_mark(&self, index: usize) -> Option<LogProbeFailed> {
+        self.entries.lock().get(index).and_then(|entry| entry.log_probe_failed)
+    }
+
     /// The probe of the node `index` ended at `at`, UNIX seconds.
     pub(crate) fn probe_ended(&self, index: usize, at: u64) { self.change(index, |entry| entry.last_probe = Some(at)); }
 
@@ -372,6 +477,7 @@ impl NodeCapabilities {
                 .map(|(method, state)| ((*method).to_owned(), *state))
                 .collect(),
             last_probe: entry.last_probe,
+            log_probe_failed: entry.log_probe_failed,
         })
     }
 
@@ -423,13 +529,18 @@ impl NodeCapabilities {
     /// Learns from one answer of the node `index` to the request `method` whose JSON body is `body` (item 4). Only
     /// reads that a swap makes teach something: the tip, a log read below it, an `eth_call` of a swap contract. A
     /// state read teaches nothing about the lookback, whatever its block: a node that keeps only recent state still
-    /// serves the logs a swap reads. Every other answer is ignored, and so is a body that cannot be read.
+    /// serves the logs a swap reads. Every other answer is ignored, and so is a body that cannot be read. A log read
+    /// answered with a result, at any depth, ends the mark *log probe failed* (CRD ch.35, status note of 2026-12-23 after
+    /// T35.62, item 3).
     pub(crate) fn learn(&self, index: usize, method: &str, body: &[u8], answer: AnswerSeen<'_>) {
         if !matches!(
             method,
             "eth_blockNumber" | "eth_getBlockByNumber" | "eth_getLogs" | "eth_call"
         ) {
             return;
+        }
+        if method == "eth_getLogs" && matches!(answer, AnswerSeen::Result(_)) {
+            self.log_read_answered(index);
         }
         let Ok(request) = serde_json::from_slice::<Json>(body) else {
             return;
@@ -535,6 +646,11 @@ fn answered_with_error<E>(error: &RpcError<E>) -> bool {
     matches!(error, RpcError::ErrorResp(_) | RpcError::DeserError { .. })
 }
 
+/// Whether a request got an answer from the node: a result, a JSON-RPC error or a result that cannot be read.
+fn got_answer<T, E>(outcome: &Result<T, RpcError<E>>) -> bool {
+    outcome.as_ref().map_or_else(answered_with_error, |_| true)
+}
+
 /// Starts the probe of the platform `ticker` that has just been registered (item 3), in the background: it does not
 /// delay the caller. The probe is work of the instance whose scope is current, as the history collector is (CRD ch.43
 /// R43.1E.5 item 4): it is registered with that instance's `CoinWork` before this returns, and ends when the instance
@@ -606,18 +722,16 @@ impl EthCoin {
 
     /// Whether `instance`, a node of this coin, is able for swap reads (item 5): its logs state is serving, or it is
     /// refused and its filter route works (CRD ch.35, status note of 2026-12-21 after T35.61, item 4); and its
-    /// lookback is not short at a depth at or below *D*. Nothing that is unknown and no hold makes a serving node not
-    /// able; a refused node whose filter route is unknown or not usable is not able.
+    /// lookback is not short at a depth at or below *D*; and its log probe has not failed (CRD ch.35, status note of
+    /// 2026-12-23 after T35.62, item 4). Nothing that is unknown and no hold makes a serving node not able; a refused
+    /// node whose filter route is unknown or not usable is not able.
     pub(crate) fn node_is_able(&self, instance: &Web3Instance) -> bool {
         let scan_name = instance.scan_name();
         let reads_logs = !self.logs_window.logs_state(&scan_name).is_refused()
             || self.logs_window.filter_logs(&scan_name) == FilterLogs::Works;
-        reads_logs
-            && instance
-                .place
-                .set()
-                .capabilities()
-                .lookback_is_able(instance.place.index())
+        let capabilities = instance.place.set().capabilities();
+        let index = instance.place.index();
+        reads_logs && capabilities.lookback_is_able(index) && capabilities.log_probe_mark(index).is_none()
     }
 
     /// The number of distinct hosts of this coin's configured nodes that have an able node (ch.51, status note of
@@ -665,6 +779,7 @@ impl EthCoin {
                     contract_call: CallState::Unknown,
                     fee_calls: BTreeMap::new(),
                     last_probe: None,
+                    log_probe_failed: None,
                 });
                 let entry = NodeStatusEntry {
                     name: host_only(&instance.url),
@@ -679,6 +794,7 @@ impl EthCoin {
                     contract_call: view.contract_call,
                     fee_calls: view.fee_calls,
                     last_probe: view.last_probe,
+                    log_probe_failed: view.log_probe_failed,
                     able: self.node_is_able(instance),
                 };
                 (place.position(), entry)
@@ -708,7 +824,8 @@ pub struct NodeStatus {
 }
 
 /// One node of a [`NodeStatus`]. It names the node by its host-only form and holds no node error text. `filter_logs`
-/// and `logs_via` are the fields of the filter route (CRD ch.64, status note of 2026-12-21).
+/// and `logs_via` are the fields of the filter route (CRD ch.64, status note of 2026-12-21), `log_probe_failed` the mark
+/// of a failed log probe (CRD ch.64, status note of 2026-12-23).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct NodeStatusEntry {
     pub name: String,
@@ -723,6 +840,7 @@ pub struct NodeStatusEntry {
     pub contract_call: CallState,
     pub fee_calls: BTreeMap<String, CallState>,
     pub last_probe: Option<u64>,
+    pub log_probe_failed: Option<LogProbeFailed>,
     pub able: bool,
 }
 
@@ -812,8 +930,14 @@ impl EthCoin {
             })
         };
 
+        // Whether the node answered a request of this probe that is not a log request (CRD ch.35, status note of
+        // 2026-12-23 after T35.62, item 2).
+        let mut answered_other = false;
+
         // The two blocks of the block time (item 2).
-        let tip = match within(clock, NODE_CUTOFF_S, block(BlockNumber::Latest)).await {
+        let latest = within(clock, NODE_CUTOFF_S, block(BlockNumber::Latest)).await;
+        answered_other |= latest.as_ref().is_some_and(got_answer);
+        let tip = match latest {
             Some(Ok(Some(head))) => match (hex_number(&head["number"]), hex_number(&head["timestamp"])) {
                 (Some(number), Some(time)) => Some((number, time)),
                 _ => None,
@@ -828,6 +952,7 @@ impl EthCoin {
                 block(BlockNumber::Number(number - BLOCK_TIME_SPAN)),
             )
             .await;
+            answered_other |= older.as_ref().is_some_and(got_answer);
             if let Some(Ok(Some(old))) = older {
                 if let Some(old_time) = hex_number(&old["timestamp"]) {
                     let block_time = time.saturating_sub(old_time) as f64 / BLOCK_TIME_SPAN as f64;
@@ -842,6 +967,7 @@ impl EthCoin {
         let contract = self.swap_contract_address;
         if !contract.is_zero() {
             if let Some(outcome) = within(clock, NODE_CUTOFF_S, self.zero_payment_call(&provider, contract)).await {
+                answered_other |= got_answer(&outcome);
                 match outcome {
                     Ok(_) => capabilities.probe_contract_call(index, true),
                     Err(e) if answered_with_error(&e) => capabilities.probe_contract_call(index, false),
@@ -856,16 +982,28 @@ impl EthCoin {
                 Ok(event) => event.signature(),
                 Err(_) => H256::zero(),
             };
-            let querier = self.logs_querier_on(instance.web3.clone());
-            let _ = within(clock, NODE_CUTOFF_S, querier.get_logs(topic, contract, number, number)).await;
+            // The latest reason a log request of this probe sets the mark for, until a later one is answered (CRD ch.35,
+            // status note of 2026-12-23 after T35.62, item 2).
+            let (outcome, failure) = self.probe_log_read(instance, clock, topic, contract, number).await;
+            let mut log_failure = if matches!(outcome, Some(Ok(_))) { None } else { failure };
             if let Some(depth) = depth.filter(|depth| *depth <= number) {
-                let querier = self.logs_querier_on(instance.web3.clone());
                 let at = number - depth;
-                match within(clock, NODE_CUTOFF_S, querier.get_logs(topic, contract, at, at)).await {
+                let (outcome, failure) = self.probe_log_read(instance, clock, topic, contract, at).await;
+                log_failure = if matches!(outcome, Some(Ok(_))) {
+                    None
+                } else {
+                    failure.or(log_failure)
+                };
+                match outcome {
                     Some(Ok(_)) => capabilities.answered_at(index, depth),
                     Some(Err(e)) if lookback_failure(&e) => capabilities.short_at(index, depth),
                     _ => (),
                 }
+            }
+            // The log requests go out only after the newest block was answered, so whether the node answered another
+            // request of the probe is known here.
+            if let (Some(reason), true) = (log_failure, answered_other) {
+                capabilities.log_probe_failed(index, reason, clock.now());
             }
         }
 
@@ -896,6 +1034,31 @@ impl EthCoin {
             Some(Err(e)) if answered_with_error(&e) => capabilities.probe_fee_call(index, FEE_METHODS[1], false),
             _ => (),
         }
+    }
+
+    /// One log request of the probe of `instance`, over the logs of `contract` with the first topic `topic` in the block
+    /// `at` (item 3), on the node's own provider; `None` as its outcome when it got no answer within the cutoff. The
+    /// second value is the reason the request sets the mark *log probe failed* for, when it failed so (CRD ch.35, status
+    /// note of 2026-12-23 after T35.62, item 2). A provider that is not the transport of the coin notes nothing.
+    async fn probe_log_read(
+        &self,
+        instance: &Web3Instance,
+        clock: &dyn ProbeClock,
+        topic: H256,
+        contract: Address,
+        at: u64,
+    ) -> (Option<Result<(), String>>, Option<LogProbeFailure>) {
+        let (provider, note) = provider_noting_log_failures(&instance.web3)
+            .unwrap_or_else(|| (instance.web3.clone(), LogFailureNote::default()));
+        let querier = self.logs_querier_on(provider);
+        let outcome = within(clock, NODE_CUTOFF_S, querier.get_logs(topic, contract, at, at))
+            .await
+            .map(|read| read.map(|_| ()));
+        let failure = match outcome {
+            Some(Err(_)) => note.lock().unwrap_or_else(PoisonError::into_inner).take(),
+            _ => None,
+        };
+        (outcome, failure)
     }
 
     /// An `eth_call` of the swap contract `contract`'s payment state for the zero id, at the latest block (item 3).

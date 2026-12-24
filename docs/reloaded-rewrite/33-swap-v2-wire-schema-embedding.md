@@ -210,6 +210,20 @@ The maker's opening message of the negotiation phase.
 be absent for UTXO-only swap pairs and present for any
 swap where at least one side is an EVM chain.
 
+> *Status note (2026-12-23, KDF Spec Reader; passed the KDF Dirty Gate
+> on 2026-12-23, measure 0.03; attestation in chapter 15 §15.18).* At the
+> rows `v2.6.0-beta` and `v3.0.0-beta` of
+> [chapter 02](02-baseline-state.md) §2.15A the width of `secret_hash`
+> (§33.3.2) and of `taker_secret_hash` (§33.3.4) is set by the swap's
+> secret-hash algorithm, chosen from the coin pair and the same for both
+> fields of one swap: 20 bytes (RIPEMD-160 of SHA-256) when both coins
+> are UTXO coins, 32 bytes (SHA-256) when at least one coin is an EVM
+> coin. A UTXO leg therefore receives either width;
+> [chapter 15](15-swap-v2-utxo-path.md) records, in the status note after
+> its R6, how either width enters its scripts. The width checks on
+> receipt are bound by [chapter 52](52-swap-v2-state-machine.md) R25
+> check 3 and R71.
+
 ### 33.3.3 `Abort`
 
 A negotiation-abort message with a free-text reason.
@@ -413,3 +427,11 @@ D2. **Forward-secret signing keys.** The signing in
   itself is the R31 verbatim embedding named above, not clean-room
   derived; see chapter 34 §34.3 (Interop reuse — wire-format-only
   source) for its ledger entry.
+  Addition of 2026-12-23 (KDF Spec Reader; passed the KDF Dirty Gate on
+  2026-12-23, measure 0.03, no leak findings, in one pass with the chapter 15
+  status notes after R6 and R30; scope attestation in chapter 15 §15.18): the status
+  note after R6. Forbidden-class input taken, under the chapter-01
+  two-team procedure, for the secret-hash algorithm selection of
+  version-two swaps only, at the rows `v2.6.0-beta` and `v3.0.0-beta`. No
+  source text, private helper structure, log or error string, or internal
+  decomposition was copied. No sentence of the chapter is changed.

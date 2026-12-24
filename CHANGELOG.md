@@ -950,6 +950,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   answers. `recover_funds_of_swap` answers for it as for any refunded swap. This applies to ETH and ERC20 tokens.
   Detail: PR #670; CRD ch.51, status note of 2026-12-19 after R118.
 
+#### EVM nodes
+
+- **A node whose log reads always get HTTP 429 no longer counts as able to read the swap history.** Some public
+  nodes answer every request but `eth_getLogs`, and answer that one with HTTP 429 or another failure status and no
+  JSON-RPC error. The hourly check of the nodes learned nothing from such an answer, so the node stayed "not checked
+  yet" and counted as able for the check before a new swap. Now, when the check's log reads of a node fail that way
+  while the node answers the check's other requests, the node is not able until one of its log reads succeeds.
+  `node_status` shows it in the new field `log_probe_failed` (`null`, or the reason `slow_down` or `http_status`
+  and the time), and one WARN line names the node by host. The hold such an answer gives is unchanged. Detail: PR
+  #708; CRD ch.35, status note of 2026-12-23 after T35.62, test row T35.67; ch.64, status note of 2026-12-23.
+
 #### Swaps
 
 - **A running version-two swap now keeps the fee to send its own payment, also when the fee is paid in the
@@ -977,7 +988,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   secret hashes, the maker's followed by the taker's, instead of the maker's alone. No release of this project
   starts a fresh version-two swap (a fresh swap is always a legacy swap, and a version-two swap is only resumed
   from storage), so no release of this project built a payment with the older script, and only the new one is built.
-  Detail: PR #710; CRD ch.15, status note of 2026-12-23 after R6.
+  Detail: PR #710; CRD ch.15, the status notes after R6 and R30 (added by #711) and the implementation note after
+  them.
 
 ### Fixed
 
