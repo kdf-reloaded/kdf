@@ -191,7 +191,8 @@ mod tests {
     use super::super::maker_swap::MakerSwapEvent;
     use super::super::maker_swap_v2::MakerSwapEvent as MakerV2Event;
     use super::super::swap_rpc::SwapError;
-    use super::super::swap_v2_common::{AbortReason, StoredMakerNegotiationData, StoredTakerNegotiationData};
+    use super::super::swap_v2_common::{AbortReason, StoredMakerNegotiationData, StoredTakerNegotiationData,
+                                       StoredTradeFee, StoredTx};
     use super::super::taker_swap::TakerSwapEvent;
     use super::super::taker_swap_v2::TakerSwapEvent as TakerV2Event;
     use super::super::TransactionIdentifier;
@@ -640,7 +641,7 @@ mod tests {
             maker_coin_start_block: 0,
             taker_coin_start_block: 0,
             negotiation_data: maker_negotiation(),
-            maker_payment: BytesJson::default(),
+            maker_payment: StoredTx::default(),
             reason: AbortReason::InternalError("x".to_owned()),
         }
     }
@@ -674,7 +675,11 @@ mod tests {
             maker_coin_start_block: 0,
             taker_coin_start_block: 0,
             negotiation_data: maker_negotiation(),
-            maker_payment_trade_fee: MmNumber::default(),
+            maker_payment_trade_fee: StoredTradeFee {
+                coin: String::new(),
+                amount: MmNumber::default(),
+                paid_from_trading_vol: false,
+            },
         }
     }
 
@@ -683,7 +688,7 @@ mod tests {
             maker_coin_start_block: 0,
             taker_coin_start_block: 0,
             negotiation_data: taker_negotiation(),
-            taker_funding: BytesJson::default(),
+            taker_funding: StoredTx::default(),
         }
     }
 
@@ -716,11 +721,11 @@ mod tests {
             maker_coin_start_block: 0,
             taker_coin_start_block: 0,
             negotiation_data: taker_negotiation(),
-            taker_funding: BytesJson::default(),
+            taker_funding: StoredTx::default(),
             reason: AbortReason::InternalError("x".to_owned()),
         };
         let taker_refund_payment = TakerV2Event::TakerPaymentRefundRequired {
-            taker_payment: BytesJson::default(),
+            taker_payment: StoredTx::default(),
             negotiation_data: taker_negotiation(),
             reason: AbortReason::InternalError("x".to_owned()),
         };

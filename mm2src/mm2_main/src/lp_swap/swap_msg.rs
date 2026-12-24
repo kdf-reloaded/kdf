@@ -99,23 +99,28 @@ pub fn broadcast_p2p_tx_msg(
     broadcast_p2p_msg(ctx, vec![topic], encoded_msg, from);
 }
 
-/// Spawns a loop that encodes, signs, and broadcasts a serializable message on `topic`
-/// every `interval` seconds. Returns an `AbortOnDropHandle` to stop it.
-pub fn broadcast_signed_msg_every<T: 'static + Serialize + Clone + Send>(
+/// Encodes `msg`, signs it with `signer` and broadcasts it once on `topic`, sent from the peer identity derived from
+/// `signer`. The taker's watcher payload is signed with its taker-coin HTLC key this way (CRD ch.09 §9.10A item 6.1),
+/// so that the watcher reads that key as the publishing key.
+pub fn broadcast_msg_signed_by<T: Serialize>(ctx: &MmArc, topic: String, msg: &T, signer: &KeyPair) {
+    if let Ok(encoded) = encode_and_sign(msg, &signer.private_bytes()) {
+        broadcast_p2p_msg(ctx, vec![topic], encoded, Some(signer.libp2p_peer_id()));
+    }
+}
+
+/// Spawns the loop that broadcasts `msg` signed by `signer` ([`broadcast_msg_signed_by`]) every `interval` seconds, the
+/// first time after one interval. Returns the handle that stops it on drop.
+pub fn broadcast_msg_signed_by_every<T: 'static + Serialize + Send>(
     ctx: MmArc,
     topic: String,
     msg: T,
     interval: f64,
-    p2p_privkey: Option<KeyPair>,
-    node_key_pair: KeyPair,
+    signer: KeyPair,
 ) -> AbortOnDropHandle {
     let fut = async move {
         loop {
-            let (p2p_private, from) = signing_identity(&p2p_privkey, &node_key_pair);
-            if let Ok(encoded) = encode_and_sign(&msg, &p2p_private) {
-                broadcast_p2p_msg(&ctx, vec![topic.clone()], encoded, from);
-            }
             Timer::sleep(interval).await;
+            broadcast_msg_signed_by(&ctx, topic.clone(), &msg, &signer);
         }
     };
     let (abortable, abort_handle) = abortable(fut);

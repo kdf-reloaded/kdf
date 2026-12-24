@@ -1485,6 +1485,17 @@ consumers are the version-two atomic-swap state machines bound
 in chapter 14 (chapter 15 for the UTXO path and chapter 17 for
 the EVM path).
 
+> *Status note (2026-12-23, KDF Spec Reader; passed the KDF Dirty Gate
+> on 2026-12-23, measure 0.03; attestation in chapter 15 §15.18).*
+> `DHASH160` is RIPEMD-160 of a single SHA-256 of the secret
+> (20 bytes), the composition Bitcoin script's `OP_HASH160` computes; the
+> phrase "double-SHA-256-then-RIPEMD-160" in R27 names the two-hash
+> composition, not a double SHA-256. `SHA256` is a single SHA-256 of the
+> secret (32 bytes). The persisted codes are `1` and `2` (chapter 52
+> §52.10A item 2). How each enters the version-two UTXO scripts is
+> recorded in [chapter 15](15-swap-v2-utxo-path.md) in the status note
+> after its R6.
+
 ## 5.12B Swap-Key Agreement under a Global-HD Login
 
 > **Scope (Reloaded-original, 2026-11-04).** Item H1 of plan
@@ -2604,3 +2615,12 @@ surface.
   on 2026-11-22, written from the cleared text of chapter 49 §49.2.2 and this
   repository's code; no forbidden-class input, chapter 01 R38 not engaged. No
   cleared sentence was edited.
+- *Status note added 2026-12-23 (after R27; KDF Spec Reader; passed the KDF
+  Dirty Gate on 2026-12-23, measure 0.03, no leak findings, in one pass with
+  the chapter 15 status notes after R6 and R30; scope attestation in chapter 15
+  §15.18).*
+  It states the two hash compositions and their persisted codes. Forbidden-class
+  input taken, under the chapter-01 two-team procedure, for the secret-hash
+  computation of version-two swaps only, at the rows `v2.6.0-beta` and
+  `v3.0.0-beta`. No source text or private structure was copied. No cleared
+  sentence was edited.

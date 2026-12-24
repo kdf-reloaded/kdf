@@ -1,7 +1,8 @@
 //! What each node of an EVM platform can do for a swap (CRD ch.35, status note of 2026-12-19 after T35.56; test rows
 //! T35.57 to T35.61) and the answer of `node_status` (CRD ch.64, status note of 2026-12-19 after D64.3; test row
 //! T64.9), with the filter route of a refused node (ch.35, status note of 2026-12-21 after T35.61, row T35.62; ch.64,
-//! status note of 2026-12-21, row T64.10).
+//! status note of 2026-12-21, row T64.10), and the mark of a node whose probe log reads fail at the HTTP level (ch.35,
+//! status note of 2026-12-23 after T35.62, row T35.67; ch.64, status note of 2026-12-23).
 //!
 //! Every node is a stub of the transport tests, so nothing reaches a network. The probe runs on a clock the test
 //! holds: no timer of the probe ends unless the test ends it, and its random delays are fixed. A test waits for the
@@ -69,6 +70,15 @@ struct Script {
     filters: bool,
     /// Whether the node answers `eth_uninstallFilter` only when the test lets it.
     holds_uninstall: bool,
+    /// The HTTP status, with no body, every `eth_getLogs` is answered with; `None`: as the other fields say.
+    logs_http: Option<u16>,
+    /// The JSON-RPC error, with HTTP 200, every `eth_getLogs` is answered with; `None`: as the other fields say.
+    logs_error: Option<(i64, &'static str)>,
+    /// The HTTP status, with no body, every `eth_newFilter` is answered with; `None`: as the other fields say.
+    new_filter_http: Option<u16>,
+    /// Whether every request of the probe other than `eth_getLogs` fails without an answer; the check of the node is
+    /// answered.
+    others_fail: bool,
 }
 
 impl Default for Script {
@@ -85,6 +95,10 @@ impl Default for Script {
             waits: false,
             filters: false,
             holds_uninstall: false,
+            logs_http: None,
+            logs_error: None,
+            new_filter_http: None,
+            others_fail: false,
         }
     }
 }
@@ -140,6 +154,24 @@ fn answer(world: &World, call: &Call) -> Reply {
 fn reply_to(script: &Script, call: &Call) -> Reply {
     let params = call.request["params"].clone();
     let error = |code: i64, message: &str| Reply::Body(error_body(&call.request, code, message));
+    match call.method.as_str() {
+        "eth_getLogs" => {
+            if let Some(status) = script.logs_http {
+                return Reply::Http(status, None, String::new());
+            }
+            if let Some((code, message)) = script.logs_error {
+                return error(code, message);
+            }
+        },
+        "eth_newFilter" => {
+            if let Some(status) = script.new_filter_http {
+                return Reply::Http(status, None, String::new());
+            }
+        },
+        "eth_chainId" | "web3_clientVersion" => (),
+        _ if script.others_fail => return Reply::Fail("connection refused".to_owned()),
+        _ => (),
+    }
     let result = match call.method.as_str() {
         "eth_getBlockByNumber" => {
             let number = if params[0] == json!("latest") {
@@ -214,9 +246,12 @@ struct TestClock {
 type PaMutex<T> = parking_lot::Mutex<T>;
 
 impl TestClock {
-    fn new() -> Arc<TestClock> {
+    fn new() -> Arc<TestClock> { TestClock::at(common::now_float()) }
+
+    /// A clock whose now is `now`.
+    fn at(now: f64) -> Arc<TestClock> {
         Arc::new(TestClock {
-            now: common::now_float(),
+            now,
             pending: PaMutex::new(Vec::new()),
             asked: PaMutex::new(Vec::new()),
         })
@@ -1146,6 +1181,340 @@ fn t17_8_26_the_uninstall_is_work_of_the_registered_coin_on_both_paths() {
     }
 }
 
+// ---- T35.67 A node whose probe log reads fail at the HTTP level ----
+
+/// A node that answers every `eth_getLogs` with the HTTP status `status` and no JSON-RPC body, and every other request
+/// with a result.
+fn logs_with_status(status: u16) -> Script {
+    Script {
+        logs_http: Some(status),
+        ..Script::default()
+    }
+}
+
+/// A node that answers every `eth_getLogs` with the JSON-RPC error `code` and `message` with HTTP 200, and every other
+/// request with a result.
+fn logs_with_error(code: i64, message: &'static str) -> Script {
+    Script {
+        logs_error: Some((code, message)),
+        ..Script::default()
+    }
+}
+
+/// `log_probe_failed` and `able` of the node at `position` (from 0) in the answer of `node_status`.
+fn mark_and_able(platform: &Platform, position: usize) -> (Json, Json) {
+    let status = serde_json::to_value(platform.coin.node_status()).unwrap();
+    let node = &status["nodes"][position];
+    (node["log_probe_failed"].clone(), node["able"].clone())
+}
+
+/// The mark of `node_status` with `reason` since the time `since` of a probe's clock.
+fn mark(reason: &str, since: f64) -> Json { json!({ "reason": reason, "since": since as u64 }) }
+
+/// One probe of the node `url` on `clock`, on this thread. Every request of it must be answered at once: no timer of
+/// the clock ends here.
+fn probe_now(platform: &Platform, url: &str, clock: &Arc<TestClock>) {
+    common::block_on(platform.coin.probe_node(platform.instance(url), &**clock));
+}
+
+/// Changes the script of the node `url`.
+fn rescript(platform: &Platform, url: &str, change: impl FnOnce(&mut Script)) {
+    change(platform.world.scripts.lock().unwrap().get_mut(&host_of(url)).unwrap());
+}
+
+/// A swap read of the logs of block `at` over the coin's failover path.
+fn swap_log_read(platform: &Platform, at: u64) -> Result<(), String> {
+    let querier = platform.coin.logs_querier();
+    common::block_on(querier.get_logs(H256::zero(), platform.coin.swap_contract_address, at, at)).map(|_| ())
+}
+
+/// T35.67, first sentences (the lab timeline): a node that answers every `eth_getLogs` with HTTP 429 and no JSON-RPC
+/// body, and every other request with a result, has the mark with reason `slow_down` after its probe and is not able;
+/// `node_status` shows the mark and `able: false`, and `able_hosts` drops by one. A second probe keeps the first time.
+#[test]
+fn t35_67_a_node_whose_probe_log_requests_get_http_429_is_marked_and_not_able() {
+    let platform = Platform::new(&[A, B], &[logs_with_status(429), Script::default()]);
+    assert_eq!(platform.coin.able_hosts(), 2);
+    let clock = TestClock::new();
+    assert!(platform.start(&clock));
+    wait_for_probes(&clock, 2);
+    let ranges = platform.log_ranges(A);
+    assert!(ranges.contains(&(TIP, TIP)), "no log request at the tip: {ranges:?}");
+    assert!(ranges.contains(&(TIP - D, TIP - D)), "no log request at D: {ranges:?}");
+    assert_eq!(
+        mark_and_able(&platform, 0),
+        (mark("slow_down", clock.now), json!(false)),
+        "the node with HTTP 429 on its log requests"
+    );
+    assert!(!platform.able(A), "a node whose log probe failed is able");
+    assert_eq!(mark_and_able(&platform, 1), (Json::Null, json!(true)), "the other node");
+    assert_eq!(platform.coin.able_hosts(), 1, "able_hosts did not drop by one");
+    let status = serde_json::to_value(platform.coin.node_status()).unwrap();
+    assert_eq!(status["able_hosts"], json!(1), "node_status shows another able_hosts");
+
+    // A second probe, an hour later, keeps the time of the first.
+    probe_now(&platform, A, &TestClock::at(clock.now + 3_600.));
+    assert_eq!(
+        mark_and_able(&platform, 0),
+        (mark("slow_down", clock.now), json!(false)),
+        "a second probe changed the time of the mark"
+    );
+}
+
+/// T35.67: one later log read of the node answered with a result ends the mark, also at the tip, and the node is able
+/// again; a swap read over the failover path and the next probe both end it. The lookback is left as it is.
+#[test]
+fn t35_67_a_log_read_answered_with_a_result_ends_the_mark() {
+    for by_probe in [false, true] {
+        let platform = Platform::new(&[A], &[logs_with_status(429)]);
+        let clock = TestClock::new();
+        probe_now(&platform, A, &clock);
+        assert_eq!(
+            mark_and_able(&platform, 0),
+            (mark("slow_down", clock.now), json!(false)),
+            "no mark after the probe, by probe: {by_probe}"
+        );
+        let lookback = platform.view(A).lookback;
+        rescript(&platform, A, |script| script.logs_http = None);
+        if by_probe {
+            probe_now(&platform, A, &TestClock::at(clock.now + 3_600.));
+        } else {
+            swap_log_read(&platform, TIP).expect("the swap read at the tip");
+            assert_eq!(
+                platform.view(A).lookback,
+                lookback,
+                "the end of the mark moved the lookback"
+            );
+        }
+        assert_eq!(
+            mark_and_able(&platform, 0),
+            (Json::Null, json!(true)),
+            "an answered log read did not end the mark, by probe: {by_probe}"
+        );
+        assert!(platform.able(A), "the node is not able again, by probe: {by_probe}");
+    }
+}
+
+/// T35.67: the same node answering `eth_getLogs` with HTTP 503 and no body gets the reason `http_status`; a JSON-RPC
+/// error with code 429 or a rate phrase, with HTTP 200, gets `slow_down`.
+#[test]
+fn t35_67_the_reason_follows_the_answer_of_the_log_requests() {
+    for (script, reason) in [
+        (logs_with_status(503), "http_status"),
+        (logs_with_error(429, "busy"), "slow_down"),
+        (logs_with_error(-32000, "too many requests, slow down"), "slow_down"),
+    ] {
+        let what = format!("{:?} {:?}", script.logs_http, script.logs_error);
+        let platform = Platform::new(&[A], &[script]);
+        let clock = TestClock::new();
+        probe_now(&platform, A, &clock);
+        assert_eq!(
+            mark_and_able(&platform, 0),
+            (mark(reason, clock.now), json!(false)),
+            "the mark of {what}"
+        );
+    }
+}
+
+/// T35.67: the reason is the latest one, and the time stays.
+#[test]
+fn t35_67_a_set_mark_keeps_its_time_and_takes_the_latest_reason() {
+    let platform = Platform::new(&[A], &[logs_with_status(503)]);
+    let clock = TestClock::new();
+    probe_now(&platform, A, &clock);
+    assert_eq!(mark_and_able(&platform, 0).0, mark("http_status", clock.now));
+    rescript(&platform, A, |script| script.logs_http = Some(429));
+    probe_now(&platform, A, &TestClock::at(clock.now + 3_600.));
+    assert_eq!(
+        mark_and_able(&platform, 0).0,
+        mark("slow_down", clock.now),
+        "the reason is not the latest or the time moved"
+    );
+}
+
+/// T35.67: no mark for a node that times out on every request, nor for one that answers every other request and times
+/// out on `eth_getLogs`.
+#[test]
+fn t35_67_a_request_without_an_answer_sets_no_mark() {
+    // Every request ends at its bound: no request of the node is ever answered, so every timer the probe waits on is
+    // the one of the request it waits for.
+    let platform = Platform::new(&[A], &[Script {
+        hangs: true,
+        ..Script::default()
+    }]);
+    let clock = TestClock::new();
+    assert!(platform.start(&clock));
+    while clock.asked(FIRST_HOUR_S) == 0 {
+        wait_until("a request or the end", || {
+            clock.pending().contains(&NODE_CUTOFF_S) || clock.asked(FIRST_HOUR_S) == 1
+        });
+        clock.fire(|secs| secs == NODE_CUTOFF_S);
+    }
+    assert_eq!(
+        mark_and_able(&platform, 0),
+        (Json::Null, json!(true)),
+        "a node that times out on every request has the mark"
+    );
+
+    // Only the log requests get no answer. A bound is fired once the probe has sent the next log request, which it
+    // then waits for: every request before it was answered.
+    let platform = Platform::new(&[A], &[Script {
+        logs_hang: true,
+        ..Script::default()
+    }]);
+    let clock = TestClock::new();
+    assert!(platform.start(&clock));
+    let mut fired = 0;
+    while clock.asked(FIRST_HOUR_S) == 0 {
+        wait_until("a log request or the end", || {
+            platform.log_ranges(A).len() > fired || clock.asked(FIRST_HOUR_S) == 1
+        });
+        if clock.asked(FIRST_HOUR_S) == 0 {
+            fired = platform.log_ranges(A).len();
+            clock.fire(|secs| secs == NODE_CUTOFF_S);
+        }
+    }
+    assert!(fired > 0, "the probe asked no log request");
+    assert_eq!(
+        mark_and_able(&platform, 0),
+        (Json::Null, json!(true)),
+        "a node whose log requests time out has the mark"
+    );
+}
+
+/// T35.67: no mark for a node that answers `eth_getLogs` with a JSON-RPC error that is no rate error.
+#[test]
+fn t35_67_a_json_rpc_error_that_is_no_rate_error_sets_no_mark() {
+    let platform = Platform::new(&[A], &[logs_with_error(-32000, "internal error")]);
+    let clock = TestClock::new();
+    probe_now(&platform, A, &clock);
+    assert!(!platform.log_ranges(A).is_empty(), "the probe asked no log request");
+    assert_eq!(
+        mark_and_able(&platform, 0),
+        (Json::Null, json!(true)),
+        "a JSON-RPC error that is no rate error set the mark"
+    );
+}
+
+/// T35.67 (item 2, second condition): no mark for a node that answers nothing else in the probe and gets HTTP 429 on
+/// `eth_getLogs`. The probe asks for logs only once the node has answered the newest block, so it asks none here.
+#[test]
+fn t35_67_a_probe_in_which_the_node_answered_nothing_else_sets_no_mark() {
+    let platform = Platform::new(&[A], &[Script {
+        others_fail: true,
+        ..logs_with_status(429)
+    }]);
+    let clock = TestClock::new();
+    probe_now(&platform, A, &clock);
+    assert!(
+        platform.log_ranges(A).is_empty(),
+        "a log request without the newest block"
+    );
+    assert_eq!(
+        mark_and_able(&platform, 0),
+        (Json::Null, json!(true)),
+        "a probe in which the node answered nothing else set the mark"
+    );
+}
+
+/// T35.67: a swap log read that gets HTTP 429 sets no mark, over the failover path nor on the node's own provider.
+#[test]
+fn t35_67_a_swap_log_read_with_http_429_sets_no_mark() {
+    let platform = Platform::new(&[A], &[logs_with_status(429)]);
+    swap_log_read(&platform, TIP).expect_err("the swap read over the failover path");
+    let querier = platform.coin.logs_querier_on(platform.instance(A).web3.clone());
+    common::block_on(querier.get_logs(H256::zero(), platform.coin.swap_contract_address, TIP, TIP))
+        .expect_err("the swap read of the node on its own");
+    assert_eq!(platform.log_ranges(A).len(), 2, "the swap reads were not sent");
+    assert_eq!(
+        mark_and_able(&platform, 0),
+        (Json::Null, json!(true)),
+        "a swap log read set the mark"
+    );
+}
+
+/// T35.67 (item 2, the filter route): a refused node read through the filter route whose `eth_newFilter` gets HTTP 429
+/// in the probe has the mark.
+#[test]
+fn t35_67_a_probe_through_the_filter_route_with_http_429_sets_the_mark() {
+    let platform = Platform::new(&[A], &[Script {
+        new_filter_http: Some(429),
+        ..serves_filters()
+    }]);
+    platform.refuse_logs(A);
+    let clock = TestClock::new();
+    probe_now(&platform, A, &clock);
+    assert_eq!(platform.log_ranges(A), vec![], "the refused node was sent eth_getLogs");
+    assert!(
+        filter_ranges(&platform, A).contains(&(TIP, TIP)),
+        "the probe did not go through the filter route"
+    );
+    assert_eq!(
+        mark_and_able(&platform, 0),
+        (mark("slow_down", clock.now), json!(false)),
+        "the filter route with HTTP 429 set no mark"
+    );
+}
+
+/// T35.67, last sentence: the WARN line is written once per node and session, two failing probes in a row and a mark
+/// set again after it ended notwithstanding, and names the reason; one INFO line each time the mark ends. Neither holds
+/// a path, a key or the node's answer text.
+#[test]
+fn t35_67_the_warn_line_once_per_node_and_session_and_the_info_line_at_the_end() {
+    let captured = install_log_capture();
+    const KEYED: &str = "https://warn.example/v3/SECRETPATHKEY?apikey=SECRETQUERYKEY";
+    let platform = Platform::new(&[KEYED], &[logs_with_error(-32000, "rate limit SECRETANSWER")]);
+    let clock = TestClock::new();
+    probe_now(&platform, KEYED, &clock);
+    probe_now(&platform, KEYED, &TestClock::at(clock.now + 3_600.));
+    assert_eq!(mark_and_able(&platform, 0).0, mark("slow_down", clock.now));
+    rescript(&platform, KEYED, |script| script.logs_error = None);
+    swap_log_read(&platform, TIP).expect("the swap read");
+    swap_log_read(&platform, TIP).expect("a second swap read");
+    assert_eq!(mark_and_able(&platform, 0).0, Json::Null);
+    // The mark is set again in the same session, with a new time, and ends again.
+    rescript(&platform, KEYED, |script| {
+        script.logs_error = Some((-32000, "rate limit SECRETANSWER"))
+    });
+    let again = TestClock::at(clock.now + 7_200.);
+    probe_now(&platform, KEYED, &again);
+    assert_eq!(
+        mark_and_able(&platform, 0).0,
+        mark("slow_down", again.now),
+        "the mark was not set again with its new time"
+    );
+    rescript(&platform, KEYED, |script| script.logs_error = None);
+    swap_log_read(&platform, TIP).expect("the swap read after the second mark");
+    assert_eq!(mark_and_able(&platform, 0).0, Json::Null, "the second mark did not end");
+    if !captured {
+        return;
+    }
+    let name = platform.instance(KEYED).scan_name();
+    assert!(name.contains("https://warn.example"), "{name}");
+    let lines: Vec<String> = captured_log_lines_of_this_thread()
+        .into_iter()
+        .filter(|line| line.contains(&name) && line.contains("log probe"))
+        .collect();
+    let count = |level: &str, text: &str| {
+        lines
+            .iter()
+            .filter(|line| line.starts_with(level) && line.contains(text))
+            .count()
+    };
+    assert_eq!(count("WARN", ""), 1, "one WARN line per node and session: {lines:?}");
+    assert_eq!(
+        count("WARN", "slow_down"),
+        1,
+        "the WARN line does not name the reason: {lines:?}"
+    );
+    assert_eq!(count("INFO", ""), 2, "one INFO line per end of the mark: {lines:?}");
+    for line in &lines {
+        for leak in ["SECRET", "/v3", "apikey"] {
+            assert!(!line.contains(leak), "a line of the mark holds `{leak}`: {line}");
+        }
+    }
+}
+
 // ---- T64.9 node_status ----
 
 /// A node URL that carries a key in its path and its query.
@@ -1216,6 +1585,7 @@ fn t64_9_node_status_lists_the_nodes_of_an_evm_platform() {
                     "contract_call": "unknown",
                     "fee_calls": unknown_fees,
                     "last_probe": null,
+                    "log_probe_failed": null,
                     "able": true,
                 },
                 {
@@ -1231,6 +1601,7 @@ fn t64_9_node_status_lists_the_nodes_of_an_evm_platform() {
                     "contract_call": "unknown",
                     "fee_calls": unknown_fees,
                     "last_probe": null,
+                    "log_probe_failed": null,
                     "able": false,
                 },
                 {
@@ -1246,6 +1617,7 @@ fn t64_9_node_status_lists_the_nodes_of_an_evm_platform() {
                     "contract_call": "works",
                     "fee_calls": { "eth_feeHistory": "failed", "eth_gasPrice": "works" },
                     "last_probe": 1_700_000_123u64,
+                    "log_probe_failed": null,
                     "able": true,
                 },
             ],

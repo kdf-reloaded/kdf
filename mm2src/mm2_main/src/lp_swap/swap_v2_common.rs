@@ -41,7 +41,7 @@ use derive_more::Display;
 use mm2_core::mm_ctx::MmArc;
 use mm2_err_handle::prelude::*;
 use mm2_state_machine::storable_state_machine::{StateMachineDbRepr, StateMachineStorage, StorableStateMachine};
-use rpc::v1::types::{Bytes as BytesJson, H256 as H256Json};
+use rpc::v1::types::Bytes as BytesJson;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -52,6 +52,7 @@ use super::nft_maker_swap_v2::{select_nft_swap_v2_post_maker_payment_restart_fro
                                select_nft_swap_v2_pre_maker_payment_restart, NftSwapV2PostMakerPaymentRestart,
                                NftSwapV2RestartDecision, NftSwapV2TakerAsset};
 use super::swap_lock::{SwapLock, SwapLockOps};
+pub use super::swap_v2_record::{RevealedFundingSecret, StoredTradeFee, StoredTx};
 use super::swap_versioning::{SwapVersion, NFT_SWAP_V2_VERSION};
 use super::{maker_swap_v2::MakerSwapDbRepr, maker_swap_v2::MakerSwapEvent, maker_swap_v2::MakerSwapStateMachine};
 use super::{taker_swap_v2::TakerSwapDbRepr, taker_swap_v2::TakerSwapEvent, taker_swap_v2::TakerSwapStateMachine};
@@ -128,6 +129,92 @@ pub enum AbortReason {
     TakerFundingRefundFailed(String),
     #[display(fmt = "Taker payment refund failed: {}", _0)]
     TakerPaymentRefundFailed(String),
+    // The discriminants of the five reference vocabularies that the list above lacks, each with the value type of
+    // its table (CRD ch.52 §52.10A item 4, item 7.5). This node reads them from stored records and does not write
+    // them itself.
+    #[display(fmt = "Failed to get maker coin block: {}", _0)]
+    FailedToGetMakerCoinBlock(String),
+    #[display(fmt = "Failed to get taker coin block: {}", _0)]
+    FailedToGetTakerCoinBlock(String),
+    #[display(fmt = "Failed to get maker payment fee: {}", _0)]
+    FailedToGetMakerPaymentFee(String),
+    #[display(fmt = "Failed to get taker payment spend fee: {}", _0)]
+    FailedToGetTakerPaymentSpendFee(String),
+    #[display(fmt = "Failed to get taker payment fee: {}", _0)]
+    FailedToGetTakerPaymentFee(String),
+    #[display(fmt = "Failed to get maker payment spend fee: {}", _0)]
+    FailedToGetMakerPaymentSpendFee(String),
+    #[display(fmt = "Balance check failure: {}", _0)]
+    BalanceCheckFailure(String),
+    #[display(fmt = "Did not receive taker negotiation: {}", _0)]
+    DidNotReceiveTakerNegotiation(String),
+    #[display(fmt = "Taker aborted negotiation: {}", _0)]
+    TakerAbortedNegotiation(String),
+    #[display(fmt = "Received invalid taker negotiation")]
+    ReceivedInvalidTakerNegotiation,
+    #[display(fmt = "Too large started_at difference: {}", _0)]
+    TooLargeStartedAtDiff(u64),
+    #[display(fmt = "Taker provided invalid funding locktime: {}", _0)]
+    TakerProvidedInvalidFundingLocktime(u64),
+    #[display(fmt = "Taker provided invalid payment locktime: {}", _0)]
+    TakerProvidedInvalidPaymentLocktime(u64),
+    #[display(fmt = "Failed to parse pubkey: {}", _0)]
+    FailedToParsePubkey(String),
+    #[display(fmt = "Did not receive taker funding info: {}", _0)]
+    DidNotReceiveTakerFundingInfo(String),
+    #[display(fmt = "Failed to parse taker funding: {}", _0)]
+    FailedToParseTakerFunding(String),
+    #[display(fmt = "Taker funding validation failed: {}", _0)]
+    TakerFundingValidationFailed(String),
+    #[display(fmt = "Failed to generate funding spend: {}", _0)]
+    FailedToGenerateFundingSpend(String),
+    #[display(fmt = "Failed to send maker payment: {}", _0)]
+    FailedToSendMakerPayment(String),
+    #[display(fmt = "Maker payment refund failed: {}", _0)]
+    MakerPaymentRefundFailed(String),
+    #[display(fmt = "Did not get taker payment: {}", _0)]
+    DidNotGetTakerPayment(String),
+    #[display(fmt = "Failed to parse taker payment: {}", _0)]
+    FailedToParseTakerPayment(String),
+    #[display(fmt = "Taker payment not confirmed in time: {}", _0)]
+    TakerPaymentNotConfirmedInTime(String),
+    #[display(fmt = "Did not get taker payment spend preimage: {}", _0)]
+    DidNotGetTakerPaymentSpendPreimage(String),
+    #[display(fmt = "Taker payment spend preimage is not valid: {}", _0)]
+    TakerPaymentSpendPreimageIsNotValid(String),
+    #[display(fmt = "Taker payment spend not confirmed in time: {}", _0)]
+    TakerPaymentSpendNotConfirmedInTime(String),
+    #[display(fmt = "Failed to parse taker preimage: {}", _0)]
+    FailedToParseTakerPreimage(String),
+    #[display(fmt = "Failed to parse taker signature: {}", _0)]
+    FailedToParseTakerSignature(String),
+    #[display(fmt = "Taker payment spend broadcast failed: {}", _0)]
+    TakerPaymentSpendBroadcastFailed(String),
+    #[display(fmt = "Taker funding not spent in time")]
+    TakerFundingNotSpentInTime,
+    #[display(fmt = "Taker funding reclaimed via timelock")]
+    TakerFundingReclaimedTimelock,
+    /// The value is the taker's funding secret, public on chain after that refund. The display does not print it.
+    #[display(fmt = "Taker funding reclaimed with its secret")]
+    TakerFundingReclaimedSecret(RevealedFundingSecret),
+    #[display(fmt = "Error on taker funding spend search: {}", _0)]
+    ErrorOnTakerFundingSpendSearch(String),
+    #[display(fmt = "Did not receive maker negotiation: {}", _0)]
+    DidNotReceiveMakerNegotiation(String),
+    #[display(fmt = "Failed to parse address: {}", _0)]
+    FailedToParseAddress(String),
+    #[display(fmt = "Maker provided invalid locktime: {}", _0)]
+    MakerProvidedInvalidLocktime(u64),
+    #[display(fmt = "Secret hash has unexpected length: {}", _0)]
+    SecretHashUnexpectedLen(u64),
+    #[display(fmt = "Did not receive maker negotiated: {}", _0)]
+    DidNotReceiveMakerNegotiated(String),
+    #[display(fmt = "Maker did not negotiate: {}", _0)]
+    MakerDidNotNegotiate(String),
+    #[display(fmt = "Failed to send taker funding: {}", _0)]
+    FailedToSendTakerFunding(String),
+    #[display(fmt = "Failed to send taker payment: {}", _0)]
+    FailedToSendTakerPayment(String),
 }
 
 /// Seconds between two reads of a confirmation (CRD ch.52 R19, R33).
@@ -734,6 +821,10 @@ pub enum SwapStateMachineError {
     /// does not run. The swap resumes from its saved record at the next start.
     #[display(fmt = "the node is stopping, the swap stops before its next step")]
     StopBeforeNextStep,
+    /// The stored record of the swap does not parse: a column or an event does not read (CRD ch.52 R9, fifth case;
+    /// §52.10A items 7.1, 7.2, 7.6). The swap is not resumed and stays unfinished in storage.
+    #[display(fmt = "The stored swap record does not parse: {}", _0)]
+    StoredRecordParse(String),
 }
 
 impl SwapStateMachineError {
@@ -741,7 +832,8 @@ impl SwapStateMachineError {
     pub fn is_node_stop(&self) -> bool {
         match self {
             SwapStateMachineError::StopEventNotSaved { .. } | SwapStateMachineError::StopBeforeNextStep => true,
-            SwapStateMachineError::Storage(_)
+            SwapStateMachineError::StoredRecordParse(_)
+            | SwapStateMachineError::Storage(_)
             | SwapStateMachineError::ReentrancyLock(_)
             | SwapStateMachineError::Recreate(_) => false,
         }
@@ -759,6 +851,28 @@ pub enum SwapRecreateError {
     CoinNotActive(String),
     #[display(fmt = "Internal: {}", _0)]
     Internal(String),
+}
+
+/// The per-swap peer-to-peer key pair of a stored swap. Every stored record reaches a recreate through `get_repr`,
+/// which refuses a key of any width but 32 bytes (CRD ch.52 §52.10A item 7.6), so the key is never shortened or
+/// zero-filled here; a key of another width refuses the recreate.
+pub(super) fn p2p_keypair_from_repr(
+    stored: Option<super::maker_swap_v2::SerializableKeypairBytes>,
+) -> Result<Option<keys::KeyPair>, MmError<SwapRecreateError>> {
+    let Some(stored) = stored else { return Ok(None) };
+    let secret: [u8; 32] = stored.0.as_slice().try_into().map_err(|_| {
+        MmError::new(SwapRecreateError::Internal(format!(
+            "the stored p2p key holds {} bytes, not 32",
+            stored.0.len()
+        )))
+    })?;
+    let private = keys::Private {
+        prefix: 0,
+        secret: keys::Secret::from(secret),
+        compressed: true,
+        checksum_type: Default::default(),
+    };
+    Ok(keys::KeyPair::from_private(private).ok())
 }
 
 /// Context needed to recreate coin instances during swap recovery.
@@ -796,11 +910,15 @@ pub struct StoredTxPreimage {
 
 // Negotiation data (what gets stored in events for reconstruction) -----------
 
-/// Stored negotiation data from the maker side (used in maker events).
+/// Stored negotiation data from the maker side (used in maker events). The stored member names are those of the
+/// reference (CRD ch.52 §52.10A item 4, item 7.4); this project's older names read as aliases (the status note of
+/// 2026-12-22 after §52.10A, item 2).
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct StoredMakerNegotiationData {
     pub taker_secret_hash: BytesJson,
+    #[serde(rename = "taker_coin_htlc_pub_from_taker", alias = "taker_coin_htlc_pub")]
     pub taker_coin_htlc_pub: BytesJson,
+    #[serde(rename = "maker_coin_htlc_pub_from_taker", alias = "maker_coin_htlc_pub")]
     pub maker_coin_htlc_pub: BytesJson,
     pub taker_coin_swap_contract: Option<BytesJson>,
     pub maker_coin_swap_contract: Option<BytesJson>,
@@ -808,15 +926,20 @@ pub struct StoredMakerNegotiationData {
     pub taker_funding_locktime: u64,
 }
 
-/// Stored negotiation data from the taker side (used in taker events).
+/// Stored negotiation data from the taker side (used in taker events). The stored member names are those of the
+/// reference (CRD ch.52 §52.10A item 4, item 7.4); this project's older names read as aliases (the status note of
+/// 2026-12-22 after §52.10A, item 2).
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct StoredTakerNegotiationData {
     pub maker_secret_hash: BytesJson,
+    #[serde(rename = "maker_coin_htlc_pub_from_maker", alias = "maker_coin_htlc_pub")]
     pub maker_coin_htlc_pub: BytesJson,
+    #[serde(rename = "taker_coin_htlc_pub_from_maker", alias = "taker_coin_htlc_pub")]
     pub taker_coin_htlc_pub: BytesJson,
     pub maker_coin_swap_contract: Option<BytesJson>,
     pub taker_coin_swap_contract: Option<BytesJson>,
     pub maker_payment_locktime: u64,
+    #[serde(rename = "taker_coin_maker_address", alias = "taker_coin_address")]
     pub taker_coin_address: String,
 }
 
@@ -870,16 +993,30 @@ impl StateMachineDbRepr for TakerSwapDbRepr {
 
 cfg_native! {
     use async_trait::async_trait;
-    use crypto::secret_hash_algo::SecretHashAlgo;
     use db_common::sqlite::rusqlite::params;
     use serde_json;
     use std::str::FromStr;
     use super::{MAKER_SWAP_V2_TYPE, TAKER_SWAP_V2_TYPE};
+    use super::swap_v2_record::{amount_from_text, amount_to_text, check_other_p2p_pub, events_from_json,
+                                normalized_events, p2p_privkey_from_column, p2p_privkey_to_column,
+                                secret_from_column, secret_hash_algo_code, secret_hash_algo_from_row, FeeCoins,
+                                StoredTxs, SwapLeg};
+    use serde::de::DeserializeOwned;
 
-    fn secret_hash_algo_to_i64(algo: SecretHashAlgo) -> i64 {
-        match algo {
-            SecretHashAlgo::DHASH160 => 0,
-            SecretHashAlgo::SHA256 => 1,
+    /// Why a stored row could not be turned into the record of a swap.
+    enum RowReadError {
+        /// The database could not be read.
+        Storage(String),
+        /// A column or an event does not read (CRD ch.52 R9, fifth case).
+        Parse(String),
+    }
+
+    impl From<RowReadError> for SwapStateMachineError {
+        fn from(e: RowReadError) -> Self {
+            match e {
+                RowReadError::Storage(e) => SwapStateMachineError::Storage(e),
+                RowReadError::Parse(e) => SwapStateMachineError::StoredRecordParse(e),
+            }
         }
     }
 
@@ -906,8 +1043,7 @@ cfg_native! {
         }
 
         async fn get_repr(&self, id: Self::MachineId) -> Result<Self::DbRepr, Self::Error> {
-            get_swap_repr::<MakerSwapDbRepr>(&self.ctx, &id, MAKER_SWAP_V2_TYPE)
-                .map_to_mm(|e| SwapStateMachineError::Storage(e.to_string()))
+            get_swap_repr::<MakerSwapDbRepr>(&self.ctx, &id, MAKER_SWAP_V2_TYPE).map_to_mm(SwapStateMachineError::from)
         }
 
         async fn has_record_for(&mut self, id: &Self::MachineId) -> Result<bool, Self::Error> {
@@ -916,7 +1052,8 @@ cfg_native! {
         }
 
         async fn store_event(&mut self, id: Self::MachineId, event: MakerSwapEvent) -> Result<(), Self::Error> {
-            append_swap_v2_event::<MakerSwapEvent>(&self.ctx, &id, &event)
+            append_swap_v2_event::<MakerSwapEvent>(&self.ctx, &id, event)
+                .await
                 .map_to_mm(|e| SwapStateMachineError::Storage(e.to_string()))
         }
 
@@ -954,8 +1091,7 @@ cfg_native! {
         }
 
         async fn get_repr(&self, id: Self::MachineId) -> Result<Self::DbRepr, Self::Error> {
-            get_swap_repr::<TakerSwapDbRepr>(&self.ctx, &id, TAKER_SWAP_V2_TYPE)
-                .map_to_mm(|e| SwapStateMachineError::Storage(e.to_string()))
+            get_swap_repr::<TakerSwapDbRepr>(&self.ctx, &id, TAKER_SWAP_V2_TYPE).map_to_mm(SwapStateMachineError::from)
         }
 
         async fn has_record_for(&mut self, id: &Self::MachineId) -> Result<bool, Self::Error> {
@@ -964,7 +1100,8 @@ cfg_native! {
         }
 
         async fn store_event(&mut self, id: Self::MachineId, event: TakerSwapEvent) -> Result<(), Self::Error> {
-            append_swap_v2_event::<TakerSwapEvent>(&self.ctx, &id, &event)
+            append_swap_v2_event::<TakerSwapEvent>(&self.ctx, &id, event)
+                .await
                 .map_to_mm(|e| SwapStateMachineError::Storage(e.to_string()))
         }
 
@@ -1045,15 +1182,17 @@ cfg_native! {
             other_coin: repr.taker_coin.clone(),
             started_at: repr.started_at,
             swap_type: MAKER_SWAP_V2_TYPE,
-            maker_volume: repr.maker_volume.to_decimal().to_string(),
-            taker_volume: repr.taker_volume.to_decimal().to_string(),
-            premium: repr.taker_premium.to_decimal().to_string(),
-            dex_fee: repr.dex_fee_amount.to_decimal().to_string(),
-            dex_fee_burn: repr.dex_fee_burn.to_decimal().to_string(),
+            // CRD ch.52 §52.10A item 7.1: rational text; item 7.2: the reference code; item 7.6: 32 zero bytes
+            // for "no own key".
+            maker_volume: amount_to_text(&repr.maker_volume),
+            taker_volume: amount_to_text(&repr.taker_volume),
+            premium: amount_to_text(&repr.taker_premium),
+            dex_fee: amount_to_text(&repr.dex_fee_amount),
+            dex_fee_burn: amount_to_text(&repr.dex_fee_burn),
             secret: repr.maker_secret.0.to_vec(),
             secret_hash: repr.maker_secret_hash.to_vec(),
-            secret_hash_algo: secret_hash_algo_to_i64(repr.secret_hash_algo),
-            p2p_privkey: repr.p2p_keypair.as_ref().map(|k| k.0.clone()).unwrap_or_default(),
+            secret_hash_algo: secret_hash_algo_code(repr.secret_hash_algo),
+            p2p_privkey: p2p_privkey_to_column(repr.p2p_keypair.as_ref().map(|k| k.0.as_slice())),
             lock_duration: repr.lock_duration,
             maker_coin_confs: repr.conf_settings.maker_coin_confs,
             maker_coin_nota: repr.conf_settings.maker_coin_nota,
@@ -1071,15 +1210,16 @@ cfg_native! {
             other_coin: repr.maker_coin.clone(),
             started_at: repr.started_at,
             swap_type: TAKER_SWAP_V2_TYPE,
-            maker_volume: repr.maker_volume.to_decimal().to_string(),
-            taker_volume: repr.taker_volume.to_decimal().to_string(),
-            premium: repr.taker_premium.to_decimal().to_string(),
-            dex_fee: repr.dex_fee_amount.to_decimal().to_string(),
-            dex_fee_burn: repr.dex_fee_burn.to_decimal().to_string(),
+            // CRD ch.52 §52.10A items 7.1, 7.2 and 7.6, as for the maker row.
+            maker_volume: amount_to_text(&repr.maker_volume),
+            taker_volume: amount_to_text(&repr.taker_volume),
+            premium: amount_to_text(&repr.taker_premium),
+            dex_fee: amount_to_text(&repr.dex_fee_amount),
+            dex_fee_burn: amount_to_text(&repr.dex_fee_burn),
             secret: repr.taker_secret.0.to_vec(),
             secret_hash: repr.taker_secret_hash.to_vec(),
-            secret_hash_algo: secret_hash_algo_to_i64(repr.secret_hash_algo),
-            p2p_privkey: repr.p2p_keypair.as_ref().map(|k| k.0.clone()).unwrap_or_default(),
+            secret_hash_algo: secret_hash_algo_code(repr.secret_hash_algo),
+            p2p_privkey: p2p_privkey_to_column(repr.p2p_keypair.as_ref().map(|k| k.0.as_slice())),
             lock_duration: repr.lock_duration,
             maker_coin_confs: repr.conf_settings.maker_coin_confs,
             maker_coin_nota: repr.conf_settings.maker_coin_nota,
@@ -1105,47 +1245,108 @@ cfg_native! {
         Ok(count > 0)
     }
 
-    /// Append an event to the events_json array of a V2 swap.
-    fn append_swap_v2_event<E: Serialize>(ctx: &MmArc, uuid: &Uuid, event: &E) -> Result<(), String> {
-        let mut conn = ctx.sqlite_connection();
-        let uuid_str = uuid.to_string();
+    /// The event array of a V2 row with the tickers of the swap's maker and taker coins.
+    struct EventsRow {
+        events_json: String,
+        maker_coin: String,
+        taker_coin: String,
+    }
 
-        let tx = conn
-            .transaction()
-            .map_err(|e| format!("Failed to start transaction for {}: {}", uuid, e))?;
-
-        // Read existing events
-        let events_str: String = tx
+    /// Reads the event array of a V2 row and the tickers of its two coins.
+    fn read_events_row(ctx: &MmArc, uuid: &Uuid) -> Result<EventsRow, String> {
+        let conn = ctx.sqlite_connection();
+        let (events_json, my_coin, other_coin, swap_type): (String, String, String, i64) = conn
             .query_row(
-                "SELECT events_json FROM my_swaps WHERE uuid = ?1",
-                params![uuid_str],
-                |row| row.get(0),
+                "SELECT events_json, my_coin, other_coin, swap_type FROM my_swaps WHERE uuid = ?1",
+                params![uuid.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
-            .map_err(|e| format!("Failed to read events for {}: {}", uuid, e))?;
+            .map_err(|e| format!("Failed to read events for {}: {}", id_for_log(uuid), e))?;
+        let (maker_coin, taker_coin) = if swap_type == MAKER_SWAP_V2_TYPE as i64 {
+            (my_coin, other_coin)
+        } else {
+            (other_coin, my_coin)
+        };
+        Ok(EventsRow { events_json, maker_coin, taker_coin })
+    }
 
-        let mut events: Vec<serde_json::Value> = serde_json::from_str(&events_str)
-            .map_err(|e| format!("Failed to parse events_json for {}: {}", uuid, e))?;
+    /// Fills in the identifier of every stored transaction that has none by parsing its bytes with the coin of its
+    /// leg (CRD ch.52 §52.10A item 7.7; the status note of 2026-12-22 after §52.10A, item 3). Only this project's
+    /// older records lack identifiers; the running swap has both coins active. An empty member (an older record's
+    /// missing transaction) stays as it is.
+    async fn fill_missing_tx_hashes<E: StoredTxs>(
+        ctx: &MmArc,
+        events: &mut [E],
+        maker_ticker: &str,
+        taker_ticker: &str,
+    ) -> Result<(), String> {
+        let mut maker_coin: Option<MmCoinEnum> = None;
+        let mut taker_coin: Option<MmCoinEnum> = None;
+        for event in events.iter_mut() {
+            for (leg, tx) in event.stored_txs_mut() {
+                if tx.tx_hash.is_some() || tx.tx_hex.0.is_empty() {
+                    continue;
+                }
+                let (slot, ticker) = match leg {
+                    SwapLeg::Maker => (&mut maker_coin, maker_ticker),
+                    SwapLeg::Taker => (&mut taker_coin, taker_ticker),
+                };
+                if slot.is_none() {
+                    let coin = lp_coinfind(ctx, ticker)
+                        .await?
+                        .ok_or_else(|| format!("the coin {} is not active", ticker))?;
+                    *slot = Some(coin);
+                }
+                let coin = slot.as_ref().ok_or_else(|| format!("the coin {} is not active", ticker))?;
+                let parsed = coin
+                    .tx_enum_from_bytes(&tx.tx_hex.0)
+                    .map_err(|e| format!("a stored transaction of {} does not parse: {}", ticker, e))?;
+                tx.tx_hash = Some(parsed.tx_hash());
+            }
+        }
+        Ok(())
+    }
 
-        let event_val = serde_json::to_value(event)
-            .map_err(|e| format!("Failed to serialize event for {}: {}", uuid, e))?;
-        events.push(event_val);
-
+    /// Appends an event to the event array of a V2 swap (CRD ch.52 §52.10A item 7.7). The whole array is read in any
+    /// form it was stored in and written again in the newest form, with the identifier of every stored transaction,
+    /// so that one record never mixes two forms. Only `events_json` is written; the other columns stay as they are.
+    async fn append_swap_v2_event<E>(ctx: &MmArc, uuid: &Uuid, event: E) -> Result<(), String>
+    where
+        E: Serialize + DeserializeOwned + StoredTxs,
+    {
+        let stored = read_events_row(ctx, uuid)?;
+        let fee_coins = FeeCoins::from_conf(ctx, &stored.maker_coin, &stored.taker_coin);
+        let mut events: Vec<E> = events_from_json(&stored.events_json, &fee_coins)
+            .map_err(|e| format!("Failed to read the events of {}: {}", id_for_log(uuid), e))?;
+        events.push(event);
+        fill_missing_tx_hashes(ctx, &mut events, &stored.maker_coin, &stored.taker_coin)
+            .await
+            .map_err(|e| format!("Failed to complete the events of {}: {}", id_for_log(uuid), e))?;
         let updated = serde_json::to_string(&events)
-            .map_err(|e| format!("Failed to serialize updated events for {}: {}", uuid, e))?;
+            .map_err(|e| format!("Failed to serialize updated events for {}: {}", id_for_log(uuid), e))?;
 
-        tx.execute(
-            "UPDATE my_swaps SET events_json = ?1 WHERE uuid = ?2",
-            params![updated, uuid_str],
-        )
-        .map_err(|e| format!("Failed to update events for swap {}: {}", uuid, e))?;
-
-        tx.commit()
-            .map_err(|e| format!("Failed to commit transaction for {}: {}", uuid, e))
+        // The array was read before the coin lookups above; it is written only if it is still the one read.
+        let conn = ctx.sqlite_connection();
+        let changed = conn
+            .execute(
+                "UPDATE my_swaps SET events_json = ?1 WHERE uuid = ?2 AND events_json = ?3",
+                params![updated, uuid.to_string(), stored.events_json],
+            )
+            .map_err(|e| format!("Failed to update events for swap {}: {}", id_for_log(uuid), e))?;
+        if changed == 0 {
+            return Err(format!(
+                "The events of swap {} changed while an event was appended",
+                id_for_log(uuid)
+            ));
+        }
+        Ok(())
     }
 
     /// Get the full swap DB repr for a V2 swap.
-    /// We reconstruct it from the row columns + deserialized events.
-    fn get_swap_repr<R: for<'de> Deserialize<'de>>(ctx: &MmArc, uuid: &Uuid, swap_type: u8) -> Result<R, String> {
+    /// We reconstruct it from the row columns + deserialized events. A row in the reference form and a row in this
+    /// project's older form both read; a column or an event that does not read refuses the whole row (CRD ch.52
+    /// R9, fifth case; §52.10A items 7.1–7.6; the status note of 2026-12-22 after §52.10A, items 2 and 4).
+    fn get_swap_repr<R: DeserializeOwned>(ctx: &MmArc, uuid: &Uuid, swap_type: u8) -> Result<R, RowReadError> {
         let conn = ctx.sqlite_connection();
         let uuid_str = uuid.to_string();
 
@@ -1171,7 +1372,7 @@ cfg_native! {
                         dex_fee_burn: row.get(8)?,
                         secret: row.get(9)?,
                         secret_hash: row.get(10)?,
-                        secret_hash_algo: row.get::<_, i64>(11)? as u8,
+                        secret_hash_algo: row.get::<_, i64>(11)?,
                         p2p_privkey: row.get(12)?,
                         lock_duration: row.get::<_, i64>(13)? as u64,
                         maker_coin_confs: row.get::<_, i64>(14)? as u64,
@@ -1183,28 +1384,42 @@ cfg_native! {
                     })
                 },
             )
-            .map_err(|e| format!("Failed to read swap repr for {}: {}", uuid, e))?;
+            .map_err(|e| RowReadError::Storage(format!("Failed to read swap repr for {}: {}", id_for_log(uuid), e)))?;
+
+        let parse = |e: String| RowReadError::Parse(format!("swap {}: {}", id_for_log(uuid), e));
+        let (maker_ticker, taker_ticker) = if swap_type == MAKER_SWAP_V2_TYPE {
+            (&row.my_coin, &row.other_coin)
+        } else {
+            (&row.other_coin, &row.my_coin)
+        };
 
         // Build the full repr as JSON, then deserialize to R.
         // This works because MakerSwapDbRepr and TakerSwapDbRepr are both Deserialize.
-        let events_val: serde_json::Value = serde_json::from_str(&row.events_json)
-            .map_err(|e| format!("Failed to parse events_json for {}: {}", uuid, e))?;
+        let fee_coins = FeeCoins::from_conf(ctx, maker_ticker, taker_ticker);
+        let events_val = normalized_events(&row.events_json, &fee_coins).map_err(parse)?;
 
-        let mut secret_arr = [0u8; 32];
-        let len = row.secret.len().min(32);
-        secret_arr[..len].copy_from_slice(&row.secret[..len]);
-        let secret_h256 = H256Json::from(secret_arr);
-
-        let p2p_keypair = if row.p2p_privkey.iter().any(|&b| b != 0) {
-            Some(serde_json::json!(row.p2p_privkey))
-        } else {
-            None
+        // CRD ch.52 §52.10A item 7.1 and the status note of 2026-12-22 after §52.10A, item 2: rational text, or
+        // this project's older decimal.
+        let amount = |text: &str| {
+            amount_from_text(text)
+                .and_then(|amount| serde_json::to_value(amount).map_err(|e| e.to_string()))
+                .map_err(parse)
         };
+        let maker_volume = amount(&row.maker_volume)?;
+        let taker_volume = amount(&row.taker_volume)?;
+        let premium = amount(&row.premium)?;
+        let dex_fee = amount(&row.dex_fee)?;
+        let dex_fee_burn = amount(&row.dex_fee_burn)?;
 
-        let secret_hash_algo_str = match row.secret_hash_algo {
-            1 => "SHA256",
-            _ => "DHASH160",
-        };
+        // CRD ch.52 §52.10A item 7.6: exact widths, nothing shortened, padded or zero-filled.
+        let secret_h256 = secret_from_column(&row.secret).map_err(parse)?;
+        let p2p_keypair = p2p_privkey_from_column(&row.p2p_privkey).map_err(parse)?.map(|key| serde_json::json!(key));
+        check_other_p2p_pub(&row.other_p2p_pub).map_err(parse)?;
+
+        // CRD ch.52 §52.10A item 7.2: the code, checked against the stored secret hash.
+        let secret_hash_algo = secret_hash_algo_from_row(row.secret_hash_algo, &row.secret, &row.secret_hash)
+            .map_err(parse)?;
+        let secret_hash_algo_str = serde_json::to_value(secret_hash_algo).map_err(|e| parse(e.to_string()))?;
 
         let conf_settings = serde_json::json!({
             "maker_coin_confs": row.maker_coin_confs,
@@ -1221,17 +1436,17 @@ cfg_native! {
         let repr_json = if swap_type == MAKER_SWAP_V2_TYPE {
             serde_json::json!({
                 "maker_coin": row.my_coin,
-                "maker_volume": row.maker_volume,
+                "maker_volume": maker_volume,
                 "maker_secret": secret_h256,
                 "maker_secret_hash": secret_hash_bytes,
                 "secret_hash_algo": secret_hash_algo_str,
                 "started_at": row.started_at,
                 "lock_duration": row.lock_duration,
                 "taker_coin": row.other_coin,
-                "taker_volume": row.taker_volume,
-                "taker_premium": row.premium,
-                "dex_fee_amount": row.dex_fee,
-                "dex_fee_burn": row.dex_fee_burn,
+                "taker_volume": taker_volume,
+                "taker_premium": premium,
+                "dex_fee_amount": dex_fee,
+                "dex_fee_burn": dex_fee_burn,
                 "conf_settings": conf_settings,
                 "uuid": uuid_str,
                 "p2p_keypair": p2p_keypair,
@@ -1242,17 +1457,17 @@ cfg_native! {
         } else {
             serde_json::json!({
                 "maker_coin": row.other_coin,
-                "maker_volume": row.maker_volume,
+                "maker_volume": maker_volume,
                 "taker_secret": secret_h256,
                 "taker_secret_hash": secret_hash_bytes,
                 "secret_hash_algo": secret_hash_algo_str,
                 "started_at": row.started_at,
                 "lock_duration": row.lock_duration,
                 "taker_coin": row.my_coin,
-                "taker_volume": row.taker_volume,
-                "taker_premium": row.premium,
-                "dex_fee_amount": row.dex_fee,
-                "dex_fee_burn": row.dex_fee_burn,
+                "taker_volume": taker_volume,
+                "taker_premium": premium,
+                "dex_fee_amount": dex_fee,
+                "dex_fee_burn": dex_fee_burn,
                 "conf_settings": conf_settings,
                 "uuid": uuid_str,
                 "p2p_keypair": p2p_keypair,
@@ -1262,8 +1477,7 @@ cfg_native! {
             })
         };
 
-        serde_json::from_value(repr_json)
-            .map_err(|e| format!("Failed to deserialize swap repr for {}: {}", uuid, e))
+        serde_json::from_value(repr_json).map_err(|e| parse(e.to_string()))
     }
 
     /// Helper struct to hold a row from my_swaps.
@@ -1279,7 +1493,7 @@ cfg_native! {
         dex_fee_burn: String,
         secret: Vec<u8>,
         secret_hash: Vec<u8>,
-        secret_hash_algo: u8,
+        secret_hash_algo: i64,
         p2p_privkey: Vec<u8>,
         lock_duration: u64,
         maker_coin_confs: u64,
@@ -1346,18 +1560,12 @@ cfg_native! {
     }
 
     /// Read all events for a V2 swap from the DB (for recovery).
-    pub fn read_swap_v2_events<E: for<'de> Deserialize<'de>>(ctx: &MmArc, uuid: &Uuid) -> Result<Vec<E>, String> {
-        let conn = ctx.sqlite_connection();
-        let uuid_str = uuid.to_string();
-        let events_str: String = conn
-            .query_row(
-                "SELECT events_json FROM my_swaps WHERE uuid = ?1",
-                params![uuid_str],
-                |row| row.get(0),
-            )
-            .map_err(|e| format!("Failed to read events for {}: {}", uuid, e))?;
-        serde_json::from_str(&events_str)
-            .map_err(|e| format!("Failed to deserialize events for {}: {}", uuid, e))
+    /// The events read in any form they were stored in (CRD ch.52 §52.10A item 7.3).
+    pub fn read_swap_v2_events<E: DeserializeOwned>(ctx: &MmArc, uuid: &Uuid) -> Result<Vec<E>, String> {
+        let stored = read_events_row(ctx, uuid)?;
+        let fee_coins = FeeCoins::from_conf(ctx, &stored.maker_coin, &stored.taker_coin);
+        events_from_json(&stored.events_json, &fee_coins)
+            .map_err(|e| format!("Failed to deserialize events for {}: {}", id_for_log(uuid), e))
     }
 
     /// Read the swap_type for a given UUID (for dispatch during RPC).
@@ -1586,7 +1794,7 @@ fn latest_maker_payment_from_maker_events(events: &[MakerSwapEvent]) -> Option<&
         | MakerSwapEvent::MakerPaymentRefunded { maker_payment, .. }
         | MakerSwapEvent::TakerPaymentReceived { maker_payment, .. }
         | MakerSwapEvent::TakerPaymentReceivedPreimageSkipped { maker_payment, .. }
-        | MakerSwapEvent::TakerPaymentSpent { maker_payment, .. } => Some(maker_payment),
+        | MakerSwapEvent::TakerPaymentSpent { maker_payment, .. } => Some(&maker_payment.tx_hex),
         MakerSwapEvent::Initialized { .. }
         | MakerSwapEvent::WaitingForTakerFunding { .. }
         | MakerSwapEvent::TakerFundingReceived { .. }
@@ -1601,7 +1809,7 @@ fn latest_maker_payment_from_taker_events(events: &[TakerSwapEvent]) -> Option<&
         | TakerSwapEvent::MakerPaymentConfirmed { maker_payment, .. }
         | TakerSwapEvent::TakerPaymentSent { maker_payment, .. }
         | TakerSwapEvent::TakerPaymentSentPreimageSendingSkipped { maker_payment, .. }
-        | TakerSwapEvent::TakerPaymentSpent { maker_payment, .. } => Some(maker_payment),
+        | TakerSwapEvent::TakerPaymentSpent { maker_payment, .. } => Some(&maker_payment.tx_hex),
         TakerSwapEvent::Initialized { .. }
         | TakerSwapEvent::Negotiated { .. }
         | TakerSwapEvent::TakerFundingSent { .. }
@@ -1977,15 +2185,13 @@ mod tests {
         let maker_event = MakerSwapEvent::Initialized {
             maker_coin_start_block: 100,
             taker_coin_start_block: 200,
-            maker_payment_trade_fee: MmNumber::from("0.001"),
-            taker_payment_spend_trade_fee: MmNumber::from("0.002"),
+            maker_payment_trade_fee: StoredTradeFee::of_coin("MAKER", MmNumber::from("0.001")),
+            taker_payment_spend_trade_fee: StoredTradeFee::of_coin("TAKER", MmNumber::from("0.002")),
             taker_payment_spend_headroom: MmNumber::from("0.002"),
             maker_payment_trade_fee_reservable: Some(MmNumber::from("0.001")),
         };
         let mut maker_value = serde_json::to_value(&maker_event).unwrap();
-        let maker_fields = maker_value
-            .get_mut("Initialized")
-            .expect("externally-tagged Initialized");
+        let maker_fields = maker_value.get_mut("event_data").expect("Initialized has event_data");
         maker_fields
             .as_object_mut()
             .unwrap()
@@ -2010,15 +2216,13 @@ mod tests {
         let taker_event = TakerSwapEvent::Initialized {
             maker_coin_start_block: 100,
             taker_coin_start_block: 200,
-            taker_payment_fee: MmNumber::from("0.001"),
-            maker_payment_spend_fee: MmNumber::from("0.002"),
+            taker_payment_fee: StoredTradeFee::of_coin("TAKER", MmNumber::from("0.001")),
+            maker_payment_spend_fee: StoredTradeFee::of_coin("MAKER", MmNumber::from("0.002")),
             maker_payment_spend_headroom: MmNumber::from("0.002"),
             taker_payment_fee_reservable: Some(MmNumber::from("0.001")),
         };
         let mut taker_value = serde_json::to_value(&taker_event).unwrap();
-        let taker_fields = taker_value
-            .get_mut("Initialized")
-            .expect("externally-tagged Initialized");
+        let taker_fields = taker_value.get_mut("event_data").expect("Initialized has event_data");
         taker_fields
             .as_object_mut()
             .unwrap()
@@ -2043,28 +2247,31 @@ mod tests {
 
     #[test]
     fn t17_9_10_maker_kickstart_guard_extracts_latest_maker_payment() {
-        let old_payment = BytesJson::from(vec![0x01]);
-        let latest_payment = BytesJson::from(vec![0x02]);
+        let old_payment = StoredTx::with_fixed_hash(vec![0x01]);
+        let latest_payment = StoredTx::with_fixed_hash(vec![0x02]);
         let events = vec![
             MakerSwapEvent::MakerPaymentRefunded {
                 maker_payment: old_payment,
-                maker_payment_refund: BytesJson::from(vec![0xAA]),
+                maker_payment_refund: StoredTx::with_fixed_hash(vec![0xAA]),
                 reason: AbortReason::InternalError("old".into()),
             },
             MakerSwapEvent::MakerPaymentRefunded {
                 maker_payment: latest_payment.clone(),
-                maker_payment_refund: BytesJson::from(vec![0xBB]),
+                maker_payment_refund: StoredTx::with_fixed_hash(vec![0xBB]),
                 reason: AbortReason::InternalError("latest".into()),
             },
         ];
 
-        assert_eq!(latest_maker_payment_from_maker_events(&events), Some(&latest_payment));
+        assert_eq!(
+            latest_maker_payment_from_maker_events(&events),
+            Some(&latest_payment.tx_hex)
+        );
     }
 
     #[test]
     fn t17_9_10_taker_kickstart_guard_extracts_latest_maker_payment() {
-        let old_payment = BytesJson::from(vec![0x11]);
-        let latest_payment = BytesJson::from(vec![0x22]);
+        let old_payment = StoredTx::with_fixed_hash(vec![0x11]);
+        let latest_payment = StoredTx::with_fixed_hash(vec![0x22]);
         let negotiation_data = StoredTakerNegotiationData {
             maker_secret_hash: BytesJson::from(vec![0x01; 32]),
             maker_coin_htlc_pub: BytesJson::from(vec![0x02; 33]),
@@ -2079,19 +2286,22 @@ mod tests {
                 maker_coin_start_block: 1,
                 taker_coin_start_block: 1,
                 negotiation_data: negotiation_data.clone(),
-                taker_payment: BytesJson::from(vec![0xAA]),
+                taker_payment: StoredTx::with_fixed_hash(vec![0xAA]),
                 maker_payment: old_payment,
             },
             TakerSwapEvent::TakerPaymentSent {
                 maker_coin_start_block: 2,
                 taker_coin_start_block: 2,
                 negotiation_data,
-                taker_payment: BytesJson::from(vec![0xBB]),
+                taker_payment: StoredTx::with_fixed_hash(vec![0xBB]),
                 maker_payment: latest_payment.clone(),
             },
         ];
 
-        assert_eq!(latest_maker_payment_from_taker_events(&events), Some(&latest_payment));
+        assert_eq!(
+            latest_maker_payment_from_taker_events(&events),
+            Some(&latest_payment.tx_hex)
+        );
     }
 
     /// An error text as a node call may give it, with a part an operator keeps private.
@@ -2425,7 +2635,7 @@ mod tests {
             maker_coin_start_block: 1,
             taker_coin_start_block: 2,
             negotiation_data: maker_negotiation(),
-            maker_payment: BytesJson::from(vec![0xAA]),
+            maker_payment: StoredTx::with_fixed_hash(vec![0xAA]),
             reason: AbortReason::MakerDidNotSpendInTime("late".into()),
         }
     }
@@ -2440,8 +2650,8 @@ mod tests {
             maker_coin_start_block: 1,
             taker_coin_start_block: 2,
             negotiation_data: maker_negotiation(),
-            maker_payment: BytesJson::from(vec![0xAA]),
-            taker_funding: BytesJson::from(vec![0xBB]),
+            maker_payment: StoredTx::with_fixed_hash(vec![0xAA]),
+            taker_funding: StoredTx::with_fixed_hash(vec![0xBB]),
             funding_spend_preimage: StoredTxPreimage {
                 preimage: BytesJson::from(vec![0xCC]),
                 signature: BytesJson::from(vec![0xDD]),
@@ -2451,12 +2661,12 @@ mod tests {
             maker_coin_start_block: 1,
             taker_coin_start_block: 2,
             negotiation_data: maker_negotiation(),
-            maker_payment: BytesJson::from(vec![0xAA]),
-            taker_payment: BytesJson::from(vec![0xEE]),
+            maker_payment: StoredTx::with_fixed_hash(vec![0xAA]),
+            taker_payment: StoredTx::with_fixed_hash(vec![0xEE]),
         };
         let reached = vec![paid.clone(), received, maker_refund_required()];
         assert_eq!(claim_step_from_history(&reached), ClaimStep::Reached {
-            taker_payment: BytesJson::from(vec![0xEE])
+            taker_payment: StoredTx::with_fixed_hash(vec![0xEE])
         });
         assert_eq!(
             claim_step_from_history(&[paid, maker_refund_required()]),
@@ -2474,11 +2684,11 @@ mod tests {
             maker_coin_start_block: 7,
             taker_coin_start_block: 8,
             negotiation_data: taker_negotiation(),
-            taker_payment: BytesJson::from(vec![0xBB]),
-            maker_payment: BytesJson::from(vec![0xAA]),
+            taker_payment: StoredTx::with_fixed_hash(vec![0xBB]),
+            maker_payment: StoredTx::with_fixed_hash(vec![0xAA]),
         };
         let refund = TakerSwapEvent::TakerPaymentRefundRequired {
-            taker_payment: BytesJson::from(vec![0xBB]),
+            taker_payment: StoredTx::with_fixed_hash(vec![0xBB]),
             negotiation_data: taker_negotiation(),
             reason: AbortReason::MakerDidNotSpendInTime("late".into()),
         };
@@ -2487,7 +2697,7 @@ mod tests {
             Some(ClaimInputs {
                 maker_coin_start_block: 7,
                 taker_coin_start_block: 8,
-                maker_payment: BytesJson::from(vec![0xAA]),
+                maker_payment: StoredTx::with_fixed_hash(vec![0xAA]),
             })
         );
         assert_eq!(claim_inputs_from_history(&[refund]), None, "no event holds the inputs");
@@ -2512,8 +2722,8 @@ mod tests {
                 reason: AbortReason::TakerPaymentRefundFailed("not the maker's".into()),
             }],
             vec![maker_refund_required(), MakerSwapEvent::MakerPaymentRefunded {
-                maker_payment: BytesJson::from(vec![0xAA]),
-                maker_payment_refund: BytesJson::from(vec![0xAB]),
+                maker_payment: StoredTx::with_fixed_hash(vec![0xAA]),
+                maker_payment_refund: StoredTx::with_fixed_hash(vec![0xAB]),
                 reason: AbortReason::MakerDidNotSpendInTime("late".into()),
             }],
         ];
@@ -2532,7 +2742,7 @@ mod tests {
         use coins::eth::EthCoin;
 
         let payment_refund = TakerSwapEvent::TakerPaymentRefundRequired {
-            taker_payment: BytesJson::from(vec![0xBB]),
+            taker_payment: StoredTx::with_fixed_hash(vec![0xBB]),
             negotiation_data: taker_negotiation(),
             reason: AbortReason::MakerDidNotSpendInTime("late".into()),
         };
@@ -2540,7 +2750,7 @@ mod tests {
             maker_coin_start_block: 1,
             taker_coin_start_block: 2,
             negotiation_data: taker_negotiation(),
-            taker_funding: BytesJson::from(vec![0xCC]),
+            taker_funding: StoredTx::with_fixed_hash(vec![0xCC]),
             reason: AbortReason::MakerDidNotSpendInTime("late".into()),
         };
         let payment_bound = TakerSwapEvent::Aborted {
@@ -3602,8 +3812,8 @@ mod tests {
             MakerSwapEvent::Initialized {
                 maker_coin_start_block: 100,
                 taker_coin_start_block: 200,
-                maker_payment_trade_fee: MmNumber::from("0.001"),
-                taker_payment_spend_trade_fee: MmNumber::from("0.002"),
+                maker_payment_trade_fee: StoredTradeFee::of_coin("MAKER", MmNumber::from("0.001")),
+                taker_payment_spend_trade_fee: StoredTradeFee::of_coin("TAKER", MmNumber::from("0.002")),
                 taker_payment_spend_headroom: MmNumber::from("0.002"),
                 maker_payment_trade_fee_reservable: Some(MmNumber::from("0.001")),
             },
@@ -3611,21 +3821,21 @@ mod tests {
                 maker_coin_start_block: 100,
                 taker_coin_start_block: 200,
                 negotiation_data: negotiation_data.clone(),
-                maker_payment_trade_fee: MmNumber::from("0.001"),
+                maker_payment_trade_fee: StoredTradeFee::of_coin("MAKER", MmNumber::from("0.001")),
             },
             MakerSwapEvent::TakerFundingReceived {
                 maker_coin_start_block: 100,
                 taker_coin_start_block: 200,
                 negotiation_data: negotiation_data.clone(),
-                taker_funding: BytesJson::from(vec![0xAA]),
-                maker_payment_trade_fee: MmNumber::from("0.001"),
+                taker_funding: StoredTx::with_fixed_hash(vec![0xAA]),
+                maker_payment_trade_fee: StoredTradeFee::of_coin("MAKER", MmNumber::from("0.001")),
             },
             MakerSwapEvent::MakerPaymentSentFundingSpendGenerated {
                 maker_coin_start_block: 100,
                 taker_coin_start_block: 200,
                 negotiation_data: negotiation_data.clone(),
-                maker_payment: BytesJson::from(vec![0xBB]),
-                taker_funding: BytesJson::from(vec![0xAA]),
+                maker_payment: StoredTx::with_fixed_hash(vec![0xBB]),
+                taker_funding: StoredTx::with_fixed_hash(vec![0xAA]),
                 funding_spend_preimage: StoredTxPreimage {
                     preimage: BytesJson::from(vec![0xCC]),
                     signature: BytesJson::from(vec![0xDD]),
@@ -3635,34 +3845,34 @@ mod tests {
                 maker_coin_start_block: 100,
                 taker_coin_start_block: 200,
                 negotiation_data: negotiation_data.clone(),
-                maker_payment: BytesJson::from(vec![0xBB]),
+                maker_payment: StoredTx::with_fixed_hash(vec![0xBB]),
                 reason: AbortReason::NegotiationTimeout,
             },
             MakerSwapEvent::MakerPaymentRefunded {
-                maker_payment: BytesJson::from(vec![0xBB]),
-                maker_payment_refund: BytesJson::from(vec![0xEE]),
+                maker_payment: StoredTx::with_fixed_hash(vec![0xBB]),
+                maker_payment_refund: StoredTx::with_fixed_hash(vec![0xEE]),
                 reason: AbortReason::NegotiationTimeout,
             },
             MakerSwapEvent::TakerPaymentReceived {
                 maker_coin_start_block: 100,
                 taker_coin_start_block: 200,
                 negotiation_data: negotiation_data.clone(),
-                maker_payment: BytesJson::from(vec![0xBB]),
-                taker_payment: BytesJson::from(vec![0xFF]),
+                maker_payment: StoredTx::with_fixed_hash(vec![0xBB]),
+                taker_payment: StoredTx::with_fixed_hash(vec![0xFF]),
             },
             MakerSwapEvent::TakerPaymentReceivedPreimageSkipped {
                 maker_coin_start_block: 100,
                 taker_coin_start_block: 200,
                 negotiation_data: negotiation_data.clone(),
-                maker_payment: BytesJson::from(vec![0xBB]),
-                taker_payment: BytesJson::from(vec![0xFF]),
+                maker_payment: StoredTx::with_fixed_hash(vec![0xBB]),
+                taker_payment: StoredTx::with_fixed_hash(vec![0xFF]),
             },
             MakerSwapEvent::TakerPaymentSpent {
                 maker_coin_start_block: 100,
                 taker_coin_start_block: 200,
-                maker_payment: BytesJson::from(vec![0xBB]),
-                taker_payment: BytesJson::from(vec![0xFF]),
-                taker_payment_spend: BytesJson::from(vec![0x11]),
+                maker_payment: StoredTx::with_fixed_hash(vec![0xBB]),
+                taker_payment: StoredTx::with_fixed_hash(vec![0xFF]),
+                taker_payment_spend: StoredTx::with_fixed_hash(vec![0x11]),
                 negotiation_data: negotiation_data.clone(),
             },
             MakerSwapEvent::Aborted {
@@ -3699,8 +3909,8 @@ mod tests {
             TakerSwapEvent::Initialized {
                 maker_coin_start_block: 100,
                 taker_coin_start_block: 200,
-                taker_payment_fee: MmNumber::from("0.001"),
-                maker_payment_spend_fee: MmNumber::from("0.002"),
+                taker_payment_fee: StoredTradeFee::of_coin("TAKER", MmNumber::from("0.001")),
+                maker_payment_spend_fee: StoredTradeFee::of_coin("MAKER", MmNumber::from("0.002")),
                 maker_payment_spend_headroom: MmNumber::from("0.002"),
                 taker_payment_fee_reservable: Some(MmNumber::from("0.001")),
             },
@@ -3708,86 +3918,88 @@ mod tests {
                 maker_coin_start_block: 100,
                 taker_coin_start_block: 200,
                 negotiation_data: negotiation_data.clone(),
-                taker_payment_fee: MmNumber::from("0.001"),
-                maker_payment_spend_fee: MmNumber::from("0.002"),
+                taker_payment_fee: StoredTradeFee::of_coin("TAKER", MmNumber::from("0.001")),
+                maker_payment_spend_fee: StoredTradeFee::of_coin("MAKER", MmNumber::from("0.002")),
             },
             TakerSwapEvent::TakerFundingSent {
                 maker_coin_start_block: 100,
                 taker_coin_start_block: 200,
                 negotiation_data: negotiation_data.clone(),
-                taker_funding: BytesJson::from(vec![0xAA]),
+                taker_funding: StoredTx::with_fixed_hash(vec![0xAA]),
             },
             TakerSwapEvent::TakerFundingRefundRequired {
                 maker_coin_start_block: 100,
                 taker_coin_start_block: 200,
                 negotiation_data: negotiation_data.clone(),
-                taker_funding: BytesJson::from(vec![0xAA]),
+                taker_funding: StoredTx::with_fixed_hash(vec![0xAA]),
                 reason: AbortReason::NegotiationTimeout,
             },
             TakerSwapEvent::MakerPaymentAndFundingSpendPreimgReceived {
                 maker_coin_start_block: 100,
                 taker_coin_start_block: 200,
                 negotiation_data: negotiation_data.clone(),
-                taker_funding: BytesJson::from(vec![0xAA]),
+                taker_funding: StoredTx::with_fixed_hash(vec![0xAA]),
                 funding_spend_preimage: StoredTxPreimage {
                     preimage: BytesJson::from(vec![0xCC]),
                     signature: BytesJson::from(vec![0xDD]),
                 },
-                maker_payment: BytesJson::from(vec![0xBB]),
+                maker_payment: StoredTx::with_fixed_hash(vec![0xBB]),
             },
             TakerSwapEvent::MakerPaymentConfirmed {
                 maker_coin_start_block: 100,
                 taker_coin_start_block: 200,
                 negotiation_data: negotiation_data.clone(),
-                taker_funding: BytesJson::from(vec![0xAA]),
+                taker_funding: StoredTx::with_fixed_hash(vec![0xAA]),
                 funding_spend_preimage: StoredTxPreimage {
                     preimage: BytesJson::from(vec![0xCC]),
                     signature: BytesJson::from(vec![0xDD]),
                 },
-                maker_payment: BytesJson::from(vec![0xBB]),
+                maker_payment: StoredTx::with_fixed_hash(vec![0xBB]),
             },
             TakerSwapEvent::TakerPaymentSent {
                 maker_coin_start_block: 100,
                 taker_coin_start_block: 200,
                 negotiation_data: negotiation_data.clone(),
-                taker_payment: BytesJson::from(vec![0xEE]),
-                maker_payment: BytesJson::from(vec![0xBB]),
+                taker_payment: StoredTx::with_fixed_hash(vec![0xEE]),
+                maker_payment: StoredTx::with_fixed_hash(vec![0xBB]),
             },
             TakerSwapEvent::TakerPaymentSentPreimageSendingSkipped {
                 maker_coin_start_block: 100,
                 taker_coin_start_block: 200,
                 negotiation_data: negotiation_data.clone(),
-                taker_payment: BytesJson::from(vec![0xEE]),
-                maker_payment: BytesJson::from(vec![0xBB]),
+                taker_payment: StoredTx::with_fixed_hash(vec![0xEE]),
+                maker_payment: StoredTx::with_fixed_hash(vec![0xBB]),
             },
             TakerSwapEvent::TakerPaymentRefundRequired {
-                taker_payment: BytesJson::from(vec![0xEE]),
+                taker_payment: StoredTx::with_fixed_hash(vec![0xEE]),
                 negotiation_data: negotiation_data.clone(),
                 reason: AbortReason::ConfirmationTimeout("too slow".into()),
             },
             TakerSwapEvent::TakerPaymentSpent {
                 maker_coin_start_block: 100,
                 taker_coin_start_block: 200,
-                taker_payment_spend: BytesJson::from(vec![0x11]),
-                maker_payment: BytesJson::from(vec![0xBB]),
+                taker_payment_spend: StoredTx::with_fixed_hash(vec![0x11]),
+                maker_payment: StoredTx::with_fixed_hash(vec![0xBB]),
                 negotiation_data: negotiation_data.clone(),
-                taker_payment: BytesJson::from(vec![0xEE]),
+                taker_payment: StoredTx::with_fixed_hash(vec![0xEE]),
             },
             TakerSwapEvent::MakerPaymentSpent {
                 maker_coin_start_block: 100,
                 taker_coin_start_block: 200,
-                maker_payment_spend: BytesJson::from(vec![0x22]),
+                maker_payment_spend: StoredTx::with_fixed_hash(vec![0x22]),
                 negotiation_data: negotiation_data.clone(),
-                taker_payment: BytesJson::from(vec![0xEE]),
+                taker_payment: StoredTx::with_fixed_hash(vec![0xEE]),
+                maker_payment: Some(StoredTx::with_fixed_hash(vec![0xBB])),
+                taker_payment_spend: Some(StoredTx::with_fixed_hash(vec![0x11])),
             },
             TakerSwapEvent::TakerFundingRefunded {
-                funding_tx: BytesJson::from(vec![0xAA]),
-                funding_tx_refund: BytesJson::from(vec![0x33]),
+                funding_tx: StoredTx::with_fixed_hash(vec![0xAA]),
+                funding_tx_refund: StoredTx::with_fixed_hash(vec![0x33]),
                 reason: AbortReason::TakerFundingRefundFailed("failed".into()),
             },
             TakerSwapEvent::TakerPaymentRefunded {
-                taker_payment: BytesJson::from(vec![0xEE]),
-                taker_payment_refund: BytesJson::from(vec![0x44]),
+                taker_payment: StoredTx::with_fixed_hash(vec![0xEE]),
+                taker_payment_refund: StoredTx::with_fixed_hash(vec![0x44]),
                 reason: AbortReason::TakerPaymentRefundFailed("failed".into()),
             },
             TakerSwapEvent::Aborted {
@@ -3839,8 +4051,8 @@ mod tests {
                 MakerSwapEvent::Initialized {
                     maker_coin_start_block: 100,
                     taker_coin_start_block: 200,
-                    maker_payment_trade_fee: MmNumber::from("0.001"),
-                    taker_payment_spend_trade_fee: MmNumber::from("0.002"),
+                    maker_payment_trade_fee: StoredTradeFee::of_coin("MAKER", MmNumber::from("0.001")),
+                    taker_payment_spend_trade_fee: StoredTradeFee::of_coin("TAKER", MmNumber::from("0.002")),
                     taker_payment_spend_headroom: MmNumber::from("0.002"),
                     maker_payment_trade_fee_reservable: Some(MmNumber::from("0.001")),
                 },
@@ -3895,8 +4107,8 @@ mod tests {
                 TakerSwapEvent::Initialized {
                     maker_coin_start_block: 100,
                     taker_coin_start_block: 200,
-                    taker_payment_fee: MmNumber::from("0.001"),
-                    maker_payment_spend_fee: MmNumber::from("0.002"),
+                    taker_payment_fee: StoredTradeFee::of_coin("TAKER", MmNumber::from("0.001")),
+                    maker_payment_spend_fee: StoredTradeFee::of_coin("MAKER", MmNumber::from("0.002")),
                     maker_payment_spend_headroom: MmNumber::from("0.002"),
                     taker_payment_fee_reservable: Some(MmNumber::from("0.001")),
                 },
@@ -3978,8 +4190,8 @@ mod tests {
         repr.add_event(MakerSwapEvent::Initialized {
             maker_coin_start_block: 1,
             taker_coin_start_block: 2,
-            maker_payment_trade_fee: MmNumber::from("0.001"),
-            taker_payment_spend_trade_fee: MmNumber::from("0.002"),
+            maker_payment_trade_fee: StoredTradeFee::of_coin("MAKER", MmNumber::from("0.001")),
+            taker_payment_spend_trade_fee: StoredTradeFee::of_coin("TAKER", MmNumber::from("0.002")),
             taker_payment_spend_headroom: MmNumber::from("0.002"),
             maker_payment_trade_fee_reservable: Some(MmNumber::from("0.001")),
         });
@@ -4021,7 +4233,10 @@ mod tests {
                 maker_coin: "DOC".into(),
                 maker_volume: MmNumber::from("10"),
                 maker_secret: H256Json::from([0xABu8; 32]),
-                maker_secret_hash: BytesJson::from(vec![1u8; 20]),
+                // The stored hash matches the stored secret (CRD ch.52 §52.10A item 7.2).
+                maker_secret_hash: BytesJson::from(
+                    crypto::secret_hash_algo::SecretHashAlgo::DHASH160.hash_secret(&[0xABu8; 32]),
+                ),
                 secret_hash_algo: crypto::secret_hash_algo::SecretHashAlgo::DHASH160,
                 started_at: 1700000000,
                 lock_duration: 7200,
@@ -4039,17 +4254,27 @@ mod tests {
                 uuid,
                 p2p_keypair: Some(SerializableKeypairBytes(vec![0xDE; 32])),
                 events: vec![],
-                taker_p2p_pub: BytesJson::from(vec![0x02; 33]),
+                // A valid point (CRD ch.52 §52.10A item 7.6): the generator of secp256k1.
+                taker_p2p_pub: BytesJson::from(VALID_POINT.to_vec()),
                 swap_version: 2,
             }
         }
+
+        /// The compressed generator point of secp256k1.
+        const VALID_POINT: [u8; 33] = [
+            0x02, 0x79, 0xbe, 0x66, 0x7e, 0xf9, 0xdc, 0xbb, 0xac, 0x55, 0xa0, 0x62, 0x95, 0xce, 0x87, 0x0b, 0x07, 0x02,
+            0x9b, 0xfc, 0xdb, 0x2d, 0xce, 0x28, 0xd9, 0x59, 0xf2, 0x81, 0x5b, 0x16, 0xf8, 0x17, 0x98,
+        ];
 
         fn sample_taker_repr(uuid: Uuid) -> TakerSwapDbRepr {
             TakerSwapDbRepr {
                 maker_coin: "DOC".into(),
                 maker_volume: MmNumber::from("10"),
                 taker_secret: H256Json::from([0xCDu8; 32]),
-                taker_secret_hash: BytesJson::from(vec![2u8; 20]),
+                // The stored hash matches the stored secret (CRD ch.52 §52.10A item 7.2).
+                taker_secret_hash: BytesJson::from(
+                    crypto::secret_hash_algo::SecretHashAlgo::SHA256.hash_secret(&[0xCDu8; 32]),
+                ),
                 secret_hash_algo: crypto::secret_hash_algo::SecretHashAlgo::SHA256,
                 started_at: 1700000000,
                 lock_duration: 7200,
@@ -4067,7 +4292,7 @@ mod tests {
                 uuid,
                 p2p_keypair: None,
                 events: vec![],
-                maker_p2p_pub: BytesJson::from(vec![0x03; 33]),
+                maker_p2p_pub: BytesJson::from(VALID_POINT.to_vec()),
                 swap_version: 2,
             }
         }
@@ -4238,8 +4463,8 @@ mod tests {
                         repr.events.push(MakerSwapEvent::Initialized {
                             maker_coin_start_block: 1,
                             taker_coin_start_block: 2,
-                            maker_payment_trade_fee: MmNumber::from("0.001"),
-                            taker_payment_spend_trade_fee: MmNumber::from("0.002"),
+                            maker_payment_trade_fee: StoredTradeFee::of_coin("MAKER", MmNumber::from("0.001")),
+                            taker_payment_spend_trade_fee: StoredTradeFee::of_coin("TAKER", MmNumber::from("0.002")),
                             taker_payment_spend_headroom: MmNumber::from("0.002"),
                             maker_payment_trade_fee_reservable: Some(MmNumber::from("0.001")),
                         });
@@ -4255,8 +4480,8 @@ mod tests {
                         repr.events.push(TakerSwapEvent::Initialized {
                             maker_coin_start_block: 1,
                             taker_coin_start_block: 2,
-                            taker_payment_fee: MmNumber::from("0.001"),
-                            maker_payment_spend_fee: MmNumber::from("0.002"),
+                            taker_payment_fee: StoredTradeFee::of_coin("TAKER", MmNumber::from("0.001")),
+                            maker_payment_spend_fee: StoredTradeFee::of_coin("MAKER", MmNumber::from("0.002")),
                             maker_payment_spend_headroom: MmNumber::from("0.002"),
                             taker_payment_fee_reservable: Some(MmNumber::from("0.001")),
                         });
@@ -4365,8 +4590,8 @@ mod tests {
             let event1 = MakerSwapEvent::Initialized {
                 maker_coin_start_block: 100,
                 taker_coin_start_block: 200,
-                maker_payment_trade_fee: MmNumber::from("0.001"),
-                taker_payment_spend_trade_fee: MmNumber::from("0.002"),
+                maker_payment_trade_fee: StoredTradeFee::of_coin("MAKER", MmNumber::from("0.001")),
+                taker_payment_spend_trade_fee: StoredTradeFee::of_coin("TAKER", MmNumber::from("0.002")),
                 taker_payment_spend_headroom: MmNumber::from("0.002"),
                 maker_payment_trade_fee_reservable: Some(MmNumber::from("0.001")),
             };
@@ -4433,8 +4658,8 @@ mod tests {
             let event1 = TakerSwapEvent::Initialized {
                 maker_coin_start_block: 100,
                 taker_coin_start_block: 200,
-                taker_payment_fee: MmNumber::from("0.001"),
-                maker_payment_spend_fee: MmNumber::from("0.002"),
+                taker_payment_fee: StoredTradeFee::of_coin("TAKER", MmNumber::from("0.001")),
+                maker_payment_spend_fee: StoredTradeFee::of_coin("MAKER", MmNumber::from("0.002")),
                 maker_payment_spend_headroom: MmNumber::from("0.002"),
                 taker_payment_fee_reservable: Some(MmNumber::from("0.001")),
             };
@@ -4535,8 +4760,8 @@ mod tests {
                 MakerSwapEvent::Initialized {
                     maker_coin_start_block: 100,
                     taker_coin_start_block: 200,
-                    maker_payment_trade_fee: MmNumber::from("0.001"),
-                    taker_payment_spend_trade_fee: MmNumber::from("0.002"),
+                    maker_payment_trade_fee: StoredTradeFee::of_coin("MAKER", MmNumber::from("0.001")),
+                    taker_payment_spend_trade_fee: StoredTradeFee::of_coin("TAKER", MmNumber::from("0.002")),
                     taker_payment_spend_headroom: MmNumber::from("0.002"),
                     maker_payment_trade_fee_reservable: Some(MmNumber::from("0.001")),
                 },
@@ -4544,14 +4769,14 @@ mod tests {
                     maker_coin_start_block: 100,
                     taker_coin_start_block: 200,
                     negotiation_data: negotiation_data.clone(),
-                    maker_payment_trade_fee: MmNumber::from("0.001"),
+                    maker_payment_trade_fee: StoredTradeFee::of_coin("MAKER", MmNumber::from("0.001")),
                 },
                 MakerSwapEvent::TakerFundingReceived {
                     maker_coin_start_block: 100,
                     taker_coin_start_block: 200,
                     negotiation_data: negotiation_data.clone(),
-                    taker_funding: BytesJson::from(vec![0xAA]),
-                    maker_payment_trade_fee: MmNumber::from("0.001"),
+                    taker_funding: StoredTx::with_fixed_hash(vec![0xAA]),
+                    maker_payment_trade_fee: StoredTradeFee::of_coin("MAKER", MmNumber::from("0.001")),
                 },
                 MakerSwapEvent::Completed,
             ];
@@ -4585,8 +4810,8 @@ mod tests {
             block_on(storage.store_event(uuid, MakerSwapEvent::Initialized {
                 maker_coin_start_block: 42,
                 taker_coin_start_block: 84,
-                maker_payment_trade_fee: MmNumber::from("0.001"),
-                taker_payment_spend_trade_fee: MmNumber::from("0.002"),
+                maker_payment_trade_fee: StoredTradeFee::of_coin("MAKER", MmNumber::from("0.001")),
+                taker_payment_spend_trade_fee: StoredTradeFee::of_coin("TAKER", MmNumber::from("0.002")),
                 taker_payment_spend_headroom: MmNumber::from("0.002"),
                 maker_payment_trade_fee_reservable: Some(MmNumber::from("0.001")),
             }))
@@ -4621,8 +4846,8 @@ mod tests {
             block_on(storage.store_event(uuid, TakerSwapEvent::Initialized {
                 maker_coin_start_block: 42,
                 taker_coin_start_block: 84,
-                taker_payment_fee: MmNumber::from("0.001"),
-                maker_payment_spend_fee: MmNumber::from("0.002"),
+                taker_payment_fee: StoredTradeFee::of_coin("TAKER", MmNumber::from("0.001")),
+                maker_payment_spend_fee: StoredTradeFee::of_coin("MAKER", MmNumber::from("0.002")),
                 maker_payment_spend_headroom: MmNumber::from("0.002"),
                 taker_payment_fee_reservable: Some(MmNumber::from("0.001")),
             }))

@@ -147,6 +147,24 @@ pub const TAKER_COMPLETED_SWAP_EVENTS: [&str; 11] = [
     "Finished",
 ];
 
+/// The events of a taker swap that went through with watchers on, in the order they happen: both coins opt in to
+/// watchers and `use_watchers` is on, so the taker records `WatcherMessageSent` right after `TakerPaymentSent` (CRD
+/// ch.09 §9.10B B1, B11). A pair with a coin that does not opt in has [`TAKER_COMPLETED_SWAP_EVENTS`].
+pub const TAKER_COMPLETED_SWAP_EVENTS_WITH_WATCHERS: [&str; 12] = [
+    "Started",
+    "Negotiated",
+    "TakerFeeSent",
+    "MakerPaymentReceived",
+    "MakerPaymentWaitConfirmStarted",
+    "MakerPaymentValidatedAndConfirmed",
+    "TakerPaymentSent",
+    "WatcherMessageSent",
+    "TakerPaymentSpent",
+    "MakerPaymentSpent",
+    "MakerPaymentSpendConfirmed",
+    "Finished",
+];
+
 /// Automatically kill a wrapped process.
 pub struct RaiiKill {
     pub handle: Child,

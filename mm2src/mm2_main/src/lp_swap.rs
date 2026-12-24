@@ -145,6 +145,10 @@ mod swap_v2_pb;
 #[path = "lp_swap/nft_maker_swap_v2.rs"]
 pub mod nft_maker_swap_v2;
 #[path = "lp_swap/swap_v2_common.rs"] pub mod swap_v2_common;
+#[path = "lp_swap/swap_v2_record.rs"] pub mod swap_v2_record;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "lp_swap/swap_v2_record_tests.rs"]
+mod swap_v2_record_tests;
 #[path = "lp_swap/swap_v2_rpcs.rs"] pub(crate) mod swap_v2_rpcs;
 #[path = "lp_swap/swap_versioning.rs"] pub mod swap_versioning;
 #[path = "lp_swap/swap_watcher.rs"] pub mod swap_watcher;

@@ -1973,6 +1973,71 @@ never wait under item 2.
 > same node with a short at *D* through the filter route is not able. A
 > refused node whose filter state is unknown or not usable is not able.
 
+> **Status note (2026-12-23, Reloaded-original, clean side; maintainer
+> decision of 2026-12-23).** *A node whose probe log reads fail at the HTTP
+> level.* Some public nodes answer every other method and answer every
+> `eth_getLogs` request with HTTP 429, or with another failure status, and
+> no JSON-RPC error. Such an answer never sets the logs state refused
+> (chapter 17), and the probe's log requests teach the lookback nothing, so
+> under the two notes above the node stays unknown and counts as able. This
+> note adds one mark to the record. No existing sentence is changed.
+>
+> 1. *The mark.* The record of a node also holds *log probe failed*: none,
+>    or failed since a time, with a reason, `slow_down` or `http_status`.
+>    Like the lookback, it is kept once per platform and shared by the
+>    tokens.
+> 2. *What sets it.* Only the probe of item 3 of the note after T35.56. A
+>    log request of the probe, over the newest block or at *D*, through
+>    `eth_getLogs` or through the filter route, sets the mark when:
+>    - it ends with an HTTP status outside 2xx that is judged by the status
+>      itself, not by a JSON-RPC error in its body (chapter 64 R64.3 item 2;
+>      reason `slow_down` for 429, `http_status` for any other status), or
+>      with a JSON-RPC error that chapter 64 reads as `slow_down` (code 429
+>      or a rate phrase; reason `slow_down`); and
+>    - the node gave an answer, a result or a JSON-RPC error, to at least one
+>      request of the same probe that is not a log request. The probe asks for
+>      the logs only after the node has answered its read of the newest block,
+>      so this holds for every log request of a probe; the condition keeps the
+>      rule true if that order ever changes.
+>
+>    A request without an answer (no connection, a timeout) sets nothing, and
+>    neither does a probe in which the node answered nothing else. A JSON-RPC
+>    error of any other kind keeps the rules of chapter 17 and of the note
+>    after T35.56. A swap read that fails in the same way sets nothing. An
+>    already set mark keeps its time; the reason is the latest one.
+> 3. *What ends it.* A log read of the node answered with a result, through
+>    `eth_getLogs` or through the filter route, at any depth, the tip
+>    included, by the probe or by any swap read. Ending the mark leaves the
+>    lookback as it is.
+> 4. *Able.* Item 5 of the note after T35.56, as the note above reads it,
+>    gains one condition: the node's log probe has not failed. While the mark
+>    is set, the node is not able, whatever its logs state, filter state and
+>    lookback are.
+> 5. *Holds.* The hold that chapter 64 gives the same answer is unchanged.
+> 6. *`node_status`.* Each element of `nodes` gains `log_probe_failed`:
+>    `null`, or `{"reason": r, "since": t}` with `r` one of `"slow_down"` and
+>    `"http_status"` and `t` a Unix time in seconds. `able` follows item 4.
+> 7. *Log lines.* In the R35.1.16 form: one WARN line per node and coin
+>    session when the mark is first set, naming the reason; one INFO line
+>    when it ends. No line holds more of the node than the R35.1.14 form, or
+>    the node's own answer text.
+>
+> A log line and a `node_status` field are not peer-visible, and the probe
+> sends nothing new, so no switch exists. The reference's behavior was not
+> checked.
+>
+> T35.67 *A node whose probe log reads fail at the HTTP level.* A scripted
+> node answers every `eth_getLogs` with HTTP 429 and no JSON-RPC body, and
+> every other request with a result. After its probe the node has the mark
+> with reason `slow_down`, is not able, and `node_status` shows
+> `log_probe_failed` and `able: false`. One later log read of the node
+> answered with a result ends the mark, and the node is able again. The same
+> node answering `eth_getLogs` with HTTP 503 gets reason `http_status`. A
+> node that times out on every request, and a node that answers
+> `eth_getLogs` with a JSON-RPC error that is no rate error, get no mark. A
+> swap log read that gets HTTP 429 sets no mark. The WARN line is written
+> once per node and session.
+
 R35.1.13 **Token-metadata reads (informative; Reloaded choice).** In both
 reference rows the reads of an ERC-20 contract's `symbol` and `decimals`
 (`get_token_info`, and the on-chain decimals read of R35.1.2 phase 5) do not
@@ -4385,6 +4450,12 @@ is decided together with this item.
   rests on R35.1.14, R35.1.17, chapter 21 R-N9 and this repository's code. It
   takes no forbidden-class input, so chapter 01 R38 is not engaged and no
   gate pass is required. No cleared sentence was edited.
+- *Clean-side addition of 2026-12-23 -- the status note after T35.62 (a node
+  whose probe log reads fail at the HTTP level) with the test row T35.67.*
+  Reloaded-original; it records the maintainer's decision of 2026-12-23 and
+  rests on chapters 17 and 64 and on this repository's code. It takes no
+  forbidden-class input, so chapter 01 R38 is not engaged and no gate pass is
+  required. No cleared sentence was edited.
 - *Pointer added 2026-12-20 -- the note after the status note "TRON switched
   on" of 2026-11-20.* Reloaded-original; it names the status notes of that
   date in chapter 21 and states no behavior of its own. No forbidden-class

@@ -1499,12 +1499,20 @@ impl<'a> SwapTxTypeWithSecretHash<'a> {
     ///   - `TakerFunding`        : `taker_pub`, `maker_pub`
     ///   - `TakerPaymentV2`      : `taker_pub`, `maker_pub`
     ///   - `MakerPaymentV2`      : `maker_pub`, `taker_pub`
-    pub fn redeem_script(&self, time_lock: u32, first_pub: &keys::Public, second_pub: &keys::Public) -> script::Script {
+    ///
+    /// A version-two builder refuses a secret hash that is neither 20 nor 32 bytes, so this is an error then (CRD
+    /// ch.15, the status note after R6). The version-one arm builds as before and never fails.
+    pub fn redeem_script(
+        &self,
+        time_lock: u32,
+        first_pub: &keys::Public,
+        second_pub: &keys::Public,
+    ) -> Result<script::Script, String> {
         use crate::utxo::swap_proto_v2_scripts::{maker_payment_script, taker_funding_script, taker_payment_script};
         use crate::utxo::utxo_common::payment_script;
         match self {
             SwapTxTypeWithSecretHash::TakerOrMakerPayment { maker_secret_hash } => {
-                payment_script(time_lock, maker_secret_hash, first_pub, second_pub)
+                Ok(payment_script(time_lock, maker_secret_hash, first_pub, second_pub))
             },
             SwapTxTypeWithSecretHash::TakerFunding { taker_secret_hash } => {
                 taker_funding_script(time_lock, taker_secret_hash, first_pub, second_pub)

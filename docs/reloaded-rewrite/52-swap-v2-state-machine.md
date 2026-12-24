@@ -1746,6 +1746,20 @@ compatibility. There is no shape-dependent width rule of the kind
 chapter 51 R65 binds for the legacy negotiation payload, because the
 version-two negotiation has exactly one shape.
 
+> *Status note (2026-12-23, KDF Spec Reader; passed the KDF Dirty Gate
+> on 2026-12-23, measure 0.03; attestation in chapter 15 §15.18).* The
+> sentence of R70 that the version-two scripts consume the
+> 32-byte form does not hold at the rows `v2.6.0-beta` and `v3.0.0-beta`
+> of [chapter 02](02-baseline-state.md) §2.15A. There a version-two swap
+> uses the 20-byte form (algorithm code `1`) when both coins are UTXO
+> coins and the 32-byte form (code `2`) when at least one coin is an EVM
+> coin, and the UTXO scripts take either form: a 20-byte hash goes into
+> the script unchanged, a 32-byte hash is reduced by one RIPEMD-160 to
+> the same 20 bytes. [Chapter 15](15-swap-v2-utxo-path.md) records this
+> in the status notes after its R6 and R30. The width check of R25 check
+> 3 and the maker's check of R71 are what keep any other width out of
+> the scripts; the builders themselves do not check.
+
 **R71.** *The maker owes the taker the symmetric secret-hash check.*
 The maker MUST apply the same 20-or-32-byte length check to the taker's
 secret hash that R25 check 3 requires of the taker, and MUST refuse and
@@ -2149,6 +2163,63 @@ plus optional reason that chapter 33 binds.
 > rational-text reader shared by the resume path and the status path
 > (item 7.1, 7.8).
 
+> *Status note (2026-12-22, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-22). What this project builds of §52.10A item 7.*
+>
+> 1. *Built.* Items 7.1 to 7.6 and 7.8, and item 7.7 with the change of
+>    item 3 below, in the native build. The browser storage stays a stub
+>    (D7).
+> 2. *Every version is read.* Besides the reference forms, the reader
+>    takes this project's older forms: a decimal in an amount column;
+>    algorithm code `0`; an empty `p2p_privkey`, read as "no own key";
+>    the event as a one-member object keyed by its name; a transaction as
+>    bare hex; a trade fee as a bare number, read with the coin that pays
+>    the fee (the platform of the leg's coin) and `paid_from_trading_vol`
+>    `false`; the older member names and the two older event names.
+> 3. *The newest version is written.* The writer uses the forms of items
+>    2 to 4 and adds this project's own parts: the reason `InternalError`,
+>    which no reference vocabulary has, and two members of the
+>    `Initialized` events (the headroom and the reservable part of a
+>    fee). The last sentence of item 7.7 does not hold here: a record this
+>    project writes need not stay readable by a reference node, since the
+>    move is one way. At the next append the whole event array is written
+>    in the newest form; the row's other columns stay as they were.
+> 4. *Secret-hash check.* Before a resume the stored secret is hashed with
+>    the stored code read as item 2 gives it. When the result is not the
+>    stored `secret_hash`, the code is read in this project's older
+>    meaning: `0` RIPEMD-160 of SHA-256, `1` SHA-256. When neither matches,
+>    or the code has neither meaning, the resume is refused with the parse
+>    failure of R9 (fifth case). A reference row always matches the first
+>    meaning, so the check never refuses one. The older meaning is
+>    deprecated and is to be removed in a coming version. In T28, "neither
+>    `1` nor `2`" reads accordingly: also not `0` with a matching hash.
+> 5. *Reservation of a resumed reference swap.* The headroom is 0; the
+>    reservable part of a fee is 0 when `paid_from_trading_vol` is true,
+>    and the fee's amount otherwise.
+> 6. *A secret in a reason.* The value of `TakerFundingReclaimedSecret` is
+>    shown in the status answers as stored; it is public on chain after
+>    that refund. No log line prints it.
+> 7. *Status answers.* The `decimal` member of an amount is cut at the
+>    coin's decimals, as for every other amount of these answers;
+>    `rational` and `fraction` are exact. The event stream of a swap
+>    carries the events in the written form of item 3.
+> 8. *Known limits.* An older record of this project whose taker event
+>    `MakerPaymentSpent` lacks `maker_payment` and `taker_payment_spend`
+>    is rewritten without them. This project's writer of a new row, which
+>    runs only when a swap starts here, stores `dex_fee` and
+>    `dex_fee_burn` as `0`, unlike item 2.2.
+>
+> Test row T31.
+
+> *Pointer (2026-12-23, KDF Spec Reader; passed the KDF Dirty Gate on
+> 2026-12-23, measure 0.03; attestation in chapter 15 §15.18).*
+> How the stored and negotiated secret hashes of item 2 (code `1`,
+> 20 bytes; code `2`, 32 bytes) enter the version-two UTXO scripts, and
+> how a secret is found again from them, is recorded in
+> [chapter 15](15-swap-v2-utxo-path.md) in the status notes after R6 and
+> R30. A resumed UTXO-to-UTXO record carries code `1`, so the code fix of
+> item 8.2 has to land together with the builder fix those notes propose.
+
 ## 52.11 Invariants
 
 | Invariant                                                                     | Bound by      |
@@ -2423,6 +2494,19 @@ including the `1/777` fee, with its `decimal`, `rational` and
     one host's answer, leaves a claim that was mined and failed alone,
     broadcasts no claim, keeps a window and a coin wait per check, and
     gets the swap of a recovery that sent a claim.
+
+**T31.** *Older forms, the secret-hash check and the reservation (the
+status note of 2026-12-22 after §52.10A).* A row of this project's older
+form (decimal amounts, code `0`, older event form) reads, and at the next
+append its events are written in the newest form with the transaction
+hashes filled in from its coins, while its columns stay. Code `1` with a
+RIPEMD-160 hash reads as RIPEMD-160 of SHA-256, code `1` with a SHA-256
+hash as SHA-256, code `0` as RIPEMD-160 of SHA-256, code `2` as SHA-256,
+and a hash that matches neither refuses. An older bare-number trade fee
+reads with the platform coin of its leg. A resumed reference swap
+reserves by `paid_from_trading_vol`. The value of
+`TakerFundingReclaimedSecret` reads, shows in the status answer, and is
+printed by no log line.
 
 **T32.** *Volume and send fee in one bucket (the status note of
 2026-12-22 after R58).* For each role, with a sender-fee descriptor whose
@@ -2827,6 +2911,22 @@ divergence rather than resolving it.
   Reloaded-original; it rests on R58, R63 and this repository's code. No
   forbidden-class input, so chapter 01 R38 is not engaged and no gate pass
   is required. No cleared sentence was edited.
+- *Clean-side addition of 2026-12-22, a third one:* the status note of
+  that date after §52.10A (what this project builds of item 7, with the
+  maintainer's decisions of 2026-12-22 on the reason `InternalError`, the
+  one-way move, the reading of every version and the secret-hash check)
+  and the test row T31. Reloaded-original; it rests on §52.10A and on
+  this repository's code. No forbidden-class input. No sentence of
+  §52.10A is changed.
+- *KDF Spec Reader addition of 2026-12-23 (passed the KDF Dirty Gate on
+  2026-12-23, measure 0.03, no leak findings, in one pass with the chapter 15
+  status notes after R6 and R30; scope attestation in chapter 15 §15.18):* the status
+  note after R70 and the pointer after §52.10A. Forbidden-class input
+  taken, under the chapter-01 two-team procedure, for the secret-hash
+  algorithm selection of version-two swaps and the version-two UTXO script
+  builders only, at the rows `v2.6.0-beta` and `v3.0.0-beta`. No source
+  text, private helper structure, log or error string, or internal
+  decomposition was copied. No sentence of the chapter is changed.
 - *Clean-side addition of 2026-12-22:* the status note of that date
   after R34 (a refund of the node's own payment sent on one host's
   answer, and `recovered_later` for a swap of version two) and the test

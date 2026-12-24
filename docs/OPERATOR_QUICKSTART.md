@@ -414,6 +414,11 @@ enabled; the log names each such swap. When the maker payment is still unspent, 
 When the maker took its own payment back and your taker payment is still unspent, the swap refunds your payment by
 itself; swaps that older versions ended this way are refunded when the node starts and both coins are enabled.
 
+As a taker, the node hands the data of a legacy swap of UTXO coins, BCH or QTUM to swap watchers: other nodes that
+claim or refund for you if your node is offline (`use_watchers`, default `true`). Nobody confirms that a watcher took
+the swap, so keep your node running anyway. To run a watcher yourself, set `is_watcher` to `true`. Read more:
+[Swap watchers](NETWORK_CONFIG.md#swap-watchers).
+
 ## 8. Logs and data
 
 - **Log.** The node logs to its standard output. With `MM_LOG` set to a path that ends in `.log`, it writes the log

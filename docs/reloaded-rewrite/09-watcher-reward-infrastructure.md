@@ -1293,6 +1293,47 @@ B13. **Tests this section adds** (beside those of the plan). A job received
 >   output, or the job ends. The transaction is not published on the
 >   transaction-helper topic again.
 
+> **Status note (2026-12-23, Reloaded-original, clean side; maintainer
+> decision of 2026-12-23).** This note adds to B2 and B8; their text stays
+> as written. Under an HD login a maker's HTLC key on each coin is the key
+> at that coin's own path (chapter 51 R74), so its two keys differ when the
+> coins use different derivation paths, which is the normal case. The
+> payload of item 20 carries only the maker-coin key, and a watcher that
+> uses it for the taker-coin HTLC too (item 6.3) refuses every such swap.
+>
+> - *A 17th position (B2).* A Reloaded taker appends one position to the
+>   record of item 20: the maker's **taker-coin** HTLC key, the claiming
+>   side of the taker payment. Positions 1 to 16 stay as item 20 lists
+>   them. Item 20.2 records that a reference watcher ignores trailing
+>   positions; a lab check against a reference watcher confirms this before
+>   the taker side that fills the 17th position is merged.
+> - *The watcher's use (B8).* A Reloaded watcher that receives the 17th
+>   position uses it as the maker's key wherever the taker-coin HTLC is
+>   built or checked: the check of the taker payment, the search for its
+>   spend and the refund. The maker-coin key of position 14 stays the
+>   maker's key on the maker coin. A payload without the 17th position (a
+>   reference taker, or a Reloaded taker before this note) is handled as
+>   item 6.3 says, with the maker-coin key on both coins. A 17th position
+>   that is not a usable key fails the check of the taker payment.
+> - *Who covers which swap.* A swap whose maker holds two different keys
+>   is covered by Reloaded watchers only; a reference watcher still refuses
+>   it. A swap whose maker holds one key is covered by both.
+
+> **Status note (2026-12-23, Reloaded-original, clean side; maintainer
+> decision of 2026-12-23).** This note adds to B1 and B5; their text stays
+> as written.
+>
+> - *The key condition covers all three families (B1).* A coin of the
+>   UTXO-standard, BCH or QTUM family opts in only when it holds its private
+>   key: a single key or a software HD key. A coin signed by a hardware or
+>   external signer does not opt in, whichever of the three families it
+>   belongs to. B1's wording attached the condition to UTXO-standard alone.
+> - *The watcher role (B5).* The same opt-in decides a watcher's
+>   subscription and its admission (B6, "both coins are enabled and opt
+>   in"). A watcher node therefore does not watch a coin it activated with a
+>   hardware signer, although a watcher signs nothing. This is accepted for
+>   step 1.
+
 ## 9.11 Tests
 
 T1. **Topic-shape test.** The substrate shall include a
@@ -1764,3 +1805,8 @@ V3. The publish-subscribe overlay the substrate rides on is
   watcher jobs kept over a restart. *Inputs:* §9.10A as cleared on
   2026-12-20, the maintainer's decisions of 2026-12-22 and this repository's
   own code. No other reference input was used. It needs no Dirty Gate pass.
+- *Reloaded-original addition (2026-12-23): the key condition of §9.10B B1.*
+  A status note at the end of §9.10B extends B1's key condition to BCH and
+  QTUM and states that it also decides the watcher role. *Inputs:* the
+  maintainer's decision of 2026-12-23 and this repository's own code. No
+  reference input was used. It needs no Dirty Gate pass.

@@ -511,12 +511,14 @@ fn legacy_failed_sends(
     }
 }
 
-fn v2_tx(action: RecoveredSwapAction, coin: &str, tx_hex: &BytesJson) -> RecordedTransaction {
+/// A transaction of a version-two event as this answer records it: its bytes only, as before the stored form carried
+/// the identifier too (CRD ch.52 §52.10A item 4), so that this answer does not change.
+fn v2_tx(action: RecoveredSwapAction, coin: &str, tx: &super::swap_v2_record::StoredTx) -> RecordedTransaction {
     RecordedTransaction {
         action,
         coin: coin.to_owned(),
         tx_hash: None,
-        tx_hex: tx_hex.clone(),
+        tx_hex: tx.tx_hex.clone(),
         source: RecordedSource::Swap,
     }
 }

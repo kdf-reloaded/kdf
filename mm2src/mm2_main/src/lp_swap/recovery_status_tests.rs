@@ -6,7 +6,7 @@ use super::recovery_record::{load_attempts, logged_lines_naming, record_attempt,
                              RecoveryOrigin, RefusedTx};
 use super::recovery_status::{FailedSend, RecordedSource, RecordedTransaction, SwapRecordVersion,
                              SwapRecoveryStatusError, SwapRole};
-use super::swap_v2_common::{AbortReason, MakerSwapStorage, RecoveryInFlight, RECOVERY_IN_FLIGHT};
+use super::swap_v2_common::{AbortReason, MakerSwapStorage, RecoveryInFlight, StoredTx, RECOVERY_IN_FLIGHT};
 use super::taker_swap::{TakerSavedEvent, TakerSwapEvent};
 use super::terminal_report_tests::{record, Outcome, Role};
 use super::*;
@@ -321,8 +321,8 @@ fn the_status_of_a_version_two_swap_has_no_refund_time_and_no_hash() {
     let node = Node::new();
     let (uuid, mut storage) = node.store_v2_maker();
     block_on(storage.store_event(uuid, MakerV2Event::MakerPaymentRefunded {
-        maker_payment: BytesJson::from(vec![0x01]),
-        maker_payment_refund: BytesJson::from(vec![0x02, 0x03]),
+        maker_payment: StoredTx::with_fixed_hash(vec![0x01]),
+        maker_payment_refund: StoredTx::with_fixed_hash(vec![0x02, 0x03]),
         reason: AbortReason::FailedToSendTx("test".to_owned()),
     }))
     .unwrap();
@@ -1673,9 +1673,9 @@ fn t68_the_claim_items_of_recorded_by_swap_have_their_bytes_on_request() {
     block_on(storage.store_event(uuid, MakerV2Event::TakerPaymentSpent {
         maker_coin_start_block: 1,
         taker_coin_start_block: 2,
-        maker_payment: BytesJson::from(vec![0x01]),
-        taker_payment: BytesJson::from(vec![0x02]),
-        taker_payment_spend: BytesJson::from(vec![0xe1, 0xe2]),
+        maker_payment: StoredTx::with_fixed_hash(vec![0x01]),
+        taker_payment: StoredTx::with_fixed_hash(vec![0x02]),
+        taker_payment_spend: StoredTx::with_fixed_hash(vec![0xe1, 0xe2]),
         negotiation_data: StoredMakerNegotiationData {
             taker_secret_hash: BytesJson::from(vec![0x03; 20]),
             taker_coin_htlc_pub: BytesJson::from(vec![0x02; 33]),
@@ -1688,8 +1688,8 @@ fn t68_the_claim_items_of_recorded_by_swap_have_their_bytes_on_request() {
     }))
     .unwrap();
     block_on(storage.store_event(uuid, MakerV2Event::MakerPaymentRefunded {
-        maker_payment: BytesJson::from(vec![0x01]),
-        maker_payment_refund: BytesJson::from(vec![0xe3, 0xe4]),
+        maker_payment: StoredTx::with_fixed_hash(vec![0x01]),
+        maker_payment_refund: StoredTx::with_fixed_hash(vec![0xe3, 0xe4]),
         reason: AbortReason::FailedToSendTx("test".to_owned()),
     }))
     .unwrap();
