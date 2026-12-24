@@ -5971,7 +5971,7 @@ mod swap_proto_v2_script_tests {
 
     #[test]
     fn should_build_taker_funding_script_with_expected_layout() {
-        let s = taker_funding_script(LOCKTIME, &TAKER_SECRET_HASH, &taker_pub(), &maker_pub());
+        let s = taker_funding_script(LOCKTIME, &TAKER_SECRET_HASH, &taker_pub(), &maker_pub()).unwrap();
         let ops = opcodes(&s);
 
         // Layout: IF <push locktime> CLTV DROP <push pub> CHECKSIG
@@ -6015,7 +6015,7 @@ mod swap_proto_v2_script_tests {
 
     #[test]
     fn should_build_taker_payment_script_with_expected_layout() {
-        let s = taker_payment_script(LOCKTIME, &MAKER_SECRET_HASH, &taker_pub(), &maker_pub());
+        let s = taker_payment_script(LOCKTIME, &MAKER_SECRET_HASH, &taker_pub(), &maker_pub()).unwrap();
         let ops = opcodes(&s);
         let expected = [
             Opcode::OP_IF,
@@ -6048,7 +6048,8 @@ mod swap_proto_v2_script_tests {
             &TAKER_SECRET_HASH,
             &maker_pub(),
             &taker_pub(),
-        );
+        )
+        .unwrap();
         let ops = opcodes(&s);
         // Layout: IF <push locktime> CLTV DROP <push maker_pub> CHECKSIG
         //         ELSE
@@ -6095,13 +6096,317 @@ mod swap_proto_v2_script_tests {
     fn should_embed_ripemd160_of_provided_secret_hash() {
         use kdf_crypto::ripemd160;
 
-        let s = taker_payment_script(LOCKTIME, &MAKER_SECRET_HASH, &taker_pub(), &maker_pub());
+        let s = taker_payment_script(LOCKTIME, &MAKER_SECRET_HASH, &taker_pub(), &maker_pub()).unwrap();
         let pushes: Vec<&[u8]> = s.iter().filter_map(|i| i.ok()).filter_map(|i| i.data).collect();
         let expected_r160 = ripemd160(&MAKER_SECRET_HASH);
         assert!(
             pushes.iter().any(|p| *p == expected_r160.as_slice()),
             "expected ripemd160(maker_secret_hash) as a push in taker_payment_script"
         );
+    }
+}
+
+// ─── V2 script secret-hash width (CRD ch.15, the status note after R6) ─────
+mod t15_v2_secret_hash_width_tests {
+    use crate::utxo::swap_proto_v2_scripts::{maker_payment_script, taker_funding_script, taker_payment_script};
+    use crate::utxo::utxo_common::{extract_secret_v2, maker_payment_v2_outputs, payment_script};
+    use crate::utxo::UtxoTx;
+    use crate::SwapTxTypeWithSecretHash;
+    use chain::{TransactionInput, TransactionOutput};
+    use kdf_crypto::{dhash160, sha256};
+    use keys::Public;
+    use script::{Builder, Opcode, Script};
+
+    const LOCKTIME: u32 = 0x6800_0000;
+    const TAKER_SECRET: [u8; 32] = [0x5a; 32];
+    const MAKER_SECRET: [u8; 32] = [0xa5; 32];
+    const NOT_FOUND: &str = "Secret not found in spend transaction";
+
+    fn pub_from_hex(hex_str: &str) -> Public { Public::from_slice(&hex::decode(hex_str).unwrap()).unwrap() }
+    fn taker_pub() -> Public { pub_from_hex("02031d4256c4bc9f99ac88bf3dba21773132281f65f9bf23a59928bce08961e2f3") }
+    fn maker_pub() -> Public { pub_from_hex("03f8f8d75dbbbd3f7e1eedf7b2c3b2a5b59ed46e22b8eef0e2ef62e0c1aab9a3a3") }
+
+    fn narrow(secret: &[u8]) -> Vec<u8> { dhash160(secret).as_slice().to_vec() }
+    fn wide(secret: &[u8]) -> Vec<u8> { sha256(secret).as_slice().to_vec() }
+
+    /// The 20-byte pushes of a script: exactly its hash slots (keys are 33 bytes, the lock time 4, the size 1).
+    fn hash_slots(script: &Script) -> Vec<Vec<u8>> {
+        script
+            .iter()
+            .filter_map(|i| i.ok())
+            .filter_map(|i| i.data)
+            .filter(|d| d.len() == 20)
+            .map(|d| d.to_vec())
+            .collect()
+    }
+
+    /// A spend whose input 0 pushes `[signature, secret, OP_0, OP_0, redeem]`.
+    fn spend_revealing(secret: &[u8; 32]) -> UtxoTx {
+        let script_sig: Script = Builder::default()
+            .push_data(&[0x42u8; 72])
+            .push_data(secret)
+            .push_opcode(Opcode::OP_0)
+            .push_opcode(Opcode::OP_0)
+            .push_data(&[0xAAu8; 25])
+            .into_script();
+        let mut tx = UtxoTx::default();
+        tx.inputs.push(TransactionInput {
+            script_sig: script_sig.to_bytes(),
+            ..Default::default()
+        });
+        tx.outputs.push(TransactionOutput::default());
+        tx
+    }
+
+    /// Public DOC testnet chain data: a version-two taker payment with a 20-byte secret hash. The builder pushes the
+    /// 20 bytes unchanged, and the P2SH hash of the redeem script is the one of the output on chain.
+    #[test]
+    fn t15_taker_payment_script_matches_a_known_doc_testnet_output() {
+        let secret_hash = hex::decode("640f58b46ccad4abba4275da4092b02bf3a34744").unwrap();
+        let lock_time = 1_797_956_374;
+        let taker = pub_from_hex("0264bd7d854886e4024da62b5f07decfe8636d9452b836c564d053e6261ae8a3d7");
+        let maker = pub_from_hex("02d7c0c0de090afbbb2d1d014c1f5d987be508b55101b3f00d1f64e7e96ffb17e6");
+        let expected = "630416a32a6bb175210264bd7d854886e4024da62b5f07decfe8636d9452b836c564d053e6261ae8\
+                        a3d7ac6782012088a914640f58b46ccad4abba4275da4092b02bf3a3474488210264bd7d854886e4\
+                        024da62b5f07decfe8636d9452b836c564d053e6261ae8a3d7ad2102d7c0c0de090afbbb2d1d014c\
+                        1f5d987be508b55101b3f00d1f64e7e96ffb17e6ac68";
+
+        let direct = taker_payment_script(lock_time, &secret_hash, &taker, &maker).unwrap();
+        assert!(
+            hex::encode(&*direct) == expected,
+            "the built script is not the one on chain"
+        );
+        assert!(
+            hex::encode(dhash160(&direct).as_slice()) == "8aff6acd9d5f19ccbb8dc17dd6270163bcddf23c",
+            "the P2SH hash is not the one on chain"
+        );
+
+        let via_dispatch = SwapTxTypeWithSecretHash::TakerPaymentV2 {
+            maker_secret_hash: &secret_hash,
+            taker_secret_hash: &[0x11; 20],
+        }
+        .redeem_script(lock_time, &taker, &maker)
+        .unwrap();
+        assert!(
+            hex::encode(&*via_dispatch) == expected,
+            "the dispatched script is not the one on chain"
+        );
+    }
+
+    /// One secret, either width: each builder embeds `dhash160(secret)` and gives the same bytes for the 20-byte
+    /// value and for the 32-byte `sha256(secret)`.
+    #[test]
+    fn t15_each_builder_embeds_the_same_hash_for_both_widths() {
+        let (taker_h, maker_h) = (narrow(&TAKER_SECRET), narrow(&MAKER_SECRET));
+
+        let funding_narrow =
+            taker_funding_script(LOCKTIME, &narrow(&TAKER_SECRET), &taker_pub(), &maker_pub()).unwrap();
+        let funding_wide = taker_funding_script(LOCKTIME, &wide(&TAKER_SECRET), &taker_pub(), &maker_pub()).unwrap();
+        assert!(funding_narrow == funding_wide, "taker funding differs between widths");
+        assert!(
+            hash_slots(&funding_narrow) == vec![taker_h.clone()],
+            "taker funding slot"
+        );
+
+        let payment_narrow =
+            taker_payment_script(LOCKTIME, &narrow(&MAKER_SECRET), &taker_pub(), &maker_pub()).unwrap();
+        let payment_wide = taker_payment_script(LOCKTIME, &wide(&MAKER_SECRET), &taker_pub(), &maker_pub()).unwrap();
+        assert!(payment_narrow == payment_wide, "taker payment differs between widths");
+        assert!(
+            hash_slots(&payment_narrow) == vec![maker_h.clone()],
+            "taker payment slot"
+        );
+
+        let maker_narrow = maker_payment_script(
+            LOCKTIME,
+            &narrow(&MAKER_SECRET),
+            &narrow(&TAKER_SECRET),
+            &maker_pub(),
+            &taker_pub(),
+        )
+        .unwrap();
+        let maker_wide = maker_payment_script(
+            LOCKTIME,
+            &wide(&MAKER_SECRET),
+            &wide(&TAKER_SECRET),
+            &maker_pub(),
+            &taker_pub(),
+        )
+        .unwrap();
+        assert!(maker_narrow == maker_wide, "maker payment differs between widths");
+        assert!(
+            hash_slots(&maker_narrow) == vec![maker_h, taker_h],
+            "maker payment slots"
+        );
+    }
+
+    /// The error text of a builder for a secret hash of `width` bytes.
+    fn width_error(builder: &str, width: usize) -> Result<Script, String> {
+        Err(format!(
+            "{builder}: a secret hash of {width} bytes is neither 20 nor 32 bytes"
+        ))
+    }
+
+    /// Each builder, and `redeem_script` for each version-two output, refuses a secret hash of 0, 19, 21, 31 or 33
+    /// bytes and builds no script; 20 and 32 bytes are still accepted. The version-one arm of `redeem_script` keeps
+    /// its own behavior (CRD ch.15, the status note after R6, and maintainer decision 1 after the note after R30).
+    #[test]
+    fn t15_each_builder_refuses_a_wrong_width() {
+        let (taker, maker) = (taker_pub(), maker_pub());
+        let good = narrow(&TAKER_SECRET);
+        for width in [0usize, 19, 21, 31, 33] {
+            let hash = vec![0x11; width];
+            assert!(
+                taker_funding_script(LOCKTIME, &hash, &taker, &maker) == width_error("taker_funding_script", width),
+                "taker_funding_script did not refuse a wrong width"
+            );
+            assert!(
+                taker_payment_script(LOCKTIME, &hash, &taker, &maker) == width_error("taker_payment_script", width),
+                "taker_payment_script did not refuse a wrong width"
+            );
+            assert!(
+                maker_payment_script(LOCKTIME, &hash, &good, &maker, &taker)
+                    == width_error("maker_payment_script", width),
+                "maker_payment_script did not refuse a wrong maker hash width"
+            );
+            assert!(
+                maker_payment_script(LOCKTIME, &good, &hash, &maker, &taker)
+                    == width_error("maker_payment_script", width),
+                "maker_payment_script did not refuse a wrong taker hash width"
+            );
+
+            let funding = SwapTxTypeWithSecretHash::TakerFunding {
+                taker_secret_hash: &hash,
+            };
+            assert!(
+                funding.redeem_script(LOCKTIME, &taker, &maker) == width_error("taker_funding_script", width),
+                "redeem_script of the taker funding did not refuse a wrong width"
+            );
+            let taker_payment = SwapTxTypeWithSecretHash::TakerPaymentV2 {
+                maker_secret_hash: &hash,
+                taker_secret_hash: &good,
+            };
+            assert!(
+                taker_payment.redeem_script(LOCKTIME, &taker, &maker) == width_error("taker_payment_script", width),
+                "redeem_script of the taker payment did not refuse a wrong width"
+            );
+            for (maker_hash, taker_hash) in [(&hash, &good), (&good, &hash)] {
+                let maker_payment = SwapTxTypeWithSecretHash::MakerPaymentV2 {
+                    maker_secret_hash: maker_hash,
+                    taker_secret_hash: taker_hash,
+                };
+                assert!(
+                    maker_payment.redeem_script(LOCKTIME, &maker, &taker) == width_error("maker_payment_script", width),
+                    "redeem_script of the maker payment did not refuse a wrong width"
+                );
+            }
+
+            let version_one = SwapTxTypeWithSecretHash::TakerOrMakerPayment {
+                maker_secret_hash: &hash,
+            };
+            assert!(
+                version_one.redeem_script(LOCKTIME, &taker, &maker)
+                    == Ok(payment_script(LOCKTIME, &hash, &taker, &maker)),
+                "the version-one arm of redeem_script changed"
+            );
+        }
+
+        for hash in [narrow(&TAKER_SECRET), wide(&TAKER_SECRET)] {
+            assert!(taker_funding_script(LOCKTIME, &hash, &taker, &maker).is_ok());
+            assert!(taker_payment_script(LOCKTIME, &hash, &taker, &maker).is_ok());
+            assert!(maker_payment_script(LOCKTIME, &hash, &hash, &maker, &taker).is_ok());
+            let tx_type = SwapTxTypeWithSecretHash::MakerPaymentV2 {
+                maker_secret_hash: &hash,
+                taker_secret_hash: &hash,
+            };
+            assert!(tx_type.redeem_script(LOCKTIME, &maker, &taker).is_ok());
+        }
+    }
+
+    /// The maker payment's outputs: the P2SH output of the redeem script, then a zero-value `OP_RETURN` output with
+    /// one push of the maker's secret hash directly followed by the taker's, not reduced: 40 bytes for two 20-byte
+    /// hashes, 64 for two 32-byte ones (CRD ch.15, the status note after R6, item 8).
+    #[test]
+    fn t15_maker_payment_outputs_carry_both_hashes_in_one_push() {
+        const AMOUNT_SAT: u64 = 1_234_567;
+        let cases = [
+            (narrow(&MAKER_SECRET), narrow(&TAKER_SECRET), 40u8),
+            (wide(&MAKER_SECRET), wide(&TAKER_SECRET), 64u8),
+        ];
+        for (maker_hash, taker_hash, push_len) in cases {
+            let redeem = maker_payment_script(LOCKTIME, &maker_hash, &taker_hash, &maker_pub(), &taker_pub()).unwrap();
+            let outputs = maker_payment_v2_outputs(&redeem, AMOUNT_SAT, &maker_hash, &taker_hash);
+            assert_eq!(outputs.len(), 2);
+
+            let p2sh = [&[0xa9, 0x14][..], dhash160(&redeem).as_slice(), &[0x87]].concat();
+            assert_eq!(outputs[0].value, AMOUNT_SAT);
+            assert!(
+                outputs[0].script_pubkey.to_vec() == p2sh,
+                "the P2SH output is not the redeem script's"
+            );
+
+            let data = [&[0x6a, push_len][..], maker_hash.as_slice(), taker_hash.as_slice()].concat();
+            assert_eq!(outputs[1].value, 0);
+            assert!(
+                outputs[1].script_pubkey.to_vec() == data,
+                "the data output is not one push of both hashes"
+            );
+        }
+    }
+
+    /// `extract_secret_v2` reads the secret back for a 20-byte and for a 32-byte secret hash; a hash of another
+    /// secret, of either width, gives "not found".
+    #[test]
+    fn t15_extract_secret_v2_reads_the_secret_for_both_widths() {
+        let spend = spend_revealing(&TAKER_SECRET);
+        assert!(
+            extract_secret_v2(&narrow(&TAKER_SECRET), &spend) == Ok(TAKER_SECRET),
+            "no secret read for a 20-byte hash"
+        );
+        assert!(
+            extract_secret_v2(&wide(&TAKER_SECRET), &spend) == Ok(TAKER_SECRET),
+            "no secret read for a 32-byte hash"
+        );
+
+        let not_found = Err(NOT_FOUND.to_string());
+        assert!(
+            extract_secret_v2(&narrow(&MAKER_SECRET), &spend) == not_found,
+            "a 20-byte hash of another secret matched"
+        );
+        assert!(
+            extract_secret_v2(&wide(&MAKER_SECRET), &spend) == not_found,
+            "a 32-byte hash of another secret matched"
+        );
+    }
+
+    /// `extract_secret_v2` refuses a secret hash of a wrong width before it reads the transaction: the same error for
+    /// a spend that reveals the secret and for a transaction with no input (CRD ch.15, the status note after R30).
+    #[test]
+    fn t15_extract_secret_v2_refuses_a_wrong_width() {
+        let spend = spend_revealing(&TAKER_SECRET);
+        let no_input = UtxoTx::default();
+        let secret_h = narrow(&TAKER_SECRET);
+        let mut wrong_widths = vec![
+            Vec::new(),
+            secret_h[..19].to_vec(),
+            [secret_h.as_slice(), &[0x01]].concat(),
+        ];
+        wrong_widths.push(wide(&TAKER_SECRET)[..31].to_vec());
+        wrong_widths.push([wide(&TAKER_SECRET).as_slice(), &[0x01]].concat());
+        for hash in wrong_widths {
+            let refused = Err(format!(
+                "extract_secret_v2: a secret hash of {} bytes is neither 20 nor 32 bytes",
+                hash.len()
+            ));
+            assert!(
+                extract_secret_v2(&hash, &spend) == refused,
+                "a wrong width was not refused for a spend"
+            );
+            assert!(
+                extract_secret_v2(&hash, &no_input) == refused,
+                "a wrong width was not refused before the read"
+            );
+        }
     }
 }
 
@@ -6133,13 +6438,18 @@ mod swap_v2_maker_tests {
             &TAKER_SECRET_HASH,
             &maker_pub(),
             &taker_pub(),
-        );
+        )
+        .unwrap();
         let via_dispatch = SwapTxTypeWithSecretHash::MakerPaymentV2 {
             maker_secret_hash: &MAKER_SECRET_HASH,
             taker_secret_hash: &TAKER_SECRET_HASH,
         }
-        .redeem_script(LOCKTIME, &maker_pub(), &taker_pub());
-        assert_eq!(direct.to_bytes(), via_dispatch.to_bytes());
+        .redeem_script(LOCKTIME, &maker_pub(), &taker_pub())
+        .unwrap();
+        assert!(
+            direct.to_bytes() == via_dispatch.to_bytes(),
+            "the dispatched maker payment differs"
+        );
     }
 
     /// §15.4.5 script_data must be `[push maker_secret, OP_1, OP_0]` so the
@@ -6205,12 +6515,16 @@ mod swap_v2_taker_funding_tests {
     /// builder, so refund paths and validators agree on the redeem script.
     #[test]
     fn should_dispatch_redeem_script_for_taker_funding_to_correct_builder() {
-        let direct = taker_funding_script(LOCKTIME, &TAKER_SECRET_HASH, &taker_pub(), &maker_pub());
+        let direct = taker_funding_script(LOCKTIME, &TAKER_SECRET_HASH, &taker_pub(), &maker_pub()).unwrap();
         let via_dispatch = SwapTxTypeWithSecretHash::TakerFunding {
             taker_secret_hash: &TAKER_SECRET_HASH,
         }
-        .redeem_script(LOCKTIME, &taker_pub(), &maker_pub());
-        assert_eq!(direct.to_bytes(), via_dispatch.to_bytes());
+        .redeem_script(LOCKTIME, &taker_pub(), &maker_pub())
+        .unwrap();
+        assert!(
+            direct.to_bytes() == via_dispatch.to_bytes(),
+            "the dispatched taker funding differs"
+        );
     }
 
     /// §15.5.3 script_data must be `[OP_1, OP_0]` so the funding script's
@@ -6348,7 +6662,8 @@ mod swap_v2_funding_spend_tests {
             &MAKER_SECRET_HASH,
             taker_kp().public(),
             maker_kp().public(),
-        );
+        )
+        .unwrap();
         let signer =
             build_funding_spend_preimage_tx(&fields, &funding, &taker_payment_redeem, FEE).expect("build preimage");
 
@@ -6375,9 +6690,10 @@ mod swap_v2_funding_spend_tests {
             &MAKER_SECRET_HASH,
             kp.public(),
             maker_kp().public(),
-        );
+        )
+        .unwrap();
         let funding_redeem =
-            taker_funding_script(FUNDING_TIME_LOCK, &TAKER_SECRET_HASH, kp.public(), maker_kp().public());
+            taker_funding_script(FUNDING_TIME_LOCK, &TAKER_SECRET_HASH, kp.public(), maker_kp().public()).unwrap();
         let signer =
             build_funding_spend_preimage_tx(&fields, &funding, &taker_payment_redeem, FEE).expect("build preimage");
         let sig = sign_funding_spend_input(&signer, &funding_redeem, &kp, &fields).expect("sign");
@@ -6544,7 +6860,8 @@ mod swap_v2_taker_payment_spend_tests {
             &MAKER_SECRET_HASH,
             taker.public(),
             maker.public(),
-        );
+        )
+        .unwrap();
         let maker_addr = maker_address();
         let outputs = vec![TransactionOutput {
             value: TAKER_PAYMENT_VALUE - DEX_FEE_SAT - SPEND_FEE,
@@ -6591,7 +6908,8 @@ mod swap_v2_taker_payment_spend_tests {
             &MAKER_SECRET_HASH,
             taker_kp().public(),
             maker_kp().public(),
-        );
+        )
+        .unwrap();
         let maker_sig_der = vec![0x30, 0x44, 0xAA, 0xBB];
         let taker_sig_der = vec![0x30, 0x44, 0xCC, 0xDD];
         let maker_sighash_byte = 0x01u8;
@@ -7130,7 +7448,7 @@ mod swap_v2_pre_burn_tests {
         ))
         .expect("preimage");
         let signer = preimage.preimage.0;
-        let redeem = taker_payment_script(TAKER_PAYMENT_TIME_LOCK, &MAKER_SECRET_HASH, &taker_pub, &maker_pub);
+        let redeem = taker_payment_script(TAKER_PAYMENT_TIME_LOCK, &MAKER_SECRET_HASH, &taker_pub, &maker_pub).unwrap();
         // SIGHASH_ALL_BASE = 1, fork_id from fixture is 0.
         let sighash = 1u32 | coin.as_ref().conf.fork_id;
         let digest = signer
@@ -13003,7 +13321,7 @@ mod sighash_suffix_sites {
         let fields = fields_with_suffix(UtxoRpcClientEnum::Native(native_client_for_test()), BC2_SUFFIX);
         let taker = key_pair_from_seed("ch61 taker").unwrap();
         let maker = key_pair_from_seed("ch61 maker").unwrap();
-        let redeem = taker_payment_script(TIME_LOCK, &[0xbb; 32], taker.public(), maker.public());
+        let redeem = taker_payment_script(TIME_LOCK, &[0xbb; 32], taker.public(), maker.public()).unwrap();
 
         let mut taker_payment = UtxoTx::default();
         taker_payment.version = 2;
@@ -13548,7 +13866,8 @@ mod zec_v5_wiring {
             &[0xbb; 32],
             taker.public(),
             maker.public(),
-        );
+        )
+        .unwrap();
         let outputs = vec![TransactionOutput {
             value: 10_000,
             script_pubkey: Builder::build_p2pkh(&maker.public().address_hash().into()).to_bytes(),
@@ -13583,7 +13902,8 @@ mod zec_v5_wiring {
             &[0xbb; 32],
             taker.public(),
             maker.public(),
-        );
+        )
+        .unwrap();
         let mut spent_tx = UtxoTx::default();
         spent_tx.version = 5;
         spent_tx.overwintered = true;
@@ -13792,7 +14112,8 @@ mod received_preimage_spent_output {
         let author = coin_of(shape, "received preimage maker");
         let receiver = coin_of(shape, "received preimage taker");
         let (maker_pub, taker_pub) = (*key_pair_of(&author).public(), *key_pair_of(&receiver).public());
-        let funding_redeem = taker_funding_script(FUNDING_TIME_LOCK as u32, &TAKER_SECRET_HASH, &taker_pub, &maker_pub);
+        let funding_redeem =
+            taker_funding_script(FUNDING_TIME_LOCK as u32, &TAKER_SECRET_HASH, &taker_pub, &maker_pub).unwrap();
         let funding_tx = paying_tx(&receiver, &Builder::build_p2sh(&dhash160(&funding_redeem).into()));
         let args = GenTakerFundingSpendArgs {
             funding_tx: &funding_tx,
@@ -13856,7 +14177,8 @@ mod received_preimage_spent_output {
         let author = coin_of(shape, "received preimage taker");
         let receiver = coin_of(shape, "received preimage maker");
         let (taker_pub, maker_pub) = (*key_pair_of(&author).public(), *key_pair_of(&receiver).public());
-        let taker_redeem = taker_payment_script(PAYMENT_TIME_LOCK as u32, &MAKER_SECRET_HASH, &taker_pub, &maker_pub);
+        let taker_redeem =
+            taker_payment_script(PAYMENT_TIME_LOCK as u32, &MAKER_SECRET_HASH, &taker_pub, &maker_pub).unwrap();
         let taker_tx = paying_tx(&receiver, &Builder::build_p2sh(&dhash160(&taker_redeem).into()));
         let maker_address = my_address(&receiver);
         let dex_fee = DexFee::Standard(MmNumber::from((10_000u64, 100_000_000u64)));
