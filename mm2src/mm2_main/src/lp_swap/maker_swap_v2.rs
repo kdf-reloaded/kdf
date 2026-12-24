@@ -27,6 +27,7 @@
 //! - Started-at clock skew between maker and taker must not exceed
 //!   [`MAX_STARTED_AT_DIFF`] seconds.
 
+use coins::one_host_refund::within;
 use coins::swap_evidence::is_undetermined;
 use coins::{CanRefundHtlc, FeeApproxStage, FundingTxSpend, MakerCoinSwapOpsV2, MmCoin, RefundMakerPaymentTimelockArgs,
             SearchForFundingSpendErr, SendMakerPaymentArgs, SwapTxTypeWithSecretHash, TakerCoinSwapOpsV2, ToBytes,
@@ -49,6 +50,9 @@ use uuid::Uuid;
 
 use super::display_amounts::{display_rounded_up, display_truncated};
 use super::evidence_wait::{recovery_unanswered_text, Read};
+use super::one_host_followup::OneHostTry;
+use super::one_host_v2::{one_more_attempt_at_bound, refund_send_failed_on_one_host, refund_sent_on_one_host, strict,
+                         waited_on_single_not_yet, FailedRefundSend};
 use super::swap_lock::SwapLock;
 use super::swap_step_stop::{answer_for_transition, V2Transition, WalletSendFailure};
 use super::swap_v2_common::*;
@@ -2374,9 +2378,22 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for M
         // Neither the gate nor the look is ever read as "refundable" while it gives no answer the step may act
         // on: the attempt is repeated up to the bound of the wait (CRD ch.51 R100 items 3 and 9).
         let mut undetermined_wait = UndeterminedWait::new(sm.maker_payment_locktime());
+        // The scope of the attempts, and the one more attempt on one host's answer at the bound of the wait (CRD
+        // ch.52, the status note of 2026-12-22 after R34, items 1, 3 and 5): the gate only, the look at the taker
+        // payment stays strict.
+        let mut one_host = OneHostTry::new();
         loop {
-            let (read, text, history_lacks_inputs) = match self.refund_attempt(sm, &claim_step).await {
+            let attempt = within(one_host.scope_for_read(), self.refund_attempt(sm, &claim_step));
+            // Only a plain unanswered read may start the one more attempt at the bound; saved events without the
+            // look's inputs end the step as before.
+            let mut plain_unanswered = false;
+            let (read, text, history_lacks_inputs) = match attempt.await {
                 MakerRefundAttempt::Refunded(refund_tx) => {
+                    let ticker = sm.maker_coin.ticker();
+                    let sent = refund_sent_on_one_host(&sm.ctx, &sm.uuid, ticker, &mut one_host, &refund_tx).await;
+                    if let Some(text) = sent {
+                        return Self::change_state(Aborted::new(AbortReason::InternalError(text)), sm).await;
+                    }
                     log_refund_step(
                         &sm.uuid,
                         &format!(
@@ -2431,10 +2448,15 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for M
                     Timer::sleep(30.).await;
                     continue;
                 },
-                MakerRefundAttempt::RefundFailed(reason) => {
-                    return Self::change_state(Aborted::new(AbortReason::InternalError(reason)), sm).await;
+                MakerRefundAttempt::SendFailed(failed) => {
+                    let ticker = sm.maker_coin.ticker();
+                    refund_send_failed_on_one_host(&sm.ctx, &sm.uuid, ticker, &mut one_host, &failed).await;
+                    return Self::change_state(Aborted::new(failed.reason), sm).await;
                 },
-                MakerRefundAttempt::Unanswered(read, text) => (read, text, false),
+                MakerRefundAttempt::Unanswered(read, text) => {
+                    plain_unanswered = true;
+                    (read, text, false)
+                },
                 MakerRefundAttempt::HistoryLacksInputs => {
                     (CappedRead::MakerRefundLook, HISTORY_LACKS_INPUTS.to_owned(), true)
                 },
@@ -2443,6 +2465,10 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for M
                 CappedRead::MakerRefundGate => sm.maker_coin.ticker(),
                 _ => sm.taker_coin.ticker(),
             };
+            let lock = sm.maker_payment_locktime();
+            if waited_on_single_not_yet(&sm.ctx, &mut one_host, read, &sm.uuid, ticker, lock).await {
+                continue;
+            }
             let bound = wait_after_unanswered(
                 &mut undetermined_wait,
                 &sm.uuid,
@@ -2453,6 +2479,9 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for M
             )
             .await;
             if let Some(reason) = bound {
+                if one_more_attempt_at_bound(&mut one_host, plain_unanswered) {
+                    continue;
+                }
                 return Self::change_state(Aborted::new(reason), sm).await;
             }
         }
@@ -2600,15 +2629,14 @@ where
             "{}",
             history_lacks_inputs_reason(CappedRead::MakerRefundLook, sm.taker_coin.ticker())
         ),
-        MakerRefundAttempt::RefundFailed(reason) => {
-            // The refund send failed: a transaction may have reached the network. The attempt's answer keeps only
-            // the text of the error, not the transaction.
-            trace.send_failed(
-                super::RecoveredSwapAction::RefundedMyPayment,
-                sm.maker_coin.ticker(),
-                None,
-            );
-            ERR!("{}", reason)
+        MakerRefundAttempt::SendFailed(failed) => {
+            // The refund send failed: a transaction may have reached the network. The entry of the attempt holds the
+            // transaction the error kept; the answer keeps only the text of the error.
+            failed.note_in(trace, sm.maker_coin.ticker());
+            match failed.reason {
+                AbortReason::InternalError(reason) => ERR!("{}", reason),
+                other => ERR!("{}", other),
+            }
         },
     }
 }
@@ -2660,8 +2688,8 @@ pub(super) enum MakerRefundAttempt<Tx> {
     Unanswered(CappedRead, String),
     /// The look cannot run, because the saved events do not hold the taker payment.
     HistoryLacksInputs,
-    /// The refund broadcast failed, with the reason text of the abort.
-    RefundFailed(String),
+    /// The send of the refund failed, with the abort reason and the transaction its error kept.
+    SendFailed(Box<FailedRefundSend>),
 }
 
 impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> MakerPaymentRefundRequired<M, T> {
@@ -2694,11 +2722,14 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> MakerPaymen
                     Err(_) => return MakerRefundAttempt::HistoryLacksInputs,
                 };
                 let wait_until = now_ms() / 1000 + REFUND_LOOK_WINDOW_SECS;
-                let found = match sm
-                    .taker_coin
-                    .find_taker_payment_spend_tx(&taker_payment_tx, self.taker_coin_start_block, wait_until)
-                    .await
-                {
+                // The look reads the counterparty's payment: it stays strict, also inside a relaxing scope (CRD
+                // ch.52, the status note of 2026-12-22 after R34, item 3).
+                let look = sm.taker_coin.find_taker_payment_spend_tx(
+                    &taker_payment_tx,
+                    self.taker_coin_start_block,
+                    wait_until,
+                );
+                let found = match strict(look).await {
                     Ok(spend) => {
                         let is_refund = sm.taker_coin.is_taker_payment_refund_v2(&spend);
                         let extracted = sm.taker_coin.extract_secret_v2(&sm.secret_hash(), &spend).await;
@@ -2735,7 +2766,9 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> MakerPaymen
 
         match sm.maker_coin.refund_maker_payment_v2_timelock(refund_args).await {
             Ok(tx) => MakerRefundAttempt::Refunded(tx),
-            Err(e) => MakerRefundAttempt::RefundFailed(format!("Maker payment refund failed: {:?}", e)),
+            Err(e) => MakerRefundAttempt::SendFailed(FailedRefundSend::of(&e, |text| {
+                AbortReason::InternalError(format!("Maker payment refund failed: {}", text))
+            })),
         }
     }
 }

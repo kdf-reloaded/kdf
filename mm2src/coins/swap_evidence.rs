@@ -1070,6 +1070,15 @@ where
             let (_, answer, decision, _) = answers.remove(0);
             return (Agreement::Agreed { answer, decision }, Vec::new());
         }
+        // A single answer of a relaxing scope that does not lead toward the send, with no answer against it, stays
+        // undetermined; the scope notes it, so a refund step can tell a refund gate that one host answers "not yet".
+        let single_not_toward_send = match (answers.as_slice(), toward_send) {
+            ([(_, _, decision, _)], Some(toward_send)) => relax && !spent_shown && !toward_send(decision),
+            _ => false,
+        };
+        if single_not_toward_send {
+            crate::one_host_refund::note_single_not_toward_send();
+        }
         // An `Insufficient` read ends with the text it has outside the scope, which names no node.
         let per_node = if insufficient { Vec::new() } else { per_node };
         return (finish(silent_reason, per_node), Vec::new());

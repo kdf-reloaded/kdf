@@ -16,7 +16,8 @@
 /// The node acts as a watcher only with `is_watcher` (CRD ch.09 R22, §9.10B B4). A payload passes the admission of
 /// §9.10B B6 before its job runs; the job runs items 1, 2, 4 and 5 of §9.10A with the additions of B7–B9.
 use crate::mm2::lp_network::{broadcast_p2p_msg, subscribe_to_topic};
-use crate::mm2::lp_swap::evidence_wait::{clock_secs, doubling_pause_secs, watcher_secret_limit_text, Read, WaitLog};
+use crate::mm2::lp_swap::evidence_wait::{clock_secs, doubling_pause_secs, watcher_secret_limit_text, Read, WaitLog,
+                                         SECRET_REREAD_CAP_SECS};
 use crate::mm2::lp_swap::taker_swap::{spend_secret, REOPEN_LOOKBACK_SECS};
 use crate::mm2::lp_swap::{lock_ignoring_poison, tx_helper_topic, SavedSwap, SavedSwapIo, SwapsContext};
 use coins::swap_evidence::is_undetermined;
@@ -79,9 +80,6 @@ const SEARCH_INTERVAL_DEFAULT_SECS: f64 = 300.0;
 /// Factor applied to lock_duration to compute refund deadline.
 /// refund_start = swap_started_at + (lock_duration * REFUND_START_FACTOR)
 const REFUND_START_FACTOR: f64 = 1.5;
-
-/// The longest pause between two reads of the secret of a found spend while the read stays undetermined (seconds).
-const SECRET_REREAD_CAP_SECS: f64 = 3600.0;
 
 /// The poll interval of the taker-payment check (CRD ch.09 §9.10A item 1.2, §9.10B B7): a payment that is not found,
 /// not confirmed or not readable is looked at again after this many seconds.

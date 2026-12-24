@@ -5,7 +5,10 @@
 //! [`within`]). Inside it, an agreeing read under a `TwoNodes` or an `Insufficient` policy that got exactly one
 //! answer, with no answer against it, takes that answer when its call site marks the answer as one that leads toward
 //! the send of the refund (see [`crate::swap_evidence::agree_toward_send`]). Every other read, and every read outside
-//! the scope, decides as before. The scope counts the reads that took a single answer.
+//! the scope, decides as before. The scope counts the reads that took a single answer. A read in it that got exactly
+//! one answer, with no answer against it, whose answer does not lead toward the send stays undetermined; the scope
+//! notes it ([`OneHostScope::one_answer_not_toward_send`]), so a refund step can tell a refund gate that one host
+//! answers with "not yet".
 //!
 //! A watching scope ([`OneHostScope::watching`]) relaxes nothing: it only notes the reasons of the reads that ended
 //! undetermined, so a swap run can tell whether its refund step waited only for too few answers.
@@ -22,7 +25,7 @@ use crate::swap_evidence::UndeterminedReason;
 use std::cell::RefCell;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
@@ -33,6 +36,9 @@ pub struct OneHostScope {
     single_answers: AtomicUsize,
     /// One bit per [`UndeterminedReason`] noted since the last [`OneHostScope::clear_reasons`].
     reasons: AtomicU8,
+    /// Whether a read since the last [`OneHostScope::clear_reasons`] got exactly one answer, with no answer against
+    /// it, that does not lead toward the send.
+    single_not_toward_send: AtomicBool,
 }
 
 impl OneHostScope {
@@ -50,8 +56,16 @@ impl OneHostScope {
     /// How many reads inside the scope took a single answer.
     pub fn single_answers(&self) -> usize { self.single_answers.load(Ordering::SeqCst) }
 
-    /// Forgets the reasons noted so far.
-    pub fn clear_reasons(&self) { self.reasons.store(0, Ordering::SeqCst); }
+    /// Forgets the reasons noted so far, and the single answers that did not lead toward the send.
+    pub fn clear_reasons(&self) {
+        self.reasons.store(0, Ordering::SeqCst);
+        self.single_not_toward_send.store(false, Ordering::SeqCst);
+    }
+
+    /// Whether a read of this relaxing scope since the last [`OneHostScope::clear_reasons`] got exactly one answer,
+    /// with no answer against it, whose answer does not lead toward the send (a refund gate's "not yet"). Such a read
+    /// stays undetermined; a watching scope never notes it.
+    pub fn one_answer_not_toward_send(&self) -> bool { self.single_not_toward_send.load(Ordering::SeqCst) }
 
     /// Whether at least one read ended undetermined since the last [`OneHostScope::clear_reasons`], and every such
     /// read ended so because too few nodes answered.
@@ -117,6 +131,14 @@ pub fn relaxes() -> bool { scoped().is_some_and(|scope| scope.relaxes) }
 pub(crate) fn note_single_answer() {
     if let Some(scope) = scoped() {
         scope.single_answers.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Notes in the scope set now that a read got exactly one answer, with no answer against it, that does not lead
+/// toward the send.
+pub(crate) fn note_single_not_toward_send() {
+    if let Some(scope) = scoped() {
+        scope.single_not_toward_send.store(true, Ordering::SeqCst);
     }
 }
 

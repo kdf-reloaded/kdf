@@ -511,24 +511,53 @@ pub(crate) struct V2PaymentSpec {
     pub(crate) state_index: usize,
     /// The state of a payment its receiver spent.
     pub(crate) spent_state: u8,
+    /// The states of a payment that exists and is neither spent nor refunded: its funds are locked in the contract.
+    /// Only a node that shows one of them gives the one answer a refund may be sent on (CRD ch.52, the status note of
+    /// 2026-12-22 after R34, item 3).
+    pub(crate) locked_states: &'static [u8],
     /// The event the spend of a payment emits; its first 32 data bytes are the payment's id.
     pub(crate) spent_event: &'static str,
+}
+
+impl V2PaymentSpec {
+    /// Whether `state` is one of [`V2PaymentSpec::locked_states`].
+    fn is_locked(&self, state: U256) -> bool { self.locked_states.iter().any(|locked| state == U256::from(*locked)) }
 }
 
 /// What one node shows of the spend of a version 2 payment at one block.
 #[derive(Debug)]
 pub(crate) enum V2SpendRead {
-    /// The contract does not show the payment as spent.
-    NotSpent,
+    /// The contract does not show the payment as spent; `locked`: it shows it in one of its locked states
+    /// ([`V2PaymentSpec::locked_states`]).
+    NotSpent { locked: bool },
     /// The contract shows the payment as spent, by the transaction `tx`.
     SpentBy { tx: Box<SignedEthTx> },
 }
 
+/// A decision of a version 2 read and whether the node showed the payment in one of its locked states. Two decisions
+/// are compared on `decision` only, so that an agreement of two nodes is decided as before; `locked` is asked only
+/// of a single answer toward the send of a refund.
+#[derive(Clone, Copy, Debug)]
+struct WithLocked<D> {
+    decision: D,
+    locked: bool,
+}
+
+impl<D: PartialEq> PartialEq for WithLocked<D> {
+    fn eq(&self, other: &Self) -> bool { self.decision == other.decision }
+}
+
 /// What two version 2 spend reads are compared on: the id of the spending transaction, or none.
-fn v2_spend_decision(read: &V2SpendRead) -> Option<H256> {
+fn v2_spend_decision(read: &V2SpendRead) -> WithLocked<Option<H256>> {
     match read {
-        V2SpendRead::NotSpent => None,
-        V2SpendRead::SpentBy { tx } => Some(tx.tx_hash()),
+        V2SpendRead::NotSpent { locked } => WithLocked {
+            decision: None,
+            locked: *locked,
+        },
+        V2SpendRead::SpentBy { tx } => WithLocked {
+            decision: Some(tx.tx_hash()),
+            locked: false,
+        },
     }
 }
 
@@ -574,8 +603,27 @@ async fn v2_spend_read_on(
         .payment_state_v2_at(coin.my_address, spec.contract, &spec, &id, upto)
         .await?;
     if state != U256::from(spec.spent_state) {
-        return Ok(V2SpendRead::NotSpent);
+        return Ok(V2SpendRead::NotSpent {
+            locked: spec.is_locked(state),
+        });
     }
+    // The node showed the payment spent: a read that fails from here on stays an answer against the send of a
+    // refund (see [`crate::swap_evidence::SHOWN_SPENT`]).
+    v2_spent_read_on(coin, node, spec, id, from_block, upto)
+        .await
+        .map_err(|e| crate::swap_evidence::shown_spent(&e))
+}
+
+/// The rest of [`v2_spend_read_on`] for a node whose contract state shows the payment spent at `upto`: the spending
+/// transaction, named by the node's own logs.
+async fn v2_spent_read_on(
+    coin: EthCoin,
+    node: Web3Instance,
+    spec: V2PaymentSpec,
+    id: Vec<u8>,
+    from_block: u64,
+    upto: u64,
+) -> Result<V2SpendRead, String> {
     let topic = spec.abi.event(spec.spent_event).map_err(|e| e.to_string())?.signature();
     let mut top = upto;
     let found = loop {
@@ -1639,6 +1687,12 @@ impl EthCoin {
     /// The read is undetermined: the nodes disagree, too few of them answer, or their tips are too far apart. The
     /// text carries the marker of [`crate::swap_evidence::undetermined`]. A read of the state is never answered
     /// as "not in that state" without a determined answer.
+    ///
+    /// "Not in that state" leads toward the send of the taker's refund of its funding: inside a relaxing scope of
+    /// [`crate::one_host_refund`] one such answer, with nothing against it, is taken, also under an `Insufficient`
+    /// policy (see [`agree_toward_send_and_peers`]), only from a node that shows the payment in one of its locked
+    /// states ([`V2PaymentSpec::locked_states`]). "In that state" is never taken on one answer, and neither is a state
+    /// of a payment that does not exist, is spent or is refunded. Two nodes agree on "in that state or not" as before.
     pub(crate) async fn agreed_v2_payment_is(
         &self,
         policy: &SwapEvidencePolicy,
@@ -1647,11 +1701,14 @@ impl EthCoin {
         wanted: u8,
     ) -> Result<bool, String> {
         let spec = *spec;
-        let outcome = if matches!(policy, SwapEvidencePolicy::Insufficient { .. }) {
+        let relaxed = crate::one_host_refund::relaxes();
+        let outcome = if matches!(policy, SwapEvidencePolicy::Insufficient { .. }) && !relaxed {
             Self::too_few_nodes()
         } else {
             let (from, id) = (self.my_address, id.to_vec());
-            assert_send_future(self.agree_at_own_tips(
+            // One answer leads toward the send only from a node that shows the payment locked and not `wanted`.
+            let toward_send = |in_state: &WithLocked<bool>| !in_state.decision && in_state.locked;
+            assert_send_future(self.agree_at_own_tips_noting(
                 policy,
                 false,
                 move |node: Web3Instance, at: u64| {
@@ -1660,13 +1717,19 @@ impl EthCoin {
                         async move { node.payment_state_v2_at(from, spec.contract, &spec, &id, at).await },
                     )
                 },
-                |state: &U256| *state == U256::from(wanted),
+                |state: &U256| WithLocked {
+                    decision: *state == U256::from(wanted),
+                    locked: spec.is_locked(*state),
+                },
                 |_| false,
+                |_| (),
+                Some(&toward_send),
             ))
             .await
+            .0
         };
         match outcome {
-            Agreement::Agreed { decision, .. } => Ok(decision.decision),
+            Agreement::Agreed { decision, .. } => Ok(decision.decision.decision),
             Agreement::Undetermined(undetermined) => {
                 let subject = format!("payment {}", hex::encode(id));
                 Err(self.report_undetermined("payment state", &subject, &undetermined))
@@ -1681,6 +1744,13 @@ impl EthCoin {
     /// # Errors
     ///
     /// The read is undetermined, with the marker of [`crate::swap_evidence::undetermined`] in the text.
+    ///
+    /// No spend leads toward the send of the refund of the node's own payment: inside a relaxing scope of
+    /// [`crate::one_host_refund`] one such answer, with nothing against it, is taken, also under an `Insufficient`
+    /// policy (see [`agree_toward_send_and_peers`]), only from a node that shows the payment in one of its locked
+    /// states ([`V2PaymentSpec::locked_states`]). A spend is never taken on one answer, nor a payment that does not
+    /// exist or is refunded, and a node that showed the payment spent and then failed is an answer against the send.
+    /// Two nodes agree on the spending transaction, or none, as before.
     async fn agreed_v2_spend_once(
         &self,
         policy: &SwapEvidencePolicy,
@@ -1689,12 +1759,15 @@ impl EthCoin {
         from_block: u64,
     ) -> Result<Option<SignedEthTx>, String> {
         let spec = *spec;
-        let outcome = if matches!(policy, SwapEvidencePolicy::Insufficient { .. }) {
+        let relaxed = crate::one_host_refund::relaxes();
+        let outcome = if matches!(policy, SwapEvidencePolicy::Insufficient { .. }) && !relaxed {
             Self::too_few_nodes()
         } else {
             let coin = self.clone();
             let id = id.to_vec();
-            assert_send_future(self.agree_at_own_tips(
+            // One answer leads toward the send only from a node that shows the payment locked and not spent.
+            let toward_send = |spend: &WithLocked<Option<H256>>| spend.decision.is_none() && spend.locked;
+            assert_send_future(self.agree_at_own_tips_noting(
                 policy,
                 false,
                 move |node: Web3Instance, at: u64| {
@@ -1702,12 +1775,15 @@ impl EthCoin {
                 },
                 v2_spend_decision,
                 |_| false,
+                |_| (),
+                Some(&toward_send),
             ))
             .await
+            .0
         };
         match outcome {
             Agreement::Agreed { answer, .. } => Ok(match answer.read {
-                V2SpendRead::NotSpent => None,
+                V2SpendRead::NotSpent { .. } => None,
                 V2SpendRead::SpentBy { tx } => Some(*tx),
             }),
             Agreement::Undetermined(undetermined) => {

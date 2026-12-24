@@ -242,6 +242,11 @@ pub(crate) fn doubling_pause_secs(first_secs: f64, round: u32, cap_secs: f64) ->
     (first_secs * 2f64.powi(doublings)).min(cap_secs)
 }
 
+/// The longest pause of a wait that backs off for up to 30 days after a lock time (seconds): between two reads of the
+/// secret of a found spend by the watcher while the read stays undetermined, and between two reads of a refund gate
+/// that one host answers with "not yet" in the one more attempt of a refund step.
+pub(crate) const SECRET_REREAD_CAP_SECS: f64 = 3600.0;
+
 /// Logs one situation of a step: the first line at WARN, its repeats at DEBUG.
 #[derive(Default)]
 pub(crate) struct WaitLog {

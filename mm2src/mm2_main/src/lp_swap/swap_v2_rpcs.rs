@@ -30,6 +30,7 @@ use super::display_amounts::{display_decimals, display_truncated};
 use super::maker_swap::MakerSavedSwap;
 use super::maker_swap_v2::MakerSwapEvent;
 use super::my_swaps_storage::{MySwapsError, MySwapsOps, MySwapsStorage};
+use super::one_host_v2::{maker_completed, recovered_later_for_v2_answer, taker_completed, v2_swap_failed};
 use super::recovery_record::{recovered_later_for_answer, RecoveredLater};
 use super::taker_swap::TakerSavedSwap;
 use super::taker_swap_v2::TakerSwapEvent;
@@ -392,16 +393,17 @@ async fn load_v2_swap_repr<R: DeserializeOwned>(
 #[derive(Serialize)]
 #[serde(tag = "swap_type", content = "swap_data")]
 pub(crate) enum SwapRpcData {
-    MakerV1(LegacySwapForRpc<MakerSavedSwap>),
-    TakerV1(LegacySwapForRpc<TakerSavedSwap>),
-    MakerV2(MySwapForRpc<MakerSwapEvent>),
-    TakerV2(MySwapForRpc<TakerSwapEvent>),
+    MakerV1(SwapWithRecoveredLater<MakerSavedSwap>),
+    TakerV1(SwapWithRecoveredLater<TakerSavedSwap>),
+    MakerV2(SwapWithRecoveredLater<MySwapForRpc<MakerSwapEvent>>),
+    TakerV2(SwapWithRecoveredLater<MySwapForRpc<TakerSwapEvent>>),
 }
 
-/// A legacy record as an answer carries it: its members, and `recovered_later` where the answer has it
-/// ([`recovered_later_for_answer`]).
+/// A record as an answer carries it: its members, and `recovered_later` where the answer has it
+/// ([`recovered_later_for_answer`] for a legacy record, [`recovered_later_for_v2_answer`] for a record of version
+/// two).
 #[derive(Serialize)]
-pub(crate) struct LegacySwapForRpc<T> {
+pub(crate) struct SwapWithRecoveredLater<T> {
     #[serde(flatten)]
     pub(crate) swap: T,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -437,8 +439,9 @@ impl From<SwapV2DbError> for FetchSwapErr {
 /// [`SwapRpcData`] variant.
 ///
 /// A legacy record is the redacted copy of [`SavedSwap::load_my_swap_secrets_hidden`] (CRD ch.51 §51.6I (status
-/// note of 2026-12-07); the set of fields is CRD ch.51 R50A item 3). With `with_recovered_later` it carries the member
-/// `recovered_later` of a swap that ended as failed and got its money later; `active_swaps` asks without it.
+/// note of 2026-12-07); the set of fields is CRD ch.51 R50A item 3). With `with_recovered_later` a record of either
+/// version carries the member `recovered_later` of a swap that ended as failed and got its money later; `active_swaps`
+/// asks without it.
 async fn fetch_swap_data(
     ctx: &MmArc,
     uuid: Uuid,
@@ -459,8 +462,8 @@ async fn fetch_swap_data(
                 false => None,
             };
             Ok(Some(match swap {
-                SavedSwap::Maker(swap) => SwapRpcData::MakerV1(LegacySwapForRpc { swap, recovered_later }),
-                SavedSwap::Taker(swap) => SwapRpcData::TakerV1(LegacySwapForRpc { swap, recovered_later }),
+                SavedSwap::Maker(swap) => SwapRpcData::MakerV1(SwapWithRecoveredLater { swap, recovered_later }),
+                SavedSwap::Taker(swap) => SwapRpcData::TakerV1(SwapWithRecoveredLater { swap, recovered_later }),
             }))
         },
         MAKER_SWAP_V2_TYPE => {
@@ -469,7 +472,15 @@ async fn fetch_swap_data(
             let maker_decimals = display_decimals(ctx, row.my_coin()).await;
             let taker_decimals = display_decimals(ctx, row.other_coin()).await;
             row.round_for_display(maker_decimals, taker_decimals);
-            Ok(Some(SwapRpcData::MakerV2(row)))
+            let failed = v2_swap_failed(row.is_finished(), maker_completed(row.events().last()));
+            let recovered_later = match with_recovered_later {
+                true => recovered_later_for_v2_answer(ctx, &uuid, failed).await,
+                false => None,
+            };
+            Ok(Some(SwapRpcData::MakerV2(SwapWithRecoveredLater {
+                swap: row,
+                recovered_later,
+            })))
         },
         TAKER_SWAP_V2_TYPE => {
             let row = get_taker_swap_data_for_rpc(ctx, &uuid).await.mm_err(Into::into)?;
@@ -477,7 +488,15 @@ async fn fetch_swap_data(
             let maker_decimals = display_decimals(ctx, row.other_coin()).await;
             let taker_decimals = display_decimals(ctx, row.my_coin()).await;
             row.round_for_display(maker_decimals, taker_decimals);
-            Ok(Some(SwapRpcData::TakerV2(row)))
+            let failed = v2_swap_failed(row.is_finished(), taker_completed(row.events().last()));
+            let recovered_later = match with_recovered_later {
+                true => recovered_later_for_v2_answer(ctx, &uuid, failed).await,
+                false => None,
+            };
+            Ok(Some(SwapRpcData::TakerV2(SwapWithRecoveredLater {
+                swap: row,
+                recovered_later,
+            })))
         },
         unknown => MmError::err(FetchSwapErr::UnsupportedSwapType(unknown)),
     }

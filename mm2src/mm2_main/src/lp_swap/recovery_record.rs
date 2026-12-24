@@ -8,7 +8,7 @@
 use super::{RecoveredSwap, RecoveredSwapAction, RecoveryStage, RecoveryStages};
 use coins::broadcast_watch::{watch_broadcasts, BroadcastOutcome, BroadcastWatcher};
 use coins::one_host_refund::{within, OneHostScope};
-use coins::TransactionEnum;
+use coins::{Transaction, TransactionEnum};
 use common::log::{error, id_for_log, info, warn};
 use common::now_ms;
 use futures::future::BoxFuture;
@@ -399,9 +399,12 @@ fn sent_on_one_host(entry: &RecoveryEntry, scope: &OneHostScope) -> bool {
 /// answer is given (R101). An attempt of a legacy swap is run with its watcher scoped, so that a send path that
 /// hands over writes the entry before its broadcast (R115), and inside a relaxing scope of
 /// [`coins::one_host_refund`]: a read of the refund of the own payment may take a single host's answer (CRD ch.51
-/// §51.6G, status note of 2026-12-19). The entry of a refund attempt that took one carries `sent_on_one_host`
-/// ([`sent_on_one_host`]), and one warning is logged for every attempt that took one. The answer is the one `work`
-/// gives, whether or not an entry could be written.
+/// §51.6G, status note of 2026-12-19). An attempt of a swap of version two ([`RecoveryStages::for_v2`]) runs inside
+/// the relaxing scope as well, without a watcher. The entry of a refund attempt that took one carries
+/// `sent_on_one_host` ([`sent_on_one_host`]), and one warning is logged for every attempt that took one. Such an
+/// entry, and the entry of an attempt of a swap of version two that holds a claim not confirmed yet
+/// ([`is_unconfirmed_claim`]), are noted for the follow-up. The answer is the one `work` gives, whether or not an
+/// entry could be written.
 pub(super) async fn recorded_attempt<F, Fut>(
     ctx: &MmArc,
     uuid: Uuid,
@@ -425,6 +428,10 @@ where
     });
     let answer = if stages.watches_broadcasts() {
         watch_broadcasts(watcher.clone(), within(one_host.clone(), work(stages.clone()))).await
+    } else if stages.relaxes_reads() {
+        // An attempt of a swap of version two: the relaxing scope without the watcher, whose `sending` entry would
+        // lack the action and the coin, since its send paths enter no stage.
+        within(one_host.clone(), work(stages.clone())).await
     } else {
         work(stages.clone()).await
     };
@@ -434,7 +441,11 @@ where
         warn_one_host(&uuid, entry.coin.as_deref());
     }
     let replaces = watcher.written.lock().take();
-    let followed = entry.sent_on_one_host;
+    // A claim of an attempt of a swap of version two is read by the follow-up until an agreed read shows it
+    // confirmed (CRD ch.52, the status note of 2026-12-22 after R34, item 8); the browser build has no such read.
+    // The claim of an attempt of a legacy swap is not noted: the follow-up reads no claim of a legacy swap.
+    let v2_claim = cfg!(not(target_arch = "wasm32")) && stages.is_v2_attempt() && is_unconfirmed_claim(&entry);
+    let followed = entry.sent_on_one_host || v2_claim;
     write_entry(ctx, &uuid, entry, replaces).await;
     if followed {
         super::one_host_followup::note_new_entry(ctx, uuid);
@@ -470,7 +481,7 @@ pub(super) async fn record_run_send_failure(
     let Some(tx) = kept_tx else {
         return;
     };
-    write_entry(ctx, uuid, entry_of_run(action, coin, &tx, event_text), None).await
+    write_entry(ctx, uuid, entry_of_run(action, coin, &*tx, event_text), None).await
 }
 
 /// [`record_run_send_failure`] for a refund of the own payment; its entry carries `sent_on_one_host` when a read of
@@ -486,7 +497,7 @@ pub(super) async fn record_run_refund_failure(
     let Some(tx) = kept_tx else {
         return;
     };
-    let mut entry = entry_of_run(RecoveredSwapAction::RefundedMyPayment, coin, &tx, event_text);
+    let mut entry = entry_of_run(RecoveredSwapAction::RefundedMyPayment, coin, &*tx, event_text);
     entry.sent_on_one_host = sent_on_one_host;
     write_entry(ctx, uuid, entry, None).await;
     if sent_on_one_host {
@@ -498,16 +509,27 @@ pub(super) async fn record_run_refund_failure(
 /// accepted (CRD ch.51 §51.6G, status note of 2026-12-19, item 8): origin `swap`, `broadcast` `accepted`, with
 /// `sent_on_one_host`. The follow-up of such refunds learns of it at once.
 pub(super) async fn record_run_refund_on_one_host(ctx: &MmArc, uuid: &Uuid, coin: &str, tx: &TransactionEnum) {
+    write_run_refund_on_one_host(ctx, uuid, run_refund_on_one_host(coin, &**tx)).await
+}
+
+/// The entry of [`record_run_refund_on_one_host`] for the refund `tx` on `coin`, of any transaction type (a swap of
+/// version two holds the transaction of its coin).
+pub(super) fn run_refund_on_one_host(coin: &str, tx: &dyn Transaction) -> RecoveryEntry {
     let mut entry = entry_of_run(RecoveredSwapAction::RefundedMyPayment, coin, tx, "");
     entry.broadcast = RecoveryBroadcast::Accepted;
     entry.error = None;
     entry.sent_on_one_host = true;
+    entry
+}
+
+/// Writes `entry`, built by [`run_refund_on_one_host`], to the record of `uuid` and tells the follow-up of it.
+pub(super) async fn write_run_refund_on_one_host(ctx: &MmArc, uuid: &Uuid, entry: RecoveryEntry) {
     write_entry(ctx, uuid, entry, None).await;
     super::one_host_followup::note_new_entry(ctx, *uuid);
 }
 
 /// The entry of a claim or a refund `tx` that the swap's own run could not send.
-fn entry_of_run(action: RecoveredSwapAction, coin: &str, tx: &TransactionEnum, text: &str) -> RecoveryEntry {
+fn entry_of_run(action: RecoveredSwapAction, coin: &str, tx: &dyn Transaction, text: &str) -> RecoveryEntry {
     let stage = match action {
         RecoveredSwapAction::SpentOtherPayment => RecoveryStage::SpendOtherPayment,
         RecoveredSwapAction::RefundedMyPayment => RecoveryStage::RefundMyPayment,
@@ -614,7 +636,7 @@ pub(super) async fn record_taker_claim_failure(
     let Some(tx) = kept_tx else {
         return;
     };
-    let entry = entry_of_run(RecoveredSwapAction::SpentOtherPayment, coin, &tx, text);
+    let entry = entry_of_run(RecoveredSwapAction::SpentOtherPayment, coin, &*tx, text);
     change_record(ctx, uuid, |attempts| add_taker_claim_entry(attempts, coin, entry)).await
 }
 
@@ -904,6 +926,26 @@ pub(super) fn unconfirmed_one_host_refunds(attempts: &[RecoveryEntry]) -> Vec<Re
         .iter()
         .filter(|entry| entry.sent_on_one_host && entry.confirmed_at.is_none())
         .filter(|entry| entry.action == Some(RecoveredSwapAction::RefundedMyPayment))
+        .cloned()
+        .collect();
+    recorded_transactions(&pending)
+}
+
+/// Whether `entry` is a claim of the counterparty's payment with a coin and a recorded transaction (hash and bytes)
+/// and without `confirmed_at`, whatever its `broadcast`.
+pub(super) fn is_unconfirmed_claim(entry: &RecoveryEntry) -> bool {
+    entry.action == Some(RecoveredSwapAction::SpentOtherPayment)
+        && entry.confirmed_at.is_none()
+        && entry.coin.is_some()
+        && entry.tx_hash.is_some()
+        && entry.tx_hex.is_some()
+}
+
+/// The claims of `attempts` that are not confirmed yet ([`is_unconfirmed_claim`]), newest first.
+pub(super) fn unconfirmed_claims(attempts: &[RecoveryEntry]) -> Vec<RecordedTx> {
+    let pending: Vec<RecoveryEntry> = attempts
+        .iter()
+        .filter(|entry| is_unconfirmed_claim(entry))
         .cloned()
         .collect();
     recorded_transactions(&pending)

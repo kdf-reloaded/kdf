@@ -3852,7 +3852,44 @@ impl TakerSwap {
                     one_host.scope_for_read(),
                     self.taker_coin.can_refund_htlc(locktime).compat(),
                 );
-                match gate.await {
+                let gate = gate.await;
+                // CRD ch.51 §51.6G, status note of 2026-12-19, item 2: one host's "not yet" in the one more attempt is
+                // a wait with growing pauses, as a determined "not yet" is a wait: the gate is read again in the
+                // relaxing scope, and the step ends only 30 days after the lock time. A pause is slept in steps, so
+                // that a stop of the node cuts it short, and the chain is looked at after it as in that wait (R31a
+                // item 2).
+                let single = match &gate {
+                    Err(e) if is_undetermined(e) => {
+                        let now = (pacing.now_secs)();
+                        let ticker = self.taker_coin.ticker();
+                        one_host.waits_on_single_not_yet(&self.uuid, ticker, locktime, now, non_final_retry_secs)
+                    },
+                    _ => None,
+                };
+                if let Some(mut left) = single {
+                    let step = non_final_retry_secs;
+                    while left > 0. {
+                        let slice = if step > 0. { left.min(step) } else { left };
+                        sleep_observing_tip(&self.taker_coin, &self.uuid, slice, &mut stale_tip_watch).await;
+                        left -= slice;
+                        if self.ctx.is_stopping() {
+                            break;
+                        }
+                    }
+                    let since_look_secs = now_ms().saturating_sub(last_chain_look_ms) as f64 / 1000.;
+                    if since_look_secs < pacing.chain_look_interval_secs {
+                        continue;
+                    }
+                    last_chain_look_ms = now_ms();
+                    if let Some(outcome) = self
+                        .settled_refund_look(pacing, &mut wait_log, &mut first_could_act, &mut one_host)
+                        .await
+                    {
+                        return Ok(outcome);
+                    }
+                    continue;
+                }
+                match gate {
                     Ok(CanRefundHtlc::CanRefundNow) => {
                         first_could_act.get_or_insert((pacing.now_secs)());
                         break;
@@ -11585,7 +11622,21 @@ mod taker_swap_tests {
         Vec<TakerSwapEvent>,
         Vec<RecoveryEntry>,
     ) {
-        let (mut taker_swap, _published) = taker_swap_ready_to_refund(100);
+        taker_refund_step_with_lock_age(100, mock, sends)
+    }
+
+    /// [`taker_refund_step`] with the taker payment's lock time `lock_age_secs` before the start of the test clock.
+    fn taker_refund_step_with_lock_age(
+        lock_age_secs: u64,
+        mock: impl FnOnce(),
+        sends: &'static std::sync::atomic::AtomicUsize,
+    ) -> (
+        TakerSwap,
+        Option<TakerSwapCommand>,
+        Vec<TakerSwapEvent>,
+        Vec<RecoveryEntry>,
+    ) {
+        let (mut taker_swap, _published) = taker_swap_ready_to_refund(lock_age_secs);
         let dbdir = recovery_stage_two::with_a_record_of_its_own(&mut taker_swap);
         start_test_clock();
         mock();
@@ -11656,6 +11707,106 @@ mod taker_swap_tests {
             "five reads up to the cap and the one more"
         );
         assert_sent_on_one_host(&taker_swap, &events, &entries, &SENDS);
+    }
+
+    /// CRD ch.51 §51.6G, status note of 2026-12-19, item 2 (T83): in the one more attempt, one host's answer that the
+    /// lock time has not passed is a wait: the gate is read again in the relaxing scope until it opens on one host's
+    /// answer, and the refund then goes out as in the one more attempt. The read with the index `read`, counted from
+    /// zero, says "not yet" up to the index 7: five reads up to the cap, the one more attempt (index 5), two more reads
+    /// of it that wait, and the read that opens the gate.
+    #[test]
+    fn t83_a_single_not_yet_of_the_taker_gate_in_the_one_more_attempt_is_a_wait() {
+        use futures::{FutureExt, TryFutureExt};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static GATES: AtomicUsize = AtomicUsize::new(0);
+        static SENDS: AtomicUsize = AtomicUsize::new(0);
+
+        let mock = || {
+            // The wait reads the tip between its sleeps, as the wait for a determined "not yet" does.
+            TestCoin::current_block.mock_safe(|_| MockResult::Return(Box::new(futures01::future::ok(700))));
+            TestCoin::can_refund_htlc.mock_safe(|_, _| {
+                let answers = match GATES.fetch_add(1, Ordering::SeqCst) {
+                    0..=7 => [Some(false), None],
+                    _ => [Some(true), None],
+                };
+                let read = async move {
+                    timed_read_of_two_hosts(answers).await.map(|past| match past {
+                        true => CanRefundHtlc::CanRefundNow,
+                        false => CanRefundHtlc::HaveToWait(1),
+                    })
+                };
+                MockResult::Return(Box::new(read.boxed().compat()))
+            })
+        };
+        let (taker_swap, next, events, entries) = taker_refund_step(mock, &SENDS);
+
+        assert!(matches!(next, Some(TakerSwapCommand::Finish)));
+        assert_eq!(
+            GATES.load(Ordering::SeqCst),
+            9,
+            "five reads up to the cap, the one more, two that wait and the one that opens"
+        );
+        assert_sent_on_one_host(&taker_swap, &events, &entries, &SENDS);
+        let waits = logged_lines_naming(&taker_swap.uuid)
+            .into_iter()
+            .filter(|line| line.contains("has not passed yet, by the answer of one host"))
+            .count();
+        assert_eq!(waits, 1, "the wait is logged once at info");
+    }
+
+    /// CRD ch.51 §51.6G, status note of 2026-12-19, item 2, as the maintainer decided its end (T83): the wait of the
+    /// one more attempt on one host's "not yet" ends 30 days after the lock time of the taker payment; the step then
+    /// ends as at the end of its one more attempt, with the same failure, nothing sent and one info line of the end.
+    /// The lock time is set so that the wait ends 7_500 s after the start of the test clock, after the second wait of
+    /// the one more attempt; the gate would open with the read of the index 12.
+    #[test]
+    fn t83_the_wait_on_a_single_not_yet_of_the_taker_gate_ends_30_days_after_the_lock_time() {
+        use futures::{FutureExt, TryFutureExt};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static GATES: AtomicUsize = AtomicUsize::new(0);
+        static SENDS: AtomicUsize = AtomicUsize::new(0);
+
+        let mock = || {
+            TestCoin::current_block.mock_safe(|_| MockResult::Return(Box::new(futures01::future::ok(700))));
+            TestCoin::can_refund_htlc.mock_safe(|_, _| {
+                let answers = match GATES.fetch_add(1, Ordering::SeqCst) {
+                    0..=11 => [Some(false), None],
+                    _ => [Some(true), None],
+                };
+                let read = async move {
+                    timed_read_of_two_hosts(answers).await.map(|past| match past {
+                        true => CanRefundHtlc::CanRefundNow,
+                        false => CanRefundHtlc::HaveToWait(1),
+                    })
+                };
+                MockResult::Return(Box::new(read.boxed().compat()))
+            })
+        };
+        let (taker_swap, next, events, entries) =
+            taker_refund_step_with_lock_age(REOPEN_LOOKBACK_SECS - 7_500, mock, &SENDS);
+
+        assert!(matches!(next, Some(TakerSwapCommand::Finish)));
+        let text = match events.as_slice() {
+            [TakerSwapEvent::TakerPaymentRefundFailed(err)] => format!("{err:?}"),
+            other => panic!("expected the refund failure, got {other:?}"),
+        };
+        assert!(text.contains("refundability check"), "{text}");
+        assert!(text.contains("swap_evidence_node"), "{text}");
+        assert_eq!(
+            GATES.load(Ordering::SeqCst),
+            8,
+            "five reads up to the cap, the one more, two that wait and the one at the end"
+        );
+        assert_eq!(SENDS.load(Ordering::SeqCst), 0);
+        assert!(entries.is_empty());
+        let lines = logged_lines_naming(&taker_swap.uuid);
+        let count = |words: &str| lines.iter().filter(|line| line.contains(words)).count();
+        assert_eq!(count("has not passed yet, by the answer of one host"), 1);
+        assert_eq!(
+            count("ended 30 days after that lock time; the step ends as at the end of its one more attempt"),
+            1,
+            "the end is logged once at info"
+        );
     }
 
     /// T83: the look at the own payment waited only because one of two hosts answered; at its cap the look is made

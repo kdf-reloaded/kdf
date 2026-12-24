@@ -572,6 +572,9 @@ impl CappedRead {
     /// The kind of the read, for a text that names it.
     pub(super) fn read_kind(self) -> Read { self.logged_as() }
 
+    /// Whether the read is a refund gate.
+    pub(super) fn is_gate(self) -> bool { matches!(self.logged_as(), Read::Gate) }
+
     /// How the read is named in the log line of its wait.
     fn logged_as(self) -> Read {
         match self {
@@ -1518,6 +1521,29 @@ cfg_native! {
             .filter_map(|s| Uuid::from_str(&s).ok())
             .collect();
 
+        Ok(uuids)
+    }
+
+    /// The uuids of the finished swaps of version two, maker and taker, each with its swap type: the start-up
+    /// candidates of the follow-up of refunds sent on one host's answer.
+    pub(super) fn get_finished_v2_swap_uuids(ctx: &MmArc) -> Result<Vec<(Uuid, u8)>, String> {
+        let conn = ctx.sqlite_connection();
+        let mut stmt = conn
+            .prepare("SELECT uuid, swap_type FROM my_swaps WHERE is_finished = 1 AND swap_type IN (?1, ?2)")
+            .map_err(|e| format!("Failed to prepare finished swaps query: {}", e))?;
+        let uuids = stmt
+            .query_map(
+                params![MAKER_SWAP_V2_TYPE as i64, TAKER_SWAP_V2_TYPE as i64],
+                |row| {
+                    let uuid: String = row.get(0)?;
+                    let swap_type: i64 = row.get(1)?;
+                    Ok((uuid, swap_type))
+                },
+            )
+            .map_err(|e| format!("Failed to query finished swaps: {}", e))?
+            .filter_map(|r| r.ok())
+            .filter_map(|(uuid, swap_type)| Some((Uuid::from_str(&uuid).ok()?, u8::try_from(swap_type).ok()?)))
+            .collect();
         Ok(uuids)
     }
 

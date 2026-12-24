@@ -264,6 +264,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   confirmation; a later call with `use_recorded_tx` is then refused for that coin. This applies with
   `swap_evidence_allow_single_host` `true` or `false`. Version-two swaps follow. Detail: PR #678; CRD ch.51 §51.6G,
   status note of 2026-12-19.
+- **A refund of the node's own payment in a version-two swap goes out on one host's answer as well.** This applies to
+  UTXO coins and to EVM coins with their tokens, under the agreed chain reads, in `recover_funds_of_swap` and in the
+  three refund steps of a swap: the taker's refund of its funding, the taker's refund of its payment and the maker's
+  refund of its payment. A step does it once its wait for agreeing hosts has run out because too few hosts answered;
+  the swap then ends with `Aborted` and its usual reason, whose text names the refund that was sent and says that it
+  waits for its confirmation. The taker's refund of its funding before the lock time, which shows the taker's own
+  secret on chain, always needs two agreeing hosts. On an EVM coin the one host must show the payment as still
+  locked in the swap contract. The record, the warning in the log, the background check and the member
+  `"sent_on_one_host": true` work as for legacy swaps. Detail: PR #692; CRD ch.52, status note of 2026-12-22
+  after R34.
+- **A refund step whose one answering host says the refund cannot go out yet keeps waiting.** When a refund step of a
+  legacy or version-two swap makes its one more attempt on one host's answer and that host answers that the payment's
+  lock time has not passed yet, the step reads again with growing pauses of up to one hour and sends the refund as
+  soon as the answer changes. If it never changes, the step ends with its usual refund-failed reason 30 days after
+  the payment's lock time, and `recover_funds_of_swap` can then be called. That call itself does not wait: on such
+  an answer it reports, as before, that the read stayed undetermined, and it can be called again. Detail: PR #692;
+  CRD ch.51, status note of 2026-12-23 after T83.
+- **`recovered_later` is given for version-two swaps too.** `my_swap_status`, `my_recent_swaps` and
+  `my_swap_recovery_status` now carry the member for a finished version-two swap whose last event is not
+  `Completed` and whose recovery record holds a refund or claim that went out later. A claim shows there only once
+  agreed reads confirm it, since only then has it taken the other side's payment; a record with such a claim shows no
+  refund. A background check of the native build confirms these claims; it sends nothing. Other entries follow the
+  rules of a legacy swap, and a refund sent on one host's answer shows only once agreed reads confirm it.
+  `active_swaps` does not carry it. Detail: PR #692.
+- **A failed refund send of a version-two swap keeps its transaction in the recovery record.** When
+  `recover_funds_of_swap` builds a refund and its send fails, the `unknown` entry in `my_swap_recovery_status` now
+  holds the transaction the failed send kept, as for a legacy swap. Detail: PR #692.
 - **A UTXO coin starts a swap only when its chain time can be read.** A claim takes its lock time from the median
   time past of the last blocks, and a refund waits for it. The readiness check before a swap now also reads that
   value, from as many servers as a refund needs: two servers on different hosts, the trusted server, or the own
@@ -1431,6 +1458,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   with a mark in the order book (to be discussed).
 - [`forced-single-host-evidence`](docs/plans/forced-single-host-evidence.md) — section 6: refunds of the own
   payment on one host's answer built for legacy swaps, in PR #678.
+- [`forced-single-host-evidence`](docs/plans/forced-single-host-evidence.md) — section 6: refunds of the own
+  payment on one host's answer built for version-two swaps, in PR #692.
 - [`tron-swap-support`](docs/plans/tron-swap-support.md) — note: the existing public deployments of the V1
   contract are used, no own deployment, in PR #667.
 - [`tron-swap-support`](docs/plans/tron-swap-support.md) — note: TRON V1 swaps are switched on, Reloaded-to-Reloaded
@@ -1493,6 +1522,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   refund that the contract refused was mined and failed, and is not sent again. A manual refund paid to the node's
   persistent key cannot be checked; the node writes one warning after four failed checks in a row. After the
   confirmation, `my_swap_recovery_status` still shows the swap as `recoverable`. Detail: PR #678.
+- **A version-two swap whose refund went out on one host's answer can be recovered again.** The swap ends right
+  after its refund event, so `recover_funds_of_swap` accepts it and, while the refund is not mined, can sign a
+  second one. The chain takes one of the two; on an EVM chain the other can be mined, fail and cost its fee. The
+  background check of such refunds runs in the native build only. That check also confirms the claims of
+  version-two swaps, so the browser build never shows such a claim in `recovered_later`. On a UTXO coin a claim
+  that lost to the other side's refund gets no warning; it is read again until its window ends. Detail: PR #692.
 - **A taker swap whose claim can never be sent stays unfinished.** The node keeps trying until the claim is in or the
   maker's refund is confirmed. When neither can happen, for example because the maker coin's network is gone, the
   swap stays in the list of active swaps and its coins count as used by a swap. No method ends such a swap yet.
