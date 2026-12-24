@@ -1334,6 +1334,49 @@ B13. **Tests this section adds** (beside those of the plan). A job received
 >   hardware signer, although a watcher signs nothing. This is accepted for
 >   step 1.
 
+> **Status note (2026-12-24, Reloaded-original, clean side; maintainer
+> decision of 2026-12-24 on the duplicate rule).** This note adds to B10 and
+> B12; their text stays as written.
+>
+> - *Where jobs are kept (B12).* B12 says "the node's swap database". Chapter
+>   44 R44.9.5 allows no Reloaded table in `MM2.db` and no ledger state after
+>   15, so the jobs are kept in a Reloaded-own file,
+>   `RELOADED_WATCHER_JOBS.db`, in the same per-wallet directory as `MM2.db`.
+>   It has its own layout version, and a file with a newer layout is
+>   refused and left untouched. A node that is not a watcher never creates
+>   the file. A file that cannot be opened leaves the node starting, with
+>   its jobs kept in memory only.
+> - *The duplicate rule (B12).* A stored job refuses a payload with the same
+>   key, whether the job runs or ended, until its row is deleted 7 days after
+>   the job's end. A watcher that keeps its jobs in memory only (item 14)
+>   starts a new job when the same payload comes again after a job ended.
+>   The maintainer accepted the 7-day refusal on 2026-12-24.
+> - *What a resumed job does.* A resumed job counts toward the job limits of
+>   plan D6 but is not refused by them, and the transaction-index condition
+>   of the note of 2026-12-22 applies at every resume. A job that ends
+>   because the node stops does not store its end, so it resumes after the
+>   restart. A row that cannot be read is ended with the error outcome, and
+>   the other rows still resume.
+> - *The stored payload.* The payload is stored re-encoded from its decoded
+>   form, so positions after the 17th are not kept. A later position needs
+>   the stored form changed to the received bytes.
+> - *The interval (B10).* With jobs kept over a restart, the taker repeats its
+>   payload every 600 seconds.
+
+> **Status note (2026-12-24, Reloaded-original, clean side): listing the
+> stored jobs.** This note adds to B12; its text stays as written.
+>
+> - The method `watcher::jobs` (mmrpc 2.0, native builds only) lists the
+>   stored jobs one page at a time: swap id, coins, state, the job's end,
+>   when and how it ended, and the id of the watcher's own claim or refund.
+>   It shows no payload, no template, no key and neither the fee nor the
+>   payment identifier.
+> - It opens the file read-only and never creates it, so it works on any
+>   node, and a node that is not a watcher still creates no file. A missing
+>   file gives an empty list; a newer layout and an unreadable file are
+>   errors. A row this build cannot show is skipped with one warning per
+>   call, and the count of the list still includes it.
+
 ## 9.11 Tests
 
 T1. **Topic-shape test.** The substrate shall include a
@@ -1810,3 +1853,13 @@ V3. The publish-subscribe overlay the substrate rides on is
   QTUM and states that it also decides the watcher role. *Inputs:* the
   maintainer's decision of 2026-12-23 and this repository's own code. No
   reference input was used. It needs no Dirty Gate pass.
+- *Reloaded-original addition (2026-12-24): stored jobs (§9.10B B10, B12).*
+  A status note at the end of §9.10B records where the jobs are kept, the
+  duplicate rule, what a resumed job does, the stored payload and the
+  interval. *Inputs:* chapter 44 R44.9.5, the maintainer's decision of
+  2026-12-24 and this repository's own code. No reference input was used.
+  It needs no Dirty Gate pass.
+- *Reloaded-original addition (2026-12-24): listing the stored jobs
+  (§9.10B B12).* A second status note of this date, at the end of §9.10B,
+  records the method `watcher::jobs`. *Inputs:* this repository's own code
+  and plan. No reference input was used. It needs no Dirty Gate pass.

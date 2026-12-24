@@ -89,8 +89,7 @@ Read the breaking changes in the [`CHANGELOG`](CHANGELOG.md) before you upgrade.
 ### 0.6.0 (unreleased)
 
 - Swap watchers work for UTXO coins, BCH and QTUM: a watcher can finish or refund a taker's legacy swap while the
-  taker's node is offline. A watcher still forgets its jobs when it restarts, so a taker should stay online where it
-  can.
+  taker's node is offline. A watcher keeps its jobs over a restart, and the new method `watcher::jobs` lists them.
 - TRON coins can trade: TRX and TRC20 tokens have legacy (version-1) swaps through the existing public TRON swap
   contract. The counterparty must run KDF Reloaded 0.6.0 or later.
 - A taker keeps claiming the maker payment until the claim is in or the maker's refund is confirmed, swaps that
@@ -100,6 +99,8 @@ Read the breaking changes in the [`CHANGELOG`](CHANGELOG.md) before you upgrade.
   leave the order book. A UTXO swap starts only when the wallet's chain of unconfirmed transactions has room for it.
 - EVM nodes: an API key can be sent in a request header, the node checks what each EVM node can do for a swap, and
   an EVM coin pauses its orders while fewer than two of its hosts can read the swap history.
+- Version-two swaps that a GLEEC or Komodo node saved load and finish, and a refund of the node's own payment goes
+  out on one host's answer when fewer than two hosts answer, in legacy and version-two swaps.
 - From this release on, the data a node stores is not guaranteed to stay readable by other implementations of the
   Komodo DeFi Framework, and name lookups go to the computer's own resolver by default.
 

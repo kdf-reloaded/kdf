@@ -27,6 +27,7 @@
 //! - Started-at clock skew between maker and taker must not exceed
 //!   [`MAX_STARTED_AT_DIFF`] seconds.
 
+use coins::one_host_refund::within;
 use coins::swap_evidence::is_undetermined;
 use coins::{CanRefundHtlc, FeeApproxStage, FundingTxSpend, MakerCoinSwapOpsV2, MmCoin, RefundMakerPaymentTimelockArgs,
             SearchForFundingSpendErr, SendMakerPaymentArgs, SwapTxTypeWithSecretHash, TakerCoinSwapOpsV2, ToBytes,
@@ -49,10 +50,14 @@ use uuid::Uuid;
 
 use super::display_amounts::{display_rounded_up, display_truncated};
 use super::evidence_wait::{recovery_unanswered_text, Read};
+use super::one_host_followup::OneHostTry;
+use super::one_host_v2::{one_more_attempt_at_bound, refund_send_failed_on_one_host, refund_sent_on_one_host, strict,
+                         waited_on_single_not_yet, FailedRefundSend};
 use super::swap_lock::SwapLock;
 use super::swap_step_stop::{answer_for_transition, V2Transition, WalletSendFailure};
 use super::swap_v2_common::*;
 use super::swap_v2_pb::*;
+use super::swap_v2_record::{StoredTxs, SwapLeg};
 use super::SwapConfirmationsSettings;
 
 /// Maximum allowed difference between maker and taker `started_at` timestamps (seconds).
@@ -63,14 +68,19 @@ const MAX_STARTED_AT_DIFF: u64 = 60;
 /// Every state transition emits one of these events, which is appended to the
 /// swap's event log in storage.  On recovery, events are replayed to reach the
 /// last known state.
+///
+/// Stored as `{"event_type": <name>, "event_data": {...}}`, with transactions, trade fees and negotiation data in
+/// the member shapes of CRD ch.52 §52.10A item 4 (items 7.3, 7.4). This project's older forms read through
+/// [`super::swap_v2_record::events_from_json`].
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "event_type", content = "event_data")]
 pub enum MakerSwapEvent {
     /// Swap initialisation completed; trade fees estimated.
     Initialized {
         maker_coin_start_block: u64,
         taker_coin_start_block: u64,
-        maker_payment_trade_fee: MmNumber,
-        taker_payment_spend_trade_fee: MmNumber,
+        maker_payment_trade_fee: StoredTradeFee,
+        taker_payment_spend_trade_fee: StoredTradeFee,
         /// The part of `taker_payment_spend_trade_fee` that must stay free in
         /// our own balance — zero when the taker coin takes the fee out of the
         /// payment we are claiming (CRD ch.52 R64). The coin that pays it is not
@@ -82,12 +92,10 @@ pub enum MakerSwapEvent {
         taker_payment_spend_headroom: MmNumber,
         /// The reservable part of `maker_payment_trade_fee` (CRD ch.52 R58,
         /// R62): the whole amount unless the maker coin marks it payable out of
-        /// the trading volume, in which case zero. The coin that pays it is not
-        /// persisted — it is `maker_coin`'s platform ticker, which does not
-        /// vary — but for a log written before this field existed there is no
-        /// way to recover whether the marker was set, so a `None` falls back to
-        /// reserving the full legacy amount (which was always correct in *how
-        /// much*, only ever wrong in *which coin's bucket*).
+        /// the trading volume, in which case zero. This project's addition inside
+        /// `event_data`; a record without it (a reference record) takes the part
+        /// from `maker_payment_trade_fee` (CRD ch.52 §52.10A item 7.4; the status
+        /// note of 2026-12-22 after §52.10A, item 5).
         #[serde(default)]
         maker_payment_trade_fee_reservable: Option<MmNumber>,
     },
@@ -96,23 +104,23 @@ pub enum MakerSwapEvent {
         maker_coin_start_block: u64,
         taker_coin_start_block: u64,
         negotiation_data: StoredMakerNegotiationData,
-        maker_payment_trade_fee: MmNumber,
+        maker_payment_trade_fee: StoredTradeFee,
     },
     /// Taker funding transaction received and validated.
     TakerFundingReceived {
         maker_coin_start_block: u64,
         taker_coin_start_block: u64,
         negotiation_data: StoredMakerNegotiationData,
-        taker_funding: BytesJson,
-        maker_payment_trade_fee: MmNumber,
+        taker_funding: StoredTx,
+        maker_payment_trade_fee: StoredTradeFee,
     },
     /// Maker payment broadcast and funding-spend preimage generated.
     MakerPaymentSentFundingSpendGenerated {
         maker_coin_start_block: u64,
         taker_coin_start_block: u64,
         negotiation_data: StoredMakerNegotiationData,
-        maker_payment: BytesJson,
-        taker_funding: BytesJson,
+        maker_payment: StoredTx,
+        taker_funding: StoredTx,
         funding_spend_preimage: StoredTxPreimage,
     },
     /// Maker payment needs to be refunded (error recovery).
@@ -120,13 +128,13 @@ pub enum MakerSwapEvent {
         maker_coin_start_block: u64,
         taker_coin_start_block: u64,
         negotiation_data: StoredMakerNegotiationData,
-        maker_payment: BytesJson,
+        maker_payment: StoredTx,
         reason: AbortReason,
     },
     /// Maker payment was successfully refunded.
     MakerPaymentRefunded {
-        maker_payment: BytesJson,
-        maker_payment_refund: BytesJson,
+        maker_payment: StoredTx,
+        maker_payment_refund: StoredTx,
         reason: AbortReason,
     },
     /// Taker payment transaction received and validated.
@@ -134,24 +142,30 @@ pub enum MakerSwapEvent {
         maker_coin_start_block: u64,
         taker_coin_start_block: u64,
         negotiation_data: StoredMakerNegotiationData,
-        maker_payment: BytesJson,
-        taker_payment: BytesJson,
+        maker_payment: StoredTx,
+        taker_payment: StoredTx,
     },
-    /// Like TakerPaymentReceived but taker sends no spend preimage (EVM coins).
+    /// Like TakerPaymentReceived but taker sends no spend preimage (EVM coins). Stored under the reference name;
+    /// this project's older name reads (CRD ch.52 §52.10A item 8.4; the status note of 2026-12-22 after §52.10A,
+    /// item 2).
+    #[serde(
+        rename = "TakerPaymentReceivedAndPreimageValidationSkipped",
+        alias = "TakerPaymentReceivedPreimageSkipped"
+    )]
     TakerPaymentReceivedPreimageSkipped {
         maker_coin_start_block: u64,
         taker_coin_start_block: u64,
         negotiation_data: StoredMakerNegotiationData,
-        maker_payment: BytesJson,
-        taker_payment: BytesJson,
+        maker_payment: StoredTx,
+        taker_payment: StoredTx,
     },
     /// Taker payment was successfully spent (happy path near-completion).
     TakerPaymentSpent {
         maker_coin_start_block: u64,
         taker_coin_start_block: u64,
-        maker_payment: BytesJson,
-        taker_payment: BytesJson,
-        taker_payment_spend: BytesJson,
+        maker_payment: StoredTx,
+        taker_payment: StoredTx,
+        taker_payment_spend: StoredTx,
         negotiation_data: StoredMakerNegotiationData,
     },
     /// Swap aborted before maker payment was sent.
@@ -242,12 +256,69 @@ impl MakerSwapEvent {
             MakerSwapEvent::MakerPaymentRefundRequired { .. } => ("MakerPaymentRefundRequired", V2Transition::Failure),
             MakerSwapEvent::MakerPaymentRefunded { .. } => ("MakerPaymentRefunded", V2Transition::SuccessFinal),
             MakerSwapEvent::TakerPaymentReceived { .. } => ("TakerPaymentReceived", V2Transition::Success),
-            MakerSwapEvent::TakerPaymentReceivedPreimageSkipped { .. } => {
-                ("TakerPaymentReceivedPreimageSkipped", V2Transition::Success)
-            },
+            MakerSwapEvent::TakerPaymentReceivedPreimageSkipped { .. } => (
+                "TakerPaymentReceivedAndPreimageValidationSkipped",
+                V2Transition::Success,
+            ),
             MakerSwapEvent::TakerPaymentSpent { .. } => ("TakerPaymentSpent", V2Transition::Success),
             MakerSwapEvent::Aborted { .. } => ("Aborted", V2Transition::Failure),
             MakerSwapEvent::Completed => ("Completed", V2Transition::SuccessFinal),
+        }
+    }
+}
+
+/// The reservable part of the fee to send the maker payment (CRD ch.52 R58, R62), from the `Initialized` event:
+/// the part this project stores with the event, and for a record that lacks it (a reference record, or an older
+/// one of this project) the part the stored trade fee gives: zero when it is paid out of the trading volume, else
+/// its amount (CRD ch.52 §52.10A item 7.4; the status note of 2026-12-22 after §52.10A, item 5).
+pub(super) fn maker_payment_fee_reservable(fee: &StoredTradeFee, stored_part: &Option<MmNumber>) -> MmNumber {
+    match stored_part {
+        Some(part) => part.clone(),
+        None => super::fee_reservable_amount(&fee.to_trade_fee()),
+    }
+}
+
+impl StoredTxs for MakerSwapEvent {
+    /// Every transaction member with the coin it is on (CRD ch.52 §52.10A item 7.7). The match lists every variant
+    /// with no wildcard arm, so a variant added later does not compile until its members are listed here.
+    fn stored_txs_mut(&mut self) -> Vec<(SwapLeg, &mut StoredTx)> {
+        match self {
+            MakerSwapEvent::Initialized { .. }
+            | MakerSwapEvent::WaitingForTakerFunding { .. }
+            | MakerSwapEvent::Aborted { .. }
+            | MakerSwapEvent::Completed => Vec::new(),
+            MakerSwapEvent::TakerFundingReceived { taker_funding, .. } => vec![(SwapLeg::Taker, taker_funding)],
+            MakerSwapEvent::MakerPaymentSentFundingSpendGenerated {
+                maker_payment,
+                taker_funding,
+                ..
+            } => vec![(SwapLeg::Maker, maker_payment), (SwapLeg::Taker, taker_funding)],
+            MakerSwapEvent::MakerPaymentRefundRequired { maker_payment, .. } => vec![(SwapLeg::Maker, maker_payment)],
+            MakerSwapEvent::MakerPaymentRefunded {
+                maker_payment,
+                maker_payment_refund,
+                ..
+            } => vec![(SwapLeg::Maker, maker_payment), (SwapLeg::Maker, maker_payment_refund)],
+            MakerSwapEvent::TakerPaymentReceived {
+                maker_payment,
+                taker_payment,
+                ..
+            }
+            | MakerSwapEvent::TakerPaymentReceivedPreimageSkipped {
+                maker_payment,
+                taker_payment,
+                ..
+            } => vec![(SwapLeg::Maker, maker_payment), (SwapLeg::Taker, taker_payment)],
+            MakerSwapEvent::TakerPaymentSpent {
+                maker_payment,
+                taker_payment,
+                taker_payment_spend,
+                ..
+            } => vec![
+                (SwapLeg::Maker, maker_payment),
+                (SwapLeg::Taker, taker_payment),
+                (SwapLeg::Taker, taker_payment_spend),
+            ],
         }
     }
 }
@@ -343,8 +414,8 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> std::fmt::D
 pub struct Initialized<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> {
     pub maker_coin_start_block: u64,
     pub taker_coin_start_block: u64,
-    pub maker_payment_trade_fee: MmNumber,
-    pub taker_payment_spend_trade_fee: MmNumber,
+    pub maker_payment_trade_fee: StoredTradeFee,
+    pub taker_payment_spend_trade_fee: StoredTradeFee,
     pub taker_payment_spend_headroom: MmNumber,
     pub maker_payment_trade_fee_reservable: Option<MmNumber>,
     _p: PhantomData<(M, T)>,
@@ -354,8 +425,8 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> Initialized
     pub fn new(
         maker_coin_start_block: u64,
         taker_coin_start_block: u64,
-        maker_payment_trade_fee: MmNumber,
-        taker_payment_spend_trade_fee: MmNumber,
+        maker_payment_trade_fee: StoredTradeFee,
+        taker_payment_spend_trade_fee: StoredTradeFee,
         taker_payment_spend_headroom: MmNumber,
         maker_payment_trade_fee_reservable: Option<MmNumber>,
     ) -> Self {
@@ -375,7 +446,7 @@ pub struct WaitingForTakerFunding<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + Ta
     pub maker_coin_start_block: u64,
     pub taker_coin_start_block: u64,
     pub negotiation_data: StoredMakerNegotiationData,
-    pub maker_payment_trade_fee: MmNumber,
+    pub maker_payment_trade_fee: StoredTradeFee,
     _p: PhantomData<(M, T)>,
 }
 
@@ -384,7 +455,7 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> WaitingForT
         maker_coin_start_block: u64,
         taker_coin_start_block: u64,
         negotiation_data: StoredMakerNegotiationData,
-        maker_payment_trade_fee: MmNumber,
+        maker_payment_trade_fee: StoredTradeFee,
     ) -> Self {
         WaitingForTakerFunding {
             maker_coin_start_block,
@@ -400,8 +471,8 @@ pub struct TakerFundingReceived<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + Take
     pub maker_coin_start_block: u64,
     pub taker_coin_start_block: u64,
     pub negotiation_data: StoredMakerNegotiationData,
-    pub taker_funding: BytesJson,
-    pub maker_payment_trade_fee: MmNumber,
+    pub taker_funding: StoredTx,
+    pub maker_payment_trade_fee: StoredTradeFee,
     _p: PhantomData<(M, T)>,
 }
 
@@ -410,8 +481,8 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> TakerFundin
         maker_coin_start_block: u64,
         taker_coin_start_block: u64,
         negotiation_data: StoredMakerNegotiationData,
-        taker_funding: BytesJson,
-        maker_payment_trade_fee: MmNumber,
+        taker_funding: StoredTx,
+        maker_payment_trade_fee: StoredTradeFee,
     ) -> Self {
         TakerFundingReceived {
             maker_coin_start_block,
@@ -428,8 +499,8 @@ pub struct MakerPaymentSentFundingSpendGenerated<M: MmCoin + MakerCoinSwapOpsV2,
     pub maker_coin_start_block: u64,
     pub taker_coin_start_block: u64,
     pub negotiation_data: StoredMakerNegotiationData,
-    pub maker_payment: BytesJson,
-    pub taker_funding: BytesJson,
+    pub maker_payment: StoredTx,
+    pub taker_funding: StoredTx,
     pub funding_spend_preimage: StoredTxPreimage,
     _p: PhantomData<(M, T)>,
 }
@@ -439,8 +510,8 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> MakerPaymen
         maker_coin_start_block: u64,
         taker_coin_start_block: u64,
         negotiation_data: StoredMakerNegotiationData,
-        maker_payment: BytesJson,
-        taker_funding: BytesJson,
+        maker_payment: StoredTx,
+        taker_funding: StoredTx,
         funding_spend_preimage: StoredTxPreimage,
     ) -> Self {
         MakerPaymentSentFundingSpendGenerated {
@@ -479,8 +550,8 @@ pub struct TakerPaymentReceived<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + Take
     pub maker_coin_start_block: u64,
     pub taker_coin_start_block: u64,
     pub negotiation_data: StoredMakerNegotiationData,
-    pub maker_payment: BytesJson,
-    pub taker_payment: BytesJson,
+    pub maker_payment: StoredTx,
+    pub taker_payment: StoredTx,
     _p: PhantomData<(M, T)>,
 }
 
@@ -489,8 +560,8 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> TakerPaymen
         maker_coin_start_block: u64,
         taker_coin_start_block: u64,
         negotiation_data: StoredMakerNegotiationData,
-        maker_payment: BytesJson,
-        taker_payment: BytesJson,
+        maker_payment: StoredTx,
+        taker_payment: StoredTx,
     ) -> Self {
         TakerPaymentReceived {
             maker_coin_start_block,
@@ -527,8 +598,8 @@ pub struct TakerPaymentReceivedPreimageSkipped<M: MmCoin + MakerCoinSwapOpsV2, T
     pub maker_coin_start_block: u64,
     pub taker_coin_start_block: u64,
     pub negotiation_data: StoredMakerNegotiationData,
-    pub maker_payment: BytesJson,
-    pub taker_payment: BytesJson,
+    pub maker_payment: StoredTx,
+    pub taker_payment: StoredTx,
     _p: PhantomData<(M, T)>,
 }
 
@@ -537,8 +608,8 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> TakerPaymen
         maker_coin_start_block: u64,
         taker_coin_start_block: u64,
         negotiation_data: StoredMakerNegotiationData,
-        maker_payment: BytesJson,
-        taker_payment: BytesJson,
+        maker_payment: StoredTx,
+        taker_payment: StoredTx,
     ) -> Self {
         TakerPaymentReceivedPreimageSkipped {
             maker_coin_start_block,
@@ -574,9 +645,9 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> TakerPaymen
 pub struct TakerPaymentSpent<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> {
     pub maker_coin_start_block: u64,
     pub taker_coin_start_block: u64,
-    pub maker_payment: BytesJson,
-    pub taker_payment: BytesJson,
-    pub taker_payment_spend: BytesJson,
+    pub maker_payment: StoredTx,
+    pub taker_payment: StoredTx,
+    pub taker_payment_spend: StoredTx,
     pub negotiation_data: StoredMakerNegotiationData,
     _p: PhantomData<(M, T)>,
 }
@@ -585,9 +656,9 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> TakerPaymen
     pub fn new(
         maker_coin_start_block: u64,
         taker_coin_start_block: u64,
-        maker_payment: BytesJson,
-        taker_payment: BytesJson,
-        taker_payment_spend: BytesJson,
+        maker_payment: StoredTx,
+        taker_payment: StoredTx,
+        taker_payment_spend: StoredTx,
         negotiation_data: StoredMakerNegotiationData,
     ) -> Self {
         TakerPaymentSpent {
@@ -606,7 +677,7 @@ pub struct MakerPaymentRefundRequired<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin 
     pub maker_coin_start_block: u64,
     pub taker_coin_start_block: u64,
     pub negotiation_data: StoredMakerNegotiationData,
-    pub maker_payment: BytesJson,
+    pub maker_payment: StoredTx,
     pub reason: AbortReason,
     _p: PhantomData<(M, T)>,
 }
@@ -616,7 +687,7 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> MakerPaymen
         maker_coin_start_block: u64,
         taker_coin_start_block: u64,
         negotiation_data: StoredMakerNegotiationData,
-        maker_payment: BytesJson,
+        maker_payment: StoredTx,
         reason: AbortReason,
     ) -> Self {
         MakerPaymentRefundRequired {
@@ -631,14 +702,14 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> MakerPaymen
 }
 
 pub struct MakerPaymentRefunded<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> {
-    pub maker_payment: BytesJson,
-    pub maker_payment_refund: BytesJson,
+    pub maker_payment: StoredTx,
+    pub maker_payment_refund: StoredTx,
     pub reason: AbortReason,
     _p: PhantomData<(M, T)>,
 }
 
 impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> MakerPaymentRefunded<M, T> {
-    pub fn new(maker_payment: BytesJson, maker_payment_refund: BytesJson, reason: AbortReason) -> Self {
+    pub fn new(maker_payment: StoredTx, maker_payment_refund: StoredTx, reason: AbortReason) -> Self {
         MakerPaymentRefunded {
             maker_payment,
             maker_payment_refund,
@@ -863,15 +934,7 @@ where
                     ..
                 } => Some((
                     taker_payment_spend_headroom.clone(),
-                    // A log written before this field existed has no way to say
-                    // whether the fee was payable out of the trading volume, so
-                    // fall back to the legacy assumption that it was not — the
-                    // full amount, which was always the correct *quantity* for
-                    // every coin family implementing V2 today, only ever wrong
-                    // in *which coin's bucket* it belonged to.
-                    maker_payment_trade_fee_reservable
-                        .clone()
-                        .unwrap_or_else(|| maker_payment_trade_fee.clone()),
+                    maker_payment_fee_reservable(maker_payment_trade_fee, maker_payment_trade_fee_reservable),
                 )),
                 _ => None,
             })
@@ -1015,18 +1078,7 @@ where
             conf_settings: repr.conf_settings,
             uuid,
             p2p_topic,
-            p2p_keypair: repr.p2p_keypair.and_then(|k| {
-                let mut secret = keys::Secret::default();
-                let len = k.0.len().min(secret.len());
-                secret[..len].copy_from_slice(&k.0[..len]);
-                let private = keys::Private {
-                    prefix: 0,
-                    secret,
-                    compressed: true,
-                    checksum_type: Default::default(),
-                };
-                KeyPair::from_private(private).ok()
-            }),
+            p2p_keypair: super::swap_v2_common::p2p_keypair_from_repr(repr.p2p_keypair)?,
             taker_p2p_pubkey: repr.taker_p2p_pub.into(),
             require_taker_funding_confirm: false,
             require_taker_payment_spend_confirm: true,
@@ -1069,22 +1121,13 @@ where
         // reachability analysis.
         let swap_ctx = super::SwapsContext::from_ctx(&self.ctx).expect("SwapsContext should exist");
         swap_ctx.add_active_swap_v2(swap_info);
-        // KNOWN GAP (T10/P2.3, docs/plans/v2-swap-engine-hardening.md): unlike
-        // the `SwapsContext` lookup above, this parse is NOT provably
-        // unreachable. This codebase has no fresh-swap-initiation path yet —
-        // `MakerSwapStateMachine` is only ever built by `recreate_machine` — and
-        // `recreate_machine` does not itself validate `taker_p2p_pub` before
-        // accepting a stored record, even though CRD ch.52 R9's "fifth case"
-        // requires stored pubkey bytes that no longer parse to fail recreation
-        // with a distinct, typed error rather than reach here. A malformed
-        // persisted pubkey does reach this `.expect()`. Left as a panic rather
-        // than a logged skip-and-continue of `init_v2_msg_store`: skipping it
-        // would silently break this swap's entire P2P message routing, while the
-        // reentrancy-lock-renewal task (already spawned in `on_start`, on the
-        // shared executor, independent of this hook) keeps holding the swap's
-        // lock forever in this process either way — so a graceful degrade here
-        // does not clearly dominate a loud panic. The real fix belongs in
-        // `recreate_machine` per R9, not this infallible hook.
+        // Safe as well: this codebase has no fresh-swap-initiation path yet, so
+        // `MakerSwapStateMachine` is only ever built by `recreate_machine` from a
+        // record that `get_repr` read, and `get_repr` refuses a record whose
+        // `other_p2p_pub` (here `taker_p2p_pub`) is not a valid 33-byte point,
+        // with the parse failure of CRD ch.52 R9 (fifth case; §52.10A item 7.6),
+        // using the same parser as this line. A malformed stored key therefore
+        // never reaches this `.expect()`.
         let accept_from = secp256k1::PublicKey::from_slice(&self.taker_p2p_pubkey)
             .expect("taker_p2p_pubkey must be a valid 33-byte compressed pubkey");
         swap_ctx.init_v2_msg_store(self.uuid, accept_from);
@@ -1121,9 +1164,8 @@ where
                 maker_payment_trade_fee_reservable,
                 ..
             } => {
-                self.maker_payment_trade_fee_reservable = maker_payment_trade_fee_reservable
-                    .clone()
-                    .unwrap_or_else(|| maker_payment_trade_fee.clone());
+                self.maker_payment_trade_fee_reservable =
+                    maker_payment_fee_reservable(maker_payment_trade_fee, maker_payment_trade_fee_reservable);
                 self.reserve_maker_payment_volume();
 
                 self.taker_payment_spend_headroom = taker_payment_spend_headroom.clone();
@@ -1402,9 +1444,8 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for I
             return Self::change_state(Aborted::new(reason), sm).await;
         }
 
-        // Resolved here, where the coin's own descriptor is still available: the
-        // persisted event carries a bare number, which cannot say whether the
-        // fee comes out of the payment being claimed or out of our balance.
+        // Resolved here, where the coin's own descriptor is still available, and
+        // stored next to the trade-fee objects as this project's additions.
         let taker_payment_spend_headroom = super::fee_reservable_amount(&taker_payment_spend_trade_fee);
         // Same resolution for our own payment's send fee (ch.52 R58, closing
         // V5): `maker_payment_trade_fee.coin` need not be the maker coin — an
@@ -1417,8 +1458,9 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for I
             Initialized::new(
                 maker_coin_start_block,
                 taker_coin_start_block,
-                maker_payment_trade_fee.amount,
-                taker_payment_spend_trade_fee.amount,
+                // CRD ch.52 §52.10A item 4: the coin's trade-fee answer, unchanged.
+                maker_payment_trade_fee.into(),
+                taker_payment_spend_trade_fee.into(),
                 taker_payment_spend_headroom,
                 maker_payment_trade_fee_reservable,
             ),
@@ -1614,17 +1656,21 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for W
         };
 
         // Parse the funding tx to verify it's well-formed.
-        if sm.taker_coin.parse_tx(&funding_info.tx_bytes).is_err() {
-            let reason = AbortReason::FailedToValidateTx("Failed to parse taker funding transaction".into());
-            return Self::change_state(Aborted::new(reason), sm).await;
-        }
+        let taker_funding = match sm.taker_coin.parse_tx(&funding_info.tx_bytes) {
+            Ok(tx) => tx,
+            Err(_) => {
+                let reason = AbortReason::FailedToValidateTx("Failed to parse taker funding transaction".into());
+                return Self::change_state(Aborted::new(reason), sm).await;
+            },
+        };
 
         Self::change_state(
             TakerFundingReceived::new(
                 self.maker_coin_start_block,
                 self.taker_coin_start_block,
                 self.negotiation_data.clone(),
-                funding_info.tx_bytes.into(),
+                // CRD ch.52 §52.10A item 4: the bytes and the identifier.
+                StoredTx::from_tx(&taker_funding),
                 self.maker_payment_trade_fee.clone(),
             ),
             sm,
@@ -1645,7 +1691,7 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for T
         let unique_data = sm.unique_data();
 
         // Step 1: Parse the funding tx.
-        let taker_funding = match sm.taker_coin.parse_tx(&self.taker_funding) {
+        let taker_funding = match sm.taker_coin.parse_tx(&self.taker_funding.tx_hex) {
             Ok(tx) => tx,
             Err(e) => {
                 let reason = AbortReason::FailedToValidateTx(format!("Failed to parse taker funding: {:?}", e));
@@ -1782,7 +1828,7 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for T
                 self.maker_coin_start_block,
                 self.taker_coin_start_block,
                 self.negotiation_data.clone(),
-                maker_payment.tx_hex().into(),
+                StoredTx::from_tx(&maker_payment),
                 self.taker_funding.clone(),
                 stored_preimage,
             ),
@@ -1811,7 +1857,7 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State
     async fn on_changed(self: Box<Self>, sm: &mut Self::StateMachine) -> StateResult<Self::StateMachine> {
         let payment_info_msg = SwapMessage {
             inner: Some(swap_message::Inner::MakerPaymentInfo(MakerPaymentInfo {
-                tx_bytes: self.maker_payment.0.clone(),
+                tx_bytes: self.maker_payment.tx_hex.0.clone(),
                 next_step_instructions: None,
                 funding_preimage_sig: self.funding_spend_preimage.signature.0.clone(),
                 funding_preimage_tx: self.funding_spend_preimage.preimage.0.clone(),
@@ -1826,7 +1872,7 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State
             sm.p2p_keypair,
         );
 
-        let taker_funding = match sm.taker_coin.parse_tx(&self.taker_funding) {
+        let taker_funding = match sm.taker_coin.parse_tx(&self.taker_funding.tx_hex) {
             Ok(tx) => tx,
             Err(e) => {
                 let reason = AbortReason::InternalError(format!("Failed to re-parse taker funding: {:?}", e));
@@ -1881,7 +1927,7 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State
                     break self.abort_to_maker_payment_refund_required(reason, sm).await;
                 },
                 Ok(Some(FundingTxSpend::TransferredToTakerPayment(taker_payment))) => {
-                    let taker_payment_bytes: BytesJson = taker_payment.tx_hex().into();
+                    let taker_payment_bytes = StoredTx::from_tx(&taker_payment);
                     if sm.taker_coin.skip_taker_payment_spend_preimage() {
                         break Self::change_state(
                             TakerPaymentReceivedPreimageSkipped::new(
@@ -1979,7 +2025,7 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for T
         let unique_data = sm.unique_data();
 
         // Step 1: Wait for taker payment confirmations.
-        match await_taker_payment_confirmation(sm, &self.taker_payment).await {
+        match await_taker_payment_confirmation(sm, &self.taker_payment.tx_hex).await {
             ConfirmationEnd::Confirmed => (),
             ConfirmationEnd::NotConfirmed(e) => {
                 let reason = AbortReason::ConfirmationTimeout(format!("Taker payment not confirmed in time: {}", e));
@@ -2030,7 +2076,7 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for T
         };
 
         // Step 4: Parse taker payment and build spend args.
-        let taker_payment_tx = match sm.taker_coin.parse_tx(&self.taker_payment) {
+        let taker_payment_tx = match sm.taker_coin.parse_tx(&self.taker_payment.tx_hex) {
             Ok(tx) => tx,
             Err(e) => {
                 let reason = AbortReason::InternalError(format!("Failed to re-parse taker payment: {:?}", e));
@@ -2128,7 +2174,7 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for T
                 self.taker_coin_start_block,
                 self.maker_payment.clone(),
                 self.taker_payment.clone(),
-                taker_payment_spend.tx_hex().into(),
+                StoredTx::from_tx(&taker_payment_spend),
                 self.negotiation_data.clone(),
             ),
             sm,
@@ -2156,7 +2202,7 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State
         );
 
         // Wait for taker payment confirmations.
-        match await_taker_payment_confirmation(sm, &self.taker_payment).await {
+        match await_taker_payment_confirmation(sm, &self.taker_payment.tx_hex).await {
             ConfirmationEnd::Confirmed => (),
             ConfirmationEnd::NotConfirmed(e) => {
                 let reason = AbortReason::ConfirmationTimeout(format!("Taker payment not confirmed in time: {}", e));
@@ -2169,7 +2215,7 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State
         }
 
         // Parse taker payment and build spend args.
-        let taker_payment_tx = match sm.taker_coin.parse_tx(&self.taker_payment) {
+        let taker_payment_tx = match sm.taker_coin.parse_tx(&self.taker_payment.tx_hex) {
             Ok(tx) => tx,
             Err(e) => {
                 let reason = AbortReason::InternalError(format!("Failed to re-parse taker payment: {:?}", e));
@@ -2252,7 +2298,7 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State
                 self.taker_coin_start_block,
                 self.maker_payment.clone(),
                 self.taker_payment.clone(),
-                taker_payment_spend.tx_hex().into(),
+                StoredTx::from_tx(&taker_payment_spend),
                 self.negotiation_data.clone(),
             ),
             sm,
@@ -2277,9 +2323,9 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for T
             let taker_coin = &sm.taker_coin;
             let confs = confirmation_gate_confs(sm.conf_settings.taker_coin_confs);
             let nota = sm.conf_settings.taker_coin_nota;
-            let claim_tx_hash = match sm.taker_coin.parse_tx(&self.taker_payment_spend) {
+            let claim_tx_hash = match sm.taker_coin.parse_tx(&self.taker_payment_spend.tx_hex) {
                 Ok(tx) => Ok(hex::encode(tx.tx_hash().0)),
-                Err(_) => Err(hex::encode(&self.taker_payment_spend.0)),
+                Err(_) => Err(hex::encode(&self.taker_payment_spend.tx_hex.0)),
             };
             let claim = own_claim_name(sm.taker_coin.ticker(), claim_tx_hash);
             let machine: &MakerSwapStateMachine<M, T> = sm;
@@ -2289,13 +2335,13 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for T
                 CONFIRMATION_POLL_SECS,
                 || now_ms() / 1000,
                 log_own_claim_line,
-                self.taker_payment_spend.clone(),
+                self.taker_payment_spend.tx_hex.clone(),
                 |claim_tx: BytesJson, wait_until| {
                     taker_coin
                         .wait_for_confirmations(&claim_tx, confs, nota, wait_until, CONFIRMATION_POLL_SECS)
                         .compat()
                 },
-                || send_claim_of_taker_payment_again(machine, &self.taker_payment, &self.negotiation_data),
+                || send_claim_of_taker_payment_again(machine, &self.taker_payment.tx_hex, &self.negotiation_data),
             )
             .await;
             if !confirmed {
@@ -2332,9 +2378,22 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for M
         // Neither the gate nor the look is ever read as "refundable" while it gives no answer the step may act
         // on: the attempt is repeated up to the bound of the wait (CRD ch.51 R100 items 3 and 9).
         let mut undetermined_wait = UndeterminedWait::new(sm.maker_payment_locktime());
+        // The scope of the attempts, and the one more attempt on one host's answer at the bound of the wait (CRD
+        // ch.52, the status note of 2026-12-22 after R34, items 1, 3 and 5): the gate only, the look at the taker
+        // payment stays strict.
+        let mut one_host = OneHostTry::new();
         loop {
-            let (read, text, history_lacks_inputs) = match self.refund_attempt(sm, &claim_step).await {
+            let attempt = within(one_host.scope_for_read(), self.refund_attempt(sm, &claim_step));
+            // Only a plain unanswered read may start the one more attempt at the bound; saved events without the
+            // look's inputs end the step as before.
+            let mut plain_unanswered = false;
+            let (read, text, history_lacks_inputs) = match attempt.await {
                 MakerRefundAttempt::Refunded(refund_tx) => {
+                    let ticker = sm.maker_coin.ticker();
+                    let sent = refund_sent_on_one_host(&sm.ctx, &sm.uuid, ticker, &mut one_host, &refund_tx).await;
+                    if let Some(text) = sent {
+                        return Self::change_state(Aborted::new(AbortReason::InternalError(text)), sm).await;
+                    }
                     log_refund_step(
                         &sm.uuid,
                         &format!(
@@ -2345,7 +2404,7 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for M
                     );
                     let next = MakerPaymentRefunded::new(
                         self.maker_payment.clone(),
-                        refund_tx.tx_hex().into(),
+                        StoredTx::from_tx(&refund_tx),
                         self.reason.clone(),
                     );
                     return Self::change_state(next, sm).await;
@@ -2389,10 +2448,15 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for M
                     Timer::sleep(30.).await;
                     continue;
                 },
-                MakerRefundAttempt::RefundFailed(reason) => {
-                    return Self::change_state(Aborted::new(AbortReason::InternalError(reason)), sm).await;
+                MakerRefundAttempt::SendFailed(failed) => {
+                    let ticker = sm.maker_coin.ticker();
+                    refund_send_failed_on_one_host(&sm.ctx, &sm.uuid, ticker, &mut one_host, &failed).await;
+                    return Self::change_state(Aborted::new(failed.reason), sm).await;
                 },
-                MakerRefundAttempt::Unanswered(read, text) => (read, text, false),
+                MakerRefundAttempt::Unanswered(read, text) => {
+                    plain_unanswered = true;
+                    (read, text, false)
+                },
                 MakerRefundAttempt::HistoryLacksInputs => {
                     (CappedRead::MakerRefundLook, HISTORY_LACKS_INPUTS.to_owned(), true)
                 },
@@ -2401,6 +2465,10 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for M
                 CappedRead::MakerRefundGate => sm.maker_coin.ticker(),
                 _ => sm.taker_coin.ticker(),
             };
+            let lock = sm.maker_payment_locktime();
+            if waited_on_single_not_yet(&sm.ctx, &mut one_host, read, &sm.uuid, ticker, lock).await {
+                continue;
+            }
             let bound = wait_after_unanswered(
                 &mut undetermined_wait,
                 &sm.uuid,
@@ -2411,6 +2479,9 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for M
             )
             .await;
             if let Some(reason) = bound {
+                if one_more_attempt_at_bound(&mut one_host, plain_unanswered) {
+                    continue;
+                }
                 return Self::change_state(Aborted::new(reason), sm).await;
             }
         }
@@ -2558,15 +2629,14 @@ where
             "{}",
             history_lacks_inputs_reason(CappedRead::MakerRefundLook, sm.taker_coin.ticker())
         ),
-        MakerRefundAttempt::RefundFailed(reason) => {
-            // The refund send failed: a transaction may have reached the network. The attempt's answer keeps only
-            // the text of the error, not the transaction.
-            trace.send_failed(
-                super::RecoveredSwapAction::RefundedMyPayment,
-                sm.maker_coin.ticker(),
-                None,
-            );
-            ERR!("{}", reason)
+        MakerRefundAttempt::SendFailed(failed) => {
+            // The refund send failed: a transaction may have reached the network. The entry of the attempt holds the
+            // transaction the error kept; the answer keeps only the text of the error.
+            failed.note_in(trace, sm.maker_coin.ticker());
+            match failed.reason {
+                AbortReason::InternalError(reason) => ERR!("{}", reason),
+                other => ERR!("{}", other),
+            }
         },
     }
 }
@@ -2577,7 +2647,7 @@ pub(super) enum ClaimStep {
     /// The swap did not reach the claim step: the maker's secret was never sent, and the refund needs no look.
     NotReached,
     /// The swap reached the claim step; the look reads this taker payment.
-    Reached { taker_payment: BytesJson },
+    Reached { taker_payment: StoredTx },
     /// The saved events hold neither the taker payment nor the maker payment's own event, so the look cannot run.
     Unknown,
 }
@@ -2594,7 +2664,7 @@ pub(super) fn claim_step_from_history(events: &[MakerSwapEvent]) -> ClaimStep {
         .iter()
         .any(|event| matches!(event, MakerSwapEvent::MakerPaymentSentFundingSpendGenerated { .. }));
     match taker_payment {
-        Some(taker_payment) if !taker_payment.0.is_empty() => ClaimStep::Reached { taker_payment },
+        Some(taker_payment) if !taker_payment.tx_hex.0.is_empty() => ClaimStep::Reached { taker_payment },
         Some(_) => ClaimStep::Unknown,
         None if maker_paid => ClaimStep::NotReached,
         None => ClaimStep::Unknown,
@@ -2607,8 +2677,8 @@ pub(super) enum MakerRefundAttempt<Tx> {
     Refunded(Tx),
     /// The maker's own claim of the taker payment is on chain; nothing is refunded.
     Claimed {
-        taker_payment: BytesJson,
-        taker_payment_spend: BytesJson,
+        taker_payment: StoredTx,
+        taker_payment_spend: StoredTx,
     },
     /// The refund gate asks to wait this many seconds.
     Wait(u64),
@@ -2618,8 +2688,8 @@ pub(super) enum MakerRefundAttempt<Tx> {
     Unanswered(CappedRead, String),
     /// The look cannot run, because the saved events do not hold the taker payment.
     HistoryLacksInputs,
-    /// The refund broadcast failed, with the reason text of the abort.
-    RefundFailed(String),
+    /// The send of the refund failed, with the abort reason and the transaction its error kept.
+    SendFailed(Box<FailedRefundSend>),
 }
 
 impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> MakerPaymentRefundRequired<M, T> {
@@ -2647,25 +2717,23 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> MakerPaymen
             ClaimStep::NotReached => (),
             ClaimStep::Unknown => return MakerRefundAttempt::HistoryLacksInputs,
             ClaimStep::Reached { taker_payment } => {
-                let taker_payment_tx = match sm.taker_coin.parse_tx(taker_payment) {
+                let taker_payment_tx = match sm.taker_coin.parse_tx(&taker_payment.tx_hex) {
                     Ok(tx) => tx,
                     Err(_) => return MakerRefundAttempt::HistoryLacksInputs,
                 };
                 let wait_until = now_ms() / 1000 + REFUND_LOOK_WINDOW_SECS;
-                let found = match sm
-                    .taker_coin
-                    .find_taker_payment_spend_tx(&taker_payment_tx, self.taker_coin_start_block, wait_until)
-                    .await
-                {
+                // The look reads the counterparty's payment: it stays strict, also inside a relaxing scope (CRD
+                // ch.52, the status note of 2026-12-22 after R34, item 3).
+                let look = sm.taker_coin.find_taker_payment_spend_tx(
+                    &taker_payment_tx,
+                    self.taker_coin_start_block,
+                    wait_until,
+                );
+                let found = match strict(look).await {
                     Ok(spend) => {
                         let is_refund = sm.taker_coin.is_taker_payment_refund_v2(&spend);
                         let extracted = sm.taker_coin.extract_secret_v2(&sm.secret_hash(), &spend).await;
-                        maker_look_found(
-                            is_refund,
-                            extracted,
-                            sm.secret.as_slice(),
-                            BytesJson::from(spend.tx_hex()),
-                        )
+                        maker_look_found(is_refund, extracted, sm.secret.as_slice(), StoredTx::from_tx(&spend))
                     },
                     Err(e) => spend_search_error(&e),
                 };
@@ -2684,7 +2752,7 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> MakerPaymen
 
         let unique_data = sm.unique_data();
         let refund_args = RefundMakerPaymentTimelockArgs {
-            payment_tx: &self.maker_payment,
+            payment_tx: &self.maker_payment.tx_hex,
             time_lock: sm.maker_payment_locktime(),
             taker_pub: &self.negotiation_data.maker_coin_htlc_pub,
             tx_type_with_secret_hash: SwapTxTypeWithSecretHash::MakerPaymentV2 {
@@ -2698,7 +2766,9 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> MakerPaymen
 
         match sm.maker_coin.refund_maker_payment_v2_timelock(refund_args).await {
             Ok(tx) => MakerRefundAttempt::Refunded(tx),
-            Err(e) => MakerRefundAttempt::RefundFailed(format!("Maker payment refund failed: {:?}", e)),
+            Err(e) => MakerRefundAttempt::SendFailed(FailedRefundSend::of(&e, |text| {
+                AbortReason::InternalError(format!("Maker payment refund failed: {}", text))
+            })),
         }
     }
 }

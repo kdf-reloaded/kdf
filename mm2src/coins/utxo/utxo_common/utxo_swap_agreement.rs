@@ -390,6 +390,11 @@ pub(crate) async fn agreed_spend(
 /// node is the id of the spending transaction, or none; two nodes agree when both show no spend or both show the same
 /// spending transaction. `proves_itself` is `true` for a spend a server cannot be wrong about (a claim whose secret
 /// hashes to the swap's secret hash); it is taken alone, at once.
+///
+/// Both reads lead toward the send of a refund of the node's own swap output when they show no spend: inside a
+/// relaxing scope of [`crate::one_host_refund`] one answer "not spent", with nothing against it, is taken (see
+/// [`agree_toward_send`]); a found spend is never taken on one answer. A server that showed the output spent and then
+/// failed stays an answer against the send.
 pub(crate) async fn agreed_output_spend(
     tx_hash_algo: TxHashAlgo,
     policy: &SwapEvidencePolicy,
@@ -399,7 +404,7 @@ pub(crate) async fn agreed_output_spend(
     proves_itself: impl Fn(&Option<SpentOutputInfo>) -> bool,
 ) -> Result<Option<SpentOutputInfo>, String> {
     let client = &servers.client;
-    let agreement = agree(
+    let agreement = agree_toward_send(
         policy,
         &servers.nodes,
         |addr| node_name(addr),
@@ -409,7 +414,15 @@ pub(crate) async fn agreed_output_spend(
                 client
                     .find_output_spend_from(&addr, payment.tx_hash, &payment.spent_script_pubkey, output_index)
                     .await
-                    .map_err(|e| ask_error("the search for a spend", &node_name(&addr), e))
+                    .map_err(|e| {
+                        let text = ask_error("the search for a spend", &node_name(&addr), &e);
+                        // A server that showed a spend stays an answer against the send of a refund.
+                        if is_shown_spent(&e) {
+                            shown_spent(&text)
+                        } else {
+                            text
+                        }
+                    })
             }
         },
         |spend: &Option<SpentOutputInfo>| {
@@ -420,6 +433,9 @@ pub(crate) async fn agreed_output_spend(
             })
         },
         proves_itself,
+        |_| None,
+        0,
+        |decision: &Option<H256>| decision.is_none(),
     )
     .await;
     match agreement {
@@ -585,10 +601,31 @@ pub(crate) async fn agreed_confirmed(
     }
 }
 
+/// The decision of one server's read of the median time past: whether it is past the lock, with the time and the
+/// server's tip, which the per-server summary of an undetermined read shows at debug level. Two decisions are the
+/// same when they agree on `past`; the time and the tip are not compared.
+#[derive(Clone, Copy)]
+struct PastTheLock {
+    past: bool,
+    mtp: u32,
+    tip: u64,
+}
+
+impl PartialEq for PastTheLock {
+    fn eq(&self, other: &Self) -> bool { self.past == other.past }
+}
+
+impl std::fmt::Debug for PastTheLock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} (median time past {}, tip {})", self.past, self.mtp, self.tip)
+    }
+}
+
 /// The median time past agreed on the servers, each read at its server's own tip; two tips more than
 /// [`servers.tip_gap`] apart are undetermined. The decision of a node is `is_past(mtp)`; the answer is the
 /// first agreeing node's tip and median time past. A time past the lock leads toward the send of the refund (see
-/// [`agree_toward_send`]).
+/// [`agree_toward_send`]). The summary of each server in the text of an undetermined read names its decision, its
+/// median time past and its tip.
 pub(crate) async fn agreed_mtp(
     coin: &UtxoCoinFields,
     policy: &SwapEvidencePolicy,
@@ -612,11 +649,15 @@ pub(crate) async fn agreed_mtp(
                     .map_err(|e| ask_error("the median time past", &node_name(&addr), e))
             }
         },
-        |read| is_past(read.mtp),
+        |read| PastTheLock {
+            past: is_past(read.mtp),
+            mtp: read.mtp,
+            tip: read.tip,
+        },
         |_| false,
         |read| Some(read.tip),
         servers.tip_gap,
-        |past| *past,
+        |decision| decision.past,
     )
     .await;
     match agreement {

@@ -16,7 +16,8 @@
 /// The node acts as a watcher only with `is_watcher` (CRD ch.09 R22, §9.10B B4). A payload passes the admission of
 /// §9.10B B6 before its job runs; the job runs items 1, 2, 4 and 5 of §9.10A with the additions of B7–B9.
 use crate::mm2::lp_network::{broadcast_p2p_msg, subscribe_to_topic};
-use crate::mm2::lp_swap::evidence_wait::{clock_secs, doubling_pause_secs, watcher_secret_limit_text, Read, WaitLog};
+use crate::mm2::lp_swap::evidence_wait::{clock_secs, doubling_pause_secs, watcher_secret_limit_text, Read, WaitLog,
+                                         SECRET_REREAD_CAP_SECS};
 use crate::mm2::lp_swap::taker_swap::{spend_secret, REOPEN_LOOKBACK_SECS};
 use crate::mm2::lp_swap::{lock_ignoring_poison, tx_helper_topic, SavedSwap, SavedSwapIo, SwapsContext};
 use coins::swap_evidence::is_undetermined;
@@ -37,7 +38,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -47,9 +48,18 @@ use uuid::Uuid;
 pub const WATCHER_PREFIX: TopicPrefix = "swpwtchr";
 
 /// The interval at which a taker publishes its watcher payload again while it waits for the spend of its payment, in
-/// seconds (CRD ch.09 §9.10B B10, plan D1 (b)). The change that keeps watcher jobs over a restart (B12) moves it to 600
-/// seconds.
-pub const TAKER_WATCHER_REPEAT_SECS: f64 = 60.0;
+/// seconds (CRD ch.09 §9.10B B10, plan D1 (b)): 600 seconds, since watcher jobs are kept over a restart (B12).
+pub const TAKER_WATCHER_REPEAT_SECS: f64 = 600.0;
+
+/// A stored watcher job is deleted this many seconds after it ended (CRD ch.09 §9.10B B12): 7 days.
+const STORED_JOB_KEEP_SECS: u64 = 7 * 24 * 3600;
+
+/// The sweep of the stored watcher jobs runs at the watcher's start and then once in this many seconds (24 hours).
+const STORED_JOB_SWEEP_SECS: u64 = 24 * 3600;
+
+/// A failed read of the stored watcher jobs is logged at WARN at most once in this many seconds; every failed read at
+/// the admission also gets a DEBUG line.
+const STORE_READ_WARN_INTERVAL_SECS: u64 = 3600;
 
 /// Maximum number of retries when validating the taker fee.
 const TAKER_FEE_VALIDATION_ATTEMPTS: u32 = 6;
@@ -70,9 +80,6 @@ const SEARCH_INTERVAL_DEFAULT_SECS: f64 = 300.0;
 /// Factor applied to lock_duration to compute refund deadline.
 /// refund_start = swap_started_at + (lock_duration * REFUND_START_FACTOR)
 const REFUND_START_FACTOR: f64 = 1.5;
-
-/// The longest pause between two reads of the secret of a found spend while the read stays undetermined (seconds).
-const SECRET_REREAD_CAP_SECS: f64 = 3600.0;
 
 /// The poll interval of the taker-payment check (CRD ch.09 §9.10A item 1.2, §9.10B B7): a payment that is not found,
 /// not confirmed or not readable is looked at again after this many seconds.
@@ -189,6 +196,15 @@ impl TakerSwapWatcherData {
 
     /// The job's end (CRD ch.09 §9.10B B9): the taker lock time plus 30 days, the limit the secret read already uses.
     fn job_end(&self) -> u64 { secret_wait_limit(self.taker_locktime()) }
+
+    /// The key of the job of this payload, signed by `publisher` (CRD ch.09 §9.10B B6).
+    fn job_key(&self, publisher: &[u8]) -> JobKey {
+        (
+            self.taker_fee_hash.clone(),
+            publisher.to_vec(),
+            self.taker_payment_hash.clone(),
+        )
+    }
 }
 
 // ── Node switches (CRD ch.09 R22, §9.10B B4) ─────────────────────────
@@ -318,6 +334,8 @@ pub(crate) trait WatcherCoin: Send + Sync {
         input: WatcherSearchForSwapTxSpendInput<'_>,
     ) -> Result<SpendSearch, String>;
     async fn fetch_maker_payment(&self, maker_payment_hash: [u8; 32]) -> Result<WatcherAnswer<Vec<u8>>, String>;
+    /// The taker payment by its identifier, for a job resumed after its payment check (CRD ch.09 §9.10B B12).
+    async fn fetch_taker_payment(&self, taker_payment_hash: [u8; 32]) -> Result<WatcherAnswer<Vec<u8>>, String>;
     async fn search_maker_payment_spend(
         &self,
         input: WatcherSearchMakerPaymentSpendInput<'_>,
@@ -380,6 +398,11 @@ impl WatcherCoin for MmCoinEnum {
             WatcherAnswer::Refused(e) => WatcherAnswer::Refused(e),
             WatcherAnswer::Undetermined(e) => WatcherAnswer::Undetermined(e),
         })
+    }
+
+    async fn fetch_taker_payment(&self, taker_payment_hash: [u8; 32]) -> Result<WatcherAnswer<Vec<u8>>, String> {
+        // The coin's fetch of a transaction by its identifier, which the maker payment's fetch uses too.
+        WatcherCoin::fetch_maker_payment(self, taker_payment_hash).await
     }
 
     async fn search_maker_payment_spend(
@@ -457,6 +480,145 @@ pub(crate) trait WatcherEnv: Send + Sync {
     /// Publishes `tx` on the transaction-helper topic of `ticker`, signed with the node key (CRD ch.09 R24 item 5,
     /// §9.10A item 19).
     fn publish_tx_helper(&self, ticker: &str, tx: &[u8]);
+    /// The store of the watcher jobs kept over a restart (CRD ch.09 §9.10B B12): a file of its own in the wallet's
+    /// database directory on a native build; `None` in the browser build, which keeps jobs in memory only (plan D8
+    /// (a)), on a node without a swap database, and when that file cannot be opened (the jobs then stay in memory).
+    fn store(&self) -> Option<Arc<dyn WatcherStore>>;
+}
+
+// ── Jobs kept over a restart (CRD ch.09 §9.10B B12) ──────────────────
+
+/// The furthest check a stored job passed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StoredCheck {
+    /// The fee check: the job resumes at the payment check.
+    Fee,
+    /// The payment check: the job resumes in the wait for the spend of the taker payment.
+    Payment,
+}
+
+impl StoredCheck {
+    /// The value of the check in the store.
+    // The browser build keeps no store (plan D8 (a)).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn code(self) -> i64 {
+        match self {
+            StoredCheck::Fee => 1,
+            StoredCheck::Payment => 2,
+        }
+    }
+
+    /// The check of a stored value; `None` for a value this build does not write.
+    // The browser build keeps no store (plan D8 (a)).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn from_code(code: i64) -> Option<StoredCheck> {
+        match code {
+            1 => Some(StoredCheck::Fee),
+            2 => Some(StoredCheck::Payment),
+            _ => None,
+        }
+    }
+}
+
+/// How a stored job ended, as a kind only: the text of an error is not stored, since it can carry a coin's text.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StoredOutcome {
+    ClaimedByWatcher,
+    RefundedByWatcher,
+    ClaimedByTaker,
+    RefundedByTaker,
+    StoppedOnError,
+}
+
+impl StoredOutcome {
+    /// The kind of the outcome `result`.
+    fn of(result: &WatcherResult) -> StoredOutcome {
+        match result {
+            WatcherResult::ClaimedByWatcher => StoredOutcome::ClaimedByWatcher,
+            WatcherResult::RefundedByWatcher => StoredOutcome::RefundedByWatcher,
+            WatcherResult::ClaimedByTaker => StoredOutcome::ClaimedByTaker,
+            WatcherResult::RefundedByTaker => StoredOutcome::RefundedByTaker,
+            WatcherResult::StoppedOnError(_) => StoredOutcome::StoppedOnError,
+        }
+    }
+
+    /// The value of the outcome in the store.
+    // The browser build keeps no store (plan D8 (a)).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn code(self) -> i64 {
+        match self {
+            StoredOutcome::ClaimedByWatcher => 1,
+            StoredOutcome::RefundedByWatcher => 2,
+            StoredOutcome::ClaimedByTaker => 3,
+            StoredOutcome::RefundedByTaker => 4,
+            StoredOutcome::StoppedOnError => 5,
+        }
+    }
+
+    /// The outcome of a stored value; `None` for a value this build does not write.
+    // The browser build keeps no store (plan D8 (a)).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn from_code(code: i64) -> Option<StoredOutcome> {
+        match code {
+            1 => Some(StoredOutcome::ClaimedByWatcher),
+            2 => Some(StoredOutcome::RefundedByWatcher),
+            3 => Some(StoredOutcome::ClaimedByTaker),
+            4 => Some(StoredOutcome::RefundedByTaker),
+            5 => Some(StoredOutcome::StoppedOnError),
+            _ => None,
+        }
+    }
+}
+
+/// One stored watcher job (CRD ch.09 §9.10B B12): what a restart needs to resume it, and what a later view of the jobs
+/// lists. It holds the payload with its templates, never a secret. It has no `Debug`, so that no log line or assert
+/// message prints its bytes.
+#[derive(Clone, PartialEq)]
+pub(crate) struct StoredJob {
+    /// The job's key: the fee identifier, the publishing key and the taker-payment identifier.
+    pub(crate) key: JobKey,
+    pub(crate) swap_id: Uuid,
+    pub(crate) taker_coin: String,
+    pub(crate) maker_coin: String,
+    /// The payload as it was received and decoded, encoded again: every position it carried, the 17th included.
+    pub(crate) payload: Vec<u8>,
+    /// The furthest check the job passed.
+    pub(crate) check: StoredCheck,
+    /// The job's end (B9), in seconds since the epoch.
+    pub(crate) job_end: u64,
+    /// When the job ended, with its outcome; `None` while it has not ended.
+    pub(crate) ended: Option<(u64, StoredOutcome)>,
+    /// The identifier of the watcher's own claim or refund once the coin accepted it.
+    pub(crate) own_tx_id: Option<Vec<u8>>,
+}
+
+/// A stored job that has not ended and cannot be read: a value this build does not write. It is ended by its key with
+/// the error outcome, when its key reads.
+pub(crate) struct UnreadableJob {
+    pub(crate) key: Option<JobKey>,
+    /// Why the row cannot be read; it names the column, never a value.
+    pub(crate) reason: String,
+}
+
+/// The store of the watcher jobs kept over a restart (CRD ch.09 §9.10B B12). Each method is one attempt; the caller
+/// decides what a failure means.
+pub(crate) trait WatcherStore: Send + Sync {
+    /// Stores a job whose fee check has passed.
+    fn insert(&self, job: &StoredJob) -> Result<(), String>;
+    /// Records that the job of `key` passed `check`.
+    fn set_check(&self, key: &JobKey, check: StoredCheck) -> Result<(), String>;
+    /// Records the identifier of the watcher's own claim or refund of the job of `key`.
+    fn set_own_tx(&self, key: &JobKey, tx_id: &[u8]) -> Result<(), String>;
+    /// Records the end of the job of `key` at `ended_at` with `outcome`, unless the job has ended already: the first
+    /// recorded end is kept.
+    fn set_ended(&self, key: &JobKey, ended_at: u64, outcome: StoredOutcome) -> Result<(), String>;
+    /// Whether a job of `key` is stored, ended or not.
+    fn contains(&self, key: &JobKey) -> Result<bool, String>;
+    /// The stored jobs that have not ended, each read on its own: a row that cannot be read does not keep the others
+    /// from being read.
+    fn not_ended(&self) -> Result<Vec<Result<StoredJob, UnreadableJob>>, String>;
+    /// Deletes the jobs that ended before `before`; returns how many.
+    fn delete_ended_before(&self, before: u64) -> Result<usize, String>;
 }
 
 /// The node as a watcher sees it.
@@ -524,6 +686,39 @@ impl WatcherEnv for NodeEnv {
             ),
         }
     }
+
+    /// Opened once, when first needed (at the watcher's start, or at its first payload), in the directory of
+    /// `MM2.db`. A file that cannot be opened logs one WARN and leaves the node without a store: the jobs stay in
+    /// memory, and nothing else of the node depends on the file.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn store(&self) -> Option<Arc<dyn WatcherStore>> {
+        // Only a node with its swap database has the wallet's database directory open.
+        self.ctx.sqlite_connection.ok_or(()).ok()?;
+        SwapsContext::from_ctx(&self.ctx)
+            .ok()?
+            .watcher_store
+            .get_or_init(|| open_node_store(&self.ctx))
+            .clone()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn store(&self) -> Option<Arc<dyn WatcherStore>> { None }
+}
+
+/// Opens the node's store of the watcher jobs; `None`, with one WARN, when its file cannot be opened.
+#[cfg(not(target_arch = "wasm32"))]
+fn open_node_store(ctx: &MmArc) -> Option<Arc<dyn WatcherStore>> {
+    match crate::mm2::database::watcher_jobs::open_store(&ctx.dbdir()) {
+        Ok(store) => Some(Arc::new(store)),
+        Err(e) => {
+            warn!(
+                "Watcher: the file of the stored watcher jobs cannot be opened: {}; watcher jobs are kept in memory \
+                 only and do not survive a restart",
+                e
+            );
+            None
+        },
+    }
 }
 
 // ── Subscription (CRD ch.09 §9.10B B5) ───────────────────────────────
@@ -542,8 +737,10 @@ pub(crate) fn subscribe_watcher_topic(ctx: &MmArc, coin: &dyn WatcherCoin) {
     }
 }
 
-/// Registers [`subscribe_watcher_topic`] as the hook the coin registry runs for each coin it registers, so that every
-/// activation route subscribes (CRD ch.09 §9.10B B5). The node's start calls it once its P2P context exists.
+/// Registers the hook the coin registry runs for each coin it registers: [`subscribe_watcher_topic`], so that every
+/// activation route subscribes (CRD ch.09 §9.10B B5), and a resume pass of the stored watcher jobs (B12). Then it
+/// starts the stored jobs of a watcher that keeps them: the sweep, one resume pass over the coins already enabled, and
+/// the daily sweep. The node's start calls it once its P2P context exists.
 ///
 /// # Errors
 ///
@@ -555,17 +752,20 @@ pub(crate) async fn register_watcher_subscription(ctx: &MmArc) -> Result<(), Str
         Arc::new(move |coin: &MmCoinEnum| {
             if let Some(ctx) = MmArc::from_weak(&weak) {
                 subscribe_watcher_topic(&ctx, coin);
+                resume_after_registration(&ctx);
             }
         }),
     )
-    .await
+    .await?;
+    start_stored_jobs(ctx);
+    Ok(())
 }
 
 // ── The node's watcher jobs: entries and limits (CRD ch.09 §9.10B B6, plan D6) ──
 
 /// The key of a job's entry (CRD ch.09 §9.10B B6): the fee identifier, the publishing key and the taker-payment
-/// identifier.
-type JobKey = (Vec<u8>, Vec<u8>, Vec<u8>);
+/// identifier. A stored job has the same key (B12).
+pub(crate) type JobKey = (Vec<u8>, Vec<u8>, Vec<u8>);
 
 /// The limits of plan D6 and of the transaction-index detection, each with its own drop log.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -611,6 +811,12 @@ struct JobsState {
     drops: HashMap<Limit, DropLog>,
     /// When the transaction-index refusal of each coin was logged last, and how many lines were logged.
     tx_index_refusals: HashMap<String, (u64, u64)>,
+    /// The stored jobs that resumed in this node run (CRD ch.09 §9.10B B12): a row resumes once per run.
+    resumed: HashSet<JobKey>,
+    /// When a failed read of the stored jobs was logged at WARN last, and how many such lines were logged.
+    store_read_warns: (u64, u64),
+    /// How many WARN lines failed writes of the stored jobs gave (one per job at most).
+    store_write_warns: u64,
 }
 
 /// The waiters of one coin's transaction-index detection: one detection at a time, the others wait for its answer and
@@ -788,6 +994,34 @@ impl WatcherJobs {
         })
     }
 
+    /// Counts a resumed job for the publishing key `key` (CRD ch.09 §9.10B B12): it counts toward the limits of plan
+    /// D6 but is never refused by them.
+    fn count_resumed_job(self: &Arc<Self>, key: &[u8]) -> JobCount {
+        let mut state = self.state.lock();
+        *state.jobs_per_key.entry(key.to_vec()).or_insert(0) += 1;
+        state.jobs_total += 1;
+        JobCount {
+            jobs: self.clone(),
+            key: key.to_vec(),
+        }
+    }
+
+    /// Whether a job holds the entry of `key`.
+    fn holds_entry(&self, key: &JobKey) -> bool { self.state.lock().entries.contains(key) }
+
+    /// Notes a failed read of the stored jobs (`reason`) at `now`: a WARN at most once per
+    /// [`STORE_READ_WARN_INTERVAL_SECS`], so that a broken database is visible. Returns whether a line went out.
+    fn note_store_read_failure(&self, reason: &str, now: u64) -> bool {
+        let mut state = self.state.lock();
+        let (last, lines) = state.store_read_warns;
+        if lines > 0 && now < last.saturating_add(STORE_READ_WARN_INTERVAL_SECS) {
+            return false;
+        }
+        state.store_read_warns = (now, lines + 1);
+        warn!("Watcher: the stored watcher jobs cannot be read: {}", reason);
+        true
+    }
+
     /// Notes a payload dropped over `limit` at `now`; returns whether a log line went out.
     fn note_drop(&self, limit: Limit, now: u64) -> bool { note_drop(&mut self.state.lock(), limit, now) }
 
@@ -870,8 +1104,10 @@ pub(crate) enum Refusal {
     TxIndexBusy(String),
     /// Step 6: the fee-check slots and queue are full.
     FeeChecks,
-    /// Step 7: a job with the same key runs.
+    /// Step 7: a job with the same key runs, or is stored (ended or not, until its deletion; CRD ch.09 §9.10B B12).
     Running,
+    /// Step 7: the stored jobs cannot be read, so it is not known whether a job with the same key is stored.
+    StoreRead,
 }
 
 /// An admitted payload: its coins, its entry and its fee-check reservation.
@@ -889,8 +1125,8 @@ fn lock_duration_admitted(secs: u64, any_lock_duration: bool) -> bool {
 
 /// The admission of a payload signed by `publisher`, in the order of CRD ch.09 §9.10B B6: the fee field, the lock
 /// duration, a swap start at most [`MAX_START_SKEW_SECS`] ahead, not an own swap, both coins enabled and opted in, the transaction index of a coin read through its own
-/// daemon, the fee-check slots and queue, no running job with the same key. It never looks at the taker payment
-/// (B7).
+/// daemon, the fee-check slots and queue, no running or stored job with the same key (B12). It never looks at the
+/// taker payment (B7). The store is read only at the last step, after the cheaper ones; a failed read refuses.
 pub(crate) async fn admit(
     env: &dyn WatcherEnv,
     jobs: &Arc<WatcherJobs>,
@@ -943,14 +1179,35 @@ pub(crate) async fn admit(
         jobs.note_drop(Limit::FeeChecks, env.now());
         return Err(Refusal::FeeChecks);
     };
-    let key = (
-        data.taker_fee_hash.clone(),
-        publisher.to_vec(),
-        data.taker_payment_hash.clone(),
-    );
-    let Some(entry) = jobs.take_entry(key) else {
+    let key = data.job_key(publisher);
+    let Some(entry) = jobs.take_entry(key.clone()) else {
+        debug!(
+            "Watcher {}: payload not admitted: a job with the same key runs",
+            id_for_log(&data.uuid)
+        );
         return Err(Refusal::Running);
     };
+    // A stored job, running or ended and not yet deleted, keeps a second job of the same key from starting (B12).
+    if let Some(store) = env.store() {
+        match store.contains(&key) {
+            Ok(false) => (),
+            Ok(true) => {
+                debug!(
+                    "Watcher {}: payload not admitted: a job with the same key is stored",
+                    id_for_log(&data.uuid)
+                );
+                return Err(Refusal::Running);
+            },
+            Err(e) => {
+                debug!(
+                    "Watcher {}: payload not admitted: the stored jobs cannot be read",
+                    id_for_log(&data.uuid)
+                );
+                jobs.note_store_read_failure(&e, env.now());
+                return Err(Refusal::StoreRead);
+            },
+        }
+    }
     Ok(Admitted {
         taker_coin,
         maker_coin,
@@ -1089,11 +1346,133 @@ pub(crate) struct WatcherStateMachineCtx {
     maker_cursor: Option<WatcherSearchCursor>,
     /// The entry that keeps a second job of the same key from starting; it is held for the whole run.
     _entry: JobEntry,
+    /// Whether the job has a stored row and whether a failed write of it was logged (CRD ch.09 §9.10B B12), shared with
+    /// [`run_until_end`], which records the end of a job that reached it.
+    store_mark: Arc<StoreMark>,
+    /// The identifier of the watcher's own claim or refund, as the coin accepted it in this run or as the stored row
+    /// held it on a resume: a spend with this identifier is the watcher's own.
+    own_tx_id: Option<Vec<u8>>,
+    /// The job resumed from its stored row (CRD ch.09 §9.10B B12): its refund may have been sent before the restart.
+    resumed: bool,
 }
 
 impl WatcherStateMachineCtx {
     /// The swap's identifier for a log line, through [`id_for_log`].
     fn log_id(&self) -> String { id_for_log(&self.data.uuid) }
+
+    /// The job's key (CRD ch.09 §9.10B B6), also the key of its stored row.
+    fn key(&self) -> JobKey { self.data.job_key(&self.publisher) }
+
+    /// Runs one write of the job's row, named `step` for the log, when the node keeps jobs and the job has a row. A
+    /// failure logs one WARN per job (later ones at DEBUG); the job goes on in memory.
+    fn store_write(&mut self, step: &str, write: impl FnOnce(&dyn WatcherStore, &JobKey) -> Result<(), String>) {
+        if !self.store_mark.stored.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(store) = self.env.store() else {
+            return;
+        };
+        if let Err(e) = write(store.as_ref(), &self.key()) {
+            self.note_store_write_failure(step, &e);
+        }
+    }
+
+    fn note_store_write_failure(&mut self, step: &str, reason: &str) {
+        if self.store_mark.warned.swap(true, Ordering::SeqCst) {
+            debug!(
+                "Watcher {}: the stored job was not updated ({}): {}",
+                self.log_id(),
+                step,
+                reason
+            );
+            return;
+        }
+        self.jobs.state.lock().store_write_warns += 1;
+        warn!(
+            "Watcher {}: the stored job was not updated ({}): {}; the job goes on, but may not survive a restart",
+            self.log_id(),
+            step,
+            reason
+        );
+    }
+
+    /// Stores the job once its fee check has passed and its counts are taken (CRD ch.09 §9.10B B12).
+    fn store_new_job(&mut self) {
+        let Some(store) = self.env.store() else {
+            return;
+        };
+        // The payload is stored as decoded and encoded again, which keeps the positions up to the 17th. Positions after
+        // the 17th, which this build does not decode, are not kept: a future 18th position must change the stored form
+        // to the raw received bytes.
+        let written = mm2_p2p::encode_message(&self.data)
+            .map_err(|e| format!("the payload cannot be encoded: {e}"))
+            .and_then(|payload| {
+                store.insert(&StoredJob {
+                    key: self.key(),
+                    swap_id: self.data.uuid,
+                    taker_coin: self.data.taker_coin.clone(),
+                    maker_coin: self.data.maker_coin.clone(),
+                    payload,
+                    check: StoredCheck::Fee,
+                    job_end: self.job_end(),
+                    ended: None,
+                    own_tx_id: None,
+                })
+            });
+        match written {
+            Ok(()) => self.store_mark.stored.store(true, Ordering::SeqCst),
+            Err(e) => self.note_store_write_failure("store after the fee check", &e),
+        }
+    }
+
+    /// Notes that the coin accepted the watcher's own claim or refund `tx` (on the maker coin when `on_maker_coin`), and
+    /// stores its identifier once.
+    fn note_own_tx(&mut self, on_maker_coin: bool, tx: &[u8]) {
+        let coin = if on_maker_coin {
+            &self.maker_coin
+        } else {
+            &self.taker_coin
+        };
+        let Some(tx_id) = coin.tx_id(tx) else {
+            debug!(
+                "Watcher {}: the identifier of the watcher's transaction cannot be read",
+                self.log_id()
+            );
+            return;
+        };
+        if self.own_tx_id.as_ref() == Some(&tx_id) {
+            return;
+        }
+        self.store_write("the watcher's transaction", |store, key| store.set_own_tx(key, &tx_id));
+        self.own_tx_id = Some(tx_id);
+    }
+
+    /// Whether `found` on `coin` is the watcher's own transaction: the same transaction as `ours`, or the transaction
+    /// whose identifier the job noted (also from its stored row after a restart).
+    fn is_own(&self, coin: &dyn WatcherCoin, ours: Option<&[u8]>, found: &[u8]) -> bool {
+        if ours.is_some_and(|ours| same_tx(coin, ours, found)) {
+            return true;
+        }
+        match (&self.own_tx_id, coin.tx_id(found)) {
+            (Some(own), Some(found)) => *own == found,
+            _ => false,
+        }
+    }
+
+    /// Whether the refund `found` of the taker payment is the watcher's own: as [`Self::is_own`], or, for a resumed
+    /// job, the refund template of the payload, as the coin identifies it. The watcher broadcasts the template
+    /// unchanged, so a refund it sent before the restart is its own also when the write of its identifier failed.
+    fn is_own_refund(&self, ours: Option<&[u8]>, found: &[u8]) -> bool {
+        let coin = self.taker_coin.as_ref();
+        if self.is_own(coin, ours, found) {
+            return true;
+        }
+        self.resumed
+            && matches!(
+                (coin.tx_id(&self.data.taker_payment_refund_preimage), coin.tx_id(found)),
+                (Some(template), Some(found)) if template == found
+            )
+    }
 
     fn taker_locktime(&self) -> u64 { self.data.taker_locktime() }
 
@@ -1215,11 +1594,11 @@ impl WatcherStateMachineCtx {
     /// (CRD ch.09 R24, §9.10A item 19), and returns whether the backend refused it. The backend's text goes to DEBUG
     /// only, after the publication: it is the operator's clue to a refusal, and the transaction it may quote is
     /// public by then.
-    async fn send_and_publish(&self, on_maker_coin: bool, tx: &[u8], what: &str) -> bool {
+    async fn send_and_publish(&mut self, on_maker_coin: bool, tx: &[u8], what: &str) -> bool {
         let coin = if on_maker_coin {
-            &self.maker_coin
+            self.maker_coin.clone()
         } else {
-            &self.taker_coin
+            self.taker_coin.clone()
         };
         let refused = match coin.send_raw(tx).await {
             Ok(txid) => {
@@ -1230,6 +1609,7 @@ impl WatcherStateMachineCtx {
         };
         self.env.publish_tx_helper(coin.coin_ticker(), tx);
         let Some(e) = refused else {
+            self.note_own_tx(on_maker_coin, tx);
             return false;
         };
         warn!(
@@ -1243,14 +1623,17 @@ impl WatcherStateMachineCtx {
     }
 
     /// Sends `tx` again as the same bytes (plan D7).
-    async fn resend(&self, on_maker_coin: bool, tx: &[u8], what: &str) {
+    async fn resend(&mut self, on_maker_coin: bool, tx: &[u8], what: &str) {
         let coin = if on_maker_coin {
-            &self.maker_coin
+            self.maker_coin.clone()
         } else {
-            &self.taker_coin
+            self.taker_coin.clone()
         };
         match coin.send_raw(tx).await {
-            Ok(txid) => info!("Watcher {}: {} sent again: {}", self.log_id(), what, txid),
+            Ok(txid) => {
+                info!("Watcher {}: {} sent again: {}", self.log_id(), what, txid);
+                self.note_own_tx(on_maker_coin, tx);
+            },
             Err(e) => debug!("Watcher {}: the {} was refused again: {}", self.log_id(), what, e),
         }
     }
@@ -1265,16 +1648,31 @@ where
     S::change_state(Stopped {
         result: WatcherResult::StoppedOnError(text),
         quiet: false,
+        node_stopping: false,
     })
 }
 
-/// The end of a job whose node is stopping.
+/// The end of a job whose node is stopping. Its stored row stays not ended, so the job resumes at the next start (CRD
+/// ch.09 §9.10B B12).
 fn stopping<S>() -> StateResult<WatcherStateMachineCtx, WatcherResult>
 where
     Stopped: TransitionFrom<S>,
     S: State<Ctx = WatcherStateMachineCtx, Result = WatcherResult>,
 {
-    stop::<S>("the node is stopping".to_owned())
+    stopping_with::<S>("the node is stopping".to_owned())
+}
+
+/// [`stopping`] with the job's text.
+fn stopping_with<S>(text: String) -> StateResult<WatcherStateMachineCtx, WatcherResult>
+where
+    Stopped: TransitionFrom<S>,
+    S: State<Ctx = WatcherStateMachineCtx, Result = WatcherResult>,
+{
+    S::change_state(Stopped {
+        result: WatcherResult::StoppedOnError(text),
+        quiet: false,
+        node_stopping: true,
+    })
 }
 
 // ── States ───────────────────────────────────────────────────────────
@@ -1289,6 +1687,10 @@ pub(crate) struct ValidateTakerPayment;
 pub(crate) struct WaitForTakerPaymentSpend {
     payment: Vec<u8>,
 }
+
+/// A stored job resumed after its payment check (CRD ch.09 §9.10B B12): fetches the taker payment by its identifier,
+/// trying again at the search interval until the job's end, then waits for its spend.
+pub(crate) struct ResumeTakerPaymentSpend;
 
 /// The claim of the taker payment was found before the taker lock time: waits for the taker's own claim of the maker
 /// payment (CRD ch.09 §9.10B B8, plan D3).
@@ -1330,6 +1732,8 @@ pub(crate) struct Stopped {
     result: WatcherResult,
     /// A job dropped over a limit ends without a line of its own; the drop log has it.
     quiet: bool,
+    /// The job ends because the node is stopping: its stored row stays not ended (CRD ch.09 §9.10B B12).
+    node_stopping: bool,
 }
 
 // ── Transitions ──────────────────────────────────────────────────────
@@ -1338,6 +1742,8 @@ impl TransitionFrom<ValidateTakerFee> for ValidateTakerPayment {}
 impl TransitionFrom<ValidateTakerFee> for Stopped {}
 impl TransitionFrom<ValidateTakerPayment> for WaitForTakerPaymentSpend {}
 impl TransitionFrom<ValidateTakerPayment> for Stopped {}
+impl TransitionFrom<ResumeTakerPaymentSpend> for WaitForTakerPaymentSpend {}
+impl TransitionFrom<ResumeTakerPaymentSpend> for Stopped {}
 impl TransitionFrom<WaitForTakerPaymentSpend> for WaitForTakerClaim {}
 impl TransitionFrom<WaitForTakerPaymentSpend> for SpendMakerPayment {}
 impl TransitionFrom<WaitForTakerPaymentSpend> for RefundTakerPayment {}
@@ -1387,11 +1793,14 @@ impl State for ValidateTakerFee {
                     return match ctx.jobs.take_job_count(&ctx.publisher, ctx.env.now()) {
                         Ok(count) => {
                             ctx.job_count = Some(count);
+                            // The job is stored once it counts (CRD ch.09 §9.10B B12); a dropped job has no row.
+                            ctx.store_new_job();
                             Self::change_state(ValidateTakerPayment)
                         },
                         Err(limit) => Self::change_state(Stopped {
                             result: WatcherResult::StoppedOnError(format!("dropped: {}", limit.text())),
                             quiet: true,
+                            node_stopping: false,
                         }),
                     };
                 },
@@ -1459,6 +1868,9 @@ impl State for ValidateTakerPayment {
             match ctx.taker_coin.validate_taker_payment(input).await {
                 Ok(WatcherAnswer::Passed(payment)) => {
                     info!("Watcher {}: taker payment validated", ctx.log_id());
+                    ctx.store_write("the payment check passed", |store, key| {
+                        store.set_check(key, StoredCheck::Payment)
+                    });
                     return Self::change_state(WaitForTakerPaymentSpend { payment });
                 },
                 Ok(WatcherAnswer::Refused(e)) => return stop::<Self>(format!("the taker payment check refused: {e}")),
@@ -1481,6 +1893,44 @@ impl State for ValidateTakerPayment {
                 );
             }
             if !ctx.pause(PAYMENT_CHECK_POLL_SECS).await {
+                return stopping::<Self>();
+            }
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl State for ResumeTakerPaymentSpend {
+    type Ctx = WatcherStateMachineCtx;
+    type Result = WatcherResult;
+
+    async fn on_changed(self: Box<Self>, ctx: &mut Self::Ctx) -> StateResult<Self::Ctx, Self::Result> {
+        let Ok(payment_tx_hash) = <[u8; 32]>::try_from(ctx.data.taker_payment_hash.as_slice()) else {
+            return stop::<Self>("the taker payment identifier is not 32 bytes".to_owned());
+        };
+        // A fetch that failed is tried again at the search interval; the job's end bounds the retries (B9, B12).
+        let mut fetch_log = WaitLog::new();
+        loop {
+            match ctx.taker_coin.fetch_taker_payment(payment_tx_hash).await {
+                Ok(WatcherAnswer::Passed(payment)) => {
+                    return Self::change_state(WaitForTakerPaymentSpend { payment });
+                },
+                Ok(WatcherAnswer::Refused(e)) => {
+                    return stop::<Self>(format!("the fetch of the taker payment refused: {e}"));
+                },
+                Ok(WatcherAnswer::Undetermined(e)) => {
+                    fetch_log.note(
+                        &ctx.data.uuid,
+                        ctx.taker_coin.coin_ticker(),
+                        Read::TakerPaymentCheck,
+                        &e,
+                    );
+                },
+                Ok(WatcherAnswer::NotYet(e)) | Err(e) => {
+                    debug!("Watcher {}: the taker payment is not fetched yet: {}", ctx.log_id(), e);
+                },
+            }
+            if !ctx.pause(ctx.conf.search_interval).await {
                 return stopping::<Self>();
             }
         }
@@ -1646,7 +2096,9 @@ impl State for SpendMakerPayment {
                 return stop::<Self>(watcher_secret_limit_text(ctx.taker_coin.coin_ticker(), &reason))
             },
             SecretWait::Stopping => {
-                return stop::<Self>("the node is stopping; the wait for the secret of the spend ends".to_owned())
+                return stopping_with::<Self>(
+                    "the node is stopping; the wait for the secret of the spend ends".to_owned(),
+                )
             },
         };
         let Ok(secret) = <[u8; 32]>::try_from(secret.as_slice()) else {
@@ -1699,13 +2151,16 @@ impl State for ConfirmMakerPaymentSpend {
             match found {
                 Some(Ok(Spend::Claimed(spend))) => {
                     if ctx.maker_tx_final(&spend).await && ctx.taker_tx_final(&self.taker_spend).await {
-                        let ours = self.our_claim.as_deref();
-                        let result = if ours.is_some_and(|ours| same_tx(ctx.maker_coin.as_ref(), ours, &spend)) {
+                        let result = if ctx.is_own(ctx.maker_coin.as_ref(), self.our_claim.as_deref(), &spend) {
                             WatcherResult::ClaimedByWatcher
                         } else {
                             WatcherResult::ClaimedByTaker
                         };
-                        return Self::change_state(Stopped { result, quiet: false });
+                        return Self::change_state(Stopped {
+                            result,
+                            quiet: false,
+                            node_stopping: false,
+                        });
                     }
                 },
                 Some(Ok(Spend::Refunded(spend))) => {
@@ -1734,6 +2189,7 @@ impl State for ConfirmMakerPaymentSpend {
                     return Self::change_state(Stopped {
                         result: WatcherResult::ClaimedByWatcher,
                         quiet: false,
+                        node_stopping: false,
                     });
                 }
             }
@@ -1808,13 +2264,16 @@ impl State for FollowTakerPayment {
             match ctx.search_taker_payment(&self.payment).await {
                 Ok(Spend::Refunded(spend)) => {
                     if ctx.taker_tx_final(&spend).await {
-                        let ours = self.refund.as_deref();
-                        let result = if ours.is_some_and(|ours| same_tx(ctx.taker_coin.as_ref(), ours, &spend)) {
+                        let result = if ctx.is_own_refund(self.refund.as_deref(), &spend) {
                             WatcherResult::RefundedByWatcher
                         } else {
                             WatcherResult::RefundedByTaker
                         };
-                        return Self::change_state(Stopped { result, quiet: false });
+                        return Self::change_state(Stopped {
+                            result,
+                            quiet: false,
+                            node_stopping: false,
+                        });
                     }
                 },
                 // B8: once the maker's claim is final it has won, and the watcher claims the maker payment for the
@@ -1890,6 +2349,13 @@ impl LastState for Stopped {
             WatcherResult::StoppedOnError(e) if self.quiet => debug!("Watcher {}: {}", ctx.log_id(), e),
             WatcherResult::StoppedOnError(e) => warn!("Watcher {}: stopped with error: {}", ctx.log_id(), e),
         }
+        // The end and the outcome kind are stored, unless the node is stopping: then the row stays not ended and the
+        // job resumes at the next start (CRD ch.09 §9.10B B12). A stop can also reach the job as an error of a coin
+        // whose client shuts down, so the node's stop flag is read here as well.
+        if !self.node_stopping && !ctx.env.is_stopping() {
+            let (ended_at, outcome) = (ctx.env.now(), StoredOutcome::of(&self.result));
+            ctx.store_write("the job's end", |store, key| store.set_ended(key, ended_at, outcome));
+        }
         self.result
     }
 }
@@ -1951,16 +2417,54 @@ pub(crate) async fn watch_payload(
     data: TakerSwapWatcherData,
     publisher: Vec<u8>,
 ) -> Option<WatcherResult> {
-    let swap_id = data.uuid;
-    let end = data.job_end();
-    let job = admit_and_run(env.clone(), jobs, data, publisher).boxed();
+    let (swap_id, end, key) = (data.uuid, data.job_end(), data.job_key(&publisher));
+    let mark = Arc::new(StoreMark::default());
+    let job = admit_and_run(env.clone(), jobs, data, publisher, mark.clone()).boxed();
+    run_until_end(env, swap_id, key, end, mark, job).await
+}
+
+/// What a job's stored row is, shared between its state machine and [`run_until_end`].
+#[derive(Default)]
+pub(crate) struct StoreMark {
+    /// The job has a row: written after its fee check, or from the start for a resumed job.
+    stored: AtomicBool,
+    /// A failed write of the row was logged at WARN already (one WARN per job).
+    warned: AtomicBool,
+}
+
+/// Runs `job` until it ends or until the job's end `end` (CRD ch.09 §9.10B B9). A job that reaches its end ends with
+/// the error outcome, which its row then stores (B12) before the job's entry is released.
+async fn run_until_end(
+    env: Arc<dyn WatcherEnv>,
+    swap_id: Uuid,
+    key: JobKey,
+    end: u64,
+    mark: Arc<StoreMark>,
+    job: BoxFuture<'static, Option<WatcherResult>>,
+) -> Option<WatcherResult> {
     match select(job, env.sleep_until(end)).await {
         Either::Left((result, _)) => result,
         Either::Right(((), job)) => {
-            // Dropping the job releases its entry, its fee-check slot or queue place and its counts.
-            drop(job);
             let text = "the job reached its end (the taker lock time plus 30 days) unsettled".to_owned();
             warn!("Watcher {}: stopped with error: {}", id_for_log(&swap_id), text);
+            if mark.stored.load(Ordering::SeqCst) {
+                if let Some(store) = env.store() {
+                    if let Err(e) = store.set_ended(&key, env.now(), StoredOutcome::StoppedOnError) {
+                        let level = match mark.warned.swap(true, Ordering::SeqCst) {
+                            false => common::log::log_crate::Level::Warn,
+                            true => common::log::log_crate::Level::Debug,
+                        };
+                        common::log::log_crate::log!(
+                            level,
+                            "Watcher {}: the stored job was not updated (the job's end): {}",
+                            id_for_log(&swap_id),
+                            e
+                        );
+                    }
+                }
+            }
+            // Dropping the job releases its entry, its fee-check slot or queue place and its counts.
+            drop(job);
             Some(WatcherResult::StoppedOnError(text))
         },
     }
@@ -1971,9 +2475,12 @@ async fn admit_and_run(
     jobs: Arc<WatcherJobs>,
     data: TakerSwapWatcherData,
     publisher: Vec<u8>,
+    mark: Arc<StoreMark>,
 ) -> Option<WatcherResult> {
     let admitted = match admit(env.as_ref(), &jobs, &data, &publisher).await {
         Ok(admitted) => admitted,
+        // The admission logged these with the reason.
+        Err(Refusal::Running | Refusal::StoreRead) => return None,
         Err(refusal) => {
             debug!(
                 "Watcher {}: payload not admitted: {:?}",
@@ -2014,8 +2521,283 @@ async fn admit_and_run(
         taker_cursor: None,
         maker_cursor: None,
         _entry: entry,
+        store_mark: mark,
+        own_tx_id: None,
+        resumed: false,
     };
     Some(StateMachine::from_ctx(machine_ctx).run(ValidateTakerFee).await)
+}
+
+// ── Resume and sweep of the stored jobs (CRD ch.09 §9.10B B12) ───────
+
+/// A stored job that a resume started: it runs under the job's end and gives its outcome.
+pub(crate) type ResumedJob = BoxFuture<'static, Option<WatcherResult>>;
+
+/// Ends the stored job `row`, which has not resumed and whose end has passed, with the error outcome (B9, B12).
+fn end_unresumed(env: &dyn WatcherEnv, store: &dyn WatcherStore, row: &StoredJob, why: &str) {
+    info!(
+        "Watcher {}: the stored job is ended with the error outcome: {}",
+        id_for_log(&row.swap_id),
+        why
+    );
+    if let Err(e) = store.set_ended(&row.key, env.now(), StoredOutcome::StoppedOnError) {
+        warn!(
+            "Watcher {}: the stored job was not updated (the job's end): {}",
+            id_for_log(&row.swap_id),
+            e
+        );
+    }
+}
+
+/// Ends the stored job `bad`, which cannot be read and so can never resume, by its key with the error outcome (B12). The
+/// failed read is logged with the WARN at most once an hour of [`WatcherJobs::note_store_read_failure`]. A row whose
+/// key does not read, or whose end cannot be stored, is skipped and stays.
+fn end_unreadable(env: &dyn WatcherEnv, jobs: &WatcherJobs, store: &dyn WatcherStore, bad: &UnreadableJob) {
+    let now = env.now();
+    jobs.note_store_read_failure(&format!("a stored job cannot be read: {}", bad.reason), now);
+    let Some(key) = &bad.key else {
+        debug!("Watcher: a stored job that cannot be read is skipped: its key cannot be read");
+        return;
+    };
+    if jobs.holds_entry(key) {
+        return;
+    }
+    match store.set_ended(key, now, StoredOutcome::StoppedOnError) {
+        Ok(()) => info!("Watcher: a stored job that cannot be read is ended with the error outcome"),
+        Err(e) => debug!(
+            "Watcher: a stored job that cannot be read is skipped: its end cannot be stored: {}",
+            e
+        ),
+    }
+}
+
+/// One resume pass (B12): starts each stored job that has not ended and has not resumed in this node run, whose end
+/// has not passed, whose two coins are enabled and opt in, and whose coins pass the transaction-index condition (CRD
+/// ch.09 §9.10B, status note of 2026-12-22). A row refused by a condition stays and is tried again at the next pass;
+/// a row whose end has passed, and a row that cannot be read, is ended with the error outcome; the other rows still
+/// resume. The node runs a pass at the watcher's start and at each coin registration. Returns the jobs it started,
+/// which the caller runs.
+pub(crate) async fn resume_stored_jobs(env: Arc<dyn WatcherEnv>, jobs: Arc<WatcherJobs>) -> Vec<ResumedJob> {
+    let Some(store) = env.store() else {
+        return Vec::new();
+    };
+    let rows = match store.not_ended() {
+        Ok(rows) => rows,
+        Err(e) => {
+            jobs.note_store_read_failure(&e, env.now());
+            return Vec::new();
+        },
+    };
+    let mut started = Vec::new();
+    for row in rows {
+        let row = match row {
+            Ok(row) => row,
+            Err(bad) => {
+                end_unreadable(env.as_ref(), &jobs, store.as_ref(), &bad);
+                continue;
+            },
+        };
+        // A job holding the entry runs (resumed, or ending): it writes its own end.
+        if jobs.state.lock().resumed.contains(&row.key) || jobs.holds_entry(&row.key) {
+            continue;
+        }
+        if row.job_end <= env.now() {
+            end_unresumed(env.as_ref(), store.as_ref(), &row, "its end passed before it resumed");
+            continue;
+        }
+        if let Some(job) = resume_stored_job(&env, &jobs, store.as_ref(), row).await {
+            started.push(job);
+        }
+    }
+    started
+}
+
+/// Resumes the stored job `row` when its conditions hold; `None` when it does not start now.
+async fn resume_stored_job(
+    env: &Arc<dyn WatcherEnv>,
+    jobs: &Arc<WatcherJobs>,
+    store: &dyn WatcherStore,
+    row: StoredJob,
+) -> Option<ResumedJob> {
+    let data = match mm2_p2p::decode_message::<TakerSwapWatcherData>(&row.payload) {
+        Ok(data) if data.job_key(&row.key.1) == row.key => data,
+        _ => {
+            jobs.note_store_read_failure("a stored job's payload cannot be read", env.now());
+            end_unresumed(env.as_ref(), store, &row, "its stored payload cannot be read");
+            return None;
+        },
+    };
+    let (taker_coin, maker_coin) = match (
+        env.find_coin(&row.taker_coin).await,
+        env.find_coin(&row.maker_coin).await,
+    ) {
+        (Ok(Some(taker)), Ok(Some(maker))) if taker.opts_in() && maker.opts_in() => (taker, maker),
+        _ => return None,
+    };
+    // The payment check and the fetches of the payments look transactions up by identifier (status note of
+    // 2026-12-22): checked at every resume.
+    for coin in [&taker_coin, &maker_coin] {
+        match jobs.tx_index_of(coin.as_ref()).await {
+            Some(WatcherTxIndex::Kept) => (),
+            Some(WatcherTxIndex::NotKept(gap)) => {
+                jobs.note_tx_index_refusal(coin.coin_ticker(), gap, env.now());
+                return None;
+            },
+            None => {
+                debug!(
+                    "Watcher {}: the stored job waits: too many payloads wait for the transaction-index detection of {}",
+                    id_for_log(&data.uuid),
+                    coin.coin_ticker()
+                );
+                return None;
+            },
+        }
+    }
+    let entry = jobs.take_entry(row.key.clone())?;
+    // A row resumes once per node run; a resume refused above does not count.
+    if !jobs.state.lock().resumed.insert(row.key.clone()) {
+        return None;
+    }
+    let count = jobs.count_resumed_job(&row.key.1);
+    let after = match row.check {
+        StoredCheck::Fee => "fee",
+        StoredCheck::Payment => "payment",
+    };
+    info!(
+        "Watcher {}: resuming the stored watcher job for {}/{} after its {} check",
+        id_for_log(&data.uuid),
+        data.taker_coin,
+        data.maker_coin,
+        after
+    );
+    let (swap_id, end) = (data.uuid, data.job_end());
+    let mark = Arc::new(StoreMark {
+        stored: AtomicBool::new(true),
+        warned: AtomicBool::new(false),
+    });
+    let machine_ctx = WatcherStateMachineCtx {
+        env: env.clone(),
+        jobs: jobs.clone(),
+        conf: env.watcher_conf(),
+        data,
+        taker_coin,
+        maker_coin,
+        publisher: row.key.1.clone(),
+        fee_check_slot: None,
+        job_count: Some(count),
+        taker_cursor: None,
+        maker_cursor: None,
+        _entry: entry,
+        store_mark: mark.clone(),
+        own_tx_id: row.own_tx_id,
+        resumed: true,
+    };
+    let check = row.check;
+    // The checks that passed are not run again, and the fee age check of R10b does not apply; the deadlines count
+    // from the swap start.
+    let job = async move {
+        let machine = StateMachine::from_ctx(machine_ctx);
+        Some(match check {
+            StoredCheck::Fee => machine.run(ValidateTakerPayment).await,
+            StoredCheck::Payment => machine.run(ResumeTakerPaymentSpend).await,
+        })
+    }
+    .boxed();
+    Some(run_until_end(env.clone(), swap_id, row.key, end, mark, job).boxed())
+}
+
+/// The sweep of the stored jobs (B12): a row that has not resumed (no job holds its entry) and whose end has passed, or
+/// that cannot be read, is ended with the error outcome, and a row whose job ended 7 days ago or earlier is deleted.
+pub(crate) fn sweep_stored_jobs(env: &dyn WatcherEnv, jobs: &WatcherJobs) {
+    let Some(store) = env.store() else {
+        return;
+    };
+    let now = env.now();
+    match store.not_ended() {
+        Ok(rows) => {
+            for row in rows {
+                match row {
+                    Ok(row) if row.job_end <= now && !jobs.holds_entry(&row.key) => {
+                        end_unresumed(env, store.as_ref(), &row, "its end passed before it resumed")
+                    },
+                    Ok(_) => (),
+                    Err(bad) => end_unreadable(env, jobs, store.as_ref(), &bad),
+                }
+            }
+        },
+        Err(e) => {
+            jobs.note_store_read_failure(&e, now);
+        },
+    }
+    match store.delete_ended_before(now.saturating_sub(STORED_JOB_KEEP_SECS).saturating_add(1)) {
+        Ok(0) => (),
+        Ok(deleted) => debug!(
+            "Watcher: {} stored watcher job(s) deleted 7 days after their end",
+            deleted
+        ),
+        Err(e) => warn!(
+            "Watcher: the stored watcher jobs that ended 7 days ago cannot be deleted: {}",
+            e
+        ),
+    }
+}
+
+/// Runs the sweep every [`STORED_JOB_SWEEP_SECS`] on the environment's clock, the first one a full interval from now,
+/// until the node stops.
+pub(crate) async fn sweep_stored_jobs_every_day(env: Arc<dyn WatcherEnv>, jobs: Arc<WatcherJobs>) {
+    loop {
+        let next = env.now().saturating_add(STORED_JOB_SWEEP_SECS);
+        loop {
+            if env.is_stopping() {
+                return;
+            }
+            let now = env.now();
+            if now >= next {
+                break;
+            }
+            env.sleep(((next - now) as f64).min(JOB_END_STEP_SECS)).await;
+        }
+        sweep_stored_jobs(env.as_ref(), &jobs);
+    }
+}
+
+/// The node's watcher jobs and its environment, when it is a watcher that keeps jobs (a native build with a swap
+/// database).
+fn stored_jobs_of(ctx: &MmArc) -> Option<(Arc<dyn WatcherEnv>, Arc<WatcherJobs>)> {
+    if !is_watcher(ctx) {
+        return None;
+    }
+    let env: Arc<dyn WatcherEnv> = Arc::new(NodeEnv { ctx: ctx.clone() });
+    env.store()?;
+    let jobs = SwapsContext::from_ctx(ctx).ok()?.watcher_jobs.clone();
+    Some((env, jobs))
+}
+
+/// Spawns each job of `resumed` as a task of its own.
+fn spawn_resumed(resumed: Vec<ResumedJob>) {
+    for job in resumed {
+        spawn(job.map(|_| ()));
+    }
+}
+
+/// A resume pass after a coin registration (B12), in a task of its own: the registry calls its hook before the coin
+/// is listed, and the pass looks the coins up.
+fn resume_after_registration(ctx: &MmArc) {
+    if let Some((env, jobs)) = stored_jobs_of(ctx) {
+        spawn(async move { spawn_resumed(resume_stored_jobs(env, jobs).await) });
+    }
+}
+
+/// The watcher's start for its stored jobs (B12): the sweep, one resume pass over the coins already enabled, then the
+/// sweep once a day.
+fn start_stored_jobs(ctx: &MmArc) {
+    if let Some((env, jobs)) = stored_jobs_of(ctx) {
+        spawn(async move {
+            sweep_stored_jobs(env.as_ref(), &jobs);
+            spawn_resumed(resume_stored_jobs(env.clone(), jobs.clone()).await);
+            sweep_stored_jobs_every_day(env, jobs).await;
+        });
+    }
 }
 
 // ── Unit Tests ───────────────────────────────────────────────────────
@@ -2023,6 +2805,7 @@ async fn admit_and_run(
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+    use crate::mm2::database::watcher_jobs::TestWalletDir;
     use common::block_on;
     use futures::task::{Context, Poll, Waker};
     use std::cell::{Cell, RefCell};
@@ -2359,6 +3142,8 @@ mod tests {
         coins: Mutex<HashMap<String, Arc<TestCoin>>>,
         published: Mutex<Vec<(String, Vec<u8>)>>,
         stopping: AtomicBool,
+        /// The store of the jobs kept over a restart; none unless a test gives one.
+        store: Mutex<Option<Arc<MemStore>>>,
     }
 
     impl TestEnv {
@@ -2372,6 +3157,7 @@ mod tests {
                 coins: Mutex::default(),
                 published: Mutex::default(),
                 stopping: AtomicBool::new(false),
+                store: Mutex::new(None),
             })
         }
 
@@ -2425,6 +3211,14 @@ mod tests {
         fn publish_tx_helper(&self, ticker: &str, tx: &[u8]) {
             self.published.lock().unwrap().push((ticker.to_owned(), tx.to_vec()));
         }
+
+        fn store(&self) -> Option<Arc<dyn WatcherStore>> {
+            self.store
+                .lock()
+                .unwrap()
+                .clone()
+                .map(|store| store as Arc<dyn WatcherStore>)
+        }
     }
 
     /// An answer of a scripted method from the time of the call and the number of calls before it.
@@ -2454,6 +3248,11 @@ mod tests {
         search_at: Mutex<Vec<u64>>,
         fetch: Script<Result<WatcherAnswer<Vec<u8>>, String>>,
         fetch_calls: Mutex<Vec<u64>>,
+        /// The fetch of the taker payment by a resumed job.
+        taker_fetch: Script<Result<WatcherAnswer<Vec<u8>>, String>>,
+        taker_fetch_calls: Mutex<Vec<u64>>,
+        /// The identifier of a transaction is a digest of it, which holds none of its bytes.
+        digest_ids: bool,
         maker_search: Script<Result<SpendSearch, String>>,
         secret: Script<Result<Vec<u8>, String>>,
         can_refund: Script<Result<CanRefundHtlc, String>>,
@@ -2492,6 +3291,9 @@ mod tests {
                 search_at: Mutex::default(),
                 fetch: script(|_, _| Ok(WatcherAnswer::Passed(MAKER_PAYMENT.to_vec()))),
                 fetch_calls: Mutex::default(),
+                taker_fetch: script(|_, _| Ok(WatcherAnswer::Passed(PAYMENT.to_vec()))),
+                taker_fetch_calls: Mutex::default(),
+                digest_ids: false,
                 maker_search: script(|_, _| spend(Spend::NotSpent)),
                 secret: script(|_, _| Ok(SECRET.to_vec())),
                 can_refund: script(|_, _| Ok(CanRefundHtlc::CanRefundNow)),
@@ -2582,6 +3384,15 @@ mod tests {
             call(&self.fetch, self.clock.now(), calls)
         }
 
+        async fn fetch_taker_payment(&self, _hash: [u8; 32]) -> Result<WatcherAnswer<Vec<u8>>, String> {
+            let calls = {
+                let mut at = self.taker_fetch_calls.lock().unwrap();
+                at.push(self.clock.now());
+                at.len() - 1
+            };
+            call(&self.taker_fetch, self.clock.now(), calls)
+        }
+
         async fn search_maker_payment_spend(
             &self,
             input: WatcherSearchMakerPaymentSpendInput<'_>,
@@ -2632,8 +3443,19 @@ mod tests {
 
         fn own_confirmations(&self) -> (u64, bool) { (2, false) }
 
-        /// The identifier is the transaction up to a `|`; what follows stands for witness data, outside it.
-        fn tx_id(&self, tx: &[u8]) -> Option<Vec<u8>> { tx.split(|byte| *byte == b'|').next().map(<[u8]>::to_vec) }
+        /// The identifier is the transaction up to a `|`; what follows stands for witness data, outside it. With
+        /// `digest_ids`, it is a digest of that part.
+        fn tx_id(&self, tx: &[u8]) -> Option<Vec<u8>> {
+            let id = tx.split(|byte| *byte == b'|').next().map(<[u8]>::to_vec)?;
+            if !self.digest_ids {
+                return Some(id);
+            }
+            // FNV-1a, enough to stand for a hash here.
+            let digest = id.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+            });
+            Some(digest.to_be_bytes().to_vec())
+        }
     }
 
     /// A node with an opted-in taker coin and maker coin, both scripted by the test.
@@ -4205,5 +5027,995 @@ mod tests {
         let with = run(one_key(true));
         assert_eq!(without.0, Some(WatcherResult::RefundedByWatcher));
         assert!(with == without, "the same run with and without position 17");
+    }
+
+    // ── Jobs kept over a restart (CRD ch.09 §9.10B B12) ──────────────
+
+    /// The store of the jobs in memory, as the node's file of the stored watcher jobs keeps them; its reads and writes
+    /// can be made to fail.
+    #[derive(Default)]
+    struct MemStore {
+        rows: Mutex<HashMap<JobKey, StoredJob>>,
+        fail_reads: AtomicBool,
+        fail_writes: AtomicBool,
+        /// The cut of each deletion, in order.
+        deletions: Mutex<Vec<u64>>,
+        /// Runs once, right after the next read of the jobs not ended.
+        after_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        /// The rows that read as a value this build does not write.
+        unreadable: Mutex<HashSet<JobKey>>,
+        /// A further row not ended that cannot be read, not even its key.
+        keyless_unreadable: AtomicBool,
+    }
+
+    impl MemStore {
+        fn write<T>(&self, write: impl FnOnce(&mut HashMap<JobKey, StoredJob>) -> T) -> Result<T, String> {
+            if self.fail_writes.load(Ordering::SeqCst) {
+                return Err("the disk is full".to_owned());
+            }
+            Ok(write(&mut self.rows.lock().unwrap()))
+        }
+
+        fn update(&self, key: &JobKey, update: impl FnOnce(&mut StoredJob)) -> Result<(), String> {
+            self.write(|rows| {
+                if let Some(row) = rows.get_mut(key) {
+                    update(row);
+                }
+            })
+        }
+
+        fn row(&self, key: &JobKey) -> Option<StoredJob> { self.rows.lock().unwrap().get(key).cloned() }
+    }
+
+    impl WatcherStore for MemStore {
+        fn insert(&self, job: &StoredJob) -> Result<(), String> {
+            self.write(|rows| match rows.contains_key(&job.key) {
+                true => Err("a row with this key exists".to_owned()),
+                false => {
+                    rows.insert(job.key.clone(), job.clone());
+                    Ok(())
+                },
+            })?
+        }
+
+        fn set_check(&self, key: &JobKey, check: StoredCheck) -> Result<(), String> {
+            self.update(key, |row| row.check = check)
+        }
+
+        fn set_own_tx(&self, key: &JobKey, tx_id: &[u8]) -> Result<(), String> {
+            self.update(key, |row| row.own_tx_id = Some(tx_id.to_vec()))
+        }
+
+        fn set_ended(&self, key: &JobKey, ended_at: u64, outcome: StoredOutcome) -> Result<(), String> {
+            self.update(key, |row| {
+                if row.ended.is_none() {
+                    row.ended = Some((ended_at, outcome));
+                }
+            })
+        }
+
+        fn contains(&self, key: &JobKey) -> Result<bool, String> {
+            if self.fail_reads.load(Ordering::SeqCst) {
+                return Err("the database is locked".to_owned());
+            }
+            Ok(self.rows.lock().unwrap().contains_key(key))
+        }
+
+        fn not_ended(&self) -> Result<Vec<Result<StoredJob, UnreadableJob>>, String> {
+            if self.fail_reads.load(Ordering::SeqCst) {
+                return Err("the database is locked".to_owned());
+            }
+            let unreadable = self.unreadable.lock().unwrap();
+            let mut rows: Vec<_> = self
+                .rows
+                .lock()
+                .unwrap()
+                .values()
+                .filter(|row| row.ended.is_none())
+                .map(|row| match unreadable.contains(&row.key) {
+                    true => Err(UnreadableJob {
+                        key: Some(row.key.clone()),
+                        reason: "not a stored watcher job's check".to_owned(),
+                    }),
+                    false => Ok(row.clone()),
+                })
+                .collect();
+            drop(unreadable);
+            if self.keyless_unreadable.load(Ordering::SeqCst) {
+                rows.push(Err(UnreadableJob {
+                    key: None,
+                    reason: "not a stored watcher job's key".to_owned(),
+                }));
+            }
+            let hook = self.after_read.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+            Ok(rows)
+        }
+
+        fn delete_ended_before(&self, before: u64) -> Result<usize, String> {
+            self.deletions.lock().unwrap().push(before);
+            self.write(|rows| {
+                let count = rows.len();
+                rows.retain(|_, row| !row.ended.is_some_and(|(at, _)| at < before));
+                count - rows.len()
+            })
+        }
+    }
+
+    /// The key of the job of [`payload`] signed by [`PUBLISHER`].
+    fn job_key() -> JobKey { payload().job_key(&PUBLISHER) }
+
+    /// Whether `haystack` holds the bytes of `needle`.
+    fn holds(haystack: &[u8], needle: &[u8]) -> bool { haystack.windows(needle.len()).any(|window| window == needle) }
+
+    impl Node {
+        /// Gives the node a store of the jobs.
+        fn with_store(self) -> Node {
+            *self.env.store.lock().unwrap() = Some(Arc::new(MemStore::default()));
+            self
+        }
+
+        fn store(&self) -> Arc<MemStore> { self.env.store.lock().unwrap().clone().unwrap() }
+
+        /// The stored row of the job of [`payload`].
+        fn row(&self) -> Option<StoredJob> { self.store().row(&job_key()) }
+
+        /// The same node after a restart: the same clock, coins, configuration and store, and no job in memory.
+        fn restarted(&self) -> Node {
+            let env = TestEnv::new(self.clock.clone());
+            env.add(self.taker.clone());
+            env.add(self.maker.clone());
+            *env.conf.lock().unwrap() = self.env.conf.lock().unwrap().clone();
+            *env.store.lock().unwrap() = self.env.store.lock().unwrap().clone();
+            Node {
+                clock: self.clock.clone(),
+                env,
+                jobs: Arc::new(WatcherJobs::default()),
+                taker: self.taker.clone(),
+                maker: self.maker.clone(),
+            }
+        }
+
+        /// Runs the job of [`payload`] until `crash_point` holds, then drops it, as a node that stops abruptly does.
+        fn crash_when(&self, crash_point: impl Fn(&Node) -> bool) {
+            block_on(async {
+                let mut job = Box::pin(watch_payload(
+                    self.env.clone(),
+                    self.jobs.clone(),
+                    payload(),
+                    PUBLISHER.to_vec(),
+                ));
+                for _ in 0..100_000 {
+                    assert!(
+                        futures::poll!(&mut job).is_pending(),
+                        "the job ended before the crash point"
+                    );
+                    if crash_point(self) {
+                        return;
+                    }
+                }
+                panic!("the crash point was never reached");
+            });
+        }
+
+        /// One resume pass.
+        fn resume(&self) -> Vec<ResumedJob> { block_on(resume_stored_jobs(self.env.clone(), self.jobs.clone())) }
+
+        /// One resume pass that starts one job, run to its outcome.
+        fn resume_one(&self) -> Option<WatcherResult> {
+            let mut resumed = self.resume();
+            assert_eq!(resumed.len(), 1, "one job resumes");
+            block_on(resumed.remove(0))
+        }
+
+        fn sweep(&self) { sweep_stored_jobs(self.env.as_ref(), &self.jobs) }
+    }
+
+    fn passed_check(check: StoredCheck) -> impl Fn(&Node) -> bool {
+        move |node: &Node| node.row().is_some_and(|row| row.check == check)
+    }
+
+    /// The watcher refunds at the refund start; the refund is found once it was sent.
+    fn refund_scenario() -> Node {
+        let node = node().with_store();
+        refund_sent_once_found(&node);
+        node
+    }
+
+    /// The watcher refunds, and its refund is final only at start + 3 × lock.
+    fn slow_refund_scenario() -> Node {
+        let node = node_with(
+            |taker| taker.finality = script(|now, _| now >= START + 3 * LOCK),
+            |_| (),
+        )
+        .with_store();
+        refund_sent_once_found(&node);
+        node
+    }
+
+    /// The maker claims the taker payment after the taker lock time and the watcher claims for the taker; its claim is
+    /// final two hours later.
+    fn watchers_claim_scenario() -> Node {
+        let node = node_with(
+            |taker| {
+                taker.taker_search = script(|now, _| match now >= TAKER_LOCK {
+                    true => claimed(MAKERS_CLAIM),
+                    false => spend(Spend::NotSpent),
+                })
+            },
+            |maker| maker.finality = script(|now, _| now >= TAKER_LOCK + 2 * 3600),
+        )
+        .with_store();
+        let maker = node.maker.clone();
+        *node.maker.maker_search.lock().unwrap() = Box::new(move |_, _| match maker.sent.lock().unwrap().is_empty() {
+            true => spend(Spend::NotSpent),
+            false => claimed(&claim_with_secret()),
+        });
+        node
+    }
+
+    /// The maker claims the taker payment before the taker lock time, and the taker claims the maker payment itself.
+    fn takers_claim_scenario() -> Node {
+        node_with(
+            |taker| {
+                taker.taker_search = script(|now, _| match now >= START + 1_000 {
+                    true => claimed(MAKERS_CLAIM),
+                    false => spend(Spend::NotSpent),
+                })
+            },
+            |maker| {
+                maker.maker_search = script(|now, _| match now >= START + LOCK / 2 {
+                    true => claimed(TAKERS_CLAIM),
+                    false => spend(Spend::NotSpent),
+                })
+            },
+        )
+        .with_store()
+    }
+
+    /// B12: the job is stored once its fee check passed, with the payload, the job's end and the furthest check; the
+    /// payment check, the watcher's refund and the job's end are recorded in its row.
+    #[test]
+    fn a_job_is_stored_after_its_fee_check_and_its_row_follows_the_job() {
+        let node = refund_scenario();
+        assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
+        let row = node.row().expect("the job is stored");
+        assert!(
+            row.key == job_key(),
+            "the key: fee identifier, publishing key, payment identifier"
+        );
+        assert!(row.swap_id == payload().uuid && row.taker_coin == "TAKER" && row.maker_coin == "MAKER");
+        assert!(
+            row.payload == mm2_p2p::encode_message(&payload()).unwrap(),
+            "the payload as received"
+        );
+        assert_eq!(row.check, StoredCheck::Payment);
+        assert_eq!(row.job_end, TAKER_LOCK + REOPEN_LOOKBACK_SECS);
+        assert!(
+            row.own_tx_id.as_deref() == Some(REFUND_TEMPLATE),
+            "the refund's identifier"
+        );
+        assert!(matches!(row.ended, Some((_, StoredOutcome::RefundedByWatcher))));
+        assert_eq!(node.state().store_write_warns, 0);
+    }
+
+    /// B12: a payload whose fee check fails leaves no row.
+    #[test]
+    fn a_payload_whose_fee_check_fails_leaves_no_row() {
+        let node = node_with(
+            |taker| taker.fee = script(|_, _| Ok(WatcherAnswer::Refused("not the taker's fee".into()))),
+            |_| (),
+        )
+        .with_store();
+        assert!(matches!(node.run(), Some(WatcherResult::StoppedOnError(_))));
+        assert!(node.store().rows.lock().unwrap().is_empty());
+    }
+
+    /// A job dropped over the limits after its fee check has no row.
+    #[test]
+    fn a_job_dropped_over_the_limits_has_no_row() {
+        let node = node().with_store();
+        let _counts: Vec<_> = (0..MAX_JOBS_PER_KEY)
+            .map(|_| node.jobs.take_job_count(&PUBLISHER, 0).unwrap())
+            .collect();
+        assert!(matches!(node.run(), Some(WatcherResult::StoppedOnError(text)) if text.contains("dropped")));
+        assert!(node.row().is_none());
+    }
+
+    /// A restart after the fee check resumes at the payment check, without a second fee check, and ends as the job does
+    /// without the restart.
+    #[test]
+    fn after_the_fee_check_a_restart_resumes_at_the_payment_check() {
+        let without = refund_scenario().run();
+        let node = refund_scenario();
+        node.crash_when(passed_check(StoredCheck::Fee));
+        assert!(
+            node.taker.payment_calls.lock().unwrap().is_empty(),
+            "the crash came before the payment check"
+        );
+        let restarted = node.restarted();
+        assert_eq!(restarted.resume_one(), without);
+        assert_eq!(
+            node.taker.fee_calls.load(Ordering::SeqCst),
+            1,
+            "the fee check is not run again"
+        );
+        assert!(
+            !node.taker.payment_calls.lock().unwrap().is_empty(),
+            "the payment check ran after the restart"
+        );
+        assert!(matches!(
+            node.row().unwrap().ended,
+            Some((_, StoredOutcome::RefundedByWatcher))
+        ));
+    }
+
+    /// A restart after the payment check resumes in the spend wait: the taker payment is fetched by its identifier and
+    /// the payment check is not run again.
+    #[test]
+    fn after_the_payment_check_a_restart_resumes_in_the_spend_wait() {
+        let without = refund_scenario().run();
+        let node = refund_scenario();
+        node.crash_when(passed_check(StoredCheck::Payment));
+        let checks = node.taker.payment_calls.lock().unwrap().len();
+        let restarted = node.restarted();
+        assert_eq!(restarted.resume_one(), without);
+        assert_eq!(
+            node.taker.payment_calls.lock().unwrap().len(),
+            checks,
+            "no second payment check"
+        );
+        assert_eq!(
+            node.taker.taker_fetch_calls.lock().unwrap().len(),
+            1,
+            "the payment fetched once"
+        );
+        assert!(node
+            .taker
+            .searched_payments
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|tx| tx == PAYMENT));
+    }
+
+    /// A failed fetch of the taker payment after a restart is tried again at the search interval.
+    #[test]
+    fn a_failed_fetch_of_the_taker_payment_after_a_restart_is_tried_again() {
+        let node = refund_scenario();
+        node.crash_when(passed_check(StoredCheck::Payment));
+        *node.taker.taker_fetch.lock().unwrap() = Box::new(|_, calls| match calls < 3 {
+            true => Err("the server timed out".to_owned()),
+            false => Ok(WatcherAnswer::Passed(PAYMENT.to_vec())),
+        });
+        let restarted = node.restarted();
+        assert_eq!(restarted.resume_one(), Some(WatcherResult::RefundedByWatcher));
+        let at = node.taker.taker_fetch_calls.lock().unwrap().clone();
+        assert_eq!(at.len(), 4);
+        assert!(at.windows(2).all(|pair| pair[1] - pair[0] >= 300), "{at:?}");
+    }
+
+    /// A restart after the claim of the taker payment was found resumes in the spend wait, finds the claim again and
+    /// ends as the job does without the restart.
+    #[test]
+    fn after_the_claim_was_found_a_restart_finds_it_again() {
+        let without = takers_claim_scenario().run();
+        assert_eq!(without, Some(WatcherResult::ClaimedByTaker));
+        let node = takers_claim_scenario();
+        node.crash_when(|node| !node.maker.fetch_calls.lock().unwrap().is_empty());
+        let searches = node.taker.searched_payments.lock().unwrap().len();
+        let restarted = node.restarted();
+        assert_eq!(restarted.resume_one(), without);
+        assert!(
+            node.taker.searched_payments.lock().unwrap().len() > searches,
+            "the claim found again"
+        );
+        assert!(node.maker.sent().is_empty());
+        assert!(matches!(
+            node.row().unwrap().ended,
+            Some((_, StoredOutcome::ClaimedByTaker))
+        ));
+    }
+
+    /// A restart after the watcher's claim was sent ends with the watcher's claim, as without the restart; the claim's
+    /// identifier is in the row.
+    #[test]
+    fn after_the_watchers_claim_was_sent_a_restart_ends_claimed_by_the_watcher() {
+        let without = watchers_claim_scenario().run();
+        assert_eq!(without, Some(WatcherResult::ClaimedByWatcher));
+        let node = watchers_claim_scenario();
+        node.crash_when(|node| !node.maker.sent().is_empty());
+        assert!(
+            node.row().unwrap().own_tx_id == Some(claim_with_secret()),
+            "the claim's identifier is stored once the coin accepted it"
+        );
+        let restarted = node.restarted();
+        assert_eq!(restarted.resume_one(), without);
+        assert!(
+            node.maker.sent().iter().all(|tx| *tx == claim_with_secret()),
+            "the same claim"
+        );
+        assert!(matches!(
+            node.row().unwrap().ended,
+            Some((_, StoredOutcome::ClaimedByWatcher))
+        ));
+    }
+
+    /// A restart after the watcher's refund was sent ends with the watcher's refund, as without the restart: the
+    /// stored identifier tells the refund found on the chain as the watcher's own.
+    #[test]
+    fn after_the_watchers_refund_was_sent_a_restart_ends_refunded_by_the_watcher() {
+        let without = slow_refund_scenario().run();
+        assert_eq!(without, Some(WatcherResult::RefundedByWatcher));
+        let node = slow_refund_scenario();
+        node.crash_when(|node| !node.taker.sent().is_empty());
+        let restarted = node.restarted();
+        assert_eq!(restarted.resume_one(), without);
+        assert_eq!(
+            node.taker.sent().len(),
+            1,
+            "the refund found on the chain is not sent again"
+        );
+        assert!(matches!(
+            node.row().unwrap().ended,
+            Some((_, StoredOutcome::RefundedByWatcher))
+        ));
+    }
+
+    /// B12: a restart after start + 4/5 of the lock duration, while the job searches for the spend, still refunds at
+    /// start + 1.5 × the lock duration: the payment check that passed is not run again.
+    #[test]
+    fn a_restart_after_four_fifths_of_the_lock_duration_still_refunds_at_one_and_a_half() {
+        let node = refund_scenario();
+        node.crash_when(passed_check(StoredCheck::Payment));
+        let checks = node.taker.payment_calls.lock().unwrap().len();
+        node.clock.set(START + LOCK * 4 / 5 + 600);
+        let restarted = node.restarted();
+        assert_eq!(restarted.resume_one(), Some(WatcherResult::RefundedByWatcher));
+        assert_eq!(node.taker.payment_calls.lock().unwrap().len(), checks);
+        let refund_at = node.taker.sent.lock().unwrap()[0].0;
+        assert!(refund_at >= START + LOCK * 3 / 2, "{refund_at}");
+        assert!(refund_at < START + LOCK * 3 / 2 + 600, "{refund_at}");
+    }
+
+    /// B6 step 7 with B12: a duplicate after a restart is refused while the row is stored, not resumed yet, running or
+    /// ended; 7 days after the end the row is deleted and the same payload is admitted again.
+    #[test]
+    fn a_duplicate_payload_after_a_restart_is_refused_until_the_row_is_deleted() {
+        let node = refund_scenario();
+        node.crash_when(passed_check(StoredCheck::Payment));
+        let restarted = node.restarted();
+        assert_eq!(
+            restarted.admit(&payload(), &PUBLISHER).err(),
+            Some(Refusal::Running),
+            "stored"
+        );
+        assert!(
+            restarted.state().entries.is_empty(),
+            "the refused payload holds no entry"
+        );
+
+        let mut resumed = restarted.resume();
+        assert_eq!(resumed.len(), 1);
+        assert_eq!(
+            restarted.admit(&payload(), &PUBLISHER).err(),
+            Some(Refusal::Running),
+            "running"
+        );
+        assert_eq!(block_on(resumed.remove(0)), Some(WatcherResult::RefundedByWatcher));
+        let (ended_at, _) = node.row().unwrap().ended.unwrap();
+        assert_eq!(
+            restarted.admit(&payload(), &PUBLISHER).err(),
+            Some(Refusal::Running),
+            "ended"
+        );
+
+        node.clock.set(ended_at + STORED_JOB_KEEP_SECS - 1);
+        restarted.sweep();
+        assert!(node.row().is_some(), "kept for 7 days");
+        assert_eq!(restarted.admit(&payload(), &PUBLISHER).err(), Some(Refusal::Running));
+        node.clock.set(ended_at + STORED_JOB_KEEP_SECS);
+        restarted.sweep();
+        assert!(node.row().is_none(), "deleted 7 days after the end");
+        assert!(restarted.admit(&payload(), &PUBLISHER).is_ok(), "admitted again");
+    }
+
+    /// The sweep deletes a row 7 days after its end and runs once every 24 hours on the environment's clock; it ends
+    /// when the node stops.
+    #[test]
+    fn the_sweep_deletes_seven_days_after_the_end_and_runs_once_a_day() {
+        let node = node().with_store();
+        let store = node.store();
+        block_on(async {
+            let mut sweeps = Box::pin(sweep_stored_jobs_every_day(node.env.clone(), node.jobs.clone()));
+            let started = node.clock.now();
+            while node.clock.now() < started + 3 * STORED_JOB_SWEEP_SECS + 10 {
+                assert!(futures::poll!(&mut sweeps).is_pending());
+            }
+            let cuts = store.deletions.lock().unwrap().clone();
+            let expected: Vec<u64> = (1..=3)
+                .map(|day| started + day * STORED_JOB_SWEEP_SECS - STORED_JOB_KEEP_SECS + 1)
+                .collect();
+            assert_eq!(
+                cuts, expected,
+                "one sweep a day, each deleting what ended 7 days before"
+            );
+            node.env.stopping.store(true, Ordering::SeqCst);
+            assert!(futures::poll!(&mut sweeps).is_ready(), "the sweep ends with the node");
+        });
+    }
+
+    /// A sweep never ends a row whose job holds its entry (a resumed or running job writes its own end), and a sweep
+    /// whose read came before the job's own end keeps the job's outcome.
+    #[test]
+    fn a_sweep_that_runs_while_a_resumed_job_ends_keeps_the_jobs_own_outcome() {
+        let node = refund_scenario();
+        node.crash_when(passed_check(StoredCheck::Payment));
+        let restarted = node.restarted();
+        let resumed = restarted.resume();
+        assert_eq!(resumed.len(), 1);
+        // The job holds its entry; the sweep past the job's end leaves its row to it.
+        node.clock.set(payload().job_end() + 1);
+        restarted.sweep();
+        assert!(node.row().unwrap().ended.is_none());
+        drop(resumed);
+
+        // The job ends between the sweep's read and its look at the entries.
+        let store = node.store();
+        let (at_end, ended_at) = (store.clone(), node.clock.now());
+        *store.after_read.lock().unwrap() = Some(Box::new(move || {
+            at_end
+                .set_ended(&job_key(), ended_at, StoredOutcome::RefundedByWatcher)
+                .unwrap();
+        }));
+        restarted.sweep();
+        assert!(
+            node.row().unwrap().ended == Some((ended_at, StoredOutcome::RefundedByWatcher)),
+            "the job's own outcome is kept"
+        );
+    }
+
+    /// The transaction-index condition is checked at every resume: a refused resume keeps the row, does not count as
+    /// the run's resume, and the job starts at a later pass once the condition holds.
+    #[test]
+    fn a_resume_refused_by_the_transaction_index_condition_keeps_the_row_and_starts_later() {
+        let node = refund_scenario();
+        node.crash_when(passed_check(StoredCheck::Payment));
+        *node.taker.tx_index.lock().unwrap() =
+            Box::new(|_, _| WatcherTxIndex::NotKept(WatcherTxIndexGap::IndexNotSynced));
+        let restarted = node.restarted();
+        assert!(restarted.resume().is_empty());
+        assert!(node.row().is_some_and(|row| row.ended.is_none()), "the row stays");
+        assert!(restarted.state().resumed.is_empty() && restarted.state().entries.is_empty());
+        assert_eq!(
+            restarted.state().tx_index_refusals["TAKER"].1,
+            1,
+            "the refusal is logged"
+        );
+
+        *node.taker.tx_index.lock().unwrap() = Box::new(|_, _| WatcherTxIndex::Kept);
+        assert_eq!(restarted.resume_one(), Some(WatcherResult::RefundedByWatcher));
+    }
+
+    /// B6 step 7: a failed read of the stored jobs refuses the payload (one DEBUG line each) and is logged at WARN at
+    /// most once an hour.
+    #[test]
+    fn failed_store_reads_at_admission_refuse_and_warn_at_most_once_an_hour() {
+        let node = node().with_store();
+        node.store().fail_reads.store(true, Ordering::SeqCst);
+        for _ in 0..3 {
+            assert_eq!(node.admit(&payload(), &PUBLISHER).err(), Some(Refusal::StoreRead));
+        }
+        assert_eq!(node.state().store_read_warns.1, 1);
+        assert!(node.state().entries.is_empty() && node.state().running_fee_checks == 0);
+        node.clock.advance(STORE_READ_WARN_INTERVAL_SECS as f64 - 1.);
+        assert_eq!(node.admit(&payload(), &PUBLISHER).err(), Some(Refusal::StoreRead));
+        assert_eq!(node.state().store_read_warns.1, 1);
+        node.clock.advance(1.);
+        assert_eq!(node.admit(&payload(), &PUBLISHER).err(), Some(Refusal::StoreRead));
+        assert_eq!(node.state().store_read_warns.1, 2);
+        // The cheaper steps refuse first, without a read.
+        let mut early = payload();
+        early.taker_fee_hash = vec![3; 31];
+        assert_eq!(node.admit(&early, &PUBLISHER).err(), Some(Refusal::FeeField));
+    }
+
+    /// A row whose job's end passed before the restart is ended with the error outcome at the start and starts no job.
+    #[test]
+    fn a_row_whose_end_passed_before_the_restart_is_ended_with_the_error_outcome() {
+        let node = refund_scenario();
+        node.crash_when(passed_check(StoredCheck::Payment));
+        node.clock.set(payload().job_end());
+        let restarted = node.restarted();
+        restarted.sweep();
+        assert!(matches!(
+            node.row().unwrap().ended,
+            Some((_, StoredOutcome::StoppedOnError))
+        ));
+        assert!(restarted.resume().is_empty());
+        assert!(restarted.state().entries.is_empty() && restarted.state().jobs_total == 0);
+
+        // A resume pass ends such a row too.
+        let node = refund_scenario();
+        node.crash_when(passed_check(StoredCheck::Payment));
+        node.clock.set(payload().job_end() + 1);
+        let restarted = node.restarted();
+        assert!(restarted.resume().is_empty());
+        assert!(matches!(
+            node.row().unwrap().ended,
+            Some((_, StoredOutcome::StoppedOnError))
+        ));
+    }
+
+    /// The resume waits for both coins: it starts when the second coin is there, once, also when a coin registers
+    /// again while the job runs or after its end could not be stored.
+    #[test]
+    fn the_resume_waits_for_both_coins_and_starts_once() {
+        let node = refund_scenario();
+        node.crash_when(passed_check(StoredCheck::Payment));
+        let restarted = node.restarted();
+        restarted.env.coins.lock().unwrap().remove("MAKER");
+        assert!(restarted.resume().is_empty(), "one coin enabled");
+        assert!(restarted.state().resumed.is_empty());
+
+        restarted.env.add(restarted.maker.clone());
+        let mut resumed = restarted.resume();
+        assert_eq!(resumed.len(), 1, "the second coin registered");
+        assert!(
+            restarted.resume().is_empty(),
+            "a coin registers again while the job runs"
+        );
+        // The job's end cannot be stored (the writes fail from the finality look on), so its row stays not ended.
+        fail_writes_from_the_taker_finality_look(&node);
+        assert_eq!(block_on(resumed.remove(0)), Some(WatcherResult::RefundedByWatcher));
+        assert!(node.row().unwrap().ended.is_none());
+        assert!(restarted.resume().is_empty(), "once per node run");
+        // At the next start the row resumes and finds its outcome on the chain again.
+        node.store().fail_writes.store(false, Ordering::SeqCst);
+        *node.taker.finality.lock().unwrap() = Box::new(|_, _| true);
+        assert_eq!(node.restarted().resume_one(), Some(WatcherResult::RefundedByWatcher));
+        assert!(matches!(
+            node.row().unwrap().ended,
+            Some((_, StoredOutcome::RefundedByWatcher))
+        ));
+    }
+
+    /// From the taker coin's finality look on (after the watcher's refund was sent and its identifier stored), the
+    /// writes of the store fail.
+    fn fail_writes_from_the_taker_finality_look(node: &Node) {
+        let store = node.store();
+        *node.taker.finality.lock().unwrap() = Box::new(move |_, _| {
+            store.fail_writes.store(true, Ordering::SeqCst);
+            true
+        });
+    }
+
+    /// A failed write logs one WARN for the job, which still reaches its outcome: when the first write fails the job
+    /// has no row; when later ones fail it logs one WARN, and a row whose end was not stored resumes at the next start.
+    #[test]
+    fn a_failed_write_logs_one_warn_and_the_job_still_reaches_its_outcome() {
+        let node = refund_scenario();
+        node.store().fail_writes.store(true, Ordering::SeqCst);
+        assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
+        assert_eq!(node.state().store_write_warns, 1);
+        assert!(node.row().is_none());
+
+        // The writes after the insert fail: the check, the refund's identifier and the end.
+        let node = refund_scenario();
+        let store = node.store();
+        *node.taker.payment.lock().unwrap() = Box::new(move |_, _| {
+            store.fail_writes.store(true, Ordering::SeqCst);
+            Ok(WatcherAnswer::Passed(PAYMENT.to_vec()))
+        });
+        assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
+        assert_eq!(node.state().store_write_warns, 1, "one WARN for the job");
+        let row = node.row().unwrap();
+        assert!(row.ended.is_none() && row.check == StoredCheck::Fee && row.own_tx_id.is_none());
+
+        // Only the end fails: the row resumes at the next start and finds its outcome on the chain again.
+        let node = refund_scenario();
+        fail_writes_from_the_taker_finality_look(&node);
+        assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
+        assert_eq!(node.state().store_write_warns, 1);
+        let row = node.row().unwrap();
+        assert!(row.ended.is_none() && row.check == StoredCheck::Payment && row.own_tx_id.is_some());
+        node.store().fail_writes.store(false, Ordering::SeqCst);
+        *node.taker.finality.lock().unwrap() = Box::new(|_, _| true);
+        assert_eq!(node.restarted().resume_one(), Some(WatcherResult::RefundedByWatcher));
+        assert!(matches!(
+            node.row().unwrap().ended,
+            Some((_, StoredOutcome::RefundedByWatcher))
+        ));
+    }
+
+    /// A job that ends because the node is stopping keeps its row not ended, so it resumes at the next start.
+    #[test]
+    fn a_node_stop_leaves_the_row_not_ended() {
+        let node = refund_scenario();
+        let env = node.env.clone();
+        *node.taker.taker_search.lock().unwrap() = Box::new(move |_, _| {
+            env.stopping.store(true, Ordering::SeqCst);
+            spend(Spend::NotSpent)
+        });
+        assert!(matches!(node.run(), Some(WatcherResult::StoppedOnError(text)) if text.contains("stopping")));
+        assert!(node.row().is_some_and(|row| row.ended.is_none()));
+        refund_sent_once_found(&node);
+        assert_eq!(node.restarted().resume_one(), Some(WatcherResult::RefundedByWatcher));
+    }
+
+    /// A job that stops with an error while the node is stopping (a coin client that shuts down answers with an error
+    /// rather than through the stop flag) keeps its row not ended, so it resumes at the next start.
+    #[test]
+    fn a_job_stopping_with_an_error_while_the_node_stops_leaves_its_row_not_ended() {
+        let node = refund_scenario();
+        let env = node.env.clone();
+        *node.taker.taker_search.lock().unwrap() = Box::new(move |_, _| {
+            env.stopping.store(true, Ordering::SeqCst);
+            spend(Spend::Refused("the client is shut down".to_owned()))
+        });
+        assert!(matches!(node.run(), Some(WatcherResult::StoppedOnError(text)) if text.contains("refused")));
+        assert!(node.row().is_some_and(|row| row.ended.is_none()));
+        refund_sent_once_found(&node);
+        assert_eq!(node.restarted().resume_one(), Some(WatcherResult::RefundedByWatcher));
+    }
+
+    /// The stored row of a second job, of another swap, that passed its payment check.
+    fn other_stored_job() -> StoredJob {
+        let mut other = payload();
+        other.uuid = Uuid::from_bytes([19; 16]);
+        other.taker_fee_hash = vec![13; 32];
+        other.taker_payment_hash = vec![14; 32];
+        StoredJob {
+            key: other.job_key(&PUBLISHER),
+            swap_id: other.uuid,
+            taker_coin: other.taker_coin.clone(),
+            maker_coin: other.maker_coin.clone(),
+            payload: mm2_p2p::encode_message(&other).unwrap(),
+            check: StoredCheck::Payment,
+            job_end: other.job_end(),
+            ended: None,
+            own_tx_id: None,
+        }
+    }
+
+    /// One row that cannot be read does not stop the resume of the others: it is ended by its key with the error
+    /// outcome and one WARN, a row whose key does not read is skipped, and the good rows resume. When its end cannot be
+    /// stored either, it is skipped and stays, and the good rows still resume.
+    #[test]
+    fn one_unreadable_row_among_good_rows_is_ended_and_the_good_rows_resume() {
+        let node = refund_scenario();
+        node.crash_when(passed_check(StoredCheck::Payment));
+        let store = node.store();
+        store.insert(&other_stored_job()).unwrap();
+        let mut bad = other_stored_job();
+        bad.key = (vec![21; 32], PUBLISHER.to_vec(), vec![22; 32]);
+        store.insert(&bad).unwrap();
+        store.unreadable.lock().unwrap().insert(bad.key.clone());
+        store.keyless_unreadable.store(true, Ordering::SeqCst);
+
+        let restarted = node.restarted();
+        let resumed = restarted.resume();
+        assert_eq!(resumed.len(), 2, "both good rows resume");
+        assert!(matches!(
+            store.row(&bad.key).unwrap().ended,
+            Some((_, StoredOutcome::StoppedOnError))
+        ));
+        assert_eq!(restarted.state().store_read_warns.1, 1, "one WARN");
+        for job in resumed {
+            assert_eq!(block_on(job), Some(WatcherResult::RefundedByWatcher));
+        }
+        assert!(matches!(
+            node.row().unwrap().ended,
+            Some((_, StoredOutcome::RefundedByWatcher))
+        ));
+
+        // The end of the unreadable row cannot be stored: it is skipped and stays; the good row still resumes.
+        let node = refund_scenario();
+        node.crash_when(passed_check(StoredCheck::Payment));
+        let store = node.store();
+        store.insert(&bad).unwrap();
+        store.unreadable.lock().unwrap().insert(bad.key.clone());
+        store.fail_writes.store(true, Ordering::SeqCst);
+        let restarted = node.restarted();
+        assert_eq!(restarted.resume().len(), 1, "the good row resumes");
+        assert!(store.row(&bad.key).unwrap().ended.is_none(), "skipped");
+        assert_eq!(restarted.state().store_read_warns.1, 1, "one WARN");
+
+        // The sweep ends such a row too.
+        store.fail_writes.store(false, Ordering::SeqCst);
+        restarted.sweep();
+        assert!(matches!(
+            store.row(&bad.key).unwrap().ended,
+            Some((_, StoredOutcome::StoppedOnError))
+        ));
+    }
+
+    /// The watcher broadcasts the refund template unchanged, so a resumed job tells a found refund with the template's
+    /// identifier as its own, also when the write of its identifier failed before the restart. A refund with another
+    /// identifier stays the taker's.
+    #[test]
+    fn a_resumed_job_tells_its_refund_by_the_templates_identifier_when_the_written_id_is_missing() {
+        let node = slow_refund_scenario();
+        let store = node.store();
+        *node.taker.send.lock().unwrap() = Box::new(move |_, _| {
+            store.fail_writes.store(true, Ordering::SeqCst);
+            Ok("refund-txid".to_owned())
+        });
+        node.crash_when(|node| !node.taker.sent().is_empty());
+        let row = node.row().unwrap();
+        assert!(
+            row.own_tx_id.is_none() && row.ended.is_none(),
+            "the identifier was not written"
+        );
+        node.store().fail_writes.store(false, Ordering::SeqCst);
+        let restarted = node.restarted();
+        assert_eq!(restarted.resume_one(), Some(WatcherResult::RefundedByWatcher));
+        assert_eq!(node.taker.sent().len(), 1, "the refund is not sent again");
+        assert!(matches!(
+            node.row().unwrap().ended,
+            Some((_, StoredOutcome::RefundedByWatcher))
+        ));
+
+        // The taker's own refund, with another identifier, is the taker's.
+        let node = refund_scenario();
+        node.crash_when(passed_check(StoredCheck::Payment));
+        *node.taker.taker_search.lock().unwrap() = Box::new(|_, _| refunded(TAKERS_REFUND));
+        assert_eq!(node.restarted().resume_one(), Some(WatcherResult::RefundedByTaker));
+    }
+
+    /// A watcher node whose `MM2.db` is opened and migrated in its wallet directory under `dbdir`, as at its start.
+    fn started_watcher(dbdir: &std::path::Path) -> MmArc {
+        let ctx = mm2_core::mm_ctx::MmCtxBuilder::new()
+            .with_conf(serde_json::json!({"dbdir": dbdir, "is_watcher": true}))
+            .into_mm_arc();
+        std::fs::create_dir_all(ctx.dbdir()).unwrap();
+        ctx.init_sqlite_connection().unwrap();
+        block_on(crate::mm2::database::init_and_migrate_db(&ctx)).unwrap();
+        ctx
+    }
+
+    fn mm2_db_tables(ctx: &MmArc) -> Vec<String> {
+        let conn = ctx.sqlite_connection();
+        let mut stmt = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+            .unwrap();
+        let names = stmt.query_map([], |row| row.get(0)).unwrap();
+        names.collect::<Result<Vec<String>, _>>().unwrap()
+    }
+
+    fn mm2_db_ledger(ctx: &MmArc) -> Vec<i64> {
+        let conn = ctx.sqlite_connection();
+        let mut stmt = conn
+            .prepare("SELECT current_migration FROM migration ORDER BY current_migration")
+            .unwrap();
+        let rows = stmt.query_map([], |row| row.get(0)).unwrap();
+        rows.collect::<Result<Vec<i64>, _>>().unwrap()
+    }
+
+    /// CRD ch.44 R44.9.5 with ch.09 §9.10B B12: the node keeps its watcher jobs in a file of their own in the wallet's
+    /// database directory; `MM2.db` gets no table and its ledger stays at 15; a second start reuses the file and its
+    /// rows.
+    #[test]
+    fn the_watcher_jobs_are_kept_in_their_own_file_next_to_mm2_db() {
+        let dbdir = TestWalletDir::new("own-file");
+        let ctx = started_watcher(dbdir.path());
+        let tables = mm2_db_tables(&ctx);
+        let env = NodeEnv { ctx: ctx.clone() };
+        let store = env.store().expect("the store opens");
+        let file = ctx.dbdir().join(crate::mm2::database::watcher_jobs::WATCHER_JOBS_FILE);
+        assert!(file.is_file(), "the file is in the wallet's database directory");
+        assert_eq!(mm2_db_tables(&ctx), tables, "MM2.db gets no table");
+        assert!(!tables.iter().any(|table| table.contains("watcher")));
+        assert_eq!(
+            mm2_db_ledger(&ctx),
+            (1..=15).collect::<Vec<i64>>(),
+            "the ledger stays at 15"
+        );
+        let job = other_stored_job();
+        store.insert(&job).unwrap();
+        assert!(Arc::ptr_eq(&store, &env.store().unwrap()), "opened once");
+        drop((store, env, ctx));
+
+        // The next start.
+        let ctx = started_watcher(dbdir.path());
+        let rows = NodeEnv { ctx: ctx.clone() }.store().unwrap().not_ended().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].as_ref().ok() == Some(&job), "the row is kept");
+        assert_eq!(mm2_db_ledger(&ctx), (1..=15).collect::<Vec<i64>>());
+    }
+
+    /// A file of the stored watcher jobs that cannot be opened (a directory in its place) never stops the node's start:
+    /// the watcher's start goes on, and the node has no store, so its jobs stay in memory.
+    #[test]
+    fn an_unopenable_watcher_jobs_file_leaves_the_node_starting_without_a_store() {
+        let dbdir = TestWalletDir::new("unopenable");
+        let ctx = mm2_core::mm_ctx::MmCtxBuilder::new()
+            .with_conf(serde_json::json!({"dbdir": dbdir.path(), "is_watcher": true}))
+            .into_mm_arc();
+        std::fs::create_dir_all(ctx.dbdir().join(crate::mm2::database::watcher_jobs::WATCHER_JOBS_FILE)).unwrap();
+        ctx.init_sqlite_connection().unwrap();
+        block_on(crate::mm2::database::init_and_migrate_db(&ctx)).unwrap();
+        block_on(register_watcher_subscription(&ctx)).unwrap();
+        assert!(NodeEnv { ctx: ctx.clone() }.store().is_none());
+        assert!(NodeEnv { ctx: ctx.clone() }.store().is_none(), "not opened again");
+    }
+
+    /// The row holds no secret: after a claim with the secret read from the chain, it holds the payload exactly as
+    /// received and the claim's identifier, and no column holds the secret.
+    #[test]
+    fn the_stored_row_holds_no_secret() {
+        let node = node_with(
+            |taker| {
+                taker.taker_search = script(|now, _| match now >= TAKER_LOCK {
+                    true => claimed(MAKERS_CLAIM),
+                    false => spend(Spend::NotSpent),
+                })
+            },
+            |maker| {
+                maker.digest_ids = true;
+                let claim = claim_with_secret();
+                maker.maker_search = script(move |_, _| claimed(&claim));
+            },
+        )
+        .with_store();
+        assert_eq!(node.run(), Some(WatcherResult::ClaimedByWatcher));
+        let row = node.row().unwrap();
+        assert!(
+            row.payload == mm2_p2p::encode_message(&payload()).unwrap(),
+            "the payload exactly as received"
+        );
+        assert!(
+            row.own_tx_id == node.maker.tx_id(&claim_with_secret()),
+            "the claim's identifier"
+        );
+        let (fee_id, publisher, payment_id) = &row.key;
+        let own_tx_id = row.own_tx_id.clone().unwrap_or_default();
+        for column in [
+            &row.payload[..],
+            &fee_id[..],
+            &publisher[..],
+            &payment_id[..],
+            &own_tx_id[..],
+            row.taker_coin.as_bytes(),
+            row.maker_coin.as_bytes(),
+            &row.swap_id.as_bytes()[..],
+        ] {
+            assert!(!holds(column, &SECRET), "a column holds the secret");
+        }
+    }
+
+    /// A resumed job counts toward the limits of plan D6 but is never refused by them.
+    #[test]
+    fn a_resumed_job_counts_toward_the_limits_but_is_not_refused_by_them() {
+        let node = refund_scenario();
+        node.crash_when(passed_check(StoredCheck::Payment));
+        let restarted = node.restarted();
+        let _counts: Vec<_> = (0..MAX_JOBS_PER_KEY)
+            .map(|_| restarted.jobs.take_job_count(&PUBLISHER, 0).unwrap())
+            .collect();
+        let resumed = restarted.resume();
+        assert_eq!(resumed.len(), 1, "not refused at the limit");
+        assert_eq!(restarted.state().jobs_per_key[&PUBLISHER[..]], MAX_JOBS_PER_KEY + 1);
+        assert_eq!(restarted.state().jobs_total, MAX_JOBS_PER_KEY + 1);
+        assert_eq!(
+            restarted.jobs.take_job_count(&PUBLISHER, 0).err(),
+            Some(Limit::JobsPerKey),
+            "it counts"
+        );
+        drop(resumed);
+        assert_eq!(restarted.state().jobs_total, MAX_JOBS_PER_KEY);
+    }
+
+    /// A node without a store (the browser build) keeps jobs in memory only: a repeat after a job ended starts a new
+    /// job, and a resume pass starts nothing.
+    #[test]
+    fn without_a_store_jobs_are_kept_in_memory_only() {
+        let node = node();
+        refund_sent_once_found(&node);
+        assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
+        assert!(node.resume().is_empty());
+        assert!(node.admit(&payload(), &PUBLISHER).is_ok());
     }
 }

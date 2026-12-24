@@ -1035,6 +1035,138 @@ is the whole purpose of the two-stage taker flow.
 > No state, event field or discriminant is added. No sentence of R34 or
 > R35 is changed.
 
+> *Status note (2026-12-22, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-19 and 2026-12-22). A refund sent on one host's
+> answer.* The exception that chapter 51 §51.6G makes for a legacy swap
+> (its status note of 2026-12-19) holds for the refunds of the node's own
+> payment in a swap of version two, with the changes below. In that note,
+> the sentence of item 1 that a swap of version two is unchanged and the
+> known limit of item 11 that it is not covered no longer hold. Its items
+> 2 to 4, 7 and 9 hold as written.
+>
+> 1. *Where.*
+>    - `recover_funds_of_swap` for a swap of version two;
+>    - the three refund steps of the run: the taker's refund of its
+>      funding, the taker's refund of the taker payment (R34) and the
+>      maker's refund of the maker payment (R21).
+>
+>    A step makes one more attempt only when its wait reaches the bound of
+>    the note of 2026-11-24 after R18, and only when the reads of its last
+>    attempt were undetermined because too few hosts answered. A spend
+>    whose secret does not match, and saved events that lack the inputs of
+>    a read, end the step as before.
+> 2. *Families.* UTXO-based coins, and EVM coins with their tokens: the
+>    families that run swaps of version two.
+> 3. *Which reads.*
+>    - The search for the spend of the funding and the taker's search for
+>      the maker's spend of the taker payment may take a single answer
+>      that the payment is not spent.
+>    - On an EVM coin that answer counts only when the host shows the
+>      payment in the swap contract as sent or approved. A host that shows
+>      it unknown, spent or refunded answers otherwise than "not spent".
+>    - The maker's look at the taker payment keeps two agreeing hosts
+>      (item 3 of that note).
+> 4. *The refund that reveals the secret.* The taker's refund of its
+>    funding before the funding lock time reveals the taker's own secret.
+>    It is never sent on one host's answer. The attempt decides its branch
+>    from the clock before its first read. The attempt of that branch keeps
+>    two agreeing hosts for every read, also in `recover_funds_of_swap`.
+>    Only the timelock refund of the funding may take a single answer.
+> 5. *The run.*
+>    - When the one more attempt sends a refund that a server accepts, the
+>      step ends in `Aborted` with its existing discriminant:
+>      `TakerFundingRefundFailed`, `TakerPaymentRefundFailed`, or the
+>      maker's internal error. The text says that the refund was sent on
+>      one host's answer and waits for its confirmation by agreed reads,
+>      and it names the transaction.
+>    - The record gets an entry of origin `swap`, `accepted`, with the
+>      transaction and `sent_on_one_host`.
+>    - When the send fails and its error kept a transaction, the entry is
+>      `unknown`, with that transaction and `sent_on_one_host`. Without a
+>      kept transaction nothing is written.
+>    - The node logs one warning per such step.
+>    - A refund send of the run whose reads all agreed writes no entry, as
+>      before.
+>    - No event type, discriminant, message or field sent to the
+>      counterparty is added.
+> 6. *A failed refund send keeps its transaction.* The entry of an attempt
+>    of `recover_funds_of_swap` whose refund send failed holds the
+>    transaction that the error kept, also when every read agreed. The
+>    known limit of the as-built note of 2026-12-07 at the end of chapter
+>    51 §51.6H, that such an entry is `unknown` without a transaction, no
+>    longer holds.
+> 7. *The follow-up.* The task of item 10 of that note looks at these
+>    entries too.
+>    - It finds them at start-up from the finished swaps of version two
+>      that failed.
+>    - Its window counts from the lock time of the refunded payment: the
+>      taker payment at one lock duration after the start, the maker
+>      payment at two, the funding at three.
+>    - An entry gets `confirmed_at` only from an agreed read of the
+>      refund's own confirmation, at one confirmation on every coin.
+>    - While that read does not confirm it, the task broadcasts the
+>      recorded bytes again on a UTXO-based coin and reads the kept
+>      transaction on an EVM coin.
+>    - A refund that was mined and failed gets the warning of item 10.
+>    - The task also reads the claims of item 8 that are not confirmed,
+>      whatever their broadcast. A claim gets `confirmed_at` only from an
+>      agreed read of its own confirmation. A claim that was mined and
+>      failed gets one warning and is left alone until the node stops.
+>      Any other answer, also one host's answer alone, writes nothing.
+>      Nothing is broadcast again, built or signed for a claim.
+>    - The window of a claim counts from the lock time of the maker
+>      payment. Each check waits for its own coin: a refund for the own
+>      coin, a claim for the counterparty's coin.
+>    - A recovery that sends such a claim hands its swap to the task.
+> 8. *`recovered_later`.* The member of chapter 51 §51.6M (the status note
+>    of 2026-12-18 at its end, item 7) is given for a swap of version two
+>    as well, in `my_swap_status`, `my_recent_swaps` and
+>    `my_swap_recovery_status`.
+>    - A swap of version two counts as failed when it is finished and its
+>      last event is not `Completed`.
+>    - A claim of the counterparty's payment counts only once it has
+>      `confirmed_at` (item 7): only then did the chain show that it took
+>      that payment. On a UTXO-based coin the claim spends the payment's
+>      output. On an EVM coin a claim mined with success released the
+>      payment to the taker (chapter 17 §17.2.1).
+>    - A claim is sent only after the counterparty spent the node's own
+>      payment. A record that holds a claim with a transaction therefore
+>      shows only a confirmed claim, and never a refund.
+>    - Without such a claim the entries are taken as for a legacy swap:
+>      the newest one with `confirmed_at`, otherwise the newest accepted
+>      or found one. An entry with `sent_on_one_host` is taken only once
+>      it has `confirmed_at`.
+>    - `active_swaps` does not hold the member.
+> 9. *Unchanged.* The answer of `recover_funds_of_swap`; the preview and
+>    `use_recorded_tx`, which stay refused for a swap of version two; every
+>    decision taken on agreeing hosts.
+> 10. *Known limits.*
+>     - After such a step the swap ends right after its refund event and
+>       can be recovered again. A new call of `recover_funds_of_swap` reads
+>       the payment again and, while the refund is not mined, can sign a
+>       second refund. The chain takes one of the two. On an EVM chain the
+>       other can be mined, fail and cost its fee.
+>     - The task runs in the native build only. A browser build has no
+>       stored swap of version two that the task can read, so it never
+>       shows a claim of version two in `recovered_later`.
+>     - On a UTXO-based coin a claim that the counterparty's refund
+>       spent first never confirms and is never "mined and failed". It
+>       gets no warning and is read in every round until its window ends.
+>     - On a UTXO-based coin the task cannot tell a refund that waits in
+>       the mempool from one that no host knows. It broadcasts the
+>       recorded bytes again in every round until the refund is confirmed.
+>     - A maker whose look stays undetermined sends no refund this way.
+>     - The task makes no claim.
+
+> *Status note (2026-12-23, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-22 and 2026-12-23). One host's "not yet" of the
+> refund gate.* The status note of 2026-12-23 after T83 in chapter 51
+> holds for the three refund steps of item 1 above: in the one more
+> attempt, a single "not yet" of the refund gate is a wait with doubling
+> pauses of up to one hour, which ends 30 days after the lock time of the
+> refunded payment. `recover_funds_of_swap` does not wait. No sentence
+> above is changed.
+
 **R35.** *No refund state is reachable from a state whose funds are not
 yet committed.* `TakerFundingRefundRequired` MUST be reachable only from
 `TakerFundingSent`, `MakerPaymentAndFundingSpendPreimgReceived` and
@@ -2031,6 +2163,54 @@ plus optional reason that chapter 33 binds.
 > rational-text reader shared by the resume path and the status path
 > (item 7.1, 7.8).
 
+> *Status note (2026-12-22, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-22). What this project builds of §52.10A item 7.*
+>
+> 1. *Built.* Items 7.1 to 7.6 and 7.8, and item 7.7 with the change of
+>    item 3 below, in the native build. The browser storage stays a stub
+>    (D7).
+> 2. *Every version is read.* Besides the reference forms, the reader
+>    takes this project's older forms: a decimal in an amount column;
+>    algorithm code `0`; an empty `p2p_privkey`, read as "no own key";
+>    the event as a one-member object keyed by its name; a transaction as
+>    bare hex; a trade fee as a bare number, read with the coin that pays
+>    the fee (the platform of the leg's coin) and `paid_from_trading_vol`
+>    `false`; the older member names and the two older event names.
+> 3. *The newest version is written.* The writer uses the forms of items
+>    2 to 4 and adds this project's own parts: the reason `InternalError`,
+>    which no reference vocabulary has, and two members of the
+>    `Initialized` events (the headroom and the reservable part of a
+>    fee). The last sentence of item 7.7 does not hold here: a record this
+>    project writes need not stay readable by a reference node, since the
+>    move is one way. At the next append the whole event array is written
+>    in the newest form; the row's other columns stay as they were.
+> 4. *Secret-hash check.* Before a resume the stored secret is hashed with
+>    the stored code read as item 2 gives it. When the result is not the
+>    stored `secret_hash`, the code is read in this project's older
+>    meaning: `0` RIPEMD-160 of SHA-256, `1` SHA-256. When neither matches,
+>    or the code has neither meaning, the resume is refused with the parse
+>    failure of R9 (fifth case). A reference row always matches the first
+>    meaning, so the check never refuses one. The older meaning is
+>    deprecated and is to be removed in a coming version. In T28, "neither
+>    `1` nor `2`" reads accordingly: also not `0` with a matching hash.
+> 5. *Reservation of a resumed reference swap.* The headroom is 0; the
+>    reservable part of a fee is 0 when `paid_from_trading_vol` is true,
+>    and the fee's amount otherwise.
+> 6. *A secret in a reason.* The value of `TakerFundingReclaimedSecret` is
+>    shown in the status answers as stored; it is public on chain after
+>    that refund. No log line prints it.
+> 7. *Status answers.* The `decimal` member of an amount is cut at the
+>    coin's decimals, as for every other amount of these answers;
+>    `rational` and `fraction` are exact. The event stream of a swap
+>    carries the events in the written form of item 3.
+> 8. *Known limits.* An older record of this project whose taker event
+>    `MakerPaymentSpent` lacks `maker_payment` and `taker_payment_spend`
+>    is rewritten without them. This project's writer of a new row, which
+>    runs only when a swap starts here, stores `dex_fee` and
+>    `dex_fee_burn` as `0`, unlike item 2.2.
+>
+> Test row T31.
+
 > *Pointer (2026-12-23, KDF Spec Reader; passed the KDF Dirty Gate on
 > 2026-12-23, measure 0.03; attestation in chapter 15 §15.18).*
 > How the stored and negotiated secret hashes of item 2 (code `1`,
@@ -2283,6 +2463,50 @@ event and takes no reservation.
 The version-two swap-status answer for the T25 rows returns each amount,
 including the `1/777` fee, with its `decimal`, `rational` and
 `fraction` members.
+
+**T30.** *A refund sent on one host's answer (the status note of
+2026-12-22 after R34).* Over scripted nodes:
+
+1. a single answer "not spent" of the funding search and of the taker's
+   search is taken only inside the attempt's relaxing scope; a single
+   answer "spent" is never taken;
+2. on an EVM coin a single host that shows the payment unknown, spent or
+   refunded gives no refund, and one that shows it sent or approved does;
+3. the branch of the funding refund is decided before its first read,
+   and the refund that reveals the taker's secret is never sent on one
+   answer;
+4. the maker's look at the taker payment stays strict;
+5. a step makes its one more attempt only after reads undetermined for
+   too few answers, and each of the three refund steps is wired for it;
+6. a refund accepted after one answer writes its entry and names the
+   transaction in the abort text; a failed send after one answer writes
+   an `unknown` entry only with a kept transaction;
+7. the entry of a failed refund send of `recover_funds_of_swap` holds
+   the kept transaction;
+8. the task confirms an entry only on an agreed confirmation, skips a
+   swap past its window and waits for a coin that is not enabled;
+9. `recovered_later` is given for a finished swap of version two that
+   failed, never for one that completed, and takes an entry with
+   `sent_on_one_host` only once it is confirmed;
+10. `recovered_later` takes a claim only once it is confirmed, and a
+    claim with a transaction hides every refund of the record;
+11. the task confirms a claim only on an agreed confirmation, never on
+    one host's answer, leaves a claim that was mined and failed alone,
+    broadcasts no claim, keeps a window and a coin wait per check, and
+    gets the swap of a recovery that sent a claim.
+
+**T31.** *Older forms, the secret-hash check and the reservation (the
+status note of 2026-12-22 after §52.10A).* A row of this project's older
+form (decimal amounts, code `0`, older event form) reads, and at the next
+append its events are written in the newest form with the transaction
+hashes filled in from its coins, while its columns stay. Code `1` with a
+RIPEMD-160 hash reads as RIPEMD-160 of SHA-256, code `1` with a SHA-256
+hash as SHA-256, code `0` as RIPEMD-160 of SHA-256, code `2` as SHA-256,
+and a hash that matches neither refuses. An older bare-number trade fee
+reads with the platform coin of its leg. A resumed reference swap
+reserves by `paid_from_trading_vol`. The value of
+`TakerFundingReclaimedSecret` reads, shows in the status answer, and is
+printed by no log line.
 
 **T32.** *Volume and send fee in one bucket (the status note of
 2026-12-22 after R58).* For each role, with a sender-fee descriptor whose
@@ -2687,6 +2911,13 @@ divergence rather than resolving it.
   Reloaded-original; it rests on R58, R63 and this repository's code. No
   forbidden-class input, so chapter 01 R38 is not engaged and no gate pass
   is required. No cleared sentence was edited.
+- *Clean-side addition of 2026-12-22, a third one:* the status note of
+  that date after §52.10A (what this project builds of item 7, with the
+  maintainer's decisions of 2026-12-22 on the reason `InternalError`, the
+  one-way move, the reading of every version and the secret-hash check)
+  and the test row T31. Reloaded-original; it rests on §52.10A and on
+  this repository's code. No forbidden-class input. No sentence of
+  §52.10A is changed.
 - *KDF Spec Reader addition of 2026-12-23 (passed the KDF Dirty Gate on
   2026-12-23, measure 0.03, no leak findings, in one pass with the chapter 15
   status notes after R6 and R30; scope attestation in chapter 15 §15.18):* the status
@@ -2696,3 +2927,13 @@ divergence rather than resolving it.
   builders only, at the rows `v2.6.0-beta` and `v3.0.0-beta`. No source
   text, private helper structure, log or error string, or internal
   decomposition was copied. No sentence of the chapter is changed.
+- *Clean-side addition of 2026-12-22:* the status note of that date
+  after R34 (a refund of the node's own payment sent on one host's
+  answer, and `recovered_later` for a swap of version two) and the test
+  row T30. Reloaded-original; it records the maintainer's decisions of
+  2026-12-19 and 2026-12-22 and rests on this repository's code. No
+  forbidden-class input.
+- *Clean-side addition of 2026-12-23:* the status note of that date
+  before R35 (one host's "not yet" of the refund gate), which points at
+  chapter 51. Reloaded-original; it records the maintainer's decisions of
+  2026-12-22 and 2026-12-23. No forbidden-class input.

@@ -119,6 +119,7 @@ mod recorded_refund_wait_tests;
 #[path = "lp_swap/max_maker_vol_rpc.rs"] mod max_maker_vol_rpc;
 #[path = "lp_swap/my_swaps_storage.rs"] mod my_swaps_storage;
 #[path = "lp_swap/one_host_followup.rs"] mod one_host_followup;
+#[path = "lp_swap/one_host_v2.rs"] mod one_host_v2;
 #[path = "lp_swap/payment_retry.rs"] mod payment_retry;
 #[path = "lp_swap/pubkey_banning.rs"] mod pubkey_banning;
 #[path = "lp_swap/recovery_bound.rs"] mod recovery_bound;
@@ -144,6 +145,10 @@ mod swap_v2_pb;
 #[path = "lp_swap/nft_maker_swap_v2.rs"]
 pub mod nft_maker_swap_v2;
 #[path = "lp_swap/swap_v2_common.rs"] pub mod swap_v2_common;
+#[path = "lp_swap/swap_v2_record.rs"] pub mod swap_v2_record;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "lp_swap/swap_v2_record_tests.rs"]
+mod swap_v2_record_tests;
 #[path = "lp_swap/swap_v2_rpcs.rs"] pub(crate) mod swap_v2_rpcs;
 #[path = "lp_swap/swap_versioning.rs"] pub mod swap_versioning;
 #[path = "lp_swap/swap_watcher.rs"] pub mod swap_watcher;
@@ -155,6 +160,10 @@ pub(crate) mod unfinished_swaps_view;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "lp_swap/v2_send_fee_reservation_tests.rs"]
 mod v2_send_fee_reservation_tests;
+// The browser build keeps no stored watcher jobs (plan D8 (a)), so the listing is native-only.
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "lp_swap/watcher_jobs_rpc.rs"]
+pub(crate) mod watcher_jobs_rpc;
 
 #[cfg(target_arch = "wasm32")]
 #[path = "lp_swap/swap_wasm_db.rs"]
@@ -421,6 +430,10 @@ struct SwapsContext {
     /// The node's watcher jobs: their entries, which keep a second job of the same swap from starting while one runs,
     /// and the limits of the fee checks and the jobs (CRD ch.09 §9.10B B6).
     pub(crate) watcher_jobs: Arc<swap_watcher::WatcherJobs>,
+    /// The store of the watcher jobs kept over a restart (CRD ch.09 §9.10B B12), opened when first needed; `None` when
+    /// its file cannot be opened.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) watcher_store: std::sync::OnceLock<Option<Arc<dyn swap_watcher::WatcherStore>>>,
     /// The swaps whose recovery record got a refund sent on one host's answer since the follow-up of such refunds
     /// last looked (`one_host_followup`).
     one_host_refunds: Mutex<HashSet<Uuid>>,
@@ -459,6 +472,8 @@ impl SwapsContext {
                 locked_amounts_v2: Mutex::new(HashMap::new()),
                 chain_place_holders: Mutex::new(HashMap::new()),
                 watcher_jobs: Arc::default(),
+                #[cfg(not(target_arch = "wasm32"))]
+                watcher_store: std::sync::OnceLock::new(),
                 one_host_refunds: Mutex::new(HashSet::new()),
                 #[cfg(target_arch = "wasm32")]
                 swap_db: ConstructibleDb::new(ctx),

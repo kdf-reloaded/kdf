@@ -1591,4 +1591,155 @@ mod swap_v2_reads {
             assert!(is_undetermined(&error), "{error}");
         });
     }
+
+    /// CRD ch.52 T30 (CRD ch.52, the status note of 2026-12-22 after R34, item 3): with one of two servers
+    /// answering, the search for the funding spend takes its "not spent" in a relaxing scope only.
+    #[test]
+    fn t52_30_a_single_not_spent_of_the_funding_is_taken_only_in_a_relaxing_scope() {
+        block_on(async {
+            let servers = start_servers(2).await;
+            let swap = Swap::new();
+            show_history(&servers[0], &swap, None);
+            show_history(&servers[1], &swap, None);
+            let coin = utxo_coin(&[&servers[0], &servers[1]], None);
+            servers[1].set_behavior(StubBehavior::Down).await;
+
+            let error = search_funding(&coin, &swap).await.expect_err("one answer");
+            assert!(marker_of_rpc(&error).contains("fewer than two"), "{error}");
+            let (found, singles) = relaxed(search_funding(&coin, &swap)).await;
+            assert!(matches!(found, Ok(None)));
+            assert_eq!(singles, 1);
+        });
+    }
+
+    /// CRD ch.52 T30: a single server's spend of the funding, of any kind without a proof, is not taken in a relaxing
+    /// scope; neither are two servers that disagree, nor a server that showed a spend and failed to deliver it.
+    #[test]
+    fn t52_30_a_single_spend_of_the_funding_is_not_taken() {
+        block_on(async {
+            let servers = start_servers(2).await;
+            let swap = Swap::new();
+            show_history(&servers[1], &swap, None);
+            let coin = utxo_coin(&[&servers[0], &servers[1]], None);
+
+            for spend in [cooperative_spend(&swap), swap.spend(None)] {
+                show_history(&servers[0], &swap, Some(&spend));
+                let (found, singles) = relaxed(search_funding(&coin, &swap)).await;
+                let error = found.err().expect("two servers that disagree");
+                assert!(marker_of_rpc(&error).contains("disagree"), "{error}");
+                assert_eq!(singles, 0);
+            }
+
+            servers[0].set_error("blockchain.transaction.get", "the transaction is not served");
+            let (found, singles) = relaxed(search_funding(&coin, &swap)).await;
+            let error = found.err().expect("a server that showed a spend");
+            assert!(marker_of_rpc(&error).contains("disagree"), "{error}");
+            assert_eq!(singles, 0);
+
+            servers[0].clear_error("blockchain.transaction.get");
+            servers[1].set_behavior(StubBehavior::Down).await;
+            for spend in [cooperative_spend(&swap), swap.spend(None)] {
+                show_history(&servers[0], &swap, Some(&spend));
+                let (found, singles) = relaxed(search_funding(&coin, &swap)).await;
+                let error = found.err().expect("one server's spend");
+                assert!(is_undetermined(marker_of_rpc(&error)), "{error}");
+                assert_eq!(singles, 0);
+            }
+        });
+    }
+
+    /// CRD ch.52 T30: the look at the taker payment takes one server's "not spent" in a relaxing scope, and its call
+    /// then waits for its limit as after an agreed "not spent"; one server's spend is not taken.
+    #[test]
+    fn t52_30_a_single_not_spent_of_the_taker_payment_is_taken_in_a_relaxing_scope() {
+        block_on(async {
+            let servers = start_servers(2).await;
+            let swap = Swap::new();
+            show_history(&servers[0], &swap, None);
+            let coin = utxo_coin(&[&servers[0], &servers[1]], None);
+            servers[1].set_behavior(StubBehavior::Down).await;
+
+            let error = find_payment_spend(&coin, &swap, 60).await.expect_err("one answer");
+            assert!(marker_of_transport(&error).contains("fewer than two"), "{error}");
+            let (found, singles) = relaxed(find_payment_spend(&coin, &swap, 1)).await;
+            let error = found.expect_err("no spend in time");
+            assert!(matches!(error, FindPaymentSpendError::Timeout { .. }), "{error}");
+            assert!(singles >= 1, "the single answer was not taken");
+
+            show_history(&servers[0], &swap, Some(&swap.spend(None)));
+            let (found, singles) = relaxed(find_payment_spend(&coin, &swap, 60)).await;
+            let error = found.expect_err("one server's spend");
+            assert!(is_undetermined(marker_of_transport(&error)), "{error}");
+            assert_eq!(singles, 0);
+        });
+    }
+
+    /// CRD ch.52 T30 (the status note of 2026-12-22 after R34 keeps item 2 of the ch.51 §51.6G status note of
+    /// 2026-12-19): a read of the refund gate with one of two servers failing, by a refused connection or by no answer
+    /// before its time-out, ends undetermined for too few answers only, so the one more attempt at the bound may start.
+    /// In a relaxing scope the other server's "past the lock" is taken; its "not past" is not, and the scope notes it
+    /// as a single answer that does not lead toward the send. The summary of the answering server names its median
+    /// time past and its tip.
+    #[test]
+    fn t52_30_a_gate_read_with_one_failing_server_waits_for_too_few_answers_only() {
+        use crate::one_host_refund::{within, OneHostScope};
+        let not_past = format!("false (median time past {}, tip 30)", TIME_LOCK - 5_000);
+        for fault in [StubBehavior::Down, StubBehavior::BlackHoleRequests] {
+            block_on(async {
+                let servers = start_servers(2).await;
+                show_chain(&servers[0], 30, TIME_LOCK - 5_000);
+                show_chain(&servers[1], 30, TIME_LOCK - 5_000);
+                let coin = utxo_coin(&[&servers[0], &servers[1]], None);
+                servers[1].set_behavior(fault).await;
+
+                let watching = OneHostScope::watching();
+                let error = within(watching.clone(), can_refund(&coin))
+                    .await
+                    .expect_err("one server answers");
+                assert!(error.contains("fewer than two"), "{fault:?}: {error}");
+                assert!(error.contains(&not_past), "{fault:?}: {error}");
+                assert!(watching.only_too_few_answers(), "{fault:?}");
+                assert!(!watching.one_answer_not_toward_send(), "{fault:?}");
+
+                let relaxing = OneHostScope::relaxing();
+                let error = within(relaxing.clone(), can_refund(&coin))
+                    .await
+                    .expect_err("one server's \"not past\"");
+                assert!(error.contains("fewer than two"), "{fault:?}: {error}");
+                assert_eq!(relaxing.single_answers(), 0, "{fault:?}");
+                assert!(relaxing.only_too_few_answers(), "{fault:?}");
+                assert!(relaxing.one_answer_not_toward_send(), "{fault:?}");
+
+                show_chain(&servers[0], 30, TIME_LOCK + 5_000);
+                relaxing.clear_reasons();
+                let gate = within(relaxing.clone(), can_refund(&coin)).await;
+                assert_eq!(gate, Ok(true), "{fault:?}");
+                assert_eq!(relaxing.single_answers(), 1, "{fault:?}");
+                assert!(!relaxing.one_answer_not_toward_send(), "{fault:?}");
+            });
+        }
+    }
+
+    /// CRD ch.52 T30: two servers whose answers differ are a disagreement in a relaxing scope too; the scope notes no
+    /// single answer, and the summary names each server's median time past and tip.
+    #[test]
+    fn t52_30_two_gate_answers_that_differ_note_no_single_answer() {
+        use crate::one_host_refund::{within, OneHostScope};
+        block_on(async {
+            let servers = start_servers(2).await;
+            show_chain(&servers[0], 30, TIME_LOCK + 5_000);
+            show_chain(&servers[1], 31, TIME_LOCK - 5_000);
+            let coin = utxo_coin(&[&servers[0], &servers[1]], None);
+            let relaxing = OneHostScope::relaxing();
+            let error = within(relaxing.clone(), can_refund(&coin))
+                .await
+                .expect_err("the servers differ");
+            assert!(error.contains("disagree"), "{error}");
+            let past = format!("true (median time past {}, tip 30)", TIME_LOCK + 5_000);
+            let not_past = format!("false (median time past {}, tip 31)", TIME_LOCK - 5_000);
+            assert!(error.contains(&past) && error.contains(&not_past), "{error}");
+            assert!(!relaxing.one_answer_not_toward_send());
+            assert_eq!(relaxing.single_answers(), 0);
+        });
+    }
 }
