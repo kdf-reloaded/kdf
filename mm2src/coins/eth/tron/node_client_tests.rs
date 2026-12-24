@@ -266,7 +266,7 @@ fn headers_of_a_node_entry_reach_that_node_only() {
         {"url": first.url(), "headers": {"X-Provider-Key": "FIRST-VALUE"}},
         {"url": second.url(), "headers": {"X-Other-Key": "SECOND-VALUE"}},
     ]);
-    let client = TronApiClient::new_with_cutoff_s("TRX", parse_nodes(&urls, None).expect("nodes"), 5.);
+    let client = TronApiClient::new_with_cutoff_s("TRX", parse_nodes(&urls, None, None).expect("nodes"), 5.);
     chain_parameters(&client).expect("the second node answers");
     assert_eq!(seen(&first, "x-provider-key"), vec![Some("FIRST-VALUE".to_owned())]);
     assert_eq!(seen(&first, "x-other-key"), vec![None]);
@@ -283,8 +283,11 @@ fn the_api_key_is_not_sent_to_a_host_that_is_not_trongrid() {
     let key = TronApiKey::from_conf(&json!({"tron_api_key": "KEY-SECRET"}))
         .expect("valid")
         .expect("set");
-    let client =
-        TronApiClient::new_with_cutoff_s("TRX", parse_nodes(&json!([node.url()]), Some(&key)).expect("nodes"), 5.);
+    let client = TronApiClient::new_with_cutoff_s(
+        "TRX",
+        parse_nodes(&json!([node.url()]), None, Some(&key)).expect("nodes"),
+        5.,
+    );
     chain_parameters(&client).expect("answers");
     assert_eq!(seen(&node, "tron-pro-api-key"), vec![None]);
 }
@@ -300,7 +303,7 @@ fn a_query_string_key_of_a_node_url_stays_at_the_end_of_the_request_url() {
             Reply::status(404, "{}")
         }
     });
-    let nodes = parse_nodes(&json!([format!("{}/x?key=1", node.url())]), None).expect("nodes");
+    let nodes = parse_nodes(&json!([format!("{}/x?key=1", node.url())]), None, None).expect("nodes");
     let client = TronApiClient::new_with_cutoff_s("TRX", nodes, 5.);
     chain_parameters(&client).expect("the node answers the request with the query kept");
     assert_eq!(node.requests()[0].0, "/x/wallet/getchainparameters?key=1");
@@ -350,7 +353,7 @@ fn activation_accepts_both_entry_forms_and_refuses_bad_headers_without_echoing_t
 #[test]
 fn the_client_debug_form_renders_no_node_and_no_header() {
     let urls = json!([{"url": "https://user:URLSECRET@node.example/KEYPATH", "headers": {"X-A": "HEADERSECRET"}}]);
-    let client = TronApiClient::new("TRX", parse_nodes(&urls, None).expect("nodes"));
+    let client = TronApiClient::new("TRX", parse_nodes(&urls, None, None).expect("nodes"));
     let text = format!("{client:?}");
     for secret in ["URLSECRET", "KEYPATH", "HEADERSECRET", "node.example"] {
         assert!(!text.contains(secret), "{text}");
@@ -690,7 +693,8 @@ fn a_listing_without_a_keyed_node_makes_no_request() {
 fn a_listing_request_has_the_documented_path_and_parameters() {
     let node = fixed(200, LISTING);
     let urls = json!([{ "url": format!("{}/x?key=1", node.url()), "headers": { "TRON-PRO-API-KEY": "KEY-VALUE" } }]);
-    let client = TronApiClient::new_with_history_nodes("TRX", parse_nodes(&urls, None).expect("nodes"), &[true], 5.);
+    let client =
+        TronApiClient::new_with_history_nodes("TRX", parse_nodes(&urls, None, None).expect("nodes"), &[true], 5.);
     let owner = address();
     let base58 = owner.to_base58();
 
@@ -733,7 +737,7 @@ fn a_failed_listing_names_no_key() {
         { "url": "http://user:secret@127.0.0.1:1/OTHERKEY", "headers": { "TRON-PRO-API-KEY": "SECONDKEY" } },
     ]);
     let client =
-        TronApiClient::new_with_history_nodes("TRX", parse_nodes(&urls, None).expect("nodes"), &[true, true], 5.);
+        TronApiClient::new_with_history_nodes("TRX", parse_nodes(&urls, None, None).expect("nodes"), &[true, true], 5.);
     let error = listing(&client).expect_err("every node fails");
     let texts = [error.to_string(), format!("{error:?}"), format!("{client:?}")];
     for text in &texts {

@@ -1659,12 +1659,13 @@ fn refused_payment_is_sent_again_after_a_block((base, rel): (&str, &str), port: 
         mine_qtum_block_for(coin);
         thread::sleep(Duration::from_secs(2));
     }
+    // Both coins opt in to watchers, so the taker records `WatcherMessageSent` after its payment.
     block_on(check_my_swap_status(
         &mm_alice,
         &uuid,
         &TAKER_SUCCESS_EVENTS,
         &TAKER_ERROR_EVENTS,
-        &TAKER_COMPLETED_SWAP_EVENTS,
+        &TAKER_COMPLETED_SWAP_EVENTS_WITH_WATCHERS,
         2.into(),
         2.into(),
     ));

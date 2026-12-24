@@ -309,7 +309,8 @@ curl -s $RPC --data "{\"userpass\":\"$PASS\",\"mmrpc\":\"2.0\",\"method\":\"enab
 ```
 
 - **Nodes.** List nodes of two different providers, or your own full node and one public node. Two endpoints of
-  one provider under different host names count as two hosts, but they are one operator. Set `tron_api_key` for
+  one provider under different host names count as two hosts, but they are one operator. An API key does not change
+  that. Set `tron_api_key` for
   TronGrid (see [TRON node list and API key](NETWORK_CONFIG.md#tron-node-list-and-api-key)); keyless public
   endpoints refuse requests when they are busy.
 - **The contract.** On the Nile testnet the contract is `TTTzsLDg81qoUkiEbeHsKbXZ4rWi1uFpo3`. At activation the node
@@ -412,6 +413,11 @@ enabled; the log names each such swap. When the maker payment is still unspent, 
 
 When the maker took its own payment back and your taker payment is still unspent, the swap refunds your payment by
 itself; swaps that older versions ended this way are refunded when the node starts and both coins are enabled.
+
+As a taker, the node hands the data of a legacy swap of UTXO coins, BCH or QTUM to swap watchers: other nodes that
+claim or refund for you if your node is offline (`use_watchers`, default `true`). Nobody confirms that a watcher took
+the swap, so keep your node running anyway. To run a watcher yourself, set `is_watcher` to `true`. Read more:
+[Swap watchers](NETWORK_CONFIG.md#swap-watchers).
 
 ## 8. Logs and data
 

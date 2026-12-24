@@ -506,7 +506,9 @@ seconds, counted in the chain's own blocks, plus 12 blocks. Enabling does not wa
 A node can read the swap history when it serves the swap contract's logs and does not answer that the blocks within the
 swap depth are pruned or too old. It serves the logs by `eth_getLogs` or, when it refuses that request, through a filter
 (`eth_newFilter`, then `eth_getFilterLogs`). A node not checked yet counts as able; a node that refuses `eth_getLogs`
-counts only once the filter has worked. For a new swap only the hosts with such a node count:
+counts only once the filter has worked. A node whose log reads in the hourly check get HTTP 429 or another failure
+status, while it answers its other requests, does not count until a log read of it succeeds. For a new swap only the
+hosts with such a node count:
 
 - A coin listed with two or more hosts needs two such hosts, whatever `swap_evidence_allow_single_host` says. Until a
   second one is back, its orders pause and a new swap is refused with "fewer than two hosts can read the swap history".
@@ -521,7 +523,8 @@ The request `node_status` (mmrpc 2.0, param `coin`) shows this for an EVM coin, 
 - whether it serves `eth_getLogs`, and its log window;
 - how its logs are read now (`logs_via`: `get_logs`, `filter`, `none` or `unknown`), and the state of the filter route
   (`filter_logs`). A filter route that did not work is tried again after an hour;
-- how deep it was seen to read (`lookback`);
+- how deep it was seen to read (`lookback`), and whether its log reads in the hourly check failed at the HTTP level
+  (`log_probe_failed`: `null`, or the reason `slow_down` or `http_status` and the time);
 - whether the swap contract and fee calls work;
 - the time of its last check, and whether it is able.
 
@@ -535,6 +538,55 @@ Another coin family answers `FamilyNotSupported`.
 Read more: CRD chapter 35 (status note of 2026-12-19 after T35.56), chapter 51 (status note of 2026-12-19 on hosts
 that can read the swap history) and chapter 64 (status note of 2026-12-19 after D64.3); for the filter route, chapter 17
 (status note of 2026-12-21 after R17.8.2).
+
+### EVM node API keys
+
+Some node providers want an API key. There are three ways to send one:
+
+- **In the URL.** Put the key in the URL's path or query, if the provider takes it there, for example
+  `https://rpc.example.org/v1/YOUR_KEY` or `https://rpc.example.org/?key=YOUR_KEY`. This works as before.
+- **In a node's own `headers`.** An entry of the `nodes` list may carry an object of request headers that go to that
+  node only, for example
+  `{"url": "https://rpc.example.org/ethereum", "headers": {"X-API-Key": "YOUR_KEY"}}`. The legacy `enable` method
+  takes plain URL strings, so there use the URL or `node_headers`. The headers of an `http` node travel unencrypted, so
+  use `https` for a node with a key.
+- **For every node of one host, with `node_headers`.** The optional top-level `MM2.json` key `node_headers` maps a host
+  name to request headers:
+
+  ```json
+  "node_headers": {
+    "rpc.example.org": {"X-API-Key": "YOUR_KEY"}
+  }
+  ```
+
+  The headers go to every node whose URL is `https` and whose host is exactly that name, in any letter case and on
+  any port. A longer or shorter name never matches, so `rpc.example.org` does not match `eu.rpc.example.org`. A node
+  whose URL is `http` gets nothing from `node_headers`. When a node's own `headers` has a header of the same name, the
+  node's own one wins. The other names of the host are still added.
+
+The host is a bare name or IP address, with no `https://`, port or path. A header name must be a valid HTTP header
+name and a value a valid HTTP header value given as a string. The names `Host`, `Content-Length`, `Transfer-Encoding`
+and `Connection` describe the request itself and are refused. Otherwise the coin does not activate, and the error
+names the node's position and host, or `node_headers`, without repeating the header.
+
+`node_headers` applies to EVM coins and to TRON coins. For a TRON node, the order is the node's own header, then
+`node_headers`, then `tron_api_key` (see [TRON node list and API key](#tron-node-list-and-api-key)).
+
+Header values are secrets. No log line, error text, RPC answer or debug output shows them, they go to no other node,
+and no peer sees them. A request that carries a header does not follow a redirect, so the header never reaches
+another URL. A node is shown by its host only.
+
+In the browser (WASM) build, the browser first asks the provider, in a CORS preflight, which request headers the page
+may send. The node works only when its provider allows that header from the page's origin. Otherwise the node fails
+like a node that does not answer.
+
+A key does not change how nodes count for the agreement between hosts (see "Swap evidence from one host"). Two host
+names of one provider are still one operator, so list nodes of two different providers.
+
+> **Compatibility:** Komodo DeFi Framework and GLEEC KDF ignore the `headers` member of an EVM `nodes` entry and
+> `node_headers`; a client written for them never sends either. See [GLEEC compatibility](GLEEC_COMPATIBILITY.md).
+
+Read more: CRD chapter 35, R35.1.18.
 
 ### Unconfirmed chain limit
 
@@ -661,7 +713,7 @@ The two forms can be mixed in one `urls` list. On the mmrpc route an empty or ab
 refused with `AtLeastOneNodeRequired`, and a URL that does not parse or has a scheme other than
 `http` or `https` with `InvalidPayload`, before any node is contacted. `tron_api_key` and the
 `headers` rules below apply to the entries of both lists. A header name must be a valid HTTP header name and a value a
-valid HTTP header value; an invalid entry refuses the activation with an error that does not repeat
+valid HTTP header value, and `Host`, `Content-Length`, `Transfer-Encoding` and `Connection` are refused; an invalid entry refuses the activation with an error that does not repeat
 the header. A key in the object other than `url` and `headers` is refused too, so a misspelled
 `headers` is not silently dropped.
 
@@ -670,7 +722,9 @@ to TronGrid only: the hosts `api.trongrid.io`, `nile.trongrid.io` and `api.shast
 matched exactly (letter case ignored), and only over HTTPS. A TronGrid host given as `http://` gets
 no key; the headers of its own entry are still sent, as configured. The key is never sent to another
 host of the same list, so a list can mix TronGrid with other providers. A header of the same name on a node's own entry wins over
-`tron_api_key` for that node.
+`tron_api_key` for that node. The top-level `node_headers` setting of [EVM node API keys](#evm-node-api-keys) applies
+to TRON nodes too. It comes after a node's own header and before `tron_api_key`, and a TronGrid node that gets
+`TRON-PRO-API-KEY` from it counts as keyed for the history below.
 
 The key also decides whether a TRON coin has a transaction history. With `tx_history: true` in the
 activation request, the history runs only when the node list has a TronGrid host over HTTPS that
@@ -709,6 +763,66 @@ your own full node.
 > See [GLEEC compatibility](GLEEC_COMPATIBILITY.md).
 
 Read more: CRD chapter 21, §21.4 (status note of 2026-11-17) and §21.9 (R-N3 to R-N9), R21.10B.2.
+
+### Swap watchers
+
+A watcher is a node that finishes a legacy swap for a taker that went offline. The taker hands it two transactions
+it signed in advance: a claim of the maker payment and a refund of its own payment. When the maker claims, the
+watcher puts the swap's secret into the claim and sends it, so the taker gets its coins. When nobody claims, the
+watcher sends the refund after the lock time. A watcher never holds the taker's keys and is paid nothing.
+
+Watching works for UTXO coins, BCH and QTUM when the coin holds its own private key: a single key or a software HD
+wallet. A coin signed by a hardware wallet does not take part, and other coin families do not take part yet. Both
+coins of a swap must take part.
+
+All three settings are optional top-level members of `MM2.json`:
+
+| Setting | Default | What it does |
+|---|---|---|
+| `is_watcher` | `false` | `true` makes the node a watcher. It listens for the swap data of the coins it has activated and runs a job for each swap it receives. It needs both coins of a swap activated. |
+| `use_watchers` | `true` | As a taker, the node hands the data of each swap whose two coins take part to watchers. `false` sends nothing, builds no transactions for watchers and records no `WatcherMessageSent`. |
+| `watcher_conf` | see below | The watcher's timing, read when a job starts. |
+
+`watcher_conf` has four members:
+
+| Member | Default | Meaning |
+|---|---|---|
+| `wait_taker_payment` | `60` | Seconds the job waits before it first looks for the taker payment (at least 0). |
+| `wait_maker_payment_spend_factor` | `1.0` | How long the job waits for the taker's own claim, as a factor of the swap's lock duration. |
+| `refund_start_factor` | `1.5` | When the refund starts, as a factor of the lock duration. |
+| `search_interval` | `300` | Seconds between two looks for a claim or refund (at least 1). |
+
+A missing member takes its default, and unknown members are ignored. A member of the wrong type, for example a
+string instead of a number, makes the node use the defaults for the whole object.
+
+**What a taker does.** It hands its swap data once before it sends its payment, once right after, and then every
+60 seconds while it waits for the maker's claim. A swap that resumes after a restart hands it again at once. A
+taker cannot know whether any watcher took its swap, so keep your node running anyway where you can. When a
+watcher claimed or refunded for it, the swap shows that in `my_swap_status`, also while it is still running.
+
+**What a watcher needs.**
+
+- For a coin read through its own daemon, the daemon must keep a transaction index (`txindex=1`). Without it the
+  node takes no jobs for that coin and logs this once an hour. While the daemon is still building its index, the
+  coin counts as having none. No restart is needed: the node takes jobs within about 5 minutes after the index
+  is complete. A coin read through Electrum needs nothing.
+- The node takes at most 64 jobs from one taker key and 512 in total, counted after the swap's trading fee was
+  checked. A job ends when its swap is settled, or 30 days after the taker's lock time.
+- Jobs are not kept over a restart yet. A watcher that restarts picks up a swap again only when its taker hands it
+  again.
+- A watcher does not watch a coin it activated with a hardware wallet, although a watcher signs nothing.
+- A watcher also runs in the browser build.
+
+**Mixed setups.** A KDF Reloaded taker works with GLEEC KDF watchers and the other way round. A GLEEC KDF watcher
+listens only for coins activated with the `enable` method. When the maker of a swap holds different keys on its two
+coins, which is the usual case under an HD wallet, only KDF Reloaded watchers can finish that swap.
+
+> **Compatibility:** the settings mean the same as in GLEEC KDF. KDF Reloaded adds the per-key and total job
+> limits, the transaction-index rule, the repeat every 60 seconds and the extra key for HD makers. See
+> [GLEEC compatibility](GLEEC_COMPATIBILITY.md).
+
+Read more: CRD chapter 09, §9.10A and §9.10B with its status notes; the plan
+[`v1-taker-watchers`](plans/v1-taker-watchers.md).
 
 ## Adding a New Network
 

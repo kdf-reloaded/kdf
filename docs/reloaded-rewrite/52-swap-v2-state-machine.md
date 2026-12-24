@@ -1614,6 +1614,20 @@ compatibility. There is no shape-dependent width rule of the kind
 chapter 51 R65 binds for the legacy negotiation payload, because the
 version-two negotiation has exactly one shape.
 
+> *Status note (2026-12-23, KDF Spec Reader; passed the KDF Dirty Gate
+> on 2026-12-23, measure 0.03; attestation in chapter 15 §15.18).* The
+> sentence of R70 that the version-two scripts consume the
+> 32-byte form does not hold at the rows `v2.6.0-beta` and `v3.0.0-beta`
+> of [chapter 02](02-baseline-state.md) §2.15A. There a version-two swap
+> uses the 20-byte form (algorithm code `1`) when both coins are UTXO
+> coins and the 32-byte form (code `2`) when at least one coin is an EVM
+> coin, and the UTXO scripts take either form: a 20-byte hash goes into
+> the script unchanged, a 32-byte hash is reduced by one RIPEMD-160 to
+> the same 20 bytes. [Chapter 15](15-swap-v2-utxo-path.md) records this
+> in the status notes after its R6 and R30. The width check of R25 check
+> 3 and the maker's check of R71 are what keep any other width out of
+> the scripts; the builders themselves do not check.
+
 **R71.** *The maker owes the taker the symmetric secret-hash check.*
 The maker MUST apply the same 20-or-32-byte length check to the taker's
 secret hash that R25 check 3 requires of the taker, and MUST refuse and
@@ -2064,6 +2078,15 @@ plus optional reason that chapter 33 binds.
 >    `dex_fee_burn` as `0`, unlike item 2.2.
 >
 > Test row T31.
+
+> *Pointer (2026-12-23, KDF Spec Reader; passed the KDF Dirty Gate on
+> 2026-12-23, measure 0.03; attestation in chapter 15 §15.18).*
+> How the stored and negotiated secret hashes of item 2 (code `1`,
+> 20 bytes; code `2`, 32 bytes) enter the version-two UTXO scripts, and
+> how a secret is found again from them, is recorded in
+> [chapter 15](15-swap-v2-utxo-path.md) in the status notes after R6 and
+> R30. A resumed UTXO-to-UTXO record carries code `1`, so the code fix of
+> item 8.2 has to land together with the builder fix those notes propose.
 
 ## 52.11 Invariants
 
@@ -2732,3 +2755,12 @@ divergence rather than resolving it.
   and the test row T31. Reloaded-original; it rests on §52.10A and on
   this repository's code. No forbidden-class input. No sentence of
   §52.10A is changed.
+- *KDF Spec Reader addition of 2026-12-23 (passed the KDF Dirty Gate on
+  2026-12-23, measure 0.03, no leak findings, in one pass with the chapter 15
+  status notes after R6 and R30; scope attestation in chapter 15 §15.18):* the status
+  note after R70 and the pointer after §52.10A. Forbidden-class input
+  taken, under the chapter-01 two-team procedure, for the secret-hash
+  algorithm selection of version-two swaps and the version-two UTXO script
+  builders only, at the rows `v2.6.0-beta` and `v3.0.0-beta`. No source
+  text, private helper structure, log or error string, or internal
+  decomposition was copied. No sentence of the chapter is changed.

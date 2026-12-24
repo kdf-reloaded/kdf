@@ -9,7 +9,8 @@
 //! # Public exports
 //!
 //! - [`claim_fee_raise_cap_from_conf`]: the `claim_fee_raise_cap` setting of a token's coin entry.
-//! - [`raised_by_step`], [`replacement_fee`], [`worst_case_fee`] and [`choose_nonce`]: the decisions, without a node.
+//! - [`raised_by_step`], [`replacement_fee`], [`worst_case_fee`], [`fee_at_cap`] and [`choose_nonce`]: the decisions,
+//!   without a node.
 //! - `EthCoin::replace_pending_claim`: the coin call behind [`crate::SwapOps::replace_pending_legacy_claim`].
 //!
 //! # Invariants
@@ -22,6 +23,10 @@
 //!   transaction). The cap of a platform coin is a tenth of the claimed value. The cap of a token is its own
 //!   `claim_fee_raise_cap`; without the setting it is [`TOKEN_DEFAULT_CAP_MULTIPLE`] times the worst-case fee of the
 //!   claim's first variant, and with the setting at 0 the token's claim is never replaced.
+//! - A replacement whose fee would be above the cap is sent at exactly the cap instead, rounded down per gas
+//!   ([`fee_at_cap`]), but only when that fee is still raised by the step on every field over the fee it replaces
+//!   (the pending variant's, or the refused one's). Otherwise nothing is sent and the answer is
+//!   [`ClaimReplacement::AtCap`]; the next raise computes everything again.
 //! - No text this module answers names a node, a host or a text of a node.
 
 use super::eth_swap_evidence::{KeptSend, KeptTransactionRead};
@@ -141,6 +146,48 @@ pub(crate) fn worst_case_fee(gas: U256, fee: &SwapFee) -> U256 {
     };
     gas.saturating_mul(per_gas)
 }
+
+/// The fee of a replacement whose wanted fee `wanted` costs more than `cap` at `gas` gas: the fee per gas (the gas
+/// price, or the fee cap of a type-2 transaction) at `cap / gas`, rounded down, so that the worst case is at most the
+/// cap; a type-2 tip is the wanted one, but not above that fee cap. `None` when that fee is not raised by the step on
+/// every field over `base`, the fee it replaces, so that the nodes would refuse it, and when `base` and `wanted` are
+/// not of the same form or `gas` is 0.
+pub(crate) fn fee_at_cap(base: &SwapFee, wanted: &SwapFee, gas: U256, cap: U256) -> Option<SwapFee> {
+    if gas.is_zero() {
+        return None;
+    }
+    let per_gas = cap / gas;
+    match (base, wanted) {
+        (SwapFee::Legacy { gas_price }, SwapFee::Legacy { .. }) => {
+            (per_gas >= raised_by_step(*gas_price)).then_some(SwapFee::Legacy { gas_price: per_gas })
+        },
+        (
+            SwapFee::Eip1559 {
+                max_fee_per_gas,
+                max_priority_fee_per_gas,
+                ..
+            },
+            SwapFee::Eip1559 {
+                chain_id,
+                max_priority_fee_per_gas: wanted_tip,
+                ..
+            },
+        ) => {
+            let tip = (*wanted_tip).min(per_gas);
+            let raised =
+                per_gas >= raised_by_step(*max_fee_per_gas) && tip >= raised_by_step(*max_priority_fee_per_gas);
+            raised.then_some(SwapFee::Eip1559 {
+                chain_id: *chain_id,
+                max_fee_per_gas: per_gas,
+                max_priority_fee_per_gas: tip,
+            })
+        },
+        _ => None,
+    }
+}
+
+/// The words that end the fee text of a replacement built at the cap ([`fee_at_cap`]).
+const AT_CAP_TEXT: &str = ", at the cap of the coin";
 
 /// The fee `fee` in words, for the log line of a replacement.
 pub(crate) fn fee_text(fee: &SwapFee) -> String {
@@ -448,13 +495,18 @@ impl EthCoin {
             Ok(current) => current,
             Err(_) => return not_sent("the current fee could not be read"),
         };
-        let fee = match replacement_fee(&base, &current) {
-            Ok(fee) => fee,
+        let wanted = match replacement_fee(&base, &current) {
+            Ok(wanted) => wanted,
             Err(_) => return not_sent("the current fee is not of the form of the pending claim"),
         };
-        if worst_case_fee(pending.gas, &fee) > cap {
-            return ClaimReplacement::AtCap { node_answered: false };
-        }
+        // Above the cap one replacement at exactly the cap goes out, when that is still a step above the base.
+        let (fee, at_cap) = match worst_case_fee(pending.gas, &wanted) > cap {
+            false => (wanted, false),
+            true => match fee_at_cap(&base, &wanted, pending.gas, cap) {
+                Some(fee) => (fee, true),
+                None => return ClaimReplacement::AtCap { node_answered: false },
+            },
+        };
         let tx = SwapTx::new(
             fee.clone(),
             nonce,
@@ -467,7 +519,10 @@ impl EthCoin {
             Ok(signed) => ClaimReplacement::Sent {
                 tx: signed.into(),
                 nonce: Some(nonce.low_u64()),
-                fee: fee_text(&fee),
+                fee: match at_cap {
+                    true => format!("{}{AT_CAP_TEXT}", fee_text(&fee)),
+                    false => fee_text(&fee),
+                },
             },
             Err(AtNonceSendError::NotSigned(_)) => not_sent("the replacement could not be signed"),
             Err(AtNonceSendError::NotTaken { tx, text, .. }) => match refusal_kind(&text) {
@@ -561,6 +616,47 @@ mod tests {
             max_priority_fee_per_gas: wei(2),
         };
         assert_eq!(worst_case_fee(wei(65_000), &typed), wei(1_950_000));
+    }
+
+    /// The fee at the cap: the fee per gas is the cap divided by the gas limit, rounded down; a type-2 tip is the wanted
+    /// one, but not above that fee cap; and there is none when that fee is not a step above the base on every field.
+    #[test]
+    fn the_fee_at_the_cap_is_rounded_down_and_a_step_above_the_base() {
+        let legacy = |gas_price| SwapFee::Legacy {
+            gas_price: wei(gas_price),
+        };
+        // 1 000 / 30 is 33.3: the gas price is 33, whose worst case of 990 is at most the cap.
+        assert_eq!(
+            fee_at_cap(&legacy(10), &legacy(50), wei(30), wei(1_000)),
+            Some(legacy(33))
+        );
+        assert_eq!(
+            fee_at_cap(&legacy(30), &legacy(50), wei(30), wei(1_000)),
+            Some(legacy(33))
+        );
+        assert_eq!(fee_at_cap(&legacy(31), &legacy(50), wei(30), wei(1_000)), None);
+        assert_eq!(fee_at_cap(&legacy(33), &legacy(50), wei(30), wei(1_000)), None);
+        assert_eq!(fee_at_cap(&legacy(10), &legacy(50), U256::zero(), wei(1_000)), None);
+
+        let typed = |max, tip| SwapFee::Eip1559 {
+            chain_id: 1,
+            max_fee_per_gas: wei(max),
+            max_priority_fee_per_gas: wei(tip),
+        };
+        assert_eq!(
+            fee_at_cap(&typed(20, 2), &typed(50, 5), wei(30), wei(1_000)),
+            Some(typed(33, 5))
+        );
+        // A wanted tip above the fee cap at the cap is lowered to it.
+        assert_eq!(
+            fee_at_cap(&typed(20, 2), &typed(60, 40), wei(30), wei(1_000)),
+            Some(typed(33, 33))
+        );
+        // Either field below the step over the base: none.
+        assert_eq!(fee_at_cap(&typed(31, 2), &typed(50, 5), wei(30), wei(1_000)), None);
+        assert_eq!(fee_at_cap(&typed(20, 31), &typed(60, 40), wei(30), wei(1_000)), None);
+        assert_eq!(fee_at_cap(&legacy(10), &typed(50, 5), wei(30), wei(1_000)), None);
+        assert_eq!(fee_at_cap(&typed(10, 1), &legacy(50), wei(30), wei(1_000)), None);
     }
 
     /// The nonce rule of the plan: a mined variant sends nothing, a held one gives its nonce, an unread one with none

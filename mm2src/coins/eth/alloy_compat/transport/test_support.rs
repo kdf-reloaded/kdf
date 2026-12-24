@@ -46,6 +46,8 @@ pub(crate) struct StubSender {
     calls: Arc<Mutex<Vec<(String, String)>>>,
     /// The `bound_s` each request was sent with.
     bounds: Arc<Mutex<Vec<f64>>>,
+    /// The full URI, the method and the frame of each request, in arrival order.
+    frames: Arc<Mutex<Vec<(String, String, RequestFrame)>>>,
 }
 
 impl fmt::Debug for StubSender {
@@ -58,8 +60,13 @@ impl StubSender {
             handler: Arc::new(handler),
             calls: Arc::default(),
             bounds: Arc::default(),
+            frames: Arc::default(),
         }
     }
+
+    /// `(uri, method, frame)` of every request that reached a node, in arrival order: the headers and the redirect
+    /// rule each request went out with (CRD ch.35 R35.1.18).
+    pub(crate) fn frames(&self) -> Vec<(String, String, RequestFrame)> { self.frames.lock().unwrap().clone() }
 
     /// `(host, method)` of every request that reached a node, in arrival order.
     pub(crate) fn calls(&self) -> Vec<(String, String)> { self.calls.lock().unwrap().clone() }
@@ -81,11 +88,18 @@ impl StubSender {
     pub(crate) fn clear(&self) {
         self.calls.lock().unwrap().clear();
         self.bounds.lock().unwrap().clear();
+        self.frames.lock().unwrap().clear();
     }
 }
 
 impl NodeSender for StubSender {
-    fn send<'a>(&'a self, uri: &'a http::Uri, body: &'a [u8], bound_s: f64) -> NodeSendFuture<'a> {
+    fn send<'a>(
+        &'a self,
+        uri: &'a http::Uri,
+        frame: &'a RequestFrame,
+        body: &'a [u8],
+        bound_s: f64,
+    ) -> NodeSendFuture<'a> {
         let request: Json = serde_json::from_slice(body).unwrap();
         let method = match &request {
             Json::Array(_) => "batch".to_owned(),
@@ -102,6 +116,10 @@ impl NodeSender for StubSender {
             .unwrap()
             .push((call.host.clone(), call.method.clone()));
         self.bounds.lock().unwrap().push(bound_s);
+        self.frames
+            .lock()
+            .unwrap()
+            .push((call.uri.clone(), call.method.clone(), frame.clone()));
         Box::pin(play((self.handler)(&call)))
     }
 }
@@ -217,6 +235,15 @@ pub(crate) fn stub_nodes_of_a_set(
     handler: impl Fn(&Call) -> Reply + Send + Sync + 'static,
 ) -> StubNodes {
     let nodes = listed_nodes(ticker, urls.iter().map(|url| (*url).to_owned()).collect());
+    stub_set_of_nodes(nodes, silence_s, handler)
+}
+
+/// Like [`stub_nodes_of_a_set`] for nodes that already carry their list positions and headers.
+pub(crate) fn stub_set_of_nodes(
+    nodes: Vec<ListedNode>,
+    silence_s: f64,
+    handler: impl Fn(&Call) -> Reply + Send + Sync + 'static,
+) -> StubNodes {
     let places = NodeSet::with_silence(&nodes, Default::default(), silence_s).places();
     let (failover, sender) = stub_transport_of_nodes(nodes.clone(), silence_s, vec![], handler);
     let direct_bound_s = silence_s * (DIRECT_NODE_TIMEOUT_S / NODE_CUTOFF_S);

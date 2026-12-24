@@ -307,19 +307,29 @@ fn a_refund_found_before_a_raise_ends_the_stage() {
     assert_eq!(ops(), ["read", "look"]);
 }
 
-/// Brief item 4: at the cap one warning with the swap id, nothing sent, and no further ask in the run; the looks go on,
-/// so an older variant that is mined is still adopted.
+/// Brief item 4, with the raise at the cap of 2026-12-23 (items g and h, maker): on a coin whose claim is not a UTXO
+/// transaction, an answer at the cap writes one warning with the swap id and sends nothing, and the next scheduled
+/// raise asks the coin again; its replacement is recorded and read from then on. The looks go on, so an older variant
+/// that is mined is still adopted. Later answers at the cap write no second warning.
 #[test]
-fn at_the_cap_nothing_more_is_asked_and_the_looks_go_on() {
+fn at_the_cap_the_next_raise_is_asked_and_the_looks_go_on() {
     let entered = start_clock();
     let maker = Maker::new(entered, entered + 100_000, entered + 10_000);
+    let at_cap = || ClaimReplacement::AtCap { node_answered: false };
     script(Chain {
         raises_fee: true,
         reads_last: true,
-        raises: [replaced_by(tx(2001)), ClaimReplacement::AtCap { node_answered: false }].into(),
-        looks: [Look::Nothing, Look::Nothing, Look::Nothing, Look::Spent(tx(CLAIM))].into(),
+        raises: [replaced_by(tx(2001)), at_cap(), replaced_by(tx(2002)), at_cap()].into(),
+        looks: [
+            Look::Nothing,
+            Look::Nothing,
+            Look::Nothing,
+            Look::Nothing,
+            Look::Spent(tx(CLAIM)),
+        ]
+        .into(),
         then_read: Some(Box::new(move |now, bytes| {
-            match bytes == tx(CLAIM).tx_hex() && now > entered + 2_000 {
+            match bytes == tx(CLAIM).tx_hex() && now > entered + 2_600 {
                 true => Ok(()),
                 false => pending(),
             }
@@ -328,13 +338,88 @@ fn at_the_cap_nothing_more_is_asked_and_the_looks_go_on() {
     });
     let (next, _) = maker.confirm();
     assert!(matches!(next, Some(MakerSwapCommand::Finish)), "{next:?}");
-    assert_eq!(times_of("raise"), [600, 1200].map(|s| entered + s));
-    assert_eq!(times_of("look"), [600, 1200, 1800, 2400].map(|s| entered + s));
+    assert_eq!(times_of("raise"), [600, 1200, 1800, 2400].map(|s| entered + s));
+    assert_eq!(times_of("look"), [600, 1200, 1800, 2400, 3000].map(|s| entered + s));
+    every_raise_follows_a_look();
+    assert_eq!(asked_variants()[2], [hex_of(CLAIM), hex_of(2001)]);
+    assert_eq!(asked_variants()[3], [hex_of(CLAIM), hex_of(2001), hex_of(2002)]);
     let warnings = lines_at(Level::Warn);
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(warnings[0].starts_with(&format!("Swap {}:", maker.uuid())));
     assert!(warnings[0].contains("more than the cap"), "{}", warnings[0]);
+    assert_eq!(maker.variants_of_the_record(), [hex_of(2001), hex_of(2002)]);
+    assert_eq!(read_bytes().last(), Some(&hex_of(CLAIM)));
+}
+
+/// The raise at the cap, item i2, maker: on a coin whose claim is not a UTXO transaction and that answers at the cap on
+/// every raise, each scheduled raise follows a look and asks the coin again, nothing is broadcast and no new claim is
+/// sent, and one warning is written in the run.
+#[test]
+fn a_maker_coin_that_stays_at_the_cap_is_asked_on_every_raise_and_warned_about_once() {
+    let entered = start_clock();
+    let maker = Maker::new(entered, entered + 100_000, entered + 10_000);
+    script(Chain {
+        raises_fee: true,
+        reads_last: true,
+        then_raise: Some(Box::new(|_, _| ClaimReplacement::AtCap { node_answered: false })),
+        then_read: Some(Box::new(move |now, _| match now >= entered + 2_900 {
+            true => Ok(()),
+            false => pending(),
+        })),
+        ..Default::default()
+    });
+    let (next, _) = maker.confirm();
+    assert!(matches!(next, Some(MakerSwapCommand::Finish)), "{next:?}");
+    let expected = [600, 1200, 1800, 2400].map(|s| entered + s);
+    assert_eq!(times_of("raise"), expected);
+    assert_eq!(times_of("look"), expected);
+    every_raise_follows_a_look();
+    assert!(
+        times_of("broadcast").is_empty() && times_of("send None").is_empty(),
+        "{:?}",
+        ops()
+    );
+    assert!(maker.variants_of_the_record().is_empty());
+    assert!(with_chain(|c| c.raise_args.iter().all(|args| args.1.is_none())));
+    assert_eq!(lines_at(Level::Warn).len(), 1, "{:?}", lines_at(Level::Warn));
+}
+
+/// The raise at the cap, items h and j, maker (review N1): an answer at the cap clears the floor that a refusal for the
+/// fee set, so the ask after it starts again from the pending variant. A version at the cap that the nodes refuse is
+/// therefore asked for on every second scheduled raise: refused, at the cap with the refused floor, then without a
+/// floor again, until one is sent.
+#[test]
+fn at_the_cap_the_floor_is_cleared_and_a_refused_version_is_asked_for_every_second_raise() {
+    let entered = start_clock();
+    let maker = Maker::new(entered, entered + 100_000, entered + 10_000);
+    let at_cap = || ClaimReplacement::AtCap { node_answered: false };
+    script(Chain {
+        raises_fee: true,
+        reads_last: true,
+        raises: [
+            refused_for_fee(tx(3001)),
+            at_cap(),
+            refused_for_fee(tx(3002)),
+            at_cap(),
+            replaced_by(tx(2001)),
+        ]
+        .into(),
+        then_read: Some(Box::new(move |now, bytes| {
+            match bytes == tx(2001).tx_hex() && now > entered + 3_000 {
+                true => Ok(()),
+                false => pending(),
+            }
+        })),
+        ..Default::default()
+    });
+    let (next, _) = maker.confirm();
+    assert!(matches!(next, Some(MakerSwapCommand::Finish)), "{next:?}");
+    assert_eq!(times_of("raise"), [600, 1200, 1800, 2400, 3000].map(|s| entered + s));
+    let floors: Vec<Option<Vec<u8>>> = with_chain(|c| c.raise_args.iter().map(|args| args.1.clone()).collect());
+    assert_eq!(floors, [None, Some(hex_of(3001)), None, Some(hex_of(3002)), None]);
     assert_eq!(maker.variants_of_the_record(), [hex_of(2001)]);
+    let warnings = lines_at(Level::Warn);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
 }
 
 /// Brief item 8 (the stage side): a replacement the nodes refused for its fee changes nothing and keeps the schedule,

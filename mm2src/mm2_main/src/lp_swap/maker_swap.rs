@@ -1277,6 +1277,7 @@ impl MakerSwap {
                 swap_contract_address: r.data.maker_coin_swap_contract_address.clone(),
                 search_from_block: r.data.maker_coin_start_block,
             },
+            copy_before_broadcast: None,
         }
     }
 

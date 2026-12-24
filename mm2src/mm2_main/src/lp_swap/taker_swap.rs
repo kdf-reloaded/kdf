@@ -13,7 +13,8 @@ use super::legacy_claim_wait::{broadcast_recorded_claim, classify_claim_look, id
                                ClaimRecheck, OwnClaim, RecheckTexts, RecordedClaimSent, CLAIM_WAIT_PACING};
 use super::maker_swap::OWN_REFUND_READ_SECS;
 use super::one_host_followup::{one_host_refund_text, OneHostTry};
-use super::payment_retry::{without_signed_bytes, PaymentRole, SavedPayment};
+use super::payment_retry::{without_signed_bytes, CopyBeforeBroadcast, PaymentRole, SavedPayment,
+                           WATCHER_COPY_BOUND_SECS};
 use super::pubkey_banning::ban_pubkey_on_failed_swap;
 use super::recovery_record::{record_run_refund_failure, record_run_refund_on_one_host, record_taker_claim_failure};
 use super::resumed_payment::{ask_after_failed_send, ask_already_sent_resumed, failed_send_undetermined_at_cap_text,
@@ -21,6 +22,7 @@ use super::resumed_payment::{ask_after_failed_send, ask_already_sent_resumed, fa
                              PaymentQuestion, ResumedPaymentAnswer, ResumedPaymentPacing, RESUMED_PAYMENT_PACING};
 use super::stale_tip_watch::{sleep_observing_tip, StaleTipWatch};
 use super::swap_lock::{hand_over_if_lost, run_while_lock_held, LockOutcome, SwapLock, SwapLockOps};
+use super::swap_watcher::{use_watchers, SwapWatcherMsg, TakerSwapWatcherData, TAKER_WATCHER_REPEAT_SECS};
 use super::trade_preimage::{TradePreimageRequest, TradePreimageRpcError, TradePreimageRpcResult};
 use super::{already_sent_check_pubkey, check_held_htlc_key, derive_htlc_pubkeys, recover_within, recovery_key_pairs,
             resolve_recovery_htlc_key, restored_htlc_key_pair, start_htlc_key_pair, swap_node_key_pair,
@@ -36,7 +38,8 @@ use crate::mm2::lp_network::subscribe_to_topic;
 use crate::mm2::lp_ordermatch::{check_pre_trade_spend_safety, order_claim_fee_limit, swap_key_mismatch,
                                 untradable_coin_ticker, MatchBy, OrderConfirmationsSettings, TakerAction,
                                 TakerOrderBuilder};
-use crate::mm2::lp_swap::{broadcast_p2p_tx_msg, retried_refund_rejection, tx_helper_topic, NON_FINAL_REFUND_RETRY_SECS};
+use crate::mm2::lp_swap::{broadcast_msg_signed_by, broadcast_msg_signed_by_every, broadcast_p2p_tx_msg,
+                          retried_refund_rejection, tx_helper_topic, watcher_topic, NON_FINAL_REFUND_RETRY_SECS};
 use crate::mm2::MM_VERSION;
 use coins::one_host_refund::{within, OneHostScope};
 use coins::request_fee_scope::with_request_fee_scope;
@@ -65,10 +68,13 @@ use rpc::v1::types::{Bytes as BytesJson, H256 as H256Json, H264 as H264Json};
 use serde::de::Error as DeError;
 use serde::{Deserialize, Deserializer};
 use serde_json::{self as json, Value as Json};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use uuid::Uuid;
+
+#[cfg(test)] use mocktopus::macros::*;
 
 /// The waits of the taker's refund chain (CRD ch.39 R39.5.13, ch.51 R31a); tests shorten them.
 #[derive(Clone, Copy, Debug)]
@@ -617,6 +623,8 @@ pub async fn run_taker_swap(swap: RunTakerSwapInput, ctx: MmArc) {
         super::chain_places::hold_places_of_resumed_swap(&ctx, uuid, maker_coin, taker_coin);
     }
 
+    // CRD ch.09 §9.10A item 7.2, §9.10B B11: a kick-started swap looks for a watcher's action before it resumes.
+    let mut look_for_watcher_action = false;
     let (swap, mut command) = match swap {
         RunTakerSwapInput::StartNew(swap) => {
             swap.started_in_this_process.store(true, Ordering::Relaxed);
@@ -641,6 +649,7 @@ pub async fn run_taker_swap(swap: RunTakerSwapInput, ctx: MmArc) {
                     log!("Swap " (uuid) " kick started.");
                     swap.note_kick_start_command(&c);
                     swap.retake_chain_places(&c);
+                    look_for_watcher_action = true;
                     (swap, c)
                 },
                 None => {
@@ -673,7 +682,15 @@ pub async fn run_taker_swap(swap: RunTakerSwapInput, ctx: MmArc) {
         async move {
             let mut events;
             loop {
-                let res = running_swap.handle_command(command).await.expect("!handle_command");
+                // The look's events go through the save below, together, before the resumed command runs.
+                let res = if std::mem::take(&mut look_for_watcher_action) {
+                    let (resumed, found) = running_swap
+                        .look_for_watcher_action(command, WATCHER_START_LOOK_BOUND_SECS)
+                        .await;
+                    (Some(resumed), found)
+                } else {
+                    running_swap.handle_command(command).await.expect("!handle_command")
+                };
                 events = res.1;
                 // Before any effect of an event: while the node is stopping a failure of the step is not saved, and
                 // the run does not start its next step (the decision is free of I/O: `swap_step_stop`).
@@ -899,6 +916,9 @@ pub struct TakerSwapMut {
     /// keypairs.
     my_maker_coin_htlc_pub: H264,
     my_taker_coin_htlc_pub: H264,
+    /// The recorded `WatcherMessageSent`: `None` without the event, `Some(None)` for the event without data (CRD ch.09
+    /// §9.10B B11). The spend wait publishes from it, and the look at start-up reads its templates.
+    watcher_message: Option<Option<WatcherMessageData>>,
 }
 
 pub struct TakerSwap {
@@ -951,6 +971,12 @@ pub struct TakerSwap {
     restored_claim_retry: Option<ClaimRetry>,
     /// Where this run is with its claim of the maker payment, and the callers that asked it for a try.
     claim_requests: ClaimRequests,
+    /// Whether this run restored the swap from its saved log with the wait for the spend of the taker payment as its
+    /// next step. Set only by the kick-start in `run_taker_swap`; the watcher payload is then published at once (CRD
+    /// ch.09 §9.10B B10).
+    resumed_at_spend_wait: AtomicBool,
+    /// The watcher payloads this run built and the once-per-run log lines of their builds (CRD ch.09 §9.10B B2).
+    watcher_runs: WatcherRunState,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -982,7 +1008,8 @@ impl MakerNegotiationData {
 /// The payload of `WatcherMessageSent` in a saved record (CRD ch.51 §51.10A item 3.2): the maker-payment-spend
 /// preimage and the taker-payment-refund preimage the taker handed to watchers, each the bytes of the preimage or
 /// absent. Its JSON form is a two-element array, the claim preimage first, each slot an array of byte values or `null`.
-/// This build fills and reads none of it; a record that holds it keeps it when it is rewritten. The swap-status report
+/// The taker fills it with the two templates of its watcher payload and reads them when the swap resumes (CRD ch.09
+/// §9.10B B11); a record that holds it keeps it when it is rewritten. The swap-status report
 /// writes an event without it as two `null` slots (CRD ch.51 R50D item 2.4); the stored record keeps it without.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WatcherMessageData {
@@ -1002,6 +1029,368 @@ impl<'de> Deserialize<'de> for WatcherMessageData {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let (claim, refund) = <(Option<Vec<u8>>, Option<Vec<u8>>)>::deserialize(deserializer)?;
         Ok(WatcherMessageData { claim, refund })
+    }
+}
+
+/// The bound of each read of the look at a watcher's action at start-up (CRD ch.09 §9.10A item 7.2, §9.10B B11), in
+/// seconds: the look cannot hold the start of the swap longer than its reads.
+const WATCHER_START_LOOK_BOUND_SECS: f64 = 120.;
+
+/// One template of the watcher payload (CRD ch.09 §9.10A item 3).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum WatcherTemplate {
+    /// The claim of the maker payment, built on the maker coin.
+    Claim,
+    /// The refund of the taker payment, built on the taker coin.
+    Refund,
+}
+
+/// The template `template` built and signed by `coin` from the signed `payment` (CRD ch.09 §9.10A item 3): `time_lock`
+/// is that payment's lock, `maker_pub` the maker's key in its HTLC and `htlc_privkey` the taker's key there. A free
+/// function so that a test can stand in for the coin.
+#[cfg_attr(test, mockable)]
+pub(super) fn watcher_template(
+    coin: &MmCoinEnum,
+    template: WatcherTemplate,
+    payment: &[u8],
+    time_lock: u32,
+    maker_pub: &[u8],
+    secret_hash: &[u8],
+    htlc_privkey: &[u8],
+) -> TransactionFut {
+    match template {
+        WatcherTemplate::Claim => {
+            coin.create_maker_payment_spend_preimage(payment, time_lock, maker_pub, secret_hash, htlc_privkey, &[])
+        },
+        WatcherTemplate::Refund => {
+            coin.create_taker_payment_refund_preimage(payment, time_lock, maker_pub, secret_hash, htlc_privkey, &[])
+        },
+    }
+}
+
+/// Whether `coin` opts in to watchers (CRD ch.09 R16). A free function so that a test can make a coin opt in: no coin
+/// family opts in yet.
+#[cfg_attr(test, mockable)]
+pub(super) fn watcher_coin_opts_in(coin: &MmCoinEnum) -> bool { coin.is_supported_by_watchers() }
+
+/// The lines the taker side of watchers wrote, with their level, for the tests.
+#[cfg(test)]
+static WATCHER_LINES: std::sync::Mutex<Vec<(Level, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// The lines of [`WATCHER_LINES`] that name the swap `swap_id`, in the order they were written.
+#[cfg(test)]
+fn watcher_lines_naming(swap_id: &Uuid) -> Vec<(Level, String)> {
+    let swap_id = id_for_log(swap_id);
+    WATCHER_LINES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|(_, line)| line.contains(&swap_id))
+        .cloned()
+        .collect()
+}
+
+/// Writes a line of the taker side of watchers at `level` (and keeps it for the tests).
+fn watcher_line(level: Level, line: String) {
+    #[cfg(test)]
+    WATCHER_LINES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((level, line.clone()));
+    common::log::log_crate::log!(level, "{}", line);
+}
+
+/// The watcher payload of one taker payment, and the data of the event that records its templates.
+#[derive(Clone)]
+struct WatcherPayload {
+    data: TakerSwapWatcherData,
+    recorded: WatcherMessageData,
+}
+
+/// Each payload built, by the identifier of its taker payment. A build that failed is not kept.
+type BuiltPayloads = HashMap<Vec<u8>, WatcherPayload>;
+
+/// What one run of a swap keeps of its watcher payloads: each payload built, by the identifier of its taker payment
+/// (CRD ch.09 §9.10B B2; a failed build is not kept, so the next copy tries again), and whether the lines that are
+/// logged once per run were logged.
+#[derive(Clone, Default)]
+struct WatcherRunState {
+    built: Arc<PaMutex<BuiltPayloads>>,
+    build_warned: Arc<AtomicBool>,
+    keys_noted: Arc<AtomicBool>,
+}
+
+/// What the watcher payload of a taker payment is made of (CRD ch.09 §9.10B B2, §9.10A item 20.1, and position 17 of
+/// the second status note of 2026-12-23 after B13), copied from the swap so that the copy before the broadcast can be
+/// built inside the coin's send. It holds the taker's HTLC key pairs and has no `Debug`.
+#[derive(Clone)]
+struct WatcherPayloadSource {
+    ctx: MmArc,
+    maker_coin: MmCoinEnum,
+    taker_coin: MmCoinEnum,
+    swap_id: Uuid,
+    secret_hash: Vec<u8>,
+    started_at: u64,
+    lock_duration: u64,
+    maker_lock: u64,
+    taker_lock: u64,
+    /// The identifier of the taker fee the record holds: empty for a swap without a fee (ch.51 R14).
+    fee_id: Option<Vec<u8>>,
+    maker_payment: Option<TransactionIdentifier>,
+    taker_coin_start_block: u64,
+    taker_payment_confirmations: u64,
+    taker_payment_requires_nota: Option<bool>,
+    maker_coin_start_block: u64,
+    /// The maker's HTLC key on the maker coin, the refunding side of the maker payment.
+    maker_maker_coin_pub: Vec<u8>,
+    /// The maker's HTLC key on the taker coin, the claiming side of the taker payment.
+    maker_taker_coin_pub: Vec<u8>,
+    /// The taker's HTLC key pair on the maker coin, the claiming side of the maker payment.
+    my_maker_coin_key_pair: KeyPair,
+    /// The taker's HTLC key pair on the taker coin: the refunding side of the taker payment, and the signer of the
+    /// payload (CRD ch.09 §9.10A item 6.1).
+    my_taker_coin_key_pair: KeyPair,
+    run: WatcherRunState,
+}
+
+impl WatcherPayloadSource {
+    /// The payload of the signed taker payment `payment`. A payload built is kept per payment identifier for the run,
+    /// so that every copy of a payment and its recorded event carry the same templates. `None` when it cannot be built:
+    /// a failed build is not kept, so the next copy of the payment tries again, and the WARN line is logged once per
+    /// run.
+    async fn payload_of(&self, payment: &[u8]) -> Option<WatcherPayload> {
+        let payment_id = match self.taker_coin.tx_enum_from_bytes(payment) {
+            Ok(tx) => tx.tx_hash().0,
+            Err(_) => {
+                self.warn_once(&format!(
+                    "the {} taker payment cannot be read",
+                    self.taker_coin.ticker()
+                ));
+                return None;
+            },
+        };
+        let kept = self.run.built.lock().get(&payment_id).cloned();
+        if let Some(payload) = kept {
+            return Some(payload);
+        }
+        match self.build(payment, &payment_id).await {
+            Ok(payload) => Some(self.run.built.lock().entry(payment_id).or_insert(payload).clone()),
+            Err(reason) => {
+                self.warn_once(&reason);
+                None
+            },
+        }
+    }
+
+    async fn build(&self, payment: &[u8], payment_id: &[u8]) -> Result<WatcherPayload, String> {
+        let fee_id = self
+            .fee_id
+            .clone()
+            .ok_or_else(|| "the record holds no taker fee".to_owned())?;
+        let maker_payment = self
+            .maker_payment
+            .clone()
+            .ok_or_else(|| "the record holds no maker payment".to_owned())?;
+        let claim = self.template(WatcherTemplate::Claim, &maker_payment.tx_hex.0).await?;
+        let refund = self.template(WatcherTemplate::Refund, payment).await?;
+        let data = self.data(
+            claim.clone(),
+            refund.clone(),
+            payment_id.to_vec(),
+            fee_id,
+            maker_payment.tx_hash.0,
+        );
+        Ok(WatcherPayload {
+            data,
+            recorded: WatcherMessageData {
+                claim: Some(claim),
+                refund: Some(refund),
+            },
+        })
+    }
+
+    /// One template (CRD ch.09 §9.10A item 3): the claim on the maker coin with the maker lock, the maker's maker-coin
+    /// key and the taker's maker-coin key; the refund on the taker coin with the taker lock, the maker's taker-coin key
+    /// and the taker's taker-coin key. A fee not below the output value is the coin's error (item 3.2).
+    async fn template(&self, template: WatcherTemplate, payment: &[u8]) -> Result<Vec<u8>, String> {
+        let (coin, time_lock, maker_pub, key_pair, name) = match template {
+            WatcherTemplate::Claim => (
+                &self.maker_coin,
+                self.maker_lock,
+                &self.maker_maker_coin_pub,
+                &self.my_maker_coin_key_pair,
+                "claim",
+            ),
+            WatcherTemplate::Refund => (
+                &self.taker_coin,
+                self.taker_lock,
+                &self.maker_taker_coin_pub,
+                &self.my_taker_coin_key_pair,
+                "refund",
+            ),
+        };
+        let built = watcher_template(
+            coin,
+            template,
+            payment,
+            time_lock as u32,
+            maker_pub,
+            &self.secret_hash,
+            &key_pair.private_bytes(),
+        )
+        .compat()
+        .await;
+        built.map(|tx| tx.tx_hex()).map_err(|e| {
+            let text = format!(
+                "the {} {} template could not be built: {}",
+                coin.ticker(),
+                name,
+                e.get_plain_text_format()
+            );
+            without_signed_bytes(text, payment, "<payment transaction>")
+        })
+    }
+
+    /// The payload's positions in the order of CRD ch.09 §9.10A item 20.1, and position 17, the maker's taker-coin key.
+    fn data(
+        &self,
+        claim: Vec<u8>,
+        refund: Vec<u8>,
+        payment_id: Vec<u8>,
+        fee_id: Vec<u8>,
+        maker_payment_id: Vec<u8>,
+    ) -> TakerSwapWatcherData {
+        TakerSwapWatcherData {
+            uuid: self.swap_id,
+            secret_hash: self.secret_hash.clone(),
+            maker_payment_spend_preimage: claim,
+            taker_payment_refund_preimage: refund,
+            swap_started_at: self.started_at,
+            lock_duration: self.lock_duration,
+            taker_coin: self.taker_coin.ticker().to_owned(),
+            taker_fee_hash: fee_id,
+            taker_payment_hash: payment_id,
+            taker_coin_start_block: self.taker_coin_start_block,
+            taker_payment_confirmations: self.taker_payment_confirmations,
+            taker_payment_requires_nota: self.taker_payment_requires_nota,
+            maker_coin: self.maker_coin.ticker().to_owned(),
+            maker_pub: self.maker_maker_coin_pub.clone(),
+            maker_payment_hash: maker_payment_id,
+            maker_coin_start_block: self.maker_coin_start_block,
+            maker_taker_coin_pub: Some(self.maker_taker_coin_pub.clone()),
+        }
+    }
+
+    /// The payload made from recorded templates and the recorded identifier of the taker payment; nothing is built.
+    /// `None` when the record holds no fee or no maker payment.
+    fn recorded_payload(&self, claim: Vec<u8>, refund: Vec<u8>, payment_id: Vec<u8>) -> Option<TakerSwapWatcherData> {
+        let fee_id = self.fee_id.clone()?;
+        let maker_payment_id = self.maker_payment.as_ref()?.tx_hash.0.clone();
+        Some(self.data(claim, refund, payment_id, fee_id, maker_payment_id))
+    }
+
+    /// Publishes `data` once on the taker coin's watcher topic, signed with the taker's taker-coin HTLC key.
+    fn publish(&self, data: &TakerSwapWatcherData) {
+        self.note_maker_keys();
+        let msg = SwapWatcherMsg::TakerSwapWatcherMsg(data.clone());
+        broadcast_msg_signed_by(
+            &self.ctx,
+            watcher_topic(self.taker_coin.ticker()),
+            &msg,
+            &self.my_taker_coin_key_pair,
+        );
+    }
+
+    /// Publishes `data` as [`Self::publish`] does every `interval` seconds, the first time after one interval, until
+    /// the returned handle is dropped.
+    fn publish_every(&self, data: TakerSwapWatcherData, interval: f64) -> AbortOnDropHandle {
+        self.note_maker_keys();
+        broadcast_msg_signed_by_every(
+            self.ctx.clone(),
+            watcher_topic(self.taker_coin.ticker()),
+            SwapWatcherMsg::TakerSwapWatcherMsg(data),
+            interval,
+            self.my_taker_coin_key_pair,
+        )
+    }
+
+    /// The INFO line, once per run, of a maker whose HTLC keys on the two coins differ (plan "Risks", CRD ch.09
+    /// §9.10B, the second status note of 2026-12-23): the taker still publishes.
+    fn note_maker_keys(&self) {
+        if self.maker_maker_coin_pub != self.maker_taker_coin_pub && !self.run.keys_noted.swap(true, Ordering::Relaxed)
+        {
+            watcher_line(
+                Level::Info,
+                format!(
+                    "Swap {}: the maker's HTLC keys on {} and {} differ; only watchers that read the maker's {} key \
+                     from the payload can accept this swap",
+                    id_for_log(&self.swap_id),
+                    self.maker_coin.ticker(),
+                    self.taker_coin.ticker(),
+                    self.taker_coin.ticker()
+                ),
+            );
+        }
+    }
+
+    fn warn_once(&self, reason: &str) {
+        if !self.run.build_warned.swap(true, Ordering::Relaxed) {
+            watcher_line(
+                Level::Warn,
+                format!(
+                    "Swap {}: no watcher payload is published for this swap: {}",
+                    id_for_log(&self.swap_id),
+                    reason
+                ),
+            );
+        }
+    }
+}
+
+/// Why the look at a watcher's action at start-up ends without events (CRD ch.09 §9.10A item 7.2, §9.10B B11).
+enum WatcherLookEnd {
+    /// Where item 7.2 fails the load: one WARN line, and the swap resumes as recorded.
+    Fails(String),
+    /// A read that failed or is undetermined: one DEBUG line, and the swap resumes as recorded.
+    Undetermined(String),
+}
+
+/// What the look at start-up found at the maker payment.
+enum MakerPaymentAtStart {
+    /// A claim whose output 0 pays the taker as the recorded claim template does, by its identifier.
+    ClaimedForTaker(TransactionIdentifier),
+    /// A determined "not claimed".
+    NotClaimed,
+}
+
+/// Whether `found` pays as `template` does (CRD ch.09 §9.10A item 7.2, as the brief of this work defines "pays the
+/// taker's own address"): output 0 of both has the same script. Both are UTXO transactions of `coin`; a template that
+/// is not recorded or cannot be read decides nothing.
+fn pays_as_template(
+    coin: &MmCoinEnum,
+    template: Option<&[u8]>,
+    found: &coins::TransactionEnum,
+) -> Result<bool, WatcherLookEnd> {
+    let Some(template) = template else {
+        return Err(WatcherLookEnd::Undetermined(format!(
+            "the record holds no {} template to compare with",
+            coin.ticker()
+        )));
+    };
+    let template = coin
+        .tx_enum_from_bytes(template)
+        .map_err(|_| WatcherLookEnd::Undetermined(format!("the recorded {} template cannot be read", coin.ticker())))?;
+    match (&template, found) {
+        (coins::TransactionEnum::UtxoTx(template), coins::TransactionEnum::UtxoTx(found)) => {
+            match (template.outputs.first(), found.outputs.first()) {
+                (Some(expected), Some(output)) => Ok(expected.script_pubkey == output.script_pubkey),
+                _ => Ok(false),
+            }
+        },
+        _ => Err(WatcherLookEnd::Undetermined(format!(
+            "a {} transaction that is not UTXO-based cannot be compared",
+            coin.ticker()
+        ))),
     }
 }
 
@@ -1630,7 +2019,7 @@ impl TakerSwap {
             TakerSwapEvent::MakerPaymentValidateFailed(err) => self.errors.lock().push(err),
             TakerSwapEvent::MakerPaymentWaitConfirmFailed(err) => self.errors.lock().push(err),
             TakerSwapEvent::TakerPaymentSent(tx) => self.w().taker_payment = Some(tx),
-            TakerSwapEvent::WatcherMessageSent(_) => (),
+            TakerSwapEvent::WatcherMessageSent(data) => self.w().watcher_message = Some(data),
             TakerSwapEvent::TakerPaymentTransactionFailed(err) => self.errors.lock().push(err),
             TakerSwapEvent::TakerPaymentDataSendFailed(err) => self.errors.lock().push(err),
             TakerSwapEvent::TakerPaymentWaitConfirmFailed(err) => self.errors.lock().push(err),
@@ -1730,6 +2119,8 @@ impl TakerSwap {
             resumed_at_claim_step: AtomicBool::new(false),
             restored_claim_retry: None,
             claim_requests: ClaimRequests::default(),
+            resumed_at_spend_wait: AtomicBool::new(false),
+            watcher_runs: WatcherRunState::default(),
             mutable: RwLock::new(TakerSwapMut {
                 data: TakerSwapData::default(),
                 other_maker_coin_htlc_pub: H264::default(),
@@ -1746,6 +2137,7 @@ impl TakerSwap {
                 my_taker_coin_htlc_keypair: node_key_pair,
                 my_maker_coin_htlc_pub: H264::from(&**node_key_pair.public()),
                 my_taker_coin_htlc_pub: H264::from(&**node_key_pair.public()),
+                watcher_message: None,
             }),
             ctx,
         }
@@ -2477,6 +2869,7 @@ impl TakerSwap {
                 swap_contract_address: r.data.taker_coin_swap_contract_address.clone(),
                 search_from_block: r.data.taker_coin_start_block,
             },
+            copy_before_broadcast: None,
         }
     }
 
@@ -2647,8 +3040,10 @@ impl TakerSwap {
                 // The coin saves its payment before the broadcast: a payment that was refused, or that the record
                 // holds from before a restart, is sent again after each new block.
                 None if self.taker_coin.saves_payment_before_broadcast() => {
-                    let sent = self
-                        .saved_taker_payment()
+                    let mut saved_payment = self.saved_taker_payment();
+                    // CRD ch.09 §9.10B B10: each saved version gets a copy of the watcher payload before its broadcast.
+                    saved_payment.copy_before_broadcast = self.watcher_copy_before_broadcast();
+                    let sent = saved_payment
                         .pay(
                             |now| self.taker_payment_deadline_passed(now),
                             || self.ask_taker_payment_sent(),
@@ -2713,143 +3108,348 @@ impl TakerSwap {
             tx_hash,
         };
 
-        Ok((Some(TakerSwapCommand::WaitForTakerPaymentSpend), vec![
-            TakerSwapEvent::TakerPaymentSent(tx_ident),
-        ]))
+        let mut events = vec![TakerSwapEvent::TakerPaymentSent(tx_ident)];
+        // CRD ch.09 §9.10A item 18.1, §9.10B B11: the payload of this payment is published once, and its templates are
+        // recorded right after the payment.
+        if let Some(data) = self.publish_watcher_payload_of(&transaction).await {
+            events.push(TakerSwapEvent::WatcherMessageSent(Some(data)));
+        }
+        Ok((Some(TakerSwapCommand::WaitForTakerPaymentSpend), events))
     }
 
-    /// If both coins support watchers, compute spend/refund preimages and broadcast
-    /// `TakerSwapWatcherData` on the taker coin's watcher gossipsub topic.
-    /// Returns an abort handle that stops the broadcast loop on drop, or `None`.
-    async fn maybe_broadcast_watcher_data(&self, taker_payment_hex: &[u8]) -> Option<AbortOnDropHandle> {
-        use super::{broadcast_signed_msg_every,
-                    swap_watcher::{SwapWatcherMsg, TakerSwapWatcherData, WATCHER_MSG_INTERVAL},
-                    watcher_topic};
+    /// Whether both coins of the swap opt in to watchers (CRD ch.09 R16).
+    fn watcher_coins_opt_in(&self) -> bool {
+        watcher_coin_opts_in(&self.maker_coin) && watcher_coin_opts_in(&self.taker_coin)
+    }
 
-        if !self.taker_coin.is_supported_by_watchers() || !self.maker_coin.is_supported_by_watchers() {
+    /// Whether this swap publishes a watcher payload: `use_watchers` is on and both coins opt in (CRD ch.09 R16, R22,
+    /// §9.10B B4). Otherwise the taker builds no template, publishes nothing and records no `WatcherMessageSent`.
+    fn publishes_watcher_payload(&self) -> bool { use_watchers(&self.ctx) && self.watcher_coins_opt_in() }
+
+    /// What the watcher payloads of this swap are made of, as the swap holds it now.
+    fn watcher_payload_source(&self) -> WatcherPayloadSource {
+        let r = self.r();
+        WatcherPayloadSource {
+            ctx: self.ctx.clone(),
+            maker_coin: self.maker_coin.clone(),
+            taker_coin: self.taker_coin.clone(),
+            swap_id: self.uuid,
+            secret_hash: r.secret_hash.0.clone(),
+            started_at: r.data.started_at,
+            lock_duration: r.data.lock_duration,
+            maker_lock: self.maker_payment_lock.load(Ordering::Relaxed),
+            taker_lock: r.data.taker_payment_lock,
+            fee_id: r.taker_fee.as_ref().map(|fee| fee.tx_hash.0.clone()),
+            maker_payment: r.maker_payment.clone(),
+            taker_coin_start_block: r.data.taker_coin_start_block,
+            taker_payment_confirmations: r.data.taker_payment_confirmations,
+            taker_payment_requires_nota: r.data.taker_payment_requires_nota,
+            maker_coin_start_block: r.data.maker_coin_start_block,
+            maker_maker_coin_pub: r.other_maker_coin_htlc_pub.to_vec(),
+            maker_taker_coin_pub: r.other_taker_coin_htlc_pub.to_vec(),
+            my_maker_coin_key_pair: r.my_maker_coin_htlc_keypair,
+            my_taker_coin_key_pair: r.my_taker_coin_htlc_keypair,
+            run: self.watcher_runs.clone(),
+        }
+    }
+
+    /// The copy of the watcher payload published before each broadcast of a saved version of the taker payment (CRD
+    /// ch.09 §9.10B B10, plan D2 (c)), when this swap publishes one.
+    fn watcher_copy_before_broadcast(&self) -> Option<CopyBeforeBroadcast> {
+        if !self.publishes_watcher_payload() {
             return None;
         }
+        let source = self.watcher_payload_source();
+        Some(CopyBeforeBroadcast {
+            publish: Arc::new(move |bytes: Vec<u8>| {
+                let source = source.clone();
+                Box::pin(async move {
+                    if let Some(payload) = source.payload_of(&bytes).await {
+                        source.publish(&payload.data);
+                    }
+                })
+            }),
+            bound_secs: WATCHER_COPY_BOUND_SECS,
+        })
+    }
 
-        // Extract all data from the RwLock in a scope so the guard is dropped before any await
-        let (
-            taker_fee_hash,
-            maker_payment_hex,
-            secret_hash,
-            lock_duration,
-            swap_started_at,
-            taker_coin_start_block,
-            taker_payment_confirmations,
-            taker_payment_requires_nota,
-            maker_coin_start_block,
-            maker_pub,
-            time_lock,
-            my_pub,
-            maker_coin_htlc_secret,
-            taker_coin_htlc_secret,
-        ) = {
+    /// The copy of the watcher payload published once the payment step has its payment (CRD ch.09 §9.10A item 18.1,
+    /// §9.10B B11): the data of the `WatcherMessageSent` that follows `TakerPaymentSent`, or `None` when this swap
+    /// publishes no payload or the payload could not be built.
+    async fn publish_watcher_payload_of(&self, payment: &coins::TransactionEnum) -> Option<WatcherMessageData> {
+        if !self.publishes_watcher_payload() {
+            return None;
+        }
+        let source = self.watcher_payload_source();
+        let payload = source.payload_of(&payment.tx_hex()).await?;
+        source.publish(&payload.data);
+        Some(payload.recorded)
+    }
+
+    /// The publication of the watcher payload while the swap waits for the spend of its payment (CRD ch.09 §9.10B
+    /// B10, plan D1, D2): the payload is made from the recorded templates and identifiers, never built. It is
+    /// published at once when this run resumed in this step, and then every `repeat_secs`, until the returned handle
+    /// is dropped. Nothing is published when this swap publishes no payload, or when the record holds no
+    /// `WatcherMessageSent`, the event without data, or a `null` slot.
+    fn publish_recorded_watcher_payload(&self, repeat_secs: f64) -> Option<AbortOnDropHandle> {
+        if !self.publishes_watcher_payload() {
+            return None;
+        }
+        let (claim, refund, payment_id) = {
             let r = self.r();
-            let taker_fee_hash = match &r.taker_fee {
-                Some(fee) => fee.tx_hex.0.clone(),
-                None => {
-                    warn!("Watcher broadcast skipped: no taker fee tx available");
-                    return None;
-                },
-            };
-            let maker_payment_hex = match &r.maker_payment {
-                Some(mp) => mp.tx_hex.0.clone(),
-                None => {
-                    warn!("Watcher broadcast skipped: no maker payment tx available");
-                    return None;
-                },
+            let Some(Some(WatcherMessageData {
+                claim: Some(claim),
+                refund: Some(refund),
+            })) = &r.watcher_message
+            else {
+                return None;
             };
             (
-                taker_fee_hash,
-                maker_payment_hex,
-                r.secret_hash.0.to_vec(),
-                r.data.lock_duration,
-                r.data.started_at,
-                r.data.taker_coin_start_block,
-                r.data.taker_payment_confirmations,
-                r.data.taker_payment_requires_nota,
-                r.data.maker_coin_start_block,
-                r.other_maker_coin_htlc_pub.to_vec(),
-                r.data.taker_payment_lock as u32,
-                r.my_taker_coin_htlc_keypair.public_slice().to_vec(),
-                r.my_maker_coin_htlc_keypair.private().secret,
-                r.my_taker_coin_htlc_keypair.private().secret,
+                claim.clone(),
+                refund.clone(),
+                r.taker_payment.as_ref()?.tx_hash.0.clone(),
             )
         };
+        let source = self.watcher_payload_source();
+        let data = source.recorded_payload(claim, refund, payment_id)?;
+        if self.resumed_at_spend_wait.load(Ordering::Relaxed) {
+            source.publish(&data);
+        }
+        Some(source.publish_every(data, repeat_secs))
+    }
 
-        // Compute preimages via WatcherOps — these return futures01
-        let maker_preimage_tx = match self
-            .taker_coin
-            .create_maker_payment_spend_preimage(
-                &maker_payment_hex,
-                time_lock,
-                &maker_pub,
-                &secret_hash,
-                maker_coin_htlc_secret.as_slice(),
-                &[], // swap_unique_data — unused in default/UTXO impls
-            )
-            .compat()
-            .await
-        {
-            Ok(tx) => tx.tx_hex(),
-            Err(e) => {
-                warn!("Watcher: failed to create maker payment spend preimage: {:?}", e);
-                return None;
+    /// The look at a watcher's action before the swap resumes at `command` (CRD ch.09 §9.10A item 7.2, §9.10B B11,
+    /// plan D9 (b)): the resumed command and the events to save before it runs. It runs when the record holds
+    /// `WatcherMessageSent` and both coins opt in, at any time after the swap start. Its events are returned together
+    /// and only when the whole look ends without a case where item 7.2 fails the load; such a case logs one WARN line,
+    /// a read that fails or is undetermined one DEBUG line, and the swap resumes as recorded with no event. Each read
+    /// is bounded by `bound_secs`.
+    async fn look_for_watcher_action(
+        &self,
+        command: TakerSwapCommand,
+        bound_secs: f64,
+    ) -> (TakerSwapCommand, Vec<TakerSwapEvent>) {
+        if self.r().watcher_message.is_none() || !self.watcher_coins_opt_in() {
+            return (command, Vec::new());
+        }
+        let found = match command {
+            TakerSwapCommand::WaitForTakerPaymentSpend => self.look_at_start_in_spend_wait(bound_secs).await,
+            TakerSwapCommand::SpendMakerPayment => match self.look_at_maker_payment_at_start(bound_secs).await {
+                Ok(MakerPaymentAtStart::ClaimedForTaker(claim)) => {
+                    Ok(Some((TakerSwapCommand::ConfirmMakerPaymentSpend, vec![
+                        TakerSwapEvent::MakerPaymentSpentByWatcher(claim),
+                    ])))
+                },
+                Ok(MakerPaymentAtStart::NotClaimed) => Ok(None),
+                Err(end) => Err(end),
             },
+            TakerSwapCommand::RefundTakerPayment => self.look_at_start_in_refund_stages(bound_secs).await,
+            _ => Ok(None),
         };
-
-        let taker_refund_tx = match self
-            .taker_coin
-            .create_taker_payment_refund_preimage(
-                taker_payment_hex,
-                time_lock,
-                &my_pub,
-                &secret_hash,
-                taker_coin_htlc_secret.as_slice(),
-                &[], // swap_unique_data — unused in default/UTXO impls
-            )
-            .compat()
-            .await
-        {
-            Ok(tx) => tx.tx_hex(),
-            Err(e) => {
-                warn!("Watcher: failed to create taker payment refund preimage: {:?}", e);
-                return None;
+        match found {
+            Ok(Some((next, events))) => (next, events),
+            Ok(None) => (command, Vec::new()),
+            Err(WatcherLookEnd::Fails(reason)) => {
+                let reason = self.without_payment_bytes(reason);
+                watcher_line(
+                    Level::Warn,
+                    format!(
+                        "Swap {}: the look for a watcher's action at start-up found {}; the swap resumes as recorded",
+                        id_for_log(&self.uuid),
+                        reason
+                    ),
+                );
+                (command, Vec::new())
             },
-        };
+            Err(WatcherLookEnd::Undetermined(reason)) => {
+                let reason = self.without_payment_bytes(reason);
+                watcher_line(
+                    Level::Debug,
+                    format!(
+                        "Swap {}: the look for a watcher's action at start-up decided nothing: {}; the swap resumes \
+                         as recorded",
+                        id_for_log(&self.uuid),
+                        reason
+                    ),
+                );
+                (command, Vec::new())
+            },
+        }
+    }
 
-        let watcher_data = TakerSwapWatcherData {
-            uuid: self.uuid,
-            secret_hash,
-            maker_payment_spend_preimage: maker_preimage_tx,
-            taker_payment_refund_preimage: taker_refund_tx,
-            swap_started_at,
-            lock_duration,
-            taker_coin: self.taker_coin.ticker().to_owned(),
-            taker_fee_hash,
-            taker_payment_hash: taker_payment_hex.to_vec(),
-            taker_coin_start_block,
-            taker_payment_confirmations,
-            taker_payment_requires_nota,
-            maker_coin: self.maker_coin.ticker().to_owned(),
-            maker_pub,
-            maker_payment_hash: maker_payment_hex,
-            maker_coin_start_block,
+    /// `reason`, a reason of the look at start-up that can hold a coin's search error text, without the signed bytes
+    /// of the taker payment and of the maker payment, the payments the look searches (as the WARN line of the payload
+    /// builder).
+    fn without_payment_bytes(&self, reason: String) -> String {
+        let r = self.r();
+        let reason = match &r.taker_payment {
+            Some(payment) => without_signed_bytes(reason, &payment.tx_hex.0, "<taker payment transaction>"),
+            None => reason,
         };
+        match &r.maker_payment {
+            Some(payment) => without_signed_bytes(reason, &payment.tx_hex.0, "<maker payment transaction>"),
+            None => reason,
+        }
+    }
 
-        let topic = watcher_topic(self.taker_coin.ticker());
-        let msg = SwapWatcherMsg::TakerSwapWatcherMsg(watcher_data);
-        Some(broadcast_signed_msg_every(
-            self.ctx.clone(),
-            topic,
-            msg,
-            WATCHER_MSG_INTERVAL,
-            self.p2p_privkey,
-            self.node_key_pair,
-        ))
+    /// The bounded search for a spend of the taker payment that the look at start-up makes.
+    async fn taker_payment_spend_at_start(&self, bound_secs: f64) -> Result<Option<FoundSwapTxSpend>, WatcherLookEnd> {
+        match Box::pin(self.own_payment_spend()).timeout_secs(bound_secs).await {
+            Ok(Ok(found)) => Ok(found),
+            Ok(Err(e)) => Err(WatcherLookEnd::Undetermined(format!(
+                "the search for a spend of the taker payment failed: {e}"
+            ))),
+            Err(_) => Err(WatcherLookEnd::Undetermined(
+                "the search for a spend of the taker payment did not finish".to_owned(),
+            )),
+        }
+    }
+
+    /// A refund of the taker payment found by the look at start-up: `TakerPaymentRefundedByWatcher` when its output 0
+    /// pays as the recorded refund template does, and the finish; otherwise item 7.2 fails the load.
+    fn refund_found_at_start(
+        &self,
+        refund: &coins::TransactionEnum,
+    ) -> Result<Option<(TakerSwapCommand, Vec<TakerSwapEvent>)>, WatcherLookEnd> {
+        let template = self.recorded_watcher_template(WatcherTemplate::Refund);
+        if pays_as_template(&self.taker_coin, template.as_deref(), refund)? {
+            Ok(Some((TakerSwapCommand::Finish, vec![
+                TakerSwapEvent::TakerPaymentRefundedByWatcher(identifier(refund)),
+            ])))
+        } else {
+            Err(WatcherLookEnd::Fails(
+                "a refund of the taker payment whose output 0 does not pay as the recorded refund template".to_owned(),
+            ))
+        }
+    }
+
+    /// The look at start-up in the wait for the spend of the taker payment.
+    async fn look_at_start_in_spend_wait(
+        &self,
+        bound_secs: f64,
+    ) -> Result<Option<(TakerSwapCommand, Vec<TakerSwapEvent>)>, WatcherLookEnd> {
+        match self.taker_payment_spend_at_start(bound_secs).await? {
+            None => Ok(None),
+            Some(FoundSwapTxSpend::RefundedWithoutTx) => Err(WatcherLookEnd::Undetermined(
+                "the taker payment is shown refunded without its transaction".to_owned(),
+            )),
+            Some(FoundSwapTxSpend::Refunded(refund)) => self.refund_found_at_start(&refund),
+            Some(FoundSwapTxSpend::Spent(claim)) => {
+                let secret_hash = self.r().secret_hash.0.clone();
+                let secret = match spend_secret(&self.taker_coin, &secret_hash, &claim.tx_hex()).await {
+                    Ok(secret) => secret,
+                    Err(e) if is_undetermined(&e) => {
+                        return Err(WatcherLookEnd::Undetermined(format!(
+                            "the secret of the claim of the taker payment could not be read: {e}"
+                        )))
+                    },
+                    Err(e) => {
+                        return Err(WatcherLookEnd::Fails(format!(
+                            "a claim of the taker payment without the swap's secret: {e}"
+                        )))
+                    },
+                };
+                let spent = TakerSwapEvent::TakerPaymentSpent(TakerPaymentSpentData {
+                    transaction: identifier(&claim),
+                    secret: H256Json::from(secret.as_slice()),
+                });
+                match self.look_at_maker_payment_at_start(bound_secs).await? {
+                    MakerPaymentAtStart::ClaimedForTaker(maker_claim) => {
+                        Ok(Some((TakerSwapCommand::ConfirmMakerPaymentSpend, vec![
+                            spent,
+                            TakerSwapEvent::MakerPaymentSpentByWatcher(maker_claim),
+                        ])))
+                    },
+                    MakerPaymentAtStart::NotClaimed => Ok(Some((TakerSwapCommand::SpendMakerPayment, vec![spent]))),
+                }
+            },
+        }
+    }
+
+    /// The look at start-up at the maker payment: a claim that carries the swap's secret and pays as the recorded claim
+    /// template does, or a determined "not claimed". A refunded maker payment, or a claim that pays otherwise, fails
+    /// the load (item 7.2).
+    async fn look_at_maker_payment_at_start(&self, bound_secs: f64) -> Result<MakerPaymentAtStart, WatcherLookEnd> {
+        match self.look_at_claimed_payment(bound_secs).await {
+            ClaimLook::Spent(claim) => {
+                let template = self.recorded_watcher_template(WatcherTemplate::Claim);
+                if pays_as_template(&self.maker_coin, template.as_deref(), &claim)? {
+                    Ok(MakerPaymentAtStart::ClaimedForTaker(identifier(&claim)))
+                } else {
+                    Err(WatcherLookEnd::Fails(
+                        "a claim of the maker payment whose output 0 does not pay as the recorded claim template"
+                            .to_owned(),
+                    ))
+                }
+            },
+            ClaimLook::Refunded(_) => Err(WatcherLookEnd::Fails("the maker payment refunded".to_owned())),
+            ClaimLook::Nothing => Ok(MakerPaymentAtStart::NotClaimed),
+            ClaimLook::Undetermined(e) => Err(WatcherLookEnd::Undetermined(format!(
+                "the look at the maker payment decided nothing: {e}"
+            ))),
+        }
+    }
+
+    /// The look at start-up in the refund stages.
+    async fn look_at_start_in_refund_stages(
+        &self,
+        bound_secs: f64,
+    ) -> Result<Option<(TakerSwapCommand, Vec<TakerSwapEvent>)>, WatcherLookEnd> {
+        match self.taker_payment_spend_at_start(bound_secs).await? {
+            None => Ok(None),
+            Some(FoundSwapTxSpend::RefundedWithoutTx) => Err(WatcherLookEnd::Undetermined(
+                "the taker payment is shown refunded without its transaction".to_owned(),
+            )),
+            Some(FoundSwapTxSpend::Refunded(refund)) => self.refund_found_at_start(&refund),
+            // A claim the record already holds as `TakerPaymentSpent` (the refund stages after a failed claim of the
+            // maker payment, CRD ch.51 R132) is known, not a fail case; compared by its identifier.
+            Some(FoundSwapTxSpend::Spent(claim)) if self.is_recorded_taker_payment_claim(&claim) => {
+                watcher_line(
+                    Level::Debug,
+                    format!(
+                        "Swap {}: the look for a watcher's action at start-up found the recorded claim of the taker \
+                         payment; the swap resumes as recorded",
+                        id_for_log(&self.uuid)
+                    ),
+                );
+                Ok(None)
+            },
+            Some(FoundSwapTxSpend::Spent(_)) => Err(WatcherLookEnd::Fails(
+                "a claim of the taker payment in the refund stages that the record does not hold".to_owned(),
+            )),
+        }
+    }
+
+    /// Whether `claim`, a claim of the taker payment, has the identifier of the recorded `TakerPaymentSpent`.
+    fn is_recorded_taker_payment_claim(&self, claim: &coins::TransactionEnum) -> bool {
+        match &self.r().taker_payment_spend {
+            Some(recorded) => !recorded.tx_hash.0.is_empty() && recorded.tx_hash == claim.tx_hash(),
+            None => false,
+        }
+    }
+
+    /// The recorded template `template` (`WatcherMessageSent` data), if the record holds it.
+    fn recorded_watcher_template(&self, template: WatcherTemplate) -> Option<Vec<u8>> {
+        let r = self.r();
+        let data = r.watcher_message.as_ref()?.as_ref()?;
+        match template {
+            WatcherTemplate::Claim => data.claim.clone(),
+            WatcherTemplate::Refund => data.refund.clone(),
+        }
+    }
+
+    /// Whether `refund`, a refund of the taker payment found while the swap runs, is the recorded refund template that
+    /// a watcher broadcast (CRD ch.09 §9.10B B11, plan D9): its output 0 pays as the template does and its identifier
+    /// is the template's.
+    fn is_watchers_refund(&self, refund: &coins::TransactionEnum) -> bool {
+        let Some(template) = self.recorded_watcher_template(WatcherTemplate::Refund) else {
+            return false;
+        };
+        let Ok(template_tx) = self.taker_coin.tx_enum_from_bytes(&template) else {
+            return false;
+        };
+        template_tx.tx_hash() == refund.tx_hash()
+            && matches!(pays_as_template(&self.taker_coin, Some(&template), refund), Ok(true))
     }
 
     async fn wait_for_taker_payment_spend(&self) -> Result<(Option<TakerSwapCommand>, Vec<TakerSwapEvent>), String> {
@@ -2866,6 +3466,17 @@ impl TakerSwap {
         &self,
         restart_secs: f64,
     ) -> Result<(Option<TakerSwapCommand>, Vec<TakerSwapEvent>), String> {
+        self.wait_for_taker_payment_spend_repeating(restart_secs, TAKER_WATCHER_REPEAT_SECS)
+            .await
+    }
+
+    /// [`Self::wait_for_taker_payment_spend_paced`], publishing the recorded watcher payload every
+    /// `watcher_repeat_secs` while the wait runs (CRD ch.09 §9.10B B10). The publication ends on every exit.
+    async fn wait_for_taker_payment_spend_repeating(
+        &self,
+        restart_secs: f64,
+        watcher_repeat_secs: f64,
+    ) -> Result<(Option<TakerSwapCommand>, Vec<TakerSwapEvent>), String> {
         let tx_hex = self.r().taker_payment.as_ref().unwrap().tx_hex.0.clone();
         let msg = SwapMsg::TakerPayment(tx_hex.clone());
         let send_abort_handle = broadcast_swap_message_every(
@@ -2877,8 +3488,8 @@ impl TakerSwap {
             self.node_key_pair,
         );
 
-        // Broadcast watcher data if both coins support watchers
-        let _watcher_abort_handle = self.maybe_broadcast_watcher_data(&tx_hex).await;
+        // CRD ch.09 §9.10B B10: the recorded watcher payload, published while the wait runs.
+        let watcher_publication = self.publish_recorded_watcher_payload(watcher_repeat_secs);
 
         let (confirmations, requires_nota, confirm_until, taker_payment_lock, from_block, swap_contract_address) = {
             let r = self.r();
@@ -2970,6 +3581,8 @@ impl TakerSwap {
             };
             spend_search = new_search();
         };
+        // The publication of the watcher payload ends with the wait for the spend, whatever ends it.
+        drop(watcher_publication);
         let tx = match found {
             Ok(t) => t,
             Err(err) => {
@@ -3634,12 +4247,17 @@ impl TakerSwap {
             Ok(Ok(Some(FoundSwapTxSpend::Refunded(tx)))) => {
                 let tx_hash = tx.tx_hash();
                 log!({"Swap {}: the taker payment is already refunded in {:02x}", self.uuid, tx_hash});
-                return RefundChainLook::Outcome(Some(TakerSwapCommand::Finish), vec![
-                    TakerSwapEvent::TakerPaymentRefunded(Some(TransactionIdentifier {
-                        tx_hex: tx.tx_hex().into(),
-                        tx_hash,
-                    })),
-                ]);
+                let refund = TransactionIdentifier {
+                    tx_hex: tx.tx_hex().into(),
+                    tx_hash,
+                };
+                // CRD ch.09 §9.10B B11, plan D9: the recorded refund template, broadcast by a watcher.
+                let event = if self.is_watchers_refund(&tx) {
+                    TakerSwapEvent::TakerPaymentRefundedByWatcher(refund)
+                } else {
+                    TakerSwapEvent::TakerPaymentRefunded(Some(refund))
+                };
+                return RefundChainLook::Outcome(Some(TakerSwapCommand::Finish), vec![event]);
             },
             // CRD ch.51, status note of 2026-12-19 after R118, item 3: the contract shows the taker payment refunded
             // by this node and no agreeing node returned the refund's log. Nothing is sent, and the event carries the
@@ -3870,11 +4488,12 @@ impl TakerSwap {
     }
 
     /// Records, for a swap the kick-start is about to resume at `command`, whether that is the payment step
-    /// (CRD ch.39 §39.11.5A) or the claim step.
+    /// (CRD ch.39 §39.11.5A), the claim step, or the wait for the spend of the taker payment (CRD ch.09 §9.10B B10).
     fn note_kick_start_command(&self, command: &TakerSwapCommand) {
         match command {
             TakerSwapCommand::SendTakerPayment => self.resumed_at_payment_step.store(true, Ordering::Relaxed),
             TakerSwapCommand::SpendMakerPayment => self.resumed_at_claim_step.store(true, Ordering::Relaxed),
+            TakerSwapCommand::WaitForTakerPaymentSpend => self.resumed_at_spend_wait.store(true, Ordering::Relaxed),
             _ => (),
         }
     }
@@ -5274,6 +5893,10 @@ pub(super) async fn spend_secret(coin: &MmCoinEnum, secret_hash: &[u8], spend_tx
     let secret = coin.extract_secret_from_spend(secret_hash, spend_tx).await?;
     crypto::secret_hash_algo::ensure_secret_matches_hash(secret, secret_hash)
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "taker_watcher_tests.rs"]
+mod taker_watcher_tests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod taker_swap_tests {

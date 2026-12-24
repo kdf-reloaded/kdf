@@ -173,6 +173,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     created again.
   - *What to do:* a client that offers small BTC orders should read the threshold of the refusal, or call
     `trade_preimage` first. The settings of the previous item turn it off. Detail: PR #696; CRD ch.60 R60.6.10.
+- **A TRON node entry that sets `Host`, `Content-Length`, `Transfer-Encoding` or `Connection` in its `headers` is
+  refused.** These names describe the HTTP request itself, and a wrong one breaks every request to the node. The
+  activation now fails with the existing error for an invalid header name, which names the node's position. The
+  same names are refused in EVM node headers and in `node_headers`.
+  - *What to do:* remove these names from the `headers` of your TRON node entries. Detail: PR #705; CRD ch.35
+    R35.1.18 item 1.
+
+### Added
+
+#### EVM nodes
+
+- **An EVM node can be sent an API key in a request header.** Some node providers take the key only in a header.
+  An entry of an EVM `nodes` list may now carry a `headers` object, for example
+  `{"url": "https://rpc.example.org/ethereum", "headers": {"X-API-Key": "..."}}`, whose headers go to that node only.
+  Until now `headers` was read for TRON nodes only. The new top-level `MM2.json` key `node_headers` maps a host name
+  to headers that go to every node of exactly that host over HTTPS, on EVM and TRON coins. A node's own header wins
+  over `node_headers` for the same name, and for TRON `tron_api_key` comes last. An invalid header refuses the
+  activation without repeating it. The values are secrets: no log line, error text, RPC answer or debug output shows
+  them, they go to no other node, and a request that carries one does not follow a redirect. In the browser build a
+  custom header needs the provider to allow it (a CORS preflight). A key in the URL works as before. Detail: PR #705;
+  CRD ch.35 R35.1.18; ch.21, status note of 2026-12-23 after R-N9.
 
 ### Changed
 
@@ -189,6 +210,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 #### Swaps
 
+- **Swap watchers now work for UTXO coins, BCH and QTUM.** A watcher is a node that finishes a legacy swap for a
+  taker that went offline. It claims the maker payment with a claim the taker signed in advance once the maker has
+  claimed, or it refunds the taker payment after the lock time. Until now no watcher could help a KDF Reloaded swap.
+  - *As a taker* (`use_watchers`, default `true`), the node hands the swap's data to watchers when both coins of the
+    swap take part: once before its payment is sent, once right after, then every 60 seconds while it waits for the
+    maker's claim, and at once when a swap resumes. The swap record then holds the event `WatcherMessageSent`
+    right after `TakerPaymentSent`, and a claim or refund by a watcher shows in `my_swap_status`, also while the
+    swap runs. `false` turns this off.
+  - *As a watcher* (`is_watcher`, default `false`), the node runs a job for each swap it receives, for coins it has
+    activated, with the timing of `watcher_conf`. It takes at most 64 jobs from one taker key and 512 in total. For a
+    coin read through its own daemon, the daemon must keep a transaction index. A coin read through Electrum needs
+    nothing.
+  - *Which coins:* UTXO coins, BCH and QTUM, when the coin holds its own private key (a single key or a software HD
+    wallet). A coin activated with a hardware wallet does not take part, on a taker or on a watcher. Siacoin no longer
+    takes part; other families do not yet.
+  - *With GLEEC KDF:* watchers work in both directions. When an HD maker holds different keys on its two coins,
+    only KDF Reloaded watchers can finish the swap.
+  - *For wallet applications:* a taker swap of these coins now has the event `WatcherMessageSent` in its list of
+    events. No transaction of the swap changes.
+
+  Settings and details: [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PR #712 (with the earlier
+  inert steps PR #691, PR #698, PR #703 and PR #706); CRD ch.09 §9.10B and its status notes.
 - **A finished legacy swap keeps its fiat prices, and its swap report carries the whole record.** When a legacy swap
   finishes with success, the node now writes `maker_coin_usd_price` and `taker_coin_usd_price` into the saved record,
   as decimal strings from its price sources or `null` when no price is known, so `my_swap_status` and
@@ -359,13 +402,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   after the send, then every 10 minutes, and every 3 minutes in the second half of the time before the
   counterparty can refund. Each raise is at least 10 % and at least the current fee, and follows a look at the
   payment, so a claim already mined is adopted instead. On the platform coin the fee of a claim never exceeds 10 %
-  of the claimed value; on an ERC20 token it never exceeds four times the fee of the claim's first variant.
+  of the claimed value; on an ERC20 token it never exceeds four times the fee of the claim's first variant. When a
+  raise would cost more, one replacement at exactly the cap is sent if that is still a step of 10 %, and the raises
+  go on on their schedule; the log line of such a replacement says it is at the cap.
   - A new optional coin setting `claim_fee_raise_cap` replaces a token's cap, in units of the platform coin; 0 means
     no raise, and a malformed value refuses the token's activation.
   - Each variant is listed by `my_swap_recovery_status`; the swap's events are unchanged. TRON and the other coin
     families keep their behavior.
 
-  Detail: PR #683; CRD ch.51, third status note of 2026-12-20 at the end of §51.6M.
+  Detail: PR #683 and PR #707 (the cap); CRD ch.51, third status note of 2026-12-20 and status note of 2026-12-23 at
+  the end of §51.6M.
 - **A legacy swap raises the fee of its pending claim on UTXO coins that are marked for it.** A new optional coin
   setting `claim_replaceable` (off by default; no coin is enabled) makes every claim of a legacy swap on a UTXO coin
   signal replaceability (BIP 125) with the lock time 0. While such a claim waits to be mined, the node replaces it
@@ -951,6 +997,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   answers. `recover_funds_of_swap` answers for it as for any refunded swap. This applies to ETH and ERC20 tokens.
   Detail: PR #670; CRD ch.51, status note of 2026-12-19 after R118.
 
+#### EVM nodes
+
+- **A node whose log reads always get HTTP 429 no longer counts as able to read the swap history.** Some public
+  nodes answer every request but `eth_getLogs`, and answer that one with HTTP 429 or another failure status and no
+  JSON-RPC error. The hourly check of the nodes learned nothing from such an answer, so the node stayed "not checked
+  yet" and counted as able for the check before a new swap. Now, when the check's log reads of a node fail that way
+  while the node answers the check's other requests, the node is not able until one of its log reads succeeds.
+  `node_status` shows it in the new field `log_probe_failed` (`null`, or the reason `slow_down` or `http_status`
+  and the time), and one WARN line names the node by host. The hold such an answer gives is unchanged. Detail: PR
+  #708; CRD ch.35, status note of 2026-12-23 after T35.62, test row T35.67; ch.64, status note of 2026-12-23.
+
 #### Swaps
 
 - **A running version-two swap now keeps the fee to send its own payment, also when the fee is paid in the
@@ -969,6 +1026,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   now part of the amount held back and of the amount the balance check requires. A pair without a dex fee is not
   changed. Detail: PR #701; CRD ch.52, status note of 2026-12-22 after R58, items 5 and 6,
   test row T33.
+- **A version-two swap between two UTXO coins now builds its scripts with the swap's secret hash as it is.** The
+  taker funding, taker payment and maker payment scripts hashed the 20-byte secret hash of such a pair once more,
+  so the script given in a refund or a spend did not match a payment output built with the hash as it is, and the
+  coin's node refused the transaction. A 20-byte secret hash is now used as it is and a 32-byte one is hashed once,
+  as in legacy swaps; reading the secret back from a spend accepts both widths. A secret hash of any other width is
+  now refused with an error, and no script is built for it. The data output of the maker payment now carries both
+  secret hashes, the maker's followed by the taker's, instead of the maker's alone. No release of this project
+  starts a fresh version-two swap (a fresh swap is always a legacy swap, and a version-two swap is only resumed
+  from storage), so no release of this project built a payment with the older script, and only the new one is built.
+  Detail: PR #710; CRD ch.15, the status notes after R6 and R30 (added by PR #711) and the implementation note
+  after them.
 
 ### Fixed
 
@@ -1382,6 +1450,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   fee of a pending claim is raised on EVM coins, in PR #683.
 - [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — part 4 built: the
   fee of a pending claim is raised on UTXO coins with the setting `claim_replaceable`, in PR #688.
+- [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — part 3: at the cap
+  one EVM replacement at exactly the cap, and the raises go on, in PR #707.
 - [`swap-minimum-for-claim-fee`](docs/plans/swap-minimum-for-claim-fee.md) — new, planning: the smallest swap on a UTXO
   coin whose fee is read from the network is 40 times its current claim fee, by a new setting, and orders that stay
   open follow it.
@@ -1394,6 +1464,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   PRs #689 and #696.
 - [`api-reference-html`](docs/plans/api-reference-html.md) — new, planning: HTML pages with the API reference of
   KDF Reloaded, one page per method; the open questions come first.
+- [`v1-taker-watchers`](docs/plans/v1-taker-watchers.md) — new, planning: v1 taker watchers for UTXO-standard, BCH
+  and QTUM, and watcher jobs kept over a restart, in PR #691; PR 1 to PR 3 built (inert) in PRs #698, #703 and #706;
+  PR 4, the switch on, built in PR #712, with the key condition on all three families (maintainer's decision of
+  2026-12-23).
 
 ### Known limitations
 
@@ -1401,6 +1475,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   has no storage of version-two swaps. The node must run with the same wallet secret, and the same HD account and
   address activated for both coins, as the node that started the swap, since the swap's own HTLC keys are derived
   again and are not stored. Detail: PR #697; CRD ch.52 §52.10A items 1 and 6.
+- **A watcher forgets its jobs when it restarts, and a taker cannot see whether a watcher took its swap.** A
+  watcher that restarts picks a swap up again only when its taker hands the data again, which an offline taker does
+  not. No watcher confirms that it took a swap, so a taker should stay online where it can. A swap whose HD maker
+  holds different keys on its two coins is finished only by KDF Reloaded watchers. Detail: PR #712; plan
+  [`v1-taker-watchers`](docs/plans/v1-taker-watchers.md), step 2.
 - **A refund sent on one host's answer can stay unconfirmed in the records.** The background check confirms TRON and
   QRC20 refunds but never sends them again, and it logs nothing about one that is not mined while the payment is
   unspent. A TRON transaction expires after 60 seconds; to send a new TRON refund, call `recover_funds_of_swap` again.
