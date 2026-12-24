@@ -13,6 +13,12 @@ use crate::{FeeApproxStage, FoundSwapTxSpend, TransactionEnum, WatcherAnswer, Wa
             WatcherTxIndex, WatcherTxIndexGap, WatcherValidatePaymentInput, WatcherValidateTakerFeeInput};
 use chain::TxHashAlgo;
 
+/// Whether a coin of the UTXO-standard, BCH or QTUM family opts in to watching (CRD ch.09 §9.10B B1): it holds its
+/// private key, as a single key or a software HD key. A coin signed by a hardware wallet does not opt in. The same
+/// answer gates the watcher role too: a watcher node neither subscribes to the coin's watcher topic nor accepts a job
+/// on it when the coin does not opt in, so it does not watch a hardware-signed coin either.
+pub fn watcher_opts_in(coin: &UtxoCoinFields) -> bool { coin.priv_key_policy.key_pair().is_some() }
+
 /// The answer to a transaction that the node does not know (yet).
 const NOT_FOUND: &str = "the transaction is not found yet";
 /// The fixed reason of a fetch of a transaction that failed.

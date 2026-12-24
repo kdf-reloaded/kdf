@@ -22,6 +22,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     application, read the list of RPC changes of this release.
   - Detail: [`RELOADED_VS_GLEEC.md`](RELOADED_VS_GLEEC.md), chapter "Compatibility policy and breaking changes of
     the RPC API".
+- **The events of a version-two swap have a new form in the answers.** In `my_swap_status`, `my_recent_swaps`,
+  `active_swaps` and the swap-status event stream, each event of a version-two swap is now an object with
+  `event_type` (its name) and `event_data` (its members); `Completed` has no `event_data`. A transaction is an object
+  with `tx_hex` and `tx_hash`, a trade fee an object with `coin`, `amount` and `paid_from_trading_vol`, and some
+  members and two events have new names: `TakerPaymentReceivedAndPreimageValidationSkipped`,
+  `TakerPaymentSentAndPreimageSendingSkipped`, `taker_coin_maker_address`, and the counterparty's HTLC keys with the
+  suffix `_from_taker` or `_from_maker`. This is the form GLEEC KDF stores and answers.
+  - *What to do:* a client that reads the events of a version-two swap reads the new form. Legacy swaps are not
+    affected. Detail: PR #697; CRD ch.52 §52.10A.
+- **Swap records that KDF Reloaded writes may not load in a GLEEC or Komodo node.** A database folder moves from
+  those nodes to KDF Reloaded, with running swaps, as described under "Fixed" below. The way back is not supported:
+  a record that KDF Reloaded has written to, such as a version-two swap it resumed, can hold members and reasons
+  those nodes do not know.
+  - *What to do:* finish the swaps before you move a database folder from KDF Reloaded to a GLEEC or Komodo node.
+    Detail: PR #697; CRD ch.52, status note of 2026-12-22 after §52.10A.
 - **A UTXO coin whose chain time cannot be read is refused at activation.** When a UTXO, BCH or QTUM coin is
   activated over Electrum, the node now reads the chain's median time past, as a claim or refund of the coin needs
   it. When no server gives that time and a server served headers that give none, activation fails with
@@ -195,6 +210,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 #### Swaps
 
+- **Swap watchers now work for UTXO coins, BCH and QTUM.** A watcher is a node that finishes a legacy swap for a
+  taker that went offline. It claims the maker payment with a claim the taker signed in advance once the maker has
+  claimed, or it refunds the taker payment after the lock time. Until now no watcher could help a KDF Reloaded swap.
+  - *As a taker* (`use_watchers`, default `true`), the node hands the swap's data to watchers when both coins of the
+    swap take part: once before its payment is sent, once right after, then every 600 seconds while it waits for the
+    maker's claim, and at once when a swap resumes. The swap record then holds the event `WatcherMessageSent`
+    right after `TakerPaymentSent`, and a claim or refund by a watcher shows in `my_swap_status`, also while the
+    swap runs. `false` turns this off.
+  - *As a watcher* (`is_watcher`, default `false`), the node runs a job for each swap it receives, for coins it has
+    activated, with the timing of `watcher_conf`. It takes at most 64 jobs from one taker key and 512 in total. For a
+    coin read through its own daemon, the daemon must keep a transaction index. A coin read through Electrum needs
+    nothing.
+  - *Which coins:* UTXO coins, BCH and QTUM, when the coin holds its own private key (a single key or a software HD
+    wallet). A coin activated with a hardware wallet does not take part, on a taker or on a watcher. Siacoin no longer
+    takes part; other families do not yet.
+  - *With GLEEC KDF:* watchers work in both directions. When an HD maker holds different keys on its two coins,
+    only KDF Reloaded watchers can finish the swap.
+  - *For wallet applications:* a taker swap of these coins now has the event `WatcherMessageSent` in its list of
+    events. No transaction of the swap changes.
+
+  Settings and details: [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PR #712 (with the earlier
+  inert steps PR #691, PR #698, PR #703 and PR #706); CRD ch.09 §9.10B and its status notes.
+- **A watcher keeps its jobs over a restart.** A watcher node stores each job once the swap's trading fee was
+  checked, in a file of its own, `RELOADED_WATCHER_JOBS.db`, next to `MM2.db` in the wallet's folder. After a restart
+  each stored job continues once both of its coins are activated, so a swap whose taker went offline is still claimed
+  or refunded. A job's record is kept for 7 days after the job ended; until then the same swap data starts no new
+  job. The file belongs to the wallet that took the jobs; back it up with the rest of `dbdir`. `MM2.db` and its
+  migration state do not change. The browser build keeps jobs in memory only. Settings and details:
+  [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PR #713; CRD ch.09 §9.10B B12 and its status notes.
 - **A finished legacy swap keeps its fiat prices, and its swap report carries the whole record.** When a legacy swap
   finishes with success, the node now writes `maker_coin_usd_price` and `taker_coin_usd_price` into the saved record,
   as decimal strings from its price sources or `null` when no price is known, so `my_swap_status` and
@@ -803,6 +847,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 #### Swaps
 
+- **A version-two swap that a GLEEC or Komodo node started and saved now loads and finishes.** When their database
+  folder is moved to KDF Reloaded with version-two swaps still running, the node now reads each swap's stored row
+  and resumes it: amounts stored as exact fractions such as `1/777`, the secret-hash algorithm codes `1` and `2`, the
+  event form of their records, every reason they store, and the 32-byte keys and secrets. Before, such a swap was not
+  loaded, so its funds got no automatic refund. Before resuming, the node checks that the stored secret hash belongs
+  to the stored secret, and refuses the swap otherwise; a code `1` whose hash matches SHA-256 instead reads as
+  SHA-256, the meaning that code had in rows earlier KDF Reloaded builds wrote. That second meaning is deprecated and
+  will be removed in a coming version. The resumed swap keeps writing its events in the same form, and the
+  swap-status answers read the stored amounts in both forms. The browser build does not store version-two swaps, so
+  this applies to the native build. Detail: PR #697; CRD ch.52 §52.10A and the status note of 2026-12-22 after it.
 - **A legacy swap that a GLEEC or Komodo node saved now loads and keeps its whole record.** When their database
   folder is moved to KDF Reloaded with legacy swaps still running, three parts of the saved record now load and stay
   as they were written: a refund event with `"data": null` (a coin that refunds its payment by itself, such as a
@@ -979,6 +1033,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   now part of the amount held back and of the amount the balance check requires. A pair without a dex fee is not
   changed. Detail: PR #701; CRD ch.52, status note of 2026-12-22 after R58, items 5 and 6,
   test row T33.
+- **A version-two swap between two UTXO coins now builds its scripts with the swap's secret hash as it is.** The
+  taker funding, taker payment and maker payment scripts hashed the 20-byte secret hash of such a pair once more,
+  so the script given in a refund or a spend did not match a payment output built with the hash as it is, and the
+  coin's node refused the transaction. A 20-byte secret hash is now used as it is and a 32-byte one is hashed once,
+  as in legacy swaps; reading the secret back from a spend accepts both widths. A secret hash of any other width is
+  now refused with an error, and no script is built for it. The data output of the maker payment now carries both
+  secret hashes, the maker's followed by the taker's, instead of the maker's alone. No release of this project
+  starts a fresh version-two swap (a fresh swap is always a legacy swap, and a version-two swap is only resumed
+  from storage), so no release of this project built a payment with the older script, and only the new one is built.
+  Detail: PR #710; CRD ch.15, the status notes after R6 and R30 (added by PR #711) and the implementation note
+  after them.
 
 ### Fixed
 
@@ -1406,9 +1471,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   PRs #689 and #696.
 - [`api-reference-html`](docs/plans/api-reference-html.md) — new, planning: HTML pages with the API reference of
   KDF Reloaded, one page per method; the open questions come first.
+- [`v1-taker-watchers`](docs/plans/v1-taker-watchers.md) — new, planning: v1 taker watchers for UTXO-standard, BCH
+  and QTUM, and watcher jobs kept over a restart, in PR #691; PR 1 to PR 3 built (inert) in PRs #698, #703 and #706;
+  PR 4, the switch on, built in PR #712, with the key condition on all three families (maintainer's decision of
+  2026-12-23); PR 5, watcher jobs kept over a restart, built in PR #713; the RPC that lists the stored jobs moved
+  to a PR 6.
 
 ### Known limitations
 
+- **A version-two swap moved from a GLEEC or Komodo node resumes in the native build only.** The browser build still
+  has no storage of version-two swaps. The node must run with the same wallet secret, and the same HD account and
+  address activated for both coins, as the node that started the swap, since the swap's own HTLC keys are derived
+  again and are not stored. Detail: PR #697; CRD ch.52 §52.10A items 1 and 6.
+- **A taker cannot see whether a watcher took its swap.** No watcher confirms that it took a swap, so a taker
+  should stay online where it can. A swap whose HD maker holds different keys on its two coins is finished only by
+  KDF Reloaded watchers. Detail: PR #712; plan [`v1-taker-watchers`](docs/plans/v1-taker-watchers.md).
 - **A refund sent on one host's answer can stay unconfirmed in the records.** The background check confirms TRON and
   QRC20 refunds but never sends them again, and it logs nothing about one that is not mined while the payment is
   unspent. A TRON transaction expires after 60 seconds; to send a new TRON refund, call `recover_funds_of_swap` again.

@@ -1319,6 +1319,50 @@ B13. **Tests this section adds** (beside those of the plan). A job received
 >   is covered by Reloaded watchers only; a reference watcher still refuses
 >   it. A swap whose maker holds one key is covered by both.
 
+> **Status note (2026-12-23, Reloaded-original, clean side; maintainer
+> decision of 2026-12-23).** This note adds to B1 and B5; their text stays
+> as written.
+>
+> - *The key condition covers all three families (B1).* A coin of the
+>   UTXO-standard, BCH or QTUM family opts in only when it holds its private
+>   key: a single key or a software HD key. A coin signed by a hardware or
+>   external signer does not opt in, whichever of the three families it
+>   belongs to. B1's wording attached the condition to UTXO-standard alone.
+> - *The watcher role (B5).* The same opt-in decides a watcher's
+>   subscription and its admission (B6, "both coins are enabled and opt
+>   in"). A watcher node therefore does not watch a coin it activated with a
+>   hardware signer, although a watcher signs nothing. This is accepted for
+>   step 1.
+
+> **Status note (2026-12-24, Reloaded-original, clean side; maintainer
+> decision of 2026-12-24 on the duplicate rule).** This note adds to B10 and
+> B12; their text stays as written.
+>
+> - *Where jobs are kept (B12).* B12 says "the node's swap database". Chapter
+>   44 R44.9.5 allows no Reloaded table in `MM2.db` and no ledger state after
+>   15, so the jobs are kept in a Reloaded-own file,
+>   `RELOADED_WATCHER_JOBS.db`, in the same per-wallet directory as `MM2.db`.
+>   It has its own layout version, and a file with a newer layout is
+>   refused and left untouched. A node that is not a watcher never creates
+>   the file. A file that cannot be opened leaves the node starting, with
+>   its jobs kept in memory only.
+> - *The duplicate rule (B12).* A stored job refuses a payload with the same
+>   key, whether the job runs or ended, until its row is deleted 7 days after
+>   the job's end. A watcher that keeps its jobs in memory only (item 14)
+>   starts a new job when the same payload comes again after a job ended.
+>   The maintainer accepted the 7-day refusal on 2026-12-24.
+> - *What a resumed job does.* A resumed job counts toward the job limits of
+>   plan D6 but is not refused by them, and the transaction-index condition
+>   of the note of 2026-12-22 applies at every resume. A job that ends
+>   because the node stops does not store its end, so it resumes after the
+>   restart. A row that cannot be read is ended with the error outcome, and
+>   the other rows still resume.
+> - *The stored payload.* The payload is stored re-encoded from its decoded
+>   form, so positions after the 17th are not kept. A later position needs
+>   the stored form changed to the received bytes.
+> - *The interval (B10).* With jobs kept over a restart, the taker repeats its
+>   payload every 600 seconds.
+
 ## 9.11 Tests
 
 T1. **Topic-shape test.** The substrate shall include a
@@ -1790,3 +1834,14 @@ V3. The publish-subscribe overlay the substrate rides on is
   watcher jobs kept over a restart. *Inputs:* §9.10A as cleared on
   2026-12-20, the maintainer's decisions of 2026-12-22 and this repository's
   own code. No other reference input was used. It needs no Dirty Gate pass.
+- *Reloaded-original addition (2026-12-23): the key condition of §9.10B B1.*
+  A status note at the end of §9.10B extends B1's key condition to BCH and
+  QTUM and states that it also decides the watcher role. *Inputs:* the
+  maintainer's decision of 2026-12-23 and this repository's own code. No
+  reference input was used. It needs no Dirty Gate pass.
+- *Reloaded-original addition (2026-12-24): stored jobs (§9.10B B10, B12).*
+  A status note at the end of §9.10B records where the jobs are kept, the
+  duplicate rule, what a resumed job does, the stored payload and the
+  interval. *Inputs:* chapter 44 R44.9.5, the maintainer's decision of
+  2026-12-24 and this repository's own code. No reference input was used.
+  It needs no Dirty Gate pass.

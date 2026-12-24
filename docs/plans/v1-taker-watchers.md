@@ -247,18 +247,22 @@ case of item 7.2 by resume stage, including the cases where the reference fails 
 
 ### PR 4: switch on
 
-- `is_supported_by_watchers` is true for UTXO-standard when the coin holds its private key (a single key or a
-  software HD key; not a hardware or external signer), and for BCH and QTUM.
+- `is_supported_by_watchers` is true for UTXO-standard, BCH and QTUM when the coin holds its private key (a single
+  key or a software HD key; not a hardware or external signer); maintainer's decision of 2026-12-23. The same flag
+  decides the watcher's subscription and admission.
 - CHANGELOG, `docs/GLEEC_COMPATIBILITY.md` (watchers now work between both implementations; Reloaded differences),
   the operator documentation of `is_watcher`, `use_watchers` and `watcher_conf`, including that a watcher on a coin's
   own daemon needs that daemon to keep a transaction index.
 - The lab rows run on this build before the PR is marked ready.
 
+Built in PR #712.
+
 ## Step 2: jobs that survive a restart
 
 ### PR 5: stored jobs
 
-- Each job is stored in a new table of the node's swap database once its fee check has passed. A job that fails
+- Each job is stored once its fee check has passed, in a Reloaded-own file next to the node's swap database (ch.44
+  R44.9.5 allows no Reloaded table in `MM2.db`; ch.09 §9.10B, status note of 2026-12-24). A job that fails
   before that leaves no row. The row holds the job's end (PR 2, "The job's end") and the furthest check the job
   has passed: the fee check, or the payment check.
 - At start-up, after the coins of a stored job are enabled, each stored job resumes after the furthest check it
@@ -273,11 +277,15 @@ case of item 7.2 by resume stage, including the cases where the reference fails 
 - D1's interval moves to 600 s.
 - The browser build keeps jobs in memory only (D8).
 - An RPC `watcher::jobs` (mmrpc 2.0) lists the stored jobs: swap id, coins, state, end time, outcome. It shows no
-  transaction bytes. This can be a separate PR 6 if PR 5 grows large.
+  transaction bytes. It is a separate PR 6.
+- A stored job refuses the same payload until its row is deleted, 7 days after the job's end (maintainer's decision
+  of 2026-12-24).
 
 Tests: a stored job survives a restart in each state and ends with the same outcome; a restart after start + 4/5 of
 the lock duration, while the job searches for the spend, still refunds at start + 1.5 ×; a duplicate after a restart is
-refused; the deletion after 7 days; the database migration on an existing database.
+refused; the deletion after 7 days; an existing file is opened as it is, and a newer layout is refused.
+
+Built in PR #713.
 
 ## Reloaded behavior (invisible to peers)
 

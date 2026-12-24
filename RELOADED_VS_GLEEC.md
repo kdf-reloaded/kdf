@@ -487,6 +487,15 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   an entry with `"sent_on_one_host": true`. Claims, reads of the counterparty's payment and reads that conclude keep
   the rule above. This is a Reloaded addition and makes no parity claim; no message and no transaction a peer
   validates changes. CRD ch.51 §51.6G, status note of 2026-12-19.
+- **A version-two swap record moves to KDF Reloaded, not back.** KDF Reloaded loads and finishes a version-two swap
+  that GLEEC KDF started and saved (CRD ch.52 §52.10A), and writes the swap's further events in the same form. Three
+  things differ. Before it resumes such a swap, KDF Reloaded checks that the stored secret hash belongs to the stored
+  secret and refuses the swap otherwise; GLEEC KDF does not read the stored hash. A code `1` whose hash matches
+  SHA-256 reads as SHA-256 (the meaning earlier KDF Reloaded builds gave that code); this second meaning is
+  deprecated. A record KDF Reloaded writes can hold its own reason `InternalError` and members GLEEC KDF does not
+  know, so GLEEC KDF may no longer load it. The amounts of a version-two swap in the status answers carry a
+  `decimal` cut at the coin's decimals; `rational` and `fraction` are exact. No switch; decided by the maintainer on
+  2026-12-22. CRD ch.52, status note of 2026-12-22 after §52.10A.
 - **The legacy taker looks for the maker's claim while it waits for its own payment's confirmations.** GLEEC KDF's taker looks for the maker's claim of the taker payment at once (CRD ch.51 R30). KDF Reloaded's taker keeps a wait for its own payment's confirmations and runs the same search alongside it: a claim found during the wait ends it and the taker claims the maker payment, and a wait that fails is only logged, so the search goes on until the payment's lock time as GLEEC KDF's does. The taker no longer records `TakerPaymentWaitConfirmFailed`; a record stored with it still finishes through the refund chain. No peer observes the difference (no wire message, RPC shape or transaction changes). No switch; decided by the maintainer on 2026-12-12. CRD ch.51 R30, status note of 2026-12-12.
 - **A legacy swap whose own EVM payment the swap contract shows refunded ends as refunded without the refund's log.** When no node of an ETH or ERC20 coin returns the `SenderRefunded` log of the swap's own payment, KDF Reloaded reads the contract's state and stored payment hash of that payment at a confirmed block. When they show it refunded by its sender, the swap ends with `TakerPaymentRefunded` or `MakerPaymentRefunded`. The event carries an empty `tx_hex` and `tx_hash` when no node returned the refund's transaction. An EVM maker also makes this read once before it sends its refund. A client that reads the refund's transaction hash from the swap's events gets an empty one in this case. GLEEC KDF's behavior in this case was not checked. Nothing a peer validates changes. No switch. CRD ch.51, status note of 2026-12-19 after R118.
 - **A legacy swap confirms its own claim, sends it again, and does not refund after it.** After its claim of the maker payment, a KDF Reloaded taker reads the claim's confirmation, with the confirmation count the swap uses for the maker coin, until the later of the maker payment's lock time and the start of that wait, plus 3700 seconds. A claim that was mined but failed (EVM, QRC20) is sent again, by the taker and by the maker, up to three times per run with 1.5, 2 and 3 times the normal gas limit, each time after a look that shows the payment still unspent; an unconfirmed UTXO-based or Sia claim is broadcast again every ten minutes. A taker whose claim is still not confirmed ends with `MakerPaymentSpendConfirmFailed` and stays recoverable. It never refunds a taker payment the maker has spent, and a taker that resumes after a failed claim send claims again. GLEEC KDF waits for the taker's claim until the taker payment's lock time plus 3700 seconds, enters the taker's refund chain when that wait fails, and does not send a claim again on either side. `recover_funds_of_swap` gives the same answers as GLEEC KDF for every record GLEEC KDF writes; in addition it sends a maker's claim again when that claim reads as mined and failed while the taker payment is unspent. Nothing a peer validates changes. No switch. CRD ch.51 §51.6L (R128 to R139).
@@ -1285,6 +1294,25 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   not checked. No message between the peers and nothing that a peer validates changes, so no switch exists. Detail:
   PR #648; CRD ch.51, status note of 2026-12-17 after R29.
 
+- **Swap watchers work for UTXO, BCH and QTUM coins, with Reloaded differences.** A watcher finishes a legacy swap for
+  a taker that went offline. `is_watcher`, `use_watchers` and `watcher_conf` mean the same as in GLEEC KDF, and
+  watchers work between both implementations. A coin takes part only when it holds its own private key, for the
+  three families alike; a coin activated with a hardware wallet does not, also not on a watcher. Siacoin no longer
+  takes part, as in GLEEC KDF. Both hand the swap data right after the taker payment and then every 600 seconds
+  while the taker waits; a KDF Reloaded taker also hands it once before its payment is sent and at once when a swap
+  resumes. Its data carries one more position, the maker's key on the taker coin, which GLEEC KDF watchers ignore,
+  so a swap whose HD maker holds different keys on its two coins is finished only by KDF Reloaded watchers. It
+  records a watcher's claim or refund also while the swap runs, and logs a warning where GLEEC KDF fails to load the
+  swap. A KDF Reloaded watcher listens on every activation route, limits its jobs (64 per taker key, 512 in total),
+  needs a transaction index on a coin's own daemon, tries failed reads and refused sends again until the job ends,
+  and refuses swap data whose start lies more than 10 minutes ahead. It keeps its jobs over a restart, in a file of
+  its own next to `MM2.db` (GLEEC KDF keeps none), and a job's record refuses the same swap data until 7 days after
+  the job ended, where a watcher that keeps its jobs only in memory starts a new job when the data comes again. No
+  transaction changes, so no switch exists for these differences; row in
+  [`docs/GLEEC_COMPATIBILITY.md`](docs/GLEEC_COMPATIBILITY.md), operator settings in
+  [`docs/NETWORK_CONFIG.md`](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PRs #712 and #713; plan
+  [`v1-taker-watchers`](docs/plans/v1-taker-watchers.md); CRD ch.09 §9.10B and its status notes.
+
 ### Removed / disabled in KDF Reloaded
 
 - iOS build target removed from the alpha release matrix.
@@ -1463,14 +1491,6 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   activation can produce such a policy yet, so the second refusal only guards
   the policies that come later. No switch exists. CRD ch.36 R36.1.2, ch.35
   R35.2.7. PR #319.
-- **A node does not watch swaps of UTXO, BCH and QTUM coins.** The checks a
-  watcher runs are not implemented for these coins yet, so a node with
-  `is_watcher` set does not subscribe to their watcher topics. GLEEC KDF
-  watches swaps of these coins, and does not watch Siacoin swaps, which KDF
-  Reloaded does. No switch exists. Watching for these coins is planned to
-  return with the taker-side watcher hand-off. See
-  [`docs/GLEEC_COMPATIBILITY.md`](docs/GLEEC_COMPATIBILITY.md) and
-  [CRD ch.09 R17](docs/reloaded-rewrite/09-watcher-reward-infrastructure.md).
 
 ### Work in progress
 
@@ -1491,8 +1511,8 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   (it refused and broadcast nothing); the chain-reading recovery of a Siacoin
   payment has unit tests only.
   Still open: the V2 swap protocol is not implemented for SC (ch.20 D5,
-  V1 only); a watching node can refund but not spend a Siacoin payment for
-  the taker (ch.20 D7); the fixed 0.00002 SC swap fee is a watch item (ch.20
+  V1 only); Siacoin does not take part in swap watching until a Siacoin
+  analysis (ch.09 §9.10B B1); the fixed 0.00002 SC swap fee is a watch item (ch.20
   R-S11); Siacoin in a browser (WASM) build is untested.
 - The hash of the passphrase text under an HD login. Each coin swaps with its own key, and the node trades under the internal key, the key `get_public_key` reports, as in GLEEC KDF (CRD ch.05 §5.12C and §5.12D; PRs #250, #254). KDF Reloaded still keeps the passphrase hash for three things: the swaps an earlier build started with it, a Lightning node's seed, and the activation of BCH with its tokens, until plan item H7 moves that to the coin key. GLEEC KDF never uses that hash under an HD login. Tendermint is no longer on the list: under an HD login `enable_tendermint_with_assets` and `task::enable_tendermint` derive the coin's key from the seed at the coin's `derivation_path` extended by `path_to_address` (default account 0, `External`, address 0), as GLEEC KDF does and as other wallets derive a Cosmos address (`m/44'/118'/0'/0/0` for ATOM), and the coin's public key is derived from that key. A coin configuration without `derivation_path`, or a `path_to_address` that cannot be derived, fails the activation with `PlatformCoinCreationError`. An iguana login does not change. There is no switch. The address of a Tendermint coin under an HD login changes at the upgrade, so funds on the old address are moved first (see the changelog's upgrade note). Plan [`hd-key-unification`](docs/plans/hd-key-unification.md) and [`tendermint-activation-features`](docs/plans/tendermint-activation-features.md); CRD ch.05 R46, ch.36 R36.1.2 and R36.1.4 step 3. PR #319.
 - **Legacy `enable` and `electrum` under an HD login.** Today KDF Reloaded binds such a coin to the internal key and answers with that key's address. GLEEC KDF builds the coin with the coin's own HD key at `path_to_address` under its `derivation_path`, registers it, and then fails the response; the coin stays enabled. Planned: KDF Reloaded binds the coin's own HD key in the same way and answers successfully with its address. A compatibility switch, on by default, keeps that answer; switched off, the node fails the response as GLEEC KDF does. The switch is named when the work lands. In both positions the address such a coin shows changes at that upgrade, so funds on the old address are moved to an HD address first. A coin configuration without `derivation_path` fails this activation at GLEEC KDF; KDF Reloaded's answer for it is settled with the work. Plan [`hd-key-unification`](docs/plans/hd-key-unification.md), item H7; CRD ch.55 R55.4.10.
