@@ -11,7 +11,7 @@ use mm2_test_helpers::for_tests::{check_my_swap_status, check_recent_swaps, chec
                                   from_env_file, mm_spat, sign_message, verify_message, wait_till_history_has_records,
                                   LocalStart, MarketMakerIt, RaiiDump, MAKER_COMPLETED_SWAP_EVENTS,
                                   MAKER_ERROR_EVENTS, MAKER_SUCCESS_EVENTS, TAKER_COMPLETED_SWAP_EVENTS,
-                                  TAKER_ERROR_EVENTS, TAKER_SUCCESS_EVENTS};
+                                  TAKER_COMPLETED_SWAP_EVENTS_WITH_WATCHERS, TAKER_ERROR_EVENTS, TAKER_SUCCESS_EVENTS};
 use serde_json::{self as json, Value as Json};
 use std::collections::HashMap;
 use std::convert::TryFrom;
@@ -838,6 +838,18 @@ fn test_rpc_password_from_json_no_userpass() {
     );
 }
 
+/// The events of a taker swap of `base`/`rel` in [`trade_base_rel_electrum`] that went through. Of the coins of that
+/// test, DOC and MARTY opt in to watchers (UTXO coins holding their private key, CRD ch.09 §9.10B B1); ETH, JST and
+/// ZOMBIE do not. With both coins opting in, the taker records `WatcherMessageSent` after its payment.
+fn taker_completed_events(base: &str, rel: &str) -> &'static [&'static str] {
+    let opts_in = |ticker: &str| matches!(ticker, "DOC" | "MARTY");
+    if opts_in(base) && opts_in(rel) {
+        &TAKER_COMPLETED_SWAP_EVENTS_WITH_WATCHERS
+    } else {
+        &TAKER_COMPLETED_SWAP_EVENTS
+    }
+}
+
 /// Trading test using coins with remote RPC (Electrum, ETH nodes), it needs only ENV variables to be set, coins daemons are not required.
 /// Trades few pairs concurrently to speed up the process and also act like "load" test
 async fn trade_base_rel_electrum(
@@ -1002,7 +1014,7 @@ async fn trade_base_rel_electrum(
             .unwrap()
     }
 
-    for uuid in uuids.iter() {
+    for ((base, rel), uuid) in pairs.iter().zip(uuids.iter()) {
         mm_bob
             .wait_for_log(900., |log| log.contains(&format!("[swap uuid={}] Finished", uuid)))
             .await
@@ -1022,7 +1034,7 @@ async fn trade_base_rel_electrum(
             uuid,
             &TAKER_SUCCESS_EVENTS,
             &TAKER_ERROR_EVENTS,
-            &TAKER_COMPLETED_SWAP_EVENTS,
+            taker_completed_events(base, rel),
             BigDecimal::try_from(volume).unwrap(),
             BigDecimal::try_from(volume).unwrap(),
         )
@@ -1045,13 +1057,13 @@ async fn trade_base_rel_electrum(
     Timer::sleep(3.).await;
 
     #[cfg(all(not(target_arch = "wasm32"), not(feature = "zhtlc-native-tests")))]
-    for uuid in uuids.iter() {
+    for ((base, rel), uuid) in pairs.iter().zip(uuids.iter()) {
         log!("Checking alice status..");
         check_stats_swap_status(
             &mm_alice,
             uuid,
             &MAKER_COMPLETED_SWAP_EVENTS,
-            &TAKER_COMPLETED_SWAP_EVENTS,
+            taker_completed_events(base, rel),
         )
         .await;
 
@@ -1060,7 +1072,7 @@ async fn trade_base_rel_electrum(
             &mm_bob,
             uuid,
             &MAKER_COMPLETED_SWAP_EVENTS,
-            &TAKER_COMPLETED_SWAP_EVENTS,
+            taker_completed_events(base, rel),
         )
         .await;
     }

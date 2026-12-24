@@ -195,6 +195,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 #### Swaps
 
+- **Swap watchers now work for UTXO coins, BCH and QTUM.** A watcher is a node that finishes a legacy swap for a
+  taker that went offline. It claims the maker payment with a claim the taker signed in advance once the maker has
+  claimed, or it refunds the taker payment after the lock time. Until now no watcher could help a KDF Reloaded swap.
+  - *As a taker* (`use_watchers`, default `true`), the node hands the swap's data to watchers when both coins of the
+    swap take part: once before its payment is sent, once right after, then every 60 seconds while it waits for the
+    maker's claim, and at once when a swap resumes. The swap record then holds the event `WatcherMessageSent`
+    right after `TakerPaymentSent`, and a claim or refund by a watcher shows in `my_swap_status`, also while the
+    swap runs. `false` turns this off.
+  - *As a watcher* (`is_watcher`, default `false`), the node runs a job for each swap it receives, for coins it has
+    activated, with the timing of `watcher_conf`. It takes at most 64 jobs from one taker key and 512 in total. For a
+    coin read through its own daemon, the daemon must keep a transaction index. A coin read through Electrum needs
+    nothing.
+  - *Which coins:* UTXO coins, BCH and QTUM, when the coin holds its own private key (a single key or a software HD
+    wallet). A coin activated with a hardware wallet does not take part, on a taker or on a watcher. Siacoin no longer
+    takes part; other families do not yet.
+  - *With GLEEC KDF:* watchers work in both directions. When an HD maker holds different keys on its two coins,
+    only KDF Reloaded watchers can finish the swap.
+  - *For wallet applications:* a taker swap of these coins now has the event `WatcherMessageSent` in its list of
+    events. No transaction of the swap changes.
+
+  Settings and details: [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PR #712 (with the earlier
+  inert steps PR #691, PR #698, PR #703 and PR #706); CRD ch.09 §9.10B and its status notes.
 - **A finished legacy swap keeps its fiat prices, and its swap report carries the whole record.** When a legacy swap
   finishes with success, the node now writes `maker_coin_usd_price` and `taker_coin_usd_price` into the saved record,
   as decimal strings from its price sources or `null` when no price is known, so `my_swap_status` and
@@ -1406,9 +1428,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   PRs #689 and #696.
 - [`api-reference-html`](docs/plans/api-reference-html.md) — new, planning: HTML pages with the API reference of
   KDF Reloaded, one page per method; the open questions come first.
+- [`v1-taker-watchers`](docs/plans/v1-taker-watchers.md) — new, planning: v1 taker watchers for UTXO-standard, BCH
+  and QTUM, and watcher jobs kept over a restart, in PR #691; PR 1 to PR 3 built (inert) in PRs #698, #703 and #706;
+  PR 4, the switch on, built in PR #712, with the key condition on all three families (maintainer's decision of
+  2026-12-23).
 
 ### Known limitations
 
+- **A watcher forgets its jobs when it restarts, and a taker cannot see whether a watcher took its swap.** A
+  watcher that restarts picks a swap up again only when its taker hands the data again, which an offline taker does
+  not. No watcher confirms that it took a swap, so a taker should stay online where it can. A swap whose HD maker
+  holds different keys on its two coins is finished only by KDF Reloaded watchers. Detail: PR #712; plan
+  [`v1-taker-watchers`](docs/plans/v1-taker-watchers.md), step 2.
 - **A refund sent on one host's answer can stay unconfirmed in the records.** The background check confirms TRON and
   QRC20 refunds but never sends them again, and it logs nothing about one that is not mined while the payment is
   unspent. A TRON transaction expires after 60 seconds; to send a new TRON refund, call `recover_funds_of_swap` again.
