@@ -54,6 +54,8 @@ netids 8762 and 6133.
 - ZEC can be sent again, in the version-5 transaction format.
 - Tendermint coins gain a transaction history, watch-only activation and WalletConnect signing.
 - Most RPC methods that had only the older request form also accept `mmrpc: "2.0"` requests.
+- A quickstart for operators: from download to a running node, see
+  [`docs/OPERATOR_QUICKSTART.md`](docs/OPERATOR_QUICKSTART.md).
 - Many fixes for QTUM and QRC20 tokens, WalletConnect, HD wallets, transaction history and browser builds.
 
 Read the breaking changes in the [`CHANGELOG`](CHANGELOG.md) before you upgrade.
@@ -82,6 +84,27 @@ Read the breaking changes in the [`CHANGELOG`](CHANGELOG.md) before you upgrade.
 - A maker no longer sends its payment after the taker has stopped waiting for it.
 - A node that refuses every `eth_getLogs` request no longer slows the log searches of a coin for the whole session.
 
+## In preparation
+
+### 0.6.0 (unreleased)
+
+- Swap watchers work for UTXO coins, BCH and QTUM: a watcher can finish or refund a taker's legacy swap while the
+  taker's node is offline. A watcher still forgets its jobs when it restarts, so a taker should stay online where it
+  can.
+- TRON coins can trade: TRX and TRC20 tokens have legacy (version-1) swaps through the existing public TRON swap
+  contract. The counterparty must run KDF Reloaded 0.6.0 or later.
+- A taker keeps claiming the maker payment until the claim is in or the maker's refund is confirmed, swaps that
+  ended while the taker could not claim are opened again, and a pending claim gets a higher fee on EVM coins and on
+  UTXO coins marked for it.
+- On BTC and the other UTXO coins whose fee is read from the network, orders that are small for the current fee
+  leave the order book. A UTXO swap starts only when the wallet's chain of unconfirmed transactions has room for it.
+- EVM nodes: an API key can be sent in a request header, the node checks what each EVM node can do for a swap, and
+  an EVM coin pauses its orders while fewer than two of its hosts can read the swap history.
+- From this release on, the data a node stores is not guaranteed to stay readable by other implementations of the
+  Komodo DeFi Framework, and name lookups go to the computer's own resolver by default.
+
+Read the breaking changes in the [`CHANGELOG`](CHANGELOG.md) before you upgrade.
+
 ## Next
 
 These are the next larger pieces of work. No version or date is assigned to them here.
@@ -91,15 +114,8 @@ These are the next larger pieces of work. No version or date is assigned to them
   [ch.52](docs/reloaded-rewrite/52-swap-v2-state-machine.md).
 - **Solana swaps.** SOL and SPL tokens can be held and sent, not traded. See
   [`solana-support`](docs/plans/solana-support.md).
-- **TRON swaps.** Legacy (version-1) TRON swaps are switched on for the next release, with KDF Reloaded
-  counterparties only, through the existing public swap contract. A small swap on mainnet comes before the
-  release. See [`tron-swap-support`](docs/plans/tron-swap-support.md).
 - **SLP tokens.** Finishing the support for SLP tokens and testing it on a live network; parts of the SLP
   changes so far rest on unit tests only.
-- **Swap watchers.** A watcher that can finish or refund a swap while your node is offline does not work
-  yet, so the node has to keep running until its swaps have finished. The work starts with the watcher
-  architecture.
-- **An operator quickstart.** A short guide from download to a running node and a first swap.
 
 ## Stable (v1.0.0)
 
