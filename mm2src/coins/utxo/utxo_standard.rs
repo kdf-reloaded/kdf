@@ -568,9 +568,12 @@ impl SwapOps for UtxoStandardCoin {
     }
 }
 
-// The watcher methods of the family (CRD ch.09 §9.10A); the family does not opt in to watching yet (CRD ch.09 R17).
+// The watcher methods of the family (CRD ch.09 §9.10A); the family opts in to watching when the coin holds its
+// private key (CRD ch.09 §9.10B B1).
 #[async_trait]
 impl WatcherOps for UtxoStandardCoin {
+    fn is_supported_by_watchers(&self) -> bool { utxo_common::watcher_opts_in(self.as_ref()) }
+
     fn watcher_validate_taker_fee(
         &self,
         input: crate::WatcherValidateTakerFeeInput,

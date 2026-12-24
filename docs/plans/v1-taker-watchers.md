@@ -247,12 +247,15 @@ case of item 7.2 by resume stage, including the cases where the reference fails 
 
 ### PR 4: switch on
 
-- `is_supported_by_watchers` is true for UTXO-standard when the coin holds its private key (a single key or a
-  software HD key; not a hardware or external signer), and for BCH and QTUM.
+- `is_supported_by_watchers` is true for UTXO-standard, BCH and QTUM when the coin holds its private key (a single
+  key or a software HD key; not a hardware or external signer); maintainer's decision of 2026-12-23. The same flag
+  decides the watcher's subscription and admission.
 - CHANGELOG, `docs/GLEEC_COMPATIBILITY.md` (watchers now work between both implementations; Reloaded differences),
   the operator documentation of `is_watcher`, `use_watchers` and `watcher_conf`, including that a watcher on a coin's
   own daemon needs that daemon to keep a transaction index.
 - The lab rows run on this build before the PR is marked ready.
+
+Built in PR #712.
 
 ## Step 2: jobs that survive a restart
 

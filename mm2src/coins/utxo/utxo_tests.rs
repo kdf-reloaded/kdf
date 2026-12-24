@@ -288,17 +288,49 @@ fn floor_test_coin(ticker: &str, fee: TxFee, dust: u64, decimals: u8) -> UtxoSta
     utxo_coin_from_fields(fields)
 }
 
-/// CRD ch.09 R17: the UTXO-style families do not opt in to watching until their watcher methods exist, so a node
-/// neither subscribes to their watcher topics nor starts a watcher for their swaps.
+/// CRD ch.09 §9.10B B1: the UTXO-standard, BCH and QTUM families opt in to watching when the coin holds its private
+/// key (a single key or a software HD key), and not when a hardware wallet signs for it.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn test_utxo_families_do_not_opt_in_to_watchers() {
+fn test_utxo_families_opt_in_to_watchers_with_their_private_key() {
     use crate::WatcherOps;
 
     let fields = || utxo_coin_fields_for_test(UtxoRpcClientEnum::Native(native_client_for_test()), None, false);
-    assert!(!utxo_coin_from_fields(fields()).is_supported_by_watchers());
-    assert!(!QtumCoin::from(UtxoArc::new(fields())).is_supported_by_watchers());
-    assert!(!crate::utxo::bch::bch_coin_without_network_for_test().is_supported_by_watchers());
+    let hd_fields = || hd_coin_swap_key_tests::hd_fields_at(hd_coin_swap_key_tests::at_address(0));
+    let trezor_fields = || {
+        let mut fields = fields();
+        fields.priv_key_policy = PrivKeyPolicy::Trezor;
+        fields
+    };
+    assert!(utxo_coin_from_fields(fields()).is_supported_by_watchers());
+    assert!(utxo_coin_from_fields(hd_fields()).is_supported_by_watchers());
+    assert!(!utxo_coin_from_fields(trezor_fields()).is_supported_by_watchers());
+
+    assert!(QtumCoin::from(UtxoArc::new(fields())).is_supported_by_watchers());
+    assert!(QtumCoin::from(UtxoArc::new(hd_fields())).is_supported_by_watchers());
+    assert!(!QtumCoin::from(UtxoArc::new(trezor_fields())).is_supported_by_watchers());
+
+    // BCH reads the same fields through the same helper; its test coin holds a single key.
+    assert!(crate::utxo::bch::bch_coin_without_network_for_test().is_supported_by_watchers());
+    assert!(crate::utxo::bch::bch_coin_over_fields_for_test(hd_fields()).is_supported_by_watchers());
+    assert!(!crate::utxo::bch::bch_coin_over_fields_for_test(trezor_fields()).is_supported_by_watchers());
+    assert!(utxo_common::watcher_opts_in(&fields()));
+    assert!(utxo_common::watcher_opts_in(&hd_fields()));
+    assert!(!utxo_common::watcher_opts_in(&trezor_fields()));
+}
+
+/// CRD ch.09 §9.10B B1: no family beside UTXO-standard, BCH and QTUM opts in. An SLP token keeps the default answer
+/// even on a BCH platform coin that opts in.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn test_slp_token_does_not_opt_in_to_watchers_on_a_platform_that_does() {
+    use crate::utxo::slp::SlpToken;
+    use crate::WatcherOps;
+
+    let platform = crate::utxo::bch::bch_coin_without_network_for_test();
+    assert!(platform.is_supported_by_watchers());
+    let token = SlpToken::new(4, "FUSD".into(), primitives::hash::H256::default(), platform, 0);
+    assert!(!token.is_supported_by_watchers());
 }
 
 /// CRD ch.39 R39.5.13 applied to the UTXO family of ch.51 R88 item 3: a standard UTXO coin (KMD among them),

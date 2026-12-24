@@ -5,7 +5,8 @@ pub use common::{block_on, now_ms};
 pub use mm2_test_helpers::for_tests::{check_my_swap_status, check_recent_swaps, check_stats_swap_status,
                                       enable_native, enable_native_bch, mm_dump, MarketMakerIt,
                                       MAKER_COMPLETED_SWAP_EVENTS, MAKER_ERROR_EVENTS, MAKER_SUCCESS_EVENTS,
-                                      TAKER_COMPLETED_SWAP_EVENTS, TAKER_ERROR_EVENTS, TAKER_SUCCESS_EVENTS};
+                                      TAKER_COMPLETED_SWAP_EVENTS, TAKER_COMPLETED_SWAP_EVENTS_WITH_WATCHERS,
+                                      TAKER_ERROR_EVENTS, TAKER_SUCCESS_EVENTS};
 pub use secp256k1::{PublicKey, SecretKey};
 pub use std::env;
 pub use std::thread;
@@ -789,6 +790,17 @@ pub fn trade_base_rel_with_bchd((base, rel): (&str, &str), bchd_urls: &[&str]) {
         }
     }
 
+    /// Whether the coin of `ticker` opts in to watchers: the UTXO-standard, QTUM and BCH coins of this test, each
+    /// holding its private key (CRD ch.09 §9.10B B1). The QRC20 and SLP tokens do not.
+    fn opts_in_to_watchers(ticker: &str) -> bool { matches!(ticker, "MYCOIN" | "MYCOIN1" | "QTUM" | "FORSLP") }
+
+    // With both coins opting in, the taker records `WatcherMessageSent` after its payment (`use_watchers` is on).
+    let taker_completed_events: &[&str] = if opts_in_to_watchers(base) && opts_in_to_watchers(rel) {
+        &TAKER_COMPLETED_SWAP_EVENTS_WITH_WATCHERS
+    } else {
+        &TAKER_COMPLETED_SWAP_EVENTS
+    };
+
     let bob_priv_key = generate_and_fill_priv_key(base);
     let alice_priv_key = generate_and_fill_priv_key(rel);
 
@@ -899,7 +911,7 @@ pub fn trade_base_rel_with_bchd((base, rel): (&str, &str), bchd_urls: &[&str]) {
         &uuid,
         &TAKER_SUCCESS_EVENTS,
         &TAKER_ERROR_EVENTS,
-        &TAKER_COMPLETED_SWAP_EVENTS,
+        taker_completed_events,
         "2".parse().unwrap(),
         "2".parse().unwrap(),
     ));
@@ -923,7 +935,7 @@ pub fn trade_base_rel_with_bchd((base, rel): (&str, &str), bchd_urls: &[&str]) {
         &mm_alice,
         &uuid,
         &MAKER_COMPLETED_SWAP_EVENTS,
-        &TAKER_COMPLETED_SWAP_EVENTS,
+        taker_completed_events,
     ));
 
     log!("Checking bob status..");
@@ -931,7 +943,7 @@ pub fn trade_base_rel_with_bchd((base, rel): (&str, &str), bchd_urls: &[&str]) {
         &mm_bob,
         &uuid,
         &MAKER_COMPLETED_SWAP_EVENTS,
-        &TAKER_COMPLETED_SWAP_EVENTS,
+        taker_completed_events,
     ));
 
     log!("Checking alice recent swaps..");
