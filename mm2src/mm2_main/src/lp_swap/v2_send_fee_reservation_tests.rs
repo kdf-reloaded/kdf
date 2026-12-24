@@ -5,8 +5,8 @@
 //! saved log, over UTXO coins whose daemon does not answer (nothing here asks it).
 
 use super::maker_swap_v2::{MakerSwapDbRepr, MakerSwapEvent, MakerSwapStateMachine, SerializableKeypairBytes};
-use super::swap_v2_common::{MakerSwapStorage, StoredMakerNegotiationData, StoredTakerNegotiationData,
-                            StoredTxPreimage, SwapRecreateCtx, TakerSwapStorage};
+use super::swap_v2_common::{MakerSwapStorage, StoredMakerNegotiationData, StoredTakerNegotiationData, StoredTradeFee,
+                            StoredTx, StoredTxPreimage, SwapRecreateCtx, TakerSwapStorage};
 use super::taker_swap_v2::{TakerSwapDbRepr, TakerSwapEvent, TakerSwapStateMachine};
 use super::{get_locked_amount, SwapConfirmationsSettings};
 use coins::utxo::utxo_standard::UtxoStandardCoin;
@@ -29,6 +29,11 @@ const SEND_FEE: &str = "0.001";
 const HEADROOM: &str = "0.002";
 
 fn num(s: &'static str) -> MmNumber { MmNumber::from(s) }
+
+/// A stored trade fee of `amount` paid in `coin`, not out of the trading volume (CRD ch.52 §52.10A item 4). The
+/// machines take the reservable part from the `*_reservable` members and the fee coin from the trading coin's
+/// platform, so the stored coin only names the coin the fee is meant in.
+fn fee(coin: &str, amount: &'static str) -> StoredTradeFee { StoredTradeFee::of_coin(coin, num(amount)) }
 
 fn node() -> MmArc { node_on(8762) }
 
@@ -87,8 +92,8 @@ fn maker_initialized(send_fee: &'static str) -> MakerSwapEvent {
     MakerSwapEvent::Initialized {
         maker_coin_start_block: 1,
         taker_coin_start_block: 2,
-        maker_payment_trade_fee: num(SEND_FEE),
-        taker_payment_spend_trade_fee: num(HEADROOM),
+        maker_payment_trade_fee: fee("M", SEND_FEE),
+        taker_payment_spend_trade_fee: fee("T", HEADROOM),
         taker_payment_spend_headroom: num(HEADROOM),
         maker_payment_trade_fee_reservable: Some(num(send_fee)),
     }
@@ -99,7 +104,7 @@ fn maker_waiting_for_taker_funding() -> MakerSwapEvent {
         maker_coin_start_block: 1,
         taker_coin_start_block: 2,
         negotiation_data: maker_negotiation(),
-        maker_payment_trade_fee: num(SEND_FEE),
+        maker_payment_trade_fee: fee("M", SEND_FEE),
     }
 }
 
@@ -108,8 +113,8 @@ fn maker_taker_funding_received() -> MakerSwapEvent {
         maker_coin_start_block: 1,
         taker_coin_start_block: 2,
         negotiation_data: maker_negotiation(),
-        taker_funding: BytesJson::from(vec![0xAA]),
-        maker_payment_trade_fee: num(SEND_FEE),
+        taker_funding: StoredTx::with_fixed_hash(vec![0xAA]),
+        maker_payment_trade_fee: fee("M", SEND_FEE),
     }
 }
 
@@ -119,8 +124,8 @@ fn maker_payment_sent() -> MakerSwapEvent {
         maker_coin_start_block: 1,
         taker_coin_start_block: 2,
         negotiation_data: maker_negotiation(),
-        maker_payment: BytesJson::from(vec![0xBB]),
-        taker_funding: BytesJson::from(vec![0xAA]),
+        maker_payment: StoredTx::with_fixed_hash(vec![0xBB]),
+        taker_funding: StoredTx::with_fixed_hash(vec![0xAA]),
         funding_spend_preimage: StoredTxPreimage {
             preimage: BytesJson::from(vec![0xCC]),
             signature: BytesJson::from(vec![0xDD]),
@@ -352,8 +357,8 @@ fn taker_initialized(send_fee: &'static str) -> TakerSwapEvent {
     TakerSwapEvent::Initialized {
         maker_coin_start_block: 1,
         taker_coin_start_block: 2,
-        taker_payment_fee: num(SEND_FEE),
-        maker_payment_spend_fee: num(HEADROOM),
+        taker_payment_fee: fee("T", SEND_FEE),
+        maker_payment_spend_fee: fee("M", HEADROOM),
         maker_payment_spend_headroom: num(HEADROOM),
         taker_payment_fee_reservable: Some(num(send_fee)),
     }
@@ -364,8 +369,8 @@ fn taker_negotiated() -> TakerSwapEvent {
         maker_coin_start_block: 1,
         taker_coin_start_block: 2,
         negotiation_data: taker_negotiation(),
-        taker_payment_fee: num(SEND_FEE),
-        maker_payment_spend_fee: num(HEADROOM),
+        taker_payment_fee: fee("T", SEND_FEE),
+        maker_payment_spend_fee: fee("M", HEADROOM),
     }
 }
 
@@ -375,7 +380,7 @@ fn taker_funding_sent() -> TakerSwapEvent {
         maker_coin_start_block: 1,
         taker_coin_start_block: 2,
         negotiation_data: taker_negotiation(),
-        taker_funding: BytesJson::from(vec![0xAA]),
+        taker_funding: StoredTx::with_fixed_hash(vec![0xAA]),
     }
 }
 

@@ -22,6 +22,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     application, read the list of RPC changes of this release.
   - Detail: [`RELOADED_VS_GLEEC.md`](RELOADED_VS_GLEEC.md), chapter "Compatibility policy and breaking changes of
     the RPC API".
+- **The events of a version-two swap have a new form in the answers.** In `my_swap_status`, `my_recent_swaps`,
+  `active_swaps` and the swap-status event stream, each event of a version-two swap is now an object with
+  `event_type` (its name) and `event_data` (its members); `Completed` has no `event_data`. A transaction is an object
+  with `tx_hex` and `tx_hash`, a trade fee an object with `coin`, `amount` and `paid_from_trading_vol`, and some
+  members and two events have new names: `TakerPaymentReceivedAndPreimageValidationSkipped`,
+  `TakerPaymentSentAndPreimageSendingSkipped`, `taker_coin_maker_address`, and the counterparty's HTLC keys with the
+  suffix `_from_taker` or `_from_maker`. This is the form GLEEC KDF stores and answers.
+  - *What to do:* a client that reads the events of a version-two swap reads the new form. Legacy swaps are not
+    affected. Detail: PR #697; CRD ch.52 §52.10A.
+- **Swap records that KDF Reloaded writes may not load in a GLEEC or Komodo node.** A database folder moves from
+  those nodes to KDF Reloaded, with running swaps, as described under "Fixed" below. The way back is not supported:
+  a record that KDF Reloaded has written to, such as a version-two swap it resumed, can hold members and reasons
+  those nodes do not know.
+  - *What to do:* finish the swaps before you move a database folder from KDF Reloaded to a GLEEC or Komodo node.
+    Detail: PR #697; CRD ch.52, status note of 2026-12-22 after §52.10A.
 - **A UTXO coin whose chain time cannot be read is refused at activation.** When a UTXO, BCH or QTUM coin is
   activated over Electrum, the node now reads the chain's median time past, as a claim or refund of the coin needs
   it. When no server gives that time and a server served headers that give none, activation fails with
@@ -825,6 +840,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 #### Swaps
 
+- **A version-two swap that a GLEEC or Komodo node started and saved now loads and finishes.** When their database
+  folder is moved to KDF Reloaded with version-two swaps still running, the node now reads each swap's stored row
+  and resumes it: amounts stored as exact fractions such as `1/777`, the secret-hash algorithm codes `1` and `2`, the
+  event form of their records, every reason they store, and the 32-byte keys and secrets. Before, such a swap was not
+  loaded, so its funds got no automatic refund. Before resuming, the node checks that the stored secret hash belongs
+  to the stored secret, and refuses the swap otherwise; a code `1` whose hash matches SHA-256 instead reads as
+  SHA-256, the meaning that code had in rows earlier KDF Reloaded builds wrote. That second meaning is deprecated and
+  will be removed in a coming version. The resumed swap keeps writing its events in the same form, and the
+  swap-status answers read the stored amounts in both forms. The browser build does not store version-two swaps, so
+  this applies to the native build. Detail: PR #697; CRD ch.52 §52.10A and the status note of 2026-12-22 after it.
 - **A legacy swap that a GLEEC or Komodo node saved now loads and keeps its whole record.** When their database
   folder is moved to KDF Reloaded with legacy swaps still running, three parts of the saved record now load and stay
   as they were written: a refund event with `"data": null` (a coin that refunds its payment by itself, such as a
@@ -1446,6 +1471,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Known limitations
 
+- **A version-two swap moved from a GLEEC or Komodo node resumes in the native build only.** The browser build still
+  has no storage of version-two swaps. The node must run with the same wallet secret, and the same HD account and
+  address activated for both coins, as the node that started the swap, since the swap's own HTLC keys are derived
+  again and are not stored. Detail: PR #697; CRD ch.52 §52.10A items 1 and 6.
 - **A watcher forgets its jobs when it restarts, and a taker cannot see whether a watcher took its swap.** A
   watcher that restarts picks a swap up again only when its taker hands the data again, which an offline taker does
   not. No watcher confirms that it took a swap, so a taker should stay online where it can. A swap whose HD maker
