@@ -214,7 +214,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   taker that went offline. It claims the maker payment with a claim the taker signed in advance once the maker has
   claimed, or it refunds the taker payment after the lock time. Until now no watcher could help a KDF Reloaded swap.
   - *As a taker* (`use_watchers`, default `true`), the node hands the swap's data to watchers when both coins of the
-    swap take part: once before its payment is sent, once right after, then every 60 seconds while it waits for the
+    swap take part: once before its payment is sent, once right after, then every 600 seconds while it waits for the
     maker's claim, and at once when a swap resumes. The swap record then holds the event `WatcherMessageSent`
     right after `TakerPaymentSent`, and a claim or refund by a watcher shows in `my_swap_status`, also while the
     swap runs. `false` turns this off.
@@ -232,6 +232,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
   Settings and details: [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PR #712 (with the earlier
   inert steps PR #691, PR #698, PR #703 and PR #706); CRD ch.09 §9.10B and its status notes.
+- **A watcher keeps its jobs over a restart.** A watcher node stores each job once the swap's trading fee was
+  checked, in a file of its own, `RELOADED_WATCHER_JOBS.db`, next to `MM2.db` in the wallet's folder. After a restart
+  each stored job continues once both of its coins are activated, so a swap whose taker went offline is still claimed
+  or refunded. A job's record is kept for 7 days after the job ended; until then the same swap data starts no new
+  job. The file belongs to the wallet that took the jobs; back it up with the rest of `dbdir`. `MM2.db` and its
+  migration state do not change. The browser build keeps jobs in memory only. Settings and details:
+  [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PR #713; CRD ch.09 §9.10B B12 and its status notes.
 - **A finished legacy swap keeps its fiat prices, and its swap report carries the whole record.** When a legacy swap
   finishes with success, the node now writes `maker_coin_usd_price` and `taker_coin_usd_price` into the saved record,
   as decimal strings from its price sources or `null` when no price is known, so `my_swap_status` and
@@ -1467,7 +1474,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`v1-taker-watchers`](docs/plans/v1-taker-watchers.md) — new, planning: v1 taker watchers for UTXO-standard, BCH
   and QTUM, and watcher jobs kept over a restart, in PR #691; PR 1 to PR 3 built (inert) in PRs #698, #703 and #706;
   PR 4, the switch on, built in PR #712, with the key condition on all three families (maintainer's decision of
-  2026-12-23).
+  2026-12-23); PR 5, watcher jobs kept over a restart, built in PR #713; the RPC that lists the stored jobs moved
+  to a PR 6.
 
 ### Known limitations
 
@@ -1475,11 +1483,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   has no storage of version-two swaps. The node must run with the same wallet secret, and the same HD account and
   address activated for both coins, as the node that started the swap, since the swap's own HTLC keys are derived
   again and are not stored. Detail: PR #697; CRD ch.52 §52.10A items 1 and 6.
-- **A watcher forgets its jobs when it restarts, and a taker cannot see whether a watcher took its swap.** A
-  watcher that restarts picks a swap up again only when its taker hands the data again, which an offline taker does
-  not. No watcher confirms that it took a swap, so a taker should stay online where it can. A swap whose HD maker
-  holds different keys on its two coins is finished only by KDF Reloaded watchers. Detail: PR #712; plan
-  [`v1-taker-watchers`](docs/plans/v1-taker-watchers.md), step 2.
+- **A taker cannot see whether a watcher took its swap.** No watcher confirms that it took a swap, so a taker
+  should stay online where it can. A swap whose HD maker holds different keys on its two coins is finished only by
+  KDF Reloaded watchers. Detail: PR #712; plan [`v1-taker-watchers`](docs/plans/v1-taker-watchers.md).
 - **A refund sent on one host's answer can stay unconfirmed in the records.** The background check confirms TRON and
   QRC20 refunds but never sends them again, and it logs nothing about one that is not mined while the payment is
   unspent. A TRON transaction expires after 60 seconds; to send a new TRON refund, call `recover_funds_of_swap` again.

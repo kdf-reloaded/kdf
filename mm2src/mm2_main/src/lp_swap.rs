@@ -425,6 +425,10 @@ struct SwapsContext {
     /// The node's watcher jobs: their entries, which keep a second job of the same swap from starting while one runs,
     /// and the limits of the fee checks and the jobs (CRD ch.09 §9.10B B6).
     pub(crate) watcher_jobs: Arc<swap_watcher::WatcherJobs>,
+    /// The store of the watcher jobs kept over a restart (CRD ch.09 §9.10B B12), opened when first needed; `None` when
+    /// its file cannot be opened.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) watcher_store: std::sync::OnceLock<Option<Arc<dyn swap_watcher::WatcherStore>>>,
     /// The swaps whose recovery record got a refund sent on one host's answer since the follow-up of such refunds
     /// last looked (`one_host_followup`).
     one_host_refunds: Mutex<HashSet<Uuid>>,
@@ -463,6 +467,8 @@ impl SwapsContext {
                 locked_amounts_v2: Mutex::new(HashMap::new()),
                 chain_place_holders: Mutex::new(HashMap::new()),
                 watcher_jobs: Arc::default(),
+                #[cfg(not(target_arch = "wasm32"))]
+                watcher_store: std::sync::OnceLock::new(),
                 one_host_refunds: Mutex::new(HashSet::new()),
                 #[cfg(target_arch = "wasm32")]
                 swap_db: ConstructibleDb::new(ctx),
