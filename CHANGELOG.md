@@ -17,12 +17,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   skipped the packages under a `*-patched/` directory, and only the `clippy` job also skipped the two vendored
   Lightning crates under `mm2src/coins/`; the formatting checks now skip them too. The script fails when a package
   under a `*-patched/` directory is not listed or a listed package does not exist. Only CI and developer tooling
-  changed. Detail: PR #N.
+  changed. Detail: PR #722.
 
 ### Plans touched
 
 - [`clippy-ci-gate`](docs/plans/clippy-ci-gate.md) — §3 built: one vendored-package list in `Cargo.toml` that the
-  `fmt` job, the `clippy` job and the pre-commit hook read, in PR #N.
+  `fmt` job, the `clippy` job and the pre-commit hook read, in PR #722.
 
 ## [0.6.0-beta.1] — 2026-12-26
 
