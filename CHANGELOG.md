@@ -1516,7 +1516,7 @@ Warnings:
   calls by grouping, caching and change signals; the code comes after this release; in PR #709.
 - [`v2-recovery-of-capped-endings`](docs/plans/v2-recovery-of-capped-endings.md) — new, planning (next version):
   `recover_funds_of_swap` for the four endings of a version-two swap at the bound of an undetermined read, which it
-  refuses in this release (see Known limitations).
+  refuses in this release (see Known limitations); in PR #716.
 
 ### Known limitations
 
@@ -1534,7 +1534,7 @@ Warnings:
   unfinished ones loaded from a GLEEC or Komodo node (PR #697), which KDF Reloaded resumes whatever
   `use_trading_proto_v2` says. Finish version-two swaps in the old node before moving its data. For any
   version-two swap, list servers on two hosts for both coins or set `swap_evidence_node`. A fix is planned for the
-  next version. Detail: plan
+  next version. Detail: PR #716; plan
   [`v2-recovery-of-capped-endings`](docs/plans/v2-recovery-of-capped-endings.md); CRD ch.51, the status note of
   2026-12-26 on `recover_funds_of_swap`.
 - **A version-two swap moved from a GLEEC or Komodo node resumes in the native build only.** The browser build still
