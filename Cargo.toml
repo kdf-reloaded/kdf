@@ -64,6 +64,21 @@ exclude = [
 # https://doc.rust-lang.org/beta/cargo/reference/features.html#feature-resolver-version-2
 resolver = "2"
 
+# Vendored workspace packages: upstream code kept close to its source. The
+# formatting and clippy checks skip exactly these packages; they read this list
+# through `scripts/first-party-packages.sh`, which fails when a package under a
+# `*-patched/` directory is missing here or an entry names no workspace package.
+[workspace.metadata.provenance]
+vendored = [
+    # rust-lightning-patched/
+    "lightning",
+    "lightning-invoice",
+    "lightning-net-tokio",
+    # LDK 0.0.106 companion crates under mm2src/coins/
+    "lightning-background-processor",
+    "lightning-persister",
+]
+
 [workspace.dependencies]
 # ── External crates (alphabetical) ──
 alloy = { version = "2.0", default-features = false, features = [

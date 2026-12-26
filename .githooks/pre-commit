@@ -4,16 +4,15 @@
 # Install once per clone:
 #   git config core.hooksPath .githooks
 #
-# The hook only checks packages that are part of the KDF source tree
-# (excludes *-patched vendor directories).
+# The hook only checks first-party packages: every workspace package not in
+# the `vendored` list of `[workspace.metadata.provenance]` in Cargo.toml (see
+# scripts/first-party-packages.sh, which also fails when that list is stale).
 
 set -euo pipefail
 
 TOOLCHAIN="nightly-2026-05-08"
 
-# Collect non-patched package names via cargo metadata.
-pkgs=$(cargo metadata --no-deps --format-version 1 \
-  | jq -r '.packages[] | select(.manifest_path | test("-patched/") | not) | .name')
+pkgs=$("$(git rev-parse --show-toplevel)/scripts/first-party-packages.sh")
 
 args=()
 for p in $pkgs; do args+=(-p "$p"); done

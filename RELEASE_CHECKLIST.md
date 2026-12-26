@@ -10,8 +10,7 @@ A release is not cut until every box below is ticked. This checklist applies to 
       doesn't exist yet on a clean checkout); use the same first-party-only
       selection the `fmt` CI job runs instead:
       ```sh
-      pkgs=$(cargo metadata --no-deps --format-version 1 \
-        | jq -r '.packages[] | select(.manifest_path | test("-patched/") | not) | .name')
+      pkgs=$(scripts/first-party-packages.sh)
       cargo +nightly-2026-05-08 fmt $(printf -- '-p %s ' $pkgs) -- --check
       ```
 - [ ] No new first-party Clippy warnings. `cargo clippy --all-targets
