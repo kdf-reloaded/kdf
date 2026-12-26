@@ -34,17 +34,26 @@ D38.6.4n.2; ch.55 R55.5.10 (the `mode.rpc_data.servers[]` row).
    section "Electrum Servers over TLS" in `docs/NETWORK_CONFIG.md`.
 4. **Pass-through** (D38.6.4n.1): whether the coins file and the wallets pass `spki_sha256` through
    to the activation request.
+   *Closed for the daemon 2026-12-26:* the daemon reads no Electrum server list from the coins file,
+   and the pin already works in every activation request, so nothing is open in this repository.
+   The rest is work in the coins repository (its generated wallet configuration has to keep the key
+   on `SSL` entries only) and in each wallet (it has to copy the key into its activation request).
 
 ## Open points
 
-- D38.6.4n.1: pass-through by the coins file and the wallet GUIs.
+- D38.6.4n.1: pass-through by the coins file and the wallet GUIs. *Closed for the daemon
+  2026-12-26* (step 4); it continues in the coins repository and the wallets.
 - D38.6.4n.2: trust on first use. It is not part of this design, because it is weaker than a
   published pin.
 - Follow-ups from the review of PR #273, neither of which changes what is accepted:
   - The pin parser removes every colon, as R38.6.4n item 5 says, while the user docs describe
     colons between byte pairs. Either tighten the parser to that form or keep the looser reading.
+    *Built 2026-12-26:* the looser reading is kept; tests pin it, and the parser's comment,
+    `docs/NETWORK_CONFIG.md` and a status note under R38.6.4n say that every colon is ignored.
   - The mismatch warning is chosen by comparing the error text. A typed marker would keep the
     warning if a later layer wraps that text; the suspension does not depend on it.
+    *Built 2026-12-26:* the failure carries a typed marker from the handshake to the pool, which
+    logs the warning from it; a test wraps the text and still sees one warning per refusal.
 - Seen 2026-11-07: the coins file's `SSL` entry for tQTUM, `s6.electrum.qtum.site:51002`, presents a
   version 1 self-signed certificate, so KDF Reloaded never connects to it (R38.6.4m item 5, also with
   `disable_cert_verification` or a pin). The plain entry on port 51001 works. No coins-file change is
