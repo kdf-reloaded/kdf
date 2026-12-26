@@ -12,6 +12,7 @@ use crate::prelude::*;
 use crate::token::TokenProtocolParams;
 use async_trait::async_trait;
 use coins::{lp_coinfind, lp_coinfind_or_err, CoinProtocol, CoinsContext, MmCoinEnum};
+use common::request_caller::{with_caller, RequestCaller};
 use common::{HttpStatusCode, StatusCode, SuccessResponse};
 use crypto::hw_rpc_task::{HwRpcTaskAwaitingStatus, HwRpcTaskUserAction};
 use derive_more::Display;
@@ -224,16 +225,16 @@ impl<Token: InitTokenActivationOps> RpcTask for InitTokenTask<Token> {
         // The work the build spawns belongs to the instance, and ends with this task if the instance is not
         // registered (CRD ch.43 R43.1E.5 item 4, §43.1E not-established item (1)).
         let work = coins::coin_work::PendingCoinWork::new();
-        let (token, result) = work
-            .scope(Token::init_token(
-                &self.ctx,
-                &self.ticker,
-                &self.platform_coin,
-                &self.request,
-                &self.protocol_info,
-                task_handle,
-            ))
-            .await?;
+        let build = Token::init_token(
+            &self.ctx,
+            &self.ticker,
+            &self.platform_coin,
+            &self.request,
+            &self.protocol_info,
+            task_handle,
+        );
+        // Its node requests count under `activation` (CRD ch.35, status note of 2026-12-26 after T35.67, item 2).
+        let (token, result) = work.scope(with_caller(RequestCaller::Activation, build)).await?;
 
         task_handle
             .update_in_progress_status(InitTokenInProgressStatus::Finishing)

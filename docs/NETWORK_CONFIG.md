@@ -538,18 +538,27 @@ The request `node_status` (mmrpc 2.0, param `coin`) shows this for an EVM coin, 
 - how deep it was seen to read (`lookback`), and whether its log reads in the hourly check failed at the HTTP level
   (`log_probe_failed`: `null`, or the reason `slow_down` or `http_status` and the time);
 - whether the swap contract and fee calls work;
-- the time of its last check, and whether it is able.
+- the time of its last check, and whether it is able;
+- how many requests were sent to it since the coin was activated, in all and by method (`calls`).
 
-The answer also gives the swap depth and the number of able hosts. A token answers its platform's nodes. The request
-sends nothing to a node and changes nothing, and its answer holds no URL path, query, key or error text of a node.
-Another coin family answers `FamilyNotSupported`.
+The answer also gives the swap depth and the number of able hosts, the time the request counts started
+(`calls_since`) and the same counts by what started the requests (`calls_by_caller`, for example `my_balance`,
+`order_check`, `swap` or `node_check`; work not tagged counts as `other`). A token answers its platform's nodes.
+The request sends nothing to a node and changes nothing, and its answer holds no URL path, query, key or error text
+of a node. Another coin family answers `FamilyNotSupported`.
+
+Once an hour, when requests were sent in that hour, the node writes one INFO line per EVM platform with the hour's
+total, by method and by caller, for example
+`[ETH] EVM node requests in the last 3600 s: 412; by method: eth_call 230, ...`. The line names no node. Requests to
+TRON nodes are not counted.
 
 > **Compatibility:** a KDF Reloaded addition. GLEEC KDF has no such request. See
 > [GLEEC compatibility](GLEEC_COMPATIBILITY.md).
 
 Read more: CRD chapter 35 (status note of 2026-12-19 after T35.56), chapter 51 (status note of 2026-12-19 on hosts
 that can read the swap history) and chapter 64 (status note of 2026-12-19 after D64.3); for the filter route, chapter 17
-(status note of 2026-12-21 after R17.8.2).
+(status note of 2026-12-21 after R17.8.2); for the request counts, chapter 35 (status note of 2026-12-26 after
+T35.67).
 
 ### EVM node API keys
 

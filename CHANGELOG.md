@@ -9,6 +9,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 <!-- How to add an entry: put it under the matching ### group and #### area (add the area heading if it is missing), as a bold one-sentence summary in plain words, then the detail, ending with "Detail: PR #N; CRD ch.X RY". A change that an older version can no longer read or undo, or that needs a step from the user before or after upgrading, also gets an emphasized plain-words item under "### Breaking changes and upgrade notes" at the top of the section. -->
 <!-- The same PR updates every affected document: the CRD chapter, the plan body and its "Plans touched" row, RELOADED_VS_GLEEC.md, docs/GLEEC_COMPATIBILITY.md and "Known limitations" below; a plan's Status line is left to the maintainer. -->
 
+### Added
+
+#### EVM nodes
+
+- **`node_status` shows how many requests were sent to each EVM node, and an hourly log line sums them up.** For an
+  EVM coin, `node_status` now gives per node the number of requests sent to it since the platform was activated, in
+  all and by method (`calls`), the same counts by what started them, such as `my_balance`, `order_check` or `swap`
+  (`calls_by_caller`), and the time the counts started (`calls_since`). Once an hour, when requests were sent in that
+  hour, one INFO line per platform gives the hour's total by method and by caller; it names no node. TRON coins are
+  not counted. No request to a node changes. Details:
+  [EVM nodes that can read the swap history](docs/NETWORK_CONFIG.md#evm-nodes-that-can-read-the-swap-history).
+  Detail: PR #727; CRD ch.35, status note of 2026-12-26 after T35.67; ch.64, status note of 2026-12-26.
+
+### Tests
+
+- **A test on a local EVM chain counts the requests of a client loop.** It activates a platform coin and a token
+  on a `geth --dev` node, places maker orders, runs passes of balance, order book, order update and trade preview
+  requests, and prints the counts of `node_status` as the baseline for later savings. It checks that each balance
+  request sends one request to the node and that the order book and a price-only order update send none. It runs in
+  the CI job `evm-geth-tests`. Detail: PR #727; CRD ch.35 T35.69.
+
+### Plans touched
+
+- [`evm-call-grouping-and-caching`](docs/plans/evm-call-grouping-and-caching.md) — in progress: Stage 0 (request
+  counters and the bot-loop test) in PR #727.
+
 ## [0.6.0-beta.1] — 2026-12-26
 
 ### Breaking changes and upgrade notes

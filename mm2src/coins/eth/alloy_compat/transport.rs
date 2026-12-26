@@ -22,6 +22,9 @@
 //!    metrics layer keeps counting bytes per coin.
 //! 6. Every answer of a node of a set is told to the set's record of what the node can do for a swap (CRD ch.35,
 //!    status note of 2026-12-19 after T35.56, item 4), without a request of its own.
+//! 7. Every request sent to a node of a set is counted on the set once per attempt, when it is sent, by node, method and
+//!    caller, each request of a batch as its own method (CRD ch.35, status note of 2026-12-26 after T35.67, item 1). The
+//!    caller is the one the code being polled runs under (`common::request_caller`).
 //!
 //! # Public exports
 //!
@@ -622,6 +625,37 @@ fn noted_failure(node: &Node, failure: &NodeFailure, cutoff_s: f64) -> NotedFail
 /// The method label used in logs: the method of a single request, the methods of a batch joined by commas.
 fn method_label(req: &RequestPacket) -> String { req.method_names().collect::<Vec<_>>().join(",") }
 
+/// The JSON-RPC method or methods of a body that goes to a node: what an exchange is judged as, and what it is counted
+/// under (CRD ch.35, status note of 2026-12-26 after T35.67, item 1).
+#[derive(Clone, Copy, Debug)]
+enum Methods<'a> {
+    /// A single request of this method.
+    Single(&'a str),
+    /// A batch of requests of these methods.
+    Batch(&'a [String]),
+}
+
+impl Methods<'_> {
+    fn is_batch(&self) -> bool { matches!(self, Methods::Batch(_)) }
+
+    /// Counts one attempt of the body at `node` on its set, each request of a batch as its own method, under the caller
+    /// the code being polled runs under. A node in no set is not counted.
+    fn count_at(&self, node: &Node) {
+        let Some(place) = node.place.as_ref() else {
+            return;
+        };
+        let (calls, caller) = (place.set().calls(), common::request_caller::current_caller());
+        match self {
+            Methods::Single(method) => calls.count(place.index(), method, caller),
+            Methods::Batch(methods) => {
+                for method in *methods {
+                    calls.count(place.index(), method, caller);
+                }
+            },
+        }
+    }
+}
+
 /// The warn line of a node that answered with a JSON-RPC error object (CRD ch.35 R35.1.15, R35.1.16).
 fn answered_with_error_line(node: &Node, method: &str, payload: &ErrorPayload) -> String {
     node.line(
@@ -680,16 +714,17 @@ fn start_exchange<'a>(
     node: &'a Node,
     position: usize,
     method: &'a str,
-    is_batch: bool,
+    methods: Methods<'a>,
     body: &'a [u8],
 ) -> Exchange<'a> {
     Box::pin(async move {
+        let is_batch = methods.is_batch();
         let report = ExchangeReport::begin(node.place.as_ref(), method, inner.silent_after_s(node));
         let bound_s = inner.exchange_bound_s;
         let judged = exchange(
             &inner.wire,
             node,
-            is_batch,
+            methods,
             body,
             AnswerTo::Request,
             bound_s,
@@ -789,7 +824,7 @@ fn filter_sender(
             let judged = exchange(
                 &inner.wire,
                 node,
-                false,
+                Methods::Single(method),
                 &body,
                 AnswerTo::Request,
                 inner.exchange_bound_s,
@@ -1046,6 +1081,15 @@ async fn while_listening<F: Future>(
 async fn send_packet(inner: Arc<Inner>, req: RequestPacket) -> Result<ResponsePacket, TransportError> {
     let method = method_label(&req);
     let is_batch = matches!(req, RequestPacket::Batch(_));
+    let batch_methods: Vec<String> = match &req {
+        RequestPacket::Batch(_) => req.method_names().map(str::to_owned).collect(),
+        RequestPacket::Single(_) => Vec::new(),
+    };
+    let methods = if is_batch {
+        Methods::Batch(&batch_methods)
+    } else {
+        Methods::Single(&method)
+    };
     let body = req.serialize().map_err(TransportError::ser_err)?;
     let body_bytes = body.get().as_bytes().to_vec();
 
@@ -1145,7 +1189,7 @@ async fn send_packet(inner: Arc<Inner>, req: RequestPacket) -> Result<ResponsePa
                 &inner.nodes[index],
                 position,
                 &method,
-                is_batch,
+                methods,
                 &body_bytes,
             )),
         }
@@ -1199,15 +1243,20 @@ async fn send_packet(inner: Arc<Inner>, req: RequestPacket) -> Result<ResponsePa
 /// One exchange with one node, at most `bound_s` seconds long, judged per CRD ch.35 R35.1.8. `to` says what the node
 /// is answering. A request moves on at the cutoff without waiting for this to end (D35.11). `report` tells the record
 /// of the node; `None` for a question of the check, which is reported as a whole.
+///
+/// The one place where a body is sent to a node, so the one place where it is counted, as `methods` (CRD ch.35, status
+/// note of 2026-12-26 after T35.67, item 1).
 async fn exchange(
     wire: &Wire,
     node: &Node,
-    is_batch: bool,
+    methods: Methods<'_>,
     body: &[u8],
     to: AnswerTo,
     bound_s: f64,
     mut report: Option<ExchangeReport<'_>>,
 ) -> Judged {
+    let is_batch = methods.is_batch();
+    methods.count_at(node);
     wire.event_handlers.on_outgoing_request(body);
     let mut sent = wire.sender.send(&node.uri, &node.frame, body, bound_s);
     let silent_after_s = report
@@ -1394,6 +1443,7 @@ async fn send_http(uri: &http::Uri, frame: &RequestFrame, body: &[u8], _bound_s:
     Ok(NodeAnswer::new(status, None, response_str.into_bytes()))
 }
 
+#[cfg(test)] mod call_counts_tests;
 #[cfg(test)] mod node_headers_tests;
 #[cfg(test)] mod node_health_tests;
 #[cfg(test)] pub(crate) mod test_support;

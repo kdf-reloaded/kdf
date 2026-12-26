@@ -7,6 +7,7 @@ use crate::mm2::lp_swap::chain_places::{check_swap_room, maker_places, release_s
 use crate::mm2::rpc::legacy_adapter::{legacy_bare, legacy_bare_body, legacy_error, legacy_error_body, legacy_result};
 use coins::request_fee_scope::with_request_fee_scope;
 use common::log::id_for_log;
+use common::request_caller::{with_caller, RequestCaller};
 
 #[cfg(feature = "ibc-routing-for-swaps")]
 fn tendermint_chain_id_from_conf(conf: &Json, platform_conf: Option<&Json>) -> Option<String> {
@@ -566,7 +567,11 @@ impl BalanceTradeFeeUpdatedHandler for BalanceUpdateOrdermatchHandler {
     async fn balance_updated(&self, coin: &MmCoinEnum, new_balance: &BigDecimal) {
         // The scope belongs to the node; a node that is gone has nothing to update (as in the implementation).
         let Some(ctx) = MmArc::from_weak(&self.ctx) else { return };
-        with_request_fee_scope(&ctx, self.balance_updated_impl(coin, new_balance)).await
+        with_caller(
+            RequestCaller::BalanceWatch,
+            with_request_fee_scope(&ctx, self.balance_updated_impl(coin, new_balance)),
+        )
+        .await
     }
 }
 
@@ -957,7 +962,10 @@ pub(crate) fn chain_disagreement(first: &MmCoinEnum, second: &MmCoinEnum) -> Opt
 
 #[cfg_attr(test, mockable)]
 pub(crate) fn lp_connect_start_bob(ctx: MmArc, maker_match: MakerMatch, maker_order: MakerOrder) {
-    spawn(maker_swap_start(ctx, maker_match, maker_order));
+    spawn(with_caller(
+        RequestCaller::Swap,
+        maker_swap_start(ctx, maker_match, maker_order),
+    ));
 }
 
 /// The names of the maker coin and the taker coin, in this order, that the maker gives the lock-duration rule
@@ -1091,7 +1099,10 @@ pub(crate) async fn maker_swap_start(ctx: MmArc, maker_match: MakerMatch, maker_
 }
 
 pub(crate) fn lp_connected_alice(ctx: MmArc, taker_order: TakerOrder, taker_match: TakerMatch) {
-    spawn(taker_swap_start(ctx, taker_order, taker_match));
+    spawn(with_caller(
+        RequestCaller::Swap,
+        taker_swap_start(ctx, taker_order, taker_match),
+    ));
 }
 
 /// The taker side of a matched order: checks the pair and starts the swap (aka "taker_loop").
@@ -2899,7 +2910,11 @@ impl serde::Serialize for TakerOrderResponse {
 ///
 /// A [`TakerOrderError`]: the first check the request fails, or a node or storage failure.
 pub async fn buy_core(ctx: MmArc, req: TakerOrderReq) -> Result<TakerOrderResponse, MmError<TakerOrderError>> {
-    with_request_fee_scope(&ctx, taker_order_impl(&ctx, req, TakerAction::Buy)).await
+    with_caller(
+        RequestCaller::OrderCheck,
+        with_request_fee_scope(&ctx, taker_order_impl(&ctx, req, TakerAction::Buy)),
+    )
+    .await
 }
 
 /// The typed core of `sell`: places a taker order that sells the base coin for the rel coin. The legacy surface
@@ -2909,7 +2924,11 @@ pub async fn buy_core(ctx: MmArc, req: TakerOrderReq) -> Result<TakerOrderRespon
 ///
 /// A [`TakerOrderError`]: the first check the request fails, or a node or storage failure.
 pub async fn sell_core(ctx: MmArc, req: TakerOrderReq) -> Result<TakerOrderResponse, MmError<TakerOrderError>> {
-    with_request_fee_scope(&ctx, taker_order_impl(&ctx, req, TakerAction::Sell)).await
+    with_caller(
+        RequestCaller::OrderCheck,
+        with_request_fee_scope(&ctx, taker_order_impl(&ctx, req, TakerAction::Sell)),
+    )
+    .await
 }
 
 /// The legacy `buy`: decodes the inline body, calls [`buy_core`] and answers `{"result": <order>}`.
@@ -3518,10 +3537,13 @@ async fn get_max_volume_and_balance<E: MakerVolumeError>(
 /// Places a maker order, failing with the legacy text of the failure. Callers that need the class of a failure use
 /// [`set_price_core`].
 pub async fn create_maker_order(ctx: &MmArc, req: SetPriceReq) -> Result<MakerOrder, String> {
-    with_request_fee_scope(ctx, create_maker_order_impl(ctx, req))
-        .await
-        .map(|MakerOrderResponse(order, ..)| order)
-        .map_err(|e| legacy_error(e))
+    with_caller(
+        RequestCaller::OrderCheck,
+        with_request_fee_scope(ctx, create_maker_order_impl(ctx, req)),
+    )
+    .await
+    .map(|MakerOrderResponse(order, ..)| order)
+    .map_err(|e| legacy_error(e))
 }
 
 /// A failure of [`create_maker_order_for_bot`]: the legacy text, and whether the volume was below the least one for the
@@ -3537,13 +3559,16 @@ pub(crate) async fn create_maker_order_for_bot(
     ctx: &MmArc,
     req: SetPriceReq,
 ) -> Result<MakerOrder, BotCreationRefusal> {
-    with_request_fee_scope(ctx, create_maker_order_impl(ctx, req))
-        .await
-        .map(|MakerOrderResponse(order, ..)| order)
-        .map_err(|e| BotCreationRefusal {
-            below_claim_fee_limit: matches!(e.get_inner(), SetPriceError::ClaimFeeLimitVolume { .. }),
-            text: legacy_error(e),
-        })
+    with_caller(
+        RequestCaller::OrderCheck,
+        with_request_fee_scope(ctx, create_maker_order_impl(ctx, req)),
+    )
+    .await
+    .map(|MakerOrderResponse(order, ..)| order)
+    .map_err(|e| BotCreationRefusal {
+        below_claim_fee_limit: matches!(e.get_inner(), SetPriceError::ClaimFeeLimitVolume { .. }),
+        text: legacy_error(e),
+    })
 }
 
 /// The `result` of `setprice` and `update_maker_order`: the order as the RPC renders it.
@@ -3588,7 +3613,11 @@ impl serde::Serialize for MakerOrderResponse {
 ///
 /// A [`SetPriceError`]: the first check the request fails, or a node or storage failure.
 pub async fn set_price_core(ctx: MmArc, req: SetPriceReq) -> Result<MakerOrderResponse, MmError<SetPriceError>> {
-    with_request_fee_scope(&ctx, create_maker_order_impl(&ctx, req)).await
+    with_caller(
+        RequestCaller::OrderCheck,
+        with_request_fee_scope(&ctx, create_maker_order_impl(&ctx, req)),
+    )
+    .await
 }
 
 /// Places the order.
@@ -3860,10 +3889,13 @@ pub(crate) async fn cancel_previous_maker_orders(
 /// Updates a maker order, failing with the legacy text of the failure. Callers that need the class of a failure use
 /// [`update_maker_order_core`].
 pub async fn update_maker_order(ctx: &MmArc, req: MakerOrderUpdateReq) -> Result<MakerOrder, String> {
-    with_request_fee_scope(ctx, update_maker_order_impl(ctx, req))
-        .await
-        .map(|MakerOrderResponse(order, ..)| order)
-        .map_err(|e| legacy_error(e))
+    with_caller(
+        RequestCaller::OrderCheck,
+        with_request_fee_scope(ctx, update_maker_order_impl(ctx, req)),
+    )
+    .await
+    .map(|MakerOrderResponse(order, ..)| order)
+    .map_err(|e| legacy_error(e))
 }
 
 /// The typed core of `update_maker_order`: applies the update to the maker order and returns it as it is after the
@@ -3877,7 +3909,11 @@ pub async fn update_maker_order_core(
     ctx: MmArc,
     req: MakerOrderUpdateReq,
 ) -> Result<MakerOrderResponse, MmError<UpdateMakerOrderError>> {
-    with_request_fee_scope(&ctx, update_maker_order_impl(&ctx, req)).await
+    with_caller(
+        RequestCaller::OrderCheck,
+        with_request_fee_scope(&ctx, update_maker_order_impl(&ctx, req)),
+    )
+    .await
 }
 
 async fn update_maker_order_impl(

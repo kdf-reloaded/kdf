@@ -1,5 +1,6 @@
 use super::*;
 use crate::coin_work::{CoinWork, PendingCoinWork};
+use common::request_caller::{with_caller, RequestCaller};
 
 pub fn coin_conf(ctx: &MmArc, ticker: &str) -> Json {
     match ctx.conf["coins"].as_array() {
@@ -475,7 +476,8 @@ pub async fn withdraw(ctx: MmArc, req: WithdrawRequest) -> WithdrawResult {
     let publish_zcoin_tx_history = matches!(coin, MmCoinEnum::ZCoin(_));
     #[cfg(target_arch = "wasm32")]
     let publish_zcoin_tx_history = false;
-    let tx_details = coin.withdraw(req).compat().await?;
+    // Its node requests count under `withdraw` (CRD ch.35, status note of 2026-12-26 after T35.67, item 2).
+    let tx_details = with_caller(RequestCaller::Withdraw, coin.withdraw(req).compat()).await?;
     if publish_zcoin_tx_history {
         crate::tx_history_streaming::publish_tx_history_records(&ctx, &tx_details.coin, [tx_details.clone()]);
     }
@@ -663,10 +665,9 @@ pub async fn send_raw_transaction_core(
     let carriers = json!({ "tx_hex": req.tx_hex, "tx_json": req.tx_json });
     let carrier = select_raw_tx_carrier(&carriers)
         .map_err(|text| MmError::new(SendRawTransactionError::InvalidParam(text.to_owned())))?;
+    // Its node requests count under `withdraw` (CRD ch.35, status note of 2026-12-26 after T35.67, item 2).
     let tx_hash = match carrier {
-        RawTxCarrier::Hex(hex) => coin
-            .send_raw_tx(hex)
-            .compat()
+        RawTxCarrier::Hex(hex) => with_caller(RequestCaller::Withdraw, coin.send_raw_tx(hex).compat())
             .await
             .map_to_mm(SendRawTransactionError::Transport)?,
         // A JSON carrier is already the coin's native serialised form, so its
@@ -674,8 +675,7 @@ pub async fn send_raw_transaction_core(
         // the hex layer `send_raw_tx` exists to strip.
         RawTxCarrier::Json(tx_json) => {
             let bytes = json::to_vec(tx_json).map_to_mm(|e| SendRawTransactionError::InternalError(e.to_string()))?;
-            coin.send_raw_tx_bytes(&bytes)
-                .compat()
+            with_caller(RequestCaller::Withdraw, coin.send_raw_tx_bytes(&bytes).compat())
                 .await
                 .map_to_mm(SendRawTransactionError::Transport)?
         },

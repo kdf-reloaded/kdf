@@ -7,6 +7,7 @@ use coins::request_fee_scope::with_request_fee_scope;
 use coins::{is_tron_ticker_without_swaps, is_wallet_only_ticker, lp_coinfind_or_err, BalanceError, CoinFindError,
             FeeCapBelowBaseFee, TradeFee, TradePreimageError};
 use common::mm_number::{BigDecimal, MmNumber};
+use common::request_caller::{with_caller, RequestCaller};
 use common::HttpStatusCode;
 use derive_more::Display;
 use http::StatusCode;
@@ -64,7 +65,11 @@ pub async fn trade_preimage_rpc(
     req: TradePreimageRequest,
 ) -> TradePreimageRpcResult<TradePreimageResponse> {
     let scope_ctx = ctx.clone();
-    with_request_fee_scope(&scope_ctx, trade_preimage_rpc_impl(ctx, req)).await
+    with_caller(
+        RequestCaller::TradePreimage,
+        with_request_fee_scope(&scope_ctx, trade_preimage_rpc_impl(ctx, req)),
+    )
+    .await
 }
 
 async fn trade_preimage_rpc_impl(
