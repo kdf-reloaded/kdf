@@ -1520,7 +1520,7 @@ Warnings:
 - [`v2-recovery-of-capped-endings`](docs/plans/v2-recovery-of-capped-endings.md) — new, planning (next version):
   `recover_funds_of_swap` for the four endings of a version-two swap at the bound of an undetermined read, which it
   refuses in this release (see Known limitations), and abort texts of these endings that no longer send the user to
-  a second host and to that call; in PRs #716, #NNN.
+  a second host and to that call; in PRs #716, #717.
 
 ### Known limitations
 
@@ -1545,7 +1545,7 @@ Warnings:
   time of the taker payment, and does not come back within the hour after it, the swap ends this way. For any
   version-two swap, list servers on three or more hosts for both coins, so that one host can drop out, and keep
   them reachable until the swap has finished; a node set in `swap_evidence_node` must answer the whole time. A fix
-  is planned for the next version. Detail: PRs #716, #NNN; plan
+  is planned for the next version. Detail: PRs #716, #717; plan
   [`v2-recovery-of-capped-endings`](docs/plans/v2-recovery-of-capped-endings.md); CRD ch.51, the status note of
   2026-12-26 on `recover_funds_of_swap`.
 - **A version-two swap moved from a GLEEC or Komodo node resumes in the native build only.** The browser build still
