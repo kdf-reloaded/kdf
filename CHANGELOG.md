@@ -1514,9 +1514,29 @@ Warnings:
   built in PR #715.
 - [`evm-call-grouping-and-caching`](docs/plans/evm-call-grouping-and-caching.md) — new, planning: fewer EVM node
   calls by grouping, caching and change signals; the code comes after this release; in PR #709.
+- [`v2-recovery-of-capped-endings`](docs/plans/v2-recovery-of-capped-endings.md) — new, planning (next version):
+  `recover_funds_of_swap` for the four endings of a version-two swap at the bound of an undetermined read, which it
+  refuses in this release (see Known limitations).
 
 ### Known limitations
 
+- **Version-two swaps are not ready in this release: leave `use_trading_proto_v2` off.** This release starts no
+  new version-two swap; the switch only makes an EVM platform ask for its version-two contracts at activation. A
+  version-two swap whose chain reads stay undetermined until its refund deadline (no two hosts agree and no trusted
+  node answers) ends as aborted. The abort text points to `recover_funds_of_swap`, but that call refuses these
+  endings, and KDF Reloaded has no refund path for them in this release. The four endings:
+  - the taker's search for the maker's claim of the taker payment: the taker payment is not refunded;
+  - the taker's read of the maker payment's confirmation: the taker funding is neither spent nor refunded;
+  - the maker's search for the spend of the taker funding: the maker payment is not refunded;
+  - the maker's read of the taker payment's confirmation: the maker payment is not refunded.
+
+  An ending inside a refund step is still recovered as before. The version-two swaps this release runs are
+  unfinished ones loaded from a GLEEC or Komodo node (PR #697), which KDF Reloaded resumes whatever
+  `use_trading_proto_v2` says. Finish version-two swaps in the old node before moving its data. For any
+  version-two swap, list servers on two hosts for both coins or set `swap_evidence_node`. A fix is planned for the
+  next version. Detail: plan
+  [`v2-recovery-of-capped-endings`](docs/plans/v2-recovery-of-capped-endings.md); CRD ch.51, the status note of
+  2026-12-26 on `recover_funds_of_swap`.
 - **A version-two swap moved from a GLEEC or Komodo node resumes in the native build only.** The browser build still
   has no storage of version-two swaps. The node must run with the same wallet secret, and the same HD account and
   address activated for both coins, as the node that started the swap, since the swap's own HTLC keys are derived

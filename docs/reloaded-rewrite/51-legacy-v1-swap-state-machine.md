@@ -1919,6 +1919,39 @@ rule.
 > on one host's answer when fewer than two hosts answer: the status note of
 > 2026-12-19 at the end of §51.6G. No sentence above is changed.
 
+> **Status note (2026-12-26, Reloaded-original, clean side; maintainer's
+> decision of 2026-12-26).** *A gap of the note of 2026-11-26.* A step of a
+> version-two swap whose chain read stays undetermined until its bound ends
+> in `Aborted` (chapter 52, the status notes on the bounds of its waits),
+> and every such abort text names the fix and then
+> `recover_funds_of_swap`. Four of these endings lie outside a refund step,
+> so the note of 2026-11-26 refuses them (its item 5) although funds are on
+> chain:
+>
+> 1. the taker's search for the spend of the taker payment, in
+>    `TakerPaymentSent` or `TakerPaymentSentAndPreimageSendingSkipped`,
+>    reason `MakerDidNotSpendInTime`: the taker payment is not refunded;
+> 2. the taker's read of the maker payment's confirmation, in
+>    `MakerPaymentAndFundingSpendPreimgReceived`, reason
+>    `MakerPaymentNotConfirmedInTime`: the taker funding is neither spent
+>    nor refunded;
+> 3. the maker's search for the spend of the taker funding, in
+>    `MakerPaymentSentFundingSpendGenerated`, reason `FundingSpendError`:
+>    the maker payment is not refunded;
+> 4. the maker's read of the taker payment's confirmation, in
+>    `TakerPaymentReceived` or `TakerPaymentReceivedPreimageSkipped`,
+>    reason `InternalError`: the maker payment is not refunded.
+>
+> A swap that ends inside a refund step keeps the recovery of the note of
+> 2026-11-26. In release 0.6.0
+> these four endings stay refused and are a known limitation; version-two
+> swaps are not ready in that release. That release starts no new
+> version-two swap; the swaps concerned are those loaded from a reference
+> node, which are resumed whatever the version-two switch says. The fix, a
+> recovery of each ending by one attempt of the refund step that holds the
+> funds, is planned for the next version (plan
+> `v2-recovery-of-capped-endings`). No sentence above is changed.
+
 ## 51.6E Reference Behavior of the Coin Families: Spend Search, Secret Extraction, Refund Eligibility
 
 > **Status (2026-11-22; KDF Spec Reader, round 0.5.0-23).** Reference record,
@@ -10501,6 +10534,12 @@ reference rows alike.
   host's "not yet" of the refund gate, and its end). Reloaded-original; it
   records the maintainer's decisions of 2026-12-22 and 2026-12-23 and rests
   on this repository's code. It takes no reference input and no
+  forbidden-class input and changes no sentence of the chapter.
+- *Clean-side addition of 2026-12-26 (capped endings of version-two
+  swaps):* the status note of that date in §51.6D (four endings that the
+  recovery of version-two swaps refuses, a known limitation of 0.6.0).
+  Reloaded-original; it records the maintainer's decision of 2026-12-26
+  and rests on this repository's code. It takes no reference input and no
   forbidden-class input and changes no sentence of the chapter.
 - *KDF Spec Reader addition of 2026-12-22 (passed the KDF Dirty Gate on
   2026-12-22, measure 0.03; no leak findings):* §51.10A and the test row T89, on
