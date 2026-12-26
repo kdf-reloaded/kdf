@@ -81,7 +81,7 @@ No forbidden-class input is needed.
 
 ## 6. Built
 
-2026-12-26: sections 1 to 3 in PR #NNN; section 4 is open, and a refused call still adds its attempt entry.
+2026-12-26: sections 1 to 3 in PR #726; section 4 is open, and a refused call still adds its attempt entry.
 Where the code differs from the text above:
 
 - After E3 the maker has not reached its claim step, so its recovery runs no look at the taker payment; after E4

@@ -22,13 +22,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   funding, or of the maker payment. A refund may go out on one host's answer under the existing rule and counts as
   done only once agreed reads confirm it. The abort texts of these endings no longer tell the user to add a server
   on a second host; they say what the call does. `my_swap_recovery_status` shows these swaps as recoverable.
-  Detail: PR #NNN; CRD ch.51, status notes of 2026-12-26; ch.52, status notes of 2026-12-26 after R18, R19, R30 and
+  Detail: PR #726; CRD ch.51, status notes of 2026-12-26; ch.52, status notes of 2026-12-26 after R18, R19, R30 and
   R31.
 
 ### Plans touched
 
 - [`v2-recovery-of-capped-endings`](docs/plans/v2-recovery-of-capped-endings.md) — sections 1 to 3 built: the four
-  endings are recovered and their abort texts changed, in PR #NNN; section 4, the entries of refused calls, is open.
+  endings are recovered and their abort texts changed, in PR #726; section 4, the entries of refused calls, is open.
 
 ## [0.6.0-beta.1] — 2026-12-26
 
