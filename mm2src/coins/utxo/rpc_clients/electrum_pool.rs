@@ -26,8 +26,8 @@ use super::electrum_measure::{agreed_tip, block_interval_from_conf, common_heigh
                               round_agreed_tip, same_block, shuffle, signed_lag, stale_limit, stuck_period,
                               tolerance_blocks, Draw, Measurement, Measuring, OutOfDate, PoorReason, RoundServer,
                               ServerQuality, BASE_HEADER_LEN, NEAR_FACTOR_DEFAULT, NEAR_OFFSET_DEFAULT_MS};
-use super::electrum_rpc_client::{open_session, server_spec, CertRefusal, HeaderNotified, HeaderSource, QuietStart,
-                                 ServerSpec, Session, SessionEnded, TlsNotice};
+use super::electrum_rpc_client::{open_session, server_spec, CertRefusal, HeaderNotified, HeaderSource, OpenFailure,
+                                 QuietStart, ServerSpec, Session, SessionEnded, TlsNotice};
 use super::*;
 use crate::node_health::{FailureOutcome, FailureReason, HoldReason, NodeFailure, NodeHealth, NodeHealthBook,
                          NodeHoldSettings, NodeState};
@@ -2064,18 +2064,7 @@ impl PoolShared {
                 quiet,
             )
             .await
-            .map_err(|failure| {
-                let error = failure.text;
-                // A mismatch is either a key change or an attack, so every occurrence is logged (CRD ch.38 R38.6.4n
-                // item 5). The server is suspended like after any handshake failure, not removed.
-                if error == SPKI_MISMATCH {
-                    warn!("{}: Electrum server {}: {}", self.ticker, slot.label, error);
-                }
-                match failure.cert_refusal {
-                    Some(refusal) => EstablishError::CertificateRefused(error, refusal),
-                    None => EstablishError::Failed(FailureReason::Unreachable, error),
-                }
-            })?;
+            .map_err(|failure| self.open_failed(slot, failure))?;
             let session = Arc::new(session);
             // The session is closed again unless the negotiation succeeds, also when this future is dropped.
             let guard = CloseOnDrop(Some(session.clone()));
@@ -2096,6 +2085,32 @@ impl PoolShared {
                 ),
             )),
         }
+    }
+
+    /// The establishment error of a session of `slot` that could not be opened.
+    ///
+    /// A key that matches no pin is either a key change or an attack, so every occurrence is logged at WARN (CRD ch.38
+    /// R38.6.4n item 5). The mismatch is told by the marker the failure carries, not by its text, so the line stays when
+    /// a layer wraps or prefixes that text; the line itself carries the text of the rule. The server is suspended like
+    /// after any handshake failure, not removed.
+    fn open_failed(&self, slot: &ServerSlot, failure: OpenFailure) -> EstablishError {
+        if failure.key_mismatch {
+            warn!("{}: Electrum server {}: {}", self.ticker, slot.label, SPKI_MISMATCH);
+        }
+        match failure.cert_refusal {
+            Some(refusal) => EstablishError::CertificateRefused(failure.text, refusal),
+            None => EstablishError::Failed(FailureReason::Unreachable, failure.text),
+        }
+    }
+
+    /// A session of the server `addr` could not be opened with `failure`: the failure is classified and recorded as
+    /// `establish` does it (tests). The text it returns is the failure's, as the caller of `establish` gets it; `None`
+    /// when no server has that address.
+    #[cfg(test)]
+    pub(super) fn open_failed_for_test(&self, addr: &str, failure: OpenFailure) -> Option<String> {
+        let slot = self.slot_by_addr(addr)?;
+        let error = self.open_failed(&slot, failure);
+        Some(self.note_establish_failure(&slot, now_float(), error))
     }
 
     /// `server.version` with the client's supported range (R38.6.4e item 1), over a connection being established. With

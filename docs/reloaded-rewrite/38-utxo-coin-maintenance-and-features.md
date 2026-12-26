@@ -3344,6 +3344,28 @@ behaves exactly as R38.6.4m.
    key is measured black-box and recorded in `docs/GLEEC_COMPATIBILITY.md` with
    the implementation.
 
+> **Status note (2026-12-26, clean side; Reloaded-original; follow-ups of the
+> review of PR #273).** It changes no sentence above, and nothing that is
+> accepted or refused.
+>
+> - *Colons (items 1 and 5), as built.* Every colon is removed from a value,
+>   wherever it stands, before the check for 64 hexadecimal digits. Colons
+>   between byte pairs are the usual form; a colon at the start or the end, in
+>   another position or repeated is ignored the same way. A value that is not
+>   64 hexadecimal digits once the colons are removed is malformed, with the
+>   text of item 5 and without echoing the value. Decided 2026-12-26: the
+>   parser keeps this reading, and the operator documentation says so.
+> - *The mismatch warning (item 5), as built.* The verifier's signal travels
+>   with the failure as a typed marker. The I/O error of the failed handshake
+>   carries the error `KeyMismatch` (`electrum_rpc_client.rs`), whose text is
+>   the text of item 5. `key_mismatch_of` finds the marker in that error or in
+>   any error that wraps it and sets `OpenFailure::key_mismatch`. The pool logs
+>   the WARN of item 5 from that field (`PoolShared::open_failed` in
+>   `electrum_pool.rs`, called by `establish`), never by comparing the
+>   failure's text, so a layer that wraps or prefixes the text keeps the line,
+>   once per refusal. The line carries the text of item 5. The failure's text,
+>   its recoverable class and the suspension of R38.6.4d item 1 are unchanged.
+
 R38.6.4o **Server staleness: tolerance, agreed tip, out-of-date connections
 (Reloaded-original, maintainer decisions of 2026-11-09; amends R38.6.4a items 6
 and 7, R38.6.4f item 4 and R38.6.4l items 1, 4, 6 and 7).** Plan
@@ -4454,6 +4476,19 @@ it is read, the removal without any connection, the suspension and the WARN of a
 mismatch, and the INFO line (in the test of T38.6.4m (e)); the request test in
 `coins_activation` reads the key from an activation request.
 
+Added 2026-12-26 (status note of that date under R38.6.4n):
+- every colon of a value is ignored, wherever it stands, in either case, and a
+  value that is not 64 hexadecimal digits once the colons are removed is
+  malformed with the text of item 5, without echoing the value
+  (`t38_6_4n_every_colon_is_removed_before_the_64_digit_check`);
+- the mismatch marker is found through errors that wrap it and prefix its text,
+  and a failure that carries only the text is no mismatch
+  (`t38_6_4n_the_mismatch_marker_survives_wrapping_and_the_text_alone_is_none`);
+- a mismatch whose failure text was wrapped or prefixed on the way is still
+  logged at WARN once per refusal, in the words of item 5, and the server is
+  suspended, not removed
+  (`t38_6_4n_a_mismatch_with_a_wrapped_text_is_still_warned_about_once_per_refusal`).
+
 T38.6.4o.1 *Tolerance.* `avg_blocktime` 600, 150, 60, 15, 10 and 1.5 shall
 give *T* = 1, 2, 3, 12, 18 and 20; 0.5 shall give 20 (the cap); an absent key,
 0, −60, `"60"` and `null` shall give 1 (R38.6.4o item 1).
@@ -4811,6 +4846,17 @@ D38.6.4n.1 *(Open, 2026-11-05.)* *Pass-through by the coins file and the
 wallets.* Whether the coins file and the wallet GUIs pass `spki_sha256` through
 to the activation request. Until they do, the pin is usable only from activation
 requests written by hand.
+
+> **Status note (2026-12-26, clean side; Reloaded-original).** *Closed for the
+> daemon.* The daemon reads no Electrum server list from the coins file. A
+> coin's servers come only from the activation request, and R38.6.4n already
+> applies to every server entry of that request, so nothing is open in this
+> repository. What remains lies outside it. The coins repository's generated
+> wallet configuration has to keep the key on `SSL` entries only, because a pin
+> on a `TCP` server removes that server (R38.6.4n item 5) and a browser build
+> removes an entry that carries the key (item 6). A wallet has to copy the key
+> from that configuration into its activation request. Until both do, the pin
+> is usable only from activation requests written by hand, as before.
 
 D38.6.4n.2 *(Open, 2026-11-05.)* *Trust on first use.* Whether a node should
 remember the key a server first presents and warn on a change. It is not part of
@@ -8327,3 +8373,10 @@ R38.8.6 **Tests (two-direction, observable).**
   record shared by QTUM and its tokens). Reloaded-original; it records the
   code review of PR #674 and this repository's code; no reference input and no
   forbidden-class input; no cleared sentence is changed.
+- *Clean-side addition of 2026-12-26:* the status note of that date after
+  R38.6.4n item 8 (the colons of a pin as built, and the typed marker of a key
+  mismatch), the cases added under T38.6.4n, and the status note of that date
+  under D38.6.4n.1 (closed for the daemon). Reloaded-original; they record
+  the follow-ups of the review of PR #273 and this repository's code; no
+  reference input and no forbidden-class input; no sentence of the chapter is
+  changed.
