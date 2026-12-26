@@ -73,7 +73,11 @@ would run, apart from the declared address.
    `coins/swap_evidence.rs` moves from swaps-off to adopted, with the
    CHANGELOG's list of covered families), preimages and floors; the
    operator's how-to with the check of S11e; devnet swaps before it is marked
-   ready.
+   ready. Premise: the public coins file has four Solana entries and none of
+   them names a program; its two devnet entries carry `wallet_only: false`,
+   the mainnet ones `wallet_only: true` (F40.6E.3, F40.6E.4). Under R40.6D.2
+   all four stay wallet-only in Reloaded, so devnet swaps use a local coins
+   entry that names the devnet program.
 6. S11f: swap tests against a local test validator, run by hand and in the
    lab.
 
@@ -106,9 +110,8 @@ proposal to the coins repository.
 - **Token-2022 (S6b)** comes in 0.7.0.
 
 **Reference questions** (one Spec Reader round on ch. 40, gated before use;
-answered on 2026-12-26: the reference swaps no SOL or SPL token, names no
-swap program for any cluster and ignores `swap_program_id`; no mainnet
-deployment of the program is recorded; the activation has not drifted):
+answered in CRD ch. 40 §40.6E, F40.6E.2 to F40.6E.8, which passed the KDF
+Dirty Gate on 2026-12-26, PR #731; F40.6E.9 states what they mean for 0.7.0):
 
 1. At the newest reference line, does the reference swap SOL or SPL tokens
    on chain? If it does: which program, which program address per cluster,
@@ -215,7 +218,7 @@ specifications unless a reference question below changes them.
 | S11-D0 | Deployment of the public swap program for Reloaded (CRD ch. 40 R40.6D.1), operated by the maintainer: record the license: the evidence is the crate manifest's `license` field, read on 2026-11-22, which declares MIT at the state `satomic-swap fix/htlc-correctness (as of 2026-10-28)` of CRD ch. 02 §2.15A, while the repository has no license file; the Anchor and SPL crates (Apache-2.0) are compiled into the program, not into KDF; if the repository's owner states other terms, this step stops and the maintainer decides; a clean review of the program source at that state (a findings note, not an audit); a build of that reviewed state with only its declared program address changed to Reloaded's own, built twice with equal results, and its hash on chain verified after deployment (CRD ch. 40 R40.6D.1); the third-party devnet program is not matched: a build of the reviewed state did not equal it, and the commit the repository's record names for it is not in its public history; a deployment script in this lane; deployments without an upgrade authority: on devnet with a lab key and faucet SOL (the devnet lab runs on this deployment, so it tests the same bytes as mainnet; the public devnet program stays upgradeable by a third-party key), then on mainnet from the maintainer's own wallet; each program address recorded in a dated status note of ch. 40 §40.6D and in the operator's how-to for a local coins entry (a proposal to the coins repository follows after the release). Rent measured on 2026-11-22 for Reloaded's build (270,408 bytes): 1.37455148 SOL for the program data and 0.00083312 SOL for the program account, locked for good because the program cannot be closed, plus transaction fees; the deployment buffer needs about the same amount again for the duration of the deployment | devnet done (`Hebok2uz2WrP6aaMAiiQYX1VzusCUC8TuCXXphJpksxd`, built from the reviewed state with only its declared address changed, two equal builds, hash on chain `7d253acf…` equal, no upgrade authority); mainnet: Reloaded deploys none (maintainer decision recorded 2026-12-26); mainnet swaps wait for a deployment that passes the check of S11e |
 | S11a | CRD ch. 40 §40.6D: Solana and SPL in the legacy swap protocol, Reloaded's own design on the public program's recorded interface (maintainer decisions of 2026-11-22) | done, PR #501 |
 | S11b | SOL legs: the program check at activation (R40.6D.2), contract field, keys, amounts in whole units, payment, validation, claim and refund, refund gate, spend search and secret, dex fee with its memo, trade-fee answers and admission, the evidence rule (R40.6D.3 to R40.6D.16) | done, PR #503 (landed with the swap operations unreachable) |
-| S11c | SPL legs: the same for tokens, with the vault, the receiver's token account and the SPL dex fee | 0.7.0, step 2 |
+| S11c | SPL legs: the same for tokens, with the vault, the receiver's token account and the SPL dex fee | 0.7.0, step 4 |
 | S11d | Switch-on per coins entry that names a program (R40.6D.2), the SHA-256 pair rule (R40.6D.4), the whole-unit volume check at order placement and both swap starts (R40.6D.6), admission (R40.6D.14) including chapter 51 R100's refusal of a swap when the coin's pool has fewer than two nodes and no evidence node is named, preimages and floors; devnet swaps between two Reloaded nodes (both roles, claim and refund, a restart mid-swap) before it is marked ready; a mainnet check with RIN once S11-D0 has deployed the program | 0.7.0, step 5; the mainnet check with RIN waits for a mainnet program |
 | S11e | The check before a program address goes into a coins file: the rule of R40.6D.1 applied to a deployment by anyone, at design time; no code (maintainer decision of 2026-12-26, section "0.7.0") | 0.7.0, in the how-to of S11d |
 | S11f | Swap tests against a local test validator that loads the reviewed build at the devnet address, by hand and in the lab | 0.7.0, step 6 |
@@ -223,12 +226,8 @@ specifications unless a reference question below changes them.
 ## Open points
 
 - **Maintainer decision (recorded 2026-12-26):** SOL and SPL swaps are in
-  0.7.0, fully prepared and tested on devnet; mainnet swaps stay off until a
-  deployed swap program exists; Reloaded deploys none itself (section
-  "0.7.0"). It replaces the postponement below and the mainnet deployment from
-  the maintainer's wallet. There is no gate in the code; Token-2022 (S6b) and
-  the rent-exempt guard (S6c) come in 0.7.0; local-validator tests run by
-  hand and in the lab only.
+  0.7.0; the decision and its details are in section "0.7.0". It replaces the
+  postponement below and the mainnet deployment from the maintainer's wallet.
 - **Maintainer decision (2026-11-22), later the same day:** Solana swaps are
   postponed until after 0.5.0. S11b lands with the swap operations unreachable;
   S11c and S11d resume after 0.5.0; the mainnet deployment is decided then. The
