@@ -1337,7 +1337,7 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   the maker's claim of the taker payment again, as the same bytes, at each search interval until that claim is
   confirmed or the job ends. No transaction changes, so no switch exists for these differences; row in
   [`docs/GLEEC_COMPATIBILITY.md`](docs/GLEEC_COMPATIBILITY.md), operator settings in
-  [`docs/NETWORK_CONFIG.md`](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PRs #712, #713, #715 and #STEP1; plan
+  [`docs/NETWORK_CONFIG.md`](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PRs #712, #713, #715 and #730; plan
   [`v1-taker-watchers`](docs/plans/v1-taker-watchers.md); CRD ch.09 §9.10B and its status notes.
 
 ### Removed / disabled in KDF Reloaded

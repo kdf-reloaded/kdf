@@ -18,7 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   the job ends. The claim is the maker's own transaction and pays only the maker. A backend that answers that it
   already knows the transaction is the normal case and not an error. The resend is not the watcher's own
   transaction: it does not change how the job ends and is not published to other nodes. Settings and details:
-  [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PR #STEP1; CRD ch.09 §9.10B, status note of
+  [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PR #730; CRD ch.09 §9.10B, status note of
   2026-12-26.
 
 ### Plans touched
