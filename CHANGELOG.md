@@ -19,13 +19,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   answer that is asked for the whole blocks, as before. The record of the coin's own sends now keeps each send's
   inputs and change in a smaller form; this matters for a node that runs many swaps, because the entries of swap
   sends stay until the coin is disabled. Which coins are offered for a spend, and when an entry expires, is
-  unchanged. Detail: PR #N; CRD ch.38 R38.5B.10.
+  unchanged. Detail: PR #728; CRD ch.38 R38.5B.10.
 
 ### Plans touched
 
 - [`withdraw-entry-expiry-by-block-time`](docs/plans/withdraw-entry-expiry-by-block-time.md) — the points carried
   over from the code review of PR #674: the header-only read on a full node and the smaller record built, the
-  longer life of an entry on a sleeping computer left as it is, in PR #N.
+  longer life of an entry on a sleeping computer left as it is, in PR #728.
 
 ## [0.6.0-beta.1] — 2026-12-26
 
