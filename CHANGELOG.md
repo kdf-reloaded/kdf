@@ -21,6 +21,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Plans touched
 
+- [`v2-swap-start`](docs/plans/v2-swap-start.md) — new, planning: the order of work toward starting new
+  version-two swaps, the questions for the maintainer and for the Spec Reader, and a check of three older swap
+  plans against what 0.5 and 0.6 built; in PR #720.
 - [`clippy-ci-gate`](docs/plans/clippy-ci-gate.md) — §3 built: one vendored-package list in `Cargo.toml` that the
   `fmt` job, the `clippy` job and the pre-commit hook read, in PR #722.
 
