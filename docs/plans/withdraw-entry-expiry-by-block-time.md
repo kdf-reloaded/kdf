@@ -187,12 +187,26 @@ after D38.5B.2 and its test row; no cleared sentence is changed.
 
 - On a native node the window read asks the full block of each of the eleven heights,
   with its transaction list, as the median-time read does; a header-only request would
-  be lighter.
+  be lighter. **Built (2026-12-26):** the window read has its own light path: the block
+  hash and then the block header (verbose `getblockheader`) of each height, the full
+  blocks only when the node fails the header read. The median-time read is not
+  changed, so no swap path is touched.
 - The record now also keeps a list of its spends, so a swap send's entry takes about
   twice the memory it took before; swap entries still live as long as the coin, as
-  before.
+  before. **Built (2026-12-26):** the list keeps each spend's inputs and own-script
+  outputs as plain slices instead of hash sets. For a send with one input and one
+  change output on a 64-bit build, the list's part falls from about 570 bytes (144 in
+  the list, two hash-set tables of about 212 each) to about 180 (80 in the list, 48 for
+  each element), against about 690 bytes that the three maps take for the same send.
+  The maps and every answer of the record are unchanged; swap entries still never
+  expire.
 - On a host that sleeps, the monotonic clock may stop during the sleep, so an entry
-  lives longer by that time; this errs on the side of keeping it.
+  lives longer by that time; this errs on the side of keeping it. **Left as it is
+  (2026-12-26):** no clock that counts during sleep is available on every supported
+  target (native and wasm) through what the code base already uses, and taking the
+  wall clock into the age would let a step of the system clock age an entry, which
+  R38.5B.10 item 2 excludes. The limit is stated in the CRD status note of 2026-12-26
+  under R38.5B.10.
 
 ## 2. Key the record by address script (HD coins)
 
