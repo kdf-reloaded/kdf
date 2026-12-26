@@ -30,11 +30,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - *Dependencies:* the newer library is a second copy next to the one the shielded coins (ARRR) use, which stays at
     the release of 0.6.0. Only the reader uses it. Two libraries that the shielded coins share with it move to a
     newer patch release: `incrementalmerkletree` from 0.9.0 to 0.9.1 and `sinsemilla` from 0.2.0 to 0.2.1.
-  - Detail: issue #699.
+  - Detail: PR #729; issue #699.
 - **ZEC pays the ZIP 317 fee again with the current coins entry.** The shared coins file names the NU8 branch id
   `42e13092` for ZEC since 2026-12-17. 0.6.0 chose the ZIP 317 fee only for NU7's branch id, so with that entry it
   paid a fee by size from the entry's `txfee` instead. The NU8 branch id now selects ZIP 317 as NU7's does, under
-  the same conditions (`overwintered` and `txversion` 5). Detail: issue #699.
+  the same conditions (`overwintered` and `txversion` 5). Detail: PR #729; issue #699.
 
 ### Plans touched
 
