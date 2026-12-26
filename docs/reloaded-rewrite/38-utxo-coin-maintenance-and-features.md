@@ -1513,6 +1513,28 @@ item 3. No peer observes it; it carries no switch, as D38.5B.3. Plan:
 >   token's own entry is used, with a warning in the second case; the token
 >   activates as before.
 
+> **Status note (2026-12-26), points carried over from the code review of
+> PR #674.**
+>
+> - Item 5, native node: for each of the eleven heights the window read asks
+>   the block hash and then only the block header (`getblockheader`, verbose
+>   form, its block time), not the full block with its transaction list. The
+>   header and the block carry the same time, so the window is unchanged. A
+>   node that fails the header read is asked the full blocks instead, as
+>   before. The median time past is read as before.
+> - Item 8: the record keeps each entry's inputs and own-script outputs as
+>   plain lists, each element once, instead of hash sets, so an entry the
+>   record keeps as long as the coin (a swap entry) takes less memory.
+>   Replaying the kept entries still gives the maps that recording them made.
+>   Swap entries still never expire.
+> - Item 2 (informative, unchanged): depending on the platform, the monotonic
+>   clock of the process may stop while the computer sleeps (on Linux, for
+>   example), so a withdraw entry then lives longer by the time asleep. This
+>   errs on the side of keeping an entry. A clock that counts during sleep is
+>   not available on every supported target through what the code base
+>   already uses, and mixing in the wall clock would let a step of the system
+>   clock age an entry, which item 2 excludes.
+
 D38.5B.1 *(Decided 2026-10-30, maintainer Decision BE: option (b), in the
 pending-entry form of R38.5B.9, which needs neither a parse of the broadcast
 transaction nor a lookup of the consumed outputs' values.)* **Should Reloaded
@@ -1678,6 +1700,14 @@ request for the tip height per 60 seconds; no refresh starts while the record ho
 
 T38.5B.19 *Native window.* On a native node the window is read from the
 block times of the eleven heights (R38.5B.10 item 5).
+
+> **Status note (2026-12-26).** The test of T38.5B.19 also asserts that the
+> native window read asks one block header per height and no full block; a
+> second test asserts that a node that fails the header read is asked the full
+> blocks and gives the same times. A test of R38.5B.10 item 9 asserts that
+> replaying the kept entries gives the maps that recording them made, also with
+> an input given twice and an input that a later send spends again, and that
+> the listing and the spender of each input answer as before.
 
 ---
 
@@ -8327,3 +8357,10 @@ R38.8.6 **Tests (two-direction, observable).**
   record shared by QTUM and its tokens). Reloaded-original; it records the
   code review of PR #674 and this repository's code; no reference input and no
   forbidden-class input; no cleared sentence is changed.
+- *Clean-side addition of 2026-12-26 (points carried over from the review of
+  PR #674):* the status note of that date after the note of 2026-12-20 under
+  R38.5B.10 (the header-only window read on a native node, the smaller record
+  of own sends, and the limit on a computer that sleeps) and the status note
+  after T38.5B.19. Reloaded-original; they record this repository's code; no
+  reference input and no forbidden-class input; no cleared sentence is
+  changed.

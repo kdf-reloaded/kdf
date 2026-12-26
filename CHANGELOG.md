@@ -9,6 +9,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 <!-- How to add an entry: put it under the matching ### group and #### area (add the area heading if it is missing), as a bold one-sentence summary in plain words, then the detail, ending with "Detail: PR #N; CRD ch.X RY". A change that an older version can no longer read or undo, or that needs a step from the user before or after upgrading, also gets an emphasized plain-words item under "### Breaking changes and upgrade notes" at the top of the section. -->
 <!-- The same PR updates every affected document: the CRD chapter, the plan body and its "Plans touched" row, RELOADED_VS_GLEEC.md, docs/GLEEC_COMPATIBILITY.md and "Known limitations" below; a plan's Status line is left to the maintainer. -->
 
+### Changed
+
+#### UTXO coins and Electrum
+
+- **The expiry of a withdraw's entry reads less from a full node, and the record of a coin's own sends takes less
+  memory.** To time how long the entry of a broadcast withdraw stays, a UTXO coin on a full node now asks only the
+  header of each of the last eleven blocks, not the whole block with its list of transactions. A node that cannot
+  answer that is asked for the whole blocks, as before. The record of the coin's own sends now keeps each send's
+  inputs and change in a smaller form; this matters for a node that runs many swaps, because the entries of swap
+  sends stay until the coin is disabled. Which coins are offered for a spend, and when an entry expires, is
+  unchanged. Detail: PR #N; CRD ch.38 R38.5B.10.
+
+### Plans touched
+
+- [`withdraw-entry-expiry-by-block-time`](docs/plans/withdraw-entry-expiry-by-block-time.md) — the points carried
+  over from the code review of PR #674: the header-only read on a full node and the smaller record built, the
+  longer life of an entry on a sleeping computer left as it is, in PR #N.
+
 ## [0.6.0-beta.1] — 2026-12-26
 
 ### Breaking changes and upgrade notes
