@@ -7808,6 +7808,18 @@ is an internal detail carrying no wire or persisted-log consequence; and
 the argument lists of two coin-layer operations, likewise with no wire
 consequence. None of these change any rule in this chapter.
 
+> **Status note (2026-12-26, KDF Spec Reader, watcher-families round;
+> passed the KDF Dirty Gate on 2026-12-26, measure 0.02; attestation in
+> chapter 09 §9.15).** R68 concerns the legacy swap files. The
+> coin layer's reward values do differ between the two rows: the fixed gas
+> amount, a 1.5 factor that the payer applies at `v3.0.0-beta`, and the
+> band in which a validator accepts the reward. These differences reach the
+> wire only when a node has the reward variable set, which a released node
+> does not by default. At `v3.0.0-beta`, a node with the variable set cannot
+> make a reward-form EVM payment at all. [Chapter
+> 09](09-watcher-reward-infrastructure.md) §9.10C, items E1 and E2, has the
+> details. R68's text stays as written.
+
 **R69.** *Netid applicability.* Because R67 holds, the legacy swap
 machines are netid-independent. Netid `8762` and netid `6133` MUST run
 the identical legacy state machine. Everything netid-specific that a
