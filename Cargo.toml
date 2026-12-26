@@ -77,6 +77,8 @@ vendored = [
     # LDK 0.0.106 companion crates under mm2src/coins/
     "lightning-background-processor",
     "lightning-persister",
+    # `testcontainers` (mm2src/testcontainers-vendored/) is vendored too, but it is
+    # deliberately not listed: the formatting and clippy checks still cover it.
 ]
 
 [workspace.dependencies]
