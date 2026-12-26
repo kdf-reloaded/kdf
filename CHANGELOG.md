@@ -21,6 +21,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PR #STEP1; CRD ch.09 §9.10B, status note of
   2026-12-26.
 
+### Plans touched
+
+- [`v2-swap-start`](docs/plans/v2-swap-start.md) — new, planning: the order of work toward starting new
+  version-two swaps, the questions for the maintainer and for the Spec Reader, and a check of three older swap
+  plans against what 0.5 and 0.6 built; in PR #720.
+
 ## [0.6.0-beta.1] — 2026-12-26
 
 ### Breaking changes and upgrade notes
