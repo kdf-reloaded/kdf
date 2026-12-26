@@ -16,7 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   plans against what 0.5 and 0.6 built; in PR #720.
 - [`v2-swap-start-path`](docs/plans/v2-swap-start-path.md) — new, planning: the tag of a new order, the choice
   between the legacy and the version-two machines at swap start, the fresh start for UTXO and EVM pairs, and six
-  questions for the maintainer; in PR #TBD.
+  questions for the maintainer; in PR #737.
 
 ## [0.6.0-beta.1] — 2026-12-26
 
