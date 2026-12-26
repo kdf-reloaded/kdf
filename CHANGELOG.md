@@ -1522,15 +1522,19 @@ Warnings:
 
 - **Version-two swaps are not ready in this release: leave `use_trading_proto_v2` off.** This release starts no
   new version-two swap; the switch only makes an EVM platform ask for its version-two contracts at activation. A
-  version-two swap whose chain reads stay undetermined until its refund deadline (no two hosts agree and no trusted
-  node answers) ends as aborted. The abort text points to `recover_funds_of_swap`, but that call refuses these
-  endings, and KDF Reloaded has no refund path for them in this release. The four endings:
-  - the taker's search for the maker's claim of the taker payment: the taker payment is not refunded;
+  version-two swap whose chain reads stay undetermined until its refund deadline (no two hosts agree, or the node
+  set in `swap_evidence_node` does not answer) ends as aborted. The abort text points to `recover_funds_of_swap`,
+  but that call refuses these endings, and KDF Reloaded has no refund path for them in this release. The four
+  endings:
+  - the taker's search for the maker's claim of the taker payment: the taker payment is not refunded, and when the
+    maker claims it later, the node does not claim the maker payment, because the swap has ended;
   - the taker's read of the maker payment's confirmation: the taker funding is neither spent nor refunded;
   - the maker's search for the spend of the taker funding: the maker payment is not refunded;
-  - the maker's read of the taker payment's confirmation: the maker payment is not refunded.
+  - the maker's read of the taker payment's confirmation: the taker payment is not claimed and the maker payment
+    is not refunded.
 
-  An ending inside a refund step is still recovered as before. The version-two swaps this release runs are
+  Keep the node's data folder for a swap that ended this way; the planned fix works from its saved events. An
+  ending inside a refund step is still recovered as before. The version-two swaps this release runs are
   unfinished ones loaded from a GLEEC or Komodo node (PR #697), which KDF Reloaded resumes whatever
   `use_trading_proto_v2` says. Finish version-two swaps in the old node before moving its data. For any
   version-two swap, list servers on two hosts for both coins or set `swap_evidence_node`. A fix is planned for the
