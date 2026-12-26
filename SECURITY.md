@@ -6,7 +6,7 @@ KDF Reloaded is in public beta. Only the latest tagged beta release receives sec
 
 | Version          | Supported |
 |------------------|-----------|
-| `0.5.3-beta.x`   | ✅        |
+| `0.6.0-beta.x`   | ✅        |
 | Anything older   | ❌        |
 
 ## Reporting a vulnerability
