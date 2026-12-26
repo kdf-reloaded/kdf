@@ -78,3 +78,16 @@ To be decided with this work: record no entry for a refused call, or keep one pe
 A clean-side status note in ch.51 after the note of 2026-11-26 that adds the four endings to
 the list, and a pointer in ch.52 after each of the four bound notes. Nothing cleared is edited.
 No forbidden-class input is needed.
+
+## 6. Built
+
+2026-12-26: sections 1 to 3 in PR #726; section 4 is open, and a refused call still adds its attempt entry.
+Where the code differs from the text above:
+
+- After E3 the maker has not reached its claim step, so its recovery runs no look at the taker payment; after E4
+  the look runs, with two agreeing hosts.
+- For E1 the follow-up of a refund sent on one host's answer counts its 30 days from the lock time of the taker
+  funding, because the saved events hold no refund-required event; it stays open longer than needed.
+- The second states of E1 and E4 are stored as `TakerPaymentSentAndPreimageSendingSkipped` and
+  `TakerPaymentReceivedAndPreimageValidationSkipped`.
+- The refusal of every other ending now names both kinds of ending that are recovered.

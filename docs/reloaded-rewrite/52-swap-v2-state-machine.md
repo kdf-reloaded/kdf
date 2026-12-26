@@ -488,6 +488,17 @@ arrives as a message (chapter 51 R42).
 > lets a fresh version-two swap start is a later step. No sentence of
 > R18 is changed.
 
+> *Status note (2026-12-26, Reloaded-original; maintainer's decision of
+> 2026-12-26).* The abort at the bound of the search for the funding
+> spend (the note of 2026-11-24 above) is recovered by
+> `recover_funds_of_swap`: one attempt of the refund of the maker
+> payment ([chapter 51](51-legacy-v1-swap-state-machine.md), the second
+> status note of 2026-12-26 after the note of 2026-11-26 on the
+> recovery). Its text no longer names a node on a second host or
+> `swap_evidence_node`: it says that the call, run once the servers of
+> the swap's coins answer again, refunds the maker payment. No sentence
+> of R18 is changed.
+
 **R19.** *Spend the taker payment.* `TakerPaymentReceived` MUST wait for
 the taker payment to reach the order's configured taker-coin
 confirmation and notarisation settings, with the ⅔ deadline of R11 as
@@ -582,6 +593,18 @@ to `MakerPaymentRefundRequired`.
 > (item 2) concerns the marker this note relies on: a QRC20 coin does not
 > give it today, and §51.6L R136 binds it. No sentence of this chapter is
 > changed.
+
+> *Status note (2026-12-26, Reloaded-original; maintainer's decision of
+> 2026-12-26).* The abort at the bound of the read of the taker
+> payment's confirmation (the note of 2026-11-24 above) is recovered by
+> `recover_funds_of_swap`: one attempt of the refund of the maker
+> payment, with the look at the taker payment that keeps two agreeing
+> hosts ([chapter 51](51-legacy-v1-swap-state-machine.md), the second
+> status note of 2026-12-26 after the note of 2026-11-26 on the
+> recovery). Its text no longer names a node on a second host or
+> `swap_evidence_node`: it says that the call, run once the servers of
+> the swap's coins answer again, refunds the maker payment. No sentence
+> of R19 is changed.
 
 **R20.** *The propagation gate.* Before committing its own payment, the
 maker MUST establish that the taker's funding transaction is actually on
@@ -866,6 +889,17 @@ that may still be replaced.
 > after the ⅓ deadline counts as not read in time. A determined failure
 > keeps R30's transition.
 
+> *Status note (2026-12-26, Reloaded-original; maintainer's decision of
+> 2026-12-26).* The abort at the bound of the read of the maker
+> payment's confirmation (the note of 2026-11-24 above) is recovered by
+> `recover_funds_of_swap`: one attempt of the refund of the taker
+> funding ([chapter 51](51-legacy-v1-swap-state-machine.md), the second
+> status note of 2026-12-26 after the note of 2026-11-26 on the
+> recovery). Its text no longer names a node on a second host or
+> `swap_evidence_node`: it says that the call, run once the servers of
+> the swap's coins answer again, refunds the taker funding. No sentence
+> of R30 is changed.
+
 **R31.** *Send the taker payment.* Both `MakerPaymentConfirmed` and the
 direct branch of R29 MUST co-sign and broadcast the funding spend that
 converts the funding output into the taker payment (chapter 15 R23).
@@ -902,6 +936,19 @@ both transition to `TakerPaymentSpent`.
 > keeps R31's transition at any time. A search that asked the nodes,
 > found no spend and timed out after the locktime keeps R31's transition
 > to `TakerPaymentRefundRequired`.
+
+> *Status note (2026-12-26, Reloaded-original; maintainer's decision of
+> 2026-12-26).* The abort at the bound of the search for the spend of
+> the taker payment (the note of 2026-11-24 above) is recovered by
+> `recover_funds_of_swap`: one attempt of the refund of the taker
+> payment, after the look for the maker's spend of it
+> ([chapter 51](51-legacy-v1-swap-state-machine.md), the second status
+> note of 2026-12-26 after the note of 2026-11-26 on the recovery). Its
+> text no longer names a node on a second host or `swap_evidence_node`:
+> it says that the call, run once the servers of the swap's coins answer
+> again, looks for the maker's claim of the taker payment and otherwise
+> refunds it. The refund step's own text is unchanged. No sentence of
+> R31 is changed.
 
 **R32.** *Claim the maker payment.* `TakerPaymentSpent` MUST extract the
 maker's secret from the observed spend of the taker payment

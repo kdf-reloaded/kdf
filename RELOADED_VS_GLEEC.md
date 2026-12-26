@@ -502,13 +502,14 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   an entry with `"sent_on_one_host": true`. Claims, reads of the counterparty's payment and reads that conclude keep
   the rule above. This is a Reloaded addition and makes no parity claim; no message and no transaction a peer
   validates changes. CRD ch.51 §51.6G, status note of 2026-12-19.
-- **The same holds for version-two swaps, with `recovered_later` in their answers.** KDF Reloaded's version-two
-  swap engine sends a refund of the node's own payment on one host's answer in `recover_funds_of_swap` and, once
-  the bounded wait has run out, in its three refund steps, which then end in `Aborted` with their usual reason.
-  A version-two swap that cannot get two agreeing hosts before it has reached a refund step (for example, with two
-  hosts listed, one stops answering before the lock time of the taker payment and stays silent for the hour after
-  it) does not get there and ends in `Aborted` without a refund (CHANGELOG, Known limitations). The taker's refund
-  of its funding before the lock time, which reveals the taker's secret, always needs two agreeing hosts.
+- **The same holds for version-two swaps, with `recovered_later` in their answers.** KDF Reloaded's version-two swap
+  engine sends a refund of the node's own payment on one host's answer in `recover_funds_of_swap` and, once the
+  bounded wait has run out, in its three refund steps, which then end in `Aborted` with their usual reason. A
+  version-two swap that cannot get two agreeing hosts before it has reached a refund step (for example, with two
+  hosts listed, one stops answering before the lock time of the taker payment and stays silent for the hour after it)
+  does not get there and ends in `Aborted` without a refund. `recover_funds_of_swap` then runs one attempt of the
+  refund step that holds the funds, under the same one-host rule (CRD ch.51, status notes of 2026-12-26). The taker's
+  refund of its funding before the lock time, which reveals the taker's secret, always needs two agreeing hosts.
   `my_swap_status`, `my_recent_swaps` and `my_swap_recovery_status` carry `recovered_later` for a failed version-two
   swap too. This is a Reloaded addition and makes no parity claim; no message and no transaction a peer validates
   changes. CRD ch.52, status note of 2026-12-22 after R34.
