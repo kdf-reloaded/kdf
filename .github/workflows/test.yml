@@ -58,15 +58,16 @@ jobs:
         # during module resolution ("failed to resolve mod `compact_formats`")
         # before formatting anything. rustfmt's `ignore` (set in rustfmt.toml)
         # cannot prevent this — it only suppresses output, not parsing — so we
-        # instead select every workspace package whose manifest is not under a
-        # `*-patched/` directory and format just those.
+        # instead format only the first-party packages: every workspace package
+        # not in the `vendored` list of `[workspace.metadata.provenance]` in
+        # Cargo.toml, selected by scripts/first-party-packages.sh. The script
+        # also fails when that list is out of date.
         #
         # The final `cargo fmt` is not piped, so its exit code (and full diff
         # on failure) is preserved for the runner log.
         shell: bash
         run: |
-          pkgs=$(cargo metadata --no-deps --format-version 1 \
-            | jq -r '.packages[] | select(.manifest_path | test("-patched/") | not) | .name')
+          pkgs=$(scripts/first-party-packages.sh)
           args=()
           for p in $pkgs; do args+=(-p "$p"); done
           cargo +nightly-2026-05-08 fmt "${args[@]}" -- --check
@@ -98,20 +99,15 @@ jobs:
     # docs/CODING_STANDARDS.md has been reconciled to this invocation in the
     # same change that introduced this job.
     #
-    # COVERAGE / honesty: package selection mirrors the `fmt` job (cargo
-    # metadata + jq, excluding the vendored `*-patched/` trees) with two
-    # ADDITIONAL exclusions — `lightning_persister` and
-    # `lightning_background_processor`. Those are LDK (rust-lightning) companion
-    # crates that live under mm2src/coins/ rather than under
-    # rust-lightning-patched/ like their three siblings (`lightning`,
-    # `lightning-invoice`, `lightning-net-tokio`), so the `-patched/` filter
-    # misses them by location alone. They are vendored/adapted upstream code and
-    # AGENTS.md §6 says not to turn clippy warnings in vendored trees into edits,
-    # so they are out of scope for this gate. Their current (unenforced)
-    # findings: lightning_persister — iter_overeager_cloned, unnecessary_sort_by,
-    # permissions_set_readonly_false (all in test code); lightning_background_processor
-    # — type_complexity. The location/filter inconsistency is tracked as a
-    # follow-up (see docs/plans/clippy-ci-gate.md).
+    # COVERAGE: package selection is the same as in the `fmt` job
+    # (scripts/first-party-packages.sh): every workspace package except the
+    # `vendored` list of `[workspace.metadata.provenance]` in Cargo.toml. The
+    # list holds the rust-lightning-patched/ crates and the two LDK companion
+    # crates under mm2src/coins/ (`lightning-persister`,
+    # `lightning-background-processor`). AGENTS.md §6 says not to turn clippy
+    # warnings in vendored trees into edits, so they are out of scope for this
+    # gate; their unenforced findings are recorded in
+    # docs/plans/clippy-ci-gate.md.
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -141,13 +137,9 @@ jobs:
       - name: cargo clippy (first-party, default features, -D warnings)
         shell: bash
         run: |
-          # First-party packages, excluding the vendored *-patched/ trees and
-          # the two LDK companion crates under coins/ (see job comment).
-          pkgs=$(cargo metadata --no-deps --format-version 1 \
-            | jq -r '.packages[]
-                | select(.manifest_path | test("-patched/") | not)
-                | select(.manifest_path | test("/lightning_persister/|/lightning_background_processor/") | not)
-                | .name')
+          # First-party packages: everything except the vendored list in
+          # Cargo.toml (see job comment).
+          pkgs=$(scripts/first-party-packages.sh)
           args=()
           for p in $pkgs; do args+=(-p "$p"); done
           cargo clippy "${args[@]}" --all-targets --no-deps -- -D warnings
