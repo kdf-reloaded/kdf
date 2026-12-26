@@ -100,7 +100,8 @@ Read the breaking changes in the [`CHANGELOG`](CHANGELOG.md) before you upgrade.
 - EVM nodes: an API key can be sent in a request header, the node checks what each EVM node can do for a swap, and
   an EVM coin pauses its orders while fewer than two of its hosts can read the swap history.
 - Version-two swaps that a GLEEC or Komodo node saved load and finish, and a refund of the node's own payment goes
-  out on one host's answer when fewer than two hosts answer, in legacy and version-two swaps.
+  out on one host's answer when fewer than two hosts answer, in legacy swaps and in version-two swaps that have
+  reached a refund step.
 - From this release on, the data a node stores is not guaranteed to stay readable by other implementations of the
   Komodo DeFi Framework, and name lookups go to the computer's own resolver by default.
 

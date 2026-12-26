@@ -504,11 +504,14 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   validates changes. CRD ch.51 §51.6G, status note of 2026-12-19.
 - **The same holds for version-two swaps, with `recovered_later` in their answers.** KDF Reloaded's version-two
   swap engine sends a refund of the node's own payment on one host's answer in `recover_funds_of_swap` and, once
-  the bounded wait has run out, in its three refund steps, which then end in `Aborted` with their usual reason. The
-  taker's refund of its funding before the lock time, which reveals the taker's secret, always needs two agreeing
-  hosts. `my_swap_status`, `my_recent_swaps` and `my_swap_recovery_status` carry `recovered_later` for a failed
-  version-two swap too. This is a Reloaded addition and makes no parity claim; no message and no transaction a
-  peer validates changes. CRD ch.52, status note of 2026-12-22 after R34.
+  the bounded wait has run out, in its three refund steps, which then end in `Aborted` with their usual reason.
+  A version-two swap that cannot get two agreeing hosts before it has reached a refund step (for example, with two
+  hosts listed, one stops answering before the lock time of the taker payment and stays silent for the hour after
+  it) does not get there and ends in `Aborted` without a refund (CHANGELOG, Known limitations). The taker's refund
+  of its funding before the lock time, which reveals the taker's secret, always needs two agreeing hosts.
+  `my_swap_status`, `my_recent_swaps` and `my_swap_recovery_status` carry `recovered_later` for a failed version-two
+  swap too. This is a Reloaded addition and makes no parity claim; no message and no transaction a peer validates
+  changes. CRD ch.52, status note of 2026-12-22 after R34.
 - **A version-two swap record moves to KDF Reloaded, not back.** KDF Reloaded loads and finishes a version-two swap
   that GLEEC KDF started and saved (CRD ch.52 §52.10A), and writes the swap's further events in the same form. Three
   things differ. Before it resumes such a swap, KDF Reloaded checks that the stored secret hash belongs to the stored

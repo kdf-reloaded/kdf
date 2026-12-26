@@ -32,6 +32,9 @@ endings lie outside one, each with funds on chain:
 - **E4, maker:** the read of the taker payment's confirmation, in `TakerPaymentReceived` or
   `TakerPaymentReceivedPreimageSkipped`; reason `InternalError`; the maker payment is left on chain.
 
+The abort text of these endings stops telling the user to add a second host and to call
+`recover_funds_of_swap` while that call refuses; it names what the fix of this plan offers.
+
 The state named is the one before `Aborted`. The states and reasons are those of the code at the 0.6.0 release
 candidate.
 
@@ -51,7 +54,8 @@ candidate.
    this way for another cause is safe to recover, because every read is repeated.
 4. A refund sent on one host's answer follows the existing rule (an entry with
    `sent_on_one_host`, confirmed by agreed reads).
-5. No change to a running swap: the bounds and the abort texts stay as they are.
+5. No other change to a running swap: the bounds stay as they are, and only the abort texts of
+   the four endings change (section 1).
 
 ## 3. Tests
 
