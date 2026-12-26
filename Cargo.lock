@@ -1984,6 +1984,7 @@ dependencies = [
  "hmac 0.12.1",
  "http",
  "http-body-util",
+ "httpdate",
  "hyper",
  "hyper-rustls",
  "hyper-util",
@@ -5767,7 +5768,7 @@ dependencies = [
 
 [[package]]
 name = "mm2_bin_lib"
-version = "0.5.3-beta.1"
+version = "0.6.0-beta.1"
 dependencies = [
  "common",
  "gstuff",

@@ -52,7 +52,7 @@ use sapling::zip32::{ExtendedFullViewingKey, ExtendedSpendingKey};
 use sapling::{CommitmentTree, IncrementalWitness, Node, Note, PaymentAddress};
 use script::{Builder as ScriptBuilder, Opcode, Script, TransactionInputSigner};
 use serde_json::{json, Value as Json};
-use serialization::{deserialize, CoinVariant};
+use serialization::deserialize;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering as AtomicOrdering};
@@ -102,11 +102,13 @@ pub use z_htlc_key::derive_swap_htlc_key_pair;
 mod z_key_switch;
 #[cfg(not(target_arch = "wasm32"))]
 use z_key_switch::check_activation_against_unfinished_swaps;
+#[cfg(not(target_arch = "wasm32"))]
+pub use z_key_switch::unfinished_swaps_with_coin;
 pub use z_key_switch::{UnfinishedSwapLeg, UnfinishedSwapsView};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod z_htlc_live_probe;
 #[cfg(not(target_arch = "wasm32"))]
-use z_htlc::{z_p2sh_spend, z_send_dex_fee, z_send_htlc};
+use z_htlc::{z_broadcast_saved_dex_fee, z_p2sh_spend, z_send_dex_fee, z_send_dex_fee_saved_first, z_send_htlc};
 
 #[cfg(not(target_arch = "wasm32"))] mod z_rpc;
 #[cfg(not(target_arch = "wasm32"))]
@@ -1055,6 +1057,10 @@ pub struct ZCoinFields {
     wallet_db_scan_complete: AtomicBool,
     #[cfg(not(target_arch = "wasm32"))]
     wallet_db_scanned_through: AtomicU64,
+    /// Whether the last readiness check of a Light-mode coin found its wallet scan not ready, so that the
+    /// check logs one line when that changes and none at every check.
+    #[cfg(not(target_arch = "wasm32"))]
+    wallet_scan_not_ready: AtomicBool,
     /// Wallet-owned mempool outputs not yet scanned into the wallet database,
     /// keyed by (txid, output index) so repeated observation across polls
     /// contributes a value at most once (CRD ch.39 R39.8.0af/ah). Replaced
@@ -3107,7 +3113,7 @@ impl ShieldedSyncPassSteps for ZCoinShieldedSyncSteps<'_> {
     async fn download_blocks(&self, tip: u64) -> Result<(), String> {
         let no_progress = |_: u64, _: u64| {};
         self.0
-            .fetch_lightwalletd_compact_blocks_to_height(tip, None, true, &no_progress)
+            .fetch_lightwalletd_compact_blocks_to_height(tip, None, true, 0, &no_progress)
             .await
             .map(|_| ())
             .map_err(|e| e.to_string())
@@ -3122,9 +3128,80 @@ impl ShieldedSyncPassSteps for ZCoinShieldedSyncSteps<'_> {
     fn record_error(&self, message: &str) { self.0.set_shielded_sync_error(message) }
 }
 
+/// How many blocks the highest block a Light-mode wallet has scanned may lie below the chain tip its scan last
+/// committed while the coin still starts swaps and announces its orders (maintainer decision of 2026-12-17 under
+/// CRD ch.51 R100). The wallet is behind its tip at every new block until the scan pass has committed the block, so
+/// without a margin the orders would pause at every block. A constant of the coin family, not a setting.
+pub const WALLET_SCAN_READY_MARGIN: u64 = 3;
+
+/// The kind of a Light-mode coin whose last wallet sync failed, as [`wallet_scan_readiness`] names it.
+pub const WALLET_SYNC_FAILED_KIND: &str = "the last wallet sync failed";
+
+/// The kind of a Light-mode coin whose first scan pass has not finished, as [`wallet_scan_readiness`] names it.
+pub const WALLET_FIRST_PASS_KIND: &str = "the wallet scan has not finished its first pass";
+
+/// The fixed part before the number of blocks in the kind of a wallet scan behind its chain tip:
+/// `"{WALLET_SCAN_BEHIND_KIND_START}{blocks}{WALLET_SCAN_BEHIND_KIND_END}"`.
+pub const WALLET_SCAN_BEHIND_KIND_START: &str = "the wallet scan is ";
+
+/// The fixed part after the number of blocks in the kind of a wallet scan behind its chain tip.
+pub const WALLET_SCAN_BEHIND_KIND_END: &str = " blocks behind the chain tip";
+
+/// What the readiness check knows of a Light-mode wallet's scan, all of it read from memory.
+#[derive(Clone, Copy, Debug)]
+pub struct WalletScanState {
+    /// A sync error is recorded; the next pass that succeeds clears it.
+    pub sync_failed: bool,
+    /// The first scan pass of the activation has finished and no later pass has failed since.
+    pub first_pass_done: bool,
+    /// The chain tip the last scan committed to the wallet database.
+    pub known_tip: u64,
+    /// The highest block the wallet has scanned.
+    pub scanned_through: u64,
+}
+
+/// The wallet-scan part of the readiness check of a Light-mode shielded coin: not ready while a sync error is
+/// recorded, while the first scan pass has not finished, or while the scanned height is more than
+/// [`WALLET_SCAN_READY_MARGIN`] blocks below the known tip.
+///
+/// # Errors
+///
+/// The text of a coin that is not ready, `"{ticker}: swap evidence not available ({kind})"`, whose kind names the
+/// recorded sync error, the unfinished first pass, or the number of blocks the scan is behind.
+pub fn wallet_scan_readiness(ticker: &str, scan: WalletScanState) -> Result<(), String> {
+    let behind = scan.known_tip.saturating_sub(scan.scanned_through);
+    let kind = if scan.sync_failed {
+        WALLET_SYNC_FAILED_KIND.to_owned()
+    } else if !scan.first_pass_done {
+        WALLET_FIRST_PASS_KIND.to_owned()
+    } else if behind > WALLET_SCAN_READY_MARGIN {
+        format!("{WALLET_SCAN_BEHIND_KIND_START}{behind}{WALLET_SCAN_BEHIND_KIND_END}")
+    } else {
+        return Ok(());
+    };
+    Err(format!("{ticker}: {} ({kind})", crate::swap_evidence::NOT_READY_MARKER))
+}
+
+/// The one log line of a change of the wallet-scan readiness of `ticker`, from not ready (`was_not_ready`) to
+/// `readiness` or the other way; `None` when nothing changed.
+#[cfg(not(target_arch = "wasm32"))]
+fn wallet_scan_change_line(ticker: &str, was_not_ready: bool, readiness: &Result<(), String>) -> Option<String> {
+    match (was_not_ready, readiness) {
+        (false, Err(text)) => Some(format!(
+            "{text}; no new swap of the coin starts until the wallet scan is ready"
+        )),
+        (true, Ok(())) => Some(format!(
+            "{ticker}: the wallet scan is ready again; new swaps of the coin can start"
+        )),
+        _ => None,
+    }
+}
+
 impl ZCoin {
     /// The readiness check of [`MmCoin::swap_evidence_ready`] for `mode`: Light mode judges the lightwalletd
     /// endpoints, native mode the operator's own daemon (maintainer decision of 2026-11-25/26 under CRD ch.51 R100).
+    /// Light mode then also judges the wallet's scan ([`Self::wallet_scan_ready`], maintainer decision of
+    /// 2026-12-17); native mode builds from the full node's notes and has no such condition.
     async fn swap_evidence_ready_in(&self, mode: crate::swap_evidence::ReadyMode) -> Result<(), String> {
         let policy = self.swap_evidence_policy();
         if policy == crate::SwapEvidencePolicy::NotAdopted {
@@ -3132,9 +3209,34 @@ impl ZCoin {
         }
         match &self.utxo_arc.rpc_client {
             #[cfg(not(target_arch = "wasm32"))]
-            UtxoRpcClientEnum::LightWalletD(client) => client.0.swap_evidence_ready(self.ticker(), &policy, mode).await,
+            UtxoRpcClientEnum::LightWalletD(client) => {
+                client.0.swap_evidence_ready(self.ticker(), &policy, mode).await?;
+                self.wallet_scan_ready()
+            },
             _ => crate::utxo::utxo_common::swap_evidence_ready(&self.utxo_arc, &policy, mode).await,
         }
+    }
+
+    /// The wallet-scan part of the readiness check of a Light-mode coin (maintainer decision of 2026-12-17 under
+    /// CRD ch.51 R100), judged by [`wallet_scan_readiness`] from memory alone: the scan state is kept in atomics
+    /// and the sync error in its slot, so the check never waits for the wallet database. Logs one line when the
+    /// judgement changes between ready and not ready.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn wallet_scan_ready(&self) -> Result<(), String> {
+        let readiness = wallet_scan_readiness(self.ticker(), WalletScanState {
+            sync_failed: self.shielded_sync_error().is_some(),
+            first_pass_done: self.shielded_wallet_db_scan_complete(),
+            known_tip: self.z_fields.shielded_history.committed_chain_tip(),
+            scanned_through: self.z_fields.wallet_db_scanned_through.load(AtomicOrdering::Relaxed),
+        });
+        let was_not_ready = self
+            .z_fields
+            .wallet_scan_not_ready
+            .swap(readiness.is_err(), AtomicOrdering::Relaxed);
+        if let Some(line) = wallet_scan_change_line(self.ticker(), was_not_ready, &readiness) {
+            log::info!("{line}");
+        }
+        readiness
     }
 
     /// Whether this coin must refuse to enter new swaps right now, because its
@@ -3405,6 +3507,9 @@ impl<'a> UtxoCoinBuilderCommonOps for ZCoinBuilder<'a> {
                             &self.swap_evidence_policy()?,
                         ),
                         self.ticker,
+                        // Checked when the node was launched (CRD ch.64 R64.5), so it does not fail here.
+                        crate::node_health::NodeHoldSettings::from_conf(&self.ctx.conf)
+                            .map_to_mm(|e| UtxoCoinBuildError::Internal(e.to_string()))?,
                     )))
                 }
             },
@@ -3537,6 +3642,8 @@ impl<'a> UtxoCoinWithIguanaPrivKeyBuilder for ZCoinBuilder<'a> {
             wallet_db_scan_complete: AtomicBool::new(false),
             #[cfg(not(target_arch = "wasm32"))]
             wallet_db_scanned_through: AtomicU64::new(wallet_db_scanned_through),
+            #[cfg(not(target_arch = "wasm32"))]
+            wallet_scan_not_ready: AtomicBool::new(false),
             #[cfg(not(target_arch = "wasm32"))]
             pending_receipts: Mutex::new(HashMap::new()),
             consensus_params,

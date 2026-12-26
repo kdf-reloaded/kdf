@@ -38,7 +38,7 @@ use std::future::Future;
 use crate::mm2::lp_dispatcher::{dispatch_lp_event, StopCtxEvent};
 use crate::mm2::lp_network::{peer_connection_healthcheck as peer_connection_healthcheck_impl, subscribe_to_topic};
 use crate::mm2::lp_ordermatch::{cancel_orders_by, CancelBy};
-use crate::mm2::lp_swap::{active_swaps_using_coin, tx_helper_topic, watcher_topic};
+use crate::mm2::lp_swap::{active_swaps_using_coin, tx_helper_topic};
 use crate::mm2::rpc::daemon_rpc_errors::{GetMyPeerIdError, InfallibleRpcError, MetricsError};
 use crate::mm2::rpc::legacy_adapter::{legacy_bare, legacy_error, legacy_result, legacy_result_body};
 use crate::mm2::MmVersionResult;
@@ -478,11 +478,6 @@ pub async fn enable(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>, String> 
         subscribe_to_topic(&ctx, tx_helper_topic(coin.ticker()));
     }
 
-    // Subscribe to watcher messages for coins that support watchers
-    if coin.is_supported_by_watchers() {
-        subscribe_to_topic(&ctx, watcher_topic(coin.ticker()));
-    }
-
     Ok(res)
 }
 
@@ -808,7 +803,8 @@ pub async fn min_trading_vol(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>,
     let min_trading_vol = coin.min_trading_vol();
     let response = MinTradingVolResponse {
         coin: &ticker,
-        volume: min_trading_vol.into(),
+        // A minimum is a requirement: its decimal member is rounded up at the coin's decimals.
+        volume: DetailedMinTradingVol::from(min_trading_vol).with_decimal_rounded_up(coin.decimals()),
     };
     let res = json!({
         "result": response,

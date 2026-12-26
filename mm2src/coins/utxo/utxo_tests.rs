@@ -25,6 +25,7 @@ use crate::{CoinBalance, CommonSwapOpsV2, ParseCoinAssocTypes, PrivKeyBuildPolic
             SwapOps, TradePreimageValue, TxFeeDetails};
 use crate::{DexFee, ValidateFeeArgs};
 use bigdecimal::{BigDecimal, Signed};
+use chain::{header_layouts, HeaderLayout};
 use chain::{OutPoint, TransactionInput};
 use common::executor::Timer;
 use common::{block_on, now_ms, OrdRange, PagingOptionsEnum};
@@ -35,7 +36,7 @@ use mm2_core::mm_ctx::MmCtxBuilder;
 use mm2_number::MmNumber;
 use mocktopus::mocking::*;
 use rpc::v1::types::H256 as H256Json;
-use serialization::{deserialize, CoinVariant};
+use serialization::deserialize;
 use std::convert::TryFrom;
 use std::iter;
 use std::mem::discriminant;
@@ -82,7 +83,12 @@ const DOC_ELECTRUM_ADDRS: &[&str] = &[
 const TEST_COIN_DECIMALS: u8 = 8;
 
 pub fn electrum_client_for_test(servers: &[&str]) -> ElectrumClient {
-    let ctx = MmCtxBuilder::default().into_mm_arc();
+    electrum_client_for_test_with_conf(servers, json!({}))
+}
+
+/// [`electrum_client_for_test`] on a node with the `MM2.json` of `conf`.
+pub(crate) fn electrum_client_for_test_with_conf(servers: &[&str], conf: Json) -> ElectrumClient {
+    let ctx = MmCtxBuilder::default().with_conf(conf).into_mm_arc();
     let servers: Vec<_> = servers.iter().map(|server| json!({ "url": server })).collect();
     let req = json!({
         "method": "electrum",
@@ -176,6 +182,7 @@ pub(crate) fn utxo_coin_fields_for_test(
     UtxoCoinFields {
         conf: UtxoCoinConf {
             is_pos: false,
+            is_posv: false,
             requires_notarization: false.into(),
             overwintered: true,
             segwit: true,
@@ -210,11 +217,15 @@ pub(crate) fn utxo_coin_fields_for_test(
             enable_spv_proof: false,
             header_layout: None,
             chain_variant: None,
-            protocol_header_reader: CoinVariant::Standard,
+            protocol_header_reader: header_layouts::DETECT,
             header_layout_fallback_families: vec!["BTC".to_owned()],
             header_layout_fallback_logged: Default::default(),
             header_time_only_logged: Default::default(),
+            header_layout_missing_key_logged: Default::default(),
             min_fee_retry: crate::utxo::min_fee_retry::MinFeeRetry::new(true),
+            unconfirmed_chain_limit: crate::utxo::chain_room::DEFAULT_UNCONFIRMED_CHAIN_LIMIT,
+            claim_replaceable: false,
+            min_volume_claim_fee_multiple: None,
         },
         decimals: TEST_COIN_DECIMALS,
         dust_amount: UTXO_DUST_AMOUNT,
@@ -229,6 +240,7 @@ pub(crate) fn utxo_coin_fields_for_test(
         block_headers_storage: None,
         recently_spent_outpoints: Arc::new(AsyncMutex::new(RecentlySpentOutPoints::new(my_script_pubkey))),
         spent_record_is_shared: false,
+        chain_places: Default::default(),
         tx_hash_algo: TxHashAlgo::DSHA256,
         check_utxo_maturity: false,
         swap_evidence: crate::SwapEvidencePolicy::NotAdopted,
@@ -276,17 +288,88 @@ fn floor_test_coin(ticker: &str, fee: TxFee, dust: u64, decimals: u8) -> UtxoSta
     utxo_coin_from_fields(fields)
 }
 
-/// CRD ch.09 R17: the UTXO-style families do not opt in to watching until their watcher methods exist, so a node
-/// neither subscribes to their watcher topics nor starts a watcher for their swaps.
+/// CRD ch.09 §9.10B B1: the UTXO-standard, BCH and QTUM families opt in to watching when the coin holds its private
+/// key (a single key or a software HD key), and not when a hardware wallet signs for it.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn test_utxo_families_do_not_opt_in_to_watchers() {
+fn test_utxo_families_opt_in_to_watchers_with_their_private_key() {
     use crate::WatcherOps;
 
     let fields = || utxo_coin_fields_for_test(UtxoRpcClientEnum::Native(native_client_for_test()), None, false);
-    assert!(!utxo_coin_from_fields(fields()).is_supported_by_watchers());
-    assert!(!QtumCoin::from(UtxoArc::new(fields())).is_supported_by_watchers());
-    assert!(!crate::utxo::bch::bch_coin_without_network_for_test().is_supported_by_watchers());
+    let hd_fields = || hd_coin_swap_key_tests::hd_fields_at(hd_coin_swap_key_tests::at_address(0));
+    let trezor_fields = || {
+        let mut fields = fields();
+        fields.priv_key_policy = PrivKeyPolicy::Trezor;
+        fields
+    };
+    assert!(utxo_coin_from_fields(fields()).is_supported_by_watchers());
+    assert!(utxo_coin_from_fields(hd_fields()).is_supported_by_watchers());
+    assert!(!utxo_coin_from_fields(trezor_fields()).is_supported_by_watchers());
+
+    assert!(QtumCoin::from(UtxoArc::new(fields())).is_supported_by_watchers());
+    assert!(QtumCoin::from(UtxoArc::new(hd_fields())).is_supported_by_watchers());
+    assert!(!QtumCoin::from(UtxoArc::new(trezor_fields())).is_supported_by_watchers());
+
+    // BCH reads the same fields through the same helper; its test coin holds a single key.
+    assert!(crate::utxo::bch::bch_coin_without_network_for_test().is_supported_by_watchers());
+    assert!(crate::utxo::bch::bch_coin_over_fields_for_test(hd_fields()).is_supported_by_watchers());
+    assert!(!crate::utxo::bch::bch_coin_over_fields_for_test(trezor_fields()).is_supported_by_watchers());
+    assert!(utxo_common::watcher_opts_in(&fields()));
+    assert!(utxo_common::watcher_opts_in(&hd_fields()));
+    assert!(!utxo_common::watcher_opts_in(&trezor_fields()));
+}
+
+/// CRD ch.09 §9.10B B1: no family beside UTXO-standard, BCH and QTUM opts in. An SLP token keeps the default answer
+/// even on a BCH platform coin that opts in.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn test_slp_token_does_not_opt_in_to_watchers_on_a_platform_that_does() {
+    use crate::utxo::slp::SlpToken;
+    use crate::WatcherOps;
+
+    let platform = crate::utxo::bch::bch_coin_without_network_for_test();
+    assert!(platform.is_supported_by_watchers());
+    let token = SlpToken::new(4, "FUSD".into(), primitives::hash::H256::default(), platform, 0);
+    assert!(!token.is_supported_by_watchers());
+}
+
+/// CRD ch.39 R39.5.13 applied to the UTXO family of ch.51 R88 item 3: a standard UTXO coin (KMD among them),
+/// BCH, the QTUM base coin and an SLP token (whose refund is a transaction of its platform chain) retry a refund
+/// the node rejected as non-final and keep every other rejection terminal.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn test_utxo_families_retry_a_non_final_refund_rejection() {
+    use crate::utxo::slp::SlpToken;
+
+    const NON_FINAL: &str = "the transaction was rejected by network rules.\n\nnon-final (code 64)\n[0100]";
+    const MISSING_INPUTS: &str =
+        "the transaction was rejected by network rules.\n\nbad-txns-inputs-missingorspent\n[0100]";
+
+    let fields = || utxo_coin_fields_for_test(UtxoRpcClientEnum::Native(native_client_for_test()), None, false);
+    let utxo = utxo_coin_from_fields(fields());
+    let kmd = software_coin_for_test("KMD");
+    let qtum = QtumCoin::from(UtxoArc::new(fields()));
+    let bch = crate::utxo::bch::bch_coin_without_network_for_test();
+    let token_id = H256::from("bb309e48930671582bea508f9a1d9b491e49b69be3d6f372dc08da2ac6e90eb7");
+    let slp = SlpToken::new(4, "FUSD".into(), token_id, bch.clone(), 0);
+    let answers: [(&str, &dyn SwapOps); 5] = [
+        ("UTXO", &utxo),
+        ("KMD", &kmd),
+        ("QTUM", &qtum),
+        ("BCH", &bch),
+        ("SLP", &slp),
+    ];
+    for (family, coin) in answers {
+        let quoted = coin
+            .retriable_refund_rejection(NON_FINAL)
+            .unwrap_or_else(|| panic!("{family} retries a non-final rejection"));
+        assert!(quoted.contains("non-final (code 64)"), "{family}: {quoted}");
+        assert_eq!(
+            coin.retriable_refund_rejection(MISSING_INPUTS),
+            None,
+            "{family} keeps another rejection terminal"
+        );
+    }
 }
 
 /// T60.1: exact minimum trading volume values, ticker-independent (R38.6.6e, R38.6.6f).
@@ -663,6 +746,7 @@ fn test_generate_transaction() {
         value: 10000000000,
         outpoint: OutPoint::default(),
         height: Default::default(),
+        confirmation: UnspentConfirmation::NotKnown,
     }];
 
     let outputs = vec![TransactionOutput {
@@ -681,6 +765,7 @@ fn test_generate_transaction() {
         value: 100000,
         outpoint: OutPoint::default(),
         height: Default::default(),
+        confirmation: UnspentConfirmation::NotKnown,
     }];
 
     let outputs = vec![TransactionOutput {
@@ -706,6 +791,7 @@ fn test_generate_transaction() {
         value: 100000,
         outpoint: OutPoint::default(),
         height: Default::default(),
+        confirmation: UnspentConfirmation::NotKnown,
     }];
 
     let outputs = vec![TransactionOutput {
@@ -732,6 +818,7 @@ fn test_generate_transaction() {
         value: 100000,
         outpoint: OutPoint::default(),
         height: Default::default(),
+        confirmation: UnspentConfirmation::NotKnown,
     }];
 
     let outputs = vec![TransactionOutput {
@@ -760,6 +847,7 @@ fn required_inputs_test_unspent(seed: u8, value: u64) -> UnspentInfo {
             index: 0,
         },
         height: Default::default(),
+        confirmation: UnspentConfirmation::NotKnown,
     }
 }
 
@@ -1134,6 +1222,7 @@ fn test_withdraw_impl_set_fixed_fee() {
             },
             value: 1000000000,
             height: Default::default(),
+            confirmation: UnspentConfirmation::NotKnown,
         }];
         MockResult::Return(Box::pin(futures::future::ok((unspents, cache))))
     });
@@ -1184,6 +1273,7 @@ fn test_withdraw_impl_sat_per_kb_fee() {
             },
             value: 1000000000,
             height: Default::default(),
+            confirmation: UnspentConfirmation::NotKnown,
         }];
         MockResult::Return(Box::pin(futures::future::ok((unspents, cache))))
     });
@@ -1270,6 +1360,7 @@ fn explicit_fee_withdraw_on_coin_with_fee(
                 },
                 value: input_value,
                 height: Default::default(),
+                confirmation: UnspentConfirmation::NotKnown,
             })
             .collect();
         MockResult::Return(Box::pin(futures::future::ok((unspents, cache))))
@@ -1417,6 +1508,7 @@ fn test_withdraw_impl_sat_per_kb_fee_amount_equal_to_max() {
             },
             value: 1000000000,
             height: Default::default(),
+            confirmation: UnspentConfirmation::NotKnown,
         }];
         MockResult::Return(Box::pin(futures::future::ok((unspents, cache))))
     });
@@ -1467,6 +1559,7 @@ fn test_withdraw_impl_sat_per_kb_fee_amount_equal_to_max_dust_included_to_fee() 
             },
             value: 1000000000,
             height: Default::default(),
+            confirmation: UnspentConfirmation::NotKnown,
         }];
         MockResult::Return(Box::pin(futures::future::ok((unspents, cache))))
     });
@@ -1517,6 +1610,7 @@ fn test_withdraw_impl_sat_per_kb_fee_amount_over_max() {
             },
             value: 1000000000,
             height: Default::default(),
+            confirmation: UnspentConfirmation::NotKnown,
         }];
         MockResult::Return(Box::pin(futures::future::ok((unspents, cache))))
     });
@@ -1554,6 +1648,7 @@ fn test_withdraw_impl_sat_per_kb_fee_max() {
             },
             value: 1000000000,
             height: Default::default(),
+            confirmation: UnspentConfirmation::NotKnown,
         }];
         MockResult::Return(Box::pin(futures::future::ok((unspents, cache))))
     });
@@ -1609,6 +1704,7 @@ fn test_withdraw_kmd_rewards_impl(
             },
             value: tx.outputs[0].value,
             height: unspent_height,
+            confirmation: UnspentConfirmation::from_electrum_height(unspent_height),
         }];
         let cache = block_on(coin.as_ref().recently_spent_outpoints.lock());
         MockResult::Return(Box::pin(futures::future::ok((unspents, cache))))
@@ -1709,6 +1805,7 @@ fn test_withdraw_kmd_rewards_post_fork_reduction() {
             },
             value: UTXO_VALUE,
             height: Some(UTXO_HEIGHT),
+            confirmation: UnspentConfirmation::Confirmed,
         }];
         let cache = block_on(coin.as_ref().recently_spent_outpoints.lock());
         MockResult::Return(Box::pin(futures::future::ok((unspents, cache))))
@@ -1980,6 +2077,7 @@ fn test_kmd_rewards_info_agrees_with_kmd_interest_post_fork() {
             },
             value: UTXO_VALUE,
             height: Some(UTXO_HEIGHT),
+            confirmation: UnspentConfirmation::Confirmed,
         }];
         MockResult::Return(Box::new(futures01::future::ok(unspents)))
     });
@@ -2036,6 +2134,7 @@ fn test_withdraw_doc_rewards_none() {
             },
             value: tx.outputs[0].value,
             height: Some(1431628),
+            confirmation: UnspentConfirmation::Confirmed,
         }];
         let cache = block_on(coin.as_ref().recently_spent_outpoints.lock());
         MockResult::Return(Box::pin(futures::future::ok((unspents, cache))))
@@ -2267,6 +2366,7 @@ fn test_generate_transaction_relay_fee_is_used_when_dynamic_fee_is_lower() {
         value: 1000000000,
         outpoint: OutPoint::default(),
         height: Default::default(),
+        confirmation: UnspentConfirmation::NotKnown,
     }];
 
     let outputs = vec![TransactionOutput {
@@ -2311,6 +2411,7 @@ fn test_generate_transaction_relay_fee_is_used_when_dynamic_fee_is_lower_and_ded
         value: 1000000000,
         outpoint: OutPoint::default(),
         height: Default::default(),
+        confirmation: UnspentConfirmation::NotKnown,
     }];
 
     let outputs = vec![TransactionOutput {
@@ -2354,6 +2455,7 @@ fn test_generate_transaction_forced_relay_fee_is_proportional_r38_6_6b() {
         value: 100_000,
         outpoint: OutPoint::default(),
         height: Default::default(),
+        confirmation: UnspentConfirmation::NotKnown,
     }];
     // one input and a 40-byte output script make a 226-byte transaction without a change output
     let outputs = vec![TransactionOutput {
@@ -2393,6 +2495,7 @@ fn test_generate_tx_fee_is_correct_when_dynamic_fee_is_larger_than_relay() {
             value: 1000000000,
             outpoint: OutPoint::default(),
             height: Default::default(),
+            confirmation: UnspentConfirmation::NotKnown,
         };
         20
     ];
@@ -2430,7 +2533,7 @@ fn test_get_median_time_past_from_electrum_kmd() {
     ]);
 
     let mtp = client
-        .get_median_time_past(1773390, KMD_MTP_BLOCK_COUNT, CoinVariant::Standard)
+        .get_median_time_past(1773390, KMD_MTP_BLOCK_COUNT, header_layouts::DETECT)
         .wait()
         .unwrap();
     // the MTP is block time of 1773385 in this case
@@ -2447,7 +2550,7 @@ fn test_get_median_time_past_from_electrum_btc() {
     ]);
 
     let mtp = client
-        .get_median_time_past(632858, KMD_MTP_BLOCK_COUNT, CoinVariant::Standard)
+        .get_median_time_past(632858, KMD_MTP_BLOCK_COUNT, header_layouts::DETECT)
         .wait()
         .unwrap();
     assert_eq!(1591173041, mtp);
@@ -2474,7 +2577,7 @@ fn test_get_median_time_past_from_native_has_median_in_get_block() {
     });
 
     let mtp = client
-        .get_median_time_past(632858, KMD_MTP_BLOCK_COUNT, CoinVariant::Standard)
+        .get_median_time_past(632858, KMD_MTP_BLOCK_COUNT, header_layouts::DETECT)
         .wait()
         .unwrap();
     assert_eq!(1591173041, mtp);
@@ -2520,10 +2623,80 @@ fn test_get_median_time_past_from_native_does_not_have_median_in_get_block() {
     });
 
     let mtp = client
-        .get_median_time_past(632858, KMD_MTP_BLOCK_COUNT, CoinVariant::Standard)
+        .get_median_time_past(632858, KMD_MTP_BLOCK_COUNT, header_layouts::DETECT)
         .wait()
         .unwrap();
     assert_eq!(1591173041, mtp);
+}
+
+/// A `getblock` answer for a proof-of-node block (version 100, the FLUX layout) has no `nonce`,
+/// `solution` or `mediantime`, and carries `type`, `collateral` and `blocksig` instead. It must
+/// deserialize, and the median time past over such blocks comes from their `time`.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn test_get_median_time_past_from_native_proof_of_node_blocks_without_nonce() {
+    use std::collections::HashMap;
+
+    const TIP: u64 = 2_500_010;
+    const BASE_TIME: u32 = 1_760_000_000;
+    // Offsets of `time` for heights TIP - 10 ..= TIP, deliberately out of order.
+    const TIME_OFFSETS: [u32; 11] = [0, 120, 60, 240, 180, 300, 420, 360, 480, 600, 540];
+
+    let blocks: Vec<VerboseBlock> = (0..11u64)
+        .map(|i| {
+            let height = TIP - 10 + i;
+            let answer = json!({
+                "hash": format!("{:064x}", height),
+                "confirmations": 11 - i as i64,
+                "size": 1563,
+                "height": height,
+                "version": 100,
+                "merkleroot": format!("{:064x}", height + 0x1000),
+                "tx": [format!("{:064x}", height + 0x1000)],
+                "time": BASE_TIME + TIME_OFFSETS[i as usize],
+                "bits": "1e0fffff",
+                "difficulty": 3456.789,
+                "chainwork": format!("{:064x}", 0xabcdef_u64 + height),
+                "type": "PON",
+                "collateral": format!("COutPoint({:064x}, 0)", height + 0x2000),
+                "blocksig": "3045022100aa0000000000000000000000000000000000000000000000000000000000000102200bb00000000000000000000000000000000000000000000000000000000000001",
+                "previousblockhash": format!("{:064x}", height - 1),
+                "finalsaplingroot": format!("{:064x}", 0),
+            });
+            json::from_value(answer).unwrap()
+        })
+        .collect();
+
+    for (block, offset) in blocks.iter().zip(TIME_OFFSETS) {
+        assert!(block.nonce.is_none());
+        assert_eq!(block.mediantime, None);
+        assert_eq!(block.time, BASE_TIME + offset);
+        assert_eq!(block.version, 100);
+    }
+
+    let mut block_hashes: HashMap<_, _> = blocks
+        .iter()
+        .map(|block| (block.height.unwrap() as u64, block.hash.clone()))
+        .collect();
+    let mut blocks: HashMap<_, _> = blocks.into_iter().map(|block| (block.hash.clone(), block)).collect();
+    let client = native_client_for_test();
+
+    NativeClientImpl::get_block_hash.mock_safe(move |_, block_num| {
+        let hash = block_hashes.remove(&block_num).unwrap();
+        MockResult::Return(Box::new(futures01::future::ok(hash)))
+    });
+
+    NativeClientImpl::get_block.mock_safe(move |_, block_hash| {
+        let block = blocks.remove(&block_hash).unwrap();
+        MockResult::Return(Box::new(futures01::future::ok(block)))
+    });
+
+    let mtp = client
+        .get_median_time_past(TIP, KMD_MTP_BLOCK_COUNT, header_layouts::DETECT)
+        .wait()
+        .unwrap();
+    // The sorted offsets are 0, 60, ..., 600; the middle one of eleven is 300.
+    assert_eq!(BASE_TIME + 300, mtp);
 }
 
 #[test]
@@ -2660,8 +2833,9 @@ fn test_network_info_negative_time_offset() {
     let _info: NetworkInfo = json::from_str(&info_str).unwrap();
 }
 
-/// A server that answers a protocol version outside the client's range is removed from the pool; with no other
-/// server the activation probe fails (CRD ch.38 R38.6.4e item 1, R38.6.4k-R item 5), naming the server.
+/// A server that answers a protocol version outside the client's range is left out; with no other server the activation
+/// probe fails after its three rounds (CRD ch.38 R38.6.4e item 1, status note of 2026-12-15 before R38.6.4g, items (d) and
+/// (f)), naming the server.
 #[test]
 #[cfg(not(target_arch = "wasm32"))]
 fn test_unavailable_electrum_proto_version() {
@@ -2691,7 +2865,8 @@ fn test_unavailable_electrum_proto_version() {
     .err()
     .unwrap();
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(5),
+        // Two pauses of 2 s lie between the rounds.
+        started.elapsed() < std::time::Duration::from_secs(10),
         "{:?}",
         started.elapsed()
     );
@@ -2947,6 +3122,7 @@ fn test_qtum_my_balance() {
                 },
                 value: 5000000000,
                 height: Default::default(),
+                confirmation: UnspentConfirmation::NotKnown,
             },
             UnspentInfo {
                 outpoint: OutPoint {
@@ -2955,6 +3131,7 @@ fn test_qtum_my_balance() {
                 },
                 value: 1600000000,
                 height: Default::default(),
+                confirmation: UnspentConfirmation::NotKnown,
             },
         ];
         // unspendable (2.0)
@@ -2965,6 +3142,7 @@ fn test_qtum_my_balance() {
             },
             value: 200000000,
             height: Default::default(),
+            confirmation: UnspentConfirmation::NotKnown,
         }];
         MockResult::Return(Box::pin(futures::future::ok((
             MatureUnspentList { mature, immature },
@@ -3067,6 +3245,7 @@ fn test_get_mature_unspent_ordered_map_from_cache_impl(
             },
             value: 1000000000,
             height: unspent_height,
+            confirmation: UnspentConfirmation::from_electrum_height(unspent_height),
         }];
         MockResult::Return(Box::new(futures01::future::ok(unspents)))
     });
@@ -3241,11 +3420,13 @@ fn test_native_client_unspents_filtered_using_tx_cache_single_tx_in_cache() {
             outpoint: tx.inputs[0].previous_output.clone(),
             value: 886737,
             height: Some(642293),
+            confirmation: UnspentConfirmation::Confirmed,
         },
         UnspentInfo {
             outpoint: tx.inputs[1].previous_output.clone(),
             value: 88843,
             height: Some(642293),
+            confirmation: UnspentConfirmation::Confirmed,
         },
     ];
 
@@ -3266,6 +3447,8 @@ fn test_native_client_unspents_filtered_using_tx_cache_single_tx_in_cache() {
         },
         value: tx.outputs[2].value,
         height: None,
+        // The recently-spent record supplies it: the change of a transaction this node broadcast.
+        confirmation: UnspentConfirmation::Unconfirmed,
     };
     assert_eq!(vec![expected_unspent], unspents_ordered);
 }
@@ -3287,11 +3470,13 @@ fn test_native_client_unspents_filtered_using_tx_cache_single_several_chained_tx
             outpoint: tx_0.inputs[0].previous_output.clone(),
             value: 886737,
             height: Some(642293),
+            confirmation: UnspentConfirmation::Confirmed,
         },
         UnspentInfo {
             outpoint: tx_0.inputs[1].previous_output.clone(),
             value: 88843,
             height: Some(642293),
+            confirmation: UnspentConfirmation::Confirmed,
         },
     ];
     block_on(coin.as_ref().recently_spent_outpoints.lock()).add_spent(
@@ -3307,16 +3492,19 @@ fn test_native_client_unspents_filtered_using_tx_cache_single_several_chained_tx
             outpoint: tx_1.inputs[0].previous_output.clone(),
             value: 300803,
             height: Some(642293),
+            confirmation: UnspentConfirmation::Confirmed,
         },
         UnspentInfo {
             outpoint: tx_1.inputs[1].previous_output.clone(),
             value: 888544,
             height: Some(642293),
+            confirmation: UnspentConfirmation::Confirmed,
         },
         UnspentInfo {
             outpoint: tx_1.inputs[2].previous_output.clone(),
             value: 888642,
             height: Some(642293),
+            confirmation: UnspentConfirmation::Confirmed,
         },
     ];
     block_on(coin.as_ref().recently_spent_outpoints.lock()).add_spent(
@@ -3331,11 +3519,13 @@ fn test_native_client_unspents_filtered_using_tx_cache_single_several_chained_tx
             outpoint: tx_2.inputs[0].previous_output.clone(),
             value: 832532,
             height: Some(642293),
+            confirmation: UnspentConfirmation::Confirmed,
         },
         UnspentInfo {
             outpoint: tx_2.inputs[1].previous_output.clone(),
             value: 888823,
             height: Some(642293),
+            confirmation: UnspentConfirmation::Confirmed,
         },
     ];
     block_on(coin.as_ref().recently_spent_outpoints.lock()).add_spent(
@@ -3361,6 +3551,8 @@ fn test_native_client_unspents_filtered_using_tx_cache_single_several_chained_tx
         },
         value: tx_2.outputs[2].value,
         height: None,
+        // The recently-spent record supplies it: the change of a transaction this node broadcast.
+        confirmation: UnspentConfirmation::Unconfirmed,
     };
     assert_eq!(vec![expected_unspent], unspents_ordered);
 }
@@ -3710,6 +3902,7 @@ fn test_get_sender_trade_fee_dynamic_tx_fee() {
             },
             value: 222_222_000,
             height: Default::default(),
+            confirmation: UnspentConfirmation::NotKnown,
         }];
         MockResult::Return(Box::pin(futures::future::ok((unspents, cache))))
     });
@@ -3767,6 +3960,7 @@ fn fixed_policy_preview_fee_sat(policy: ActualTxFee, count: u64, unspent_value: 
                 },
                 value: unspent_value,
                 height: Default::default(),
+                confirmation: UnspentConfirmation::NotKnown,
             })
             .collect();
         MockResult::Return(Box::pin(futures::future::ok((unspents, cache))))
@@ -3855,6 +4049,7 @@ fn test_tx_builder_fixed_policies_r38_6_6b() {
             value: 10_000_000,
             outpoint: OutPoint::default(),
             height: None,
+            confirmation: UnspentConfirmation::NotKnown,
         }];
         let outputs = vec![TransactionOutput {
             value: 100_000,
@@ -3903,6 +4098,7 @@ fn test_tx_builder_change_output_is_rounded_once_t38_6_6b_1() {
                     index: 0,
                 },
                 height: None,
+                confirmation: UnspentConfirmation::NotKnown,
             })
             .collect::<Vec<_>>();
         let outputs = vec![TransactionOutput {
@@ -4310,6 +4506,7 @@ fn test_generate_tx_doge_fee() {
             outpoint: Default::default(),
             value: 1000000000000,
             height: None,
+            confirmation: UnspentConfirmation::NotKnown,
         }];
         let outputs = vec![
             TransactionOutput {
@@ -4340,7 +4537,7 @@ fn doge_mtp() {
         "electrum3.cipig.net:10060",
     ]);
     let mtp = electrum
-        .get_median_time_past(3631820, NonZeroU64::new(11).unwrap(), CoinVariant::Standard)
+        .get_median_time_past(3631820, NonZeroU64::new(11).unwrap(), header_layouts::DETECT)
         .wait()
         .unwrap();
     assert_eq!(mtp, 1614849084);
@@ -4355,7 +4552,7 @@ fn firo_mtp() {
         "electrumx03.firo.org:50001",
     ]);
     let mtp = electrum
-        .get_median_time_past(356730, NonZeroU64::new(11).unwrap(), CoinVariant::Standard)
+        .get_median_time_past(356730, NonZeroU64::new(11).unwrap(), header_layouts::DETECT)
         .wait()
         .unwrap();
     assert_eq!(mtp, 1616492629);
@@ -4366,7 +4563,7 @@ fn firo_mtp() {
 fn verus_mtp() {
     let electrum = electrum_client_for_test(&["el0.verus.io:17485", "el1.verus.io:17485", "el2.verus.io:17485"]);
     let mtp = electrum
-        .get_median_time_past(1480113, NonZeroU64::new(11).unwrap(), CoinVariant::Standard)
+        .get_median_time_past(1480113, NonZeroU64::new(11).unwrap(), header_layouts::DETECT)
         .wait()
         .unwrap();
     assert_eq!(mtp, 1618579909);
@@ -4381,7 +4578,7 @@ fn sys_mtp() {
         "electrum3.cipig.net:10064",
     ]);
     let mtp = electrum
-        .get_median_time_past(1006678, NonZeroU64::new(11).unwrap(), CoinVariant::Standard)
+        .get_median_time_past(1006678, NonZeroU64::new(11).unwrap(), header_layouts::DETECT)
         .wait()
         .unwrap();
     assert_eq!(mtp, 1620019628);
@@ -4396,7 +4593,7 @@ fn btc_mtp() {
         "electrum3.cipig.net:10000",
     ]);
     let mtp = electrum
-        .get_median_time_past(681659, NonZeroU64::new(11).unwrap(), CoinVariant::Standard)
+        .get_median_time_past(681659, NonZeroU64::new(11).unwrap(), header_layouts::DETECT)
         .wait()
         .unwrap();
     assert_eq!(mtp, 1620019527);
@@ -4411,7 +4608,7 @@ fn rvn_mtp() {
         "electrum3.cipig.net:10051",
     ]);
     let mtp = electrum
-        .get_median_time_past(1968120, NonZeroU64::new(11).unwrap(), CoinVariant::Standard)
+        .get_median_time_past(1968120, NonZeroU64::new(11).unwrap(), header_layouts::DETECT)
         .wait()
         .unwrap();
     assert_eq!(mtp, 1633946264);
@@ -4426,7 +4623,7 @@ fn qtum_mtp() {
         "electrum3.cipig.net:10050",
     ]);
     let mtp = electrum
-        .get_median_time_past(681659, NonZeroU64::new(11).unwrap(), CoinVariant::Qtum)
+        .get_median_time_past(681659, NonZeroU64::new(11).unwrap(), header_layouts::QTUM)
         .wait()
         .unwrap();
     assert_eq!(mtp, 1598854128);
@@ -4441,7 +4638,7 @@ fn zer_mtp() {
         "electrum3.cipig.net:10065",
     ]);
     let mtp = electrum
-        .get_median_time_past(1130915, NonZeroU64::new(11).unwrap(), CoinVariant::Standard)
+        .get_median_time_past(1130915, NonZeroU64::new(11).unwrap(), header_layouts::DETECT)
         .wait()
         .unwrap();
     assert_eq!(mtp, 1623240214);
@@ -4633,6 +4830,7 @@ fn test_withdraw_to_p2pkh() {
             },
             value: 1000000000,
             height: Default::default(),
+            confirmation: UnspentConfirmation::NotKnown,
         }];
         MockResult::Return(Box::pin(futures::future::ok((unspents, cache))))
     });
@@ -4684,6 +4882,7 @@ fn test_withdraw_to_p2sh() {
             },
             value: 1000000000,
             height: Default::default(),
+            confirmation: UnspentConfirmation::NotKnown,
         }];
         MockResult::Return(Box::pin(futures::future::ok((unspents, cache))))
     });
@@ -4735,6 +4934,7 @@ fn test_withdraw_to_p2wpkh() {
             },
             value: 1000000000,
             height: Default::default(),
+            confirmation: UnspentConfirmation::NotKnown,
         }];
         MockResult::Return(Box::pin(futures::future::ok((unspents, cache))))
     });
@@ -5771,7 +5971,7 @@ mod swap_proto_v2_script_tests {
 
     #[test]
     fn should_build_taker_funding_script_with_expected_layout() {
-        let s = taker_funding_script(LOCKTIME, &TAKER_SECRET_HASH, &taker_pub(), &maker_pub());
+        let s = taker_funding_script(LOCKTIME, &TAKER_SECRET_HASH, &taker_pub(), &maker_pub()).unwrap();
         let ops = opcodes(&s);
 
         // Layout: IF <push locktime> CLTV DROP <push pub> CHECKSIG
@@ -5815,7 +6015,7 @@ mod swap_proto_v2_script_tests {
 
     #[test]
     fn should_build_taker_payment_script_with_expected_layout() {
-        let s = taker_payment_script(LOCKTIME, &MAKER_SECRET_HASH, &taker_pub(), &maker_pub());
+        let s = taker_payment_script(LOCKTIME, &MAKER_SECRET_HASH, &taker_pub(), &maker_pub()).unwrap();
         let ops = opcodes(&s);
         let expected = [
             Opcode::OP_IF,
@@ -5848,7 +6048,8 @@ mod swap_proto_v2_script_tests {
             &TAKER_SECRET_HASH,
             &maker_pub(),
             &taker_pub(),
-        );
+        )
+        .unwrap();
         let ops = opcodes(&s);
         // Layout: IF <push locktime> CLTV DROP <push maker_pub> CHECKSIG
         //         ELSE
@@ -5895,13 +6096,317 @@ mod swap_proto_v2_script_tests {
     fn should_embed_ripemd160_of_provided_secret_hash() {
         use kdf_crypto::ripemd160;
 
-        let s = taker_payment_script(LOCKTIME, &MAKER_SECRET_HASH, &taker_pub(), &maker_pub());
+        let s = taker_payment_script(LOCKTIME, &MAKER_SECRET_HASH, &taker_pub(), &maker_pub()).unwrap();
         let pushes: Vec<&[u8]> = s.iter().filter_map(|i| i.ok()).filter_map(|i| i.data).collect();
         let expected_r160 = ripemd160(&MAKER_SECRET_HASH);
         assert!(
             pushes.iter().any(|p| *p == expected_r160.as_slice()),
             "expected ripemd160(maker_secret_hash) as a push in taker_payment_script"
         );
+    }
+}
+
+// ─── V2 script secret-hash width (CRD ch.15, the status note after R6) ─────
+mod t15_v2_secret_hash_width_tests {
+    use crate::utxo::swap_proto_v2_scripts::{maker_payment_script, taker_funding_script, taker_payment_script};
+    use crate::utxo::utxo_common::{extract_secret_v2, maker_payment_v2_outputs, payment_script};
+    use crate::utxo::UtxoTx;
+    use crate::SwapTxTypeWithSecretHash;
+    use chain::{TransactionInput, TransactionOutput};
+    use kdf_crypto::{dhash160, sha256};
+    use keys::Public;
+    use script::{Builder, Opcode, Script};
+
+    const LOCKTIME: u32 = 0x6800_0000;
+    const TAKER_SECRET: [u8; 32] = [0x5a; 32];
+    const MAKER_SECRET: [u8; 32] = [0xa5; 32];
+    const NOT_FOUND: &str = "Secret not found in spend transaction";
+
+    fn pub_from_hex(hex_str: &str) -> Public { Public::from_slice(&hex::decode(hex_str).unwrap()).unwrap() }
+    fn taker_pub() -> Public { pub_from_hex("02031d4256c4bc9f99ac88bf3dba21773132281f65f9bf23a59928bce08961e2f3") }
+    fn maker_pub() -> Public { pub_from_hex("03f8f8d75dbbbd3f7e1eedf7b2c3b2a5b59ed46e22b8eef0e2ef62e0c1aab9a3a3") }
+
+    fn narrow(secret: &[u8]) -> Vec<u8> { dhash160(secret).as_slice().to_vec() }
+    fn wide(secret: &[u8]) -> Vec<u8> { sha256(secret).as_slice().to_vec() }
+
+    /// The 20-byte pushes of a script: exactly its hash slots (keys are 33 bytes, the lock time 4, the size 1).
+    fn hash_slots(script: &Script) -> Vec<Vec<u8>> {
+        script
+            .iter()
+            .filter_map(|i| i.ok())
+            .filter_map(|i| i.data)
+            .filter(|d| d.len() == 20)
+            .map(|d| d.to_vec())
+            .collect()
+    }
+
+    /// A spend whose input 0 pushes `[signature, secret, OP_0, OP_0, redeem]`.
+    fn spend_revealing(secret: &[u8; 32]) -> UtxoTx {
+        let script_sig: Script = Builder::default()
+            .push_data(&[0x42u8; 72])
+            .push_data(secret)
+            .push_opcode(Opcode::OP_0)
+            .push_opcode(Opcode::OP_0)
+            .push_data(&[0xAAu8; 25])
+            .into_script();
+        let mut tx = UtxoTx::default();
+        tx.inputs.push(TransactionInput {
+            script_sig: script_sig.to_bytes(),
+            ..Default::default()
+        });
+        tx.outputs.push(TransactionOutput::default());
+        tx
+    }
+
+    /// Public DOC testnet chain data: a version-two taker payment with a 20-byte secret hash. The builder pushes the
+    /// 20 bytes unchanged, and the P2SH hash of the redeem script is the one of the output on chain.
+    #[test]
+    fn t15_taker_payment_script_matches_a_known_doc_testnet_output() {
+        let secret_hash = hex::decode("640f58b46ccad4abba4275da4092b02bf3a34744").unwrap();
+        let lock_time = 1_797_956_374;
+        let taker = pub_from_hex("0264bd7d854886e4024da62b5f07decfe8636d9452b836c564d053e6261ae8a3d7");
+        let maker = pub_from_hex("02d7c0c0de090afbbb2d1d014c1f5d987be508b55101b3f00d1f64e7e96ffb17e6");
+        let expected = "630416a32a6bb175210264bd7d854886e4024da62b5f07decfe8636d9452b836c564d053e6261ae8\
+                        a3d7ac6782012088a914640f58b46ccad4abba4275da4092b02bf3a3474488210264bd7d854886e4\
+                        024da62b5f07decfe8636d9452b836c564d053e6261ae8a3d7ad2102d7c0c0de090afbbb2d1d014c\
+                        1f5d987be508b55101b3f00d1f64e7e96ffb17e6ac68";
+
+        let direct = taker_payment_script(lock_time, &secret_hash, &taker, &maker).unwrap();
+        assert!(
+            hex::encode(&*direct) == expected,
+            "the built script is not the one on chain"
+        );
+        assert!(
+            hex::encode(dhash160(&direct).as_slice()) == "8aff6acd9d5f19ccbb8dc17dd6270163bcddf23c",
+            "the P2SH hash is not the one on chain"
+        );
+
+        let via_dispatch = SwapTxTypeWithSecretHash::TakerPaymentV2 {
+            maker_secret_hash: &secret_hash,
+            taker_secret_hash: &[0x11; 20],
+        }
+        .redeem_script(lock_time, &taker, &maker)
+        .unwrap();
+        assert!(
+            hex::encode(&*via_dispatch) == expected,
+            "the dispatched script is not the one on chain"
+        );
+    }
+
+    /// One secret, either width: each builder embeds `dhash160(secret)` and gives the same bytes for the 20-byte
+    /// value and for the 32-byte `sha256(secret)`.
+    #[test]
+    fn t15_each_builder_embeds_the_same_hash_for_both_widths() {
+        let (taker_h, maker_h) = (narrow(&TAKER_SECRET), narrow(&MAKER_SECRET));
+
+        let funding_narrow =
+            taker_funding_script(LOCKTIME, &narrow(&TAKER_SECRET), &taker_pub(), &maker_pub()).unwrap();
+        let funding_wide = taker_funding_script(LOCKTIME, &wide(&TAKER_SECRET), &taker_pub(), &maker_pub()).unwrap();
+        assert!(funding_narrow == funding_wide, "taker funding differs between widths");
+        assert!(
+            hash_slots(&funding_narrow) == vec![taker_h.clone()],
+            "taker funding slot"
+        );
+
+        let payment_narrow =
+            taker_payment_script(LOCKTIME, &narrow(&MAKER_SECRET), &taker_pub(), &maker_pub()).unwrap();
+        let payment_wide = taker_payment_script(LOCKTIME, &wide(&MAKER_SECRET), &taker_pub(), &maker_pub()).unwrap();
+        assert!(payment_narrow == payment_wide, "taker payment differs between widths");
+        assert!(
+            hash_slots(&payment_narrow) == vec![maker_h.clone()],
+            "taker payment slot"
+        );
+
+        let maker_narrow = maker_payment_script(
+            LOCKTIME,
+            &narrow(&MAKER_SECRET),
+            &narrow(&TAKER_SECRET),
+            &maker_pub(),
+            &taker_pub(),
+        )
+        .unwrap();
+        let maker_wide = maker_payment_script(
+            LOCKTIME,
+            &wide(&MAKER_SECRET),
+            &wide(&TAKER_SECRET),
+            &maker_pub(),
+            &taker_pub(),
+        )
+        .unwrap();
+        assert!(maker_narrow == maker_wide, "maker payment differs between widths");
+        assert!(
+            hash_slots(&maker_narrow) == vec![maker_h, taker_h],
+            "maker payment slots"
+        );
+    }
+
+    /// The error text of a builder for a secret hash of `width` bytes.
+    fn width_error(builder: &str, width: usize) -> Result<Script, String> {
+        Err(format!(
+            "{builder}: a secret hash of {width} bytes is neither 20 nor 32 bytes"
+        ))
+    }
+
+    /// Each builder, and `redeem_script` for each version-two output, refuses a secret hash of 0, 19, 21, 31 or 33
+    /// bytes and builds no script; 20 and 32 bytes are still accepted. The version-one arm of `redeem_script` keeps
+    /// its own behavior (CRD ch.15, the status note after R6, and maintainer decision 1 after the note after R30).
+    #[test]
+    fn t15_each_builder_refuses_a_wrong_width() {
+        let (taker, maker) = (taker_pub(), maker_pub());
+        let good = narrow(&TAKER_SECRET);
+        for width in [0usize, 19, 21, 31, 33] {
+            let hash = vec![0x11; width];
+            assert!(
+                taker_funding_script(LOCKTIME, &hash, &taker, &maker) == width_error("taker_funding_script", width),
+                "taker_funding_script did not refuse a wrong width"
+            );
+            assert!(
+                taker_payment_script(LOCKTIME, &hash, &taker, &maker) == width_error("taker_payment_script", width),
+                "taker_payment_script did not refuse a wrong width"
+            );
+            assert!(
+                maker_payment_script(LOCKTIME, &hash, &good, &maker, &taker)
+                    == width_error("maker_payment_script", width),
+                "maker_payment_script did not refuse a wrong maker hash width"
+            );
+            assert!(
+                maker_payment_script(LOCKTIME, &good, &hash, &maker, &taker)
+                    == width_error("maker_payment_script", width),
+                "maker_payment_script did not refuse a wrong taker hash width"
+            );
+
+            let funding = SwapTxTypeWithSecretHash::TakerFunding {
+                taker_secret_hash: &hash,
+            };
+            assert!(
+                funding.redeem_script(LOCKTIME, &taker, &maker) == width_error("taker_funding_script", width),
+                "redeem_script of the taker funding did not refuse a wrong width"
+            );
+            let taker_payment = SwapTxTypeWithSecretHash::TakerPaymentV2 {
+                maker_secret_hash: &hash,
+                taker_secret_hash: &good,
+            };
+            assert!(
+                taker_payment.redeem_script(LOCKTIME, &taker, &maker) == width_error("taker_payment_script", width),
+                "redeem_script of the taker payment did not refuse a wrong width"
+            );
+            for (maker_hash, taker_hash) in [(&hash, &good), (&good, &hash)] {
+                let maker_payment = SwapTxTypeWithSecretHash::MakerPaymentV2 {
+                    maker_secret_hash: maker_hash,
+                    taker_secret_hash: taker_hash,
+                };
+                assert!(
+                    maker_payment.redeem_script(LOCKTIME, &maker, &taker) == width_error("maker_payment_script", width),
+                    "redeem_script of the maker payment did not refuse a wrong width"
+                );
+            }
+
+            let version_one = SwapTxTypeWithSecretHash::TakerOrMakerPayment {
+                maker_secret_hash: &hash,
+            };
+            assert!(
+                version_one.redeem_script(LOCKTIME, &taker, &maker)
+                    == Ok(payment_script(LOCKTIME, &hash, &taker, &maker)),
+                "the version-one arm of redeem_script changed"
+            );
+        }
+
+        for hash in [narrow(&TAKER_SECRET), wide(&TAKER_SECRET)] {
+            assert!(taker_funding_script(LOCKTIME, &hash, &taker, &maker).is_ok());
+            assert!(taker_payment_script(LOCKTIME, &hash, &taker, &maker).is_ok());
+            assert!(maker_payment_script(LOCKTIME, &hash, &hash, &maker, &taker).is_ok());
+            let tx_type = SwapTxTypeWithSecretHash::MakerPaymentV2 {
+                maker_secret_hash: &hash,
+                taker_secret_hash: &hash,
+            };
+            assert!(tx_type.redeem_script(LOCKTIME, &maker, &taker).is_ok());
+        }
+    }
+
+    /// The maker payment's outputs: the P2SH output of the redeem script, then a zero-value `OP_RETURN` output with
+    /// one push of the maker's secret hash directly followed by the taker's, not reduced: 40 bytes for two 20-byte
+    /// hashes, 64 for two 32-byte ones (CRD ch.15, the status note after R6, item 8).
+    #[test]
+    fn t15_maker_payment_outputs_carry_both_hashes_in_one_push() {
+        const AMOUNT_SAT: u64 = 1_234_567;
+        let cases = [
+            (narrow(&MAKER_SECRET), narrow(&TAKER_SECRET), 40u8),
+            (wide(&MAKER_SECRET), wide(&TAKER_SECRET), 64u8),
+        ];
+        for (maker_hash, taker_hash, push_len) in cases {
+            let redeem = maker_payment_script(LOCKTIME, &maker_hash, &taker_hash, &maker_pub(), &taker_pub()).unwrap();
+            let outputs = maker_payment_v2_outputs(&redeem, AMOUNT_SAT, &maker_hash, &taker_hash);
+            assert_eq!(outputs.len(), 2);
+
+            let p2sh = [&[0xa9, 0x14][..], dhash160(&redeem).as_slice(), &[0x87]].concat();
+            assert_eq!(outputs[0].value, AMOUNT_SAT);
+            assert!(
+                outputs[0].script_pubkey.to_vec() == p2sh,
+                "the P2SH output is not the redeem script's"
+            );
+
+            let data = [&[0x6a, push_len][..], maker_hash.as_slice(), taker_hash.as_slice()].concat();
+            assert_eq!(outputs[1].value, 0);
+            assert!(
+                outputs[1].script_pubkey.to_vec() == data,
+                "the data output is not one push of both hashes"
+            );
+        }
+    }
+
+    /// `extract_secret_v2` reads the secret back for a 20-byte and for a 32-byte secret hash; a hash of another
+    /// secret, of either width, gives "not found".
+    #[test]
+    fn t15_extract_secret_v2_reads_the_secret_for_both_widths() {
+        let spend = spend_revealing(&TAKER_SECRET);
+        assert!(
+            extract_secret_v2(&narrow(&TAKER_SECRET), &spend) == Ok(TAKER_SECRET),
+            "no secret read for a 20-byte hash"
+        );
+        assert!(
+            extract_secret_v2(&wide(&TAKER_SECRET), &spend) == Ok(TAKER_SECRET),
+            "no secret read for a 32-byte hash"
+        );
+
+        let not_found = Err(NOT_FOUND.to_string());
+        assert!(
+            extract_secret_v2(&narrow(&MAKER_SECRET), &spend) == not_found,
+            "a 20-byte hash of another secret matched"
+        );
+        assert!(
+            extract_secret_v2(&wide(&MAKER_SECRET), &spend) == not_found,
+            "a 32-byte hash of another secret matched"
+        );
+    }
+
+    /// `extract_secret_v2` refuses a secret hash of a wrong width before it reads the transaction: the same error for
+    /// a spend that reveals the secret and for a transaction with no input (CRD ch.15, the status note after R30).
+    #[test]
+    fn t15_extract_secret_v2_refuses_a_wrong_width() {
+        let spend = spend_revealing(&TAKER_SECRET);
+        let no_input = UtxoTx::default();
+        let secret_h = narrow(&TAKER_SECRET);
+        let mut wrong_widths = vec![
+            Vec::new(),
+            secret_h[..19].to_vec(),
+            [secret_h.as_slice(), &[0x01]].concat(),
+        ];
+        wrong_widths.push(wide(&TAKER_SECRET)[..31].to_vec());
+        wrong_widths.push([wide(&TAKER_SECRET).as_slice(), &[0x01]].concat());
+        for hash in wrong_widths {
+            let refused = Err(format!(
+                "extract_secret_v2: a secret hash of {} bytes is neither 20 nor 32 bytes",
+                hash.len()
+            ));
+            assert!(
+                extract_secret_v2(&hash, &spend) == refused,
+                "a wrong width was not refused for a spend"
+            );
+            assert!(
+                extract_secret_v2(&hash, &no_input) == refused,
+                "a wrong width was not refused before the read"
+            );
+        }
     }
 }
 
@@ -5933,13 +6438,18 @@ mod swap_v2_maker_tests {
             &TAKER_SECRET_HASH,
             &maker_pub(),
             &taker_pub(),
-        );
+        )
+        .unwrap();
         let via_dispatch = SwapTxTypeWithSecretHash::MakerPaymentV2 {
             maker_secret_hash: &MAKER_SECRET_HASH,
             taker_secret_hash: &TAKER_SECRET_HASH,
         }
-        .redeem_script(LOCKTIME, &maker_pub(), &taker_pub());
-        assert_eq!(direct.to_bytes(), via_dispatch.to_bytes());
+        .redeem_script(LOCKTIME, &maker_pub(), &taker_pub())
+        .unwrap();
+        assert!(
+            direct.to_bytes() == via_dispatch.to_bytes(),
+            "the dispatched maker payment differs"
+        );
     }
 
     /// §15.4.5 script_data must be `[push maker_secret, OP_1, OP_0]` so the
@@ -6005,12 +6515,16 @@ mod swap_v2_taker_funding_tests {
     /// builder, so refund paths and validators agree on the redeem script.
     #[test]
     fn should_dispatch_redeem_script_for_taker_funding_to_correct_builder() {
-        let direct = taker_funding_script(LOCKTIME, &TAKER_SECRET_HASH, &taker_pub(), &maker_pub());
+        let direct = taker_funding_script(LOCKTIME, &TAKER_SECRET_HASH, &taker_pub(), &maker_pub()).unwrap();
         let via_dispatch = SwapTxTypeWithSecretHash::TakerFunding {
             taker_secret_hash: &TAKER_SECRET_HASH,
         }
-        .redeem_script(LOCKTIME, &taker_pub(), &maker_pub());
-        assert_eq!(direct.to_bytes(), via_dispatch.to_bytes());
+        .redeem_script(LOCKTIME, &taker_pub(), &maker_pub())
+        .unwrap();
+        assert!(
+            direct.to_bytes() == via_dispatch.to_bytes(),
+            "the dispatched taker funding differs"
+        );
     }
 
     /// §15.5.3 script_data must be `[OP_1, OP_0]` so the funding script's
@@ -6148,7 +6662,8 @@ mod swap_v2_funding_spend_tests {
             &MAKER_SECRET_HASH,
             taker_kp().public(),
             maker_kp().public(),
-        );
+        )
+        .unwrap();
         let signer =
             build_funding_spend_preimage_tx(&fields, &funding, &taker_payment_redeem, FEE).expect("build preimage");
 
@@ -6175,9 +6690,10 @@ mod swap_v2_funding_spend_tests {
             &MAKER_SECRET_HASH,
             kp.public(),
             maker_kp().public(),
-        );
+        )
+        .unwrap();
         let funding_redeem =
-            taker_funding_script(FUNDING_TIME_LOCK, &TAKER_SECRET_HASH, kp.public(), maker_kp().public());
+            taker_funding_script(FUNDING_TIME_LOCK, &TAKER_SECRET_HASH, kp.public(), maker_kp().public()).unwrap();
         let signer =
             build_funding_spend_preimage_tx(&fields, &funding, &taker_payment_redeem, FEE).expect("build preimage");
         let sig = sign_funding_spend_input(&signer, &funding_redeem, &kp, &fields).expect("sign");
@@ -6344,7 +6860,8 @@ mod swap_v2_taker_payment_spend_tests {
             &MAKER_SECRET_HASH,
             taker.public(),
             maker.public(),
-        );
+        )
+        .unwrap();
         let maker_addr = maker_address();
         let outputs = vec![TransactionOutput {
             value: TAKER_PAYMENT_VALUE - DEX_FEE_SAT - SPEND_FEE,
@@ -6391,7 +6908,8 @@ mod swap_v2_taker_payment_spend_tests {
             &MAKER_SECRET_HASH,
             taker_kp().public(),
             maker_kp().public(),
-        );
+        )
+        .unwrap();
         let maker_sig_der = vec![0x30, 0x44, 0xAA, 0xBB];
         let taker_sig_der = vec![0x30, 0x44, 0xCC, 0xDD];
         let maker_sighash_byte = 0x01u8;
@@ -6430,7 +6948,7 @@ mod swap_v2_taker_payment_spend_tests {
 /// §16.6 — Pre-burn output unit tests for the V2 taker-payment-spend.
 #[cfg(test)]
 mod swap_v2_pre_burn_tests {
-    use crate::utxo::rpc_clients::{NativeClient, UnspentInfo, UtxoRpcClientEnum, UtxoRpcClientOps};
+    use crate::utxo::rpc_clients::{NativeClient, UnspentConfirmation, UnspentInfo, UtxoRpcClientEnum, UtxoRpcClientOps};
     use crate::utxo::utxo_common;
     use crate::utxo::utxo_standard::UtxoStandardCoin;
     use crate::utxo::utxo_tests::{native_client_for_test, utxo_coin_fields_for_test, utxo_coin_from_fields};
@@ -6664,6 +7182,7 @@ mod swap_v2_pre_burn_tests {
                 value: 10_000_000,
                 outpoint: OutPoint::default(),
                 height: None,
+                confirmation: UnspentConfirmation::NotKnown,
             }];
             let (tx, _) = block_on(
                 utxo_common::UtxoTxBuilder::new(&builder_coin)
@@ -6929,7 +7448,7 @@ mod swap_v2_pre_burn_tests {
         ))
         .expect("preimage");
         let signer = preimage.preimage.0;
-        let redeem = taker_payment_script(TAKER_PAYMENT_TIME_LOCK, &MAKER_SECRET_HASH, &taker_pub, &maker_pub);
+        let redeem = taker_payment_script(TAKER_PAYMENT_TIME_LOCK, &MAKER_SECRET_HASH, &taker_pub, &maker_pub).unwrap();
         // SIGHASH_ALL_BASE = 1, fork_id from fixture is 0.
         let sighash = 1u32 | coin.as_ref().conf.fork_id;
         let digest = signer
@@ -7284,20 +7803,18 @@ fn conf_with_header_layout(protocol: Json) -> UtxoConfResult<UtxoCoinConf> {
 fn header_layout_absent_has_no_effect() {
     let conf = conf_with_header_layout(json!({ "type": "UTXO", "chain_variant": "BTC" })).unwrap();
     assert_eq!(conf.header_layout, None);
-    // No header_layout key: the family's reader governs, here "BTC" (the standard reader).
-    assert_eq!(HeaderReadPolicy::for_conf(&conf).layout(), CoinVariant::Standard);
+    // No header_layout key: the layout chain_variant names governs, here "BTC" (std-80 only, R37.5.14e).
+    assert_eq!(HeaderReadPolicy::for_conf(&conf).layout(), header_layouts::BITCOIN);
 }
 
 #[test]
 fn header_layout_values_are_read_beside_type_and_win_over_the_default() {
-    for (value, expected) in [
-        ("riecoin", CoinVariant::Riecoin),
-        ("kawpow_auxpow_mixed", CoinVariant::KawpowAuxpowMixed),
-    ] {
+    for name in header_layouts::names() {
+        let expected = header_layouts::by_name(name).unwrap();
         let conf =
-            conf_with_header_layout(json!({ "type": "UTXO", "chain_variant": "BTC", "header_layout": value })).unwrap();
-        assert_eq!(conf.header_layout, Some(expected));
-        assert_eq!(HeaderReadPolicy::for_conf(&conf).layout(), expected);
+            conf_with_header_layout(json!({ "type": "UTXO", "chain_variant": "BTC", "header_layout": name })).unwrap();
+        assert_eq!(conf.header_layout, Some(expected), "{name}");
+        assert_eq!(HeaderReadPolicy::for_conf(&conf).layout(), expected, "{name}");
     }
 }
 
@@ -7320,6 +7837,96 @@ fn header_layout_unknown_value_fails_the_coin_build_naming_the_ticker() {
     }
 }
 
+/// CRD ch.37 R37.5.14g (a): both keys accept every name of the layout table and select the same layout;
+/// `header_layout` wins when both are present; `chain_variant` is still validated beside it.
+#[test]
+fn both_keys_accept_every_name_and_select_the_same_layout() {
+    let names: Vec<&str> = header_layouts::names().collect();
+    for name in [
+        "detect",
+        "BTC",
+        "PPC",
+        "equihash",
+        "RICK",
+        "MORTY",
+        "auxpow",
+        "firo",
+        "flux",
+        "RVN",
+        "kawpow",
+        "QTUM",
+        "LBC",
+        "PIVX",
+        "KRGN",
+        "riecoin",
+        "kawpow_auxpow_mixed",
+        "bitcoin_atom",
+        "primecoin",
+    ] {
+        assert!(names.contains(&name), "{name}");
+        let expected = header_layouts::by_name(name).unwrap();
+        let by_variant = conf_with_header_layout(json!({ "type": "UTXO", "chain_variant": name })).unwrap();
+        let by_layout = conf_with_header_layout(json!({ "type": "UTXO", "header_layout": name })).unwrap();
+        assert_eq!(HeaderReadPolicy::for_conf(&by_variant).layout(), expected, "{name}");
+        assert_eq!(HeaderReadPolicy::for_conf(&by_layout).layout(), expected, "{name}");
+        assert_eq!(by_variant.chain_variant.map(|value| value.name), Some(name));
+        // Beside another key, header_layout wins.
+        let both =
+            conf_with_header_layout(json!({ "type": "UTXO", "chain_variant": "LBC", "header_layout": name })).unwrap();
+        assert_eq!(HeaderReadPolicy::for_conf(&both).layout(), expected, "{name}");
+    }
+    assert_eq!(names.len(), 19);
+    // An unknown chain_variant is refused beside a valid header_layout.
+    let err = conf_with_header_layout(json!({ "type": "UTXO", "chain_variant": "auxPoW", "header_layout": "auxpow" }))
+        .expect_err("an unknown chain_variant is refused");
+    assert!(matches!(err.into_inner(), UtxoConfError::InvalidChainVariant { .. }));
+    // An unknown header_layout is refused beside a valid chain_variant.
+    let err = conf_with_header_layout(json!({ "type": "UTXO", "chain_variant": "auxpow", "header_layout": "AuxPoW" }))
+        .expect_err("an unknown header_layout is refused");
+    assert!(matches!(err.into_inner(), UtxoConfError::InvalidHeaderLayout { .. }));
+}
+
+/// Both errors list the accepted names from the layout table, as a coin entry writes them.
+#[test]
+fn the_errors_of_both_keys_list_the_names_of_the_table() {
+    let listed = header_layouts::names()
+        .map(|name| format!("\"{name}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    assert!(
+        listed.starts_with("\"detect\", \"BTC\", \"PPC\", \"equihash\""),
+        "{listed}"
+    );
+    for key in ["chain_variant", "header_layout"] {
+        let err = conf_with_header_layout(json!({ "type": "UTXO", key: "nope" })).expect_err("refused");
+        let text = err.to_string();
+        assert!(text.contains(&listed), "{key}: {text}");
+        assert!(
+            text.contains("RIC") && text.contains(key) && text.contains("\"nope\""),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn every_chain_variant_selects_the_table_entry_its_spelling_names() {
+    use crate::utxo::header_layout_fallback::ChainVariant;
+    for variant in ChainVariant::ALL {
+        let conf = conf_with_header_layout(json!({ "type": "UTXO", "chain_variant": variant.name() })).unwrap();
+        assert_eq!(
+            Some(HeaderReadPolicy::for_conf(&conf).layout()),
+            header_layouts::by_name(variant.name()),
+            "{}",
+            variant.name()
+        );
+    }
+    // Without a key: the default layout, Qtum for the QTUM protocol type.
+    let conf = conf_with_header_layout(json!({ "type": "UTXO" })).unwrap();
+    assert_eq!(HeaderReadPolicy::for_conf(&conf).layout(), header_layouts::DETECT);
+    let conf = conf_with_header_layout(json!({ "type": "QTUM" })).unwrap();
+    assert_eq!(HeaderReadPolicy::for_conf(&conf).layout(), header_layouts::QTUM);
+}
+
 #[test]
 fn header_layout_does_not_change_how_the_protocol_object_parses() {
     let with = json!({ "type": "UTXO", "header_layout": "riecoin" });
@@ -7337,11 +7944,184 @@ fn header_layout_ric_entry_yields_the_median_of_the_served_list() {
     let hex = include_str!("../../kdf_chain/src/test_data/ric_2658945_x11_v20000000.hex");
     let served = hex::decode(hex.trim()).unwrap();
     let variant = HeaderReadPolicy::for_conf(&conf).layout();
-    let headers = chain::BlockHeader::list_from_served_bytes(&served, 11, variant).unwrap();
+    let headers = chain::read_header_list(variant, &served, 11, 0).unwrap();
     let mut times: Vec<u32> = headers.into_iter().map(|h| h.time).collect();
     assert_eq!(common::median(times.as_mut_slice()), Some(1_792_892_599));
     // Without the key the same list is rejected: the pre-fix behavior.
-    assert!(chain::BlockHeader::list_from_served_bytes(&served, 11, CoinVariant::Standard).is_err());
+    assert!(chain::read_header_list(header_layouts::DETECT, &served, 11, 0).is_err());
+}
+
+// ---- the missing-key line (CRD ch.37 R37.5.14d) ---------------------------------------------------
+
+mod missing_key_line_tests {
+    use super::*;
+    use crate::utxo::header_layout_fallback::missing_key_line;
+    use crate::utxo::header_time_only::read_window_times;
+    use crate::utxo::rpc_clients::UtxoRpcError;
+    use std::sync::atomic::Ordering;
+
+    const BTC_LIST: &str = include_str!("../../kdf_chain/src/test_data/survey_2026-12-17/bitcoin_btc_980566_x11.hex");
+    const DOGE_LIST: &str = include_str!("../../kdf_chain/src/test_data/survey_2026-12-17/auxpow_doge_6502665_x11.hex");
+    const KMD_LIST: &str = include_str!("../../kdf_chain/src/test_data/survey_2026-12-17/equihash_kmd_5234056_x11.hex");
+    const FIRO_LIST: &str = include_str!("../../kdf_chain/src/test_data/survey_2026-12-17/firo_firo_1431129_x11.hex");
+    const FLUX_LIST: &str = include_str!("../../kdf_chain/src/test_data/pon_3221263_x11_v100.hex");
+    const FLUX_ACROSS: &str = include_str!("../../kdf_chain/src/test_data/pon_2019995_x11_v4_to_v100.hex");
+    const RVN_LIST: &str = include_str!("../../kdf_chain/src/test_data/survey_2026-12-17/kawpow_rvn_4672784_x11.hex");
+    const NAV_LIST: &str = include_str!("../../kdf_chain/src/test_data/survey_2026-12-17/detect_nav_10970030_x11.hex");
+    const MEWC_MIXED: &str = include_str!("../../kdf_chain/src/test_data/mewc_2124756_x11_9native_2auxpow.hex");
+
+    fn served(hex: &str) -> Vec<u8> { hex::decode(hex.trim()).unwrap() }
+
+    fn by_default(hex: &str) -> Vec<chain::BlockHeader> {
+        chain::read_header_list(header_layouts::DETECT, &served(hex), 11, 0).unwrap()
+    }
+
+    fn conf(protocol: Json) -> UtxoCoinConf {
+        let params = UtxoActivationParams::from_legacy_req(&json!({ "method": "enable" })).unwrap();
+        let coin_conf = json!({ "coin": "TKR", "protocol": protocol });
+        UtxoConfBuilder::new(&coin_conf, &params, "TKR").build().unwrap()
+    }
+
+    /// [`conf`] under the node switch `header_layout_fallback_families` set to `families`.
+    fn conf_with_families(protocol: Json, families: &[&str]) -> UtxoCoinConf {
+        let params = UtxoActivationParams::from_legacy_req(&json!({ "method": "enable" })).unwrap();
+        let coin_conf = json!({ "coin": "TKR", "protocol": protocol });
+        UtxoConfBuilder::new(&coin_conf, &params, "TKR")
+            .with_header_layout_fallback_families(families.iter().map(|family| (*family).to_owned()).collect())
+            .build()
+            .unwrap()
+    }
+
+    /// The median-time read of `hex` under the policy of `conf`, step 1 only: no single header is fetched.
+    fn window(conf: &UtxoCoinConf, hex: &str) -> Vec<u32> {
+        let bytes = served(hex);
+        block_on(read_window_times(
+            &HeaderReadPolicy::for_conf(conf),
+            "TKR",
+            &bytes,
+            11,
+            0,
+            u32::MAX as u64,
+            |_| async {
+                MmError::err(UtxoRpcError::InvalidResponse(
+                    "no single header in this test".to_owned(),
+                ))
+            },
+        ))
+        .unwrap()
+    }
+
+    fn logged(conf: &UtxoCoinConf) -> bool { conf.header_layout_missing_key_logged.load(Ordering::Relaxed) }
+
+    #[test]
+    fn the_line_names_the_value_for_each_form() {
+        for (hex, value) in [
+            (DOGE_LIST, "auxpow"),
+            (KMD_LIST, "equihash"),
+            (FIRO_LIST, "firo"),
+            (FLUX_LIST, "flux"),
+            (FLUX_ACROSS, "flux"),
+            (RVN_LIST, "RVN"),
+        ] {
+            let line = missing_key_line("TKR", &by_default(hex)).expect("a line");
+            assert!(line.starts_with("TKR: "), "{line}");
+            assert!(
+                line.contains(&format!("\"header_layout\": \"{value}\"")),
+                "{value}: {line}"
+            );
+        }
+        // The RVN line also names the other value for KawPoW headers with other version values.
+        let line = missing_key_line("TKR", &by_default(RVN_LIST)).unwrap();
+        assert!(line.contains("\"header_layout\": \"kawpow\""), "{line}");
+        let line = missing_key_line("TKR", &by_default(KMD_LIST)).unwrap();
+        assert!(line.contains("in the Equihash form by"), "{line}");
+        // Standard headers, also with a version value the default takes for another form, give no line.
+        assert_eq!(missing_key_line("TKR", &by_default(BTC_LIST)), None);
+        assert_eq!(missing_key_line("TKR", &by_default(NAV_LIST)), None);
+    }
+
+    #[test]
+    fn forms_no_one_value_reads_are_named_without_a_value() {
+        for (first, second) in [(DOGE_LIST, KMD_LIST), (BTC_LIST, KMD_LIST), (FIRO_LIST, RVN_LIST)] {
+            let mut headers = by_default(first);
+            headers.extend(by_default(second));
+            let line = missing_key_line("TKR", &headers).expect("a line");
+            assert!(line.contains("no single \"header_layout\" value"), "{line}");
+            assert!(!line.contains("\"header_layout\": \""), "{line}");
+        }
+        let mut headers = by_default(DOGE_LIST);
+        headers.extend(by_default(KMD_LIST));
+        let line = missing_key_line("TKR", &headers).unwrap();
+        assert!(line.contains("in the merged-mining and Equihash forms by"), "{line}");
+    }
+
+    #[test]
+    fn the_line_is_logged_once_per_activation_and_never_for_an_entry_with_a_key() {
+        let keyless = conf(json!({ "type": "UTXO" }));
+        window(&keyless, BTC_LIST);
+        assert!(!logged(&keyless), "standard headers: no line");
+        window(&keyless, DOGE_LIST);
+        assert!(logged(&keyless));
+        // Later windows read the same, and the line is not logged again (the flag stays set).
+        window(&keyless, KMD_LIST);
+        assert!(logged(&keyless));
+        // A new activation is a new configuration with its own flag.
+        assert!(!logged(&conf(json!({ "type": "UTXO" }))));
+        // An entry with either key, `detect` included, gets no line; nor does the Qtum protocol type.
+        for protocol in [
+            json!({ "type": "UTXO", "chain_variant": "detect" }),
+            json!({ "type": "UTXO", "header_layout": "detect" }),
+            json!({ "type": "UTXO", "header_layout": "auxpow" }),
+            json!({ "type": "QTUM" }),
+        ] {
+            let keyed = conf(protocol.clone());
+            window(&keyed, DOGE_LIST);
+            assert!(!logged(&keyed), "{protocol}");
+        }
+        let flux = conf(json!({ "type": "UTXO", "chain_variant": "flux" }));
+        window(&flux, FLUX_LIST);
+        assert!(!logged(&flux));
+        // It changes no read: the times are the same with and without the line.
+        let fresh = conf(json!({ "type": "UTXO" }));
+        let keyed = conf(json!({ "type": "UTXO", "header_layout": "auxpow" }));
+        assert_eq!(window(&fresh, DOGE_LIST), window(&keyed, DOGE_LIST));
+    }
+
+    /// A window that the structural fallback reads (CRD ch.37 R37.5.9e) gets only the fallback's line: the
+    /// missing-key line is decided only on a window the coin's own layout read.
+    #[test]
+    fn a_window_the_fallback_reads_gets_no_missing_key_line() {
+        // The real mixed Meowcoin window (nine 120-byte KawPoW headers, two 80-byte merged-mined ones), with
+        // the version of the KawPoW headers rewritten to 0x30000000, so that the default would take them for
+        // the KawPoW form if it read the window.
+        let mixed = chain::read_header_list(header_layouts::KAWPOW_AUXPOW_MIXED, &served(MEWC_MIXED), 11, 0).unwrap();
+        let bytes: Vec<u8> = mixed
+            .iter()
+            .flat_map(|header| {
+                let mut raw = header.raw().to_vec();
+                if raw.len() == 120 {
+                    raw[..4].copy_from_slice(&0x3000_0000u32.to_le_bytes());
+                }
+                raw
+            })
+            .collect();
+        let hex = hex::encode(&bytes);
+        // The default does not read this window; the cascade does, and its headers alone would give a line.
+        assert!(chain::read_header_list(header_layouts::DETECT, &bytes, 11, 0).is_err());
+        let cascade = chain::read_header_list(header_layouts::KAWPOW_AUXPOW_MIXED, &bytes, 11, 0).unwrap();
+        assert!(missing_key_line("TKR", &cascade).is_some());
+        let keyless = conf_with_families(json!({ "type": "UTXO" }), &["BTC"]);
+        let expected: Vec<u32> = cascade.iter().map(|header| header.time).collect();
+        assert_eq!(window(&keyless, &hex), expected);
+        assert!(
+            keyless.header_layout_fallback_logged.load(Ordering::Relaxed),
+            "the fallback read the window"
+        );
+        assert!(!logged(&keyless), "no missing-key line for a window the fallback read");
+        // The flag stays unset, so a later window the default reads still gets its line.
+        window(&keyless, DOGE_LIST);
+        assert!(logged(&keyless));
+    }
 }
 
 // ---- node switch header_layout_fallback_families (CRD ch.37 R37.5.9e) -------------------------
@@ -7381,13 +8161,13 @@ mod header_layout_fallback_tests {
         bytes: &[u8],
         count: usize,
     ) -> Result<u32, FallbackReadError<serialization::Error>> {
-        let headers = HeaderReadPolicy::for_conf(conf).read_list(bytes, count)?;
+        let headers = HeaderReadPolicy::for_conf(conf).read_list(bytes, count, 0)?;
         let mut times: Vec<u32> = headers.into_iter().map(|h| h.time).collect();
         Ok(common::median(times.as_mut_slice()).unwrap())
     }
 
-    fn keyed_median(layout: CoinVariant, bytes: &[u8], count: usize) -> u32 {
-        let mut times: Vec<u32> = chain::BlockHeader::list_from_served_bytes(bytes, count, layout)
+    fn keyed_median(layout: &'static dyn HeaderLayout, bytes: &[u8], count: usize) -> u32 {
+        let mut times: Vec<u32> = chain::read_header_list(layout, bytes, count, 0)
             .unwrap()
             .into_iter()
             .map(|h| h.time)
@@ -7445,13 +8225,13 @@ mod header_layout_fallback_tests {
         assert_eq!(list_times(&conf, &ric, 11).unwrap(), 1_792_892_599);
         assert_eq!(
             list_times(&conf, &ric, 11).unwrap(),
-            keyed_median(CoinVariant::Riecoin, &ric, 11)
+            keyed_median(header_layouts::RIECOIN, &ric, 11)
         );
         for (hex, count) in [(MEWC_MIXED, 11), (MEWC_TAIL, 3), (MEWC_ALL_NATIVE, 11)] {
             let bytes = served(hex);
             assert_eq!(
                 list_times(&conf, &bytes, count).unwrap(),
-                keyed_median(CoinVariant::KawpowAuxpowMixed, &bytes, count),
+                keyed_median(header_layouts::KAWPOW_AUXPOW_MIXED, &bytes, count),
                 "{count}"
             );
         }
@@ -7464,9 +8244,9 @@ mod header_layout_fallback_tests {
         let fallback = HeaderLayoutFallback::for_conf(&conf);
         for hex in [RIC_LONE, MEWC_LONE_NATIVE] {
             let bytes = served(hex);
-            assert!(chain::BlockHeader::from_served_bytes(&bytes, CoinVariant::Standard).is_err());
-            let header = read_with_fallback(CoinVariant::Standard, fallback.as_ref(), |layout| {
-                chain::BlockHeader::from_served_bytes(&bytes, layout)
+            assert!(chain::read_header(header_layouts::DETECT, &bytes, 0).is_err());
+            let header = read_with_fallback(header_layouts::DETECT, fallback.as_ref(), |layout| {
+                chain::read_header(layout, &bytes, 0)
             })
             .unwrap();
             assert_eq!(header.time, u32::from_le_bytes(bytes[68..72].try_into().unwrap()));
@@ -7506,11 +8286,11 @@ mod header_layout_fallback_tests {
         // Count how often the cascade runs a non-standard layout.
         let probes = std::cell::Cell::new(0);
         let fallback = HeaderLayoutFallback::for_conf(&conf);
-        let headers = read_with_fallback(CoinVariant::Standard, fallback.as_ref(), |layout| {
-            if layout != CoinVariant::Standard {
+        let headers = read_with_fallback(header_layouts::DETECT, fallback.as_ref(), |layout| {
+            if layout != header_layouts::DETECT {
                 probes.set(probes.get() + 1);
             }
-            chain::BlockHeader::list_from_served_bytes(&bytes, 6, layout)
+            chain::read_header_list(layout, &bytes, 6, 0)
         })
         .unwrap();
         assert_eq!(headers.len(), 6);
@@ -7544,7 +8324,7 @@ mod header_layout_fallback_tests {
         let conf = conf(json!({}), json!({ "type": "UTXO" })).unwrap();
         let mut bytes = served(RIC_LIST);
         bytes.push(0);
-        let original = chain::BlockHeader::list_from_served_bytes(&bytes, 11, CoinVariant::Standard).unwrap_err();
+        let original = chain::read_header_list(header_layouts::DETECT, &bytes, 11, 0).unwrap_err();
         let err = list_times(&conf, &bytes, 11).unwrap_err();
         assert!(matches!(&err, FallbackReadError::Rejected(e) if format!("{e:?}") == format!("{original:?}")));
         assert!(!conf.header_layout_fallback_logged.load(Ordering::Relaxed));
@@ -7558,9 +8338,9 @@ mod header_layout_fallback_tests {
         let mut bytes = vec![0u8; 560];
         bytes[481] = 0x01; // version of the 5th mixed header at 480: bit 8 set
         let conf = conf(json!({}), json!({ "type": "UTXO" })).unwrap();
-        assert!(chain::BlockHeader::list_from_served_bytes(&bytes, 5, CoinVariant::Riecoin).is_ok());
-        assert!(chain::BlockHeader::list_from_served_bytes(&bytes, 5, CoinVariant::KawpowAuxpowMixed).is_ok());
-        assert!(chain::BlockHeader::list_from_served_bytes(&bytes, 5, CoinVariant::Standard).is_err());
+        assert!(chain::read_header_list(header_layouts::RIECOIN, &bytes, 5, 0).is_ok());
+        assert!(chain::read_header_list(header_layouts::KAWPOW_AUXPOW_MIXED, &bytes, 5, 0).is_ok());
+        assert!(chain::read_header_list(header_layouts::DETECT, &bytes, 5, 0).is_err());
         match list_times(&conf, &bytes, 5) {
             Err(FallbackReadError::Ambiguous(reason)) => {
                 assert!(
@@ -7835,6 +8615,9 @@ pub(crate) mod header_read_path_tests {
         include_str!("../../kdf_chain/src/test_data/krgn_188820_lone_equihash_192_7.hex");
     /// The median of the eleven times of `KRGN_WINDOW`, read from the chain bytes.
     pub(crate) const KRGN_WINDOW_MEDIAN: u64 = 1_794_970_885;
+    /// Real KMD chain data (see `kdf_chain/src/test_data/README.md`): eleven Equihash headers from 5234056.
+    const KMD_EQUIHASH_LIST: &str =
+        include_str!("../../kdf_chain/src/test_data/survey_2026-12-17/equihash_kmd_5234056_x11.hex");
 
     const TICKER: &str = "PLUMB";
 
@@ -7926,7 +8709,7 @@ pub(crate) mod header_read_path_tests {
 
     /// One served chain section: a lone header and a list, both in the layout `layout`.
     pub(crate) struct Fixture {
-        pub(crate) layout: CoinVariant,
+        pub(crate) layout: &'static dyn HeaderLayout,
         pub(crate) lone: Vec<u8>,
         pub(crate) list: Vec<u8>,
         pub(crate) count: usize,
@@ -7937,7 +8720,7 @@ pub(crate) mod header_read_path_tests {
     impl Fixture {
         pub(crate) fn riecoin() -> Self {
             Fixture {
-                layout: CoinVariant::Riecoin,
+                layout: header_layouts::RIECOIN,
                 lone: served(RIC_LONE),
                 list: served(RIC_LIST),
                 count: 11,
@@ -7947,7 +8730,7 @@ pub(crate) mod header_read_path_tests {
 
         pub(crate) fn mewc() -> Self {
             Fixture {
-                layout: CoinVariant::KawpowAuxpowMixed,
+                layout: header_layouts::KAWPOW_AUXPOW_MIXED,
                 lone: served(MEWC_LONE_NATIVE),
                 list: served(MEWC_MIXED),
                 count: 11,
@@ -7978,7 +8761,7 @@ pub(crate) mod header_read_path_tests {
                 })
                 .collect();
             Fixture {
-                layout: CoinVariant::Qtum,
+                layout: header_layouts::QTUM,
                 lone: headers[0].clone(),
                 list: headers.concat(),
                 count: 11,
@@ -7997,7 +8780,7 @@ pub(crate) mod header_read_path_tests {
                 header[..4].copy_from_slice(&0x3000_0000u32.to_le_bytes());
             }
             Fixture {
-                layout: CoinVariant::Standard,
+                layout: header_layouts::DETECT,
                 lone: list[..120].to_vec(),
                 count: 11,
                 list,
@@ -8008,11 +8791,25 @@ pub(crate) mod header_read_path_tests {
         pub(crate) fn standard() -> Self {
             let list = served(MEWC_ALL_AUXPOW);
             Fixture {
-                layout: CoinVariant::Standard,
+                layout: header_layouts::DETECT,
                 lone: list[..80].to_vec(),
                 count: 6,
                 list,
                 time_offset: 68,
+            }
+        }
+
+        /// A real KMD window of eleven Equihash headers, whose time sits at byte 100; the lone header is its
+        /// first header.
+        pub(crate) fn equihash() -> Self {
+            let list = served(KMD_EQUIHASH_LIST);
+            let first = chain::read_header_list(header_layouts::EQUIHASH, &list, 11, 0).unwrap();
+            Fixture {
+                layout: header_layouts::EQUIHASH,
+                lone: first[0].raw().to_vec(),
+                count: 11,
+                list,
+                time_offset: 100,
             }
         }
 
@@ -8021,7 +8818,7 @@ pub(crate) mod header_read_path_tests {
             let list = served(hex);
             let lone = split_by(&list, pivx_size)[0].to_vec();
             Fixture {
-                layout: CoinVariant::Pivx,
+                layout: header_layouts::PIVX,
                 lone,
                 count: 11,
                 list,
@@ -8033,7 +8830,7 @@ pub(crate) mod header_read_path_tests {
         pub(crate) fn lbc(hex: &str) -> Self {
             let list = served(hex);
             Fixture {
-                layout: CoinVariant::Lbc,
+                layout: header_layouts::LBRY,
                 lone: list[..112].to_vec(),
                 count: 11,
                 list,
@@ -8046,7 +8843,7 @@ pub(crate) mod header_read_path_tests {
         /// sits at byte 100.
         pub(crate) fn kerrigan() -> Self {
             Fixture {
-                layout: CoinVariant::Kerrigan,
+                layout: header_layouts::KERRIGAN,
                 lone: served(KRGN_LONE_EQUIHASH_200_9),
                 list: served(KRGN_WINDOW),
                 count: 11,
@@ -8059,7 +8856,7 @@ pub(crate) mod header_read_path_tests {
             let list = served(hex);
             let lone = split_by(&list, qtum_size)[0].to_vec();
             Fixture {
-                layout: CoinVariant::Qtum,
+                layout: header_layouts::QTUM,
                 lone,
                 count: 11,
                 list,
@@ -8084,7 +8881,7 @@ pub(crate) mod header_read_path_tests {
         /// The median the median-time-past path derives from the whole list, stated from the parse
         /// under the fixture's true layout.
         pub(crate) fn median(&self) -> u64 {
-            let mut times: Vec<u32> = chain::BlockHeader::list_from_served_bytes(&self.list, self.count, self.layout)
+            let mut times: Vec<u32> = chain::read_header_list(self.layout, &self.list, self.count, 0)
                 .unwrap()
                 .into_iter()
                 .map(|h| h.time)
@@ -8096,7 +8893,7 @@ pub(crate) mod header_read_path_tests {
     #[derive(Clone, Copy)]
     pub(crate) enum Setup {
         /// `protocol.header_layout` set.
-        Pinned(CoinVariant),
+        Pinned(&'static dyn HeaderLayout),
         /// No key, the default node switch.
         Default,
         /// No key, `header_layout_fallback_families: []`.
@@ -8219,7 +9016,7 @@ pub(crate) mod header_read_path_tests {
         for fx in [&ric, &mewc] {
             let coin = coin(Setup::Off);
             if by_size {
-                if fx.layout == CoinVariant::Riecoin {
+                if fx.layout == header_layouts::RIECOIN {
                     assert_eq!(read(&coin, fx), Ok(expected(fx)), "switch off {:?}", fx.layout);
                 }
             } else {
@@ -8229,10 +9026,13 @@ pub(crate) mod header_read_path_tests {
         }
         // (d) a pinned coin whose layout does not fit is rejected without the fallback (the median
         // path again reads the times by size).
-        for (pinned, fx) in [(CoinVariant::Riecoin, &mewc), (CoinVariant::KawpowAuxpowMixed, &ric)] {
+        for (pinned, fx) in [
+            (header_layouts::RIECOIN, &mewc),
+            (header_layouts::KAWPOW_AUXPOW_MIXED, &ric),
+        ] {
             let coin = coin(Setup::Pinned(pinned));
             if by_size {
-                if fx.layout == CoinVariant::Riecoin {
+                if fx.layout == header_layouts::RIECOIN {
                     assert_eq!(read(&coin, fx), Ok(expected(fx)), "pinned {pinned:?} {:?}", fx.layout);
                 }
             } else {
@@ -8302,7 +9102,7 @@ pub(crate) mod header_read_path_tests {
     fn path_verify_anchor_header(coin: &UtxoStandardCoin, fx: &Fixture) -> Result<u64, String> {
         serve(&fx.lone, &fx.list, fx.count as u64);
         // The anchor states what the true layout parses the served header to.
-        let truth = chain::BlockHeader::from_served_bytes(&fx.lone, fx.layout).unwrap();
+        let truth = chain::read_header(fx.layout, &fx.lone, 0).unwrap();
         let bits = match truth.bits {
             chain::BlockHeaderBits::Compact(compact) => u32::from(compact),
             chain::BlockHeaderBits::U32(bits) => bits,
@@ -8333,7 +9133,7 @@ pub(crate) mod header_read_path_tests {
         let storage = coin.as_ref().block_headers_storage.as_ref().unwrap();
         // The headers are stored the way the sync loop stores them: `header.raw()` of the parse
         // under the true layout of the chain.
-        let headers = chain::BlockHeader::list_from_served_bytes(&fx.list, fx.count, fx.layout).unwrap();
+        let headers = chain::read_header_list(fx.layout, &fx.list, fx.count, 0).unwrap();
         let registry: HashMap<u64, chain::BlockHeader> =
             headers.iter().cloned().zip(100u64..).map(|(h, n)| (n, h)).collect();
         block_on(storage.add_block_headers_to_storage(TICKER, registry)).map_err(describe)?;
@@ -8380,7 +9180,7 @@ pub(crate) mod header_read_path_tests {
 
     #[test]
     fn retrieve_last_headers_rejects_a_count_mismatch() {
-        for setup in [Setup::Pinned(CoinVariant::Riecoin), Setup::Default] {
+        for setup in [Setup::Pinned(header_layouts::RIECOIN), Setup::Default] {
             let coin = coin(setup);
             let fx = Fixture::riecoin();
             let limit = NonZeroU64::new(11).unwrap();
@@ -8407,7 +9207,7 @@ pub(crate) mod header_read_path_tests {
 
     #[test]
     fn the_standard_get_block_timestamp_is_unchanged() {
-        let coin = coin(Setup::Pinned(CoinVariant::Riecoin));
+        let coin = coin(Setup::Pinned(header_layouts::RIECOIN));
         let (ric, std80) = (Fixture::riecoin(), Fixture::standard());
         serve(&ric.lone, &ric.list, 11);
         assert!(block_on(coin.as_ref().rpc_client.get_block_timestamp(77)).is_err());
@@ -8443,10 +9243,8 @@ pub(crate) mod header_read_path_tests {
     fn the_store_keeps_112_120_and_80_byte_headers() {
         let coin = coin(Setup::Default);
         let storage = coin.as_ref().block_headers_storage.as_ref().unwrap();
-        let ric = chain::BlockHeader::from_served_bytes(&Fixture::riecoin().lone, CoinVariant::Riecoin).unwrap();
-        let mixed =
-            chain::BlockHeader::list_from_served_bytes(&Fixture::mewc().list, 11, CoinVariant::KawpowAuxpowMixed)
-                .unwrap();
+        let ric = chain::read_header(header_layouts::RIECOIN, &Fixture::riecoin().lone, 0).unwrap();
+        let mixed = chain::read_header_list(header_layouts::KAWPOW_AUXPOW_MIXED, &Fixture::mewc().list, 11, 0).unwrap();
         let native = mixed.iter().find(|h| h.raw().len() == 120).unwrap().clone();
         let merged = mixed.iter().find(|h| h.raw().len() == 80).unwrap().clone();
         assert_eq!(ric.raw().len(), 112);
@@ -8616,11 +9414,10 @@ pub(crate) mod header_read_path_tests {
             assert!(text.contains(TICKER), "{text}");
             assert!(text.contains("chain_variant"), "{text}");
             assert!(text.contains(&bad.to_string()), "{text}");
-            // The error lists the nine spellings, the Kerrigan one included.
-            assert!(
-                text.contains("BTC, QTUM, LBC, PPC, RICK, MORTY, RVN, PIVX, KRGN"),
-                "{text}"
-            );
+            // The error lists the names of the layout table, the nine spellings among them.
+            for spelling in ["BTC", "QTUM", "LBC", "PPC", "RICK", "MORTY", "RVN", "PIVX", "KRGN"] {
+                assert!(text.contains(&format!("\"{spelling}\"")), "{spelling}: {text}");
+            }
         }
         // Read and validated even when header_layout pins the layout (R37.5.9a).
         let err = conf_from_protocol(
@@ -8713,7 +9510,7 @@ pub(crate) mod header_read_path_tests {
     fn krgn_chain_variant_reads_the_mixed_window_to_the_chains_median() {
         let fx = Fixture::kerrigan();
         let coin = coin_from_protocol(utxo(json!("KRGN")), None);
-        assert_eq!(policy_of(&coin).layout(), CoinVariant::Kerrigan);
+        assert_eq!(policy_of(&coin).layout(), header_layouts::KERRIGAN);
         assert_eq!(fx.median(), KRGN_WINDOW_MEDIAN);
         assert_eq!(path_median(&coin, &fx), Ok(KRGN_WINDOW_MEDIAN));
         // The layout of step 1 read it: neither the structural fallback nor the time-only steps ran.
@@ -8745,7 +9542,9 @@ pub(crate) mod header_read_path_tests {
             for families in [None, Some(&[][..])] {
                 let conf = conf_from_protocol(protocol.clone(), families).unwrap();
                 assert!(
-                    HeaderReadPolicy::for_conf(&conf).read_list(&fx.list, fx.count).is_err(),
+                    HeaderReadPolicy::for_conf(&conf)
+                        .read_list(&fx.list, fx.count, 0)
+                        .is_err(),
                     "{protocol} {families:?}: the list read must yield no value"
                 );
                 let coin = coin_from_protocol(protocol.clone(), families);
@@ -8782,7 +9581,10 @@ pub(crate) mod header_read_path_tests {
     fn a_krgn_coin_in_the_fallback_switch_reads_its_own_layout_and_the_cascade_is_unchanged() {
         use crate::utxo::header_layout_fallback::FALLBACK_CASCADE;
 
-        assert_eq!(FALLBACK_CASCADE, [CoinVariant::Riecoin, CoinVariant::KawpowAuxpowMixed]);
+        assert_eq!(FALLBACK_CASCADE, [
+            header_layouts::RIECOIN,
+            header_layouts::KAWPOW_AUXPOW_MIXED
+        ]);
         let fx = Fixture::kerrigan();
         let coin = coin_from_protocol(utxo(json!("KRGN")), Some(&["KRGN"]));
         assert_eq!(path_median(&coin, &fx), Ok(KRGN_WINDOW_MEDIAN));
@@ -8792,7 +9594,7 @@ pub(crate) mod header_read_path_tests {
         );
         // A window the Kerrigan layout refuses is refused by the list read: no layout of the cascade reads it.
         let policy = policy_of(&coin);
-        assert!(policy.read_list(&fx.list[..fx.list.len() - 1], fx.count).is_err());
+        assert!(policy.read_list(&fx.list[..fx.list.len() - 1], fx.count, 0).is_err());
         assert!(!logged(&coin));
     }
 
@@ -8829,16 +9631,95 @@ pub(crate) mod header_read_path_tests {
             for wanted in [TICKER, "KRGN", keys, "block identity hash"] {
                 assert!(text.contains(wanted), "{wanted}: {text}");
             }
-            assert!(matches!(err.into_inner(), UtxoConfError::KerriganWithSpv { .. }));
+            assert!(matches!(err.into_inner(), UtxoConfError::UnknownIdentityWithSpv { .. }));
         }
         // Another family may enable header verification as before.
-        build(json!({ "enable_spv_proof": true, "spv_conf": spv_conf }), "BTC").unwrap();
+        build(json!({ "enable_spv_proof": true, "spv_conf": spv_conf.clone() }), "BTC").unwrap();
+        // CRD ch.37 R37.5.14b: the refusal follows the selected layout, not the key. Kerrigan selected by
+        // header_layout is refused, naming that key; a KRGN chain_variant beside another header_layout is not.
+        let by_layout = |extra: Json, protocol: Json| -> UtxoConfResult<UtxoCoinConf> {
+            let mut coin_conf = json!({ "coin": TICKER, "protocol": protocol });
+            for (key, value) in extra.as_object().expect("an object") {
+                coin_conf[key] = value.clone();
+            }
+            UtxoConfBuilder::new(&coin_conf, &params, TICKER).build()
+        };
+        for protocol in [
+            json!({ "type": "UTXO", "header_layout": "KRGN" }),
+            json!({ "type": "UTXO", "chain_variant": "BTC", "header_layout": "KRGN" }),
+        ] {
+            let err = by_layout(json!({ "enable_spv_proof": true }), protocol.clone())
+                .expect_err("header verification is refused for the Kerrigan layout");
+            let text = err.to_string();
+            for wanted in [TICKER, "'protocol.header_layout' \"KRGN\"", "'enable_spv_proof'"] {
+                assert!(text.contains(wanted), "{wanted}: {text}");
+            }
+            assert!(matches!(err.into_inner(), UtxoConfError::UnknownIdentityWithSpv { .. }));
+            by_layout(json!({}), protocol).unwrap();
+        }
+        by_layout(
+            json!({ "enable_spv_proof": true, "spv_conf": spv_conf }),
+            json!({ "type": "UTXO", "chain_variant": "KRGN", "header_layout": "riecoin" }),
+        )
+        .unwrap();
         // A caller that reads only the address fields never verifies headers and is not refused.
         let coin_conf = json!({ "coin": TICKER, "protocol": utxo(json!("KRGN")), "enable_spv_proof": true });
         UtxoConfBuilder::new(&coin_conf, &params, TICKER)
             .with_unrecognised_enum_policy(UnrecognisedEnumPolicy::NotUsed)
             .build()
             .unwrap();
+    }
+
+    /// CRD ch.37 R37.5.15f, R37.5.15i (g): SPV settings are refused for every layout that can name the block identity
+    /// "not known" (`KRGN`, `bitcoin_atom`), under either key, naming the ticker, the key, the layout and the settings;
+    /// every other name of the table accepts them.
+    #[test]
+    fn spv_settings_are_refused_for_a_layout_with_an_unknown_identity_under_either_key() {
+        let params = UtxoActivationParams::from_legacy_req(&json!({ "method": "enable" })).unwrap();
+        let spv_conf =
+            json!({ "starting_block_header": { "height": 1, "hash": "00".repeat(32), "time": 1, "bits": 1 } });
+        let build = |key: &str, name: &str, extra: Json| -> UtxoConfResult<UtxoCoinConf> {
+            let mut coin_conf = json!({ "coin": TICKER, "protocol": { "type": "UTXO" } });
+            coin_conf["protocol"][key] = json!(name);
+            for (setting, value) in extra.as_object().expect("an object") {
+                coin_conf[setting] = value.clone();
+            }
+            UtxoConfBuilder::new(&coin_conf, &params, TICKER).build()
+        };
+        let mut refused = Vec::new();
+        for name in header_layouts::names() {
+            for key in ["chain_variant", "header_layout"] {
+                build(key, name, json!({})).unwrap();
+                let settings = [
+                    (json!({ "enable_spv_proof": true }), "'enable_spv_proof'"),
+                    (json!({ "spv_conf": spv_conf.clone() }), "'spv_conf'"),
+                ];
+                for (extra, setting) in settings {
+                    match build(key, name, extra) {
+                        Ok(_) => {},
+                        Err(err) => {
+                            let text = err.get_inner().to_string();
+                            let expected = format!(
+                                "{TICKER}: 'protocol.{key}' \"{name}\" selects a header layout that cannot name the \
+                                 block identity hash of every header, so it cannot be combined with {setting}: header \
+                                 verification (SPV) needs that hash; remove {setting} from the coin entry"
+                            );
+                            assert_eq!(text, expected);
+                            assert!(matches!(err.into_inner(), UtxoConfError::UnknownIdentityWithSpv { .. }));
+                            refused.push((name, key, setting));
+                        },
+                    }
+                }
+            }
+        }
+        let mut expected = Vec::new();
+        for name in ["KRGN", "bitcoin_atom"] {
+            for key in ["chain_variant", "header_layout"] {
+                expected.push((name, key, "'enable_spv_proof'"));
+                expected.push((name, key, "'spv_conf'"));
+            }
+        }
+        assert_eq!(refused, expected);
     }
 
     /// The swap-critical case: the median time past of the latest eleven headers is the true
@@ -8882,7 +9763,7 @@ pub(crate) mod header_read_path_tests {
             let coin = coin_from_protocol(utxo(json!(variant)), None);
             let storage = coin.as_ref().block_headers_storage.as_ref().unwrap();
             let pieces = split_by(&fx.list, size);
-            let headers = chain::BlockHeader::list_from_served_bytes(&fx.list, 11, fx.layout).unwrap();
+            let headers = chain::read_header_list(fx.layout, &fx.list, 11, 0).unwrap();
             let registry: HashMap<u64, chain::BlockHeader> = (100u64..).zip(headers.iter().cloned()).collect();
             block_on(storage.add_block_headers_to_storage(TICKER, registry)).unwrap();
             for (height, piece) in (100u64..).zip(&pieces) {
@@ -9037,9 +9918,9 @@ pub(crate) mod header_read_path_tests {
                 "the family is the chain_variant value"
             );
             let expected = if variant == "PIVX" {
-                CoinVariant::Pivx
+                header_layouts::PIVX
             } else {
-                CoinVariant::Lbc
+                header_layouts::LBRY
             };
             assert_eq!(HeaderReadPolicy::for_conf(&conf).layout(), expected);
         }
@@ -9096,18 +9977,27 @@ pub(crate) mod header_read_path_tests {
         }
     }
 
+    /// CRD ch.37 R37.5.14e: `"PPC"` reads std-80 headers as an entry without a key does, and nothing else;
+    /// `"RICK"` and `"MORTY"` read the Equihash form, as an entry without a key does, and not std-80.
     #[test]
-    fn ppc_rick_and_morty_read_standard_80_exactly_like_an_absent_key() {
-        // Plan step H4 (exclusivity, the thresholded rules, the Equihash reading of RICK/MORTY and
-        // PPC's version-4 suppression) is not implemented: these three resolve to the standard reader.
-        let std80 = Fixture::standard();
-        for variant in ["PPC", "RICK", "MORTY"] {
-            for (name, read, expected) in paths() {
+    fn ppc_reads_standard_80_and_rick_and_morty_read_equihash_on_every_path() {
+        let (std80, equihash) = (Fixture::standard(), Fixture::equihash());
+        for (name, read, expected) in paths() {
+            let absent = coin_from_protocol(json!({ "type": "UTXO" }), None);
+            read_ok(name, &absent, &std80, read, expected);
+            let absent = coin_from_protocol(json!({ "type": "UTXO" }), None);
+            read_ok(name, &absent, &equihash, read, expected);
+            let ppc = coin_from_protocol(utxo(json!("PPC")), None);
+            read_ok(name, &ppc, &std80, read, expected);
+            let ppc = coin_from_protocol(utxo(json!("PPC")), None);
+            read_err(name, &ppc, &equihash, read);
+            let ppc = coin_from_protocol(utxo(json!("PPC")), None);
+            read_err(name, &ppc, &Fixture::qtum(), read);
+            for variant in ["RICK", "MORTY"] {
                 let coin = coin_from_protocol(utxo(json!(variant)), None);
-                read_ok(name, &coin, &std80, read, expected);
-                let absent = coin_from_protocol(json!({ "type": "UTXO" }), None);
-                read_ok(name, &absent, &std80, read, expected);
-                read_err(name, &coin, &Fixture::qtum(), read);
+                read_ok(name, &coin, &equihash, read, expected);
+                let coin = coin_from_protocol(utxo(json!(variant)), None);
+                read_err(name, &coin, &std80, read);
             }
         }
     }
@@ -9116,9 +10006,8 @@ pub(crate) mod header_read_path_tests {
     fn a_keyless_btc_coin_rereads_stored_112_and_120_byte_headers_through_the_conf() {
         let coin = coin_from_protocol(utxo(json!("BTC")), None);
         let storage = coin.as_ref().block_headers_storage.as_ref().unwrap();
-        let ric = chain::BlockHeader::from_served_bytes(&Fixture::riecoin().lone, CoinVariant::Riecoin).unwrap();
-        let native =
-            chain::BlockHeader::from_served_bytes(&Fixture::mewc().lone, CoinVariant::KawpowAuxpowMixed).unwrap();
+        let ric = chain::read_header(header_layouts::RIECOIN, &Fixture::riecoin().lone, 0).unwrap();
+        let native = chain::read_header(header_layouts::KAWPOW_AUXPOW_MIXED, &Fixture::mewc().lone, 0).unwrap();
         assert_eq!((ric.raw().len(), native.raw().len()), (112, 120));
         let registry: HashMap<u64, chain::BlockHeader> = [(1, ric.clone()), (2, native.clone())].into_iter().collect();
         block_on(storage.add_block_headers_to_storage(TICKER, registry)).unwrap();
@@ -9130,7 +10019,7 @@ pub(crate) mod header_read_path_tests {
         // With the switch off the same rows are unreadable.
         let off = coin_from_protocol(utxo(json!("BTC")), Some(&[]));
         let storage = off.as_ref().block_headers_storage.as_ref().unwrap();
-        let ric = chain::BlockHeader::from_served_bytes(&Fixture::riecoin().lone, CoinVariant::Riecoin).unwrap();
+        let ric = chain::read_header(header_layouts::RIECOIN, &Fixture::riecoin().lone, 0).unwrap();
         block_on(storage.add_block_headers_to_storage(TICKER, [(1u64, ric)].into_iter().collect())).unwrap();
         assert!(block_on(storage.get_block_header(TICKER, 1)).is_err());
     }
@@ -9850,7 +10739,7 @@ mod order_posting_latency {
     /// so is the one after it by the third; the spent output stays out and its replacement is in.
     #[test]
     fn a_spent_output_stays_excluded_when_another_session_answers_the_read() {
-        use crate::utxo::rpc_clients::electrum_rpc_client::electrum_client_over_stubs;
+        use crate::utxo::rpc_clients::electrum_rpc_client::electrum_client_over_stubs_all_near;
         use crate::utxo::rpc_clients::UnspentInfo;
         use chain::TransactionOutput;
 
@@ -9867,7 +10756,12 @@ mod order_posting_latency {
             script_electrum(server, &p2pkh_hash, &p2pk_hash);
             server.set_result("blockchain.transaction.broadcast", json!("ab".repeat(32)));
         }
-        let client = block_on(electrum_client_over_stubs(&[&servers[0], &servers[1], &servers[2]]));
+        // Every session is near, so the reads go round the servers in turn whatever each one's measured latency.
+        let client = block_on(electrum_client_over_stubs_all_near(&[
+            &servers[0],
+            &servers[1],
+            &servers[2],
+        ]));
         let coin = utxo_coin_from_fields(utxo_coin_fields_for_test(
             UtxoRpcClientEnum::Electrum(client),
             None,
@@ -10041,6 +10935,8 @@ mod withdraw_recent_spent {
             },
             value: output.value,
             height: None,
+            // The recently-spent record supplies it: the change of a transaction this node broadcast.
+            confirmation: UnspentConfirmation::Unconfirmed,
         }
     }
 
@@ -10335,7 +11231,9 @@ mod withdraw_recent_spent {
         assert_eq!(kept, [digest(2), digest(3)].into_iter().collect::<HashSet<_>>());
     }
 
-    /// T38.5B.10 (R38.5B.9 item 3, D38.5B.2): an entry promoted into the record does not expire.
+    /// T38.5B.10 (R38.5B.9 item 3, D38.5B.2), with its status note of 2026-12-19: an entry promoted into the record
+    /// does not expire while its age is below the period of R38.5B.10 item 3. The window held gives a period of 30
+    /// minutes, longer than the 20 minutes the test lets pass.
     #[test]
     fn promoted_entry_does_not_expire() {
         let own_script = Bytes::from(vec![5u8; 25]);
@@ -10344,6 +11242,7 @@ mod withdraw_recent_spent {
             outpoint: listed_outpoint(),
             value: LISTED_VALUE,
             height: Some(10),
+            confirmation: UnspentConfirmation::Confirmed,
         };
         let tx_hash = H256::from([9; 32]);
         let outputs = vec![
@@ -10359,10 +11258,18 @@ mod withdraw_recent_spent {
         record.note_pending_withdraw_at(1_000, &[1, 2, 3], vec![spent.clone()], tx_hash, outputs);
         assert!(record.promote_pending_withdraw_at(1_001, &[1, 2, 3]));
 
-        // Far beyond the pending lifetime, other entries come and go, and the record still holds the spend.
-        let much_later = 1_000 + 1_000 * TTL_MS;
+        // Twice the pending lifetime later, other entries come and go, the expiry check runs, and the record still
+        // holds the spend.
+        const WALL: u64 = 1_800_000_000;
+        record.withdraw_expiry.state().window = Some(withdraw_expiry::BlockWindow {
+            tip: 100,
+            newest: WALL,
+            mean_gap: Some(600),
+        });
+        let much_later = 1_001 + 2 * TTL_MS;
         record.note_pending_withdraw_at(much_later, &[4], vec![], H256::from([4; 32]), vec![]);
         assert!(!record.promote_pending_withdraw_at(much_later, &[1, 2, 3]));
+        assert!(!record.expire_withdraw_entries_at(much_later, WALL));
         let change = UnspentInfo {
             outpoint: OutPoint {
                 hash: tx_hash,
@@ -10370,9 +11277,160 @@ mod withdraw_recent_spent {
             },
             value: 790_000,
             height: None,
+            // The record supplies the change as unconfirmed.
+            confirmation: UnspentConfirmation::Unconfirmed,
         };
         let replaced = record.replace_spent_outputs_with_cache([spent].into_iter().collect());
         assert_eq!(replaced, [change].into_iter().collect::<HashSet<_>>());
+    }
+
+    const TIP_READ: &str = "blockchain.headers.subscribe";
+    const WINDOW_READ: &str = "blockchain.block.headers";
+
+    /// A standard 80-byte header (hex) with the block time `time`.
+    fn header_with_time(time: u32) -> String {
+        let mut header = vec![0u8; 80];
+        header[0] = 4;
+        header[68..72].copy_from_slice(&time.to_le_bytes());
+        header[72..76].copy_from_slice(&[0xff, 0xff, 0x00, 0x1d]);
+        hex::encode(header)
+    }
+
+    /// Serves the tip `tip` and the headers of the eleven heights up to it, one minute apart and ending now.
+    fn serve_chain(server: &StubServer, tip: u64) {
+        let now = (now_ms() / 1000) as u32;
+        for (i, height) in (tip - 10..=tip).enumerate() {
+            server.set_chain_header(height, &header_with_time(now - 60 * (10 - i as u32)));
+        }
+        server.set_tip(tip);
+    }
+
+    /// Waits until `done` holds, at most 30 seconds.
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let started = Instant::now();
+        while !done() {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "timed out waiting: {}",
+                what
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn refresh_running(coin: &UtxoStandardCoin) -> bool {
+        block_on(coin.as_ref().recently_spent_outpoints.lock())
+            .withdraw_expiry
+            .state()
+            .running
+    }
+
+    fn held_window(coin: &UtxoStandardCoin) -> Option<withdraw_expiry::BlockWindow> {
+        block_on(coin.as_ref().recently_spent_outpoints.lock())
+            .withdraw_expiry
+            .window()
+    }
+
+    /// Stands for 60 seconds passing since the last refresh started, so that the test does not sleep.
+    fn forget_last_refresh_start(coin: &UtxoStandardCoin) {
+        block_on(coin.as_ref().recently_spent_outpoints.lock())
+            .withdraw_expiry
+            .state()
+            .started_ms = None;
+    }
+
+    /// One listing, then the wait for the refresh it may have started to end.
+    fn listing_and_refresh(coin: &UtxoStandardCoin) {
+        listing(coin);
+        wait_until("the refresh ends", || !refresh_running(coin));
+    }
+
+    /// T38.5B.18 (R38.5B.10 item 6): with a scripted Electrum server, building the listing sends no request of the
+    /// window and does not wait for one; a check starts at most one refresh; a failed window read is not repeated at
+    /// the same tip height; with reads that keep failing, repeated listings send at most one request for the tip
+    /// height per 60 seconds; no refresh starts while the record holds no withdraw entry.
+    #[test]
+    fn t38_5b_18_no_request_on_the_listing_path_and_a_bounded_refresh() {
+        let (coin, server) = coin_on_backend();
+        serve_chain(&server, 1_000);
+        let tips_at_start = count_requests(&server, TIP_READ);
+
+        // No withdraw entry: no refresh starts, whatever the number of listings.
+        listing(&coin);
+        listing(&coin);
+        assert!(block_on(coin.as_ref().recently_spent_outpoints.lock())
+            .withdraw_expiry
+            .state()
+            .started_ms
+            .is_none());
+        assert_eq!(count_requests(&server, TIP_READ), tips_at_start);
+        assert_eq!(count_requests(&server, WINDOW_READ), 0);
+
+        // A promoted withdraw entry. The tip request is held unanswered: the listing still returns, and a second
+        // listing starts no second refresh.
+        let details = legacy_withdraw(&coin);
+        broadcast_hex(&coin, &details).unwrap();
+        server.hold_replies(TIP_READ, true);
+        listing(&coin);
+        wait_until("the refresh asks the tip", || {
+            count_requests(&server, TIP_READ) == tips_at_start + 1
+        });
+        assert!(refresh_running(&coin));
+        listing(&coin);
+        forget_last_refresh_start(&coin);
+        listing(&coin);
+        assert_eq!(
+            count_requests(&server, TIP_READ),
+            tips_at_start + 1,
+            "one refresh at a time"
+        );
+        server.hold_replies(TIP_READ, false);
+        wait_until("the refresh ends", || !refresh_running(&coin));
+        assert_eq!(count_requests(&server, WINDOW_READ), 1);
+        let window = held_window(&coin).expect("the window was read");
+        assert_eq!(window.tip, 1_000);
+        assert_eq!(window.mean_gap, Some(60));
+
+        // The same tip: the tip is asked again, the window is not read again.
+        forget_last_refresh_start(&coin);
+        listing_and_refresh(&coin);
+        assert_eq!(count_requests(&server, TIP_READ), tips_at_start + 2);
+        assert_eq!(count_requests(&server, WINDOW_READ), 1);
+
+        // A new tip whose window read fails: tried once, kept window unchanged, not repeated at that tip.
+        server.set_error(WINDOW_READ, "headers unavailable");
+        server.set_tip(1_001);
+        forget_last_refresh_start(&coin);
+        listing_and_refresh(&coin);
+        assert_eq!(count_requests(&server, WINDOW_READ), 2);
+        assert_eq!(
+            held_window(&coin),
+            Some(window.clone()),
+            "a failed read keeps the window held"
+        );
+        forget_last_refresh_start(&coin);
+        listing_and_refresh(&coin);
+        assert_eq!(
+            count_requests(&server, WINDOW_READ),
+            2,
+            "a failed read is retried only at a new tip"
+        );
+
+        // Reads keep failing: within 60 seconds repeated listings ask the tip once at most.
+        let tips_before = count_requests(&server, TIP_READ);
+        for _ in 0..5 {
+            listing_and_refresh(&coin);
+        }
+        assert_eq!(
+            count_requests(&server, TIP_READ),
+            tips_before,
+            "none within 60 s of the last start"
+        );
+        forget_last_refresh_start(&coin);
+        for _ in 0..5 {
+            listing_and_refresh(&coin);
+        }
+        assert_eq!(count_requests(&server, TIP_READ), tips_before + 1, "one per 60 s");
     }
 }
 
@@ -10674,7 +11732,7 @@ mod header_time_only_tests {
         let conf = conf_default();
         let policy = HeaderReadPolicy::for_conf(&conf);
         assert!(matches!(
-            policy.read_list(&bytes, 5),
+            policy.read_list(&bytes, 5, 0),
             Err(crate::utxo::header_layout_fallback::FallbackReadError::Ambiguous(_))
         ));
         assert_eq!(
@@ -10714,6 +11772,67 @@ mod header_time_only_tests {
             "{text}"
         );
         assert!(text.contains("79"), "{text}");
+    }
+
+    /// CRD ch.37 R37.5.15a: the typed outcome of the read. The layout's read and each time-only step are told apart; a
+    /// failed request of step 3 is a fetch failure (*no answer*), a short header of step 3 and times that fail the
+    /// range check are unreadable, with whether only the upper bound failed.
+    #[test]
+    fn the_outcome_of_the_read_is_typed() {
+        use crate::utxo::header_time_only::{window_times, TimeOnlyStep, WindowFailure, WindowRead};
+
+        let policy = HeaderReadPolicy::standard();
+        let outcome = |bytes: &[u8], count: usize, singles: Vec<Serve>| {
+            block_on(window_times(&policy, TICKER, bytes, count, FROM, NOW, |height| {
+                let served = singles.get((height - FROM) as usize).cloned().unwrap_or(Serve::Fail);
+                std::future::ready(match served {
+                    Serve::Header(bytes) => Ok(bytes),
+                    Serve::Fail => MmError::err(UtxoRpcError::Internal("no such header".to_owned())),
+                })
+            }))
+        };
+        let times = scrambled_times(11);
+
+        let (bytes, _) = window(&times, &[80; 11]);
+        assert_eq!(outcome(&bytes, 11, vec![]).unwrap().1, WindowRead::Layout);
+        let (bytes, _) = window(&times, &[84; 11]);
+        assert_eq!(
+            outcome(&bytes, 11, vec![]).unwrap().1,
+            WindowRead::TimeOnly(TimeOnlyStep::EvenSplit { stride: 84 })
+        );
+        let (bytes, singles) = window(&times, &[80, 80, 80, 80, 80, 80, 80, 80, 84, 84, 84]);
+        let served: Vec<Serve> = singles.iter().cloned().map(Serve::Header).collect();
+        assert_eq!(
+            outcome(&bytes, 11, served.clone()).unwrap().1,
+            WindowRead::TimeOnly(TimeOnlyStep::Individual)
+        );
+
+        let mut failing = served.clone();
+        failing[4] = Serve::Fail;
+        assert!(matches!(outcome(&bytes, 11, failing), Err(WindowFailure::Fetch(_))));
+        let mut short = served;
+        short[7] = Serve::Header(singles[7][..79].to_vec());
+        assert!(matches!(
+            outcome(&bytes, 11, short),
+            Err(WindowFailure::Unreadable {
+                only_upper_bound: false,
+                ..
+            })
+        ));
+
+        let high = (NOW + CLOCK_SLACK_SECS) as u32 + 1;
+        let low = EARLIEST_PLAUSIBLE_TIME as u32 - 1;
+        for (failing_times, only_upper) in [
+            (vec![high; 11], true),
+            (vec![low; 11], false),
+            ([vec![high; 10], vec![low]].concat(), false),
+        ] {
+            let bytes = list_with_times(&failing_times, 100);
+            match outcome(&bytes, 11, vec![]) {
+                Err(WindowFailure::Unreadable { only_upper_bound, .. }) => assert_eq!(only_upper_bound, only_upper),
+                other => panic!("unreadable expected, got {other:?}"),
+            }
+        }
     }
 
     // ---- range check (R37.5.10d, step 4) ----
@@ -10793,7 +11912,7 @@ mod header_time_only_tests {
     #[test]
     fn with_the_switch_off_a_riecoin_list_is_read_by_the_split_and_by_step_1_otherwise() {
         let ric = served(RIC_LIST);
-        let expected: Vec<u32> = chain::BlockHeader::list_from_served_bytes(&ric, 11, CoinVariant::Riecoin)
+        let expected: Vec<u32> = chain::read_header_list(header_layouts::RIECOIN, &ric, 11, 0)
             .unwrap()
             .into_iter()
             .map(|h| h.time)
@@ -10814,7 +11933,7 @@ mod header_time_only_tests {
     #[test]
     fn with_the_switch_off_an_interleaved_meowcoin_window_is_read_header_by_header() {
         let mixed = served(MEWC_MIXED);
-        let headers = chain::BlockHeader::list_from_served_bytes(&mixed, 11, CoinVariant::KawpowAuxpowMixed).unwrap();
+        let headers = chain::read_header_list(header_layouts::KAWPOW_AUXPOW_MIXED, &mixed, 11, 0).unwrap();
         let expected: Vec<u32> = headers.iter().map(|h| h.time).collect();
         let singles: Vec<Vec<u8>> = headers.iter().map(|h| h.raw().to_vec()).collect();
         assert_eq!(singles.concat(), mixed);
@@ -11231,7 +12350,7 @@ mod hd_coin_swap_key_tests {
         }
     }
 
-    fn at_address(address_id: u32) -> PathToAddress {
+    pub(super) fn at_address(address_id: u32) -> PathToAddress {
         PathToAddress {
             account_id: 0,
             chain: Bip44Chain::External,
@@ -11240,7 +12359,7 @@ mod hd_coin_swap_key_tests {
     }
 
     /// The key at `m/44'/141'/0'/0/<address_id>` of the test wallet, derived by path.
-    fn key_at(address_id: u32) -> KeyPair {
+    pub(super) fn key_at(address_id: u32) -> KeyPair {
         let path = DerivationPath::from_str(&format!("m/44'/141'/0'/0/{}", address_id)).unwrap();
         let secret = global_hd().derive_secp256k1_secret(&path).unwrap();
         key_pair_from_secret(secret.as_slice()).unwrap()
@@ -11258,7 +12377,7 @@ mod hd_coin_swap_key_tests {
 
     /// The fields of a coin activated through the HD route at `path_to_address`, built the way the builder
     /// builds them: the activated key is the key at the path, derived from the same wallet.
-    fn hd_fields_at(path_to_address: PathToAddress) -> UtxoCoinFields {
+    pub(super) fn hd_fields_at(path_to_address: PathToAddress) -> UtxoCoinFields {
         let client = native_client_for_test();
         let mut fields = utxo_coin_fields_for_test(UtxoRpcClientEnum::Native(client), None, false);
         let global_hd = global_hd();
@@ -11273,7 +12392,7 @@ mod hd_coin_swap_key_tests {
         fields
     }
 
-    fn address_of(fields: &UtxoCoinFields, key: &KeyPair) -> Address {
+    pub(super) fn address_of(fields: &UtxoCoinFields, key: &KeyPair) -> Address {
         address_from_pubkey(
             key.public(),
             fields.conf.pub_addr_prefix,
@@ -11339,6 +12458,7 @@ mod hd_coin_swap_key_tests {
             value: 100_000_000,
             outpoint: OutPoint::default(),
             height: Default::default(),
+            confirmation: UnspentConfirmation::NotKnown,
         }];
         let (unsigned, _) = block_on(
             UtxoTxBuilder::new(&coin)
@@ -11555,6 +12675,7 @@ mod hd_coin_swap_key_tests {
                 },
                 value: 1_000_000_000,
                 height: Default::default(),
+                confirmation: UnspentConfirmation::NotKnown,
             }]
         }
 
@@ -12200,7 +13321,7 @@ mod sighash_suffix_sites {
         let fields = fields_with_suffix(UtxoRpcClientEnum::Native(native_client_for_test()), BC2_SUFFIX);
         let taker = key_pair_from_seed("ch61 taker").unwrap();
         let maker = key_pair_from_seed("ch61 maker").unwrap();
-        let redeem = taker_payment_script(TIME_LOCK, &[0xbb; 32], taker.public(), maker.public());
+        let redeem = taker_payment_script(TIME_LOCK, &[0xbb; 32], taker.public(), maker.public()).unwrap();
 
         let mut taker_payment = UtxoTx::default();
         taker_payment.version = 2;
@@ -12745,7 +13866,8 @@ mod zec_v5_wiring {
             &[0xbb; 32],
             taker.public(),
             maker.public(),
-        );
+        )
+        .unwrap();
         let outputs = vec![TransactionOutput {
             value: 10_000,
             script_pubkey: Builder::build_p2pkh(&maker.public().address_hash().into()).to_bytes(),
@@ -12780,7 +13902,8 @@ mod zec_v5_wiring {
             &[0xbb; 32],
             taker.public(),
             maker.public(),
-        );
+        )
+        .unwrap();
         let mut spent_tx = UtxoTx::default();
         spent_tx.version = 5;
         spent_tx.overwintered = true;
@@ -12989,7 +14112,8 @@ mod received_preimage_spent_output {
         let author = coin_of(shape, "received preimage maker");
         let receiver = coin_of(shape, "received preimage taker");
         let (maker_pub, taker_pub) = (*key_pair_of(&author).public(), *key_pair_of(&receiver).public());
-        let funding_redeem = taker_funding_script(FUNDING_TIME_LOCK as u32, &TAKER_SECRET_HASH, &taker_pub, &maker_pub);
+        let funding_redeem =
+            taker_funding_script(FUNDING_TIME_LOCK as u32, &TAKER_SECRET_HASH, &taker_pub, &maker_pub).unwrap();
         let funding_tx = paying_tx(&receiver, &Builder::build_p2sh(&dhash160(&funding_redeem).into()));
         let args = GenTakerFundingSpendArgs {
             funding_tx: &funding_tx,
@@ -13053,7 +14177,8 @@ mod received_preimage_spent_output {
         let author = coin_of(shape, "received preimage taker");
         let receiver = coin_of(shape, "received preimage maker");
         let (taker_pub, maker_pub) = (*key_pair_of(&author).public(), *key_pair_of(&receiver).public());
-        let taker_redeem = taker_payment_script(PAYMENT_TIME_LOCK as u32, &MAKER_SECRET_HASH, &taker_pub, &maker_pub);
+        let taker_redeem =
+            taker_payment_script(PAYMENT_TIME_LOCK as u32, &MAKER_SECRET_HASH, &taker_pub, &maker_pub).unwrap();
         let taker_tx = paying_tx(&receiver, &Builder::build_p2sh(&dhash160(&taker_redeem).into()));
         let maker_address = my_address(&receiver);
         let dex_fee = DexFee::Standard(MmNumber::from((10_000u64, 100_000_000u64)));
@@ -15578,6 +16703,7 @@ mod zip317_fee_tests {
                     index: 0,
                 },
                 height: None,
+                confirmation: UnspentConfirmation::NotKnown,
             })
             .collect()
     }
@@ -16053,6 +17179,7 @@ mod swap_spend_by_consumed_input_tests {
         match found {
             FoundSwapTxSpend::Spent(_) => "spent",
             FoundSwapTxSpend::Refunded(_) => "refunded",
+            FoundSwapTxSpend::RefundedWithoutTx => "refunded without its transaction",
         }
     }
 
@@ -16147,6 +17274,7 @@ mod swap_spend_by_consumed_input_tests {
             },
             0,
             0,
+            false,
         ))
     }
 
@@ -16199,6 +17327,336 @@ mod swap_spend_by_consumed_input_tests {
     }
 }
 
+/// CRD ch.38 R38.6.1, status note of 2026-12-09: the PoSV layout of `isPoSV` coins.
+mod posv_build_tests {
+    use super::*;
+    use script::UnsignedTransactionInput;
+    use utxo_signer::with_key_pair::sign_tx;
+
+    const SEED: &str = "spice describe gravity federal blast come thank unfair canal monkey style afraid";
+
+    fn posv_fields(is_posv: bool, tx_version: i32) -> UtxoCoinFields {
+        let mut fields =
+            utxo_coin_fields_for_test(UtxoRpcClientEnum::Native(native_client_for_test()), Some(SEED), false);
+        fields.conf.ticker = "RDD".to_owned();
+        fields.conf.is_posv = is_posv;
+        fields.conf.tx_version = tx_version;
+        fields.conf.overwintered = false;
+        fields.conf.zcash = false;
+        fields.conf.version_group_id = 0;
+        fields.conf.consensus_branch_id = 0;
+        fields.conf.signature_version = SignatureVersion::Base;
+        fields.conf.fork_id = 0;
+        fields
+    }
+
+    /// A transaction built and signed for an `isPoSV` coin carries the current time after its lock time, reads
+    /// back with it, hashes over it, and its signature verifies against the preimage without it.
+    #[test]
+    fn a_posv_coin_builds_and_signs_with_the_time_after_the_lock_time() {
+        let fields = posv_fields(true, 2);
+        let key_pair = key_pair_from_seed(SEED).unwrap();
+        let my_script = Builder::build_p2pkh(&key_pair.public().address_hash().into());
+
+        let before = (now_ms() / 1000) as u32;
+        let mut unsigned = fields.transaction_preimage();
+        let after = (now_ms() / 1000) as u32;
+        let time = unsigned.posv_time.expect("a PoSV coin's preimage carries the time");
+        assert!(before <= time && time <= after, "{before} <= {time} <= {after}");
+        assert_eq!(unsigned.n_time, None);
+        unsigned.inputs.push(UnsignedTransactionInput {
+            previous_output: OutPoint {
+                hash: H256::from([0x44; 32]),
+                index: 1,
+            },
+            sequence: u32::MAX,
+            amount: 100_000,
+            witness: vec![],
+            script_pubkey: None,
+        });
+        unsigned.outputs.push(TransactionOutput {
+            value: 90_000,
+            script_pubkey: my_script.to_bytes(),
+        });
+
+        let signed = sign_tx(unsigned, &key_pair, my_script.clone(), SignatureVersion::Base, 0).unwrap();
+        assert_eq!(signed.posv_time, Some(time));
+        let bytes = serialize(&signed).to_vec();
+        let mut tail = signed.lock_time.to_le_bytes().to_vec();
+        tail.extend_from_slice(&time.to_le_bytes());
+        assert_eq!(&bytes[bytes.len() - 8..], tail.as_slice(), "lock time, then the time");
+        assert_eq!(signed.hash(), kdf_crypto::dhash256(&bytes));
+
+        let decoded: UtxoTx = deserialize(bytes.as_slice()).unwrap();
+        assert_eq!(decoded, signed);
+        assert_eq!(utxo_common::read_utxo_tx(&bytes).unwrap(), signed);
+
+        // The input-0 signature (P2PKH: signature push, then key push) verifies against the legacy digest.
+        let script_sig = Script::from(decoded.inputs[0].script_sig.to_vec());
+        let sig_with_type = script_sig.iter().next().unwrap().unwrap().data.unwrap().to_vec();
+        let der = &sig_with_type[..sig_with_type.len() - 1];
+        let digest = TransactionInputSigner::from_transaction(decoded, fields.conf.sighash_suffix)
+            .signature_hash(0, 100_000, &my_script, SignatureVersion::Base, 1)
+            .unwrap();
+        assert!(key_pair.public().verify(&digest, &der.to_vec().into()).unwrap());
+    }
+
+    /// Without `isPoSV`, or with a transaction version of 1, the built transaction has no PoSV time.
+    #[test]
+    fn no_posv_time_without_the_flag_or_for_version_one() {
+        assert_eq!(posv_fields(false, 2).transaction_preimage().posv_time, None);
+        assert_eq!(posv_fields(true, 1).transaction_preimage().posv_time, None);
+        assert_eq!(posv_fields(false, 2).conf.posv_time_now(), None);
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "min_fee_retry_tests.rs"]
 mod min_fee_retry_tests;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "saved_fee_tests.rs"]
+mod saved_fee_tests;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "claim_fee_raise_tests.rs"]
+mod claim_fee_raise_tests;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "claim_fee_limit_tests.rs"]
+mod claim_fee_limit_tests;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "saved_payment_tests.rs"]
+mod saved_payment_tests;
+
+// ------------------------------------------------------------------------------------------------------------
+// Confirmed outputs are spent first (CRD ch.38 R38.5B.4 step 3).
+// ------------------------------------------------------------------------------------------------------------
+
+/// The native daemon's answer for one output: `seed` names its transaction, `sat` is its value.
+#[cfg(not(target_arch = "wasm32"))]
+fn native_unspent(seed: u8, sat: u64, confirmations: u64) -> NativeUnspent {
+    NativeUnspent {
+        txid: H256Json::from([seed; 32]),
+        vout: 0,
+        amount: big_decimal_from_sat_unsigned(sat, TEST_COIN_DECIMALS).into(),
+        confirmations,
+        spendable: true,
+        ..Default::default()
+    }
+}
+
+/// The outpoint [`native_unspent`] lists for `seed`.
+#[cfg(not(target_arch = "wasm32"))]
+fn native_outpoint(seed: u8) -> OutPoint {
+    OutPoint {
+        hash: H256Json::from([seed; 32]).reversed().into(),
+        index: 0,
+    }
+}
+
+/// Mocks the native daemon's `listunspent`: every call answers what `answer` holds at that time.
+#[cfg(not(target_arch = "wasm32"))]
+fn mock_native_listunspent(answer: Arc<Mutex<Vec<NativeUnspent>>>) {
+    NativeClient::list_unspent_impl.mock_safe(move |_, _, _, _| {
+        let unspents = answer.lock().unwrap().clone();
+        MockResult::Return(Box::new(futures01::future::ok(unspents)))
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn confirmed_first_coin() -> UtxoStandardCoin {
+    utxo_coin_for_test(UtxoRpcClientEnum::Native(native_client_for_test()), None, false)
+}
+
+/// A withdraw of `amount` (or of everything, with `max`) built from the coin's normal listing.
+#[cfg(not(target_arch = "wasm32"))]
+fn confirmed_first_withdraw(coin: &UtxoStandardCoin, amount: &str, max: bool) -> UtxoTx {
+    let withdraw_req = WithdrawRequest {
+        memo: None,
+        expiration_seconds: None,
+        fee_method: None,
+        gasless: None,
+        amount: BigDecimal::from_str(amount).unwrap(),
+        from: None,
+        to: "RQq6fWoy8aGGMLjvRfMY5mBNVm2RQxJyLa".to_string(),
+        coin: TEST_COIN_NAME.into(),
+        max,
+        fee: None,
+    };
+    let tx_details = coin.withdraw(withdraw_req).wait().unwrap();
+    deserialize(tx_details.tx_hex.as_slice()).unwrap()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn spent_by(tx: &UtxoTx) -> Vec<OutPoint> { tx.inputs.iter().map(|input| input.previous_output).collect() }
+
+/// The native `confirmations` count gives the state: 0 is unconfirmed, more is confirmed.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn confirmed_first_native_confirmations_give_the_state() {
+    mock_native_listunspent(Arc::new(Mutex::new(vec![
+        native_unspent(1, 1_000, 0),
+        native_unspent(2, 2_000, 1),
+        native_unspent(3, 3_000, 250),
+    ])));
+    let coin = confirmed_first_coin();
+    let address = coin.as_ref().derivation_method.unwrap_iguana().clone();
+
+    let listed = block_on(
+        coin.as_ref()
+            .rpc_client
+            .list_unspent(&address, TEST_COIN_DECIMALS)
+            .compat(),
+    )
+    .unwrap();
+
+    let states: Vec<(u64, UnspentConfirmation)> = listed.iter().map(|u| (u.value, u.confirmation)).collect();
+    assert_eq!(states, vec![
+        (1_000, UnspentConfirmation::Unconfirmed),
+        (2_000, UnspentConfirmation::Confirmed),
+        (3_000, UnspentConfirmation::Confirmed),
+    ]);
+    // `height` stays as the native client always gave it.
+    assert!(listed.iter().all(|u| u.height.is_none()));
+}
+
+/// A large confirmed output and a small unconfirmed one: only the confirmed one is spent, though the unconfirmed one
+/// alone would cover the amount and the fee.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn confirmed_first_builder_spends_the_confirmed_output_only() {
+    mock_native_listunspent(Arc::new(Mutex::new(vec![
+        native_unspent(1, 100_000_000, 3),
+        native_unspent(2, 10_000_000, 0),
+    ])));
+    let coin = confirmed_first_coin();
+
+    let tx = confirmed_first_withdraw(&coin, "0.05", false);
+
+    assert_eq!(spent_by(&tx), vec![native_outpoint(1)]);
+}
+
+/// Confirmed outputs that do not cover the amount and the fee: they are all spent, and the smallest unconfirmed
+/// output that completes the sum is added after them.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn confirmed_first_builder_adds_an_unconfirmed_output_when_confirmed_ones_do_not_cover() {
+    mock_native_listunspent(Arc::new(Mutex::new(vec![
+        native_unspent(1, 50_000_000, 0),
+        native_unspent(2, 2_000_000, 6),
+        native_unspent(3, 30_000_000, 0),
+        native_unspent(4, 1_000_000, 1),
+    ])));
+    let coin = confirmed_first_coin();
+
+    let tx = confirmed_first_withdraw(&coin, "0.1", false);
+
+    assert_eq!(spent_by(&tx), vec![
+        native_outpoint(4),
+        native_outpoint(2),
+        native_outpoint(3)
+    ]);
+}
+
+/// Only unconfirmed outputs: the send works as before, smallest first.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn confirmed_first_builder_spends_unconfirmed_outputs_when_there_is_nothing_else() {
+    mock_native_listunspent(Arc::new(Mutex::new(vec![
+        native_unspent(1, 50_000_000, 0),
+        native_unspent(2, 20_000_000, 0),
+    ])));
+    let coin = confirmed_first_coin();
+
+    let tx = confirmed_first_withdraw(&coin, "0.3", false);
+
+    assert_eq!(spent_by(&tx), vec![native_outpoint(2), native_outpoint(1)]);
+}
+
+/// A withdraw with `max` still spends every listed output, confirmed or not.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn confirmed_first_withdraw_max_spends_everything() {
+    mock_native_listunspent(Arc::new(Mutex::new(vec![
+        native_unspent(1, 50_000_000, 0),
+        native_unspent(2, 2_000_000, 6),
+        native_unspent(3, 30_000_000, 0),
+        native_unspent(4, 1_000_000, 1),
+    ])));
+    let coin = confirmed_first_coin();
+
+    let tx = confirmed_first_withdraw(&coin, "0", true);
+
+    let spent: HashSet<OutPoint> = spent_by(&tx).into_iter().collect();
+    let expected: HashSet<OutPoint> = (1..=4).map(native_outpoint).collect();
+    assert_eq!(spent, expected);
+    assert_eq!(tx.outputs.len(), 1);
+}
+
+/// After a send, its change is offered as unconfirmed until the server lists it as confirmed.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn confirmed_first_own_change_is_unconfirmed_until_listed_as_confirmed() {
+    // A small confirmed output and a large one; the send below spends the small one only.
+    let answer = Arc::new(Mutex::new(vec![
+        native_unspent(1, 100_000_000, 10),
+        native_unspent(2, 900_000_000, 10),
+    ]));
+    mock_native_listunspent(answer.clone());
+    NativeClient::send_transaction.mock_safe(|_, tx| {
+        let hash: H256Json = tx.hash().reversed().into();
+        MockResult::Return(Box::new(futures01::future::ok(hash)))
+    });
+    let coin = confirmed_first_coin();
+    let my_address = coin.as_ref().derivation_method.unwrap_iguana().clone();
+    let other_script = Builder::build_p2pkh(&AddressHashEnum::default_address_hash()).to_bytes();
+    let output = TransactionOutput {
+        value: 30_000_000,
+        script_pubkey: other_script,
+    };
+
+    let sent = block_on(send_outputs_from_my_address_impl(coin.clone(), vec![output])).unwrap();
+    assert_eq!(spent_by(&sent), vec![native_outpoint(1)]);
+    let my_script = Builder::build_p2pkh(&my_address.hash).to_bytes();
+    let change_index = sent
+        .outputs
+        .iter()
+        .position(|output| output.script_pubkey == my_script)
+        .expect("the send has a change output") as u32;
+    let change = OutPoint {
+        hash: sent.hash(),
+        index: change_index,
+    };
+
+    let listing = |coin: &UtxoStandardCoin| -> Vec<(OutPoint, UnspentConfirmation)> {
+        let (unspents, _guard) = block_on(coin.get_unspent_ordered_list(&my_address)).unwrap();
+        unspents.into_iter().map(|u| (u.outpoint, u.confirmation)).collect()
+    };
+
+    // The server has not seen the send: it still lists the spent output. The record replaces it with the change,
+    // which comes after the confirmed output though its value is smaller.
+    assert_eq!(listing(&coin), vec![
+        (native_outpoint(2), UnspentConfirmation::Confirmed),
+        (change, UnspentConfirmation::Unconfirmed),
+    ]);
+
+    // A server that still lists the spent output but already lists the change as confirmed: the change is listed
+    // once, as confirmed.
+    let mut change_listed = native_unspent(0, sent.outputs[change_index as usize].value, 1);
+    change_listed.txid = sent.hash().reversed().into();
+    change_listed.vout = change_index;
+    answer.lock().unwrap().push(change_listed.clone());
+    assert_eq!(listing(&coin), vec![
+        (change, UnspentConfirmation::Confirmed),
+        (native_outpoint(2), UnspentConfirmation::Confirmed),
+    ]);
+
+    // The server has indexed the send: the spent output is gone and the change is listed as confirmed.
+    *answer.lock().unwrap() = vec![native_unspent(2, 900_000_000, 10), change_listed];
+    assert_eq!(listing(&coin), vec![
+        (change, UnspentConfirmation::Confirmed),
+        (native_outpoint(2), UnspentConfirmation::Confirmed),
+    ]);
+}

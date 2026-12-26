@@ -3,6 +3,7 @@ use crate::global_hd_ctx::{GlobalHDAccountArc, GlobalHDAccountCtx};
 use crate::hw_client::{HwClient, HwWalletType};
 use crate::hw_client::{HwError, HwProcessingError, TrezorConnectProcessor};
 use crate::hw_ctx::{HardwareWalletArc, HardwareWalletCtx};
+use crate::init_attempt::{InitAttempt, InitAttemptId, InitCell, InitializingAlready};
 #[cfg(target_arch = "wasm32")]
 use crate::metamask_ctx::{MetamaskArc, MetamaskCtx, MetamaskError};
 use crate::privkey::{key_pair_from_seed, shared_db_id_from_seed, PrivKeyError};
@@ -16,7 +17,6 @@ use hw_common::primitives::EcdsaCurve;
 use keys::{KeyPair, Public as PublicKey, Secret as Secp256k1Secret};
 use mm2_core::mm_ctx::MmArc;
 use mm2_err_handle::prelude::*;
-use parking_lot::RwLock;
 use primitives::hash::H160;
 #[cfg(feature = "test-helpers")] use primitives::hash::H264;
 use std::ops::Deref;
@@ -54,7 +54,6 @@ pub enum CryptoCtxError {
 
 #[derive(Debug)]
 pub enum HwCtxInitError<ProcessorError> {
-    InitializingAlready,
     HwError(HwError),
     ProcessorError(ProcessorError),
 }
@@ -71,7 +70,6 @@ impl<ProcessorError> From<HwProcessingError<ProcessorError>> for HwCtxInitError<
 #[cfg(target_arch = "wasm32")]
 #[derive(Debug)]
 pub enum MetamaskCtxInitError {
-    InitializingAlready,
     MetamaskError(MetamaskError),
 }
 
@@ -97,12 +95,20 @@ pub struct CryptoCtx {
     secp256k1_key_pair: KeyPair,
     /// Whether we're in legacy Iguana mode or HD wallet mode.
     key_pair_policy: KeyPairPolicy,
-    /// Can be initialized on [`CryptoCtx::init_hw_ctx_with_trezor`].
-    hw_ctx: RwLock<HardwareWalletCtxState>,
-    /// MetaMask browser-wallet context (WASM only).
+    /// Initialised by an attempt that [`CryptoCtx::begin_hw_ctx_init`] begins.
+    hw_ctx: InitCell<HardwareWalletArc>,
+    /// MetaMask browser-wallet context (WASM only), initialised by an attempt that
+    /// [`CryptoCtx::begin_metamask_ctx_init`] begins.
     #[cfg(target_arch = "wasm32")]
-    metamask_ctx: RwLock<MetamaskCtxState>,
+    metamask_ctx: InitCell<MetamaskArc>,
 }
+
+/// An initialisation attempt of the hardware-wallet context (CRD ch.55, status note of 2026-12-18 after R55.11.8).
+pub type HwCtxInitAttempt<'a> = InitAttempt<'a, HardwareWalletArc>;
+
+/// A connection attempt of the MetaMask session (CRD ch.47, status note of 2026-12-18 after R47.4.3).
+#[cfg(target_arch = "wasm32")]
+pub type MetamaskCtxInitAttempt<'a> = InitAttempt<'a, MetamaskArc>;
 
 impl CryptoCtx {
     pub fn from_ctx(ctx: &MmArc) -> MmResult<Arc<CryptoCtx>, CryptoCtxError> {
@@ -162,12 +168,12 @@ impl CryptoCtx {
     pub fn mm2_internal_privkey_slice(&self) -> &[u8] { self.secp256k1_key_pair.private().secret.as_slice() }
 
     #[inline]
-    pub fn hw_ctx(&self) -> Option<HardwareWalletArc> { self.hw_ctx.read().to_option().cloned() }
+    pub fn hw_ctx(&self) -> Option<HardwareWalletArc> { self.hw_ctx.ready() }
 
     /// Returns an `RIPEMD160(SHA256(x))` where x is secp256k1 pubkey that identifies
     /// a Hardware Wallet device or an HD master private key.
     #[inline]
-    pub fn hw_wallet_rmd160(&self) -> Option<H160> { self.hw_ctx.read().to_option().map(|hw_ctx| hw_ctx.rmd160()) }
+    pub fn hw_wallet_rmd160(&self) -> Option<H160> { self.hw_ctx.ready().map(|hw_ctx| hw_ctx.rmd160()) }
 
     /// Returns the software global-HD wallet-identity digest (`RIPEMD160(SHA256(pubkey))`)
     /// for the active key-pair policy, or `None` in Iguana mode.
@@ -193,39 +199,28 @@ impl CryptoCtx {
         Self::init_crypto_ctx_with_policy_builder(ctx, passphrase, KeyPairPolicyBuilder::GlobalHDAccount)
     }
 
-    pub async fn init_hw_ctx_with_trezor<Processor>(
-        &self,
-        processor: &Processor,
-    ) -> MmResult<HardwareWalletArc, HwCtxInitError<Processor::Error>>
-    where
-        Processor: TrezorConnectProcessor + Sync,
-    {
-        {
-            let mut state = self.hw_ctx.write();
-            match state.deref() {
-                HardwareWalletCtxState::NotInitialized => (),
-                HardwareWalletCtxState::Initializing => return MmError::err(HwCtxInitError::InitializingAlready),
-                HardwareWalletCtxState::Ready(_) => {
-                    // Intentional fall-through: re-initialization replaces the existing
-                    // hardware-wallet context (e.g. when the user reconnects a Trezor or
-                    // switches devices). The previous `Ready` value is dropped when
-                    // `*state` is overwritten below.
-                },
-            }
-            *state = HardwareWalletCtxState::Initializing;
-        }
-
-        let (res, new_state) = match HardwareWalletCtx::init_with_trezor(processor).await {
-            Ok(hw_ctx) => (Ok(hw_ctx.clone()), HardwareWalletCtxState::Ready(hw_ctx)),
-            Err(e) => (Err(e), HardwareWalletCtxState::NotInitialized),
-        };
-
-        *self.hw_ctx.write() = new_state;
-        res.mm_err(HwCtxInitError::from)
+    /// Begins the initialisation attempt `attempt` of the hardware-wallet context, named by the id of the RPC task
+    /// that runs it (CRD ch.55, status note of 2026-12-18 after R55.11.8, item 2). The context is marked as
+    /// initialising for the attempt; a ready context is replaced from then on (e.g. when the user reconnects a
+    /// Trezor or switches devices). The attempt makes the context ready with [`InitAttempt::complete`]; dropped
+    /// without it, it returns the context to not-initialised.
+    ///
+    /// # Errors
+    ///
+    /// [`InitializingAlready`] while another attempt is initialising the context.
+    pub fn begin_hw_ctx_init(&self, attempt: InitAttemptId) -> Result<HwCtxInitAttempt<'_>, InitializingAlready> {
+        self.hw_ctx.begin(attempt)
     }
 
-    /// Resets the hardware wallet context to uninitialized state.
-    pub fn reset_hw_ctx(&self) { *self.hw_ctx.write() = HardwareWalletCtxState::NotInitialized; }
+    /// Returns the hardware-wallet context to not-initialised if the attempt `attempt` is initialising it or made it
+    /// ready. A cancel handler calls it for the task it cancelled (item 5); a context of another attempt stays.
+    pub fn abandon_hw_ctx_init(&self, attempt: InitAttemptId) { self.hw_ctx.abandon(attempt) }
+
+    /// Test helper: returns the hardware-wallet context to not-initialised, whatever attempt holds it. Production
+    /// code resets only the context of its own attempt, through [`Self::abandon_hw_ctx_init`] or the end of the
+    /// attempt (CRD ch.55, status note of 2026-12-18 after R55.11.8, item 5).
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn reset_hw_ctx(&self) { self.hw_ctx.reset() }
 
     /// Test helper: installs a Trezor hardware-wallet context without probing a physical device.
     #[cfg(feature = "test-helpers")]
@@ -240,34 +235,34 @@ impl CryptoCtx {
             hw_wallet: AsyncMutex::new(hw_wallet),
             device_info: None,
         });
-        *self.hw_ctx.write() = HardwareWalletCtxState::Ready(hw_ctx.clone());
+        self.hw_ctx.install_ready(hw_ctx.clone());
         hw_ctx
     }
 
     /// Returns the MetaMask context if initialized (WASM only).
     #[cfg(target_arch = "wasm32")]
-    pub fn metamask_ctx(&self) -> Option<MetamaskArc> { self.metamask_ctx.read().to_option().cloned() }
+    pub fn metamask_ctx(&self) -> Option<MetamaskArc> { self.metamask_ctx.ready() }
 
-    /// Initializes MetaMask: detects provider, requests account, signs
-    /// login challenge and recovers the public key.
+    /// Begins the connection attempt `attempt` of the MetaMask session, named by the id of the RPC task that runs it
+    /// (CRD ch.47, status note of 2026-12-18 after R47.4.3, item 2). A ready session is replaced from then on. The
+    /// attempt makes the session ready with [`InitAttempt::complete`]; dropped without it, it returns the session to
+    /// not-initialised (WASM only).
+    ///
+    /// # Errors
+    ///
+    /// [`InitializingAlready`] while another attempt is connecting.
     #[cfg(target_arch = "wasm32")]
-    pub async fn init_metamask_ctx(&self, project_name: String) -> MmResult<MetamaskArc, MetamaskCtxInitError> {
-        {
-            let mut state = self.metamask_ctx.write();
-            if let MetamaskCtxState::Initializing = state.deref() {
-                return MmError::err(MetamaskCtxInitError::InitializingAlready);
-            }
-            *state = MetamaskCtxState::Initializing;
-        }
-        let ctx = MetamaskCtx::init(project_name).await.map_mm_err()?;
-        let arc = MetamaskArc::new(ctx);
-        *self.metamask_ctx.write() = MetamaskCtxState::Ready(arc.clone());
-        Ok(arc)
+    pub fn begin_metamask_ctx_init(
+        &self,
+        attempt: InitAttemptId,
+    ) -> Result<MetamaskCtxInitAttempt<'_>, InitializingAlready> {
+        self.metamask_ctx.begin(attempt)
     }
 
-    /// Resets the MetaMask context to uninitialized state (WASM only).
+    /// Returns the MetaMask session to not-initialised if the attempt `attempt` is connecting it or made it ready. A
+    /// cancel handler calls it for the task it cancelled (item 5); a session of another attempt stays (WASM only).
     #[cfg(target_arch = "wasm32")]
-    pub fn reset_metamask_ctx(&self) { *self.metamask_ctx.write() = MetamaskCtxState::NotInitialized; }
+    pub fn abandon_metamask_ctx_init(&self, attempt: InitAttemptId) { self.metamask_ctx.abandon(attempt) }
 
     /// Internal: builds the CryptoCtx using the chosen key pair policy.
     fn init_crypto_ctx_with_policy_builder(
@@ -300,9 +295,9 @@ impl CryptoCtx {
         let crypto_ctx = CryptoCtx {
             secp256k1_key_pair,
             key_pair_policy,
-            hw_ctx: RwLock::new(HardwareWalletCtxState::NotInitialized),
+            hw_ctx: InitCell::new(),
             #[cfg(target_arch = "wasm32")]
-            metamask_ctx: RwLock::new(MetamaskCtxState::NotInitialized),
+            metamask_ctx: InitCell::new(),
         };
         let result = Arc::new(crypto_ctx);
         *ctx_field = Some(result.clone());
@@ -355,34 +350,29 @@ impl KeyPairPolicyBuilder {
     }
 }
 
-enum HardwareWalletCtxState {
-    NotInitialized,
-    Initializing,
-    Ready(HardwareWalletArc),
-}
-
-impl HardwareWalletCtxState {
-    fn to_option(&self) -> Option<&HardwareWalletArc> {
-        match self {
-            HardwareWalletCtxState::Ready(hw_ctx) => Some(hw_ctx),
-            _ => None,
-        }
+impl HwCtxInitAttempt<'_> {
+    /// Connects to a Trezor device and reads the key that identifies it, for this attempt. Nothing is published: the
+    /// caller checks the device and then makes it the ready context with [`InitAttempt::complete`].
+    pub async fn init_with_trezor<Processor>(
+        &self,
+        processor: &Processor,
+    ) -> MmResult<HardwareWalletArc, HwCtxInitError<Processor::Error>>
+    where
+        Processor: TrezorConnectProcessor + Sync,
+    {
+        HardwareWalletCtx::init_with_trezor(processor)
+            .await
+            .mm_err(HwCtxInitError::from)
     }
 }
 
 #[cfg(target_arch = "wasm32")]
-enum MetamaskCtxState {
-    NotInitialized,
-    Initializing,
-    Ready(MetamaskArc),
-}
-
-#[cfg(target_arch = "wasm32")]
-impl MetamaskCtxState {
-    fn to_option(&self) -> Option<&MetamaskArc> {
-        match self {
-            MetamaskCtxState::Ready(ctx) => Some(ctx),
-            _ => None,
-        }
+impl MetamaskCtxInitAttempt<'_> {
+    /// Runs the MetaMask handshake for this attempt: detects the provider, requests the account, signs the login
+    /// challenge and recovers the public key. Nothing is published: the caller makes the session ready with
+    /// [`InitAttempt::complete`].
+    pub async fn init_metamask(&self, project_name: String) -> MmResult<MetamaskArc, MetamaskCtxInitError> {
+        let ctx = MetamaskCtx::init(project_name).await.map_mm_err()?;
+        Ok(MetamaskArc::new(ctx))
     }
 }

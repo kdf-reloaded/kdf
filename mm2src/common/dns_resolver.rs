@@ -12,25 +12,29 @@
 //! a TCP retry on truncation. The messages are built and read with the types of `hickory-proto` and sent over tokio
 //! sockets; the cache, the hosts file, the `localhost` rule and the last known answers are the node's own (R45.6B.3 to
 //! R45.6B.5, R45.6B.11, D45.8). There is no fallback to any other server or to the system resolver. In the system mode
-//! every name goes to the operating system's own lookup, with nothing of the node's own around it.
+//! every name goes to the operating system's own lookup, with no cache of the node's own; the calls are bounded, shared
+//! per name and retried once after a temporary failure (the status note of 2026-12-14 to R45.6B.2).
 
 use self::hosts::Hosts;
 use self::wire::{absolute_name, Interpreted, Question};
 use crate::wio::CORE;
+use futures::future::{FutureExt, Shared, WeakShared};
 use hickory_proto::rr::RecordType;
 use hyper_util::client::legacy::connect::dns::Name;
 use parking_lot::{Mutex, RwLock};
 use serde_json::Value as Json;
 use std::collections::{BTreeMap, HashMap};
+#[cfg(unix)] use std::ffi::CStr;
 use std::fmt;
 use std::future::Future;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 mod hosts;
 mod wire;
@@ -62,9 +66,9 @@ pub fn google_servers() -> Vec<SocketAddr> {
 /// The mode of the resolver (R45.6B.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DnsMode {
-    /// Google Public DNS, the default.
+    /// Google Public DNS.
     Google,
-    /// The operating system's own lookup.
+    /// The operating system's own lookup, the default.
     System,
     /// Only the listed servers, preferred in the order given.
     Fixed(Vec<SocketAddr>),
@@ -95,8 +99,8 @@ impl fmt::Display for DnsResolverConfError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "invalid value {} for the configuration key \"{}\": {}. Accepted forms: \"google\" (the default, also an \
-             absent key or null), \"system\", or a non-empty array of at most {} DNS servers, each \"<IPv4>\", \
+            "invalid value {} for the configuration key \"{}\": {}. Accepted forms: \"system\" (the default, also an \
+             absent key or null), \"google\", or a non-empty array of at most {} DNS servers, each \"<IPv4>\", \
              \"<IPv4>:<port>\", \"<IPv6>\", \"[<IPv6>]\" or \"[<IPv6>]:<port>\" with the port 1 to 65535 (default {})",
             self.value, DNS_RESOLVER_KEY, self.reason, MAX_FIXED_SERVERS, DEFAULT_DNS_PORT
         )
@@ -105,12 +109,12 @@ impl fmt::Display for DnsResolverConfError {
 
 impl std::error::Error for DnsResolverConfError {}
 
-/// Reads the `dns_resolver` key (R45.6B.2). `None` and `null` select the Google mode. Anything else that is not one of
-/// the accepted forms is an error, never replaced by the default: a resolver the operator did not choose would send
-/// the names to servers the operator meant to avoid.
+/// Reads the `dns_resolver` key (R45.6B.2 with the status note of 2026-12-13). `None` and `null` select the system
+/// resolver. Anything else that is not one of the accepted forms is an error, never replaced by the default: a resolver
+/// the operator did not choose would send the names to servers the operator meant to avoid.
 pub fn parse_dns_resolver(value: Option<&Json>) -> Result<DnsMode, DnsResolverConfError> {
     let value = match value {
-        None | Some(Json::Null) => return Ok(DnsMode::Google),
+        None | Some(Json::Null) => return Ok(DnsMode::System),
         Some(value) => value,
     };
     let error = |reason: &str| DnsResolverConfError {
@@ -656,30 +660,259 @@ where
         .map_err(|e| io::Error::other(format!("the lookup task failed: {}", e)))
 }
 
-/// The system mode: the operating system's own lookup, as an application asks it (R45.6B.2).
+/// The most calls of the operating system's lookup in progress in the process at one time (the status note of 2026-12-14
+/// to R45.6B.2, item (b)).
+const SYSTEM_LOOKUP_LIMIT: usize = 32;
+
+/// The wait before the one retry of a lookup that the operating system reported as a temporary failure (the status note
+/// of 2026-12-14, item (e)).
+const SYSTEM_RETRY_WAIT: Duration = Duration::from_secs(1);
+
+/// The operating system's lookup of one name: its addresses, with the port 0.
+type SystemCall = Arc<dyn Fn(&str) -> io::Result<Vec<SocketAddr>> + Send + Sync>;
+
+/// The operating system's own lookup, as an application asks it. It blocks until the operating system returns.
+fn operating_system_lookup(name: &str) -> io::Result<Vec<SocketAddr>> {
+    (name, 0).to_socket_addrs().map(Iterator::collect)
+}
+
+/// The lookups through the operating system of the whole process: every lookup of the system mode, and the lookups before
+/// the installation (R45.6B.8 item 3).
+static SYSTEM_LOOKUPS: LazyLock<Arc<SystemLookups>> = LazyLock::new(|| {
+    Arc::new(SystemLookups::new(
+        SYSTEM_LOOKUP_LIMIT,
+        SYSTEM_RETRY_WAIT,
+        Arc::new(operating_system_lookup),
+    ))
+});
+
+/// The system mode: the operating system's own lookup (R45.6B.2), bounded, shared and retried once (the status note of
+/// 2026-12-14).
 async fn system_lookup(name: &str, port: u16, family: DnsFamily) -> io::Result<Vec<SocketAddr>> {
-    let name = name.to_owned();
-    let found = on_core(async move {
-        tokio::net::lookup_host((name.as_str(), port))
-            .await
-            .map(|addresses| addresses.collect::<Vec<_>>())
-    })
-    .await??;
-    let found: Vec<SocketAddr> = found
-        .into_iter()
-        .filter(|address| family.admits(&address.ip()))
-        .collect();
-    if found.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "the system resolver returned no address of the family asked for",
-        ));
+    SYSTEM_LOOKUPS.lookup(name, port, family).await
+}
+
+/// The outcome of one lookup through the operating system, received by every lookup that joined it.
+type SharedOutcome = Result<Arc<Vec<SocketAddr>>, Arc<io::Error>>;
+
+type FlightFuture = Pin<Box<dyn Future<Output = SharedOutcome> + Send>>;
+
+/// One lookup of a name through the operating system, shared by the callers that joined it (item (c)).
+type Flight = Shared<FlightFuture>;
+
+/// The calls of the operating system's lookup, bounded (item (b)), one lookup per name (items (c) and (d)) and one retry
+/// after a temporary failure (items (e) and (f)). The process has one ([`SYSTEM_LOOKUPS`]); the unit tests make their own
+/// with a stand-in for the operating system's call.
+struct SystemLookups {
+    /// The places: tokio's semaphore gives its permits out in the order they were asked for.
+    places: Arc<Semaphore>,
+    /// The number of places (read by the unit tests).
+    #[cfg(test)]
+    limit: usize,
+    /// The lookups that wait for a place.
+    waiting: AtomicUsize,
+    /// The lookups in their wait before the retry.
+    in_wait: AtomicUsize,
+    retry_wait: Duration,
+    call: SystemCall,
+    next_flight: AtomicU64,
+    /// The lookups that wait for their turn or are in progress, by the normalized name. An entry is removed when its
+    /// lookup ends or no caller waits for it any longer.
+    flights: Mutex<HashMap<String, (u64, WeakShared<FlightFuture>)>>,
+}
+
+impl SystemLookups {
+    fn new(limit: usize, retry_wait: Duration, call: SystemCall) -> Self {
+        SystemLookups {
+            places: Arc::new(Semaphore::new(limit)),
+            #[cfg(test)]
+            limit,
+            waiting: AtomicUsize::new(0),
+            in_wait: AtomicUsize::new(0),
+            retry_wait,
+            call,
+            next_flight: AtomicU64::new(0),
+            flights: Mutex::new(HashMap::new()),
+        }
     }
-    Ok(found)
+
+    /// Looks `name` up and returns its addresses of `family` with `port`.
+    async fn lookup(self: &Arc<Self>, name: &str, port: u16, family: DnsFamily) -> io::Result<Vec<SocketAddr>> {
+        let addresses = match self.join(name).await {
+            Ok(addresses) => addresses,
+            // The last receiver takes the error itself; the others get one with the same kind and text.
+            Err(error) => {
+                return Err(
+                    Arc::try_unwrap(error).unwrap_or_else(|error| io::Error::new(error.kind(), error.to_string()))
+                )
+            },
+        };
+        let found: Vec<SocketAddr> = addresses
+            .iter()
+            .filter(|address| family.admits(&address.ip()))
+            .map(|address| {
+                let mut address = *address;
+                address.set_port(port);
+                address
+            })
+            .collect();
+        if found.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "the system resolver returned no address of the family asked for",
+            ));
+        }
+        Ok(found)
+    }
+
+    /// The lookup of `name` that waits for its turn or is in progress, or a new one (item (c)).
+    fn join(self: &Arc<Self>, name: &str) -> Flight {
+        let key = normalize(name);
+        let mut flights = self.flights.lock();
+        if let Some(flight) = flights.get(&key).and_then(|(_, flight)| flight.upgrade()) {
+            return flight;
+        }
+        let id = self.next_flight.fetch_add(1, Ordering::Relaxed);
+        let entry = FlightEntry {
+            lookups: self.clone(),
+            key: key.clone(),
+            id,
+        };
+        let this = self.clone();
+        let name = name.to_owned();
+        let future: FlightFuture = Box::pin(async move {
+            // Dropped when the lookup ends, and also when no caller waits for it any longer and the future is dropped.
+            let _entry = entry;
+            this.call_with_retry(&name).await.map(Arc::new).map_err(Arc::new)
+        });
+        let flight = future.shared();
+        if let Some(weak) = flight.downgrade() {
+            flights.insert(key, (id, weak));
+        }
+        flight
+    }
+
+    /// Waits for a place among the [`SystemLookups::limit`], in the order of arrival (item (b)). Dropped before its turn
+    /// came, the lookup leaves the queue.
+    async fn wait_turn(&self) -> io::Result<OwnedSemaphorePermit> {
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        let _waiting = DecrementOnDrop(&self.waiting);
+        self.places
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| io::Error::other("the bound of the system lookups is closed"))
+    }
+
+    /// The call, and after a temporary failure one more call after the wait, in the same place: the place is kept
+    /// during the wait (item (e)). A lookup that no caller waits for any longer is dropped, and its place with it.
+    async fn call_with_retry(&self, name: &str) -> io::Result<Vec<SocketAddr>> {
+        let place = self.wait_turn().await?;
+        let (place, outcome) = self.call_in_place(place, name).await?;
+        match outcome {
+            Err(error) if is_temporary_failure(&error) => {
+                let wait = self.retry_wait;
+                let waited = {
+                    self.in_wait.fetch_add(1, Ordering::SeqCst);
+                    let _in_wait = DecrementOnDrop(&self.in_wait);
+                    on_core(tokio::time::sleep(wait)).await
+                };
+                if waited.is_err() {
+                    return Err(error);
+                }
+                self.call_in_place(place, name).await?.1
+            },
+            outcome => outcome,
+        }
+    }
+
+    /// One call of the operating system's lookup in `place` (item (b)). The place moves into the blocking thread of the
+    /// call and comes back with its result: when the lookup was dropped meanwhile, the place is freed only when the call
+    /// has returned, since the call cannot be stopped.
+    async fn call_in_place(
+        &self,
+        place: OwnedSemaphorePermit,
+        name: &str,
+    ) -> io::Result<(OwnedSemaphorePermit, io::Result<Vec<SocketAddr>>)> {
+        let call = self.call.clone();
+        let name = name.to_owned();
+        CORE.0
+            .spawn_blocking(move || {
+                let outcome = call(&name);
+                (place, outcome)
+            })
+            .await
+            .map_err(|e| io::Error::other(format!("the lookup task failed: {}", e)))
+    }
+}
+
+/// Counts a lookup that waits (for its place, or before the retry) until the wait ends or the lookup is dropped.
+struct DecrementOnDrop<'a>(&'a AtomicUsize);
+
+impl Drop for DecrementOnDrop<'_> {
+    fn drop(&mut self) { self.0.fetch_sub(1, Ordering::SeqCst); }
+}
+
+/// Removes the entry of a lookup from [`SystemLookups::flights`] when the lookup ends or is dropped (items (c), (d)).
+struct FlightEntry {
+    lookups: Arc<SystemLookups>,
+    key: String,
+    id: u64,
+}
+
+impl Drop for FlightEntry {
+    fn drop(&mut self) {
+        let mut flights = self.lookups.flights.lock();
+        // A later lookup of the name may have replaced the entry already.
+        if flights.get(&self.key).is_some_and(|(id, _)| *id == self.id) {
+            flights.remove(&self.key);
+        }
+    }
+}
+
+/// Whether the operating system reported a temporary failure of the lookup: the name could not be resolved now and may
+/// be resolved later (item (f)). The standard library builds the error of a failed lookup from the `WSAGetLastError`
+/// code on Windows (a raw OS error), and elsewhere from the text of `gai_strerror`, after its own prefix, except for
+/// `EAI_SYSTEM`, which is the raw OS error of `errno`.
+#[cfg(windows)]
+fn is_temporary_failure(error: &io::Error) -> bool {
+    /// `WSATRY_AGAIN` of Windows Sockets.
+    const WSATRY_AGAIN: i32 = 11002;
+    error.raw_os_error() == Some(WSATRY_AGAIN)
+}
+
+#[cfg(unix)]
+fn is_temporary_failure(error: &io::Error) -> bool {
+    if error.raw_os_error().is_some() {
+        return false;
+    }
+    let temporary = gai_error_text(libc::EAI_AGAIN);
+    let text = error.to_string();
+    !temporary.is_empty() && (text == temporary || text.ends_with(&format!(": {}", temporary)))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn is_temporary_failure(_error: &io::Error) -> bool { false }
+
+/// The text the system's own C library gives for the `getaddrinfo` error `code`.
+#[cfg(unix)]
+fn gai_error_text(code: libc::c_int) -> String {
+    // SAFETY: `gai_strerror` accepts any value and returns either null or a pointer to a NUL-terminated string that the C
+    // library owns and never asks the caller to free (a constant, or a message of the locale's catalog); it is
+    // thread-safe in the C libraries the node runs on, and the standard library calls it the same way. The pointer is
+    // checked for null and the text copied at once.
+    unsafe {
+        let text = libc::gai_strerror(code);
+        if text.is_null() {
+            String::new()
+        } else {
+            CStr::from_ptr(text).to_string_lossy().into_owned()
+        }
+    }
 }
 
 enum Backend {
-    System,
+    System(Arc<SystemLookups>),
     Servers(Arc<ServerBackend>),
     /// A fixed table, for tests ([`install_test_map`]). A name it does not list goes to the system lookup. The second
     /// field counts the lookups and the failures per name, so that a test asserts on its own names only.
@@ -722,7 +955,7 @@ impl Installed {
         }
         self.lookups.fetch_add(1, Ordering::Relaxed);
         let result = match &self.backend {
-            Backend::System => system_lookup(name, port, family).await,
+            Backend::System(lookups) => lookups.lookup(name, port, family).await,
             Backend::Map(table, counts) => {
                 counts.lock().entry(normalize(name)).or_default().0 += 1;
                 match table.get(&normalize(name)) {
@@ -831,7 +1064,7 @@ pub fn mark_node_started() { NODE_STARTED.store(true, Ordering::SeqCst); }
 pub fn install(mode: &DnsMode) -> Result<(), String> {
     let options = Options::default();
     let backend = match mode {
-        DnsMode::System => Backend::System,
+        DnsMode::System => Backend::System(SYSTEM_LOOKUPS.clone()),
         DnsMode::Google => Backend::Servers(Arc::new(ServerBackend::new(
             &google_servers(),
             options.clone(),

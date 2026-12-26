@@ -71,6 +71,39 @@ impl ListTransactionsItem {
     pub fn is_conflicting(&self) -> bool { self.confirmations < 0 || !self.walletconflicts.is_empty() }
 }
 
+/// The part of the `getmempoolentry` answer the room check of the wallet's chain of unconfirmed transactions reads
+/// (`crate::utxo::chain_room`).
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct NativeMempoolEntry {
+    /// The number of the transaction's unconfirmed ancestors in the node's mempool, the transaction itself included.
+    /// `None` for a daemon that does not report it.
+    #[serde(default)]
+    pub ancestorcount: Option<u64>,
+}
+
+/// Whether `error`, the error of a `getmempoolentry` request, is the daemon's answer that the transaction is not in
+/// its mempool (JSON-RPC error code -5): a transaction this node sent that the daemon no longer holds was mined.
+pub(crate) fn is_not_in_mempool_error(error: &JsonRpcError) -> bool { is_daemon_error_code(error, -5) }
+
+/// Whether `error` is the daemon's JSON-RPC error answer with the error code `code`.
+pub(crate) fn is_daemon_error_code(error: &JsonRpcError, code: i64) -> bool {
+    match &error.error {
+        JsonRpcErrorType::Response(_, answer) => answer["code"].as_i64() == Some(code),
+        // A daemon that answers the error with an HTTP error status reaches the client as the text of
+        // `failed_answer_text`, which names the daemon's error code.
+        JsonRpcErrorType::Transport(text) => {
+            let marker = format!("daemon error code {code}");
+            text.match_indices(&marker).any(|(at, _)| {
+                !text[at + marker.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|next| next.is_ascii_digit())
+            })
+        },
+        _ => false,
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct ReceivedByAddressItem {
     #[serde(default)]
@@ -186,8 +219,8 @@ pub struct VerboseBlock {
     pub time: u32,
     /// Median block time in seconds since epoch (Jan 1 1970 GMT)
     pub mediantime: Option<u32>,
-    /// Block nonce
-    pub nonce: BlockNonce,
+    /// Block nonce. FLUX daemons leave it out for a proof-of-node block (version 100).
+    pub nonce: Option<BlockNonce>,
     /// Block nbits
     pub bits: String,
     /// Block difficulty
@@ -226,6 +259,9 @@ pub struct NativeClientImpl {
     pub event_handlers: Vec<RpcTransportEventHandlerShared>,
     pub request_id: AtomicU64,
     pub list_unspent_concurrent_map: ConcurrentRequestMap<ListUnspentArgs, Vec<NativeUnspent>>,
+    /// The last answer of the watcher's transaction-index detection, when it was taken and how long it is kept
+    /// (both in seconds) (CRD ch.09 §9.10B, status note of 2026-12-22).
+    pub(crate) watcher_tx_index: std::sync::Mutex<Option<(crate::WatcherTxIndex, u64, u64)>>,
 }
 
 /// The debug form shows the daemon in its host-only form and the credentials as set, never their value (CRD ch.38
@@ -262,6 +298,7 @@ impl Default for NativeClientImpl {
             event_handlers: vec![],
             request_id: Default::default(),
             list_unspent_concurrent_map: ConcurrentRequestMap::new(),
+            watcher_tx_index: Default::default(),
         }
     }
 }
@@ -428,6 +465,7 @@ impl UtxoRpcClientOps for NativeClient {
                             },
                             value: sat_from_big_decimal(&unspent.amount.to_decimal(), decimals).mm_err(Into::into)?,
                             height: None,
+                            confirmation: UnspentConfirmation::from_confirmations(unspent.confirmations),
                         })
                     })
                     .collect();
@@ -466,6 +504,7 @@ impl UtxoRpcClientOps for NativeClient {
                             },
                             value: sat_from_big_decimal(&unspent.amount.to_decimal(), decimals).mm_err(Into::into)?,
                             height: None,
+                            confirmation: UnspentConfirmation::from_confirmations(unspent.confirmations),
                         };
                         Ok((orig_address, unspent_info))
                     })
@@ -485,8 +524,14 @@ impl UtxoRpcClientOps for NativeClient {
     }
 
     /// https://developer.bitcoin.org/reference/rpc/sendrawtransaction
+    /// The error does not hold the hex of `tx`.
     fn send_raw_transaction(&self, tx: BytesJson) -> UtxoRpcFut<H256Json> {
-        Box::new(rpc_func!(self, "sendrawtransaction", tx).map_to_mm_fut(UtxoRpcError::from))
+        let tx_bytes = tx.0.clone();
+        Box::new(
+            rpc_func!(self, "sendrawtransaction", tx)
+                .map_err(move |e| broadcast_error_without_tx(e, &tx_bytes))
+                .map_to_mm_fut(UtxoRpcError::from),
+        )
     }
 
     fn get_transaction_bytes(&self, txid: &H256Json) -> UtxoRpcFut<BytesJson> {
@@ -605,7 +650,7 @@ impl UtxoRpcClientOps for NativeClient {
         &self,
         starting_block: u64,
         count: NonZeroU64,
-        _coin_variant: CoinVariant,
+        _layout: &'static dyn HeaderLayout,
     ) -> UtxoRpcFut<u32> {
         let selfi = self.clone();
         let fut = async move {
@@ -621,11 +666,7 @@ impl UtxoRpcClientOps for NativeClient {
             } else {
                 starting_block - count.get() + 1
             };
-            for block_n in from..starting_block {
-                let block_hash = selfi.get_block_hash(block_n).compat().await?;
-                let block_data = selfi.get_block(block_hash).compat().await?;
-                block_timestamps.push(block_data.time);
-            }
+            block_timestamps.extend(selfi.block_times(from..starting_block).await?);
             // can unwrap because count is non zero
             Ok(median(block_timestamps.as_mut_slice()).unwrap())
         };
@@ -683,6 +724,30 @@ impl NativeClient {
         let block_hash = self.get_block_hash(height).compat().await?;
         self.get_block(block_hash).compat().await
     }
+
+    /// The block time of each height of `heights`, in that order.
+    async fn block_times(&self, heights: std::ops::Range<u64>) -> UtxoRpcResult<Vec<u32>> {
+        let mut times = Vec::new();
+        for height in heights {
+            let block_hash = self.get_block_hash(height).compat().await?;
+            times.push(self.get_block(block_hash).compat().await?.time);
+        }
+        Ok(times)
+    }
+
+    /// The block times of the window of `count` blocks that ends at `starting_block`, read block by block. The
+    /// median time past reads the same heights when the node gives no `mediantime`; the expiry of a withdraw entry
+    /// always reads them, because it needs the times and not their median (CRD ch.38 R38.5B.10 item 5).
+    pub(crate) fn window_block_times(&self, starting_block: u64, count: NonZeroU64) -> UtxoRpcFut<Vec<u32>> {
+        let from = if starting_block <= count.get() {
+            0
+        } else {
+            starting_block - count.get() + 1
+        };
+        let selfi = self.clone();
+        let fut = async move { selfi.block_times(from..starting_block.saturating_add(1)).await };
+        Box::new(fut.boxed().compat())
+    }
 }
 
 #[cfg_attr(test, mockable)]
@@ -730,6 +795,11 @@ impl NativeClientImpl {
     /// https://developer.bitcoin.org/reference/rpc/getblockcount.html
     pub fn get_block_count(&self) -> RpcRes<u64> { rpc_func!(self, "getblockcount") }
 
+    /// https://developer.bitcoin.org/reference/rpc/getmempoolentry.html
+    pub fn get_mempool_entry(&self, txid: &H256Json) -> RpcRes<NativeMempoolEntry> {
+        rpc_func!(self, "getmempoolentry", txid)
+    }
+
     /// https://developer.bitcoin.org/reference/rpc/getrawtransaction.html
     /// Always returns verbose transaction
     fn get_raw_transaction_verbose(&self, txid: &H256Json) -> RpcRes<RpcTransaction> {
@@ -752,6 +822,52 @@ impl NativeClientImpl {
     pub fn get_raw_transaction_bytes(&self, txid: &H256Json) -> RpcRes<BytesJson> {
         let verbose = 0;
         rpc_func!(self, "getrawtransaction", txid, verbose)
+    }
+
+    /// https://developer.bitcoin.org/reference/rpc/getrawtransaction.html
+    /// Returns the bytes of a transaction that the daemon is told sits in `block_hash`, so that a
+    /// daemon without a transaction index can still serve it.
+    pub fn get_raw_transaction_bytes_in_block(&self, txid: &H256Json, block_hash: &H256Json) -> RpcRes<BytesJson> {
+        let verbose = 0;
+        rpc_func!(self, "getrawtransaction", txid, verbose, block_hash)
+    }
+
+    /// https://developer.bitcoin.org/reference/rpc/gettxout.html
+    /// The mempool is included: an output spent by a mempool transaction is reported as spent.
+    /// `None` means that the output is spent or does not exist.
+    pub fn get_tx_out(&self, txid: &H256Json, vout: u32) -> RpcRes<Option<Json>> {
+        let include_mempool = true;
+        rpc_func!(self, "gettxout", txid, vout, include_mempool)
+    }
+
+    /// https://developer.bitcoin.org/reference/rpc/gettxout.html
+    /// The chain state alone (the mempool is not included): an output spent only by a mempool transaction is
+    /// reported as unspent. `None` means that the output is spent in a block or does not exist.
+    pub fn get_tx_out_in_chain(&self, txid: &H256Json, vout: u32) -> RpcRes<Option<Json>> {
+        let include_mempool = false;
+        rpc_func!(self, "gettxout", txid, vout, include_mempool)
+    }
+
+    /// https://developer.bitcoin.org/reference/rpc/getblock.html
+    /// Asks for the block with decoded transactions (verbosity 2). A daemon that does not know
+    /// verbosity 2 may answer with an error or with transaction ids only; the caller handles both.
+    pub fn get_block_decoded(&self, hash: &H256Json) -> RpcRes<Json> {
+        let verbosity = 2;
+        rpc_func!(self, "getblock", hash, verbosity)
+    }
+
+    /// `getindexinfo`: the indexes the daemon keeps and whether each is synced. Older daemons do not know this method
+    /// and answer with an error.
+    pub fn get_index_info(&self) -> RpcRes<Json> { rpc_func!(self, "getindexinfo") }
+
+    /// https://developer.bitcoin.org/reference/rpc/getrawmempool.html
+    pub fn get_raw_mempool(&self) -> RpcRes<Vec<H256Json>> { rpc_func!(self, "getrawmempool") }
+
+    /// `gettxspendingprevout`: the mempool transaction that spends the given output, if any.
+    /// Older daemons do not know this method and answer with an error.
+    pub fn get_tx_spending_prevout(&self, txid: &H256Json, vout: u32) -> RpcRes<Vec<Json>> {
+        let outputs = json!([{ "txid": txid, "vout": vout }]);
+        rpc_func!(self, "gettxspendingprevout", outputs)
     }
 
     /// https://developer.bitcoin.org/reference/rpc/estimatefee.html
@@ -834,6 +950,21 @@ impl NativeClientImpl {
             target_confirmations,
             include_watch_only
         )
+    }
+
+    /// The ids of the wallet's transactions in a block of the active chain, from the block at height `from_block` on.
+    pub(crate) async fn wallet_transactions_mined_since(&self, from_block: u64) -> Result<Vec<H256Json>, String> {
+        // `listsinceblock` lists what came after the block it is given.
+        let before = try_s!(self.get_block_hash(from_block.saturating_sub(1)).compat().await);
+        let listed = try_s!(self.list_since_block(before).compat().await);
+        // A transaction with several outputs of the wallet is listed once for each.
+        let mined: std::collections::HashSet<H256Json> = listed
+            .transactions
+            .into_iter()
+            .filter(|tx| tx.confirmations >= 1)
+            .map(|tx| tx.txid)
+            .collect();
+        Ok(mined.into_iter().collect())
     }
 
     /// https://developer.bitcoin.org/reference/rpc/sendtoaddress.html

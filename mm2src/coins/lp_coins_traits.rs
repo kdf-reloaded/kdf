@@ -1,4 +1,5 @@
 use super::*;
+use crate::claim_fee_limit::ClaimFeeLimit;
 use keys::Public;
 
 /// The answer of [`SwapOps::check_payment_pays_htlc`].
@@ -55,10 +56,127 @@ pub enum LegacyClaimant {
     Taker,
 }
 
+/// A legacy claim whose fee [`SwapOps::replace_pending_legacy_claim`] raises (plan
+/// `legacy-claim-finality-and-fee-raise`, part 3): the inputs of the claim as
+/// [`SwapOps::send_maker_spends_taker_payment`] and [`SwapOps::send_taker_spends_maker_payment`] take them, the
+/// variants of the claim the swap's run holds, and what the cap of the fee is computed from.
+pub struct PendingClaimReplacement<'a> {
+    pub claimant: LegacyClaimant,
+    pub payment_tx: &'a [u8],
+    pub time_lock: u32,
+    pub other_pub: &'a [u8],
+    pub secret: &'a [u8],
+    pub htlc_privkey: &'a [u8],
+    pub swap_contract_address: &'a Option<BytesJson>,
+    /// The bytes of every variant of the claim the run holds, oldest first; the last one is the newest.
+    pub variants: &'a [Vec<u8>],
+    /// The bytes of the first variant of the claim: the claim the swap's events record, also after a restart, or in
+    /// a run the claim sent again after a claim that was mined and failed. Its worst-case fee sets the default cap of a
+    /// token's replacement.
+    pub first_variant: &'a [u8],
+    /// The bytes of the last replacement the nodes refused for its fee, when the last attempt ended so: the next
+    /// replacement is raised from its fee instead of the fee of the pending variant.
+    pub fee_floor: Option<&'a [u8]>,
+    /// The minimum the nodes named when they last refused a variant of the claim for its fee, as a rate in base units
+    /// per kilobyte: the next replacement pays at least that rate. Only a UTXO coin reads it (plan part 4).
+    pub named_min_rate: Option<u64>,
+    /// The amount the claim takes, in units of the claimed coin.
+    pub claimed_amount: &'a BigDecimal,
+}
+
+/// What [`SwapOps::replace_pending_legacy_claim`] did.
+#[derive(Debug)]
+pub enum ClaimReplacement {
+    /// A replacement with a higher fee was sent, or a node answered that it holds its bytes already.
+    Sent {
+        tx: TransactionEnum,
+        /// The nonce of the replacement, which is the one of the claim it replaces; `None` for a coin whose
+        /// transactions carry no nonce (a UTXO coin, whose replacement spends the same payment output instead).
+        nonce: Option<u64>,
+        /// The fee of the replacement, in words.
+        fee: String,
+    },
+    /// A variant of the claim is mined, successful or failed: nothing was sent. The swap reads that variant from now
+    /// on.
+    Mined(TransactionEnum),
+    /// No node knows a variant of the claim, and the address's pending nonce count is past the claim's nonce, so
+    /// another transaction may hold it: nothing was sent, and the swap sends a new claim through its ordinary send.
+    NonceTaken,
+    /// The replacement would cost more than the cap allows, and a replacement at the cap would not be enough for the
+    /// nodes: it was not sent. The next raise on the schedule computes everything again, on every coin.
+    AtCap {
+        /// Whether a node answered a broadcast of this attempt before: it refused a cheaper replacement for its fee.
+        node_answered: bool,
+    },
+    /// Every node refused the replacement for its fee: nothing was sent. The refused transaction `tx` is the fee floor
+    /// of the next attempt; `named_min_rate` is the minimum the refusal named
+    /// ([`PendingClaimReplacement::named_min_rate`]), `None` when it named none and on a coin that does not read it.
+    RefusedForFee {
+        tx: TransactionEnum,
+        named_min_rate: Option<u64>,
+    },
+    /// The wallet's own record shows the output of a variant of the claim spent by another transaction of the node
+    /// (plan `legacy-claim-finality-and-fee-raise`, part 4): nothing was sent, as a replacement would be refused or
+    /// would make that transaction unconfirmable, and the scheduled raises of this run end. The spending transaction
+    /// carries the claim.
+    OutputSpent,
+    /// The pending claim cannot be replaced: it does not signal that it can be, a node answered so, or it is a claim
+    /// of another shape than the one this node builds (part 4). Nothing was sent, and the scheduled raises of this run
+    /// end.
+    NotReplaceable {
+        /// Whether a node answered so to a broadcast of a replacement.
+        node_answered: bool,
+    },
+    /// The nodes answered the broadcast of a replacement and did not take it, for another reason than its fee; the
+    /// next attempt comes at its time. The text names no node. Only a UTXO coin answers so (part 4).
+    NotTaken(String),
+    /// Nothing was sent for another reason, such as a variant whose state could not be read or a node answer that
+    /// the nonce is too low; the next attempt comes at its time. The text names no node.
+    NotSent(String),
+}
+
 /// Swap operations (mostly based on the Hash/Time locked transactions implemented by coin wallets).
 #[async_trait]
 pub trait SwapOps {
     fn send_taker_fee(&self, dex_fee: &DexFee, fee_addr: &[u8], uuid: &[u8]) -> TransactionFut;
+
+    /// The taker fee of [`SwapOps::send_taker_fee`], with its bytes saved before they are broadcast (CRD ch.51 R27).
+    /// The coin builds and signs the fee as `send_taker_fee` does, calls `save` with the signed bytes, and broadcasts
+    /// only once `save` has answered `Ok`; when it answers an error, nothing is broadcast and the send ends with an
+    /// error. A coin that signs again within the same send (the UTXO retry at a raised fee rate) calls `save` again
+    /// before that broadcast. After the broadcast the coin does whatever `send_taker_fee` does after it, and the
+    /// answer is the fee transaction as `send_taker_fee` answers it.
+    ///
+    /// The coin keeps the inputs of the fee away from its other sends from their selection until the broadcast has
+    /// been answered, as `send_taker_fee` does, and a refused broadcast frees them as it does there.
+    ///
+    /// `None` says that the coin does not support it, which is the default: the swap then sends its fee through
+    /// `send_taker_fee`, as before.
+    async fn send_taker_fee_saved_first(
+        &self,
+        _dex_fee: &DexFee,
+        _fee_addr: &[u8],
+        _uuid: &[u8],
+        _save: crate::saved_fee::SaveSignedFee,
+    ) -> Option<Result<TransactionEnum, TransactionErr>> {
+        None
+    }
+
+    /// Broadcasts again the taker fee whose bytes `tx_bytes` a fee step saved through
+    /// [`SwapOps::send_taker_fee_saved_first`] (CRD ch.51 R27). Nothing is signed. The coin first asks the chain for
+    /// the transaction by its id; a transaction the chain shows, mined or waiting, counts as sent and is not
+    /// broadcast. Otherwise it broadcasts the bytes; an answer that means "already known" or "already in a block"
+    /// counts as sent, and after any other error the chain is asked once more. Then the coin does what it does after
+    /// the broadcast of a new fee, and answers the fee transaction. An error says that the transaction was not
+    /// sent and can be sent no more in this swap. An EVM coin also answers an error that keeps the transaction, when
+    /// it can still be mined and no node was seen to hold it; the fee step follows that transaction as the one of a
+    /// new fee (CRD ch.51 §51.6M R140).
+    ///
+    /// `None` says that the coin cannot broadcast a saved fee, which is the default. The swap then ends its fee step
+    /// with a failure: it never signs a second fee.
+    async fn broadcast_saved_taker_fee(&self, _tx_bytes: &[u8]) -> Option<Result<TransactionEnum, TransactionErr>> {
+        None
+    }
 
     fn send_maker_payment(
         &self,
@@ -149,6 +267,33 @@ pub trait SwapOps {
     /// through [`MarketCoinOps::send_raw_tx_bytes`]. The default is `false`.
     fn claim_is_utxo_transaction(&self) -> bool { false }
 
+    /// Whether a legacy claim of this coin that waits to be mined gets a replacement with a higher fee
+    /// ([`SwapOps::replace_pending_legacy_claim`]; plan `legacy-claim-finality-and-fee-raise`): an EVM claim signed
+    /// with the same nonce (part 3), a UTXO claim that spends the same payment output (part 4). The default is
+    /// `false`: the claim stages then behave as they did without it.
+    fn raises_pending_claim_fee(&self) -> bool { false }
+
+    /// Replaces the pending legacy claim `claim` with the same claim at a higher fee: on an EVM coin under the nonce
+    /// lock of the coin's address (plan `legacy-claim-finality-and-fee-raise`, part 3), on a UTXO coin as a BIP 125
+    /// replacement of the same payment output (part 4). Only a coin whose
+    /// [`SwapOps::raises_pending_claim_fee`] answers `true` is asked; the default sends nothing.
+    async fn replace_pending_legacy_claim(&self, _claim: PendingClaimReplacement<'_>) -> ClaimReplacement {
+        ClaimReplacement::NotSent("the coin does not replace a pending claim".to_owned())
+    }
+
+    /// For a coin whose claim expires and which has no read of a kept transaction ([`SwapOps::read_kept_transaction`]),
+    /// a TRON coin: the seconds after which a claim sent is no longer waited for: its expiry, the grace for node lag
+    /// and the lag of the solidified state that a look reads. The taker's confirm stage signs a new claim only after
+    /// a look that agrees the payment is unspent, and at least this long after it signed the last claim. `None`, the default, for every other coin.
+    fn claim_expiry_bound_secs(&self) -> Option<u64> { None }
+
+    /// For a coin whose transactions expire, a TRON coin: until when, in unix milliseconds, the recorded refund
+    /// `tx_hex` still blocks a new refund at the local time `now_ms`, or `None` when it does not (the bytes are not a
+    /// transaction of this coin, the refund can no longer be mined, or the time left is longer than a refund can
+    /// wait for). A repeated recovery signs no new refund before that time (CRD ch.51, status note of 2026-12-22
+    /// after R117). `None`, the default, for every other coin.
+    fn recorded_refund_blocks_until_ms(&self, _tx_hex: &[u8], _now_ms: u64) -> Option<u64> { None }
+
     fn send_taker_refunds_payment(
         &self,
         taker_payment_tx: &[u8],
@@ -236,6 +381,56 @@ pub trait SwapOps {
         None
     }
 
+    /// Whether the coin saves a swap payment before it broadcasts it: it then has
+    /// [`SwapOps::send_payment_saved_first`], [`SwapOps::broadcast_saved_payment`] and
+    /// [`SwapOps::is_saved_payment_dead`]. The default says that this coin has none of them; the payment is then sent
+    /// through [`SwapOps::send_maker_payment`] or [`SwapOps::send_taker_payment`], as before.
+    fn saves_payment_before_broadcast(&self) -> bool { false }
+
+    /// The maker or the taker payment of a legacy swap (`payment` names this wallet's key and the other side's, so one
+    /// op serves both), with its bytes saved before they are broadcast. The coin builds and signs the payment as
+    /// `send_maker_payment` and `send_taker_payment` do, calls `save` with the signed bytes, and broadcasts only once
+    /// `save` has answered `Ok`; when it answers an error, nothing is broadcast and the send ends with a plain error.
+    /// A coin that signs again within the same send (the UTXO retry at a raised fee rate) calls `save` again before
+    /// that broadcast. Every transaction signed in one send spends the first input of the earlier ones.
+    ///
+    /// An error of the broadcast keeps the signed transaction ([`TransactionErr::get_tx`]).
+    ///
+    /// `None` says that the coin has no such send, which is the default.
+    async fn send_payment_saved_first(
+        &self,
+        _payment: &crate::saved_payment::SwapPaymentArgs,
+        _save: crate::saved_fee::SaveSignedFee,
+    ) -> Option<Result<TransactionEnum, TransactionErr>> {
+        None
+    }
+
+    /// Broadcasts again the payment whose bytes `tx_bytes` a payment step saved through
+    /// [`SwapOps::send_payment_saved_first`]. Nothing is signed. It works as [`SwapOps::broadcast_saved_taker_fee`]: a
+    /// transaction the chain shows counts as sent and is not broadcast, an answer that means "already known" counts as
+    /// sent, and after any other error the chain is asked once more. An error does not say that the payment can be
+    /// sent no more.
+    ///
+    /// `None` says that the coin cannot do it, which is the default.
+    async fn broadcast_saved_payment(&self, _tx_bytes: &[u8]) -> Option<Result<TransactionEnum, TransactionErr>> {
+        None
+    }
+
+    /// Whether the saved payment `tx_bytes`, and with it every version of it that was signed in the same send, can no
+    /// longer be mined. `Ok(true)` only when the first input of `tx_bytes` is spent by another transaction that is in a
+    /// block and is no version of this swap's payment; a new payment may be signed then, and only then. Everything else
+    /// is `Ok(false)` or an error: the input unspent, its spender waiting in a memory pool, a spender that pays this
+    /// swap, nodes that do not agree, and an answer that cannot be read.
+    ///
+    /// The default is `Ok(false)`.
+    async fn is_saved_payment_dead(
+        &self,
+        _tx_bytes: &[u8],
+        _payment: &crate::saved_payment::SwapPaymentArgs,
+    ) -> Result<bool, String> {
+        Ok(false)
+    }
+
     /// Broadcasts once more the signed payment transaction `kept_tx` whose send ended with an error
     /// ([`TransactionErr::get_tx`]): the same bytes, to every node of the coin. Nothing is signed. The swap machine
     /// calls it while it waits after such a send and the read of
@@ -250,6 +445,46 @@ pub trait SwapOps {
         _time_lock: u32,
         _secret_hash: &[u8],
         _swap_contract_address: &Option<BytesJson>,
+    ) -> Option<PaymentRebroadcast> {
+        None
+    }
+
+    /// What became of the signed transaction `kept_tx` of a fee, claim or refund send that ended with an error
+    /// ([`TransactionErr::get_tx`]): a broadcast no node confirmed, which a node may still have taken (CRD ch.51
+    /// §51.6M R141; CRD ch.35, status note of 2026-12-13 after R35.1.12, item 1). The read answers for the
+    /// transaction only; it asks no swap contract for a state.
+    ///
+    /// `None` says that this coin has no such read for `kept_tx`, which is the default: the step then ends as it
+    /// did without the read. A coin that has the read returns it, and the read answers:
+    ///
+    /// - `Ok(state)`: see [`KeptTransactionState`];
+    /// - `Err`: the read cannot decide. The text carries the marker of [`crate::swap_evidence::undetermined`]. The
+    ///   answer that no node returns the transaction and its nonce is unused is the error that
+    ///   [`crate::swap_evidence::is_failed_send_nonce_unused`] recognizes.
+    fn read_kept_transaction(
+        &self,
+        _kept_tx: &TransactionEnum,
+    ) -> Option<Box<dyn Future<Item = KeptTransactionState, Error = String> + Send>> {
+        None
+    }
+
+    /// Broadcasts once more the signed transaction `kept_tx` of a send that ended with an error
+    /// ([`TransactionErr::get_tx`]): the same bytes, to every node of the coin. Nothing is signed (CRD ch.51 §51.6M
+    /// R142 item 3; CRD ch.35, status note of 2026-12-13 after R35.1.12, item 2). The swap machine calls it while
+    /// the read of [`SwapOps::read_kept_transaction`] answers that no node returns the transaction and its nonce is
+    /// unused.
+    ///
+    /// `None` says that this coin has no such op for `kept_tx`, which is the default. A coin has it only for a
+    /// transaction for which it has the read of [`SwapOps::read_kept_transaction`].
+    ///
+    /// `kind` says what the transaction is to the swap. An EVM coin looks at the nonce of the transaction before it
+    /// broadcasts and decides by the kind what it does when its nodes do not agree; it then answers
+    /// [`PaymentRebroadcast::NonceTaken`] or [`PaymentRebroadcast::NotMade`] when it broadcast nothing. Every other
+    /// coin ignores it.
+    async fn rebroadcast_kept_transaction(
+        &self,
+        _kept_tx: &TransactionEnum,
+        _kind: KeptTransactionKind,
     ) -> Option<PaymentRebroadcast> {
         None
     }
@@ -328,6 +563,23 @@ pub trait SwapOps {
         None
     }
 
+    /// What the coin's search for the spend of the payment with these parameters has done so far, for the error of
+    /// the recovery bound when its stage is the search for a spend (CRD ch.39 R39.5.5, status note of 2026-12-13).
+    /// The parameters are those of the search call: `first_pub` is the refund key, `second_pub` the spend key.
+    /// The text names a node by host and port only and holds no text of a node.
+    ///
+    /// The default is `None`: only a coin whose spend search keeps its progress between two calls has anything to
+    /// report.
+    fn spend_search_progress(
+        &self,
+        _time_lock: u32,
+        _first_pub: &[u8],
+        _second_pub: &[u8],
+        _secret_hash: &[u8],
+    ) -> Option<String> {
+        None
+    }
+
     /// Whether this coin's HTLC script is unique to one swap by construction: the key it pays to is
     /// unique per swap (random, or derived from the swap's unique input, see
     /// [`SwapOps::derives_swap_htlc_key`]) and the secret hash is fresh, so no payment to
@@ -338,14 +590,44 @@ pub trait SwapOps {
     /// rules) can reproduce, and keeps asking.
     fn htlc_key_is_random_per_swap(&self) -> bool { false }
 
+    /// Whether the id under which this coin's swap contract keeps a payment is new for each swap by construction: it
+    /// is made of values that are new for each swap (for a TRON coin, SHA-256 of the lock time and the secret hash),
+    /// so no payment under it can exist unless the swap sent it. The swap layer uses this as it uses
+    /// [`SwapOps::htlc_key_is_random_per_swap`]: to skip the already-sent question in a swap this process started a
+    /// moment ago (CRD ch.39 R39.11.27, ch.51 R100, ch.21 §21.11D). For the taker the secret hash is the maker's, so
+    /// "new for each swap" rests on the maker; an id reused with an equal lock time can only meet a payment that is
+    /// not this swap's, and the send's dry run refuses that before signing.
+    ///
+    /// The default is `false`: such a coin keeps asking.
+    fn payment_id_is_new_per_swap(&self) -> bool { false }
+
     /// Whether this coin's legacy claim and refund are sent by a send path that hands each built transaction and the
-    /// outcome of its broadcast to a recovery attempt ([`crate::broadcast_watch`], CRD ch.51 R114). The default is
-    /// `false`; the common UTXO path and the shielded coin's HTLC spend answer `true`.
+    /// outcome of its broadcast to a recovery attempt ([`crate::broadcast_watch`], CRD ch.51 R114), and their recorded
+    /// bytes can be broadcast again ([`SwapOps::rebroadcast_recorded_spend`]). The default is
+    /// `false`; the common UTXO path and the shielded coin's HTLC spend answer `true`, and so do an EVM coin and an
+    /// ERC20 token, whose send of a signed transaction is the third covered path (CRD ch.51 §51.6J, status note of
+    /// 2026-12-14, items 1 and 3). A coin of the TRON family answers `false` (item 5 of that note): only its refund
+    /// hands its transaction over, and its recorded bytes are not broadcast again.
     fn legacy_htlc_spend_is_covered(&self) -> bool { false }
+
+    /// Whether the maker's refund step of a legacy swap reads its own payment with
+    /// [`SwapOps::search_for_swap_tx_spend_my`] once before it sends the refund, and once more after a send that was
+    /// refused because the payment is no longer in the sent state ([`crate::swap_evidence::is_not_in_sent_state`]).
+    /// A read that finds the payment refunded ends the step with the refund event and nothing is sent (CRD ch.51,
+    /// status note of 2026-12-19 after R118, item 4). The default is `false`; an EVM coin and an ERC20 token answer
+    /// `true`, a coin of the TRON family `false`.
+    fn reads_own_refund_before_refund_send(&self) -> bool { false }
 
     /// Broadcasts the recorded bytes `tx_hex` of a legacy claim or refund again, builds nothing, and tells the outcome
     /// (CRD ch.51 R117 item 4). Asked of a covered coin only ([`SwapOps::legacy_htlc_spend_is_covered`]); the default
     /// sends nothing and answers that the outcome is not known.
+    ///
+    /// An EVM coin and an ERC20 token send the bytes to every node of the coin and sign nothing (CRD ch.51 §51.6J,
+    /// status note of 2026-12-14, item 4). When every node refuses the bytes, such a coin reads the state of the
+    /// transaction, and `known_to_server` of its refusal tells whether the coin's nodes hold the transaction: a
+    /// node returns it, or it is mined and succeeded. A coin whose look at the nonce did not allow the broadcast sends
+    /// nothing; it answers [`crate::broadcast_watch::RecordedRebroadcast::NotMade`] when the outcome of the
+    /// transaction is not known either.
     async fn rebroadcast_recorded_spend(&self, _tx_hex: &[u8]) -> crate::broadcast_watch::RecordedRebroadcast {
         crate::broadcast_watch::RecordedRebroadcast::Unknown(
             "this coin does not broadcast a recorded transaction".into(),
@@ -403,6 +685,25 @@ pub trait SwapOps {
         &self,
         other_side_address: Option<&[u8]>,
     ) -> Result<Option<BytesJson>, MmError<NegotiateSwapContractAddrErr>>;
+
+    /// The swap contract the legacy taker selects for this coin when the maker declared `other_side_address`
+    /// (CRD ch.51 R99, R98). The maker judges the taker's reply with [`SwapOps::negotiate_swap_contract_addr`]
+    /// and never substitutes an address.
+    ///
+    /// A coin with a fallback contract answers a maker address it does not accept with its own fallback
+    /// instead of an error, and the taker sends that address in its reply. The default answers what
+    /// [`SwapOps::negotiate_swap_contract_addr`] answers, which is right for every coin without a fallback.
+    ///
+    /// # Errors
+    ///
+    /// The error of [`SwapOps::negotiate_swap_contract_addr`], when the coin has no address to select: the
+    /// taker then ends the swap without a reply.
+    fn negotiate_swap_contract_addr_as_taker(
+        &self,
+        other_side_address: Option<&[u8]>,
+    ) -> Result<Option<BytesJson>, MmError<NegotiateSwapContractAddrErr>> {
+        self.negotiate_swap_contract_addr(other_side_address)
+    }
 
     /// Whether `volume` can be a swap volume of this coin: a coin whose payment address derives from the amount in
     /// its smallest units refuses a volume that is not a whole number of them (CRD ch.40 R40.6D.6). The default
@@ -503,33 +804,46 @@ pub trait WatcherOps {
     /// Whether this coin supports being monitored by watcher nodes.
     fn is_supported_by_watchers(&self) -> bool { false }
 
-    /// Watcher-specific taker fee validation (retrieves tx from chain by hash).
+    /// The watcher's check of the taker fee (CRD ch.09 R10b, §9.10B B3): one fetch of the fee transaction by its
+    /// identifier, then the checks of R10b. No amount is checked.
+    ///
+    /// # Errors
+    ///
+    /// Fails only when the coin cannot run the check; every answer of the chain is a [`WatcherAnswer`].
     fn watcher_validate_taker_fee(
         &self,
         _input: WatcherValidateTakerFeeInput,
-    ) -> Box<dyn Future<Item = (), Error = String> + Send> {
+    ) -> Box<dyn Future<Item = WatcherAnswer<()>, Error = String> + Send> {
         Box::new(futures01::future::err(
             "watcher_validate_taker_fee not supported".into(),
         ))
     }
 
-    /// Watcher-specific taker payment validation (checks script, amounts, confirmations).
+    /// The watcher's check of the taker payment (CRD ch.09 §9.10A item 1, §9.10B B3): one fetch of the payment by its
+    /// identifier. On a pass it returns the fetched payment, which the spend search takes. No amount is checked.
+    ///
+    /// # Errors
+    ///
+    /// Fails only when the coin cannot run the check; every answer of the chain is a [`WatcherAnswer`].
     fn watcher_validate_taker_payment(
         &self,
         _input: WatcherValidatePaymentInput,
-    ) -> Box<dyn Future<Item = (), Error = String> + Send> {
+    ) -> Box<dyn Future<Item = WatcherAnswer<TransactionEnum>, Error = String> + Send> {
         Box::new(futures01::future::err(
             "watcher_validate_taker_payment not supported".into(),
         ))
     }
 
-    /// Create a preimage transaction that spends the maker payment (watcher executes on success).
+    /// Builds and signs the claim template of the maker payment (CRD ch.09 §9.10A item 3): `maker_pub` is the
+    /// maker's key, the refunding side of the maker payment's HTLC, and `htlc_privkey` the private key of the swap's
+    /// HTLC key pair on this coin, the claiming side. The template is never broadcast.
     fn create_maker_payment_spend_preimage(
         &self,
         _maker_payment_tx: &[u8],
         _time_lock: u32,
         _maker_pub: &[u8],
         _secret_hash: &[u8],
+        _htlc_privkey: &[u8],
         _swap_unique_data: &[u8],
     ) -> TransactionFut {
         Box::new(futures01::future::err(TransactionErr::Plain(
@@ -537,13 +851,16 @@ pub trait WatcherOps {
         )))
     }
 
-    /// Create a preimage transaction that refunds the taker payment (watcher executes on timeout).
+    /// Builds and signs the refund template of the taker payment (CRD ch.09 §9.10A item 3): `maker_pub` is the
+    /// maker's key, the claiming side of the taker payment's HTLC, and `htlc_privkey` the private key of the swap's
+    /// HTLC key pair on this coin, the refunding side. The template is never broadcast.
     fn create_taker_payment_refund_preimage(
         &self,
         _taker_payment_tx: &[u8],
         _time_lock: u32,
         _maker_pub: &[u8],
         _secret_hash: &[u8],
+        _htlc_privkey: &[u8],
         _swap_unique_data: &[u8],
     ) -> TransactionFut {
         Box::new(futures01::future::err(TransactionErr::Plain(
@@ -551,17 +868,59 @@ pub trait WatcherOps {
         )))
     }
 
-    /// Watcher search for how a swap tx was spent (by secret reveal or by refund).
+    /// Puts `secret` into the claim template (CRD ch.09 §9.10A item 4) and returns the transaction to broadcast.
+    ///
+    /// # Errors
+    ///
+    /// Fails for a coin without claim templates and for a template the coin cannot use; the text carries neither the
+    /// secret nor the template's signature.
+    fn watcher_insert_secret_into_claim(&self, _claim_template: &[u8], _secret: &[u8; 32]) -> Result<Vec<u8>, String> {
+        Err("watcher_insert_secret_into_claim not supported".into())
+    }
+
+    /// The watcher's search for a spend of the taker payment (CRD ch.09 §9.10A item 2.2, §9.10B B3): one attempt.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the coin cannot search, for a spend that selects neither branch, and for a lookup that failed and
+    /// is not an undetermined read; a failure is never "not spent".
     async fn watcher_search_for_swap_tx_spend(
         &self,
-        _time_lock: u32,
-        _other_pub: &[u8],
-        _secret_hash: &[u8],
-        _tx: &[u8],
-        _search_from_block: u64,
-    ) -> Result<Option<FoundSwapTxSpend>, String> {
+        _input: WatcherSearchForSwapTxSpendInput<'_>,
+    ) -> Result<WatcherSpendSearch, String> {
         Err("watcher_search_for_swap_tx_spend not supported".into())
     }
+
+    /// The watcher's fetch of the maker payment by its identifier (CRD ch.09 §9.10A items 2.4 and 9, §9.10B B8): one
+    /// attempt, found, not yet or undetermined.
+    ///
+    /// # Errors
+    ///
+    /// Fails only when the coin cannot run the fetch.
+    async fn watcher_fetch_maker_payment(
+        &self,
+        _maker_payment_hash: [u8; 32],
+    ) -> Result<WatcherAnswer<TransactionEnum>, String> {
+        Err("watcher_fetch_maker_payment not supported".into())
+    }
+
+    /// The watcher's search for any spend of the maker payment (CRD ch.09 §9.10A item 2.4, §9.10B B8): one attempt,
+    /// with the answers of [`WatcherOps::watcher_search_for_swap_tx_spend`].
+    ///
+    /// # Errors
+    ///
+    /// As [`WatcherOps::watcher_search_for_swap_tx_spend`].
+    async fn watcher_search_for_maker_payment_spend(
+        &self,
+        _input: WatcherSearchMakerPaymentSpendInput<'_>,
+    ) -> Result<WatcherSpendSearch, String> {
+        Err("watcher_search_for_maker_payment_spend not supported".into())
+    }
+
+    /// Whether the coin can serve the watcher's lookups of a transaction by its identifier (CRD ch.09 §9.10B, status
+    /// note of 2026-12-22); the watcher's admission asks it for both coins of a payload. A coin without the
+    /// detection answers that it cannot, so it never passes the admission by default.
+    async fn watcher_tx_index(&self) -> WatcherTxIndex { WatcherTxIndex::NotKept(WatcherTxIndexGap::NoDetection) }
 }
 /// Operations that coins have independently from the MarketMaker.
 /// That is, things implemented by the coin wallets or public coin services.
@@ -891,6 +1250,42 @@ pub trait MmCoin: SwapOps + WatcherOps + MarketCoinOps + fmt::Debug + Send + Syn
     /// check, for a family without such retries.
     async fn swap_evidence_ready_for_pause(&self) -> Result<(), String> { self.swap_evidence_ready().await }
 
+    /// Whether the wallet's chain of unconfirmed transactions on this coin has room for a swap (maintainer decisions
+    /// of 2026-12-14 and 2026-12-15, see [`crate::utxo::chain_room`]); when it has and `request.reserve_for` names the
+    /// swap, its places are reserved in the same step. A swap that holds places already passes without a check. The
+    /// default, for a coin whose node keeps no such limit, is room.
+    ///
+    /// # Errors
+    ///
+    /// The refusal that names the coin, `A + U + N` and `L - M`.
+    async fn unconfirmed_chain_room(&self, _request: ChainRoomRequest) -> Result<(), ChainRoomRefusal> { Ok(()) }
+
+    /// [`MmCoin::unconfirmed_chain_room`] for each of `asks` at once, without a reservation: the outputs are listed and
+    /// measured once for all of them. `locked` is what the running swaps still have to pay from this coin. The default,
+    /// for a coin whose node keeps no such limit, is room for all.
+    async fn unconfirmed_chain_rooms(
+        &self,
+        asks: Vec<crate::ChainRoomAsk>,
+        _locked: BigDecimal,
+    ) -> crate::ChainRoomJudgement {
+        crate::ChainRoomJudgement::room_for_all(asks.len())
+    }
+
+    /// Whether a judgement of [`MmCoin::unconfirmed_chain_rooms`] made in the state `last` has to be made again: there
+    /// is a new block, an own send, or a change of the coin's reserved places since. It sends a request only where the
+    /// backend does not report new blocks by itself and a new block could change the judgement.
+    async fn unconfirmed_chain_changed(&self, _last: crate::ChainRoomState) -> bool { false }
+
+    /// Reserves `places` in this coin's chain for the swap `uuid` without a check: a swap taking its places back after
+    /// a restart, or a version-two swap at its start. The default keeps no ledger.
+    fn reserve_chain_places(&self, _uuid: crate::SwapKey, _places: u32) {}
+
+    /// Releases one place of the swap `uuid` in this coin's chain: its send was accepted by the server.
+    fn release_chain_place(&self, _uuid: &crate::SwapKey) {}
+
+    /// Releases every place of the swap `uuid` in this coin's chain: the swap ended, or its match was dropped.
+    fn release_chain_places(&self, _uuid: &crate::SwapKey) {}
+
     fn get_raw_transaction(&self, req: RawTransactionRequest) -> RawTransactionFut;
 
     /// Maximum number of digits after decimal point used to denominate integer coin units (satoshis, wei, etc.)
@@ -932,6 +1327,21 @@ pub trait MmCoin: SwapOps + WatcherOps + MarketCoinOps + fmt::Debug + Send + Syn
     /// for a coin whose HTLC spend fee is paid out of the HTLC value. `Ok(None)` means the coin is not covered
     /// by the pre-trade spend-safety check, which is the default.
     async fn spend_safe_amount(&self) -> MmResult<Option<MmNumber>, SpendSafeAmountError> { Ok(None) }
+
+    /// Whether [`MmCoin::claim_fee_limit`] gives this coin a limit under the node's multiple `node_multiple`. It
+    /// sends no request. The default is `false`: the coin has none.
+    fn claim_fee_limit_applies(&self, _node_multiple: u64) -> bool { false }
+
+    /// Plan `swap-minimum-for-claim-fee`: the least amount of this coin that an own maker order offers, a multiple of
+    /// the fee of a claim (the coin's own multiple, or `node_multiple`). `Ok(None)` means the coin has no such limit,
+    /// which is the default. The answer tells a real estimate of the fee rate from the default one.
+    ///
+    /// # Errors
+    ///
+    /// The fee could not be read; what the caller knows from an earlier reading stays valid.
+    async fn claim_fee_limit(&self, _node_multiple: u64) -> MmResult<Option<ClaimFeeLimit>, SpendSafeAmountError> {
+        Ok(None)
+    }
 
     /// Get fee to be paid per 1 swap transaction
     fn get_trade_fee(&self) -> Box<dyn Future<Item = TradeFee, Error = String> + Send>;

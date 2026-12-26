@@ -17,6 +17,8 @@
 //! repeated below). A receiver is paused by simply no longer polling its swarm, which is built
 //! without an executor, so nothing at all is read from the connection while paused.
 
+#![cfg(not(target_arch = "wasm32"))]
+
 use futures::channel::{mpsc, oneshot};
 use futures::future::{select, Either};
 use futures::lock::Mutex as AsyncMutex;

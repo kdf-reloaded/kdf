@@ -153,6 +153,7 @@ impl RemovedMakerOrder {
             .maker_orders_ctx
             .lock()
             .remove_order_with_gate(&order.uuid)?;
+        claim_fee_minimum::forget_order(ordermatch_ctx, &order.uuid);
         Some(RemovedMakerOrder {
             gate,
             order: order.clone(),
@@ -168,8 +169,15 @@ impl RemovedMakerOrder {
         }
     }
 
-    /// Deletes the order from storage. Call it with no order lock held.
+    /// Deletes the order from storage. Call it with no order lock held. The matches of the order that started no
+    /// swap release the places their answers reserved in the chains of unconfirmed transactions; a match that
+    /// started its swap keeps them until the swap ends.
     pub(crate) async fn delete(self, ctx: &MmArc, reason: MakerOrderCancellationReason) {
+        for (match_uuid, order_match) in &self.order.matches {
+            if order_match.connected.is_none() {
+                crate::mm2::lp_swap::chain_places::release_swap_places(ctx, match_uuid);
+            }
+        }
         self.gate.delete(ctx, self.order, reason).await
     }
 }

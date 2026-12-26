@@ -531,6 +531,13 @@ another path of the same coin parses with the configured one.
 > those two paths. No read path of the reference is keyed on a block
 > *height* or on a *time* taken from configuration.
 
+> *Status note (2026-12-20, clean side; plan step L2).* The value set of this
+> table is no longer closed at nine: `chain_variant` accepts every layout name
+> of §37.5.14, the same names as `header_layout`. The nine values keep the
+> meaning of this table, and `"BTC"`, `"PPC"`, `"RICK"` and `"MORTY"` now read as
+> the table states (R37.5.14e). Values outside the nine are Reloaded-only;
+> released GLEEC KDF versions refuse a coin that carries one.
+
 ### 37.5.2 Header families and their dictated layouts
 
 R37.5.2 The project shall parse at least the families below, each with the
@@ -787,6 +794,9 @@ the same way as a version-signalled choice under the default family.
   R37.5.9b states. A chain with neither (Primecoin, §37.9 D3) has no
   within-family rule here until a value exists for it; the fallback knows
   no Primecoin layout either.
+
+> *Status note (2026-12-20, clean side).* The Primecoin layout now has the
+> value `primecoin` (§37.5.14); the fallback still knows no Primecoin layout.
 
 ### 37.5.6 Structural-consistency guard against ambiguous version values
 
@@ -1192,6 +1202,11 @@ Implemented (part of R37.5.6 and part of R37.5.7):
     covered;
   - rejection of a list with trailing or missing bytes.
 
+> *Status note (2026-12-19, clean side).* The re-encoder described above no
+> longer exists: a header keeps and writes its served bytes, the header stores
+> keep them, and an AuxPoW header's hash covers only its 80-byte base
+> (§37.5.13, §37.9 D2 status note).
+
 ### 37.5.9 Reloaded-only header-layout selection (clean-room-original)
 
 > **Provenance (informative).** R37.5.9–R37.5.9e are clean-room-original
@@ -1295,6 +1310,13 @@ and they are told apart at a glance from the dictated uppercase
 > observes depends on the key (R37.5.9d), so this is not a divergence in
 > the sense of `docs/COMPAT_SWITCHES.md`'s rule and needs no opt-back and
 > no row in `docs/GLEEC_COMPATIBILITY.md`.
+
+> *Status note (2026-12-20, clean side; plan step L2).* The value set of the
+> key is widened to every layout name of §37.5.14, including the nine
+> `chain_variant` values. The statement that the key is not expected in the
+> shared registry is superseded by the plan's step L4, which adds it there
+> gradually after v0.6.0 is released; the order of that step matters, because
+> earlier Reloaded releases refuse values they do not know.
 
 R37.5.9a **Precedence over `chain_variant`.** When the key is present it
 governs the header layout of that coin on every read path R37.5.1a names —
@@ -2014,6 +2036,380 @@ error, never another value.
 > headers of all four algorithms, and T37.5.11.4 for the four legacy claim and
 > refund rows; the version-two rows are not driven for Kerrigan.
 
+### 37.5.12 Proof-of-node headers (version 100)
+
+> **Status (2026-12-17, Reloaded-original, clean side; maintainer decision of
+> 2026-12-17).** Written from the chain's public source (Flux, MIT license:
+> `src/primitives/block.h` and `block.cpp` of the `fluxd` repository), from
+> public Electrum servers, and from this repository's code. The forbidden
+> corpus was not consulted, and the section makes no statement about the
+> reference. It adds one row to the families of R37.5.2 and one value to the
+> version-signalled families of R37.5.4, and changes no sentence above.
+
+The finding: the Flux chain (`FLUX`) changed its header at block 2020000. The
+new header has no nonce and no solution, and its time sits at byte 100. No
+reader of this chapter takes it, and the time-only read of R37.5.10 reads byte
+68, which is part of the Sapling root, so the range check rejects the window.
+Over Electrum the median time past then fails on every call, and no HTLC claim
+or refund of the coin can be built. Payments do not need it and are still sent.
+
+R37.5.12 **The layout.** A proof-of-node header is `version (4) + previous hash
+(32) + Merkle root (32) + final Sapling root (32) + time (4) + bits (4) +
+collateral outpoint (32-byte transaction id + 4-byte index) + block signature
+(compact-size length + bytes)`. Observed headers have 215 or 216 bytes. A
+signature longer than 4096 bytes is rejected, the bound the Qtum layout already
+uses.
+
+R37.5.12a **The signal.** The standard reader takes this layout when the
+header's version value is exactly 100, as it takes the Equihash-style layout for
+version 4. It is chosen header by header, so a list that crosses the change is
+read at its true boundaries. No coin-file key, no `chain_variant` value, no
+switch and no ticker takes part, so existing coin files work unchanged. The
+chain's own rule is "100 or above". Exactly 100 is used because a higher value
+says nothing about the family on another chain: every version-bits value
+(`0x20000000` and above) is higher too.
+
+R37.5.12b **Why it reaches no other coin.**
+
+- The std-80 re-reads of R37.5.6 stay: a list of exactly `count × 80` bytes, or
+  a lone header of exactly 80 bytes, that does not fit this layout is read as
+  std-80. The layout can never take such bytes by chance: it needs at least 145
+  bytes and every other layout of the standard reader at least 80, so a list of
+  `count × 80` bytes with a version-100 header in it is never consumed exactly
+  and always reaches the re-read. A standard chain on which a miner chooses
+  version 100 is read as before.
+- On a chain with longer headers, a header of version 100 was not read at its
+  true length before either.
+- The layout must consume the served bytes exactly (R37.5.6).
+- The families with a reader of their own (`"QTUM"`, `"LBC"`, `"PIVX"`,
+  `"KRGN"`, and the `header_layout` values) never take it. The parent header
+  inside an AuxPoW proof stays std-80 (R37.5.2b).
+- In a survey of public servers on 2026-12-17, 122 of 144 registry coins
+  answered at the tip and 122 of them at about 30 heights along the chain. Only
+  this chain had version 100.
+
+R37.5.12c **Identity and re-encoding.** The chain's block hash is the
+double-SHA256 of the header **without** the block signature, that is, of its
+first 144 bytes (confirmed on 20 consecutive header pairs). The header's
+identity hash shall be that value (R37.5.7). Re-encoding reproduces the served
+bytes, the signature included. Both follow from the layout the header was read
+with, not from its version value: a std-80 header of version 100 keeps its nonce
+and the hash over all 80 bytes.
+
+R37.5.12d **Median time past.** The times come from the parsed field
+(R37.5.9c), in step 1 of R37.5.10a. Steps 2 to 4 are unchanged and are no
+longer reached by this chain. SPV proofs and difficulty checks of these headers
+are not covered. In native mode the node's block answer for such a block has
+no nonce and no median time; the nonce is optional there, and the median time
+is computed from the block times.
+
+R37.5.12e **Tests.** (a) The eleven-header list ending at height 3221273 (2372
+bytes) gives eleven headers, the published times, and a chain of identity
+hashes. (b) The list from height 2019995 (2257 bytes: five version-4 headers of
+193 bytes, then six of version 100) does the same across the change. (c) One
+header on each side of the change is read alone and re-encodes to its bytes.
+(d) The median-time query over a scripted Electrum server returns the right
+value for (a) and (b) with one request for headers and no request for a single
+header. (e) Std-80 lists and lone headers with version 100, in one header or in
+all, are read as std-80, keep their nonce on re-encoding and hash over all 80
+bytes. (f) A cut list, a list with a spare byte and a signature length beyond
+4096 are rejected. (g) The families of R37.5.12b
+do not take the layout.
+
+### 37.5.13 One reader per header layout (clean-room-original)
+
+> **Status (2026-12-19, Reloaded-original, clean side; maintainer decisions of
+> 2026-12-17 recorded in the plan `docs/plans/utxo-header-layouts.md`).**
+> Written from this repository's code and from a survey of public Electrum
+> servers. The forbidden corpus was not consulted, and the section makes no
+> statement about the reference. It changes no sentence above. It describes
+> how the readers of R37.5.2, R37.5.9 and R37.5.12 are arranged, and it
+> implements the identity rule of R37.5.7 for merged-mined and proof-of-node
+> headers.
+
+R37.5.13 **Structure.** Each header layout is read by its own reader behind one
+interface. A fixed table holds the layouts a coin entry can select; each
+layout gives the names it may be selected by, reads one header, and names the
+identity of a header it read. Every selection value of R37.5.1 and R37.5.9
+maps to one table entry. The default, for an entry without a key, is the
+detection of R37.5.4 and R37.5.6 unchanged: it picks a form by the version
+value (and by the time where R37.5.2 says so), and retries as std-80 headers
+when the served bytes are exactly 80 per header. Forms that the default and
+other layouts share (the Equihash, merged-mining, Firo, KawPoW and
+proof-of-node forms) are read in one place.
+
+R37.5.13a **Driver.** One driver reads single headers and lists for every
+layout. It gives each header its block height (the start height plus its
+position in the list), records the served bytes of each header, and rejects a
+list that does not end exactly at the end of the served bytes (R37.5.6). Every
+path that reads headers passes the height: the median-time read, header sync,
+SPV reads, the starting-header check, block timestamps, both header stores and
+the first-block read of the WalletConnect path. A layout may use the height;
+none of the existing ones needs it.
+
+R37.5.13b **What a header keeps.** A header keeps the bytes as served, the six
+fields every layout has (version, previous hash, Merkle root, time, bits and
+nonce), and the identity its layout named when it read it. The other parts of
+a layout (solution, merged-mining proof, extension fields, signatures) are
+read and checked by the layout and not kept. Writing a header gives the served
+bytes, so no layout needs a writer and no header is re-encoded. A header made
+from the six fields by hand has the whole-header identity.
+
+R37.5.13c **Identity.** The identity names the bytes that are double-SHA256
+hashed: the whole header; the first 80 bytes for a header read with a
+merged-mining proof, under any layout (R37.5.7); the first 144 bytes for a
+proof-of-node header (R37.5.12c); or "not known", which hashes the whole
+header as before (Kerrigan, R37.5.11). The SPV check of a header and of a
+header list hash the raw header with the identity its layout named, through
+the same function; the identity is passed in, never guessed from the bytes.
+The KawPoW, Firo and Verus forms keep the whole-header hash until their chain
+hashes are specified (the open `SPEC` item of §37.5.7).
+
+R37.5.13d **Stored headers.** The header stores keep the height and the served
+bytes. A lookup by hash reads the stored bytes again with the coin's layout
+and compares the hash, so the identity rule applies to rows stored before it
+without a migration (§37.9 D2, storage decision).
+
+R37.5.13e **Evidence.** (a) Before the old reader was removed, it and the new
+readers read the same public headers of 122 coins (the latest eleven headers
+and one tip header each, and up to 31 single headers along each chain) under
+each coin's selection and under every layout: 0 differences in count, served
+bytes, fields and hash. (b) Under the first-80-bytes rule every header of the
+merged-mined coins CDN, DINGO, DOGE, DOI, FLOP, MYDOGE, NMC, NYC, PEP, SHIC,
+SYS, TRC and TRMP (10 links each) and XMY (4 links) links to the one before it;
+under the whole-header hash none does. (c) For LCN, every block merged-mined,
+neither hash links its headers (0 of 10); its block hash is not a
+double-SHA256 of either range. It is wallet-only, and no check depends on its
+hash.
+
+R37.5.13f **Tests.** (a) Fixtures from that survey for every layout read to
+their published fields and hashes. (b) The driver gives each header its height
+and its served bytes, and rejects a cut list and a list with spare bytes. (c)
+std-80 headers with the versions `0x30000000`, `0x20001000`, `0x00010004` and
+with the merged-mining bit are read as std-80 by the default. (d) Names are
+unique across the table, and every selection value maps to the entry it mapped
+to before. (e) A merged-mined header hashes its first 80 bytes, with and
+without its proof, links by that hash, is found in the header store by it, and
+passes the SPV checks of a header and of a list. (f) A proof-of-node header
+passes the SPV check of a header and of a list, and keeps its 144-byte identity
+after it is stored and read back. (g) The other layout families keep their
+hash. (h) Setting one of the six fields changes neither the bytes nor the hash.
+
+### 37.5.14 Names and keys (clean-room-original)
+
+> **Status (2026-12-20, Reloaded-original, clean side; maintainer decisions of
+> 2026-12-17 recorded in the plan `docs/plans/utxo-header-layouts.md`, step
+> L2).** Written from this repository's code, from the survey of public
+> Electrum servers named in R37.5.13e and from the chains' published header
+> definitions. The forbidden corpus was not consulted, and the section makes no
+> statement about the reference. It changes no sentence above. It widens the
+> closed value sets of R37.5.1 and R37.5.9, builds the exclusivity of R37.5.3
+> for the values that pin the standard and the Equihash-style headers (§37.9
+> D1 steps 2 and 4), and gives the Primecoin layout of §37.5.2 a value.
+
+R37.5.14 **One set of names for both keys.** `chain_variant` (R37.5.1) and
+`header_layout` (R37.5.9) accept the same names: every name of every entry of
+the table of R37.5.13 as widened by the table below. A name selects the same layout under either key. The
+comparison stays exact and case-sensitive. When both keys are present,
+`header_layout` selects the layout; `chain_variant` is still read, and an
+unknown value in it still refuses the coin. An unknown value in either key
+refuses the coin with the configuration error of R37.5.1; the error names the
+ticker, the value and the accepted names. Without either key the order of
+§37.5.8 stays: the Qtum layout for the `QTUM` and `QRC20` protocol types, the
+default otherwise. The name `detect` selects the default's detection by version
+explicitly. It keeps that meaning when the default for an entry without keys
+becomes std-80 (plan step L5), so an entry can return to detection with it.
+
+| Layout | Names, preferred first | How each header is read | Retry as std-80 (R37.5.6) |
+|---|---|---|---|
+| default | `detect` | Unchanged (R37.5.13): the form its version value names. | yes |
+| standard | `BTC`, `PPC` | std-80, whatever the version value (R37.5.3). | not needed |
+| Equihash | `equihash`, `RICK`, `MORTY` | The Equihash form, whatever the version value; Verus version values as under the default. | no |
+| merged mining | `auxpow` | With the merged-mining flag the merged-mining form, as under the default; otherwise std-80. | yes |
+| Firo | `firo` | Version `0x20001000`: the Firo forms by the header's time (R37.5.5); otherwise std-80. | yes |
+| Flux | `flux` | Version 100: the proof-of-node form (R37.5.12); otherwise the Equihash form. | no |
+| KawPoW by version | `RVN` | Version exactly `0x30000000`: the KawPoW form (R37.5.5); otherwise std-80. | yes |
+| KawPoW | `kawpow` | The KawPoW form, whatever the version value. | no |
+| Qtum, LBRY, PIVX, Kerrigan, Riecoin, mixed | `QTUM`, `LBC`, `PIVX`, `KRGN`, `riecoin`, `kawpow_auxpow_mixed` | Unchanged. | unchanged |
+| Bitcoin Atom | `bitcoin_atom` | By height: std-80 below the chain's fork height 505888, std-80 followed by the four-byte flags word from it (R37.5.10 chain facts). | no |
+| Primecoin | `primecoin` | std-80 followed by the prime-chain multiplier as a length-prefixed byte string (§37.5.2); variable length. | no |
+
+R37.5.14a **Identity.** A form keeps the identity it has under every other
+layout (R37.5.13c). The KawPoW form keeps the whole-header hash under `kawpow`
+as under `RVN`. This is the layout's choice of hashed bytes, not a statement
+of the chain's block hash: the KawPoW block hash is not specified (§37.9 D2
+status note), so no linkage check may rely on it. The Bitcoin Atom and
+Primecoin layouts name the identity that
+the chain's published header definition gives and that links every header of
+the surveyed lists to the one before it; where no rule does both, the identity
+is "not known". Where a layout names "not known" for some of its headers only
+(a Bitcoin Atom proof-of-stake header, R37.5.14f), header verification of
+that chain is untested beyond the headers whose identity is known; step L3 of
+the plan refuses SPV settings for such layouts.
+
+R37.5.14b **Kerrigan and SPV.** The refusal of D37.5.11.2 follows the selected
+layout, not the key: an entry whose layout is Kerrigan, by either key, is
+refused with `enable_spv_proof` or `spv_conf`.
+
+R37.5.14c **The fallback switch.** R37.5.9e is unchanged. The fallback runs only
+for an entry without `header_layout`; its family is the `chain_variant` value as
+written, or `"BTC"` when the key is absent; the switch accepts the nine
+spellings of R37.5.1 as before. A `chain_variant` value outside the nine is
+never in the switch, so such an entry reads its layout without fallback.
+
+R37.5.14d **Missing-key message.** For an entry with neither key and the
+default as its layout, when the median-time read finds a header in a form
+other than std-80, one `info` line per activation names the ticker and the
+`header_layout` value to add: `auxpow` for the merged-mining form, `equihash`
+for the Equihash form, `firo` for a Firo form, `flux` for the proof-of-node
+form (alone or beside Equihash headers), `RVN` for the KawPoW form. The
+default reads the KawPoW form only with version `0x30000000`, so `RVN` is the
+right value only when every KawPoW header of the chain carries that version; a
+chain whose KawPoW headers carry other version values too needs `kawpow`, which
+the line cannot tell from a window whose headers all carry `0x30000000`. When the
+window holds forms that no one value reads, the line names the forms and no
+value. The message is decided on the newest headers of the chain, never on an
+older single header, so a chain that changed its form is named by its current
+one. A window that the structural fallback of R37.5.9e read gets only the
+fallback's line. It changes no read.
+
+R37.5.14e **What changes for existing values.** `BTC` and `PPC` read std-80
+only (R37.5.3), so a header whose version value the default would take for
+another form is read as std-80. `RICK` and `MORTY` read the Equihash form for
+every version, a genesis header with version 1 included (R37.5.1). `RVN`
+reads only the KawPoW form and std-80. The structural fallback of R37.5.9e
+still serves `RIC` and `MEWC` under `BTC`.
+
+R37.5.14f **Evidence.** Measured on the survey of R37.5.13e when the step was
+built (2026-12-20). (a) For the 22 entries of the coins file whose
+`chain_variant` is `BTC`, `PPC` or `RVN` and whose chain is in the survey, the
+policy before and after the step read 726 survey headers: 656 the same in
+count, served bytes, fields and hash, and 70 refused on both sides with another
+reason (Bitcoin Atom, SHC, the Evrmore genesis and two early Neurai headers).
+The 120-byte Meowcoin headers of version `0x30000000` are now read through the
+fallback of R37.5.9e instead of by the default, with the same result. No entry
+with `RICK` or `MORTY` is in the survey. (b) Each new name reads every complete
+survey header of the chains the plan assigns to it, except under `RVN` the
+Evrmore genesis (version 4, 120 bytes) and the Neurai headers at heights 1 and
+100 (version `0x20000000`, 120 bytes), as R37.5.14e accepts. (c) Identity: the
+first 80 bytes link every header of the Bitcoin Atom survey list and of a list
+across height 505888 to the one before it (10 of 10 each); the whole header
+links 0 of 10 and 5 of 10. The chain's published definition hashes the first
+80 bytes of a work block and more for a proof-of-stake block, which no sample
+contains, so `bitcoin_atom` names the first 80 bytes for a header without the
+proof-of-stake flag and "not known" for one with it. For Primecoin the whole
+header links 10 of 10 and the first 80 bytes 0 of 10, in agreement with its
+published definition; `primecoin` names the whole header. (d) Missing-key line,
+on the survey windows of the entries without a key: `equihash` for 17 entries,
+`auxpow` for 20, `firo` for two, `flux` for one; Primecoin gets no line, because
+the default does not read its window.
+
+R37.5.14g **Tests.** (a) Both keys accept every name and select the same
+layout; `header_layout` wins; an unknown value is refused in either key, also
+in `chain_variant` beside a valid `header_layout`; names are unique across the
+table. (b) Fixtures for `bitcoin_atom` (a list across height 505888 read as 80
+and 84 bytes), `primecoin` (a list and a single header of varying length) and
+`kawpow` (SHC headers with versions other than `0x30000000`). (c) Under
+`BTC` and `PPC` std-80 headers with the versions `0x30000000`, `0x20001000`,
+`0x00010004`, 4 and with the merged-mining bit read as std-80; under `RICK` an
+Equihash header with version 1 reads as Equihash. (d) The missing-key message:
+once per activation, the value for each form, none for an entry with a key.
+(e) Kerrigan selected by `header_layout` is refused with SPV settings.
+
+### 37.5.15 Activation check of the chain time (clean-room-original)
+
+> **Status (2026-12-21, Reloaded-original, clean side; maintainer decisions of
+> 2026-12-17 recorded in the plan `docs/plans/utxo-header-layouts.md`, step
+> L3).** Written from this repository's code and from §37.5.13 and §37.5.14.
+> The forbidden corpus was not consulted, and the section makes no statement
+> about the reference. It changes no sentence above.
+
+R37.5.15 **What is checked.** When a UTXO coin is activated over Electrum, the
+node reads the chain's current median time past before the coin is
+registered. It uses the read the swaps use (R37.5.10: the window of
+`mtp_block_count` headers at each server's own tip, read with the coin's
+header read policy and, when that fails, by the time-only steps). The check
+runs after the servers were connected and found to agree about the chain
+(chapter 38 R38.6.4o), and asks each connected server once, at the same time.
+It applies to the coins the UTXO builders create with an Electrum client:
+UTXO, BCH and QTUM coins. Tokens (QRC20, SLP) read the chain of their
+platform, which was checked when it was activated, and are not checked again.
+A coin read through its own daemon or through lightwalletd is not checked:
+those connections do not serve header bytes to read.
+
+R37.5.15a **Outcome of one server.** One of three:
+
+- *read*: the server gave a tip and a window, and a median time came out of it,
+  by the coin's layout or by a time-only step;
+- *unreadable*: the server served header bytes for the window, and neither the
+  coin's layout nor any time-only step gave times that pass the range check of
+  R37.5.10d;
+- *no answer*: anything else, including a transport failure, a timeout, a
+  response that is not a header list, and a failure to fetch a single header
+  in the time-only step 3. A server that returns fewer headers than asked
+  reaches step 3 like any other list the layout does not read, so a short list
+  alone is never *unreadable*.
+
+R37.5.15b **Verdict.** The coin is activated when one server read the time. It
+is refused when no server read it and at least one server's outcome was
+*unreadable*. When every outcome was *no answer*, the check gives no verdict
+and activation goes on as before; the swaps' own readiness check (chapter 51
+R100) still reads the time before a swap starts. The check is bounded in time
+like the other activation requests; a server that does not answer within the
+bound counts as *no answer*. The bound is the activation's call budget
+(chapter 38 R38.6.4j), so a connected server that stops answering can delay the
+activation by up to that budget.
+
+R37.5.15c **Refusal.** The refusal is a coin-creation error of the class of an
+unknown `chain_variant` (R37.5.1). Its text names the ticker, the number of
+headers and of bytes the unreadable server served, the layout the coin
+selects and by which key (or that it has neither key), and that the coin
+entry needs the `header_layout` of its chain (§37.5.14). When the times failed
+only the upper bound of the range check (later than the node's clock plus one
+day), the text adds that the node's clock may be behind. It names servers only
+as `host:port` (chapter 38 R38.6.9a).
+
+R37.5.15d **The time-only read counts.** Until the default becomes std-80
+(plan step L5), a time that only a time-only step gave counts as *read*, so a
+coins file without the new values keeps activating its coins. Step L5 makes
+the check strict: the selected layout itself must read the window.
+
+R37.5.15e **Running swaps.** A swap whose coin is refused is not lost. It
+waits, and goes on once the coin is activated, while its lock times run on.
+No other handling exists; the upgrade notes ask operators to finish their
+swaps before they upgrade.
+
+R37.5.15f **SPV and an unknown identity.** The refusal of R37.5.14b widens:
+`enable_spv_proof` and `spv_conf` are refused for every layout that can name
+the identity "not known" for any header it reads (Kerrigan for every header,
+Bitcoin Atom for a proof-of-stake header, R37.5.14a), by either key. The text
+names the ticker, the layout and the key. The error keeps the error type of
+the earlier Kerrigan refusal on the activation RPCs; only its text changes.
+
+R37.5.15g **Release gate.** Before a release that carries this check, the new
+build runs it for every UTXO, BCH and QTUM entry of the current coins file
+that has an answering server. No coin may be refused.
+
+R37.5.15h **Evidence.** The release gate of R37.5.15g was run when the step was
+built (2026-12-21), over the 174 UTXO, BCH and QTUM entries of the coins file
+(173 UTXO, one QTUM, no BCH) and their TCP and SSL servers, each entry built and
+checked as an activation builds and checks it. 156 entries read the time, none
+was refused, and 18 gave no verdict because none of their servers could be
+connected, so their activation fails before the check. Of the 539 connected
+servers of the entries that read, 529 read the time by the coin's layout, six
+(Bitcoin Atom, whose entries carry `chain_variant` `"BTC"`) by time-only step
+2, and four (Primecoin) by time-only step 3; no server was unreadable and none
+gave no answer.
+
+R37.5.15i **Tests.** Against a scripted Electrum server: (a) a window the
+layout reads activates the coin; (b) a window that only a time-only step reads
+activates it; (c) served bytes no step reads refuse it, with the text of
+R37.5.15c, and with the clock clause when only the upper bound failed; (d) a server that does not answer, or fails while step 3 fetches a
+header, gives no verdict and the coin activates; (e) one server reads and
+another is unreadable: the coin activates; (f) a token is not checked; (g) SPV
+settings are refused for `KRGN` and for `bitcoin_atom` under either key and
+accepted for the other layouts.
+
 ## 37.6 Use in swap confirmation & current MTP
 
 R37.6.1 The verified header chain shall back the SPV confirmation path used when
@@ -2191,6 +2587,20 @@ from the fork height through the old tip, and (iii) leaves the store converged o
 the heavier valid chain. A companion test feeding a divergence that extends to
 the trusted anchor shall assert the bad-starting-header-chain condition is
 reported rather than an unbounded walk-back.
+
+> **Status note (2026-12-09, KDF Spec Reader, parity round; maintainer
+> decision of 2026-12-09).** Nothing in Reloaded compares the cumulative work
+> of two chains, and the mechanism of (a)–(c) does not either. The header store
+> adopts the chain the coin's servers serve, provided each header passes its
+> own proof-of-work and difficulty check (§37.4) and the chain joins the
+> trusted anchor. Read "heavier valid chain" in (b), "heaviest valid chain" in
+> (d), and the same words in the acceptance text above and in the matching
+> bullet of §37.8, as "the valid chain the coin's servers serve". Servers that
+> serve different chains are caught by the disagreement state of
+> [chapter 38](38-utxo-coin-maintenance-and-features.md) R38.6.4o item 12,
+> which refuses rather than picks a side. A chain-work diagnostic is optional
+> future work, not a requirement: see
+> [the 0.6.0 parity plan](../plans/0.6.0-crd-parity-gaps.md).
 
 ## 37.8 Acceptance criteria
 
@@ -2480,6 +2890,14 @@ proof, and uses a double-SHA256 of the re-encoding for every family. None
 of those values crosses the wire, so the divergence is confined to the
 local header store and the local linkage checks and needs no
 compatibility switch — only the storage decision named above.
+
+> *Status note (2026-12-19, clean side; maintainer decisions of 2026-12-17).*
+> The served-bytes part of this item is built (§37.5.13): the header stores
+> keep served bytes, an AuxPoW header's identity covers its 80-byte base, and a
+> lookup by hash reads the stored bytes again with the coin's layout, so no
+> migration or re-sync is needed. The linkage rule of R37.5.6 and the
+> chain-defined hashes of the KawPoW, Firo and Verus families stay open. The
+> SPV list check links merged-mined and proof-of-node lists by their identity.
 
 **D3 — resolved 2026-10-25; see the closing block of this item.** *Chains
 the reference's value set cannot describe.* *(Added by the
@@ -3385,3 +3803,53 @@ before the wait is deferred.
   repository builds for it, from the cleared section, the chain's published
   source and public chain data; no forbidden-class input, chapter 01 R38 not
   engaged. Built in PR #468.
+- *Status note added 2026-12-09 -- after the acceptance text of R37.7.2.*
+  KDF Spec Reader, parity round; it records the maintainer's decision of
+  2026-12-09 to note each mismatch between the CRD and the code found by the
+  relevance round of that date. *Extent:* this repository's SPV header-sync
+  loop, its reorganization handling and its header check, at `origin/staging`
+  (0.5.2-beta.1 content) and `origin/dev`, read against R37.7.2 and §37.8;
+  chapter 38 R38.6.4o item 12; the public Electrum protocol, which carries no
+  chain-work field. *Method:* side-by-side reading of chapter and code, and a
+  search of the UTXO and SPV crates for any comparison of cumulative work
+  (none found). The note states no reference fact. The relevance round that
+  found the mismatch took forbidden-class input through the two-team
+  procedure of chapter 01 §1.4A and passed the KDF Dirty Gate on 2026-12-09;
+  none of that input is carried here. No cleared sentence is changed.
+  **KDF Dirty Gate: PASS on 2026-12-09, measure 0.00, no findings** (chapter
+  01 R40; the attestation closes this item).
+  *Dirty Gate clearance (chapter 01 T1, R40):* PASS, 2026-12-09, measure
+  0.00, no findings, in one pass with the notes of the same date in
+  chapters 38 and 51. *Extent:* the reference at the row `dev (as of
+  2026-03-27)` of chapter 02 §2.15A, for SPV chain selection (and, for the
+  other two chapters, the legacy taker's stage graph, the EVM
+  contract-address negotiation, and the PoSV format and its key); on the
+  candidate side, the added lines of the three chapters, none removed.
+  *Method:* reading plus targeted searches. *Measure:* 0.00.
+- *Clean-side addition of 2026-12-17:* §37.5.12 (R37.5.12 to R37.5.12e),
+  proof-of-node headers. Reloaded-original, by the maintainer's decision of that
+  date. *Inputs:* the chain's published source (MIT license, the header
+  definition and its hash), public Electrum servers, a survey of header shapes
+  over the registry's coins, and this repository's header reader. The forbidden
+  corpus was not consulted. No cleared sentence is changed, and it needs no
+  Dirty Gate pass.
+- *Clean-side addition of 2026-12-19:* §37.5.13 (R37.5.13 to R37.5.13f), one
+  reader per header layout, the status note at the end of §37.5.8 and the
+  status note after §37.9 D2. Reloaded-original, by the maintainer's decisions
+  of 2026-12-17 recorded in `docs/plans/utxo-header-layouts.md`. *Inputs:* this
+  repository's code and a survey of public Electrum servers (public chain
+  headers of 122 coins). The forbidden corpus was not consulted. No cleared
+  sentence is changed, and it needs no Dirty Gate pass.
+- *Clean-side addition of 2026-12-20:* §37.5.14 (R37.5.14 to R37.5.14g), names
+  and keys, and the status notes after R37.5.1a, before R37.5.9a and at the end
+  of §37.5.5. Reloaded-original, by the maintainer's decisions of 2026-12-17
+  recorded in `docs/plans/utxo-header-layouts.md` (step L2). *Inputs:* this
+  repository's code, the survey named in R37.5.13e, and the published header
+  definitions of the chains concerned. The forbidden corpus was not consulted.
+  No cleared sentence is changed, and it needs no Dirty Gate pass.
+- *Clean-side addition of 2026-12-21:* §37.5.15 (R37.5.15 to R37.5.15i), the
+  activation check of the chain time. Reloaded-original, by the maintainer's
+  decisions of 2026-12-17 recorded in `docs/plans/utxo-header-layouts.md`
+  (step L3). *Inputs:* this repository's code and §37.5.13 and §37.5.14. The
+  forbidden corpus was not consulted. No cleared sentence is changed, and it
+  needs no Dirty Gate pass.

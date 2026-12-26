@@ -150,7 +150,8 @@ impl Chain {
             }
             let request: Json = serde_json::from_str(body).unwrap_or(Json::Null);
             match path {
-                "/wallet/getnowblock" => {
+                // The head block is solidified too: an approval in it is at depth 1.
+                "/wallet/getnowblock" | "/walletsolidity/getnowblock" => {
                     let head_ms = common::now_ms() as i64 + self.head_offset_ms;
                     let stamp = format!("\"timestamp\":{head_ms}");
                     let head = NOW_BLOCK_BODY.replace("\"timestamp\":1700000000000", &stamp);
@@ -523,6 +524,55 @@ fn a_reverting_dry_run_refuses_the_payment_before_signing() {
     assert!(node.bodies_for("/wallet/getnowblock").is_empty(), "nothing was built");
 }
 
+/// CRD ch.39 R39.11.27, ch.51 R100: a swap started in this process sends its payment without the already-sent read.
+/// When another party has already paid under the same swap id, the contract refuses the payment in its dry run:
+/// nothing is signed or broadcast, and the error keeps no transaction.
+#[test]
+fn a_payment_under_an_id_another_party_already_paid_is_refused_before_signing() {
+    let mut chain = Chain::new();
+    chain.payment_state = 1;
+    chain.reverting = Some(eth_payment_selector());
+    let node = chain.start();
+    let (_ctx, coin) = block_on(trx_coin(&node.url()));
+
+    let error = send_maker_payment(&coin, &secret_hash(), "5").unwrap_err();
+
+    assert!(error.get_tx().is_none());
+    assert!(
+        error.get_plain_text_format().contains("REVERT opcode executed"),
+        "{}",
+        error.get_plain_text_format()
+    );
+    assert!(broadcasts(&node).is_empty());
+    assert!(
+        !all_constant_calls(&node).contains(&payments_selector()),
+        "the send itself reads no payments(id)"
+    );
+}
+
+/// CRD ch.39 R39.11.27, ch.51 R100, ch.21 §21.11D: the payment id of a TRX and of a TRC20 coin is new for each swap,
+/// so a swap this process started skips the already-sent read; an EVM coin and an ERC20 token keep asking.
+#[test]
+fn the_payment_id_of_a_tron_coin_is_new_per_swap_and_an_evm_coin_keeps_asking() {
+    let node = Chain::new().start();
+    let (_ctx, trx) = block_on(trx_coin(&node.url()));
+    let (_ctx, trc20) = block_on(trc20_coin(&node.url()));
+    assert!(trx.payment_id_is_new_per_swap());
+    assert!(trc20.payment_id_is_new_per_swap());
+
+    use crate::eth::eth_tests::eth_coin_for_test;
+    use crate::eth::EthCoinType;
+    let urls = vec!["http://127.0.0.1:1".to_owned()];
+    let (_ctx, eth) = eth_coin_for_test(EthCoinType::Eth, urls.clone(), None);
+    let erc20 = EthCoinType::Erc20 {
+        platform: "ETH".to_owned(),
+        token_addr: Address::from([0x77; 20]),
+    };
+    let (_ctx, token) = eth_coin_for_test(erc20, urls, None);
+    assert!(!eth.payment_id_is_new_per_swap());
+    assert!(!token.payment_id_is_new_per_swap());
+}
+
 /// D21.B5: a call whose energy alone costs more than the highest `fee_limit` is refused typed and never
 /// broadcast, because a limit below the need would be charged and the call would still fail.
 #[test]
@@ -610,7 +660,7 @@ fn the_trx_dex_fee_transfer_judges_the_head_time_node_by_node() {
         let coin = block_on(crate::eth::tron::tron_coin_from_conf_and_request(
             &ctx,
             "TRX",
-            &json!({}),
+            &json!({ "wallet_only": true }),
             &request,
             &key,
             protocol,
@@ -906,15 +956,21 @@ fn keyed_client(node: &StubNode) -> TronApiClient {
     TronApiClient::new_with_history_nodes("TRX", vec![TronNode::plain(node.url())], &[true], 5.)
 }
 
-/// State 0: the contract holds no payment under the id, so none was sent. The read is one plain call of
-/// `payments(id)` on the selected contract.
+/// The policy of a coin relaxed to its one node: that node's answer alone is taken.
+fn trusting(node: &StubNode) -> crate::SwapEvidencePolicy { crate::SwapEvidencePolicy::Trusted { node: node.url() } }
+
+/// CRD ch.51 R100, ch.21 §21.11D: the first agreed read of a swap's payment id in a process finds no payment, and is
+/// still undetermined (the core's marker), because a payment transaction an earlier run signed may still enter a
+/// block. The read asks the node's head block and `payments(id)` of the selected contract at the head.
 #[test]
-fn an_uninitialized_payment_was_not_sent() {
+fn the_first_read_of_an_uninitialized_payment_is_undetermined() {
     let node = Chain::new().start();
     let (_ctx, coin) = block_on(trx_coin(&node.url()));
 
-    assert_eq!(my_payment_sent(&coin, &secret_hash()).map(|tx| tx.is_none()), Ok(true));
+    let error = my_payment_sent(&coin, &secret_hash()).unwrap_err();
+    assert!(crate::swap_evidence::is_undetermined(&error), "{error}");
 
+    assert_eq!(node.bodies_for("/wallet/getnowblock").len(), 1);
     let reads = node.bodies_for("/wallet/triggerconstantcontract");
     assert_eq!(reads.len(), 1);
     assert_eq!(reads[0]["contract_address"], json!(selected_contract().to_base58()));
@@ -948,6 +1004,7 @@ fn a_sent_spent_or_refunded_payment_is_found_in_the_listing() {
     let node = foreign.start();
     let missing = block_on(payment_sent_from(
         &keyed_client(&node),
+        &trusting(&node),
         &sender(),
         &selected_contract(),
         &swap_id(),
@@ -963,6 +1020,7 @@ fn a_sent_spent_or_refunded_payment_is_found_in_the_listing() {
         let node = chain.start();
         let found = block_on(payment_sent_from(
             &keyed_client(&node),
+            &trusting(&node),
             &sender(),
             &selected_contract(),
             &swap_id(),
@@ -973,8 +1031,9 @@ fn a_sent_spent_or_refunded_payment_is_found_in_the_listing() {
     }
 }
 
-/// States 1 to 3 without the transaction: the answer is the typed "undetermined" error, never "not sent". That
-/// is so when the listing does not have the payment, and when no node of the coin serves a listing.
+/// States 1 to 3 without the transaction: the answer is the typed "undetermined" error, never "not sent", and its
+/// text carries the core's marker (CRD ch.51 R100, ch.21 §21.11D). That is so when the listing does not have the
+/// payment, and when no node of the coin serves a listing.
 #[test]
 fn a_sent_payment_that_cannot_be_found_is_undetermined() {
     for state in [1, 2, 3] {
@@ -983,6 +1042,7 @@ fn a_sent_payment_that_cannot_be_found_is_undetermined() {
         let node = chain.start();
         let missing = block_on(payment_sent_from(
             &keyed_client(&node),
+            &trusting(&node),
             &sender(),
             &selected_contract(),
             &swap_id(),
@@ -993,6 +1053,10 @@ fn a_sent_payment_that_cannot_be_found_is_undetermined() {
             matches!(missing, TronSendError::Undetermined(_)),
             "state {state}: {missing}"
         );
+        assert!(
+            crate::swap_evidence::is_undetermined(&missing.to_string()),
+            "state {state}: {missing}"
+        );
 
         let (_ctx, coin) = block_on(trx_coin(&node.url()));
         let error = my_payment_sent(&coin, &secret_hash()).unwrap_err();
@@ -1000,6 +1064,7 @@ fn a_sent_payment_that_cannot_be_found_is_undetermined() {
             error.contains("Undetermined whether the payment was sent"),
             "state {state}: {error}"
         );
+        assert!(crate::swap_evidence::is_undetermined(&error), "state {state}: {error}");
     }
 }
 
@@ -1042,10 +1107,16 @@ fn an_id_that_holds_another_payment_is_a_typed_error() {
             let error = for_amount(&coin_of(&node), "5.000001").unwrap_err();
             assert!(error.contains("the swap id holds another payment"), "{error}");
             assert!(!error.contains("Undetermined"), "{error}");
+            assert!(!crate::swap_evidence::is_undetermined(&error), "{error}");
             assert_eq!(
-                node.requests().len(),
+                node.bodies_for("/wallet/triggerconstantcontract").len(),
                 1,
-                "one read and no lookup: {:?}",
+                "one read of the record: {:?}",
+                node.requests()
+            );
+            assert!(
+                node.requests().iter().all(|(path, _)| !path.starts_with("/v1/")),
+                "no lookup: {:?}",
                 node.requests()
             );
 
@@ -1063,6 +1134,7 @@ fn an_id_that_holds_another_payment_is_a_typed_error() {
             let lookup = |hash: &[u8; 32]| {
                 block_on(payment_sent_from(
                     &keyed_client(&node),
+                    &trusting(&node),
                     &sender(),
                     &selected_contract(),
                     &swap_id(),
@@ -1072,13 +1144,17 @@ fn an_id_that_holds_another_payment_is_a_typed_error() {
             assert_eq!(lookup(&ours).unwrap(), Some(payment));
             assert!(matches!(lookup(&[0x01; 32]), Err(TronSendError::OtherPayment)));
         }
-        // State 0 is "not sent" whatever hash the empty record shows.
+        // State 0 is never another payment, whatever hash the empty record shows: the first read of it in this
+        // process is undetermined (CRD ch.51 R100, ch.21 §21.11D).
         let node = Chain::new().start();
-        assert_eq!(for_amount(&coin_of(&node), "5").map(|tx| tx.is_none()), Ok(true));
+        let error = for_amount(&coin_of(&node), "5").unwrap_err();
+        assert!(crate::swap_evidence::is_undetermined(&error), "{error}");
+        assert!(!error.contains("another payment"), "{error}");
     }
 }
 
-/// A read that fails, a state outside 0 to 3 and a secret hash of another width are errors, never "not sent".
+/// A read that fails, a state outside 0 to 3 and a secret hash of another width are errors, never "not sent". A
+/// read that fails on the node is undetermined and carries the core's marker (CRD ch.51 R100).
 #[test]
 fn a_failed_payment_read_is_an_error() {
     let mut failing = Chain::new();
@@ -1087,6 +1163,7 @@ fn a_failed_payment_read_is_an_error() {
     let (_ctx, coin) = block_on(trx_coin(&node.url()));
     let error = my_payment_sent(&coin, &secret_hash()).unwrap_err();
     assert!(error.contains("TRON node request failed"), "{error}");
+    assert!(crate::swap_evidence::is_undetermined(&error), "{error}");
 
     let mut unknown = Chain::new();
     unknown.payment_state = 4;
@@ -1094,6 +1171,7 @@ fn a_failed_payment_read_is_an_error() {
     let (_ctx, coin) = block_on(trx_coin(&node.url()));
     let error = my_payment_sent(&coin, &secret_hash()).unwrap_err();
     assert!(error.contains("unknown payment state 4"), "{error}");
+    assert!(crate::swap_evidence::is_undetermined(&error), "{error}");
 
     let node = Chain::new().start();
     let (_ctx, coin) = block_on(trx_coin(&node.url()));
@@ -1374,7 +1452,11 @@ fn the_fee_to_send_no_dex_fee_is_zero() {
             paid_from_trading_vol: false,
         });
     }
-    assert!(node.requests().is_empty());
+    // The activation of a trading coin reads the swap contract's code once (CRD ch.21 R21.B2); nothing else is asked.
+    assert!(node
+        .requests()
+        .iter()
+        .all(|(path, _)| path == "/wallet/getcontractinfo"));
 }
 
 /// A coin without a swap contract cannot trade: its payment and spend figures are refused before any node is
@@ -1444,5 +1526,22 @@ fn the_negotiated_contract_is_the_20_byte_payload() {
             Err(NegotiateSwapContractAddrErr::UnexpectedOtherAddr(_))
         ));
     }
-    assert!(node.requests().is_empty());
+    // The activation of a trading coin reads the swap contract's code once (CRD ch.21 R21.B2); nothing else is asked.
+    assert!(node
+        .requests()
+        .iter()
+        .all(|(path, _)| path == "/wallet/getcontractinfo"));
+}
+
+/// The bound after which a claim sent is no longer waited for is the expiry, the grace and the lag of the solidified
+/// state: 60 + 30 + 60 seconds.
+#[test]
+fn the_claim_expiry_bound_is_the_expiry_plus_the_grace_plus_the_solidification_lag() {
+    assert_eq!(
+        super::send::CLAIM_EXPIRY_BOUND_SECS,
+        crate::eth::tron::proto::DEFAULT_EXPIRATION_SEC
+            + (super::send::EXPIRY_GRACE_MS / 1000) as u64
+            + super::send::SOLIDIFICATION_LAG_SECS
+    );
+    assert_eq!(super::send::CLAIM_EXPIRY_BOUND_SECS, 150);
 }

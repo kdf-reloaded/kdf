@@ -26,15 +26,18 @@
 //! - A legacy record (`MakerV1`, `TakerV1`) is answered redacted, on every handler (CRD ch.51 §51.6I (status note
 //!   of 2026-12-07)).
 
+use super::display_amounts::{display_decimals, display_truncated};
 use super::maker_swap::MakerSavedSwap;
 use super::maker_swap_v2::MakerSwapEvent;
 use super::my_swaps_storage::{MySwapsError, MySwapsOps, MySwapsStorage};
+use super::one_host_v2::{maker_completed, recovered_later_for_v2_answer, taker_completed, v2_swap_failed};
+use super::recovery_record::{recovered_later_for_answer, RecoveredLater};
 use super::taker_swap::TakerSavedSwap;
 use super::taker_swap_v2::TakerSwapEvent;
 use super::{active_swaps, active_swaps_using_coin, MySwapsFilter, SavedSwap, SavedSwapError, LEGACY_SWAP_TYPE,
             MAKER_SWAP_V2_TYPE, TAKER_SWAP_V2_TYPE};
-use common::log::{error, warn};
-use common::mm_number::{BigDecimal, MmNumber, MmNumberMultiRepr};
+use common::log::{error, id_for_log, warn};
+use common::mm_number::MmNumberMultiRepr;
 use common::{calc_total_pages, HttpStatusCode, PagingOptions};
 use derive_more::Display;
 use http::StatusCode;
@@ -43,10 +46,10 @@ use mm2_err_handle::prelude::*;
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
-use std::str::FromStr;
 use uuid::Uuid;
 
 cfg_native!(
+    use super::swap_v2_record::{amount_from_text, events_from_json, FeeCoins};
     use crate::mm2::database::my_swaps::SELECT_MY_SWAP_V2_FOR_RPC_BY_UUID;
     use common::async_blocking;
     use db_common::sqlite::query_single_row;
@@ -172,38 +175,62 @@ impl<T> MySwapForRpc<T> {
     pub(super) fn my_coin(&self) -> &str { &self.my_coin }
 
     pub(super) fn other_coin(&self) -> &str { &self.other_coin }
+
+    /// The `decimal` members of the four volumes at the decimals of their coins, for the answer only: the maker
+    /// volume in the maker coin, the taker volume, the premium and the dex fee in the taker coin. The `rational`
+    /// and `fraction` members stay as they are. `maker_decimals` and `taker_decimals` are those of the maker coin
+    /// and the taker coin of the swap (the row names its own coin first, so the taker row flips them).
+    fn round_for_display(&mut self, maker_decimals: u8, taker_decimals: u8) {
+        for (volume, decimals) in [
+            (&mut self.maker_volume, maker_decimals),
+            (&mut self.taker_volume, taker_decimals),
+            (&mut self.premium, taker_decimals),
+            (&mut self.dex_fee, taker_decimals),
+        ] {
+            volume.decimal = display_truncated(&volume.decimal, decimals);
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl<T: DeserializeOwned> MySwapForRpc<T> {
     /// Decodes one row of the joined `my_swaps` × `my_swaps_v2` view.
     ///
-    /// SQLite stores volumes as fraction strings (e.g. `"3/2"`) for
-    /// exactness; this routine widens each one back into the multi-repr
-    /// numeric form GUI clients expect.
-    fn from_row(row: &Row) -> SqlResult<Self> {
-        let read_decimal_column = |idx: usize| -> SqlResult<MmNumberMultiRepr> {
+    /// The amount columns hold rational text (e.g. `"3/2"`), or a decimal in this project's older rows; this
+    /// routine widens each one back into the multi-repr numeric form GUI clients expect. The events read in any
+    /// form they were stored in (CRD ch.52 §52.10A items 7.1, 7.3, 7.8; the status note of 2026-12-22 after §52.10A,
+    /// item 2). `row_is_maker` says whether `my_coin` is
+    /// the maker coin.
+    fn from_row(ctx: &MmArc, row_is_maker: bool, row: &Row) -> SqlResult<Self> {
+        let read_amount_column = |idx: usize| -> SqlResult<MmNumberMultiRepr> {
             let raw: String = row.get(idx)?;
-            let decimal = BigDecimal::from_str(&raw)
-                .map_err(|e| SqlError::FromSqlConversionFailure(idx, SqlType::Text, Box::new(e)))?;
-            Ok(MmNumberMultiRepr::from(MmNumber::from(decimal)))
+            let amount =
+                amount_from_text(&raw).map_err(|e| SqlError::FromSqlConversionFailure(idx, SqlType::Text, e.into()))?;
+            Ok(MmNumberMultiRepr::from(amount))
+        };
+        let my_coin: String = row.get(0)?;
+        let other_coin: String = row.get(1)?;
+        let fee_coins = if row_is_maker {
+            FeeCoins::from_conf(ctx, &my_coin, &other_coin)
+        } else {
+            FeeCoins::from_conf(ctx, &other_coin, &my_coin)
         };
 
         Ok(Self {
-            my_coin: row.get(0)?,
-            other_coin: row.get(1)?,
             uuid: row
                 .get::<_, String>(2)?
                 .parse()
                 .map_err(|e| SqlError::FromSqlConversionFailure(2, SqlType::Text, Box::new(e)))?,
             started_at: row.get(3)?,
             is_finished: row.get(4)?,
-            events: serde_json::from_str(&row.get::<_, String>(5)?)
-                .map_err(|e| SqlError::FromSqlConversionFailure(5, SqlType::Text, Box::new(e)))?,
-            maker_volume: read_decimal_column(6)?,
-            taker_volume: read_decimal_column(7)?,
-            premium: read_decimal_column(8)?,
-            dex_fee: read_decimal_column(9)?,
+            events: events_from_json(&row.get::<_, String>(5)?, &fee_coins)
+                .map_err(|e| SqlError::FromSqlConversionFailure(5, SqlType::Text, e.into()))?,
+            my_coin,
+            other_coin,
+            maker_volume: read_amount_column(6)?,
+            taker_volume: read_amount_column(7)?,
+            premium: read_amount_column(8)?,
+            dex_fee: read_amount_column(9)?,
             lock_duration: row.get(10)?,
             maker_coin_confs: row.get(11)?,
             maker_coin_nota: row.get(12)?,
@@ -223,7 +250,7 @@ pub(super) async fn get_maker_swap_data_for_rpc(
     ctx: &MmArc,
     uuid: &Uuid,
 ) -> MmResult<Option<MySwapForRpc<MakerSwapEvent>>, SqlError> {
-    query_v2_swap_row(ctx, uuid).await
+    query_v2_swap_row(ctx, uuid, true).await
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -231,7 +258,7 @@ pub(super) async fn get_taker_swap_data_for_rpc(
     ctx: &MmArc,
     uuid: &Uuid,
 ) -> MmResult<Option<MySwapForRpc<TakerSwapEvent>>, SqlError> {
-    query_v2_swap_row(ctx, uuid).await
+    query_v2_swap_row(ctx, uuid, false).await
 }
 
 /// Generic native row read — both maker and taker rows live in the
@@ -240,6 +267,7 @@ pub(super) async fn get_taker_swap_data_for_rpc(
 async fn query_v2_swap_row<T: DeserializeOwned + Send + 'static>(
     ctx: &MmArc,
     uuid: &Uuid,
+    row_is_maker: bool,
 ) -> MmResult<Option<MySwapForRpc<T>>, SqlError> {
     let ctx = ctx.clone();
     let uuid_str = uuid.to_string();
@@ -249,7 +277,7 @@ async fn query_v2_swap_row<T: DeserializeOwned + Send + 'static>(
             &ctx.sqlite_connection(),
             SELECT_MY_SWAP_V2_FOR_RPC_BY_UUID,
             &[uuid_str.as_str()],
-            MySwapForRpc::from_row,
+            |row| MySwapForRpc::from_row(&ctx, row_is_maker, row),
         )?;
         Ok(row)
     })
@@ -365,10 +393,21 @@ async fn load_v2_swap_repr<R: DeserializeOwned>(
 #[derive(Serialize)]
 #[serde(tag = "swap_type", content = "swap_data")]
 pub(crate) enum SwapRpcData {
-    MakerV1(MakerSavedSwap),
-    TakerV1(TakerSavedSwap),
-    MakerV2(MySwapForRpc<MakerSwapEvent>),
-    TakerV2(MySwapForRpc<TakerSwapEvent>),
+    MakerV1(SwapWithRecoveredLater<MakerSavedSwap>),
+    TakerV1(SwapWithRecoveredLater<TakerSavedSwap>),
+    MakerV2(SwapWithRecoveredLater<MySwapForRpc<MakerSwapEvent>>),
+    TakerV2(SwapWithRecoveredLater<MySwapForRpc<TakerSwapEvent>>),
+}
+
+/// A record as an answer carries it: its members, and `recovered_later` where the answer has it
+/// ([`recovered_later_for_answer`] for a legacy record, [`recovered_later_for_v2_answer`] for a record of version
+/// two).
+#[derive(Serialize)]
+pub(crate) struct SwapWithRecoveredLater<T> {
+    #[serde(flatten)]
+    pub(crate) swap: T,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) recovered_later: Option<RecoveredLater>,
 }
 
 /// Internal collector for "fetch one swap by uuid" failure modes.
@@ -400,25 +439,64 @@ impl From<SwapV2DbError> for FetchSwapErr {
 /// [`SwapRpcData`] variant.
 ///
 /// A legacy record is the redacted copy of [`SavedSwap::load_my_swap_secrets_hidden`] (CRD ch.51 §51.6I (status
-/// note of 2026-12-07); the set of fields is CRD ch.51 R50A item 3).
-async fn fetch_swap_data(ctx: &MmArc, uuid: Uuid, swap_type: u8) -> MmResult<Option<SwapRpcData>, FetchSwapErr> {
+/// note of 2026-12-07); the set of fields is CRD ch.51 R50A item 3). With `with_recovered_later` a record of either
+/// version carries the member `recovered_later` of a swap that ended as failed and got its money later; `active_swaps`
+/// asks without it.
+async fn fetch_swap_data(
+    ctx: &MmArc,
+    uuid: Uuid,
+    swap_type: u8,
+    with_recovered_later: bool,
+) -> MmResult<Option<SwapRpcData>, FetchSwapErr> {
     match swap_type {
         LEGACY_SWAP_TYPE => {
             let saved = SavedSwap::load_my_swap_secrets_hidden(ctx, uuid)
                 .await
                 .mm_err(Into::into)?;
-            Ok(saved.map(|swap| match swap {
-                SavedSwap::Maker(m) => SwapRpcData::MakerV1(m),
-                SavedSwap::Taker(t) => SwapRpcData::TakerV1(t),
+            // Every caller of this function is an RPC answer (`my_swap_status`, `my_recent_swaps`, `active_swaps`
+            // of the versioned form): the amounts are shown at the coins' decimals.
+            let Some(mut swap) = saved else { return Ok(None) };
+            swap.round_for_display(ctx).await;
+            let recovered_later = match with_recovered_later {
+                true => recovered_later_for_answer(ctx, &swap).await,
+                false => None,
+            };
+            Ok(Some(match swap {
+                SavedSwap::Maker(swap) => SwapRpcData::MakerV1(SwapWithRecoveredLater { swap, recovered_later }),
+                SavedSwap::Taker(swap) => SwapRpcData::TakerV1(SwapWithRecoveredLater { swap, recovered_later }),
             }))
         },
         MAKER_SWAP_V2_TYPE => {
             let row = get_maker_swap_data_for_rpc(ctx, &uuid).await.mm_err(Into::into)?;
-            Ok(row.map(SwapRpcData::MakerV2))
+            let Some(mut row) = row else { return Ok(None) };
+            let maker_decimals = display_decimals(ctx, row.my_coin()).await;
+            let taker_decimals = display_decimals(ctx, row.other_coin()).await;
+            row.round_for_display(maker_decimals, taker_decimals);
+            let failed = v2_swap_failed(row.is_finished(), maker_completed(row.events().last()));
+            let recovered_later = match with_recovered_later {
+                true => recovered_later_for_v2_answer(ctx, &uuid, failed).await,
+                false => None,
+            };
+            Ok(Some(SwapRpcData::MakerV2(SwapWithRecoveredLater {
+                swap: row,
+                recovered_later,
+            })))
         },
         TAKER_SWAP_V2_TYPE => {
             let row = get_taker_swap_data_for_rpc(ctx, &uuid).await.mm_err(Into::into)?;
-            Ok(row.map(SwapRpcData::TakerV2))
+            let Some(mut row) = row else { return Ok(None) };
+            let maker_decimals = display_decimals(ctx, row.other_coin()).await;
+            let taker_decimals = display_decimals(ctx, row.my_coin()).await;
+            row.round_for_display(maker_decimals, taker_decimals);
+            let failed = v2_swap_failed(row.is_finished(), taker_completed(row.events().last()));
+            let recovered_later = match with_recovered_later {
+                true => recovered_later_for_v2_answer(ctx, &uuid, failed).await,
+                false => None,
+            };
+            Ok(Some(SwapRpcData::TakerV2(SwapWithRecoveredLater {
+                swap: row,
+                recovered_later,
+            })))
         },
         unknown => MmError::err(FetchSwapErr::UnsupportedSwapType(unknown)),
     }
@@ -480,7 +558,7 @@ pub(crate) async fn my_swap_status_rpc(
         .mm_err(Into::into)?
         .or_mm_err(|| MySwapStatusError::NoSwapWithUuid(req.uuid))?;
 
-    fetch_swap_data(&ctx, req.uuid, swap_type)
+    fetch_swap_data(&ctx, req.uuid, swap_type, true)
         .await
         .mm_err(Into::into)?
         .or_mm_err(|| MySwapStatusError::NoSwapWithUuid(req.uuid))
@@ -553,10 +631,10 @@ pub(crate) async fn my_recent_swaps_rpc(
     // collapse the whole page, so failures are logged and dropped.
     let mut swaps = Vec::with_capacity(db_result.uuids_and_types.len());
     for (uuid, swap_type) in db_result.uuids_and_types.iter() {
-        match fetch_swap_data(&ctx, *uuid, *swap_type).await {
+        match fetch_swap_data(&ctx, *uuid, *swap_type, true).await {
             Ok(Some(data)) => swaps.push(data),
-            Ok(None) => warn!("Swap {} data doesn't exist in DB", uuid),
-            Err(e) => error!("Error {} while trying to get swap {} data", e, uuid),
+            Ok(None) => warn!("Swap {} data doesn't exist in DB", id_for_log(uuid)),
+            Err(e) => error!("Error {} while trying to get swap {} data", e, id_for_log(uuid)),
         }
     }
 
@@ -620,12 +698,12 @@ pub(crate) async fn active_swaps_rpc(
     let statuses = if req.include_status {
         let mut acc = HashMap::with_capacity(uuids_with_types.len());
         for (uuid, swap_type) in uuids_with_types.iter() {
-            match fetch_swap_data(&ctx, *uuid, *swap_type).await {
+            match fetch_swap_data(&ctx, *uuid, *swap_type, false).await {
                 Ok(Some(data)) => {
                     acc.insert(*uuid, data);
                 },
-                Ok(None) => warn!("Swap {} data doesn't exist in DB", uuid),
-                Err(e) => error!("Error {} while trying to get swap {} data", e, uuid),
+                Ok(None) => warn!("Swap {} data doesn't exist in DB", id_for_log(uuid)),
+                Err(e) => error!("Error {} while trying to get swap {} data", e, id_for_log(uuid)),
             }
         }
         acc

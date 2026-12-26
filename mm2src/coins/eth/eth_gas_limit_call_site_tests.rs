@@ -87,11 +87,7 @@ fn coin_over_entries_and_conf(
         swap_contract_address: Address::from_str("7Bc1bBDD6A0a722fC9bffC49c921B685ECB84b94").unwrap(),
         fallback_swap_contract: None,
         ticker: ticker.to_owned(),
-        web3_instances: vec![Web3Instance {
-            url: String::new(),
-            web3: web3.clone(),
-            is_parity: true,
-        }],
+        web3_instances: vec![Web3Instance::for_test("", web3.clone()).parity_for_test()],
         web3,
         ctx: ctx.weak(),
         required_confirmations: 1.into(),
@@ -101,6 +97,8 @@ fn coin_over_entries_and_conf(
         swap_gas_fee_policy: Mutex::new(SwapGasFeePolicy::default()),
         erc20_tokens_infos: Default::default(),
         custom_token: false,
+        kept_send_looks: Default::default(),
+        claim_fee_raise_cap: None,
         chain_id: None,
         logs_block_range: DEFAULT_LOGS_BLOCK_RANGE,
         logs_window: Default::default(),
@@ -364,7 +362,7 @@ fn t5_max_native_withdrawal_deducts_eth_send_coins() {
     const GAS_PRICE: u64 = 3;
     EthCoin::get_gas_price.mock_safe(|_| MockResult::Return(Box::new(futures01::future::ok(U256::from(GAS_PRICE)))));
     evm_withdraw_balance.mock_safe(|_, _| MockResult::Return(Box::new(futures01::future::ok(U256::from(BALANCE)))));
-    get_addr_nonce.mock_safe(|_, _| MockResult::Return(Box::new(futures01::future::ok(0.into()))));
+    EthCoin::nonce_for_build.mock_safe(|_, _, _, _| MockResult::Return(Box::new(futures01::future::ok(0.into()))));
     // The estimate is asked about the balance less `eth_send_coins * gas_price`, the standard transfer fee.
     thread_local! { static ESTIMATED_VALUE: RefCell<Option<U256>> = const { RefCell::new(None) }; }
     EthCoinImpl::estimate_gas.mock_safe(|_, req| {
@@ -1521,4 +1519,64 @@ fn t59_a_resend_raises_the_claim_gas_limit_by_step() {
     );
     let _ = block_on(fut.compat());
     assert_eq!(sent_gas(), vec![130_000]);
+}
+
+// ─── The token's `claim_fee_raise_cap` (plan `legacy-claim-finality-and-fee-raise`, part 3) ─────────────────
+
+/// The token route of a platform coin reads the token's own `claim_fee_raise_cap`: absent gives a token with the
+/// default cap, 0 a token whose pending claim is never replaced, a value the cap in wei; a malformed one refuses the
+/// activation and names the setting, and the platform entry's value is never used for the token.
+#[test]
+fn the_token_route_reads_the_tokens_own_claim_fee_raise_cap() {
+    let build = |platform_extra: Json, jst_extra: Json| {
+        let (ctx, platform) = coin_over_entries(EthCoinType::Eth, platform_extra, jst_extra).unwrap();
+        let token = block_on(platform.erc20_token_from_conf_or_contract("JST".to_owned(), token_address(), 1, false));
+        drop(ctx);
+        token
+    };
+    let absent = build(json!({}), json!({})).unwrap();
+    assert_eq!(absent.claim_fee_raise_cap, None);
+    assert!(absent.replaces_pending_claim());
+    let zero = build(json!({}), json!({"claim_fee_raise_cap": 0})).unwrap();
+    assert_eq!(zero.claim_fee_raise_cap, Some(U256::zero()));
+    assert!(!zero.replaces_pending_claim());
+    let own = build(json!({}), json!({"claim_fee_raise_cap": "0.005"})).unwrap();
+    assert_eq!(own.claim_fee_raise_cap, Some(U256::from(5_000_000_000_000_000u64)));
+    assert!(own.replaces_pending_claim());
+    let not_inherited = build(json!({"claim_fee_raise_cap": "0.005"}), json!({})).unwrap();
+    assert_eq!(not_inherited.claim_fee_raise_cap, None);
+    assert!(not_inherited.replaces_pending_claim());
+    let err = build(json!({}), json!({"claim_fee_raise_cap": "a lot"})).unwrap_err();
+    assert!(err.to_string().contains("claim_fee_raise_cap"), "{err}");
+}
+
+/// The legacy token activation refuses a malformed `claim_fee_raise_cap` before any node is contacted.
+#[test]
+fn the_legacy_token_route_refuses_a_malformed_claim_fee_raise_cap() {
+    let ctx = MmCtxBuilder::new()
+        .with_conf(json!({"netid": mm2_net_config::SUPPORTED_NETIDS[0], "coins": []}))
+        .into_mm_arc();
+    let conf = json!({"coin": "JST", "decimals": 18, "claim_fee_raise_cap": [1], "protocol": {"type": "ERC20",
+        "protocol_data": {"platform": "ETH", "contract_address": format!("0x{TOKEN_ADDR}")}}});
+    let params = EthCoinActivationParams {
+        urls: vec!["http://dummy.dummy".to_owned()],
+        swap_contract_address: Some(swap_contract()),
+        ..Default::default()
+    };
+    let err = block_on(eth_coin_from_params_with_priv_key(
+        &ctx,
+        "JST",
+        &conf,
+        &params,
+        &[1u8; 32],
+        CoinProtocol::ERC20 {
+            platform: "ETH".to_owned(),
+            contract_address: format!("0x{TOKEN_ADDR}"),
+        },
+    ))
+    .unwrap_err();
+    match err.get_inner() {
+        EthCoinBuildError::InvalidConfig(message) => assert!(message.contains("claim_fee_raise_cap"), "{message}"),
+        other => panic!("expected InvalidConfig, got {other:?}"),
+    }
 }

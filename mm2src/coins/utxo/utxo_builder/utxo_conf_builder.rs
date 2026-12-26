@@ -1,9 +1,11 @@
-use crate::utxo::header_layout_fallback::ChainVariant;
+use crate::utxo::header_layout_fallback::{accepted_layout_names, ChainVariant, HeaderKeyValue, HeaderKeys,
+                                          HeaderReadPolicy, LogFlags};
 use crate::utxo::min_fee_retry::{min_fee_retry_enabled, MinFeeRetry, MIN_FEE_RETRY_KEY};
 use crate::utxo::rpc_clients::EstimateFeeMode;
 use crate::utxo::{parse_hex_encoded_u32, UtxoCoinConf, DEFAULT_DYNAMIC_FEE_VOLATILITY_PERCENT, KMD_MTP_BLOCK_COUNT,
                   MATURE_CONFIRMATIONS_DEFAULT};
 use crate::UtxoActivationParams;
+use chain::{header_layouts, HeaderLayout};
 use common::log::warn;
 use crypto::trezor::utxo::TrezorUtxoCoin;
 use crypto::{Bip32Error, ChildNumber};
@@ -15,7 +17,6 @@ use mm2_core::mm_ctx::MmArc;
 use mm2_err_handle::prelude::*;
 use script::SignatureVersion;
 use serde_json::{self as json, Value as Json};
-use serialization::CoinVariant;
 use std::num::NonZeroU64;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -188,9 +189,10 @@ pub enum UtxoConfError {
     InvalidSpvConf(String),
     InvalidDecimals(String),
     #[display(
-        fmt = "{}: unrecognized 'protocol.header_layout' value {}; expected \"riecoin\" or \"kawpow_auxpow_mixed\"",
+        fmt = "{}: unrecognized 'protocol.header_layout' value {}; expected one of {}",
         ticker,
-        value
+        value,
+        "accepted_layout_names()"
     )]
     InvalidHeaderLayout {
         ticker: String,
@@ -207,25 +209,73 @@ pub enum UtxoConfError {
         fmt = "{}: unrecognized 'protocol.chain_variant' value {}; expected one of {}",
         ticker,
         value,
-        "ChainVariant::names()"
+        "accepted_layout_names()"
     )]
     InvalidChainVariant {
         ticker: String,
         value: String,
     },
-    /// A coin with `chain_variant` `"KRGN"` asks for header verification (CRD ch.37 D37.5.11.2).
+    /// A coin whose selected layout can name the block identity "not known" for a header it reads asks for header
+    /// verification (CRD ch.37 D37.5.11.2, R37.5.14b, R37.5.15f): Kerrigan, Bitcoin Atom.
     #[display(
-        fmt = "{}: 'protocol.chain_variant' \"{}\" cannot be combined with {}: header verification (SPV) needs the \
-               chain's block identity hash, which is not supported for this chain; remove {} from the coin entry",
+        fmt = "{}: 'protocol.{}' \"{}\" selects a header layout that cannot name the block identity hash of every \
+               header, so it cannot be combined with {}: header verification (SPV) needs that hash; remove {} from \
+               the coin entry",
         ticker,
-        "ChainVariant::Krgn.name()",
+        key,
+        value,
         keys,
         keys
     )]
-    KerriganWithSpv {
+    UnknownIdentityWithSpv {
         ticker: String,
+        /// The header key that selected the layout: `header_layout` or `chain_variant`.
+        key: &'static str,
+        /// The key's value, as the entry writes it.
+        value: String,
         /// The key or keys that asked for header verification, quoted and joined with " and ".
         keys: String,
+    },
+    /// The coin's `unconfirmed_chain_limit` is not a non-negative integer that fits 32 bits.
+    #[display(
+        fmt = "Invalid '{}' {}: expected a non-negative integer (0 for no limit), or omit the key for the default {}",
+        "crate::utxo::chain_room::UNCONFIRMED_CHAIN_LIMIT_KEY",
+        found,
+        "crate::utxo::chain_room::DEFAULT_UNCONFIRMED_CHAIN_LIMIT"
+    )]
+    InvalidUnconfirmedChainLimit {
+        found: String,
+    },
+    /// The coin's `claim_replaceable` is not a JSON boolean (plan `legacy-claim-finality-and-fee-raise`, part 4).
+    #[display(
+        fmt = "Invalid '{}' {}: expected true or false, or omit the key for false",
+        "crate::utxo::claim_fee_raise::CLAIM_REPLACEABLE_KEY",
+        found
+    )]
+    InvalidClaimReplaceable {
+        found: String,
+    },
+    /// `claim_replaceable` is `true` on a coin whose legacy claim must not be replaceable (part 4).
+    #[display(
+        fmt = "'{}' must not be true for {}: {}; remove the key or set it to false",
+        "crate::utxo::claim_fee_raise::CLAIM_REPLACEABLE_KEY",
+        ticker,
+        reason
+    )]
+    ClaimReplaceableNotAllowed {
+        ticker: String,
+        reason: &'static str,
+    },
+    /// The coin's `min_volume_claim_fee_multiple` is not a whole number of 0 or more (plan
+    /// `swap-minimum-for-claim-fee`).
+    #[display(
+        fmt = "Invalid '{}' {}: expected a whole number of 0 or more (0 for no limit), or omit the key for the \
+               node's value",
+        "crate::claim_fee_limit::MIN_VOLUME_CLAIM_FEE_MULTIPLE_KEY",
+        found
+    )]
+    InvalidMinVolumeClaimFeeMultiple {
+        found: String,
     },
 }
 
@@ -322,6 +372,9 @@ pub struct UtxoConfBuilder<'a> {
     /// when the key is absent.
     min_fee_retry_node_switch: Option<bool>,
     unrecognised_enum_policy: UnrecognisedEnumPolicy,
+    /// The coin entry whose `unconfirmed_chain_limit` the coin takes, when it is not the coin's own: a QRC20 token's
+    /// sends are transactions of its platform's chain, so it takes the platform's limit.
+    chain_limit_conf: Option<Json>,
 }
 
 impl<'a> UtxoConfBuilder<'a> {
@@ -336,7 +389,15 @@ impl<'a> UtxoConfBuilder<'a> {
                 .collect(),
             min_fee_retry_node_switch: None,
             unrecognised_enum_policy: UnrecognisedEnumPolicy::default(),
+            chain_limit_conf: None,
         }
+    }
+
+    /// Takes `unconfirmed_chain_limit` from the coin entry `conf` (the platform's) instead of the coin's own entry;
+    /// `None` keeps the coin's own. A platform without an entry (JSON `null`) gives the default.
+    pub fn with_chain_limit_conf(mut self, conf: Option<Json>) -> Self {
+        self.chain_limit_conf = conf;
+        self
     }
 
     /// Sets the node-level `header_layout_fallback_families` policy (see [`header_layout_fallback_families`]).
@@ -428,6 +489,7 @@ impl<'a> UtxoConfBuilder<'a> {
         let mature_confirmations = self.mature_confirmations();
 
         let is_pos = self.is_pos();
+        let is_posv = self.is_posv();
         let segwit = self.segwit();
         let force_min_relay_fee = self.conf["force_min_relay_fee"].as_bool().unwrap_or(false);
         let mtp_block_count = self.mtp_block_count();
@@ -438,15 +500,39 @@ impl<'a> UtxoConfBuilder<'a> {
         let header_layout = self.header_layout()?;
         let chain_variant = self.chain_variant()?;
         // The callers that read only address-related fields never verify headers, so the refusal is not for them.
-        if chain_variant == Some(ChainVariant::Krgn) && self.unrecognised_enum_policy != UnrecognisedEnumPolicy::NotUsed
-        {
-            self.refuse_kerrigan_spv(enable_spv_proof)?;
+        if self.unrecognised_enum_policy != UnrecognisedEnumPolicy::NotUsed {
+            self.refuse_unknown_identity_spv(header_layout, chain_variant, enable_spv_proof)?;
         }
+        let header_layout = header_layout.map(|value| value.layout);
         let protocol_header_reader = self.protocol_header_reader();
+        let unconfirmed_chain_limit = crate::utxo::chain_room::unconfirmed_chain_limit_from_conf(
+            self.chain_limit_conf.as_ref().unwrap_or(self.conf),
+        )
+        .map_to_mm(|found| UtxoConfError::InvalidUnconfirmedChainLimit { found })?;
+        let claim_replaceable = crate::utxo::claim_fee_raise::claim_replaceable_from_conf(self.conf)
+            .map_to_mm(|found| UtxoConfError::InvalidClaimReplaceable { found })?;
+        // The callers that read only address-related fields never build a claim, so the refusal is not for them.
+        if claim_replaceable && self.unrecognised_enum_policy != UnrecognisedEnumPolicy::NotUsed {
+            if let Some(reason) = crate::utxo::claim_fee_raise::claim_never_replaceable(self.ticker, self.conf) {
+                return MmError::err(UtxoConfError::ClaimReplaceableNotAllowed {
+                    ticker: self.ticker.to_owned(),
+                    reason,
+                });
+            }
+        }
+
+        let min_volume_claim_fee_multiple = crate::claim_fee_limit::coin_claim_fee_multiple(self.conf)
+            .map_to_mm(|found| UtxoConfError::InvalidMinVolumeClaimFeeMultiple { found })?;
+        // The callers that read only address-related fields have no orders, so the warning is not for them.
+        if self.unrecognised_enum_policy != UnrecognisedEnumPolicy::NotUsed {
+            let warning = min_volume_claim_fee_multiple.and_then(crate::claim_fee_limit::low_multiple_warning);
+            warnings.extend(warning.map(|warning| format!("{}: {warning}", self.ticker)));
+        }
 
         let conf = UtxoCoinConf {
             ticker: self.ticker.to_owned(),
             is_pos,
+            is_posv,
             requires_notarization,
             overwintered,
             pub_addr_prefix,
@@ -484,7 +570,11 @@ impl<'a> UtxoConfBuilder<'a> {
             header_layout_fallback_families: self.header_layout_fallback_families.clone(),
             header_layout_fallback_logged: Arc::new(AtomicBool::new(false)),
             header_time_only_logged: Arc::new(AtomicBool::new(false)),
+            header_layout_missing_key_logged: Arc::new(AtomicBool::new(false)),
             min_fee_retry: MinFeeRetry::new(min_fee_retry_enabled(self.conf, self.min_fee_retry_node_switch)),
+            unconfirmed_chain_limit,
+            claim_replaceable,
+            min_volume_claim_fee_multiple,
         };
         Ok((conf, warnings))
     }
@@ -698,6 +788,9 @@ impl<'a> UtxoConfBuilder<'a> {
 
     fn is_pos(&self) -> bool { self.conf["isPoS"].as_u64() == Some(1) }
 
+    /// The `isPoSV` key, read like `isPoS` (CRD ch.38 R38.6.1, status note of 2026-12-09).
+    fn is_posv(&self) -> bool { self.conf["isPoSV"].as_u64() == Some(1) }
+
     fn segwit(&self) -> bool { self.conf["segwit"].as_bool().unwrap_or(false) }
 
     fn mtp_block_count(&self) -> NonZeroU64 {
@@ -716,10 +809,26 @@ impl<'a> UtxoConfBuilder<'a> {
 
     fn enable_spv_proof(&self) -> bool { self.conf["enable_spv_proof"].as_bool().unwrap_or(false) }
 
-    /// Refuses header verification for a `"KRGN"` coin (CRD ch.37 D37.5.11.2): `enable_spv_proof` set to
-    /// true or a non-null `spv_conf`. Header storage, proofs and linkage need the chain's X11 block
-    /// identity hash, which `BlockHeader::hash` does not compute for this layout.
-    fn refuse_kerrigan_spv(&self, enable_spv_proof: bool) -> UtxoConfResult<()> {
+    /// Refuses header verification for a coin whose selected layout can name the block identity "not known" for a
+    /// header it reads, by either key (CRD ch.37 D37.5.11.2, R37.5.14b, R37.5.15f): `enable_spv_proof` set to true or a
+    /// non-null `spv_conf`. Header storage, proofs and linkage need the chain's block identity hash, which
+    /// `BlockHeader::hash` does not compute for such a header (Kerrigan: every header; Bitcoin Atom: a proof-of-stake
+    /// header). The layout says so itself ([`chain::HeaderLayout::may_name_unknown_identity`]). The selected layout is
+    /// the one of `header_layout` when that key is present (R37.5.9a), else the one of `chain_variant`.
+    fn refuse_unknown_identity_spv(
+        &self,
+        header_layout: Option<HeaderKeyValue>,
+        chain_variant: Option<HeaderKeyValue>,
+        enable_spv_proof: bool,
+    ) -> UtxoConfResult<()> {
+        let (key, selected) = match (header_layout, chain_variant) {
+            (Some(value), _) => ("header_layout", value),
+            (None, Some(value)) => ("chain_variant", value),
+            (None, None) => return Ok(()),
+        };
+        if !selected.layout.may_name_unknown_identity() {
+            return Ok(());
+        }
         let mut keys = Vec::new();
         if enable_spv_proof {
             keys.push("'enable_spv_proof'");
@@ -730,26 +839,28 @@ impl<'a> UtxoConfBuilder<'a> {
         if keys.is_empty() {
             return Ok(());
         }
-        MmError::err(UtxoConfError::KerriganWithSpv {
+        MmError::err(UtxoConfError::UnknownIdentityWithSpv {
             ticker: self.ticker.to_owned(),
+            key,
+            value: selected.name.to_owned(),
             keys: keys.join(" and "),
         })
     }
 
-    /// Reads the Reloaded-only `protocol.header_layout` key (CRD ch.37 R37.5.9): from the
+    /// Reads the Reloaded-only `protocol.header_layout` key (CRD ch.37 R37.5.9, R37.5.14): from the
     /// raw `protocol` object beside `type`, as a plain case-sensitive string, outside the typed
-    /// protocol descriptor. Absent means no effect; any present value that is not one of the closed
-    /// value set (including a non-string) fails the coin build and falls back to nothing.
+    /// protocol descriptor. Absent means no effect; any present value that is not a name of the layout
+    /// table (including a non-string) fails the coin build and falls back to nothing.
     ///
     /// Precedence (R37.5.9a): the layout read here governs the coin's header reads over the family
     /// `chain_variant` pins; `chain_variant` is still read and validated beside it.
-    fn header_layout(&self) -> UtxoConfResult<Option<CoinVariant>> {
+    fn header_layout(&self) -> UtxoConfResult<Option<HeaderKeyValue>> {
         let Some(value) = self.conf["protocol"].get("header_layout") else {
             return Ok(None);
         };
         value
             .as_str()
-            .and_then(CoinVariant::from_header_layout)
+            .and_then(HeaderKeyValue::from_value)
             .map(Some)
             .or_mm_err(|| UtxoConfError::InvalidHeaderLayout {
                 ticker: self.ticker.to_owned(),
@@ -757,17 +868,18 @@ impl<'a> UtxoConfBuilder<'a> {
             })
     }
 
-    /// Reads `protocol.chain_variant` (CRD ch.37 R37.5.1): from the raw `protocol` object beside
-    /// `type`, as a plain string compared exactly and case-sensitively against the nine spellings,
-    /// outside the typed protocol descriptor. Absent means no key; any present value that is not one
-    /// of the nine (including a non-string) fails the coin build.
-    fn chain_variant(&self) -> UtxoConfResult<Option<ChainVariant>> {
+    /// Reads `protocol.chain_variant` (CRD ch.37 R37.5.1, R37.5.14): from the raw `protocol` object
+    /// beside `type`, as a plain string compared exactly and case-sensitively against the names of the
+    /// layout table, the same names `header_layout` accepts, outside the typed protocol descriptor.
+    /// Absent means no key; any present value that is not a name of the table (including a non-string)
+    /// fails the coin build.
+    fn chain_variant(&self) -> UtxoConfResult<Option<HeaderKeyValue>> {
         let Some(value) = self.conf["protocol"].get("chain_variant") else {
             return Ok(None);
         };
         value
             .as_str()
-            .and_then(ChainVariant::from_name)
+            .and_then(HeaderKeyValue::from_value)
             .map(Some)
             .or_mm_err(|| UtxoConfError::InvalidChainVariant {
                 ticker: self.ticker.to_owned(),
@@ -775,13 +887,31 @@ impl<'a> UtxoConfBuilder<'a> {
             })
     }
 
+    /// The header read policy that this entry's header keys and the node switch select, with log flags of its own.
+    /// Reads no other key of the entry. For a coin that reads the chain of another entry: a QRC20 token reads its
+    /// platform's when it refreshes the block window of the record it shares (CRD ch.38 R38.5B.10 item 5).
+    ///
+    /// # Errors
+    ///
+    /// The entry's `protocol.header_layout` or `protocol.chain_variant` holds a value outside its closed set.
+    pub(crate) fn header_read_policy(&self) -> UtxoConfResult<HeaderReadPolicy> {
+        let keys = HeaderKeys {
+            ticker: self.ticker,
+            header_layout: self.header_layout()?.map(|value| value.layout),
+            chain_variant: self.chain_variant()?,
+            protocol_header_reader: self.protocol_header_reader(),
+            fallback_families: &self.header_layout_fallback_families,
+        };
+        Ok(HeaderReadPolicy::for_keys(&keys, LogFlags::default()))
+    }
+
     /// The reader of a coin with neither header key: Qtum for the QTUM and QRC20 protocol types,
-    /// standard otherwise. A documented divergence from R37.5.1, which maps an absent key to the
-    /// default family for every protocol type; the maintainer keeps it.
-    fn protocol_header_reader(&self) -> CoinVariant {
+    /// the default layout otherwise. A documented divergence from R37.5.1, which maps an absent key to
+    /// the default family for every protocol type; the maintainer keeps it.
+    fn protocol_header_reader(&self) -> &'static dyn HeaderLayout {
         match self.conf["protocol"]["type"].as_str() {
-            Some("QTUM") | Some("QRC20") => CoinVariant::Qtum,
-            _ => CoinVariant::Standard,
+            Some("QTUM") | Some("QRC20") => header_layouts::QTUM,
+            _ => header_layouts::default_layout(),
         }
     }
 }
@@ -841,6 +971,139 @@ mod tests {
             let err = build("RIN", json!({"coin": "RIN", "fee_estimate_cache_secs": bad.clone()})).unwrap_err();
             assert!(err.to_string().contains("fee_estimate_cache_secs"), "{bad}: {err}");
         }
+    }
+
+    /// Plan `swap-minimum-for-claim-fee`: the coin's own `min_volume_claim_fee_multiple` is a whole number of 0 or
+    /// more, absent (or `null`) without one, and anything else refuses the activation with an error that names the key.
+    /// 1 to 9 is taken with one warning, which a caller that reads only address fields does not get.
+    #[test]
+    fn min_volume_claim_fee_multiple_of_a_coin_is_a_whole_number_or_absent() {
+        const KEY: &str = "min_volume_claim_fee_multiple";
+        let policy = UnrecognisedEnumPolicy::Fail;
+        let entry = |value: Json| json!({"coin": "RIN", "pubtype": 60, "min_volume_claim_fee_multiple": value});
+        let (absent, warnings) = warnings_of("RIN", json!({"coin": "RIN", "pubtype": 60}), policy);
+        assert_eq!((absent.min_volume_claim_fee_multiple, warnings), (None, Vec::new()));
+        for (value, multiple) in [
+            (json!(null), None),
+            (json!(0), Some(0)),
+            (json!(10), Some(10)),
+            (json!(40), Some(40)),
+        ] {
+            let (conf, warnings) = warnings_of("RIN", entry(value.clone()), policy);
+            assert_eq!(conf.min_volume_claim_fee_multiple, multiple, "{value}");
+            assert_eq!(warnings, Vec::<String>::new(), "{value}");
+        }
+        for low in 1..10 {
+            let (conf, warnings) = warnings_of("RIN", entry(json!(low)), policy);
+            assert_eq!(conf.min_volume_claim_fee_multiple, Some(low));
+            assert_eq!(warnings.len(), 1, "{low}");
+            assert!(warnings[0].starts_with("RIN: ") && warnings[0].contains(KEY));
+            assert!(warnings_of("RIN", entry(json!(low)), UnrecognisedEnumPolicy::NotUsed)
+                .1
+                .is_empty());
+        }
+        for bad in [json!(-1), json!(1.5), json!("40"), json!(true), json!([])] {
+            let err = build_with("RIN", entry(bad.clone()), policy).unwrap_err().into_inner();
+            assert!(
+                matches!(err, UtxoConfError::InvalidMinVolumeClaimFeeMultiple { .. }),
+                "{bad}: {err:?}"
+            );
+            assert!(err.to_string().contains(KEY), "{bad}: {err}");
+        }
+    }
+
+    /// The node's multiple applies to a coin whose fee is read from the network. An entry without `txfee` has a
+    /// fixed fee, so it is not one of them; `txfee: 0` asks for the network's.
+    #[test]
+    fn an_entry_without_txfee_has_a_fixed_fee() {
+        use crate::utxo::utxo_builder::utxo_coin_builder::{classify_tx_fee_conf, TxFeeConfClass};
+        assert!(matches!(classify_tx_fee_conf(&json!({})), TxFeeConfClass::Fixed(_)));
+        assert!(matches!(
+            classify_tx_fee_conf(&json!({"txfee": 0})),
+            TxFeeConfClass::Dynamic
+        ));
+    }
+
+    /// CRD ch.38 R38.6.1, status note of 2026-12-09: `isPoSV: 1` gives the PoSV setting; without it, or with
+    /// another value, the setting is off. `isPoS` stays its own key.
+    #[test]
+    fn is_posv_follows_the_is_posv_key() {
+        let conf = build("RDD", json!({"coin": "RDD", "isPoSV": 1, "txversion": 2})).unwrap();
+        assert!(conf.is_posv);
+        assert!(!conf.is_pos);
+        for entry in [
+            json!({"coin": "RDD"}),
+            json!({"coin": "RDD", "isPoSV": 0}),
+            json!({"coin": "RDD", "isPoSV": true}),
+            json!({"coin": "RDD", "isPoS": 1}),
+        ] {
+            assert!(!build("RDD", entry.clone()).unwrap().is_posv, "{entry}");
+        }
+        assert!(build("PPC", json!({"coin": "PPC", "isPoS": 1})).unwrap().is_pos);
+    }
+
+    /// The limit of unconfirmed transactions in one chain is 25 for every UTXO coin entry that does not set
+    /// `unconfirmed_chain_limit` (a standard coin, an overwintered one, a BCH-style one, QTUM), the value of the key
+    /// when it sets one, and `0` turns the check off. Any other value fails the build naming the key.
+    #[test]
+    fn unconfirmed_chain_limit_is_25_unless_the_coin_sets_it() {
+        use crate::utxo::chain_room::DEFAULT_UNCONFIRMED_CHAIN_LIMIT;
+        assert_eq!(DEFAULT_UNCONFIRMED_CHAIN_LIMIT, 25);
+        let entries = [
+            ("RIN", json!({"coin": "RIN", "protocol": {"type": "UTXO"}})),
+            (
+                "ZEC",
+                json!({"coin": "ZEC", "overwintered": 1, "txversion": 4, "protocol": {"type": "UTXO"}}),
+            ),
+            (
+                "BCH",
+                json!({"coin": "BCH", "fork_id": "0x40", "protocol": {"type": "BCH", "protocol_data": {"slp_prefix": "slptest"}}}),
+            ),
+            ("QTUM", json!({"coin": "QTUM", "protocol": {"type": "QTUM"}})),
+            ("NULL", json!({"coin": "NULL", "unconfirmed_chain_limit": null})),
+        ];
+        for (ticker, conf) in entries {
+            assert_eq!(build(ticker, conf).unwrap().unconfirmed_chain_limit, 25, "{ticker}");
+        }
+        for limit in [0u32, 1, 50, 101] {
+            let conf = json!({"coin": "RIN", "unconfirmed_chain_limit": limit});
+            assert_eq!(build("RIN", conf).unwrap().unconfirmed_chain_limit, limit);
+        }
+        for bad in [
+            json!(-1),
+            json!("25"),
+            json!(2.5),
+            json!(4_294_967_296u64),
+            json!(true),
+            json!([25]),
+        ] {
+            let err = build("RIN", json!({"coin": "RIN", "unconfirmed_chain_limit": bad.clone()})).unwrap_err();
+            assert!(err.to_string().contains("unconfirmed_chain_limit"), "{bad}: {err}");
+        }
+    }
+
+    /// A coin built with its platform's entry for the limit (a QRC20 token) takes the platform's limit, whatever its
+    /// own entry says, and the default when the platform has no entry or no key.
+    #[test]
+    fn a_coin_with_a_platform_entry_for_the_limit_takes_the_platforms_limit() {
+        let token = json!({"coin": "QRC", "unconfirmed_chain_limit": 40, "protocol": {"type": "QRC20"}});
+        let with_platform = |platform: Option<Json>| {
+            UtxoConfBuilder::new(&token, &params(), "QRC")
+                .with_chain_limit_conf(platform)
+                .build()
+        };
+        assert_eq!(with_platform(None).unwrap().unconfirmed_chain_limit, 40);
+        let qtum = json!({"coin": "QTUM", "unconfirmed_chain_limit": 10});
+        assert_eq!(with_platform(Some(qtum)).unwrap().unconfirmed_chain_limit, 10);
+        assert_eq!(
+            with_platform(Some(json!({"coin": "QTUM"})))
+                .unwrap()
+                .unconfirmed_chain_limit,
+            25
+        );
+        assert_eq!(with_platform(Some(Json::Null)).unwrap().unconfirmed_chain_limit, 25);
+        let bad = json!({"coin": "QTUM", "unconfirmed_chain_limit": "x"});
+        assert!(with_platform(Some(bad)).is_err());
     }
 
     fn rxd_conf() -> Json { json!({"coin": "RXD", "fork_id": "0x40", "signature_version": "fork_id_rxd"}) }

@@ -432,3 +432,67 @@ fn the_nft_chain_is_a_dependent_with_no_coin_entry() {
     block_on(coins_ctx.reactivate_platform_with_tokens("PLAT", vec![])).unwrap();
     assert_eq!(block_on(coins_ctx.dependents_of("PLAT")), set(&["NFT_PLAT"]));
 }
+
+// The hook of a coin that joins the registry (CRD ch.09 §9.10B B5)
+
+/// Installs a hook that notes the ticker of every coin it is given.
+fn noting_hook(coins_ctx: &CoinsContext) -> Arc<std::sync::Mutex<Vec<String>>> {
+    let noted = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = noted.clone();
+    block_on(coins_ctx.set_coin_registered_hook(Arc::new(move |coin: &MmCoinEnum| {
+        sink.lock().unwrap().push(coin.ticker().to_owned())
+    })));
+    noted
+}
+
+fn noted(noted: &std::sync::Mutex<Vec<String>>) -> Vec<String> { std::mem::take(&mut *noted.lock().unwrap()) }
+
+/// Every way into the registry runs the hook once per coin it registers: the registration of the legacy `enable` and
+/// `electrum` and of the task-based standalone activations (`lp_register_coin_with_work`), a coin added on its own,
+/// a token, a platform with its tokens, and the tokens of a passive platform's re-activation. A refused ticker runs
+/// nothing.
+#[test]
+fn every_registration_route_runs_the_registered_hook() {
+    let (ctx, coins_ctx) = ctx_and_coins();
+    let hook = noting_hook(&coins_ctx);
+
+    let params = |ticker: &str| RegisterCoinParams {
+        ticker: ticker.to_owned(),
+        tx_history: false,
+    };
+    block_on(lp_register_coin(&ctx, test_coin("LEGACY"), params("LEGACY"))).unwrap();
+    assert_eq!(
+        noted(&hook),
+        ["LEGACY"],
+        "legacy enable, electrum and the standalone tasks"
+    );
+    assert!(block_on(lp_register_coin(&ctx, test_coin("LEGACY"), params("LEGACY"))).is_err());
+    assert!(noted(&hook).is_empty(), "a refused ticker");
+
+    block_on(coins_ctx.add_coin(test_coin("ALONE"))).unwrap();
+    assert_eq!(noted(&hook), ["ALONE"]);
+
+    block_on(coins_ctx.add_platform_with_tokens(test_coin("PLAT"), vec![test_coin("T1"), test_coin("T2")])).unwrap();
+    let mut platform = noted(&hook);
+    platform.sort();
+    assert_eq!(platform, ["PLAT", "T1", "T2"], "a platform with its tokens");
+
+    block_on(coins_ctx.add_token("PLAT", test_coin("T3"))).unwrap();
+    assert_eq!(noted(&hook), ["T3"], "a token, a layer-two coin");
+
+    assert!(block_on(coins_ctx.make_passive("PLAT")));
+    block_on(coins_ctx.reactivate_platform_with_tokens("PLAT", vec![test_coin("T1"), test_coin("T4")])).unwrap();
+    assert_eq!(
+        noted(&hook),
+        ["T4"],
+        "the re-activation registers only the new token; the platform kept its subscription"
+    );
+}
+
+/// Without a registered hook the registry registers as before.
+#[test]
+fn the_registry_works_without_a_hook() {
+    let (ctx, coins_ctx) = ctx_and_coins();
+    block_on(coins_ctx.add_coin(test_coin("ALONE"))).unwrap();
+    assert!(block_on(lp_coinfind(&ctx, "ALONE")).unwrap().is_some());
+}

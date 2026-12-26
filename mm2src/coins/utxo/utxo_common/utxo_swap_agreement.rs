@@ -3,8 +3,9 @@
 // R100, read as before (one node).
 
 use super::*;
-use crate::swap_evidence::{agree, agree_with_tips, node_name, Agreement, ReadyMode, SwapEvidencePolicy};
-use crate::utxo::header_layout_fallback::HeaderReadPolicy;
+use crate::swap_evidence::{agree, agree_toward_send, is_shown_spent, node_name, shown_spent, Agreement, ReadyMode,
+                           ReadyRun, SwapEvidencePolicy};
+use crate::utxo::header_layout_fallback::{HeaderLayoutFallback, HeaderReadPolicy};
 use crate::utxo::rpc_clients::{ElectrumClient, SpentOutputInfo};
 
 /// The servers of an Electrum client a read is agreed on, in the pool's own preference order.
@@ -36,7 +37,8 @@ pub(crate) fn evidence_nodes(coin: &UtxoCoinFields, policy: &SwapEvidencePolicy)
 /// Electrum-backed or daemon-backed UTXO, QTUM or BCH coin under its effective `policy`. Over Electrum the servers are
 /// judged by [`ElectrumClient::swap_evidence_ready`]; a coin read through the operator's own daemon is ready while the
 /// daemon answers `getblockcount` within the probe timeout (asked in a series of attempts, at most once per window).
-/// A coin whose family has not adopted R100 is ready. `mode` is who asks ([`ReadyMode`]).
+/// Then the chain time must be readable ([`chain_time_ready`]). A coin whose family has not adopted R100 is ready.
+/// `mode` is who asks ([`ReadyMode`]).
 ///
 /// # Errors
 ///
@@ -63,23 +65,136 @@ pub(crate) async fn swap_evidence_ready_as(
         return Ok(());
     }
     match &coin.rpc_client {
-        UtxoRpcClientEnum::Electrum(client) => client.swap_evidence_ready(ticker, platform, policy, false, mode).await,
+        UtxoRpcClientEnum::Electrum(client) => {
+            client
+                .swap_evidence_ready(ticker, platform, policy, false, mode)
+                .await?
+        },
         UtxoRpcClientEnum::Native(native) => {
-            // The daemon is the node the operator trusts (R100 item 6), whatever form the stored policy takes.
-            let policy = match policy {
-                SwapEvidencePolicy::Insufficient { .. } => policy.clone(),
-                _ => SwapEvidencePolicy::OwnDaemon,
-            };
             let native = native.clone();
-            own_daemon_ready(ticker, platform, &policy, mode, move |_bound| {
+            own_daemon_ready(ticker, platform, &native_policy(policy), mode, move |_bound| {
                 // The request is built here, not inside the future: the first attempt is built by the check itself.
                 let request = native.get_block_count().compat();
                 async move { request.await.is_ok() }
             })
-            .await
+            .await?
         },
         // A Light-mode ZHTLC coin judges its lightwalletd servers itself (`ZCoin::swap_evidence_ready`); no UTXO
         // coin is built over this backend.
+        #[cfg(not(target_arch = "wasm32"))]
+        UtxoRpcClientEnum::LightWalletD(_) => return Ok(()),
+    }
+    chain_time_ready(ticker, platform, coin, policy, mode).await
+}
+
+/// The policy a coin read through the operator's own daemon is judged under: the daemon is the node the operator
+/// trusts (R100 item 6), whatever form the stored policy takes.
+fn native_policy(policy: &SwapEvidencePolicy) -> SwapEvidencePolicy {
+    match policy {
+        SwapEvidencePolicy::Insufficient { .. } => policy.clone(),
+        _ => SwapEvidencePolicy::OwnDaemon,
+    }
+}
+
+/// The second judgement of the readiness check, after the first has passed (maintainer decision of 2026-12-17 under
+/// CRD ch.51 R100): the chain time (the median time past) of `coin`, which a claim takes its lock time from and a
+/// refund waits for, has been read from as many hosts as a refund needs. Over Electrum every usable server may be
+/// asked, each at its own tip with the coin's own header reader; the own daemon is asked as [`get_current_mtp`] asks it.
+/// The names are those of [`swap_evidence_ready_as`].
+///
+/// # Errors
+///
+/// The text of [`crate::swap_evidence::not_ready_text`], which names the coin and the kind only.
+pub(crate) async fn chain_time_ready(
+    ticker: &str,
+    platform: &str,
+    coin: &UtxoCoinFields,
+    policy: &SwapEvidencePolicy,
+    mode: ReadyMode,
+) -> Result<(), String> {
+    let run = ReadyRun::of_node(mode);
+    chain_time_ready_at(ticker, platform, coin, policy, run, common::now_float()).await
+}
+
+/// [`chain_time_ready`] at the time `now`, with the settings of `run`.
+pub(crate) async fn chain_time_ready_at(
+    ticker: &str,
+    platform: &str,
+    coin: &UtxoCoinFields,
+    policy: &SwapEvidencePolicy,
+    run: ReadyRun,
+    now: f64,
+) -> Result<(), String> {
+    let own_daemon = crate::swap_evidence::shared_chain_time_probes();
+    chain_time_ready_over(ticker, platform, coin, policy, own_daemon, run, now).await
+}
+
+/// [`chain_time_ready_at`] with the reads of an own daemon kept in `own_daemon_probes`, which the node shares by
+/// process (a test passes a record of its own: the record forgets what has expired at the time of a claim, so a check
+/// at a moved time would change what another check sees). An Electrum client keeps its own record.
+pub(crate) async fn chain_time_ready_over(
+    ticker: &str,
+    platform: &str,
+    coin: &UtxoCoinFields,
+    policy: &SwapEvidencePolicy,
+    own_daemon_probes: &crate::swap_evidence::ReadinessProbes,
+    run: ReadyRun,
+    now: f64,
+) -> Result<(), String> {
+    let count = coin.conf.mtp_block_count;
+    let headers = HeaderReadPolicy::for_conf(&coin.conf);
+    // Two coins can share one client and read its headers differently: each reading has its own record.
+    let fallback = HeaderLayoutFallback::for_conf(&coin.conf).is_some();
+    let reader = format!("{:?}, fallback {fallback}, {count} blocks", headers.layout());
+    match &coin.rpc_client {
+        UtxoRpcClientEnum::Electrum(client) => {
+            client
+                .chain_time_ready_at(ticker, platform, policy, &reader, count, &headers, run, now)
+                .await
+        },
+        UtxoRpcClientEnum::Native(native) => {
+            let native = native.clone();
+            crate::swap_evidence::chain_time_ready_at(
+                ticker,
+                &native_policy(policy),
+                &[crate::swap_evidence::OWN_DAEMON_LABEL],
+                |label| (*label).to_owned(),
+                |_| true,
+                own_daemon_probes,
+                crate::swap_evidence::ReadyScope {
+                    key: &format!("{platform}, {reader}"),
+                    platform,
+                },
+                run,
+                |_| {
+                    let (native, headers) = (native.clone(), headers.clone());
+                    move |_bound| {
+                        let (native, headers) = (native.clone(), headers.clone());
+                        // Built here, as the probe of the daemon above.
+                        let tip = native.get_block_count().compat();
+                        async move {
+                            let read = match tip.await {
+                                Ok(tip) => native
+                                    .get_median_time_past_with_policy(tip, count, headers)
+                                    .compat()
+                                    .await
+                                    .map_err(|e| e.to_string()),
+                                Err(e) => Err(e.to_string()),
+                            };
+                            if let Err(e) = &read {
+                                debug!(
+                                    "swap evidence: the chain time of {} cannot be read from the own daemon: {}",
+                                    native.coin_ticker, e
+                                );
+                            }
+                            read.is_ok()
+                        }
+                    }
+                },
+                now,
+            )
+            .await
+        },
         #[cfg(not(target_arch = "wasm32"))]
         UtxoRpcClientEnum::LightWalletD(_) => Ok(()),
     }
@@ -117,7 +232,7 @@ where
 }
 
 /// The error text of a failed ask: never the server's own text, which may name an address.
-fn ask_error(what: &str, label: &str, detail: impl std::fmt::Display) -> String {
+pub(crate) fn ask_error(what: &str, label: &str, detail: impl std::fmt::Display) -> String {
     debug!("swap evidence: {what} on {label} failed: {detail}");
     format!("{what} failed")
 }
@@ -219,7 +334,8 @@ fn claim_proves_itself_from_payment(
 }
 
 /// The spend of the output `output_index` of the payment, agreed on the servers under `policy`. `secret_hash` is
-/// given for the reads that serve the secret.
+/// given for the reads that serve the secret. `own_payment` is `true` for the node's own payment: no spend then
+/// leads toward the send of its refund (see [`agree_toward_send`]).
 pub(crate) async fn agreed_spend(
     tx_hash_algo: TxHashAlgo,
     policy: &SwapEvidencePolicy,
@@ -227,9 +343,10 @@ pub(crate) async fn agreed_spend(
     payment: &PaymentOutputs,
     output_index: usize,
     secret_hash: Option<&[u8]>,
+    own_payment: bool,
 ) -> Result<Option<SpentOutputInfo>, String> {
     let client = &servers.client;
-    let agreement = agree(
+    let agreement = agree_toward_send(
         policy,
         &servers.nodes,
         |addr| node_name(addr),
@@ -239,7 +356,15 @@ pub(crate) async fn agreed_spend(
                 client
                     .find_output_spend_from(&addr, payment.tx_hash, &payment.spent_script_pubkey, output_index)
                     .await
-                    .map_err(|e| ask_error("the search for a spend", &node_name(&addr), e))
+                    .map_err(|e| {
+                        let text = ask_error("the search for a spend", &node_name(&addr), &e);
+                        // A server that showed a spend stays an answer against the send of a refund.
+                        if is_shown_spent(&e) {
+                            shown_spent(&text)
+                        } else {
+                            text
+                        }
+                    })
             }
         },
         |spend| spend_decision(spend, tx_hash_algo),
@@ -249,6 +374,9 @@ pub(crate) async fn agreed_spend(
             // Not known (the wait for the spend): the claim proves itself from the payment alone.
             None => claim_proves_itself_from_payment(spend, payment, output_index),
         },
+        |_| None,
+        0,
+        |decision| own_payment && *decision == SpendDecision::NotSpent,
     )
     .await;
     match agreement {
@@ -262,6 +390,11 @@ pub(crate) async fn agreed_spend(
 /// node is the id of the spending transaction, or none; two nodes agree when both show no spend or both show the same
 /// spending transaction. `proves_itself` is `true` for a spend a server cannot be wrong about (a claim whose secret
 /// hashes to the swap's secret hash); it is taken alone, at once.
+///
+/// Both reads lead toward the send of a refund of the node's own swap output when they show no spend: inside a
+/// relaxing scope of [`crate::one_host_refund`] one answer "not spent", with nothing against it, is taken (see
+/// [`agree_toward_send`]); a found spend is never taken on one answer. A server that showed the output spent and then
+/// failed stays an answer against the send.
 pub(crate) async fn agreed_output_spend(
     tx_hash_algo: TxHashAlgo,
     policy: &SwapEvidencePolicy,
@@ -271,7 +404,7 @@ pub(crate) async fn agreed_output_spend(
     proves_itself: impl Fn(&Option<SpentOutputInfo>) -> bool,
 ) -> Result<Option<SpentOutputInfo>, String> {
     let client = &servers.client;
-    let agreement = agree(
+    let agreement = agree_toward_send(
         policy,
         &servers.nodes,
         |addr| node_name(addr),
@@ -281,7 +414,15 @@ pub(crate) async fn agreed_output_spend(
                 client
                     .find_output_spend_from(&addr, payment.tx_hash, &payment.spent_script_pubkey, output_index)
                     .await
-                    .map_err(|e| ask_error("the search for a spend", &node_name(&addr), e))
+                    .map_err(|e| {
+                        let text = ask_error("the search for a spend", &node_name(&addr), &e);
+                        // A server that showed a spend stays an answer against the send of a refund.
+                        if is_shown_spent(&e) {
+                            shown_spent(&text)
+                        } else {
+                            text
+                        }
+                    })
             }
         },
         |spend: &Option<SpentOutputInfo>| {
@@ -292,6 +433,9 @@ pub(crate) async fn agreed_output_spend(
             })
         },
         proves_itself,
+        |_| None,
+        0,
+        |decision: &Option<H256>| decision.is_none(),
     )
     .await;
     match agreement {
@@ -312,7 +456,16 @@ pub(crate) async fn agreed_spend_with_proof_sweep(
     output_index: usize,
     secret_hash: &[u8],
 ) -> Result<Option<SpentOutputInfo>, String> {
-    let pair = agreed_spend(tx_hash_algo, policy, servers, payment, output_index, Some(secret_hash)).await;
+    let pair = agreed_spend(
+        tx_hash_algo,
+        policy,
+        servers,
+        payment,
+        output_index,
+        Some(secret_hash),
+        true,
+    )
+    .await;
     if matches!(&pair, Ok(spend) if spend_proves_itself(spend, Some(secret_hash))) {
         return pair;
     }
@@ -374,14 +527,15 @@ pub(crate) async fn agreed_payment_bytes(
     }
 }
 
-/// The first transaction paying `script_hash` (hex), agreed on the servers: the decision is its id, or none.
+/// The first transaction paying `script_hash` (hex), agreed on the servers: the decision is its id, or none. A sent
+/// payment leads toward the send of its refund (see [`agree_toward_send`]).
 pub(crate) async fn agreed_payment_sent(
     policy: &SwapEvidencePolicy,
     servers: &EvidenceNodes,
     script_hash: &str,
 ) -> Result<Option<(H256Json, BytesJson)>, String> {
     let client = &servers.client;
-    let agreement = agree(
+    let agreement = agree_toward_send(
         policy,
         &servers.nodes,
         |addr| node_name(addr),
@@ -396,6 +550,9 @@ pub(crate) async fn agreed_payment_sent(
         },
         |found: &Option<(H256Json, BytesJson)>| found.as_ref().map(|(txid, _)| *txid),
         |_| false,
+        |_| None,
+        0,
+        |decision| decision.is_some(),
     )
     .await;
     match agreement {
@@ -444,9 +601,31 @@ pub(crate) async fn agreed_confirmed(
     }
 }
 
+/// The decision of one server's read of the median time past: whether it is past the lock, with the time and the
+/// server's tip, which the per-server summary of an undetermined read shows at debug level. Two decisions are the
+/// same when they agree on `past`; the time and the tip are not compared.
+#[derive(Clone, Copy)]
+struct PastTheLock {
+    past: bool,
+    mtp: u32,
+    tip: u64,
+}
+
+impl PartialEq for PastTheLock {
+    fn eq(&self, other: &Self) -> bool { self.past == other.past }
+}
+
+impl std::fmt::Debug for PastTheLock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} (median time past {}, tip {})", self.past, self.mtp, self.tip)
+    }
+}
+
 /// The median time past agreed on the servers, each read at its server's own tip; two tips more than
 /// [`servers.tip_gap`] apart are undetermined. The decision of a node is `is_past(mtp)`; the answer is the
-/// first agreeing node's tip and median time past.
+/// first agreeing node's tip and median time past. A time past the lock leads toward the send of the refund (see
+/// [`agree_toward_send`]). The summary of each server in the text of an undetermined read names its decision, its
+/// median time past and its tip.
 pub(crate) async fn agreed_mtp(
     coin: &UtxoCoinFields,
     policy: &SwapEvidencePolicy,
@@ -457,7 +636,7 @@ pub(crate) async fn agreed_mtp(
     let header_policy = HeaderReadPolicy::for_conf(&coin.conf);
     let header_policy = &header_policy;
     let count = coin.conf.mtp_block_count;
-    let agreement = agree_with_tips(
+    let agreement = agree_toward_send(
         policy,
         &servers.nodes,
         |addr| node_name(addr),
@@ -470,10 +649,15 @@ pub(crate) async fn agreed_mtp(
                     .map_err(|e| ask_error("the median time past", &node_name(&addr), e))
             }
         },
-        |read| is_past(read.mtp),
+        |read| PastTheLock {
+            past: is_past(read.mtp),
+            mtp: read.mtp,
+            tip: read.tip,
+        },
         |_| false,
         |read| Some(read.tip),
         servers.tip_gap,
+        |decision| decision.past,
     )
     .await;
     match agreement {

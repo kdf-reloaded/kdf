@@ -89,7 +89,7 @@ impl MmCoin for EthCoin {
     fn swap_evidence_policy(&self) -> crate::SwapEvidencePolicy {
         use crate::swap_evidence::{effective_policy, SwapFamily};
         match self.coin_type {
-            // TRON keeps the trait default until its own lane adopts R100.
+            // TRON has adopted R100 (`R100_ADOPTED`): the policy stored at activation, over the TRON node list.
             EthCoinType::Tron | EthCoinType::Trc20 { .. } => effective_policy(SwapFamily::Tron, &self.swap_evidence),
             _ => effective_policy(SwapFamily::Evm, &self.swap_evidence),
         }
@@ -113,9 +113,9 @@ impl MmCoin for EthCoin {
     /// letting it reach and abort inside a later HTLC key-derivation / signing
     /// path. WASM-only: the MetaMask policy exists only on the browser target.
     ///
-    /// A TRX or TRC20 coin is wallet-only while [`crate::TRON_SWAPS_AVAILABLE`] is `false`, whatever its
-    /// coins-config entry says (CRD ch.21 R-D1, R21.10B.9, R21.B3): Reloaded has no TRON swap. Only order
-    /// placement asks this.
+    /// A TRX or TRC20 coin follows its coins-config entry like an EVM coin while [`crate::TRON_SWAPS_AVAILABLE`] is
+    /// `true`, and is wallet-only whatever its entry says while it is `false` (CRD ch.21 R-D1, R21.10B.9, R21.B3).
+    /// Only order placement asks this.
     fn wallet_only(&self, ctx: &MmArc) -> bool { self.wallet_only_with_switch(ctx, crate::TRON_SWAPS_AVAILABLE) }
 
     fn get_raw_transaction(&self, req: RawTransactionRequest) -> RawTransactionFut {
@@ -510,9 +510,10 @@ impl MmCoin for EthCoin {
 
     fn coin_protocol_info(&self) -> Vec<u8> { Vec::new() }
 
-    /// Declines every new match for a TRX or TRC20 coin while [`crate::TRON_SWAPS_AVAILABLE`] is `false`, so an
-    /// order saved earlier, or a peer's request against one, cannot start a swap (CRD ch.21 R-D1, R21.B3). An EVM
-    /// coin accepts every counterparty, as before. This is asked only when an order is matched.
+    /// Declines every new match for a TRX or TRC20 coin only while [`crate::TRON_SWAPS_AVAILABLE`] is `false`, so
+    /// an order saved earlier, or a peer's request against one, cannot start a swap (CRD ch.21 R-D1, R21.B3); with
+    /// it `true` a TRON coin accepts every counterparty, as an EVM coin does. This is asked only when an order is
+    /// matched.
     fn is_coin_protocol_supported(&self, _info: &Option<Vec<u8>>) -> bool {
         self.protocol_supported_with_switch(crate::TRON_SWAPS_AVAILABLE)
     }

@@ -38,30 +38,33 @@ pub const TENDERMINT_SWAPS_AVAILABLE: bool = false;
 
 /// Switch: whether TRON (TRX, TRC20) coins can take part in orders and swaps.
 ///
-/// Reloaded has no TRON swap (CRD ch.21 R-D1, R21.B3). While this is `false`, every TRON platform coin and every
-/// TRC20 token reports itself as wallet-only, whatever its coins-config entry says: activation, balances,
-/// addresses, `withdraw` and the transaction history work, while `setprice`, `buy`, `sell` and the other ways to
-/// start a new trade refuse the coin with the usual wallet-only error, and an order or request that already exists
-/// is not matched. An order with a TRON coin that was saved earlier is kept at startup but never announced or
-/// matched (CRD ch.60 R60.6.5), and an unfinished saved swap that names a TRON coin is not resumed at startup (its
-/// record is kept). The order-book views (`orderbook`, `best_orders`) look at the coins-config `wallet_only` flag
-/// alone and are not changed by this switch. The methods that ask a swap fee figure (`trade_preimage`,
-/// `max_taker_vol`, `max_maker_vol` and the legacy `get_trade_fee`) refuse a TRON coin with the wallet-only answer
-/// while it is `false` ([`is_tron_ticker_without_swaps`]), and the mmrpc 2.0 activation of a TRON platform then
-/// requires no swap contract and binds none (CRD ch.21, the status notes of 2026-11-29). Set it to `true` only
-/// together with a TRON swap implementation.
-pub const TRON_SWAPS_AVAILABLE: bool = false;
+/// `true`: a TRON platform coin and a TRC20 token follow their coins-config entry like an EVM coin. An entry with
+/// `wallet_only` set is kept out of orders and swaps (activation, balances, addresses, `withdraw` and the
+/// transaction history work, while `setprice`, `buy`, `sell` and the other ways to start a new trade refuse the
+/// coin with the usual wallet-only error); every other entry can trade, and the activation of such a coin
+/// requires `swap_contract_address` (CRD ch.21 R21.B2). TRON has V1 swaps only: a platform that sets
+/// `use_trading_proto_v2` asks for no version-2 contract, and a coin with a TRON leg is matched on the V1 path.
+/// The order-book views (`orderbook`, `best_orders`) look at the coins-config `wallet_only` flag alone. The
+/// methods that ask a swap fee figure (`trade_preimage`, `max_taker_vol`, `max_maker_vol` and the legacy
+/// `get_trade_fee`) answer for a TRON coin that can trade and refuse a TRON coin whose entry says `wallet_only`
+/// with the wallet-only answer ([`is_tron_ticker_without_swaps`]). A saved version-2 swap that names a TRON coin
+/// is never resumed at startup (its record is kept), as TRON has no version-2 swap. When it is `false`, every
+/// TRON coin is wallet-only whatever its entry says, and the methods above refuse it.
+pub const TRON_SWAPS_AVAILABLE: bool = true;
 
-/// Whether `ticker` is a TRON coin that cannot trade because Reloaded has no TRON swap: its coins-config protocol
-/// is `TRX` or `TRC20` and [`TRON_SWAPS_AVAILABLE`] is `false` (CRD ch.21 R-D1, R21.B3). The coins configuration
-/// decides, so the coin does not have to be active. The methods that ask a swap fee figure refuse such a coin with
-/// the wallet-only answer, before any figure is asked from the coin.
+/// Whether `ticker` is a TRON coin that cannot trade: its coins-config protocol is `TRX` or `TRC20`, and either
+/// [`TRON_SWAPS_AVAILABLE`] is `false` or its coins-config entry says `wallet_only` (CRD ch.21 R-D1, R21.B3). The
+/// coins configuration decides, so the coin does not have to be active. The methods that ask a swap fee figure
+/// refuse such a coin with the wallet-only answer, before any figure is asked from the coin. A coin that is not a
+/// TRON coin is never answered `true`, so the gate adds no `wallet_only` refusal to another family.
 pub fn is_tron_ticker_without_swaps(ctx: &MmArc, ticker: &str) -> bool {
-    !TRON_SWAPS_AVAILABLE
-        && matches!(
-            coin_conf(ctx, ticker)["protocol"]["type"].as_str(),
-            Some("TRX" | "TRC20")
-        )
+    is_tron_conf_without_swaps(&coin_conf(ctx, ticker), TRON_SWAPS_AVAILABLE)
+}
+
+/// [`is_tron_ticker_without_swaps`] over a coin configuration entry, with the TRON swap switch given.
+fn is_tron_conf_without_swaps(conf: &Json, swaps_available: bool) -> bool {
+    matches!(conf["protocol"]["type"].as_str(), Some("TRX" | "TRC20"))
+        && (!swaps_available || is_wallet_only_conf(conf))
 }
 
 /// Adds a new currency into the list of currencies configured.
@@ -224,6 +227,14 @@ async fn lp_coininit_building(
         tx_history: req["tx_history"].as_bool().unwrap_or(false),
     };
     try_s!(lp_register_coin_with_work(ctx, coin.clone(), register_params, work).await);
+    // The probe of what each node of an EVM platform can do for a swap starts once the platform is registered and does
+    // not delay this answer; a token starts none (CRD ch.35, status note of 2026-12-19 after T35.56, item 3). The build
+    // runs in the scope of the instance's work, so the probe is work of the registered instance.
+    if let MmCoinEnum::EthCoin(eth) = &coin {
+        if matches!(eth.coin_type, crate::eth::EthCoinType::Eth) {
+            crate::eth::spawn_platform_node_probe(ctx, ticker);
+        }
+    }
     Ok(coin)
 }
 #[derive(Debug, Display)]
@@ -790,8 +801,8 @@ pub async fn get_trade_fee(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>, S
         Ok(None) => return ERR!("No such coin: {}", ticker),
         Err(err) => return ERR!("!lp_coinfind({}): {}", ticker, err),
     };
-    // A TRON coin has no swap while `TRON_SWAPS_AVAILABLE` is `false`, so it has no trade fee to report (CRD ch.21
-    // R21.10B.9, status note of 2026-11-29).
+    // A TRON coin that cannot trade (a `wallet_only` entry, or the TRON swap switch off) has no trade fee to
+    // report; one that can trade answers with `flat_trade_fee` through `get_trade_fee` (CRD ch.21 R21.10B.9).
     if is_tron_ticker_without_swaps(&ctx, &ticker) {
         return ERR!("Coin {} is wallet only", ticker);
     }
@@ -1064,6 +1075,16 @@ pub fn register_unfinished_swaps_view(
 ) -> Result<(), String> {
     let coins_ctx = CoinsContext::from_ctx(ctx)?;
     coins_ctx.set_unfinished_swaps_view(view);
+    Ok(())
+}
+/// Registers what the node does with each coin that joins the registry, whatever route activated it: the swap
+/// layer's watcher subscription (CRD ch.09 §9.10B B5). A second registration replaces the first.
+///
+/// # Errors
+///
+/// Returns the reason when the coins context cannot be created.
+pub async fn register_coin_registered_hook(ctx: &MmArc, hook: CoinRegisteredHook) -> Result<(), String> {
+    CoinsContext::from_ctx(ctx)?.set_coin_registered_hook(hook).await;
     Ok(())
 }
 /// Whether a reader of the unfinished swaps is registered in this context.
@@ -1346,12 +1367,37 @@ mod postponed_family_switch_tests {
     use super::*;
 
     /// Flipping a family switch is a deliberate change: this test fails when someone does, and must be updated in
-    /// the same commit. TRON can be activated since 2026-11-20 (CRD ch.21 D6) and Solana since its switch-on (CRD
-    /// ch.40 D40.4), which left no activation switch for it; the swaps of both families stay off.
+    /// the same commit. TRON can be activated since 2026-11-20 (CRD ch.21 D6) and its V1 swaps are on; Solana since its
+    /// switch-on (CRD ch.40 D40.4), which left no activation switch for it, and its swaps stay off.
     #[test]
     fn family_switches_have_their_documented_values() {
         assert!(TRON_ACTIVATION_AVAILABLE);
-        assert!(!TRON_SWAPS_AVAILABLE);
+        assert!(TRON_SWAPS_AVAILABLE);
         assert!(!TENDERMINT_SWAPS_AVAILABLE);
+    }
+
+    /// The fee-RPC gate: a TRON entry that says `wallet_only` is refused, a TRON entry that can trade is not (switch
+    /// on), the switch off refuses every TRON entry, and a coin of another family is never refused by it, whatever
+    /// its `wallet_only` says (no general `wallet_only` refusal).
+    #[test]
+    fn the_fee_rpc_gate_follows_the_switch_and_the_entry_for_tron_only() {
+        let trx = json!({"protocol": {"type": "TRX"}});
+        let trx_wallet_only = json!({"protocol": {"type": "TRX"}, "wallet_only": true});
+        let usdt = json!({"protocol": {"type": "TRC20"}});
+        let usdt_wallet_only = json!({"protocol": {"type": "TRC20"}, "wallet_only": true});
+        assert!(!is_tron_conf_without_swaps(&trx, true));
+        assert!(!is_tron_conf_without_swaps(&usdt, true));
+        assert!(is_tron_conf_without_swaps(&trx_wallet_only, true));
+        assert!(is_tron_conf_without_swaps(&usdt_wallet_only, true));
+        for conf in [&trx, &trx_wallet_only, &usdt, &usdt_wallet_only] {
+            assert!(is_tron_conf_without_swaps(conf, false));
+        }
+        let eth_wallet_only = json!({"protocol": {"type": "ETH"}, "wallet_only": true});
+        let utxo = json!({"protocol": {"type": "UTXO"}, "wallet_only": true});
+        for swaps_available in [false, true] {
+            assert!(!is_tron_conf_without_swaps(&eth_wallet_only, swaps_available));
+            assert!(!is_tron_conf_without_swaps(&utxo, swaps_available));
+            assert!(!is_tron_conf_without_swaps(&Json::Null, swaps_available));
+        }
     }
 }

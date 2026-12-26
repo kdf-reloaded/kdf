@@ -1,3 +1,4 @@
+use super::recovery_record::{recovered_later_for_answer, RecoveredLater};
 use super::recovery_status::RecoveryPreview;
 use super::*;
 #[cfg(not(target_arch = "wasm32"))]
@@ -6,6 +7,7 @@ use crate::mm2::database::stats_swaps::FiatPriceSnapshot;
 use crate::mm2::lp_ordermatch::price_service::{fetch_combined, pair_usd_prices, PriceServiceContext, PriceSource,
                                                PriceTable};
 use crate::mm2::rpc::legacy_adapter::legacy_result;
+use std::fmt;
 
 /// The tickers of the maker coin and the taker coin of `swap`.
 #[cfg(not(target_arch = "wasm32"))]
@@ -106,24 +108,86 @@ pub async fn insert_new_swap_to_db_with_type(
         .map_err(|e| ERRL!("{}", e))
 }
 
-/// Stores a received swap report in the statistics store, priced at receive time whether the swap succeeded or not;
-/// the prices the report might carry are not used (CRD ch.62 R62.7.2).
+/// The two prices of `snapshot` as decimal strings (maker coin, taker coin).
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) async fn save_stats_swap(ctx: &MmArc, swap: &SavedSwap) -> Result<(), String> {
-    let fiat_snapshot = fetch_completion_fiat_snapshot(ctx, swap).await;
-    save_stats_swap_with_snapshot(ctx, swap, fiat_snapshot.as_ref()).await
+fn snapshot_prices(snapshot: Option<&FiatPriceSnapshot>) -> Option<(String, String)> {
+    snapshot.map(|snapshot| {
+        (
+            snapshot.maker_coin_usd_price.clone(),
+            snapshot.taker_coin_usd_price.clone(),
+        )
+    })
 }
 
-/// Stores the report of the node's own finished swap in the statistics store. The prices are fetched here, once,
-/// and only for a successful swap: a failed swap is stored without prices (CRD ch.62 R62.7.1).
+/// Whether a carried price `text` may fill a price column of the statistics index (CRD ch.51 R50D item 4; the status
+/// note of 2026-12-22 after §51.10A, item 5): it is a plain decimal number, that is, ASCII digits with at most one
+/// decimal point and digits on both sides of the point. No sign, no exponent, no whitespace and no other character:
+/// `"1."` and `".5"` fail, and so does an empty text. Leading and trailing zeros are allowed. This is the form of the
+/// node's own price strings.
 #[cfg(not(target_arch = "wasm32"))]
-async fn save_own_stats_swap(ctx: &MmArc, swap: &SavedSwap) -> Result<(), String> {
-    let fiat_snapshot = if swap.is_finished_and_success() {
-        fetch_completion_fiat_snapshot(ctx, swap).await
-    } else {
-        None
+fn is_column_price(text: &str) -> bool {
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    match text.split_once('.') {
+        Some((whole, fraction)) => digits(whole) && digits(fraction),
+        None => digits(text),
+    }
+}
+
+/// The price columns that a received record fills when the node's own fetch yields no rate: the prices the report
+/// carried, each string that passes [`is_column_price`] as it is, and any other value, a failing string included, as
+/// no price for its column only (CRD ch.51 R50D item 4; the status note of 2026-12-22 after §51.10A, item 5). `None`
+/// when no carried price passes. The record itself keeps both carried members as received.
+#[cfg(not(target_arch = "wasm32"))]
+fn carried_snapshot(swap: &SavedSwap) -> Option<FiatPriceSnapshot> {
+    let text = |price: Option<&Json>| {
+        price
+            .and_then(Json::as_str)
+            .filter(|text| is_column_price(text))
+            .unwrap_or_default()
+            .to_owned()
     };
-    save_stats_swap_with_snapshot(ctx, swap, fiat_snapshot.as_ref()).await
+    let (maker_price, taker_price) = swap.usd_prices();
+    let snapshot = FiatPriceSnapshot {
+        maker_coin_usd_price: text(maker_price),
+        taker_coin_usd_price: text(taker_price),
+    };
+    if snapshot.maker_coin_usd_price.is_empty() && snapshot.taker_coin_usd_price.is_empty() {
+        return None;
+    }
+    Some(snapshot)
+}
+
+/// Stores a received swap report in the statistics store, priced at receive time whether the swap succeeded or not
+/// (CRD ch.62 R62.7.2), as the node's own re-encoding of the decoded record: members it does not know are not kept.
+/// When its own fetch yields a rate, the node sets its own prices as decimal strings in the two price members,
+/// replacing the carried ones, and fills the price columns of the index from them. When it yields none, the record
+/// keeps the prices the report carried, unchanged, and a carried price fills its column only when it is a plain
+/// decimal number ([`is_column_price`]); a report that carried none is stored without prices (CRD ch.51 R50D item 4;
+/// the status note of 2026-12-22 after §51.10A, item 5).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) async fn save_stats_swap(ctx: &MmArc, mut swap: SavedSwap) -> Result<(), String> {
+    let fetched = fetch_completion_fiat_snapshot(ctx, &swap).await;
+    let fiat_snapshot = match snapshot_prices(fetched.as_ref()) {
+        Some(prices) => {
+            swap.set_usd_prices(Some(prices));
+            fetched
+        },
+        None => carried_snapshot(&swap),
+    };
+    save_stats_swap_with_snapshot(ctx, &swap, fiat_snapshot.as_ref()).await
+}
+
+/// Writes the two fiat price members into `swap`, the saved record of the node's own swap that finished with success
+/// (CRD ch.51 §51.10A item 3.3, R50A item 2), and saves it: the decimal strings of `prices` (maker coin, taker coin),
+/// or `null` each when no price is known. Both members are written, never left out. The record is written back whole.
+async fn save_completion_prices(
+    ctx: &MmArc,
+    mut swap: SavedSwap,
+    prices: Option<(String, String)>,
+) -> Result<(), String> {
+    swap.set_usd_prices(prices);
+    try_s!(swap.save_to_db(ctx).await);
+    Ok(())
 }
 
 /// Stores the record in the statistics store with the given fiat reference prices.
@@ -157,6 +221,15 @@ pub struct SavedTradeFee {
     paid_from_trading_vol: bool,
 }
 
+impl SavedTradeFee {
+    pub(crate) fn coin(&self) -> &str { &self.coin }
+
+    /// The fee amount at the decimals of the fee coin, for a shown copy only (see [`super::display_amounts`]).
+    pub(crate) fn round_for_display(&mut self, decimals: &display_amounts::DisplayDecimals) {
+        self.amount = decimals.truncated(&self.coin, &self.amount);
+    }
+}
+
 impl From<SavedTradeFee> for TradeFee {
     fn from(orig: SavedTradeFee) -> Self {
         // used to calculate locked amount so paid_from_trading_vol doesn't matter here
@@ -178,17 +251,68 @@ impl From<TradeFee> for SavedTradeFee {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+/// The payload of a failure event of a legacy swap: the text of the error and, in a send-failure event, the
+/// transaction whose send failed.
+///
+/// CRD ch.51, the status notes of 2026-12-14 after R50A, after R105 and in §51.6I; CRD ch.44, the status note of
+/// 2026-12-14 after R44.8A.2. `failed_tx` is set in the six send-failure events (`MakerPaymentTransactionFailed`,
+/// `TakerPaymentSpendFailed`, `MakerPaymentRefundFailed` of a maker; `TakerPaymentTransactionFailed`,
+/// `MakerPaymentSpendFailed`, `TakerPaymentRefundFailed` of a taker) when the event ends a send whose error kept the
+/// signed transaction. The stored record holds the id and the bytes. A redacted copy keeps the id and holds no bytes.
+/// The member is absent from the JSON when it is not set, and an event stored without it reads with the member unset.
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
 pub struct SwapError {
     pub(crate) error: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) failed_tx: Option<TransactionIdentifier>,
+}
+
+impl SwapError {
+    /// The error of a send-failure event: the text, and the id and the bytes of the transaction that the error of the
+    /// send kept (`TransactionErr::get_tx`), when it kept one.
+    pub(crate) fn of_failed_send(error: String, kept_tx: Option<&TransactionEnum>) -> Self {
+        SwapError {
+            error,
+            failed_tx: kept_tx.map(|tx| TransactionIdentifier {
+                tx_hex: tx.tx_hex().into(),
+                tx_hash: tx.tx_hash(),
+            }),
+        }
+    }
+
+    /// A redacted copy keeps the id and holds no bytes.
+    pub(super) fn hide_failed_tx_bytes(&mut self) {
+        if let Some(tx) = self.failed_tx.as_mut() {
+            tx.tx_hex = BytesJson::default();
+        }
+    }
+}
+
+/// The text is the one the type had before `failed_tx`: `SwapError { error: ".." }` when the member is not set. With
+/// the member it names the id and the number of the bytes.
+impl fmt::Debug for SwapError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut text = f.debug_struct("SwapError");
+        text.field("error", &self.error);
+        if let Some(tx) = self.failed_tx.as_ref() {
+            text.field("failed_tx_hash", &format_args!("{:02x}", tx.tx_hash));
+            text.field("failed_tx_hex_len", &tx.tx_hex.0.len());
+        }
+        text.finish()
+    }
 }
 
 impl From<String> for SwapError {
-    fn from(error: String) -> Self { SwapError { error } }
+    fn from(error: String) -> Self { SwapError { error, failed_tx: None } }
 }
 
 impl From<&str> for SwapError {
-    fn from(e: &str) -> Self { SwapError { error: e.to_owned() } }
+    fn from(e: &str) -> Self {
+        SwapError {
+            error: e.to_owned(),
+            failed_tx: None,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -197,14 +321,18 @@ struct MySwapStatusResponse<'a> {
     swap: &'a SavedSwap,
     my_info: Option<MySwapInfo>,
     recoverable: bool,
+    /// What a swap that ended as failed got later ([`recovered_later_for_answer`]); absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recovered_later: Option<RecoveredLater>,
 }
 
-impl<'a> From<&'a SavedSwap> for MySwapStatusResponse<'a> {
-    fn from(swap: &'a SavedSwap) -> MySwapStatusResponse<'a> {
+impl<'a> MySwapStatusResponse<'a> {
+    fn new(swap: &'a SavedSwap, recovered_later: Option<RecoveredLater>) -> MySwapStatusResponse<'a> {
         MySwapStatusResponse {
             swap,
             my_info: swap.get_my_info(),
             recoverable: swap.is_recoverable(),
+            recovered_later,
         }
     }
 }
@@ -213,13 +341,16 @@ impl<'a> From<&'a SavedSwap> for MySwapStatusResponse<'a> {
 /// [`SavedSwap::load_my_swap_secrets_hidden`] (CRD ch.51 §51.6I (status note of 2026-12-07)).
 pub async fn my_swap_status(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>, String> {
     let uuid: Uuid = try_s!(json::from_value(req["params"]["uuid"].clone()));
-    let status = match SavedSwap::load_my_swap_secrets_hidden(&ctx, uuid).await {
+    let mut status = match SavedSwap::load_my_swap_secrets_hidden(&ctx, uuid).await {
         Ok(Some(status)) => status,
         Ok(None) => return Err("swap data is not found".to_owned()),
         Err(e) => return ERR!("{}", e),
     };
+    // The answer shows the amounts at the coins' decimals; the loaded copy is the answer's own.
+    status.round_for_display(&ctx).await;
+    let recovered_later = recovered_later_for_answer(&ctx, &status).await;
 
-    let res_js = json!({ "result": MySwapStatusResponse::from(&status) });
+    let res_js = json!({ "result": MySwapStatusResponse::new(&status, recovered_later) });
     let res = try_s!(json::to_vec(&res_js));
     Ok(try_s!(Response::builder().body(res)))
 }
@@ -259,11 +390,35 @@ pub(crate) struct SwapStatus {
 
 /// Loads the node's own record of the swap and redacts it for the terminal report (CRD ch.51 R50A items 2-3).
 /// The stored record is not changed: only the loaded copy is redacted (secrets hidden, no node named in an error text).
+/// The copy of a taker record does not hold the members `claim_retry` and `maker_payment_settled` either: the tries to
+/// send the claim and how the maker payment was settled later are shown by the node's own RPC answers only.
+/// In the copy, the member `failed_tx` of every event that carries a swap error keeps the id and holds no bytes (CRD
+/// ch.51, status note of 2026-12-14 after R50A, item 3); the same copy is the one stored in the node's own statistics
+/// store.
+/// The copy keeps the two fiat price members and the payload of `WatcherMessageSent` as the record holds them (CRD
+/// ch.51 R50A item 2, §51.10A items 3.2 and 3.3). A `WatcherMessageSent` without payload, as this project writes it,
+/// is written in the copy as the two-element payload with both slots `null`, the form a reference receiver reads
+/// (§51.10A item 3.2, R50D item 2.4); the stored record and the RPC answers keep the event without `data`. Both price
+/// keys are present in every copy, of both roles: an absent member is written as `null` (R50C item 1.1); the stored
+/// record keeps it absent.
 async fn load_redacted_my_swap(ctx: &MmArc, uuid: Uuid) -> Result<SavedSwap, String> {
     let mut status = match try_s!(SavedSwap::load_my_swap_secrets_hidden(ctx, uuid).await) {
         Some(status) => status,
         None => return ERR!("swap data is not found"),
     };
+    status.fill_absent_usd_prices();
+    if let SavedSwap::Taker(ref mut taker) = status {
+        taker.claim_retry = None;
+        taker.maker_payment_settled = None;
+        for saved in taker.events.iter_mut() {
+            if let TakerSwapEvent::WatcherMessageSent(payload) = &mut saved.event {
+                payload.get_or_insert(super::taker_swap::WatcherMessageData {
+                    claim: None,
+                    refund: None,
+                });
+            }
+        }
+    }
     status.strip_node_names();
     Ok(status)
 }
@@ -279,15 +434,50 @@ fn publish_swap_status(ctx: &MmArc, status: SavedSwap) {
     broadcast_p2p_msg(ctx, vec![swap_topic(&uuid)], msg, None);
 }
 
-/// Makes the terminal swap-status report of the node's own swap (CRD ch.51 R48, R50A): loads and redacts the
-/// record, stores it (with the USD prices of a successful swap, fetched once) in the node's own statistics store on
-/// a native build, then publishes it to the P2P network.
+/// Makes the terminal swap-status report of the node's own swap (CRD ch.51 R48, R50A): loads the record, fetches the
+/// USD prices of a successful swap once (a native build only) and writes them into the node's own saved record (CRD
+/// ch.51 §51.10A item 3.3), then loads and redacts the record as it is now stored, stores that copy in the node's own
+/// statistics store with the same prices in its index on a native build, and publishes the copy to the P2P network
+/// (R50A item 2): the saved record, the statistics record and the publication carry the same prices. A failed swap
+/// gets no prices and no fetch (CRD ch.62 R62.7.1); its saved record is not written again and the copy carries the
+/// price members as read.
 /// The caller makes the report for every legacy swap termination, whatever the coins or the outcome.
 pub(crate) async fn broadcast_my_swap_status(ctx: &MmArc, uuid: Uuid) -> Result<(), String> {
+    let saved = match try_s!(SavedSwap::load_my_swap_from_db(ctx, uuid).await) {
+        Some(saved) => saved,
+        None => return ERR!("swap data is not found"),
+    };
+    let success = saved.is_finished_and_success();
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let fiat_snapshot = if success {
+        fetch_completion_fiat_snapshot(ctx, &saved).await
+    } else {
+        None
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let prices = snapshot_prices(fiat_snapshot.as_ref());
+    // The browser build has no price source: a successful swap gets `null` for both prices.
+    #[cfg(target_arch = "wasm32")]
+    let prices = None;
+
+    // A failed write of the prices leaves the record as the swap saved it; the report is still made, from the record
+    // as stored.
+    if success {
+        if let Err(e) = save_completion_prices(ctx, saved, prices).await {
+            error!(
+                "Swap {}: the fiat prices could not be saved in the record: {}",
+                id_for_log(&uuid),
+                e
+            );
+        }
+    }
+
+    // The copy is taken after the prices are written (CRD ch.51 R50A item 2).
     let status = try_s!(load_redacted_my_swap(ctx, uuid).await);
 
     #[cfg(not(target_arch = "wasm32"))]
-    try_s!(save_own_stats_swap(ctx, &status).await);
+    try_s!(save_stats_swap_with_snapshot(ctx, &status, fiat_snapshot.as_ref()).await);
 
     // The publication reuses the record as stored: it makes no price request of its own.
     publish_swap_status(ctx, status);
@@ -397,18 +587,23 @@ fn recent_swap_or_log(uuid: &Uuid, loaded: SavedSwapResult<Option<SavedSwap>>) -
     match loaded {
         Ok(Some(swap)) => Some(swap),
         Ok(None) => {
-            error!("No such swap with the uuid '{}'", uuid);
+            error!("No such swap with the uuid '{}'", id_for_log(uuid));
             None
         },
         Err(e) => {
-            error!("Error loading a swap with the uuid '{}': {}", uuid, e);
+            error!("Error loading a swap with the uuid '{}': {}", id_for_log(uuid), e);
             None
         },
     }
 }
 
+fn swap_status_json(swap: &SavedSwap, recovered_later: Option<RecoveredLater>) -> Json {
+    json::to_value(MySwapStatusResponse::new(swap, recovered_later)).unwrap()
+}
+
+#[cfg(test)]
 fn recent_swap_status_json(uuid: &Uuid, loaded: SavedSwapResult<Option<SavedSwap>>) -> Option<Json> {
-    recent_swap_or_log(uuid, loaded).map(|swap| json::to_value(MySwapStatusResponse::from(&swap)).unwrap())
+    recent_swap_or_log(uuid, loaded).map(|swap| swap_status_json(&swap, None))
 }
 
 /// The typed list of recent swaps, used inside the node (the simple market maker). Its records are the redacted
@@ -457,8 +652,12 @@ pub async fn my_recent_swaps_rpc(ctx: MmArc, req: Json) -> Result<Response<Vec<u
     let mut swaps = Vec::with_capacity(db_result.uuids_and_types.len());
     for (uuid, _swap_type) in db_result.uuids_and_types.iter() {
         let loaded = SavedSwap::load_my_swap_secrets_hidden(&ctx, *uuid).await;
-        if let Some(swap_json) = recent_swap_status_json(uuid, loaded) {
-            swaps.push(swap_json);
+        if let Some(mut swap) = recent_swap_or_log(uuid, loaded) {
+            // The answer shows the amounts at the coins' decimals. The typed `my_recent_swaps` above is not cut:
+            // the market maker computes prices from its amounts.
+            swap.round_for_display(&ctx).await;
+            let recovered_later = recovered_later_for_answer(&ctx, &swap).await;
+            swaps.push(swap_status_json(&swap, recovered_later));
         }
     }
 
@@ -478,19 +677,25 @@ pub async fn my_recent_swaps_rpc(ctx: MmArc, req: Json) -> Result<Response<Vec<u
     Ok(try_s!(Response::builder().body(res)))
 }
 
-/// The log line for an unfinished saved swap that is not resumed at startup because its maker or taker coin is a
-/// TRON coin (TRX or TRC20, by the coins-config protocol) while [`coins::TRON_SWAPS_AVAILABLE`] is `false`; `None`
-/// when the swap is resumed (CRD ch.21 R-D1, R21.B3). The saved record is left as it is, neither deleted nor marked
-/// failed, so the swap can resume in a build that has TRON swaps. The coins configuration decides, so the coins do
-/// not have to be activated.
-pub(crate) fn tron_swap_skip_message(ctx: &MmArc, uuid: &Uuid, maker_coin: &str, taker_coin: &str) -> Option<String> {
+/// Whether the maker or taker coin of a saved swap is a TRON coin (TRX or TRC20, by the coins-config protocol). The
+/// coins configuration decides, so the coins do not have to be activated.
+fn swap_names_a_tron_coin(ctx: &MmArc, maker_coin: &str, taker_coin: &str) -> bool {
     let is_tron = |ticker: &str| {
         matches!(
             coins::coin_conf(ctx, ticker)["protocol"]["type"].as_str(),
             Some("TRX" | "TRC20")
         )
     };
-    if coins::TRON_SWAPS_AVAILABLE || !(is_tron(maker_coin) || is_tron(taker_coin)) {
+    is_tron(maker_coin) || is_tron(taker_coin)
+}
+
+/// The log line for an unfinished or finished legacy (version-1) saved swap that is not resumed at startup because
+/// its maker or taker coin is a TRON coin while [`coins::TRON_SWAPS_AVAILABLE`] is `false`; `None` when the swap is
+/// resumed, which is every legacy swap once the switch is `true` (CRD ch.21 R-D1, R21.B3). The saved record is left
+/// as it is, neither deleted nor marked failed, so the swap can resume in a build that has TRON swaps. This is the
+/// gate of the legacy callers of the kick-start only; the version-2 callers use [`tron_v2_swap_skip_message`].
+pub(crate) fn tron_swap_skip_message(ctx: &MmArc, uuid: &Uuid, maker_coin: &str, taker_coin: &str) -> Option<String> {
+    if coins::TRON_SWAPS_AVAILABLE || !swap_names_a_tron_coin(ctx, maker_coin, taker_coin) {
         return None;
     }
     Some(format!(
@@ -499,18 +704,70 @@ pub(crate) fn tron_swap_skip_message(ctx: &MmArc, uuid: &Uuid, maker_coin: &str,
     ))
 }
 
+/// The log line for an unfinished version-2 saved swap that is not resumed at startup because its maker or taker
+/// coin is a TRON coin; `None` when the swap is resumed. TRON has no version-2 swap, so this holds whatever
+/// [`coins::TRON_SWAPS_AVAILABLE`] says (CRD ch.21 R-D1, R21.B3). The saved record is left as it is, neither deleted
+/// nor marked failed.
+pub(crate) fn tron_v2_swap_skip_message(
+    ctx: &MmArc,
+    uuid: &Uuid,
+    maker_coin: &str,
+    taker_coin: &str,
+) -> Option<String> {
+    if !swap_names_a_tron_coin(ctx, maker_coin, taker_coin) {
+        return None;
+    }
+    Some(format!(
+        "Not resuming saved swap {uuid} ({maker_coin}/{taker_coin}): TRON has no version-2 swap; \
+         the saved swap is kept"
+    ))
+}
+
+/// The finished legacy taker swap `swap` as a candidate of the look at the start, when it is one at `now` (seconds
+/// since the epoch) and its coins may be asked about: a swap that names a TRON coin is a candidate once the TRON swap
+/// switch is on, like any other, and is left as it is while it is off ([`tron_swap_skip_message`]). The look goes
+/// through the coin's spend search and fee figures, which the TRON coin answers from its own reads.
+pub(crate) fn reopen_candidate_of_the_start(
+    ctx: &MmArc,
+    swap: &SavedSwap,
+    now: u64,
+) -> Option<super::taker_swap::ReopenCandidate> {
+    let candidate = super::taker_swap::reopen_candidate(swap, now)?;
+    tron_swap_skip_message(ctx, swap.uuid(), &candidate.maker_coin, &candidate.taker_coin)
+        .is_none()
+        .then_some(candidate)
+}
+
 /// Find out the swaps that need to be kick-started, continue from the point where swap was interrupted
 /// Return the tickers of coins that must be enabled for swaps to continue.
 ///
-/// An unfinished swap that names a TRON coin is not resumed and its coins are not returned
-/// ([`tron_swap_skip_message`]). An unfinished swap that names a Tendermint coin is resumed although
+/// An unfinished version-2 swap that names a TRON coin is not resumed and its coins are not returned
+/// ([`tron_v2_swap_skip_message`]); a legacy swap that names a TRON coin is resumed unless the TRON swap switch is
+/// off ([`tron_swap_skip_message`]). An unfinished swap that names a Tendermint coin is resumed although
 /// `coins::TENDERMINT_SWAPS_AVAILABLE` is `false`: a swap that has already started still completes or is recovered
 /// (CRD ch.18 and ch.36 beta notes).
 pub async fn swap_kick_starts(ctx: MmArc) -> Result<HashSet<String>, String> {
     let mut coins = HashSet::new();
     let swaps = try_s!(SavedSwap::load_all_my_swaps_from_db(&ctx).await);
+    let mut reopen = Vec::new();
+    let mut one_host = Vec::new();
+    let window_secs = super::one_host_followup::FOLLOWUP_PACE.window_secs;
     for swap in swaps {
         if swap.is_finished() {
+            // A refund sent on one host's answer is followed in the background (CRD ch.51 §51.6G, status note of
+            // 2026-12-19, item 10).
+            one_host.extend(super::one_host_followup::followup_candidate(
+                &swap,
+                now_ms() / 1000,
+                window_secs,
+            ));
+            // A finished taker swap whose maker payment may still be unclaimed is looked at once more in the
+            // background, when its coins are activated; its coins are not among those the start waits for. A TRON
+            // swap is left as it is while the TRON swap switch is off; with it on, it is looked at like any other,
+            // through the TRON reads.
+            if let Some(candidate) = reopen_candidate_of_the_start(&ctx, &swap, now_ms() / 1000) {
+                reopen.push(candidate);
+            }
             continue;
         }
 
@@ -535,6 +792,14 @@ pub async fn swap_kick_starts(ctx: MmArc) -> Result<HashSet<String>, String> {
         info!("Kick starting the swap {}", swap.uuid());
         coins.insert(maker_coin_ticker.clone());
         coins.insert(taker_coin_ticker.clone());
+        // The swap keeps its places in the chains of unconfirmed transactions before any new swap is judged.
+        super::chain_places::note_unfinished_swap(
+            &ctx,
+            *swap.uuid(),
+            &maker_coin_ticker,
+            &taker_coin_ticker,
+            matches!(swap, SavedSwap::Maker(_)),
+        );
 
         let ctx = ctx.clone();
 
@@ -554,6 +819,10 @@ pub async fn swap_kick_starts(ctx: MmArc) -> Result<HashSet<String>, String> {
             kickstart_thread_handler(ctx, swap, maker_coin_ticker, taker_coin_ticker).await
         });
     }
+    super::taker_swap::spawn_reopen_checks(ctx.clone(), reopen);
+    // The finished swaps of version two join it (CRD ch.52, the status note of 2026-12-22 after R34, item 7).
+    one_host.extend(super::one_host_v2::v2_followup_candidates(&ctx, now_ms() / 1000, window_secs).await);
+    super::one_host_followup::spawn_one_host_followup(ctx.clone(), one_host);
 
     // === V2 maker swaps ===
     #[cfg(not(target_arch = "wasm32"))]
@@ -564,20 +833,21 @@ pub async fn swap_kick_starts(ctx: MmArc) -> Result<HashSet<String>, String> {
         let maker_storage = MakerSwapStorage::new(ctx.clone());
         let unfinished_maker = try_s!(maker_storage.get_unfinished().await);
         for uuid in unfinished_maker {
-            info!("Trying to kickstart maker V2 swap {}", uuid);
+            info!("Trying to kickstart maker V2 swap {}", id_for_log(&uuid));
             let repr = match maker_storage.get_repr(uuid).await {
                 Ok(r) => r,
                 Err(e) => {
-                    error!("Error {} getting DB repr of maker swap {}", e, uuid);
+                    error!("Error {} getting DB repr of maker swap {}", e, id_for_log(&uuid));
                     continue;
                 },
             };
-            if let Some(message) = tron_swap_skip_message(&ctx, &uuid, &repr.maker_coin, &repr.taker_coin) {
+            if let Some(message) = tron_v2_swap_skip_message(&ctx, &uuid, &repr.maker_coin, &repr.taker_coin) {
                 info!("{}", message);
                 continue;
             }
             coins.insert(repr.maker_coin.clone());
             coins.insert(repr.taker_coin.clone());
+            super::chain_places::note_unfinished_swap(&ctx, uuid, &repr.maker_coin, &repr.taker_coin, true);
             let ctx2 = ctx.clone();
             let maker_storage2 = maker_storage.clone();
             std::thread::spawn(move || {
@@ -600,20 +870,21 @@ pub async fn swap_kick_starts(ctx: MmArc) -> Result<HashSet<String>, String> {
         let taker_storage = TakerSwapStorage::new(ctx.clone());
         let unfinished_taker = try_s!(taker_storage.get_unfinished().await);
         for uuid in unfinished_taker {
-            info!("Trying to kickstart taker V2 swap {}", uuid);
+            info!("Trying to kickstart taker V2 swap {}", id_for_log(&uuid));
             let repr = match taker_storage.get_repr(uuid).await {
                 Ok(r) => r,
                 Err(e) => {
-                    error!("Error {} getting DB repr of taker swap {}", e, uuid);
+                    error!("Error {} getting DB repr of taker swap {}", e, id_for_log(&uuid));
                     continue;
                 },
             };
-            if let Some(message) = tron_swap_skip_message(&ctx, &uuid, &repr.maker_coin, &repr.taker_coin) {
+            if let Some(message) = tron_v2_swap_skip_message(&ctx, &uuid, &repr.maker_coin, &repr.taker_coin) {
                 info!("{}", message);
                 continue;
             }
             coins.insert(repr.maker_coin.clone());
             coins.insert(repr.taker_coin.clone());
+            super::chain_places::note_unfinished_swap(&ctx, uuid, &repr.maker_coin, &repr.taker_coin, false);
             let ctx2 = ctx.clone();
             let taker_storage2 = taker_storage.clone();
             std::thread::spawn(move || {
@@ -680,6 +951,12 @@ pub(crate) fn hand_over_taker_swap_to_kick_start(
         "Handing the swap {} to the kick-start after its swap lock was lost",
         uuid
     );
+    spawn_taker_kick_start(ctx, uuid, maker_coin, taker_coin)
+}
+
+/// Spawns the ordinary kick-start of the taker swap `uuid`, which loads its saved record, takes its swap lock by R5 and
+/// resumes it, the way start-up spawns it.
+pub(crate) fn spawn_taker_kick_start(ctx: MmArc, uuid: Uuid, maker_coin: MmCoinEnum, taker_coin: MmCoinEnum) {
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::spawn(move || {
         common::block_on(run_taker_swap(
@@ -712,7 +989,7 @@ async fn kickstart_thread_handler(ctx: MmArc, swap: SavedSwap, maker_coin_ticker
             Ok(None) => {
                 info!(
                     "Can't kickstart the swap {} until the coin {} is activated",
-                    swap.uuid(),
+                    id_for_log(swap.uuid()),
                     taker_coin_ticker
                 );
                 Timer::sleep(5.).await;
@@ -730,7 +1007,7 @@ async fn kickstart_thread_handler(ctx: MmArc, swap: SavedSwap, maker_coin_ticker
             Ok(None) => {
                 info!(
                     "Can't kickstart the swap {} until the coin {} is activated",
-                    swap.uuid(),
+                    id_for_log(swap.uuid()),
                     maker_coin_ticker
                 );
                 Timer::sleep(5.).await;
@@ -804,6 +1081,10 @@ struct RecoverFundsOptions {
 /// `recover_funds_of_swap`. One recovery of a swap runs at a time (CRD ch.51 R104), and each attempt writes one entry
 /// to the swap's recovery record before it answers (R101, R102). With `use_recorded_tx` a legacy swap's attempt can
 /// answer a recorded transaction (R117).
+///
+/// A legacy taker swap whose run still claims the maker payment is asked for a try: the run looks, signs and sends, the
+/// call waits and answers the claim or why there is none. Such a call builds and sends nothing itself and writes no
+/// entry; the run writes its own.
 pub async fn recover_funds_of_swap(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>, String> {
     use super::recovery_record::{load_attempts, recorded_attempt, recorded_transactions};
     use super::swap_v2_common::RecoveryInFlight;
@@ -814,7 +1095,9 @@ pub async fn recover_funds_of_swap(ctx: MmArc, req: Json) -> Result<Response<Vec
     if let Ok(Some(swap_type)) = super::swap_v2_rpcs::get_swap_type(&ctx, &uuid).await {
         if swap_type == super::MAKER_SWAP_V2_TYPE || swap_type == super::TAKER_SWAP_V2_TYPE {
             let _in_flight = RecoveryInFlight::enter(uuid)?;
-            let recover_data = recorded_attempt(&ctx, uuid, RecoveryStages::default(), |trace| {
+            // Its reads run in a relaxing scope, without a watcher (CRD ch.52, the status note of 2026-12-22 after
+            // R34, item 1).
+            let recover_data = recorded_attempt(&ctx, uuid, RecoveryStages::for_v2(), |trace| {
                 let ctx = ctx.clone();
                 async move {
                     if options.use_recorded_tx {
@@ -830,15 +1113,20 @@ pub async fn recover_funds_of_swap(ctx: MmArc, req: Json) -> Result<Response<Vec
             return Ok(try_s!(Response::builder().body(res)));
         }
     }
-    let swap = match SavedSwap::load_my_swap_from_db(&ctx, uuid).await {
-        Ok(Some(swap)) => swap,
-        Ok(None) => return ERR!("swap data is not found"),
-        Err(e) => return ERR!("{}", e),
-    };
-
+    // The order matters: the mark first, then whether the run claims now, and only then the saved record. A record that
+    // was read before the mark can be older than the end of the run, and it does not say whether the swap runs.
     let _in_flight = RecoveryInFlight::enter(uuid)?;
+    if let Some(answer) = answer_of_running_claim(&ctx, &uuid, options.use_recorded_tx, RECOVER_FUNDS_TOTAL_BOUND).await
+    {
+        let res = try_s!(json::to_vec(&recovered_swap_response(&answer?)));
+        return Ok(try_s!(Response::builder().body(res)));
+    }
+    let swap = load_legacy_swap(&ctx, uuid).await?;
+
     // R117 items 1 and 2: the recorded transactions; a record that cannot be read refuses the repeated recovery before
-    // its first stage. Without the member the record is not read here (R102 item 6).
+    // its first stage. Without the member the record is not read here (R102 item 6), except that
+    // `SavedSwap::recover_funds_traced` reads the earlier refunds of the own payment on a coin whose transactions
+    // expire (CRD ch.51, status note of 2026-12-22 after R117); they hold a new refund back and are never answered.
     let stages = match options.use_recorded_tx {
         true => match load_attempts(&ctx, &uuid).await {
             Ok(attempts) => RecoveryStages::for_legacy(recorded_transactions(&attempts)),
@@ -851,6 +1139,75 @@ pub async fn recover_funds_of_swap(ctx: MmArc, req: Json) -> Result<Response<Vec
     Ok(try_s!(Response::builder().body(res)))
 }
 
+async fn load_legacy_swap(ctx: &MmArc, uuid: Uuid) -> Result<SavedSwap, String> {
+    match SavedSwap::load_my_swap_from_db(ctx, uuid).await {
+        Ok(Some(swap)) => Ok(swap),
+        Ok(None) => ERR!("swap data is not found"),
+        Err(e) => ERR!("{}", e),
+    }
+}
+
+/// The answer of `recover_funds_of_swap` for a swap whose run still claims: the end of the try that the call asked the
+/// run for, waited for at most `bound`, or the reason why no try follows. `None`: the swap does not run here, or its run
+/// is in no claim stage. The run goes on in every case, also when nobody waits for its try any more.
+pub(super) async fn answer_of_running_claim(
+    ctx: &MmArc,
+    uuid: &Uuid,
+    use_recorded_tx: bool,
+    bound: std::time::Duration,
+) -> Option<Result<RecoveredSwap, String>> {
+    use super::claim_request::{Asked, ClaimStage, NoClaim, RECORDED_TX_IS_WITH_THE_RUN};
+    use common::custom_futures::FutureTimerExt;
+
+    if use_recorded_tx {
+        let (ticker, stage) = ask_running_claim(ctx, uuid, |claim| claim.stage())?;
+        return match stage {
+            ClaimStage::NotInStage => None,
+            ClaimStage::Trying | ClaimStage::Pausing | ClaimStage::Confirming(_) => {
+                Some(Err(RECORDED_TX_IS_WITH_THE_RUN.to_owned()))
+            },
+            ClaimStage::Ending => Some(Err(NoClaim::Finishing.text(&ticker))),
+        };
+    }
+    let (ticker, asked) = ask_running_claim(ctx, uuid, |claim| claim.ask_for_try())?;
+    let end = match asked {
+        Asked::NotHere => return None,
+        Asked::Refused(refusal) => Err(refusal),
+        Asked::Waits(receiver) => match receiver.timeout(bound).await {
+            Ok(Ok(end)) => end,
+            Ok(Err(_closed)) => Err(NoClaim::Interrupted),
+            Err(_timeout) => Err(NoClaim::NoResultWithin(bound.as_secs())),
+        },
+    };
+    Some(match end {
+        Ok(transaction) => Ok(RecoveredSwap {
+            action: RecoveredSwapAction::SpentOtherPayment,
+            coin: ticker,
+            transaction,
+        }),
+        Err(NoClaim::Interrupted) if ctx.is_stopping() => Err(NoClaim::NodeStopping.text(&ticker)),
+        Err(reason) => Err(reason.text(&ticker)),
+    })
+}
+
+/// What the preview answers for a swap whose run still claims, from the state of the claim stage alone: no look is made,
+/// and the run does not learn of it. `None` as for [`answer_of_running_claim`].
+fn preview_of_running_claim(ctx: &MmArc, uuid: &Uuid) -> Option<RecoveryPreview> {
+    use super::claim_request::ClaimStage;
+
+    let (ticker, stage) = ask_running_claim(ctx, uuid, |claim| claim.stage())?;
+    match (stage.refusal(), stage) {
+        (Some(refusal), _) => Some(RecoveryPreview::WouldRefuse {
+            error: refusal.text(&ticker),
+        }),
+        (None, ClaimStage::NotInStage) => None,
+        (None, _) => Some(RecoveryPreview::WouldSend {
+            action: RecoveredSwapAction::SpentOtherPayment,
+            coin: ticker,
+        }),
+    }
+}
+
 /// The recovery of a legacy swap with the tracker `stages`, as `recover_funds_of_swap` answers it. The entry holds the
 /// text the call answers, so the error is given its `file:line] ` token here, before it is recorded; the recovery
 /// preview reads the same text (CRD ch.51 R116 item 1).
@@ -858,11 +1215,12 @@ async fn legacy_recovery(ctx: MmArc, swap: SavedSwap, stages: Arc<RecoveryStages
     swap.recover_funds_traced(ctx, stages).await.map_err(|e| ERRL!("{}", e))
 }
 
-/// The recovery preview of `my_swap_recovery_status` (CRD ch.51 R116): the recovery of the legacy swap `swap` as
+/// The recovery preview of `my_swap_recovery_status` (CRD ch.51 R116): the recovery of the legacy swap `uuid` as
 /// `recover_funds_of_swap` would run it now, up to the point where it would hand a claim or a refund to the coin. It
-/// counts as a running attempt (R104), builds and sends nothing and writes no entry. The error is the case that must
-/// not happen: the routine answered a success, so something was sent.
-pub(super) async fn recovery_preview(ctx: &MmArc, uuid: Uuid, swap: SavedSwap) -> Result<RecoveryPreview, String> {
+/// counts as a running attempt (R104), builds and sends nothing and writes no entry. It keeps the order of that call:
+/// the mark, then whether the run still claims, then the saved record. The error is the case that must not happen: the
+/// routine answered a success, so something was sent.
+pub(super) async fn recovery_preview(ctx: &MmArc, uuid: Uuid) -> Result<RecoveryPreview, String> {
     use super::recovery_record::{log_error, log_info};
     use super::swap_v2_common::RecoveryInFlight;
 
@@ -870,21 +1228,34 @@ pub(super) async fn recovery_preview(ctx: &MmArc, uuid: Uuid, swap: SavedSwap) -
         Err(text) => RecoveryPreview::WouldRefuse { error: text },
         Ok(_in_flight) => {
             log_info(format!("Swap {}: recovery preview started; nothing is sent", uuid));
-            let stages = Arc::new(RecoveryStages::preview_only());
-            let answer = legacy_recovery(ctx.clone(), swap, stages.clone()).await;
-            match (stages.would_send(), answer) {
-                (Some((action, coin)), _) => RecoveryPreview::WouldSend { action, coin },
-                (None, Err(text)) => RecoveryPreview::WouldRefuse { error: text },
-                (None, Ok(recovered)) => {
-                    let text = format!(
-                        "Swap {}: the recovery preview answered a sent transaction: {:?} on {}, transaction {:02x}",
-                        uuid,
-                        recovered.action,
-                        recovered.coin,
-                        recovered.transaction.tx_hash()
-                    );
-                    log_error(text.clone());
-                    return Err(text);
+            match preview_of_running_claim(ctx, &uuid) {
+                Some(check) => check,
+                None => {
+                    let stages = Arc::new(RecoveryStages::preview_only());
+                    // Read as the call reads: a read toward the refund may take one host's answer.
+                    let relaxing = coins::one_host_refund::OneHostScope::relaxing();
+                    let answer = match load_legacy_swap(ctx, uuid).await {
+                        Ok(swap) => {
+                            let recovery = legacy_recovery(ctx.clone(), swap, stages.clone());
+                            coins::one_host_refund::within(relaxing, recovery).await
+                        },
+                        Err(text) => Err(text),
+                    };
+                    match (stages.would_send(), answer) {
+                        (Some((action, coin)), _) => RecoveryPreview::WouldSend { action, coin },
+                        (None, Err(text)) => RecoveryPreview::WouldRefuse { error: text },
+                        (None, Ok(recovered)) => {
+                            let text = format!(
+                                "Swap {}: the recovery preview answered a sent transaction: {:?} on {}, transaction {:02x}",
+                                id_for_log(&uuid),
+                                recovered.action,
+                                recovered.coin,
+                                recovered.transaction.tx_hash()
+                            );
+                            log_error(text.clone());
+                            return Err(text);
+                        },
+                    }
                 },
             }
         },
@@ -929,6 +1300,9 @@ pub struct ImportSwapsResponse {
 const REDACTED_COPY_IS_NOT_IMPORTED: &str =
     "the record is a redacted copy; only a complete swap record can be imported";
 
+/// The text that `import_swaps` answers in `skipped` for a record whose swap runs in this node.
+const RUNNING_SWAP_IS_NOT_REPLACED: &str = "the swap is running on this node; its record is not replaced";
+
 /// The typed core of `import_swaps`: stores each record and lists the new swap in the swap index. A record that cannot
 /// be stored is answered in `skipped`, never as a failure of the call.
 ///
@@ -936,6 +1310,13 @@ const REDACTED_COPY_IS_NOT_IMPORTED: &str =
 /// is written, and its uuid is answered in `skipped` with the text [`REDACTED_COPY_IS_NOT_IMPORTED`]. The other
 /// records of the call are imported as before (CRD ch.51 §51.6I (status note of 2026-12-07)). The legacy form and the
 /// versioned form of the method both run this function.
+///
+/// A record whose swap runs in this node ([`active_swaps`], legacy and version two) is not imported either: its uuid is
+/// answered in `skipped` with the text [`RUNNING_SWAP_IS_NOT_REPLACED`], or with the error if the list of the running
+/// swaps cannot be read. This check has two limits:
+/// * the check and the save are not one step: the record of a swap that starts in between can still be replaced;
+/// * an unfinished swap that still waits for its coins or for its swap lock is not in the registry of the running
+///   swaps, so its record can still be replaced.
 pub async fn import_swaps_core(
     ctx: MmArc,
     req: ImportSwapsRequest,
@@ -946,6 +1327,17 @@ pub async fn import_swaps_core(
         if swap.is_redacted_copy() {
             skipped.insert(swap.uuid().to_owned(), REDACTED_COPY_IS_NOT_IMPORTED.to_owned());
             continue;
+        }
+        match active_swaps(&ctx) {
+            Ok(running) if running.iter().any(|(uuid, _)| uuid == swap.uuid()) => {
+                skipped.insert(swap.uuid().to_owned(), RUNNING_SWAP_IS_NOT_REPLACED.to_owned());
+                continue;
+            },
+            Ok(_) => (),
+            Err(e) => {
+                skipped.insert(swap.uuid().to_owned(), ERRL!("{}", e));
+                continue;
+            },
         }
         match swap.save_to_db(&ctx).await {
             Ok(_) => {
@@ -1001,7 +1393,7 @@ pub async fn active_swaps_rpc(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>
     let statuses = if req.include_status {
         let mut map = HashMap::new();
         for uuid in uuids.iter() {
-            let status = match SavedSwap::load_my_swap_secrets_hidden(&ctx, *uuid).await {
+            let mut status = match SavedSwap::load_my_swap_secrets_hidden(&ctx, *uuid).await {
                 Ok(Some(status)) => status,
                 Ok(None) => continue,
                 Err(e) => {
@@ -1009,6 +1401,7 @@ pub async fn active_swaps_rpc(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>
                     continue;
                 },
             };
+            status.round_for_display(&ctx).await;
             map.insert(*uuid, status);
         }
         Some(map)
@@ -1550,8 +1943,28 @@ pub(crate) mod terminal_report_tests;
 mod swap_status_answer_tests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "claim_retry_answer_tests.rs"]
+mod claim_retry_answer_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "recovered_later_answer_tests.rs"]
+mod recovered_later_answer_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "redacted_copy_tests.rs"]
 mod redacted_copy_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "failed_send_event_tests.rs"]
+mod failed_send_event_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "amount_display_tests.rs"]
+mod amount_display_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "legacy_record_compat_tests.rs"]
+mod legacy_record_compat_tests;
 
 /// The reference prices recorded at swap completion (CRD ch.62 R62.5.1, R62.7): the saved answers of both default
 /// price services, the combination of the sources and the refusals. The services are loopback servers that answer

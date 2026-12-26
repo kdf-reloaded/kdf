@@ -7,12 +7,18 @@
 //! activation layer can map them to the wire discriminants of R35.1.5 /
 //! R35.1.6 without parsing error text.
 
+use super::alloy_compat::node_set::{CheckFailure, NodeSet};
+use super::alloy_compat::provider::{build_provider_over_set, provider_from_transport};
+use super::alloy_compat::AlloyTransport;
+use super::eth_nodes::first_usable_node;
 use super::*;
 use crate::eth::eth_hd_wallet::{EthHDAccount, EthHDWallet};
 use crate::hd_wallet::{HDAccountsMap, HDAccountsMutex};
 use crate::hd_wallet_storage::{HDWalletCoinStorage, HDWalletStorageKeyPolicy};
 use crate::is_wallet_only_conf;
-use crate::node_url::{host_only, listed_nodes, scrub_node_url, ListedNode};
+use crate::node_headers::{node_request_headers, HostHeaders, RequestHeaders};
+use crate::node_health::NodeHoldSettings;
+use crate::node_url::{host_only, listed_nodes_with_headers, scrub_node_url, ListedNode};
 use crate::rpc_command::get_my_address::PathToAddress;
 use crate::swap_evidence::{swap_evidence_policy_from, SwapEvidenceNodeNotInList};
 use alloy::providers::Provider as _;
@@ -33,7 +39,7 @@ pub enum EthCoinBuildError {
     /// `estimate_gas_mult` member that is not a number (R57.5.3b). Names the key.
     #[display(fmt = "{}", _0)]
     InvalidConfig(String),
-    /// Every supplied node failed the reachability probe (R35.1.6).
+    /// No supplied node passed its check while the coin was being enabled (R35.1.6).
     #[display(fmt = "{}", _0)]
     Transport(String),
     /// A `swap_evidence_node` that matches none of the configured nodes (CRD ch.51 R100 item 2).
@@ -76,6 +82,10 @@ pub enum Erc20BuildError {
 pub struct EthCoinActivationParams {
     /// The EVM JSON-RPC endpoints (HTTP or HTTPS).
     pub urls: Vec<String>,
+    /// The headers of each node's own entry (CRD R35.1.18 item 1), validated, at the position of its URL in
+    /// [`Self::urls`]; a URL without an entry here has none. Empty on the legacy `enable` route, whose `urls` are plain
+    /// strings. Secrets: the debug form says only whether there are any.
+    pub own_headers: Vec<http::HeaderMap>,
     /// The v1 swap contract. `None` is accepted only for a wallet-only coin.
     pub swap_contract_address: Option<Address>,
     /// The fallback v1 swap contract.
@@ -106,14 +116,22 @@ pub struct EthCoinActivationParams {
     /// The node whose answer a swap-evidence read takes alone (CRD ch.51 R100 item 2). It must match one of
     /// [`Self::urls`].
     pub swap_evidence_node: Option<String>,
+    /// The bounds of the wait for the first usable node. No request sets them; a test makes them shorter.
+    pub enable_wait: EnableWait,
 }
 
 /// The debug form names each node and the gas-station endpoint by its host-only form (CRD ch.35 R35.1.17).
 impl fmt::Debug for EthCoinActivationParams {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let nodes: Vec<String> = self.urls.iter().map(|url| host_only(url)).collect();
+        let headers = if self.own_headers.iter().all(http::HeaderMap::is_empty) {
+            "<none>"
+        } else {
+            crate::node_url::SECRET_SET
+        };
         f.debug_struct("EthCoinActivationParams")
             .field("urls", &nodes)
+            .field("headers", &format_args!("{headers}"))
             .field("swap_contract_address", &self.swap_contract_address)
             .field("fallback_swap_contract", &self.fallback_swap_contract)
             .field("swap_v2_contracts", &self.swap_v2_contracts)
@@ -303,6 +321,7 @@ impl EthCoinActivationParams {
         let (swap_gas_fee_policy, swap_gas_fee_policy_source) = resolve_swap_gas_fee_policy(requested_policy, conf);
         Ok(EthCoinActivationParams {
             urls,
+            own_headers: Vec::new(),
             swap_contract_address,
             fallback_swap_contract,
             swap_v2_contracts: None,
@@ -316,6 +335,7 @@ impl EthCoinActivationParams {
             swap_gas_fee_policy,
             swap_gas_fee_policy_source,
             swap_evidence_node: try_s!(json::from_value(req["swap_evidence_node"].clone())),
+            enable_wait: EnableWait::default(),
         })
     }
 
@@ -617,91 +637,99 @@ pub(crate) async fn eth_coin_from_params_with_trezor(
     .await
 }
 
-/// The swap-evidence policy of an EVM coin (CRD ch.51 R100, maintainer decision of 2026-11-22): without a field, over the nodes that
-/// passed the activation probe; with a field, it must match a configured node, which is then trusted whether or not
-/// it passed the probe.
+/// The swap-evidence policy of an EVM coin (CRD ch.51 R100, status note of 2026-12-16): it is judged by the configured
+/// nodes, whichever of them answer. A field must match one of them, which is then the trusted node.
 pub(crate) fn evm_swap_evidence_policy(
     ticker: &str,
     field: Option<&str>,
     configured: &[String],
-    probed: &[String],
 ) -> Result<crate::SwapEvidencePolicy, SwapEvidenceNodeNotInList> {
-    swap_evidence_policy_from(ticker, field, if field.is_some() { configured } else { probed })
+    swap_evidence_policy_from(ticker, field, configured)
 }
 
-/// Probes every node with `web3_clientVersion` and returns the providers that answered.
+/// The configured nodes of a coin, `nodes`, each with the provider that asks it on its own, as soon as one of them has
+/// passed its check ([`first_usable_node`]; CRD ch.64 R64.8; ch.35, status note of 2026-12-16 after T35.47, item (i)).
+/// `nodes` is the list that `set` was made of. A node that has not passed yet is left out until it does.
 ///
-/// When none answers the failure is [`EthCoinBuildError::Transport`] (CRD R35.1.6): every node unresponsive is a
-/// transport failure whichever way each node failed. The per-node causes are logged, never returned, and a node
-/// is named by scheme, host and port only, because a node URL can embed an API key (CRD R35.1.14).
+/// When none passes the failure is [`EthCoinBuildError::Transport`] (CRD R35.1.6): every node unresponsive is a
+/// transport failure whichever way each node failed. Its text names every node by host and port with the reason of its
+/// last check, because a node URL can embed an API key (CRD R35.1.14).
 ///
-/// The probe itself runs under the per-node cutoff of the failover path (R35.1.10). The provider kept for a node
-/// is a direct one: nonce gathering and the signed-transaction broadcast (R35.1.12) address each node on its own.
+/// The provider kept for a node is a direct one: nonce gathering and the signed-transaction broadcast (R35.1.12)
+/// address each node on its own.
 ///
 /// Every log line names the coin and the node's position in the list the request gave (R35.1.16): `nodes` carries
-/// that position with each URL, so the order in which they are probed does not matter.
-async fn probe_eth_nodes(
-    ctx: &MmArc,
-    ticker: &str,
+/// that position with each URL, so the order in which they are checked does not matter.
+pub(super) async fn probe_eth_nodes(
+    set: &Arc<NodeSet>,
     nodes: &[ListedNode],
+    event_handlers: Vec<RpcTransportEventHandlerShared>,
+    wait: EnableWait,
 ) -> Result<Vec<Web3Instance>, MmError<EthCoinBuildError>> {
-    let event_handlers = rpc_event_handlers_for_eth_transport(ctx, ticker.to_string());
-    let mut web3_instances = vec![];
-    for listed in nodes.iter() {
-        let url = &listed.url;
-        let host = host_only(url);
-        let line = |before: &str, reason: &str| listed.slot.line(before, &host, &format!(", {reason}"));
-        // LP-17: alloy provider per URL + alloy raw web3_clientVersion.
-        let provider = match super::alloy_compat::build_provider(vec![listed.clone()], event_handlers.clone()) {
-            Ok(p) => p,
-            Err(e) => {
-                log!((line("Failed to build alloy provider for node ", &scrub_node_url(&e, url))));
-                continue;
-            },
-        };
-        let version: String = match provider.client().request_noparams("web3_clientVersion").await {
-            Ok(v) => v,
-            Err(e) => {
-                log!(
-                    (line(
-                        "Couldn't get client version for node ",
-                        &scrub_node_url(&e.to_string(), url)
-                    ))
-                );
-                continue;
-            },
-        };
-        let direct = match super::alloy_compat::build_direct_provider(listed.clone(), event_handlers.clone()) {
-            Ok(p) => p,
-            Err(e) => {
-                log!((line("Failed to build alloy provider for node ", &scrub_node_url(&e, url))));
-                continue;
-            },
-        };
+    let mut web3_instances = Vec::with_capacity(nodes.len());
+    for (listed, place) in nodes.iter().zip(set.places()) {
+        let transport =
+            AlloyTransport::direct(listed.clone(), place.clone(), event_handlers.clone()).map_to_mm(|e| {
+                let (host, text) = (host_only(&listed.url), scrub_node_url(&e, &listed.url));
+                EthCoinBuildError::InvalidPayload(format!("The node URL of {host} cannot be used: {text}"))
+            })?;
         web3_instances.push(Web3Instance {
-            url: url.clone(),
-            web3: direct,
-            is_parity: version.contains("Parity") || version.contains("parity"),
+            url: listed.url.clone(),
+            web3: provider_from_transport(transport),
+            place,
         })
     }
+    let first_failure = |index: usize, failure: &CheckFailure| {
+        let ListedNode { url, slot, .. } = &nodes[index];
+        let after = format!(", {}", failure.text);
+        log!((slot.line("Couldn't get client version for node ", &host_only(url), &after)));
+    };
+    let usable = first_usable_node(&web3_instances, wait, first_failure).await;
 
     // The docs document `Transport` for every node unresponsive (their example reads "Failed to get client version
     // for all nodes"). The reference release no longer probes and answers `Internal` for the first failing read.
     // Reloaded follows the docs, which are explicit (CRD ch.35 R35.1.6).
-    if web3_instances.is_empty() {
-        return MmError::err(EthCoinBuildError::Transport(
-            "Failed to get client version for all nodes".to_owned(),
-        ));
+    if let Err(failures) = usable {
+        // The user compares the text with the list of the request, so the nodes are in its order (R35.1.16).
+        let mut failed: Vec<_> = nodes.iter().zip(&web3_instances).zip(&failures).collect();
+        failed.sort_by_key(|((listed, _), _)| listed.slot.position());
+        let named: Vec<String> = failed
+            .into_iter()
+            .map(|((_, node), failure)| format!("{} ({})", node.node_name(), failure.reason.name()))
+            .collect();
+        return MmError::err(EthCoinBuildError::Transport(format!(
+            "Failed to get client version for all nodes: {}",
+            named.join(", ")
+        )));
     }
     Ok(web3_instances)
 }
 
 /// The nodes of the request in the random order activation uses (CRD ch.35 R35.1.7). Each node keeps the position
-/// the request gave it (R35.1.16), whatever order is drawn.
-fn shuffled_listed_nodes<R: rand::Rng + ?Sized>(ticker: &str, urls: Vec<String>, rng: &mut R) -> Vec<ListedNode> {
-    let mut nodes = listed_nodes(ticker, urls);
+/// the request gave it (R35.1.16) and its headers (R35.1.18), whatever order is drawn.
+fn shuffled_listed_nodes<R: rand::Rng + ?Sized>(mut nodes: Vec<ListedNode>, rng: &mut R) -> Vec<ListedNode> {
     nodes.as_mut_slice().shuffle(rng);
     nodes
+}
+
+/// The nodes `urls` of the coin `ticker` in the order of the request, each with its headers (CRD R35.1.18 item 4): the
+/// headers of its own entry, `own_headers` at its position, then those `host_headers` gives its host.
+fn nodes_with_headers(
+    ticker: &str,
+    urls: Vec<String>,
+    own_headers: &[http::HeaderMap],
+    host_headers: Option<&HostHeaders>,
+) -> Vec<ListedNode> {
+    let nodes = urls
+        .into_iter()
+        .enumerate()
+        .map(|(i, url)| {
+            let own = own_headers.get(i).cloned().unwrap_or_default();
+            let headers = RequestHeaders::from(node_request_headers(&url, own, host_headers));
+            (url, headers)
+        })
+        .collect();
+    listed_nodes_with_headers(ticker, nodes)
 }
 
 /// Default confirmations of the legacy `enable`/`electrum` EVM methods when neither the request nor the coin
@@ -791,6 +819,14 @@ pub(crate) async fn build_eth_coin(
         .map_to_mm(EthCoinBuildError::InvalidConfig)?;
     // The gas-estimate multiplier (CRD R57.5.3b) is read at the same point and under the same inheritance.
     let estimate_gas_mult = coin_estimate_gas_mult(ctx, conf, &protocol)?;
+    // Plan `legacy-claim-finality-and-fee-raise`, part 3: a token's own `claim_fee_raise_cap`, read from the token's
+    // entry only and before any node is contacted; the setting has no meaning for a platform coin, whose cap follows
+    // the claimed value.
+    let claim_fee_raise_cap = match &protocol {
+        CoinProtocol::ERC20 { .. } => super::eth_claim_fee_raise::claim_fee_raise_cap_from_conf(conf)
+            .map_to_mm(EthCoinBuildError::InvalidConfig)?,
+        _ => None,
+    };
     // The quote switch of R57.4.2 is a node-wide `MM2.json` key, read once for each coin built here.
     let (taker_fee_quote_at_limit, switch_warning) = evm_taker_fee_quote_at_limit_from_conf(&ctx.conf);
     if let Some(warning) = switch_warning {
@@ -817,36 +853,44 @@ pub(crate) async fn build_eth_coin(
         swap_evidence_policy_from(ticker, Some(field), &urls)
             .map_err(|e| MmError::new(EthCoinBuildError::SwapEvidenceNodeNotInList(e)))?;
     }
+    // The `node_headers` of `MM2.json` (CRD R35.1.18 items 4 and 6): an invalid setting refuses the activation before
+    // any node is contacted, and the error names the key only.
+    let host_headers = HostHeaders::from_conf(&ctx.conf).map_to_mm(|e| EthCoinBuildError::Internal(e.to_string()))?;
     let configured_urls = urls.clone();
-    let nodes = shuffled_listed_nodes(ticker, urls, &mut small_rng());
+    let nodes = shuffled_listed_nodes(
+        nodes_with_headers(ticker, urls, &params.own_headers, host_headers.as_ref()),
+        &mut small_rng(),
+    );
 
     let my_address = signer.address();
 
-    let web3_instances = probe_eth_nodes(ctx, ticker, &nodes).await?;
-    // The nodes that passed the probe are the nodes of the policy (CRD ch.51 R100, maintainer decision of 2026-11-22); a trusted node
-    // is one of the configured nodes, answering or not.
-    let swap_evidence = {
-        let probed_urls: Vec<String> = web3_instances.iter().map(|instance| instance.url.clone()).collect();
-        evm_swap_evidence_policy(
-            ticker,
-            params.swap_evidence_node.as_deref(),
-            &configured_urls,
-            &probed_urls,
-        )
-        .map_err(|e| MmError::new(EthCoinBuildError::SwapEvidenceNodeNotInList(e)))
-        .map(|policy| {
-            // The relaxation judges the CONFIGURED list, never the probed one.
-            crate::swap_evidence::apply_single_host(
-                ctx,
-                ticker,
-                policy,
-                params.swap_evidence_node.as_deref(),
-                &configured_urls,
-            )
-        })?
-    };
+    // Both keys were judged when the node started (CRD ch.64 R64.5).
+    let settings = NodeHoldSettings::from_conf(&ctx.conf).map_to_mm(|e| EthCoinBuildError::Internal(e.to_string()))?;
+    let set = NodeSet::new(&nodes, settings);
+    // An answered `eth_call` of one of these contracts shows that a node can serve the swap's state reads (CRD ch.35,
+    // status note of 2026-12-19 after T35.56, item 4).
+    let v2_contracts = swap_v2_contracts
+        .iter()
+        .flat_map(|v2| [v2.maker_swap_v2_contract, v2.taker_swap_v2_contract]);
+    set.capabilities().add_swap_contracts(
+        std::iter::once(swap_contract_address)
+            .chain(fallback_swap_contract)
+            .chain(v2_contracts)
+            .chain(nft_swap_v2_contract),
+    );
     let event_handlers = rpc_event_handlers_for_eth_transport(ctx, ticker.to_string());
-    let web3 = super::alloy_compat::build_provider(nodes, event_handlers).map_to_mm(EthCoinBuildError::Internal)?;
+    let web3_instances = probe_eth_nodes(&set, &nodes, event_handlers.clone(), params.enable_wait).await?;
+    // Every configured node counts, whichever of them answer now (CRD ch.51 R100, status note of 2026-12-16).
+    let policy = evm_swap_evidence_policy(ticker, params.swap_evidence_node.as_deref(), &configured_urls)
+        .map_err(|e| MmError::new(EthCoinBuildError::SwapEvidenceNodeNotInList(e)))?;
+    let swap_evidence = crate::swap_evidence::apply_single_host(
+        ctx,
+        ticker,
+        policy,
+        params.swap_evidence_node.as_deref(),
+        &configured_urls,
+    );
+    let web3 = build_provider_over_set(&set, nodes, event_handlers).map_to_mm(EthCoinBuildError::Internal)?;
 
     let (coin_type, decimals) = match protocol {
         CoinProtocol::ETH { .. } => (EthCoinType::Eth, 18),
@@ -918,6 +962,8 @@ pub(crate) async fn build_eth_coin(
         swap_gas_fee_policy: Mutex::new(params.swap_gas_fee_policy.unwrap_or_default()),
         erc20_tokens_infos: Default::default(),
         custom_token: false,
+        kept_send_looks: Default::default(),
+        claim_fee_raise_cap,
     };
     // Every EVM platform activation route (legacy `enable`, v2, task, hardware wallet) ends here.
     if matches!(coin.coin_type, EthCoinType::Eth) {
@@ -965,6 +1011,7 @@ pub async fn find_active_erc20_by_contract(ctx: &MmArc, platform: &str, token_ad
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::node_url::listed_nodes;
     use serde_json::json;
 
     const SWAP_CONTRACT: &str = "0x24ABE4c71FC658C91313b6552cd40cD808b3Ea80";
@@ -1001,43 +1048,38 @@ mod tests {
         assert!(invalid_payload(zero_v2.validate_swap_contracts(&conf)));
     }
 
-    /// CRD ch.51 R100, maintainer decision of 2026-11-22: the policy counts the nodes that passed the probe, not the configured list;
-    /// a field naming a configured node that failed the probe is accepted (a trusted node that does not answer).
+    /// CRD ch.51 R100, status note of 2026-12-16: the policy counts the configured nodes, whichever of them answer,
+    /// and a field names one of them.
     #[test]
-    fn the_evm_policy_counts_probed_nodes_and_a_field_names_a_configured_one() {
+    fn the_evm_policy_counts_the_configured_nodes() {
         use crate::SwapEvidencePolicy;
         let configured = vec![
             "https://a.example/v1/KEY".to_owned(),
             "https://b.example".to_owned(),
             "https://c.example".to_owned(),
         ];
-        let probed = vec!["https://a.example/v1/KEY".to_owned()];
-        // three configured, one probed: not enough
+        assert!(matches!(
+            evm_swap_evidence_policy("ETH", None, &configured).unwrap(),
+            SwapEvidencePolicy::TwoNodes { hosts } if hosts.len() == 3
+        ));
         assert_eq!(
-            evm_swap_evidence_policy("ETH", None, &configured, &probed).unwrap(),
+            evm_swap_evidence_policy("ETH", None, &configured[..1]).unwrap(),
             SwapEvidencePolicy::Insufficient { hosts: 1 }
         );
-        let two = vec![configured[0].clone(), configured[1].clone()];
-        assert!(matches!(
-            evm_swap_evidence_policy("ETH", None, &configured, &two).unwrap(),
-            SwapEvidencePolicy::TwoNodes { .. }
-        ));
-        // a configured node that failed the probe is accepted
         assert_eq!(
-            evm_swap_evidence_policy("ETH", Some("c.example"), &configured, &probed).unwrap(),
+            evm_swap_evidence_policy("ETH", Some("c.example"), &configured).unwrap(),
             SwapEvidencePolicy::Trusted {
                 node: "https://c.example".to_owned()
             }
         );
-        // the single-host switch judges the CONFIGURED list: one configured host whose probe failed is a trusted node
-        // that does not answer; two configured hosts with one failed stay strict
-        let relax = |configured: &[String], probed: &[String], allow: bool| {
-            let policy = evm_swap_evidence_policy("ETH", None, configured, probed).unwrap();
+        // the single-host switch judges the same list
+        let relax = |configured: &[String], allow: bool| {
+            let policy = evm_swap_evidence_policy("ETH", None, configured).unwrap();
             crate::swap_evidence::relax_single_host(policy, None, configured, allow)
         };
         let one_host = vec!["https://a.example:8545".to_owned(), "https://a.example:8546".to_owned()];
         assert_eq!(
-            relax(&one_host, &one_host[1..], true),
+            relax(&one_host, true),
             (
                 SwapEvidencePolicy::Trusted {
                     node: "https://a.example:8545".to_owned()
@@ -1046,20 +1088,16 @@ mod tests {
             )
         );
         assert_eq!(
-            relax(&one_host, &one_host[1..], false),
+            relax(&one_host, false),
             (SwapEvidencePolicy::Insufficient { hosts: 1 }, false)
         );
         let two_hosts = vec!["https://a.example".to_owned(), "https://b.example".to_owned()];
-        assert_eq!(
-            relax(&two_hosts, &two_hosts[..1], true),
-            (SwapEvidencePolicy::Insufficient { hosts: 1 }, false)
-        );
         assert!(matches!(
-            relax(&two_hosts, &two_hosts, true),
+            relax(&two_hosts, true),
             (SwapEvidencePolicy::TwoNodes { .. }, false)
         ));
         // a field outside the configured nodes is refused, with the wire form
-        let err = evm_swap_evidence_policy("ETH", Some("z.example"), &configured, &probed).unwrap_err();
+        let err = evm_swap_evidence_policy("ETH", Some("z.example"), &configured).unwrap_err();
         assert_eq!(
             EthCoinBuildError::SwapEvidenceNodeNotInList(err.clone()).to_string(),
             "swap_evidence_node z.example is not in the node list of ETH"
@@ -1348,6 +1386,14 @@ mod tests {
         }
     }
 
+    async fn probe(nodes: &[ListedNode]) -> Result<Vec<Web3Instance>, MmError<EthCoinBuildError>> {
+        let wait = EnableWait {
+            pause_s: 0.05,
+            ..Default::default()
+        };
+        probe_eth_nodes(&NodeSet::new(nodes, Default::default()), nodes, vec![], wait).await
+    }
+
     /// T35.28: the activation probe names a failing node by scheme, host and port only, in its log lines and
     /// in the error it returns.
     #[test]
@@ -1356,15 +1402,14 @@ mod tests {
 
         let capturing = install_log_capture();
         let url = "http://user:secret@127.0.0.1:1/v3/APIKEY?token=X".to_owned();
-        let ctx = mm2_core::mm_ctx::MmCtxBuilder::new().into_mm_arc();
-        let err = common::block_on(probe_eth_nodes(&ctx, "ETH", &listed_nodes("ETH", vec![url]))).unwrap_err();
+        let err = common::block_on(probe(&listed_nodes("T3528PROBE", vec![url]))).unwrap_err();
         assert!(
             matches!(err.get_inner(), EthCoinBuildError::Transport(_)),
             "the probe failure is not a transport error"
         );
         let lines: Vec<String> = captured_log_lines()
             .into_iter()
-            .filter(|line| line.contains("[ETH] Couldn't get client version for node"))
+            .filter(|line| line.contains("[T3528PROBE] Couldn't get client version for node"))
             .collect();
         if capturing {
             assert_eq!(lines.len(), 1, "the probe logs one line per node");
@@ -1380,6 +1425,38 @@ mod tests {
         }
     }
 
+    /// A listed URL that no transport can be built for fails the enable and is not left out of the list in silence; the
+    /// error names none of its credentials.
+    #[test]
+    fn a_node_without_a_transport_fails_the_enable() {
+        let urls = vec![
+            "http://127.0.0.1:1".to_owned(),
+            "https://user:secret@rpc example.org/v3/APIKEY?token=X".to_owned(),
+        ];
+        let err = common::block_on(probe(&listed_nodes("ETH", urls))).unwrap_err();
+        assert!(
+            matches!(err.get_inner(), EthCoinBuildError::InvalidPayload(_)),
+            "another class"
+        );
+        for secret in ["user", "secret", "/v3/APIKEY", "APIKEY", "token=X"] {
+            assert!(!err.to_string().contains(secret), "a credential part is rendered");
+        }
+    }
+
+    /// CRD ch.64 R64.8 item 2: at most three rounds of at most 5 s, 2 s apart.
+    #[test]
+    fn the_bounds_of_the_enable_wait() {
+        let bounds = EnableWait {
+            rounds: 3,
+            round_s: 5.,
+            pause_s: 2.,
+        };
+        assert_eq!(EnableWait::default(), bounds);
+        assert_eq!(EthCoinActivationParams::default().enable_wait, bounds);
+        let legacy = EthCoinActivationParams::from_legacy_request(&json!({"urls": []}), &json!({})).unwrap();
+        assert_eq!(legacy.enable_wait, bounds);
+    }
+
     /// T35.34: a node keeps the position the request gave it, whatever order the activation shuffle draws.
     #[test]
     fn t35_34_positions_survive_the_activation_shuffle() {
@@ -1389,7 +1466,7 @@ mod tests {
         let urls: Vec<String> = (1..=4).map(|i| format!("http://node{i}.example/key{i}")).collect();
         let mut orders = std::collections::HashSet::new();
         for seed in 0..64 {
-            let nodes = shuffled_listed_nodes("ETC", urls.clone(), &mut SmallRng::seed_from_u64(seed));
+            let nodes = shuffled_listed_nodes(listed_nodes("ETC", urls.clone()), &mut SmallRng::seed_from_u64(seed));
             assert_eq!(nodes.len(), 4);
             orders.insert(nodes.iter().map(|n| n.url.clone()).collect::<Vec<_>>());
             for node in &nodes {
@@ -1414,9 +1491,8 @@ mod tests {
         let urls: Vec<String> = (1..=4)
             .map(|i| format!("http://127.0.0.1:1/path{i}/SECRET{i}"))
             .collect();
-        let ctx = mm2_core::mm_ctx::MmCtxBuilder::new().into_mm_arc();
-        let nodes = shuffled_listed_nodes("T3534PROBE", urls, &mut SmallRng::seed_from_u64(7));
-        let err = common::block_on(probe_eth_nodes(&ctx, "T3534PROBE", &nodes)).unwrap_err();
+        let nodes = shuffled_listed_nodes(listed_nodes("T3534PROBE", urls), &mut SmallRng::seed_from_u64(7));
+        let err = common::block_on(probe(&nodes)).unwrap_err();
         assert!(matches!(err.get_inner(), EthCoinBuildError::Transport(_)), "{err}");
         if !capturing {
             return;
@@ -1468,5 +1544,89 @@ mod tests {
         for secret in ["user", "secret", "/v3/", "APIKEY", "GASKEY", "token=", "key=Y"] {
             assert!(!rendered.contains(secret), "a credential part is rendered");
         }
+    }
+
+    /// The headers of a node of the activation's node list: its own, then the `node_headers` of its host.
+    fn header_of(node: &ListedNode, name: &str) -> Option<String> {
+        node.headers
+            .map()
+            .get(name)
+            .map(|value| value.to_str().expect("visible ASCII").to_owned())
+    }
+
+    /// T35.64: the node list the activation builds gives the headers of a host to its `https` nodes in any letter case
+    /// and on any port, and to no `http` node and no other host; a node's own header wins per name and the other
+    /// names of the host are added. Every node keeps its headers through the shuffle.
+    #[test]
+    fn t35_64_the_node_list_of_the_activation_takes_the_headers_of_a_host() {
+        use rand::rngs::SmallRng;
+        use rand::SeedableRng;
+
+        let conf = json!({ "node_headers": { "rpc.example.org": { "X-T3564-Probe": "T3564-HOST", "X-Other": "o" } } });
+        let host_headers = HostHeaders::from_conf(&conf).expect("a valid setting");
+        let urls: Vec<String> = [
+            "https://RPC.example.org:8545/v3/key",
+            "http://rpc.example.org",
+            "https://rpc.example.org.evil.example",
+            "https://rpc.example.org",
+        ]
+        .iter()
+        .map(|url| (*url).to_owned())
+        .collect();
+        let mut own = vec![http::HeaderMap::new(); 3];
+        own.push(
+            crate::node_headers::parse_header_object(&json!({ "x-t3564-probe": "T3564-OWN" })).expect("valid headers"),
+        );
+        let nodes = shuffled_listed_nodes(
+            nodes_with_headers("T3564", urls, &own, host_headers.as_ref()),
+            &mut SmallRng::seed_from_u64(3),
+        );
+        let at = |position: usize| {
+            nodes
+                .iter()
+                .find(|node| node.slot.position() == position)
+                .expect("every position is kept")
+        };
+        assert_eq!(
+            header_of(at(1), "x-t3564-probe").as_deref(),
+            Some("T3564-HOST"),
+            "an https node of the host lacks the header"
+        );
+        assert_eq!(at(1).headers.map().len(), 2, "an https node of the host lacks a header");
+        assert!(at(2).headers.is_empty(), "an http node got a header of its host");
+        assert!(at(3).headers.is_empty(), "another host got a header");
+        assert_eq!(
+            header_of(at(4), "x-t3564-probe").as_deref(),
+            Some("T3564-OWN"),
+            "the own header did not win"
+        );
+        assert_eq!(
+            header_of(at(4), "x-other").as_deref(),
+            Some("o"),
+            "the other header of the host was not added"
+        );
+    }
+
+    /// T35.66: the debug form of the activation parameters says that the nodes have headers and shows none of them.
+    #[test]
+    fn t35_66_the_debug_form_of_the_parameters_shows_no_header() {
+        let own = crate::node_headers::parse_header_object(&json!({ "X-T3566-Probe": "T3566-OWN-SECRET" }))
+            .expect("valid headers");
+        let params = EthCoinActivationParams {
+            urls: vec!["https://rpc.example.org".to_owned()],
+            own_headers: vec![own],
+            ..Default::default()
+        };
+        let rendered = format!("{params:?}");
+        assert!(rendered.contains("headers: <set>"), "the parameters do not say <set>");
+        assert!(
+            !rendered.to_lowercase().contains("x-t3566") && !rendered.contains("T3566-OWN-SECRET"),
+            "the parameters render a header"
+        );
+        let rendered = format!("{:?}", EthCoinActivationParams::default());
+        assert!(
+            rendered.contains("headers: <none>"),
+            "the parameters without headers do not say <none>"
+        );
     }
 }

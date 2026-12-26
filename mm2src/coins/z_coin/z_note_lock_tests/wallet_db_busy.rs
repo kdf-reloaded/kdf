@@ -78,7 +78,7 @@ fn hold_at_next_build(path: &Path, hold: Hold) -> Arc<parking_lot::Mutex<Option<
 }
 
 /// The coin of `fixture` with the waits for a held wallet database shortened.
-fn with_busy_pacing(
+pub(super) fn with_busy_pacing(
     mut fixture: LightCoinFixture,
     wait: Duration,
     retry: Duration,
@@ -95,7 +95,7 @@ fn with_busy_pacing(
 
 /// How many transactions the wallet database holds without a mined height: the records of sent
 /// transactions that no scan has confirmed yet.
-fn unmined_records(fixture: &LightCoinFixture) -> i64 {
+pub(super) fn unmined_records(fixture: &LightCoinFixture) -> i64 {
     let conn = Connection::open(fixture.history().wallet_db_path()).unwrap();
     conn.query_row(
         "SELECT COUNT(*) FROM transactions WHERE mined_height IS NULL",

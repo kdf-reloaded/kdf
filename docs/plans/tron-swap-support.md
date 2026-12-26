@@ -31,6 +31,22 @@
 > item 3 of "Revival sequence" below describe as open is therefore done, in
 > the code and in the CRD.
 
+> **Note (2026-12-19).** By the maintainer's decision of 2026-12-19 TRON swaps
+> use the existing public deployments of the V1 contract, mainnet
+> `TGXVt3xLM4771cZii7uGMyWkhogSiykTUw` and Nile
+> `TTTzsLDg81qoUkiEbeHsKbXZ4rWi1uFpo3`; no deployment of Reloaded's own is made.
+> Both deployments carry the code of the reviewed build (CRD ch.21, the status
+> notes of that date after the table of F21.B5 and at D21.B2). The switch-on is
+> planned for 0.6.0, Reloaded-to-Reloaded only.
+
+> **Note (2026-12-20).** TRON V1 swaps are switched on: `TRON_SWAPS_AVAILABLE`
+> is `true`. A TRX or TRC20 coin whose coins entry does not say `wallet_only`
+> can trade, and its activation needs `swap_contract_address` (CRD ch.21, the
+> status notes of 2026-12-20 at R21.B2 and R21.B3). TRON has V1 swaps only: a
+> saved V2 swap that names a TRON coin is not resumed at startup. The
+> counterparty set is Reloaded only (R21.B1). The sections below describe the
+> parked branch and are kept as its record.
+
 ## Relation to the TRON work (2026-11-08)
 
 TRON swaps are being built for 0.4.0 as a series of new PRs, from CRD ch.21 §21.11B and the maintainer decisions of

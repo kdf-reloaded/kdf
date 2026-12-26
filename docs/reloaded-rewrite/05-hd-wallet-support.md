@@ -1230,6 +1230,31 @@ at the anchor was `Iguana`, and the device was the only HD key source
 > WARN's wording ("the wallet's seed did not derive") is inaccurate: the
 > seed did derive the rows, at the previous path.
 
+> *Reloaded status (clean side, 2026-12-19; plan
+> `hd-account-storage-on-path-change`):* the check described in the
+> 2026-11-08 status above no longer deletes a row. A stored account of a
+> software-policy coin whose account extended public key differs from the
+> key the seed derives for its index below the configured derivation path
+> is set aside: it is moved, with its account key and address counters, to
+> a separate store of the same login (a separate table of the wallet
+> database, or a separate database in the browser build) and is not
+> loaded. The store holds at most one row per account index and account
+> key of a wallet. At each load, a set-aside account whose key the seed
+> derives for its index below the configured path, and whose index has no
+> stored account, is moved back and loaded with its counters; a set-aside
+> row with the index and the account key of a stored account is a stale
+> copy and is deleted at that load. R55 (1) holds as before: a row an
+> earlier build stored for a `Trezor`-policy coin under the software
+> digest is set aside and never loaded, since no path of the login's seed
+> derives its key. After a change of
+> `derivation_path` the coin starts at the new path, as the 2026-11-11
+> status records; restoring the earlier path brings back the earlier
+> accounts with their counters. The account table, its columns and its
+> key are unchanged. The WARN names the configured derivation path and
+> says that the accounts are kept. A `Trezor`-policy coin does not use the
+> separate store. No sentence above is changed. Tests: `test_path_change_*`
+> and `test_r55_*` in `coins/hd_wallet_storage`.
+
 > **Code-quality finding (informative; this repository, 2026-11-08).**
 > *Trigger:* a contradiction between two things read side by side — the
 > reference's per-coin policy keying (R52) and the presence keying at six
@@ -1459,6 +1484,17 @@ contracts: the double-SHA-256-then-RIPEMD-160 form
 consumers are the version-two atomic-swap state machines bound
 in chapter 14 (chapter 15 for the UTXO path and chapter 17 for
 the EVM path).
+
+> *Status note (2026-12-23, KDF Spec Reader; passed the KDF Dirty Gate
+> on 2026-12-23, measure 0.03; attestation in chapter 15 §15.18).*
+> `DHASH160` is RIPEMD-160 of a single SHA-256 of the secret
+> (20 bytes), the composition Bitcoin script's `OP_HASH160` computes; the
+> phrase "double-SHA-256-then-RIPEMD-160" in R27 names the two-hash
+> composition, not a double SHA-256. `SHA256` is a single SHA-256 of the
+> secret (32 bytes). The persisted codes are `1` and `2` (chapter 52
+> §52.10A item 2). How each enters the version-two UTXO scripts is
+> recorded in [chapter 15](15-swap-v2-utxo-path.md) in the status note
+> after its R6.
 
 ## 5.12B Swap-Key Agreement under a Global-HD Login
 
@@ -2579,3 +2615,12 @@ surface.
   on 2026-11-22, written from the cleared text of chapter 49 §49.2.2 and this
   repository's code; no forbidden-class input, chapter 01 R38 not engaged. No
   cleared sentence was edited.
+- *Status note added 2026-12-23 (after R27; KDF Spec Reader; passed the KDF
+  Dirty Gate on 2026-12-23, measure 0.03, no leak findings, in one pass with
+  the chapter 15 status notes after R6 and R30; scope attestation in chapter 15
+  §15.18).*
+  It states the two hash compositions and their persisted codes. Forbidden-class
+  input taken, under the chapter-01 two-team procedure, for the secret-hash
+  computation of version-two swaps only, at the rows `v2.6.0-beta` and
+  `v3.0.0-beta`. No source text or private structure was copied. No cleared
+  sentence was edited.

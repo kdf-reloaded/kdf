@@ -457,6 +457,29 @@ section). A longer range is searched as consecutive windows that neither
 overlap nor skip a block. `W` starts at the coin's `logs_block_range` (coins
 file, default 1,000) and never rises above it.
 
+> **Status note (2026-12-14, Spec Reader addition; to R17.8.1).** Two
+> points R17.8.1 leaves open. Item 1 states Reloaded's behavior and the
+> reference's, which are the same; item 2 is guidance to an operator. No
+> existing sentence is changed.
+>
+> 1. *Where a token's window comes from.* A token that is activated
+>    together with its platform, or added later to a platform that is
+>    already enabled, takes `logs_block_range` from the platform's coins-file
+>    entry; the token's own entry is not read for it. Only the legacy
+>    single-coin activation of a token reads the token's own entry. Both
+>    implementations follow this split; for the reference it holds at the
+>    rows `v2.6.0-beta` and `v3.0.0-beta` of chapter 02 §2.15A. No
+>    activation-request field sets the window, in either.
+> 2. *A value for a node that limits its ranges.* For the same
+>    `logs_block_range`, the reference's payment-sent query and its one-shot
+>    search for a spend or a refund ask one block more per request than
+>    Reloaded does (chapter 39 R39.11.5A.5); its wait for a spend asks the
+>    same number of blocks as Reloaded (the status note of 2026-12-14 after
+>    R17.8.4). For a node that answers at most N blocks per request, a value
+>    of N therefore works for Reloaded but not for every request of the
+>    reference, which does not narrow a refused range. A value of N − 1
+>    works for both. The value is a request size only: no peer sees it.
+
 **R17.8.2. Shrinking on a range refusal.** When a window fails on every node
 with an answer that refuses its size, `W` shrinks and the window is retried at
 once. An answer refuses the size when its JSON-RPC error code is -32005, or
@@ -550,6 +573,289 @@ shrinking would hide that.
 > so no switch exists. Whether the reference handles such a node was not
 > checked. Detail: PR #594.
 
+> **Status note (2026-12-14, Reloaded-original, clean side; maintainer
+> decision of 2026-12-14).** By the note of 2026-12-11, a smaller range that
+> one node answered became `W` of the whole coin, so one node with a low
+> limit made every node of the coin search in small windows. A node that is
+> asked on its own now has a window of its own. Where this note differs
+> from the note of 2026-12-11, this note holds. No existing sentence is
+> changed.
+>
+> 1. *The window of a node.* For the reads that ask one node on its own,
+>    the block count of an answered smaller request (items 1 and 6 of the
+>    note of 2026-12-11) becomes the window of that node when it is below
+>    the window the node has. It does not change `W`. A node without a
+>    window of its own asks at most `W`.
+> 2. *Its bounds and its life.* The window of a node is never above `W`,
+>    never below 1 and never grows. It is kept in the coin's window state
+>    for the coin session, per node; a token shares it with its platform.
+> 3. *The next size.* Item 6 of the note of 2026-12-11 holds with the
+>    window of the node in the place of `W`: the node's next size is used
+>    while it is below the node's window, and an answered request that
+>    covered at least the next size makes its block count the window of the
+>    node.
+> 4. *`W` of the coin.* The failover path reduces `W` as R17.8.2 and item 1
+>    of the note of 2026-12-11 state. A reduced `W` is the upper bound of
+>    every node's window from then on.
+> 5. *The search of a node's record* (the status note of 2026-12-13 after
+>    R17.8.3a) cuts its windows by the window of the node it asks. The
+>    blocks a node has scanned, the low end and the progress text are as
+>    that note states them.
+> 6. *Log lines.* In the form of [chapter 35](35-evm-v2-activation-rpcs.md)
+>    R35.1.16: one WARN line when a node's window is reduced for the first
+>    time in the coin session, with the new window; a later reduction of
+>    the same node is logged at INFO. The lines of R17.8.2 about `W` are
+>    written for a change of `W` only.
+> 7. *Kept as it was.* What counts as a refusal of the size, the skip of a
+>    node that refuses a single block, the time bound of a read, the
+>    failover path and the form of every request.
+>
+> A log line is not peer-visible and no request to a node changes its form,
+> so no switch exists. The reference's behavior on this point was not
+> checked.
+
+> **Status note (2026-12-19, Reloaded-original, clean side; maintainer
+> request of 2026-12-19).** *Log reads that converge and remember.* Public
+> nodes showed three gaps. A node that refuses a range slowly never kept a
+> smaller size, because one time bound covered every request of a window. A
+> node that does not serve `eth_getLogs` at all was asked again on every read
+> of the failover path. And a node's first descent wrote more than one WARN
+> line. Where this note differs from the notes of 2026-12-11 and 2026-12-14
+> above, this note holds. No existing sentence is changed.
+>
+> 1. *A time bound per request.* A read of one node bounds each request it
+>    sends by the per-node cutoff of [chapter 35](35-evm-v2-activation-rpcs.md)
+>    §35.1.F (10 s), and no longer bounds all the requests for one window
+>    together. The read as a whole stays bounded by its caller.
+> 2. *A refusal that comes late.* A request that the cutoff ends for its read
+>    goes on until the node's own exchange timeout of chapter 35 (30 s after
+>    its start). If it then ends with a refusal of the size of more than one
+>    block, it sets the node's next size by item 1 of the note of 2026-12-11.
+>    Any other ending, an answer included, changes nothing. At most one such
+>    request runs per node. It ends when the coin is deactivated or the node
+>    is stopped. A request of a coin instance that is not the active one of
+>    its ticker is not kept.
+> 3. *Logs not served.* For log reads, a node is either *serving* or
+>    *refused*. Every node starts as serving; a token shares the state with
+>    its platform. A node becomes refused when:
+>    - it refuses the size of a request of one block (R17.8.2); or
+>    - it answers `eth_getLogs` with JSON-RPC code -32601; or
+>    - its message names the method together with "not found", "does not
+>      exist", "not supported", "unsupported", "disabled" or "not available".
+>
+>    This replaces item 3 of the note of 2026-12-11, its 600 s included:
+>    - A read that asks a refused node on its own fails without a request.
+>      In an agreed read, that node counts as a node without an answer.
+>    - The failover path asks a refused node for logs only after every node
+>      that serves logs, and before the nodes that node health asks last
+>      (chapter 35). For the other methods, its place in the list does not
+>      change.
+>    - The failover path returns the error of the last node it asked. When
+>      that is a refusal of logs while another node of the same request
+>      refused the size of more than one block, the descent goes on from the
+>      smallest size such a refusal gave.
+>    - One hour after the refusal, the first read that asks the node on its
+>      own asks it for the first block of its range only, one read at a time.
+>      An answer makes the node serving again, and the read goes on with the
+>      rest of its range. A refusal keeps the node refused for another hour.
+>      Any other ending leaves the node refused, and the next read tries
+>      again.
+>    - An answered log request of the failover path also makes a refused
+>      node serving.
+> 4. *What never makes a node refused.* A refusal of the size of more than
+>    one block only lowers the node's size, as before.
+>
+>    An answer whose message says that the blocks asked are pruned or too old
+>    is no refusal of the size and does not make the node refused. It is an
+>    ordinary failure of that request. Such a message names one of
+>    "pruned", "missing trie node", "header not found", "too old" or
+>    "ancient", or the word "history" together with "not available" or
+>    "unavailable". This phrase set is checked before the size phrases of
+>    R17.8.2.
+>
+>    The same holds for an answer whose message says that the node limits
+>    the rate or the number of requests, whatever its code. Such a message
+>    names one of "rate limit", "rate-limit", "ratelimit", "request rate",
+>    "too many requests", "request count", "credits", "quota" or
+>    "throttl". This phrase set is also checked before the size phrases.
+>    A bare "limit exceeded" without one of these phrases stays a refusal of
+>    the size.
+> 5. *Log lines.* All lines are in the form of chapter 35 R35.1.16.
+>    - *One WARN at the first descent.* A node's first descent in the coin
+>      session writes exactly one WARN line. That is the line of its first
+>      smaller window (item 6 of the note of 2026-12-14), or the line of its
+>      refusal when the node becomes refused first. No later window or
+>      refusal of the node in the session writes a WARN line.
+>    - *The transport's line.* Its own error line (chapter 35 R35.1.15) is
+>      written at DEBUG for every answer that is a refusal of the size or a
+>      refusal of logs, both for a node asked on its own and on the failover
+>      path.
+>    - *Changes of `W`.* On the failover path, the WARN line of the first
+>      reduction of `W` (R17.8.2) is the only WARN line of a descent.
+>    - *A refused node.* It writes one INFO line when it serves logs again. A
+>      later refusal of the same node is logged at DEBUG.
+>    - *Other errors.* An error that is no refusal keeps the transport's WARN
+>      line.
+> 6. *Kept as it was.* These stay unchanged:
+>    - the code and the size phrases of R17.8.2;
+>    - the next size and the window of a node, apart from item 2;
+>    - `W` and its bounds, R17.8.1, R17.8.3 and R17.8.3a;
+>    - the form of every request.
+>
+> The agreed spend read of a V2 payment asks each node on its own through
+> the same reads, so items 1 to 5 hold for it too. The other V2 log reads go
+> over the failover path, which asks refused nodes last. A log line is not
+> peer-visible and no request to a node changes its form, so no switch
+> exists. The reference's behavior on these points was not checked. Test
+> rows T17.8.20 to T17.8.25.
+
+> **Status note (2026-12-21, Reloaded-original, clean side).** *Logs through a
+> filter.* Some public nodes refuse every `eth_getLogs` request, even one of
+> one block, but serve the same logs through a filter: `eth_newFilter` with
+> the same range, address and topics, then `eth_getFilterLogs`. Under the note
+> above such a node stays refused. This note adds a second way to read logs
+> from a refused node. Where it differs from the note above, this note holds.
+> No existing sentence is changed.
+>
+> 1. *When.* The filter route is used only for a node whose logs state is
+>    refused (item 3 of the note above). A serving node never sends a filter
+>    request. A refusal of the size of more than one block lowers the node's
+>    size, as before.
+> 2. *The read.* For one log request of the range `from` to `to` on one node:
+>    1. `eth_newFilter` with the same `fromBlock`, `toBlock`, `address` and
+>       `topics` as the `eth_getLogs` request it replaces. Both block numbers
+>       are numbers, never a tag such as `latest`.
+>    2. `eth_getFilterLogs` with the filter id.
+>    3. `eth_uninstallFilter` with the filter id. It is sent after every read
+>       that got an id long enough for item 3, also after a failure of step 2,
+>       and the read does not wait for it. Its answer and its failure are
+>       ignored. It is background work of the coin and ends when the coin is
+>       deactivated or the node is stopped.
+>
+>    All three requests go to the same node, never over the failover path: a
+>    filter exists only on the node that installed it.
+>
+>    For the time bound of item 1 of the note above, the wait for the slot
+>    (item 7), `eth_newFilter` and `eth_getFilterLogs` count together as one
+>    request. A read that goes on after that bound ends 30 s after its start
+>    at the latest, the wait for the slot included, as item 2 of the note
+>    above says for a late request.
+> 3. *The answer is checked before it is used.* A gateway that spreads
+>    requests over several backends can hand a filter id to a backend that
+>    holds another client's filter.
+>    - A filter id with fewer than 16 hex digits after `0x` makes the filter
+>      route of the node *not usable* (item 6), without steps 2 and 3. Such an
+>      id is not uninstalled, because on another backend it can name another
+>      client's filter.
+>    - An answer of `eth_newFilter` that is no `0x` text of hex digits, and an
+>      answer of `eth_getFilterLogs` that is no list, make the route not
+>      usable.
+>    - Every log returned must match the request: its address is the requested
+>      address; at each topic position the request names, its topic is one of
+>      the requested values; its `blockNumber` lies within `from` to `to`; and
+>      `removed` is not true. A log without a `blockNumber` does not match.
+>    - One log that does not match makes the whole answer a failure, and the
+>      filter route of the node not usable.
+>    - Limit: an empty answer of another filter cannot be told apart by these
+>      checks. The length of the id, and the agreement of the nodes in
+>      chapter 51 R100, bound it.
+> 4. *Where.* The route sits inside the read of one node, at the place where
+>    that read would send `eth_getLogs`, with the same `from` and `to`. So
+>    every read of one node uses it: the direct reads of V1 and V2, the agreed
+>    spend read, and the failover path. The agreement of chapter 51 R100, the
+>    tips, the depth and the setting `swap_evidence_allow_single_host` apply
+>    to its answer unchanged. No other path sends `eth_newFilter`. This
+>    changes item 3 of the note above:
+>    - A read that asks a refused node on its own reads it through the filter
+>      route, unless that route is not usable. Only then does the read fail
+>      without a request, and an agreed read count the node as a node without
+>      an answer. The read during which a node becomes refused still fails;
+>      the filter route is used from the next read on.
+>    - The failover path still asks a refused node last. When its turn comes,
+>      its log request goes over the filter route, unless that route is not
+>      usable. When the path ends with a failure of that route, while another
+>      node of the same request refused the size of more than one block, the
+>      descent goes on from the smallest size such a refusal gave, as item 3
+>      of the note above says for a refusal of logs. While the route is not
+>      usable, the node is asked with `eth_getLogs`, as before.
+>    - An answer through the filter route never makes the node serving.
+>    - One hour after the refusal, a read still tries the node's first block
+>      with `eth_getLogs` first (item 3 of the note above). When that try does
+>      not make the node serving, the read goes on through the filter route.
+>    - While the filter route is unknown or works, such a try is made at most
+>      once an hour, counted from the start of the last try, however that try
+>      ended: by a refusal, a rate limit, a time bound, a failure of the
+>      transport, or because its read was dropped. In between, the reads go
+>      straight to the filter route. While the route is not usable, the next
+>      read tries again after such an ending, as item 3 of the note above
+>      says.
+> 5. *Errors.* An error answer of any of the three requests is sorted in the
+>    order of the note above: lookback, then rate limit, then size, then not
+>    served, then other.
+>    - A lookback answer is an ordinary failure, and sets the node's lookback
+>      as [chapter 35](35-evm-v2-activation-rpcs.md), status note of
+>      2026-12-19 after T35.56, item 4, says for a log read.
+>    - A rate-limit answer is an ordinary failure.
+>    - A refusal of the size of more than one block lowers the node's size by
+>      the descent of the note of 2026-12-11; the filter route reads in the
+>      node's window like `eth_getLogs`. A refusal of the size of one block
+>      makes the filter route not usable and removes the node's next size, as
+>      it does for `eth_getLogs`. So a later try of the route asks the node's
+>      whole window again.
+>    - A not-served answer, or any other error answer, of `eth_newFilter`
+>      makes the filter route not usable. So does an answer of
+>      `eth_getFilterLogs` whose message names "filter not found", and a
+>      not-served answer of `eth_getFilterLogs`.
+>    - Every other ending is an ordinary failure of that read: another error
+>      answer of `eth_getFilterLogs`, a time bound that ends a request, and a
+>      failure of the transport.
+> 6. *The state of the route.* Each node has a filter state: *unknown*,
+>    *works* or *not usable since* a time. A token shares it with its
+>    platform, like the logs state.
+>    - It starts unknown. It becomes works after an answer of
+>      `eth_getFilterLogs` whose logs pass item 3.
+>    - It becomes not usable on one answer of the kinds of items 3 and 5. A
+>      later answer that works does not undo it within the hour, because a
+>      gateway can answer some filters and lose others.
+>    - One hour after it became not usable, the first read that would use the
+>      route tries it again, one read at a time. A read that works makes it
+>      works. An answer of the kinds of items 3 and 5 keeps it not usable for
+>      another hour. Any other ending leaves it not usable, and the next read
+>      tries again.
+>    - An answer that comes after the time bound of its read sets the state
+>      like any other. An answer of the kinds of items 3 and 5 that comes
+>      while the route is not usable starts its hour again.
+>    - While the node's logs state is serving, the filter state is kept but
+>      not used.
+> 7. *Load.* At most one filter read is in flight per node. Another read on
+>    the same node waits for it within its own time bound. When its turn
+>    comes and the route has become not usable meanwhile, the read ends as an
+>    ordinary failure without a request, and the state of the route and its
+>    hour stay as they are. The slot is freed
+>    when the read ends, including a request that goes on after its time
+>    bound (item 2 of the note above). The uninstall does not hold the slot.
+> 8. *Log lines.* All lines are in the form of chapter 35 R35.1.16.
+>    - One INFO line per node and coin session when the filter route first
+>      works for it.
+>    - One INFO line when the route becomes not usable, and one when it works
+>      again after that.
+>    - The route itself writes no WARN line. The WARN line of the refusal of
+>      the note above stays.
+>    - The transport's own error line for an answer that makes the route not
+>      usable, or for a refusal of the size on the route, is written at DEBUG.
+>      For any other error answer, such as a rate limit, it stays a WARN line,
+>      as in item 5 of the note above.
+> 9. *Not in this note.* `eth_getBlockReceipts` and
+>    `eth_getTransactionReceipt` need the block or the transaction first, so
+>    they do not replace a search of logs. They are not used for it. The
+>    `eth_getLogs` request of the transaction history of a token is no swap
+>    read and does not use the filter route.
+>
+> A log line is not peer-visible, and the filter route sends only public
+> methods to a node that already refuses `eth_getLogs`, so no switch exists.
+> The reference's behavior on these points was not checked. Test rows
+> T17.8.26 to T17.8.31.
+
 **R17.8.3. The wait for a payment's spend.** While a node waits for one of its
 own V1 payments to be spent, it searches forward from a cursor.
 - The cursor starts at the block of the payment's receipt when that is known,
@@ -615,6 +921,60 @@ search of the fund recovery.
   the reorganization margin of R17.8.3. The next call scans those blocks
   again.
 
+> **Status note (2026-12-13, Reloaded-original, clean side; maintainer
+> decision of 2026-12-13).** R17.8.3a was written for a search that goes
+> through the node failover. Since the agreed reads of chapter 51 §51.6G
+> (R100), the search of an EVM coin asks nodes on their own: each node
+> first answers the payment's state from the swap contract, and only for a
+> payment the contract shows as claimed or refunded does the search read
+> that node's logs, for the one event the state names. That log search
+> started at the node's tip on every call, went downward only, and kept no
+> record of the blocks it had scanned. A payment far behind the tip could
+> therefore not be searched within a caller's budget, and a repeated call
+> got no further. For the log search of a node asked on its own, the items
+> below hold. No existing sentence is changed, and the search through the
+> node failover is as R17.8.3a states it.
+>
+> 1. *The scanned blocks are kept per node.* For each node and each
+>    payment, the blocks that node answered without the event are kept as
+>    R17.8.3a keeps them: as a few block intervals, for the rest of the
+>    coin's session, within the same bounds, and never a block closer than
+>    12 below the tip that node showed. A token shares the record with its
+>    platform. A read of the node scans only the blocks its record does not
+>    hold, so a read that its caller cut short loses no progress. The
+>    record belongs to the event the state named; when the state names the
+>    other event, the record starts anew.
+> 2. *Both ends in turn.* The read scans the blocks not yet scanned between
+>    the low end and the node's tip in windows of at most `W`: first the
+>    newest window of the highest unscanned run, then the oldest window of
+>    the lowest unscanned run, and so on in turn. An event near the tip and
+>    an event near the payment are both found within the first few
+>    windows, however many blocks lie between the two.
+> 3. *The low end without a receipt.* The low end is the higher of the
+>    search's start block and 12 blocks below the block of the payment's
+>    receipt. When the node returns no receipt, or its receipt read fails,
+>    the low end is the search's start block, and the read goes on. A
+>    receipt block that a node gave is kept with that node's record.
+> 4. *The end of a read.* The read ends with the event; or with a failed
+>    request, the blocks answered before it staying in the record; or when
+>    no unscanned block is left. In the last case the logs contradict the
+>    state: the read fails as before, and the scanned blocks and the
+>    receipt block of the node's record of that payment are dropped, so the
+>    next read asks for the receipt and scans the range again.
+> 5. *What a failed read leaves.* With the record, the node's last failure
+>    for that payment is kept as one of a fixed set of kinds: the node's
+>    latest block was not read, the payment's state was not read, a log
+>    request failed, the transaction of the event was not read, the node's
+>    logs hold no event of the payment. A read that ends without a failure
+>    clears it. The kind holds no text of the node. The bound of the fund
+>    recovery reports it
+>    ([chapter 39](39-zcash---z_coin-shielded-coin.md), status note of
+>    2026-12-13 after R39.5.5).
+>
+> No request changes its form and no peer sees any of this, so no switch
+> exists. Whether the reference has such a search of single nodes was not
+> checked; chapter 51 R87 records its search through the logs.
+
 **R17.8.4. Compatibility.** No switch. R17.8.1–R17.8.3 correct a defect: a V1
 spend wait that queried from the swap's start block to the tip in one request
 was refused by nodes that limit `eth_getLogs` ranges on chains with fast
@@ -632,6 +992,55 @@ has not been established.
 > disagree. The reference's wait for a payment's spend is still not established.
 > The pointer changes no rule of this section. It is a Spec Reader addition and
 > passed the KDF Dirty Gate with that subsection on 2026-11-22.
+
+> **Status note (2026-12-14, Spec Reader addition; reference fact,
+> informative).** The pointer of 2026-11-22 left the reference's wait for a
+> payment's spend open. It is established now, at the rows `v2.6.0-beta`
+> and `v3.0.0-beta` of chapter 02 §2.15A, with the same result at both. The
+> note changes no rule of this section and edits no sentence of it or of
+> the pointer.
+>
+> 1. *Windows.* The reference's wait for a spend (chapter 51 R87 item 1)
+>    asks for exactly `logs_block_range` blocks per request, both ends
+>    inclusive, in consecutive windows that neither overlap nor skip a
+>    block. That is the form of R17.8.1 with `W` fixed at the field's value.
+>    The value is the coin's, for a token as item 1 of the status note of
+>    2026-12-14 to R17.8.1 states; the default is 1,000.
+> 2. *Every poll from the start block.* Each poll searches again from the
+>    swap's start block of that coin up to the tip that poll read. Nothing
+>    scanned is carried from one poll to the next. The start block is the
+>    coin's block number read once when the swap starts and saved with the
+>    swap.
+> 3. *No narrowing.* Each request goes through the coin's ordinary node
+>    failover. A request that every node refuses, for its size or for any
+>    other reason, leaves the window size as it is. The reference never
+>    narrows a window and does not tell a refusal of the size from any other
+>    failure.
+> 4. *A refused window is asked again, past the deadline.* After such a
+>    failure the wait pauses for its poll interval and asks for the same
+>    window again. The wait's deadline does not end these repeats. A window
+>    that every node keeps refusing therefore keeps the wait running after
+>    its deadline, and the swap does not reach its refund path. R17.8.3
+>    keeps Reloaded out of this: its wait checks the deadline after every
+>    failed query.
+> 5. *No receipt in any spend or refund search.* None of the reference's
+>    searches for a V1 payment's spend or refund reads a transaction
+>    receipt: not the wait, not the one-shot search (chapter 51 R87 item 2),
+>    and not the payment-sent query (chapter 39 R39.11.5A.2). Their low end
+>    is always the swap's start block, so a node that cannot serve a receipt
+>    does not affect them. Among the reference's V1 swap reads of an EVM
+>    coin, receipts are read in the confirmation wait, which asks again at
+>    its poll interval after a failed receipt read, until its deadline.
+> 6. *Reloaded's receipt fallback lands on the same bound.* Reloaded raises
+>    the low end towards the payment's receipt block where a node gives one
+>    (R17.8.3, R17.8.3a, and item 3 of the status note of 2026-12-13). When
+>    a node's receipt read fails or returns no receipt, that node searches
+>    from the search's start block; this holds for a trusted node
+>    (`swap_evidence_node`) too (T17.8.17). That is the reference's bound, so
+>    a failed receipt read leaves Reloaded searching the range the reference
+>    searches.
+> 7. *No switch.* Nothing here changes the form of a request or anything a
+>    peer sees.
 
 ---
 
@@ -1047,6 +1456,167 @@ within its budget and claims the maker payment.
 **T17.8.7. The contract state.** With the contract reporting the payment as
 spent while the logs keep failing, one WARN line is logged for the wait.
 
+The rows below test the status note of 2026-12-13 after R17.8.3a, over
+scripted nodes that are asked on their own.
+
+**T17.8.14. An old payment.** The contract reports the payment as claimed,
+the claim event lies a few blocks above the payment, and the tip is more
+than fifty windows above it. The read returns the claim after at most four
+log requests of a node. The same holds for a refunded payment and its event.
+
+**T17.8.15. Both ends in turn.** With the event in the middle of the range,
+the windows asked alternate between the top and the bottom of the unscanned
+blocks; no block is asked twice and none is left out. An event in the
+newest window is found by the first log request.
+
+**T17.8.16. Progress per node.** A read that ends early, by a failed request
+or by its caller's budget, leaves the windows it was answered recorded. The
+next read of that node asks none of them again, except the newest 12 blocks
+below the tip the node showed. A read of another node is not shortened by
+them.
+
+**T17.8.17. No receipt.** A node whose receipt read fails, and a node that
+returns no receipt, search from the start block and return the event. The
+same holds for a trusted node (`swap_evidence_node`), which decides alone.
+
+**T17.8.18. Logs against the state.** A node whose logs hold no event in the
+whole range fails the read as before; the scanned blocks and the receipt
+block of its record are dropped, the next read asks for the receipt and the
+range again, and the node is reported with that kind of failure. A receipt
+that then names a lower block moves the low end down. When the state names
+the other event, the record starts anew.
+
+**T17.8.19. A window per node.** Two scripted nodes are asked on their own;
+one answers every range, the other refuses a range above 1,000 blocks and
+names that limit (the status note of 2026-12-14 after R17.8.2):
+- after a read of each, the first node still asks windows of `W` blocks and
+  the second asks 1,000; `W` is unchanged;
+- the window of a node only becomes smaller, and a later refusal that names
+  a lower limit lowers it again;
+- a `W` that the failover path reduced below a node's window is the bound
+  of that node's next read;
+- a token asks with the window its platform's node has;
+- the search of a node's record cuts its windows by that node's window;
+- the first reduction of a node writes one WARN line and a later one an
+  INFO line.
+
+**T17.8.20. A time bound per request** (the status note of 2026-12-19 after
+R17.8.2, item 1). A scripted node refuses ranges above 100 blocks. Each of
+its requests is answered inside the per-node cutoff, but all of them
+together take longer than the cutoff. One read of a window of 1,000 blocks
+ends with the node's window at 100. The test runs without real waits: a
+time source or a cutoff that the test controls.
+
+**T17.8.21. A refusal that comes late** (item 2). A scripted node refuses
+a range only after the read's cutoff has ended its request:
+- once the refusal arrives, the node's next size is set, and the next read
+  asks at most that size;
+- a late answer that is no refusal of the size changes nothing;
+- a second cut request of the same node starts no second background
+  request while the first one runs;
+- deactivating the coin ends the background request.
+
+**T17.8.22. Logs not served** (item 3):
+- *What makes a node refused.* Each of these makes the node refused:
+  - code -32601;
+  - a message such as "the method eth_getLogs does not exist/is not
+    available";
+  - a refusal of the size of one block.
+- *Reads of a refused node.* A read of that node on its own fails without a
+  request. On the failover path, a log read asks the other nodes first and
+  the refused node last.
+- *After one hour.* A read asks the refused node for one block. An answer
+  makes it serving again and the read goes on with the rest of its range.
+  A refusal keeps it refused for another hour.
+- *A token.* It sees the state of its platform's node.
+
+**T17.8.23. What never makes a node refused** (item 4). A refusal of 500
+blocks lowers the node's size and leaves it serving. An answer to a request
+of one block that says the block is pruned or missing trie node is an
+ordinary failure. It neither makes the node refused nor shrinks a size.
+
+**T17.8.24. One WARN at the first descent** (item 5):
+- A node with a range limit, asked on its own, writes exactly one WARN line
+  from its first refusal to its first answered smaller window. The
+  transport's lines are at DEBUG.
+- A node that refuses every range writes exactly one WARN line, the line
+  of its refusal.
+- On the failover path, a descent writes only the WARN line of the first
+  reduction of `W`.
+- An error that is no refusal still writes the transport's WARN line.
+
+**T17.8.25. A running read keeps its nodes.** A node that becomes refused
+while an agreed read is running is skipped by the reads that follow. The
+read that is running goes on with the other nodes, as before.
+
+**T17.8.26. Logs through a filter** (the status note of 2026-12-21 after
+R17.8.2, items 1, 2 and 4). A scripted node refuses `eth_getLogs` for one
+block and serves filters:
+- the swap read finds the log with three requests, `eth_newFilter`,
+  `eth_getFilterLogs` and `eth_uninstallFilter`, all to that node, with
+  number blocks;
+- when `eth_getFilterLogs` fails, the uninstall is still sent;
+- a node that serves `eth_getLogs` sends no filter request;
+- on the failover path, a refused node reached last answers through the
+  filter route;
+- on the failover path, a serving node refuses the size of more than one
+  block and the filter read of the refused node after it fails, by a
+  rate-limit answer and without an answer: the read goes on with the smaller
+  size;
+- the uninstall that is still running ends when the coin is deactivated.
+
+**T17.8.27. An answer that is not used** (items 3 and 6):
+- a gateway that answers "filter not found" once makes the route not usable;
+  no filter request goes to it for an hour; then one read tries it again;
+- a node that hands out the id `0x1` is not usable, without
+  `eth_getFilterLogs` and without `eth_uninstallFilter`;
+- an answer with a log of another address, another topic, a block outside
+  the range, `removed` true, or no block number is a failure and makes the
+  route not usable;
+- a later answer that works within the hour does not make it works.
+
+**T17.8.28. Errors on the filter route** (item 5):
+- a refusal of the size of more than one block lowers the node's size, and
+  the next filter read asks the smaller range, also when the refusal comes
+  after the time bound of its read;
+- a lookback answer sets the node short at that depth;
+- a rate-limit answer, a time bound that ends a request, or a failure of the
+  transport, on any of the three requests, leaves the route as it was;
+- a descent on the filter route ends with a refusal of one block. One hour
+  later the `eth_getLogs` try ends with a rate limit and the filter route
+  works: that read asks the node's whole window through the filter, and the
+  node gets no window of its own.
+
+**T17.8.29. One filter read per node** (item 7):
+- two reads on one node at once: the second waits, and no two filters are in
+  flight;
+- after a read whose request went on past its time bound, the slot is free
+  again when that request ends, and at the latest 30 s after the start of
+  the read, also when the node answers neither request;
+- a read waits for the slot, and the read before it makes the route not
+  usable: the waiting read fails without a request, and the hour of the
+  route is not started again.
+
+**T17.8.31. The hourly try of a node that is read through a filter** (item 4).
+A refused node whose filter route works does not answer `eth_getLogs`, or
+answers it with a rate limit:
+- one hour after the refusal, one read tries `eth_getLogs` and goes on through
+  the filter route; the next reads within the hour send no `eth_getLogs`
+  request and answer through the filter route;
+- after another hour, one read tries `eth_getLogs` again;
+- the same holds when the read that makes the try is dropped;
+- when the filter route is not usable, the read after such a try makes the try
+  again;
+- the node probe reads the block at the swap depth through the filter route
+  after its first log request was the try that got no answer.
+
+**T17.8.30. Agreement over both routes** (item 4):
+- one node read through a filter and one node read by `eth_getLogs` that
+  give the same answer agree;
+- the same pair with different answers does not agree;
+- a coin with one host allowed by `swap_evidence_allow_single_host` gives
+  the same result through the filter route as through `eth_getLogs`.
+
 ---
 
 ## 17.13 Out of scope / known limitations
@@ -1220,3 +1790,67 @@ The chapter relies on one baseline-state claim:
   to `eth_getLogs` requests of several sizes. The reference's behavior on this
   point was not checked. It takes no forbidden-class input, so chapter 01 R38
   is not engaged and no gate pass is required. No cleared sentence was edited.
+- *Clean-side addition (2026-12-13, PR #624) -- the status note of
+  2026-12-13 after R17.8.3a and T17.8.14–T17.8.18.* Reloaded-original. It
+  records the maintainer's decision of 2026-12-13 on the log search of a
+  node that is
+  asked on its own. Written by a session that never read the forbidden
+  corpus, from this repository's own code. The reference's behavior on this
+  point was not checked. It takes no forbidden-class input, so chapter 01 R38
+  is not engaged and no gate pass is required. No cleared sentence was edited.
+- *Spec Reader addition (2026-12-14) -- the status note of 2026-12-14 to
+  R17.8.1 and the status note of 2026-12-14 after R17.8.4.* Authored by the
+  KDF Spec Reader from the rows `v2.6.0-beta` and `v3.0.0-beta` of chapter 02
+  §2.15A and from this repository's own code. The notes record behavior, a
+  coins-file field name and a Reloaded field name only; no private
+  implementation expression. They take forbidden-class input, so chapter 01
+  R38 is engaged and a KDF Dirty Gate pass is required. *Dirty Gate clearance:* submitted on 2026-12-14. Its
+  verdict and scope attestation are recorded in an entry added after this
+  one; this entry is not edited. No cleared sentence was edited.
+- *Dirty Gate clearance (2026-12-14) -- the two status notes of 2026-12-14
+  named in the entry above, and that entry.* The 81 lines added with them
+  **passed the KDF Dirty Gate** on 2026-12-14 (PASS, 0.02, no leaks, no
+  chapter 02 R13 findings), in a pass run by a context other than the one
+  that authored them (chapter 01 R41). Its record:
+  - *Extent.* The 81 added lines, compared against the rows `v2.6.0-beta`
+    and `v3.0.0-beta` of chapter 02 §2.15A. Covered at each row: the EVM
+    coin's V1 swap operations (the payment-sent query, the one-shot search
+    for a spend or a refund, the wait for a spend and the confirmation
+    wait), token and platform activation as far as the window field goes,
+    the shared event-search helper, the per-request node failover layer,
+    and the taker's read of the start block; about seven source units per
+    row. Not compared: two merges of 2021, which precede the baseline
+    anchor and are an allowed input class, and three reports of the
+    reference epoch that were not identified to the gate. That gap is left
+    visible here.
+  - *Method.* By reading, combined with a mechanical token search across
+    both rows and the forced-versus-free test on every code-shaped token.
+    `tools/clean_room_gate.py` was not run, because the added lines embed
+    no source-code block for its file test to measure.
+  - *Measure.* 0.02 on the chapter 01 R35 discretionary-expression basis.
+    The only matching token is the public coins-file field name, which is
+    dictated.
+- *Clean-side addition (2026-12-14, PR #631) -- the status note of
+  2026-12-14 after R17.8.2 and T17.8.19.* Reloaded-original. It records the
+  maintainer's decision of 2026-12-14 on the window of a node that is asked
+  on its own.
+  Written by a session that never read the forbidden corpus, from this
+  repository's own code. The reference's behavior on this point was not
+  checked. It takes no forbidden-class input, so chapter 01 R38 is not
+  engaged and no gate pass is required. No cleared sentence was edited.
+- *Clean-side addition (2026-12-19) -- the status note of 2026-12-19 after
+  R17.8.2 and T17.8.20 to T17.8.25.* Reloaded-original. It records the
+  maintainer's request of 2026-12-19 on log reads that converge and
+  remember. Written by a session that never read the forbidden corpus, from
+  this repository's own code. The reference's behavior on these points was
+  not checked. It takes no forbidden-class input, so chapter 01 R38 is not
+  engaged and no gate pass is required. No cleared sentence was edited.
+- *Clean-side addition (2026-12-21, PR #687) -- the status note of
+  2026-12-21 after R17.8.2 (logs through a filter) and T17.8.26 to T17.8.31.*
+  Reloaded-original. It records the plan of 2026-12-19 for log reads of
+  EVM nodes and the public answers of two BNB Smart Chain hosts to the
+  filter methods. Written by a session that never read the forbidden
+  corpus, from this repository's own code. The reference's behavior on
+  these points was not checked. It takes no forbidden-class input, so
+  chapter 01 R38 is not engaged and no gate pass is required. No cleared
+  sentence was edited.

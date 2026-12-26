@@ -144,6 +144,9 @@ impl MmCoinEnum {
 #[derive(Default)]
 pub(crate) struct CoinRegistry {
     entries: HashMap<String, MmCoinEnum>,
+    /// What the node does with each coin that joins the registry, on every activation route; the swap layer's watcher
+    /// subscription (CRD ch.09 §9.10B B5). `None` until the node registers it.
+    registered_hook: Option<CoinRegisteredHook>,
     /// The background work of each registered instance, by ticker; its id is the identity of the instance (CRD ch.43
     /// R43.1E.5 item 4, ch.55 R55.4.9). A ticker is a key here exactly when it is a key of `entries`.
     work: HashMap<String, Arc<CoinWork>>,
@@ -151,6 +154,9 @@ pub(crate) struct CoinRegistry {
     passive: HashSet<String>,
     dependents: HashMap<String, BTreeSet<String>>,
 }
+/// What the node does with a coin that joins the registry (CRD ch.09 §9.10B B5). It runs while the registry is held,
+/// so it must not wait and must not read the registry.
+pub type CoinRegisteredHook = Arc<dyn Fn(&MmCoinEnum) + Send + Sync>;
 /// The coins that are registered and not passive: what every method that needs an active coin sees (CRD ch.43
 /// R43.1E.6 item 1).
 pub(crate) struct ActiveCoins<'a>(&'a CoinRegistry);
@@ -201,6 +207,9 @@ impl CoinRegistry {
     ) -> Option<MmCoinEnum> {
         if let Some(replaced) = self.work.insert(ticker.clone(), work) {
             replaced.abort_all();
+        }
+        if let Some(hook) = &self.registered_hook {
+            hook(&coin);
         }
         self.entries.insert(ticker, coin)
     }
@@ -272,6 +281,10 @@ pub struct CoinsContext {
     /// The recently-spent records that QTUM and its QRC20 tokens share, by weak reference (CRD ch.38 D38.6.4Q.4
     /// status note).
     pub(crate) spent_records: SpentRecordRegistry,
+    /// The places in the chains of unconfirmed transactions that the swaps found unfinished at start-up keep until
+    /// they resume, by coin; every UTXO coin's ledger of places takes its entries at its next check
+    /// (`utxo::chain_room::PendingChainPlaces`).
+    pub(crate) pending_chain_places: Arc<crate::utxo::chain_room::PendingChainPlaces>,
     pub(crate) balance_update_handlers: AsyncMutex<Vec<Box<dyn BalanceTradeFeeUpdatedHandler + Send + Sync>>>,
     /// The swap layer's reader of the saved swaps that are not finished, registered at start; a shielded
     /// coin's activation checks the key against it (CRD ch.39 R39.8.0bd).
@@ -285,6 +298,9 @@ pub struct CoinsContext {
     pub(crate) fee_estimate_cache: Arc<FeeEstimateCache>,
     /// The nonces of the last accepted EVM broadcasts, by chain and sending address (CRD ch.35 R35.1.12A item 1).
     pub(crate) evm_accepted_nonces: crate::eth::AcceptedNonces,
+    /// The locks that order the EVM sites which read a nonce and sign with it, by chain and sending address (CRD
+    /// ch.35, status note of 2026-12-14 after T35.41, item 3).
+    pub(crate) evm_nonce_locks: crate::eth::NonceLocks,
     /// The tickers whose last activation relaxed their swap evidence to a single host (`swap_evidence_allow_single_host`).
     single_host_relaxed: parking_lot::Mutex<BTreeSet<String>>,
     /// The BCH tickers whose last activation relaxed their SLP token reads to a single bchd host. A set apart from
@@ -294,6 +310,8 @@ pub struct CoinsContext {
     pub(crate) tx_history_db: SharedDb<TxHistoryDb>,
     #[cfg(target_arch = "wasm32")]
     pub(crate) hd_wallet_db: SharedDb<HDWalletDb>,
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) hd_wallet_set_aside_db: SharedDb<crate::hd_wallet_storage::HDWalletSetAsideDb>,
     #[cfg(target_arch = "wasm32")]
     pub(crate) block_headers_storage_db: SharedDb<BlockHeaderStorageDb>,
 }
@@ -378,6 +396,12 @@ impl CoinsContext {
         self.single_bchd_host_relaxed.lock().contains(ticker)
     }
 
+    /// Registers what the node does with each coin that joins the registry (CRD ch.09 §9.10B B5). A second
+    /// registration replaces the first.
+    pub(crate) async fn set_coin_registered_hook(&self, hook: CoinRegisteredHook) {
+        self.coins.lock().await.registered_hook = Some(hook);
+    }
+
     pub(crate) fn has_unfinished_swaps_view(&self) -> bool { self.unfinished_swaps_view.lock().is_some() }
 
     pub(crate) fn set_unfinished_swaps_view(&self, view: Arc<dyn crate::z_coin::UnfinishedSwapsView>) {
@@ -394,6 +418,7 @@ impl CoinsContext {
                 activation_locks: ActivationLocks::default(),
                 electrum_clients: ElectrumClientRegistry::default(),
                 spent_records: SpentRecordRegistry::default(),
+                pending_chain_places: Default::default(),
                 balance_update_handlers: AsyncMutex::new(vec![]),
                 unfinished_swaps_view: parking_lot::Mutex::new(None),
                 withdraw_task_manager: WithdrawTaskManager::new_shared(),
@@ -403,12 +428,15 @@ impl CoinsContext {
                 account_balance_task_manager: AccountBalanceTaskManager::new_shared(),
                 fee_estimate_cache: Arc::new(FeeEstimateCache::for_node(ctx)),
                 evm_accepted_nonces: Default::default(),
+                evm_nonce_locks: Default::default(),
                 single_host_relaxed: parking_lot::Mutex::new(BTreeSet::new()),
                 single_bchd_host_relaxed: parking_lot::Mutex::new(BTreeSet::new()),
                 #[cfg(target_arch = "wasm32")]
                 tx_history_db: ConstructibleDb::new_shared(ctx),
                 #[cfg(target_arch = "wasm32")]
                 hd_wallet_db: ConstructibleDb::new_shared(ctx),
+                #[cfg(target_arch = "wasm32")]
+                hd_wallet_set_aside_db: ConstructibleDb::new_shared(ctx),
                 #[cfg(target_arch = "wasm32")]
                 block_headers_storage_db: ConstructibleDb::new_shared(ctx),
             })

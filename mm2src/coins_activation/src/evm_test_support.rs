@@ -6,7 +6,7 @@ use serde_json::{json, Value as Json};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 /// The platform and the tokens of the test coins configuration.
@@ -39,7 +39,8 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|window| window == needle)
 }
 
-fn read_request_body(stream: &mut TcpStream) -> Json {
+/// The header block of the request, letter case folded, and its JSON body.
+fn read_request(stream: &mut TcpStream) -> (String, Json) {
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
     let mut raw = Vec::new();
     let mut buf = [0u8; 4096];
@@ -61,8 +62,13 @@ fn read_request_body(stream: &mut TcpStream) -> Json {
             }
         }
     }
-    let body_start = find_subslice(&raw, b"\r\n\r\n").map(|i| i + 4).unwrap_or(raw.len());
-    serde_json::from_slice(&raw[body_start..]).unwrap_or(Json::Null)
+    let header_end = find_subslice(&raw, b"\r\n\r\n").unwrap_or(raw.len());
+    let headers = String::from_utf8_lossy(&raw[..header_end]).to_lowercase();
+    let body_start = (header_end + 4).min(raw.len());
+    (
+        headers,
+        serde_json::from_slice(&raw[body_start..]).unwrap_or(Json::Null),
+    )
 }
 
 fn respond(stream: &mut TcpStream, status: u16, body: &str) {
@@ -77,9 +83,15 @@ fn respond(stream: &mut TcpStream, status: u16, body: &str) {
 /// The behaviour of a scripted node.
 type NodeHandler = Arc<dyn Fn(&str, &Json) -> Reply + Send + Sync>;
 
-fn serve(mut stream: TcpStream, handler: &(dyn Fn(&str, &Json) -> Reply + Send + Sync)) {
-    let request = read_request_body(&mut stream);
+/// The method and the header block (letter case folded) of every request a node received, in arrival order.
+pub type SeenRequests = Arc<Mutex<Vec<(String, String)>>>;
+
+fn serve(mut stream: TcpStream, handler: &(dyn Fn(&str, &Json) -> Reply + Send + Sync), seen: &SeenRequests) {
+    let (headers, request) = read_request(&mut stream);
     let method = request["method"].as_str().unwrap_or_default().to_owned();
+    seen.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push((method.clone(), headers));
     let id = request["id"].clone();
     match handler(&method, &request["params"]) {
         Reply::Result(result) => respond(
@@ -99,6 +111,15 @@ fn serve(mut stream: TcpStream, handler: &(dyn Fn(&str, &Json) -> Reply + Send +
 
 /// Starts a node answering every request through `handler(method, params)`.
 pub fn spawn_node(handler: impl Fn(&str, &Json) -> Reply + Send + Sync + 'static) -> MockEvmNode {
+    spawn_node_seeing(handler).0
+}
+
+/// [`spawn_node`], with the requests the node receives.
+pub fn spawn_node_seeing(
+    handler: impl Fn(&str, &Json) -> Reply + Send + Sync + 'static,
+) -> (MockEvmNode, SeenRequests) {
+    let seen = SeenRequests::default();
+    let seen_thread = seen.clone();
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind the scripted node");
     let port = listener.local_addr().expect("local address").port();
     listener.set_nonblocking(true).expect("non-blocking listener");
@@ -109,8 +130,8 @@ pub fn spawn_node(handler: impl Fn(&str, &Json) -> Reply + Send + Sync + 'static
         while !stop_thread.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((stream, _)) => {
-                    let handler = handler.clone();
-                    std::thread::spawn(move || serve(stream, handler.as_ref()));
+                    let (handler, seen) = (handler.clone(), seen_thread.clone());
+                    std::thread::spawn(move || serve(stream, handler.as_ref(), &seen));
                 },
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(5));
@@ -119,10 +140,11 @@ pub fn spawn_node(handler: impl Fn(&str, &Json) -> Reply + Send + Sync + 'static
             }
         }
     });
-    MockEvmNode {
+    let node = MockEvmNode {
         url: format!("http://127.0.0.1:{port}"),
         stop,
-    }
+    };
+    (node, seen)
 }
 
 /// The error of a result that must be a failure; the success type needs no `Debug`.

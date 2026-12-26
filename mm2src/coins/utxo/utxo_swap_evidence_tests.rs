@@ -8,7 +8,7 @@ use crate::utxo::qtum::QtumCoin;
 use crate::utxo::rpc_clients::electrum_stub_server::{StubBehavior, StubServer};
 use crate::utxo::utxo_common::{self, dhash160, evidence_nodes, payment_script, EvidenceNodes};
 use crate::utxo::utxo_standard::{utxo_standard_coin_with_priv_key, UtxoStandardCoin};
-use crate::utxo::utxo_tests::{electrum_client_for_test, utxo_coin_fields_for_test, utxo_coin_from_fields};
+use crate::utxo::utxo_tests::{electrum_client_for_test_with_conf, utxo_coin_fields_for_test, utxo_coin_from_fields};
 use crate::{CanRefundHtlc, FoundSwapTxSpend, MarketCoinOps, SwapOps, ValidatePaymentInput};
 use chain::{OutPoint, TransactionInput};
 use common::block_on;
@@ -164,13 +164,18 @@ pub(crate) async fn start_servers(count: usize) -> Vec<StubServer> {
 }
 
 pub(crate) fn adopted_fields(servers: &[&StubServer], field: Option<&str>) -> UtxoCoinFields {
+    adopted_fields_on(servers, field, json!({}))
+}
+
+/// [`adopted_fields`] on a node with the `MM2.json` of `conf`.
+fn adopted_fields_on(servers: &[&StubServer], field: Option<&str>, conf: Json) -> UtxoCoinFields {
     let addrs: Vec<String> = servers.iter().map(|server| server.addr()).collect();
     let addr_refs: Vec<&str> = addrs.iter().map(String::as_str).collect();
     // The client builder blocks on its own runtime, so it is built on a thread outside the test's runtime.
     let client = std::thread::scope(|scope| {
         scope
             .spawn(|| {
-                let client = electrum_client_for_test(&addr_refs);
+                let client = electrum_client_for_test_with_conf(&addr_refs, conf);
                 // A directed read to a server whose connection is still being set up fails in transport, so each
                 // server is asked once until it answers (an error answer is an answer too).
                 for addr in &addrs {
@@ -430,6 +435,118 @@ fn spend_a_claim_with_the_matching_secret_on_one_server_is_taken() {
         show_history(&servers[0], &swap, Some(&forged));
         let error = search_spend(&coin, &swap).await.expect_err("no proof");
         assert!(is_undetermined(&error), "{error}");
+    });
+}
+
+/// `read` in a relaxing scope, with the number of reads that took a single answer.
+async fn relaxed<T>(read: impl std::future::Future<Output = T>) -> (T, usize) {
+    let scope = crate::one_host_refund::OneHostScope::relaxing();
+    let outcome = crate::one_host_refund::within(scope.clone(), read).await;
+    (outcome, scope.single_answers())
+}
+
+/// T83: with one of two servers answering, the reads toward the refund of the own payment take its answer in a
+/// relaxing scope only, and the look at the other side's payment never does.
+#[test]
+fn t83_one_answering_server_is_taken_toward_the_refund_only() {
+    block_on(async {
+        let servers = start_servers(2).await;
+        let swap = Swap::new();
+        show_history(&servers[0], &swap, None);
+        show_history(&servers[1], &swap, None);
+        show_chain(&servers[0], 30, TIME_LOCK + 5_000);
+        show_chain(&servers[1], 30, TIME_LOCK + 5_000);
+        let coin = utxo_coin(&[&servers[0], &servers[1]], None);
+        servers[1].set_behavior(StubBehavior::Down).await;
+
+        assert!(search_spend(&coin, &swap).await.is_err());
+        let (found, singles) = relaxed(search_spend(&coin, &swap)).await;
+        assert!(matches!(found, Ok(None)), "{found:?}");
+        assert_eq!(singles, 1);
+
+        let (found, singles) = relaxed(search_spend_at_htlc_output(&coin, &swap, false)).await;
+        assert!(matches!(&found, Err(error) if is_undetermined(error)), "{found:?}");
+        assert_eq!(singles, 0);
+
+        assert!(can_refund(&coin).await.is_err());
+        let (gate, singles) = relaxed(can_refund(&coin)).await;
+        assert_eq!(gate, Ok(true));
+        assert_eq!(singles, 1);
+
+        let sent = coin
+            .check_if_my_payment_sent(TIME_LOCK, &swap.my_pub, &swap.other_pub, &swap.secret_hash, 0, &None)
+            .compat();
+        let (sent, singles) = relaxed(sent).await;
+        assert!(matches!(sent, Ok(Some(_))), "{sent:?}");
+        assert_eq!(singles, 1);
+    });
+}
+
+/// T83: a single answer of "refunded", of "claimed" without a proof, of "not past the lock" or of "not sent" is not
+/// taken in a relaxing scope.
+#[test]
+fn t83_a_single_answer_away_from_the_refund_is_not_taken() {
+    block_on(async {
+        let servers = start_servers(2).await;
+        let swap = Swap::new();
+        show_history(&servers[0], &swap, Some(&swap.spend(None)));
+        show_history(&servers[1], &swap, None);
+        show_chain(&servers[0], 30, TIME_LOCK - 5_000);
+        let coin = utxo_coin(&[&servers[0], &servers[1]], None);
+        servers[1].set_behavior(StubBehavior::Down).await;
+
+        let (found, singles) = relaxed(search_spend(&coin, &swap)).await;
+        assert!(matches!(&found, Err(error) if is_undetermined(error)), "{found:?}");
+        assert_eq!(singles, 0);
+        show_history(&servers[0], &swap, Some(&swap.spend(Some([9; 32]))));
+        let (found, singles) = relaxed(search_spend(&coin, &swap)).await;
+        assert!(matches!(&found, Err(error) if is_undetermined(error)), "{found:?}");
+        assert_eq!(singles, 0);
+
+        let (gate, singles) = relaxed(can_refund(&coin)).await;
+        assert!(matches!(&gate, Err(error) if is_undetermined(error)), "{gate:?}");
+        assert_eq!(singles, 0);
+
+        servers[0].set_result("blockchain.scripthash.get_history", json!([]));
+        let sent = coin
+            .check_if_my_payment_sent(TIME_LOCK, &swap.my_pub, &swap.other_pub, &swap.secret_hash, 0, &None)
+            .compat();
+        let (sent, singles) = relaxed(sent).await;
+        assert!(matches!(&sent, Err(error) if is_undetermined(error)), "{sent:?}");
+        assert_eq!(singles, 0);
+    });
+}
+
+/// T83: a server whose history shows a second transaction of the payment's script, and whose read of it then fails,
+/// answered against the refund: the "not spent" of the other server is not taken in a relaxing scope. A server that
+/// is silent from the start leaves that "not spent" as the one answer.
+#[test]
+fn t83_a_server_that_shows_a_spend_and_fails_to_deliver_it_is_not_silent() {
+    block_on(async {
+        let servers = start_servers(2).await;
+        let swap = Swap::new();
+        show_history(&servers[0], &swap, Some(&swap.spend(None)));
+        servers[0].set_error("blockchain.transaction.get", "the transaction is not served");
+        show_history(&servers[1], &swap, None);
+        let coin = utxo_coin(&[&servers[0], &servers[1]], None);
+
+        let (found, singles) = relaxed(search_spend(&coin, &swap)).await;
+        assert!(
+            matches!(&found, Err(error) if is_undetermined(error) && error.contains("disagree")),
+            "{found:?}"
+        );
+        assert_eq!(singles, 0);
+        // Outside the scope the read ends as before: too few answers.
+        let found = search_spend(&coin, &swap).await;
+        assert!(
+            matches!(&found, Err(error) if is_undetermined(error) && error.contains("fewer than two")),
+            "{found:?}"
+        );
+
+        servers[0].set_behavior(StubBehavior::Down).await;
+        let (found, singles) = relaxed(search_spend(&coin, &swap)).await;
+        assert!(matches!(found, Ok(None)), "{found:?}");
+        assert_eq!(singles, 1);
     });
 }
 
@@ -836,6 +953,9 @@ fn a_one_server_coin_is_refused_and_accepted_with_the_evidence_node() {
 
 // ---- The readiness check before a swap starts (maintainer decision of 2026-11-25/26 under R100) ----
 
+mod chain_time;
+pub(crate) use chain_time::OwnDaemonStub;
+
 mod readiness {
     use super::*;
     use crate::swap_evidence::{relax_single_host, NOT_READY_MARKER};
@@ -849,8 +969,33 @@ mod readiness {
         }
     }
 
+    /// Every server shows a chain whose median time past can be read, the second judgement of the check.
+    fn show_readable_chain(servers: &[StubServer]) {
+        for server in servers {
+            show_chain(server, 800, TIME_LOCK);
+        }
+    }
+
     fn pings(servers: &[StubServer]) -> Vec<usize> {
         servers.iter().map(|server| server.requests("server.ping")).collect()
+    }
+
+    /// Waits until the client has seen its connection to `server` end, after the stub closed it (the client learns it
+    /// from its own reader, some time after the stub's side is closed). Fails the test when that does not happen
+    /// within 10 s.
+    async fn until_disconnected(client: &ElectrumClient, server: &StubServer) {
+        let addr = server.addr();
+        for _ in 0..1000 {
+            let connected = client
+                .pool_snapshot()
+                .iter()
+                .any(|snapshot| snapshot.addr == addr && snapshot.connected);
+            if !connected {
+                return;
+            }
+            common::executor::Timer::sleep(0.01).await;
+        }
+        panic!("the client still holds a connection to {addr} that the stub closed");
     }
 
     /// Two of three hosts answering: ready, and nothing extra is sent; one of three: not ready.
@@ -858,6 +1003,7 @@ mod readiness {
     fn two_of_three_hosts_answering_is_ready_one_is_not() {
         block_on(async {
             let servers = start_servers(3).await;
+            show_readable_chain(&servers);
             let coin = utxo_coin(&[&servers[0], &servers[1], &servers[2]], None);
             // Every server answered while the coin was built: the healthy case sends no probe.
             let before = pings(&servers);
@@ -921,6 +1067,9 @@ mod readiness {
             let coin = utxo_coin(&[&servers[0], &servers[1]], None);
             let client = client_of(&coin);
             servers[1].set_behavior(StubBehavior::Down).await;
+            // The probe must open a connection of its own to the silent host: over the connection the stub has just
+            // closed, which the client may not have seen end yet, it would fail at once.
+            until_disconnected(&client, &servers[1]).await;
             client.forget_readiness_answers();
             servers[1].set_behavior(StubBehavior::Silent).await;
             let started = std::time::Instant::now();
@@ -938,6 +1087,7 @@ mod readiness {
     fn a_trusted_server_up_and_down() {
         block_on(async {
             let servers = start_servers(2).await;
+            show_readable_chain(&servers);
             let trusted = servers[0].addr();
             let coin = utxo_coin(&[&servers[0], &servers[1]], Some(&trusted));
             assert_eq!(coin.swap_evidence_ready().await, Ok(()));
@@ -955,6 +1105,7 @@ mod readiness {
     fn a_relaxed_single_host_coin_is_ready_only_while_its_host_answers() {
         block_on(async {
             let servers = start_servers(1).await;
+            show_readable_chain(&servers);
             let mut fields = adopted_fields(&[&servers[0]], None);
             let configured = vec![servers[0].addr()];
             let (policy, relaxed) = relax_single_host(fields.swap_evidence.clone(), None, &configured, true);
@@ -971,8 +1122,8 @@ mod readiness {
         });
     }
 
-    /// The own daemon: ready while it answers `getblockcount`; a coin with too few nodes is never ready; a family
-    /// that has not adopted R100 always is.
+    /// The own daemon: ready while it answers `getblockcount` and shows the chain time; a coin with too few nodes is
+    /// never ready; a family that has not adopted R100 always is.
     #[test]
     fn own_daemon_too_few_nodes_and_not_adopted() {
         block_on(async {
@@ -988,8 +1139,8 @@ mod readiness {
             };
             let mut fields = native();
             fields.conf.ticker = "OWNUP".into();
-            NativeClientImpl::get_block_count
-                .mock_safe(|_| MockResult::Return(Box::new(futures01::future::ok(800u64))));
+            let readable = OwnDaemonStub::start();
+            fields.rpc_client = readable.client();
             assert_eq!(
                 utxo_common::swap_evidence_ready(&fields, &SwapEvidencePolicy::OwnDaemon, ReadyMode::Strict).await,
                 Ok(())
@@ -1438,6 +1589,157 @@ mod swap_v2_reads {
                 .expect_err("no server answers");
             assert!(error.contains("Waited too long"), "{error}");
             assert!(is_undetermined(&error), "{error}");
+        });
+    }
+
+    /// CRD ch.52 T30 (CRD ch.52, the status note of 2026-12-22 after R34, item 3): with one of two servers
+    /// answering, the search for the funding spend takes its "not spent" in a relaxing scope only.
+    #[test]
+    fn t52_30_a_single_not_spent_of_the_funding_is_taken_only_in_a_relaxing_scope() {
+        block_on(async {
+            let servers = start_servers(2).await;
+            let swap = Swap::new();
+            show_history(&servers[0], &swap, None);
+            show_history(&servers[1], &swap, None);
+            let coin = utxo_coin(&[&servers[0], &servers[1]], None);
+            servers[1].set_behavior(StubBehavior::Down).await;
+
+            let error = search_funding(&coin, &swap).await.expect_err("one answer");
+            assert!(marker_of_rpc(&error).contains("fewer than two"), "{error}");
+            let (found, singles) = relaxed(search_funding(&coin, &swap)).await;
+            assert!(matches!(found, Ok(None)));
+            assert_eq!(singles, 1);
+        });
+    }
+
+    /// CRD ch.52 T30: a single server's spend of the funding, of any kind without a proof, is not taken in a relaxing
+    /// scope; neither are two servers that disagree, nor a server that showed a spend and failed to deliver it.
+    #[test]
+    fn t52_30_a_single_spend_of_the_funding_is_not_taken() {
+        block_on(async {
+            let servers = start_servers(2).await;
+            let swap = Swap::new();
+            show_history(&servers[1], &swap, None);
+            let coin = utxo_coin(&[&servers[0], &servers[1]], None);
+
+            for spend in [cooperative_spend(&swap), swap.spend(None)] {
+                show_history(&servers[0], &swap, Some(&spend));
+                let (found, singles) = relaxed(search_funding(&coin, &swap)).await;
+                let error = found.err().expect("two servers that disagree");
+                assert!(marker_of_rpc(&error).contains("disagree"), "{error}");
+                assert_eq!(singles, 0);
+            }
+
+            servers[0].set_error("blockchain.transaction.get", "the transaction is not served");
+            let (found, singles) = relaxed(search_funding(&coin, &swap)).await;
+            let error = found.err().expect("a server that showed a spend");
+            assert!(marker_of_rpc(&error).contains("disagree"), "{error}");
+            assert_eq!(singles, 0);
+
+            servers[0].clear_error("blockchain.transaction.get");
+            servers[1].set_behavior(StubBehavior::Down).await;
+            for spend in [cooperative_spend(&swap), swap.spend(None)] {
+                show_history(&servers[0], &swap, Some(&spend));
+                let (found, singles) = relaxed(search_funding(&coin, &swap)).await;
+                let error = found.err().expect("one server's spend");
+                assert!(is_undetermined(marker_of_rpc(&error)), "{error}");
+                assert_eq!(singles, 0);
+            }
+        });
+    }
+
+    /// CRD ch.52 T30: the look at the taker payment takes one server's "not spent" in a relaxing scope, and its call
+    /// then waits for its limit as after an agreed "not spent"; one server's spend is not taken.
+    #[test]
+    fn t52_30_a_single_not_spent_of_the_taker_payment_is_taken_in_a_relaxing_scope() {
+        block_on(async {
+            let servers = start_servers(2).await;
+            let swap = Swap::new();
+            show_history(&servers[0], &swap, None);
+            let coin = utxo_coin(&[&servers[0], &servers[1]], None);
+            servers[1].set_behavior(StubBehavior::Down).await;
+
+            let error = find_payment_spend(&coin, &swap, 60).await.expect_err("one answer");
+            assert!(marker_of_transport(&error).contains("fewer than two"), "{error}");
+            let (found, singles) = relaxed(find_payment_spend(&coin, &swap, 1)).await;
+            let error = found.expect_err("no spend in time");
+            assert!(matches!(error, FindPaymentSpendError::Timeout { .. }), "{error}");
+            assert!(singles >= 1, "the single answer was not taken");
+
+            show_history(&servers[0], &swap, Some(&swap.spend(None)));
+            let (found, singles) = relaxed(find_payment_spend(&coin, &swap, 60)).await;
+            let error = found.expect_err("one server's spend");
+            assert!(is_undetermined(marker_of_transport(&error)), "{error}");
+            assert_eq!(singles, 0);
+        });
+    }
+
+    /// CRD ch.52 T30 (the status note of 2026-12-22 after R34 keeps item 2 of the ch.51 §51.6G status note of
+    /// 2026-12-19): a read of the refund gate with one of two servers failing, by a refused connection or by no answer
+    /// before its time-out, ends undetermined for too few answers only, so the one more attempt at the bound may start.
+    /// In a relaxing scope the other server's "past the lock" is taken; its "not past" is not, and the scope notes it
+    /// as a single answer that does not lead toward the send. The summary of the answering server names its median
+    /// time past and its tip.
+    #[test]
+    fn t52_30_a_gate_read_with_one_failing_server_waits_for_too_few_answers_only() {
+        use crate::one_host_refund::{within, OneHostScope};
+        let not_past = format!("false (median time past {}, tip 30)", TIME_LOCK - 5_000);
+        for fault in [StubBehavior::Down, StubBehavior::BlackHoleRequests] {
+            block_on(async {
+                let servers = start_servers(2).await;
+                show_chain(&servers[0], 30, TIME_LOCK - 5_000);
+                show_chain(&servers[1], 30, TIME_LOCK - 5_000);
+                let coin = utxo_coin(&[&servers[0], &servers[1]], None);
+                servers[1].set_behavior(fault).await;
+
+                let watching = OneHostScope::watching();
+                let error = within(watching.clone(), can_refund(&coin))
+                    .await
+                    .expect_err("one server answers");
+                assert!(error.contains("fewer than two"), "{fault:?}: {error}");
+                assert!(error.contains(&not_past), "{fault:?}: {error}");
+                assert!(watching.only_too_few_answers(), "{fault:?}");
+                assert!(!watching.one_answer_not_toward_send(), "{fault:?}");
+
+                let relaxing = OneHostScope::relaxing();
+                let error = within(relaxing.clone(), can_refund(&coin))
+                    .await
+                    .expect_err("one server's \"not past\"");
+                assert!(error.contains("fewer than two"), "{fault:?}: {error}");
+                assert_eq!(relaxing.single_answers(), 0, "{fault:?}");
+                assert!(relaxing.only_too_few_answers(), "{fault:?}");
+                assert!(relaxing.one_answer_not_toward_send(), "{fault:?}");
+
+                show_chain(&servers[0], 30, TIME_LOCK + 5_000);
+                relaxing.clear_reasons();
+                let gate = within(relaxing.clone(), can_refund(&coin)).await;
+                assert_eq!(gate, Ok(true), "{fault:?}");
+                assert_eq!(relaxing.single_answers(), 1, "{fault:?}");
+                assert!(!relaxing.one_answer_not_toward_send(), "{fault:?}");
+            });
+        }
+    }
+
+    /// CRD ch.52 T30: two servers whose answers differ are a disagreement in a relaxing scope too; the scope notes no
+    /// single answer, and the summary names each server's median time past and tip.
+    #[test]
+    fn t52_30_two_gate_answers_that_differ_note_no_single_answer() {
+        use crate::one_host_refund::{within, OneHostScope};
+        block_on(async {
+            let servers = start_servers(2).await;
+            show_chain(&servers[0], 30, TIME_LOCK + 5_000);
+            show_chain(&servers[1], 31, TIME_LOCK - 5_000);
+            let coin = utxo_coin(&[&servers[0], &servers[1]], None);
+            let relaxing = OneHostScope::relaxing();
+            let error = within(relaxing.clone(), can_refund(&coin))
+                .await
+                .expect_err("the servers differ");
+            assert!(error.contains("disagree"), "{error}");
+            let past = format!("true (median time past {}, tip 30)", TIME_LOCK + 5_000);
+            let not_past = format!("false (median time past {}, tip 31)", TIME_LOCK - 5_000);
+            assert!(error.contains(&past) && error.contains(&not_past), "{error}");
+            assert!(!relaxing.one_answer_not_toward_send());
+            assert_eq!(relaxing.single_answers(), 0);
         });
     }
 }

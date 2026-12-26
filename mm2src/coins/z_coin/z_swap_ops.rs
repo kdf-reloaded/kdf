@@ -2,6 +2,7 @@ use super::*;
 use crate::z_coin::{z_refund_gate, z_tx_read};
 use crate::CanRefundHtlc;
 use crate::HtlcPaymentCheck;
+use crate::TransactionErr;
 
 #[async_trait]
 impl SwapOps for ZCoin {
@@ -14,6 +15,33 @@ impl SwapOps for ZCoin {
             Ok(tx.into())
         };
         Box::new(fut.boxed().compat())
+    }
+
+    /// In both modes (CRD ch.51 R27a); see [`ZCoin::send_outputs_saving`].
+    async fn send_taker_fee_saved_first(
+        &self,
+        dex_fee: &DexFee,
+        _fee_addr: &[u8],
+        uuid: &[u8],
+        save: crate::saved_fee::SaveSignedFee,
+    ) -> Option<Result<TransactionEnum, TransactionErr>> {
+        let amount = dex_fee.total_spend_amount().to_decimal();
+        Some(
+            z_send_dex_fee_saved_first(self, amount, uuid, save)
+                .await
+                .map(TransactionEnum::from)
+                .map_err(|e| TransactionErr::Plain(ERRL!("{}", e))),
+        )
+    }
+
+    /// In both modes (CRD ch.51 R27a); see [`ZCoin::broadcast_saved_send`].
+    async fn broadcast_saved_taker_fee(&self, tx_bytes: &[u8]) -> Option<Result<TransactionEnum, TransactionErr>> {
+        Some(
+            z_broadcast_saved_dex_fee(self, tx_bytes)
+                .await
+                .map(TransactionEnum::from)
+                .map_err(|e| TransactionErr::Plain(ERRL!("{}", e))),
+        )
     }
 
     fn send_maker_payment(
@@ -346,6 +374,7 @@ impl SwapOps for ZCoin {
             secret_hash,
             tx,
             search_from_block,
+            true,
         )
         .await
     }
@@ -368,6 +397,7 @@ impl SwapOps for ZCoin {
             secret_hash,
             tx,
             search_from_block,
+            false,
         )
         .await
     }
@@ -436,7 +466,7 @@ impl SwapOps for ZCoin {
     }
 
     fn retriable_refund_rejection(&self, rejection: &str) -> Option<String> {
-        z_refund_gate::non_final_rejection(rejection)
+        utxo_common::non_final_rejection(rejection)
     }
 
     fn refund_gate_closed_note(

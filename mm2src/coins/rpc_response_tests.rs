@@ -317,6 +317,36 @@ mod electrum_responses {
         assert_eq!(unspent.height, None);
     }
 
+    /// CRD ch.38 R38.5B.4 step 3: a positive height is confirmed, height 0 (the mempool) is unconfirmed, and a
+    /// missing height says nothing. The height itself is kept as the server gave it.
+    #[test]
+    fn test_electrum_unspent_confirmation_state() {
+        use crate::utxo::rpc_clients::{UnspentConfirmation, UnspentInfo};
+        for (height, expected) in [
+            ("650000", UnspentConfirmation::Confirmed),
+            ("1", UnspentConfirmation::Confirmed),
+            ("0", UnspentConfirmation::Unconfirmed),
+            ("null", UnspentConfirmation::NotKnown),
+        ] {
+            let json_str = format!(
+                r#"{{"height": {height}, "tx_hash": "a08e6907dbbd3d809776dbfc5d82e371b764ed838b5655e72f463568df1aadf0", "tx_pos": 0, "value": 50000}}"#
+            );
+            let unspent: ElectrumUnspent = json::from_str(&json_str).unwrap();
+            assert_eq!(
+                UnspentConfirmation::from_electrum_height(unspent.height),
+                expected,
+                "{height}"
+            );
+            let info = UnspentInfo::from(unspent.clone());
+            assert_eq!(info.confirmation, expected, "{height}");
+            assert_eq!(info.height, unspent.height);
+        }
+        // The member left out altogether is a missing height too.
+        let json_str = r#"{"tx_hash": "a08e6907dbbd3d809776dbfc5d82e371b764ed838b5655e72f463568df1aadf0", "tx_pos": 0, "value": 50000}"#;
+        let unspent: ElectrumUnspent = json::from_str(json_str).unwrap();
+        assert_eq!(UnspentInfo::from(unspent).confirmation, UnspentConfirmation::NotKnown);
+    }
+
     #[test]
     fn test_electrum_balance() {
         let json_str = r#"{"confirmed": 1000000, "unconfirmed": 50000}"#;
@@ -386,6 +416,50 @@ mod electrum_responses {
         }"#;
         let header: ElectrumBlockHeaderV12 = json::from_str(json_str).unwrap();
         assert_eq!(header.version, 4);
+        // The six fields in order, the nonce as 32 bytes: 108 bytes, hashed whole. The hashes are taken
+        // in the byte order the JSON writes them.
+        let bytes = hex::decode(header.as_hex()).unwrap();
+        assert_eq!(bytes.len(), 4 + 32 + 32 + 4 + 4 + 32);
+        assert_eq!(&bytes[..4], &4u32.to_le_bytes());
+        assert_eq!(bytes[35], 0x01);
+        assert_eq!(&bytes[68..72], &1620000000u32.to_le_bytes());
+        assert_eq!(&bytes[72..76], &520617983u32.to_le_bytes());
+        assert_eq!(&bytes[106..108], &[0x07, 0xe8]);
+        // Known wrong, carried over: the JSON hashes are not reversed. This pins today's value; it is not
+        // a reference for the block hash.
+        assert_eq!(header.hash(), kdf_crypto::dhash256(&bytes).into());
+    }
+
+    #[test]
+    fn test_electrum_block_header_v12_bytes_and_hash_are_the_fields_in_order() {
+        // The fields of the Bitcoin genesis block. The bytes are the six fields in order, the hashes in the
+        // byte order the JSON writes them, and the hash is taken over all 80 of them.
+        let json_str = r#"{
+            "bits": 486604799,
+            "block_height": 0,
+            "merkle_root": "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b",
+            "nonce": 2083236893,
+            "prev_block_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+            "timestamp": 1231006505,
+            "version": 1
+        }"#;
+        let header: ElectrumBlockHeaderV12 = json::from_str(json_str).unwrap();
+        let expected = [
+            "01000000",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b",
+            "29ab5f49",
+            "ffff001d",
+            "1dac2b7c",
+        ]
+        .concat();
+        assert_eq!(header.as_hex(), expected);
+        // Known wrong, carried over: the JSON hashes are not reversed. This pins today's value; it is not
+        // a reference for the block hash.
+        assert_eq!(
+            header.hash(),
+            kdf_crypto::dhash256(&hex::decode(&expected).unwrap()).into()
+        );
     }
 
     #[test]

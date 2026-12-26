@@ -241,6 +241,10 @@ risk.
 > that contains `<`, `>` or `&` remains, unchanged and not decided.
 > Every answer now carries `X-Content-Type-Options: nosniff`, and
 > `Content-Type: application/json` where the method set no content type.
+>
+> *Pointer (2026-12-12).* The request-side refusal named above is described
+> in [Chapter 43](43-daemon-rpc-dispatcher-and-misc-maintenance.md) §43.1G;
+> by D43.1G.1, decided on 2026-12-12, Reloaded no longer refuses such a body.
 
 ---
 
@@ -383,6 +387,41 @@ shall answer `NoSuchTask` once the cleanup of R55.2.14 has completed. During
 the short window in which that cleanup is still running the reference release
 answers `Internal`; an implementation that completes cleanup before answering
 the first `cancel`, and therefore answers `NoSuchTask` immediately, conforms.
+
+> **Status note (2026-12-17, Reloaded-original, clean side; maintainer decision of
+> 2026-12-17).** *A cancel of an activation wins whole or is refused.* It states how
+> Reloaded keeps R55.2.14 and [Chapter 48](48-platform-coin-task-activation.md)
+> R48.7.3 when a `cancel` meets an activation that is about to register its coin. It
+> binds the standalone-coin, platform-with-tokens, token and layer-2 task families.
+> No sentence above is changed, and no wire value is added.
+>
+> 1. *Completion step.* Right before a task registers its coin it takes its
+>    completion step. The step and `cancel` exclude each other: both are decided
+>    under the lock of the task registry.
+> 2. *A cancel before the step wins.* The step fails, the task registers nothing,
+>    and the task is not observable (R55.2.8 (d)).
+> 3. *A cancel after the step is refused* with `TaskFinished` (R55.2.15). The task
+>    then runs to its end, `Ok` or `Error`, and that result is read by `status` as
+>    usual. Until it is recorded, `status` may for a moment still report a progress
+>    value. The task waits for no network between the step and its end.
+> 4. *After the registration* nothing turns the result of the task into an error. A
+>    progress value that cannot be recorded is ignored.
+> 5. *A cancelled task does not run on.* When a cancelled task is woken, the cancel
+>    is looked at before the task. An activation that is cancelled while it waits for
+>    the lock of R55.1.12 therefore builds nothing.
+> 6. *Token record.* The tokens that a platform-with-tokens call, task or one-shot,
+>    wrote to the token record of the platform (chapter 43 R43.1F.3 item 6) are taken
+>    off it again when the call ends before its registration, also when the call is
+>    dropped and not only when it fails. Once the registration has succeeded they
+>    stay, whatever happens to the call afterwards.
+>
+> With items 1 to 3 the case of R55.2.14, R55.5.6, chapter 48 R48.11.7 and chapter
+> 35 R35.3A.7 that a
+> cancelled task has already registered its coin no longer occurs in these families,
+> so they have no step that deregisters it. `task::init_trezor` and
+> `task::create_new_account` keep their cleanup. The last sentence of the status note
+> after §55.2.6 (a caller "may still see the coin" after the first `cancel`) no longer
+> applies to coins.
 
 ### 55.2.5 Shared discriminants and vocabularies
 
@@ -1311,6 +1350,39 @@ with `priv_key_policy` `Trezor` started before the context is initialised fails
 at status level with `CoinCreationError` `{ticker, error}` (R55.5.14); the
 public reference shows this case.
 
+> **Status note (2026-12-18, Reloaded-original, clean side).** *Each
+> initialisation attempt owns the hardware-wallet context state.* It states how
+> Reloaded keeps the last sentence of R55.11.6, R55.11.7 and the
+> `task::init_trezor` clause of R55.2.14 when an initialisation fails or is
+> cancelled. No sentence above is changed, and no wire value is added.
+>
+> 1. *Attempt.* A task's initialisation is one attempt, named by the task's id. It
+>    begins only while the task still exists, decided under the lock of the task
+>    registry; a task that is cancelled before its attempt begins never begins it.
+> 2. *Begin.* The attempt marks the context as initialising for itself. A ready
+>    context is replaced from then on, as before. While another attempt is
+>    initialising, the task fails with `HwContextInitializingAlready`.
+> 3. *Success.* The attempt makes its context ready only while the context is still
+>    marked as its own. With `device_pubkey`, the device is checked before that; a
+>    device that does not match never becomes the ready context, and the task ends
+>    with `FoundUnexpectedDevice`.
+> 4. *Failure or end.* An attempt that fails, or whose task ends in any other way
+>    before success, returns the context to not-initialised, but only while the
+>    context is still marked as its own.
+> 5. *Cancel.* A successful `cancel` returns the context of the cancelled task's own
+>    attempt to not-initialised before it answers, under the same lock as item 1.
+>    A cancel of a task whose attempt has not begun changes nothing, so a ready
+>    context of an earlier initialisation stays. A context of another attempt is
+>    never reset by it. There is no clean-up step after the cancelled task has
+>    stopped any more. A cancel can still succeed after the attempt made its
+>    context ready and before the task's result is recorded; nobody then reads
+>    that result, so the cancel returns that context to not-initialised too.
+>
+> The first item under "Remaining" of the Reloaded status below (the context
+> briefly ready for the wrong device) no longer applies. The same rules bind the
+> MetaMask session of [Chapter 47](47-metamask-integration.md), status note of
+> 2026-12-18 after R47.4.3. Test row T55.24.
+
 > **Reloaded status (informative).** Implemented on `fix/activation-api-parity`:
 > every request form, the device-object `Ok` details, the error set with
 > `HwError` and `UnexpectedUserAction`, the progress vocabulary, and `cancel`
@@ -1425,6 +1497,35 @@ second proceeds and activates the coin. (c) A task activation and a legacy
 of two different tickers do not wait for each other. (e) Cancelling an
 activation that is still waiting registers nothing and deregisters nothing.
 
+**T55.22** *Cancel against completion (status note of 2026-12-17 after
+R55.2.16).* No case depends on time. For the task framework, with the task polled by
+hand: (a) a task that is cancelled while it is ready to run does not run on; (b) the
+completion step of a cancelled task fails; (c) after the completion step `cancel`
+answers the finished-task error, also when the progress value was changed in between
+and when the step was taken while a user action was awaited, and the result is
+readable. For each of the four task families: (d) a `cancel` issued by the task
+itself at the last point before its completion step succeeds, and no coin or token
+is registered. For the platform family: (e) a `cancel` issued right after the
+registration answers `TaskFinished`, the status ends as `Ok`, and the platform and
+its tokens are active.
+
+**T55.23** *Token record of a call that does not complete (the same note, item 6).*
+(a) The re-activation of a passive platform is cancelled while it assembles its
+answer: the token record is as before the call. (b) The same for a one-shot call
+that is dropped. (c) A call that is dropped after the registration succeeded leaves
+its tokens on the record.
+
+**T55.24** *Initialisation attempts (status note of 2026-12-18 after R55.11.8, and
+chapter 47, status note of 2026-12-18 after R47.4.3).* No case depends on time.
+(a) A cancelled task whose attempt has not begun cannot begin it afterwards, and a
+ready context stays. (b) An attempt that fails or is dropped returns the context to
+not-initialised; a following attempt begins. (c) The cancel of a task whose attempt
+is initialising returns the context to not-initialised before it answers. (d) The
+end of an old attempt after a newer one began leaves the newer one as it is, and an
+attempt reset by a cancel never makes its context ready. (e) A device that does not
+match `device_pubkey` never becomes the ready context. (f) The same state rules for
+the MetaMask session, in a build where they can run.
+
 ## 55.13 Deferred Work
 
 **D55.1** *Task-status event streaming.* The reference release pushes every
@@ -1491,6 +1592,14 @@ coins-config entry says (chapter 21 R-D1, R21.10B.9, R21.B3 and their status
 notes of 2026-11-20). The sentences of R55.4.7 and of the "Reloaded status" box
 after R55.4.9 that say TRX and TRC20 are refused in this beta describe the tree
 until this date; the Solana part of R55.4.7 is unchanged.
+
+*Status note (2026-12-20), TRON swaps on (pointer).* The note above
+describes the tree until this date for the swap side. `TRON_SWAPS_AVAILABLE`
+is `true` from this date: a TRON coin is wallet-only only when its
+coins-config entry says `wallet_only`, and a TRON coin that can trade needs
+`swap_contract_address` on every route, the legacy `enable` and `electrum`
+included. Chapter 21, the status notes of 2026-12-20 at R21.B2 and R21.B3,
+govern.
 
 **D55.6** *Re-activation of a passive platform coin.* The reference release
 treats a platform coin that was disabled while dependent tokens stayed active
@@ -1777,3 +1886,19 @@ R55.4.5 and the error body of R55.1.10.
   maintainer's decision of 2026-11-15 on the switch-on and add no reference
   content, so chapter 01 R38 is not engaged and no clearance above is
   widened. No cleared sentence was edited.
+- *Reloaded-original addition (2026-12-17) -- the status note of that date
+  after R55.2.16, with T55.22 and T55.23.* A cancel of an activation wins
+  whole or is refused, and the token record of a call that does not complete.
+  It records the maintainer's decision of 2026-12-17 and rests on this
+  repository's own code and on chapter 48 R48.7.3; no forbidden-class input,
+  so it needs no Dirty Gate pass. No cleared sentence is edited.
+- *Reloaded-original addition (2026-12-18) -- the status note of that date
+  after R55.11.8, with T55.24.* Each initialisation attempt owns the
+  hardware-wallet context state. It rests on this repository's own code and on
+  chapter 47's note of the same date; no forbidden-class input, so it needs no
+  Dirty Gate pass. No cleared sentence is edited.
+- *Reloaded-original addition (2026-12-20) -- the pointer note of that date
+  after the status note "the suspension ends" of D55.5.* It names the status
+  notes of that date in chapter 21 and states no behavior of its own; no
+  forbidden-class input, so it needs no Dirty Gate pass. No cleared sentence
+  is edited.

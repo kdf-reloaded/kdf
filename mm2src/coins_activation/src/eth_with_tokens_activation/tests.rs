@@ -128,6 +128,26 @@ fn every_node_answering_502_or_refusing_connections_is_transport_string_502() {
     assert!(block_on(lp_coinfind(&ctx, PLATFORM)).unwrap().is_none());
 }
 
+/// T35.55: the error of an enable that no node answered names every node by host and port with its reason, and nothing
+/// else of its URL.
+#[test]
+fn t35_55_a_failed_enable_names_every_node_and_its_reason() {
+    let ctx = iguana_ctx();
+    let gateway = bad_gateway_node();
+    let gateway_name = gateway.url.trim_start_matches("http://").to_owned();
+    let node_urls = [
+        format!("{}/v3/KEY?token=X", gateway.url),
+        format!("{}/v3/KEY", refusing_url()),
+    ];
+    let wire = failure(&ctx, request(&node_urls, json!({})));
+    assert_eq!(wire.0["error_type"], "Transport");
+    assert_eq!(wire.1, StatusCode::BAD_GATEWAY);
+    // The nodes are in the order of the request, whatever order was drawn.
+    let text =
+        format!("Failed to get client version for all nodes: {gateway_name} (server_error), 127.0.0.1:1 (unreachable)");
+    assert!(wire.0["error_data"] == text.as_str(), "another text");
+}
+
 #[test]
 fn the_decimals_read_failing_after_a_successful_probe_is_transport_string_502() {
     let ctx = iguana_ctx();
@@ -2240,7 +2260,9 @@ mod reactivation {
         // record, not on the node's list.
         assert_eq!(ctx.abort_handlers.lock().unwrap().len(), collectors);
         let work = block_on(coins_ctx(&ctx).coin_work(PLATFORM)).expect("the platform is registered");
-        assert_eq!(work.len(), 1);
+        // The collector and the probe of what each node can do for a swap (CRD ch.35, status note of 2026-12-19 after
+        // T35.56, item 3), which is work of the instance as well.
+        assert_eq!(work.len(), 2);
 
         // Removing the platform ends the collector.
         block_on(coins::disable_platform_with_dependents(&ctx, PLATFORM)).unwrap();

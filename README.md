@@ -50,7 +50,7 @@ KDF Reloaded is currently in **public beta** (the direction is in [`ROADMAP.md`]
 ## What it does
 
 - **Atomic swaps** between supported chains via Hash Time Locked Contracts (HTLCs) — no custodian, no proxy tokens, you keep your keys.
-- **Multi-protocol coin support**: UTXO chains (Bitcoin family), EVM chains, Tendermint/Cosmos (wallet-only in this beta), TRON (TRX and TRC20 tokens; wallet-only: activation, HD wallet, withdrawals, and a transaction history with a TronGrid API key, no orders or swaps), Solana (SOL and SPL tokens; wallet-only: activation, HD wallet, withdrawals, message signing and a transaction history, no orders or swaps), Zcash (sapling), Lightning Network (no orders or swaps yet), and others — see [`mm2src/coins/`](mm2src/coins/).
+- **Multi-protocol coin support**: UTXO chains (Bitcoin family), EVM chains, Tendermint/Cosmos (wallet-only in this beta), TRON (TRX and TRC20 tokens: activation, HD wallet, withdrawals, a transaction history with a TronGrid API key, and legacy swaps with KDF Reloaded counterparties), Solana (SOL and SPL tokens; wallet-only: activation, HD wallet, withdrawals, message signing and a transaction history, no orders or swaps), Zcash (sapling), Lightning Network (no orders or swaps yet), and others — see [`mm2src/coins/`](mm2src/coins/).
 - **Distributed orderbook** propagated over [libp2p](https://libp2p.io/) gossipsub.
 - **JSON-RPC API** consumable from CLI, scripts, or third-party GUIs.
 
@@ -102,10 +102,14 @@ Minimal example:
 > is to note the address the new version shows, start the previous version again with the same
 > passphrase, `MM2.json` and activation requests, move the coins to the noted address, and
 > upgrade again. Read the upgrade notes in the [`CHANGELOG`](CHANGELOG.md) before you upgrade.
+>
+> **Finish all running swaps before you upgrade, and update your coins file.** From 0.6.0 a UTXO
+> coin whose chain time the node cannot read is refused at activation, and a swap of a refused coin
+> can be neither claimed nor refunded until the coin is activated again, while its lock times run on.
 
-> **Name lookups.** From 0.4.0 the node looks up every name through Google Public
-> DNS unless `dns_resolver` says otherwise. On a network that blocks Google Public
-> DNS, set `"dns_resolver": "system"` or your own DNS servers before you upgrade;
+> **Name lookups.** From 0.6.0 the node looks up every name through your computer's
+> own resolver unless `dns_resolver` says otherwise. Releases 0.4.0 to 0.5.3 used
+> Google Public DNS by default; set `"dns_resolver": "google"` to keep that;
 > see [Network configuration](docs/NETWORK_CONFIG.md#dns-resolver).
 
 > **WalletConnect session storage.** The optional `wc_session_persistence`

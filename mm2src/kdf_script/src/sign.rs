@@ -282,6 +282,9 @@ impl From<SignerHashAlgo> for TxHashAlgo {
 pub struct TransactionInputSigner {
     pub version: i32,
     pub n_time: Option<u32>,
+    /// The PoSV time (`Transaction::posv_time`): carried into the built transaction, after its lock time, but
+    /// left out of the legacy signature-hash preimage (CRD ch.38 R38.6.1, status note of 2026-12-09).
+    pub posv_time: Option<u32>,
     pub overwintered: bool,
     pub version_group_id: u32,
     pub consensus_branch_id: u32,
@@ -319,6 +322,7 @@ impl TransactionInputSigner {
         TransactionInputSigner {
             version: t.version,
             n_time: t.n_time,
+            posv_time: t.posv_time,
             overwintered: t.overwintered,
             version_group_id: t.version_group_id,
             consensus_branch_id: t.consensus_branch_id,
@@ -367,6 +371,7 @@ impl From<TransactionInputSigner> for Transaction {
         Transaction {
             version: s.version,
             n_time: s.n_time,
+            posv_time: s.posv_time,
             overwintered: s.overwintered,
             version_group_id: s.version_group_id,
             expiry_height: s.expiry_height,
@@ -565,6 +570,8 @@ impl TransactionInputSigner {
         let tx = Transaction {
             version: self.version,
             n_time: self.n_time,
+            // The PoSV time is outside the legacy preimage (CRD ch.38 R38.6.1, status note of 2026-12-09).
+            posv_time: None,
             inputs,
             outputs,
             lock_time: self.lock_time,
@@ -1162,6 +1169,7 @@ mod tests {
         let signer = TransactionInputSigner {
             version: 1,
             n_time: None,
+            posv_time: None,
             overwintered: false,
             version_group_id: 0,
             consensus_branch_id: 0,
@@ -2305,5 +2313,114 @@ mod zip244_tests {
         let mut v4 = signer;
         v4.version = 4;
         assert_eq!(Transaction::from(v4).consensus_branch_id, 0);
+    }
+}
+
+#[cfg(test)]
+mod posv_tests {
+    use super::{SignatureVersion, TransactionInputSigner};
+    use crate::script::Script;
+    use chain::Transaction;
+    use crypto::dhash256;
+    use keys::{Public, Signature};
+    use serialization::{serialize, Stream};
+
+    // PoSV layout (CRD ch.38 R38.6.1, status note of 2026-12-09): the time follows the lock time and is part of
+    // the transaction id, but not of the legacy signature-hash preimage. Public chain data fetched from the
+    // coins' public Electrum servers: one coinstake each of RDD (block 6735222) and POT (block 4068727), and
+    // the transaction whose output its input 0 spends (a pay-to-public-key output).
+    struct PosvCase {
+        what: &'static str,
+        spending: &'static str,
+        prev: &'static str,
+        prev_vout: usize,
+    }
+
+    const CASES: [PosvCase; 2] = [
+        PosvCase {
+            what: "RDD coinstake 7cdcda3a",
+            spending: "0200000001912686d5c931ebc65be40dcc650e7b1746882ce7b10dba690696cecb5b6127ea01000000484730440220785db5dbbfeda2f32cdcd085fca4a45ef2c5cfc6fa6ddebd4a77232a9ff75c400220179c2d0eaab66d1e320e51776c7163243f66eee47e9c30d041dd04af9e4a671101ffffffff0300000000000000000004de179b5dae0000232102bab2fae38803fc0774d9c679c069755fdd27869b3e52ef31ce22bbfe25ea794dacc82e2f0d02000000232103c8fc5c87f00bcc32b5ce5c036957f8befeff05bf4d88d2dcde720249f78d9313ac00000000435b1d6b",
+            prev: "0200000001e76ce8a3265be4a61c57940daf68c49ae1dd27e678ff365552bd9895172b95c7010000004847304402201cab2e16c676e46ce2cd776e5102565d20c7021d48a8161179d0bce89bd4b0150220630e7af74f733304a7ad3b55899a443d1503f779a5fe7807f76b5b8d75d219df01ffffffff030000000000000000000c44790346ae0000232102bab2fae38803fc0774d9c679c069755fdd27869b3e52ef31ce22bbfe25ea794dac6273a64b08000000232103c8fc5c87f00bcc32b5ce5c036957f8befeff05bf4d88d2dcde720249f78d9313ac000000000399146b",
+            prev_vout: 1,
+        },
+        PosvCase {
+            what: "POT coinstake e2220d2d",
+            spending: "0400000001c01667a0fcf5f1e30a330fbeac0f5a0ae345b30a1c0c43ec15859175dfacc61e0100000049483045022100bd382d3e9a7a3ed6cf06311bb87cd0d50977e6e2b628e826967a8eb374cf42a30220138ef3a75ceb20712e5d9866687503019c9eaa7af67911c7d4a559e8a128f94701ffffffff02000000000000000000487b02800c0000002321031f0b0b5e007e11493add8a59465c5b2690900de381de0048099e8e02814da5fdac00000000f02bee6a",
+            prev: "0400000001b295cec10fdfba25a4791298208f76cb1ac2a0c74316bb0ab016281b0dc4940b0100000048473044022065f17ccbaff75806327bb6633be2716e5417c003e452dec0c91159931fcb74c20220425a1891abd58f67cf2b8a68587b27a6f62741e5c1cb3a24e6eaae6038ef71b401ffffffff020000000000000000009e04dd7c0c0000002321031f0b0b5e007e11493add8a59465c5b2690900de381de0048099e8e02814da5fdac0000000030cee56a",
+            prev_vout: 1,
+        },
+    ];
+
+    /// The legacy preimage written out by hand: the transaction with every input script empty except input 0,
+    /// which carries the spent script, then the sighash type; with or without the PoSV time.
+    fn hand_digest(tx: &Transaction, script_code: &Script, sighash_type: u32, with_time: bool) -> [u8; 32] {
+        let mut copy = tx.clone();
+        for (n, input) in copy.inputs.iter_mut().enumerate() {
+            input.script_sig = if n == 0 {
+                script_code.to_bytes()
+            } else {
+                Default::default()
+            };
+        }
+        if !with_time {
+            copy.posv_time = None;
+        }
+        let mut s = Stream::default();
+        s.append(&copy).append(&sighash_type);
+        *dhash256(&s.out())
+    }
+
+    /// The input-0 signature of each chain coinstake verifies against the legacy signature hash the signer
+    /// computes, which leaves the PoSV time out; with the time in the preimage it does not verify.
+    #[test]
+    fn posv_coinstake_signatures_verify_against_the_preimage_without_the_time() {
+        for case in CASES {
+            let what = case.what;
+            let tx = Transaction::from(case.spending);
+            let time = tx.posv_time.unwrap_or_else(|| panic!("{what}: the PoSV time is read"));
+            let prev = Transaction::from(case.prev);
+            assert!(prev.posv_time.is_some(), "{what}: the previous transaction is PoSV too");
+            assert_eq!(tx.inputs[0].previous_output.hash, prev.hash(), "{what}");
+            assert_eq!(tx.inputs[0].previous_output.index as usize, case.prev_vout, "{what}");
+            let spent = &prev.outputs[case.prev_vout];
+            let script_code: Script = spent.script_pubkey.clone().into();
+
+            // Pay-to-public-key: <33-byte key> OP_CHECKSIG; the input script is one push of signature + type.
+            let spk: &[u8] = &spent.script_pubkey;
+            assert_eq!((spk.len(), spk[0], spk[34]), (35, 0x21, 0xac), "{what}");
+            let public = Public::from_slice(&spk[1..34]).unwrap();
+            let script_sig: &[u8] = &tx.inputs[0].script_sig;
+            assert_eq!(script_sig[0] as usize, script_sig.len() - 1, "{what}");
+            let (der, sighash_type) = script_sig[1..].split_at(script_sig.len() - 2);
+            assert_eq!(sighash_type, [0x01], "{what}: SIGHASH_ALL");
+            let signature = Signature::from(der.to_vec());
+
+            let signer = TransactionInputSigner::from_transaction(tx.clone(), 0);
+            assert_eq!(signer.posv_time, Some(time), "{what}: the signer carries the time");
+            let digest = signer
+                .signature_hash(0, spent.value, &script_code, SignatureVersion::Base, 1)
+                .unwrap();
+            assert!(
+                public.verify(&digest, &signature).unwrap(),
+                "{what}: verifies without the time"
+            );
+            assert_eq!(*digest, hand_digest(&tx, &script_code, 1, false), "{what}");
+
+            let with_time = hand_digest(&tx, &script_code, 1, true);
+            assert_ne!(*digest, with_time, "{what}");
+            assert!(
+                !public.verify(&with_time.into(), &signature).unwrap(),
+                "{what}: does not verify with the time"
+            );
+
+            // The transaction built from the signer writes the time back after the lock time.
+            let built = Transaction::from(signer);
+            assert_eq!(built.posv_time, Some(time), "{what}");
+            let mut unsigned = tx.clone();
+            for input in unsigned.inputs.iter_mut() {
+                input.script_sig = Default::default();
+            }
+            assert_eq!(serialize(&built), serialize(&unsigned), "{what}");
+        }
     }
 }

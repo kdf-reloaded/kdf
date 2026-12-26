@@ -13,7 +13,7 @@ use serde_json::{json, Value as Json};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 
@@ -37,6 +37,9 @@ pub enum StubBehavior {
     /// Connecting is refused. The port stays reserved by a bound socket that never listens, so the
     /// operating system cannot hand it to another server while this stub lives.
     Down,
+    /// Answers `server.version` like [`StubBehavior::Answer`], then answers the first other request and closes the
+    /// connection right after that answer.
+    AnswerThenDrop,
 }
 
 /// One answer of the stub keyed by the parameters of a request.
@@ -88,6 +91,8 @@ struct StubState {
     requests: Mutex<HashMap<String, usize>>,
     last_requests: Mutex<HashMap<String, Json>>,
     accepted: AtomicUsize,
+    /// When each connection was accepted, in order, refused ones included.
+    accepted_at: Mutex<Vec<Instant>>,
     /// The tip `blockchain.headers.subscribe` answers; without one it answers its canned result.
     tip: Mutex<Option<u64>>,
     /// The header bytes (hex) the tip's header carries in `blockchain.headers.subscribe` answers and notifications.
@@ -99,9 +104,24 @@ struct StubState {
     default_block_header: Mutex<Option<String>>,
     /// How long the stub waits before it answers a method (CRD ch.38 R38.6.4l tests).
     reply_delays: Mutex<HashMap<String, Duration>>,
+    /// The methods whose answers are held back until the hold is lifted (see [`StubServer::hold_replies`]).
+    held_replies: Mutex<std::collections::HashSet<String>>,
+    /// The methods whose next answer is held back, with what releases it (see [`StubServer::hold_next_reply`]).
+    next_reply_gates: Mutex<HashMap<String, oneshot::Receiver<()>>>,
     /// The open connections, with whether each has been answered a `blockchain.headers.subscribe`.
     live: Mutex<Vec<(futures_mpsc::UnboundedSender<Control>, Arc<AtomicBool>)>>,
     listener_stop: Mutex<Option<oneshot::Sender<()>>>,
+    /// Resolves when the accept loop that was last started has dropped its listener (see [`StubServer::serve`]).
+    listener_closed: Mutex<Option<oneshot::Receiver<()>>>,
+}
+
+/// The answer held back by [`StubServer::hold_next_reply`]. It is written when this is released or dropped.
+#[must_use]
+pub struct HeldReply(oneshot::Sender<()>);
+
+impl HeldReply {
+    /// Lets the stub write the answer.
+    pub fn release(self) { let _ = self.0.send(()); }
 }
 
 pub struct StubServer {
@@ -115,14 +135,29 @@ pub struct StubServer {
     reserved: Mutex<Option<TcpSocket>>,
 }
 
-/// Binds `127.0.0.1:port` (`0`: any free port) without listening, and returns the socket and the port.
-/// `SO_REUSEADDR` is left off on purpose: with it another bind of the port could succeed.
+/// Binds `host:port` (`0`: any free port) without listening, and returns the socket and the port.
+/// `SO_REUSEADDR` is left off on purpose: with it another bind of the port could succeed. `SO_REUSEPORT` is on, on
+/// the sockets of this module only (it lets a stub that listens bind a second socket to its own port, see
+/// [`StubServer::set_behavior`]): a socket of anybody else, which has not set it, cannot bind the port while one of
+/// ours holds it, and the kernel does not hand out a port that one of ours holds when asked for any free port.
 fn reserve_port(host: &str, port: u16) -> std::io::Result<(TcpSocket, u16)> {
     let socket = TcpSocket::new_v4()?;
+    #[cfg(all(unix, not(any(target_os = "solaris", target_os = "illumos"))))]
+    socket.set_reuseport(true)?;
     let ip: std::net::Ipv4Addr = host.parse().expect("an IPv4 host");
     socket.bind((ip, port).into())?;
     let port = socket.local_addr()?.port();
     Ok((socket, port))
+}
+
+/// Makes `socket`, bound by [`reserve_port`], listen. `SO_REUSEADDR` is set from here on, as a listener of tokio has
+/// it (not on Windows, where it lets another socket take the port): the connections it accepts keep it, so that a
+/// socket that is bound to the port after the stub is gone is not kept off it by a connection of the stub that is
+/// still closing.
+fn listen_on(socket: TcpSocket) -> TcpListener {
+    #[cfg(not(windows))]
+    socket.set_reuseaddr(true).expect("set SO_REUSEADDR on a stub listener");
+    socket.listen(1024).expect("listen on a stub server port")
 }
 
 impl StubServer {
@@ -136,8 +171,8 @@ impl StubServer {
             let (socket, port) = reserve_port(host, 0).expect("reserve the port of a down stub");
             (port, None, Some(socket))
         } else {
-            let listener = TcpListener::bind((host, 0)).await.expect("bind a stub server");
-            let port = listener.local_addr().expect("local address").port();
+            let (socket, port) = reserve_port(host, 0).expect("bind a stub server");
+            let listener = listen_on(socket);
             (port, Some(listener), None)
         };
         let state = Arc::new(StubState {
@@ -158,14 +193,18 @@ impl StubServer {
             requests: Mutex::new(HashMap::new()),
             last_requests: Mutex::new(HashMap::new()),
             accepted: AtomicUsize::new(0),
+            accepted_at: Mutex::new(Vec::new()),
             tip: Mutex::new(None),
             header_hex: Mutex::new("00".to_owned()),
             block_headers: Mutex::new(HashMap::new()),
             chain: Mutex::new(HashMap::new()),
             default_block_header: Mutex::new(None),
             reply_delays: Mutex::new(HashMap::new()),
+            held_replies: Mutex::new(std::collections::HashSet::new()),
+            next_reply_gates: Mutex::new(HashMap::new()),
             live: Mutex::new(Vec::new()),
             listener_stop: Mutex::new(None),
+            listener_closed: Mutex::new(None),
         });
         let server = StubServer {
             host: host.to_owned(),
@@ -196,20 +235,28 @@ impl StubServer {
     fn serve(&self, listener: TcpListener) {
         let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
         *self.state.listener_stop.lock().unwrap() = Some(stop_tx);
+        let (closed_tx, closed_rx) = oneshot::channel::<()>();
+        *self.state.listener_closed.lock().unwrap() = Some(closed_rx);
         let state = self.state.clone();
         spawn(async move {
-            loop {
-                let accepted = futures::select! {
-                    accepted = listener.accept().fuse() => accepted,
-                    _ = stop_rx => return,
-                };
-                let Ok((stream, _)) = accepted else { return };
-                let number = state.accepted.fetch_add(1, Ordering::SeqCst);
-                let (control_tx, control_rx) = futures_mpsc::unbounded();
-                let subscribed = Arc::new(AtomicBool::new(false));
-                state.live.lock().unwrap().push((control_tx, subscribed.clone()));
-                spawn(serve_connection(state.clone(), stream, number, control_rx, subscribed));
+            // The listener lives in the inner block only, so it is dropped before the end is announced.
+            async move {
+                loop {
+                    let accepted = futures::select! {
+                        accepted = listener.accept().fuse() => accepted,
+                        _ = stop_rx => return,
+                    };
+                    let Ok((stream, _)) = accepted else { return };
+                    state.accepted_at.lock().unwrap().push(Instant::now());
+                    let number = state.accepted.fetch_add(1, Ordering::SeqCst);
+                    let (control_tx, control_rx) = futures_mpsc::unbounded();
+                    let subscribed = Arc::new(AtomicBool::new(false));
+                    state.live.lock().unwrap().push((control_tx, subscribed.clone()));
+                    spawn(serve_connection(state.clone(), stream, number, control_rx, subscribed));
+                }
             }
+            .await;
+            let _ = closed_tx.send(());
         });
     }
 
@@ -220,25 +267,35 @@ impl StubServer {
     pub async fn set_behavior(&self, behavior: StubBehavior) {
         let was = std::mem::replace(&mut *self.state.behavior.lock().unwrap(), behavior);
         if behavior == StubBehavior::Down && was != StubBehavior::Down {
+            // Bind the reserving socket while the listener still holds the port, so that the port is never free
+            // between the two and no other stub of the process can be handed it.
+            let reserved = reserve_port(&self.host, self.port);
             if let Some(stop) = self.state.listener_stop.lock().unwrap().take() {
                 let _ = stop.send(());
             }
             self.kill_connections();
-            // Let the accept loop drop the listener before the caller relies on the refusal.
-            tokio::task::yield_now().await;
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            // The listener is gone; take the port over with a socket that never listens.
-            for _ in 0..50 {
-                if let Ok((socket, _)) = reserve_port(&self.host, self.port) {
-                    *self.reserved.lock().unwrap() = Some(socket);
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+            // Wait until the accept loop has dropped the listener, so the caller can rely on the refusal.
+            let closed = self.state.listener_closed.lock().unwrap().take();
+            if let Some(closed) = closed {
+                let _ = closed.await;
+            }
+            match reserved {
+                Ok((socket, _)) => *self.reserved.lock().unwrap() = Some(socket),
+                // The system did not let the port be bound twice: take it over once the listener is gone.
+                Err(_) => {
+                    for _ in 0..50 {
+                        if let Ok((socket, _)) = reserve_port(&self.host, self.port) {
+                            *self.reserved.lock().unwrap() = Some(socket);
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                },
             }
         } else if behavior != StubBehavior::Down && was == StubBehavior::Down {
             let reserved = self.reserved.lock().unwrap().take();
             let listener = match reserved {
-                Some(socket) => socket.listen(1024).expect("listen on the reserved stub port"),
+                Some(socket) => listen_on(socket),
                 None => TcpListener::bind((self.host.as_str(), self.port))
                     .await
                     .expect("bind the stub port again"),
@@ -411,6 +468,33 @@ impl StubServer {
         self.state.reply_delays.lock().unwrap().insert(method.to_owned(), delay);
     }
 
+    /// While `hold` is set for `method`, the stub does not write its answer to it: the request is received and
+    /// counted, and the answer is written when the hold is lifted (or at once, if it is lifted before). Unlike
+    /// [`StubServer::set_reply_delay`] the wait does not end by itself, so a test can keep a request unanswered for as
+    /// long as its own steps need, whatever the speed of the host. A held answer does not hold up the requests that
+    /// follow it on the connection.
+    pub fn hold_replies(&self, method: &str, hold: bool) {
+        let mut held = self.state.held_replies.lock().unwrap();
+        if hold {
+            held.insert(method.to_owned());
+        } else {
+            held.remove(method);
+        }
+    }
+
+    /// Holds back the answer to the next request of `method`, and to that one only, until the returned value is
+    /// released: the request is received and counted and its answer is decided at once; the requests of `method` that
+    /// follow are answered as usual.
+    pub fn hold_next_reply(&self, method: &str) -> HeldReply {
+        let (release, gate) = oneshot::channel();
+        self.state
+            .next_reply_gates
+            .lock()
+            .unwrap()
+            .insert(method.to_owned(), gate);
+        HeldReply(release)
+    }
+
     /// Sets the chain tip `blockchain.headers.subscribe` answers and pushes it as a header notification over
     /// every connection that has asked for headers.
     pub fn set_tip(&self, height: u64) {
@@ -467,6 +551,9 @@ impl StubServer {
 
     /// How many connections the stub accepted so far, refused ones included.
     pub fn accepted(&self) -> usize { self.state.accepted.load(Ordering::SeqCst) }
+
+    /// When each connection was accepted so far, in order, refused ones included.
+    pub fn accept_times(&self) -> Vec<Instant> { self.state.accepted_at.lock().unwrap().clone() }
 
     /// How many connections are open now.
     pub fn open_connections(&self) -> usize {
@@ -571,7 +658,6 @@ fn take_scripted_error(state: &StubState, method: &str) -> Option<String> {
 /// subscription.
 fn answer(state: &StubState, behavior: StubBehavior, request: &Json, subscribed: &AtomicBool) -> Option<Json> {
     let method = request["method"].as_str().unwrap_or_default().to_owned();
-    *state.requests.lock().unwrap().entry(method.clone()).or_default() += 1;
     state
         .last_requests
         .lock()
@@ -756,16 +842,48 @@ async fn serve_connection(
             },
             single => answer(&state, behavior, single, &subscribed),
         };
-        let Some(response) = response else { continue };
         let delay = {
             let delays = state.reply_delays.lock().unwrap();
-            methods.iter().filter_map(|method| delays.get(method)).max().copied()
+            methods
+                .iter()
+                .filter_map(|method| delays.get(method))
+                .max()
+                .copied()
+                .unwrap_or(Duration::ZERO)
         };
+        let held = {
+            let held = state.held_replies.lock().unwrap();
+            methods.iter().any(|method| held.contains(method))
+        };
+        let gate = {
+            let mut gates = state.next_reply_gates.lock().unwrap();
+            methods.iter().find_map(|method| gates.remove(method))
+        };
+        // Counted last: once a test sees the request counted, its answer, delay and hold are decided, and what the test
+        // sets from then on is for later requests.
+        for method in &methods {
+            *state.requests.lock().unwrap().entry(method.clone()).or_default() += 1;
+        }
+        let Some(response) = response else { continue };
+        let drop_after =
+            behavior == StubBehavior::AnswerThenDrop && methods.iter().any(|method| method != "server.version");
         match delay {
-            Some(delay) if !delay.is_zero() => {
-                let write = write.clone();
+            delay if !delay.is_zero() || held || gate.is_some() => {
+                let (write, state) = (write.clone(), state.clone());
+                let methods = methods.clone();
                 spawn(async move {
                     tokio::time::sleep(delay).await;
+                    if let Some(gate) = gate {
+                        // Released or dropped: the answer is written in both cases.
+                        let _ = gate.await;
+                    }
+                    // A held answer waits until the hold is lifted.
+                    while methods
+                        .iter()
+                        .any(|method| state.held_replies.lock().unwrap().contains(method))
+                    {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
                     let _ = write.lock().await.write_all(format!("{response}\n").as_bytes()).await;
                 });
             },
@@ -777,6 +895,9 @@ async fn serve_connection(
                     .await
                     .is_err()
                 {
+                    return;
+                }
+                if drop_after {
                     return;
                 }
             },
@@ -874,6 +995,80 @@ mod tests {
             assert_eq!(answers[0]["result"], Json::Null);
             assert_eq!(answers[1]["result"], Json::Null);
             assert_eq!(answers[2]["result"], json!("plain"));
+        });
+    }
+
+    #[test]
+    fn a_held_reply_is_written_only_when_the_hold_is_lifted() {
+        block_on(async {
+            let server = StubServer::start(StubBehavior::Answer).await;
+            server.set_result("m", json!("held"));
+            server.hold_replies("m", true);
+            let stream = TcpStream::connect(server.addr()).await.expect("connect to the stub");
+            let (read, mut write) = tokio::io::split(stream);
+            let mut lines = BufReader::new(read).lines();
+            for request in [call(1, "m", json!([])), call(2, "other", json!([]))] {
+                write
+                    .write_all(format!("{request}\n").as_bytes())
+                    .await
+                    .expect("write a request");
+            }
+            // The request that follows the held one is answered first; the held one is not answered yet.
+            let line = lines.next_line().await.expect("read an answer").expect("an answer");
+            let answer: Json = serde_json::from_str(&line).expect("an answer is JSON");
+            assert_eq!(answer["id"], json!(2));
+            assert_eq!(server.requests("m"), 1);
+            let waited = tokio::time::timeout(Duration::from_millis(150), lines.next_line()).await;
+            assert!(waited.is_err(), "the held answer was written");
+
+            server.hold_replies("m", false);
+            let line = tokio::time::timeout(Duration::from_secs(8), lines.next_line())
+                .await
+                .expect("the answer comes when the hold is lifted")
+                .expect("read an answer")
+                .expect("an answer");
+            let answer: Json = serde_json::from_str(&line).expect("an answer is JSON");
+            assert_eq!(
+                (answer["id"].clone(), answer["result"].clone()),
+                (json!(1), json!("held"))
+            );
+        });
+    }
+
+    #[test]
+    fn only_the_next_reply_is_held_until_it_is_released() {
+        block_on(async {
+            let server = StubServer::start(StubBehavior::Answer).await;
+            server.set_error_times("m", "first", 1);
+            server.set_result("m", json!("later"));
+            let held = server.hold_next_reply("m");
+            let stream = TcpStream::connect(server.addr()).await.expect("connect to the stub");
+            let (read, mut write) = tokio::io::split(stream);
+            let mut lines = BufReader::new(read).lines();
+            for id in [1, 2] {
+                write
+                    .write_all(format!("{}\n", call(id, "m", json!([]))).as_bytes())
+                    .await
+                    .expect("write a request");
+            }
+            // The second request is answered while the first one waits.
+            let line = lines.next_line().await.expect("read an answer").expect("an answer");
+            let answer: Json = serde_json::from_str(&line).expect("an answer is JSON");
+            assert_eq!(
+                (answer["id"].clone(), answer["result"].clone()),
+                (json!(2), json!("later"))
+            );
+            assert_eq!(server.requests("m"), 2);
+            let waited = tokio::time::timeout(Duration::from_millis(150), lines.next_line()).await;
+            assert!(waited.is_err(), "the held answer was written");
+
+            held.release();
+            let line = lines.next_line().await.expect("read an answer").expect("an answer");
+            let answer: Json = serde_json::from_str(&line).expect("an answer is JSON");
+            assert_eq!(
+                (answer["id"].clone(), answer["error"]["message"].clone()),
+                (json!(1), json!("first"))
+            );
         });
     }
 

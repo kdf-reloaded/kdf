@@ -1,6 +1,6 @@
 # Operator quickstart
 
-This guide takes a clean Linux host to a running KDF Reloaded node from the signed `v0.5.3-beta.1` release:
+This guide takes a clean Linux host to a running KDF Reloaded node from the signed `v0.6.0-beta.1` release:
 download and check the binary, write a minimal configuration, start the node, activate one UTXO coin and one EVM
 coin, and place and cancel an order. It names the settings that are new in 0.5.0 and says where the node keeps its
 logs and data.
@@ -31,7 +31,7 @@ All commands run in one directory, for example `~/kdf`.
 
 ```sh
 mkdir -p ~/kdf && cd ~/kdf
-TAG=v0.5.3-beta.1
+TAG=v0.6.0-beta.1
 BASE=https://github.com/kdf-reloaded/kdf/releases/download/$TAG
 curl -fLO "$BASE/kdf-$TAG-x86_64-unknown-linux-gnu"
 curl -fLO "$BASE/SHA256SUMS"
@@ -229,8 +229,8 @@ PASS='<your rpc_password>'
 curl -s $RPC --data "{\"userpass\":\"$PASS\",\"method\":\"version\"}"
 ```
 
-The answer looks like `{"result":"R0.5.3-beta.1-<hash>","datetime":"<build time>"}`: `R` marks KDF Reloaded,
-`0.5.3-beta.1` is the version and `<hash>` the source revision it was built from. Mention the whole `result` when
+The answer looks like `{"result":"R0.6.0-beta.1-<hash>","datetime":"<build time>"}`: `R` marks KDF Reloaded,
+`0.6.0-beta.1` is the version and `<hash>` the source revision it was built from. Mention the whole `result` when
 you report a problem.
 
 Check that the node reached the network:
@@ -293,6 +293,51 @@ The two nodes are on two hosts, so swap reads of BNB are agreed between them. Th
 further public nodes of each EVM coin are in the `ethereum` folder of the coins repository; take the addresses from
 there for your coin. To trust one node alone, add `"swap_evidence_node":"<one url of nodes>"` to `params`.
 
+### A TRON coin that can trade (TRX)
+
+TRX and USDT-TRC20 in the netid 8762 coins file can trade: their entries do not say `"wallet_only": true`. The
+activation of such a coin needs the swap contract, here the public TRON swap contract on mainnet. The address and
+public nodes are in the `ethereum/TRX` file of the coins repository:
+
+```sh
+curl -s $RPC --data "{\"userpass\":\"$PASS\",\"mmrpc\":\"2.0\",\"method\":\"enable_eth_with_tokens\",
+  \"params\":{\"ticker\":\"TRX\",
+    \"nodes\":[{\"url\":\"https://api.trongrid.io\"},{\"url\":\"https://tron-rpc.publicnode.com\"}],
+    \"swap_contract_address\":\"TGXVt3xLM4771cZii7uGMyWkhogSiykTUw\",
+    \"required_confirmations\":1,
+    \"erc20_tokens_requests\":[{\"ticker\":\"USDT-TRC20\"}]}}"
+```
+
+- **Nodes.** List nodes of two different providers, or your own full node and one public node. Two endpoints of
+  one provider under different host names count as two hosts, but they are one operator. An API key does not change
+  that. Set `tron_api_key` for
+  TronGrid (see [TRON node list and API key](NETWORK_CONFIG.md#tron-node-list-and-api-key)); keyless public
+  endpoints refuse requests when they are busy.
+- **The contract.** On the Nile testnet the contract is `TTTzsLDg81qoUkiEbeHsKbXZ4rWi1uFpo3`. At activation the node
+  reads the contract's code from the nodes and trades only when it is the reviewed build. While the nodes cannot
+  confirm it, the coin's new orders wait.
+- **Confirmations.** One confirmation of a TRON transaction means its block is solidified, which takes about a
+  minute.
+- **Fees.** A contract call burns TRX for its energy unless the address has staked energy. Keep a TRX reserve for
+  the payment and for a later claim or refund, also when you trade a TRC20 token.
+- **TRX to receive a TRON coin.** The side that only receives TRX or a TRC20 token needs TRX too, because it pays for
+  the claim. Before a swap starts, the node asks for at least 6.5 free TRX to receive TRX, or 15 free TRX to receive a
+  TRC20 token. TRX set aside for other running swaps does not count as free. With less, the order or the swap is
+  refused, for example with `Not enough TRX for swap: available 4.000003, required at least 6.5`. The figure is made
+  of:
+  - a fixed energy estimate for the claim, 65,000 energy for TRX and 150,000 for a TRC20 token, at the network's
+    energy price (6.5 and 15 TRX at 100 SUN per energy);
+  - less the energy that your staked TRX covers;
+  - plus a small bandwidth fee when the address's free or staked bandwidth does not cover the transaction.
+
+  The estimate is higher than the usual cost, because the claim cannot be simulated before the counterparty has paid.
+  A TRX claim on mainnet in December 2026 used 15,252 energy and cost 1.53 TRX. Only the actual cost is spent.
+- **Counterparties.** A TRON swap needs a KDF Reloaded node of version 0.6.0 or later on the other side. GLEEC KDF
+  has no TRON swap.
+
+To keep a TRON coin as a wallet only, add `"wallet_only": true` to its entry in your `coins` file; the activation
+then needs no swap contract.
+
 `get_enabled_coins` lists what is active:
 
 ```sh
@@ -315,10 +360,17 @@ wait until the new order has passed its checks.
 **A paused order.** When a coin of the pair cannot give the agreed chain reads right now (for example, fewer than
 two of its hosts answer), the order is still accepted and saved, but it is not announced to the network. The
 `setprice` answer then carries `"paused": true` and `"paused_reason"`, for example
-`"RIN: swap evidence not available (fewer than two hosts answering)"`. `my_orders` and `order_status` show
-`"paused": true` while the order is paused, and the log has one warning per order that starts paused. The order is
+`"RIN: swap evidence not available (fewer than two hosts answering)"`. `my_orders` and `order_status` show the same
+two members while the order is paused, and the log has one warning per order that starts paused. The order is
 announced again by the next order refresh once the coin's servers answer; nothing needs to be done. When an order
 is not paused, these members are absent.
+
+An order is also paused when too many of your wallet's transactions of a UTXO coin are waiting for a block. The
+reason is then, for example, `"RIN: too many of this wallet's transactions are waiting for a block (24 of 23); wait
+for the next block and try again"`. All orders of a pair are hidden only when none of them can be served. A large
+order can therefore be shown as paused in `my_orders` while a smaller one of the same pair is still served. Once an
+order of the pair can be served again, usually after the next block, the orders are announced again without your
+help. See [Unconfirmed chain limit](NETWORK_CONFIG.md#unconfirmed-chain-limit).
 
 A taker's `buy` or `sell` on such a coin is refused with the `error_type` `SwapEvidenceNotReady` and a text that
 names the coin and the reason; try again when its servers answer. When a server does not answer, the log names it:
@@ -342,11 +394,30 @@ Keep the node running until its swaps have finished: a swap needs the node for i
 as refund failed after a bounded wait, with a text that names the fix; after fixing the server list, run
 `recover_funds_of_swap` for it. `my_swap_recovery_status` shows, for one swap, what earlier recovery calls did:
 whether a transaction was sent, which one, or why not. It reads the node's own files only, so it also answers
-after a restart and before the coins are activated. With `"include_recovery_preview": true` and both coins
-activated it also looks at the chain and tells what a recovery of a legacy swap would do now (`would_send` or
-`would_refuse`), and sends nothing. When an earlier recovery call may already have sent its transaction and you
-did not get the answer, call `recover_funds_of_swap` with `"use_recorded_tx": true`: where it can, the node
-answers or broadcasts again the transaction it recorded, in place of building a new one.
+after a restart and before the coins are activated. It always gives the id of a claim transaction; the bytes of a
+claim are in the answer only when the request sets `"include_claim_bytes": true`. With
+`"include_recovery_preview": true` and both coins activated it also looks at the chain and tells what a recovery
+of a legacy swap would do now (`would_send` or `would_refuse`), and sends nothing. When an earlier recovery call
+may already have sent its transaction and you did not get the answer, call `recover_funds_of_swap` with
+`"use_recorded_tx": true`: where it can, the node answers or broadcasts again the transaction it recorded, in
+place of building a new one.
+
+When the claim of a taker cannot be sent, the node keeps trying until the claim is in or the maker's refund is
+confirmed, also after a restart. Leave the node running. From the third failed try on, the member `claim_retry` in the
+answers of `my_swap_status`, `my_recent_swaps` and `my_swap_recovery_status` shows how many tries failed, the kind of
+the last error and the time of the next try. To try at once, for example after you have fixed the server list, call
+`recover_funds_of_swap` for the swap: it starts a try and answers with its result.
+
+A taker swap that an older version ended without its claim is looked at again when the node starts and both coins are
+enabled; the log names each such swap. When the maker payment is still unspent, the swap goes on and claims it.
+
+When the maker took its own payment back and your taker payment is still unspent, the swap refunds your payment by
+itself; swaps that older versions ended this way are refunded when the node starts and both coins are enabled.
+
+As a taker, the node hands the data of a legacy swap of UTXO coins, BCH or QTUM to swap watchers: other nodes that
+claim or refund for you if your node is offline (`use_watchers`, default `true`). Nobody confirms that a watcher took
+the swap, so keep your node running anyway. To run a watcher yourself, set `is_watcher` to `true`. Read more:
+[Swap watchers](NETWORK_CONFIG.md#swap-watchers).
 
 ## 8. Logs and data
 
@@ -355,7 +426,8 @@ answers or broadcasts again the transaction it recorded, in place of building a 
 - **Data.** Everything else lives under `dbdir` (default `DB` in the start directory):
   - `<dbdir>/<identity>/`: one folder per wallet identity, named by a hexadecimal identifier. It holds `MM2.db`, the
     swap and order database, the swap files under `SWAPS/` (`SWAPS/MY` for your swaps, `SWAPS/STATS` for
-    statistics), the saved orders under `ORDERS/` and the transaction history under `TRANSACTIONS/`;
+    statistics), the saved orders under `ORDERS/`, the transaction history under `TRANSACTIONS/` and, on a watcher,
+    `RELOADED_WATCHER_JOBS.db` with its stored watcher jobs;
   - `<dbdir>/` itself holds wallet files that do not belong to one identity.
 
 Back up the whole `dbdir` while the node is stopped. The seed phrase alone restores the funds, but not the record of
@@ -365,7 +437,10 @@ not replace the files under `SWAPS/MY`, and `import_swaps` skips such a copy.
 
 ## 9. Upgrade and downgrade
 
-1. Let running swaps finish (check `my_recent_swaps`), or note them; then stop the node.
+1. Let all running swaps finish (check `my_recent_swaps`); then stop the node. Do not upgrade with swaps still
+   running: a release can refuse a coin at activation that the old version accepted (for example one whose chain
+   time it cannot read), and a swap of a refused coin cannot be claimed or refunded until the coin is activated
+   again, while its lock times run on.
 2. Back up `dbdir` and `MM2.json`, and keep the old binary.
 3. Read [Breaking changes and upgrade notes](../CHANGELOG.md#breaking-changes-and-upgrade-notes) of every release
    between your version and the new one. Some changes cannot be undone by going back, for example a database that

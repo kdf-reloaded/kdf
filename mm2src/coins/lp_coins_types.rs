@@ -111,7 +111,7 @@ pub trait Transaction: fmt::Debug + 'static {
     /// Serializable representation of tx hash for displaying purpose
     fn tx_hash(&self) -> BytesJson;
 }
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum TransactionEnum {
     UtxoTx(UtxoTx),
     SignedEthTx(SignedEthTx),
@@ -123,6 +123,11 @@ pub enum TransactionEnum {
     TronTransaction(crate::eth::tron::swap::TronSwapTx),
     /// A Solana wire transaction (CRD ch.40 R40.6D.9): the swap's payment, claim, refund and dex fee.
     SolanaTransaction(solana::SolanaSwapTx),
+}
+/// The debug form names the transaction by its id. An error that keeps a signed transaction, such as
+/// [`TransactionErr::TxRecoverable`], is printed with it, and the content of the transaction does not belong there.
+impl fmt::Debug for TransactionEnum {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "Transaction({:02x})", self.tx_hash()) }
 }
 ifrom!(TransactionEnum, UtxoTx);
 ifrom!(TransactionEnum, SignedEthTx);
@@ -183,8 +188,22 @@ impl FailedBroadcastKind {
     }
 }
 
-/// What a broadcast of a kept payment transaction to every node of the coin showed
-/// ([`SwapOps::rebroadcast_payment_after_failed_send`]).
+/// What a signed transaction that is broadcast once more is to its swap. An EVM coin decides by it whether the second
+/// broadcast is made while its nodes do not agree that the nonce of the transaction is free: a claim and a refund of
+/// one swap payment can succeed once, whatever their nonce, while a second fee or payment would pay twice.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum KeptTransactionKind {
+    /// The taker fee.
+    Fee,
+    /// The payment of either role to the swap.
+    Payment,
+    /// A claim or a refund of a swap payment.
+    ClaimOrRefund,
+}
+
+/// What a second broadcast of a kept transaction showed ([`SwapOps::rebroadcast_payment_after_failed_send`],
+/// [`SwapOps::rebroadcast_kept_transaction`]). The first three answers are those of a broadcast that was made; after
+/// the other two no node was asked to take the transaction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PaymentRebroadcast {
     /// At least one node accepted the transaction, or answered that it already has it.
@@ -195,6 +214,35 @@ pub enum PaymentRebroadcast {
     Refused,
     /// Anything else: at least one node gave no usable answer, and no node holds the transaction.
     Open,
+    /// Nothing was broadcast: another transaction of the address has the nonce of the transaction.
+    NonceTaken,
+    /// Nothing was broadcast: whether the nonce of the transaction is free could not be established, or the coin
+    /// could not start the broadcast in time.
+    NotMade,
+}
+
+impl PaymentRebroadcast {
+    /// Whether the transaction was really handed to a node.
+    pub fn was_made(self) -> bool {
+        match self {
+            PaymentRebroadcast::Held | PaymentRebroadcast::Refused | PaymentRebroadcast::Open => true,
+            PaymentRebroadcast::NonceTaken | PaymentRebroadcast::NotMade => false,
+        }
+    }
+}
+
+/// What the read of a kept transaction answers when it can decide ([`SwapOps::read_kept_transaction`]; CRD ch.35,
+/// status note of 2026-12-13 after R35.1.12, item 1; CRD ch.51 §51.6M R141).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum KeptTransactionState {
+    /// A node of the coin returns the transaction and it is not mined, or it is mined and succeeded.
+    Held,
+    /// The transaction is mined and failed. The swap machine reads this by its step: held for a claim, gone for a
+    /// fee and for a refund (CRD ch.51 R141).
+    MinedFailed,
+    /// No node of the coin returns the transaction and another transaction has used its nonce: it can never be
+    /// mined.
+    Gone,
 }
 
 #[derive(Debug, Clone)]
@@ -260,6 +308,11 @@ pub type TransactionFut = Box<dyn Future<Item = TransactionEnum, Error = Transac
 pub enum FoundSwapTxSpend {
     Spent(TransactionEnum),
     Refunded(TransactionEnum),
+    /// The node's own legacy payment is refunded, and no node that agreed returned the refund's transaction (CRD
+    /// ch.51, status note of 2026-12-19 after R118). Only an EVM coin or an ERC20 token answers it, from the swap
+    /// contract's state and stored payment hash at a confirmed block; a swap records it with the empty transaction
+    /// identifier of R14.
+    RefundedWithoutTx,
 }
 pub enum CanRefundHtlc {
     CanRefundNow,
@@ -276,6 +329,28 @@ pub enum NegotiateSwapContractAddrErr {
     /// The coin was activated without a swap contract (a wallet-only coin), so it cannot take part in a swap.
     #[display(fmt = "The coin has no swap contract")]
     NoSwapContract,
+}
+/// The legacy taker's selection for a coin with an optional fallback swap contract (CRD ch.51 R99, bullet "Taker
+/// with a fallback configured"): `answer` is the coin's judgement of the maker's declared value. A declared value
+/// that is not accepted (a length other than 20 bytes, or 20 bytes that are neither contract) selects the taker's
+/// own fallback when it has one. Every other answer stands: an accepted value, a missing value (which already
+/// selects the fallback), and a coin without a swap contract.
+pub(crate) fn taker_selection_with_own_fallback(
+    answer: Result<Option<BytesJson>, MmError<NegotiateSwapContractAddrErr>>,
+    own_fallback: Option<&[u8]>,
+) -> Result<Option<BytesJson>, MmError<NegotiateSwapContractAddrErr>> {
+    match (answer, own_fallback) {
+        (Err(e), Some(fallback))
+            if matches!(
+                e.get_inner(),
+                NegotiateSwapContractAddrErr::InvalidOtherAddrLen(_)
+                    | NegotiateSwapContractAddrErr::UnexpectedOtherAddr(_)
+            ) =>
+        {
+            Ok(Some(fallback.to_vec().into()))
+        },
+        (answer, _) => answer,
+    }
 }
 /// Width of a per-coin hash-time-locked-contract public key, at the coin layer
 /// and on the legacy swap wire alike (CRD ch.51 R62, R63).
@@ -535,27 +610,149 @@ pub struct ValidatePaymentInput {
     pub try_spv_proof_until: u64,
     pub confirmations: u64,
 }
-/// Input for watcher-side taker fee validation.
+/// Input for watcher-side taker fee validation (CRD ch.09 R10b, §9.10B B3).
 #[derive(Clone, Debug)]
 pub struct WatcherValidateTakerFeeInput {
-    pub taker_fee_hash: Vec<u8>,
+    /// The fee transaction's 32-byte identifier in the orientation of CRD ch.09 R6b: for a UTXO coin the displayed
+    /// transaction id, the bytes the coin's raw-transaction lookup takes.
+    pub taker_fee_hash: [u8; 32],
+    /// The key that signed the watcher payload: every input of the fee transaction must be signed by it.
     pub sender_pubkey: Vec<u8>,
+    /// The taker-coin start block: the fee transaction must not be confirmed before it.
     pub min_block_number: u64,
+    /// The raw public key of the active network's DEX fee address (`NetConfig::dex_fee_addr_raw_pubkey`), which the
+    /// coin does not know.
     pub fee_addr: Vec<u8>,
     pub lock_duration: u64,
 }
-/// Input for watcher-side taker payment validation.
+/// Input for watcher-side taker payment validation (CRD ch.09 §9.10A item 1, §9.10B B3).
 #[derive(Clone, Debug)]
 pub struct WatcherValidatePaymentInput {
-    pub payment_tx: Vec<u8>,
+    /// The taker payment's 32-byte identifier in the orientation of CRD ch.09 R6b.
+    pub payment_tx_hash: [u8; 32],
     pub taker_payment_refund_preimage: Vec<u8>,
     pub time_lock: u32,
     pub taker_pub: Vec<u8>,
     pub maker_pub: Vec<u8>,
     pub secret_hash: Vec<u8>,
-    pub amount: BigDecimal,
+    /// The confirmation count of the payload; the check requires the smaller of it and one.
     pub confirmations: u64,
+    /// The payload's `taker_payment_requires_nota`; an absent value means not required.
+    pub requires_notarization: bool,
     pub min_block_number: u64,
+}
+/// One answer of a watcher's chain check or fetch (CRD ch.09 §9.10B B3). Each call makes one attempt; the caller owns
+/// retries, waits and deadlines.
+#[derive(Clone, Debug, PartialEq)]
+pub enum WatcherAnswer<T> {
+    /// The check passed, or the transaction was found.
+    Passed(T),
+    /// Not found, or not yet confirmed, notarized or provable: the caller looks again.
+    NotYet(String),
+    /// A check failed for good: the caller stops.
+    Refused(String),
+    /// The read could not be determined; the text carries the marker of CRD ch.51 R100
+    /// ([`crate::swap_evidence::is_undetermined`]).
+    Undetermined(String),
+}
+/// Where a watcher's search for a spend on the coin's own daemon stopped reading blocks (CRD ch.09 §9.10B B3): the
+/// next height to read, and the hash of the last block read. A later search of the same job passes it back and reads
+/// only the blocks after it. A search finds the carried block replaced by a reorganization and then reads again from
+/// the start block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WatcherSearchCursor {
+    pub next_height: u64,
+    /// The hash of the block at `next_height - 1`, in the byte order of the daemon's answers.
+    pub last_block_hash: [u8; 32],
+}
+/// How a watcher's search found the output of a swap payment (CRD ch.09 §9.10A item 2.2, §9.10B B3).
+#[derive(Debug, PartialEq)]
+pub enum WatcherSpend {
+    /// The output is not spent. Only a determined read gives this answer; a failed lookup never does.
+    NotSpent,
+    /// The output is spent, and the spend is not readable yet: the caller looks again.
+    NotYet(String),
+    /// Spent by a spend whose scriptSig selects `OP_0`: the claim.
+    Claimed(TransactionEnum),
+    /// Spent by a spend whose scriptSig selects `OP_1`: the refund.
+    Refunded(TransactionEnum),
+    /// The payment's output does not pay the expected HTLC: the caller stops.
+    Refused(String),
+    /// The read could not be determined; the text carries the marker of CRD ch.51 R100.
+    Undetermined(String),
+}
+/// Whether a coin can serve the watcher's lookups of a transaction by its identifier (CRD ch.09 §9.10B, status note of
+/// 2026-12-22): a coin read through Electrum can; a coin read through its own daemon can when the daemon keeps a
+/// transaction index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WatcherTxIndex {
+    /// The lookups by identifier are served.
+    Kept,
+    /// They are not, for the given cause.
+    NotKept(WatcherTxIndexGap),
+}
+/// Why a coin cannot serve the watcher's lookups by identifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WatcherTxIndexGap {
+    /// The daemon keeps no transaction index.
+    NoIndex,
+    /// The daemon's transaction index is not synced yet.
+    IndexNotSynced,
+    /// The detection failed or its answer was unclear.
+    DetectionFailed,
+    /// The coin has no transaction-index detection.
+    NoDetection,
+}
+impl WatcherTxIndexGap {
+    /// The fixed short reason, without any text of the daemon.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            WatcherTxIndexGap::NoIndex => "the coin's daemon keeps no transaction index",
+            WatcherTxIndexGap::IndexNotSynced => "the coin's daemon has not synced its transaction index yet",
+            WatcherTxIndexGap::DetectionFailed => "the detection of the coin's transaction index failed",
+            WatcherTxIndexGap::NoDetection => "the coin has no transaction-index detection",
+        }
+    }
+}
+/// The answer of a watcher's spend search, with the position a later search of the same job passes back (used only
+/// on a coin read through its own daemon; `None` otherwise).
+#[derive(Debug, PartialEq)]
+pub struct WatcherSpendSearch {
+    pub spend: WatcherSpend,
+    pub cursor: Option<WatcherSearchCursor>,
+}
+/// Input of the watcher's search for the spend of the taker payment (CRD ch.09 §9.10A item 2.2). Neither key is the
+/// node's own.
+#[derive(Clone, Copy, Debug)]
+pub struct WatcherSearchForSwapTxSpendInput<'a> {
+    /// The taker lock time.
+    pub time_lock: u32,
+    /// The taker's key, which signed the payload: the refunding side of the HTLC.
+    pub taker_pub: &'a [u8],
+    /// The payload's maker key: the claiming side of the HTLC.
+    pub maker_pub: &'a [u8],
+    pub secret_hash: &'a [u8],
+    /// The taker payment as the payment check returned it.
+    pub tx: &'a [u8],
+    /// The payload's taker-coin start block.
+    pub search_from_block: u64,
+    /// The position a previous search of the same job returned.
+    pub cursor: Option<WatcherSearchCursor>,
+}
+/// Input of the watcher's search for any spend of the maker payment on the maker coin (CRD ch.09 §9.10A item 2.4,
+/// §9.10B B8).
+#[derive(Clone, Copy, Debug)]
+pub struct WatcherSearchMakerPaymentSpendInput<'a> {
+    /// The maker payment as the watcher fetched it.
+    pub maker_payment_tx: &'a [u8],
+    /// The redeem script of the maker payment's HTLC: the second push of the claim template's first scriptSig. Its
+    /// refunding side is the payload's maker key; its claiming side is the taker's maker-coin key, which the payload
+    /// does not carry.
+    pub redeem_script: &'a [u8],
+    /// The payload's maker-coin start block.
+    pub search_from_block: u64,
+    /// The position a previous search of the same job returned.
+    pub cursor: Option<WatcherSearchCursor>,
 }
 #[derive(Debug, Deserialize, PartialEq)]
 #[serde(tag = "type")]
@@ -1302,12 +1499,20 @@ impl<'a> SwapTxTypeWithSecretHash<'a> {
     ///   - `TakerFunding`        : `taker_pub`, `maker_pub`
     ///   - `TakerPaymentV2`      : `taker_pub`, `maker_pub`
     ///   - `MakerPaymentV2`      : `maker_pub`, `taker_pub`
-    pub fn redeem_script(&self, time_lock: u32, first_pub: &keys::Public, second_pub: &keys::Public) -> script::Script {
+    ///
+    /// A version-two builder refuses a secret hash that is neither 20 nor 32 bytes, so this is an error then (CRD
+    /// ch.15, the status note after R6). The version-one arm builds as before and never fails.
+    pub fn redeem_script(
+        &self,
+        time_lock: u32,
+        first_pub: &keys::Public,
+        second_pub: &keys::Public,
+    ) -> Result<script::Script, String> {
         use crate::utxo::swap_proto_v2_scripts::{maker_payment_script, taker_funding_script, taker_payment_script};
         use crate::utxo::utxo_common::payment_script;
         match self {
             SwapTxTypeWithSecretHash::TakerOrMakerPayment { maker_secret_hash } => {
-                payment_script(time_lock, maker_secret_hash, first_pub, second_pub)
+                Ok(payment_script(time_lock, maker_secret_hash, first_pub, second_pub))
             },
             SwapTxTypeWithSecretHash::TakerFunding { taker_secret_hash } => {
                 taker_funding_script(time_lock, taker_secret_hash, first_pub, second_pub)

@@ -11,13 +11,14 @@ use crate::prelude::*;
 use async_trait::async_trait;
 use coins::coin_balance::{EnableCoinBalance, EnableCoinBalanceError, EnableCoinScanPolicy, HDWalletBalanceOps};
 use coins::eth::tron::{Network as TronNetwork, TronAddress, TronGaslessProviderRequest};
-use coins::eth::{eth_coin_from_params_with_global_hd, eth_coin_from_params_with_priv_key, EthCoin,
+use coins::eth::{eth_coin_from_params_with_global_hd, eth_coin_from_params_with_priv_key, EnableWait, EthCoin,
                  EthCoinActivationParams, EthCoinBuildError, GasStationPricePolicy, SwapGasFeePolicy, SwapV2Contracts,
                  ETH_DEFAULT_GAP_LIMIT};
 use coins::hd_pubkey::HDXPubExtractor;
 use coins::hd_wallet::HDAddressId;
 use coins::my_tx_history_v2::TxHistoryStorage;
 use coins::nft::{fetch_and_store_owned_nfts, Chain, ChainTicker, EnableNftError, NftCtx, NftInfo, NftProvider};
+use coins::node_headers::{parse_header_object, HeaderMap, HeaderObjectError};
 use coins::node_url::{host_only, ServiceUrl};
 use coins::rpc_command::get_my_address::PathToAddress;
 use coins::{is_wallet_only_conf, BalanceError, CoinBalance, CoinProtocol, MarketCoinOps, UnexpectedDerivationMethod};
@@ -66,8 +67,8 @@ pub struct EthNode {
     #[serde(default)]
     #[allow(dead_code)]
     pub komodo_proxy: bool,
-    /// The request headers of this node, for a TRON platform only (CRD ch.21 R-N9): an object of header names and
-    /// values, kept raw so that an EVM request that carries one is unchanged. A secret: never rendered.
+    /// The request headers of this node (CRD ch.35 R35.1.18 item 1, ch.21 R-N9): an object of header names and
+    /// values, kept raw here and validated by the activation of the platform's family. A secret: never rendered.
     #[serde(default)]
     headers: Json,
 }
@@ -595,7 +596,8 @@ enum PlatformFamily {
     Evm,
     /// A TRON platform: a swap contract address in the TRON forms (see [`SwapContractAddr`]). `swaps_available` is
     /// the TRON swap switch, `coins::TRON_SWAPS_AVAILABLE` on the activation routes. While it is `false` the
-    /// platform is a wallet-only coin whatever its coin config says.
+    /// platform is a wallet-only coin whatever its coin config says. TRON has V1 swaps only, so a TRON platform
+    /// is never asked for version-2 contracts, whatever `use_trading_proto_v2` says.
     Tron { swaps_available: bool },
 }
 
@@ -604,9 +606,10 @@ enum PlatformFamily {
 ///
 /// `family` is the family of the platform. An EVM platform, and a TRON platform whose swap switch is on, follow
 /// the swap-contract rule of the coin config: a wallet-only coin accepts and ignores the swap-contract members, a
-/// coin that can trade needs them (CRD ch.21 R21.10B.2, F21.B3, R21.B2). A TRON platform whose swap switch is off
-/// is a wallet-only coin whatever its coin config says: the members are accepted and ignored, none is required,
-/// `swap_v2_contracts` included (CRD ch.21 R21.B3, status note of 2026-11-29).
+/// coin that can trade needs them (CRD ch.21 R21.10B.2, F21.B3, R21.B2); `swap_v2_contracts` is required of an EVM
+/// platform only, while `use_trading_proto_v2` is on, never of a TRON platform (TRON has no version-2 swap). A TRON
+/// platform whose swap switch is off is a wallet-only coin whatever its coin config says: the members are accepted
+/// and ignored, none is required (CRD ch.21 R21.B3, status note of 2026-11-29).
 fn activation_params(
     ctx: &MmArc,
     platform_conf: &Json,
@@ -646,7 +649,12 @@ fn activation_params(
         .transpose()?;
     let tron_without_swaps = matches!(family, PlatformFamily::Tron { swaps_available: false });
     let wallet_only = tron_without_swaps || is_wallet_only_conf(platform_conf);
-    if !wallet_only && request.swap_v2_contracts.is_none() && ctx.conf["use_trading_proto_v2"].as_bool() == Some(true) {
+    // TRON has no version-2 swap: `use_trading_proto_v2` does not make a TRON platform ask for version-2 contracts.
+    if !wallet_only
+        && !tron
+        && request.swap_v2_contracts.is_none()
+        && ctx.conf["use_trading_proto_v2"].as_bool() == Some(true)
+    {
         return MmError::err(ActivationErr::InvalidPayload(
             "swap_v2_contracts is required while trading protocol v2 is enabled".to_owned(),
         ));
@@ -654,8 +662,11 @@ fn activation_params(
 
     let (swap_gas_fee_policy, swap_gas_fee_policy_source) =
         coins::eth::resolve_swap_gas_fee_policy(request.swap_gas_fee_policy, platform_conf);
+    // A TRON platform reads the headers of its nodes with its own node list (`tron::tron_nodes`).
+    let own_headers = if tron { Vec::new() } else { evm_node_headers(request)? };
     let params = EthCoinActivationParams {
         urls: request.nodes.iter().flatten().map(|node| node.url.clone()).collect(),
+        own_headers,
         swap_contract_address,
         fallback_swap_contract,
         swap_v2_contracts: swap_v2_contracts.as_ref().map(|(contracts, _)| *contracts),
@@ -669,6 +680,7 @@ fn activation_params(
         swap_gas_fee_policy,
         swap_gas_fee_policy_source,
         swap_evidence_node: request.swap_evidence_node.clone(),
+        enable_wait: enable_wait(),
     };
     // The rule of the coin config, which a TRON platform without swaps does not follow: it has no use for a swap
     // contract, so none is required and a given one is not checked. It is not bound either (`tron_swap_contracts`).
@@ -678,6 +690,52 @@ fn activation_params(
             .mm_err(ActivationErr::from)?;
     }
     Ok(params)
+}
+
+/// The headers of each entry of the request's `nodes` of an EVM platform, in the order of the list (CRD ch.35 R35.1.18
+/// item 1). No node is contacted.
+///
+/// # Errors
+///
+/// `InvalidPayload` for a `headers` value that is not an object (or `null`), a name that is not a valid HTTP header
+/// name or describes the request itself (`Host`, `Content-Length`, `Transfer-Encoding`, `Connection`), or a value that is not a string that is a valid HTTP header value. The text names the node by its position
+/// in the list and its host-only form, and repeats no header name or value.
+fn evm_node_headers(request: &EthWithTokensActivationRequest) -> Result<Vec<HeaderMap>, MmError<ActivationErr>> {
+    request
+        .nodes
+        .iter()
+        .flatten()
+        .enumerate()
+        .map(|(index, node)| {
+            parse_header_object(&node.headers).map_to_mm(|e| {
+                let (position, host) = (index + 1, host_only(&node.url));
+                let what = match e {
+                    HeaderObjectError::NotAnObject => {
+                        "a 'headers' value that is not an object of header names and values"
+                    },
+                    HeaderObjectError::BadName => {
+                        "a header name that is not a valid HTTP header name, or a name that describes the request \
+                         itself"
+                    },
+                    HeaderObjectError::BadValue => {
+                        "a header value that is not a string that is a valid HTTP header value"
+                    },
+                };
+                ActivationErr::InvalidPayload(format!("EVM node {position} ({host}) has {what}"))
+            })
+        })
+        .collect()
+}
+
+/// The bounds of the wait for the first usable node of an EVM platform (CRD ch.35, status note of 2026-12-16 after
+/// T35.47, item (i)). The tests of this crate do not wait out the time between two rounds.
+fn enable_wait() -> EnableWait {
+    let wait = EnableWait::default();
+    if cfg!(test) {
+        EnableWait { pause_s: 0.02, ..wait }
+    } else {
+        wait
+    }
 }
 
 /// The GasFree provider binding is valid for a TRON platform only: an EVM platform refuses a request that carries
@@ -926,6 +984,17 @@ impl PlatformWithTokensActivationOps for EthCoin {
         // D43.1F.5 (a)).
         if starts_tron_history(activation_request.tx_history(), reactivation) {
             coins::eth::tron::spawn_platform_history(ctx, ticker);
+        }
+        // The probe of what each node of the platform can do for a swap starts once the platform is registered and does
+        // not delay the answer. A re-activation of a passive platform starts none: the platform keeps the one it had
+        // (CRD ch.35, status note of 2026-12-19 after T35.56, item 3). A TRON platform starts none. The hook runs in the
+        // scope of the registered instance, so the probe is work of that instance.
+        let tron = matches!(
+            coins::coin_conf(ctx, ticker)["protocol"]["type"].as_str(),
+            Some("TRX" | "TRC20")
+        );
+        if !reactivation && !tron {
+            coins::eth::spawn_platform_node_probe(ctx, ticker);
         }
         if activation_request.nft_req.is_none() {
             return;
@@ -1206,4 +1275,6 @@ fn eth_activation_trezor_connect_processor(
     .with_pin_timeout(TREZOR_PIN_TIMEOUT)
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod node_headers_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))] mod tests;

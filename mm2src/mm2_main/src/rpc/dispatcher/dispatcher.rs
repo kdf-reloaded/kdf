@@ -57,6 +57,7 @@ use coins::rpc_command::init_get_new_address::{init_get_new_address, init_get_ne
                                                init_get_new_address_status, init_get_new_address_user_action};
 use coins::rpc_command::init_scan_for_new_addresses::{init_scan_for_new_addresses, init_scan_for_new_addresses_status};
 use coins::rpc_command::init_withdraw::{init_withdraw, withdraw_cancel, withdraw_status, withdraw_user_action};
+use coins::rpc_command::node_status::node_status_rpc;
 use coins::rpc_command::swap_gas_fee_policy::{get_swap_gas_fee_policy, set_swap_gas_fee_policy};
 use coins::rpc_command::token_allowance::{approve_token, get_token_allowance};
 use coins::siacoin::SiaCoin;
@@ -100,6 +101,7 @@ cfg_native! {
     use coins::my_tx_history_v2::z_coin_tx_history_rpc;
     use crate::mm2::lp_wallet::{change_mnemonic_password_rpc, create_wallet_rpc, delete_wallet_rpc, get_mnemonic_rpc, get_wallet_names_rpc};
     use crate::mm2::rpc::trezor::trezor_connection_status_rpc;
+    use crate::mm2::lp_swap::watcher_jobs_rpc::watcher_jobs_rpc;
 }
 
 pub async fn process_single_request(
@@ -333,6 +335,7 @@ async fn dispatcher_v2(request: MmRpcRequest, ctx: MmArc) -> DispatcherResult<Re
         "metrics" => handle_mmrpc(ctx, request, metrics_core).await,
         "min_trading_vol" => handle_mmrpc(ctx, request, min_trading_vol_v2).await,
         "my_tx_history" => handle_mmrpc(ctx, request, my_tx_history_v2_rpc).await,
+        "node_status" => handle_mmrpc(ctx, request, node_status_rpc).await,
         "order_status" => handle_mmrpc(ctx, request, order_status_core).await,
         "orderbook" => handle_mmrpc(ctx, request, orderbook_rpc_v2).await,
         "orderbook_depth" => handle_mmrpc(ctx, request, orderbook_depth_core).await,
@@ -403,6 +406,7 @@ async fn dispatcher_v2(request: MmRpcRequest, ctx: MmArc) -> DispatcherResult<Re
             "open_channel" => handle_mmrpc(ctx, request, open_channel).await,
             "send_payment" => handle_mmrpc(ctx, request, send_payment).await,
             "trezor_connection_status" => handle_mmrpc(ctx, request, trezor_connection_status_rpc).await,
+            "watcher::jobs" => handle_mmrpc(ctx, request, watcher_jobs_rpc).await,
             _ => {
                 warn!("No such v2 RPC method: '{}'", native_only_methods);
                 MmError::err(DispatcherError::NoSuchMethod)
@@ -1095,6 +1099,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `watcher::jobs` is routed on native builds and, like every v2 method that is not public, needs the RPC password.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn watcher_jobs_is_routed_on_native_and_needs_the_password() {
+        let root = crate::mm2::database::watcher_jobs::TestWalletDir::new("dispatcher-route");
+        let ctx = MmCtxBuilder::default()
+            .with_conf(json!({ "dbdir": root.path().to_str().unwrap() }))
+            .into_mm_arc();
+        let request = |userpass: Option<&str>| MmRpcRequest {
+            mmrpc: MmRpcVersion::V2,
+            userpass: userpass.map(str::to_owned),
+            method: "watcher::jobs".to_owned(),
+            params: json!({ "limit": 10 }),
+            id: Some(7),
+        };
+
+        // The method reads on a blocking thread of the node's runtime, which `common::block_on` provides.
+        let response = match common::block_on(dispatcher_v2(request(Some("unused-after-dispatch")), ctx.clone())) {
+            Ok(response) => response,
+            Err(_) => panic!("watcher::jobs returned a dispatcher error"),
+        };
+        assert!(response.status().is_success());
+        let body: serde_json::Value = serde_json::from_slice(response.body()).unwrap();
+        assert_eq!(
+            body["result"],
+            json!({ "total": 0, "limit": 10, "page_number": 1, "jobs": [] })
+        );
+        assert_eq!(body["id"], json!(7));
+
+        let err = block_on(auth(&request(None), &ctx, &test_client_addr())).unwrap_err();
+        assert!(matches!(err.into_inner(), DispatcherError::UserpassIsNotSet));
     }
 
     #[cfg(all(unix, not(target_arch = "wasm32")))]

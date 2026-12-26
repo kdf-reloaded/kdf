@@ -38,8 +38,8 @@ use super::swap::{bound_swap_event_output, find_swap_contract_call_with_swap_id,
                   swap_calls_completed, Erc20PaymentDetails, ExpectedSwapEvent};
 use super::*;
 use crate::swap_evidence::NotReadyKind;
-use crate::swap_evidence::{agree_with_tips, distinct_hosts, effective_policy, insufficient_refusal, node_name,
-                           Agreement, SwapFamily, Undetermined, UndeterminedReason};
+use crate::swap_evidence::{agree_toward_send, agree_with_tips, distinct_hosts, effective_policy, insufficient_refusal,
+                           node_name, shown_spent, Agreement, SwapFamily, Undetermined, UndeterminedReason};
 use crate::utxo::rpc_clients::electrum_pool::{is_resource_refusal, ProbeEnd, ProbeFailure};
 use crate::SwapEvidencePolicy;
 use common::custom_futures::FutureTimerExt;
@@ -145,6 +145,7 @@ pub(super) fn undetermined_texts(
 
 /// A read that no server was asked for, because nothing could decide it.
 fn too_few_answers<A, K>() -> Agreement<A, K> {
+    crate::one_host_refund::note_undetermined(UndeterminedReason::TooFewAnswers);
     Agreement::Undetermined(Undetermined {
         reason: UndeterminedReason::TooFewAnswers,
         per_node: Vec::new(),
@@ -567,7 +568,8 @@ impl Qrc20Coin {
     /// platform's Electrum servers as [`ElectrumClient::swap_evidence_ready`] judges them, counting only the servers
     /// that have served the contract-event history while the capability rule applies (two such hosts answering under
     /// two nodes, the trusted server answering and capable under a trusted one). A token read through the operator's
-    /// own daemon is ready while the daemon answers.
+    /// own daemon is ready while the daemon answers. Then the chain time must be readable
+    /// ([`utxo_common::chain_time_ready`]).
     ///
     /// # Errors
     ///
@@ -587,7 +589,9 @@ impl Qrc20Coin {
                 let contract_history = self.capability_scope().is_some();
                 client
                     .swap_evidence_ready(&self.utxo.conf.ticker, &self.platform, &policy, contract_history, mode)
-                    .await
+                    .await?;
+                // The refund gate reads the chain time from every usable server, so this judgement asks them all.
+                utxo_common::chain_time_ready(&self.utxo.conf.ticker, &self.platform, &self.utxo, &policy, mode).await
             },
             _ => {
                 utxo_common::swap_evidence_ready_as(&self.utxo.conf.ticker, &self.platform, &self.utxo, &policy, mode)
@@ -632,7 +636,9 @@ impl Qrc20Coin {
     /// itself is taken from any one server.
     ///
     /// Without `with_rest` the read has no answer that proves itself: under an `Insufficient` policy no server is
-    /// asked.
+    /// asked, unless the read leads toward the send of a refund inside a relaxing scope of
+    /// [`crate::one_host_refund`]. `toward_send`, when given, is `true` for a decision that leads toward that send
+    /// (see [`agree_toward_send`]).
     async fn agree_at_own_tips<T, D, R, Fut>(
         client: &ElectrumClient,
         policy: &SwapEvidencePolicy,
@@ -640,43 +646,67 @@ impl Qrc20Coin {
         read: R,
         classify: impl Fn(&T) -> D,
         proves_itself: impl Fn(&T) -> bool,
+        toward_send: Option<&(dyn Fn(&D) -> bool + Sync)>,
     ) -> Agreement<AtTip<T>, AtHeight<D>>
     where
         D: PartialEq + fmt::Debug,
         R: Fn(String, u64) -> Fut,
         Fut: StdFuture<Output = Result<T, String>>,
     {
-        if !with_rest && matches!(policy, SwapEvidencePolicy::Insufficient { .. }) {
+        let relaxed = toward_send.is_some() && crate::one_host_refund::relaxes();
+        if !with_rest && !relaxed && matches!(policy, SwapEvidencePolicy::Insufficient { .. }) {
             return too_few_answers();
         }
         let servers = Self::evidence_servers(client, policy, with_rest);
         let read = &read;
-        agree_with_tips(
-            policy,
-            &servers,
-            |server| node_name(server),
-            |server| {
-                let server = server.clone();
-                async move {
-                    let tip = client
-                        .blockchain_headers_subscribe_from(&server)
-                        .compat()
-                        .await
-                        .map_err(directed_error_text)?;
-                    let height = tip.block_height();
-                    let read = read(server, height).await?;
-                    Ok(AtTip { height, read })
-                }
+        let ask = |server: &String| {
+            let server = server.clone();
+            async move {
+                let tip = client
+                    .blockchain_headers_subscribe_from(&server)
+                    .compat()
+                    .await
+                    .map_err(directed_error_text)?;
+                let height = tip.block_height();
+                let read = read(server, height).await?;
+                Ok(AtTip { height, read })
+            }
+        };
+        let classify = |answer: &AtTip<T>| AtHeight {
+            decision: classify(&answer.read),
+            height: answer.height,
+        };
+        let proves_itself = |answer: &AtTip<T>| proves_itself(&answer.read);
+        let tip_of = |answer: &AtTip<T>| Some(answer.height);
+        match toward_send {
+            Some(toward_send) => {
+                agree_toward_send(
+                    policy,
+                    &servers,
+                    |server| node_name(server),
+                    ask,
+                    classify,
+                    proves_itself,
+                    tip_of,
+                    client.tolerance_blocks(),
+                    |at: &AtHeight<D>| toward_send(&at.decision),
+                )
+                .await
             },
-            |answer| AtHeight {
-                decision: classify(&answer.read),
-                height: answer.height,
+            None => {
+                agree_with_tips(
+                    policy,
+                    &servers,
+                    |server| node_name(server),
+                    ask,
+                    classify,
+                    proves_itself,
+                    tip_of,
+                    client.tolerance_blocks(),
+                )
+                .await
             },
-            |answer| proves_itself(&answer.read),
-            |answer| Some(answer.height),
-            client.tolerance_blocks(),
-        )
-        .await
+        }
     }
 
     /// The error text of an undetermined read of `subject`: the marker and what each server said
@@ -739,6 +769,7 @@ impl Qrc20Coin {
             },
             payment_decision,
             |_| false,
+            None,
         )
         .await
     }
@@ -885,6 +916,7 @@ impl Qrc20Coin {
                 },
                 ConfirmRead::clone,
                 |_| false,
+                None,
             )
             .await;
             let at_deadline = match attempt {
@@ -996,9 +1028,12 @@ impl Qrc20Coin {
             true => (ExpectedSwapEvent::ReceiverSpent { secret_hash }, details.receiver),
             false => (ExpectedSwapEvent::SenderRefunded, details.sender),
         };
+        // From here on the state named a claim or a refund: an error of the server carries `SHOWN_SPENT`, as the
+        // server answered against the send of a refund and is not silent.
         let candidates = self
             .swap_event_candidates_from(client, server, expected.topic(), caller, from_block)
-            .await?;
+            .await
+            .map_err(|e| shown_spent(&e))?;
         let found = candidates.into_iter().find(|(candidate, receipts)| {
             holds_swap_call(candidate, &expected, &details.swap_id)
                 && bound_swap_event_output(
@@ -1013,20 +1048,22 @@ impl Qrc20Coin {
         match (found, claimed) {
             (Some((tx, _)), true) => Ok(SpendRead::Claimed(tx)),
             (Some((tx, _)), false) => Ok(SpendRead::Refunded(tx)),
-            (None, true) => Err(format!(
+            (None, true) => Err(shown_spent(&format!(
                 "the swap contract reports the payment as claimed, but no claim with the swap's secret is in the \
                  event history from block {from_block}"
-            )),
-            (None, false) => Err(format!(
+            ))),
+            (None, false) => Err(shown_spent(&format!(
                 "the swap contract reports the payment as refunded, but no refund of it is in the event history from \
                  block {from_block}"
-            )),
+            ))),
         }
     }
 
     /// One attempt of the spend read. The servers outside the pair (or beside the trusted server) are passed too: a
     /// claim proves itself and is taken from any one of them. This holds under an `Insufficient` policy too: the
-    /// servers are then asked for such a claim only, so "not spent" and a refund stay undetermined.
+    /// servers are then asked for such a claim only, so "not spent" and a refund stay undetermined. For the node's own
+    /// payment (`own_payment`) "not spent" leads toward the send of its refund (see [`agree_toward_send`]).
+    #[allow(clippy::too_many_arguments)]
     async fn spend_read_once(
         &self,
         policy: &SwapEvidencePolicy,
@@ -1035,7 +1072,9 @@ impl Qrc20Coin {
         expected_swap_id: Option<&[u8]>,
         secret_hash: Option<&[u8]>,
         from_block: u64,
+        own_payment: bool,
     ) -> Agreement<AtTip<SpendRead>, AtHeight<SpendDecision>> {
+        let not_spent = |decision: &SpendDecision| *decision == SpendDecision::NotSpent;
         Self::agree_at_own_tips(
             client,
             policy,
@@ -1046,6 +1085,7 @@ impl Qrc20Coin {
             },
             spend_decision,
             |read| matches!(read, SpendRead::Claimed(_)),
+            own_payment.then_some(&not_spent as &(dyn Fn(&SpendDecision) -> bool + Sync)),
         )
         .await
     }
@@ -1056,7 +1096,9 @@ impl Qrc20Coin {
     /// # Errors
     ///
     /// The read is undetermined: the servers disagree, too few of them answer, or the trusted server is silent. An
-    /// undetermined read is never answered as "not spent".
+    /// undetermined read is never answered as "not spent", except as [`agree_toward_send`] allows for the node's own
+    /// payment (`own_payment`).
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn agreed_swap_tx_spend(
         &self,
         policy: &SwapEvidencePolicy,
@@ -1065,6 +1107,7 @@ impl Qrc20Coin {
         expected_swap_id: Option<&[u8]>,
         secret_hash: &[u8],
         from_block: u64,
+        own_payment: bool,
     ) -> Result<Option<FoundSwapTxSpend>, String> {
         let attempt = self
             .spend_read_once(
@@ -1074,6 +1117,7 @@ impl Qrc20Coin {
                 expected_swap_id,
                 Some(secret_hash),
                 from_block,
+                own_payment,
             )
             .await;
         match attempt {
@@ -1103,7 +1147,7 @@ impl Qrc20Coin {
     ) -> Result<TransactionEnum, String> {
         loop {
             match self
-                .spend_read_once(policy, client, payment_tx, None, None, from_block)
+                .spend_read_once(policy, client, payment_tx, None, None, from_block, false)
                 .await
             {
                 Agreement::Agreed {
@@ -1183,6 +1227,8 @@ impl Qrc20Coin {
             },
             sent_decision,
             |_| false,
+            // A payment sent leads toward the send of its refund.
+            Some(&|decision: &SentDecision| matches!(decision, SentDecision::SentBy(_))),
         )
         .await;
         match attempt {

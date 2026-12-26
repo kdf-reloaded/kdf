@@ -314,6 +314,39 @@ authored by the KDF Spec Reader 2026-10-27, passed the KDF Dirty Gate on 2026-10
 > Its cancellation step deletes the order's record only after the order's lock
 > is released, as every cancel path does under ch.12 R7a (PR #149).
 
+> **Reloaded divergence (2026-12-22, clean side).** In this repository a failed
+> read no longer cancels the order by default; item 5 as written above stays the
+> baseline and the reference behavior. With the top-level `MM2.json` boolean
+> `keep_order_on_failed_read` at its default `true`, a balance read that fails,
+> or a recomputation that fails for another cause than a balance too small, does
+> not cancel the order. The order stays stored, out of the order book and
+> unannounced; nothing about it is published, a request for it gets no answer,
+> and `my_orders` and `order_status` show it with `paused: true` and the reason
+> "not announced yet: its volume could not be read; it is tried again". One
+> warning is logged per order, with the shortened order id and without error or
+> server text. The order can be canceled, and the cancellation is published. An
+> update of a kept order publishes nothing, and the announcement at the end of a
+> pause skips it. The next maintenance pass reads again and then lowers, cancels
+> or announces the order as item 5 binds; the announcement is the ordinary
+> created message with the same uuid. A balance too small, and an available
+> amount below the minimum volume, still cancel the order. Only a JSON `false`
+> restores item 5 as written; an order that the claim-fee state of R60.6.9 hands
+> to this step is kept with the switch off too (R60.6.9 item 5). With the
+> switch `false`, a node restarted while a coin's fee reading fails cancels every maker
+> order of that coin. Messages between nodes are unchanged. Maintainer's
+> decisions of 2026-12-22. Tests: T60.7 (h).
+
+> **Reloaded divergence (2026-12-22, clean side; a second note).** An own maker order with a match that is not
+> connected yet, so that the match can still time out and give its amount back, is left alone by item 5 on that pass:
+> it is not lowered, not canceled and not announced, whatever the balance read gave. The order's lock decides it in
+> the step that applies the reads, and the cancellation is checked again just before it is made. The first pass after
+> the match connects or times out judges the order as item 5 binds; a fully reserved order whose swap has started is
+> then canceled as before. Before this, an order taken out of the order book while fully reserved was canceled with
+> the insufficient-balance reason while its match ran, and the taker's connect could then find no order. The order of the
+> calls in the maintenance pass drops a timed-out match before this step, so a restored order with an old unconnected
+> match is announced on the first pass. There is no switch: no message format changes, and no case was found
+> in which the cancellation during a match is wanted. Maintainer's decisions of 2026-12-22. Tests: T60.7 (i).
+
 ## 60.5 Refusal and failure map — what a peer observes
 
 This section answers whether a floor is a wire parameter. It is, in two
@@ -678,6 +711,22 @@ coin layer (§60.5 R60.5.6 rows 3–5 and 8, findings F1 and F2).
 > of a coin that forces it, under the same lifetime. Within the lifetime a check
 > therefore makes no node request for such a coin either.
 
+> **Note (2026-12-21, clean side).** For a UTXO coin whose fee is read from the network, R60.6.9 adds a limit of
+> a multiple of the current claim fee. Item 5's last sentence no longer holds for such a coin: the node follows its
+> open maker orders with that limit. With R60.6.9, `pre_trade_spend_check` (item 7) also changes what peers see:
+> `false` turns that limit off too, so the published minimum and the hiding of an order follow the reference again.
+> R60.6.9 item 9 places that change under the default-side rule.
+
+> **Amendment (2026-12-22, clean side; the maintainer's decisions of 2026-12-21).** Where the limit of R60.6.9
+> applies to a coin of the order, item 3 compares another volume than the smallest trade: for a taker order (`buy`,
+> `sell`, the taker `trade_preimage`) its whole volume, and for a maker order (`setprice`, `update_maker_order`, the
+> maker `trade_preimage`) its effective minimum of R60.6.9 item 3, the larger of the own or default minimum and the
+> limit. The check of R60.6.10 runs immediately before it. A taker's request is matched for its whole amount, and
+> without this a BTC `buy` with the plain coin default as its minimum would be refused from about 19 sat/vB. Item 4
+> therefore refuses no low operator-set minimum volume where that limit covers it; with a multiple from 1 to 9 the
+> effective minimum can still be below `S`, and item 4 then refuses as written. Where no limit applies, items 3 and 4
+> hold unchanged.
+
 > **As-built note (2026-10-25, clean-side record).** R60.6.4 and R60.6.7
 > are implemented in PR #73, together with T60.5 and T60.6. The UTXO
 > legacy and version-two spends and refunds, the ZHTLC transparent spend
@@ -774,6 +823,113 @@ because it would cost gossip.
 > default. A Sia leg is excluded by its coin type; no unit test covers it,
 > because the test coins cannot be Sia coins.
 
+> **Note (2026-12-21, clean side).** Where R60.6.9 applies, a maker order also publishes the effective minimum of
+> R60.6.9 item 3, which follows later fee moves (item 1's "does not follow" no longer holds for the published value).
+> An operator-set minimum volume stays stored unchanged (item 2), but the published one can be higher. The record of
+> item 5 then carries the effective minimum.
+
+> **Note (2026-12-22, clean side).** The default minimum that this rule stores is not raised to the limit of R60.6.9:
+> the effective minimum of R60.6.9 item 3 is already the larger of that default and the limit, and it follows the fee,
+> while a stored value would keep the fee of the moment the order was created. The factor `k` is not applied to the
+> limit.
+
+**R60.6.9** *Minimum swap size for the claim fee (Reloaded-original; the maintainer's decisions of 2026-12-21;
+plan `swap-minimum-for-claim-fee`).* A raise of a pending claim's fee on a UTXO coin stops at 10 % of the claimed value
+(chapter 51, status note of 2026-12-21 at the end of §51.6M). A swap too small for its claim fee can therefore end
+with a claim no node takes. This rule keeps such swaps from starting.
+
+1. *Setting.* `min_volume_claim_fee_multiple`, a whole number of 0 or more.
+   - In `MM2.json` it applies to every UTXO coin whose fee is read from the network (`txfee` 0). Absent or `null` gives
+     40; another value that is not such a number gives 40 and one warning at the start.
+   - In a coin entry of the UTXO families it applies to that coin, whatever its fee policy, and wins over `MM2.json`. A
+     value that is not such a number refuses the activation with an error naming the key.
+   - 0 turns the limit off. A value from 1 to 9 is accepted with one warning, because the claim of the smallest swap
+     then costs more than 10 % of it from the start.
+   - `pre_trade_spend_check: false` turns the limit off for every coin. `spend_safe_min_volume` does not touch it.
+2. *Limit of a coin.* The multiple times the coin's legacy claim fee at the current estimated rate, at least 1000 base
+   units per kilobyte, with the forced minimum relay fee as floor, as the claim pays it. The node keeps one effective
+   limit per coin: a reading above it replaces it at once; one at half of it or less replaces it; any other changes
+   nothing.
+   - A server that has no estimate keeps a known limit. Without a known limit, and two hours after the last real
+     estimate, the limit of the default rate is taken. A failed reading changes nothing.
+   - A reading made inside a request's fee scope that cannot tell the default rate from a real rate of 1000 only sets
+     an unknown limit. The next round reads the coin itself, so a new order can show the limit of the default rate
+     for up to 30 seconds before a higher one replaces it.
+3. *Limit and minimum of an order.* The limit of an order is the larger of the base coin's limit and the rel coin's
+   limit divided by the price. The order's own minimum (operator-set, or the default of R60.4.2 step 3 and R60.6.8)
+   stays stored and is what the balance checks and the restart compare with; a raised limit never cancels an order.
+   The *effective minimum*, the larger of the own minimum and the limit of the order, is published and used for
+   matching: a request below it gets no reservation.
+4. *Hidden order.* When the available volume of an own maker order (without what is reserved) is below its limit, the
+   order leaves the order book without a cancel message: it is taken out of the node's index and trie, so peers drop
+   it when they next synchronize the pair, and a created or updated message still waiting to be sent is dropped. The
+   node keeps the order, matches no request for it, writes one log line, and gives the reason in the `paused_reason`
+   of its own-order answers. The order can be canceled at any time. When the limit is no longer above its volume, the
+   node's step for missing own orders announces it again, with the same uuid.
+5. *Waiting.* While a limit applies to a coin of the order and none is known yet, for example after a restart, the order
+   waits unpublished, for 30 minutes at most. Then it is published with its own minimum and one warning per coin.
+   When the node then cannot read the order's volume (its balance or the fee of its payment), the order is not
+   canceled: it stays unannounced, requests for it get no answer, one warning names it, its `paused_reason` says so,
+   and the next pass reads again. A balance too small for the order's own minimum cancels it as before.
+6. *When.* A new or updated order, and a taker order that becomes a maker order, is judged at once. A round every 30
+   seconds reads each coin's limit when none is known or the last reading is 30 minutes old, at the same time as its
+   other checks, and brings each own order in line. A change of an order that only a moved limit causes is published
+   at most once in 30 minutes; a change of the order itself (an update, a released reservation, a lower balance) is
+   not held back. An order with ongoing matches, one whose pair cannot trade, and one paused for another reason are
+   skipped. An update message always carries the effective minimum, not the own one.
+7. *Answers.* `setprice`, `update_maker_order`, `my_orders` and `order_status` keep `min_base_vol` (the own minimum)
+   and carry `published_min_base_vol` when the published minimum differs.
+8. *Not covered here.* New and updated orders are not refused for the limit yet (plan, part 1). Nothing is checked on a
+   received order or request beyond its published minimum, and no started swap is stopped.
+9. *Default side.* The limit changes what peers see: the published minimum and whether an order is published. Under
+   `docs/COMPAT_SWITCHES.md`, "The default-side rule", this is an arm-3 project-team decision: the maintainer chose 40
+   as the default on 2026-12-21.
+
+   > **Compatibility:** for order minimums and an order book matching GLEEC KDF, set
+   > `min_volume_claim_fee_multiple` to `0`, or `pre_trade_spend_check` to `false`.
+
+*Known limit.* When the hidden order was the maker's last one on the pair, the pair is no longer advertised. A peer
+that keeps the last copy while it hears from the maker sends a request that gets no answer.
+
+*Rationale:* the claim is priced at 496 bytes and is about 304 bytes long, so at 40 times the claim fee the rate can
+rise about 6.5 times before a replacement reaches the 10 % cap. The limit is the smallest BTC swap of about 0.0004 BTC
+at 2 sat/vB and 0.005 BTC at 25 sat/vB.
+
+> **Note (2026-12-22, clean side).** The first sentence of item 8 no longer holds: new orders are refused for the
+> limit by R60.6.10. Updates are still never refused for it.
+
+**R60.6.10** *New orders below the claim-fee limit (Reloaded-original; the maintainer's decisions of 2026-12-21; plan
+`swap-minimum-for-claim-fee`, part 1).* Where the limit of R60.6.9 applies to a coin of a request, the node refuses
+a new order of its own that is too small for it.
+
+1. *Limit of a request.* For each coin of the request with a limit, the larger of the limit read inside the request's
+   fee scope (no further node request) and the coin's effective limit of R60.6.9 item 2; the rel coin's limit is
+   divided by the price. The limit of the request is the larger of the two, as a base volume. A reading error refuses
+   the request with the error of R60.6.7 item 6; a server without an estimate is not an error, and the default-rate or
+   known limit of R60.6.9 item 2 is used.
+2. *Where.* `buy`, `sell` and the taker `trade_preimage` are refused when the order's volume is below the limit.
+   `setprice` and the maker `trade_preimage` are refused when the volume is below it, for a `max` order after the
+   balance read. `update_maker_order` is never refused for the limit; an update that leaves the order below it is
+   accepted, and the order is hidden by R60.6.9 item 4. A minimum volume below the limit is not refused: it stays the
+   order's own minimum, and the effective minimum is published (R60.6.9 item 3).
+3. *Order of checks.* The check runs immediately before the check of R60.6.7 item 3 and before the order is built, so
+   a request below both the builder's floor and the limit gets this refusal. A request with an invalid price, or one
+   whose own minimum the builder would refuse, gets the builder's error as before. Nothing else moves.
+4. *Refusal.* The volume-too-low refusal of R60.6.7 item 4, naming the coin of the leg that sets the limit, that leg's
+   volume, and that coin's own limit as threshold. Its text says that below the threshold the network fee to claim the
+   payment would take too large a part of it. The error type and its fields are those of R60.6.7 item 4, so no new
+   error type is visible to a caller.
+5. *Fee readings.* A request reads each coin's fee at most once (R60.6.7 item 8).
+6. *Market-making bot.* A pair whose order is refused for the limit gets one log line when the refusal begins and one
+   when the order is created again, not one per round; the record is cleared when the bot stops or its configuration
+   is loaded again. Other refusals keep their line per round.
+7. *Off.* Without a limit (multiple 0, a fixed-fee coin without its own value, or `pre_trade_spend_check: false`)
+   every call is as before.
+8. *Not covered.* Nothing changes for a received order or request, and no message between nodes changes. A
+   good-till-cancelled taker order that becomes a maker order is judged by R60.6.9 from then on. Its own minimum
+   volume was compared only as part of its whole volume (the amendment of 2026-12-22 under R60.6.7). A leg without a
+   limit but covered by R60.6.7 is then not checked again for a partial match at that minimum.
+
 ## 60.7 Tests
 
 **T60.1** *UTXO values.* For coins configured as the public coins file
@@ -839,6 +995,30 @@ amount plus the supported maximum; one whose supported maximum is below
 its minimum volume is canceled with the insufficient-balance reason and
 not announced.
 
+**T60.7 (h)** *(added 2026-12-22, clean side; the divergence note under
+R60.4.6).* With `keep_order_on_failed_read` at its default: (1) a restored
+order whose fee read fails, and one whose balance read fails, on three passes
+is kept, shown paused with the reason, answers no request and is logged once;
+once the read works it is announced as created with the same uuid and figures;
+(2) a balance too small, and an available amount below the minimum, cancel it
+as before; (3) with the switch `false` it is canceled as before, while an order
+held by the claim-fee state of R60.6.9 is still kept; (4) an update of a kept
+order, a lowering by the balance watch and a raised minimum publish nothing,
+and the later announcement carries the updated figures; (5) a kept order can
+be canceled and the cancellation is published; (6) the end of a pause does not
+announce a kept order.
+
+**T60.7 (i)** *(added 2026-12-22, clean side; the second divergence note under
+R60.4.6).* (1) A fully reserved order missing from the order book while its
+unconnected match runs is neither lowered, canceled nor announced on four
+passes, with a working read, a balance below its minimum, a too-small balance
+reported by the fee read and a failed read, and is not kept as after a failed
+read; (2) once the match times out, the next pass announces it with its full
+volume and the same uuid; (3) once the match connects and the swap starts, the
+next pass cancels it; (4) a match that arrives while the balance is read, or
+between the decision and the cancellation, keeps the order; (5) a restored order
+with an old unconnected match is announced on the first pass.
+
 **T60.8** *R60.6.8.* With `spend_safe_min_volume` at its default and the
 dynamic-fee coin of T60.6 (a) (`S` = 10,920 base units) as base:
 (a) a `setprice` without `min_volume`, with a maximum volume of 1 and a
@@ -862,6 +1042,35 @@ carries no minimum volume in its answer). *Lab row L-MINVOL:* a maker on
 a dynamic-fee coin posts a `setprice` without `min_volume`; a second
 node's `orderbook` shows the raised `min_volume`, and with the switch off
 the reference value; a taker request below it gets no reservation (W2).
+
+**T60.9** *R60.6.9.* With a dynamic-fee UTXO coin and the default multiple: (a) the setting absent, 0, 1 to 9 and
+malformed, in `MM2.json` and in a coin entry; the coin's value wins; a fixed-fee coin only with its own value; with
+`pre_trade_spend_check` set to `false` no limit; (b) the limit rises at once, is kept down to just above a half and is
+replaced at a half; a server without an estimate does not lower it; (c) a maker order with a low minimum publishes the
+limit as `min_volume` in its created and updated messages, the stored minimum is unchanged, and an update whose request
+carries a lower minimum still publishes the limit; (d) the rel leg is divided by the price; (e) an order whose available
+volume falls below the limit is hidden, not canceled, gets no cancel message and no entry in the cancellation guard,
+matches no request and can be canceled; (f) two nodes: the peer drops the hidden order after synchronizing and has it
+again, with the same uuid, when it is shown, once with a second order on the pair and once without; (g) a change caused
+by a moved limit waits for the 30 minutes per order, a change of the order does not; (h) after a restart orders wait for
+the first reading, at most 30 minutes, and the announced volume is the one the balance supports; (i) with no limit or
+multiple 0 every message and answer is as before. *Lab row L-CLAIMFEE-MIN:* on a test coin set to `txfee` 0, whose fee
+estimate the lab controls, a second node sees a maker order with a low minimum at the raised minimum after the estimate
+rises, its smaller request gets no reservation, and an order below the limit leaves the second node's order book and
+comes back with the same uuid after the estimate falls.
+
+**T60.10** *R60.6.10.* With a dynamic-fee UTXO coin and the default multiple: (a) each of the five calls with a volume
+just below, at and above the limit, on the base leg and on the rel leg with a price, with the coin and the threshold
+of the refusal; (b) a taker order without a minimum and with a volume above the limit is accepted at a fee where the
+check of R60.6.7 item 3 with the plain default minimum would refuse it; (c) a `setprice` with a minimum below the limit
+is accepted, stored as given and published at the limit; (d) after a rise of the fee, a price-only update, one with a
+low minimum and one that leaves the volume below the limit are accepted, the last one hiding the order; (e) a `max`
+`setprice` with a balance below the limit is refused after the balance read; (f) the default minimum of R60.6.8 is not
+stored as the limit; (g) a reading error refuses with the error of R60.6.7 item 6, and a server without an estimate
+uses the default-rate or known limit; (h) multiple 0, a fixed-fee coin without its own value and
+`pre_trade_spend_check: false` leave every call as before; (i) the bot logs one line for three refused rounds and one
+when the order is created again; (j) with a multiple of 5, the check of R60.6.7 item 3 still refuses a maker order
+whose effective minimum is below `S`; (k) one fee reading per coin per request.
 
 ## 60.8 Deferred Work
 
@@ -1215,3 +1424,19 @@ the bound value satisfies.
   repository's own behavior and the maintainer's decision of 2026-11-22.
   It was written by a context that never read the forbidden corpus,
   takes no forbidden-class input and needs no Dirty Gate pass.
+- *Reloaded-original addition (2026-12-21), clean side.* R60.6.9, T60.9 and the notes of 2026-12-21 under R60.6.7 and
+  R60.6.8 were written by a context that never read the forbidden corpus, from the maintainer's decisions of
+  2026-12-21, the plan `swap-minimum-for-claim-fee` and this repository's own code. They take no forbidden-class input
+  and need no Dirty Gate pass. Implemented in PR #689.
+- *Reloaded divergence (2026-12-22), clean side.* The note of 2026-12-22 under R60.4.6 and T60.7 (h) were written by
+  a context that never read the forbidden corpus, from the maintainer's decisions of 2026-12-22, R60.4.6 item 5 as
+  cleared and this repository's own code. They take no forbidden-class input and need no Dirty Gate pass.
+  Implemented in PR #695.
+- *Reloaded-original addition (2026-12-22), clean side.* R60.6.10, T60.10 and the notes of 2026-12-22 under R60.6.7,
+  R60.6.8 and R60.6.9 were written by a context that never read the forbidden corpus, from the maintainer's decisions
+  of 2026-12-21, the plan `swap-minimum-for-claim-fee` and this repository's own code. They take no forbidden-class
+  input and need no Dirty Gate pass. Implemented in PR #696.
+- *Reloaded divergence (2026-12-22, second), clean side.* The second note of 2026-12-22 under R60.4.6 and T60.7 (i)
+  were written by a context that never read the forbidden corpus, from the maintainer's decisions of 2026-12-22,
+  R60.4.6 item 5 as cleared and this repository's own code. They take no forbidden-class input and need no Dirty Gate
+  pass. Implemented in PR #702.

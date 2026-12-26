@@ -1245,6 +1245,27 @@ spread over the servers whose error answer is final (R38.6.4f item 1), so a
 server that had not yet seen the fresh transaction could fail the next spend
 from the same address. Every other listed output keeps the check as before.
 
+*Status note (2026-12-15, clean side; Reloaded-original; maintainer
+decision).* In this tree the canonical input order of step 3 puts confirmed
+outputs first, then outputs whose state the source does not tell, then
+unconfirmed ones; inside each group the order is by ascending value, as
+before. Each listed output carries that state: an Electrum height above zero
+is confirmed, zero is unconfirmed, a missing height is not known; the native
+daemon's `confirmations` count is confirmed above zero and unconfirmed at
+zero; an output that step 2 added from the record is unconfirmed; a
+lightwalletd height above zero is confirmed, anything else not known. Of an
+outpoint listed more than once, the copy with the best state is kept. The
+transaction builder still takes inputs in listing order until the outputs and
+the fee are covered, so a spend uses an unconfirmed output only when the
+confirmed ones do not cover it. Nodes derived from Bitcoin Core refuse a
+transaction with too many unconfirmed ancestors; spending confirmed outputs
+first keeps a run of spends from growing that chain while confirmed funds
+remain. Answers that were reported in value order keep it: the answer of
+`fetch_utxos` and the `consolidated_utxos` list of `consolidate_utxos` are
+sorted by ascending value. The UTXO merge takes the
+first outputs of the listing, so with more outputs than one merge takes, it
+merges confirmed outputs first. The chain length itself is not measured here.
+
 R38.5B.5 **Serialization of own-address spends.** (Reference-bound at both
 rows; also the baseline's behaviour.) Two locks order concurrent spends from
 the coin's address. The listing of R38.5B.4 returns the record's lock to its
@@ -1387,6 +1408,111 @@ It carries no compatibility switch, D38.5B.3.)
 > field behaviour is therefore parity, not drift. Whether Reloaded should
 > diverge is D38.5B.1--D38.5B.3.
 
+R38.5B.10 **A promoted withdraw entry expires after three block gaps.**
+(Reloaded-original; maintainer decisions of 2026-12-19. It replaces, for
+promoted withdraw entries only, the "no expiry" of D38.5B.2 and of R38.5B.9
+item 3. No peer observes it; it carries no switch, as D38.5B.3. Plan:
+`docs/plans/withdraw-entry-expiry-by-block-time.md` §1a.)
+
+1. *What expires.* Only an entry that R38.5B.9 item 2 promoted into the
+   record (a *withdraw entry*). An entry written by a swap-side send of
+   R38.5B.1 (a *swap entry*) keeps the lifetime of R38.5B.8 and never expires.
+   The pending entries of R38.5B.9 keep their ten minutes and 64 entries.
+2. *Age.* A withdraw entry's age is measured from the moment of its promotion,
+   on a monotonic clock of the process, not the wall clock. The ten minutes of
+   the pending entries are measured on the same monotonic clock. A step of the
+   system clock therefore ages no entry.
+3. *Period.* The period is `3 × gap`, clamped to at least 5 minutes and at
+   most 24 hours. The gap is the larger of:
+   - the *mean gap*, `(newest − oldest) / (n − 1)`, over the block times of
+     the `n = 11` blocks that end at the chain tip, sorted ascending (fewer
+     blocks near genesis: the ones that exist; fewer than two: no mean gap);
+   - the *time since the newest block*, `now − newest`, with `now` from the
+     wall clock, and zero when the newest block time is ahead of it.
+
+   While no block arrives, the second value grows, so a stalled chain or a
+   stalled server lengthens the period by itself: an entry promoted during a
+   stall does not expire before blocks arrive again or the 24 hours pass.
+   When no window is known (not read yet, or every read failed), the period is
+   24 hours. A step of the wall clock changes only the second value: forward,
+   it lengthens the period; backward, it can at most bring the period down to
+   `3 ×` the mean gap.
+4. *Expiry.* A withdraw entry is expired when its age is at least the period
+   computed at the time of the check, from the window known then. A window
+   measured after an entry's promotion therefore applies to that entry too.
+5. *Where the window comes from.* The same block times that the median time
+   past reads, through one function that both use: on Electrum, one header
+   request for the eleven heights up to the tip, read with the coin's header
+   read policy (ch.37 R37.5.10a); on a native node, the block time of each of
+   the eleven heights. The node holds, per coin, the tip height of the last
+   window read, its newest block time and its mean gap.
+6. *When the window is read.* Never on the listing path: the listing uses the
+   held window and makes no request. A check starts one refresh in the
+   background when none is running and none started in the last 60 seconds,
+   whether or not a window is held; the first check of a coin therefore
+   starts one at once, and a read that keeps failing costs at most one
+   request for the tip height per 60 seconds. The refresh asks the tip height
+   and reads the window only when that height differs from the height of the
+   last window attempt, so a failed read is retried only at a new tip. The
+   record holds the refresh's abort handle and the refresh holds only a weak
+   reference to the window state the record owns, so dropping the coin's record aborts a running
+   refresh; the record's lock is never held while the refresh is awaited. No refresh starts while the
+   record holds no withdraw entry. A held window that is older than the tip
+   only lengthens a period (its newest block time is older, so the time since
+   it is larger); it never shortens one.
+7. *When the check runs.* Each time the unspent listing of R38.5B.4 is built,
+   under the record's lock, before step 2 of R38.5B.4 (the transitive
+   replacement). No timer removes entries.
+8. *Removal, leaf first.* The record keeps, for each swap entry and withdraw
+   entry, the spending transaction's hash, the kind, the promotion time (for
+   a withdraw entry), the spent inputs and the own-script outputs. An expired
+   withdraw entry is removed only when no kept entry and no pending entry of
+   R38.5B.9 spends one of its own-script outputs; the check is repeated until
+   nothing changes. A pending entry counts here only by its inputs; it still
+   hides nothing and offers nothing (R38.5B.9 item 3), and its own ten minutes
+   bound how long it can hold a parent back. So an
+   input that a kept entry still spends through a chain is never listed again,
+   a parent goes only after its children, a withdraw entry that spends the
+   change of a swap entry can expire, and a withdraw entry whose change a swap
+   entry spent stays as long as that swap entry does. This satisfies the
+   condition of D38.5B.2 that dropping a middle link must not resurrect an
+   input the later link still spends.
+9. *Rebuild.* After a removal, the record's input-to-output and
+   output-to-input maps and its spender map are rebuilt from the kept entries,
+   in the order they were recorded, by the same map update that recording an
+   entry performs. The count of own sends that the chain-room check of the
+   coin keeps is not raised by the rebuild and not lowered by the removal. As
+   no kept entry spends an output of a removed one, the rebuilt record equals
+   the record that the kept entries alone would have produced.
+10. *What is left (informative).* The record only bridges the time until the
+    backend lists the transaction. After three block gaps, a backend that
+    still holds the transaction has, in practice, indexed it, so removing the
+    entry changes nothing for that backend; a transaction that left the
+    mempool is no longer listed, so its inputs come back and its change goes,
+    which is the purpose. After a switch to another server, with a server
+    that lists no unconfirmed transactions (some public servers do not), or
+    for a transaction that some nodes do not relay, the transaction can still
+    confirm after its entry is gone and a new send may spend the same inputs;
+    then one of the two own sends confirms or the new broadcast is refused.
+    No coins go anywhere the user did not sign for, but a withdraw reported as
+    sent can end up not confirming.
+11. *Unchanged.* Swap entries, the pending entries' bounds, the single-script
+    keying of R38.5B.8 (D38.5B.4), R38.5B.4--R38.5B.7, the coin families
+    listed in R38.5B.9 item 4, and every wire shape.
+
+> **Status note (2026-12-20), code review of PR #674.** Two additions to
+> item 6:
+>
+> - One refresh, the tip request and the window read together, is cut off
+>   after 60 seconds. A refresh that is cut off ends like a failed read: the
+>   held window is kept, and a later check can start the next refresh.
+> - QTUM and its QRC20 tokens share one record (§38.6.4Q). The refresh of a
+>   shared record always reads with the header read policy of the platform's
+>   coins entry, whichever coin built the listing. When the node has no entry
+>   for the platform, or the platform's entry gives no valid policy, the
+>   token's own entry is used, with a warning in the second case; the token
+>   activates as before.
+
 D38.5B.1 *(Decided 2026-10-30, maintainer Decision BE: option (b), in the
 pending-entry form of R38.5B.9, which needs neither a parse of the broadcast
 transaction nor a lookup of the consumed outputs' values.)* **Should Reloaded
@@ -1419,6 +1545,13 @@ the transaction unknown after a bounded time, or after a fixed time-to-live.
 Any expiry must keep the transitive replacement of R38.5B.4 step 2 consistent
 (dropping a middle link of a chain must not resurrect an input the later link
 still spends).
+
+> **Status note (2026-12-19).** The maintainer decided on 2026-12-19 that a
+> promoted withdraw entry expires after three block gaps, with a floor of
+> 5 minutes and a ceiling of 24 hours, the time since the newest block
+> counting in the gap, and removal leaf first: R38.5B.10. Swap entries keep
+> the lifetime of R38.5B.8. The decision above stands for swap entries; for
+> withdraw entries R38.5B.10 replaces it.
 
 D38.5B.3 *(Decided 2026-10-30, maintainer Decision BE: unconditional, no
 switch.)* **Switch.** Whether a divergence
@@ -1498,6 +1631,54 @@ promote a withdraw's entry and assert that the listing still omits the
 input and offers the change after a period far beyond the pending lifetime
 (R38.5B.9 item 3, D38.5B.2).
 
+> **Status note (2026-12-19).** Since R38.5B.10, T38.5B.10 holds for a promoted
+> withdraw entry only while its age is below the period of R38.5B.10 item 3;
+> its test runs with a known window whose period is longer than the time the
+> test lets pass. A swap entry still never expires (T38.5B.13).
+
+T38.5B.11 *Mean gap and bounds.* Unit tests of the period function: the mean
+gap from unsorted times and from equal times; the floor of 5 minutes and the
+ceiling of 24 hours; the ceiling when no window is known; a newest block time
+ahead of the wall clock leaves the mean gap in force (R38.5B.10 item 3).
+
+T38.5B.12 *An expired withdraw entry is removed; a fresh one is kept.* With a
+known window, a promoted withdraw entry older than the period is removed at
+the next listing and its input is listed again, its change no longer offered;
+one younger than the period is kept (R38.5B.10 items 4 and 7).
+
+T38.5B.13 *A swap entry never expires.* A swap entry older than the ceiling
+of 24 hours is kept (R38.5B.10 item 1).
+
+T38.5B.14 *A stalled chain stretches the period.* An entry promoted while the
+time since the newest block grows is kept while no new block is known; with
+a window whose newest block is recent, the mean gap applies again (R38.5B.10
+item 3).
+
+T38.5B.15 *Leaf first.* In a chain of two withdraw entries, the child is
+removed first and the parent only once no kept entry spends its output; a
+withdraw entry that spends a swap entry's change expires; a withdraw entry
+whose change a swap entry spends is kept; an expired withdraw entry whose
+change a pending entry spends is kept until that pending entry is promoted
+or dropped (R38.5B.10 item 8).
+
+T38.5B.16 *Rebuild.* After a removal, the listing's replacement of a kept
+chain is unchanged, and the chain-room count of own sends is unchanged
+(R38.5B.10 item 9).
+
+T38.5B.17 *Clocks.* A step of the wall clock does not age an entry, and a
+backward step does not bring the period below `3 ×` the mean gap; the
+pending entries age on the monotonic clock too (R38.5B.10 items 2 and 3).
+
+T38.5B.18 *No request on the listing path, bounded refresh.* With a scripted
+Electrum server, building the listing sends no request; a check starts at
+most one refresh; a failed window read is not repeated at the same tip
+height; with reads that keep failing, repeated listings send at most one
+request for the tip height per 60 seconds; no refresh starts while the record holds no withdraw entry
+(R38.5B.10 item 6).
+
+T38.5B.19 *Native window.* On a native node the window is read from the
+block times of the eleven heights (R38.5B.10 item 5).
+
 ---
 
 ## Part B -- Required, NOT yet in reloaded (T-PORT)
@@ -1526,6 +1707,36 @@ the network.
 > recovered by the PoS deserialization path (auto-detected by the multi-format
 > transaction decoder). A serialize/deserialize round-trip regression test locks
 > the contract. No further feature code was required.
+
+> **Status note (2026-12-09, KDF Spec Reader, parity round; maintainer
+> decision of 2026-12-09).** The as-built note above holds for the PoS layout
+> only (`isPoS`: the time field right after the version). The PoSV layout is
+> not built. Reloaded does not read the `isPoSV` key, and no transaction it
+> writes or reads carries the time field after the lock time, where the PoSV
+> chains (public Reddcoin Core source) place it for every transaction of
+> version above 1: serialized and part of the transaction ID, but outside the
+> legacy signature-hash preimage. For an `isPoSV` coin, a withdrawal builds a
+> transaction its network rejects, and the history shows IDs that differ from
+> the chain's; balances are correct. Not built in Reloaded as of 0.5.2; planned
+> for 0.6.0 for parity (RDD, POT): see
+> [the 0.6.0 parity plan](../plans/0.6.0-crd-parity-gaps.md).
+
+> **Status note (2026-12-12, as built).** Both coin keys and both layouts are
+> built. `isPoS` keeps the PoS layout (the time right after the version).
+> `isPoSV` selects the PoSV layout: for a transaction of version above 1 that is
+> neither overwintered nor a special transaction, the time follows the lock
+> time, in the serialization with and without witness (the witness form is not
+> checked against a chain transaction), and it is part of the transaction ID. It
+> is outside the legacy signature-hash preimage (and BIP-143 never carries it).
+> A transaction built for an `isPoSV` coin carries the current time there. When
+> reading, the layout is recognized without a coin flag: a transaction of
+> version above 1 whose standard reading leaves exactly the four bytes of the
+> time is read in the PoSV layout; any other transaction is read as before.
+> Tests: chain transactions of RDD and POT (a coinbase and a coinstake each) are
+> written back byte for byte and hash to their chain IDs, and the coinstakes'
+> signatures verify against the preimage without the time; a built PoSV
+> transaction carries the time after the lock time; standard and PoS
+> transactions read as before.
 
 ### 38.6.2 Taproot output handling
 R38.6.2 Until full Taproot spending is supported, a withdraw whose destination is
@@ -2132,6 +2343,268 @@ R38.6.4f **Routing of ordinary requests.**
 > contract-event history of a QRC20 token, and as the answer that is final
 > for the contract reads.
 
+> **Status note (2026-12-12, clean side; Reloaded-original; maintainer
+> decision of 2026-12-12; amends R38.6.4c items 1 and 4, R38.6.4d items 1 and
+> 2, and item (d) of the status note of 2026-12-03 above; no switch).** While
+> no server of a coin was connected, the pass of R38.6.4c item 4 came back
+> every second, and by R38.6.4d item 2 it tried every server, whatever its
+> suspension said. A server that fails at once (it accepts the connection and
+> drops it, or refuses it) was therefore connected once per second without
+> end, with three log lines per attempt at INFO and ERROR. A server that
+> answered the version negotiation and then dropped the connection was
+> connected again without any pause: its connection counted as a success,
+> and its end woke a pass at once. A report from the field and a run of the
+> released binary showed both.
+>
+> (a) *Failures in a row.* The client counts, per server, its failures in a
+> row. A failure is a failed establishment, or the end of a connection,
+> whatever ends it; an attempt on a server on hold is none, as before. The
+> count starts over in two cases only:
+> - a connection to the server has been open for 30 s;
+> - the client itself closes a connection of the server that did not fail: a
+>   release (R38.6.4f item 2, R38.6.4g, R38.6.4k-R item 3, a measuring
+>   connection of R38.6.4l) or a demotion (R38.6.4c items 2 and 5).
+>
+> An established connection alone does not start it over any more, and
+> neither does an answered request: a connection that the server or the
+> network ends before it has been open for 30 s, or that the client closes
+> because a request over it failed, is a further failure, whatever it
+> carried. The release or the demotion is itself a failure, the first of a
+> new row, so the suspension it gives is 20 s, as before.
+>
+> (b) *Suspension.* The suspension of R38.6.4d item 1 doubles with this
+> count, under item (d) of the status note of 2026-12-03 as before. A server
+> whose connections keep ending early is therefore suspended for a growing
+> time where the pool has three free servers.
+> An established connection ends the running suspension and keeps the count:
+> a connected server is not suspended, and it is not shown as suspended.
+>
+> (c) *Retry gap.* After each failure a maintenance pass does not connect the
+> server before its retry gap has lapsed. The gap runs from the failure. It
+> is 1 s after the first failure of a row, then 2, 4, 8, 16 and 32 s, and
+> 60 s from the seventh on, for a pool of any size. No pass connects a
+> server inside its gap: not the regular pass, not the pass that considers
+> suspended servers because it would stay short of the floor (R38.6.4d item
+> 2), and not the pass that a lost connection wakes (R38.6.4c item 1). That
+> pass still runs at once, for the other servers.
+>
+> (d) *The next pass below the floor.* A pass that ends below the floor while
+> candidates remain (R38.6.4c item 4) is followed by the next pass at the
+> earliest moment at which one of them can be connected: when its gap
+> lapses, or, for a server on hold, when its hold ends. The wait is never
+> shorter than one second and never longer than the regular 5 minutes.
+>
+> (e) *Requests are not paced.* The all-servers retry of R38.6.4f item 2, a
+> directed request (R38.6.4g), the readiness check and the activation probe
+> connect a server inside its gap, as they connect a suspended one. A caller
+> who asks gets a server that has come back at once. A failure of such a
+> connection counts under item (a).
+>
+> (f) *Log lines.* The first two failures of a row are logged as before. An
+> attempt made while the count stands at two or more writes no line above
+> DEBUG about connecting, the protocol version, a read error or the end of
+> the connection. Lines of other rules keep their level: a removal, a hold,
+> a busy server, a refused certificate. Instead:
+> - at the third failure of a row a WARN line says that the server keeps
+>   failing. It names the coin and the server (R38.6.9a), the number of
+>   failures in a row and the last failure, and it says so when the coin has
+>   no connected server. While the row goes on the line is repeated at a
+>   failure no sooner than 300 s after the last such line, and this wait
+>   doubles up to 3600 s;
+> - when a connection opened by such a quiet attempt has been open for 30 s,
+>   one INFO line says that the server is connected again and after how
+>   many failures.
+>
+> When the row is ended in another way, by the release of a request's
+> connection (item (a)), that line is not written: the released connection
+> was not open for 30 s, and the connection that maintenance opens next is
+> not a quiet one, so its usual lines at INFO show that the server is
+> connected.
+>
+> (g) *Not changed.* The server stays in the pool: a server that is being
+> restarted looks the same for a while. The hold of the status note of
+> 2026-11-30, the removal of R38.6.4d item 3 and the lengths of the
+> suspension are as they were.
+>
+> *Effect.* A coin whose only server drops every connection at once is
+> connected by maintenance 7 times in the first 63 s and once per 60 s after
+> that, where it was connected once per second. A lost connection to a
+> working server is opened again after one second, where it was opened
+> again at once.
+>
+> **Reloaded divergence (informative).** R38.6.4c item 4 and R38.6.4d item 2
+> stand above as they were bound. Reloaded departs from them as this note
+> says. No peer observes how often a node connects its own servers, so by
+> the second arm of the default-side rule of `docs/COMPAT_SWITCHES.md`
+> Reloaded's variant is the default and there is no switch.
+
+> **Status note (2026-12-14, clean side; Reloaded-original; maintainer
+> decision of 2026-12-14; amends R38.6.4d item 1 and item (a) of the status
+> note of 2026-12-12 above; no switch).** The release of a connection that
+> did not fail suspended its server for 20 s (R38.6.4d item 1, item (a)
+> above), and a maintenance pass does not consider a suspended server while
+> the floor is met (R38.6.4d item 2). A server that is not maintained is
+> connected and released by every request addressed to it: by the readiness
+> check before a swap, which asks a server at most once per 60 s, and by a
+> confirmation wait that polls it (R38.6.4o item 6). Each release suspended
+> it again. In a field report a server that had refused connections answered
+> such a request once per minute for 19 minutes before a pass connected it.
+> Counted back from that pass by the 5-minute cadence, the three passes
+> before it each fell 11 to 13 s after a release, inside the suspension. A
+> server that is asked more often than once per 20 s was suspended without
+> end. A re-measure round leaves a suspended server out as well (R38.6.4l
+> items 2 and 7).
+>
+> (a) *A release does not suspend.* When the client releases a connection
+> that did not fail, the server is not suspended. This holds for a
+> connection opened for one request (R38.6.4f item 2, R38.6.4g), for the
+> readiness check, for the activation probe (R38.6.4k-R item 3), and for a
+> measurement that was answered (R38.6.4l). The release still starts the
+> count of failures over and is the first failure of the new row, so the
+> retry gap of 1 s after it holds (item (c) above). After that gap a
+> maintenance pass and a re-measure round consider the server as they
+> consider any server that is not suspended, and the `electrum_servers`
+> request shows no suspension for it.
+>
+> (b) *Not changed.* A demotion (R38.6.4c items 2 and 5) suspends for 20 s,
+> as before; this holds also for a server demoted while the activation probe
+> still measures over its connection, which the probe closes afterwards
+> (R38.6.4k-R item 3). A connection that the server or the network ended,
+> one that the client closed because a request over it failed, and a
+> measuring connection
+> whose request was not answered are failures of the row and suspend as
+> before. The rule by which a pass joins or passes over a candidate
+> (R38.6.4c item 2), the cadence of the passes and the retry gaps are as
+> they were.
+>
+> (c) *A connection opened for a request is released by its last request.*
+> While a connection that a request opened to a server that is not
+> maintained is open, another request addressed to that server uses it, as
+> before. The connection is now released when the last of these requests
+> has ended, not when the request that opened it ends, so the release of one
+> request no longer fails another request that is still waiting for its
+> answer over the same connection. It is one release, counted once (item
+> (a)). A request that fails over the connection closes it, as before
+> (R38.6.4f item 1). A request that its caller drops before the answer
+> counts as ended (R38.6.4g); this holds for every call that opens such a
+> connection, also for a call that tries the servers in turn (R38.6.4f
+> item 2) and for the activation probe. One narrow moment is left: a request
+> that picks the connection up at the very moment the last request releases
+> it can still fail as a request over a connection that ended. A connection
+> that joins the maintained set is no longer one that its requests release
+> (R38.6.4g). When it is demoted afterwards while the activation probe still
+> measures over it (item (b)), the first request that used it before it
+> joined and ends then closes it, as that demotion, and the probe's
+> measurement over it ends there; before this item only the request that
+> opened the connection could do so.
+>
+> **Reloaded divergence (informative).** R38.6.4d item 1 stands above as it
+> was bound: there the release suspends as well. Reloaded departs from it as
+> this note says. No peer observes how a node connects its own servers, so
+> by the second arm of the default-side rule of `docs/COMPAT_SWITCHES.md`
+> Reloaded's variant is the default and there is no switch.
+
+> **Status note (2026-12-15, clean side; Reloaded-original; maintainer
+> decisions of 2026-12-15; no switch).** The coin's servers follow
+> [chapter 64](64-node-health.md): one rule for every server that fails. The
+> note amends R38.6.4d items 1 to 3, R38.6.4e item 1 (the removal), R38.6.4f
+> item 2 (the visiting order), items 2, 4 and 5 of R38.6.4k-R, items (a) and
+> (b) of the status note of 2026-11-30, items (a) and (d) of the status note
+> of 2026-12-03, and item (g) of the status note of 2026-12-12. What it does
+> not name stands. "Suspended" below and in the sentences above means: on hold
+> under chapter 64 with any reason but `slow_down`.
+>
+> (a) *Lengths.* A suspension lasts as R64.4 binds: 20 s, doubling up to one
+> hour, where it went up to 12 hours. The two settings of R64.5 apply. A
+> suspended server no longer counts as a free one in the rule by which a
+> length doubles (R64.4 item 3), so while several servers fail at once the
+> suspensions stay short.
+>
+> (b) *The row* stays the one of item (a) of the status note of 2026-12-12, as
+> amended on 2026-12-14: it starts over when a connection has been open for
+> 30 s, at a release and at a demotion, and not at an answered request. An
+> established connection ends the suspension and keeps the row. Here this
+> chapter departs from R64.6 item 1, because a server can answer the version
+> negotiation and drop the connection again and again. A demotion sets the
+> server aside for the first length (R64.1 item 4). The retry gap counts the
+> same row.
+>
+> (c) *Resource limit.* The hold after an answer with the code -101 is a hold
+> with the reason `slow_down`. With the default settings it lasts at least
+> 300 s, and in a row of refusals 300, 300, 300, 300, 320 and 640 s with three
+> free servers, where it was 300, 600 and 1200 s. It shares the row of item
+> (b): the refusal and the end of the connection it came over are one failure.
+> As before no connection to the
+> server is made while this hold runs, by any path, and the server is not
+> answering for the readiness check; here this chapter departs from R64.1
+> item 2.
+>
+> (d) *A rejected protocol version no longer removes the server.* An error
+> answer to `server.version` with the code 1, and a version answer outside the
+> client's range, are a failure `wrong_kind`: the server is on hold and left
+> out (R64.2). While it is left out it is treated as a removed server was: no
+> request, no readiness probe, no re-measure round and no history probe
+> connects it, and it counts neither toward the floor nor as a usable server.
+> Only two things connect it: a maintenance pass when its hold has ended, by the
+> pass's ordinary rules of floor, ceiling and rank, and the rounds of an
+> activation (item (f)). A negotiation that then succeeds clears the mark, and
+> the server is an ordinary server of the pool again. The regular pass is enough
+> for that. When no server is usable, the next pass runs when the first of the
+> holds ends. The first rejection of a row is logged as a warning that names the
+> server and the length of the hold. Only a server whose address, transport or
+> settings cannot be used is still removed before any connection.
+>
+> Any other error answer to `server.version`, and an answer to it that cannot be
+> read, is a `server_error` as R38.6.4e item 1 treats it: the server is on hold
+> and not left out. Here this chapter departs from R64.3 items 3 and 5.
+>
+> Every connection begins with the negotiation, which is this family's check.
+> So the mark of a server that was never connected has no effect of its own:
+> whoever connects the server checks it.
+>
+> (e) *Visiting order.* The retry over all servers (R38.6.4f item 2) visits the
+> servers not yet tried in the call that are not suspended, then the suspended
+> ones, the one whose suspension ends first before the others, and then those
+> that already failed in the call. Among the first, a server whose suspension
+> has ended and that has not been connected since comes after the others
+> (R64.1 item 1).
+>
+> (f) *Activation.* The probe of R38.6.4k-R makes the rounds of R64.8 inside
+> the call budget *B*. The second round begins 2 s after the first has ended,
+> and the third 2 s after the second; a round ends when all its attempts have
+> ended and after 5 s at the latest.
+> - An attempt that is still running at the end of its round goes on, up to the
+>   establishment bound of R38.6.4e item 1 from its own start (20 s by
+>   default), so a slow server still enables the coin. A later round starts an
+>   attempt only for a server that has none running, and none for a server on a
+>   `slow_down` hold. A round that starts no attempt ends at once.
+> - The build returns at the first success, whichever round its attempt began
+>   in. No further round starts then; the attempts that run go on in the
+>   background as before.
+> - Without a success the build fails when the third round is over and no
+>   attempt runs any more, or when *B* is spent. With the default bound that is
+>   after about 34 s at the latest. It fails earlier when no server is left to
+>   ask: every one is on a `slow_down` hold. The text is the one of item 5 of
+>   R38.6.4k-R with each server's last failure.
+> - The failures of one server in the whole wait are one failure of its row
+>   (R64.8 item 4).
+>
+> (g) *`electrum_servers`.* Each server has a new field `hold_reason`: the
+> reason of the running hold by its name in R64.3, `demoted` for a server set
+> aside by a demotion, and `null` without a hold. `suspended` stays as it is
+> and is true for a suspended server only. `removed` is true only for a server
+> removed before any connection.
+>
+> (h) *Not changed.* The demotion of a poor connection (R38.6.4l item 7), the
+> retry gaps, the log lines of item (f) of the status note of 2026-12-12, the
+> answers with the codes -102 and -32603, and the certificate rules of
+> R38.6.4m.
+>
+> **Reloaded divergence (informative).** R38.6.4d stands above as it was bound.
+> No peer observes how a node connects its own servers, so by the second arm of
+> the default-side rule of `docs/COMPAT_SWITCHES.md` Reloaded's variant is the
+> default and there is no switch.
+
 R38.6.4g **Directed requests.** A request addressed to one named server --
 header retrieval from a chosen server, the per-server block-count survey, and
 the version negotiation itself -- uses that server's connection, opening it
@@ -2258,6 +2731,45 @@ failure, naming each server, from the activation itself.
 > when an unreachable server set is reported, not how (`Transport` either
 > way). No peer observes it, so by the second arm of the default-side rule of
 > `docs/COMPAT_SWITCHES.md` there is no switch.
+
+> **Status note (2026-12-12, clean side; Reloaded-original; maintainer
+> decision of 2026-12-12; adds to R38.6.4d item 3, item 5 above and R38.6.9a
+> item 3).** A server that is removed before any connection, because its
+> address, its transport or one of its settings cannot be used (R38.6.4d item
+> 3), was named with its reason in a log line only. When no listed server was
+> left, the activation failed with one fixed text that named no server and no
+> reason. An `SSL` server given by an IP address (R38.6.4m item 2) as the only
+> server of a coin is the common case.
+>
+> (a) *Reason texts.* The reason of such a removal is a plain sentence. It
+> names the cause. It carries no source position, and it echoes neither the
+> configured address nor the value of a setting. For an `SSL` server whose host
+> is an IP literal it reads `an SSL server must be given by its host name, not
+> by an IP address`.
+>
+> (b) *No usable server.* When every listed server was removed before any
+> connection, the build fails with `No usable Electrum servers for <ticker>:
+> every listed server was refused (<n>): <server>: <reason>; ...`. The servers
+> stand in the listed order, each named as R38.6.9a says. No connection is
+> attempted. The error class of the answer is, for each activation method, the
+> one the fixed text had. An activation request with an empty server list is
+> refused before the build, as before (chapter 55 R55.5.14). A build that is
+> reached with an empty list in another way fails with `No usable Electrum
+> servers for <ticker>: none are listed.`
+>
+> (c) *Refused servers in a failed probe.* When the probe fails under item 5
+> and one or more listed servers were removed before any connection, the
+> failure text names them after the servers tried: `; not used (<n>):
+> <server>: <reason>; ...`, in the listed order. Without such a server the
+> text is as before.
+>
+> (d) The log line for a server that will not be used (R38.6.9a item 3)
+> carries the same reason.
+>
+> Which servers are refused does not change: an IP literal is still refused
+> for `SSL` (R38.6.4m item 2). The wording is informative. The content is
+> binding: the ticker, every refused server by its name, its reason, and
+> nothing else of a configured address.
 
 > **Closed divergence (2026-10-27).** The gaps below are closed: Reloaded now
 > follows R38.6.4b–R38.6.4k. One consequence of R38.6.4c item 3 is worth
@@ -2982,6 +3494,80 @@ holds under every value of `electrum_server_order` unless it says otherwise.
    by a field report in which a taker payment had its confirmations 88 minutes
    before the wait's deadline, and the wait still timed out on the server it
    had chosen.
+
+   *Status note (2026-12-14, clean side; Reloaded-original; maintainer
+   decision of 2026-12-14; adds two cases to the status note of 2026-11-21
+   above; no switch).* In a field report a maker's wait for its own payment
+   ran to its deadline. It had started on the coin's only maintained
+   connection, a server that no longer followed the chain. Minutes later two
+   other servers joined the maintained set and the pool released the first
+   one. The wait went on polling the released server, which a directed
+   request connects and releases each time, and case (i) never applied: a
+   server that is not maintained has no state of item 4. The payment had its
+   confirmation on the other servers long before the deadline.
+
+   (iii) *A server that is not maintained.* After every poll that does not
+   end the wait, when the polled server is not a maintained connection (the
+   pool released or demoted it, its connection was lost, or it never was
+   one) and a maintained connection is up to date (item 4), the wait
+   continues on the first up-to-date maintained connection in priority order
+   that has not failed during this wait, or, when there is none, on the first
+   up-to-date one that has. What case (i) says of the change holds here as
+   well: a server taken although it failed during this wait no longer counts
+   as failed and is polled only after the usual pause, the server left is not
+   counted as failed, and one INFO line names both servers and the reason,
+   `not kept connected`. While no
+   maintained connection is up to date the wait stays on its server. Case
+   (iii) adds no request. It applies with `electrum_tip_checks` `false` as
+   well: no connection is out of date then (item 11), so the wait continues
+   on the first maintained connection that has not failed during this wait.
+
+   (iv) *The agreed check during the wait.* Whether a transaction has its
+   confirmations is decided by the servers that agree under chapter 51 R100.
+   That check was asked in two moments only: when the polled server showed
+   the confirmations, and when the wait ended without them. It is now also
+   asked during the wait, first when the wait has run for 5 minutes and then
+   every 5 minutes. When the check answers that the confirmations are there,
+   the wait ends as confirmed at once, and one INFO line says that the wait
+   for that transaction ended by the agreed check during the wait. Every
+   other outcome (not confirmed, undetermined, a failed request) changes
+   nothing, and the check logs nothing above DEBUG for it: the wait goes on,
+   and the two moments above are as they were. The lines the pool writes
+   about a connection are as they were. The
+   check during the wait is left out at a moment when two or more maintained
+   connections report a height and are up to date (item 4): the wait is then
+   on a server that another one vouches for, or cases (i) and (iii) move it
+   to one after its next poll. With `electrum_tip_checks` `false` no
+   connection is judged, and the check is asked each time. Under the
+   two-server policy of R100 the check during the wait does not ask the
+   server the wait polls at that moment, nor another server on that server's
+   host, when the wait's servers include at least two other hosts: its pair
+   is then taken from those, in priority order, as R100 takes a pair. With
+   fewer than two other hosts it asks as R100 says. The two moments above
+   keep R100's choice of the pair (maintainer decision of 2026-12-14). One
+   check asks one transaction request to each server of one pair, so a
+   wait whose pair answers costs two more requests per 5 minutes, and none
+   while two up-to-date connections are maintained; a server that does not
+   answer is replaced by the next one, as R100 says, and adds a request. The
+   polls of the wait keep their pace while a check runs. When the wait ends,
+   a check that is still running is dropped, and when a check ends the wait,
+   a poll that is still running is dropped; a connection that such a request
+   opened is released as R38.6.4g says. A coin whose confirmation read is
+   not agreed under R100 has no such check, as before. This case covers a
+   polled server that stopped following the chain while it is the coin's
+   only maintained connection: it has no other connection to be compared
+   with, so item 4 never finds it out of date. As R100 says, the check
+   decides only when its pair agrees. Where the polled server cannot be left
+   out, on a coin with fewer than two other hosts, a pair that includes the
+   server that stopped following the chain, while that server still answers,
+   decides nothing, and the wait then ends as it did before. Two more limits
+   follow from item 4. When every maintained connection stops following the
+   chain at the same height, they count as up to date and the check is left
+   out. A maintained connection that is alone has nothing to be compared
+   with and counts as up to date, so case (iii) can move a wait to a server
+   that stopped following the chain, when that server is the only maintained
+   one; the check during the wait then asks two other hosts, where the coin
+   has them.
 7. *Headers at the same height (amends R38.6.4l item 4).* Two servers that
    answer different header bytes for the same height, in a measurement round
    or in their header notifications, are not judged by the majority: the
@@ -3070,6 +3656,7 @@ holds under every value of `electrum_server_order` unless it says otherwise.
           "out_of_date": null,
           "latency_ms": 31.5,
           "suspended": false,
+          "hold_reason": null,
           "poor_demoted": false,
           "removed": false
         }
@@ -3094,6 +3681,8 @@ holds under every value of `electrum_server_order` unless it says otherwise.
     - `near` is the near decision of R38.6.4a item 6 with item 5 here, judged
       at the moment of the request; `false` for a server that is not
       maintained.
+    - `hold_reason` is the reason of the running hold, `null` without one
+      (status note of 2026-12-15 before R38.6.4g, item (g)).
 
     Errors: a ticker that is not active is `NoSuchCoin`; an active coin not
     served by the Electrum client (native daemon, lightwalletd, any non-UTXO
@@ -3505,6 +4094,131 @@ maintained set shall hold the good stub (R38.6.4k-R item 3, D38.6.4l.2), and a
 balance read with the caller's budget of 20 s (shortened timings scale alike)
 shall be answered by the good stub well within that budget, in every one of
 20 runs (R38.6.4f item 2, R38.6.4j item 1).
+
+T38.6.4.15 *Refused servers are named at activation (added 2026-12-12).*
+- (a) An activation whose only server is an `SSL` server with an IP literal as
+  its host fails without a connection attempt. The failure names the ticker,
+  the server as `host:port` and the reason of item (a) of the status note of
+  2026-12-12 after R38.6.4k-R.
+- (b) A build with an empty server list fails with the text for an empty
+  list.
+- (c) With several refused servers and an injected draw that reverses their
+  order, the failure names them in the listed order. A server whose address
+  cannot be reduced to a host and a port is named by the placeholder with its
+  list position, and nothing of its configured string appears.
+- (d) With one refused server and one server that refuses every connection,
+  the probe's failure names the second with its failure and then the first
+  under `not used`. With no refused server the probe's failure text has no
+  such part.
+- (e) No reason of a removal before any connection carries a source position,
+  on the native build and on the browser build.
+
+T38.6.4.16 *Reconnect pacing (added 2026-12-12; status note of 2026-12-12
+before R38.6.4g).* Against stub servers, with shortened timings that scale
+alike:
+- (a) A coin whose only server drops every connection right after accepting
+  it: maintenance connects it at the gaps of item (c), 1, 2, 4, 8, 16, 32 and
+  then 60 units, and never more often.
+- (b) The same for a server that answers the version negotiation and the
+  first request and then drops the connection.
+- (c) A request made inside a long gap connects the server at once. It fails
+  with the failure of R38.6.4i while the server still drops, and it is
+  answered once the server works again.
+- (d) A connection that was open for 30 s and then drops starts the count
+  over: the server is connected again after the first gap.
+- (e) A release and a demotion start the count over: the suspension that
+  follows is the first one and the gap the first one. A server that is
+  connected for requests and released again and again, more often than its
+  gap is long, is still connected by the next pass below the floor.
+- (f) With three servers free, a server whose connections are established
+  and then drop early is suspended for 20, 40 and 80 s. With two servers it
+  is suspended for 20 s each time.
+- (g) The wait before the next pass below the floor is the earliest lapse of
+  a candidate's gap or hold, at least one second and at most the regular
+  interval.
+- (h) Log lines: the first two failures of a row write the lines they wrote
+  before; later attempts write nothing above DEBUG about connecting, the
+  version, a read error or a dropped connection; the WARN line appears at
+  the third failure and not again before its wait has passed; it names the
+  server as `host:port` only; the INFO line appears once when a quietly
+  opened connection has been open for 30 s.
+- (i) The lightwalletd backend's suspension (chapter 39 R39.11.31) is
+  unchanged.
+
+The existing tests of T38.6.4.3, T38.6.4.4 and T38.6.4.7 that assert the
+one-second repeat, the connection of a suspended server below the floor and
+the pass after a failure below the floor are kept and assert the amended
+rule.
+
+T38.6.4.17 *A release does not suspend (added 2026-12-14; status note of
+2026-12-14 before R38.6.4g).* Against stub servers, with shortened timings
+that scale alike:
+- (a) A server that is not maintained is connected for one request and
+  released: it is not suspended afterwards, its count of failures in a row is
+  1 and its retry gap the first one, and the `electrum_servers` request shows
+  no suspension for it.
+- (b) With the floor met by another server and room under the ceiling, a
+  maintenance pass that runs after that gap and less than the first
+  suspension after the release connects the server, and it joins the
+  maintained set.
+- (c) The same while the server is connected and released again and again,
+  more often than the first suspension is long: the next regular pass that
+  runs outside a retry gap connects it.
+- (d) The same for the release of a readiness probe and for the release of a
+  measuring connection whose request was answered. A re-measure round that
+  starts after the gap measures the server.
+- (e) A demotion suspends for the first suspension, as before. A connection
+  that the server drops, a failed establishment and a measuring connection
+  whose request was not answered suspend as before.
+- (f) A request addressed to a server that is not maintained and dropped by
+  its caller before the answer: the connection it opened is released then,
+  not left to the idle cutoff, and the server is not suspended (R38.6.4g).
+- (g) Two requests addressed to a server that is not maintained, the second
+  sent while the first waits for its answer: the server accepts one
+  connection; when the request that opened it is answered first, the
+  connection stays open, the other request is answered over it, and the
+  connection is released after that, as one release (item (c) of the status
+  note).
+- (h) The same two requests when one of them is dropped by its caller before
+  its answer: the other request is still answered over the connection, and
+  the connection is released when both have ended, as one release. This
+  holds whichever of the two is dropped, the one that opened the connection
+  or the other.
+
+Clause (e) of T38.6.4.16 holds as amended: after a release the count and the
+gap are the first ones and no suspension follows; after a demotion the
+suspension is the first one.
+
+T38.6.4.18 *Servers follow chapter 64 (added 2026-12-15; status note of
+2026-12-15 before R38.6.4g).* Against stub servers, with shortened timings that
+scale alike:
+- (a) With three free servers the suspensions of a failing server double up to
+  the cap of one hour. With two of three servers suspended, the third one's
+  suspension has the first length.
+- (b) Refusals with the code -101 in a row give holds of 300, 300, 300, 300 and
+  320 units. A refusal and the end of its connection take one place in the row.
+  No path connects the server while the hold runs.
+- (c) A server that answers `server.version` with the code 1, and one that
+  answers with a version outside the range: no request connects it, it does not
+  count toward the floor, and it is not shown as removed. After its hold a pass
+  connects it. When it then accepts the version it answers requests again; when
+  it rejects again its hold is the next one of the row.
+- (d) With every server rejecting the version, the next pass runs at the end of
+  the first hold, and a request in between fails without a connection attempt
+  with an error that names the servers.
+- (e) The retry over all servers asks a suspended server after the others.
+- (f) Activation: a server that refuses the first two attempts and accepts the
+  third enables the coin. A server whose establishment takes longer than one
+  round and less than its bound enables the coin, over one connection. With
+  every server refusing, the build fails after the third round, names each
+  server once, and each server has one failure in its row. With every server
+  on a `slow_down` hold the build fails without a further round.
+- (g) `electrum_servers` shows `hold_reason` for a suspended server, for one on
+  a resource hold, for one that rejected the version and for a demoted one, and
+  `null` for a server without a hold.
+
+T38.6.4.4 (the cap), T38.6.4.5 (the server that rejects the version) and
+T38.6.4.16 (i) assert the amended rule from 2026-12-15 on.
 
 T38.6.4j.1 *Sliding retry window.* With an empty maintained set, `max_connected`
 2 and three servers in the visiting order dead (never accepts), refusing (fails
@@ -3925,6 +4639,51 @@ the status note of 2026-12-02 after item 9, naming its own height, its lag
 and the agreed tip; a stub that stays more than *T* above them, with the
 *ahead* line.
 
+T38.6.4o.30 *The wait leaves a server that is not maintained (added
+2026-12-14).* With stubs *A* and *B*, *A* answering 0 confirmations and *B*
+answering 3: a wait that started on *A*, the only maintained connection,
+shall continue on *B* after the first poll that follows the moment at which
+*B* is maintained and *A* is not, and shall end on *B*'s answer, with one
+INFO line naming *A*, *B* and the reason `not kept connected`. No request
+shall be added. While no connection is maintained, or none of the maintained
+ones is up to date, the wait shall stay on *A*; the second of these may be
+shown on the choice alone, because item 4 leaves one of several maintained
+connections up to date. When *B* failed earlier in
+this wait and is the only up-to-date maintained connection, the wait shall
+take *B* and no longer count it as failed. With `electrum_tip_checks` `false`
+the wait shall move to *B* as well (item 6, status note of 2026-12-14, case
+(iii)).
+
+T38.6.4o.31 *The agreed check during the wait (added 2026-12-14).* With the
+interval of the check shortened and the two-server policy of chapter 51 R100
+in force:
+- (a) *A* is the only maintained connection and answers 0 confirmations; two
+  servers that are not maintained answer 3. The wait shall end as confirmed
+  at the first check during the wait, long before its deadline, each
+  server of the pair shall have received one transaction request for that
+  check, and one INFO line shall say that the wait ended by the agreed check
+  during the wait.
+- (b) With two maintained connections that report a height and are up to
+  date, no check shall be asked during the wait: a server the wait does not
+  poll shall receive no transaction request before the wait ends.
+- (c) A check whose pair disagrees, one that is undetermined and one whose
+  requests fail shall leave the wait running and write no line above DEBUG.
+  The wait shall then end as it ended before: on its own server's answer
+  followed by the agreed check, or at its deadline.
+- (d) While a server of the pair does not answer the check's request, the
+  polls of the wait shall keep their pace.
+- (e) With `electrum_tip_checks` `false` the check shall be asked at every
+  interval, also with two maintained connections.
+- (f) A coin whose confirmation read is not agreed under R100 shall send no
+  request beyond the polls of the wait (item 6, status note of 2026-12-14,
+  case (iv)).
+- (g) *A*, first in priority order, is the only maintained connection, is
+  polled by the wait and answers 0 confirmations; *B* and *C*, on two other
+  hosts, answer 3. The check during the wait shall ask *B* and *C* and not
+  *A*, and shall end the wait. With *A* and *B* only, the check shall ask
+  both and decide nothing. The check at the deadline shall ask the pair of
+  R100, which includes *A*.
+
 D38.6.4l.1 *(Resolved 2026-10-28, maintainer decision.)* *When `mixed`
 becomes the default.* The plan intends `mixed` as the default and left the
 moment to the maintainer: with the implementation, or after a field run on a
@@ -4082,6 +4841,15 @@ server at a time and still trusts that server's answer alone, but it no
 longer stays with a server that is out of date or that answers errors three
 times in a row (status note of 2026-11-21 under item 6). Corroboration
 remains open.
+
+*Status note (2026-12-14, maintainer decision).* Where chapter 51 R100
+applies to the coin, the decision "confirmed" of the wait is by now taken
+from the servers that agree there (chapter 51, status note of 2026-11-27
+before §51.6H, records it for a UTXO coin). The wait still polls one server
+at a time. It no longer stays with a server that
+is not maintained while an up-to-date maintained one exists, and the agreed
+check is also asked every 5 minutes during the wait (status note of
+2026-12-14 under item 6).
 
 D38.6.4o.4 *(Decided 2026-11-09, maintainer.)* *Header request on joining under
 every order.* Yes: without heights no connection can be judged under the
@@ -6038,6 +6806,68 @@ protocol has no request for that minimum; the refusal names it.
 > 10,000. Of 109 fixed-fee coins asked on the same day, 57 gave no usable
 > estimate and 7 an estimate above ten times their fixed rate.
 
+> **Status note (2026-12-13, Reloaded-original).** On the taker fee of a legacy
+> swap the transaction of the retry is handed to the swap and saved before it
+> is broadcast, as the first one was (ch.51 R27a item 4). It spends at least
+> one input of the refused transaction, so the two cannot both be mined.
+
+> **Status note (2026-12-16, Reloaded-original; maintainer's decision of
+> 2026-12-15).** Verus, Zcash and older Bitcoin Core nodes refuse a fee below
+> their minimum with the text `insufficient fee` and name no number. The rule
+> did not recognize it. The following replaces the parts of items 1, 4, 5, 6
+> and 10 that it names; the rest of the rule is unchanged.
+>
+> 1. *The refusal (item 1).* The message is also recognized when it contains
+>    `insufficient fee`, in any letter case, unless the text after it contains
+>    `replacement`: Bitcoin Core from 0.18 on says so when it compares the fee
+>    with that of a conflicting transaction. When one of the two phrases of
+>    item 1 occurs too, that phrase decides. `insufficient priority` is not
+>    recognized.
+> 2. *The rate when no minimum is named (items 4 to 6).* This holds for every
+>    recognized refusal that names no minimum. The send is repeated in up to
+>    two steps. With `N` the normal rate, `s` the size of the refused
+>    transaction, and the limit of `10 × N`:
+>    - step 1: the larger of the estimate and `ceil(N × 1000 × ceil(s / 1000)
+>      / s)`, at most the limit. The transaction then pays at least the
+>      normal rate for every started kilobyte, as these nodes ask;
+>    - step 2: the limit, only when step 1 was refused with a recognized
+>      text that names no minimum.
+>    A step whose rate is not above the rate just used is skipped. A coin that
+>    pays its rate per started kilobyte has no step 1. When step 1 would leave
+>    an HTLC spend below the dust amount, there is no step 2.
+>    A refusal that names a minimum is answered as before, with one retry.
+>    When step 1 is refused with a named minimum, the send ends.
+> 3. *The check of the inputs.* Bitcoin Core 0.12 to 0.17 uses `insufficient
+>    fee` alone also for a conflict with a transaction in its mempool. After a
+>    refusal with that text alone, a send is therefore repeated only when the
+>    inputs of the refused transaction are unspent, the mempool included:
+>    - a send funded from the wallet (item 7a) asks for the unspent outputs
+>      of the sending address. An output of the wallet's own recent
+>      transaction counts as unspent when the list does not show it yet;
+>    - the two refunds of item 7b ask for the unspent outputs of the payment's
+>      address;
+>    - the two claims of item 7b are repeated without a check.
+>    A spent input, or no answer, means no retry. A lightwalletd server gives
+>    no list that takes the mempool into account, so it counts as no answer. A
+>    native node lists only addresses it watches; the node has it watch the
+>    payment's address when it sends the payment.
+> 4. *Texts (item 10).* One WARN line for each retry. The "names no minimum"
+>    clause is used when no step is left to try. A send that ends after a
+>    retry was refused has the "refused again" clause with the last rate,
+>    except when step 2 cannot be made: it then has the "dust amount" or the
+>    "could not be built again" clause. A check that fails before the first
+>    retry adds no clause.
+> 5. *A named rate that does not fit 64 bits* is above the limit.
+> 6. *The taker fee.* The note of 2026-12-13 holds for both steps: each
+>    version is saved before its broadcast, and each spends the first input of
+>    all the earlier ones, so no two of them can both be mined.
+> 7. *A hardware wallet (item 6)* asks for the signature once per version. With
+>    both steps that is up to three times, each with the fee of that version.
+>
+> Of the tests below, this replaces the last clause of T38.6.6o.1, and in
+> T38.6.6o.2 and T38.6.6o.3 the cases without a named minimum. T38.6.6o.7 and
+> T38.6.6o.8 are added.
+
 T38.6.6o.1 *The refusal texts (R38.6.6o items 1 and 2).* The message of an
 Electrum server that wraps the chain node's text and appends the raw
 transaction (`the transaction was rejected by network rules.\n\nmempool min
@@ -6089,6 +6919,26 @@ text it had before this rule; `true` in the entry shall win over `false` at
 the top level. A coin on the ZIP 317 rule shall not retry. A QRC20 contract
 call refused once shall be sent again with the per-kilobyte part of its fee
 at the retry rate and its gas part unchanged.
+
+T38.6.6o.7 *A refusal that names no minimum (status note of 2026-12-16).*
+`66: insufficient fee`, the same text inside an Electrum server's wrapper, and
+`insufficient fee to enter mempool` shall be recognized; `insufficient fee,
+rejecting replacement ...` and `insufficient priority` shall not. With a normal
+rate of 10,000 a refused transaction of 245 bytes shall pay 10,000 at step 1
+and 24,500 at step 2, and one of 1,500 bytes at least 20,000 at step 1; an
+estimate of 100 shall change neither. A send accepted at step 1 shall
+broadcast twice, one accepted at step 2 three times, and one refused at both
+steps three times, with the "refused again" clause. A coin that pays its rate
+per started kilobyte shall go to the limit at once. Three versions of a taker
+fee shall each be saved before their broadcast and share an input.
+
+T38.6.6o.8 *The check of the inputs (status note of 2026-12-16).* After
+`insufficient fee` alone, a wallet send shall broadcast once when its input is
+no longer listed or the list gives no answer, and shall be repeated when the
+input is listed or is the wallet's own change not listed yet. Each refund shall
+broadcast once when the payment is spent or there is no answer, and shall be
+repeated while the payment is unspent. Each claim shall be repeated without a
+request for the list.
 
 ### 38.6.7 FIRO Spark verbose-tx support
 R38.6.7 The project shall parse FIRO Spark verbose transactions (the
@@ -7395,3 +8245,85 @@ R38.8.6 **Tests (two-direction, observable).**
   certificates of two public servers and this repository's code; no
   reference input and no forbidden-class input; no sentence of the chapter
   is changed.
+- *Status note added 2026-12-09 -- after the as-built note of R38.6.1.* KDF
+  Spec Reader, parity round; it records the maintainer's decision of
+  2026-12-09 to note each mismatch between the CRD and the code found by the
+  relevance round of that date. *Extent:* this repository's coin-config
+  reading of the proof-of-stake keys and its transaction writer and reader,
+  at `origin/staging` (0.5.2-beta.1 content) and `origin/dev`; the two
+  `isPoSV` coins and the `isPoS` coins of the public netid-8762 coins file;
+  the PoSV transaction layout and legacy signature-hash serializer of the
+  public Reddcoin Core source, repository `reddcoin-project/reddcoin`, read
+  at commit `885b55c01f40f4d51234cb063f948d4f17ddd38b` (MIT; the earliest
+  commit carrying the layout is not established, chapter 01 R14). *Method:*
+  side-by-side reading of chapter and code, and a search of this repository
+  for the `isPoSV` key (not read anywhere). The user-visible effect follows
+  from the public layout; it was not lab-tested. The note adds no reference
+  fact: that PoSV is a port target is already stated by the chapter's
+  cleared scope line. The relevance round that found the mismatch took
+  forbidden-class input through the two-team procedure of chapter 01 §1.4A
+  and passed the KDF Dirty Gate on 2026-12-09; none of that input is
+  carried here. No cleared sentence is changed.
+  **KDF Dirty Gate: PASS on 2026-12-09, measure 0.00, no findings** (chapter
+  01 R40; the attestation closes this item).
+  *Dirty Gate clearance (chapter 01 T1, R40):* PASS, 2026-12-09, measure
+  0.00, no findings, in one pass with the notes of the same date in
+  chapters 37 and 51. *Extent:* the reference at the row `dev (as of
+  2026-03-27)` of chapter 02 §2.15A, for the PoSV format and its key (and,
+  for the other two chapters, SPV chain selection, the legacy taker's stage
+  graph and the EVM contract-address negotiation); on the candidate side,
+  the added lines of the three chapters, none removed. *Method:* reading
+  plus targeted searches. *Measure:* 0.00.
+- *Clean-side addition of 2026-12-12 (PR #599):* the status note after
+  R38.6.4k-R, on the activation failure that names the servers refused before
+  any connection, and the test T38.6.4.15. Reloaded-original; it records the
+  maintainer's decision of 2026-12-12; its inputs are this repository's code
+  and a run of the released binary against an activation request whose only
+  server is an `SSL` server given by an IP address; no reference input and no
+  forbidden-class input; no sentence of the chapter is changed.
+- *Clean-side addition of 2026-12-12 (PR #601):* the status note before
+  R38.6.4g, on the pacing of connections to a failing server, and the test
+  T38.6.4.16. Reloaded-original; it records the maintainer's decision of
+  2026-12-12; its inputs are a field report of three log lines repeated once
+  per second, runs of the released binary against loopback servers and
+  against the reported server, and this repository's code; no reference
+  input and no forbidden-class input; no sentence of the chapter is changed.
+- *Clean-side addition of 2026-12-13 (PR #622):* the status note of
+  that date before T38.6.6o.1 (the retry on the taker fee is saved before its
+  broadcast). Reloaded-original; this repository's code and ch.51 R27a; no
+  reference input and no forbidden-class input; no sentence of the chapter is
+  changed.
+- *Clean-side addition of 2026-12-14 (PR #634):* the status note of that date
+  under R38.6.4o item 6 (a confirmation wait leaves a server that is not
+  maintained, and the agreed check is asked during the wait), the note of the
+  same date under D38.6.4o.3, the status note of that date before R38.6.4g (a
+  release does not suspend), and the tests T38.6.4.17, T38.6.4o.30 and
+  T38.6.4o.31. Reloaded-original; they record the maintainer's decision of
+  2026-12-14; their inputs are a field report with the log of a Reloaded
+  node and this repository's code; no reference input and no
+  forbidden-class input; no sentence of the chapter is changed.
+- *Clean-side addition of 2026-12-16 (PR #638):* the status note of that date
+  before T38.6.6o.1 (a refusal with the text `insufficient fee`, the two steps
+  when no minimum is named, and the check of the inputs), and the tests
+  T38.6.6o.7 and T38.6.6o.8. Reloaded-original; they record the maintainer's
+  decision of 2026-12-15; their inputs are a field report of a refused claim,
+  the public MIT sources of Bitcoin Core, Zcash and Verus, and this
+  repository's code; no reference input and no forbidden-class input; no
+  sentence of the chapter is changed.
+- *Status note added 2026-12-15 -- before R38.6.4g, with T38.6.4.18.*
+  Reloaded-original, clean side; it records the maintainer's decisions of
+  2026-12-15 on node health (chapter 64) and this repository's code. No
+  forbidden-class input, so it needs no Dirty Gate pass. No cleared sentence is
+  changed; the answer described in R38.6.4o item 10, also Reloaded-original,
+  has the new field `hold_reason`.
+- *Clean-side addition of 2026-12-19 (PR #674):* R38.5B.10 (a promoted withdraw entry
+  expires after three block gaps, removal leaf first), the status note of that
+  date after D38.5B.2, the status note after T38.5B.10, and the tests
+  T38.5B.11 -- T38.5B.19. Reloaded-original; they record the maintainer's
+  decisions of 2026-12-19 and this repository's code; no reference input and
+  no forbidden-class input; no cleared sentence is changed.
+- *Clean-side addition of 2026-12-20 (PR #674):* the status note of that date
+  after R38.5B.10 item 11 (a cutoff of the refresh, and the read policy of a
+  record shared by QTUM and its tokens). Reloaded-original; it records the
+  code review of PR #674 and this repository's code; no reference input and no
+  forbidden-class input; no cleared sentence is changed.

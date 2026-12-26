@@ -1,4 +1,5 @@
 use super::*;
+use common::log::id_for_log;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 impl From<(new_protocol::MakerOrderCreated, String)> for OrderbookItem {
@@ -635,7 +636,7 @@ pub(crate) fn process_maker_order_updated(
             None => {
                 log::warn!(
                     "Couldn't find an order {}, ignoring, it will be synced upon pubkey keep alive",
-                    uuid
+                    id_for_log(&uuid)
                 );
                 return false;
             },
@@ -861,6 +862,30 @@ pub(crate) fn delete_my_order(ctx: &MmArc, uuid: Uuid, p2p_privkey: Option<&Seri
 
     // Phase 2: emit SSE event
     if let Some(topic) = topic {
+        let _ = ctx
+            .event_stream_manager
+            .send_fn(&StreamerId::OrderbookUpdate { topic }, || {
+                orderbook_events::OrderbookItemChangeEvent::RemovedItem(uuid)
+            });
+    }
+}
+
+/// Takes our own maker order out of the order book while it stays an own order, unlike [`delete_my_order`]: its key
+/// remains among the own ones, since the order is announced again under it. Nothing is done for an order that is not in
+/// the order book.
+pub(crate) fn hide_my_order(ctx: &MmArc, uuid: Uuid) {
+    let ordermatch_ctx = OrdermatchContext::from_ctx(ctx).expect("from_ctx failed");
+
+    // The trie op is queued under the guard of the index change (CRD ch.32 R-T3b item 1).
+    let hidden = {
+        let mut orderbook = ordermatch_ctx.orderbook.lock();
+        let removed = orderbook.index_remove(uuid);
+        removed.map(|(order, op)| {
+            orderbook.queue_trie_ops(&ordermatch_ctx.trie_ops_tx, vec![op]);
+            orderbook_topic_from_base_rel(&order.base, &order.rel)
+        })
+    };
+    if let Some(topic) = hidden {
         let _ = ctx
             .event_stream_manager
             .send_fn(&StreamerId::OrderbookUpdate { topic }, || {
@@ -2205,7 +2230,7 @@ impl TrieStore {
             };
             let order_bytes = order.trie_state_bytes();
             if let Err(e) = pair_trie.insert(uuid.as_bytes(), &order_bytes) {
-                log::error!("Error {:?} on insertion to trie. Key {}", e, uuid);
+                log::error!("Error {:?} on insertion to trie. Key {}", e, id_for_log(&uuid));
                 return;
             };
         }
@@ -2687,7 +2712,7 @@ impl Orderbook {
         {
             log::debug!(
                 "Ignoring a late copy of order {}: it was cancelled less than {} s ago",
-                order.uuid,
+                id_for_log(&order.uuid),
                 self.recently_cancelled.ttl().as_secs()
             );
             return Vec::new();

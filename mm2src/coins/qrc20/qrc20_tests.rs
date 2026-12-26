@@ -1,6 +1,6 @@
 use super::*;
 use crate::utxo::rpc_clients::electrum_stub_server::{StubBehavior, StubServer};
-use crate::utxo::rpc_clients::UnspentInfo;
+use crate::utxo::rpc_clients::{UnspentConfirmation, UnspentInfo};
 use crate::utxo::utxo_tests::tqtum_test_servers;
 use crate::CanRefundHtlc;
 use crate::TxFeeDetails;
@@ -115,6 +115,7 @@ fn test_withdraw_impl_fee_details() {
             },
             value: 1000000000,
             height: Default::default(),
+            confirmation: UnspentConfirmation::NotKnown,
         }];
         MockResult::Return(Box::pin(futures::future::ok((unspents, cache))))
     });
@@ -1090,6 +1091,74 @@ fn test_negotiate_swap_contract_addr_has_fallback() {
     assert_eq!(Some(fallback_addr.as_bytes().to_vec().into()), result);
 }
 
+/// A token built without any server, for the tests that only read its swap contracts.
+fn offline_qrc20_coin(swap_contract: H160, fallback_swap_contract: Option<H160>) -> Qrc20Coin {
+    use crate::utxo::rpc_clients::{NativeClient, NativeClientImpl};
+    use crate::utxo::utxo_tests::utxo_coin_fields_for_test;
+
+    let client = UtxoRpcClientEnum::Native(NativeClient(Arc::new(NativeClientImpl::default())));
+    Qrc20Coin(Arc::new(Qrc20CoinFields {
+        utxo: utxo_coin_fields_for_test(client, None, false),
+        platform: "QTUM".into(),
+        contract_address: H160::from([7u8; 20]),
+        swap_contract_address: swap_contract,
+        fallback_swap_contract,
+        history_abort: HistoryAbort::new(),
+        capability_probes: CapabilityProbes::new(),
+    }))
+}
+
+/// CRD ch.51 R99 (taker side), T41 at the coin level: a maker address the token does not accept selects the
+/// token's own fallback contract; without a fallback the taker's answer is the maker side's refusal. The maker side
+/// is unchanged and still refuses the same value.
+#[test]
+fn test_negotiate_swap_contract_addr_as_taker() {
+    let primary = H160::from([8u8; 20]);
+    let fallback = H160::from([9u8; 20]);
+    let fallback_bytes: Option<BytesJson> = Some(fallback.as_bytes().to_vec().into());
+    let unknown: &[u8] = &[1; 20];
+    let short: &[u8] = &[1; 1];
+    let empty: &[u8] = &[];
+
+    // Without a fallback: every value the token does not accept still ends the taker's negotiation.
+    let coin = offline_qrc20_coin(primary, None);
+    for declared in [None, Some(unknown), Some(short), Some(empty)] {
+        let as_taker = coin
+            .negotiate_swap_contract_addr_as_taker(declared)
+            .unwrap_err()
+            .into_inner();
+        let as_maker = coin.negotiate_swap_contract_addr(declared).unwrap_err().into_inner();
+        assert_eq!(as_taker, as_maker, "declared {declared:?}");
+    }
+    assert_eq!(
+        coin.negotiate_swap_contract_addr_as_taker(Some(primary.as_bytes()))
+            .unwrap(),
+        Some(primary.as_bytes().to_vec().into())
+    );
+
+    // With a fallback: an unknown value of any length selects the own fallback; a known one is selected as is.
+    let coin = offline_qrc20_coin(primary, Some(fallback));
+    for declared in [None, Some(unknown), Some(short), Some(empty), Some(fallback.as_bytes())] {
+        assert_eq!(
+            coin.negotiate_swap_contract_addr_as_taker(declared).unwrap(),
+            fallback_bytes,
+            "declared {declared:?}"
+        );
+    }
+    assert_eq!(
+        coin.negotiate_swap_contract_addr_as_taker(Some(primary.as_bytes()))
+            .unwrap(),
+        Some(primary.as_bytes().to_vec().into())
+    );
+    // The maker never substitutes: the same unknown value is refused on its side.
+    assert_eq!(
+        coin.negotiate_swap_contract_addr(Some(unknown))
+            .unwrap_err()
+            .into_inner(),
+        NegotiateSwapContractAddrErr::UnexpectedOtherAddr(unknown.to_vec().into())
+    );
+}
+
 #[test]
 #[cfg_attr(not(feature = "live-network-tests"), ignore = "needs public servers")]
 fn test_send_contract_calls_recoverable_tx() {
@@ -1705,4 +1774,111 @@ fn qrc20_refund_gate_opens_when_the_qtum_mtp_is_past_the_lock_time() {
     let locktime = now_ms() / 1000 - 7200;
     let answer = qrc20_refund_gate_answer((locktime + 10) as u32, locktime);
     assert!(matches!(answer, CanRefundHtlc::CanRefundNow));
+}
+
+/// A QRC20 token's sends are QTUM transactions: its builder takes the limit of unconfirmed transactions in one chain
+/// from the platform's entry, not from its own.
+#[test]
+fn a_token_takes_the_unconfirmed_chain_limit_of_its_platform() {
+    let ctx = MmCtxBuilder::new()
+        .with_conf(json!({"coins": [{"coin": "QTUM", "unconfirmed_chain_limit": 7}]}))
+        .into_mm_arc();
+    let conf = json!({"coin": "QRC20", "unconfirmed_chain_limit": 40});
+    let params = Qrc20ActivationParams::from_legacy_req(&json!({
+        "method": "electrum",
+        "servers": [{"url": "electrum.example:10001"}],
+        "swap_contract_address": "0xba8b71f3544b93e2f681f996da519a98ace0107a",
+    }))
+    .unwrap();
+    let builder = |platform: &str| {
+        qrc20_helpers::Qrc20CoinBuilder::new(
+            &ctx,
+            "QRC20",
+            &conf,
+            &params,
+            &[1; 32],
+            platform.to_owned(),
+            H160::default(),
+        )
+        .chain_limit_conf()
+        .unwrap()
+    };
+    assert_eq!(builder("QTUM")["unconfirmed_chain_limit"], 7);
+    assert!(
+        builder("tQTUM").is_null(),
+        "a platform without an entry: the limit is the default"
+    );
+}
+
+/// The record a token shares belongs to its platform's chain: the token's builder gives it the header read policy of
+/// the platform's entry, which the token's own entry need not match (CRD ch.38 R38.5B.10 item 5). With no entry for
+/// the platform, the token's own entry is the one description of that chain.
+#[test]
+fn a_token_gives_its_shared_record_the_header_read_policy_of_its_platform() {
+    use crate::utxo::header_layout_fallback::HeaderReadPolicy;
+    use crate::utxo::utxo_builder::UtxoConfBuilder;
+    use chain::header_layouts;
+
+    let ctx = MmCtxBuilder::new()
+        .with_conf(json!({"coins": [
+            {"coin": "QTUM", "protocol": {"type": "QTUM", "chain_variant": "QTUM"}},
+            {"coin": "pQTUM", "protocol": {"type": "QTUM", "header_layout": "riecoin"}},
+            {"coin": "bQTUM", "protocol": {"type": "QTUM", "header_layout": "no-such-layout"}},
+            {"coin": "vQTUM", "protocol": {"type": "QTUM", "chain_variant": "NOPE"}},
+        ]}))
+        .into_mm_arc();
+    // The token's entry has neither key: the Qtum reader by its protocol type, and the family BTC, which the default
+    // switch lets fall back.
+    let conf = json!({"coin": "QRC20", "protocol": {"type": "QRC20", "protocol_data": {"platform": "QTUM"}}});
+    let params = Qrc20ActivationParams::from_legacy_req(&json!({
+        "method": "electrum",
+        "servers": [{"url": "electrum.example:10001"}],
+        "swap_contract_address": "0xba8b71f3544b93e2f681f996da519a98ace0107a",
+    }))
+    .unwrap();
+    let own = UtxoConfBuilder::new(&conf, &params.utxo_params, "QRC20")
+        .build()
+        .unwrap();
+    let token_policy = HeaderReadPolicy::for_conf(&own);
+    assert_eq!(token_policy.layout(), header_layouts::QTUM);
+    assert!(token_policy.falls_back());
+
+    let policy = |platform: &str| {
+        qrc20_helpers::Qrc20CoinBuilder::new(
+            &ctx,
+            "QRC20",
+            &conf,
+            &params,
+            &[1; 32],
+            platform.to_owned(),
+            H160::default(),
+        )
+        .spent_record_read_policy(&own)
+        .unwrap()
+    };
+    // The platform's family is QTUM, outside the default switch: the same reader, but no fallback.
+    let qtum = policy("QTUM");
+    assert_eq!(qtum.layout(), header_layouts::QTUM);
+    assert!(!qtum.falls_back(), "the platform's policy, not the token's");
+    // A platform entry that pins a layout: that layout.
+    let pinned = policy("pQTUM");
+    assert_eq!(pinned.layout(), header_layouts::RIECOIN);
+    assert!(!pinned.falls_back());
+    // A platform without an entry: the token's own.
+    let unlisted = policy("tQTUM");
+    assert_eq!(unlisted.layout(), header_layouts::QTUM);
+    assert!(unlisted.falls_back());
+    // A platform entry with an invalid header key: the token's own, and the token's build does not fail.
+    for invalid in ["bQTUM", "vQTUM"] {
+        let entry = crate::coin_conf(&ctx, invalid);
+        assert!(
+            UtxoConfBuilder::new(&entry, &params.utxo_params, invalid)
+                .header_read_policy()
+                .is_err(),
+            "{invalid}: the platform's header keys are invalid"
+        );
+        let fallen_back = policy(invalid);
+        assert_eq!(fallen_back.layout(), header_layouts::QTUM, "{invalid}");
+        assert!(fallen_back.falls_back(), "{invalid}");
+    }
 }

@@ -239,6 +239,12 @@ mod tests {
                 mm_version: None,
                 success_events: Vec::new(),
                 error_events: Vec::new(),
+                signed_taker_fee: None,
+                claim_retry: None,
+                signed_payment: None,
+                maker_payment_settled: None,
+                maker_coin_usd_price: None,
+                taker_coin_usd_price: None,
             }
         };
 
@@ -338,6 +344,12 @@ mod tests {
             mm_version: None,
             success_events: Vec::new(),
             error_events: Vec::new(),
+            signed_taker_fee: None,
+            claim_retry: None,
+            signed_payment: None,
+            maker_payment_settled: None,
+            maker_coin_usd_price: None,
+            taker_coin_usd_price: None,
         };
         assert!(taker_leg(&empty, "ARRR").is_err());
     }

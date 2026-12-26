@@ -4,7 +4,7 @@
 //
 
 use async_trait::async_trait;
-use common::log::info;
+use common::log::{id_for_log, info};
 use common::mm_number::MmNumber;
 use derive_more::Display;
 use futures::lock::Mutex as AsyncMutex;
@@ -13,7 +13,8 @@ use mm2_core::{event_dispatcher::{EventListener, EventUniqueId},
 #[cfg(test)] use mocktopus::macros::*;
 use std::any::TypeId;
 use std::ops::Deref;
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::{HashMap, HashSet},
+          sync::Arc};
 
 #[path = "price_service.rs"] pub mod price_service;
 #[path = "simple_market_maker.rs"] mod simple_market_maker_bot;
@@ -97,6 +98,9 @@ pub struct RunningState {
     trading_bot_cfg: SimpleMakerBotRegistry,
     bot_refresh_rate: f64,
     price_sources: Vec<PriceSource>,
+    /// The pairs whose order the last creation refused for the least volume for the claim fee. A new configuration
+    /// starts without any, and the set ends when the bot stops.
+    claim_fee_refused: HashSet<String>,
 }
 
 pub struct StoppingState {
@@ -241,7 +245,7 @@ impl TradingBotContext {
     async fn on_maker_swap_status_changed(&self, ctx: &MmArc, swap_infos: &MakerSwapStatusChanged) {
         let msg = format!(
             "[{}: {} ({}) <-> {} ({})] status changed: {}",
-            swap_infos.uuid,
+            id_for_log(&swap_infos.uuid),
             swap_infos.taker_coin,
             swap_infos.taker_amount.with_prec(PRECISION_FOR_NOTIFICATION),
             swap_infos.maker_coin,

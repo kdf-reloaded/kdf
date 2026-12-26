@@ -1,6 +1,6 @@
 //! SwapOps and WatcherOps trait implementations for EthCoin.
 
-use super::eth_swap_evidence::{KeptSend, OwnPaymentState};
+use super::eth_swap_evidence::{KeptSend, KeptTransactionRead, OwnPaymentState};
 use super::*;
 use crate::eth::tron::swap::send as tron_send;
 use crate::eth::tron::TronAddress;
@@ -51,13 +51,22 @@ fn tron_payment_sent(
     Box::new(fut.boxed().compat())
 }
 
+/// The recipient and the amount, in the smallest unit of `coin`, of the transfer that pays the taker fee of an EVM
+/// coin. Only the fee portion is sent on-chain; the burn portion, if any, is implicit and is not sent as a separate
+/// transfer.
+fn evm_fee_transfer(coin: &EthCoin, dex_fee: &DexFee, fee_addr: &[u8]) -> Result<(Address, U256), String> {
+    let address = try_s!(addr_from_raw_pubkey(fee_addr));
+    let amount = try_s!(wei_from_big_decimal(&dex_fee.fee_amount().to_decimal(), coin.decimals));
+    Ok((address, amount))
+}
+
 #[async_trait]
 impl SwapOps for EthCoin {
     fn send_taker_fee(&self, dex_fee: &DexFee, fee_addr: &[u8], _uuid: &[u8]) -> TransactionFut {
-        let address = try_tx_fus!(addr_from_raw_pubkey(fee_addr));
         // A TRON coin sends a TRX `TransferContract` or a TRC20 `transfer` of the fee, and nothing for a burn
         // share (CRD ch.21 D21.B9, §21.11C).
         if self.is_tron_family() {
+            let address = try_tx_fus!(addr_from_raw_pubkey(fee_addr));
             let (coin, dex_fee) = (self.clone(), dex_fee.clone());
             let fee_address = TronAddress::from_evm_address(address);
             let fut = async move {
@@ -68,17 +77,39 @@ impl SwapOps for EthCoin {
             };
             return Box::new(fut.boxed().compat());
         }
-        // For EVM coins, only the fee portion is sent on-chain; the burn
-        // portion (if any) is implicit — not sent as a separate transfer.
-        let amount = dex_fee.fee_amount();
+        let (address, amount) = try_tx_fus!(evm_fee_transfer(self, dex_fee, fee_addr));
+        Box::new(self.send_to_address(address, amount).map(TransactionEnum::from))
+    }
 
-        Box::new(
-            self.send_to_address(
-                address,
-                try_tx_fus!(wei_from_big_decimal(&amount.to_decimal(), self.decimals)),
-            )
-            .map(TransactionEnum::from),
-        )
+    /// The fee of [`SwapOps::send_taker_fee`], saved under the nonce lock before a node is asked to broadcast it
+    /// ([`EthCoin::send_to_address_saved_first`]). A coin of the TRON family does not support it.
+    async fn send_taker_fee_saved_first(
+        &self,
+        dex_fee: &DexFee,
+        fee_addr: &[u8],
+        _uuid: &[u8],
+        save: crate::saved_fee::SaveSignedFee,
+    ) -> Option<Result<TransactionEnum, TransactionErr>> {
+        if self.is_tron_family() {
+            return None;
+        }
+        let (address, amount) = match evm_fee_transfer(self, dex_fee, fee_addr) {
+            Ok(transfer) => transfer,
+            Err(e) => return Some(Err(TransactionErr::Plain(ERRL!("{}", e)))),
+        };
+        let sending = self.send_to_address_saved_first(address, amount, Some(save));
+        Some(sending.compat().await.map(TransactionEnum::from))
+    }
+
+    /// The read of the saved transaction comes first, and it is broadcast only when its nonce is free
+    /// ([`EthCoin::broadcast_saved_fee`]). A coin of the TRON family does not support it.
+    async fn broadcast_saved_taker_fee(&self, tx_bytes: &[u8]) -> Option<Result<TransactionEnum, TransactionErr>> {
+        use crate::eth::alloy_compat::assert_send_future;
+
+        if self.is_tron_family() {
+            return None;
+        }
+        Some(assert_send_future(self.broadcast_saved_fee(tx_bytes)).await)
     }
 
     fn send_maker_payment(
@@ -240,6 +271,17 @@ impl SwapOps for EthCoin {
             EthCoinType::Erc20 { .. } => Some(step.limit(self.gas_limit.erc20_receiver_spend)),
             EthCoinType::Tron | EthCoinType::Trc20 { .. } => None,
         }
+    }
+
+    /// An EVM platform coin, and a token whose `claim_fee_raise_cap` is absent or not 0; never TRX or a TRC20 token
+    /// (plan `legacy-claim-finality-and-fee-raise`, part 3).
+    fn raises_pending_claim_fee(&self) -> bool { self.replaces_pending_claim() }
+
+    /// The replacement of a pending legacy claim ([`EthCoin::replace_pending_claim`]).
+    async fn replace_pending_legacy_claim(&self, claim: crate::PendingClaimReplacement<'_>) -> crate::ClaimReplacement {
+        use crate::eth::alloy_compat::assert_send_future;
+
+        assert_send_future(self.replace_pending_claim(claim)).await
     }
 
     fn send_taker_refunds_payment(
@@ -406,9 +448,9 @@ impl SwapOps for EthCoin {
                         _ => return ERR!("Should have got uint token but got {:?}", decoded_input[1]),
                     }
                 },
-                // V1 ETH/ERC20 fee validation; TRON uses a separate fee validator.
-                // TRON coins are wallet-only while
-                // `TRON_SWAPS_AVAILABLE` is `false` (CRD ch.21 R-D1, R21.B3), so a swap never reaches this branch.
+                // V1 ETH/ERC20 fee validation; TRON uses a separate fee validator. `validate_fee` hands a TRON coin
+                // to `tron_validate_fee` before this match, so a TRON swap does not reach this arm; it refuses
+                // instead of panicking.
                 EthCoinType::Tron | EthCoinType::Trc20 { .. } => {
                     return ERR!("a TRON dex fee is validated by tron::swap::watch before this point");
                 },
@@ -465,7 +507,8 @@ impl SwapOps for EthCoin {
         use crate::eth::alloy_compat::assert_send_future;
 
         // A TRON coin reads `payments(id)` of the selected contract under the 32-byte secret hash (CRD ch.21
-        // §21.11C); a failed read is an error and never "not sent".
+        // §21.11C) on two agreeing nodes, and answers "not sent" only past the latest expiration a payment
+        // transaction of the swap may carry (ch.51 R100, ch.21 §21.11D); every other answer is undetermined.
         if self.is_tron_family() {
             return tron_payment_sent(self, time_lock, secret_hash, swap_contract_address, None);
         }
@@ -486,8 +529,13 @@ impl SwapOps for EthCoin {
     }
 
     /// An EVM coin has this read for a kept transaction that is the payment call of the swap (CRD ch.51, status
-    /// note of 2026-11-28 after R29). A TRON coin, a transaction of another family, and a kept transaction that is
-    /// not that call (the approval of a token, after which no payment was signed) have none.
+    /// note of 2026-11-28 after R29). A transaction of another family, and a kept transaction that is not that call
+    /// (the approval of a token, after which no payment was signed) have none.
+    ///
+    /// A TRON coin has it for a kept TRON payment call of its own address for the swap: the answer is that of
+    /// [`SwapOps::check_if_my_payment_sent`], the agreed read with the expiry gate (CRD ch.51 R100, ch.21 §21.11D).
+    /// The send recorded the expiration of the kept transaction before its broadcast, so "not sent" is answered only
+    /// once the agreed head is past it plus the grace.
     ///
     /// The contract's state of the swap id decides first, as in [`SwapOps::check_if_my_payment_sent`]: with a
     /// payment in the contract the answer is the transaction the event search finds. With none, "not sent" is
@@ -505,7 +553,22 @@ impl SwapOps for EthCoin {
         use crate::eth::alloy_compat::assert_send_future;
 
         if self.is_tron_family() {
-            return None;
+            let TransactionEnum::TronTransaction(failed_tx) = failed_tx else {
+                return None;
+            };
+            let contract = TronAddress::from_evm_address(swap_contract_address.try_to_address().ok()?);
+            let secret_hash_32 = crate::eth::tron::swap::require_32_byte_hash(secret_hash).ok()?;
+            let id = crate::eth::tron::swap::tron_swap_id(time_lock, &secret_hash_32);
+            if !tron_send::is_own_payment_call(self, failed_tx, &contract, &id) {
+                return None;
+            }
+            return Some(tron_payment_sent(
+                self,
+                time_lock,
+                secret_hash,
+                swap_contract_address,
+                None,
+            ));
         }
         let TransactionEnum::SignedEthTx(failed_tx) = failed_tx else {
             return None;
@@ -530,8 +593,9 @@ impl SwapOps for EthCoin {
     }
 
     /// An EVM coin has this op for the kept transaction for which it has the read of
-    /// [`SwapOps::check_if_my_payment_sent_after_failed_send`]: the payment call of the swap. A TRON coin, a
-    /// transaction of another family and a kept transaction that is not that call have none.
+    /// [`SwapOps::check_if_my_payment_sent_after_failed_send`]: the payment call of the swap. A TRON coin (nothing is
+    /// broadcast again: the read answers from the agreed, gated read alone, CRD ch.21 §21.11D), a transaction of
+    /// another family and a kept transaction that is not that call have none.
     async fn rebroadcast_payment_after_failed_send(
         &self,
         kept_tx: &TransactionEnum,
@@ -552,7 +616,105 @@ impl SwapOps for EthCoin {
         if !self.is_own_payment_call(kept_tx, swap_contract_address, &id) {
             return None;
         }
-        Some(assert_send_future(self.rebroadcast_kept_payment(kept_tx)).await)
+        // CRD ch.35, status note of 2026-12-14 after R35.1.12, item 1: a second broadcast that answers that a node
+        // holds the transaction starts the look for it. The answer does not wait for the look (item 4).
+        let kind = crate::KeptTransactionKind::Payment;
+        Some(assert_send_future(self.rebroadcast_kept_send_with_look(kept_tx, kind)).await)
+    }
+
+    /// An EVM coin has this read for a signed EVM transaction that the coin's own address signed (CRD ch.51 §51.6M
+    /// R140, R141; CRD ch.35, status note of 2026-12-13 after R35.1.12, item 1). A TRON coin, a transaction of
+    /// another family and a transaction another address signed have none.
+    ///
+    /// The node requests are those of [`SwapOps::check_if_my_payment_sent_after_failed_send`] without the state of
+    /// the swap contract: the transaction by its hash, then its receipt, or the signer's transaction count when the
+    /// node does not return the transaction ([`EthCoin::kept_transaction_read`]).
+    ///
+    /// A read that finds the transaction returned by a node and not mined starts the look for it
+    /// ([`EthCoin::start_look_for_kept_send`]; CRD ch.35, status note of 2026-12-14 after R35.1.12, item 1). A read
+    /// that finds it mined starts none, and neither does any other answer. The answer is the one of the read and
+    /// does not wait for the look (item 4).
+    fn read_kept_transaction(
+        &self,
+        kept_tx: &TransactionEnum,
+    ) -> Option<Box<dyn Future<Item = crate::KeptTransactionState, Error = String> + Send>> {
+        use crate::eth::alloy_compat::assert_send_future;
+
+        let kept_tx = self.own_kept_transaction(kept_tx)?.clone();
+        let selfi = self.clone();
+        let fut = async move {
+            let read = assert_send_future(selfi.kept_transaction_read(KeptSend::of(&kept_tx))).await?;
+            if read == KeptTransactionRead::HeldNotMined {
+                selfi.start_look_for_kept_send(&kept_tx);
+            }
+            Ok(read.state())
+        };
+        Some(Box::new(fut.boxed().compat()))
+    }
+
+    /// An EVM coin has this op for the transaction for which it has the read of
+    /// [`SwapOps::read_kept_transaction`] (CRD ch.51 §51.6M R142 item 3; CRD ch.35, status note of 2026-12-13 after
+    /// R35.1.12, item 2). The nonce of a transaction a node holds is recorded as that of an accepted broadcast
+    /// ([`EthCoin::rebroadcast_kept_payment`]).
+    ///
+    /// A second broadcast that answers that a node holds the transaction starts the look for it
+    /// ([`EthCoin::rebroadcast_kept_send_with_look`]; CRD ch.35, status note of 2026-12-14 after R35.1.12, item 1).
+    async fn rebroadcast_kept_transaction(
+        &self,
+        kept_tx: &TransactionEnum,
+        kind: crate::KeptTransactionKind,
+    ) -> Option<crate::PaymentRebroadcast> {
+        use crate::eth::alloy_compat::assert_send_future;
+
+        let kept_tx = self.own_kept_transaction(kept_tx)?;
+        Some(assert_send_future(self.rebroadcast_kept_send_with_look(kept_tx, kind)).await)
+    }
+
+    /// CRD ch.51 §51.6J, status note of 2026-12-14, items 3 and 5: the legacy claim and refund of an EVM coin and of
+    /// an ERC20 token are sent by a covered send path (`sign_and_send_transaction_priced_impl`). Those of a coin of
+    /// the TRON family are sent by another path. Its refund hands its transaction to a recovery attempt as well, so
+    /// that the recovery record keeps it, and its claim hands nothing over. The family is not covered all the same:
+    /// a TRON transaction expires, so its recorded bytes are never broadcast again.
+    fn legacy_htlc_spend_is_covered(&self) -> bool { !self.is_tron_family() }
+
+    /// CRD ch.51, status note of 2026-12-19 after R118, item 4: the swap contract of an EVM coin or an ERC20 token can
+    /// show the maker's own payment as refunded while no node returns the refund's log, so the maker reads it before
+    /// it sends a refund. A coin of the TRON family reads its swaps through its own operations.
+    fn reads_own_refund_before_refund_send(&self) -> bool { !self.is_tron_family() }
+
+    /// A TRON transaction expires, and the coin has no read of a kept transaction ([`SwapOps::read_kept_transaction`]):
+    /// [`tron::swap::send::CLAIM_EXPIRY_BOUND_SECS`](crate::eth::tron::swap::send::CLAIM_EXPIRY_BOUND_SECS): 60 s of
+    /// expiry, 30 s of grace and 60 s for the solidified state to show a claim mined at the end of its window.
+    fn claim_expiry_bound_secs(&self) -> Option<u64> {
+        self.is_tron_family()
+            .then_some(crate::eth::tron::swap::send::CLAIM_EXPIRY_BOUND_SECS)
+    }
+
+    /// The expiration of the recorded TRON transaction plus the grace and the lag of the solidified state
+    /// (`tron::swap::send::recorded_refund_blocks_until_ms`),
+    /// while that time is ahead and within the longest wait a refund can have. Bytes that are not a TRON transaction,
+    /// and a coin outside the TRON family, answer `None`.
+    fn recorded_refund_blocks_until_ms(&self, tx_hex: &[u8], now_ms: u64) -> Option<u64> {
+        if !self.is_tron_family() {
+            return None;
+        }
+        let recorded = crate::eth::tron::swap::TronSwapTx::from_bytes(tx_hex).ok()?;
+        crate::eth::tron::swap::send::recorded_refund_blocks_until_ms(recorded.raw().expiration, now_ms)
+    }
+
+    /// CRD ch.51 §51.6J, status note of 2026-12-14, item 4: the recorded bytes go to every node of the coin, nothing
+    /// is signed, and a refusal by every node is followed by the read of the state of the transaction
+    /// ([`EthCoin::rebroadcast_recorded`]). `known_to_server` of a refusal is `true` when that read answers that
+    /// the transaction is held.
+    ///
+    /// The second broadcast starts the look for a kept transaction that a node holds, once per transaction: when a
+    /// node takes the transaction or answers that it already has it, and when every node refuses it and the read
+    /// shows that a node returns it and it is not mined (CRD ch.51 §51.6J, status note of 2026-12-14; CRD ch.35,
+    /// status note of 2026-12-14 after R35.1.12). The answer does not wait for the look.
+    async fn rebroadcast_recorded_spend(&self, tx_hex: &[u8]) -> crate::broadcast_watch::RecordedRebroadcast {
+        use crate::eth::alloy_compat::assert_send_future;
+
+        assert_send_future(self.rebroadcast_recorded(tx_hex)).await
     }
 
     /// A TRON coin also compares the stored payment hash with the one of the payment this swap would send;
@@ -595,12 +757,12 @@ impl SwapOps for EthCoin {
         swap_contract_address: &Option<BytesJson>,
     ) -> Result<Option<FoundSwapTxSpend>, String> {
         if self.is_tron_family() {
-            return tron_watch::search_for_spend(self, tx, swap_contract_address)
+            return tron_watch::search_for_spend(self, tx, swap_contract_address, true)
                 .await
                 .map_err(|e| e.to_string());
         }
         let swap_contract_address = try_s!(swap_contract_address.try_to_address());
-        self.search_for_swap_tx_spend(tx, swap_contract_address, search_from_block)
+        self.search_for_own_swap_tx_spend(tx, swap_contract_address, search_from_block)
             .await
     }
 
@@ -615,7 +777,7 @@ impl SwapOps for EthCoin {
         swap_contract_address: &Option<BytesJson>,
     ) -> Result<Option<FoundSwapTxSpend>, String> {
         if self.is_tron_family() {
-            return tron_watch::search_for_spend(self, tx, swap_contract_address)
+            return tron_watch::search_for_spend(self, tx, swap_contract_address, false)
                 .await
                 .map_err(|e| e.to_string());
         }
@@ -623,6 +785,23 @@ impl SwapOps for EthCoin {
         self.search_for_swap_tx_spend(tx, swap_contract_address, search_from_block)
             .await
     }
+
+    /// The progress of the log search of the nodes asked on their own (CRD ch.39, status note of 2026-12-13 after
+    /// R39.5.5). The lock time and the secret hash give the swap id of the payment, which the records are kept by.
+    fn spend_search_progress(
+        &self,
+        time_lock: u32,
+        _first_pub: &[u8],
+        _second_pub: &[u8],
+        secret_hash: &[u8],
+    ) -> Option<String> {
+        self.agreed_spend_scan_progress(&self.etomic_swap_id(time_lock, secret_hash))
+    }
+
+    /// A TRX or TRC20 coin keeps its payment under SHA-256 of the lock time and the secret hash, both new for each
+    /// swap, so a swap this process started has no payment before its first send (CRD ch.39 R39.11.27, ch.51 R100,
+    /// ch.21 §21.11D). An EVM coin keeps the default `false`.
+    fn payment_id_is_new_per_swap(&self) -> bool { self.is_tron_family() }
 
     fn extract_secret(&self, secret_hash: &[u8], spend_tx: &[u8]) -> Result<Vec<u8>, String> {
         if self.is_tron_family() {
@@ -718,6 +897,17 @@ impl SwapOps for EthCoin {
         Box::new(fut.boxed().compat())
     }
 
+    /// A TRON refund that signed nothing because the agreed payment state before it was undetermined goes back
+    /// through the refund gate (CRD ch.51 R100, ch.39 R39.5.13; see
+    /// [`crate::eth::tron::swap::watch::retriable_refund_rejection`]). Every other refund error of the family is
+    /// terminal, as the trait default.
+    fn retriable_refund_rejection(&self, rejection: &str) -> Option<String> {
+        if self.is_tron_family() {
+            return tron_watch::retriable_refund_rejection(rejection);
+        }
+        None
+    }
+
     fn negotiate_swap_contract_addr(
         &self,
         other_side_address: Option<&[u8]>,
@@ -746,6 +936,18 @@ impl SwapOps for EthCoin {
                 .map(|addr| Some(addr.as_bytes().to_vec().into()))
                 .ok_or_else(|| MmError::new(NegotiateSwapContractAddrErr::NoOtherAddrAndNoFallback)),
         }
+    }
+
+    /// CRD ch.51 R99: a maker address this coin does not accept selects the coin's own fallback contract, when
+    /// one is configured.
+    fn negotiate_swap_contract_addr_as_taker(
+        &self,
+        other_side_address: Option<&[u8]>,
+    ) -> Result<Option<BytesJson>, MmError<NegotiateSwapContractAddrErr>> {
+        crate::taker_selection_with_own_fallback(
+            self.negotiate_swap_contract_addr(other_side_address),
+            self.fallback_swap_contract.as_ref().map(|addr| addr.as_bytes()),
+        )
     }
 
     fn get_htlc_key_pair(&self) -> Option<keys::KeyPair> { None }

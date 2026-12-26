@@ -11,6 +11,7 @@
 //!   alloy `RootProvider<Ethereum>` instance KDF talks to nodes through.
 //! - [`transport::AlloyTransport`] — the custom alloy `Transport` impl
 //!   wrapping the shared `hyper` client and KDF event handlers.
+//! - `node_set` — what a platform coin and its tokens know together of their nodes (CRD ch.64).
 //! - [`send_shim::assert_send_future`] — `Send`-asserting identity
 //!   wrapper required because some alloy futures are conditionally
 //!   `!Send` on WASM (sound on the single-threaded WASM runtime).
@@ -24,10 +25,11 @@
 //!   project; the `alloy` crate family is dual-licensed MIT/Apache-2.0
 //!   and therefore GPLv2-compatible (per LP-17 prompt §0).
 
+pub(crate) mod node_set;
 pub mod provider;
 pub mod send_shim;
 pub mod transport;
 
-pub use provider::{build_direct_provider, build_provider, provider_with_own_node_order, KdfProvider};
+pub use provider::{build_provider, provider_with_own_node_order, KdfProvider};
 pub use send_shim::assert_send_future;
 pub use transport::AlloyTransport;

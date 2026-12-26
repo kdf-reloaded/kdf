@@ -2,13 +2,17 @@
 //! utility functions, and coin construction.
 
 use super::*;
+use crate::broadcast_watch::{hand_over_built, hand_over_outcome, BroadcastOutcome, RecordedRebroadcast};
 // LP-17: bring alloy `Provider` trait into scope so `RootProvider`'s
 // inherent + trait methods (`client()`, `get_block_number()`, etc.) are
 // callable from the helpers below.
 use crate::eth::alloy_compat::transport::NotedFailure;
 use crate::eth::eth_logs_window::REORG_MARGIN_BLOCKS;
+use crate::eth::eth_nonce_round::RoundEnd;
 use crate::hd_wallet::{HDAccountOps, HDWalletCoinOps, HDWalletOps};
 use crate::node_url::{host_only, scrub_node_url};
+use crate::saved_fee::SaveSignedFee;
+use crate::utxo::SIGNED_FEE_NOT_SAVED;
 use crate::{ClaimGasStep, CoinWithDerivationMethod, CryptoCtx, KeyPairPolicy};
 use alloy::providers::Provider as _;
 use crypto::{Bip44DerivationPath, HDPathToCoin};
@@ -779,16 +783,34 @@ pub(crate) struct EvmWithdrawPlan {
 /// software / MetaMask path and the Trezor device-signing path. Given the
 /// already-resolved `sender_address`, it validates and resolves the recipient,
 /// checks the balance, applies max / amount and fee handling, resolves the gas
-/// and gas price, holds the shared nonce lock while fetching the nonce, and
-/// builds the unsigned legacy EIP-155 transaction. The returned nonce-lock guard
-/// must be held by the caller through signing so a concurrent withdrawal cannot
-/// reuse the selected nonce.
+/// and gas price, holds the nonce lock of the chain and `sender_address` while
+/// fetching the nonce, and builds the unsigned legacy EIP-155 transaction. The
+/// returned nonce-lock guard must be held by the caller through signing so a
+/// concurrent signing site of the same chain and address cannot reuse the
+/// selected nonce.
+///
+/// The nonce is read as every transaction of the coin reads it (CRD ch.35, status
+/// note of 2026-12-14 after T35.41, items 2 and 3; `EthCoin::nonce_for_build`):
+/// the nonce the nodes agree on, with the wait on a stale round, for
+/// `sender_address`. No record is written.
 pub(crate) async fn build_evm_withdraw_plan(
     ctx: &MmArc,
     coin: &EthCoin,
     req: &WithdrawRequest,
     sender_address: Address,
-) -> MmResult<(EvmWithdrawPlan, common::custom_futures::TimedMutexGuard<'static, ()>), WithdrawError> {
+) -> MmResult<(EvmWithdrawPlan, NonceLockGuard), WithdrawError> {
+    build_evm_withdraw_plan_within(ctx, coin, req, sender_address, BUILD_NONCE_STEP_LIMIT_S).await
+}
+
+/// [`build_evm_withdraw_plan`] with the limit of one making of step 1 of the nonce read given, in seconds.
+/// Production passes [`BUILD_NONCE_STEP_LIMIT_S`]; a test passes a shorter one.
+pub(crate) async fn build_evm_withdraw_plan_within(
+    ctx: &MmArc,
+    coin: &EthCoin,
+    req: &WithdrawRequest,
+    sender_address: Address,
+    nonce_step_limit_s: f64,
+) -> MmResult<(EvmWithdrawPlan, NonceLockGuard), WithdrawError> {
     let to_addr = coin
         .address_from_str(&req.to)
         .map_to_mm(WithdrawError::InvalidAddress)?;
@@ -888,8 +910,10 @@ pub(crate) async fn build_evm_withdraw_plan(
         eth_value -= total_fee;
         wei_amount -= total_fee;
     };
-    let nonce_lock = NONCE_LOCK
-        .lock(|_start, _now| {
+    let coins_ctx = CoinsContext::from_ctx(ctx).map_to_mm(WithdrawError::InternalError)?;
+    let nonce_lock = coins_ctx
+        .evm_nonce_locks
+        .lock(&coin.nonce_chain(), sender_address, |_start, _now| {
             if ctx.is_stopping() {
                 let error = "MM is stopping, aborting withdraw in NONCE_LOCK".to_owned();
                 return MmError::err(WithdrawError::InternalError(error));
@@ -897,11 +921,11 @@ pub(crate) async fn build_evm_withdraw_plan(
             Ok(0.5)
         })
         .await?;
-    let nonce_fut = get_addr_nonce(sender_address, coin.web3_instances.clone()).compat();
-    let nonce = match select(nonce_fut, Timer::sleep(30.)).await {
-        Either::Left((nonce_res, _)) => nonce_res.map_to_mm(WithdrawError::Transport)?,
-        Either::Right(_) => return MmError::err(WithdrawError::Transport("Get address nonce timed out".to_owned())),
-    };
+    let nonce = coin
+        .nonce_for_build(coins_ctx.clone(), sender_address, nonce_step_limit_s)
+        .compat()
+        .await
+        .map_to_mm(WithdrawError::Transport)?;
     let unsigned = UnSignedEthTx {
         nonce,
         value: eth_value,
@@ -1138,7 +1162,24 @@ pub(crate) async fn withdraw_impl_with_progress(
     )
 }
 
+/// Signs the EVM transaction that `args` describes with the key of `coin` and returns its bytes; nothing is
+/// broadcast.
+///
+/// The nonce is read as every transaction of the coin reads it (CRD ch.35, status note of 2026-12-14 after T35.41,
+/// items 2 and 3; `EthCoin::nonce_for_build`): the nonce the nodes agree on, with the wait on a stale round, for
+/// the coin's own address. The lock of the chain and that address is held for the read and the signing. No record
+/// is written.
 pub async fn sign_raw_eth_tx_impl(coin: EthCoin, args: SignRawTransactionRequest) -> RawTransactionResult {
+    sign_raw_eth_tx_within(coin, args, BUILD_NONCE_STEP_LIMIT_S).await
+}
+
+/// [`sign_raw_eth_tx_impl`] with the limit of one making of step 1 of the nonce read given, in seconds. Production
+/// passes [`BUILD_NONCE_STEP_LIMIT_S`]; a test passes a shorter one.
+pub(crate) async fn sign_raw_eth_tx_within(
+    coin: EthCoin,
+    args: SignRawTransactionRequest,
+    nonce_step_limit_s: f64,
+) -> RawTransactionResult {
     // A TRX or TRC20 coin is refused before the nonce is asked for (CRD ch.21 D7): the request describes an EVM
     // transaction, and the coin has no EVM node to read a nonce from.
     if coin.is_tron_family() {
@@ -1168,16 +1209,24 @@ pub async fn sign_raw_eth_tx_impl(coin: EthCoin, args: SignRawTransactionRequest
         wei_from_big_decimal(&eth_args.gas_price, 9).mm_err(|e| RawTransactionError::InvalidParam(e.to_string()))?;
     let gas_limit = U256::from(eth_args.gas_limit);
 
-    let nonce_fut = get_addr_nonce(coin.my_address, coin.web3_instances.clone()).compat();
-    let nonce = match select(nonce_fut, Timer::sleep(30.)).await {
-        Either::Left((Ok(n), _)) => n,
-        Either::Left((Err(e), _)) => return MmError::err(RawTransactionError::Transport(e)),
-        Either::Right(_) => {
-            return MmError::err(RawTransactionError::Transport(
-                "Get address nonce timed out".to_string(),
-            ))
-        },
-    };
+    let ctx = MmArc::from_weak(&coin.ctx).or_mm_err(|| RawTransactionError::InternalError("No context".to_owned()))?;
+    let coins_ctx = CoinsContext::from_ctx(&ctx).map_to_mm(RawTransactionError::InternalError)?;
+    // The guard is held to the end of the function: over the read of the nonce and the signing.
+    let _nonce_lock = coins_ctx
+        .evm_nonce_locks
+        .lock(&coin.nonce_chain(), coin.my_address, |_start, _now| {
+            if ctx.is_stopping() {
+                let error = "MM is stopping, aborting sign_raw_transaction in NONCE_LOCK".to_owned();
+                return MmError::err(RawTransactionError::InternalError(error));
+            }
+            Ok(0.5)
+        })
+        .await?;
+    let nonce = coin
+        .nonce_for_build(coins_ctx.clone(), coin.my_address, nonce_step_limit_s)
+        .compat()
+        .await
+        .map_to_mm(RawTransactionError::Transport)?;
 
     let tx = UnSignedEthTx {
         nonce,
@@ -1239,14 +1288,6 @@ pub fn signed_eth_tx_from_bytes(bytes: &[u8]) -> Result<SignedEthTx, String> {
     })?;
     let signed = try_s!(SignedEthTx::new(tx));
     Ok(signed)
-}
-
-// We can use a shared nonce lock for all ETH coins.
-// It's highly likely that we won't experience any issues with it as we won't need to send "a lot" of transactions concurrently.
-// For ETH it makes even more sense because different ERC20 tokens can be running on same ETH blockchain.
-// So we would need to handle shared locks anyway.
-lazy_static! {
-    pub(crate) static ref NONCE_LOCK: TimedAsyncMutex<()> = TimedAsyncMutex::new(());
 }
 
 /// Resolved pricing of a swap transaction; the variant fixes the serialized form.
@@ -1523,6 +1564,25 @@ pub async fn sign_and_send_transaction_impl(
 /// [`sign_and_send_transaction_impl`] with the fee of the transaction given instead of fetched, when `fee` is
 /// `Some`: the one fetch that priced the gas-limit estimation of the same transaction (CRD ch.56 R6) also
 /// prices the signature. The nonce lock is taken as always, after which `None` fetches the fee as before.
+///
+/// The nonce (CRD ch.35, status note of 2026-12-14 after T35.41): the send holds the nonce lock of its chain and
+/// the coin's own address (item 3) and signs with the nonce the nodes agree on, after the wait on a stale round
+/// and the request for the recorded transaction at its bound (items 1, 2 and 5;
+/// [`super::eth_stale_nonce::agreed_pending_nonce`]). The transaction goes to the nodes of that read. After the
+/// acceptance the send polls the highest pending nonce until it is above the nonce of the transaction, until the
+/// node is stopping, or for 30 seconds, and then returns the transaction (item 4).
+///
+/// A broadcast that a node accepted is followed by the look after the send (CRD ch.35 R35.1.12, status note of
+/// 2026-12-12; [`super::eth_look_after_send::start_look_after_send`]): a task of the coin instance that asks
+/// whether the coin's nodes return the transaction and broadcasts the same signed bytes again while too few of them
+/// do. The send does not wait for it, and its result, its errors and what it records do not depend on it.
+///
+/// The send is a covered send path of a recovery attempt of a legacy swap (CRD ch.51 §51.6J, status note of
+/// 2026-12-14, items 1 and 2; [`crate::broadcast_watch`]): inside an attempt it hands over the signed transaction
+/// before a node is asked to broadcast it, under the nonce lock, and then the outcome of the broadcast
+/// ([`failed_broadcast_outcome`]). A send that ends before a transaction is signed hands over nothing. Outside an
+/// attempt both calls do nothing, and in either case the result of the send, its error with the kept transaction,
+/// the nonce it records and its look are the same.
 pub(crate) async fn sign_and_send_transaction_priced_impl(
     ctx: MmArc,
     coin: EthCoin,
@@ -1532,46 +1592,84 @@ pub(crate) async fn sign_and_send_transaction_priced_impl(
     gas: U256,
     fee: Option<SwapFee>,
 ) -> Result<SignedEthTx, TransactionErr> {
+    let look_asks_after_s = super::eth_look_after_send::LOOK_ASKS_AFTER_S;
+    sign_and_send_transaction_paced_impl(ctx, coin, value, action, data, gas, fee, look_asks_after_s, None).await
+}
+
+/// The outcome that a broadcast of an EVM coin's send which no asked node took hands to a recovery attempt of a
+/// legacy swap (CRD ch.51 §51.6J, status note of 2026-12-14, item 1): a refusal when every asked node refused the
+/// transaction, and unknown for every other kind, among them a node that gave no answer about the transaction and a
+/// node that answered that it already has it. `text` is the text of the error the send returns.
+fn failed_broadcast_outcome(kind: crate::FailedBroadcastKind, text: String) -> BroadcastOutcome {
+    use crate::FailedBroadcastKind;
+
+    match kind {
+        FailedBroadcastKind::EveryNodeRefused => BroadcastOutcome::Refused(text),
+        FailedBroadcastKind::NotEveryNodeAnswered | FailedBroadcastKind::NodeAlreadyHasIt => {
+            BroadcastOutcome::Unknown(text)
+        },
+    }
+}
+
+/// [`sign_and_send_transaction_priced_impl`] with the pace of the look after the send given: the asks of the look
+/// are made `look_asks_after_s` seconds after the acceptance of the broadcast. Production passes
+/// [`super::eth_look_after_send::LOOK_ASKS_AFTER_S`]; a test passes shorter ones.
+///
+/// `save` is given for a taker fee that is saved before it is broadcast (CRD ch.51 R27;
+/// [`EthCoin::send_to_address_saved_first`]). It is called with the signed bytes, under the nonce lock and before a
+/// node is asked to broadcast them. When it fails, nothing is broadcast, no nonce is recorded, and the send ends with
+/// a plain error that carries no transaction. Every other send passes `None`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn sign_and_send_transaction_paced_impl(
+    ctx: MmArc,
+    coin: EthCoin,
+    value: U256,
+    action: Action,
+    data: Vec<u8>,
+    gas: U256,
+    fee: Option<SwapFee>,
+    look_asks_after_s: [f64; 3],
+    save: Option<SaveSignedFee>,
+) -> Result<SignedEthTx, TransactionErr> {
     let mut status = ctx.log.status_handle();
     macro_rules! tags {
         () => {
             &[&"sign-and-send"]
         };
     }
-    let _nonce_lock = NONCE_LOCK
-        .lock(|start, now| {
-            if ctx.is_stopping() {
-                return ERR!("MM is stopping, aborting sign_and_send_transaction_impl in NONCE_LOCK");
-            }
-            if start < now {
-                status.status(tags!(), "Waiting for NONCE_LOCK…")
-            }
-            Ok(0.5)
-        })
-        .await;
-    status.status(tags!(), "get_addr_nonce…");
     let addr = coin.my_address;
-    let web3s = &coin.web3_instances;
-    // CRD ch.35 R35.1.12A items 1 to 4: step 1 is asked again while its answer is not above the nonce of the last
-    // accepted broadcast of the chain and address, and an accepted broadcast is recorded.
-    let stale_guard = if coin.guards_stale_nonce() {
-        Some((try_tx_s!(CoinsContext::from_ctx(&ctx)), coin.nonce_chain()))
-    } else {
-        None
-    };
-    let pending = match &stale_guard {
-        Some((coins_ctx, chain)) => try_tx_s!(
-            super::eth_stale_nonce::pending_nonce_not_stale(
-                &coins_ctx.evm_accepted_nonces,
-                coin.ticker(),
-                chain,
-                addr,
-                || pending_nonce_from_nodes(addr, web3s, NONCE_ROUND_INTERVAL_S)
-            )
+    let coins_ctx = try_tx_s!(CoinsContext::from_ctx(&ctx));
+    let chain = coin.nonce_chain();
+    // CRD ch.35, status note of 2026-12-14 after T35.41, item 3: the lock of the chain and the sending address.
+    // A wait that ends because the node is stopping ends the send: no nonce is read, nothing is signed or broadcast,
+    // and the error carries the marker that says so ([`crate::swap_evidence::SEND_STOPPED_BEFORE_SIGNING`]).
+    let _nonce_lock = try_tx_s!(
+        coins_ctx
+            .evm_nonce_locks
+            .lock(&chain, addr, |start, now| {
+                if ctx.is_stopping() {
+                    return Err(crate::swap_evidence::send_stopped_before_signing_text(coin.ticker()));
+                }
+                if start < now {
+                    status.status(tags!(), "Waiting for NONCE_LOCK…")
+                }
+                Ok(0.5)
+            })
             .await
-        ),
-        None => try_tx_s!(pending_nonce_from_nodes(addr, web3s, NONCE_ROUND_INTERVAL_S).await),
-    };
+    );
+    status.status(tags!(), "get_addr_nonce…");
+    // CRD ch.35, status note of 2026-12-14 after T35.41, items 1, 2 and 5, and R35.1.12A items 1 to 4: the nonce is
+    // the one the nodes agree on, step 1 is asked again while no answer counts against the nonce of the last
+    // accepted broadcast of the chain and address, at the bound of that wait the nodes are asked for the recorded
+    // transaction, and an accepted broadcast is recorded. Which nodes are read, and how their answers are counted,
+    // follows the policy of the coin for swap evidence, as the coin holds it since its activation: under a trusted
+    // node the read asks the trusted entries alone, and the transaction goes to them alone.
+    let records = &coins_ctx.evm_accepted_nonces;
+    let stale_guard = coin.guards_stale_nonce();
+    let readers = coin.nonce_readers();
+    let step_one = |round| pending_nonce_answers(addr, &readers.nodes, round, NONCE_ROUND_INTERVAL_S);
+    let read = super::eth_stale_nonce::agreed_pending_nonce;
+    let pending = try_tx_s!(read(records, stale_guard, coin.ticker(), &chain, addr, &readers, step_one).await);
     let nonce = pending.nonce;
     // CRD R35.6.6 / R35.6A.17: the stored policy decides both the pricing and the serialized form.
     let policy = coin.swap_gas_fee_policy();
@@ -1598,56 +1696,150 @@ pub(crate) async fn sign_and_send_transaction_priced_impl(
         SwapTx::Eip1559(tx) => try_tx_s!(coin.sign_eip1559_tx_for_send(tx)),
     };
     let bytes = rlp::encode(&signed).to_vec();
+    // CRD ch.51 §51.6J, status note of 2026-12-14, items 1 and 2: a recovery attempt of a legacy swap is handed the
+    // signed transaction here, after the signing and before a node is asked to broadcast it, while the send holds
+    // its nonce lock. Outside an attempt nothing is built and nothing is waited for.
+    hand_over_built(|| TransactionEnum::from(signed.clone())).await;
+    // CRD ch.51 R27: a taker fee is broadcast only after the swap has saved its signed bytes.
+    if let Some(save) = save {
+        if let Err(e) = save(bytes.clone()).await {
+            return Err(TransactionErr::Plain(format!("{SIGNED_FEE_NOT_SAVED}: {e}")));
+        }
+    }
     status.status(tags!(), "send_raw_transaction…");
 
-    // CRD ch.35 R35.1.12 step 2: the transaction goes to the nodes that reported the highest pending nonce,
+    // CRD ch.35 R35.1.12 step 2: the transaction goes to the nodes of the read ([`PendingNonce::nodes`]),
     // concurrently, instead of through the failover path. Wire-level method (`eth_sendRawTransaction`) and the
     // broadcast bytes are unchanged.
     if let Err(failed) = broadcast_signed_tx(&pending.nodes, &bytes).await {
+        let kind = failed.kind;
         // CRD ch.56 R5 / D5(b): a rejection for a fee cap below the base fee is returned typed, with the signed
         // transaction kept as for any failed broadcast; it is neither retried nor signed again.
-        if let Some(rejection) = classify_fee_cap_below_base_fee(&failed.text) {
+        let err = if let Some(rejection) = classify_fee_cap_below_base_fee(&failed.text) {
             discard_cached_gas_price(&coin.ctx, &coin.gas_price_chain());
-            return Err(TransactionErr::FeeCapBelowBaseFee {
+            TransactionErr::FeeCapBelowBaseFee {
                 rejection,
                 tx: Some(TransactionEnum::from(signed)),
-                broadcast: Some(failed.kind),
-            });
-        }
-        // The signed transaction is kept, and the error says how the asked nodes answered.
-        return Err(TransactionErr::BroadcastFailed {
-            tx: TransactionEnum::from(signed),
-            text: format!("{}:{}] {:?}", file!(), line!(), ERRL!("{}", failed.text)),
-            kind: failed.kind,
-        });
+                broadcast: Some(kind),
+            }
+        } else {
+            // The signed transaction is kept, and the error says how the asked nodes answered.
+            TransactionErr::BroadcastFailed {
+                tx: TransactionEnum::from(signed),
+                text: format!("{}:{}] {:?}", file!(), line!(), ERRL!("{}", failed.text)),
+                kind,
+            }
+        };
+        // CRD ch.51 §51.6J, status note of 2026-12-14, item 1: every end of a broadcast that no node took is handed
+        // over, with the text of the error the send returns.
+        hand_over_outcome(|| failed_broadcast_outcome(kind, err.get_plain_text_format()));
+        return Err(err);
     }
-    if let Some((coins_ctx, chain)) = &stale_guard {
-        coins_ctx.evm_accepted_nonces.record(chain, addr, nonce);
+    // CRD ch.51 §51.6J, status note of 2026-12-14, item 1: a node took the transaction.
+    hand_over_outcome(|| BroadcastOutcome::Accepted);
+    let accepted_at = records.now();
+    if stale_guard {
+        records.record(&chain, addr, nonce, signed.tx_hash());
     }
+    // CRD ch.35 R35.1.12, status note of 2026-12-12: the look after the accepted send is a task of the coin
+    // instance, started here. The nonce wait below does not wait for it.
+    super::eth_look_after_send::start_look_after_send(&ctx, &coin, bytes, look_asks_after_s);
 
     status.status(tags!(), "get_addr_nonce…");
+    // CRD ch.35 R35.1.12 step 3 and the status note of 2026-12-14 after T35.41, item 4: the polls end when a node
+    // reports a pending nonce above the nonce of the transaction, by the highest answer, when the node is stopping,
+    // or `NONCE_WAIT_BOUND_S` after the acceptance. The bound is looked at between two polls, and a poll whose read
+    // failed is followed by the same pause as any other poll.
     loop {
         // Check every second till ETH nodes recognize that nonce is increased
         // Parity has reliable "nextNonce" method that always returns correct nonce for address
         // But we can't expect that all nodes will always be Parity.
         // Some of ETH forks use Geth only so they don't have Parity nodes at all.
-        let new_nonce = match get_addr_nonce(coin.my_address, coin.web3_instances.clone())
+        match get_addr_nonce(coin.my_address, coin.web3_instances.clone(), pending.nodes.clone())
             .compat()
             .await
         {
-            Ok(n) => n,
-            Err(e) => {
-                log!("Error " [e] " getting " [coin.ticker()] " " [coin.my_address] " nonce");
-                // we can just keep looping in case of error hoping it will go away
-                continue;
-            },
-        };
-        if new_nonce > nonce {
+            Ok(new_nonce) if new_nonce > nonce => break,
+            Ok(_) => (),
+            // The next poll is made after the pause, hoping the error will go away.
+            Err(e) => log!("Error " [e] " getting " [coin.ticker()] " " [coin.my_address] " nonce"),
+        }
+        if ctx.is_stopping() {
             break;
-        };
-        Timer::sleep(1.).await;
+        }
+        if records.now() - accepted_at >= super::eth_stale_nonce::NONCE_WAIT_BOUND_S {
+            let text = super::eth_stale_nonce::nonce_wait_bound_text(coin.ticker(), nonce, addr, signed.tx_hash());
+            common::log::warn!("{text}");
+            break;
+        }
+        records.pause(super::eth_stale_nonce::NONCE_WAIT_POLL_S).await;
     }
     Ok(signed)
+}
+
+/// Why [`sign_and_send_at_nonce`] did not put its transaction on the network.
+#[derive(Debug)]
+pub(crate) enum AtNonceSendError {
+    /// The transaction could not be signed; nothing was broadcast.
+    NotSigned(String),
+    /// No asked node took the signed transaction. `text` is the text of the last failure, as the node's provider gave
+    /// it; it is read, never logged by the caller.
+    NotTaken {
+        tx: SignedEthTx,
+        text: String,
+        kind: crate::FailedBroadcastKind,
+    },
+}
+
+/// Signs `tx`, whose nonce the caller chose, and broadcasts it to `nodes` (plan `legacy-claim-finality-and-fee-raise`,
+/// part 3: a replacement of a pending legacy claim). The caller holds the nonce lock of the chain and the coin's
+/// address, as [`sign_and_send_transaction_paced_impl`] holds it; this function takes no lock and reads no nonce.
+///
+/// As on the ordinary send path, the signed transaction is handed over to a recovery attempt before the broadcast and
+/// the outcome after it ([`crate::broadcast_watch`]), and an accepted broadcast records the nonce and the hash for the
+/// chain and the address (CRD ch.35 R35.1.12A item 1). A broadcast that a node answers with "already known" counts as
+/// taken and is recorded the same way. There is no wait for the nonce and no look after the send.
+pub(crate) async fn sign_and_send_at_nonce(
+    coin: &EthCoin,
+    records: &super::AcceptedNonces,
+    nodes: &[Web3Instance],
+    tx: SwapTx,
+) -> Result<SignedEthTx, AtNonceSendError> {
+    let signed = match tx {
+        SwapTx::Legacy(tx) => coin.sign_tx_for_send(tx).map_err(|e| e.to_string()),
+        SwapTx::Eip1559(tx) => coin.sign_eip1559_tx_for_send(tx),
+    }
+    .map_err(AtNonceSendError::NotSigned)?;
+    let bytes = rlp::encode(&signed).to_vec();
+    hand_over_built(|| TransactionEnum::from(signed.clone())).await;
+    let taken = match broadcast_signed_tx(nodes, &bytes).await {
+        Ok(()) => Ok(()),
+        Err(failed)
+            if failed.kind == crate::FailedBroadcastKind::NodeAlreadyHasIt
+                || crate::saved_fee::answer_means_already_known(&failed.text) =>
+        {
+            Ok(())
+        },
+        Err(failed) => Err(failed),
+    };
+    match taken {
+        Ok(()) => {
+            hand_over_outcome(|| BroadcastOutcome::Accepted);
+            if coin.guards_stale_nonce() {
+                records.record(&coin.nonce_chain(), coin.my_address, signed.nonce, signed.tx_hash());
+            }
+            Ok(signed)
+        },
+        Err(failed) => {
+            let text = ERRL!("{}", failed.text);
+            hand_over_outcome(|| failed_broadcast_outcome(failed.kind, text.clone()));
+            Err(AtNonceSendError::NotTaken {
+                tx: signed,
+                text: failed.text,
+                kind: failed.kind,
+            })
+        },
+    }
 }
 
 impl EthCoin {
@@ -1760,6 +1952,10 @@ impl EthCoin {
         let estimate_gas_mult = estimate_gas_mult_from_confs(&[&conf])
             .map_to_mm(|e| Erc20BuildError::InvalidConfig(e.to_string()))?
             .or(self.estimate_gas_mult);
+        // Plan `legacy-claim-finality-and-fee-raise`, part 3: the token's own `claim_fee_raise_cap`, never the
+        // platform coin's, read before the decimals may be read from the contract.
+        let claim_fee_raise_cap = super::eth_claim_fee_raise::claim_fee_raise_cap_from_conf(&conf)
+            .map_to_mm(Erc20BuildError::InvalidConfig)?;
         let decimals = match conf["decimals"].as_u64() {
             Some(d) if d > 0 && d <= 19 => d as u8,
             None | Some(0) => get_token_decimals(&self.web3, token_addr)
@@ -1791,9 +1987,11 @@ impl EthCoin {
             custom_token,
             (gas_limit, gas_limit_v2),
             estimate_gas_mult,
+            claim_fee_raise_cap,
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn erc20_token_from_decimals(
         &self,
         ticker: String,
@@ -1803,6 +2001,7 @@ impl EthCoin {
         custom_token: bool,
         (gas_limit, gas_limit_v2): (EthGasLimit, EthGasLimitV2),
         estimate_gas_mult: Option<f64>,
+        claim_fee_raise_cap: Option<U256>,
     ) -> EthCoin {
         let token_impl = EthCoinImpl {
             signer: self.signer.clone(),
@@ -1840,6 +2039,9 @@ impl EthCoin {
             swap_gas_fee_policy: Mutex::new(self.swap_gas_fee_policy()),
             erc20_tokens_infos: Default::default(),
             custom_token,
+            // A token keeps its own hashes (CRD ch.35, status note of 2026-12-14 after R35.1.12, item 2).
+            kept_send_looks: Default::default(),
+            claim_fee_raise_cap,
         };
         EthCoin(Arc::new(token_impl))
     }
@@ -2652,6 +2854,11 @@ impl EthCoin {
     }
 }
 
+/// The reason of the undetermined read a legacy payment validation answers when the contract shows the payment as
+/// sent and the node does not return the payment transaction.
+pub(crate) const PAYMENT_TX_NOT_RETURNED: &str =
+    "the contract shows the payment as sent, but the node does not return its transaction";
+
 #[cfg_attr(test, mockable)]
 impl EthCoin {
     pub(crate) fn sign_and_send_transaction(&self, value: U256, action: Action, data: Vec<u8>, gas: U256) -> EthTxFut {
@@ -2690,14 +2897,45 @@ impl EthCoin {
         Box::new(fut.compat())
     }
 
+    /// [`Self::sign_and_send_transaction`] of a taker fee, whose signed bytes go to `save` before they are broadcast
+    /// (CRD ch.51 R27).
+    fn sign_and_send_transaction_saved_first(
+        &self,
+        value: U256,
+        action: Action,
+        data: Vec<u8>,
+        gas: U256,
+        save: SaveSignedFee,
+    ) -> EthTxFut {
+        let ctx = try_tx_fus!(MmArc::from_weak(&self.ctx).ok_or("!ctx"));
+        let fut = Box::pin(sign_and_send_transaction_paced_impl(
+            ctx,
+            self.clone(),
+            value,
+            action,
+            data,
+            gas,
+            None,
+            super::eth_look_after_send::LOOK_ASKS_AFTER_S,
+            Some(save),
+        ));
+        Box::new(fut.compat())
+    }
+
     pub fn send_to_address(&self, address: Address, value: U256) -> EthTxFut {
-        match &self.coin_type {
-            EthCoinType::Eth => self.sign_and_send_transaction(
-                value,
-                Action::Call(address),
-                vec![],
-                U256::from(self.gas_limit.eth_send_coins),
-            ),
+        self.send_to_address_saved_first(address, value, None)
+    }
+
+    /// [`Self::send_to_address`]; with a `save` the signed bytes are handed to it before they are broadcast, and
+    /// nothing is broadcast when it fails (CRD ch.51 R27).
+    pub(crate) fn send_to_address_saved_first(
+        &self,
+        address: Address,
+        value: U256,
+        save: Option<SaveSignedFee>,
+    ) -> EthTxFut {
+        let (value, action, data, gas) = match &self.coin_type {
+            EthCoinType::Eth => (value, Action::Call(address), vec![], self.gas_limit.eth_send_coins),
             EthCoinType::Erc20 {
                 platform: _,
                 token_addr,
@@ -2705,18 +2943,20 @@ impl EthCoin {
                 let abi = try_tx_fus!(Contract::load(ERC20_ABI.as_bytes()));
                 let function = try_tx_fus!(abi.function("transfer"));
                 let data = try_tx_fus!(function.encode_input(&[Token::Address(address), Token::Uint(value)]));
-                self.sign_and_send_transaction(
-                    0.into(),
-                    Action::Call(*token_addr),
-                    data,
-                    U256::from(self.gas_limit.eth_send_erc20),
-                )
+                (0.into(), Action::Call(*token_addr), data, self.gas_limit.eth_send_erc20)
             },
             // A TRON transfer is a signed protobuf transaction, which this function's EVM transaction type cannot
             // carry. The swap's DEX fee of a TRON coin is sent by `tron::swap::send` (CRD ch.21 §21.11C).
-            EthCoinType::Tron | EthCoinType::Trc20 { .. } => Box::new(futures01::future::err(TransactionErr::Plain(
-                ERRL!("A TRON coin does not send through the EVM transfer path"),
-            ))),
+            EthCoinType::Tron | EthCoinType::Trc20 { .. } => {
+                return Box::new(futures01::future::err(TransactionErr::Plain(ERRL!(
+                    "A TRON coin does not send through the EVM transfer path"
+                ))))
+            },
+        };
+        let gas = U256::from(gas);
+        match save {
+            Some(save) => self.sign_and_send_transaction_saved_first(value, action, data, gas, save),
+            None => self.sign_and_send_transaction(value, action, data, gas),
         }
     }
 
@@ -2986,8 +3226,9 @@ impl EthCoin {
                         }),
                 )
             },
-            // V1 Ethereum HTLC refund; TRON refund is a separate flow. TRON coins are wallet-only while
-            // `TRON_SWAPS_AVAILABLE` is `false` (CRD ch.21 R-D1, R21.B3), so a swap never reaches this branch.
+            // V1 Ethereum HTLC refund; TRON refund is a separate flow. `send_taker_refunds_payment` and
+            // `send_maker_refunds_payment` hand a TRON coin to `tron_refund` before they get here, so a TRON swap
+            // does not reach this arm; it refuses instead of panicking.
             EthCoinType::Tron | EthCoinType::Trc20 { .. } => Box::new(futures01::future::err(TransactionErr::Plain(
                 ERRL!("a TRON refund is sent by tron::swap::watch before this point"),
             ))),
@@ -3361,7 +3602,17 @@ impl EthCoin {
             };
             let tx_from_rpc = match tx_from_rpc {
                 Some(t) => t,
-                None => return ERR!("Didn't find provided tx {:?} on ETH node", tx),
+                // The contract shows the payment as sent (checked above), but the node does not return its
+                // transaction, as a load-balanced endpoint can answer while one of its backends lags. The read is
+                // undetermined, so the swap step reads again until its deadline (CRD ch.51 status notes of
+                // 2026-11-23 under R17 and R28, §51.6G R100 item 3). Every refusal below stays immediate.
+                None => {
+                    return ERR!(
+                        "Payment tx {:#x}: {}",
+                        tx.hash,
+                        crate::swap_evidence::undetermined(PAYMENT_TX_NOT_RETURNED, &[])
+                    )
+                },
             };
 
             let from_addr = Address::from_slice(tx_from_rpc.inner.signer().as_slice());
@@ -3477,9 +3728,9 @@ impl EthCoin {
                         );
                     }
                 },
-                // V1 ETH/ERC20 payment validation; TRON HTLC payments use a
-                // separate validator. TRON coins are wallet-only while
-                // `TRON_SWAPS_AVAILABLE` is `false` (CRD ch.21 R-D1, R21.B3), so a swap never reaches this branch.
+                // V1 ETH/ERC20 payment validation; TRON HTLC payments use a separate validator.
+                // `validate_maker_payment` and `validate_taker_payment` hand a TRON coin to `tron_validate_payment`
+                // before they get here, so a TRON swap does not reach this arm; it refuses instead of panicking.
                 EthCoinType::Tron | EthCoinType::Trc20 { .. } => {
                     return ERR!("a TRON payment is validated by tron::swap::watch before this point");
                 },
@@ -3518,15 +3769,38 @@ impl EthCoin {
         swap_contract_address: Address,
         search_from_block: u64,
     ) -> Result<Option<FoundSwapTxSpend>, String> {
+        self.search_for_swap_tx_spend_of(tx, swap_contract_address, search_from_block, false)
+            .await
+    }
+
+    /// [`Self::search_for_swap_tx_spend`] of the node's own payment, whose "not spent" leads toward the send of its
+    /// refund.
+    pub(crate) async fn search_for_own_swap_tx_spend(
+        &self,
+        tx: &[u8],
+        swap_contract_address: Address,
+        search_from_block: u64,
+    ) -> Result<Option<FoundSwapTxSpend>, String> {
+        self.search_for_swap_tx_spend_of(tx, swap_contract_address, search_from_block, true)
+            .await
+    }
+
+    async fn search_for_swap_tx_spend_of(
+        &self,
+        tx: &[u8],
+        swap_contract_address: Address,
+        search_from_block: u64,
+        own_payment: bool,
+    ) -> Result<Option<FoundSwapTxSpend>, String> {
         let unverified: UnverifiedTransaction = try_s!(rlp::decode(tx));
         let tx = try_s!(SignedEthTx::new(unverified));
 
         let func_name = match self.coin_type {
             EthCoinType::Eth => "ethPayment",
             EthCoinType::Erc20 { .. } => "erc20Payment",
-            // V1 ETH/ERC20 search; TRON spend search uses TRON HTTP API.
-            // TRON coins are wallet-only while
-            // `TRON_SWAPS_AVAILABLE` is `false` (CRD ch.21 R-D1, R21.B3), so a swap never reaches this branch.
+            // V1 ETH/ERC20 search; TRON spend search uses TRON HTTP API. `search_for_swap_tx_spend_my` and
+            // `search_for_swap_tx_spend_other` hand a TRON coin to `tron_watch::search_for_spend` before they get
+            // here, so a TRON swap does not reach this arm; it refuses instead of panicking.
             EthCoinType::Tron | EthCoinType::Trc20 { .. } => {
                 return ERR!("a TRON spend is searched by tron::swap::watch before this point");
             },
@@ -3557,7 +3831,14 @@ impl EthCoin {
         // taken from an undetermined read.
         if let Some(policy) = self.agreed_swap_reads() {
             return self
-                .agreed_swap_tx_spend(&policy, &tx, &key.1, swap_contract_address, search_from_block)
+                .agreed_swap_tx_spend(
+                    &policy,
+                    &tx,
+                    &key.1,
+                    swap_contract_address,
+                    search_from_block,
+                    own_payment,
+                )
                 .await;
         }
         let mut current_block = try_s!(assert_send_future(self.current_block().compat()).await);
@@ -4220,16 +4501,27 @@ fn token_node_provider(platform: &super::alloy_compat::KdfProvider) -> super::al
 }
 
 /// The seconds between two rounds of the pending-nonce request while no node answers (CRD ch.35 R35.1.12).
-const NONCE_ROUND_INTERVAL_S: f64 = 1.;
+pub(crate) const NONCE_ROUND_INTERVAL_S: f64 = 1.;
 
-/// The highest pending nonce the nodes reported and the nodes that reported it (CRD ch.35 R35.1.12 step 1).
+/// A pending nonce and the nodes of step 2 (CRD ch.35 R35.1.12 step 1): the highest answer of a round
+/// ([`pending_nonce_from_nodes`]), or the nonce of the read of a transaction the coin signs (CRD ch.35, status note
+/// of 2026-12-14 after T35.41, items 1 and 5; [`super::eth_stale_nonce::agreed_pending_nonce`]).
 pub(crate) struct PendingNonce {
     pub(crate) nonce: U256,
-    /// Every node whose answer equalled `nonce`; never empty.
+    /// Every node whose answer equalled `nonce`, or, for the nonce after a recorded transaction that a node
+    /// returned at the bound of a stale round (item 5), every node that returned that transaction; never empty.
     pub(crate) nodes: Vec<Web3Instance>,
 }
 
-/// How many rounds `pending_nonce_from_nodes` makes before the request fails: the first one and five repeats.
+/// The answer of one node to the pending-nonce request of a round (CRD ch.35 R35.1.12 step 1).
+pub(crate) struct NodeNonce {
+    pub(crate) node: Web3Instance,
+    /// The place of the node in the node list the round was made over.
+    pub(crate) place: usize,
+    pub(crate) nonce: U256,
+}
+
+/// How many rounds `pending_nonce_answers` makes before the request fails: the first one and five repeats.
 const NONCE_ROUNDS: u32 = 6;
 
 /// The level and the text of the log line of a node that failed the pending-nonce request `e` for `addr` in round
@@ -4264,73 +4556,45 @@ pub(crate) fn nonce_failure_log(
     }
 }
 
-/// Requests the pending nonce of `addr` from every node concurrently and returns the highest one together with
-/// the nodes that reported it (CRD ch.35 R35.1.12 step 1). A node that fails is logged and ignored. When no
-/// node answers, the round is repeated after `round_interval_s`, up to five more times, before the request
-/// fails. Nodes that lag behind do not hold the request: the highest nonce wins.
-pub(crate) async fn pending_nonce_from_nodes(
+/// Requests the pending nonce of `addr` from the nodes of `web3s` that the round `round` asks, concurrently, and
+/// returns every answer of the round, in the order of `web3s` (CRD ch.35 R35.1.12 steps 1 and 3;
+/// [`super::eth_nonce_round::nonce_round`]). A node that fails is logged and ignored. When no node answers, the round
+/// is repeated after `round_interval_s`, up to five more times, before the request fails. The round that decides at
+/// the bound of a stale round ([`NonceRound::AtTheBound`]) and the one before a second broadcast
+/// ([`NonceRound::SecondBroadcast`]), which the swap asks for again by itself, are made once. Nodes that lag behind do
+/// not hold the request: the round ends with the answers it got, and it holds at least one.
+///
+/// Which answer is the nonce is not decided here: [`super::eth_stale_nonce::agreed_pending_nonce`] decides it for a
+/// transaction the coin signs (CRD ch.35, status note of 2026-12-14 after T35.41, item 1),
+/// [`pending_nonce_from_nodes`] takes the highest one, and [`super::eth_second_broadcast::decide_second_broadcast`]
+/// decides it for a transaction that is broadcast again.
+pub(crate) async fn pending_nonce_answers(
     addr: Address,
     web3s: &[Web3Instance],
+    round: NonceRound<'_>,
     round_interval_s: f64,
-) -> Result<PendingNonce, String> {
+) -> Result<Vec<NodeNonce>, String> {
+    let is_single = matches!(round, NonceRound::AtTheBound | NonceRound::SecondBroadcast);
     // The rounds in which no node answered so far; the round being made is the next one.
-    let mut errors: u32 = 0;
+    let mut errors: u32 = if is_single { NONCE_ROUNDS - 1 } else { 0 };
     loop {
-        let futures: Vec<_> = web3s
-            .iter()
-            .map(|w| {
-                let provider = w.web3.clone();
-                let is_parity = w.is_parity;
-                use crate::eth::alloy_compat::assert_send_future;
-                assert_send_future(async move {
-                    // LP-17: alloy raw RPC for parity_nextNonce / eth_getTransactionCount.
-                    if is_parity {
-                        provider
-                            .client()
-                            .request::<_, U256>("parity_nextNonce", (addr,))
-                            .await
-                            .map_err(|e| e.to_string())
-                    } else {
-                        provider
-                            .client()
-                            .request::<_, U256>("eth_getTransactionCount", (addr, BlockNumber::Pending))
-                            .await
-                            .map_err(|e| e.to_string())
-                    }
-                })
-            })
-            .collect();
-
-        let mut best: Option<PendingNonce> = None;
         // The failing nodes are logged after the round, when it is known whether another node answered.
-        let mut failed: Vec<(&Web3Instance, String)> = Vec::new();
-        for (web3, answer) in web3s.iter().zip(join_all(futures).await) {
-            match answer {
-                Ok(n) => match best.as_mut() {
-                    Some(b) if n == b.nonce => b.nodes.push(web3.clone()),
-                    Some(b) if n < b.nonce => (),
-                    _ => {
-                        best = Some(PendingNonce {
-                            nonce: n,
-                            nodes: vec![web3.clone()],
-                        })
-                    },
-                },
-                Err(e) => failed.push((web3, e)),
-            }
-        }
-        for (web3, e) in failed {
+        let RoundEnd { answers, failed } = super::eth_nonce_round::nonce_round(addr, web3s, round).await;
+        for (place, e) in failed {
             // R35.1.16: the failing node is named, with the coin's ticker and the node's list position.
-            let (level, text) = nonce_failure_log(&e, addr, best.is_some(), errors + 1, |before, after| {
-                crate::eth::alloy_compat::provider::direct_node_line(&web3.web3, before, after)
+            let (level, text) = nonce_failure_log(&e, addr, !answers.is_empty(), errors + 1, |before, after| {
+                crate::eth::alloy_compat::provider::direct_node_line(&web3s[place].web3, before, after)
             });
             match level {
                 common::log::log_crate::Level::Warn => common::log::warn!("{text}"),
                 _ => error!("{text}"),
             }
         }
-        if let Some(best) = best {
-            return Ok(best);
+        if !answers.is_empty() {
+            return Ok(answers);
+        }
+        if is_single {
+            return ERR!("No node answered the nonce request for addr {:?}", addr);
         }
         // all requests errored
         errors += 1;
@@ -4341,13 +4605,47 @@ pub(crate) async fn pending_nonce_from_nodes(
     }
 }
 
-/// Requests the pending nonce from all available nodes and returns the highest one (CRD ch.35 R35.1.12).
+/// The read of a poll of CRD ch.35 R35.1.12 step 3 after a transaction that was sent to the nodes `sent_to`: the round
+/// [`NonceRound::Poll`] of [`pending_nonce_answers`], the highest pending nonce it holds and the nodes that reported
+/// it. No record is read and the answer of no node is left out.
+///
+/// This is not the nonce read of a transaction the coin signs, which is
+/// [`super::eth_stale_nonce::agreed_pending_nonce`] (CRD ch.35, status note of 2026-12-14 after T35.41, items 1 and
+/// 2). The polls after an accepted send read through it (item 4).
+pub(crate) async fn pending_nonce_from_nodes(
+    addr: Address,
+    web3s: &[Web3Instance],
+    sent_to: &[Web3Instance],
+    round_interval_s: f64,
+) -> Result<PendingNonce, String> {
+    let answers = pending_nonce_answers(addr, web3s, NonceRound::Poll { sent_to }, round_interval_s).await?;
+    let Some(nonce) = answers.iter().map(|answer| answer.nonce).max() else {
+        return ERR!("No node answered the nonce request for addr {:?}", addr);
+    };
+    let reporting = answers.into_iter().filter(|answer| answer.nonce == nonce);
+    Ok(PendingNonce {
+        nonce,
+        nodes: reporting.map(|answer| answer.node).collect(),
+    })
+}
+
+/// Requests the pending nonce from the nodes of `web3s` after a transaction that was sent to the nodes `sent_to`, and
+/// returns the highest one (CRD ch.35 R35.1.12 step 3; status note of 2026-12-16 after T35.47, item (f)).
 /// Nodes might need some time to sync and there can be other coins that use same nodes in different order;
 /// a lagging node is outvoted instead of being waited for.
+///
+/// The polls after an accepted send read through this function (CRD ch.35, status note of 2026-12-14 after T35.41,
+/// item 4). The nonce of a transaction the coin signs is read through
+/// [`super::eth_stale_nonce::agreed_pending_nonce`] instead, where a node whose answer stands alone above the
+/// others does not decide the nonce (item 1).
 #[cfg_attr(test, mockable)]
-pub fn get_addr_nonce(addr: Address, web3s: Vec<Web3Instance>) -> Box<dyn Future<Item = U256, Error = String> + Send> {
+pub fn get_addr_nonce(
+    addr: Address,
+    web3s: Vec<Web3Instance>,
+    sent_to: Vec<Web3Instance>,
+) -> Box<dyn Future<Item = U256, Error = String> + Send> {
     let fut = async move {
-        pending_nonce_from_nodes(addr, &web3s, NONCE_ROUND_INTERVAL_S)
+        pending_nonce_from_nodes(addr, &web3s, &sent_to, NONCE_ROUND_INTERVAL_S)
             .await
             .map(|pending| pending.nonce)
     };
@@ -4356,9 +4654,10 @@ pub fn get_addr_nonce(addr: Address, web3s: Vec<Web3Instance>) -> Box<dyn Future
 
 /// Switch for the signed-transaction broadcast (CRD ch.35 R35.1.12 step 2, D35.8 (v)).
 ///
-/// `true`: the transaction goes concurrently to every node that reported the highest pending nonce; the first
-/// acceptance wins. `false` is the maintainer's alternative, "a self-signed send leaves rotation and cutoff
-/// out: one node, one bound": the transaction goes to the first node of that set only.
+/// `true`: the transaction goes concurrently to every node that reported the nonce of the read (the nonce the nodes
+/// agree on; CRD ch.35, status note of 2026-12-14 after T35.41, item 1); the first acceptance wins. `false` is the
+/// maintainer's alternative, "a self-signed send leaves rotation and cutoff out: one node, one bound": the
+/// transaction goes to the first node of that set only.
 const BROADCAST_TO_EVERY_HIGHEST_NONCE_NODE: bool = true;
 
 /// The phrases by which the message of a node's JSON-RPC error to `eth_sendRawTransaction` says that the node
@@ -4459,7 +4758,9 @@ pub(crate) fn broadcast_failure_log(
 
 /// How the asked nodes answered a broadcast that none of them accepted, from the failure of each. A node whose
 /// JSON-RPC error says nothing about the transaction ([`BroadcastErrorAnswer::NoAnswerAboutTx`]) counts as a node
-/// that did not answer, as a node whose failure is not a JSON-RPC error does.
+/// that did not answer, as a node whose failure is not a JSON-RPC error does. So does a refusal that came with a
+/// failure status: a gateway can send an error of its own in this form (CRD ch.35, status note of 2026-12-16 after
+/// T35.47, item (b)).
 pub(crate) fn failed_broadcast_kind<'a>(
     failures: impl Iterator<Item = &'a NotedFailure>,
 ) -> crate::FailedBroadcastKind {
@@ -4468,11 +4769,16 @@ pub(crate) fn failed_broadcast_kind<'a>(
     let (mut asked, mut refused, mut already_has_it) = (0usize, 0usize, false);
     for failure in failures {
         asked += 1;
-        if let NotedFailure::JsonRpc { code, message } = failure {
+        if let NotedFailure::JsonRpc {
+            code,
+            message,
+            http_status,
+        } = failure
+        {
             match broadcast_error_answer(*code, message) {
                 BroadcastErrorAnswer::AlreadyHasTx => already_has_it = true,
-                BroadcastErrorAnswer::Refusal => refused += 1,
-                BroadcastErrorAnswer::NoAnswerAboutTx => {},
+                BroadcastErrorAnswer::Refusal if http_status.is_none() => refused += 1,
+                BroadcastErrorAnswer::Refusal | BroadcastErrorAnswer::NoAnswerAboutTx => {},
             }
         }
     }
@@ -4537,6 +4843,7 @@ async fn send_raw_to_node(
         alloy::transports::TransportError::ErrorResp(payload) => NotedFailure::JsonRpc {
             code: payload.code,
             message: payload.message.to_string(),
+            http_status: None,
         },
         other => NotedFailure::Other(other.to_string()),
     });
@@ -4547,7 +4854,8 @@ async fn send_raw_to_node(
 /// has its own per-request bound and neither the cutoff nor the rotation of the failover path applies. The round
 /// ends with the first acceptance, or, when `already_held_ends`, with the first answer that the node already has
 /// the transaction; a failure that would end later is not waited for. Without such an answer it ends when every
-/// node has failed.
+/// node has failed. The ended hold of a node does not delay it (CRD ch.35, status note of 2026-12-16 after T35.47, item
+/// (g)).
 async fn broadcast_round(nodes: &[Web3Instance], raw: &[u8], already_held_ends: bool) -> BroadcastRound {
     use crate::eth::alloy_compat::assert_send_future;
     use futures::stream::{FuturesUnordered, StreamExt};
@@ -4556,7 +4864,7 @@ async fn broadcast_round(nodes: &[Web3Instance], raw: &[u8], already_held_ends: 
         .iter()
         .enumerate()
         .map(|(index, node)| {
-            let (provider, raw) = (node.web3.clone(), raw.to_vec());
+            let (provider, raw) = (node.without_check_first().web3, raw.to_vec());
             assert_send_future(async move { (index, send_raw_to_node(provider, raw).await) })
         })
         .collect();
@@ -4651,24 +4959,164 @@ pub(crate) async fn rebroadcast_signed_tx(nodes: &[Web3Instance], raw: &[u8]) ->
 }
 
 impl EthCoin {
-    /// Broadcasts `kept`, a payment transaction whose send ended with an error, once more to every node of the
-    /// coin ([`rebroadcast_signed_tx`]): the same signed bytes, nothing is signed. When a node holds the
-    /// transaction, its nonce is recorded as the nonce of an accepted broadcast, as
-    /// [`sign_and_send_transaction_priced_impl`] records it (CRD ch.35 R35.1.12A item 1).
-    pub(crate) async fn rebroadcast_kept_payment(&self, kept: &SignedEthTx) -> crate::PaymentRebroadcast {
+    /// Broadcasts `kept`, a transaction of `kind` whose send ended with an error, once more to the nodes of the coin
+    /// ([`rebroadcast_signed_tx`]): the same signed bytes, nothing is signed. When a node holds the transaction, its
+    /// nonce and its hash are recorded as those of an accepted broadcast, as
+    /// [`sign_and_send_transaction_priced_impl`] records them (CRD ch.35 R35.1.12A item 1; status note of 2026-12-14
+    /// after T35.41, item 5).
+    ///
+    /// The nonce is looked at first ([`EthCoin::guard_second_broadcast`]), under the lock that orders the sends of
+    /// the address, which is held until the nonce is recorded. Nothing is broadcast when another transaction of the
+    /// address has the nonce ([`crate::PaymentRebroadcast::NonceTaken`]), and when the look does not allow a
+    /// broadcast, the lock is not free in time or the node is stopping ([`crate::PaymentRebroadcast::NotMade`]).
+    pub(crate) async fn rebroadcast_kept_payment(
+        &self,
+        kept: &SignedEthTx,
+        kind: crate::KeptTransactionKind,
+    ) -> crate::PaymentRebroadcast {
+        use super::eth_second_broadcast::GuardAnswer;
+        use crate::PaymentRebroadcast;
+
+        let Some(ctx) = MmArc::from_weak(&self.ctx) else {
+            return PaymentRebroadcast::NotMade;
+        };
+        let Ok(coins_ctx) = CoinsContext::from_ctx(&ctx) else {
+            return PaymentRebroadcast::NotMade;
+        };
+        let Some(_nonce_lock) = self.lock_for_second_broadcast(&ctx, &coins_ctx).await else {
+            return PaymentRebroadcast::NotMade;
+        };
+        let nodes = match self.guard_second_broadcast(&coins_ctx, kept, kind).await {
+            GuardAnswer::Broadcast(nodes) => nodes,
+            GuardAnswer::NonceTaken => return PaymentRebroadcast::NonceTaken,
+            GuardAnswer::NotMade => return PaymentRebroadcast::NotMade,
+        };
         let raw = rlp::encode(kept).to_vec();
-        let answer = rebroadcast_signed_tx(&self.web3_instances, &raw).await;
-        if answer == crate::PaymentRebroadcast::Held && self.guards_stale_nonce() {
-            let coins_ctx = MmArc::from_weak(&self.ctx).and_then(|ctx| CoinsContext::from_ctx(&ctx).ok());
-            if let Some(coins_ctx) = coins_ctx {
-                coins_ctx
-                    .evm_accepted_nonces
-                    .record(&self.nonce_chain(), self.my_address, kept.nonce);
-            }
+        let answer = rebroadcast_signed_tx(&nodes, &raw).await;
+        if answer == PaymentRebroadcast::Held && self.guards_stale_nonce() {
+            let (chain, addr) = (self.nonce_chain(), self.my_address);
+            coins_ctx
+                .evm_accepted_nonces
+                .record(&chain, addr, kept.nonce, kept.tx_hash());
         }
         answer
     }
+
+    /// The second broadcast of the recorded bytes `tx_hex` of a legacy claim or refund (CRD ch.51 §51.6J, status
+    /// note of 2026-12-14, item 4; R117 item 4). The bytes are read as a signed transaction of this coin's own
+    /// address and go to every node of the coin as [`EthCoin::rebroadcast_kept_payment`] sends them: nothing is
+    /// signed.
+    ///
+    /// - A node takes the transaction, or answers that it already has it: [`RecordedRebroadcast::Accepted`]. Its
+    ///   nonce is recorded as the nonce of an accepted broadcast (CRD ch.35 R35.1.12A item 1).
+    /// - Every node refuses it: the state of the transaction is read ([`EthCoin::kept_transaction_read`], CRD
+    ///   ch.51 §51.6M R141). Held is [`RecordedRebroadcast::Refused`] with `known_to_server: true`; mined and
+    ///   failed, gone, and not taken (no node returns it and its nonce is unused) are
+    ///   [`RecordedRebroadcast::Refused`] with `known_to_server: false`; a read that cannot decide is
+    ///   [`RecordedRebroadcast::Unknown`].
+    /// - Another transaction of the address has its nonce, so it was not broadcast: the state is read and answered in
+    ///   the same way, with texts that say so, except that a read that cannot decide is
+    ///   [`RecordedRebroadcast::NotMade`]. The recovery then signs a new claim or refund, unless the read finds the
+    ///   recorded one or cannot decide.
+    /// - The broadcast was not made for another reason: [`RecordedRebroadcast::NotMade`], with a text of its own.
+    /// - Any other end of the broadcast: [`RecordedRebroadcast::Unknown`].
+    ///
+    /// The look for a kept transaction that a node holds is started for the recorded transaction, once per
+    /// transaction, as the second broadcast and the read of a kept transaction start it (CRD ch.51 §51.6J, status
+    /// note of 2026-12-14; CRD ch.35, status note of 2026-12-14 after R35.1.12):
+    ///
+    /// - when a node takes the transaction or answers that it already has it
+    ///   ([`EthCoin::rebroadcast_kept_send_with_look`]);
+    /// - when every node refuses it and the read shows that a node returns it and it is not mined
+    ///   ([`EthCoin::start_look_for_kept_send`]).
+    ///
+    /// A read that shows it mined and succeeded starts no look, and neither does any other end. The answers above
+    /// and the record of the nonce are the same with and without the look, and the call does not wait for it.
+    ///
+    /// Bytes that are not a signed transaction of this coin's own address answer [`RecordedRebroadcast::Unknown`]
+    /// and send nothing; a coin of the TRON family answers [`RecordedRebroadcast::Unknown`] with one fixed text and
+    /// never sends. Every text of an answer is one of the fixed texts of this function and carries no text of a node.
+    pub(crate) async fn rebroadcast_recorded(&self, tx_hex: &[u8]) -> RecordedRebroadcast {
+        use super::eth_swap_evidence::{KeptSend, KeptTransactionRead};
+        use crate::swap_evidence::is_failed_send_nonce_unused;
+        use crate::{FailedBroadcastKind, KeptTransactionKind, KeptTransactionState, PaymentRebroadcast};
+
+        // The recovery asks covered coins only ([`SwapOps::legacy_htlc_spend_is_covered`]); this is a guard.
+        if self.is_tron_family() {
+            return RecordedRebroadcast::Unknown(RECORDED_TX_ON_TRON_FAMILY.to_owned());
+        }
+        let Ok(recorded) = signed_eth_tx_from_bytes(tx_hex).map(TransactionEnum::from) else {
+            return RecordedRebroadcast::Unknown(RECORDED_TX_NOT_OWN.to_owned());
+        };
+        let Some(recorded) = self.own_kept_transaction(&recorded) else {
+            return RecordedRebroadcast::Unknown(RECORDED_TX_NOT_OWN.to_owned());
+        };
+        // A broadcast that answers that a node holds the transaction starts the look for it.
+        let kind = KeptTransactionKind::ClaimOrRefund;
+        // The text of a refusal, and the answer when the read below does not decide.
+        let (text, state_not_read) = match self.rebroadcast_kept_send_with_look(recorded, kind).await {
+            PaymentRebroadcast::Held => return RecordedRebroadcast::Accepted,
+            PaymentRebroadcast::Open => {
+                return RecordedRebroadcast::Unknown(FailedBroadcastKind::NotEveryNodeAnswered.phrase().to_owned())
+            },
+            PaymentRebroadcast::NotMade => return RecordedRebroadcast::NotMade(RECORDED_TX_NOT_BROADCAST.to_owned()),
+            PaymentRebroadcast::Refused => (
+                FailedBroadcastKind::EveryNodeRefused.phrase(),
+                RecordedRebroadcast::Unknown(RECORDED_TX_STATE_NOT_READ.to_owned()),
+            ),
+            PaymentRebroadcast::NonceTaken => (
+                RECORDED_TX_NONCE_TAKEN,
+                RecordedRebroadcast::NotMade(RECORDED_TX_NONCE_TAKEN_STATE_NOT_READ.to_owned()),
+            ),
+        };
+        let read = self.kept_transaction_read(KeptSend::of(recorded)).await;
+        // Only a transaction that a node returns and that is not mined starts the look.
+        if matches!(read, Ok(KeptTransactionRead::HeldNotMined)) {
+            self.start_look_for_kept_send(recorded);
+        }
+        let refused = |known_to_server: bool| RecordedRebroadcast::Refused {
+            text: text.to_owned(),
+            known_to_server,
+        };
+        match read.map(KeptTransactionRead::state) {
+            Ok(KeptTransactionState::Held) => refused(true),
+            Ok(KeptTransactionState::MinedFailed | KeptTransactionState::Gone) => refused(false),
+            Err(e) if is_failed_send_nonce_unused(&e) => refused(false),
+            Err(_) => state_not_read,
+        }
+    }
 }
+
+/// The text of the answer of [`EthCoin::rebroadcast_recorded`] for bytes that are not a signed transaction of the
+/// coin's own address.
+pub(crate) const RECORDED_TX_NOT_OWN: &str =
+    "the recorded bytes are not a transaction that the address of the coin signed";
+
+/// The text of the answer of [`EthCoin::rebroadcast_recorded`] of a coin of the TRON family: a TRON transaction
+/// expires, so the coin does not broadcast a recorded one, and nothing was sent.
+pub(crate) const RECORDED_TX_ON_TRON_FAMILY: &str =
+    "a coin of the TRON family does not broadcast a recorded transaction; nothing was sent";
+
+/// The text of the answer of [`EthCoin::rebroadcast_recorded`] when every node refused the transaction and the read
+/// of its state could not decide.
+pub(crate) const RECORDED_TX_STATE_NOT_READ: &str =
+    "every asked node refused the transaction, and the state of the transaction could not be read";
+
+/// The text of the answer of [`EthCoin::rebroadcast_recorded`] when another transaction has the nonce of the recorded
+/// one and the read of the state of the recorded one could decide.
+pub(crate) const RECORDED_TX_NONCE_TAKEN: &str =
+    "another transaction of the address has the nonce of the recorded transaction, which was not sent again";
+
+/// The text of the answer of [`EthCoin::rebroadcast_recorded`] when another transaction has the nonce of the recorded
+/// one and the read of the state of the recorded one could not decide.
+pub(crate) const RECORDED_TX_NONCE_TAKEN_STATE_NOT_READ: &str =
+    "another transaction of the address has the nonce of the recorded transaction, which was not sent again, and the \
+     state of the recorded transaction could not be read";
+
+/// The text of the answer of [`EthCoin::rebroadcast_recorded`] when the second broadcast was not made because it is
+/// not known whether the nonce of the recorded transaction is free.
+pub(crate) const RECORDED_TX_NOT_BROADCAST: &str =
+    "the recorded transaction was not sent again, because it is not known whether its nonce is free";
 
 /// Proportional increase: `num + (num / 100) * percent`, integer division applied first.
 ///

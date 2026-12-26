@@ -1,14 +1,57 @@
+use crate::mm2::lp_swap::display_amounts::DisplayDecimals;
 use crate::mm2::lp_swap::maker_swap::{MakerSavedSwap, MakerSwap, MakerSwapEvent};
+use crate::mm2::lp_swap::recovery_record::{load_attempts, log_info, recorded_transactions};
 use crate::mm2::lp_swap::taker_swap::{TakerSavedSwap, TakerSwap, TakerSwapEvent};
-use crate::mm2::lp_swap::{MySwapInfo, RecoveredSwap, RecoveryStages, RECOVER_FUNDS_TOTAL_BOUND};
+use crate::mm2::lp_swap::{MySwapInfo, RecoveredSwap, RecoveredSwapAction, RecoveryStages, RECOVER_FUNDS_TOTAL_BOUND};
 use async_trait::async_trait;
-use coins::lp_coinfind;
 use coins::swap_evidence::strip_node_names;
+use coins::{lp_coinfind, MmCoinEnum};
+use common::log::id_for_log;
+use common::mm_number::BigDecimal;
 use derive_more::Display;
 use mm2_core::mm_ctx::MmArc;
 use mm2_err_handle::prelude::*;
 use std::sync::Arc;
 use uuid::Uuid;
+
+/// CRD ch.51, status note of 2026-12-22 after R117: for a coin whose transactions expire, the recorded refunds of the
+/// node's own payment on `own_coin` hold a new refund back, whatever the option `use_recorded_tx`. For any other coin
+/// the record is not read. A record that cannot be read does not stop the refund.
+pub(super) async fn hold_back_for_earlier_refunds(
+    ctx: &MmArc,
+    uuid: &Uuid,
+    own_coin: &MmCoinEnum,
+    stages: &RecoveryStages,
+) {
+    if own_coin.claim_expiry_bound_secs().is_none() {
+        return;
+    }
+    match load_attempts(ctx, uuid).await {
+        Ok(attempts) => {
+            let refunds = recorded_transactions(&attempts)
+                .into_iter()
+                .filter(|recorded| {
+                    recorded.action == RecoveredSwapAction::RefundedMyPayment && recorded.coin == own_coin.ticker()
+                })
+                .collect();
+            stages.hold_back_for_recorded_refunds(refunds);
+        },
+        Err(e) => log_info(format!(
+            "Swap {}: the earlier refunds of the record could not be read, the recovery goes on: {}",
+            id_for_log(uuid),
+            e
+        )),
+    }
+}
+
+/// Reads a record member that is kept exactly as read (CRD ch.51 §51.10A item 3.3): a present member is `Some`, its
+/// value `null` included, and a member the record does not hold is `None` through `#[serde(default)]`. The member is
+/// written back only when it is `Some`, so absent stays absent, `null` stays `null` and a text keeps its form.
+pub(crate) fn kept_as_read<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    <serde_json::Value as serde::Deserialize>::deserialize(deserializer).map(Some)
+}
 
 pub type SavedSwapResult<T> = Result<T, MmError<SavedSwapError>>;
 
@@ -55,6 +98,44 @@ impl SavedSwap {
             SavedSwap::Maker(swap) => swap.is_finished(),
             SavedSwap::Taker(swap) => swap.is_finished(),
         }
+    }
+
+    /// Sets both fiat price members (CRD ch.51 §51.10A item 3.3, R50A items 2 and 4): the decimal strings of `prices`
+    /// (maker coin, taker coin), or `null` each when no price is known. Both members are set, never left out.
+    pub(crate) fn set_usd_prices(&mut self, prices: Option<(String, String)>) {
+        let (maker_price, taker_price) = match prices {
+            Some((maker_price, taker_price)) => (
+                serde_json::Value::String(maker_price),
+                serde_json::Value::String(taker_price),
+            ),
+            None => (serde_json::Value::Null, serde_json::Value::Null),
+        };
+        let (maker_member, taker_member) = match self {
+            SavedSwap::Maker(swap) => (&mut swap.maker_coin_usd_price, &mut swap.taker_coin_usd_price),
+            SavedSwap::Taker(swap) => (&mut swap.maker_coin_usd_price, &mut swap.taker_coin_usd_price),
+        };
+        *maker_member = Some(maker_price);
+        *taker_member = Some(taker_price);
+    }
+
+    /// The two fiat price members as read (maker coin, taker coin): `None` for an absent member.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn usd_prices(&self) -> (Option<&serde_json::Value>, Option<&serde_json::Value>) {
+        match self {
+            SavedSwap::Maker(swap) => (swap.maker_coin_usd_price.as_ref(), swap.taker_coin_usd_price.as_ref()),
+            SavedSwap::Taker(swap) => (swap.maker_coin_usd_price.as_ref(), swap.taker_coin_usd_price.as_ref()),
+        }
+    }
+
+    /// Sets each absent fiat price member to `null`, so that both keys are present (CRD ch.51 R50C item 1.1); a
+    /// member that is present keeps its value.
+    pub(crate) fn fill_absent_usd_prices(&mut self) {
+        let (maker_member, taker_member) = match self {
+            SavedSwap::Maker(swap) => (&mut swap.maker_coin_usd_price, &mut swap.taker_coin_usd_price),
+            SavedSwap::Taker(swap) => (&mut swap.maker_coin_usd_price, &mut swap.taker_coin_usd_price),
+        };
+        maker_member.get_or_insert(serde_json::Value::Null);
+        taker_member.get_or_insert(serde_json::Value::Null);
     }
 
     pub fn uuid(&self) -> &Uuid {
@@ -115,6 +196,11 @@ impl SavedSwap {
         if let Some(refusal) = stages.use_recorded_tx_refusal(&[&maker_coin, &taker_coin]) {
             return ERR!("{}", refusal);
         }
+        let own_coin = match &self {
+            SavedSwap::Maker(_) => &maker_coin,
+            SavedSwap::Taker(_) => &taker_coin,
+        };
+        hold_back_for_earlier_refunds(&ctx, self.uuid(), own_coin, &stages).await;
         match self {
             SavedSwap::Maker(saved) => {
                 let (maker_swap, _) = try_s!(MakerSwap::load_from_saved(ctx, maker_coin, taker_coin, saved));
@@ -157,6 +243,55 @@ impl SavedSwap {
         Ok(loaded)
     }
 
+    /// Cuts the amounts of the record to the decimals of their coins, for the copy that an RPC answer shows (see
+    /// [`super::display_amounts`]): the top-level amounts, the amounts and fee descriptors of the start event. The
+    /// member `my_info` that the answers derive is computed from the cut copy. Event texts are not changed. The
+    /// decimals come from the active coin, then from the coins configuration, then the cap.
+    ///
+    /// The record is modified in place: callers must pass a copy, never the node's own stored record, and not the
+    /// copy that is published to the peers, stored in the statistics or read by the node itself.
+    pub(super) async fn round_for_display(&mut self, ctx: &MmArc) {
+        let mut tickers: Vec<String> = Vec::new();
+        match self {
+            SavedSwap::Maker(swap) => {
+                tickers.extend(swap.maker_coin.clone());
+                tickers.extend(swap.taker_coin.clone());
+                if let Some(first) = swap.events.first() {
+                    tickers.extend(first.event.display_tickers());
+                }
+            },
+            SavedSwap::Taker(swap) => {
+                tickers.extend(swap.maker_coin.clone());
+                tickers.extend(swap.taker_coin.clone());
+                if let Some(first) = swap.events.first() {
+                    tickers.extend(first.event.display_tickers());
+                }
+            },
+        }
+        let decimals = DisplayDecimals::resolve(ctx, tickers.iter().map(String::as_str)).await;
+        let top = |coin: &Option<String>, amount: &mut Option<BigDecimal>| {
+            if let Some(a) = amount.as_mut() {
+                *a = decimals.truncated(coin.as_deref().unwrap_or(""), a);
+            }
+        };
+        match self {
+            SavedSwap::Maker(swap) => {
+                top(&swap.maker_coin, &mut swap.maker_amount);
+                top(&swap.taker_coin, &mut swap.taker_amount);
+                if let Some(first) = swap.events.first_mut() {
+                    first.event.round_for_display(&decimals);
+                }
+            },
+            SavedSwap::Taker(swap) => {
+                top(&swap.maker_coin, &mut swap.maker_amount);
+                top(&swap.taker_coin, &mut swap.taker_amount);
+                if let Some(first) = swap.events.first_mut() {
+                    first.event.round_for_display(&decimals);
+                }
+            },
+        }
+    }
+
     /// Redacts the record for its two uses: the terminal swap-status report (CRD ch.51 R48, R50, R50A item 3) and
     /// the RPC answers that return a legacy swap record (CRD ch.51 §51.6I (status note of 2026-12-07); see
     /// [`SavedSwap::load_my_swap_secrets_hidden`]).
@@ -173,21 +308,42 @@ impl SavedSwap {
     /// `TakerSwapData::hide_secrets`, which the swap-status stream applies as well to the copy of a start event
     /// that it sends.
     ///
+    /// One more member is altered, in every event of the record that carries a swap error (CRD ch.51, the status
+    /// notes of 2026-12-14 after R50A, item 3, and in §51.6I, item 1): the member `failed_tx` keeps the id and holds
+    /// no bytes. The node sets the member in the three send-failure events of the role only; a record that was
+    /// imported can hold the key in another failure event, and the copy holds no bytes there either. The events are
+    /// named in one place per role, `MakerSwapEvent::hide_failed_tx_bytes` and
+    /// `TakerSwapEvent::hide_failed_tx_bytes`, which the swap-status stream applies as well to the copy of an event
+    /// that it sends. Every other member of those events is untouched.
+    ///
+    /// Outside the events, a taker record loses the signed fee transaction its fee step saved before the broadcast
+    /// (CRD ch.51 R27), and a record of either role loses the signed payment its payment step saved before the
+    /// broadcast: no RPC answer and no report carries them.
+    ///
     /// The record is modified in place: callers must pass a copy, never the node's own stored record.
     pub fn hide_secrets(&mut self) {
         match self {
             SavedSwap::Maker(swap) => {
+                swap.signed_payment = None;
                 if let Some(ref mut event) = swap.events.first_mut() {
                     if let MakerSwapEvent::Started(ref mut data) = event.event {
                         data.hide_secrets();
                     }
                 }
+                for saved in swap.events.iter_mut() {
+                    saved.event.hide_failed_tx_bytes();
+                }
             },
             SavedSwap::Taker(swap) => {
+                swap.signed_taker_fee = None;
+                swap.signed_payment = None;
                 if let Some(ref mut event) = swap.events.first_mut() {
                     if let TakerSwapEvent::Started(ref mut data) = event.event {
                         data.hide_secrets();
                     }
+                }
+                for saved in swap.events.iter_mut() {
+                    saved.event.hide_failed_tx_bytes();
                 }
             },
         };

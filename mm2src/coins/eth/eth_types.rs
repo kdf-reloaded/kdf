@@ -444,7 +444,9 @@ pub struct EthCoinImpl {
     pub(crate) swap_contract_address: Address,
     pub(crate) fallback_swap_contract: Option<Address>,
     pub(crate) web3: super::alloy_compat::KdfProvider,
-    /// The separate provider instances kept to get nonce, will replace the web3 completely soon
+    /// The configured nodes, each with the provider that asks it on its own, in the order drawn at activation. A node
+    /// is here also while it is left out: which of them a path asks, [`super::nodes_to_ask`] says. Empty for a TRON
+    /// coin.
     pub(crate) web3_instances: Vec<Web3Instance>,
     /// The swap-evidence policy fixed at activation (CRD ch.51 R100). A token of the platform shares the platform's.
     pub(crate) swap_evidence: crate::SwapEvidencePolicy,
@@ -505,6 +507,14 @@ pub struct EthCoinImpl {
     /// The token was activated from an inline `protocol` instead of the coins config. Such a custom
     /// token is a wallet-only coin and has no coins-config entry to say so (CRD ch.35 R35.2.7).
     pub(crate) custom_token: bool,
+    /// The kept transactions for which this instance started a look, and the pace of these looks (CRD ch.35, status
+    /// note of 2026-12-14 after R35.1.12, item 2). Session state of the instance; a token has its own.
+    pub(crate) kept_send_looks: super::eth_look_after_send::KeptSendLooks,
+    /// The cap of the fee of a replacement of a pending legacy claim of a token, in wei of the platform coin: the
+    /// token's own `claim_fee_raise_cap` setting (plan `legacy-claim-finality-and-fee-raise`, part 3). `None` for a
+    /// token without the setting, whose cap is the default one, and for every coin that is not a token; 0 for a token
+    /// whose pending claim is never replaced.
+    pub(crate) claim_fee_raise_cap: Option<U256>,
 }
 
 // ─── V2 swap types ──────────────────────────────────────────────────────────
@@ -765,8 +775,10 @@ pub struct Web3Instance {
     /// The configured URL of the node, as the activation request gave it. It may carry a credential: name it
     /// host-only in any text.
     pub(crate) url: String,
+    /// Talks to this node alone.
     pub(crate) web3: super::alloy_compat::KdfProvider,
-    pub(crate) is_parity: bool,
+    /// The node in the set that the coin shares with its tokens: the health record and the nonce kind.
+    pub(crate) place: super::alloy_compat::node_set::NodePlace,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -781,7 +793,7 @@ pub enum EthAddressFormat {
     MixedCase,
 }
 
-/// Error text for an EVM swap or contract operation that is refused for TRON coins.
+/// Error text for an EVM operation that is refused for TRON coins: the operation named is not available for them.
 pub(crate) fn tron_swaps_unsupported(operation: &str) -> String {
-    format!("TRON swaps are not supported in this version ({operation})")
+    format!("The EVM operation ({operation}) is not available for TRON coins")
 }

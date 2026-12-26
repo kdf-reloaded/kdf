@@ -57,9 +57,10 @@
 
 use crate::mm2::lp_network::{broadcast_p2p_msg, Libp2pPeerId};
 use async_std::sync as async_std_sync;
+use claim_request::ClaimRequests;
 use coins::{lp_coinfind, lp_coinfind_or_err, CoinFindError, HtlcPaymentCheck, MmCoinEnum, TradeFee, TransactionEnum,
             SWAP_HTLC_PUBKEY_LEN};
-use common::log::{debug, warn};
+use common::log::{debug, id_for_log, warn};
 use common::{bits256, calc_total_pages,
              executor::{spawn, Timer},
              log::{error, info},
@@ -74,7 +75,6 @@ use kdf_crypto::sha256;
 use mm2_core::mm_ctx::{from_ctx, MmArc};
 use mm2_err_handle::prelude::*;
 use mm2_p2p::{decode_signed, encode_and_sign, pub_sub_topic, TopicPrefix};
-use parking_lot::Mutex as PaMutex;
 use primitives::hash::{H160, H264};
 use rpc::v1::types::{Bytes as BytesJson, H256 as H256Json};
 use secp256k1::ecdsa::Signature;
@@ -92,8 +92,14 @@ use uuid::Uuid;
 #[cfg(feature = "custom-swap-locktime")]
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[path = "lp_swap/chain_places.rs"] pub(crate) mod chain_places;
 #[path = "lp_swap/check_balance.rs"] mod check_balance;
+#[path = "lp_swap/claim_fee_raise.rs"] mod claim_fee_raise;
+#[path = "lp_swap/claim_request.rs"] mod claim_request;
+#[path = "lp_swap/claim_retry.rs"] mod claim_retry;
 #[path = "lp_swap/dex_fee.rs"] mod dex_fee;
+#[path = "lp_swap/display_amounts.rs"]
+pub(crate) mod display_amounts;
 pub(crate) use recovery_bound::{recover_within, HtlcDetectionParams, RecoveryStage, RecoveryStages,
                                 RECOVER_FUNDS_TOTAL_BOUND};
 pub(crate) use refund_retry::{retried_refund_rejection, NON_FINAL_REFUND_RETRY_SECS};
@@ -102,13 +108,24 @@ pub(crate) use refund_retry::{retried_refund_rejection, NON_FINAL_REFUND_RETRY_S
 pub use dex_fee::{compute_dex_fee, compute_dex_fee_with_taker_pubkey, dex_fee_amount, dex_fee_amount_from_taker_coin};
 pub(crate) use dex_fee::{compute_dex_fee_v2_with_taker_pubkey_from_coin, dex_fee_rate, dex_fee_threshold};
 #[path = "lp_swap/evidence_wait.rs"] mod evidence_wait;
+#[path = "lp_swap/kept_send_follow.rs"] mod kept_send_follow;
 #[path = "lp_swap/legacy_claim_wait.rs"] mod legacy_claim_wait;
+#[cfg(test)]
+#[macro_use]
+#[path = "lp_swap/recorded_refund_wait_tests.rs"]
+mod recorded_refund_wait_tests;
 #[path = "lp_swap/maker_swap.rs"] mod maker_swap;
 #[path = "lp_swap/maker_swap_v2.rs"] pub mod maker_swap_v2;
 #[path = "lp_swap/max_maker_vol_rpc.rs"] mod max_maker_vol_rpc;
 #[path = "lp_swap/my_swaps_storage.rs"] mod my_swaps_storage;
+#[path = "lp_swap/one_host_followup.rs"] mod one_host_followup;
+#[path = "lp_swap/one_host_v2.rs"] mod one_host_v2;
+#[path = "lp_swap/payment_retry.rs"] mod payment_retry;
 #[path = "lp_swap/pubkey_banning.rs"] mod pubkey_banning;
 #[path = "lp_swap/recovery_bound.rs"] mod recovery_bound;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "lp_swap/recovery_bound_tests.rs"]
+mod recovery_bound_tests;
 #[path = "lp_swap/recovery_record.rs"] mod recovery_record;
 #[path = "lp_swap/recovery_status.rs"] mod recovery_status;
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -121,12 +138,17 @@ mod recovery_status_tests;
 #[path = "lp_swap/stale_tip_watch.rs"] mod stale_tip_watch;
 #[path = "lp_swap/swap_events.rs"] pub(crate) mod swap_events;
 #[path = "lp_swap/swap_lock.rs"] mod swap_lock;
+#[path = "lp_swap/swap_step_stop.rs"] mod swap_step_stop;
 #[path = "lp_swap/mm2_swap_v2.pb.rs"]
 #[rustfmt::skip]
 mod swap_v2_pb;
 #[path = "lp_swap/nft_maker_swap_v2.rs"]
 pub mod nft_maker_swap_v2;
 #[path = "lp_swap/swap_v2_common.rs"] pub mod swap_v2_common;
+#[path = "lp_swap/swap_v2_record.rs"] pub mod swap_v2_record;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "lp_swap/swap_v2_record_tests.rs"]
+mod swap_v2_record_tests;
 #[path = "lp_swap/swap_v2_rpcs.rs"] pub(crate) mod swap_v2_rpcs;
 #[path = "lp_swap/swap_versioning.rs"] pub mod swap_versioning;
 #[path = "lp_swap/swap_watcher.rs"] pub mod swap_watcher;
@@ -135,6 +157,13 @@ pub mod nft_maker_swap_v2;
 #[path = "lp_swap/trade_preimage.rs"] mod trade_preimage;
 #[path = "lp_swap/unfinished_swaps_view.rs"]
 pub(crate) mod unfinished_swaps_view;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "lp_swap/v2_send_fee_reservation_tests.rs"]
+mod v2_send_fee_reservation_tests;
+// The browser build keeps no stored watcher jobs (plan D8 (a)), so the listing is native-only.
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "lp_swap/watcher_jobs_rpc.rs"]
+pub(crate) mod watcher_jobs_rpc;
 
 #[cfg(target_arch = "wasm32")]
 #[path = "lp_swap/swap_wasm_db.rs"]
@@ -170,8 +199,8 @@ pub use swap_watcher::{process_watcher_msg, watcher_topic, SwapWatcherMsg, Taker
 #[allow(unused_imports)]
 pub use taker_swap::{calc_max_taker_vol, check_balance_for_taker_swap, max_taker_vol, max_taker_vol_from_available,
                      max_taker_vol_v2, min_trading_vol_v2, run_taker_swap, taker_swap_trade_preimage,
-                     RunTakerSwapInput, TakerSavedSwap, TakerSwap, TakerSwapEvent, TakerSwapPreparedParams,
-                     TakerTradePreimage};
+                     MakerPaymentSettled, MakerPaymentSettlement, RunTakerSwapInput, TakerSavedSwap, TakerSwap,
+                     TakerSwapEvent, TakerSwapPreparedParams, TakerTradePreimage};
 pub use trade_preimage::trade_preimage_rpc;
 
 pub const SWAP_PREFIX: TopicPrefix = "swap";
@@ -187,9 +216,6 @@ pub const LEGACY_SWAP_TYPE: u8 = 0;
 pub const MAKER_SWAP_V2_TYPE: u8 = 1;
 /// Swap type discriminant for taker V2 swaps in the DB.
 pub const TAKER_SWAP_V2_TYPE: u8 = 2;
-
-/// Simple map for watcher deduplication. Key: taker_fee_hash, Value: expiry timestamp (seconds).
-pub type WatcherEntryMap = HashMap<Vec<u8>, u64>;
 
 cfg_wasm32! {
     use mm2_db::indexed_db::{ConstructibleDb, DbLocked};
@@ -288,6 +314,10 @@ pub trait AtomicSwap: Send + Sync {
     fn maker_coin(&self) -> &str;
 
     fn taker_coin(&self) -> &str;
+
+    /// The claim stages of the run, which a call of `recover_funds_of_swap` can ask for a try. `None`: the run of the
+    /// swap has none that can be asked.
+    fn claim_requests(&self) -> Option<&ClaimRequests> { None }
 }
 
 #[derive(Serialize)]
@@ -305,14 +335,18 @@ impl From<TakerSwapEvent> for SwapEvent {
     fn from(taker_event: TakerSwapEvent) -> Self { SwapEvent::Taker(taker_event) }
 }
 
-/// What a V2 ledger entry reserves. One swap can hold two entries for the same
-/// coin — an ERC20 trade against its own platform coin puts the volume entry and
-/// the spend headroom in the same bucket — so removal has to name the kind as
-/// well as the swap.
+/// What a V2 ledger entry reserves. One swap can hold up to three entries for the
+/// same coin — a UTXO coin pays its own send fee, so the volume and the send fee
+/// share its bucket, and an ERC20 trade against its own platform coin adds the
+/// spend headroom there too — so removal has to name the kind as well as the swap
+/// (CRD ch.52, the status note of 2026-12-22 after R58).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum LockedAmountV2Kind {
-    /// The role's own outgoing volume and the fee to send it (CRD ch.52 R58).
+    /// The role's own outgoing volume (CRD ch.52 R58, entry 1).
     Volume,
+    /// The fee to send the role's own payment, in the coin that pays it (ch.52
+    /// R58, entry 2).
+    SendFee,
     /// Balance kept free to pay for spending the incoming payment (ch.52 R64).
     SpendHeadroom,
 }
@@ -390,9 +424,19 @@ struct SwapsContext {
     active_swaps_v2: Mutex<Vec<ActiveSwapV2Info>>,
     /// V2 swap locked amounts, keyed by coin ticker.
     locked_amounts_v2: Mutex<HashMap<String, Vec<LockedAmountV2Info>>>,
-    /// Deduplication map for taker swap watchers. Key = taker_fee_hash, value = expiry timestamp.
-    /// Prevents multiple watchers from running for the same swap simultaneously.
-    pub taker_swap_watchers: PaMutex<WatcherEntryMap>,
+    /// The coins through which each swap reserved places in the chains of unconfirmed transactions
+    /// (`chain_places`), so that the swap's end releases them all.
+    chain_place_holders: Mutex<HashMap<Uuid, Vec<MmCoinEnum>>>,
+    /// The node's watcher jobs: their entries, which keep a second job of the same swap from starting while one runs,
+    /// and the limits of the fee checks and the jobs (CRD ch.09 §9.10B B6).
+    pub(crate) watcher_jobs: Arc<swap_watcher::WatcherJobs>,
+    /// The store of the watcher jobs kept over a restart (CRD ch.09 §9.10B B12), opened when first needed; `None` when
+    /// its file cannot be opened.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) watcher_store: std::sync::OnceLock<Option<Arc<dyn swap_watcher::WatcherStore>>>,
+    /// The swaps whose recovery record got a refund sent on one host's answer since the follow-up of such refunds
+    /// last looked (`one_host_followup`).
+    one_host_refunds: Mutex<HashSet<Uuid>>,
     #[cfg(target_arch = "wasm32")]
     swap_db: ConstructibleDb<SwapDb>,
     /// The database of the recovery records (CRD ch.51 R102 item 2), apart from the swap database.
@@ -426,7 +470,11 @@ impl SwapsContext {
                 swap_v2_msgs: Mutex::new(HashMap::new()),
                 active_swaps_v2: Mutex::new(Vec::new()),
                 locked_amounts_v2: Mutex::new(HashMap::new()),
-                taker_swap_watchers: PaMutex::new(HashMap::new()),
+                chain_place_holders: Mutex::new(HashMap::new()),
+                watcher_jobs: Arc::default(),
+                #[cfg(not(target_arch = "wasm32"))]
+                watcher_store: std::sync::OnceLock::new(),
+                one_host_refunds: Mutex::new(HashSet::new()),
                 #[cfg(target_arch = "wasm32")]
                 swap_db: ConstructibleDb::new(ctx),
                 #[cfg(target_arch = "wasm32")]
@@ -523,10 +571,12 @@ fn fee_reservable_amount(fee: &TradeFee) -> MmNumber {
 }
 
 /// Record one component of a running V2 swap's ledger entry — a headroom
-/// reservation (ch.52 R64) or a volume/send-fee reservation (R58) — under the
-/// named coin's bucket. Idempotent per (swap, kind, coin): re-applying the same
-/// event does not double-reserve, which matters because a resumed process
-/// re-derives its reservations by reading its own persisted log back (R63).
+/// reservation (ch.52 R64), a volume reservation or a send-fee reservation
+/// (R58) — under the named coin's bucket. Idempotent per (swap, kind, coin):
+/// re-applying the same event does not double-reserve, which matters because a
+/// resumed process re-derives its reservations by reading its own persisted log
+/// back (R63). Entries of different kinds never stand in for each other, also
+/// when they share a bucket.
 ///
 /// The whole reservation goes in `LockedAmount::amount` rather than in a
 /// synthesised nested `trade_fee`: the caller has already applied
@@ -538,7 +588,7 @@ fn reserve_v2_amount(ctx: &MmArc, uuid: Uuid, kind: LockedAmountV2Kind, coin: &s
     let swap_ctx = match SwapsContext::from_ctx(ctx) {
         Ok(c) => c,
         Err(e) => {
-            error!("Failed to reserve amount for swap {}: {}", uuid, e);
+            error!("Failed to reserve amount for swap {}: {}", id_for_log(&uuid), e);
             return;
         },
     };
@@ -558,16 +608,14 @@ fn reserve_v2_amount(ctx: &MmArc, uuid: Uuid, kind: LockedAmountV2Kind, coin: &s
     });
 }
 
-/// Release every entry of `kind` that `uuid` holds in `coin`'s bucket. A no-op
-/// if none exist, so callers may name a bucket unconditionally — including one
-/// a swap never actually reserved in, such as a trading coin whose platform
-/// ticker is itself, where the volume and send-fee entries share a bucket and
-/// a caller releasing both by coin need not know they coincided.
+/// Release every entry of `kind` that `uuid` holds in `coin`'s bucket, and no
+/// entry of another kind. A no-op if none exist, so callers may name a bucket
+/// unconditionally, including one the swap never reserved in.
 fn release_v2_amount(ctx: &MmArc, uuid: &Uuid, kind: LockedAmountV2Kind, coin: &str) {
     let swap_ctx = match SwapsContext::from_ctx(ctx) {
         Ok(c) => c,
         Err(e) => {
-            error!("Failed to release amount for swap {}: {}", uuid, e);
+            error!("Failed to release amount for swap {}: {}", id_for_log(uuid), e);
             return;
         },
     };
@@ -602,7 +650,7 @@ fn release_all_v2_locked_amounts(ctx: &MmArc, uuid: &Uuid) {
     let swap_ctx = match SwapsContext::from_ctx(ctx) {
         Ok(c) => c,
         Err(e) => {
-            error!("Failed to release locked amounts for swap {}: {}", uuid, e);
+            error!("Failed to release locked amounts for swap {}: {}", id_for_log(uuid), e);
             return;
         },
     };
@@ -697,12 +745,16 @@ pub async fn get_locked_amount_rpc(
     ctx: MmArc,
     req: GetLockedAmountReq,
 ) -> Result<GetLockedAmountResp, MmError<GetLockedAmountRpcError>> {
-    lp_coinfind_or_err(&ctx, &req.coin).await.mm_err(Into::into)?;
+    let coin = lp_coinfind_or_err(&ctx, &req.coin).await.mm_err(Into::into)?;
     let locked_amount = get_locked_amount(&ctx, &req.coin);
+
+    // The answer shows the amount at the coin's decimals; `rational` and `fraction` stay exact.
+    let mut locked_amount = MmNumberMultiRepr::from(locked_amount);
+    locked_amount.decimal = display_amounts::display_truncated(&locked_amount.decimal, coin.decimals());
 
     Ok(GetLockedAmountResp {
         coin: req.coin,
-        locked_amount: locked_amount.into(),
+        locked_amount,
     })
 }
 
@@ -717,6 +769,28 @@ pub(crate) fn add_active_swap_v2_for_test(ctx: &MmArc, uuid: Uuid, maker_coin: &
         swap_type: swap_v2_common::SwapV2Type::MakerV2,
     };
     SwapsContext::from_ctx(ctx).unwrap().add_active_swap_v2(info);
+}
+
+/// Removes the swap that [`add_active_swap_v2_for_test`] registered, as the V2 swap state machines do at their end.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn remove_active_swap_v2_for_test(ctx: &MmArc, uuid: &Uuid) {
+    SwapsContext::from_ctx(ctx).unwrap().remove_active_swap_v2(uuid);
+}
+
+/// Registers a running legacy swap, as the run functions of the legacy swaps do. It runs until the guard is dropped.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn register_running_swap_for_test(ctx: &MmArc, swap: Arc<dyn AtomicSwap>) -> RunningSwapGuard {
+    SwapsContext::from_ctx(ctx).unwrap().register_running_swap(swap)
+}
+
+/// Runs `ask` on the claim stages of the running swap `uuid` and answers with the ticker of its maker coin. `None`: the
+/// swap does not run on this node, or its run has no claim stage that can be asked. The handle of the swap is given
+/// back before the answer is returned, so a caller that waits for a try does not keep the swap alive.
+fn ask_running_claim<T>(ctx: &MmArc, uuid: &Uuid, ask: impl FnOnce(&ClaimRequests) -> T) -> Option<(String, T)> {
+    let swap_ctx = SwapsContext::from_ctx(ctx).ok()?;
+    let swap = lock_ignoring_poison(&swap_ctx.running_swaps).get(uuid).cloned()?;
+    let answer = ask(swap.claim_requests()?);
+    Some((swap.maker_coin().to_owned(), answer))
 }
 
 /// Get number of currently running swaps
@@ -1344,10 +1418,10 @@ fn htlc_keypair_owns_pubkey(coin: &MmCoinEnum, keypair: &KeyPair, pubkey: &H264)
 
 /// Whether a payment step skips the already-sent question (CRD ch.39 R39.11.27). It does when this process
 /// started the swap (it was not restored from its saved log), the log holds no payment event of this
-/// role, and the paying coin's HTLC key is random per swap, so no payment to the script can exist
-/// unless this swap sent it, and a swap started a moment ago has not sent it before this step. A
-/// restored swap, a swap with a payment event and every coin that does not use a per-swap key keep
-/// asking (CRD ch.39 R39.11.18). One `info` line names the swap, the coin and the rule.
+/// role, and either the paying coin's HTLC key is random per swap or the coin's payment id is new for each swap
+/// (a TRON coin, CRD ch.51 R100, ch.21 §21.11D), so no payment of the swap can exist unless this swap sent it,
+/// and a swap started a moment ago has not sent it before this step. A restored swap, a swap with a payment event
+/// and every other coin keep asking (CRD ch.39 R39.11.18). One `info` line names the swap, the coin and the rule.
 pub(crate) fn skips_already_sent_question(
     coin: &MmCoinEnum,
     swap_uuid: &Uuid,
@@ -1355,17 +1429,30 @@ pub(crate) fn skips_already_sent_question(
     started_in_this_process: bool,
     has_payment_event: bool,
 ) -> bool {
-    let skip = started_in_this_process && !has_payment_event && coin.htlc_key_is_random_per_swap();
-    if skip {
+    if !started_in_this_process || has_payment_event {
+        return false;
+    }
+    if coin.htlc_key_is_random_per_swap() {
         info!(
             "Swap {} ({} payment, {}): skipping the already-sent question, a swap started in this process has \
              sent nothing to this coin's per-swap HTLC script (CRD ch.39 R39.11.27)",
-            swap_uuid,
+            id_for_log(swap_uuid),
             role,
             coin.ticker()
         );
+        return true;
     }
-    skip
+    if coin.payment_id_is_new_per_swap() {
+        info!(
+            "Swap {} ({} payment, {}): skipping the already-sent question, a swap started in this process has \
+             sent nothing under this coin's per-swap payment id (CRD ch.39 R39.11.27, ch.51 R100)",
+            id_for_log(swap_uuid),
+            role,
+            coin.ticker()
+        );
+        return true;
+    }
+    false
 }
 
 /// Picks the HTLC key a recovery uses for a payment (CRD ch.39 R39.5.4 and its candidate-order amendment):
@@ -1525,7 +1612,7 @@ struct SwapNegotiationData {
     persistent_pubkey: H264,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct TransactionIdentifier {
     /// Raw bytes of signed transaction in hexadecimal string, this should be sent as is to send_raw_transaction RPC to broadcast the transaction
     tx_hex: BytesJson,
@@ -1533,9 +1620,40 @@ pub struct TransactionIdentifier {
     tx_hash: BytesJson,
 }
 
+impl TransactionIdentifier {
+    /// The empty transaction identifier of CRD ch.51 R14: empty transaction bytes and an empty hash. A refund event
+    /// carries it when the swap contract shows the refund and no node returned its transaction (CRD ch.51, status
+    /// note of 2026-12-19 after R118, item 3).
+    pub(crate) fn empty() -> TransactionIdentifier {
+        TransactionIdentifier {
+            tx_hex: Vec::new().into(),
+            tx_hash: Vec::new().into(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod ironwood_freeze_margin_tests {
     use super::*;
+
+    /// The swap depth of an EVM coin (CRD ch.35, status note of 2026-12-19, item 2) is computed in `coins` from the
+    /// longest default lock time: the default payment lock time, which lives here, times 4, the factor the settings
+    /// form gives a pair with a slow coin. This test stops the two drifting.
+    #[cfg(not(feature = "custom-swap-locktime"))]
+    #[test]
+    fn evm_swap_depth_uses_the_longest_default_lock_time() {
+        let settings = SwapConfirmationsSettings {
+            maker_coin_confs: 1,
+            maker_coin_nota: false,
+            taker_coin_confs: 1,
+            taker_coin_nota: false,
+        };
+        assert_eq!(coins::eth::DEFAULT_SWAP_LOCK_S, get_payment_locktime() * 4);
+        assert_eq!(
+            coins::eth::DEFAULT_SWAP_LOCK_S,
+            lp_atomic_locktime_v2("BTC", "ETH", &settings, &settings)
+        );
+    }
 
     /// A shielded coin that cannot yet build Ironwood-era transactions stops
     /// entering new swaps `coins::z_coin::IRONWOOD_SWAP_FREEZE_MARGIN_SECS` before
@@ -1714,6 +1832,17 @@ mod persisted_event_vocabulary_tests {
             ],
             "MAKER_ERROR_EVENTS is a persisted compatibility surface (CRD ch.44 R44.8A); changing it must be deliberate"
         );
+    }
+
+    /// The test helpers hold a copy of the lists for the integration tests, which CI does not all run.
+    #[test]
+    fn test_helpers_use_the_pinned_vocabulary() {
+        use mm2_test_helpers::for_tests;
+
+        assert_eq!(for_tests::TAKER_SUCCESS_EVENTS, TAKER_SUCCESS_EVENTS);
+        assert_eq!(for_tests::TAKER_ERROR_EVENTS, TAKER_ERROR_EVENTS);
+        assert_eq!(for_tests::MAKER_SUCCESS_EVENTS, MAKER_SUCCESS_EVENTS);
+        assert_eq!(for_tests::MAKER_ERROR_EVENTS, MAKER_ERROR_EVENTS);
     }
 }
 
@@ -1977,7 +2106,7 @@ mod v2_spend_headroom_tests {
         // A token traded against its own platform coin's gas: the volume lives
         // under the token, the send fee under the platform coin.
         reserve_v2_amount(&ctx, uuid, LockedAmountV2Kind::Volume, "MYTOKEN", MmNumber::from("1"));
-        reserve_v2_amount(&ctx, uuid, LockedAmountV2Kind::Volume, "ETH", MmNumber::from("0.01"));
+        reserve_v2_amount(&ctx, uuid, LockedAmountV2Kind::SendFee, "ETH", MmNumber::from("0.01"));
 
         assert_eq!(get_locked_amount(&ctx, "MYTOKEN"), MmNumber::from("1"));
         assert_eq!(
@@ -1988,13 +2117,13 @@ mod v2_spend_headroom_tests {
 
         // A resume re-derives its reservations by reading the persisted log
         // back (R63); re-applying the same event must not double-reserve.
-        reserve_v2_amount(&ctx, uuid, LockedAmountV2Kind::Volume, "ETH", MmNumber::from("0.01"));
+        reserve_v2_amount(&ctx, uuid, LockedAmountV2Kind::SendFee, "ETH", MmNumber::from("0.01"));
         assert_eq!(get_locked_amount(&ctx, "ETH"), MmNumber::from("0.01"));
 
         // The payment is broadcast: both halves were committed together and
         // release together, whether or not they shared a bucket.
         release_v2_amount(&ctx, &uuid, LockedAmountV2Kind::Volume, "MYTOKEN");
-        release_v2_amount(&ctx, &uuid, LockedAmountV2Kind::Volume, "ETH");
+        release_v2_amount(&ctx, &uuid, LockedAmountV2Kind::SendFee, "ETH");
         assert_eq!(get_locked_amount(&ctx, "MYTOKEN"), MmNumber::from(0));
         assert_eq!(get_locked_amount(&ctx, "ETH"), MmNumber::from(0));
     }
@@ -2088,7 +2217,8 @@ mod secret_hash_algo_selection_tests {
         fn tron(ctx: &MmArc, ticker: &str, protocol: Json) -> MmCoinEnum {
             let conf = json::json!({ "coin": ticker, "mm2": 1, "decimals": 6, "protocol": protocol });
             let protocol = CoinProtocol::from_conf_json(conf["protocol"].clone()).unwrap();
-            let request = json::json!({ "urls": [NO_NODE] });
+            let request =
+                json::json!({ "urls": [NO_NODE], "swap_contract_address": "TTTzsLDg81qoUkiEbeHsKbXZ4rWi1uFpo3" });
             let coin = block_on(tron_coin_from_conf_and_request(
                 ctx, ticker, &conf, &request, &KEY, protocol,
             ))

@@ -11,6 +11,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize};
 const DIRECT_BOUND_S: f64 = 30.;
 const TX_HASH: &str = "0x1111111111111111111111111111111111111111111111111111111111111111";
 
+/// The transaction count `n` of an account, as a node reports it and a transaction carries it. The values of the
+/// tests are counts of a stub account. The tests of the one rule for every nonce read use it too.
+pub(super) fn tx_count(n: u64) -> U256 { U256::from(n) }
+
 /// What every stub node received: the host and the nonce of each `eth_sendRawTransaction`.
 type Sent = Arc<Mutex<Vec<(String, u64)>>>;
 
@@ -52,17 +56,16 @@ impl Nodes {
                         Reply::Body(error_body(&call.request, -32000, "nonce too low"))
                     }
                 },
+                // At the bound of a stale round the nodes are asked for the recorded transaction (CRD ch.35, status
+                // note of 2026-12-14 after T35.41, item 5): these nodes answer that they do not have it.
+                "eth_getTransactionByHash" => Reply::Body(result_body(&call.request, "null")),
                 other => panic!("the stub node does not serve `{other}`"),
             });
-            instances.push(Web3Instance {
-                url: String::new(),
-                web3,
-                is_parity: false,
-            });
+            instances.push((String::new(), web3));
             nonce_requests.push(requests);
         }
         Nodes {
-            instances,
+            instances: Web3Instance::list_for_test(instances),
             sent,
             accepting,
             nonce_requests,
@@ -168,8 +171,8 @@ fn t35_39_a_stale_answer_is_asked_again() {
     assert!(!hosts(&sent).contains(&"n1.test"), "{sent:?}");
     assert_eq!(
         nodes.nonce_requests(),
-        5,
-        "two rounds of step 1, then one poll of step 3"
+        4,
+        "two rounds of step 1; the poll of step 3 does not ask the node, which is on hold and got no transaction"
     );
     assert_eq!(clock.pauses(), 1, "one pause, injected");
     assert_eq!(
@@ -313,7 +316,9 @@ fn t35_41_a_record_of_another_chain_does_not_bind() {
     let (coins_ctx, clock) = stepped(&ctx);
     let other = NonceChain::Id(137);
     assert_ne!(coin.nonce_chain(), other);
-    coins_ctx.evm_accepted_nonces.record(&other, coin.my_address, 9.into());
+    coins_ctx
+        .evm_accepted_nonces
+        .record(&other, coin.my_address, tx_count(9), H256::repeat_byte(9));
     let before = stale_lines().len();
 
     send(&ctx, &coin).unwrap();
@@ -343,10 +348,12 @@ fn t35_41_the_polls_of_step_three_never_wait() {
     let (coins_ctx, clock) = stepped(&ctx);
     coins_ctx
         .evm_accepted_nonces
-        .record(&coin.nonce_chain(), coin.my_address, 9.into());
+        .record(&coin.nonce_chain(), coin.my_address, tx_count(9), H256::repeat_byte(9));
     let before = stale_lines().len();
 
-    let nonce = get_addr_nonce(coin.my_address, nodes.instances.clone()).wait().unwrap();
+    let nonce = get_addr_nonce(coin.my_address, nodes.instances.clone(), vec![])
+        .wait()
+        .unwrap();
     assert_eq!(nonce, U256::from(7));
     assert_eq!(nodes.nonce_requests(), 1);
     assert_eq!(clock.pauses(), 0);

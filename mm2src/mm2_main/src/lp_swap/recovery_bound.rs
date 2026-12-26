@@ -9,7 +9,7 @@ use super::{RecoveredSwap, RecoveredSwapAction};
 use coins::broadcast_watch::{hand_over_built, hand_over_outcome, BroadcastOutcome, RecordedRebroadcast};
 use coins::{MmCoinEnum, TransactionEnum};
 use common::custom_futures::FutureTimerExt;
-use common::log::info;
+use common::log::{id_for_log, info};
 use parking_lot::Mutex;
 use rpc::v1::types::Bytes as BytesJson;
 use std::future::Future;
@@ -91,7 +91,7 @@ struct CurrentStage {
     detection: Option<HtlcDetectionParams>,
 }
 
-/// What the covered send paths handed an attempt (CRD ch.51 R114, R115).
+/// What the send paths handed an attempt (CRD ch.51 R114, R115).
 #[derive(Clone, Default)]
 pub(crate) struct HandedOver {
     /// The transaction handed over last.
@@ -103,15 +103,18 @@ pub(crate) struct HandedOver {
 }
 
 /// The stage a recovery is in. Shared by the maker and the taker `recover_funds`. It also carries what the recovery
-/// record needs when the attempt ends (CRD ch.51 R101): the last stage, the send that was begun and what a covered
+/// record needs when the attempt ends (CRD ch.51 R101): the last stage, the send that was begun and what a
 /// send path handed over (R115); and the two ways a recovery can run besides the plain one: the recovery preview,
 /// which stops before a send (R116), and the repeated recovery that answers a recorded transaction (R117).
 #[derive(Default)]
 pub(crate) struct RecoveryStages {
     current: Mutex<Option<CurrentStage>>,
     send: Mutex<Option<SendAttempt>>,
-    /// Whether the attempt is of a legacy swap, whose covered send paths hand over (R114).
+    /// Whether the attempt is of a legacy swap, whose send paths hand over (R114).
     watch: bool,
+    /// Whether the attempt's reads run in a relaxing scope of `coins::one_host_refund` without the watcher of
+    /// `watch`: an attempt of a swap of version two (CRD ch.52, the status note of 2026-12-22 after R34, item 1).
+    relax_reads: bool,
     handed: Mutex<HandedOver>,
     /// Set when the answer is a recorded transaction (R117 items 3 and 4).
     found_recorded: Mutex<bool>,
@@ -122,6 +125,10 @@ pub(crate) struct RecoveryStages {
     recorded: Vec<RecordedTx>,
     /// The record of the swap exists and could not be read when the repeated recovery was asked for (R117 item 2).
     record_unreadable: bool,
+    /// The recorded refunds of the node's own payment on a coin whose transactions expire, of any origin and whatever
+    /// the option `use_recorded_tx`. They are not answered; they only hold a new refund back (CRD ch.51, status note
+    /// of 2026-12-22 after R117).
+    recorded_refunds: Mutex<Vec<RecordedTx>>,
 }
 
 /// The error a recovery preview ends its routine with at a send site; the check reads [`RecoveryStages::would_send`].
@@ -156,9 +163,53 @@ impl RecoveryStages {
         }
     }
 
+    /// The tracker of an attempt of a swap of version two: no watcher, since its send paths enter no stage, and its
+    /// reads in a relaxing scope, so that a read of the refund of the own payment may take a single host's answer.
+    pub(crate) fn for_v2() -> Self {
+        RecoveryStages {
+            relax_reads: true,
+            ..Default::default()
+        }
+    }
+
     pub(crate) fn watches_broadcasts(&self) -> bool { self.watch }
 
-    /// Notes that a covered send path built `tx`, and answers the transactions it replaced: the one handed over before
+    /// Whether the attempt's reads run in a relaxing scope: an attempt of a legacy swap (with its watcher) or of a
+    /// swap of version two (without one).
+    pub(crate) fn relaxes_reads(&self) -> bool { self.watch || self.relax_reads }
+
+    /// Whether the tracker is of an attempt of a swap of version two ([`RecoveryStages::for_v2`]).
+    pub(crate) fn is_v2_attempt(&self) -> bool { self.relax_reads }
+
+    /// Sets the recorded refunds of the own payment that [`RecoveryStages::before_send`] asks the coin about.
+    pub(crate) fn hold_back_for_recorded_refunds(&self, refunds: Vec<RecordedTx>) {
+        *self.recorded_refunds.lock() = refunds;
+    }
+
+    /// The refusal while a recorded refund of the own payment on `coin` can still be mined, `None` when none can
+    /// (CRD ch.51, status note of 2026-12-22 after R117). Each recorded refund is asked of the coin on its own, and
+    /// the latest time that holds a refund back is answered, as an absolute unix time in seconds rounded up.
+    fn recorded_refund_wait(&self, coin: &MmCoinEnum) -> Option<String> {
+        let now_ms = common::now_ms();
+        let refunds = self.recorded_refunds.lock();
+        let (until_ms, refund) = refunds
+            .iter()
+            .filter(|refund| refund.coin == coin.ticker())
+            .filter_map(|refund| {
+                coin.recorded_refund_blocks_until_ms(&refund.tx_hex, now_ms)
+                    .map(|until_ms| (until_ms, refund))
+            })
+            .max_by_key(|(until_ms, _)| *until_ms)?;
+        Some(ERRL!(
+            "Too early to refund again, wait until {}: the refund {:02x} on {} that was signed earlier can still be \
+             mined; nothing was signed",
+            until_ms.div_ceil(1000),
+            refund.tx_hash,
+            refund.coin
+        ))
+    }
+
+    /// Notes that a send path built `tx`, and answers the transactions it replaced: the one handed over before
     /// it in this attempt, if any, with the text of its outcome (R115 item 4).
     pub(crate) fn hand_over_built(&self, tx: TransactionEnum) -> Vec<RefusedTx> {
         let mut handed = self.handed.lock();
@@ -245,6 +296,15 @@ impl RecoveryStages {
         action: RecoveredSwapAction,
         payment_tx: &[u8],
     ) -> Option<Result<RecoveredSwap, String>> {
+        // CRD ch.51, status note of 2026-12-22 after R117: a refund of the own payment waits for a recorded refund that
+        // can still be mined. Before the preview check, so that the preview answers the same text.
+        if action == RecoveredSwapAction::RefundedMyPayment {
+            if let Some(refusal) = self.recorded_refund_wait(coin) {
+                // The caller's send stage noted a send that never started: the entry is `none`, not `unknown`.
+                *self.send.lock() = None;
+                return Some(Err(refusal));
+            }
+        }
         if self.preview_only {
             *self.would_send.lock() = Some((action, coin.ticker().to_owned()));
             return Some(Err(PREVIEW_STOPS_HERE.to_owned()));
@@ -275,7 +335,10 @@ impl RecoveryStages {
         hand_over_outcome(|| match &outcome {
             RecordedRebroadcast::Accepted => BroadcastOutcome::Accepted,
             RecordedRebroadcast::Refused { text, .. } => BroadcastOutcome::Refused(text.clone()),
-            RecordedRebroadcast::Unknown(text) => BroadcastOutcome::Unknown(text.clone()),
+            // Without a broadcast it is not known either what became of the recorded transaction.
+            RecordedRebroadcast::Unknown(text) | RecordedRebroadcast::NotMade(text) => {
+                BroadcastOutcome::Unknown(text.clone())
+            },
         });
         match outcome {
             RecordedRebroadcast::Accepted => Some(Ok(RecoveredSwap {
@@ -295,8 +358,11 @@ impl RecoveryStages {
             },
             RecordedRebroadcast::Refused { text, .. } => {
                 log_info(format!(
-                    "Swap {}: the recorded transaction {:02x} on {} was refused on the second broadcast: {}; going on with the recovery",
-                    uuid, recorded.tx_hash, recorded.coin, text
+                    "Swap {}: the recorded transaction {:02x} on {} cannot be used: {}; going on with the recovery",
+                    id_for_log(uuid),
+                    recorded.tx_hash,
+                    recorded.coin,
+                    text
                 ));
                 if let Some(stage) = own_stage {
                     self.enter(stage, coin, Some(payment_tx), None);
@@ -305,6 +371,12 @@ impl RecoveryStages {
             },
             RecordedRebroadcast::Unknown(reason) => Some(Err(ERRL!(
                 "The recorded transaction {:02x} on {} was broadcast again and the outcome is not known: {}",
+                recorded.tx_hash,
+                recorded.coin,
+                reason
+            ))),
+            RecordedRebroadcast::NotMade(reason) => Some(Err(ERRL!(
+                "The recorded transaction {:02x} on {} was not broadcast again, and its outcome is not known: {}",
                 recorded.tx_hash,
                 recorded.coin,
                 reason
@@ -365,7 +437,8 @@ impl RecoveryStages {
     pub(crate) fn send_attempt(&self) -> Option<SendAttempt> { self.send.lock().clone() }
 
     /// The error returned when `bound` was reached: the stage, the coin and the payment; what a shielded
-    /// coin's detection read last; and, for a spend or a refund, that the transaction may have been sent.
+    /// coin's detection read last; for the search for a spend, what the coin's spend search has done so far, when
+    /// the coin reports it; and, for a spend or a refund, that the transaction may have been sent.
     fn deadline_error(&self, bound: Duration) -> String {
         let guard = self.current.lock();
         let Some(current) = guard.as_ref() else {
@@ -388,6 +461,18 @@ impl RecoveryStages {
         });
         if let Some(progress) = progress {
             message.push_str(&format!("; the HTLC detection was reading last: {}", progress));
+        }
+        // CRD ch.39, status note of 2026-12-13 after R39.5.5: what the coin's spend search has done so far.
+        let search = match (current.stage, current.detection.as_ref()) {
+            (RecoveryStage::SearchSpend, Some(d)) => {
+                current
+                    .coin
+                    .spend_search_progress(d.time_lock, &d.first_pub, &d.second_pub, &d.secret_hash)
+            },
+            _ => None,
+        };
+        if let Some(search) = search {
+            message.push_str(&format!("; the progress of the spend search: {}", search));
         }
         if current.stage.may_have_broadcast() {
             message.push_str(
