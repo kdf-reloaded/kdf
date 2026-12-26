@@ -84,9 +84,7 @@ Read the breaking changes in the [`CHANGELOG`](CHANGELOG.md) before you upgrade.
 - A maker no longer sends its payment after the taker has stopped waiting for it.
 - A node that refuses every `eth_getLogs` request no longer slows the log searches of a coin for the whole session.
 
-## In preparation
-
-### 0.6.0 (unreleased)
+### 0.6.0-beta.1 (2026-12-26)
 
 - Swap watchers work for UTXO coins, BCH and QTUM: a watcher can finish or refund a taker's legacy swap while the
   taker's node is offline. A watcher keeps its jobs over a restart, and the new method `watcher::jobs` lists them.
