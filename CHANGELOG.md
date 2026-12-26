@@ -11,6 +11,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Plans touched
 
+- [`v2-swap-start`](docs/plans/v2-swap-start.md) — new, planning: the order of work toward starting new
+  version-two swaps, the questions for the maintainer and for the Spec Reader, and a check of three older swap
+  plans against what 0.5 and 0.6 built; in PR #720.
 - [`electrum-tls-server-authentication`](docs/plans/electrum-tls-server-authentication.md) — the two
   review follow-ups are built. A pin's colons are ignored wherever they stand, as before, and the
   documentation now says so. The warning for a server whose key matches no pin no longer depends on
