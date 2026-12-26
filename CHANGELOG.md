@@ -424,14 +424,14 @@ Warnings:
   three refund steps of a swap: the taker's refund of its funding, the taker's refund of its payment and the maker's
   refund of its payment. A step does it once its wait for agreeing hosts has run out because too few hosts answered;
   the swap then ends with `Aborted` and its usual reason, whose text names the refund that was sent and says that it
-  waits for its confirmation. The one answer is taken only inside these steps: a version-two swap whose host stops
-  answering before it has reached a refund step, for example before the lock time of the taker payment, ends as
-  aborted without a refund (see Known limitations, "Version-two swaps are not ready in this release"). The taker's
-  refund of its funding before the lock time, which shows the taker's own secret on chain, always needs two
-  agreeing hosts. On an EVM coin the one host must show the payment as still
-  locked in the swap contract. The record, the warning in the log, the background check and the member
-  `"sent_on_one_host": true` work as for legacy swaps. Detail: PR #692; CRD ch.52, status note of 2026-12-22
-  after R34.
+  waits for its confirmation. The one answer is taken only inside these steps: a version-two swap that cannot get
+  two agreeing hosts before it has reached a refund step (for example, with two hosts listed, one stops answering
+  before the lock time of the taker payment and stays silent for the hour after it) ends as aborted without a
+  refund (see Known limitations, "Version-two swaps are not ready in this release"). The taker's refund of its
+  funding before the lock time, which shows the taker's own secret on chain, always needs two agreeing hosts. On an
+  EVM coin the one host must show the payment as still locked in the swap contract. The record, the warning in the
+  log, the background check and the member `"sent_on_one_host": true` work as for legacy swaps. Detail: PR #692;
+  CRD ch.52, status note of 2026-12-22 after R34.
 - **A refund step whose one answering host says the refund cannot go out yet keeps waiting.** When a refund step of a
   legacy or version-two swap makes its one more attempt on one host's answer and that host answers that the payment's
   lock time has not passed yet, the step reads again with growing pauses of up to one hour and sends the refund as
@@ -1527,9 +1527,9 @@ Warnings:
 - **Version-two swaps are not ready in this release: leave `use_trading_proto_v2` off.** This release starts no
   new version-two swap; the switch only makes an EVM platform ask for its version-two contracts at activation. A
   version-two swap whose chain reads stay undetermined until its refund deadline (fewer than two hosts answer, two
-  hosts disagree, or the node set in `swap_evidence_node` does not answer) ends as aborted. The abort text points
-  to `recover_funds_of_swap`, but that call refuses these endings, and KDF Reloaded has no refund path for them in
-  this release. The four endings:
+  hosts disagree or their tips are too far apart, or the node set in `swap_evidence_node` does not answer) ends as
+  aborted. The abort text points to `recover_funds_of_swap`, but that call refuses these endings, and KDF Reloaded
+  has no refund path for them in this release. The four endings:
   - the taker's search for the maker's claim of the taker payment: the taker payment is not refunded, and when the
     maker claims it later, the node does not claim the maker payment, because the swap has ended;
   - the taker's read of the maker payment's confirmation: the taker funding is neither spent nor refunded;
