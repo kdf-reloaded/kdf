@@ -32,8 +32,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Plans touched
 
-- [`evm-call-grouping-and-caching`](docs/plans/evm-call-grouping-and-caching.md) — Stage 0 built (request counters
-  and the bot-loop test) in PR #727.
+- [`evm-call-grouping-and-caching`](docs/plans/evm-call-grouping-and-caching.md) — in progress: Stage 0 (request
+  counters and the bot-loop test) in PR #727.
 
 ## [0.6.0-beta.1] — 2026-12-26
 

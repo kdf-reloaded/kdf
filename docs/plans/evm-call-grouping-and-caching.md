@@ -1,6 +1,6 @@
 # Plan: fewer EVM node calls (grouping, caching and change signals)
 
-**Status:** planning — **Last reviewed:** 2026-12-23
+**Status:** in progress — **Last reviewed:** 2026-12-26
 
 **CRD:** none yet. The work will bind its behavior in ch.35 (EVM node capability), ch.57
 (EVM fee inputs) and ch.64 (node health) as dated status notes. The swap-critical reads it
