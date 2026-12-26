@@ -110,8 +110,8 @@ Read the breaking changes in the [`CHANGELOG`](CHANGELOG.md) before you upgrade.
 These are the next larger pieces of work. No version or date is assigned to them here.
 
 - **Starting new version-two swaps.** The node can resume a saved version-two swap, but it cannot start a
-  new one. The work is the whole path that starts one. Read more: CRD
-  [ch.52](docs/reloaded-rewrite/52-swap-v2-state-machine.md).
+  new one. The work is the whole path that starts one. Read more: the order of work in
+  [`v2-swap-start`](docs/plans/v2-swap-start.md); CRD [ch.52](docs/reloaded-rewrite/52-swap-v2-state-machine.md).
 - **Solana swaps.** SOL and SPL tokens can be held and sent, not traded. See
   [`solana-support`](docs/plans/solana-support.md).
 - **SLP tokens.** Finishing the support for SLP tokens and testing it on a live network; parts of the SLP
