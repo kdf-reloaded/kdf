@@ -4,15 +4,17 @@
 
 **CRD:** ch.09 §9.10A and §9.10B (the v1 watcher and what Reloaded binds of it), ch.15 (the version-two UTXO
 scripts), ch.17 (the version-two EVM contracts), ch.52 (the version-two state machines). The reference facts this
-plan rests on are the status notes of 2026-12-26 after ch.52 R51 and R56 and after ch.17 §17.2.2 (PR #734). The
-binding rules of this design are written with the first build PR, as a section next to ch.09 §9.10B. Target: 0.7.0,
-next to the start path of plan [`v2-swap-start`](v2-swap-start.md) (its step 6).
+plan rests on are the status notes of 2026-12-26 after ch.52 R51 and R56 and after ch.17 §17.2.2 (PR #734), and
+ch.09 §9.10C item G1 (PR #735). Forwarding is ch.28 R11a; storage outside `MM2.db` is ch.44 R44.9.5. The binding
+rules of this design are written with the first build PR, as a section next to ch.09 §9.10B. Target: 0.7.0, next
+to the start path of plan [`v2-swap-start`](v2-swap-start.md) (its step 6).
 
 > **Context:** a watcher is a node that finishes a swap for a party that went offline. Since 0.6.0 a watcher
 > helps the taker of a legacy (v1) swap (plan [`v1-taker-watchers`](v1-taker-watchers.md)). A version-two (v2)
 > swap has no watcher, in the reference or here (ch.52 R56). This plan adds one for both parties of a v2 swap.
 > It is Reloaded's own design: the reference has nothing to be compatible with, and nothing that a swap peer
-> validates changes. No swap message, swap transaction or stored swap event is touched.
+> validates changes. No swap message, swap transaction or stored swap event is touched. The transactions that a
+> party signs in advance are kept in a store of their own (section 7).
 
 ## 1. Frame
 
@@ -60,9 +62,17 @@ The taker jobs and the maker job are built together in the first version (decisi
 
 ## 4. The message
 
-- **Where.** A new variant of the watcher message, on the existing watcher topic of each coin. A reference
-  watcher and a 0.6.0 Reloaded watcher cannot decode it; both forward it once and start nothing (ch.09 §9.10A
-  item 20, §9.10B B4). The v2 machines keep using only their own per-swap topic (ch.52 R56).
+- **Where.** A new variant of the watcher message, on the existing watcher topic of each coin. The v2 machines
+  keep using only their own per-swap topic (ch.52 R56).
+- **Older watchers.** A reference watcher and a 0.6.0 Reloaded watcher cannot decode the variant. Such a node
+  starts nothing, and its watcher code does not pass the message on (ch.09 §9.10A item 20.3, §9.10B B4, §9.10C
+  item G1.2). The only forwarding left is a relay's forwarding on receipt (ch.28 R11a). It happens before the
+  message is decoded, at every relay, watcher or not, of any version. A node that is not a relay forwards
+  nothing in any case.
+- **Reach.** Older watchers therefore do not block the message. It crosses the relays as every watcher message
+  does; an older watcher that is a relay sends it on once where it sends a v1 message twice. What is missing is
+  nodes that act on it. Only a watcher of 0.7.0 or later starts a job. While most watchers are reference or
+  0.6.0 nodes, a v2 swap may have few watchers or none, and its party cannot tell (section 11).
 - **Content.** A format version, the swap identifier, the stage, both tickers, the four HTLC keys, both secret
   hashes, the three lock times, the start time, the transaction identifiers, the amounts, the required
   confirmations, the start blocks, and each transaction signed in advance.
@@ -73,8 +83,11 @@ The taker jobs and the maker job are built together in the first version (decisi
   item 6) does not apply.
 - **Admission.** A job counts against the watcher's limits only after its output is found on the chain, so a job
   costs its sender locked coins. Jobs are kept in the stored-job table of v1 (ch.09 §9.10B B12), keyed by the
-  funding identifier and the signer's key, with a protocol field.
-- **Settings.** `is_watcher`, `use_watchers` and `watcher_conf` as in v1. No new key.
+  funding identifier and the signer's key, with a protocol field. Each job of a swap is admitted and counted on
+  its own, so one swap takes up to three places of a watcher's limits.
+- **Settings.** `is_watcher`, `use_watchers` and `watcher_conf` as in v1, with the v1 members and defaults. No
+  new key. A watcher sends a refund by lock time at that lock time plus (`refund_start_factor` − 1) × the lock
+  duration, which is half a lock duration by default. It looks at the outputs every `search_interval`.
 
 ## 5. What a watcher checks
 
@@ -93,8 +106,8 @@ Every check is a read and costs nothing:
 
 - Converted into the taker payment: the taker payment job takes over. Its message may arrive before or after.
 - Refunded by the taker: the job ends.
-- Unspent at the funding lock time plus a margin: the watcher sends the funding refund and follows it until it is
-  final.
+- Unspent at the funding lock time plus the margin of section 4: the watcher sends the funding refund and follows
+  it until it is final.
 
 **Taker payment job.** The watcher follows the taker payment's output.
 
@@ -112,13 +125,33 @@ taker payment.
 - Claimed by the taker, or refunded by the maker: the job ends.
 - The taker refunded its funding with its secret: the watcher completes the maker's refund with that secret and
   sends it.
-- Unspent at the maker payment's lock time plus a margin: the watcher sends the refund by lock time.
+- The maker's claim of the taker payment is seen, mined or not: the watcher stops sending the refund by lock
+  time. It resends the last claim it saw until that claim is final (the Resend job). It returns to the refund
+  only as "The one return" below says.
+- Unspent at the maker payment's lock time plus the margin of section 4, and no claim of the maker seen: the
+  watcher sends the refund by lock time.
 
 **The end of a job.** A job ends when every output it follows has a final spend.
 
-**What a watcher never sends.** Once the maker's secret is public, the maker payment belongs to the taker. From
-then on a watcher sends neither the taker's refund of the taker payment nor the maker's refund of the maker
-payment, whichever job it holds.
+**What a watcher never sends.** Once the maker's secret is public, the maker payment belongs to the taker. The
+secret is public when the maker's claim of the taker payment is seen, mined or not. From then on a watcher sends
+neither the taker's refund of the taker payment nor the maker's refund of the maker payment, whichever job it
+holds. It resends the last claim it saw. A claim that disappears from the watcher's backend changes nothing. A
+watcher that stops costs a party time. A refund sent next to a claim that confirms later would cost a party its
+coins.
+
+**The one return to the maker's refund (decision 4).** The maker's claim can no longer confirm once another
+spend of the taker payment is final. That spend is the taker's own refund. The taker then has its payment back,
+and the maker payment is the maker's again. A watcher that holds the maker's job sends the maker's refund by
+lock time when all of these hold:
+
+- the other spend of the taker payment has the confirmations that the swap requires;
+- the margin of section 4 has passed since the watcher first saw it with those confirmations, so that the state
+  is settled and the maker has had time to act itself;
+- the maker payment is unspent, and its lock time plus the same margin has passed.
+
+The taker's refund of the taker payment has no such return. For the taker the watcher claims the maker payment
+instead (decision 2).
 
 **Publication.** The taker publishes the funding job when the funding is signed and the payment job when the
 conversion is signed. The maker publishes its job when its payment is signed. Each is published before the
@@ -126,8 +159,22 @@ broadcast, again right after it, then on the repeat interval of v1, and at once 
 
 ## 7. The party's own node sends the same transactions
 
-- A party builds the transactions of its jobs once, stores them with the swap, and publishes them. When it claims
-  or refunds itself, it sends the stored transaction first.
+- A party builds the transactions of its jobs once, stores them, and publishes them. When it claims or refunds
+  itself, it sends the stored transaction first.
+- **Where they are kept.** In a store of the party's own, apart from the swap record. On a native build it is a
+  table in a Reloaded-own SQLite file in the wallet's database directory, next to `MM2.db` (ch.44 R44.9.5) and
+  apart from the watcher's job file of ch.09 §9.10B B12. In the browser build it is a database of its own, as
+  the recovery record has (ch.51 §51.6H), so the swap database and its version stay as they are. A row is keyed
+  by the swap identifier and the job. It holds the output that the transaction spends and the signed
+  transaction. It holds nothing that the party does not publish, and never a secret.
+- **Order.** Sign, store, publish, and only then broadcast the transaction that creates the output. A job whose
+  row could not be written is not published, and the swap goes on without a watcher for it.
+- **Over a restart.** A resumed swap reads its rows. A row whose output is the one named in the swap record is
+  published again at once. Its transaction is the stored one, byte for byte: it is never built or signed again,
+  so its fee stays the one fixed at signing, and it is what the node sends first at its own claim or refund. A
+  row for any other output is deleted and never published. A swap without rows publishes nothing and claims or
+  refunds as a v2 swap does today; that is a swap from before this work, a restored record, or a failed write.
+- **Deletion.** The rows of a swap are deleted 7 days after the swap ends, as a watcher's job rows are.
 - A watcher's broadcast and the party's own are then the same transaction. An answer that the transaction is
   already known or already mined counts as sent. The v2 record therefore needs no watcher event, no new state
   and no new abort reason, and the persisted log of a v2 swap stays as ch.52 describes it.
@@ -143,9 +190,10 @@ broadcast, again right after it, then on the repeat interval of v1, and at once 
 | UTXO v2 coin methods | builders for the forms signed in advance, the insertion of a secret, the signature check for the watcher |
 | `swap_watcher.rs` | the new message variant, a second kind of job on the stored-job table, the checks of section 5, the steps of section 6 |
 | `watcher::jobs` | a protocol field; v2 jobs listed |
+| Party-side store | new: the transactions signed in advance, in a Reloaded-own SQLite file on native builds and a database of its own in the browser build (section 7) |
 | `taker_swap_v2.rs` | build and store the three transactions; publish; send the stored transaction at claim and refund |
 | `maker_swap_v2.rs` | build and store the two refunds; publish; send the stored transaction at refund |
-| CRD | a section next to ch.09 §9.10B with the binding rules; a dated note after ch.52 R56 that points to it |
+| CRD | a section next to ch.09 §9.10B with the binding rules; a dated note after ch.52 R56 that points to it; a dated note under ch.44 R44.9.5 for the new file |
 | User documents | `docs/NETWORK_CONFIG.md` (watchers), the compatibility documents, the release-tests rows |
 
 ## 9. Phases
@@ -155,7 +203,7 @@ broadcast, again right after it, then on the repeat interval of v1, and at once 
 | 0 | this plan; the cleared reference facts (PR #734) | review |
 | 1 | coin methods and the watcher side for all four jobs, with the CRD section. Inert: nothing publishes a job yet | phase 0 |
 | 2 | the taker and maker side: build, store, publish, send the stored transaction. Switched on together with the start path | step 1 and step 6 of plan `v2-swap-start`; the change of section 7 |
-| 3 | lab: three nodes, UTXO to UTXO; L1, L2, L3, C1 and C2; a restart of the watcher in the middle of a job | phase 2 |
+| 3 | lab: three nodes, UTXO to UTXO; L1, L2, L3, C1 and C2; a restart of the watcher, and of each party, in the middle of a job; a 0.6.0 watcher that is the only relay between the party and the watcher; the return of decision 4 | phase 2 |
 | 4 | pairs with one EVM leg (section 10) | phase 3 |
 
 Each phase is one PR or more, with its CRD text, tests and lab rows.
@@ -188,9 +236,13 @@ Each phase is one PR or more, with its CRD text, tests and lab rows.
   wait when fees rise. The party's own node can still build a new one when it returns; a watcher cannot. The fee
   levels of section 10 are the answer if the lab or the field shows this.
 - **Load on a watcher.** A v2 swap gives a watcher up to three jobs and five transactions. The admission limits
-  of v1 apply per verified job.
-- **An older watcher.** A reference watcher or a 0.6.0 Reloaded watcher ignores the new variant. A party cannot
-  know whether any watcher holds its job, as in v1.
+  of v1 apply to each verified job (section 4).
+- **A return to the maker's refund that rests on a spend that is later reorganized away.** The return of
+  decision 4 waits for the confirmations that the swap requires and then for the margin of section 4. The lab
+  rows of phase 3 cover this path.
+- **An older watcher.** A reference watcher or a 0.6.0 Reloaded watcher starts nothing for the new variant; as a
+  relay it still forwards it on receipt (section 4). A party cannot know whether any watcher holds its job, as
+  in v1.
 
 ## Decisions
 
@@ -204,10 +256,9 @@ Maintainer, 2026-12-26:
    the maker claimed after the taker payment's lock time.
 3. Each transaction is signed at one fee. Several fee levels are a later, deliberate option, switched on in the
    node's configuration and per swap (section 10).
-
-## Open points for review
-
-- Section 6, "What a watcher never sends": whether a watcher that holds only the maker's job should also stop
-  sending the refund by lock time once it sees the maker's claim of the taker payment, as proposed.
-- The margins after a lock time, and whether they are the v1 values or their own members of `watcher_conf`.
-- Whether the three jobs of one swap count as one or as three against the admission limits.
+4. A watcher that holds the maker's job stops sending the maker's refund by lock time once it sees the maker's
+   claim of the taker payment, and resends that claim. It returns to the refund only after another spend of the
+   taker payment is final and a safe margin has passed after that, so that the state is clear and the maker has
+   had time to act itself (section 6).
+5. The margins use the `watcher_conf` members and values of v1. No new key (section 4).
+6. The three jobs of one swap count as three against a watcher's limits (section 4).
