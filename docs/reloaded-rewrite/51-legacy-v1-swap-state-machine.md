@@ -1952,6 +1952,47 @@ rule.
 > funds, is planned for the next version (plan
 > `v2-recovery-of-capped-endings`). No sentence above is changed.
 
+> **Status note (2026-12-26, Reloaded-original, clean side; maintainer's
+> decision of 2026-12-26).** *The four endings of the note above are
+> recovered.* `recover_funds_of_swap` accepts each of them, judged as the
+> endings of the note of 2026-11-26 are: the last event is `Aborted` with
+> the reason given above, and the event before it is a state given above.
+> The second states are stored as
+> `TakerPaymentSentAndPreimageSendingSkipped` and
+> `TakerPaymentReceivedAndPreimageValidationSkipped`. The same state
+> followed by `Aborted` with another reason is still refused. In each of
+> these states the only abort written without a refund-required state
+> before it is the one at the bound of the read; every other failure there
+> goes to a refund-required state first. So each accepted ending has funds
+> on chain.
+>
+> The recovery makes one attempt of the refund step that holds the funds,
+> built from the saved events, with fresh reads and without any wait, as
+> the note of 2026-11-26 says:
+>
+> 1. ending 1: the refund of the taker payment, after the look for the
+>    maker's spend of it; a spend whose secret matches the hash claims the
+>    maker payment, and the answer is `SpentOtherPayment`;
+> 2. ending 2: the refund of the taker funding;
+> 3. endings 3 and 4: the refund of the maker payment. After ending 3 the
+>    maker has not reached its claim step, so no look at the taker payment
+>    runs; after ending 4 it runs, with two agreeing hosts.
+>
+> A refund may go out on one host's answer under the note of 2026-12-19
+> at the end of §51.6G, with its entry and its follow-up. For ending 1 the
+> follow-up counts its 30 days from the lock time of the taker funding,
+> not of the taker payment, because the saved events hold no
+> refund-required event; it stays open longer than needed. The answers
+> are those of the note of 2026-11-26. `my_swap_recovery_status` shows
+> these swaps as recoverable. The refusal of every other ending says that
+> only a swap that ended at the deadline of its refund step, or at the
+> deadline of a chain read with its own funds on chain, is recovered. A
+> refused call still adds an attempt entry. The abort texts of the four
+> endings no longer tell the user to add a server on a second host or to
+> set `swap_evidence_node`; they say what the call does once the servers
+> of the swap's coins answer again (chapter 52, the status notes of this
+> date after R18, R19, R30 and R31). No sentence above is changed.
+
 ## 51.6E Reference Behavior of the Coin Families: Spend Search, Secret Extraction, Refund Eligibility
 
 > **Status (2026-11-22; KDF Spec Reader, round 0.5.0-23).** Reference record,

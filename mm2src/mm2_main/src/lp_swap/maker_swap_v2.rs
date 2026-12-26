@@ -2541,11 +2541,47 @@ async fn send_claim_of_taker_payment_again<M: MmCoin + MakerCoinSwapOpsV2, T: Mm
 
 /// The refund step a maker swap's manual recovery runs again (CRD ch.51 §51.6D, status note of 2026-11-24): the
 /// swap's last event is `Aborted` with the reason variant its refund step ends with at the bound of its reads,
-/// right after `MakerPaymentRefundRequired`. `None` for every other ending.
+/// right after `MakerPaymentRefundRequired`. Also a swap whose read outside the refund step ended at its bound,
+/// judged the same way by the event before `Aborted` and the reason variant
+/// (docs/plans/v2-recovery-of-capped-endings.md): after `MakerPaymentSentFundingSpendGenerated` with
+/// `FundingSpendError`, and after `TakerPaymentReceived` or `TakerPaymentReceivedAndPreimageValidationSkipped` with
+/// `InternalError`. Each of these states reaches `Aborted` with that variant only at the bound of its read, with the
+/// maker payment on chain; the refund step repeats every read it rests on. `None` for every other ending.
 pub(super) fn recoverable_maker_refund<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2>(
     events: &[MakerSwapEvent],
 ) -> Option<MakerPaymentRefundRequired<M, T>> {
     match events {
+        [.., MakerSwapEvent::MakerPaymentSentFundingSpendGenerated {
+            maker_coin_start_block,
+            taker_coin_start_block,
+            negotiation_data,
+            maker_payment,
+            ..
+        }, MakerSwapEvent::Aborted {
+            reason: reason @ AbortReason::FundingSpendError(_),
+        }]
+        | [.., MakerSwapEvent::TakerPaymentReceived {
+            maker_coin_start_block,
+            taker_coin_start_block,
+            negotiation_data,
+            maker_payment,
+            ..
+        }
+        | MakerSwapEvent::TakerPaymentReceivedPreimageSkipped {
+            maker_coin_start_block,
+            taker_coin_start_block,
+            negotiation_data,
+            maker_payment,
+            ..
+        }, MakerSwapEvent::Aborted {
+            reason: reason @ AbortReason::InternalError(_),
+        }] => Some(MakerPaymentRefundRequired::new(
+            *maker_coin_start_block,
+            *taker_coin_start_block,
+            negotiation_data.clone(),
+            maker_payment.clone(),
+            reason.clone(),
+        )),
         [.., MakerSwapEvent::MakerPaymentRefundRequired {
             maker_coin_start_block,
             taker_coin_start_block,
@@ -2565,10 +2601,11 @@ pub(super) fn recoverable_maker_refund<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin
     }
 }
 
-/// `recover_funds_of_swap` for a maker swap of version two. A swap that ended at the bound of its refund step
-/// runs one attempt of that step with fresh reads (the gate, and the look at the taker payment when the swap
-/// reached the claim step); it refunds only when every read gave an answer the refund may rest on. The answer is
-/// the RPC's existing one; a swap with any other ending gets the RPC's existing "not recoverable" answer.
+/// `recover_funds_of_swap` for a maker swap of version two. A swap that ended at the bound of its refund step, or at
+/// the bound of a read outside it ([`recoverable_maker_refund`]), runs one attempt of the refund step with fresh
+/// reads (the gate, and the look at the taker payment when the swap reached the claim step); it refunds only when
+/// every read gave an answer the refund may rest on. The answer is the RPC's existing one; a swap with any other
+/// ending gets the RPC's existing "not recoverable" answer.
 pub(super) async fn recover_maker_swap_v2<M, T>(
     uuid: Uuid,
     repr: MakerSwapDbRepr,
