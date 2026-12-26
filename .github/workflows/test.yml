@@ -265,9 +265,10 @@ jobs:
           # requests, swap status, public key, order book ticker rule, the bot start and stop, the database
           # migration); the others carry the `live-network-tests` `cfg_attr(... ignore)` pattern or a plain
           # `#[ignore]` with a reason and stay ignored here (docs/UNIT_TESTS.md). `test_mm_start` is the entry
-          # point of those child processes and does nothing when run as a test.
+          # point of those child processes and does nothing when run as a test. The `--skip` is the filter of
+          # the job `evm-geth-tests` (`mm2::mm2_tests::t35_69_`, which needs a geth node); keep the two the same.
           - name: node-tests
-            cmd: "cargo test -p mm2_main --lib --features regtest-netid -- mm2::mm2_tests::"
+            cmd: "cargo test -p mm2_main --lib --features regtest-netid -- mm2::mm2_tests:: --skip mm2::mm2_tests::t35_69_"
           # The catch-all of `mm2_main`: every lib test that the cells `ordermatch`, `maker-outbox` and
           # `node-tests` do not select by name. Those cells pick their tests with name filters, so a test in
           # any other module ran in no job (744 of 1,724 tests on 2026-12-12). Each `--skip` below is one
@@ -941,6 +942,19 @@ jobs:
             echo "::error::unexpected geth test result: ${result:-none}"; exit 1
           fi
           if grep -qi "skipping" "$RUNNER_TEMP/evm-geth.log"; then
+            echo "::error::a geth test reported skipping"; exit 1
+          fi
+
+      - name: Run the EVM request-count baseline against geth --dev
+        # CRD ch.35 T35.69: a node on the local chain runs a loop of client requests and prints the counts of
+        # `node_status` as the baseline. The cell `node-tests` skips this filter; keep the two the same.
+        shell: bash
+        run: |
+          set -euo pipefail
+          geth version
+          cargo test -p mm2_main --lib --features regtest-netid -- mm2::mm2_tests::t35_69_ --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/evm-geth-baseline.log"
+          grep -q "test result: ok. 1 passed; 0 failed; 0 ignored" "$RUNNER_TEMP/evm-geth-baseline.log"
+          if grep -qi "skipping" "$RUNNER_TEMP/evm-geth-baseline.log"; then
             echo "::error::a geth test reported skipping"; exit 1
           fi
 

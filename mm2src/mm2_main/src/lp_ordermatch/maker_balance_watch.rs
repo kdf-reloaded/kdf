@@ -9,6 +9,7 @@
 //! A new watch for the same coin gets a new generation, so an old task can never poll for it.
 use super::*;
 use coins::CoinsContext;
+use common::request_caller::{with_caller, RequestCaller};
 use std::future::Future;
 
 /// The fixed pause between two polls of one watch (R60.4.6 item 1). The sleep comes first. It is not read from
@@ -145,11 +146,10 @@ pub(crate) fn start_maker_balance_watch(
         Some(generation) => generation,
         None => return,
     };
-    spawn(run_maker_balance_watch(
-        ctx.weak(),
-        ticker.to_owned(),
-        generation,
-        Timer::sleep,
+    // The task is spawned, so the caller of the start does not reach it: the watch names itself (CRD ch.35).
+    spawn(with_caller(
+        RequestCaller::BalanceWatch,
+        run_maker_balance_watch(ctx.weak(), ticker.to_owned(), generation, Timer::sleep),
     ));
 }
 

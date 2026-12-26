@@ -137,6 +137,15 @@ recommended. The alternatives that replace or supplement the provider follow at 
 - Turn the bot loop above into a repeatable test: a mock transport counting calls in
   process, plus the lab run on a real chain. Its result is the baseline for the 80 % target.
 
+> **Progress (2026-12-26).** Stage 0 is built in PR #PRNUM, bound in CRD ch.35 (status note of 2026-12-26 after
+> T35.67, test rows T35.68 and T35.69) and ch.64 (status note of 2026-12-26). Decision D7 was taken as both: the
+> counts are in `node_status`, and one INFO line per platform sums up each hour in which requests were sent. The
+> caller words are those of the ch.35 note, not the draft list above; work spawned as a task of its own counts as
+> `other` unless it is tagged. The bot-loop test is T35.69, a node on a local geth chain run in the CI job
+> `evm-geth-tests`, which prints the counts as the baseline. Per pass of that loop, `my_balance` sends one request
+> per coin (`eth_getBalance` for the platform, `eth_call` for the token), `trade_preimage` three, and `orderbook` and
+> a price-only `update_maker_order` none. Stage 1 is next.
+
 ### Stage 1 — caching and grouping, with changes noticed from signals
 
 **1. Two kinds of read in the types.** Reads that may be cached go through a new
