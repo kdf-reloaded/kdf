@@ -1,6 +1,6 @@
 # Plan: v1 taker watchers that work, and watcher jobs that survive a restart
 
-**Status:** planning (step plan agreed, decisions D1–D9 answered on 2026-12-22) — **Last reviewed:** 2026-12-22
+**Status:** in progress (PR 0 to PR 6 merged: PRs #691, #698, #703, #706, #712, #713 and #715; left: step 0 item 4, the operator step for the watcher seed nodes after the release) — **Last reviewed:** 2026-12-26
 
 > **Context:** a watcher is a node that finishes a legacy (v1) swap for a taker that went offline. It claims the
 > maker payment with the taker's pre-signed claim once the secret is on chain, or it refunds the taker payment with

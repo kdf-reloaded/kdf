@@ -1,6 +1,6 @@
 # Plan: crate versioning
 
-**Status:** planning (topic list for the next round; nothing is decided or implemented) — **Last reviewed:** 2026-11-02
+**Status:** planning (topic list for the next round; item 3, the release version in the `version` RPC and swap records, built in PR #555; items 1 and 2 not decided) — **Last reviewed:** 2026-12-26
 
 > **Context.** The daemon's start-up log used to show only the short commit hash. The 0.4.0 cycle adds the release version to
 > the banner (CRD ch.45 R45.6.7). Doing so showed that the version we call "the release version" does not live where one
