@@ -15,6 +15,38 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   version-two swaps, the questions for the maintainer and for the Spec Reader, and a check of three older swap
   plans against what 0.5 and 0.6 built; in PR #720.
 
+## [0.6.1-beta.1] — unreleased
+
+### Fixed
+
+#### UTXO coins and Electrum
+
+- **ZEC transactions in the new version 7 format are read.** Since the Zcash network upgrade NU8, blocks on the Zcash
+  main network carry transactions in the version 7 format, coinbase transactions among them. 0.6.0 refused them
+  with "Unknown transaction format". The node now reads a version 7 transaction (ZIP 248, version group id
+  `0x8787A320`) with a newer release of the Zcash transaction library and keeps the received bytes and the network's
+  transaction id.
+  - *Coinbase:* a version 7 coinbase has no input in its bytes. The node shows it with one input that points
+    nowhere, the same shape as a version 5 coinbase.
+  - *Post-quantum parts:* inputs and outputs of the new post-quantum kind are listed after the ordinary ones, in
+    the order in which outputs are numbered on the chain.
+  - *Not changed:* version 4, 5 and 6 transactions are read as before, and a version 7 transaction with another
+    version group id is still refused. The node does not build or sign version 7 transactions; ZEC sends stay
+    version 5.
+  - *Dependencies:* the newer library is a second copy next to the one the shielded coins (ARRR) use, which stays at
+    the release of 0.6.0. Only the reader uses it. Two libraries that the shielded coins share with it move to a
+    newer patch release: `incrementalmerkletree` from 0.9.0 to 0.9.1 and `sinsemilla` from 0.2.0 to 0.2.1.
+  - Detail: PR #729; issue #699.
+- **ZEC pays the ZIP 317 fee again with the current coins entry.** The shared coins file names the NU8 branch id
+  `42e13092` for ZEC since 2026-12-17. 0.6.0 chose the ZIP 317 fee only for NU7's branch id, so with that entry it
+  paid a fee by size from the entry's `txfee` instead. The NU8 branch id now selects ZIP 317 as NU7's does, under
+  the same conditions (`overwintered` and `txversion` 5). Detail: PR #729; issue #699.
+
+### Plans touched
+
+- [`docs/plans/zec-v5-transactions.md`](docs/plans/zec-v5-transactions.md): Z4 notes the version 7 reader, Z9 is
+  done in the shared coins file, Z10 notes the NU8 branch id.
+
 ## [0.6.0-beta.1] — 2026-12-26
 
 ### Breaking changes and upgrade notes
