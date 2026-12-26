@@ -16,7 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   documentation now says so. The warning for a server whose key matches no pin no longer depends on
   the wording of the error. The open point on the pass-through of the pin is closed for the daemon,
   which reads no server list from the coins file; the rest is work in the coins repository and the
-  wallets.
+  wallets. Detail: PR #725; CRD ch.38 R38.6.4n, D38.6.4n.1.
 
 ## [0.6.0-beta.1] — 2026-12-26
 
