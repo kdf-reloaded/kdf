@@ -539,7 +539,8 @@ The request `node_status` (mmrpc 2.0, param `coin`) shows this for an EVM coin, 
   (`log_probe_failed`: `null`, or the reason `slow_down` or `http_status` and the time);
 - whether the swap contract and fee calls work;
 - the time of its last check, and whether it is able;
-- how many requests were sent to it since the coin was activated, in all and by method (`calls`).
+- how many requests were sent to it since the platform coin was activated (for a token too), in all and by method
+  (`calls`).
 
 The answer also gives the swap depth and the number of able hosts, the time the request counts started
 (`calls_since`) and the same counts by what started the requests (`calls_by_caller`, for example `my_balance`,
