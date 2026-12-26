@@ -193,7 +193,7 @@ What is new:
 - **A taker keeps claiming the maker payment until the claim is in or the maker's refund is confirmed, and swaps
   that ended while the taker could not claim are opened again.** PRs #649, #658.
 - **A refund of the node's own payment goes out on one host's answer when fewer than two hosts answer, in legacy
-  and version-two swaps.** PRs #678, #692.
+  swaps and in version-two swaps that have reached a refund step.** PRs #678, #692.
 - **A pending claim gets a higher fee: on EVM coins by default, on UTXO coins whose entry sets
   `claim_replaceable`.** PRs #683, #688, #707.
 - **EVM nodes can be sent an API key in a request header, the node checks what each EVM node can do for a swap,
@@ -424,8 +424,11 @@ Warnings:
   three refund steps of a swap: the taker's refund of its funding, the taker's refund of its payment and the maker's
   refund of its payment. A step does it once its wait for agreeing hosts has run out because too few hosts answered;
   the swap then ends with `Aborted` and its usual reason, whose text names the refund that was sent and says that it
-  waits for its confirmation. The taker's refund of its funding before the lock time, which shows the taker's own
-  secret on chain, always needs two agreeing hosts. On an EVM coin the one host must show the payment as still
+  waits for its confirmation. The one answer is taken only inside these steps: a version-two swap whose host stops
+  answering before it has reached a refund step, for example before the lock time of the taker payment, ends as
+  aborted without a refund (see Known limitations, "Version-two swaps are not ready in this release"). The taker's
+  refund of its funding before the lock time, which shows the taker's own secret on chain, always needs two
+  agreeing hosts. On an EVM coin the one host must show the payment as still
   locked in the swap contract. The record, the warning in the log, the background check and the member
   `"sent_on_one_host": true` work as for legacy swaps. Detail: PR #692; CRD ch.52, status note of 2026-12-22
   after R34.
@@ -1516,16 +1519,17 @@ Warnings:
   calls by grouping, caching and change signals; the code comes after this release; in PR #709.
 - [`v2-recovery-of-capped-endings`](docs/plans/v2-recovery-of-capped-endings.md) — new, planning (next version):
   `recover_funds_of_swap` for the four endings of a version-two swap at the bound of an undetermined read, which it
-  refuses in this release (see Known limitations); in PR #716.
+  refuses in this release (see Known limitations), and abort texts of these endings that no longer send the user to
+  a second host and to that call; in PRs #716, #NNN.
 
 ### Known limitations
 
 - **Version-two swaps are not ready in this release: leave `use_trading_proto_v2` off.** This release starts no
   new version-two swap; the switch only makes an EVM platform ask for its version-two contracts at activation. A
-  version-two swap whose chain reads stay undetermined until its refund deadline (no two hosts agree, or the node
-  set in `swap_evidence_node` does not answer) ends as aborted. The abort text points to `recover_funds_of_swap`,
-  but that call refuses these endings, and KDF Reloaded has no refund path for them in this release. The four
-  endings:
+  version-two swap whose chain reads stay undetermined until its refund deadline (fewer than two hosts answer, two
+  hosts disagree, or the node set in `swap_evidence_node` does not answer) ends as aborted. The abort text points
+  to `recover_funds_of_swap`, but that call refuses these endings, and KDF Reloaded has no refund path for them in
+  this release. The four endings:
   - the taker's search for the maker's claim of the taker payment: the taker payment is not refunded, and when the
     maker claims it later, the node does not claim the maker payment, because the swap has ended;
   - the taker's read of the maker payment's confirmation: the taker funding is neither spent nor refunded;
@@ -1536,9 +1540,12 @@ Warnings:
   Keep the node's data folder for a swap that ended this way; the planned fix works from its saved events. An
   ending inside a refund step is still recovered as before. The version-two swaps this release runs are
   unfinished ones loaded from a GLEEC or Komodo node (PR #697), which KDF Reloaded resumes whatever
-  `use_trading_proto_v2` says. Finish version-two swaps in the old node before moving its data. For any
-  version-two swap, list servers on two hosts for both coins or set `swap_evidence_node`. A fix is planned for the
-  next version. Detail: PR #716; plan
+  `use_trading_proto_v2` says. Finish version-two swaps in the old node before moving its data. Two hosts are not
+  enough: when one of them stops answering before the swap has reached a refund step, for example before the lock
+  time of the taker payment, and does not come back within the hour after it, the swap ends this way. For any
+  version-two swap, list servers on three or more hosts for both coins, so that one host can drop out, and keep
+  them reachable until the swap has finished; a node set in `swap_evidence_node` must answer the whole time. A fix
+  is planned for the next version. Detail: PRs #716, #NNN; plan
   [`v2-recovery-of-capped-endings`](docs/plans/v2-recovery-of-capped-endings.md); CRD ch.51, the status note of
   2026-12-26 on `recover_funds_of_swap`.
 - **A version-two swap moved from a GLEEC or Komodo node resumes in the native build only.** The browser build still

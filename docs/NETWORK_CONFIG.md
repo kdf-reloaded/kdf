@@ -473,8 +473,9 @@ until a second host is listed or `swap_evidence_node` is set. The setting covers
 an SLP token's platform as well: a BCH platform whose `bchd_urls` name exactly one host trusts it
 for the token's reads, its activation answer carries `"swap_evidence_single_bchd_host": true`, and
 one warning names the platform. A refund of the node's own payment is sent on one host's answer
-when fewer than two hosts answer, with this setting `true` or `false`; it counts as done only once
-the refund is confirmed by agreed reads (see
+when fewer than two hosts answer, with this setting `true` or `false`, in a swap of version two
+only once the swap has reached a refund step; it counts as done only once the refund is confirmed
+by agreed reads (see
 [CRD ch.51 §51.6G](reloaded-rewrite/51-legacy-v1-swap-state-machine.md), and for swaps of
 version two [CRD ch.52](reloaded-rewrite/52-swap-v2-state-machine.md) after R34). This is a Reloaded
 addition; the row in [GLEEC_COMPATIBILITY](GLEEC_COMPATIBILITY.md) describes it.
@@ -485,8 +486,9 @@ addition; the row in [GLEEC_COMPATIBILITY](GLEEC_COMPATIBILITY.md) describes it.
 > reads stay undetermined until its refund deadline ends as aborted, and in four such endings
 > `recover_funds_of_swap` refuses it although its message names that call: the CHANGELOG's known
 > limitations list them. Finish version-two swaps in the old node before moving, and for any
-> version-two swap list servers on two hosts for both coins or set `swap_evidence_node`. A fix is
-> planned for the next version.
+> version-two swap list servers on three or more hosts for both coins and keep them reachable until
+> the swap has finished: with two hosts, one that stops answering before the swap has reached a
+> refund step ends it this way. A fix is planned for the next version.
 
 ### Swap evidence readiness
 
