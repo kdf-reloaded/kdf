@@ -137,7 +137,7 @@ recommended. The alternatives that replace or supplement the provider follow at 
 - Turn the bot loop above into a repeatable test: a mock transport counting calls in
   process, plus the lab run on a real chain. Its result is the baseline for the 80 % target.
 
-> **Progress (2026-12-26).** Stage 0 is built in PR #PRNUM, bound in CRD ch.35 (status note of 2026-12-26 after
+> **Progress (2026-12-26).** Stage 0 is built in PR #727, bound in CRD ch.35 (status note of 2026-12-26 after
 > T35.67, test rows T35.68 and T35.69) and ch.64 (status note of 2026-12-26). Decision D7 was taken as both: the
 > counts are in `node_status`, and one INFO line per platform sums up each hour in which requests were sent. The
 > caller words are those of the ch.35 note, not the draft list above; work spawned as a task of its own counts as

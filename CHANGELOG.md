@@ -20,7 +20,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   hour, one INFO line per platform gives the hour's total by method and by caller; it names no node. TRON coins are
   not counted. No request to a node changes. Details:
   [EVM nodes that can read the swap history](docs/NETWORK_CONFIG.md#evm-nodes-that-can-read-the-swap-history).
-  Detail: PR #PRNUM; CRD ch.35, status note of 2026-12-26 after T35.67; ch.64, status note of 2026-12-26.
+  Detail: PR #727; CRD ch.35, status note of 2026-12-26 after T35.67; ch.64, status note of 2026-12-26.
 
 ### Tests
 
@@ -28,12 +28,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   on a `geth --dev` node, places maker orders, runs passes of balance, order book, order update and trade preview
   requests, and prints the counts of `node_status` as the baseline for later savings. It checks that each balance
   request sends one request to the node and that the order book and a price-only order update send none. It runs in
-  the CI job `evm-geth-tests`. Detail: PR #PRNUM; CRD ch.35 T35.69.
+  the CI job `evm-geth-tests`. Detail: PR #727; CRD ch.35 T35.69.
 
 ### Plans touched
 
 - [`evm-call-grouping-and-caching`](docs/plans/evm-call-grouping-and-caching.md) — Stage 0 built (request counters
-  and the bot-loop test) in PR #PRNUM.
+  and the bot-loop test) in PR #727.
 
 ## [0.6.0-beta.1] — 2026-12-26
 
