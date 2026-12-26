@@ -1,6 +1,6 @@
 # Plan: recovery made complete (0.6.0)
 
-**Status:** planning (0.6.0; ordered 2026-12-12; built in parts, one PR each) — **Last reviewed:** 2026-12-12
+**Status:** in progress (parts 1, 2, 4, 5 and 10 to 17 built in PRs #616 to #659; open: part 3, the EVM steps of swap protocol v2, with the v2 counterpart of part 4, and parts 6 to 9) — **Last reviewed:** 2026-12-26
 
 > **Context.** 0.5.2 gave legacy swaps a recovery record, a recovery preview and the `my_swap_recovery_status`
 > RPC for the UTXO coins of the common swap path and for shielded coins (CRD ch.51 §51.6J). 0.5.3 made a

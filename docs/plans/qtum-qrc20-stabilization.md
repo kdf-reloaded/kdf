@@ -1,6 +1,6 @@
 # Plan: QTUM/QRC20 activation, transport, history, and swap stabilization
 
-**Status:** in progress (P1 #354, P0 #356, P2 #377, P3 #385 and #406, P6 #417 merged; P4 recorded in CRD ch.38 after D38.6.4Q.1; P5 #427 and P7 #436 merged; Phase C item 3 #462 and item 5 #476 merged; P8 #473 merged; P9 lab rows passed 2026-11-22) — **Last reviewed:** 2026-11-22
+**Status:** in progress (P0 to P3 and P5 to P8 merged, P1 #354 to P8 #473; P4 recorded in CRD ch.38 after D38.6.4Q.1; P9 lab rows passed 2026-11-22; open: the QRC20 docker swap tests stay ignored, `docs/DISABLED_TESTS.md` Group 4, and the TRACE attribution of Phase C item 5 is not added) — **Last reviewed:** 2026-12-26
 
 > **Context:** this plan was created after the 2026-08-05 wallet-log maintenance pass.
 > That run showed long-lived QRC20 history failures and separate QTUM and QRC20
