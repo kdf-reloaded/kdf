@@ -1,10 +1,10 @@
 # Plan: Electrum TLS server authentication and the key pin
 
-**Status:** parked (rules, warning and pin shipped in PRs #240, #273; open: the pass-through by the coins file and the wallets, D38.6.4n.1, and two review follow-ups) — **Last reviewed:** 2026-11-08
+**Status:** done (rules, warning and pin shipped in PRs #240, #273; review follow-ups built 2026-12-26; the pass-through continues in the coins repository and the wallets) — **Last reviewed:** 2026-12-26
 
-**CRD:** ch.38 R38.6.4m and R38.6.4n (Reloaded-original), with T38.6.4m and T38.6.4n, the item
-D38.6.4m.1 (resolved 2026-11-05 by the lab run of step 2) and the open items D38.6.4n.1 and
-D38.6.4n.2; ch.55 R55.5.10 (the `mode.rpc_data.servers[]` row).
+**CRD:** ch.38 R38.6.4m and R38.6.4n (Reloaded-original), with T38.6.4m and T38.6.4n, the items
+D38.6.4m.1 (resolved 2026-11-05 by the lab run of step 2) and D38.6.4n.1 (closed for the daemon
+2026-12-26), and the open item D38.6.4n.2; ch.55 R55.5.10 (the `mode.rpc_data.servers[]` row).
 
 > **Context.** A coin's Electrum server entry with `protocol` `SSL` is checked against the bundled
 > web roots. `disable_cert_verification` turns that check off. It was reported that a server with
