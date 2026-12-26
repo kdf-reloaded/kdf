@@ -49,16 +49,25 @@ In short, from ch.13 §13.7B and the ch.52 note after R5 (the rows `v2.6.0-beta`
 
 ## 3. Design
 
-1. **The tag of a new order** follows the setting, as at the reference: `2` with `use_trading_proto_v2` on, `1`
-   otherwise. Whether the setting stays opt-in or becomes on by default is question 3 of the umbrella plan.
-   The tag is never `3`.
-2. **The choice at swap start** is one function, used by both roles: legacy if either tag is legacy; otherwise
-   the version-two machines if both coins belong to a family this project starts version-two swaps for;
-   otherwise legacy. Which tag values count as legacy is question 1 below. The families are the standard UTXO
-   coins and the EVM coins (ETH platform and its tokens). TRON coins stay legacy: this project has no
-   version-two swap for them. Every other family stays legacy until it has its own check under R100.
-3. **No new refusal at start.** The refusals of section 1 stay, for both protocols. A changed setting does not
-   refuse a start, and a failed version-two swap is never restarted as a legacy one.
+1. **The tag of a new order** is `2` only when the setting allows version two and this node can run a
+   version-two swap for the order's pair: both coins belong to a family of item 2, and an EVM coin was activated
+   with its version-two contracts. Otherwise it is `1`. The tag is never `3`. Whether the setting stays opt-in or
+   becomes on by default is question 3 of the umbrella plan. This per-pair tag is a divergence from the
+   reference, whose tag follows the setting alone; it is compatible, because a reference peer runs a legacy swap
+   when either tag is `1`.
+2. **The choice at swap start** is one function, used by both roles. A missing tag or `1` is legacy, and `2` is
+   version two. Any other value is refused before anything moves (item 3). The pair runs the lower of the two
+   tags: legacy if either is legacy, version two if both are `2`. The families of version two are the standard
+   UTXO coins and the EVM coins (ETH platform and its ERC20 tokens), the set the reference starts version-two
+   swaps for. Every other family is legacy: QTUM and QRC20 coins, BCH and SLP tokens, shielded coins, Solana and
+   SPL tokens, Tendermint coins and tokens, Lightning and Sia; a family is added only with its own check under
+   R100. TRON coins are legacy too, as this project has no version-two swap for them; the reference refuses
+   every TRON swap (ch.21), so a TRON pair never starts a version-two swap with it either way.
+3. **Refusals at start.** The refusals of section 1 stay, for both protocols. Two are new, both before anything
+   moves: a tag value other than a missing tag, `1` or `2`, which no reference peer sends, so this is a recorded
+   divergence that no reference peer triggers; and a version-two swap that this node cannot carry out when it
+   starts, for example an EVM coin activated since without its version-two contracts. A changed setting alone
+   does not refuse a start. A failed version-two swap is never restarted as a legacy one.
 4. **The fresh start.** Each role builds its machine from the inputs of the ch.52 note after R5, item 2: the
    start time from the node's clock, the lock duration from the legacy rule (§51.6K, orderbook tickers, both
    sides' confirmation settings), the confirmation settings chosen as for a legacy swap, the volumes of the
@@ -71,41 +80,38 @@ In short, from ch.13 §13.7B and the ch.52 note after R5 (the rows `v2.6.0-beta`
    unused alternatives stay in the code is question 2.
 7. **The protocol-information members.** A message whose tag is not `1` carries both protocol-information
    members before the tag; this node already sets both on every request and reservation. Question 3.
-8. **The taker's payment-spend preimage** is repeated every 30 seconds during the maker's receive budget of
-   180 seconds (R51), and every 600 seconds after that (R52), so that one lost message no longer uses up the
-   maker's whole budget. The wire does not change; only the timing does.
-   Question 6 asks whether the taker funding information, also repeated every 600 seconds, gets the same
-   schedule.
-9. **An EVM coin without version-two contracts** can still be picked by the choice of item 2, as at the
-   reference, where the swap fails at the first step that needs the contract. Question 5.
-10. **The order messages.** The start path adds no member to any order message. The order-update message does
-    not tolerate an appended member, which matters for the order-book mark of plan
-    [`forced-single-host-evidence`](forced-single-host-evidence.md) section 3. Question 4.
+8. **Faster repeats.** The taker's payment-spend preimage and the taker funding information are repeated every
+   30 seconds during the maker's receive budget of 180 seconds (R51), and every 600 seconds after that (R52), so
+   that one lost message no longer uses up the maker's whole budget. The wire does not change; only the timing
+   does.
+9. **The order messages.** The start path adds no member to any order message. The order-update message does
+   not tolerate an appended member, which matters for the order-book mark of plan
+   [`forced-single-host-evidence`](forced-single-host-evidence.md) section 3. Question 4.
 
 ## 4. Steps
 
-1. **The choice and the UTXO start.** The tag from the setting; the choice function of section 3 item 2; the fresh
-   start of both machines for a pair of two standard UTXO coins; the release of item 5; the fixed policy of
-   item 6; the members of item 7. A pair with one EVM coin stays legacy until step 2, so this step is not
-   released alone.
-2. **The EVM start.** EVM pairs and mixed UTXO and EVM pairs, with the answer to question 5.
-3. **The faster preimage repeat** of section 3 item 8, with the answer to question 6.
+1. **The choice and the UTXO start.** The tag of item 1 for pairs of two standard UTXO coins; the choice and the
+   refusals of items 2 and 3; the fresh start of both machines for such pairs; the release of item 5; the fixed
+   policy of item 6; the members of item 7. Every other pair keeps the tag `1`, so this step can be released on
+   its own.
+2. **The EVM start.** The tag `2` and the fresh start for EVM pairs and mixed UTXO and EVM pairs, when every EVM
+   coin of the pair has its version-two contracts.
+3. **The faster repeats** of section 3 item 8.
 4. **Lab rows** of step 7 of the umbrella plan: a version-two swap started by the other implementation and taken
    by this project, as maker and as taker, for UTXO and EVM pairs; and the reverse, recorded as a divergence if
    it fails.
-5. **Documents.** The CRD notes for the decisions below, the CHANGELOG, `RELOADED_VS_GLEEC.md` and
-   `docs/GLEEC_COMPATIBILITY.md`. The known limitation "Version-two swaps are not ready in this release" is
-   replaced at the release (step 8 of the umbrella plan).
+5. **Documents.** The CRD notes for the decisions below and the divergences of section 3 items 1 and 3, the
+   CHANGELOG, `RELOADED_VS_GLEEC.md` and `docs/GLEEC_COMPATIBILITY.md`. The known limitation "Version-two swaps
+   are not ready in this release" is replaced at the release (step 8 of the umbrella plan).
 
 The watchers of version-two swaps have their own plan; their hooks in the machines come after the capped-endings
 step.
 
 ## 5. Questions for the maintainer
 
-1. *Tag values other than `1` and `2`.* (a) Follow the reference: only exactly `1` is legacy; `0` and values
-   above `2` count as "not legacy". (b) Keep ch.13 R11: the pair takes the lower tag, so `0` means legacy.
-   Recommended: (a). Both sides must choose alike; under (b) a peer that sent `0` would start a version-two swap
-   while this node starts a legacy one, and both would end at the negotiation budget with nothing committed.
+Questions 1, 5 and 6 are decided (see Decisions).
+
+1. *Tag values other than `1` and `2`.* Decided.
 2. *The unused policy alternatives of R20 and R30.* (a) Keep them in the code as fixed internal values, with a
    test that pins the defaults. (b) Remove them and their branches. Recommended: (a), the smaller change; a
    removal can follow in the engine hardening.
@@ -116,14 +122,17 @@ step.
    discussion: (a) carry the mark only in the order-creation message, where an appended member is ignored, and
    announce the order again to change it; (b) a message of its own; (c) no mark on the wire. Decided in that
    discussion, not here.
-5. *An EVM coin without version-two contracts.* (a) As the reference: the swap starts and fails at the first
-   step that needs the contract; this can be after the counterparty has paid, which then takes its refund path.
-   (b) This node refuses the start before anything moves; the other side ends at its negotiation budget with
-   nothing committed. Recommended: (b).
-6. *The taker funding information.* (a) The faster schedule of section 3 item 8 for the preimage only. (b) Also
-   for the taker funding information. Recommended: (b); both are single messages that the maker waits 180
-   seconds for.
+5. *An EVM coin without version-two contracts.* Decided.
+6. *The taker funding information.* Decided.
 
 ## Decisions
 
-None yet.
+- 2026-12-26, maintainer:
+  - Tag values: a missing tag or `1` is legacy, `2` is version two, and any other value is refused; the pair
+    runs the lower version that both sides support. This matches the reference for every value it sends and
+    ch.13 R11 for `1` and `2`; the refusal of other values is a divergence that no reference peer triggers.
+  - A node of this project never negotiates a version it cannot carry out. It puts the tag `2` only when it can
+    run version two for the order's pair, so not for an EVM coin without its version-two contracts, and a
+    version it cannot carry out at the start is refused before anything moves. The per-pair tag is a divergence
+    from the reference's setting-only tag, and it is compatible.
+  - Faster repeats: the taker's payment-spend preimage and the taker funding information.
