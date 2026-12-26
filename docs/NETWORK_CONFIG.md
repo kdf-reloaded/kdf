@@ -488,8 +488,7 @@ addition; the row in [GLEEC_COMPATIBILITY](GLEEC_COMPATIBILITY.md) describes it.
 > limitations list them. Finish version-two swaps in the old node before moving, and for any
 > version-two swap list servers on three or more hosts for both coins and keep them reachable until
 > the swap has finished: with two hosts, one that stops answering before the swap has reached a
-> refund step ends it this way. From the next version, `recover_funds_of_swap` recovers these four
-> endings.
+> refund step ends it this way. From 0.7.0, `recover_funds_of_swap` recovers these four endings.
 
 ### Swap evidence readiness
 

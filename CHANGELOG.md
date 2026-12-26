@@ -20,10 +20,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   call now runs one attempt of the refund step that holds the funds, with fresh reads: the refund of the taker
   payment (after a look for the maker's claim, which claims the maker payment when it is found), of the taker
   funding, or of the maker payment. A refund may go out on one host's answer under the existing rule and counts as
-  done only once agreed reads confirm it. The abort texts of these endings no longer tell the user to add a server
-  on a second host; they say what the call does. `my_swap_recovery_status` shows these swaps as recoverable.
-  Detail: PR #726; CRD ch.51, status notes of 2026-12-26; ch.52, status notes of 2026-12-26 after R18, R19, R30 and
-  R31.
+  done only once agreed reads confirm it. The abort texts of these endings no longer tell the user to add a server on
+  a second host; they say what the call does. `my_swap_recovery_status` shows these swaps as recoverable. The answer
+  that refuses every other ending changed its text: it now says that only a swap that ended at the deadline of its
+  refund step, or at the deadline of a chain read with its own funds on chain, is recovered; a client that matches
+  the old text must be updated. Detail: PR #726; CRD ch.51, status notes of 2026-12-26; ch.52, status notes of
+  2026-12-26 after R18, R19, R30 and R31.
 
 ### Plans touched
 
