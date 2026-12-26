@@ -58,8 +58,9 @@ chain, where a third address calls the claim and the call reverts.
    PR 2's secret insertion.
 5. **Step 5: maker-side jobs** for every family that has taker jobs by then. Reloaded-original. It needs one
    reference answer (G2) before its payload is chosen.
-6. **Step 6: QRC20 and TRON refund-only taker jobs**, if decisions X3 and X7 keep them. One PR per family.
-7. **Step 7: EVM and ERC-20**, after the reward answers (E1–E9) and decision X2.
+6. **Step 6: QRC20 and TRON refund-only taker jobs** (X3, X7). One PR per family. QRC20 jobs are published by
+   a Reloaded taker and taken by Reloaded watchers only.
+7. **Step 7: EVM and ERC-20** through the contract's reward form, between Reloaded nodes only (X2).
 8. **B-7** is independent of the watcher work. It runs when its coins-side check (below) is answered and the
    maintainer decides it, as one small PR.
 
@@ -67,6 +68,10 @@ ARRR, SLP and Siacoin come before the maker side, because the maker side then co
 comes last, because it depends most on reference answers and on a decision about the contract's reward form.
 
 ## Spec Reader questions
+
+> **Answered (2026-12-26).** The answers to G1–G3 and E1–E9, and to a queued question on a taker that pays no
+> DEX fee, are in ch.09 §9.10C (PR #735); they passed the Dirty Gate. G2: the watcher message has only variant 0,
+> so new variants collide with nothing. The questions stay below as asked.
 
 For dispatch through the orchestrator, against the rows `v2.6.0-beta` and `v3.0.0-beta` of ch.02 §2.15A, as one
 watcher round. The answers go into a dated reference record in ch.09, after §9.10B, and pass the Dirty Gate before
@@ -124,16 +129,17 @@ handler for watcher messages (item 15). G2 settles its payload index.
 
 ## Decisions
 
-For the maintainer, through the orchestrator. X2 and X3 wait for the answers to E1–E9.
+For the maintainer, through the orchestrator. The reference answers to G1–G3 and E1–E9 are in ch.09 §9.10C
+(PR #735).
 
 | # | Question | Options | Proposal |
 |---|---|---|---|
 | X1 | The order of the steps | (a) as proposed above; (b) the maker side before the new families; (c) EVM first, once the answers are in | **(a)**. Decided 2026-12-26: (a) |
-| X2 | EVM and ERC-20 | (a) watcher jobs through the contract's reward form, if E1–E4 and E8 show a form that Reloaded and reference peers both accept. A Reloaded taker that pays with the reward form to a reference maker that cannot validate it breaks the swap toward the reference, so either the reward form is used only toward peers known to accept it, or the break is a decision of its own; (b) refund-only jobs from a pre-signed refund call. Practically not workable: the call owns nonce n, so any other transaction of the taker's address at n (another swap's payment, a withdraw, an approval, a replacement of a stuck transaction) voids it, and skipping n holds every later transaction until n is mined; the address can then send nothing else until the swap ends, which rules out parallel swaps. The fee is fixed at signing: on an EIP-1559 chain the account must hold the maximum fee times the gas limit at broadcast, and on a legacy-price chain a high price is paid in full and a low one may not be mined hours later; (c) no v1 watcher for these families, leaving them to v2 watchers. Considered and not proposed: a fresh HD address per swap, so the refund owns its nonce, at the cost of an extra funding transaction per swap and a new payment-address model | **(c)**, unless E1–E4 and E8 show a reward form that both sides accept |
-| X3 | QRC20 | (a) refund-only jobs from a pre-signed QTUM transaction, the taker keeping one input aside for it; (b) no v1 watcher for QRC20; (c) as X2 (a), if E7 shows the reward form | after the answers |
+| X2 | EVM and ERC-20 | (a) watcher jobs through the contract's reward form, if E1–E4 and E8 show a form that Reloaded and reference peers both accept. A Reloaded taker that pays with the reward form to a reference maker that cannot validate it breaks the swap toward the reference, so either the reward form is used only toward peers known to accept it, or the break is a decision of its own; (b) refund-only jobs from a pre-signed refund call. Practically not workable: the call owns nonce n, so any other transaction of the taker's address at n (another swap's payment, a withdraw, an approval, a replacement of a stuck transaction) voids it, and skipping n holds every later transaction until n is mined; the address can then send nothing else until the swap ends, which rules out parallel swaps. The fee is fixed at signing: on an EIP-1559 chain the account must hold the maximum fee times the gas limit at broadcast, and on a legacy-price chain a high price is paid in full and a low one may not be mined hours later; (c) no v1 watcher for these families, leaving them to v2 watchers. Considered and not proposed: a fresh HD address per swap, so the refund owns its nonce, at the cost of an extra funding transaction per swap and a new payment-address model | **(c)**, unless E1–E4 and E8 show a reward form that both sides accept. Decided 2026-12-26: (a), between Reloaded nodes only; §9.10C E2 shows that no reward form is accepted by both a Reloaded and a reference node, so a swap with a reference node keeps the plain form and has no v1 watcher (Step 7) |
+| X3 | QRC20 | (a) refund-only jobs from a pre-signed QTUM transaction, the taker keeping one input aside for it; (b) no v1 watcher for QRC20; (c) as X2 (a), if E7 shows the reward form | **(a)**; (c) is gone, since §9.10C E7 says a reference QRC20 swap never uses the reward form. Decided 2026-12-26: (a). The jobs expect Reloaded nodes only: only Reloaded watchers take them, because a reference watcher drops a QRC20 payload (§9.10C G1), and a reference taker never publishes one. A reference node in the watcher role or as the taker gets no v1 watcher help, and there is no workaround |
 | X4 | What a maker-side job does | (a) two payloads: a *claim payload*, published right after the maker has broadcast its own claim of the taker payment, so that watchers send that claim again until it is final (as in Step 1); and a *refund payload*, published when the maker's wait for the taker payment ends without one, so that a watcher refunds the maker payment after the maker lock time; (b) the claim payload only; (c) as (a), but the refund payload is published right after the maker payment and carries what a watcher needs to find the taker payment by its script, and the watcher refunds only when no taker payment exists or its refund is final | **(a)**, with the rule that a watcher never refunds the maker payment once the taker payment was claimed with the secret. "Claimed with the secret" includes a claim seen but not yet confirmed and the watcher's own broadcast of the maker's claim, because the secret is public from the broadcast on. Decided 2026-12-26: (a) |
 | X5 | How the maker's payloads travel | (a) new variants of the existing watcher message, one per payload kind of X4, which reference watchers drop (item 20.2; G2 checks the indices); (b) a Reloaded-only topic | **(a)**, if G2 shows the indices are free. Decided 2026-12-26: (a) |
-| X6 | B-7 | (a) the coin key of the parity plan; (b) a ticker rule; (c) not done | after the coins-side check |
+| X6 | B-7 | (a) the coin key of the parity plan; (b) a ticker rule; (c) not done | **(a)**, proposed on 2026-12-26 and not decided: the check whether LCN creates version-8 transactions comes first (B-7 below) |
 | X7 | TRON | (a) refund-only jobs from a pre-signed refund, if the expiration limit and the reference-block age limit of the TRON network leave the refund valid at the taker lock time with a margin; (b) no v1 watcher for TRON | **(a)**, if the check of the limits holds. Decided 2026-12-26: (a), if the limits hold |
 | X8 | A maker's claim that competes with the watcher's own refund of the taker payment (after the refund, B8). Today the watcher keeps sending its refund until the claim is final. If the refund wins, the secret is public through the claim, so the taker gets its payment back and can also claim the maker payment | (a) as today; (b) once the maker's claim is seen, the watcher stops sending its refund, sends the maker's claim again instead (as in Step 1) and claims the maker payment for the taker once the claim is final; (c) as (b), but it sends its refund again if the maker's claim disappears from the backend | **(b)**, as a small PR in Step 1; Step 1's first PR leaves that state as it is. Open point for that PR's status note: (b) needs a time bound. If the maker's claim becomes final too close to the maker lock time, the maker can refund its payment and the taker loses both, so (b) applies only while the maker lock time minus a margin is ahead, and after that the watcher acts as in (a). Decided 2026-12-26: (b), with that time bound |
 
@@ -150,6 +156,10 @@ PR 1a, Reloaded-original, no reference input:
   ends. It does not run after the watcher's own refund, where the maker's claim competes with that refund (X8).
 - Tests: an unconfirmed maker claim is sent again; a final one is not; a watcher that holds a secret from that claim
   still never sends its refund template.
+
+> **Progress (2026-12-26).** PR 1a is PR #730, merged. PR 1b follows decision X8 (b): after a refund, while it
+> follows the taker payment, the watcher sends the maker's claim again instead of its own refund, until the swap
+> start plus 1.75 times the lock duration. Its clean-side status note goes into ch.09 §9.10B with that PR.
 
 Later follow-ups go into this step as separate PRs when they are decided, for example an indication in
 `watcher::jobs` of whether the job store is open. Resending the taker's payment is not decided and not part of
@@ -193,9 +203,37 @@ lock time.
 ## Steps 6 and 7: QRC20, TRON, EVM and ERC-20
 
 Step 6 is shaped by decisions X3 and X7; its TRON PR first checks the expiration and reference-block limits in the
-TRON protocol documentation. Step 7 is shaped after the answers to E1–E9 and decision X2. If X2 (a) is chosen, the
-reward form changes what the payments look like on chain, so the step also needs a lab row against a reference
-counterparty before it is marked ready.
+TRON protocol documentation. The QRC20 jobs expect Reloaded nodes only (X3); the PR's documentation says that only
+Reloaded watchers take them and only a Reloaded taker publishes one, with no workaround.
+
+Step 7 follows decision X2: the contract's reward form, between Reloaded nodes only. The reference behavior it
+builds on is ch.09 §9.10C, items E1 to E9. The step opens with a clean-side status note and, where a reference
+answer is still needed, a Spec Reader question. It needs:
+
+- **Knowing that the peer is a Reloaded node.** A swap uses the reward form only when both sides know, before
+  either payment, that the other side is a Reloaded node that has agreed to the reward form. Otherwise the swap
+  keeps the plain form and has no v1 watcher. How this is signaled is the step's first design point; the signal
+  must be one that a reference node ignores without failing the swap, which needs a Spec Reader answer for the
+  message chosen. Each side decides the form once, at the swap's start, and saves it with the swap (§9.10C E3 shows
+  what goes wrong when the choice is kept in memory only).
+  The reference already has one reward-carrying message: the second form of `TakerFee`, which carries the reward
+  amount (§9.10C E1.2), while Reloaded sends only the bare form (E2.4). The signal must not be that second form,
+  and Reloaded sends that form only to a peer already known to be a Reloaded node that agreed. Whether a swap
+  between two Reloaded nodes uses the taker's announced amount, as the reference does (E1.2 and E1.5), or has each
+  side compute its own is decided in the step's status note.
+- **The deployed contract.** The reward-form methods must exist at the swap contract that the swap uses on that
+  chain; the interface alone does not say so (§9.10C E3 and E8). The step checks each chain's deployed contract
+  (on a local test chain first, then per chain in the coins data) and keeps the plain form, with no watcher, on a
+  chain whose contract lacks them.
+- **The reward-form calls in Reloaded's v1 contract interface:** payment, claim and refund in the reward form, and
+  the check of a counterparty payment made with it (§9.10C E1 to E3).
+- **The watcher side:** the check of the taker payment, the spend search and the watcher's own call (§9.10C E4 to
+  E6 and E9), and how the reward amount is set (E1.3).
+- **Out of the first Step 7 PR:** the reward that the reference adds to a UTXO-standard or BCH taker payment when
+  the maker coin is EVM (§9.10C E1.6). The UTXO side's watcher spends are templates that pay their fee from the
+  output. If a later PR needs it, it is a decision of its own.
+- **A lab row** between two Reloaded nodes, and one with a reference counterparty that shows the swap keeps the
+  plain form and completes.
 
 ## B-7: SHA3 transaction ids for KCN and LCN
 
@@ -203,12 +241,17 @@ As described in plan [`0.6.0-crd-parity-gaps`](0.6.0-crd-parity-gaps.md), B-7. T
 whether KCN and LCN are still live and with which servers, whether LCN creates version-8 transactions in practice,
 and whether a Reloaded-only key in the shared coins file is acceptable. Then decision X6, then one PR.
 
+Checked on 2026-12-26: both coins are in the coins file as wallet-only, each with five Electrum servers, and one
+server of each answered. Whether LCN creates version-8 transactions in practice is still open and comes before the
+decision.
+
 ## Risks
 
 | Risk | Mitigation |
 |---|---|
 | A Reloaded-only payload or variant reaches reference watchers | items 16 and 20 already say that a reference watcher does not admit such a payload and drops an unknown variant without a penalty; G2 before Step 5 |
 | A template that expires or loses its input before the watcher needs it | the family's status note binds expiry and input rules; tests pin them |
-| The reward form changes the on-chain payments | X2 waits for E1–E4 and E8, and a lab row against a reference counterparty runs before Step 7 is marked ready |
+| The reward form changes the on-chain payments | the reward form only between Reloaded nodes that both agreed to it (X2), saved with the swap; a lab row with a reference counterparty shows the plain form, and the swap completes, before Step 7 is marked ready |
+| A deployed contract lacks the reward-form methods | Step 7 checks each chain's deployed contract and keeps the plain form, with no watcher, where they are missing |
 | A maker job helps the maker against the taker | X4's rule; the status note binds it and a test covers it |
 | The claim payload is public, so every node, the taker included, learns the secret when it is published | Step 5's three rules: never before the maker's own broadcast of the same claim, never at or after the taker lock time, and watchers send the claim again until it is final |
