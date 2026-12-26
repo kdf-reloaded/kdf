@@ -479,6 +479,15 @@ the refund is confirmed by agreed reads (see
 version two [CRD ch.52](reloaded-rewrite/52-swap-v2-state-machine.md) after R34). This is a Reloaded
 addition; the row in [GLEEC_COMPATIBILITY](GLEEC_COMPATIBILITY.md) describes it.
 
+> **Version-two swaps in 0.6.0:** version-two swaps are not ready in this release; leave
+> `use_trading_proto_v2` off. The release starts no new version-two swap, but it resumes unfinished
+> ones loaded from a GLEEC or Komodo node, whatever the switch says. A version-two swap whose chain
+> reads stay undetermined until its refund deadline ends as aborted, and in four such endings
+> `recover_funds_of_swap` refuses it although its message names that call: the CHANGELOG's known
+> limitations list them. Finish version-two swaps in the old node before moving, and for any
+> version-two swap list servers on two hosts for both coins or set `swap_evidence_node`. A fix is
+> planned for the next version.
+
 ### Swap evidence readiness
 
 Before a swap starts, the node checks that both coins can give the agreed chain reads the swap will need (see
