@@ -93,11 +93,18 @@ The taker jobs and the maker job are built together in the first version (decisi
   after a restart. Every time limit of that job is made longer by that factor and never shorter: the wait of
   decision 2 and its latest time, the margins after a lock time, the margin of decision 4, and the intervals at
   which the watcher looks and resends. A wait or margin is counted from where it starts today (a lock time, or
-  the first sight of a spend); the latest time of decision 2 is counted from the swap start. A limit that
-  protects a party stays in force: nothing that must be sent before the maker payment's lock time is moved
-  past it. That holds for the taker's claim of the maker payment and for the refund of the taker payment: the
-  refund is sent before 2 × the lock duration from the swap start, whatever `refund_start_factor` and the
-  spread add up to. The spread applies to v1 jobs as well; that part is built under plan
+  the first sight of a spend); the latest time of decision 2 is counted from the swap start.
+- **Ceiling of the spread (decision 8).** The ceiling is the swap start plus 2 × the lock duration minus 60 s,
+  which is 60 s before the maker payment's lock time. A limit that lies before the ceiling without the spread
+  is never moved past it: the watcher uses `min(time with the spread, ceiling)`. That covers the wait of
+  decision 2 and its latest time, the refund of the taker payment, and every look or resend due before the
+  ceiling. A limit that lies at or past the ceiling without the spread keeps its spread in full: the refunds
+  by lock time of the maker payment and of the funding, and the return of decision 4. In no case does the
+  spread make a limit earlier than it is without it.
+- **Two times that protect the taker.** The taker's claim of the maker payment and the refund of the taker
+  payment are sent no later than the ceiling, also when `refund_start_factor` alone would put the refund later.
+  Nothing that must be sent before the maker payment's lock time is moved past it.
+- **v1 jobs.** The spread and its ceiling apply to v1 jobs as well; that part is built under plan
   `v1-watchers-more-families` (PR #724), together with its change to the end of a v1 job's help.
 
 ## 5. What a watcher checks
@@ -126,9 +133,9 @@ Every check is a read and costs nothing:
   while that claim is unconfirmed. After the wait of decision 2 it completes the taker's claim of the maker
   payment with the secret, sends it, and follows it until it is final.
 - Refunded by the taker: the job ends.
-- Unspent at the start time plus `refund_start_factor` × the lock duration (1.5 by default, always before 2 ×):
-  the watcher sends the refund and follows it. If the maker's claim is mined instead, the watcher goes to the
-  claim.
+- Unspent at the start time plus `refund_start_factor` × the lock duration (1.5 by default, never past the
+  ceiling of section 4): the watcher sends the refund and follows it. If the maker's claim is mined instead,
+  the watcher goes to the claim.
 
 **Maker refund job.** The watcher follows the maker payment's output, and through the funding output also the
 taker payment.
@@ -289,3 +296,6 @@ Maintainer, 2026-12-27:
 
 7. Each watcher adds a random delay of 0 to 10 % to every time limit of a job, bounds and intervals alike, and
    never acts earlier. The delay is drawn once per job and kept over a restart (section 4).
+8. The random delay of decision 7 never moves a time limit past the swap start plus 2 × the lock duration minus
+   60 s when that limit lies before that time without the delay, and never makes a limit earlier than it is
+   without the delay. A limit that lies at or past that time without the delay keeps its delay (section 4).
