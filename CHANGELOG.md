@@ -36,8 +36,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   which reads no server list from the coins file; the rest is work in the coins repository and the
   wallets. Detail: PR #725; CRD ch.38 R38.6.4n, D38.6.4n.1.
 - [`v2-swap-watchers`](docs/plans/v2-swap-watchers.md) — new, planning: watchers for both parties of a
-  version-two swap on UTXO legs, with the jobs, the message, the checks, the phases and three decisions; in
-  PR #738.
+  version-two swap on UTXO legs, with the jobs, the message, the checks, the phases and the maintainer's decisions;
+  in PR #738.
 
 ## [0.6.1-beta.1] — unreleased
 
