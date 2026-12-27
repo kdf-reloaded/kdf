@@ -46,7 +46,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   when the maker payment is known not to be claimed. When the maker payment is refunded instead, also after a claim
   of it by the watcher or by the taker, the job no longer ends there: the watcher refunds the taker payment, at once
   when it has already claimed or refunded for this swap and otherwise once the refund may start. Settings and
-  details: [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PR #N; CRD ch.09 §9.10B, status note of
+  details: [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PR #742; CRD ch.09 §9.10B, status note of
   2026-12-27.
 
 #### UTXO coins and Electrum

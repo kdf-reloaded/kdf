@@ -1342,7 +1342,7 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   taker payment; with a claim that is not final it waits until the same bound, and when the maker payment is
   refunded it refunds the taker payment. No transaction changes, so no switch exists for these differences; row in
   [`docs/GLEEC_COMPATIBILITY.md`](docs/GLEEC_COMPATIBILITY.md), operator settings in
-  [`docs/NETWORK_CONFIG.md`](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PRs #712, #713, #715, #730, #739 and #N;
+  [`docs/NETWORK_CONFIG.md`](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PRs #712, #713, #715, #730, #739 and #742;
   plan [`v1-taker-watchers`](docs/plans/v1-taker-watchers.md); CRD ch.09 §9.10B and its status notes.
 
 ### Removed / disabled in KDF Reloaded
