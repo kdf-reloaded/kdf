@@ -35,13 +35,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   the wording of the error. The open point on the pass-through of the pin is closed for the daemon,
   which reads no server list from the coins file; the rest is work in the coins repository and the
   wallets. Detail: PR #725; CRD ch.38 R38.6.4n, D38.6.4n.1.
-- Status lines of 17 plans brought up to date with what is merged:
+- Status lines of 16 plans brought up to date with what is merged:
   [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md),
   [`crate-versioning`](docs/plans/crate-versioning.md),
   [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md),
   [`qtum-qrc20-stabilization`](docs/plans/qtum-qrc20-stabilization.md),
   [`rpc-api-reference-wire-parity`](docs/plans/rpc-api-reference-wire-parity.md),
-  [`solana-support`](docs/plans/solana-support.md), [`startup-clock-check`](docs/plans/startup-clock-check.md),
+  [`startup-clock-check`](docs/plans/startup-clock-check.md),
   [`swap-chain-reading-correctness`](docs/plans/swap-chain-reading-correctness.md),
   [`swap-confirmation-wait-failover`](docs/plans/swap-confirmation-wait-failover.md),
   [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md),
@@ -51,9 +51,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   [`v1-taker-watchers`](docs/plans/v1-taker-watchers.md),
   [`withdraw-entry-expiry-by-block-time`](docs/plans/withdraw-entry-expiry-by-block-time.md),
   [`zec-v5-transactions`](docs/plans/zec-v5-transactions.md). `swap-chain-reading-correctness` is now done; the others
-  keep their open status, with a current list of what is built and what is left. Four body rows that still named
-  merged work as open are corrected (`zec-v5-transactions` Z10, `solana-support` S11a and S11b,
-  `0.6.0-crd-parity-gaps` B-3); in PR #721.
+  keep their open status, with a current list of what is built and what is left. Two body rows that still named
+  merged work as open are corrected (`zec-v5-transactions` Z10, `0.6.0-crd-parity-gaps` B-3); in PR #721.
 
 ## [0.6.1-beta.1] — unreleased
 
