@@ -87,6 +87,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`v2-swap-watchers`](docs/plans/v2-swap-watchers.md) — new, planning: watchers for both parties of a
   version-two swap on UTXO legs, with the jobs, the message, the checks, the phases and the maintainer's decisions;
   in PR #738.
+- [`zec-v5-transactions`](docs/plans/zec-v5-transactions.md) — done: ZEC sends in the version-5 format and pays
+  ZIP 317 fees since 0.5.0, reads version 7 and selects ZIP 317 under NU8 since 0.6.1, and the shared coins file
+  carries the ZEC entry; the move of the Zcash libraries continues in `zcash-library-nu8-move`; in PR #740.
+- [`zcash-library-nu8-move`](docs/plans/zcash-library-nu8-move.md) — new, planning: moving the whole Zcash library
+  family to the NU8 line, with the measured effects on ARRR sending and on the wallet database, and the license
+  question of one new crate; the move waits for the answer of that crate's authors; in PR #740.
 
 ## [0.6.1-beta.1] — unreleased
 
