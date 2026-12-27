@@ -38,7 +38,7 @@ a line that can also build version 6 and 7 transactions, should that ever be nee
 `pq_vin` and `pq_vout` on the compact transaction, and `NetworkUpgrade::Nu8` in exhaustive matches (Pirate answers
 "not active", as for NU7). The trial compiled, and all `coins` tests passed except those of T2 and T3.
 
-### T2 — ARRR cannot send while its wallet is behind
+### T2 — ARRR cannot spend wallet notes while its wallet is behind
 
 `zcash_client_sqlite` 0.24 gives the wallet an anchor, and a spendable balance, only when every block from the
 checkpoint up to the confirmation depth has been scanned. A wallet that lags the chain tip by that depth or more
@@ -46,10 +46,20 @@ reports no spendable shielded balance, and a send fails with "scan required" unt
 returned the latest checkpoint even with a gap. Each note's spendability also moved to a per-note settled-height
 rule.
 
-Effect in this tree: after a restart, or whenever the node is more than a few blocks behind, an ARRR send or
-withdrawal is refused and the spendable ARRR balance shows 0 until the scan catches up. Today such a send works
-between two scan commits. Eight note-lock tests pin today's behavior and fail (one on re-selection after a scan,
-seven on a send during a scan).
+Effect in this tree: after a restart, or whenever the node is more than a few blocks behind, every transaction
+that spends a shielded note of the wallet is refused, and the spendable ARRR balance shows 0, until the scan
+catches up. These are a withdrawal, the DEX fee and the HTLC payment of a swap. Today such a send works between two
+scan commits. Eight note-lock tests pin today's behavior and fail (one on re-selection after a scan, seven on a
+send during a scan).
+
+The HTLC claim and the HTLC refund do not depend on the anchor. Both spend only the transparent output of the
+payment, build with an empty-tree anchor and take their height from the chain tip, not from the wallet database
+(`z_p2sh_spend`). An ARRR claim before the lock time, and a refund after it, therefore keep working while the
+wallet is behind.
+
+The same library call also gives the target height that the node uses when it records a sent shielded transaction
+in the wallet database and when it releases notes of a transaction that expired unmined. Whether both answer
+"scan required" while the wallet is behind, and what that means for a payment that was broadcast, is checked in M3.
 
 **Decided 2026-12-27: accept the library's rule and adapt.** The `None` anchor maps to the existing "shielded wallet
 still scanning" answer with its wait budget; the spendable balance is shown as the library reports it; the eight
@@ -57,9 +67,10 @@ tests are rewritten to the new meaning ("waits for the scan, then sends"). Rejec
 library back to the old rule (patch upkeep, and a transaction built on a tree state that is not complete at the
 anchor depth).
 
-To check in the lab: an ARRR maker or taker that restarts mid-swap must wait for the scan before it can send its
-payment or refund. Whether the swap deadlines and the wait budget leave room for a long catch-up after downtime is
-open.
+To check in the lab: an ARRR maker or taker that restarts mid-swap before it has sent its HTLC payment must wait
+for the scan before it can send it. If the wait outlasts the payment deadline, the swap stops before that payment;
+the counterparty's funds already locked come back by refund after their lock time. Whether the swap deadlines and
+the wait budget leave room for a long catch-up after downtime is open.
 
 ### T3 — wallet database schema: an in-place migration that cannot be undone
 
@@ -86,11 +97,19 @@ under Apache-2.0 only (repository `github.com/valargroup/bonsai`, first publishe
 post-quantum hash-based signature scheme for Zcash transparent outputs. Every other new or moved crate passes the
 check.
 
-How it gets in: the `orchard` feature of `zcash_client_sqlite` 0.24 turns on `pczt` 0.11 features
-(`io-finalizer`, `signer`, `spend-finalizer`, `tx-extractor`), and those turn on the `pq-verification` feature of
-`zcash_transparent` 0.13, which pulls in the crate. The tree needs the `orchard` feature (an ARRR wallet records a
-sent transaction that carries an Ironwood bundle, CRD ch.39 R39.6.5g), so it cannot simply be switched off. In the
-whole graph only `pczt` turns `pq-verification` on; `zcash_primitives` does so only for its own tests.
+How it gets in, feature by feature:
+
+- The tree builds `zcash_client_sqlite` 0.24 with its `orchard` feature. That feature turns on the `pczt` 0.11
+  features `spend-finalizer` and `tx-extractor`.
+- In `pczt`, `spend-finalizer` turns on `io-finalizer`. Both `io-finalizer` and `tx-extractor` turn on the
+  `pq-verification` feature of `zcash_transparent` 0.13. That feature pulls in `zpq-blake2-160`.
+- A third `pczt` feature, `signer`, also turns on `pq-verification`. Nothing in the tree turns it on (it comes
+  with the `pczt` feature of `zcash_client_backend`, which stays off).
+- The tree turns on no `pczt` feature itself. In the whole graph only these `pczt` features turn
+  `pq-verification` on; `zcash_primitives` turns it on only for its own tests.
+
+The tree needs the `orchard` feature of `zcash_client_sqlite` (an ARRR wallet records a sent transaction that
+carries an Ironwood bundle, CRD ch.39 R39.6.5g), so it cannot simply be switched off.
 
 Routes, in the order decided on 2026-12-27:
 
@@ -98,9 +117,10 @@ Routes, in the order decided on 2026-12-27:
    The move waits for their answer.
 2. **If they decline: a patched `pczt` 0.11.0 under `vendor-patches/`**, with a `KDF-PATCH.md`. `zcash_transparent`
    builds without `pq-verification`. A build probe (2026-12-27, outside the repository: `zcash_client_sqlite` 0.24
-   with the tree's features and a `pczt` copy without the three feature lines) stopped at 13 places in
+   with the tree's features and a `pczt` copy without the `transparent/pq-verification` lines of
+   `io-finalizer`, `signer` and `tx-extractor`) stopped at 13 places in
    `roles/signer`, `roles/spend_finalizer` and `roles/tx_extractor` that call functions of the verifier. The patch
-   therefore removes the three feature lines, adds a `pq-verification` feature that forwards to
+   therefore removes those three lines, adds a `pq-verification` feature that forwards to
    `zcash_transparent`, and gates those 13 places and the `pq_signature_status` module so that without the feature
    a PCZT with post-quantum inputs is refused. The node never creates such a PCZT (ARRR has no post-quantum inputs,
    and the transparent ZEC path does not use `pczt`). Cost: one patched crate, re-applied at each `pczt` release;
@@ -126,7 +146,7 @@ The 0.7.0 ARRR Ironwood wallet work stays on the current line until the license 
 |---|---|---|
 | M1 | License answer from the crate's authors, or the patched `pczt` of route 2 | Open (waits for the answer) |
 | M2 | Library move and the T1 code migration; the second copy of the 0.6.1 reader goes away | Open (trial branch measured, not kept) |
-| M3 | T2: the `None` anchor mapped to "still scanning", the spendable balance as reported, the eight tests rewritten | Open |
+| M3 | T2: the `None` anchor mapped to "still scanning", the spendable balance as reported, the eight tests rewritten; the recording of a sent transaction and the release of expired notes while the wallet is behind | Open |
 | M4 | T3: schema pins, the 0.23 generation, a real 0.6.x wallet-file fixture, the CHANGELOG upgrade note | Open |
 | M5 | Checks: wasm, `cargo deny`, the full test suites | Open |
 | M6 | Lab: ARRR activation, rescan, a send after a restart, a swap with a restart mid-swap; a ZEC withdrawal and a ZEC/RIN swap | Open |
