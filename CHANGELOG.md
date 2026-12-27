@@ -11,6 +11,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+#### Swaps
+
+- **A watcher helps the maker's claim confirm.** Once the maker has claimed the taker payment, a watcher sends that
+  claim again, as the same bytes, at each search interval until it is confirmed at the swap's confirmation count or
+  the job ends. The claim is the maker's own transaction and pays only the maker. A backend that answers that it
+  already knows the transaction is the normal case and not an error. The resend is not the watcher's own
+  transaction: it does not change how the job ends and is not published to other nodes. Settings and details:
+  [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PR #730; CRD ch.09 §9.10B, status note of
+  2026-12-26.
+
 #### UTXO coins and Electrum
 
 - **The expiry of a withdraw's entry reads less from a full node, and the record of a coin's own sends takes less
@@ -23,12 +33,53 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Plans touched
 
+- [`solana-support`](docs/plans/solana-support.md) — SOL and SPL swaps planned for 0.7.0, built and tested on devnet;
+  mainnet swaps stay off while no mainnet swap program is deployed; steps S6c, S6b (Token-2022), S11c, S11d and
+  S11f, in PR #723.
 - [`v2-swap-start`](docs/plans/v2-swap-start.md) — new, planning: the order of work toward starting new
   version-two swaps, the questions for the maintainer and for the Spec Reader, and a check of three older swap
   plans against what 0.5 and 0.6 built; in PR #720.
+- [`electrum-tls-server-authentication`](docs/plans/electrum-tls-server-authentication.md) — the two
+  review follow-ups are built. A pin's colons are ignored wherever they stand, as before, and the
+  documentation now says so. The warning for a server whose key matches no pin no longer depends on
+  the wording of the error. The open point on the pass-through of the pin is closed for the daemon,
+  which reads no server list from the coins file; the rest is work in the coins repository and the
+  wallets. Detail: PR #725; CRD ch.38 R38.6.4n, D38.6.4n.1.
 - [`withdraw-entry-expiry-by-block-time`](docs/plans/withdraw-entry-expiry-by-block-time.md) — the points carried
   over from the code review of PR #674: the header-only read on a full node and the smaller record built, the
   longer life of an entry on a sleeping computer left as it is, in PR #728.
+
+## [0.6.1-beta.1] — unreleased
+
+### Fixed
+
+#### UTXO coins and Electrum
+
+- **ZEC transactions in the new version 7 format are read.** Since the Zcash network upgrade NU8, blocks on the Zcash
+  main network carry transactions in the version 7 format, coinbase transactions among them. 0.6.0 refused them
+  with "Unknown transaction format". The node now reads a version 7 transaction (ZIP 248, version group id
+  `0x8787A320`) with a newer release of the Zcash transaction library and keeps the received bytes and the network's
+  transaction id.
+  - *Coinbase:* a version 7 coinbase has no input in its bytes. The node shows it with one input that points
+    nowhere, the same shape as a version 5 coinbase.
+  - *Post-quantum parts:* inputs and outputs of the new post-quantum kind are listed after the ordinary ones, in
+    the order in which outputs are numbered on the chain.
+  - *Not changed:* version 4, 5 and 6 transactions are read as before, and a version 7 transaction with another
+    version group id is still refused. The node does not build or sign version 7 transactions; ZEC sends stay
+    version 5.
+  - *Dependencies:* the newer library is a second copy next to the one the shielded coins (ARRR) use, which stays at
+    the release of 0.6.0. Only the reader uses it. Two libraries that the shielded coins share with it move to a
+    newer patch release: `incrementalmerkletree` from 0.9.0 to 0.9.1 and `sinsemilla` from 0.2.0 to 0.2.1.
+  - Detail: PR #729; issue #699.
+- **ZEC pays the ZIP 317 fee again with the current coins entry.** The shared coins file names the NU8 branch id
+  `42e13092` for ZEC since 2026-12-17. 0.6.0 chose the ZIP 317 fee only for NU7's branch id, so with that entry it
+  paid a fee by size from the entry's `txfee` instead. The NU8 branch id now selects ZIP 317 as NU7's does, under
+  the same conditions (`overwintered` and `txversion` 5). Detail: PR #729; issue #699.
+
+### Plans touched
+
+- [`docs/plans/zec-v5-transactions.md`](docs/plans/zec-v5-transactions.md): Z4 notes the version 7 reader, Z9 is
+  done in the shared coins file, Z10 notes the NU8 branch id.
 
 ## [0.6.0-beta.1] — 2026-12-26
 
