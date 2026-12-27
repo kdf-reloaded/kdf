@@ -147,7 +147,7 @@ tower = { workspace = true }
 # fileapi + ntdef: GetDiskFreeSpaceExW and ULARGE_INTEGER (z_coin/z_disk_space.rs).
 winapi = { version = "0.3", features = ["shlobj", "minwindef", "fileapi", "ntdef"] }
 zbase32 = "0.1.2"
-incrementalmerkletree = { version = "=0.9.0", features = ["legacy-api", "std"] }
+incrementalmerkletree = { version = "=0.9.1", features = ["legacy-api", "std"] }
 zcash_note_encryption = "=0.5.1"
 zcash_address = "=0.14.0"
 zcash_keys = { version = "=0.17.0", default-features = false, features = ["sapling", "std", "unstable"] }
@@ -155,6 +155,11 @@ zcash_protocol = "=0.11.0"
 zcash_script = "=0.6.0"
 zcash_transparent = { version = "=0.11.1", features = ["transparent-inputs"] }
 zip32 = "=0.3.0"
+# The reader of Zcash version 7 transactions (`utxo_common_read.rs`). The Zcash library that reads them is a newer
+# release than the one the shielded coin code is built on, so it is a second copy under its own name; nothing but the
+# reader uses it. Both targets compile that reader, so the dependency is not target-specific.
+zcash_primitives_v7 = { package = "zcash_primitives", version = "=0.32.1", default-features = false, features = ["std"] }
+zcash_protocol_v7 = { package = "zcash_protocol", version = "=0.12.1" }
 
 # Solana stack — modular `solana-*` 3.x crates plus `spl-token` 9 and
 # the `spl-associated-token-account-interface` helper. The legacy
