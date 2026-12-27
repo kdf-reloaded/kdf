@@ -76,17 +76,19 @@ In short, from ch.13 §13.7B and the ch.52 note after R5 (the rows `v2.6.0-beta`
    key, and its own tag as `swap_version`. It then runs the start sequence of R5 and enters `Initialize`.
 5. **Release on every exit.** The topic, the inbox, the active-swap entry and the reservations are released
    however the run ends, a runtime error included (R59). Tests pin this for the fresh start.
-6. **The confirmation-order policy** stays fixed, at the same values for a fresh start and a resume. Whether the
-   unused alternatives stay in the code is question 2.
+6. **The confirmation-order policy** stays fixed, at the same values for a fresh start and a resume. The unused
+   alternatives stay in the code as fixed internal values, and a test pins the defaults.
 7. **The protocol-information members.** A message whose tag is not `1` carries both protocol-information
-   members before the tag; this node already sets both on every request and reservation. Question 3.
+   members before the tag. This node already sets both on every request and reservation; a test pins that, and a
+   guard sends the tag `1` when a member is missing.
 8. **Faster repeats.** The taker's payment-spend preimage and the taker funding information are repeated every
    30 seconds during the maker's receive budget of 180 seconds (R51), and every 600 seconds after that (R52), so
    that one lost message no longer uses up the maker's whole budget. The wire does not change; only the timing
    does.
 9. **The order messages.** The start path adds no member to any order message. The order-update message does
    not tolerate an appended member, which matters for the order-book mark of plan
-   [`forced-single-host-evidence`](forced-single-host-evidence.md) section 3. Question 4.
+   [`forced-single-host-evidence`](forced-single-host-evidence.md) section 3, whose discussion decides how the
+   mark travels.
 
 ## 4. Steps
 
@@ -109,21 +111,10 @@ step.
 
 ## 5. Questions for the maintainer
 
-Questions 1, 5 and 6 are decided (see Decisions).
-
-1. *Tag values other than `1` and `2`.* Decided.
-2. *The unused policy alternatives of R20 and R30.* (a) Keep them in the code as fixed internal values, with a
-   test that pins the defaults. (b) Remove them and their branches. Recommended: (a), the smaller change; a
-   removal can follow in the engine hardening.
-3. *A tag other than `1` needs both protocol-information members.* (a) A test that pins both members on every
-   request and reservation. (b) The test, plus a guard that sends the tag `1` when a member is missing.
-   Recommended: (a); this node always sets both.
-4. *The order-update message.* No change in this plan. For the order-book mark of the forced single-host
-   discussion: (a) carry the mark only in the order-creation message, where an appended member is ignored, and
-   announce the order again to change it; (b) a message of its own; (c) no mark on the wire. Decided in that
-   discussion, not here.
-5. *An EVM coin without version-two contracts.* Decided.
-6. *The taker funding information.* Decided.
+All six are decided (see Decisions). Question 4 needed no decision here: the order-book mark is decided in the
+discussion of plan [`forced-single-host-evidence`](forced-single-host-evidence.md), where the options are to
+carry the mark only in the order-creation message and announce the order again to change it, to give it a
+message of its own, or to put no mark on the wire.
 
 ## Decisions
 
@@ -136,3 +127,7 @@ Questions 1, 5 and 6 are decided (see Decisions).
     version it cannot carry out at the start is refused before anything moves. The per-pair tag is a divergence
     from the reference's setting-only tag, and it is compatible.
   - Faster repeats: the taker's payment-spend preimage and the taker funding information.
+  - The unused alternatives of the confirmation-order policy (R20, R30) stay in the code as fixed internal values,
+    with a test that pins the defaults.
+  - A tag other than `1` needs both protocol-information members: a test pins them, and a guard at runtime sends
+    the tag `1` when a member is missing.
