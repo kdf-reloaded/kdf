@@ -34,9 +34,9 @@ and we use [rustfmt](https://github.com/rust-lang/rustfmt) to make our code clea
     # Format only the crates you modified (never run on the whole workspace):
     cargo +nightly-2026-05-08 fmt -p <crate_name>
 
-    # To format all non-patched KDF packages at once:
-    pkgs=$(cargo metadata --no-deps --format-version 1 \
-      | jq -r '.packages[] | select(.manifest_path | test("-patched/") | not) | .name')
+    # To format all first-party packages at once (every package not in the
+    # vendored list of Cargo.toml; the same selection CI uses):
+    pkgs=$(scripts/first-party-packages.sh)
     args=(); for p in $pkgs; do args+=(-p "$p"); done
     cargo +nightly-2026-05-08 fmt "${args[@]}"
     ```
