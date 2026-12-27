@@ -960,6 +960,48 @@ The chapter relies on one baseline-state claim:
   polling share, records this repository's own behavior. It was written by
   a context that never read the forbidden corpus, takes no forbidden-class
   input and needs no Dirty Gate pass.
+- *Added 2026-12-26, KDF Spec Reader, for the 0.7.0 Tendermint swaps-on
+  work -- §18.11.21 (R18.11.59 -- R18.11.73, D18.11.13, T18.11.17 --
+  T18.11.21), the correction note after R18.11.69, the pointer after
+  D18.11.3, and the pointer after R13 in Chapter 13 §13.5.* Distilled under
+  the two-team procedure of chapter 01 §1.4A from the rows `v2.6.0-beta`,
+  `v3.0.0-beta` and `dev (as of 2026-03-27)`, read read-only, for the
+  swap-start dispatch between the legacy and version-two machines, the
+  family's version-two operation sets, the legacy restart path, the refund
+  and claim stages, manual recovery, the transaction identifier and
+  swap-error payload of the saved record, the trade-fee descriptors of a
+  token, and the balance checks of swap start, order placement,
+  `trade_preimage`, `max_maker_vol` and `max_taker_vol`; and from the rows
+  `main (as of 2026-10-07)`, `feat/tron-swap-support (as of 2026-04-23)`
+  and `feat/tron-gasfree (as of 2026-05-04)`, compared with `v3.0.0-beta`
+  by a row-to-row difference only. No untabled state was read and no row
+  was added to chapter 02 §2.15A. Behavior and public wire shape only; no
+  private identifier, function body, helper decomposition, error, log,
+  comment or test text was reproduced. The expiry-block ordering of
+  R18.11.66 is a public-module fact owed a check (T18.11.19). The *Our
+  side* note and the file names in it rest on this repository's own tree.
+  *Dirty Gate clearance (chapter 01 T1, R40).* **KDF Dirty Gate: PASS on
+  2026-12-26, measure 0.03 on the discretionary-expression basis of
+  chapter 01 R35, no leaks; the reference-state check of chapter 02 R13
+  found every named state tabled and compared at its row's identifier.**
+  The pass covered §18.11.21, the correction note after R18.11.69, the
+  pointer after D18.11.3, and the pointer after R13 in Chapter 13 §13.5.
+  *Extent:* the Tendermint coin's and token's swap operations: the choice
+  at swap start between the legacy and the version-two machines, the
+  version-two operation sets, the legacy restart, the refund, claim and
+  manual-recovery paths, the transaction identifiers and event payloads
+  of the saved record, the trade-fee descriptors of a token, and the
+  balance and volume checks; compared at `v2.6.0-beta` and `v3.0.0-beta`,
+  with `dev (as of 2026-03-27)` confirmed tree-identical to `v3.0.0-beta`,
+  and `main (as of 2026-10-07)`, `feat/tron-swap-support (as of
+  2026-04-23)` and `feat/tron-gasfree (as of 2026-05-04)` compared by
+  difference against `v3.0.0-beta` only; about seven source files read and
+  three row-to-row differences. *Method:* reading at the tabled states,
+  read-only inspection of the objects and differences of the historical
+  record, and a forced-versus-free judgment of every backticked token; the
+  additions embed no code blocks, so the repository's clean-room gate tool
+  was not applicable. *Measure:* 0.03 on the R35 basis. The comparison
+  concerns expression; it does not attest the accuracy of the statements.
 
 ---
 
@@ -1224,6 +1266,15 @@ The module refunds an expired HTLC itself; there is no refund message
   marker in the swap event.* How a coin's transaction history shows the
   refund is decided with Tendermint history fetching (chapter 36, plan
   item 4). *Not implemented yet: R18.11.17 lands with a later change.*
+
+> **Pointer (2026-12-26, KDF Spec Reader; passed the KDF Dirty Gate on
+> 2026-12-26, measure 0.03, attestation in §18.10).**
+> The parenthesis of D18.11.3 on how the empty placeholder is printed is
+> corrected by the note after R18.11.69: the reference prints the SHA-256
+> of the empty byte string, not an all-zero hash, and only in the error
+> answer of manual recovery. What a restart and manual recovery record for
+> this family, and what the refund-failed event carries, are in §18.11.21
+> (R18.11.62 -- R18.11.68). No sentence of D18.11.3 is changed.
 
 ### 18.11.5 Confirmations, reorgs and claim polling
 
@@ -1918,3 +1969,374 @@ from T18.11.1 -- T18.11.3):
   (iii) After a 50-block HTLC has been refunded by the chain: the module
   state is `Refunded`, `tx_search` returns no transaction for the refund,
   and the creator's balance has grown by the amount (R18.11.58).
+
+### 18.11.21 Version two, restart and recovery, claims near expiry, saved records and balance checks
+
+> **Provenance status: passed the KDF Dirty Gate on 2026-12-26, measure
+> 0.03** (attestation in §18.10). This subsection was
+> written on 2026-12-26 by the KDF Spec Reader for the 0.7.0 work that turns
+> Tendermint swaps back on, under the two-team procedure of chapter 01
+> §1.4A. Inputs: the rows `v2.6.0-beta`, `v3.0.0-beta` and `dev (as of
+> 2026-03-27)` of chapter 02 §2.15A, read read-only; the newer rows `main (as
+> of 2026-10-07)`, `feat/tron-swap-support (as of 2026-04-23)` and
+> `feat/tron-gasfree (as of 2026-05-04)`, compared with `v3.0.0-beta` by a
+> row-to-row difference only (R18.11.73); the public Cosmos SDK and irismod
+> interface definitions; and this repository's own tree. No untabled state
+> was read. **Numbering:** the highest rule number in use in §18.11
+> before this pass is R18.11.58 (§18.11.20), so the rules here continue at
+> R18.11.59, the decisions at D18.11.13 and the tests at T18.11.17. The
+> subsection **completes** R18.11.15 -- R18.11.17, R18.11.19, R18.11.22,
+> R18.11.26, R18.11.27 and the finding at the end of §18.11.9, and corrects
+> one statement of D18.11.3 by the note after R18.11.69; it restates none of
+> them. Everything below holds at both release rows and at `dev (as of
+> 2026-03-27)`, whose tree is identical to `v3.0.0-beta`, on netid 8762 and
+> netid 6133 alike.
+
+**Swap protocol version.**
+
+- **R18.11.59.** *The family has no version-two swap at the reference.* At
+  both release rows neither the Tendermint coin nor the Tendermint token
+  provides any of the version-two coin operation sets (maker, taker, the
+  common set, or the non-fungible-token set) of
+  [Chapter 52](52-swap-v2-state-machine.md). A Tendermint coin or token
+  therefore never takes part in a version-two swap, as maker or as taker,
+  on either network. The lock and refund questions of version two do not
+  arise for the family; every rule of §18.11 is a rule of the legacy
+  protocol of [Chapter 51](51-legacy-v1-swap-state-machine.md).
+- **R18.11.60.** *A version-two announcement on a Tendermint pair falls back
+  to the legacy protocol; nothing is declined.* A reference node announces
+  the version it is configured for in the order, in `TakerRequest` and in
+  `MakerReserved` (the `swap_version` member of
+  [Chapter 13](13-swap-version-negotiation.md) §13.4; absent means legacy),
+  whatever the coins of the order are. At swap start each side decides on
+  its own, from the two announced values and the two coins:
+  1. when either announced value is the legacy value, the legacy machines of
+     Chapter 51 run;
+  2. when both are version two, the version-two machines run only when
+     each of the two coins is either a standard UTXO coin or an EVM-family
+     coin (all four combinations); for every other pair, and so for every
+     pair with a Tendermint coin or token on either side, the legacy
+     machines run instead.
+
+  The fallback is silent and needs no message: both sides reach the same
+  choice because they see the same pair. The match is not declined, no
+  error is reported, the announced values in the order and in the match
+  messages stay as they were, and the swap uses the legacy swap topic and is
+  stored as a legacy swap. The acceptance check of the family takes no part
+  in it (R18.11.30). The swap's hash algorithm is the one of Chapter 51 R72.
+- **R18.11.61.** *Reloaded keeps every Tendermint pair on the legacy
+  protocol.* Reloaded MUST start the legacy machines for a pair with a
+  Tendermint coin or token on either side, whatever the two peers announce,
+  so that it reaches the choice a reference counterparty reaches by
+  R18.11.60. A Reloaded node that ran a version-two swap on such a pair
+  would wait on the version-two topic while the reference counterparty runs
+  the legacy protocol, and the swap would fail at negotiation on both
+  sides. The rule binds until the family has version-two operations of its
+  own and a way to agree on them that a reference node either understands
+  or ignores. Chapter 13 R11 is completed by the pointer after it.
+
+**Restart and manual recovery.**
+
+- **R18.11.62.** *A restart reads no chain state for this family on its
+  own.* When a reference node starts again, an unfinished legacy swap
+  resumes at the stage its last saved event names (Chapter 51 R19 and R32).
+  The step that, at restart, looks for what a counterparty or a watcher did
+  while the node was off runs only when both coins support watchers; the
+  family does not (R18.11.26), so for a swap with a Tendermint leg nothing
+  is looked up at restart. Only the resumed stage itself reads the chain,
+  as R18.11.63 lists.
+- **R18.11.63.** *What a resumed stage records when the node's own HTLC was
+  refunded by the chain or claimed by the counterparty during the
+  absence.* The "own HTLC" is the payment this node created on the
+  Tendermint chain.
+
+  | Stage resumed | What happened while off | What the reference records |
+  | --- | --- | --- |
+  | the send stage of its own payment (the payment was broadcast, its sent event not saved) | the HTLC is `Open`, `Completed` or `Refunded` | the own-payment check of R18.11.22 accepts the create transaction in any of the three states; the payment-sent event is recorded with it and the swap goes on as though the HTLC were open |
+  | taker, waiting for the maker's claim (after `TakerPaymentSent`) | the maker claimed | the claim search of R18.11.19 finds the claim at once; `TakerPaymentSpent` with the claim transaction and the extracted secret; then the claim of the maker payment (R18.11.65 when that claim is refused) |
+  | taker, waiting for the maker's claim | the chain refunded the HTLC | the claim search finds nothing; it is repeated every 5 seconds until the wall clock passes the taker payment locktime (Chapter 51 R22); then `TakerPaymentWaitForSpendFailed`, `TakerPaymentWaitRefundStarted`, `TakerPaymentRefundStarted`, and at the refund time of Chapter 51 R88 `TakerPaymentRefundFailed` (R18.11.68) and `Finished`; the HTLC state is not queried |
+  | taker, in the refund chain (its wait for the claim had already failed) | either | at the refund time `TakerPaymentRefundFailed` and `Finished`; a claim by the maker is not looked for, so a secret that a late claim revealed is not used by the run |
+  | maker, at any stage after `MakerPaymentSent` that leads into the refund chain (the wait for the taker payment, a failed or late claim of the taker payment, the refund chain itself) | either | the own HTLC is not queried; at the maker payment locktime (wall clock) `MakerPaymentRefundFailed` and `Finished` |
+  | maker, after its own claim of the taker payment (`TakerPaymentSpent` saved) | the taker claimed the maker payment | the confirmation wait of the maker's own claim and the success events; the taker's claim of the maker payment is never read and leaves no trace in the maker's record |
+
+  The table states, per stage, the consequence of R18.11.15 and R18.11.62:
+  the only reads of the own HTLC in a resumed run are the own-payment check
+  and the claim search, and neither treats the `Refunded` state as an end.
+  On this family the maker payment locktime of the swap machine lies about
+  one lock duration after the chain's own refund of the maker's HTLC (the
+  finding under R18.11.5), so a maker's `MakerPaymentRefundFailed` is
+  written long after the funds are back.
+- **R18.11.64.** *Manual recovery of a Tendermint payment.* A finished
+  legacy swap whose record ends with a refund-failed event of this family
+  shows `recoverable` as true in the legacy form of `my_swap_status`
+  (Chapter 51 R107). `recover_funds_of_swap` then runs the spend search of
+  R18.11.16 on the node's own payment, taken from the record or, when the
+  record lacks it, found by the own-payment check of R18.11.22, and answers
+  by the HTLC state:
+  1. `Refunded`: an error saying that the payment was already refunded,
+     naming the empty placeholder of R18.11.16 as the refund (its hash is
+     the SHA-256 of the empty byte string, correction note after
+     R18.11.69);
+  2. `Completed`: the counterparty claimed. A maker claims the taker
+     payment with its own secret, after checking that the taker payment
+     is neither spent nor refunded; a taker extracts the secret from the
+     maker's claim (R18.11.14) and claims the maker payment, after the
+     same check on the maker payment. Success answers `SpentOtherPayment`
+     with the claim transaction;
+  3. `Open`, which includes an HTLC still open after the swap's lock time
+     of that payment because the chain has not reached the expiry height
+     yet: the family is not declared auto-refunding (R18.11.15), so the
+     refund eligibility of Chapter 51 R88 is asked. Before the lock time
+     the answer is the error that it is too early, naming the time to
+     wait until. After it, the refund call is made, answers its plain
+     error, and recovery answers that error. No transaction is built or
+     sent and nothing is written to the record (Chapter 51 R108). A
+     second call after the chain has refunded the HTLC answers item 1.
+
+  A taker whose record already holds `TakerPaymentSpent` goes straight to
+  the claim of the maker payment, as in item 2. Every error answer has the
+  legacy error body; its text is not bound.
+
+**Claims refused near or after expiry.**
+
+- **R18.11.65.** *A claim the chain refuses is a failed send; the
+  reference does not retry it.* Before it broadcasts a claim, the
+  reference estimates its fee by simulating it (R18.11.6). When the HTLC
+  is no longer `Open` (refunded by the chain, or already claimed), the
+  module refuses the simulated claim, the estimate fails, nothing is
+  broadcast and the claim call answers an error that carries no
+  transaction. (A coin without a local key estimates without a simulation,
+  R18.11.9; its claim is broadcast, the chain refuses it, and the claim
+  call answers an error without a transaction all the same.) The swap
+  machine then records the failure event of the claim step and does not
+  try again in the same run:
+  1. *maker* (claiming the taker payment): `TakerPaymentSpendFailed`,
+     then `MakerPaymentWaitRefundStarted`, and the refund chain of Chapter
+     51 R18, which on this family ends with `MakerPaymentRefundFailed`
+     (R18.11.15). Before it tries, the maker checks the four-fifths
+     deadline of its claim stage (Chapter 51 §51.4); past it, the same two
+     events are recorded without a claim attempt;
+  2. *taker* (claiming the maker payment): `MakerPaymentSpendFailed`, and
+     the run ends with `Finished` (Chapter 51 R31 and the observation
+     after R85). The refund chain is entered only when such a swap is
+     resumed from that event (Chapter 51 R32), and then ends with
+     `TakerPaymentRefundFailed`.
+
+  The deadline the claim's broadcast is given is the swap machine's lock
+  time of the payment being claimed. For the taker's claim that is the
+  maker payment locktime, which on this family lies after the chain's
+  refund of the maker's HTLC (finding under R18.11.5): a taker that learns
+  the secret late finds the maker's HTLC refunded and records
+  `MakerPaymentSpendFailed`. The overflow of the finding at the end of
+  §18.11.9 is reached only when the simulation passed, that is while the
+  HTLC is still `Open`; a claim of an HTLC that is no longer open fails at
+  the simulation first and reports its error.
+- **R18.11.66.** *A claim that lands in the expiry block.* The public module
+  refunds an expired HTLC in the block that reaches its expiration height
+  (§18.11.1) and accepts a claim only for an HTLC in state `Open`. A claim
+  simulated while the HTLC was still open and included in the expiry block
+  or later is therefore executed with a non-zero result code. The
+  reference broadcasts, waits for the block, sees the failed delivery and
+  answers an error without a transaction; the outcome is that of
+  R18.11.65, and the chain charges the claim's fee. Whether the module's
+  refund runs before the transactions of the expiry block is a
+  public-module fact owed a check against the published module source and
+  a lab chain (T18.11.19); the reference does not depend on it, because it
+  never times a claim by height.
+
+**Saved records and status events.**
+
+- **R18.11.67.** *Form of a transaction identifier.* In a reference node's
+  saved swap record, in its swap status events and in the
+  `my_swap_status` and `my_recent_swaps` answers, a Tendermint transaction
+  appears as the legacy transaction identifier of Chapter 51 R108 with two
+  members:
+  - `tx_hex`: the lower-case hex of the protobuf encoding of the
+    transaction as a Cosmos SDK `TxRaw` (body bytes, auth-info bytes,
+    signatures), with no prefix. For a transaction the node built itself
+    (taker fee, own HTLC creation, own claim) these are the bytes it
+    broadcast. For the counterparty's claim found by the search of
+    R18.11.16 or R18.11.19 they are the `TxRaw` put together again from
+    the node's decoded copy (body and auth info encoded again, signatures
+    as found). For a counterparty payment received in a swap message they
+    are the bytes received, read as a `TxRaw` and encoded again;
+  - `tx_hash`: the SHA-256 of exactly those bytes, as 64 **lower-case**
+    hex characters with no prefix. In value it is the chain's transaction
+    hash, which the chain's RPC and explorers print in upper case
+    (R18.11.5, R18.11.18).
+
+  The data of `TakerPaymentSpent` in a taker's record carries this
+  identifier as `transaction` together with the extracted `secret`
+  (lower-case hex). No event of a reference record carries an HTLC id, a
+  block height or the empty placeholder of R18.11.16: the swap's own run
+  never records a refund for this family (R18.11.15).
+- **R18.11.68.** *What the refund-failed event carries.* The event of
+  R18.11.15 (`MakerPaymentRefundFailed` or `TakerPaymentRefundFailed`)
+  carries only the swap-error payload of Chapter 51 R19, an object with the
+  single member `error` holding a text. The text names the failed refund
+  call and the coin's answer that its HTLC needs no refund transaction; it
+  is not bound. The event carries no transaction identifier, no HTLC id and
+  no height. It follows `MakerPaymentRefundStarted` or
+  `TakerPaymentRefundStarted` and is followed by `Finished`; a taker's
+  record also holds the earlier `TakerPaymentWaitRefundStarted` with its
+  `wait_until`, a maker's the earlier `MakerPaymentWaitRefundStarted`.
+- **R18.11.69.** *Fee descriptors in the `Started` data of a token swap.* At
+  both rows a reference node labels a Tendermint token's sender-side
+  figures (the fee to send the payment, and the fee to send the taker fee)
+  with the **token's** ticker, and the receiver-side figure with the
+  platform coin's ticker (the finding in §18.11.2). The descriptors of the
+  `Started` event (Chapter 51 R96 names them) keep those labels:
+  `maker_payment_trade_fee` of a maker paying with the token, and
+  `taker_payment_trade_fee` and `fee_to_send_taker_fee` of a taker paying
+  with it, name the token, while the amounts are platform-coin gas (the
+  first two in the platform coin's decimals, the fee to send the taker fee
+  converted with the token's decimals). The spend figures of a token on
+  the receiving side name the platform coin. All carry
+  `paid_from_trading_vol` false.
+
+> **Correction note (2026-12-26, KDF Spec Reader; passed the KDF Dirty
+> Gate on 2026-12-26, measure 0.03, attestation in §18.10) on D18.11.3.** D18.11.3 says that the empty placeholder of the
+> refunded outcome is printed by the recovery and history surfaces as an
+> all-zero hash. That is not what the reference prints. The placeholder is
+> an empty `TxRaw`, whose protobuf encoding is the empty byte string, so
+> the hash printed for it is the SHA-256 of the empty byte string
+> (`e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`),
+> and its `tx_hex` is empty. The only reference surface that prints it is
+> the error answer of manual recovery (R18.11.64 item 1); no history row
+> exists (R18.11.58) and no swap event carries it (R18.11.67). The options
+> and the decision of D18.11.3 are unaffected. This repository's spend
+> search returns the same placeholder (`tendermint_helpers.rs`), so the
+> look of Chapter 51 R137 item 1 would name that hash in its text for a
+> refund by the chain unless the marker of D18.11.3 takes its place.
+
+- **D18.11.13 (maintainer decision).** *Reading reference fee descriptors
+  when a Reloaded node loads or resumes a reference record.* (a) Take the
+  descriptors as recorded, so a token-labeled descriptor counts toward the
+  token's reserved total although it is platform-coin gas; (b) when a
+  descriptor of a paying Tendermint token names the token, count it toward
+  the platform coin, in the platform coin's decimals for the payment fee
+  (the fee to send the taker fee cannot be converted back exactly and is
+  taken as recorded); (c) ignore the recorded figures of such a record and
+  estimate again at resume. Recommended: (b). The decision changes no
+  message a peer sees and no stored record.
+
+**Volume and fee checks for a token.**
+
+- **R18.11.70.** *A paying token: the platform coin's balance is not read.*
+  At both rows, for a Tendermint token on the paying side (the maker's coin
+  of a `setprice` order, the taker's coin of `buy` or `sell`), the checks
+  made by `max_maker_vol`, `max_taker_vol`, `trade_preimage`, order
+  placement and swap start compare everything with the **token's**
+  balance, because the sender-side figures name the token (R18.11.69):
+  1. the start and order checks add the fee to send the payment, and for a
+     taker also the fee to send the taker fee and the taker fee itself, to
+     the token volume, and compare the sum with the token's available
+     balance; a shortage answers `NotSufficientBalance` naming the token
+     (at swap start, `StartFailed`);
+  2. `max_maker_vol` and `max_taker_vol` take those figures off the token's
+     available balance; `max_maker_vol` answers the rest, `max_taker_vol`
+     the largest volume that fits into the rest together with its DEX fee.
+     A rest below the token's minimum answers `NotSufficientBalance` naming
+     the token;
+  3. the platform coin's balance is never read on this side, and no answer
+     names the platform coin. With an empty platform coin, all of these
+     succeed.
+
+  The gas figures themselves come from a simulation with a zero fee
+  (R18.11.6), so they need no platform-coin balance either.
+- **R18.11.71.** *A receiving token: the platform coin is checked.* For a
+  Tendermint token on the receiving side, the fee to claim the
+  counterparty's payment names the platform coin, and `trade_preimage`,
+  order placement and swap start compare it with the platform coin's
+  available balance less what running swaps reserve in it. A shortage
+  answers `NotSufficientBaseCoinBalance` with `coin` (the platform coin's
+  ticker), `available`, `required` (that one fee) and `locked_by_swaps`, in
+  the status and shape Chapter 51 R95 item 1 states; at swap start it ends
+  the swap with `StartFailed` (Chapter 51 R96). When the other coin of the
+  pair is the platform coin itself, the shortage is reported as
+  `NotSufficientBalance` naming the platform coin, as in Chapter 51 R95
+  item 4. The platform coin as a paying coin is checked as one coin:
+  volume plus all its fees against its own balance, `NotSufficientBalance`.
+- **R18.11.72.** *Where a short platform coin surfaces for a paying token.*
+  Since nothing before the swap reads the platform coin of a paying token
+  (R18.11.70), a token swap with too little platform coin for gas starts,
+  and the first transaction the token side sends fails when the chain
+  refuses its fee: for a taker the taker fee send (`TakerFeeSendFailed`,
+  before any funds are locked), for a maker its payment
+  (`MakerPaymentTransactionFailed`, Chapter 51 R17). The counterparty sees
+  the ordinary consequence of that failure.
+
+> **Our side (informative, from this repository's tree).** By the
+> as-built note under R18.11.11 (PR #299), this repository labels a
+> token's sender-side figures with the platform coin's ticker and converts
+> them with the platform coin's decimals. The platform-coin check of
+> R18.11.71 therefore also applies to a paying token here: order placement,
+> `trade_preimage` and swap start compare the platform-coin gas with the
+> platform coin's balance and answer `NotSufficientBaseCoinBalance`, as
+> Chapter 51 R95 and R96 state for an EVM token. This is a local refusal
+> that no peer sees. The transaction identifier of R18.11.67 and the
+> placeholder of R18.11.16 are built the same way in this repository
+> (`tendermint_types.rs`, `tendermint_helpers.rs`).
+
+**Newer rows.**
+
+- **R18.11.73.** *No tabled row newer than `v3.0.0-beta` changes the
+  Tendermint swap behavior of §18.11.* Compared with `v3.0.0-beta` over the
+  Tendermint coin and token files, the legacy and version-two swap files,
+  the swap-start dispatch and the order-match file, the shared coin
+  interface and the balance checks:
+  1. `dev (as of 2026-03-27)`: the tree is identical to `v3.0.0-beta`;
+  2. `main (as of 2026-10-07)`: differs only in the read-me notice that
+     the repository is unmaintained;
+  3. `feat/tron-gasfree (as of 2026-05-04)`: changes only TRON and EVM
+     withdrawal and activation code and adds optional withdrawal-request
+     members; none of it reaches a Tendermint swap;
+  4. `feat/tron-swap-support (as of 2026-04-23)`: changes TRON code and
+     planning documents and, for every coin alike, the public key from
+     which the fee address and the burn address are derived. At that
+     branch tip, and only there, the fee address of R18.11.20 and R18.11.21
+     for a Tendermint swap is therefore a different account. This is not a
+     Tendermint change and no release carries it; the fee address per
+     network is owned by [Chapter 8](08-fee-routing-engine.md).
+
+  R18.11.27 continues to hold, and every rule of §18.11 describes all
+  tabled rows from `v2.6.0-beta` on, the branch tip of item 4 excepted for
+  the fee address.
+
+Tests (derivable from the rules above; the numbering continues apart from
+T18.11.10 -- T18.11.16):
+
+- **T18.11.17.** *Legacy on a Tendermint pair (R18.11.61).* Two Reloaded
+  nodes that both announce version two, and a Reloaded node with a
+  reference node announcing version two (`v3.0.0-beta` on netid 6133, the
+  version-two setting on), match an order of a Tendermint coin against a
+  UTXO coin and of a Tendermint token against an EVM coin: the swap runs
+  the legacy machines on the legacy topic on both sides and completes, and
+  the record is a legacy record.
+- **T18.11.18.** *Restart after the chain's refund (R18.11.63; lab row with
+  short lock times).* A reference taker (`v2.6.0-beta` on netid 8762)
+  stopped after `TakerPaymentSent` and started again after the chain has
+  refunded its HTLC records the sequence of the third row of the table,
+  ending with `TakerPaymentRefundFailed`; `recover_funds_of_swap` then
+  answers item 1 of R18.11.64, and before the expiry height item 3. The
+  same with a Reloaded taker records the outcome of R18.11.17 instead.
+- **T18.11.19.** *Claim at the expiry height (R18.11.66; public test chain
+  and lab chain, permitted-input class R6).* A claim included in the block
+  before the expiration height succeeds; a claim included in the expiry
+  block fails with a non-zero result code and its fee is charged; record
+  the module's code and codespace.
+- **T18.11.20.** *Loading a reference record (R18.11.67 -- R18.11.69,
+  D18.11.13).* A legacy maker record and a legacy taker record of a
+  Tendermint token swap saved by a reference node, one ending in
+  `MakerPaymentRefundFailed` and one in `TakerPaymentRefundFailed`, load
+  in Reloaded; `my_swap_status` shows the identifiers with lower-case
+  hashes, a hash given in upper case matches the same transaction, and the
+  token-labeled descriptors are read as D18.11.13 decides.
+- **T18.11.21.** *Platform coin short (R18.11.70 -- R18.11.72).* With the
+  platform coin's balance at zero and enough token: at a reference node
+  `max_taker_vol` for the token and `trade_preimage` for a taker paying
+  with the token answer without error, and the swap ends with
+  `TakerFeeSendFailed`; `trade_preimage` with the token on the receiving
+  side answers `NotSufficientBaseCoinBalance` naming the platform coin. At
+  a Reloaded node `trade_preimage` with the token on either side answers
+  `NotSufficientBaseCoinBalance`.
