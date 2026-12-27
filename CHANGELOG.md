@@ -26,6 +26,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   the lock duration. After that it acts as before. Once the claim is confirmed, the watcher claims the maker payment for
   the taker, as before. The bound leaves a quarter of the lock duration for that claim before the maker can refund its
   own payment. Detail: PR #739; CRD ch.09 §9.10B, status note of 2026-12-26 ("after a refund").
+- **A watcher claims the maker payment at once only after a final claim of the taker payment.** When the maker's
+  claim of the taker payment is not yet final where the watcher would claim the maker payment for the taker, the
+  watcher now sends that claim again and starts no refund, until the swap start plus 1.75 times the lock duration.
+  After that it claims the maker payment while the maker's claim is still seen, and refunds the taker payment only
+  when the maker payment is known not to be claimed. When the maker payment is refunded instead, also after a claim
+  of it by the watcher or by the taker, the job no longer ends there: the watcher refunds the taker payment, at once
+  when it has already claimed or refunded for this swap and otherwise once the refund may start. Settings and
+  details: [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PR #N; CRD ch.09 §9.10B, status note of
+  2026-12-27.
 
 #### UTXO coins and Electrum
 
