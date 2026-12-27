@@ -26,6 +26,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`v2-swap-start`](docs/plans/v2-swap-start.md) — new, planning: the order of work toward starting new
   version-two swaps, the questions for the maintainer and for the Spec Reader, and a check of three older swap
   plans against what 0.5 and 0.6 built; in PR #720.
+- [`electrum-tls-server-authentication`](docs/plans/electrum-tls-server-authentication.md) — the two
+  review follow-ups are built. A pin's colons are ignored wherever they stand, as before, and the
+  documentation now says so. The warning for a server whose key matches no pin no longer depends on
+  the wording of the error. The open point on the pass-through of the pin is closed for the daemon,
+  which reads no server list from the coins file; the rest is work in the coins repository and the
+  wallets. Detail: PR #725; CRD ch.38 R38.6.4n, D38.6.4n.1.
 
 ## [0.6.1-beta.1] — unreleased
 
