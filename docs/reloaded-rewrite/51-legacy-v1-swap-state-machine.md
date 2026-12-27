@@ -1963,10 +1963,12 @@ rule.
 > 2026-12-26 before R35, records this. No sentence above is changed.
 
 > **Status note (2026-12-26, Reloaded-original, clean side; maintainer's
-> decision of 2026-12-26).** *The four endings of the note above are
-> recovered.* `recover_funds_of_swap` accepts each of them, judged as the
-> endings of the note of 2026-11-26 are: the last event is `Aborted` with
-> the reason given above, and the event before it is a state given above.
+> decision of 2026-12-26).** *The four endings of the first status note
+> of 2026-12-26 above, on the capped endings, are recovered.*
+> `recover_funds_of_swap` accepts each of them, judged as the endings of
+> the note of 2026-11-26 are: the last event is `Aborted` with the reason
+> that note on the capped endings gives, and the event before it is a
+> state it gives.
 > The second states are stored as
 > `TakerPaymentSentAndPreimageSendingSkipped` and
 > `TakerPaymentReceivedAndPreimageValidationSkipped`. The same state
