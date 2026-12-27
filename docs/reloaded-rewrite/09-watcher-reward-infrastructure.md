@@ -462,6 +462,16 @@ R18. **`watcher_reward` field placeholder.** The codebase
      construction sites; activating the field is deferred
      work (D1).
 
+     > *Pointer (2026-12-26, KDF Spec Reader; passed the KDF Dirty
+     > Gate on 2026-12-26, measure 0.01).* Version-two swaps and watchers are re-checked at the
+     > reference rows in [chapter 52](52-swap-v2-state-machine.md):
+     > the status notes of that date after R56 (no switch, no watcher
+     > topic) and after R51 (what a third node can do with the taker's
+     > signed preimage message). The version-two EVM contracts accept a
+     > claim or a refund only from the party it pays
+     > ([chapter 17](17-swap-v2-evm-path.md), the status note of that
+     > date after §17.2.2). No sentence of this chapter is changed.
+
 ## 9.10 Entry-Point Wiring
 
 R19. **Inbound dispatch on prefix match.** The codebase's
@@ -2414,3 +2424,21 @@ V3. The publish-subscribe overlay the substrate rides on is
 
   *Not covered.* The second swap-protocol version. What a watcher does with
   a TRON payload when the variable is set. Nothing was run.
+- *KDF Spec Reader addition (2026-12-26): pointer after R18.* A
+  cross-reference to the chapter 52 and chapter 17 notes of that date on
+  version-two swaps and watchers. It states no reference fact beyond
+  those notes, and is gated together with them. *Dirty Gate clearance:*
+  **passed the KDF Dirty Gate** on 2026-12-26 (PASS, 0.01, no leaks), in
+  one pass with those notes, run by a context other than the one that
+  authored them (chapter 01 R41). *Extent:* the version-two contract
+  ABIs, the version-two EVM and NFT coin operations, the version-two
+  machines, runner, status RPCs and message receive path, the gossip
+  dispatcher's watcher-topic branch, where the watcher switches are
+  read, the topic subscriptions of legacy coin activation and the
+  order-matching start of a version-two swap; twelve source files at
+  each of the rows `v2.6.0-beta` and `v3.0.0-beta`, plus a search across
+  the whole record for the switches, the topic and the reward flag.
+  *Method:* reading plus a mechanical six-word-sequence comparison,
+  which found no shared sequence; `tools/clean_room_gate.py` was not
+  run. *Measure:* 0.01 on the chapter 01 R35 basis. No sentence of this
+  chapter is changed.
