@@ -84,6 +84,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   [`zec-v5-transactions`](docs/plans/zec-v5-transactions.md). `swap-chain-reading-correctness` is now done; the others
   keep their open status, with a current list of what is built and what is left. Two body rows that still named
   merged work as open are corrected (`zec-v5-transactions` Z10, `0.6.0-crd-parity-gaps` B-3); in PR #721.
+- [`v2-swap-watchers`](docs/plans/v2-swap-watchers.md) — new, planning: watchers for both parties of a
+  version-two swap on UTXO legs, with the jobs, the message, the checks, the phases and the maintainer's decisions;
+  in PR #738.
 
 ## [0.6.1-beta.1] — unreleased
 
