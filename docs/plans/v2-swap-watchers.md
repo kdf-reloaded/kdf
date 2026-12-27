@@ -140,15 +140,21 @@ holds. It resends the last claim it saw. A claim that disappears from the watche
 watcher that stops costs a party time. A refund sent next to a claim that confirms later would cost a party its
 coins.
 
-**The one return to the maker's refund (decision 4).** The maker's claim can no longer confirm once another
-spend of the taker payment is final. That spend is the taker's own refund. The taker then has its payment back,
-and the maker payment is the maker's again. A watcher that holds the maker's job sends the maker's refund by
-lock time when all of these hold:
+**The one return to the maker's refund (decision 4).** The taker-payment script has two branches (ch.15 R9):
+the refund by lock time, which reveals no secret, and the spend with the maker's secret. The watcher judges a
+spend of the taker payment by the branch it takes, never by its identifier: the maker's claim may confirm under
+another identifier than the one the watcher saw. Once a spend on the refund branch is final, no claim can
+confirm. The taker then has its payment back, and the maker payment is the maker's again. A watcher that holds
+the maker's job sends the maker's refund by lock time when all of these hold:
 
-- the other spend of the taker payment has the confirmations that the swap requires;
+- the taker payment has a spend that takes the refund branch and reveals no secret, with the confirmations that
+  the swap requires;
 - the margin of section 4 has passed since the watcher first saw it with those confirmations, so that the state
   is settled and the maker has had time to act itself;
 - the maker payment is unspent, and its lock time plus the same margin has passed.
+
+A final spend that reveals the maker's secret is the maker's claim, whatever its identifier. After it the
+watcher never sends the maker's refund.
 
 The taker's refund of the taker payment has no such return. For the taker the watcher claims the maker payment
 instead (decision 2).
@@ -203,7 +209,7 @@ broadcast, again right after it, then on the repeat interval of v1, and at once 
 | 0 | this plan; the cleared reference facts (PR #734) | review |
 | 1 | coin methods and the watcher side for all four jobs, with the CRD section. Inert: nothing publishes a job yet | phase 0 |
 | 2 | the taker and maker side: build, store, publish, send the stored transaction. Switched on together with the start path | step 1 and step 6 of plan `v2-swap-start`; the change of section 7 |
-| 3 | lab: three nodes, UTXO to UTXO; L1, L2, L3, C1 and C2; a restart of the watcher, and of each party, in the middle of a job; a 0.6.0 watcher that is the only relay between the party and the watcher; the return of decision 4 | phase 2 |
+| 3 | lab: three nodes, UTXO to UTXO; L1, L2, L3, C1 and C2; a restart of the watcher, and of each party, in the middle of a job; a 0.6.0 watcher that is the only relay between the party and the watcher; the return of decision 4; a maker's claim that confirms under another identifier than the one first seen, after which no refund is sent | phase 2 |
 | 4 | pairs with one EVM leg (section 10) | phase 3 |
 
 Each phase is one PR or more, with its CRD text, tests and lab rows.
@@ -238,8 +244,8 @@ Each phase is one PR or more, with its CRD text, tests and lab rows.
 - **Load on a watcher.** A v2 swap gives a watcher up to three jobs and five transactions. The admission limits
   of v1 apply to each verified job (section 4).
 - **A return to the maker's refund that rests on a spend that is later reorganized away.** The return of
-  decision 4 waits for the confirmations that the swap requires and then for the margin of section 4. The lab
-  rows of phase 3 cover this path.
+  decision 4 counts only a spend on the refund branch, and waits for the confirmations that the swap requires
+  and then for the margin of section 4. The lab rows of phase 3 cover this path.
 - **An older watcher.** A reference watcher or a 0.6.0 Reloaded watcher starts nothing for the new variant; as a
   relay it still forwards it on receipt (section 4). A party cannot know whether any watcher holds its job, as
   in v1.
@@ -257,8 +263,8 @@ Maintainer, 2026-12-26:
 3. Each transaction is signed at one fee. Several fee levels are a later, deliberate option, switched on in the
    node's configuration and per swap (section 10).
 4. A watcher that holds the maker's job stops sending the maker's refund by lock time once it sees the maker's
-   claim of the taker payment, and resends that claim. It returns to the refund only after another spend of the
-   taker payment is final and a safe margin has passed after that, so that the state is clear and the maker has
-   had time to act itself (section 6).
+   claim of the taker payment, and resends that claim. It returns to the refund only after a refund of the taker
+   payment is final and a safe margin has passed after that, so that the state is clear and the maker has had
+   time to act itself (section 6).
 5. The margins use the `watcher_conf` members and values of v1. No new key (section 4).
 6. The three jobs of one swap count as three against a watcher's limits (section 4).
