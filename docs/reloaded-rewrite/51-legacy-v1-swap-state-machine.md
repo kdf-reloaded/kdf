@@ -1952,6 +1952,16 @@ rule.
 > funds, is planned for the next version (plan
 > `v2-recovery-of-capped-endings`). No sentence above is changed.
 
+> *Pointer (2026-12-26, KDF Spec Reader; passed the KDF Dirty Gate on
+> 2026-12-26, measure 0.03; attestation in chapter 52 §52.16).*
+> At the rows `v2.6.0-beta` and `v3.0.0-beta`, `recover_funds_of_swap` is
+> not on the mmrpc 2.0 surface (`NoSuchMethod`, HTTP 400), and its legacy
+> form answers the not-found error for the uuid of every version-two swap
+> (R112). The recovery of version-two swaps in the notes above therefore
+> has no reference counterpart.
+> [Chapter 52](52-swap-v2-state-machine.md), the status note of
+> 2026-12-26 before R35, records this. No sentence above is changed.
+
 ## 51.6E Reference Behavior of the Coin Families: Spend Search, Secret Extraction, Refund Eligibility
 
 > **Status (2026-11-22; KDF Spec Reader, round 0.5.0-23).** Reference record,
@@ -7958,6 +7968,124 @@ and the 33-byte key width of R62 MUST NOT be relaxed, on either netid.
 >
 > Test rows T89 and T90.
 
+> **Status note (2026-12-26, KDF Spec Reader; passed the KDF Dirty Gate
+> on 2026-12-26, measure 0.03; attestation in chapter 52 §52.16).**
+> *Which legacy events carry `data`, release by release.* Cleared at the
+> baseline anchor, at `v1.1.0` of the older lineage, and at the rows
+> `v1.0.0-beta`, `v1.0.4-beta`, `v2.0.0-beta`, `mm2-af57160`,
+> `v2.2.0-beta`, `v2.4.0-beta`, `v2.6.0-beta` and `v3.0.0-beta` of
+> [chapter 02](02-baseline-state.md) §2.15A. *Gate scope (2026-12-26):*
+> the other release rows between `v1.0.0-beta` and `v3.0.0-beta` were
+> read by the specification author but not compared one by one by the
+> gate; where items 4 and 5 speak of "every row" or "any release row",
+> that statement is cleared for the rows named here only. `v1.1.0` has
+> the event types and `data` forms of the baseline
+> anchor; its start objects lack the HTLC key members and `p2p_privkey`,
+> and its negotiation objects lack the HTLC public-key members, all of
+> which the baseline anchor adds as optional members. Source only.
+> It completes chapter 44 R44.8A.2 to R44.8A.5 and item 2 of §51.10A. No
+> sentence above or in chapter 44 is changed.
+>
+> 1. *Envelope.* An event is the object `{"type": <name>, "data":
+>    <payload>}`. An event that has no payload is written as `{"type":
+>    <name>}`, with no `data` member; no release writes `"data": null` for
+>    it. An event whose payload is an optional value that is unset is
+>    written with `"data": null`.
+> 2. *Maker events and what `data` holds.*
+>
+>    | `data` | Events |
+>    | --- | --- |
+>    | absent | `TakerPaymentWaitConfirmStarted`, `TakerPaymentValidatedAndConfirmed`, `TakerPaymentSpendConfirmStarted`, `TakerPaymentSpendConfirmed`, `MakerPaymentRefundStarted`, `MakerPaymentRefundFinished`, `Finished` |
+>    | the start object | `Started` |
+>    | the negotiation object | `Negotiated` |
+>    | a transaction object | `TakerFeeValidated`, `MakerPaymentSent`, `TakerPaymentReceived`, `TakerPaymentSpent` |
+>    | a transaction object or `null` | `MakerPaymentRefunded` |
+>    | payment instructions or `null` | `MakerPaymentInstructionsReceived` |
+>    | `{"wait_until": <integer>}` | `MakerPaymentWaitRefundStarted` |
+>    | a swap error | `StartFailed`, `NegotiateFailed`, `TakerFeeValidateFailed`, `MakerPaymentTransactionFailed`, `MakerPaymentDataSendFailed`, `MakerPaymentWaitConfirmFailed`, `TakerPaymentValidateFailed`, `TakerPaymentWaitConfirmFailed`, `TakerPaymentSpendFailed`, `TakerPaymentSpendConfirmFailed`, `MakerPaymentRefundFailed` |
+>
+> 3. *Taker events and what `data` holds.*
+>
+>    | `data` | Events |
+>    | --- | --- |
+>    | absent | `MakerPaymentWaitConfirmStarted`, `MakerPaymentValidatedAndConfirmed`, `MakerPaymentSpendConfirmed`, `TakerPaymentRefundStarted`, `TakerPaymentRefundFinished`, `Finished` |
+>    | the start object | `Started` |
+>    | the negotiation object | `Negotiated` |
+>    | a transaction object | `TakerFeeSent`, `MakerPaymentReceived`, `TakerPaymentSent`, `MakerPaymentSpent`, `MakerPaymentSpentByWatcher` |
+>    | `{"transaction": <transaction object>, "secret": <hex>}` | `TakerPaymentSpent` |
+>    | a transaction object or `null` | `TakerPaymentRefunded`, `TakerPaymentRefundedByWatcher` |
+>    | payment instructions or `null` | `TakerPaymentInstructionsReceived` |
+>    | a two-element array, each element an array of byte values or `null` | `WatcherMessageSent` |
+>    | `{"wait_until": <integer>}` | `TakerPaymentWaitRefundStarted` |
+>    | a swap error | `StartFailed`, `NegotiateFailed`, `TakerFeeSendFailed`, `MakerPaymentValidateFailed`, `MakerPaymentWaitConfirmFailed`, `TakerPaymentTransactionFailed`, `TakerPaymentDataSendFailed`, `TakerPaymentWaitConfirmFailed`, `TakerPaymentWaitForSpendFailed`, `MakerPaymentSpendConfirmFailed`, `MakerPaymentSpendFailed`, `TakerPaymentRefundFailed` |
+>
+>    A transaction object is `{"tx_hex": <hex>, "tx_hash": <hex>}`; a swap
+>    error is `{"error": <text>}`; payment instructions are a one-member
+>    object, `{"Lightning": <invoice text>}` or, from `v1.0.4-beta`,
+>    `{"WatcherReward": <decimal string>}`.
+> 4. *When each event type first appears.* Every event type of items 2
+>    and 3 is present at the baseline anchor, except:
+>    - from `v1.0.0-beta`: the maker's `MakerPaymentInstructionsReceived`,
+>      `MakerPaymentRefundStarted` and `MakerPaymentRefundFinished`, and
+>      the taker's `TakerPaymentInstructionsReceived`,
+>      `WatcherMessageSent`, `TakerPaymentRefundStarted` and
+>      `TakerPaymentRefundFinished`;
+>    - from `v2.0.0-beta`: the taker's `MakerPaymentSpentByWatcher` and
+>      `TakerPaymentRefundedByWatcher`;
+>    - from `v2.2.0-beta`: the taker's `MakerPaymentSpendConfirmed` and
+>      `MakerPaymentSpendConfirmFailed`.
+>
+>    No event type is removed or renamed at any release row, and no event
+>    changes between having a `data` member and having none.
+> 5. *Payload changes between releases.* There are three, all at
+>    `v1.0.0-beta`, plus the payment-instructions form of item 3:
+>    1. `MakerPaymentRefunded` and `TakerPaymentRefunded` can carry `null`
+>       from `v1.0.0-beta` on; at the baseline anchor they always carry a
+>       transaction object.
+>    2. The maker start object's `secret_hash` and the secret hash in the
+>       taker's `Negotiated` object are a hex value of exactly 20 bytes at
+>       the baseline anchor and a hex value of any length from
+>       `v1.0.0-beta` on (20 or 32 bytes in practice, §51.9.1).
+>    3. Both start objects carry the members `maker_coin_htlc_privkey`
+>       and `taker_coin_htlc_privkey` (an object or `null`) at the baseline
+>       anchor and no longer from `v1.0.0-beta` on.
+>
+>    The member rename inside the start objects at `v2.4.0-beta` keeps the
+>    stored keys `taker` (maker role) and `maker` (taker role), so it
+>    changes nothing stored. Everything else is the same at every row: the
+>    transaction object, the swap error, the trade-fee object (`coin`,
+>    `amount`, and `paid_from_trading_vol`, read as `false` when missing),
+>    contract-address members absent when unset, HTLC public-key members
+>    written as `null` when unset, and the `wait_until` objects.
+> 6. *What a reference reader accepts.* This follows from the public
+>    JSON-serialisation library both rows pin, confirmed in its published
+>    source. An event that has no payload is accepted with `data` absent
+>    or `null`. An event whose payload is optional is read as unset when
+>    `data` is absent. Every other event is refused when `data` is
+>    absent, and so is the whole record. A member inside a payload object
+>    that the reader does not know is ignored; an event type it does not
+>    know refuses the whole record (chapter 44 R44.8A.10 leaves that case
+>    to this project).
+> 7. *Requirements on a derived reader and writer of this project.* A
+>    reader that keeps today's tolerance (chapter 44 R44.8A.2, R44.8A.5
+>    and its implementation note) MUST accept:
+>    - an event of the "absent" rows with `data` absent or `null`, plus
+>      the extra refund-start form that the implementation note after
+>      chapter 44 R44.8A.10 names, which no release row writes;
+>    - records of the older lineage without the HTLC public-key members
+>      and `p2p_privkey`, read as unset;
+>    - an event whose payload is optional with an object, `null`, or no
+>      `data`;
+>    - a secret hash of any length in hex, and start objects with or
+>      without the two HTLC private-key members;
+>    - payment instructions in either one-member form, or `null`;
+>    - `WatcherMessageSent` as in the status note of 2026-12-22 above
+>      (item 2).
+>
+>    A writer MUST write the forms of items 2 and 3: no `data` member for
+>    an event of the "absent" rows, and `null` for an unset optional
+>    payload.
+
 ## 51.11 Invariants
 
 | Invariant                                                              | Bound by      |
@@ -10612,3 +10740,28 @@ reference rows alike.
     by the forced-versus-free test; the clean-room gate tool was not run
     because the candidate has no code blocks.
   - *Measure:* 0.03, PASS, no leak findings.
+- *KDF Spec Reader addition of 2026-12-26 (passed the KDF Dirty Gate on
+  2026-12-26, measure 0.03, no leak findings, reference-state check
+  clean, in one pass with the chapter 13, 52 and 59 additions of that
+  date; the payload-form note was judged forced (record and API wire
+  shape); scope attestation in chapter 52 §52.16, which records that the
+  gate compared the legacy events at the baseline anchor, `v1.1.0`,
+  `v1.0.0-beta`, `v1.0.4-beta`, `v2.0.0-beta`, `mm2-af57160`,
+  `v2.2.0-beta`, `v2.4.0-beta`, `v2.6.0-beta` and `v3.0.0-beta` only, and
+  not the other intermediate release rows that the author read):* the
+  status note after the 2026-12-22 note of §51.10A (which
+  legacy events carry `data`, release by release) and the pointer after
+  the 2026-12-26 note of §51.6D (`recover_funds_of_swap` at the reference
+  rows). Forbidden-class input taken, under the chapter-01 two-team
+  procedure, for the legacy maker and taker event types, their payload
+  types and the payload members that changed, at the baseline anchor, at
+  `v1.1.0`, at every release row from `v1.0.0-beta` to `v3.0.0-beta` and
+  at `mm2-af57160` (compared by difference), and for the dispatch of
+  `recover_funds_of_swap` at `v2.6.0-beta` and `v3.0.0-beta`. Also used:
+  the public JSON-serialisation library's handling of an adjacently
+  tagged event without its content member and with `null` content,
+  confirmed in that library's published source. No source text, private
+  helper structure, log or error string, or internal decomposition was
+  copied; the names given are persisted event, member and payload-form
+  names and public RPC and error-type names. No sentence of the chapter
+  is changed.

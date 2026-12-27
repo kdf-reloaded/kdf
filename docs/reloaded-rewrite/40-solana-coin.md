@@ -1386,6 +1386,10 @@ program address is merely intended.
 > 2026-10-28)` of chapter 02 §2.15A, the program's crate manifest declares the
 > MIT license; the repository has no license file.
 
+> *Status note (Spec Reader, 2026-12-26; passed the KDF Dirty Gate on 2026-12-26):* still
+> no mainnet deployment and no newer program state on 2026-12-26; the devnet
+> program is unchanged (F40.6E.8).
+
 The branch is a program-side artifact. Its documents speak of a framework
 client that builds the program's instructions itself and of swaps without
 watchers; **no state of the historical record contains such a client**, so
@@ -1501,6 +1505,13 @@ add nothing to §40.6B.7.
 three rows.** Two of their features (tradable devnet entries, a derivation
 path) look ahead to capabilities that no public state has, which is
 consistent with F40.6B.5.
+
+> *Status note (Spec Reader, 2026-12-26; passed the KDF Dirty Gate on 2026-12-26):* the
+> table above describes `coins solana-integration (as of 2026-11-08)`. The
+> branch was later merged into the registry's main line, its fixtures were
+> removed, and the devnet entries of the coins file itself now carry
+> `wallet_only: false`; F40.6E.4 records the change and its note says which
+> statements above it updates. The verdicts above stand.
 
 > **Code-quality finding (informative; trigger: apparent with little extra
 > effort).** Nothing in the reference ties a coin entry to a cluster.
@@ -2342,6 +2353,211 @@ read; an SPL vault that is frozen fails validation, and a frozen token account
 of either party refuses the swap at its start and before the payment (R40.6D.6,
 R40.6D.9, R40.6D.10).
 
+## 40.6E Reference re-check for 0.7.0 swaps (Spec Reader 2026-12-26; passed the KDF Dirty Gate on 2026-12-26)
+
+> *Status note (Spec Reader, 2026-12-26; **passed the KDF Dirty Gate on 2026-12-26, measure 0.02**):*
+> this section was written by the KDF Spec Reader under the two-team
+> procedure of chapter 01 §1.4A, for the 0.7.0 work on SOL and SPL swaps
+> (§40.6D). It answers six questions against the newest row of the
+> historical record in chapter 02 §2.15A, `main (as of 2026-10-07)`, and
+> against the baseline anchor (R1) where the two differ. Inputs: (1) the
+> reference at the rows `main (as of 2026-10-07)`, `v3.0.0-beta` and
+> `v2.6.0-beta`, and `dev (as of 2026-03-27)` by difference; the baseline
+> anchor (R1); (2) the sibling coins-registry rows
+> `coins solana-integration (as of 2026-11-30)` and
+> `coins master (as of 2026-12-24)`, added to chapter 02 §2.15A in this
+> round; (3) the reference metadata (branch names, identifiers, dates) of the
+> historical record and of the sibling swap-program repository, compared
+> with the live remotes on 2026-12-26; (4) observations of the public Solana
+> devnet and mainnet JSON-RPC endpoints made on 2026-12-26 (chapter 01 R6);
+> (5) this chapter. Nothing of the reference is quoted; method names, member
+> names, `error_type` values, public program addresses and public JSON-RPC
+> names are the interface. No cleared sentence of this chapter is edited;
+> where an earlier statement is out of date, a note below says so. This note
+> is the section's provenance record (section-scoped; the clearance, once
+> given, is recorded in §40.12).
+
+**F40.6E.1** *Which states, and no drift.* On 2026-12-26 the tips of the
+reference's `dev`, `staging` and `main` branches and its `v3.0.0-beta` tag
+were the same commits as the rows `dev (as of 2026-03-27)`,
+`staging (as of 2026-03-27)`, `main (as of 2026-10-07)` and `v3.0.0-beta`.
+No branch or tag of the historical record is newer than
+`main (as of 2026-10-07)`. The open pull requests whose heads are dated
+after the `v3.0.0-beta` row change no file of the Solana coin, the SPL
+token, their two activation paths or their tests; this was checked by their
+changed-file lists only, their content was not read, and they are not
+tabled. So the newest reference row is `main (as of 2026-10-07)`; its
+Solana behavior is that of `v3.0.0-beta`, from which it differs in the
+read-me only, and F40.6B.1 still holds. Between `v2.6.0-beta` and
+`v3.0.0-beta` the Solana code differs in two places only: the declared
+parameter list of one swap placeholder, and the place in the source where
+the fee-details type is declared. Neither changes a request, an answer, an
+error, a serialized form or anything on chain. "The reference" below means
+these three rows.
+
+**F40.6E.2** *Q1: does the reference swap SOL or SPL on chain? No.* At the
+three rows, for the platform coin and the SPL token alike, every swap
+operation is still a placeholder that ends the request abnormally
+(F40.6B.2, F40.6B.3). That includes the coin's own swap-contract address,
+its fallback swap contract and the negotiation of a contract address with
+the counterparty. The answers to the parts of the question are therefore:
+
+| Part of Q1 | Answer at the three rows |
+| --- | --- |
+| Kind of on-chain program | none |
+| Program address per cluster (mainnet, devnet) | none, for every cluster |
+| Coins-file member that names the program | none |
+| Contract field in the swap messages | none: no Solana swap message is ever built or accepted |
+| Payment form | none: no payment, claim, refund or dex-fee transaction exists |
+| Swap version, watcher support | none |
+
+At the baseline anchor (R1) the answer is the same: every swap operation of
+the baseline-era SOL and SPL coins is unimplemented and ends the request
+abnormally, and no program, address or configuration member exists. Where
+the anchor differs from the newest row is the trading floors of R40.6A.1
+(the anchor reports a minimum trading volume of 0.00777 and a minimum
+transaction amount of zero, the newest row reports no minimum trading
+volume and one lamport), not swaps. The only state of the historical record
+that ever built Solana swap transactions is still `v2.1.0-beta` (F40.6B.4),
+which is neither the newest row nor the anchor.
+
+**F40.6E.3** *Q2: is a Solana swap program address named in configuration
+or code? No, for mainnet and for devnet.*
+
+- *The reference's code, test material and configuration examples* at the
+  three rows name no Solana program address, neither the program of
+  F40.6B.5 nor any other. The platform's `protocol_data` is an object with
+  no members of its own, and members given in it are ignored (R40.6B.3
+  item 1). A platform entry that carries this project's `swap_program_id`
+  member (R40.6D.2) is therefore accepted by the reference, which activates
+  it as if the member were absent; the member has no effect there.
+- *The baseline anchor* names no program address; its platform form has no
+  `protocol_data` at all (§40.6 item 5).
+- *The public coins registry* names none either, at
+  `coins solana-integration (as of 2026-11-30)` and at
+  `coins master (as of 2026-12-24)`: no member of any of its four Solana
+  entries names a program, and both platform entries, mainnet and devnet,
+  carry an empty `protocol_data`.
+- The only program address in any state read is in test material of
+  `v2.1.0-beta` (F40.6B.4); it is not a configuration and not at the
+  newest row.
+
+**F40.6E.4** *The registry since F40.6B.6 and F40.6B.7.* Three things
+changed after the row `coins solana-integration (as of 2026-11-08)`:
+
+1. *Merged.* The registry branch was merged into the registry's main line
+   on 2026-11-30, so the public coins file that wallets read carries the
+   four Solana entries of F40.6B.6 (mainnet native, mainnet classic-program
+   dollar stablecoin, and the same pair on devnet). Their `protocol` forms
+   are those of R40.1.2 and R40.1.3 and agree with the three rows; token
+   `program_id` is the classic Token program in both token entries.
+2. *Devnet entries marked tradable.* Since 2026-11-25 the two devnet
+   entries carry `wallet_only: false` in the coins file itself, no longer
+   only in a fixture; the two mainnet entries keep `wallet_only: true`.
+3. *Fixtures and document removed.* The integration document and the
+   generated fixture sets of F40.6B.6, the "swap" set included, are gone.
+   The registry tooling stays: for a token it still admits only the classic
+   and the Token-2022 program as `program_id`, and it places no restriction
+   on the members of a platform's `protocol_data`. Activation nodes are
+   still objects with `url` only, listed per cluster.
+
+> *Note (corrects by addition; no cleared sentence is edited):* F40.6B.6's
+> description of the branch's fixtures, and the row of F40.6B.7 on "the swap
+> set", describe the state `coins solana-integration (as of 2026-11-08)`.
+> At the two later registry rows that set no longer exists, and the
+> `wallet_only: false` it carried is now in the coins file's devnet entries.
+> The verdict of that row stands and now applies to the coins file itself:
+> no public state of the reference can trade those entries (R40.6B.6,
+> F40.6E.2). In the reference, placing an order with them still ends
+> abnormally whatever the key says. In this project R40.6D.2 keeps them
+> wallet-only, because they name no program; `wallet_only: false` alone
+> makes no Solana coin tradable here either.
+
+**F40.6E.5** *Q3: has activation drifted since the last round of this
+chapter? No.* At the three rows:
+
+- no new `protocol_data` member for `SOLANA` (still none of its own) or for
+  `SOLANATOKEN` (still exactly `platform`, `decimals`, `mint_address` and
+  `program_id`, all four required, R40.6B.3);
+- no new `error_type`, no changed `error_data` shape and no changed HTTP
+  status for either method (R40.2.4, R40.3.4);
+- no new request member and no new answer member (R40.2.1, R40.2.3,
+  R40.3.1, R40.3.3); the string forms of §40.2A are unchanged;
+- the two `experimental::` methods are routed in every build of these rows.
+  The reference's published release notes for `v3.0.0-beta` describe its
+  Solana support as behind a build option, but no such option exists in
+  that row's build configuration: nothing switches the two methods off.
+
+§40.1 to §40.3, R40.6B.1 to R40.6B.6 and §40.2A hold unchanged at the
+newest row.
+
+**F40.6E.6** *Q4: minimum trading volume, trade-fee answers and fee
+preimages (chapter 60 row P1, finding F6)? None.* At the three rows, for
+both kinds, the minimum trading volume, the trade-fee estimate, the
+sender's and the receiver's trade-fee preimages, the fee for sending the
+taker fee and the protocol information exchanged while orders are matched
+are all still placeholders that end the request abnormally. The minimum
+transaction amount is still one lamport for SOL and for every SPL token.
+Chapter 60 row P1, R60.6.5 and finding F6 are true at the newest row
+unchanged. This project's values (the status notes of §40.6A, R40.6D.14 and
+R40.6D.15) have no reference counterpart to match.
+
+**F40.6E.7** *Q5: Token-2022? Not supported.* At the three rows a token's
+own address is the associated token account derived with its `program_id`,
+but its balance is still read from the account derived for the classic
+Token program (R40.6B.5); a transfer for any other program than the classic
+one cannot be built and answers `InternalError` (R40.6B.11); the rent quote
+for a created recipient account still assumes the classic account size; and
+no mint extension, a transfer fee included, is read or ruled on. D40.6B.4
+option (b) and the plan's package S6b therefore have no reference behavior
+to follow and are this project's own design. The coins registry still
+publishes no Token-2022 entry.
+
+**F40.6E.8** *Q6: a mainnet deployment of the program of F40.6B.5, or a
+newer program state? None.*
+
+- No state of the historical record and no record in either sibling
+  repository names a mainnet deployment of that program.
+- The swap-program repository's branches on 2026-12-26 are the same commits
+  as on 2026-11-15. Its newest state is still
+  `satomic-swap fix/htlc-correctness (as of 2026-10-28)`; its other
+  branches are older (2024). There is no newer program state than chapter 02
+  §2.15A records.
+- *Public observation, 2026-12-26 (chapter 01 R6):* on a public mainnet
+  endpoint, `getAccountInfo` for the address of F40.6B.5 returns no
+  account. On a public devnet endpoint it returns an executable account of
+  the upgradeable program loader whose program-data account is 241,933
+  bytes, still names an upgrade authority (a single key) and was last
+  written at a slot whose transaction is dated 2026-10-19. That is unchanged
+  since the observation recorded after F40.6B.5 (2026-11-22).
+- This project's own devnet deployment (the status note after R40.6D.17) is
+  not reference material and is not affected by any of the above.
+
+**F40.6E.9** *What this means for 0.7.0.* §40.6D stays this project's own
+design, and R40.6B.16 holds: no public state of the reference swaps SOL or
+SPL, names a program or carries a payment form, so a Solana swap has a
+Reloaded node as its counterparty and no reference behavior to be tested
+against. Nothing in this section changes a rule of §40.6D.
+
+*Not established in this round.*
+
+- The content of the open pull requests of F40.6E.1; only their
+  changed-file lists were compared.
+- Anything about a reference build newer than `main (as of 2026-10-07)`,
+  as §40.6B.11 already says; no such state is public.
+- Whether the reference's release notes or its configuration examples
+  outside the coins registry are read by any wallet for Solana.
+
+*Cross-chapter check.* Read against this section: chapter 02 §2.15A (two
+rows added, passed the gate with this section on 2026-12-26); chapter 60 row P1, R60.6.5
+and finding F6 (agree, unchanged); chapter 51 R72 and the Solana row of its
+watcher table (agree: no reference Solana swap exists to constrain them);
+chapter 55 §55.3 Solana rows (agree, unchanged); chapter 05 hardware-source
+table (agrees, unchanged); `docs/plans/solana-support.md` (its S11d premise
+that an operator names the program in a local coins entry is unaffected: the
+public coins file names none, F40.6E.3, F40.6E.4; the plan is not edited in
+this round). No other chapter needed a change.
+
 ## 40.7 Tests
 
 T40.1 Both `experimental::` methods are routed on native and WASM builds.
@@ -2652,3 +2868,44 @@ with the shapes listed in §40.6 items 3-5.
   cite, public-chain observations, and the maintainer's decisions of 2026-11-22.
   They take no forbidden-class input beyond the cleared rules they cite. No
   cleared sentence was edited.
+- *Dirty-side addition of 2026-12-26 (§40.6E and the status notes after
+  F40.6B.5's status note of 2026-11-22 and after F40.6B.7; Spec Reader
+  re-check for 0.7.0 swaps; **KDF Dirty Gate: PASS on 2026-12-26, measure 0.02, no findings**):* the section's
+  own head note is its provenance record. *Forbidden corpus:* consulted under
+  the chapter-01 two-team clean-room workflow at the rows
+  `main (as of 2026-10-07)`, `v3.0.0-beta` and `v2.6.0-beta` of chapter 02
+  §2.15A, and `dev (as of 2026-03-27)` by difference, for the absence of a
+  Solana swap, of a program address, of trading floors and trade-fee answers
+  and of Token-2022 support, and for activation drift; the baseline anchor
+  (R1) for the same questions where it differs; the reference metadata of the
+  historical record, compared with the live remote on 2026-12-26.
+  *Reference-side material, source class "sibling public repository without a
+  license statement":* the rows `coins solana-integration (as of 2026-11-30)`
+  and `coins master (as of 2026-12-24)`, read by the dirty-side author only,
+  described by function. *Sibling-repository citations (chapter 01 R14):* the
+  public coins-registry repository `GLEECBTC/coins`: the commit that marks
+  the devnet entries tradable, `409830914c9c5ac182ba3ba154690fe990fa9055`
+  (2026-11-25); the commit that removes the integration document and the
+  fixtures, `44c64fde8b6d3f2e2731e4a23c7644c109bef97d` (2026-11-25); the
+  merge of the registry branch into the main line,
+  `f090fa782cecd9f7dcdfe5abfd8c81b834d9895b` (2026-11-30). The swap-program
+  repository's branch tips were compared by reference metadata only.
+  *Public-network observation (chapter 01 R6):* devnet and mainnet JSON-RPC
+  answers of 2026-12-26. No source text, private identifier, internal
+  decomposition, error or log string literal, test name or test constant was
+  carried into the addition. No cleared sentence was edited.
+  *Dirty Gate clearance (chapter 01 T1, R40):* PASS, 2026-12-26, measure
+  0.02 on chapter 01 R35's discretionary-expression basis, no leak findings;
+  F40.6E.1 and F40.6E.5 were judged clean. Reference states (chapter 02 R13):
+  the two rows added to §2.15A in this round were part of the candidate.
+  *Extent:* the Solana platform coin and SPL token subsystem, both activation
+  paths, the swap placeholders, the fee-details declaration, the build
+  manifests and the release notes, compared at the rows
+  `main (as of 2026-10-07)`, `v3.0.0-beta` and `v2.6.0-beta`, including the
+  full difference sets between them (about a dozen files);
+  `dev (as of 2026-03-27)` and `staging (as of 2026-03-27)` checked for
+  their identifiers only; the coins file at `coins master (as of 2026-12-24)`
+  and the swap-program repository's branch tips also compared. *Method:*
+  reading, plus git difference, search and reference resolution; the
+  repository's clean-room gate tool was not run because the addition embeds
+  no code blocks. *Measure:* 0.02.
