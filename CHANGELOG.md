@@ -23,6 +23,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Plans touched
 
+- [`solana-support`](docs/plans/solana-support.md) — SOL and SPL swaps planned for 0.7.0, built and tested on devnet;
+  mainnet swaps stay off while no mainnet swap program is deployed; steps S6c, S6b (Token-2022), S11c, S11d and
+  S11f, in PR #723.
 - [`v2-swap-start`](docs/plans/v2-swap-start.md) — new, planning: the order of work toward starting new
   version-two swaps, the questions for the maintainer and for the Spec Reader, and a check of three older swap
   plans against what 0.5 and 0.6 built; in PR #720.
