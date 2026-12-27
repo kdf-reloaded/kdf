@@ -869,6 +869,9 @@ watcher claimed or refunded for it, the swap shows that in `my_swap_status`, als
 - Once the maker has claimed the taker payment, the watcher sends that claim again at each search interval until
   it is confirmed or the job ends, to help it confirm. The claim is the maker's own transaction and pays only the
   maker. A backend that answers that it already knows the transaction is the normal case.
+- If a refund of the taker payment was sent by the watcher or sent by the taker, and the watcher then sees the maker's
+  claim instead, it sends the claim again instead of its own refund until the swap start plus 1.75 times the lock
+  duration, and acts as before after that. This is a fixed bound, not a setting.
 - Jobs are kept over a restart. A job is stored once the swap's trading fee was checked, in the file
   `RELOADED_WATCHER_JOBS.db` next to `MM2.db` in the wallet's folder under `dbdir`. After a restart each stored job
   continues once both of its coins are activated, with its deadlines counted from the swap's start, so a swap whose

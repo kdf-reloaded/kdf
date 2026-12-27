@@ -20,6 +20,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   transaction: it does not change how the job ends and is not published to other nodes. Settings and details:
   [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PR #730; CRD ch.09 §9.10B, status note of
   2026-12-26.
+- **After a refund, a watcher helps the maker's claim until a time bound.** When a refund of the taker payment was sent
+  by the watcher or sent by the taker, and the watcher then sees the maker's claim of that payment instead, it sends
+  the claim again instead of its own refund, also when the claim is no longer seen, until the swap start plus 1.75 times
+  the lock duration. After that it acts as before. Once the claim is confirmed, the watcher claims the maker payment for
+  the taker, as before. The bound leaves a quarter of the lock duration for that claim before the maker can refund its
+  own payment. Detail: PR #739; CRD ch.09 §9.10B, status note of 2026-12-26 ("after a refund").
 
 #### UTXO coins and Electrum
 
@@ -60,6 +66,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`withdraw-entry-expiry-by-block-time`](docs/plans/withdraw-entry-expiry-by-block-time.md) — the points carried
   over from the code review of PR #674: the header-only read on a full node and the smaller record built, the
   longer life of an entry on a sleeping computer left as it is, in PR #728.
+- Status lines of 16 plans brought up to date with what is merged:
+  [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md),
+  [`crate-versioning`](docs/plans/crate-versioning.md),
+  [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md),
+  [`qtum-qrc20-stabilization`](docs/plans/qtum-qrc20-stabilization.md),
+  [`rpc-api-reference-wire-parity`](docs/plans/rpc-api-reference-wire-parity.md),
+  [`startup-clock-check`](docs/plans/startup-clock-check.md),
+  [`swap-chain-reading-correctness`](docs/plans/swap-chain-reading-correctness.md),
+  [`swap-confirmation-wait-failover`](docs/plans/swap-confirmation-wait-failover.md),
+  [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md),
+  [`swap-v2-chain-read-agreement`](docs/plans/swap-v2-chain-read-agreement.md),
+  [`tendermint-activation-features`](docs/plans/tendermint-activation-features.md),
+  [`tron-swap-support`](docs/plans/tron-swap-support.md), [`utxo-header-layouts`](docs/plans/utxo-header-layouts.md),
+  [`v1-taker-watchers`](docs/plans/v1-taker-watchers.md),
+  [`withdraw-entry-expiry-by-block-time`](docs/plans/withdraw-entry-expiry-by-block-time.md),
+  [`zec-v5-transactions`](docs/plans/zec-v5-transactions.md). `swap-chain-reading-correctness` is now done; the others
+  keep their open status, with a current list of what is built and what is left. Two body rows that still named
+  merged work as open are corrected (`zec-v5-transactions` Z10, `0.6.0-crd-parity-gaps` B-3); in PR #721.
 - [`v2-swap-watchers`](docs/plans/v2-swap-watchers.md) — new, planning: watchers for both parties of a
   version-two swap on UTXO legs, with the jobs, the message, the checks, the phases and the maintainer's decisions;
   in PR #738.
