@@ -91,9 +91,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   real lock time minus a margin of three average blocks, and it wins over the random delay and over the settings.
   The wait before the taker's claim follows `wait_maker_payment_spend_factor`, a claim is held while a refund
   competes with the maker's claim, a job ends 30 days after its last lock time at the latest, and the watcher
-  looks exactly at each deadline. Decisions 8 to 12; decision 2 is replaced.
+  looks exactly at each deadline. Decisions 8 to 12; decision 2 is replaced; in PR #741.
 - [`withdraw-entry-expiry-by-block-time`](docs/plans/withdraw-entry-expiry-by-block-time.md) — the status line
-  names the three review points as built (PR #728).
+  names the three review points as built (PR #728); in PR #741.
 
 ## [0.6.1-beta.1] — unreleased
 
