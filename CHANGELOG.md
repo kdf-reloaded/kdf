@@ -20,6 +20,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   transaction: it does not change how the job ends and is not published to other nodes. Settings and details:
   [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PR #730; CRD ch.09 §9.10B, status note of
   2026-12-26.
+- **After a refund, a watcher helps the maker's claim until a time bound.** When a refund of the taker payment was sent
+  by the watcher or sent by the taker, and the watcher then sees the maker's claim of that payment instead, it sends
+  the claim again instead of its own refund, also when the claim is no longer seen, until the swap start plus 1.75 times
+  the lock duration. After that it acts as before. Once the claim is confirmed, the watcher claims the maker payment for
+  the taker, as before. The bound leaves a quarter of the lock duration for that claim before the maker can refund its
+  own payment. Detail: PR #STEP1B; CRD ch.09 §9.10B, status note of 2026-12-26 ("after a refund").
 
 ### Plans touched
 
