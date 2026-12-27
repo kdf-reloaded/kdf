@@ -1,12 +1,12 @@
 # Plan: Clippy CI gate and vendored-tree follow-up
 
-**Status:** parked (the gate shipped 2026-10-14; the vendor-filter follow-up in §3 is open) — **Last reviewed:** 2026-10-18
+**Status:** done (the gate shipped 2026-10-14; the vendor-filter follow-up in §3 was built 2026-12-26) — **Last reviewed:** 2026-12-26
 
 > **Context:** shipped 2026-10-14 (PR #27). The `clippy` job in `.github/workflows/test.yml`
 > enforces clippy on all first-party crates, and `docs/CODING_STANDARDS.md`'s
-> hard rule was reconciled to the invocation CI actually runs. One structural
-> follow-up remains open (§3); it is intentionally out of scope for the gate's
-> introduction.
+> hard rule was reconciled to the invocation CI actually runs. The one structural
+> follow-up (§3) was out of scope for the gate's introduction and was built on
+> 2026-12-26.
 
 ## 1. What shipped
 
@@ -21,9 +21,9 @@ The enforced invocation, per first-party package, with default features:
 cargo clippy -p <package> --all-targets --no-deps -- -D warnings
 ```
 
-run across all first-party crates in one invocation (package list via
-`cargo metadata --no-deps` + `jq`, mirroring the `fmt` job). This is the form
-`AGENTS.md` §6 mandates, **not** the bare `--workspace --all-features` sweep the
+run across all first-party crates in one invocation (package list from
+`scripts/first-party-packages.sh`, the same as the `fmt` job; see §3). This is
+the form `AGENTS.md` §6 mandates, **not** the bare `--workspace --all-features` sweep the
 hard rule literally used to spell out:
 
 - `--workspace` fails outright — the vendored, patched
@@ -41,11 +41,11 @@ so a clippy-only failure does not force a full unit-test rebuild on
 
 ## 2. Coverage
 
-The gate covers every first-party crate **except** two, which are excluded by
-name in addition to the `*-patched/` filter:
+The gate covers every first-party crate. Two crates under `mm2src/coins/` are
+not first-party and stay out of it:
 
-- `lightning_persister`
-- `lightning_background_processor`
+- `lightning_persister` (package `lightning-persister`)
+- `lightning_background_processor` (package `lightning-background-processor`)
 
 These are vendored/adapted LDK (rust-lightning) companion crates. `AGENTS.md` §6
 says not to turn clippy warnings in vendored trees into opportunistic edits, so
@@ -61,30 +61,43 @@ The `permissions_set_readonly_false` finding is in a `#[cfg(test)]` helper that
 restores permissions on a temp directory it created itself so it can delete it;
 it is not a shipped path and has no security relevance.
 
-## 3. Follow-up: vendor filters key on location, not provenance
+## 3. Follow-up: vendor filters key on provenance, not location
 
 `lightning_persister` and `lightning_background_processor` are LDK 0.0.106
 companion crates (MIT OR Apache-2.0) that live under `mm2src/coins/`, while their
 three siblings — `lightning`, `lightning-invoice`, `lightning-net-tokio` — live
 under `rust-lightning-patched/`. Same provenance, different location.
 
-Every vendor filter in CI (the `fmt` job and now the `clippy` job) excludes
-vendored trees by **path** (`test("-patched/")`), so these two crates slip
-through the location-based filter and have to be excluded by name instead. That
-name-based carve-out is the actual latent inconsistency this work surfaced.
+The `fmt` job, the `clippy` job and `.githooks/pre-commit` used to exclude
+vendored trees by **path** (`test("-patched/")`). The two crates slipped through
+that filter: the `clippy` job excluded them by name, and the other two did not
+exclude them at all.
 
-Options, none taken here (path churn / unrelated risk):
+What was built (option 2 of the two considered; moving the two crate
+directories under `rust-lightning-patched/` was rejected as path churn with no
+functional gain):
 
-1. Relocate the two crates under `rust-lightning-patched/` so the existing
-   location filter catches them. Rejected for this batch: moving crate
-   directories churns every reference across the tree for no functional gain.
-2. Make the vendor filter provenance-based rather than location-based — e.g. an
-   explicit vendored-crate exclude list sourced from
-   `docs/reloaded-rewrite/34-provenance-ledger.md`, or a workspace-metadata
-   marker — so both `fmt` and `clippy` select the same set without hard-coding
-   crate names in two workflows.
+- **One list.** The root `Cargo.toml` names every vendored workspace package in
+  `[workspace.metadata.provenance] vendored`: `lightning`, `lightning-invoice`,
+  `lightning-net-tokio`, `lightning-background-processor` and
+  `lightning-persister`. `cargo metadata` returns that table as its top-level
+  `metadata` field.
+- **One selector.** `scripts/first-party-packages.sh` prints every workspace
+  package not in the list. All three consumers call it, so they select the same
+  set; the path test and the name-based carve-out are gone.
+- **A guard.** Before printing anything, the script fails when a workspace
+  package's manifest is under a `*-patched/` directory (relative to the
+  workspace root) but the package is not listed, when the list names a package
+  that is not in the workspace, or when the list is missing. A stale list
+  therefore stops the `fmt` job, the `clippy` job and the hook.
 
-Until then, the name-based exclusion lives in the `clippy` job comment and here.
+Effect on the selected sets: the `clippy` set is unchanged; the `fmt` job and
+the hook no longer format `lightning-persister` and
+`lightning-background-processor`.
+
+The guard can only catch a vendored package under a `*-patched/` directory. A
+vendored package added anywhere else must be added to the list by hand, in the
+same change that records it in `docs/reloaded-rewrite/34-provenance-ledger.md`.
 
 ## 4. Minor observation (not addressed)
 

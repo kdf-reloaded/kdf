@@ -21,6 +21,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PR #730; CRD ch.09 §9.10B, status note of
   2026-12-26.
 
+### Tests
+
+- **The formatting and clippy checks skip the same vendored packages, named in one list.** The root `Cargo.toml`
+  lists the vendored workspace packages under `[workspace.metadata.provenance]`, and the `fmt` job, the `clippy`
+  job and the pre-commit hook take every other package, through `scripts/first-party-packages.sh`. Before, they
+  skipped the packages under a `*-patched/` directory, and only the `clippy` job also skipped the two vendored
+  Lightning crates under `mm2src/coins/`; the formatting checks now skip them too. The script fails when a package
+  under a `*-patched/` directory is not listed or a listed package does not exist. Only CI and developer tooling
+  changed. Detail: PR #722.
+
 ### Plans touched
 
 - [`solana-support`](docs/plans/solana-support.md) — SOL and SPL swaps planned for 0.7.0, built and tested on devnet;
@@ -35,6 +45,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   the wording of the error. The open point on the pass-through of the pin is closed for the daemon,
   which reads no server list from the coins file; the rest is work in the coins repository and the
   wallets. Detail: PR #725; CRD ch.38 R38.6.4n, D38.6.4n.1.
+- [`clippy-ci-gate`](docs/plans/clippy-ci-gate.md) — §3 built: one vendored-package list in `Cargo.toml` that the
+  `fmt` job, the `clippy` job and the pre-commit hook read, in PR #722.
 - Status lines of 16 plans brought up to date with what is merged:
   [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md),
   [`crate-versioning`](docs/plans/crate-versioning.md),
