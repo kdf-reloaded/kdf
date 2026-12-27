@@ -88,6 +88,14 @@ The taker jobs and the maker job are built together in the first version (decisi
 - **Settings.** `is_watcher`, `use_watchers` and `watcher_conf` as in v1, with the v1 members and defaults. No
   new key. A watcher sends a refund by lock time at that lock time plus (`refund_start_factor` − 1) × the lock
   duration, which is half a lock duration by default. It looks at the outputs every `search_interval`.
+- **Spread (decision 7).** Watchers that hold the same job should not all act in the same moment. When a watcher
+  admits a job, it draws one random factor between 0 and 0.10 and keeps it in the job's row, so it is the same
+  after a restart. Every time limit of that job is made longer by that factor and never shorter: the wait of
+  decision 2 and its latest time, the margins after a lock time, the margin of decision 4, and the intervals at
+  which the watcher looks and resends. A wait or margin is counted from where it starts today (a lock time, or
+  the first sight of a spend); the latest time of decision 2 is counted from the swap start. A limit that
+  protects a party stays in force: nothing that must be sent before the maker payment's lock time is moved
+  past it.
 
 ## 5. What a watcher checks
 
@@ -195,7 +203,7 @@ broadcast, again right after it, then on the repeat interval of v1, and at once 
 |---|---|
 | UTXO v2 coin methods | builders for the forms signed in advance, the insertion of a secret, the signature check for the watcher |
 | `swap_watcher.rs` | the new message variant, a second kind of job on the stored-job table, the checks of section 5, the steps of section 6 |
-| `watcher::jobs` | a protocol field; v2 jobs listed |
+| `watcher::jobs` | a protocol field; v2 jobs listed; the stored-job row also keeps the job's spread factor (section 4) |
 | Party-side store | new: the transactions signed in advance, in a Reloaded-own SQLite file on native builds and a database of its own in the browser build (section 7) |
 | `taker_swap_v2.rs` | build and store the three transactions; publish; send the stored transaction at claim and refund |
 | `maker_swap_v2.rs` | build and store the two refunds; publish; send the stored transaction at refund |
@@ -232,6 +240,8 @@ Each phase is one PR or more, with its CRD text, tests and lab rows.
   first does not confirm. Every level is a valid transaction that anyone who sees the message can send, so the
   highest level is what the party may end up paying. It is therefore a deliberate option: off by default,
   switched on in the node's configuration and per swap.
+- **Coordination between many watchers.** The spread of section 4 is enough for a handful of watchers per job.
+  A way for more than about ten watchers to share out the work is a later item, after 0.7.0.
 - **Other coin families** follow the families that the start path enables, one at a time.
 
 ## 11. Risks
@@ -268,3 +278,8 @@ Maintainer, 2026-12-26:
    time to act itself (section 6).
 5. The margins use the `watcher_conf` members and values of v1. No new key (section 4).
 6. The three jobs of one swap count as three against a watcher's limits (section 4).
+
+Maintainer, 2026-12-27:
+
+7. Each watcher adds a random delay of 0 to 10 % to every time limit of a job, bounds and intervals alike, and
+   never acts earlier. The delay is drawn once per job and kept over a restart (section 4).
