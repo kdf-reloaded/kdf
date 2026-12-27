@@ -465,9 +465,11 @@ The developer-facing rule (mandatory for AI assistants, strong recommendation fo
   EVM coin or ERC20 token, each configured node of the platform: its host-only name and position, its hold, whether it
   serves `eth_getLogs`, how its logs are read now, the state of its filter route and its log window, how deep it was
   seen to read, whether the swap contract and fee calls work,
-  its last check, and whether it can read the swap history; plus the swap depth and the number of able hosts. It is
-  read-only and sends nothing to a node. GLEEC KDF has no such request. Contract: CRD ch.64, status note of 2026-12-19
-  after D64.3; ch.35, status note of 2026-12-19 after T35.56; for the filter route, ch.64, status note of 2026-12-21.
+  its last check, whether it can read the swap history, and the requests sent to it since activation, by method;
+  plus the swap depth, the number of able hosts and the same request counts by what started them. It is read-only
+  and sends nothing to a node. GLEEC KDF has no such request. Contract: CRD ch.64, status note of 2026-12-19 after
+  D64.3; ch.35, status note of 2026-12-19 after T35.56; for the filter route, ch.64, status note of 2026-12-21; for
+  the request counts, ch.35, status note of 2026-12-26 after T35.67.
 - **API keys in request headers for EVM nodes, and request headers by host.** An entry of an EVM `nodes` list may
   carry a `headers` object that goes to that node only, as a TRON entry already can. The top-level `MM2.json` key
   `node_headers` maps a host to headers that go to every `https` node of exactly that host, on EVM and TRON coins; a

@@ -389,6 +389,16 @@ where it comes from is open with the maintainer.
 > Test row T35.67 of chapter 35. The expected answer of test row T64.9 now
 > carries `"log_probe_failed": null` for each of its nodes.
 
+> **Status note (2026-12-26, Reloaded-original, clean side).** *Request
+> counts in `node_status`.* Chapter 35, status note of 2026-12-26 after
+> T35.67, counts the requests sent to each EVM node by method and caller.
+> The `node_status` answer for an EVM coin gains `calls_since` and
+> `calls_by_caller`, and each element of `nodes` gains `calls`, with the
+> shapes given there. No existing sentence is changed.
+>
+> Test row T35.68 of chapter 35. The tests that compare a whole `node_status`
+> answer, such as T64.9, now expect the new fields.
+
 ## 64.9 Baseline Verifications
 
 **V64.1** This chapter replaces behavior that is this repository's own: the
@@ -423,5 +433,10 @@ sentences of those chapters it amends is listed in their status notes.
 - *Clean-side addition of 2026-12-23:* the status note after the note of
   2026-12-21 after D64.3 (a failed log probe in `node_status`). Reloaded-original;
   it rests on chapter 35 (status note of 2026-12-23 after T35.62) and on this
+  repository's code. The forbidden corpus was not consulted, and no sentence
+  of the chapter was changed.
+- *Clean-side addition of 2026-12-26:* the status note after the note of
+  2026-12-23 after D64.3 (request counts in `node_status`). Reloaded-original;
+  it rests on chapter 35 (status note of 2026-12-26 after T35.67) and on this
   repository's code. The forbidden corpus was not consulted, and no sentence
   of the chapter was changed.

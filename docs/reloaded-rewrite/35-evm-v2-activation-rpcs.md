@@ -2038,6 +2038,104 @@ never wait under item 2.
 > swap log read that gets HTTP 429 sets no mark. The WARN line is written
 > once per node and session.
 
+> **Status note (2026-12-26, Reloaded-original, clean side; maintainer
+> decision of 2026-12-26).** *Counting the requests sent to EVM nodes.*
+> Stage 0 of the plan `evm-call-grouping-and-caching`: before any request is
+> saved, the node counts what it sends and who asked for it. This note adds
+> the count. No existing sentence is changed, and no request changes.
+>
+> 1. *What is counted.* Every JSON-RPC request the EVM coin layer sends to a
+>    node of the family's JSON-RPC platforms: the requests of R35.1.8 and of
+>    each node's direct transport, the checks of chapter 64 R64.6, the probe
+>    of the note after T35.56, and the filter route of chapter 17. The TRON
+>    family is not counted. One attempt at one node counts once, when it is
+>    sent, whether or not an answer comes. A request that moves on to a second
+>    node counts once at each node. An exchange kept past its cutoff
+>    (D35.11) is one attempt. Each request of a JSON-RPC batch counts as its
+>    own method.
+> 2. *Keys.* Each count has four keys: the platform (a token counts on its
+>    platform), the node (its R35.1.14 host name and position), the method,
+>    and the *caller*. The caller is a fixed word set where the read starts.
+>    It is never taken from a request or an answer.
+>    - `my_balance`: the balance requests of the client.
+>    - `balance_watch`: the maker balance watch, and the recalculation that
+>      follows a balance change.
+>    - `order_check`: the checks of `setprice`, `update_maker_order`,
+>      `buy`, `sell` and their order-loop repeats.
+>    - `trade_preimage`: `trade_preimage`.
+>    - `max_volume`: `max_maker_vol` and `max_taker_vol`.
+>    - `readiness`: the readiness check before a pause or a swap (chapter
+>      51 R100).
+>    - `probe`: the probe of the note after T35.56.
+>    - `node_check`: the checks of chapter 64 R64.6, whoever's request
+>      started them.
+>    - `swap`: the swap state machines, v1 and v2, and their recovery.
+>    - `withdraw`: withdraw and the broadcast of a signed transaction.
+>    - `history`: the transaction history.
+>    - `stream`: the balance and fee streams.
+>    - `activation`: the activation of a coin or token.
+>    - `other`: any read whose start sets no caller.
+>
+>    When a read with a caller starts another one, the inner caller counts.
+>    The caller does not pass to work started as a task of its own: such
+>    work counts under `other` unless it sets its own caller, so `other`
+>    can also hold reads of the swap, history and stream kinds. A token
+>    activated with a node list of its own counts on those nodes, apart
+>    from its platform, and gets no log line (item 5).
+> 3. *Lifetime.* The counts start at zero when the platform is activated,
+>    are kept in memory only, and end with the platform's coin session.
+> 4. *`node_status`.* The answer for an EVM coin gains:
+>    - `calls_since`: the Unix time in seconds at which the counts started,
+>      `null` for a coin without nodes;
+>    - in each element of `nodes`, `calls`: `{"total": n, "by_method":
+>      {"<method>": n, ...}}`;
+>    - `calls_by_caller`: `{"<caller>": {"total": n, "by_method":
+>      {"<method>": n, ...}}, ...}` over all nodes of the platform, with
+>      only the callers that sent a request.
+>
+>    The totals of `nodes` and of `calls_by_caller` add up to the same
+>    number.
+> 5. *Log line.* Every 3600 s, per platform, one INFO line in the R35.1.16
+>    form when at least one request was sent in that time:
+>    `[<ticker>] EVM node requests in the last 3600 s: <n>; by method:
+>    <method> <n>, ...; by caller: <caller> <n>, ...`. Each list is sorted
+>    by count, highest first. No line is written for a time without
+>    requests. The line names no node; the per-node counts are in
+>    `node_status`.
+>
+> A `node_status` field and a log line are not peer-visible, and counting
+> sends nothing, so no switch exists. The reference's behavior was not
+> checked.
+>
+> T35.68 *Counting the requests sent to EVM nodes.* Scripted nodes:
+> - A request answered by the first node counts once on that node.
+> - A request that fails at the first node and is answered by the second
+>   counts once on each.
+> - A batch of two methods counts each method once.
+> - A check before a request counts under `node_check`, whatever the
+>   request's caller.
+> - A read started under `my_balance` counts under `my_balance`.
+> - A read started under `my_balance` that starts a read under `probe`
+>   counts that read under `probe`.
+> - A read with no caller counts under `other`.
+> - A token's read counts on its platform.
+> - `node_status` shows `calls_since`, `calls` per node and
+>   `calls_by_caller`, and their totals agree.
+> - The log line appears after a 3600 s window with requests, with both
+>   lists sorted, and does not appear after a window without requests.
+>
+> T35.69 *The bot-loop baseline.* On a local EVM chain with the platform
+> coin and one token enabled and maker orders placed, a loop of client
+> requests (`my_balance` for both coins, `orderbook`, a price-only
+> `update_maker_order`, `trade_preimage`) runs for a fixed number of passes.
+> The counts in `node_status` are recorded in the test output as the
+> baseline of the plan. The test asserts:
+> - each `my_balance` call adds one request under `my_balance`
+>   (`eth_getBalance` for the platform coin, `eth_call` for the token);
+> - a price-only `update_maker_order` and `orderbook` add no request under
+>   their callers;
+> - the totals agree as in T35.68.
+
 R35.1.13 **Token-metadata reads (informative; Reloaded choice).** In both
 reference rows the reads of an ERC-20 contract's `symbol` and `decimals`
 (`get_token_info`, and the on-chain decimals read of R35.1.2 phase 5) do not
@@ -4456,6 +4554,15 @@ is decided together with this item.
   rests on chapters 17 and 64 and on this repository's code. It takes no
   forbidden-class input, so chapter 01 R38 is not engaged and no gate pass is
   required. No cleared sentence was edited.
+- *Clean-side addition of 2026-12-26 -- the status note after T35.67
+  (counting the requests sent to EVM nodes) with the test rows T35.68 and
+  T35.69.*
+  Reloaded-original; it records the maintainer's decision of 2026-12-26
+  (decision D7 of the plan) and rests on the plan
+  `evm-call-grouping-and-caching`, chapters 17, 51 and 64, and this
+  repository's code. It takes no forbidden-class input, so
+  chapter 01 R38 is not engaged and no gate pass is required. No cleared
+  sentence was edited.
 - *Pointer added 2026-12-20 -- the note after the status note "TRON switched
   on" of 2026-11-20.* Reloaded-original; it names the status notes of that
   date in chapter 21 and states no behavior of its own. No forbidden-class

@@ -1,4 +1,5 @@
 use super::PUBLIC_METHODS;
+use common::request_caller::{with_caller, RequestCaller};
 use common::HyRes;
 use futures::compat::Future01CompatExt;
 use futures::{Future as Future03, FutureExt, TryFutureExt};
@@ -81,7 +82,9 @@ pub fn dispatcher(req: Json, ctx: MmArc) -> DispatcherRes {
         "convert_utxo_address" => hyres(into_legacy::convert_utxo_address(ctx, req)),
         "disable_coin" => hyres(disable_coin(ctx, req)),
         "electrum" => hyres(electrum(ctx, req)),
-        "enable" => hyres(enable(ctx, req)),
+        // The node requests of these two count under their callers (CRD ch.35, status note of 2026-12-26 after T35.67,
+        // item 2).
+        "enable" => hyres(with_caller(RequestCaller::Activation, enable(ctx, req))),
         "get_enabled_coins" => hyres(get_enabled_coins(ctx)),
         "get_gossip_mesh" => hyres(get_gossip_mesh(ctx)),
         "get_gossip_peer_topics" => hyres(get_gossip_peer_topics(ctx)),
@@ -111,7 +114,9 @@ pub fn dispatcher(req: Json, ctx: MmArc) -> DispatcherRes {
         "peer_connection_healthcheck" => hyres(peer_connection_healthcheck(ctx, req)),
         #[cfg(feature = "sim-panic-rpc")]
         "sim_panic" => hyres(sim_panic(req)),
-        "recover_funds_of_swap" => spawn_highload_future(move || hyres(recover_funds_of_swap(ctx, req))),
+        "recover_funds_of_swap" => {
+            spawn_highload_future(move || hyres(with_caller(RequestCaller::Swap, recover_funds_of_swap(ctx, req))))
+        },
         "sell" => hyres(sell(ctx, req)),
         "show_priv_key" => hyres(show_priv_key(ctx, req)),
         "send_raw_transaction" => hyres(into_legacy::send_raw_transaction(ctx, req)),
@@ -120,7 +125,7 @@ pub fn dispatcher(req: Json, ctx: MmArc) -> DispatcherRes {
         "setprice" => hyres(set_price(ctx, req)),
         "stats_swap_status" => hyres(stats_swap_status(ctx, req)),
         "stop" => hyres(stop(ctx)),
-        SWAP_RECOVERY_STATUS_METHOD => hyres(swap_recovery_status(ctx, req)),
+        SWAP_RECOVERY_STATUS_METHOD => hyres(with_caller(RequestCaller::Swap, swap_recovery_status(ctx, req))),
         "trade_preimage" => hyres(into_legacy::trade_preimage(ctx, req)),
         "unban_pubkeys" => hyres(unban_pubkeys_rpc(ctx, req)),
         "update_maker_order" => hyres(update_maker_order_rpc(ctx, req)),
