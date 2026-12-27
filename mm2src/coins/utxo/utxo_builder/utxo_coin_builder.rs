@@ -1399,6 +1399,15 @@ mod tests {
             classify_tx_fee_conf(&v5("0x77190ad9", json!(0))),
             TxFeeConfClass::Zip317(1000)
         );
+        // The NU8 id selects the rule as the NU7 id does, and a version 4 entry with it does not.
+        assert_eq!(
+            classify_tx_fee_conf(&v5("0x42e13092", json!(70000))),
+            TxFeeConfClass::Zip317(70000)
+        );
+        assert_eq!(
+            classify_tx_fee_conf(&json!({"overwintered": 1, "txversion": 5, "consensus_branch_id": "0x42e13092"})),
+            TxFeeConfClass::Zip317(1000)
+        );
         assert_eq!(
             classify_tx_fee_conf(&json!({"overwintered": 1, "txversion": 5, "consensus_branch_id": "0x77190ad9"})),
             TxFeeConfClass::Zip317(1000)
@@ -1428,6 +1437,10 @@ mod tests {
         );
         assert_eq!(
             classify_tx_fee_conf(&v4("0x77190ad9", 10000)),
+            TxFeeConfClass::Fixed(10000)
+        );
+        assert_eq!(
+            classify_tx_fee_conf(&v4("0x42e13092", 10000)),
             TxFeeConfClass::Fixed(10000)
         );
         assert_eq!(

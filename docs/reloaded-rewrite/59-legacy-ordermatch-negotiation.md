@@ -212,6 +212,18 @@ emits the order-status stream event.
 > ([Chapter 60](60-trading-floors-and-refusal-contract.md) R60.4.3,
 > R60.5.2).
 
+> **Pointer (informative; KDF Spec Reader 2026-12-26; passed the KDF
+> Dirty Gate on 2026-12-26, measure 0.03; attestation in chapter 52
+> §52.16).** At the rows `v2.6.0-beta` and `v3.0.0-beta`, the "order's
+> negotiated swap version" that the reservation carries is the maker
+> order's own version tag, set from the node setting when the order was
+> made; it is not computed from the request, and the reservation is sent
+> whatever tag the request has. Neither the reservation contract nor the
+> protocol-information checks of R59.3.2 and R59.4.3 look at the tag. Each
+> side chooses the legacy or the version-two machines only when the swap
+> starts. [Chapter 13](13-swap-version-negotiation.md) §13.7B records the
+> rule. R59.4.3 is not edited.
+
 **R59.4.4** *Maker-side match pruning.* The periodic maintenance pass
 shall drop from each maker order's match map every match whose
 last-updated instant is older than **30 seconds**, **unless** that match
@@ -1725,3 +1737,12 @@ its gating is not.*
   T17.* Every end of the deferred pass drops the pending collection. Written
   from this repository's own taker-side code. The forbidden corpus was not
   consulted, and it needs no Dirty Gate pass.
+- *KDF Spec Reader addition (2026-12-26; passed the KDF Dirty Gate on
+  2026-12-26, measure 0.03, no leak findings, reference-state check
+  clean, in one pass with the chapter 13, 51 and 52 additions of that
+  date; scope attestation in chapter 52 §52.16): the pointer after
+  R59.4.3 on the version tag of the reservation.* Written
+  with chapter 13 §13.7B from the same reading of the rows `v2.6.0-beta`
+  and `v3.0.0-beta`, under the chapter-01 two-team procedure. No source
+  text, private helper structure, log or error string, or internal
+  decomposition was copied. No sentence of this chapter is changed.
