@@ -81,6 +81,12 @@ const SEARCH_INTERVAL_DEFAULT_SECS: f64 = 300.0;
 /// refund_start = swap_started_at + (lock_duration * REFUND_START_FACTOR)
 const REFUND_START_FACTOR: f64 = 1.5;
 
+/// The factor of the lock duration that gives the help end (CRD ch.09 §9.10B, status note of 2026-12-26 "after a
+/// refund, the watcher helps the maker's claim until a time bound"): help_end = swap_started_at + (lock_duration *
+/// CLAIM_HELP_END_FACTOR), a quarter of the lock duration before the maker payment's lock time. It is fixed and not
+/// configurable; with a `refund_start_factor` of 1.75 or more the help after the watcher's own refund never applies.
+const CLAIM_HELP_END_FACTOR: f64 = 1.75;
+
 /// The poll interval of the taker-payment check (CRD ch.09 §9.10A item 1.2, §9.10B B7): a payment that is not found,
 /// not confirmed or not readable is looked at again after this many seconds.
 const PAYMENT_CHECK_POLL_SECS: f64 = 15.0;
@@ -1484,6 +1490,17 @@ impl WatcherStateMachineCtx {
         )
     }
 
+    /// Until when the watcher that follows the taker payment after a refund sends the maker's claim of it again
+    /// instead of its own refund (CRD ch.09 §9.10B, status note of 2026-12-26 "after a refund, the watcher helps the
+    /// maker's claim until a time bound").
+    fn claim_help_end(&self) -> u64 {
+        start_plus_factor(
+            self.data.swap_started_at,
+            CLAIM_HELP_END_FACTOR,
+            self.data.lock_duration,
+        )
+    }
+
     /// The end of the wait for the taker's own claim of the maker payment (CRD ch.09 §9.10B B8).
     fn maker_spend_wait_end(&self) -> u64 {
         start_plus_factor(
@@ -1637,6 +1654,66 @@ impl WatcherStateMachineCtx {
             Err(e) => debug!("Watcher {}: the {} was refused again: {}", self.log_id(), what, e),
         }
     }
+
+    /// Broadcasts the maker's claim of the taker payment, `taker_spend`, again on the taker coin (CRD ch.09 §9.10B,
+    /// status note of 2026-12-26). It is the maker's transaction, not the watcher's own: its identifier is not noted,
+    /// so neither the job's outcome nor its stored row changes, and it is not published on the transaction-helper
+    /// topic. Both answers go to DEBUG: a refusal, for example because the transaction is already known, is the
+    /// normal answer.
+    async fn send_makers_claim(&self, taker_spend: &[u8]) {
+        match self.taker_coin.send_raw(taker_spend).await {
+            Ok(txid) => debug!(
+                "Watcher {}: the maker's claim of the taker payment sent again: {}",
+                self.log_id(),
+                txid
+            ),
+            Err(e) => debug!(
+                "Watcher {}: the maker's claim of the taker payment was not taken again: {}",
+                self.log_id(),
+                e
+            ),
+        }
+    }
+
+    /// The resend of the maker's claim of the taker payment at a round after the first (status note of 2026-12-26):
+    /// one look at the claim's finality unless it answered final before, and a send while it is not final.
+    async fn resend_makers_claim(&self, finality: &mut ClaimFinality, taker_spend: &[u8]) {
+        if !finality.is_final(self, taker_spend).await {
+            self.send_makers_claim(taker_spend).await;
+        }
+    }
+}
+
+/// The finality of the maker's claim of the taker payment at the swap's confirmation count (CRD ch.09 §9.10B, status
+/// note of 2026-12-26), the one source of it in the waits that follow the claim. Once it answered final it is kept,
+/// carried from state to state, and never asked again; until then it is asked at most once per round. A resumed job
+/// starts with "not known final" and finds out again.
+struct ClaimFinality {
+    known_final: bool,
+    asked_this_round: bool,
+}
+
+impl ClaimFinality {
+    /// The finality a state receives from the state before it.
+    fn carried(known_final: bool) -> ClaimFinality {
+        ClaimFinality {
+            known_final,
+            asked_this_round: false,
+        }
+    }
+
+    /// Starts a round: a claim not known final may be asked once more.
+    fn next_round(&mut self) { self.asked_this_round = false; }
+
+    /// Whether the claim `taker_spend` is final: `true` without a look once it answered final, otherwise the answer
+    /// of this round's look, taken at the first call of the round.
+    async fn is_final(&mut self, ctx: &WatcherStateMachineCtx, taker_spend: &[u8]) -> bool {
+        if !self.known_final && !self.asked_this_round {
+            self.asked_this_round = true;
+            self.known_final = ctx.taker_tx_final(taker_spend).await;
+        }
+        self.known_final
+    }
 }
 
 /// The error outcome with the job's text.
@@ -1693,7 +1770,8 @@ pub(crate) struct WaitForTakerPaymentSpend {
 pub(crate) struct ResumeTakerPaymentSpend;
 
 /// The claim of the taker payment was found before the taker lock time: waits for the taker's own claim of the maker
-/// payment (CRD ch.09 §9.10B B8, plan D3).
+/// payment (CRD ch.09 §9.10B B8, plan D3), sending the maker's claim of the taker payment again while it is not final
+/// (status note of 2026-12-26).
 pub(crate) struct WaitForTakerClaim {
     taker_spend: Vec<u8>,
 }
@@ -1703,15 +1781,20 @@ pub(crate) struct WaitForTakerClaim {
 pub(crate) struct SpendMakerPayment {
     taker_spend: Vec<u8>,
     maker_payment: Option<Vec<u8>>,
+    /// The claim of the taker payment answered final before (status note of 2026-12-26); passed on unchanged.
+    taker_spend_final: bool,
 }
 
 /// Follows the maker payment until a claim of it and the claim of the taker payment are final (CRD ch.09 §9.10B B8,
-/// B9), sending a refused claim again (plan D7).
+/// B9), sending a refused claim again (plan D7) and the maker's claim of the taker payment while it is not final
+/// (status note of 2026-12-26).
 pub(crate) struct ConfirmMakerPaymentSpend {
     taker_spend: Vec<u8>,
     maker_payment: Option<Vec<u8>>,
     our_claim: Option<Vec<u8>>,
     refused: bool,
+    /// The claim of the taker payment answered final in an earlier state (status note of 2026-12-26).
+    taker_spend_final: bool,
 }
 
 /// Waits for the refundability of the taker payment and broadcasts the refund template (CRD ch.09 §9.10A item 5).
@@ -1720,7 +1803,9 @@ pub(crate) struct RefundTakerPayment {
 }
 
 /// Follows the taker payment's output until one spend of it is final (CRD ch.09 §9.10B B8), sending a refused refund
-/// again (plan D7).
+/// again (plan D7). Before the help end it sends the maker's claim of the taker payment again instead of the refund
+/// and does not start a refund once it has seen that claim (status note of 2026-12-26 "after a refund, the watcher
+/// helps the maker's claim until a time bound").
 pub(crate) struct FollowTakerPayment {
     payment: Vec<u8>,
     refund: Option<Vec<u8>>,
@@ -1966,6 +2051,7 @@ impl State for WaitForTakerPaymentSpend {
                     return Self::change_state(SpendMakerPayment {
                         taker_spend,
                         maker_payment: None,
+                        taker_spend_final: false,
                     });
                 },
                 Ok(Spend::Refunded(_)) => {
@@ -2014,7 +2100,12 @@ impl State for WaitForTakerClaim {
             Err(e) => return stop::<Self>(format!("the claim template cannot be used: {e}")),
         };
         let mut maker_payment = None;
+        // The status note of 2026-12-26: the maker's claim of the taker payment is sent again from the second round on
+        // while it is not final; its finality goes on to the next state.
+        let mut claim_finality = ClaimFinality::carried(false);
+        let mut first_round = true;
         loop {
+            claim_finality.next_round();
             let now = ctx.env.now();
             if now >= wait_end {
                 info!(
@@ -2024,6 +2115,7 @@ impl State for WaitForTakerClaim {
                 return Self::change_state(SpendMakerPayment {
                     taker_spend: self.taker_spend,
                     maker_payment,
+                    taker_spend_final: claim_finality.known_final,
                 });
             }
             // B8: a failed fetch is tried again at the search interval until the wait ends.
@@ -2045,6 +2137,7 @@ impl State for WaitForTakerClaim {
                             maker_payment: Some(payment),
                             our_claim: None,
                             refused: false,
+                            taker_spend_final: claim_finality.known_final,
                         });
                     },
                     Ok(Spend::Refused(e)) => {
@@ -2058,6 +2151,10 @@ impl State for WaitForTakerClaim {
                     ),
                 }
             }
+            if !first_round {
+                ctx.resend_makers_claim(&mut claim_finality, &self.taker_spend).await;
+            }
+            first_round = false;
             let step = ctx.conf.search_interval.min((wait_end - now) as f64);
             if !ctx.pause(step).await {
                 return stopping::<Self>();
@@ -2117,6 +2214,7 @@ impl State for SpendMakerPayment {
             maker_payment: self.maker_payment,
             our_claim: Some(claim),
             refused,
+            taker_spend_final: self.taker_spend_final,
         })
     }
 }
@@ -2134,9 +2232,14 @@ impl State for ConfirmMakerPaymentSpend {
         let mut maker_payment = self.maker_payment;
         // The first round follows the send at once; a refused claim is sent again from the next round on.
         let mut first_round = true;
-        // A reorganization that replaces the claim of the taker payment with a refund leaves this wait running to the
-        // job's end (rare, and bounded by B9).
+        // The finality of the claim of the taker payment, for the end checks and for the resend of the maker's claim
+        // (status note of 2026-12-26).
+        let mut claim_finality = ClaimFinality::carried(self.taker_spend_final);
+        // Before the claim of the taker payment answered final, a reorganization that replaces it with a refund leaves
+        // this wait running to the job's end (rare, and bounded by B9); after that, the end checks use the kept answer
+        // (status note of 2026-12-26, "When it stops").
         loop {
+            claim_finality.next_round();
             if maker_payment.is_none() {
                 match ctx.fetch_maker_payment().await {
                     Ok(fetched) => maker_payment = fetched,
@@ -2150,7 +2253,7 @@ impl State for ConfirmMakerPaymentSpend {
             let mut resend = self.refused && found.is_none() && !first_round;
             match found {
                 Some(Ok(Spend::Claimed(spend))) => {
-                    if ctx.maker_tx_final(&spend).await && ctx.taker_tx_final(&self.taker_spend).await {
+                    if ctx.maker_tx_final(&spend).await && claim_finality.is_final(ctx, &self.taker_spend).await {
                         let result = if ctx.is_own(ctx.maker_coin.as_ref(), self.our_claim.as_deref(), &spend) {
                             WatcherResult::ClaimedByWatcher
                         } else {
@@ -2185,7 +2288,7 @@ impl State for ConfirmMakerPaymentSpend {
             // The watcher's own claim settles the job once final, also when the maker payment was never fetched (the
             // claim after D3's wait) and its spend cannot be searched; a final claim also ends D7's resend.
             if let Some(claim) = self.our_claim.as_deref() {
-                if ctx.maker_tx_final(claim).await && ctx.taker_tx_final(&self.taker_spend).await {
+                if ctx.maker_tx_final(claim).await && claim_finality.is_final(ctx, &self.taker_spend).await {
                     return Self::change_state(Stopped {
                         result: WatcherResult::ClaimedByWatcher,
                         quiet: false,
@@ -2197,6 +2300,11 @@ impl State for ConfirmMakerPaymentSpend {
             // spent the output or the job ends; it is not published again.
             if let (true, Some(claim)) = (resend, self.our_claim.as_deref()) {
                 ctx.resend(true, claim, "claim of the maker payment").await;
+            }
+            // The status note of 2026-12-26: the maker's claim of the taker payment is sent again while it is not
+            // final, whether the claim of the maker payment is the watcher's own or the taker's.
+            if !first_round {
+                ctx.resend_makers_claim(&mut claim_finality, &self.taker_spend).await;
             }
             first_round = false;
             if !ctx.pause(ctx.conf.search_interval).await {
@@ -2259,8 +2367,16 @@ impl State for FollowTakerPayment {
         let mut search_log = WaitLog::new();
         // The first round follows the send at once; a refused refund is sent again from the next round on.
         let mut first_round = true;
+        let help_end = ctx.claim_help_end();
+        // The last maker's claim of the taker payment seen not final in this run of the state (status note of
+        // 2026-12-26 "after a refund, the watcher helps the maker's claim until a time bound"). It starts empty at
+        // each entry, also on a resume, so the first send of the claim comes one search interval after it was first
+        // seen in this run, and after a resume one interval after it is seen again.
+        let mut last_claim: Option<Vec<u8>> = None;
         loop {
+            // What the round sends again, never both: the watcher's refund (plan D7) or the last claim seen.
             let mut resend = false;
+            let mut send_claim = false;
             match ctx.search_taker_payment(&self.payment).await {
                 Ok(Spend::Refunded(spend)) => {
                     if ctx.taker_tx_final(&spend).await {
@@ -2277,21 +2393,36 @@ impl State for FollowTakerPayment {
                     }
                 },
                 // B8: once the maker's claim is final it has won, and the watcher claims the maker payment for the
-                // taker. Before that the claim can still lose to the refund, and a claim of the maker payment then
-                // would give the taker both payments: the watcher keeps following (and resending its refund).
+                // taker, also after the help end. Before that the claim can still lose to the refund, and a claim of
+                // the maker payment then would give the taker both payments: the watcher keeps following. Before the
+                // help end it sends the claim again from its second sighting in this run on, not its refund; from
+                // the help end on it resends its refund as B8 says (status note of 2026-12-26 "after a refund, the
+                // watcher helps the maker's claim until a time bound").
                 Ok(Spend::Claimed(taker_spend)) => {
                     if ctx.taker_tx_final(&taker_spend).await {
                         info!(
                             "Watcher {}: the taker payment was claimed after all; claiming for the taker",
                             ctx.log_id()
                         );
+                        // The claim has just answered final: it is not looked at or sent again (status note of
+                        // 2026-12-26).
                         return Self::change_state(SpendMakerPayment {
                             taker_spend,
                             maker_payment: None,
+                            taker_spend_final: true,
                         });
                     }
-                    resend = self.refused && !first_round;
+                    if ctx.env.now() < help_end {
+                        send_claim = last_claim.is_some();
+                    } else {
+                        resend = self.refused && !first_round;
+                    }
+                    // A claim may be replaced, for example by a fee bump: the latest one seen is the one sent.
+                    last_claim = Some(taker_spend);
                 },
+                // A claim seen in an earlier round has no time limit and stays valid: before the help end it is sent
+                // again, and the watcher neither resends its refund nor starts one.
+                Ok(Spend::NotSpent) if last_claim.is_some() && ctx.env.now() < help_end => send_claim = true,
                 Ok(Spend::NotSpent) => match self.refund {
                     // A determined "not spent" in a later round: the refund is sent again, refused or accepted.
                     Some(_) => resend = !first_round,
@@ -2312,9 +2443,11 @@ impl State for FollowTakerPayment {
                     e
                 ),
             }
-            // Plan D7 and the resend after acceptance: the refund is sent again until it is in the chain, someone else
-            // spent the output or the job ends; it is not published again.
-            if let (true, Some(refund)) = (resend, self.refund.as_deref()) {
+            if let (true, Some(claim)) = (send_claim, last_claim.as_deref()) {
+                ctx.send_makers_claim(claim).await;
+            } else if let (true, Some(refund)) = (resend, self.refund.as_deref()) {
+                // Plan D7 and the resend after acceptance: the refund is sent again until it is in the chain, someone
+                // else spent the output or the job ends; it is not published again.
                 ctx.resend(false, refund, "refund of the taker payment").await;
             }
             first_round = false;
@@ -3261,6 +3394,8 @@ mod tests {
         finality: Script<bool>,
         /// Transactions that never become final.
         never_final: Mutex<Vec<Vec<u8>>>,
+        /// When each finality look ran, and for which transaction.
+        final_looks: Mutex<Vec<(u64, Vec<u8>)>>,
         /// The maker's key that the taker payment's HTLC names: when set, the payment check refuses another key, as
         /// the coin's check of the payment's script does.
         htlc_maker_key: Option<Vec<u8>>,
@@ -3301,6 +3436,7 @@ mod tests {
                 sent: Mutex::default(),
                 finality: script(|_, _| true),
                 never_final: Mutex::default(),
+                final_looks: Mutex::default(),
                 htlc_maker_key: None,
                 maker_keys_asked: Mutex::default(),
             }
@@ -3435,6 +3571,7 @@ mod tests {
         }
 
         async fn is_final(&self, tx: &[u8], _confirmations: u64, _requires_nota: bool) -> bool {
+            self.final_looks.lock().unwrap().push((self.clock.now(), tx.to_vec()));
             if self.never_final.lock().unwrap().iter().any(|never| never == tx) {
                 return false;
             }
@@ -6017,5 +6154,748 @@ mod tests {
         assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
         assert!(node.resume().is_empty());
         assert!(node.admit(&payload(), &PUBLISHER).is_ok());
+    }
+
+    // ── The maker's claim is sent again (CRD ch.09 §9.10B, status note of 2026-12-26) ──
+
+    /// When the taker coin was asked to broadcast the maker's claim of the taker payment.
+    fn makers_claim_sends(node: &Node) -> Vec<u64> {
+        let sent = node.taker.sent.lock().unwrap();
+        sent.iter()
+            .filter(|(_, tx)| tx == MAKERS_CLAIM)
+            .map(|(at, _)| *at)
+            .collect()
+    }
+
+    /// When the finality of the maker's claim of the taker payment was looked at.
+    fn makers_claim_looks(node: &Node) -> Vec<u64> {
+        let looks = node.taker.final_looks.lock().unwrap();
+        looks
+            .iter()
+            .filter(|(_, tx)| tx == MAKERS_CLAIM)
+            .map(|(at, _)| *at)
+            .collect()
+    }
+
+    /// The sends of the maker's claim at each search interval when the wait for the taker's claim starts at
+    /// `found_at`, the taker's claim is found in the first round at or after `taker_claims_from` and is final at once,
+    /// and the maker's claim is final from `claim_final_from`: from the second round of each wait on, until the claim
+    /// answers final.
+    fn expected_makers_claim_sends(found_at: u64, taker_claims_from: u64, claim_final_from: u64) -> Vec<u64> {
+        let rounds_after = |start: u64| (1..).map(move |round| start + 300 * round);
+        let in_wait: Vec<u64> = rounds_after(found_at)
+            .take_while(|at| *at < taker_claims_from)
+            .collect();
+        let confirm_start = found_at + 300 * (in_wait.len() as u64 + 1);
+        let in_confirm = rounds_after(confirm_start).take_while(|at| *at < claim_final_from);
+        in_wait.iter().copied().chain(in_confirm).collect()
+    }
+
+    /// The maker claims the taker payment at once (the first search finds it) and the taker claims the maker payment at
+    /// start + lock / 2, final at once; the maker's claim is final from `claim_final_from`.
+    fn makers_claim_scenario(claim_final_from: u64) -> Node {
+        node_with(
+            |taker| {
+                taker.taker_search = script(|_, _| claimed(MAKERS_CLAIM));
+                taker.finality = script(move |now, _| now >= claim_final_from);
+            },
+            |maker| {
+                maker.maker_search = script(|now, _| match now >= START + LOCK / 2 {
+                    true => claimed(TAKERS_CLAIM),
+                    false => spend(Spend::NotSpent),
+                })
+            },
+        )
+    }
+
+    /// An unconfirmed maker's claim is sent again at each search interval from the second round on, in the wait for
+    /// the taker's claim and in the wait for the claim of the maker payment to become final, until it is final.
+    #[test]
+    fn an_unconfirmed_makers_claim_is_sent_again_at_each_search_interval_in_both_waits() {
+        let claim_final_from = START + LOCK / 2 + 1_000;
+        let node = makers_claim_scenario(claim_final_from);
+        assert_eq!(node.run(), Some(WatcherResult::ClaimedByTaker));
+        let found_at = node.taker.search_at.lock().unwrap()[0];
+        assert_eq!(
+            found_at,
+            START + 70,
+            "found in the first search, after the payment check"
+        );
+        let expected = expected_makers_claim_sends(found_at, START + LOCK / 2, claim_final_from);
+        // 12 rounds after the first in the wait for the taker's claim, 3 in the wait for its finality.
+        assert_eq!(expected.len(), 15);
+        assert_eq!(expected[11], found_at + 12 * 300);
+        assert_eq!(
+            expected[12],
+            found_at + 13 * 300 + 300,
+            "one interval after the second wait starts"
+        );
+        assert_eq!(makers_claim_sends(&node), expected);
+        assert!(
+            node.taker.sent().iter().all(|tx| tx == MAKERS_CLAIM),
+            "the taker coin sends only the maker's claim"
+        );
+        assert!(node.maker.sent().is_empty() && node.env.published().is_empty());
+    }
+
+    /// Once the maker's claim answered final it is not sent again and its finality is not looked at again, while the
+    /// job still waits for the watcher's own claim to become final.
+    #[test]
+    fn a_final_makers_claim_is_not_sent_again_and_not_looked_at_again() {
+        let claim_final_from = TAKER_LOCK + 1_000;
+        let node = node_with(
+            |taker| {
+                taker.taker_search = script(|now, _| match now >= TAKER_LOCK {
+                    true => claimed(MAKERS_CLAIM),
+                    false => spend(Spend::NotSpent),
+                });
+                taker.finality = script(move |now, _| now >= claim_final_from);
+            },
+            |maker| maker.finality = script(|now, _| now >= TAKER_LOCK + 2 * 3600),
+        );
+        let maker = node.maker.clone();
+        *node.maker.maker_search.lock().unwrap() = Box::new(move |_, _| match maker.sent.lock().unwrap().is_empty() {
+            true => spend(Spend::NotSpent),
+            false => claimed(&claim_with_secret()),
+        });
+        assert_eq!(node.run(), Some(WatcherResult::ClaimedByWatcher));
+        let confirm_start = node.maker.sent.lock().unwrap()[0].0;
+        let sends: Vec<u64> = (1..)
+            .map(|round| confirm_start + 300 * round)
+            .take_while(|at| *at < claim_final_from)
+            .collect();
+        assert_eq!(sends.len(), 3);
+        assert_eq!(makers_claim_sends(&node), sends);
+        // One look per round after the first until the look that answered final; none after it.
+        let mut looks = sends.clone();
+        looks.push(confirm_start + 300 * 4);
+        assert_eq!(makers_claim_looks(&node), looks);
+        assert!(
+            node.clock.now() >= TAKER_LOCK + 2 * 3600,
+            "the job went on for many rounds after the claim answered final"
+        );
+    }
+
+    /// A maker's claim that turns final during the wait for the taker's claim is neither looked at nor sent in the
+    /// wait for the claim of the maker payment to become final.
+    #[test]
+    fn a_makers_claim_final_during_the_wait_for_the_takers_claim_is_not_looked_at_or_sent_later() {
+        let claim_final_from = START + 1_000;
+        let node = makers_claim_scenario(claim_final_from);
+        *node.maker.finality.lock().unwrap() = Box::new(|now, _| now >= START + LOCK / 2 + 1_500);
+        assert_eq!(node.run(), Some(WatcherResult::ClaimedByTaker));
+        let found_at = node.taker.search_at.lock().unwrap()[0];
+        let sends = vec![found_at + 300, found_at + 600, found_at + 900];
+        assert_eq!(makers_claim_sends(&node), sends);
+        assert_eq!(makers_claim_looks(&node), [&sends[..], &[found_at + 1_200]].concat());
+        assert!(
+            node.clock.now() >= START + LOCK / 2 + 1_500,
+            "the second wait ran several rounds"
+        );
+    }
+
+    /// A refusal of the resend changes nothing: the job goes on with the same sends, ends at the same moment and with the
+    /// same outcome and stored row as when the backend takes it.
+    #[test]
+    fn a_refused_resend_of_the_makers_claim_changes_nothing() {
+        let claim_final_from = START + LOCK / 2 + 1_000;
+        let taken = makers_claim_scenario(claim_final_from).with_store();
+        let refused = makers_claim_scenario(claim_final_from).with_store();
+        *refused.taker.send.lock().unwrap() = Box::new(|_, _| Err("transaction already in block chain".into()));
+        let outcome = taken.run();
+        assert_eq!(outcome, Some(WatcherResult::ClaimedByTaker));
+        assert_eq!(refused.run(), outcome);
+        assert_eq!(refused.clock.now(), taken.clock.now(), "no delay");
+        assert!(!makers_claim_sends(&refused).is_empty());
+        assert_eq!(makers_claim_sends(&refused), makers_claim_sends(&taken));
+        let (row_taken, row_refused) = (taken.row().unwrap(), refused.row().unwrap());
+        assert!(row_taken.own_tx_id.is_none() && row_refused.own_tx_id.is_none());
+        assert_eq!(
+            row_refused.ended.map(|(_, outcome)| outcome),
+            Some(StoredOutcome::ClaimedByTaker)
+        );
+        assert!(refused.env.published().is_empty());
+    }
+
+    /// The resend is never the watcher's own transaction and is never published: a taker's own claim still ends as
+    /// "claimed by the taker" with no own transaction stored, and the watcher's own claim keeps its identifier.
+    #[test]
+    fn the_resend_of_the_makers_claim_is_never_the_watchers_own_and_never_published() {
+        let node = makers_claim_scenario(START + LOCK / 2 + 1_000).with_store();
+        assert_eq!(node.run(), Some(WatcherResult::ClaimedByTaker));
+        assert!(!makers_claim_sends(&node).is_empty());
+        let row = node.row().unwrap();
+        assert!(row.own_tx_id.is_none(), "no own transaction is stored");
+        assert_eq!(
+            row.ended.map(|(_, outcome)| outcome),
+            Some(StoredOutcome::ClaimedByTaker)
+        );
+        assert!(node.env.published().is_empty(), "nothing is published");
+
+        let node = node_with(
+            |taker| {
+                taker.taker_search = script(|now, _| match now >= TAKER_LOCK {
+                    true => claimed(MAKERS_CLAIM),
+                    false => spend(Spend::NotSpent),
+                });
+                taker.finality = script(|now, _| now >= TAKER_LOCK + 1_000);
+            },
+            |maker| maker.finality = script(|now, _| now >= TAKER_LOCK + 3_600),
+        )
+        .with_store();
+        let maker = node.maker.clone();
+        *node.maker.maker_search.lock().unwrap() = Box::new(move |_, _| match maker.sent.lock().unwrap().is_empty() {
+            true => spend(Spend::NotSpent),
+            false => claimed(&claim_with_secret()),
+        });
+        assert_eq!(node.run(), Some(WatcherResult::ClaimedByWatcher));
+        assert!(!makers_claim_sends(&node).is_empty());
+        assert!(
+            node.row().unwrap().own_tx_id == Some(claim_with_secret()),
+            "the stored own transaction is the watcher's claim"
+        );
+        assert!(
+            node.env.published() == [("MAKER".to_owned(), claim_with_secret())],
+            "only the watcher's claim is published"
+        );
+    }
+
+    /// A job that found the maker's claim never sends its refund template, also when the refund start passes during
+    /// the wait for the taker's claim; the maker's claim is sent meanwhile.
+    #[test]
+    fn a_job_that_found_the_makers_claim_never_sends_its_refund_past_the_refund_start() {
+        let node = node_with(
+            |taker| {
+                taker.taker_search = script(|_, _| claimed(MAKERS_CLAIM));
+                taker.finality = script(|now, _| now >= START + 2 * LOCK + 600);
+            },
+            |_| (),
+        );
+        let maker = node.maker.clone();
+        *node.maker.maker_search.lock().unwrap() = Box::new(move |_, _| match maker.sent.lock().unwrap().is_empty() {
+            true => spend(Spend::NotSpent),
+            false => claimed(&claim_with_secret()),
+        });
+        // The wait for the taker's claim ends at start + 2 × lock, after the refund start at start + 1.5 × lock.
+        *node.env.conf.lock().unwrap() = serde_json::json!({"watcher_conf": {"wait_maker_payment_spend_factor": 2.0}});
+        assert_eq!(node.run(), Some(WatcherResult::ClaimedByWatcher));
+        let sends = makers_claim_sends(&node);
+        assert!(sends
+            .iter()
+            .any(|at| *at >= START + LOCK * 3 / 2 && *at < START + 2 * LOCK));
+        assert!(
+            sends.iter().any(|at| *at > START + 2 * LOCK),
+            "also after the watcher's claim"
+        );
+        assert!(
+            node.taker.sent().iter().all(|tx| tx == MAKERS_CLAIM),
+            "the refund template is never sent"
+        );
+        assert!(
+            node.env.published() == [("MAKER".to_owned(), claim_with_secret())],
+            "only the watcher's claim is published"
+        );
+    }
+
+    /// B12: a resumed job whose spend search finds the maker's claim sends it again in the same way, from one search
+    /// interval after its wait for the taker's claim starts.
+    #[test]
+    fn a_resumed_job_that_finds_the_makers_claim_sends_it_again_in_the_same_way() {
+        let claim_final_from = START + LOCK / 2 + 1_000;
+        let node = makers_claim_scenario(claim_final_from).with_store();
+        node.crash_when(|node| !node.maker.fetch_calls.lock().unwrap().is_empty());
+        assert!(node.taker.sent().is_empty(), "nothing sent before the restart");
+        let resumed_at = node.clock.now();
+        let searches = node.taker.search_at.lock().unwrap().len();
+        let restarted = node.restarted();
+        assert_eq!(restarted.resume_one(), Some(WatcherResult::ClaimedByTaker));
+        assert_eq!(
+            node.taker.search_at.lock().unwrap()[searches],
+            resumed_at,
+            "the claim is found again at the resume"
+        );
+        let expected = expected_makers_claim_sends(resumed_at, START + LOCK / 2, claim_final_from);
+        assert!(expected.len() > 3);
+        assert_eq!(makers_claim_sends(&node), expected);
+        let row = node.row().unwrap();
+        assert!(row.own_tx_id.is_none(), "no own transaction is stored");
+        assert_eq!(
+            row.ended.map(|(_, outcome)| outcome),
+            Some(StoredOutcome::ClaimedByTaker)
+        );
+        assert!(restarted.env.published().is_empty() && node.env.published().is_empty());
+    }
+
+    // ── After a refund, the watcher helps the maker's claim until a time bound (CRD ch.09 §9.10B, status note of
+    // 2026-12-26) ──
+
+    /// The help end of [`payload`]: start + 1.75 × lock.
+    const HELP_END: u64 = START + LOCK * 7 / 4;
+
+    /// When the watcher sends its refund with the default refund start: at the first search at or after start + 1.5 ×
+    /// lock, the searches running at start + 70 + 300·k.
+    const REFUND_AT: u64 = START + 11_770;
+
+    /// The maker's claim of the taker payment before it was replaced, for example by a fee bump.
+    const MAKERS_EARLIER_CLAIM: &[u8] = b"makers-claim-before-a-fee-bump";
+
+    /// The moment of round `k` of the wait that follows the watcher's refund sent at [`REFUND_AT`] (round 0 follows
+    /// the send at once).
+    fn round(k: u64) -> u64 { REFUND_AT + 300 * k }
+
+    /// The seconds since the watcher's first send on the taker coin (its refund), if it sent one.
+    fn since_refund(taker: &TestCoin, now: u64) -> Option<u64> {
+        taker.sent.lock().unwrap().first().map(|(at, _)| now - at)
+    }
+
+    /// Scripts the search of the taker payment: not spent until the watcher's refund is sent, then `after(k)` in round
+    /// `k` after the send.
+    fn follow_after_refund(node: &Node, after: impl Fn(u64) -> Result<SpendSearch, String> + Send + 'static) {
+        let taker = node.taker.clone();
+        *node.taker.taker_search.lock().unwrap() = Box::new(move |now, _| match since_refund(&taker, now) {
+            None => spend(Spend::NotSpent),
+            Some(secs) => after(secs / 300),
+        });
+    }
+
+    /// The maker's claim of the taker payment is final from round `k` after the watcher's refund.
+    fn claim_final_from_round(node: &Node, k: u64) {
+        let taker = node.taker.clone();
+        *node.taker.finality.lock().unwrap() =
+            Box::new(move |now, _| since_refund(&taker, now).is_some_and(|secs| secs >= 300 * k));
+    }
+
+    /// A node whose watcher claims the maker payment once the maker's claim of the taker payment is final; `refused`
+    /// makes the taker coin's backend refuse every send, the refund included.
+    fn help_node(refused: bool) -> Node {
+        node_with(
+            |taker| {
+                if refused {
+                    taker.send = script(|_, _| Err("refused".into()));
+                }
+            },
+            |maker| {
+                let claim = claim_with_secret();
+                maker.maker_search = script(move |_, _| claimed(&claim));
+            },
+        )
+    }
+
+    /// Every send on the taker coin, with its moment. (t6) No round sends both the maker's claim and the refund: the
+    /// sends are at distinct moments, one per round.
+    fn taker_sends(node: &Node) -> Vec<(u64, Vec<u8>)> {
+        let sent = node.taker.sent.lock().unwrap().clone();
+        for pair in sent.windows(2) {
+            assert!(pair[0].0 < pair[1].0, "one send per round on the taker coin");
+        }
+        sent
+    }
+
+    fn sends_of(tx: &[u8], rounds: impl IntoIterator<Item = u64>) -> Vec<(u64, Vec<u8>)> {
+        rounds.into_iter().map(|at| (at, tx.to_vec())).collect()
+    }
+
+    /// The test moments sit where the scenarios need them: the help end is fixed at start + 1.75 × lock, between
+    /// rounds 6 and 7 after the watcher's refund.
+    #[test]
+    fn the_help_end_is_start_plus_seven_quarters_of_the_lock_duration() {
+        assert_eq!(CLAIM_HELP_END_FACTOR, 1.75);
+        assert_eq!(start_plus_factor(START, CLAIM_HELP_END_FACTOR, LOCK), HELP_END);
+        assert!(round(6) < HELP_END && round(7) >= HELP_END);
+        assert_eq!((REFUND_AT - START - 70) % 300, 0);
+        let refund_start = start_plus_factor(START, REFUND_START_FACTOR, LOCK);
+        assert!(REFUND_AT >= refund_start && REFUND_AT - 300 < refund_start);
+    }
+
+    /// (t1) A maker's claim seen not final before the help end: the refused refund is not sent again; the claim is
+    /// sent at each search interval from its second round on; once it is final, the maker payment is claimed for the
+    /// taker.
+    #[test]
+    fn before_the_help_end_a_seen_makers_claim_is_sent_instead_of_the_refund() {
+        let node = help_node(true);
+        follow_after_refund(&node, |k| match k {
+            0 => spend(Spend::NotSpent),
+            _ => claimed(MAKERS_CLAIM),
+        });
+        claim_final_from_round(&node, 5);
+        assert_eq!(node.run(), Some(WatcherResult::ClaimedByWatcher));
+        let expected = [
+            sends_of(REFUND_TEMPLATE, [REFUND_AT]),
+            sends_of(MAKERS_CLAIM, [round(2), round(3), round(4)]),
+        ]
+        .concat();
+        assert_eq!(taker_sends(&node), expected);
+        assert_eq!(*node.maker.sent.lock().unwrap(), [(round(5), claim_with_secret())]);
+        assert_eq!(
+            node.env.published(),
+            [
+                ("TAKER".to_owned(), REFUND_TEMPLATE.to_vec()),
+                ("MAKER".to_owned(), claim_with_secret())
+            ],
+            "the maker's claim is not published"
+        );
+    }
+
+    /// (t2) A maker's claim seen not final across the help end: it is sent before the help end; from the first round at
+    /// or after it the refused refund is sent again and the claim no more. With an accepted refund, a seen claim leads
+    /// to no send at all from the help end on.
+    #[test]
+    fn a_makers_claim_not_final_across_the_help_end_is_sent_only_before_it() {
+        for refused in [true, false] {
+            let node = help_node(refused);
+            follow_after_refund(&node, |k| match k {
+                0 => spend(Spend::NotSpent),
+                _ => claimed(MAKERS_CLAIM),
+            });
+            claim_final_from_round(&node, 10);
+            assert_eq!(node.run(), Some(WatcherResult::ClaimedByWatcher));
+            let refunds_after = match refused {
+                true => vec![round(7), round(8), round(9)],
+                false => vec![],
+            };
+            let expected = [
+                sends_of(REFUND_TEMPLATE, [REFUND_AT]),
+                sends_of(MAKERS_CLAIM, (2..=6).map(round)),
+                sends_of(REFUND_TEMPLATE, refunds_after),
+            ]
+            .concat();
+            assert_eq!(taker_sends(&node), expected, "refused: {refused}");
+            assert_eq!(*node.maker.sent.lock().unwrap(), [(round(10), claim_with_secret())]);
+        }
+    }
+
+    /// (t3) A maker's claim seen first only after the help end is never sent: the refused refund is sent again as
+    /// before this note.
+    #[test]
+    fn a_makers_claim_seen_first_after_the_help_end_is_never_sent() {
+        let node = help_node(true);
+        follow_after_refund(&node, |k| match k {
+            0..=6 => spend(Spend::NotSpent),
+            _ => claimed(MAKERS_CLAIM),
+        });
+        claim_final_from_round(&node, 10);
+        assert_eq!(node.run(), Some(WatcherResult::ClaimedByWatcher));
+        let expected = sends_of(REFUND_TEMPLATE, [REFUND_AT].into_iter().chain((1..=9).map(round)));
+        assert_eq!(taker_sends(&node), expected);
+        assert_eq!(*node.maker.sent.lock().unwrap(), [(round(10), claim_with_secret())]);
+    }
+
+    /// (t4) A maker's claim that disappears before the help end: the last claim seen is sent at each search interval
+    /// until the help end, the accepted refund is not; from the help end on the refund is sent again and the claim
+    /// is not.
+    #[test]
+    fn a_makers_claim_that_disappears_is_sent_again_until_the_help_end() {
+        let node = help_node(false);
+        node.taker.never_final.lock().unwrap().push(MAKERS_CLAIM.to_vec());
+        follow_after_refund(&node, |k| match k {
+            1 => claimed(MAKERS_CLAIM),
+            0 | 2..=9 => spend(Spend::NotSpent),
+            _ => refunded(REFUND_TEMPLATE),
+        });
+        assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
+        let expected = [
+            sends_of(REFUND_TEMPLATE, [REFUND_AT]),
+            sends_of(MAKERS_CLAIM, (2..=6).map(round)),
+            sends_of(REFUND_TEMPLATE, (7..=9).map(round)),
+        ]
+        .concat();
+        assert_eq!(taker_sends(&node), expected);
+        assert_eq!(node.clock.now(), round(10));
+        assert!(node.maker.sent().is_empty());
+        assert_eq!(node.env.published(), [("TAKER".to_owned(), REFUND_TEMPLATE.to_vec())]);
+    }
+
+    /// (t4) A maker's claim seen, then not spent, then seen again before the help end: the second sighting sends at
+    /// once, because the claim was seen in an earlier round.
+    #[test]
+    fn a_makers_claim_seen_again_after_a_not_spent_round_is_sent_at_once() {
+        let node = help_node(false);
+        follow_after_refund(&node, |k| match k {
+            0 | 2 => spend(Spend::NotSpent),
+            _ => claimed(MAKERS_CLAIM),
+        });
+        claim_final_from_round(&node, 4);
+        assert_eq!(node.run(), Some(WatcherResult::ClaimedByWatcher));
+        let expected = [
+            sends_of(REFUND_TEMPLATE, [REFUND_AT]),
+            sends_of(MAKERS_CLAIM, [round(2), round(3)]),
+        ]
+        .concat();
+        assert_eq!(taker_sends(&node), expected);
+        assert_eq!(*node.maker.sent.lock().unwrap(), [(round(4), claim_with_secret())]);
+    }
+
+    /// (t5) A maker's claim that becomes final after the help end, even after the maker payment's lock time (start + 2
+    /// × lock), still leads to the claim of the maker payment for the taker.
+    #[test]
+    fn a_makers_claim_final_after_the_help_end_still_leads_to_the_claim_of_the_maker_payment() {
+        let final_from = START + 2 * LOCK + 600;
+        let node = help_node(false);
+        *node.taker.finality.lock().unwrap() = Box::new(move |now, _| now >= final_from);
+        follow_after_refund(&node, |k| match k {
+            0 => spend(Spend::NotSpent),
+            _ => claimed(MAKERS_CLAIM),
+        });
+        assert_eq!(node.run(), Some(WatcherResult::ClaimedByWatcher));
+        let expected = [
+            sends_of(REFUND_TEMPLATE, [REFUND_AT]),
+            sends_of(MAKERS_CLAIM, (2..=6).map(round)),
+        ]
+        .concat();
+        assert_eq!(taker_sends(&node), expected);
+        let first_round_final = (0..).map(round).find(|at| *at >= final_from).unwrap();
+        assert_eq!(*node.maker.sent.lock().unwrap(), [(
+            first_round_final,
+            claim_with_secret()
+        )]);
+    }
+
+    /// (t7) A refund of the taker was seen, then replaced by the maker's claim: before the help end the claim is sent
+    /// and, once it is gone, the last claim seen; the wait does not start the watcher's refund although the refund may
+    /// start. From the help end on it does.
+    #[test]
+    fn after_a_seen_refund_the_makers_claim_is_helped_and_the_refund_waits_for_the_help_end() {
+        let node = help_node(false);
+        node.taker.never_final.lock().unwrap().push(TAKERS_REFUND.to_vec());
+        node.taker.never_final.lock().unwrap().push(MAKERS_CLAIM.to_vec());
+        let taker = node.taker.clone();
+        *node.taker.taker_search.lock().unwrap() = Box::new(move |now, _| {
+            if now < START + 8_000 {
+                spend(Spend::NotSpent)
+            } else if now < START + 9_000 {
+                refunded(TAKERS_REFUND)
+            } else if now < START + 10_000 {
+                claimed(MAKERS_CLAIM)
+            } else if taker.sent().contains(&REFUND_TEMPLATE.to_vec()) {
+                refunded(REFUND_TEMPLATE)
+            } else {
+                spend(Spend::NotSpent)
+            }
+        });
+        assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
+        // The claim is first seen at start + 9070, in the wait that follows the taker's refund seen at start + 8170.
+        let claim_rounds = (0..).map(|k| START + 9_370 + 300 * k).take_while(|at| *at < HELP_END);
+        let expected = [
+            sends_of(MAKERS_CLAIM, claim_rounds),
+            sends_of(REFUND_TEMPLATE, [round(7)]),
+        ]
+        .concat();
+        assert_eq!(expected.len(), 16);
+        assert!(
+            expected.iter().any(|(at, _)| *at >= START + LOCK * 3 / 2),
+            "past the refund start"
+        );
+        assert_eq!(taker_sends(&node), expected);
+        assert_eq!(node.env.published(), [("TAKER".to_owned(), REFUND_TEMPLATE.to_vec())]);
+        assert!(node.maker.sent().is_empty());
+    }
+
+    /// (t8) A claim replaced by another claim between rounds: the bytes sent are those of the latest claim seen, also
+    /// after it disappears.
+    #[test]
+    fn a_replaced_makers_claim_is_sent_as_the_latest_claim_seen() {
+        let node = help_node(false);
+        node.taker
+            .never_final
+            .lock()
+            .unwrap()
+            .push(MAKERS_EARLIER_CLAIM.to_vec());
+        follow_after_refund(&node, |k| match k {
+            0 | 4 | 5 => spend(Spend::NotSpent),
+            1 | 2 => claimed(MAKERS_EARLIER_CLAIM),
+            _ => claimed(MAKERS_CLAIM),
+        });
+        claim_final_from_round(&node, 6);
+        assert_eq!(node.run(), Some(WatcherResult::ClaimedByWatcher));
+        let expected = [
+            sends_of(REFUND_TEMPLATE, [REFUND_AT]),
+            sends_of(MAKERS_EARLIER_CLAIM, [round(2)]),
+            sends_of(MAKERS_CLAIM, [round(3), round(4), round(5)]),
+        ]
+        .concat();
+        assert_eq!(taker_sends(&node), expected);
+        assert_eq!(*node.maker.sent.lock().unwrap(), [(round(6), claim_with_secret())]);
+    }
+
+    /// With a refund start factor of 1.75 or more, the help after the watcher's refund never applies: the refused
+    /// refund is sent again in the rounds that see the maker's claim, and the claim is never sent.
+    #[test]
+    fn with_a_late_refund_start_the_help_never_applies() {
+        let node = help_node(true);
+        *node.env.conf.lock().unwrap() = serde_json::json!({"watcher_conf": {"refund_start_factor": 1.8}});
+        follow_after_refund(&node, |k| match k {
+            0 => spend(Spend::NotSpent),
+            _ => claimed(MAKERS_CLAIM),
+        });
+        claim_final_from_round(&node, 4);
+        assert_eq!(node.run(), Some(WatcherResult::ClaimedByWatcher));
+        let sent = taker_sends(&node);
+        let refund_at = sent[0].0;
+        assert!(refund_at >= START + LOCK * 9 / 5);
+        // The refund, then the refund again in rounds 1 to 3, which see the claim; round 4 sees it final.
+        let expected = sends_of(REFUND_TEMPLATE, (0..4).map(|k| refund_at + 300 * k));
+        assert_eq!(sent, expected);
+    }
+
+    /// (t9) A resumed job comes back to the wait through the search of the taker payment: the refund it sees there,
+    /// although its own from before the restart, leads to the wait without a refund of its own. The claim seen before
+    /// the restart is not carried: the first send comes one search interval after the claim is seen again. After the
+    /// help end, a not-spent output starts the refund (published, as a refund the wait starts is), which an own refund
+    /// carried into the wait would not be.
+    #[test]
+    fn a_resumed_job_helps_the_makers_claim_from_one_interval_after_it_sees_it_again() {
+        let node = help_node(false).with_store();
+        node.taker.never_final.lock().unwrap().push(MAKERS_CLAIM.to_vec());
+        let taker = node.taker.clone();
+        let refunds_sent = move |taker: &TestCoin| taker.sent().iter().filter(|tx| *tx == REFUND_TEMPLATE).count();
+        *node.taker.finality.lock().unwrap() = Box::new(move |_, _| refunds_sent(&taker) >= 2);
+        follow_after_refund(&node, |k| match k {
+            0 => refunded(REFUND_TEMPLATE),
+            _ => claimed(MAKERS_CLAIM),
+        });
+        node.crash_when(|node| makers_claim_sends(node).len() == 1);
+        let resumed_at = node.clock.now();
+        assert_eq!(resumed_at, round(3));
+        assert_eq!(
+            taker_sends(&node),
+            [
+                sends_of(REFUND_TEMPLATE, [REFUND_AT]),
+                sends_of(MAKERS_CLAIM, [round(2)])
+            ]
+            .concat()
+        );
+
+        let taker = node.taker.clone();
+        *node.taker.taker_search.lock().unwrap() = Box::new(move |now, _| {
+            if now == resumed_at {
+                refunded(REFUND_TEMPLATE)
+            } else if now <= resumed_at + 600 {
+                claimed(MAKERS_CLAIM)
+            } else if taker.sent().iter().filter(|tx| *tx == REFUND_TEMPLATE).count() >= 2 {
+                refunded(REFUND_TEMPLATE)
+            } else {
+                spend(Spend::NotSpent)
+            }
+        });
+        let restarted = node.restarted();
+        assert_eq!(restarted.resume_one(), Some(WatcherResult::RefundedByWatcher));
+        let searches = node.taker.search_at.lock().unwrap().clone();
+        assert_eq!(
+            searches.iter().filter(|at| **at == resumed_at).count(),
+            2,
+            "the search of the resume and the first round of the wait"
+        );
+        // Seen again at resume + 300; sent from resume + 600; the last claim seen until the help end (resume + 980).
+        assert!(resumed_at + 900 < HELP_END && resumed_at + 1_200 >= HELP_END);
+        let expected = [
+            sends_of(REFUND_TEMPLATE, [REFUND_AT]),
+            sends_of(MAKERS_CLAIM, [round(2), resumed_at + 600, resumed_at + 900]),
+            sends_of(REFUND_TEMPLATE, [resumed_at + 1_200]),
+        ]
+        .concat();
+        assert_eq!(taker_sends(&node), expected);
+        assert_eq!(
+            restarted.env.published(),
+            [("TAKER".to_owned(), REFUND_TEMPLATE.to_vec())],
+            "the refund the wait started after the help end"
+        );
+        assert!(node.maker.sent().is_empty());
+        assert_eq!(
+            node.row().unwrap().ended.map(|(_, outcome)| outcome),
+            Some(StoredOutcome::RefundedByWatcher)
+        );
+    }
+
+    /// When the watcher of [`pinned_help_node`] sends its refund: at the first search at or after start + 1.5 × lock,
+    /// the searches running at start + 150 + 300·k.
+    const PINNED_REFUND_AT: u64 = START + 11_850;
+
+    /// The moment of round `k` of the wait that follows the refund sent at [`PINNED_REFUND_AT`].
+    fn pinned_round(k: u64) -> u64 { PINNED_REFUND_AT + 300 * k }
+
+    /// A [`help_node`] whose first search runs at start + 150 (`wait_taker_payment` 140 after the job starts at start
+    /// + 10): round 6 after the watcher's refund falls exactly on the help end.
+    fn pinned_help_node(refused: bool) -> Node {
+        let node = help_node(refused);
+        *node.env.conf.lock().unwrap() = serde_json::json!({"watcher_conf": {"wait_taker_payment": 140}});
+        node
+    }
+
+    /// The round exactly at the help end already acts as from the help end on: a maker's claim seen there, not final,
+    /// is not sent, and the refused refund is sent again.
+    #[test]
+    fn at_exactly_the_help_end_a_seen_makers_claim_is_no_longer_sent() {
+        assert_eq!(pinned_round(6), HELP_END);
+        let refund_start = start_plus_factor(START, REFUND_START_FACTOR, LOCK);
+        assert!(PINNED_REFUND_AT >= refund_start && PINNED_REFUND_AT - 300 < refund_start);
+        let node = pinned_help_node(true);
+        follow_after_refund(&node, |k| match k {
+            0 => spend(Spend::NotSpent),
+            _ => claimed(MAKERS_CLAIM),
+        });
+        claim_final_from_round(&node, 8);
+        assert_eq!(node.run(), Some(WatcherResult::ClaimedByWatcher));
+        let expected = [
+            sends_of(REFUND_TEMPLATE, [PINNED_REFUND_AT]),
+            sends_of(MAKERS_CLAIM, (2..=5).map(pinned_round)),
+            sends_of(REFUND_TEMPLATE, [pinned_round(6), pinned_round(7)]),
+        ]
+        .concat();
+        assert_eq!(taker_sends(&node), expected);
+        assert_eq!(*node.maker.sent.lock().unwrap(), [(
+            pinned_round(8),
+            claim_with_secret()
+        )]);
+    }
+
+    /// The round exactly at the help end already acts as from the help end on: after a maker's claim that
+    /// disappeared, a not-spent round there sends the accepted refund again, not the last claim seen.
+    #[test]
+    fn at_exactly_the_help_end_a_not_spent_round_sends_the_refund_and_not_the_last_claim() {
+        assert_eq!(pinned_round(6), HELP_END);
+        let node = pinned_help_node(false);
+        node.taker.never_final.lock().unwrap().push(MAKERS_CLAIM.to_vec());
+        follow_after_refund(&node, |k| match k {
+            1 => claimed(MAKERS_CLAIM),
+            0 | 2..=8 => spend(Spend::NotSpent),
+            _ => refunded(REFUND_TEMPLATE),
+        });
+        assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
+        let expected = [
+            sends_of(REFUND_TEMPLATE, [PINNED_REFUND_AT]),
+            sends_of(MAKERS_CLAIM, (2..=5).map(pinned_round)),
+            sends_of(REFUND_TEMPLATE, (6..=8).map(pinned_round)),
+        ]
+        .concat();
+        assert_eq!(taker_sends(&node), expected);
+        assert_eq!(node.clock.now(), pinned_round(9));
+        assert!(node.maker.sent().is_empty());
+        assert_eq!(node.env.published(), [("TAKER".to_owned(), REFUND_TEMPLATE.to_vec())]);
+    }
+
+    /// A refund that is not final, seen between the maker's claim and a not-spent round before the help end: the round
+    /// that sees the refund sends nothing, and the not-spent rounds after it send the last claim seen, not the refund.
+    #[test]
+    fn a_refund_seen_between_the_claim_and_a_not_spent_round_keeps_the_last_claim() {
+        let node = help_node(false);
+        follow_after_refund(&node, |k| match k {
+            0 | 3 | 4 => spend(Spend::NotSpent),
+            1 => claimed(MAKERS_CLAIM),
+            _ => refunded(REFUND_TEMPLATE),
+        });
+        // Neither the claim of round 1 nor the refund of round 2 is final; the refund is final from round 5.
+        let taker = node.taker.clone();
+        *node.taker.finality.lock().unwrap() =
+            Box::new(move |now, _| since_refund(&taker, now).is_some_and(|secs| secs >= 300 * 5));
+        assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
+        let expected = [
+            sends_of(REFUND_TEMPLATE, [REFUND_AT]),
+            sends_of(MAKERS_CLAIM, [round(3), round(4)]),
+        ]
+        .concat();
+        assert_eq!(taker_sends(&node), expected);
+        assert_eq!(node.clock.now(), round(5));
+        assert!(node.maker.sent().is_empty());
+        assert_eq!(node.env.published(), [("TAKER".to_owned(), REFUND_TEMPLATE.to_vec())]);
     }
 }

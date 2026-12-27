@@ -16,6 +16,34 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   ended at the deadline of its refund step, or at the deadline of a chain read with its own funds on chain, is
   recovered. *A client that matches the old text must be updated before upgrading.* Detail: PR #726.
 
+### Changed
+
+#### Swaps
+
+- **A watcher helps the maker's claim confirm.** Once the maker has claimed the taker payment, a watcher sends that
+  claim again, as the same bytes, at each search interval until it is confirmed at the swap's confirmation count or
+  the job ends. The claim is the maker's own transaction and pays only the maker. A backend that answers that it
+  already knows the transaction is the normal case and not an error. The resend is not the watcher's own
+  transaction: it does not change how the job ends and is not published to other nodes. Settings and details:
+  [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PR #730; CRD ch.09 §9.10B, status note of
+  2026-12-26.
+- **After a refund, a watcher helps the maker's claim until a time bound.** When a refund of the taker payment was sent
+  by the watcher or sent by the taker, and the watcher then sees the maker's claim of that payment instead, it sends
+  the claim again instead of its own refund, also when the claim is no longer seen, until the swap start plus 1.75 times
+  the lock duration. After that it acts as before. Once the claim is confirmed, the watcher claims the maker payment for
+  the taker, as before. The bound leaves a quarter of the lock duration for that claim before the maker can refund its
+  own payment. Detail: PR #739; CRD ch.09 §9.10B, status note of 2026-12-26 ("after a refund").
+
+#### UTXO coins and Electrum
+
+- **The expiry of a withdraw's entry reads less from a full node, and the record of a coin's own sends takes less
+  memory.** To time how long the entry of a broadcast withdraw stays, a UTXO coin on a full node now asks only the
+  header of each of the last eleven blocks, not the whole block with its list of transactions. A node that cannot
+  answer that is asked for the whole blocks, as before. The record of the coin's own sends now keeps each send's
+  inputs and change in a smaller form; this matters for a node that runs many swaps, because the entries of swap
+  sends stay until the coin is disabled. Which coins are offered for a spend, and when an entry expires, is
+  unchanged. Detail: PR #728; CRD ch.38 R38.5B.10.
+
 ### Fixed
 
 #### Swaps
@@ -32,13 +60,96 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   that refuses every other ending has a new text (see the upgrade note above). Detail: PR #726; CRD ch.51, status
   notes of 2026-12-26; ch.52, status notes of 2026-12-26 after R18, R19, R30 and R31.
 
+### Tests
+
+- **The formatting and clippy checks skip the same vendored packages, named in one list.** The root `Cargo.toml`
+  lists the vendored workspace packages under `[workspace.metadata.provenance]`, and the `fmt` job, the `clippy`
+  job and the pre-commit hook take every other package, through `scripts/first-party-packages.sh`. Before, they
+  skipped the packages under a `*-patched/` directory, and only the `clippy` job also skipped the two vendored
+  Lightning crates under `mm2src/coins/`; the formatting checks now skip them too. The script fails when a package
+  under a `*-patched/` directory is not listed or a listed package does not exist. Only CI and developer tooling
+  changed. Detail: PR #722.
+
 ### Plans touched
 
+- [`solana-support`](docs/plans/solana-support.md) — SOL and SPL swaps planned for 0.7.0, built and tested on devnet;
+  mainnet swaps stay off while no mainnet swap program is deployed; steps S6c, S6b (Token-2022), S11c, S11d and
+  S11f, in PR #723.
 - [`v2-swap-start`](docs/plans/v2-swap-start.md) — new, planning: the order of work toward starting new
   version-two swaps, the questions for the maintainer and for the Spec Reader, and a check of three older swap
   plans against what 0.5 and 0.6 built; in PR #720.
+- [`electrum-tls-server-authentication`](docs/plans/electrum-tls-server-authentication.md) — the two
+  review follow-ups are built. A pin's colons are ignored wherever they stand, as before, and the
+  documentation now says so. The warning for a server whose key matches no pin no longer depends on
+  the wording of the error. The open point on the pass-through of the pin is closed for the daemon,
+  which reads no server list from the coins file; the rest is work in the coins repository and the
+  wallets. Detail: PR #725; CRD ch.38 R38.6.4n, D38.6.4n.1.
+- [`clippy-ci-gate`](docs/plans/clippy-ci-gate.md) — §3 built: one vendored-package list in `Cargo.toml` that the
+  `fmt` job, the `clippy` job and the pre-commit hook read, in PR #722.
+- [`withdraw-entry-expiry-by-block-time`](docs/plans/withdraw-entry-expiry-by-block-time.md) — the points carried
+  over from the code review of PR #674: the header-only read on a full node and the smaller record built, the
+  longer life of an entry on a sleeping computer left as it is, in PR #728.
+- Status lines of 16 plans brought up to date with what is merged:
+  [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md),
+  [`crate-versioning`](docs/plans/crate-versioning.md),
+  [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md),
+  [`qtum-qrc20-stabilization`](docs/plans/qtum-qrc20-stabilization.md),
+  [`rpc-api-reference-wire-parity`](docs/plans/rpc-api-reference-wire-parity.md),
+  [`startup-clock-check`](docs/plans/startup-clock-check.md),
+  [`swap-chain-reading-correctness`](docs/plans/swap-chain-reading-correctness.md),
+  [`swap-confirmation-wait-failover`](docs/plans/swap-confirmation-wait-failover.md),
+  [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md),
+  [`swap-v2-chain-read-agreement`](docs/plans/swap-v2-chain-read-agreement.md),
+  [`tendermint-activation-features`](docs/plans/tendermint-activation-features.md),
+  [`tron-swap-support`](docs/plans/tron-swap-support.md), [`utxo-header-layouts`](docs/plans/utxo-header-layouts.md),
+  [`v1-taker-watchers`](docs/plans/v1-taker-watchers.md),
+  [`withdraw-entry-expiry-by-block-time`](docs/plans/withdraw-entry-expiry-by-block-time.md),
+  [`zec-v5-transactions`](docs/plans/zec-v5-transactions.md). `swap-chain-reading-correctness` is now done; the others
+  keep their open status, with a current list of what is built and what is left. Two body rows that still named
+  merged work as open are corrected (`zec-v5-transactions` Z10, `0.6.0-crd-parity-gaps` B-3); in PR #721.
+- [`v2-swap-watchers`](docs/plans/v2-swap-watchers.md) — new, planning: watchers for both parties of a
+  version-two swap on UTXO legs, with the jobs, the message, the checks, the phases and the maintainer's decisions;
+  in PR #738.
+- [`zec-v5-transactions`](docs/plans/zec-v5-transactions.md) — done: ZEC sends in the version-5 format and pays
+  ZIP 317 fees since 0.5.0, reads version 7 and selects ZIP 317 under NU8 since 0.6.1, and the shared coins file
+  carries the ZEC entry; the move of the Zcash libraries continues in `zcash-library-nu8-move`; in PR #740.
+- [`zcash-library-nu8-move`](docs/plans/zcash-library-nu8-move.md) — new, planning: moving the whole Zcash library
+  family to the NU8 line, with the measured effects on ARRR sending and on the wallet database, and the license
+  question of one new crate; the move waits for the answer of that crate's authors; in PR #740.
 - [`v2-recovery-of-capped-endings`](docs/plans/v2-recovery-of-capped-endings.md) — sections 1 to 3 built: the four
   endings are recovered and their abort texts changed, in PR #726; section 4, the entries of refused calls, is open.
+
+## [0.6.1-beta.1] — unreleased
+
+### Fixed
+
+#### UTXO coins and Electrum
+
+- **ZEC transactions in the new version 7 format are read.** Since the Zcash network upgrade NU8, blocks on the Zcash
+  main network carry transactions in the version 7 format, coinbase transactions among them. 0.6.0 refused them
+  with "Unknown transaction format". The node now reads a version 7 transaction (ZIP 248, version group id
+  `0x8787A320`) with a newer release of the Zcash transaction library and keeps the received bytes and the network's
+  transaction id.
+  - *Coinbase:* a version 7 coinbase has no input in its bytes. The node shows it with one input that points
+    nowhere, the same shape as a version 5 coinbase.
+  - *Post-quantum parts:* inputs and outputs of the new post-quantum kind are listed after the ordinary ones, in
+    the order in which outputs are numbered on the chain.
+  - *Not changed:* version 4, 5 and 6 transactions are read as before, and a version 7 transaction with another
+    version group id is still refused. The node does not build or sign version 7 transactions; ZEC sends stay
+    version 5.
+  - *Dependencies:* the newer library is a second copy next to the one the shielded coins (ARRR) use, which stays at
+    the release of 0.6.0. Only the reader uses it. Two libraries that the shielded coins share with it move to a
+    newer patch release: `incrementalmerkletree` from 0.9.0 to 0.9.1 and `sinsemilla` from 0.2.0 to 0.2.1.
+  - Detail: PR #729; issue #699.
+- **ZEC pays the ZIP 317 fee again with the current coins entry.** The shared coins file names the NU8 branch id
+  `42e13092` for ZEC since 2026-12-17. 0.6.0 chose the ZIP 317 fee only for NU7's branch id, so with that entry it
+  paid a fee by size from the entry's `txfee` instead. The NU8 branch id now selects ZIP 317 as NU7's does, under
+  the same conditions (`overwintered` and `txversion` 5). Detail: PR #729; issue #699.
+
+### Plans touched
+
+- [`docs/plans/zec-v5-transactions.md`](docs/plans/zec-v5-transactions.md): Z4 notes the version 7 reader, Z9 is
+  done in the shared coins file, Z10 notes the NU8 branch id.
 
 ## [0.6.0-beta.1] — 2026-12-26
 
