@@ -5,7 +5,10 @@ use chain::{OpaqueTx, OutPoint, TransactionInput, TransactionOutput};
 use keys::hash::H256;
 use primitives::bytes::Bytes;
 use zcash_primitives::transaction::Transaction as ZTransaction;
+use zcash_primitives_v7::transaction::{coinbase::is_coinbase as is_v7_coinbase, Transaction as ZTransactionV7};
 use zcash_protocol::consensus::BranchId;
+use zcash_protocol_v7::consensus::BranchId as BranchIdV7;
+use zcash_protocol_v7::constants::{V7_TX_VERSION, V7_VERSION_GROUP_ID};
 
 use super::UtxoTx;
 
@@ -13,6 +16,22 @@ use super::UtxoTx;
 /// parser reads the versions below it (up to 5) and keeps them; a switch to "every version 5 and 6 read
 /// goes through the library" (the literal wording of D39.11.4V.3) is a change of this one value to 5.
 pub(crate) const LIBRARY_READER_FROM_VERSION: u32 = 6;
+
+// The transaction version of ZIP 248 and its version group id, as the Zcash library defines them (the version group
+// id is the same on every network), select the newer Zcash library of `read_with_library_v7`; every other version
+// reads as before.
+/// The commitment format byte of a post-quantum output; the only format the version 7 transaction defines.
+const V7_PQ_OUTPUT_FORMAT: u8 = 0;
+
+/// Whether these bytes are the header of a ZIP 248 version 7 transaction: version 7 and its version group id.
+fn is_zip248_v7(bytes: &[u8]) -> bool {
+    overwintered_version(bytes) == Some(V7_TX_VERSION)
+        && bytes
+            .get(4..8)
+            .and_then(|group| <[u8; 4]>::try_from(group).ok())
+            .map(u32::from_le_bytes)
+            == Some(V7_VERSION_GROUP_ID)
+}
 
 /// The version number of an overwintered transaction header, or `None` for a transaction that is not
 /// overwintered (or too short to tell).
@@ -38,6 +57,9 @@ pub(crate) fn library_reads_first(bytes: &[u8]) -> bool {
 /// Not for a site that signs or modifies the transaction: those keep calling `deserialize`, which
 /// refuses a version above 5.
 pub fn read_utxo_tx(bytes: &[u8]) -> Result<UtxoTx, serialization::Error> {
+    if is_zip248_v7(bytes) {
+        return read_with_library_v7(bytes);
+    }
     if library_reads_first(bytes) {
         return read_with_library(bytes);
     }
@@ -106,6 +128,112 @@ fn read_with_library(bytes: &[u8]) -> Result<UtxoTx, serialization::Error> {
         expiry_height: u32::from(ztx.expiry_height()),
         zcash: true,
         consensus_branch_id,
+        opaque: Some(OpaqueTx {
+            raw: Bytes::from(bytes.to_vec()),
+            txid: H256::from(*ztx.txid().as_ref()),
+        }),
+        ..Default::default()
+    })
+}
+
+/// Reads a ZIP 248 version 7 transaction with the newer Zcash library, which is the one that
+/// knows the format. The result has the meaning of [`read_with_library`]: the bytes as received and the library's
+/// transaction id in an [`OpaqueTx`], and the inputs, outputs, lock time and expiry height next to them.
+///
+/// A version 7 coinbase transaction has no transparent input: the library marks it by a coinbase bundle, and the
+/// block height is the expiry height. The version 5 coinbase has one input with a null previous output, and that
+/// is the shape every other reader of `UtxoTx` knows (`is_coinbase`, the history collector's skip of a null
+/// previous output), so a version 7 coinbase is given that one marker input: null previous output, empty script,
+/// final sequence number. The bytes and the transaction id are the received ones, so the marker is not part of them.
+fn read_with_library_v7(bytes: &[u8]) -> Result<UtxoTx, serialization::Error> {
+    let mut rest: &[u8] = bytes;
+    let ztx = ZTransactionV7::read(&mut rest, BranchIdV7::Nu8)
+        .map_err(|e| serialization::Error::Custom(format!("Zcash reader: {e}")))?;
+    if !rest.is_empty() {
+        return Err(serialization::Error::UnreadData);
+    }
+    let word = |range: std::ops::Range<usize>| -> Result<u32, serialization::Error> {
+        let raw: [u8; 4] = bytes
+            .get(range)
+            .and_then(|slice| slice.try_into().ok())
+            .ok_or(serialization::Error::UnexpectedEnd)?;
+        Ok(u32::from_le_bytes(raw))
+    };
+    let version = word(0..4)? & 0x7FFF_FFFF;
+    let version_group_id = word(4..8)?;
+
+    let (mut inputs, outputs): (Vec<TransactionInput>, Vec<TransactionOutput>) = match ztx.transparent_bundle() {
+        Some(bundle) => (
+            bundle
+                .vin()
+                .iter()
+                .map(|input| TransactionInput {
+                    previous_output: OutPoint {
+                        hash: H256::from(*input.prevout().hash()),
+                        index: input.prevout().n(),
+                    },
+                    script_sig: Bytes::from(input.script_sig().0 .0.clone()),
+                    sequence: input.sequence(),
+                    script_witness: vec![],
+                })
+                // The post-quantum inputs follow the legacy ones. Their authorizing data is not a legacy script
+                // and is not mapped, so the script is empty; the spent outpoint and the sequence number are kept.
+                .chain(bundle.pq_inputs().iter().map(|input| TransactionInput {
+                    previous_output: OutPoint {
+                        hash: H256::from(*input.prevout().hash()),
+                        index: input.prevout().n(),
+                    },
+                    script_sig: Bytes::default(),
+                    sequence: input.sequence(),
+                    script_witness: vec![],
+                }))
+                .collect(),
+            bundle
+                .vout()
+                .iter()
+                .map(|output| TransactionOutput {
+                    value: u64::from(output.value()),
+                    script_pubkey: Bytes::from(output.script_pubkey().0 .0.clone()),
+                })
+                // The post-quantum outputs follow the legacy ones, which is also their order in the shared
+                // outpoint index space. A post-quantum output has no script. Its locking data is the format
+                // byte, the scheme byte and the 32-byte commitment, in the order of the wire encoding after the
+                // value, so that the script bytes identify what the output is locked to. The library accepts any
+                // scheme byte; with the byte 0x20 these 34 bytes would read as a witness script hash script, but
+                // consensus defines only the scheme 1, so a valid chain does not carry such an output.
+                .chain(bundle.pq_outputs().iter().map(|output| {
+                    let mut locking = Vec::with_capacity(2 + output.commitment().as_bytes().len());
+                    locking.push(V7_PQ_OUTPUT_FORMAT);
+                    locking.push(output.scheme().to_byte());
+                    locking.extend_from_slice(output.commitment().as_bytes());
+                    TransactionOutput {
+                        value: u64::from(output.value()),
+                        script_pubkey: Bytes::from(locking),
+                    }
+                }))
+                .collect(),
+        ),
+        None => (vec![], vec![]),
+    };
+    if inputs.is_empty() && is_v7_coinbase(&ztx) {
+        inputs.push(TransactionInput {
+            previous_output: OutPoint::null(),
+            script_sig: Bytes::default(),
+            sequence: u32::MAX,
+            script_witness: vec![],
+        });
+    }
+
+    Ok(UtxoTx {
+        version: version as i32,
+        overwintered: true,
+        version_group_id,
+        inputs,
+        outputs,
+        lock_time: ztx.lock_time(),
+        expiry_height: u32::from(ztx.expiry_height()),
+        zcash: true,
+        consensus_branch_id: u32::from(ztx.consensus_branch_id()),
         opaque: Some(OpaqueTx {
             raw: Bytes::from(bytes.to_vec()),
             txid: H256::from(*ztx.txid().as_ref()),
@@ -325,6 +453,121 @@ mod tests {
         .write(&mut built)
         .unwrap();
         agree(&built, "library-built");
+    }
+
+    // A mainnet NU8 version 7 coinbase transaction (block 3704570), as the chain serves it.
+    const MAINNET_V7_COINBASE: &str =
+        "0700008020a387879230e142fa863800030000040484fdffffffff0100147b7b02000000000500e880000000000000020000260001fcfb7b02000000001976a914626880df2ad8f35605e17dc8d2c18647d95cc42488ac000001004dfa86380085ba1a030000000002000f5e5f0000000000010a943f00000000002cf09f8cb8058f10b0cc00466f756e647279205a6361736820506f6f6c2023507269766163794d6174746572730000";
+    const MAINNET_V7_COINBASE_TXID: &str = "cf43b40342abd14460b9f0b34cd3c0ce7f414880e4287bd6d06ca3748778727a";
+
+    #[test]
+    fn a_mainnet_version_7_coinbase_is_read_with_the_chain_txid() {
+        let bytes = hex::decode(MAINNET_V7_COINBASE).unwrap();
+        let tx = read_utxo_tx(&bytes).expect("a mainnet version 7 transaction is read");
+        assert_eq!((tx.version, tx.overwintered, tx.zcash), (7, true, true));
+        assert_eq!(tx.version_group_id, 0x8787_a320);
+        assert_eq!(tx.consensus_branch_id, 0x42e1_3092);
+        // The chain shows transaction ids byte-reversed.
+        assert_eq!(tx.hash().reversed().to_string(), MAINNET_V7_COINBASE_TXID);
+        // The bytes are the received ones, not a re-encoding of the converted fields.
+        assert_eq!(serialize(&tx).take(), bytes);
+        assert_eq!(tx.outputs.len(), 1);
+        assert_eq!(tx.outputs[0].value, 41_679_868);
+        assert_eq!(
+            hex::encode(tx.outputs[0].script_pubkey.to_vec()),
+            "76a914626880df2ad8f35605e17dc8d2c18647d95cc42488ac"
+        );
+        assert_eq!((tx.lock_time, tx.expiry_height), (0, 3_704_570));
+        // The bytes carry no transparent input; a coinbase is given the one marker input of the version 5 shape.
+        assert!(tx.is_coinbase());
+        assert_eq!(tx.inputs.len(), 1);
+        assert!(tx.inputs[0].previous_output.is_null());
+        assert!(tx.inputs[0].script_sig.is_empty());
+        assert_eq!(tx.inputs[0].sequence, u32::MAX);
+    }
+
+    // The vectors "MIXED" and "COINBASE" of zcash-test-vectors, ZIP 248 post-quantum set, as imported into
+    // zcash_primitives 0.32.1 (src/transaction/tests/data/zip_0248/zakura_pq/zip_0248_pq.rs).
+    const PQ_MIXED: &str = "0700008020a387879230e14264000000020000e803000000000000050018fcffffffffffff010000e801010101010101010101010101010101010101010101010101010101010101010100000000ffffffff022c010000000000000152c800000000000000015302020202020202020202020202020202020202020202020202020202020202020205000000feffffff0303030303030303030303030303030303030303030303030303030303030303010000000000000002900100000000000000011111111111111111111111111111111111111111111111111111111111111111580200000000000000012222222222222222222222222222222222222222222222222222222222222222b6c62d00010000110100015101000502aabb01510100020151";
+    // The transaction id of "MIXED" in the library's byte order (the chain shows it reversed).
+    const PQ_MIXED_TXID: &str = "bf2c40320aa50fbe578818378378c6a59cdc23f5051b77bb119f3d5b08b7227c";
+    const PQ_COINBASE: &str = "0700008020a387879230e142c1c62d00020000a0eacdf7ffffffff010060153208000000000200002e00000001601532080000000000017777777777777777777777777777777777777777777777777777777777777777010018c1c62d00902f5009000000000100301a1e0100000000000000";
+
+    #[test]
+    fn the_post_quantum_parts_of_a_version_7_transaction_follow_the_legacy_ones() {
+        let bytes = hex::decode(PQ_MIXED).unwrap();
+        let tx = read_utxo_tx(&bytes).expect("a version 7 transaction with post-quantum parts is read");
+        assert_eq!(hex::encode(tx.hash().take()), PQ_MIXED_TXID);
+        assert_eq!(serialize(&tx).take(), bytes);
+
+        // One legacy input and two post-quantum inputs, in this order.
+        assert_eq!(tx.inputs.len(), 3);
+        assert_eq!(tx.inputs[0].previous_output.hash, H256::from([0x01; 32]));
+        assert_eq!(tx.inputs[0].previous_output.index, 0);
+        assert_eq!(tx.inputs[0].sequence, u32::MAX);
+        let pq_inputs = [(0x02u8, 5u32, 0xffff_fffeu32), (0x03, 1, 0)];
+        for (input, (fill, index, sequence)) in tx.inputs[1..].iter().zip(pq_inputs) {
+            assert_eq!(input.previous_output.hash, H256::from([fill; 32]));
+            assert_eq!(input.previous_output.index, index);
+            assert_eq!(input.sequence, sequence);
+            assert!(input.script_sig.is_empty());
+            assert!(input.script_witness.is_empty());
+        }
+        // The marker input is for a coinbase without inputs only.
+        assert!(!tx.is_coinbase());
+
+        // Two legacy outputs, then two post-quantum outputs: format 0, scheme 1, the 32-byte commitment.
+        assert_eq!(tx.outputs.len(), 4);
+        assert_eq!((tx.outputs[0].value, tx.outputs[1].value), (300, 200));
+        assert_eq!(tx.outputs[0].script_pubkey.to_vec(), vec![0x52]);
+        assert_eq!(tx.outputs[1].script_pubkey.to_vec(), vec![0x53]);
+        for (output, (value, fill)) in tx.outputs[2..].iter().zip([(400u64, 0x11u8), (600, 0x22)]) {
+            assert_eq!(output.value, value);
+            let locking = [vec![0u8, 1], vec![fill; 32]].concat();
+            assert_eq!(output.script_pubkey.to_vec(), locking);
+            // The history and address code reads no address and no standard type out of it.
+            let script = script::Script::from(locking);
+            assert_eq!(script.script_type(), script::ScriptType::NonStandard);
+            assert!(script.extract_destinations().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_version_7_coinbase_with_only_a_post_quantum_output_has_the_marker_input() {
+        let bytes = hex::decode(PQ_COINBASE).unwrap();
+        let tx = read_utxo_tx(&bytes).expect("a version 7 coinbase with a post-quantum output is read");
+        assert!(tx.is_coinbase());
+        assert_eq!(tx.inputs.len(), 1);
+        assert_eq!(tx.outputs.len(), 1);
+        assert_eq!(tx.outputs[0].script_pubkey.len(), 34);
+        assert_eq!(serialize(&tx).take(), bytes);
+    }
+
+    #[test]
+    fn a_version_7_transaction_with_another_version_group_id_is_not_read() {
+        let mut bytes = hex::decode(MAINNET_V7_COINBASE).unwrap();
+        bytes[4] ^= 0x01;
+        assert!(!is_zip248_v7(&bytes));
+        assert!(read_utxo_tx(&bytes).is_err());
+        // Cut short or followed by more bytes, a mainnet version 7 transaction is refused as well.
+        let valid = hex::decode(MAINNET_V7_COINBASE).unwrap();
+        for end in 0..valid.len() {
+            assert!(read_utxo_tx(&valid[..end]).is_err(), "cut at {end}");
+        }
+        let mut longer = valid;
+        longer.push(0);
+        assert_eq!(read_utxo_tx(&longer), Err(serialization::Error::UnreadData));
+    }
+
+    #[test]
+    fn only_a_version_7_header_with_the_zip248_group_id_goes_to_the_newer_library() {
+        let header = |version: u32, group: u32| [(version | (1 << 31)).to_le_bytes(), group.to_le_bytes()].concat();
+        assert!(is_zip248_v7(&header(7, 0x8787_A320)));
+        assert!(!is_zip248_v7(&header(7, 0x7461_6368)));
+        assert!(!is_zip248_v7(&header(6, 0x8787_A320)));
+        assert!(!is_zip248_v7(&header(8, 0x8787_A320)));
+        assert!(!is_zip248_v7(&[0x07, 0, 0, 0, 0x20, 0xa3, 0x87, 0x87]));
+        assert!(!is_zip248_v7(&[0x07, 0, 0, 0x80]));
     }
 
     /// A transaction read by the library is never signed: the signer refuses it by its own error.
