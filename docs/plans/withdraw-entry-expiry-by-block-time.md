@@ -1,6 +1,6 @@
 # Plan: expire a withdraw's recorded spend by the chain's real block time
 
-**Status:** in progress (item 1 built in PR #674, merged 2026-12-20; three points carried over from its review are being built; item 2, one record per address script, not started) — **Last reviewed:** 2026-12-26
+**Status:** in progress (item 1 built in PR #674, merged 2026-12-20; the three points carried over from its review built in PR #728, merged 2026-12-27; item 2, one record per address script, not started) — **Last reviewed:** 2026-12-27
 
 > **Context.** Field test of 2026-10-30: two `withdraw` + `send_raw_transaction`
 > pairs for DOGE, three seconds apart, from one address. The second withdraw
