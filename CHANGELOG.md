@@ -24,13 +24,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     nowhere, the same shape as a version 5 coinbase.
   - *Post-quantum parts:* inputs and outputs of the new post-quantum kind are listed after the ordinary ones, in
     the order in which outputs are numbered on the chain.
-  - *Not changed:* version 4, 5 and 6 transactions are read as before, and a version 7 transaction with another
+  - *Not changed:* version 4 and 5 transactions are read as before, and a version 6 or 7 transaction with another
     version group id is still refused. The node does not build or sign version 7 transactions; ZEC sends stay
     version 5.
   - *Dependencies:* the newer library is a second copy next to the one the shielded coins (ARRR) use, which stays at
     the release of 0.6.0. Only the reader uses it. Two libraries that the shielded coins share with it move to a
     newer patch release: `incrementalmerkletree` from 0.9.0 to 0.9.1 and `sinsemilla` from 0.2.0 to 0.2.1.
   - Detail: PR #729; issue #699.
+- **ZEC version 6 transactions made since NU8 are read.** Since NU8, wallets send version 6 transactions under the
+  NU8 consensus branch id `0x42E13092`. 0.6.0 refused each of them with "invalid consensus branch id 0x42e13092", so
+  such a payment was missing from the history. The node now reads version 6 with the same newer library release as
+  version 7, which knows NU8. Version 6 transactions from before NU8 are read with the same result as before.
+  - *Tested:* a test reads every pair of transaction version and consensus branch id that the library allows from
+    NU5 on: version 5 under each branch id from NU5 to NU8, version 6 under NU6.3, NU7 and NU8, and version 7 under
+    NU8. Version 5 stays on the shared parser. A version 6 transaction with a branch id that no library release
+    knows is still refused with an error.
+  - Detail: issue #699.
 - **ZEC pays the ZIP 317 fee again with the current coins entry.** The shared coins file names the NU8 branch id
   `42e13092` for ZEC since 2026-12-17. 0.6.0 chose the ZIP 317 fee only for NU7's branch id, so with that entry it
   paid a fee by size from the entry's `txfee` instead. The NU8 branch id now selects ZIP 317 as NU7's does, under
@@ -38,7 +47,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Plans touched
 
-- [`docs/plans/zec-v5-transactions.md`](docs/plans/zec-v5-transactions.md): Z4 notes the version 7 reader, Z9 is
+- [`docs/plans/zec-v5-transactions.md`](docs/plans/zec-v5-transactions.md): Z4 notes the version 7 reader and the version 6 reader for NU8, Z9 is
   done in the shared coins file, Z10 notes the NU8 branch id.
 
 ## [0.6.0-beta.1] — 2026-12-26
