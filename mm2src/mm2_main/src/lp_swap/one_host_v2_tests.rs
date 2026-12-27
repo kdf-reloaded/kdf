@@ -1550,3 +1550,408 @@ fn t52_30_each_refund_step_of_version_two_is_wired_for_one_answer() {
     assert_eq!(taker.matches("plain_unanswered=true;").count(), 1);
     assert_eq!(maker.matches("plain_unanswered=true;").count(), 1);
 }
+
+// The recovery of a swap whose read outside a refund step ended at its bound
+// (docs/plans/v2-recovery-of-capped-endings.md).
+//
+// The gate is the one `recover_funds_of_swap` uses, run on the saved events; the refund step it builds is the one the
+// existing endings run, and its reads are the two-host reads above, inside the attempt the call records.
+
+use crate::mm2::lp_swap::evidence_wait::{recovery_unanswered_text, Read};
+use crate::mm2::lp_swap::maker_swap_v2::{claim_step_from_history, recoverable_maker_refund, ClaimStep};
+use crate::mm2::lp_swap::swap_v2_common::{judge_look, undetermined_cap_reason, Look, StoredTxPreimage};
+use crate::mm2::lp_swap::taker_swap_v2::{claim_inputs_from_history, recoverable_taker_refund, RecoverableTakerRefund};
+use coins::eth::EthCoin;
+
+fn preimage() -> StoredTxPreimage {
+    StoredTxPreimage {
+        preimage: BytesJson::from(vec![0xC1]),
+        signature: BytesJson::from(vec![0xC2]),
+    }
+}
+
+/// The taker's two states that search for the maker's claim of the taker payment.
+fn taker_payment_sent_states() -> [TakerV2Event; 2] {
+    let sent = |skipped: bool| {
+        let (taker_payment, maker_payment) = (
+            StoredTx::with_fixed_hash(vec![0xBB]),
+            StoredTx::with_fixed_hash(vec![0xAA]),
+        );
+        if skipped {
+            TakerV2Event::TakerPaymentSentPreimageSendingSkipped {
+                maker_coin_start_block: 1,
+                taker_coin_start_block: 2,
+                negotiation_data: taker_negotiation(),
+                taker_payment,
+                maker_payment,
+            }
+        } else {
+            TakerV2Event::TakerPaymentSent {
+                maker_coin_start_block: 1,
+                taker_coin_start_block: 2,
+                negotiation_data: taker_negotiation(),
+                taker_payment,
+                maker_payment,
+            }
+        }
+    };
+    [sent(false), sent(true)]
+}
+
+/// The taker's state that reads the confirmation of the maker payment.
+fn maker_payment_received() -> TakerV2Event {
+    TakerV2Event::MakerPaymentAndFundingSpendPreimgReceived {
+        maker_coin_start_block: 1,
+        taker_coin_start_block: 2,
+        negotiation_data: taker_negotiation(),
+        taker_funding: StoredTx::with_fixed_hash(vec![0xCC]),
+        funding_spend_preimage: preimage(),
+        maker_payment: StoredTx::with_fixed_hash(vec![0xAA]),
+    }
+}
+
+/// The maker's state that searches for the spend of the taker funding.
+fn maker_payment_sent() -> MakerV2Event {
+    MakerV2Event::MakerPaymentSentFundingSpendGenerated {
+        maker_coin_start_block: 1,
+        taker_coin_start_block: 2,
+        negotiation_data: maker_negotiation(),
+        maker_payment: StoredTx::with_fixed_hash(vec![0xAA]),
+        taker_funding: StoredTx::with_fixed_hash(vec![0xCC]),
+        funding_spend_preimage: preimage(),
+    }
+}
+
+/// The maker's two states that read the confirmation of the taker payment.
+fn taker_payment_received_states() -> [MakerV2Event; 2] {
+    let (maker_payment, taker_payment) = (
+        StoredTx::with_fixed_hash(vec![0xAA]),
+        StoredTx::with_fixed_hash(vec![0xEE]),
+    );
+    [
+        MakerV2Event::TakerPaymentReceived {
+            maker_coin_start_block: 1,
+            taker_coin_start_block: 2,
+            negotiation_data: maker_negotiation(),
+            maker_payment: maker_payment.clone(),
+            taker_payment: taker_payment.clone(),
+        },
+        MakerV2Event::TakerPaymentReceivedPreimageSkipped {
+            maker_coin_start_block: 1,
+            taker_coin_start_block: 2,
+            negotiation_data: maker_negotiation(),
+            maker_payment,
+            taker_payment,
+        },
+    ]
+}
+
+/// The undetermined error of a read as a coin reports it.
+fn undetermined_read() -> String { coins::swap_evidence::undetermined("the nodes disagree", &["a.test", "b.test"]) }
+
+/// The `Aborted` event a taker run writes when its read `read` on `ticker` ended at its bound.
+fn taker_bound(read: CappedRead, ticker: &str) -> TakerV2Event {
+    TakerV2Event::Aborted {
+        reason: undetermined_cap_reason(read, ticker, &undetermined_read()),
+    }
+}
+
+/// The `Aborted` event a maker run writes when its read `read` on `ticker` ended at its bound.
+fn maker_bound(read: CappedRead, ticker: &str) -> MakerV2Event {
+    MakerV2Event::Aborted {
+        reason: undetermined_cap_reason(read, ticker, &undetermined_read()),
+    }
+}
+
+/// One attempt of the refund of the taker payment on KMD as the recovery makes it, over two scripted hosts: the refund
+/// gate reads `gate`, then the look for the maker's claim reads `look` (an answer `true` is a determined "not spent").
+/// `claim` is a claim the look found instead, with whether its secret matches the hash. The answer is the recovery's:
+/// the refund, the claim of the maker payment on MARTY, or the "not determined" text of the read.
+async fn taker_payment_attempt(
+    gate: [Option<bool>; 2],
+    look: [Option<bool>; 2],
+    claim: Option<bool>,
+) -> Result<RecoveredSwap, String> {
+    let unanswered =
+        |read: CappedRead, text: &str| recovery_unanswered_text("KMD", read.read_kind(), text, "taker payment");
+    match read_of_two_hosts(gate).await {
+        Ok(true) => (),
+        Ok(false) => return Err("too early".to_owned()),
+        Err(text) => return Err(unanswered(CappedRead::TakerRefundGate, &text)),
+    }
+    let found = match claim {
+        Some(matches) => Ok(Some((matches, ()))),
+        None => read_of_two_hosts(look)
+            .await
+            .map(|not_spent| (!not_spent).then_some((false, ()))),
+    };
+    match judge_look(found, false) {
+        Look::RefundGoesOn => Ok(my_refund("KMD")),
+        Look::Claimed(()) => Ok(RecoveredSwap {
+            action: RecoveredSwapAction::SpentOtherPayment,
+            coin: "MARTY".to_owned(),
+            transaction: tx(MY_CLAIM),
+        }),
+        Look::Unanswered(text) => Err(unanswered(CappedRead::TakerRefundLook, &text)),
+    }
+}
+
+/// One attempt of the refund of the taker funding on KMD as the recovery makes it on `branch`, over two scripted hosts:
+/// the search for the spend of the funding reads `search` (an answer `true` is a determined "not spent").
+async fn taker_funding_attempt(
+    branch: FundingRefundBranch,
+    search: [Option<bool>; 2],
+) -> Result<RecoveredSwap, String> {
+    match on_funding_branch(&branch, read_of_two_hosts(search)).await {
+        Ok(true) => Ok(my_refund("KMD")),
+        Ok(false) => Err("the taker funding is spent".to_owned()),
+        Err(text) => Err(recovery_unanswered_text(
+            "KMD",
+            CappedRead::FundingRefundSearch.read_kind(),
+            &text,
+            "taker funding",
+        )),
+    }
+}
+
+/// One attempt of the refund of the maker payment on RIN as the recovery makes it for `claim_step`, over two scripted
+/// hosts: the refund gate reads `gate`, then, for a swap that reached the claim step, the strict look at the taker
+/// payment on MARTY reads `look` (an answer `true` is a determined "not spent").
+async fn maker_payment_attempt(
+    claim_step: &ClaimStep,
+    gate: [Option<bool>; 2],
+    look: [Option<bool>; 2],
+) -> Result<RecoveredSwap, String> {
+    match read_of_two_hosts(gate).await {
+        Ok(true) => (),
+        Ok(false) => return Err("too early".to_owned()),
+        Err(text) => return Err(recovery_unanswered_text("RIN", Read::Gate, &text, "maker payment")),
+    }
+    match claim_step {
+        ClaimStep::NotReached => (),
+        ClaimStep::Unknown => return Err("history lacks inputs".to_owned()),
+        ClaimStep::Reached { .. } => {
+            let found = strict(read_of_two_hosts(look))
+                .await
+                .map(|not_spent| (!not_spent).then_some((false, ())));
+            match judge_look(found, true) {
+                Look::RefundGoesOn => (),
+                Look::Claimed(()) => return Err("claimed".to_owned()),
+                Look::Unanswered(text) => {
+                    return Err(recovery_unanswered_text("MARTY", Read::Look, &text, "maker payment"))
+                },
+            }
+        },
+    }
+    Ok(my_refund("RIN"))
+}
+
+/// Runs `attempt` as `recover_funds_of_swap` runs an attempt of a swap of version two and answers its answer and the
+/// entry it wrote.
+fn recorded<Fut>(node: &Node, uuid: Uuid, attempt: Fut) -> (Result<RecoveredSwap, String>, RecoveryEntry)
+where
+    Fut: std::future::Future<Output = Result<RecoveredSwap, String>>,
+{
+    let answer = block_on(recorded_attempt(&node.ctx, uuid, RecoveryStages::for_v2(), |_| attempt));
+    let entry = node.entries(&uuid).last().cloned().expect("the attempt wrote no entry");
+    (answer, entry)
+}
+
+/// The taker's search for the maker's claim of the taker payment ended at its bound, in either state: the recovery
+/// builds the refund of the taker payment from the saved events, with the inputs of its look. Both hosts undetermined,
+/// or two hosts that disagree, build no refund and answer the "not determined" text; one host back refunds the taker
+/// payment, with `sent_on_one_host` and noted for the follow-up; a found claim whose secret matches the hash claims the
+/// maker payment.
+#[test]
+fn a_taker_payment_left_at_the_bound_of_the_claim_search_is_refunded_or_claimed_by_the_recovery() {
+    let node = Node::new();
+    let started = NOW - DAY;
+    let agreed = [Some(true), Some(true)];
+    for sent in taker_payment_sent_states() {
+        let events = vec![sent, taker_bound(CappedRead::TakerPaymentSpendSearch, "KMD")];
+        match recoverable_taker_refund::<EthCoin, EthCoin>(&events) {
+            Some(RecoverableTakerRefund::Payment(step)) => {
+                assert_eq!(step.taker_payment, StoredTx::with_fixed_hash(vec![0xBB]));
+                assert!(matches!(step.reason, AbortReason::MakerDidNotSpendInTime(_)));
+            },
+            _ => panic!("the recovery does not build the refund of the taker payment"),
+        }
+        assert!(
+            claim_inputs_from_history(&events).is_some(),
+            "the look lacks its inputs"
+        );
+
+        for look in [[None, None], [Some(true), Some(false)]] {
+            let uuid = node.store_taker("KMD", started, events.clone(), true);
+            let (answer, entry) = recorded(&node, uuid, taker_payment_attempt(agreed, look, None));
+            let text = answer.expect_err("a refund on undetermined reads");
+            assert!(text.contains("did not give an answer the refund may rest on"), "{text}");
+            assert!(text.contains("the taker payment is not refunded"), "{text}");
+            assert_eq!(entry.action, None);
+            assert!(!entry.sent_on_one_host);
+            assert!(!noted_for_followup(&node, &uuid));
+        }
+
+        let uuid = node.store_taker("KMD", started, events.clone(), true);
+        let (answer, entry) = recorded(&node, uuid, taker_payment_attempt(agreed, [Some(true), None], None));
+        let refunded = answer.expect("one host back refunds the taker payment");
+        assert_eq!(refunded.action, RecoveredSwapAction::RefundedMyPayment);
+        assert_eq!(entry.action, Some(RecoveredSwapAction::RefundedMyPayment));
+        assert_eq!(entry.coin.as_deref(), Some("KMD"));
+        assert!(entry.sent_on_one_host);
+        assert!(noted_for_followup(&node, &uuid), "the follow-up was not told");
+        assert_eq!(warnings_with(&uuid, ONE_HOST_WARNING), 1);
+
+        let uuid = node.store_taker("KMD", started, events.clone(), true);
+        let (answer, entry) = recorded(&node, uuid, taker_payment_attempt(agreed, [None, None], Some(true)));
+        assert_eq!(
+            answer.expect("a matching claim claims the maker payment").action,
+            RecoveredSwapAction::SpentOtherPayment
+        );
+        assert_eq!(entry.action, Some(RecoveredSwapAction::SpentOtherPayment));
+        assert!(!entry.sent_on_one_host);
+        assert!(noted_for_followup(&node, &uuid), "the claim was not noted");
+
+        // A found spend whose secret does not match the hash builds nothing.
+        let uuid = node.store_taker("KMD", started, events.clone(), true);
+        let (answer, _) = recorded(&node, uuid, taker_payment_attempt(agreed, agreed, Some(false)));
+        assert!(answer.is_err());
+    }
+}
+
+/// The taker's read of the maker payment's confirmation ended at its bound: the recovery builds the refund of the
+/// taker funding. That bound lies after the funding lock time, so the refund is the timelock one, and one host back
+/// refunds the funding with `sent_on_one_host`; the refund that reveals the secret would never be sent on one answer.
+#[test]
+fn a_taker_funding_left_at_the_bound_of_the_maker_payment_confirmation_is_refunded_by_the_recovery() {
+    let node = Node::new();
+    let events = vec![
+        maker_payment_received(),
+        taker_bound(CappedRead::MakerPaymentConfirmation, "MARTY"),
+    ];
+    match recoverable_taker_refund::<EthCoin, EthCoin>(&events) {
+        Some(RecoverableTakerRefund::Funding(step)) => {
+            assert_eq!(step.taker_funding, StoredTx::with_fixed_hash(vec![0xCC]));
+            assert_eq!((step.maker_coin_start_block, step.taker_coin_start_block), (1, 2));
+        },
+        _ => panic!("the recovery does not build the refund of the taker funding"),
+    }
+    let uuid = node.store_taker("KMD", NOW - DAY, events.clone(), true);
+    let (answer, entry) = recorded(
+        &node,
+        uuid,
+        taker_funding_attempt(FundingRefundBranch::Timelock, [Some(true), None]),
+    );
+    assert_eq!(
+        answer.expect("one host back refunds the funding").action,
+        RecoveredSwapAction::RefundedMyPayment
+    );
+    assert!(entry.sent_on_one_host);
+    assert!(noted_for_followup(&node, &uuid));
+
+    let uuid = node.store_taker("KMD", NOW - DAY, events, true);
+    let (answer, entry) = recorded(
+        &node,
+        uuid,
+        taker_funding_attempt(FundingRefundBranch::Secret, [Some(true), None]),
+    );
+    assert!(
+        answer.is_err(),
+        "the refund that reveals the secret was sent on one answer"
+    );
+    assert!(!entry.sent_on_one_host);
+}
+
+/// The maker's search for the spend of the taker funding, or its read of the taker payment's confirmation in either
+/// state, ended at its bound: the recovery builds the refund of the maker payment. After the search the swap did not
+/// reach the claim step and the refund needs no look; after the confirmation read the strict look at the taker payment
+/// runs first and keeps two agreeing hosts. One host back on the gate refunds the maker payment with
+/// `sent_on_one_host`.
+#[test]
+fn a_maker_payment_left_at_the_bound_of_a_read_outside_its_refund_step_is_refunded_by_the_recovery() {
+    let node = Node::new();
+    let [received, received_skipped] = taker_payment_received_states();
+    let endings = [
+        (maker_payment_sent(), CappedRead::FundingSpendSearch, false),
+        (received, CappedRead::TakerPaymentConfirmation, true),
+        (received_skipped, CappedRead::TakerPaymentConfirmation, true),
+    ];
+    for (state, read, look_runs) in endings {
+        let events = vec![state, maker_bound(read, "MARTY")];
+        let step = recoverable_maker_refund::<EthCoin, EthCoin>(&events)
+            .expect("the recovery does not build the refund of the maker payment");
+        assert_eq!(step.maker_payment, StoredTx::with_fixed_hash(vec![0xAA]));
+        let claim_step = claim_step_from_history(&events);
+        match (&claim_step, look_runs) {
+            (ClaimStep::NotReached, false) => (),
+            (ClaimStep::Reached { taker_payment }, true) => {
+                assert_eq!(taker_payment, &StoredTx::with_fixed_hash(vec![0xEE]))
+            },
+            _ => panic!("{claim_step:?} for {read:?}"),
+        }
+
+        let uuid = node.store_maker("RIN", NOW - DAY, events.clone(), true);
+        let attempt = maker_payment_attempt(&claim_step, [Some(true), None], [Some(true), Some(true)]);
+        let (answer, entry) = recorded(&node, uuid, attempt);
+        assert_eq!(
+            answer
+                .expect("one host back on the gate refunds the maker payment")
+                .action,
+            RecoveredSwapAction::RefundedMyPayment
+        );
+        assert_eq!(entry.coin.as_deref(), Some("RIN"));
+        assert!(entry.sent_on_one_host);
+        assert!(noted_for_followup(&node, &uuid));
+
+        // The look at the taker payment does not take one host's answer.
+        let uuid = node.store_maker("RIN", NOW - DAY, events, true);
+        let attempt = maker_payment_attempt(&claim_step, [Some(true), Some(true)], [Some(true), None]);
+        let (answer, entry) = recorded(&node, uuid, attempt);
+        assert_eq!(answer.is_ok(), !look_runs, "{read:?}");
+        assert!(!entry.sent_on_one_host);
+    }
+}
+
+/// The record of a taker swap that ended at the bound of the search for the maker's claim, stored and read back as the
+/// node reads it, is shown as recoverable; the same state followed by `Aborted` with another reason is not.
+#[test]
+fn a_stored_record_that_ended_at_the_bound_of_the_claim_search_is_shown_as_recoverable() {
+    let node = Node::new();
+    for sent in taker_payment_sent_states() {
+        let ended = vec![sent.clone(), taker_bound(CappedRead::TakerPaymentSpendSearch, "KMD")];
+        let uuid = node.store_taker("KMD", NOW - DAY, ended, true);
+        let stored = block_on(TakerSwapStorage::new(node.ctx.clone()).get_repr(uuid)).unwrap();
+        assert!(recoverable_taker_refund::<EthCoin, EthCoin>(&stored.events).is_some());
+        assert!(node.status(&uuid).unwrap().recoverable);
+
+        let other = vec![sent, TakerV2Event::Aborted {
+            reason: AbortReason::InternalError("another cause".to_owned()),
+        }];
+        let uuid = node.store_taker("KMD", NOW - DAY, other, true);
+        assert!(!node.status(&uuid).unwrap().recoverable);
+    }
+}
+
+/// The recovery runs the refund step the gate builds: the taker's gate decides the step, the refund of the taker
+/// payment is the one attempt of that step, and the refund of the funding goes on to it only when the funding became
+/// the taker payment.
+#[test]
+fn the_recovery_runs_the_refund_step_the_gate_builds() {
+    let taker = taker_source();
+    assert!(taker.contains(&squeezed(
+        "let step: RecoverableTakerRefund<M, T> = match recoverable_taker_refund(&repr.events) {"
+    )));
+    assert!(taker.contains(&squeezed(
+        "RecoverableTakerRefund::Funding(state) => match state.refund_attempt(&sm).await {"
+    )));
+    assert_eq!(
+        taker
+            .matches(&squeezed("payment_state.refund_attempt(&sm, claim_inputs.as_ref())"))
+            .count(),
+        1
+    );
+    let maker = maker_source();
+    assert!(maker.contains(&squeezed(
+        "let state: MakerPaymentRefundRequired<M, T> = match recoverable_maker_refund(&repr.events) {"
+    )));
+}

@@ -25,6 +25,7 @@ use common::custom_futures::FutureTimerExt;
 use common::executor::{spawn, Timer};
 use common::log::{error, warn};
 use common::mm_number::BigDecimal;
+use common::request_caller::{with_caller, RequestCaller};
 use common::{rpc_err_response, rpc_response, HyRes};
 use futures::compat::Future01CompatExt;
 use http::Response;
@@ -577,7 +578,9 @@ pub async fn my_balance_core(
             )))
         },
     };
-    let balance = coin.my_balance().compat().await.mm_err(MyBalanceRpcError::from)?;
+    let balance = with_caller(RequestCaller::MyBalance, coin.my_balance().compat())
+        .await
+        .mm_err(MyBalanceRpcError::from)?;
     let address = coin.my_address().map_to_mm(MyBalanceRpcError::InternalError)?;
     // The EVM family alone knows the field; its one report rule decides the value (CRD ch.63 §63.3.3, R18).
     let gasfree_address = match &coin {

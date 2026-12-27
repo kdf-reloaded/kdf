@@ -9,6 +9,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 <!-- How to add an entry: put it under the matching ### group and #### area (add the area heading if it is missing), as a bold one-sentence summary in plain words, then the detail, ending with "Detail: PR #N; CRD ch.X RY". A change that an older version can no longer read or undo, or that needs a step from the user before or after upgrading, also gets an emphasized plain-words item under "### Breaking changes and upgrade notes" at the top of the section. -->
 <!-- The same PR updates every affected document: the CRD chapter, the plan body and its "Plans touched" row, RELOADED_VS_GLEEC.md, docs/GLEEC_COMPATIBILITY.md and "Known limitations" below; a plan's Status line is left to the maintainer. -->
 
+### Breaking changes and upgrade notes
+
+- **`recover_funds_of_swap` refuses a version-two swap it cannot recover with a new text.** The old text said that
+  only a swap that ended at the deadline of its refund step is recovered; the new one says that only a swap that
+  ended at the deadline of its refund step, or at the deadline of a chain read with its own funds on chain, is
+  recovered. *A client that matches the old text must be updated before upgrading.* Detail: PR #726.
+
+### Added
+
+#### EVM nodes
+
+- **`node_status` shows how many requests were sent to each EVM node, and an hourly log line sums them up.** For an
+  EVM coin, `node_status` now gives per node the number of requests sent to it since the platform was activated, in
+  all and by method (`calls`), the same counts by what started them, such as `my_balance`, `order_check` or `swap`
+  (`calls_by_caller`), and the time the counts started (`calls_since`). Once an hour, when requests were sent in that
+  hour, one INFO line per platform gives the hour's total by method and by caller; it names no node. TRON coins are
+  not counted. No request to a node changes. Details:
+  [EVM nodes that can read the swap history](docs/NETWORK_CONFIG.md#evm-nodes-that-can-read-the-swap-history).
+  Detail: PR #727; CRD ch.35, status note of 2026-12-26 after T35.67; ch.64, status note of 2026-12-26.
+
 ### Changed
 
 #### Swaps
@@ -26,6 +46,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   the lock duration. After that it acts as before. Once the claim is confirmed, the watcher claims the maker payment for
   the taker, as before. The bound leaves a quarter of the lock duration for that claim before the maker can refund its
   own payment. Detail: PR #739; CRD ch.09 §9.10B, status note of 2026-12-26 ("after a refund").
+- **A watcher claims the maker payment at once only after a final claim of the taker payment.** When the maker's
+  claim of the taker payment is not yet final where the watcher would claim the maker payment for the taker, the
+  watcher now sends that claim again and starts no refund, until the swap start plus 1.75 times the lock duration.
+  After that it claims the maker payment while the maker's claim is still seen, and refunds the taker payment only
+  when the maker payment is known not to be claimed. When the maker payment is refunded instead, also after a claim
+  of it by the watcher or by the taker, the job no longer ends there: the watcher refunds the taker payment, at once
+  when it has already claimed or refunded for this swap and otherwise once the refund may start. Settings and
+  details: [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PR #742; CRD ch.09 §9.10B, status note of
+  2026-12-27.
 
 #### UTXO coins and Electrum
 
@@ -37,8 +66,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   sends stay until the coin is disabled. Which coins are offered for a spend, and when an entry expires, is
   unchanged. Detail: PR #728; CRD ch.38 R38.5B.10.
 
+### Fixed
+
+#### Swaps
+
+- **`recover_funds_of_swap` recovers a version-two swap that ended at the deadline of a chain read outside its refund
+  steps.** Four such endings were refused although funds were on chain, a known limitation of 0.6.0: the taker's
+  search for the maker's claim of the taker payment, the taker's read of the maker payment's confirmation, the
+  maker's search for the spend of the taker funding, and the maker's read of the taker payment's confirmation. The
+  call now runs one attempt of the refund step that holds the funds, with fresh reads: the refund of the taker
+  payment (after a look for the maker's claim, which claims the maker payment when it is found), of the taker
+  funding, or of the maker payment. A refund may go out on one host's answer under the existing rule and counts as
+  done only once agreed reads confirm it. The abort texts of these endings no longer tell the user to add a server on
+  a second host; they say what the call does. `my_swap_recovery_status` shows these swaps as recoverable. The answer
+  that refuses every other ending has a new text (see the upgrade note above). Detail: PR #726; CRD ch.51, status
+  notes of 2026-12-26; ch.52, status notes of 2026-12-26 after R18, R19, R30 and R31.
+
 ### Tests
 
+- **A test on a local EVM chain counts the requests of a client loop.** It activates a platform coin and a token
+  on a `geth --dev` node, places maker orders, runs passes of balance, order book, order update and trade preview
+  requests, and prints the counts of `node_status` as the baseline for later savings. It checks that each balance
+  request sends one request to the node and that the order book and a price-only order update send none. It runs in
+  the CI job `evm-geth-tests`. Detail: PR #727; CRD ch.35 T35.69.
 - **The formatting and clippy checks skip the same vendored packages, named in one list.** The root `Cargo.toml`
   lists the vendored workspace packages under `[workspace.metadata.provenance]`, and the `fmt` job, the `clippy`
   job and the pre-commit hook take every other package, through `scripts/first-party-packages.sh`. Before, they
@@ -49,6 +99,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Plans touched
 
+- [`evm-call-grouping-and-caching`](docs/plans/evm-call-grouping-and-caching.md) — in progress: Stage 0 (request
+  counters and the bot-loop test) in PR #727.
 - [`solana-support`](docs/plans/solana-support.md) — SOL and SPL swaps planned for 0.7.0, built and tested on devnet;
   mainnet swaps stay off while no mainnet swap program is deployed; steps S6c, S6b (Token-2022), S11c, S11d and
   S11f, in PR #723.
@@ -93,6 +145,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`zcash-library-nu8-move`](docs/plans/zcash-library-nu8-move.md) — new, planning: moving the whole Zcash library
   family to the NU8 line, with the measured effects on ARRR sending and on the wallet database, and the license
   question of one new crate; the move waits for the answer of that crate's authors; in PR #740.
+- [`v2-recovery-of-capped-endings`](docs/plans/v2-recovery-of-capped-endings.md) — sections 1 to 3 built: the four
+  endings are recovered and their abort texts changed, in PR #726; section 4, the entries of refused calls, is open.
 - [`v2-swap-start-path`](docs/plans/v2-swap-start-path.md) — new, planning: the tag of a new order, the choice
   between the legacy and the version-two machines at swap start, the fresh start for UTXO and EVM pairs, with the
   maintainer's decisions; in PR #737.

@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use coins::utxo::utxo_common::{address_balance as utxo_address_balance, address_from_str_unchecked};
 use common::executor::Timer;
 use common::log;
+use common::request_caller::{with_caller, RequestCaller};
 use futures::channel::mpsc as futures_mpsc;
 use futures::compat::Future01CompatExt;
 use futures::future::{select, Either};
@@ -166,7 +167,9 @@ async fn watched_balance(coin: &MmCoinEnum, watched_address: &Option<String>) ->
             let address = address_from_str_unchecked(c.as_ref(), address)?;
             utxo_address_balance(c, &address).await.map_err(|e| e.to_string())
         },
-        _ => coin.my_balance().compat().await.map_err(|e| e.to_string()),
+        _ => with_caller(RequestCaller::Stream, coin.my_balance().compat())
+            .await
+            .map_err(|e| e.to_string()),
     }
 }
 

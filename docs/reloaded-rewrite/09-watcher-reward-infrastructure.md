@@ -1483,6 +1483,107 @@ B13. **Tests this section adds** (beside those of the plan). A job received
 > - *What it is not.* The watcher never sends the maker's claim and its own
 >   refund in the same round. It does not build or sign anything new.
 
+> **Status note (2026-12-27, Reloaded-original, clean side; maintainer
+> decision of 2026-12-27): a claim that is not final does not lead to the
+> claim of the maker payment at once.** This note adds to B8 and to the two
+> status notes of 2026-12-26 above; their text stays as written. No reference
+> input was used. It needs no Dirty Gate pass.
+>
+> - *Where.* Two places led to the claim of the maker payment on a maker's
+>   claim of the taker payment that was not yet final:
+>   - the end of the wait for the taker's own claim (item 2.4, B8), when the
+>     claim found before the taker lock time has not answered final by then;
+>   - the search of the taker payment, when it finds the maker's claim at or
+>     after the taker lock time. This also covers a resumed job, which comes
+>     back through that search, for example after the watcher's own refund.
+> - *What.* In both places a claim that answers final leads to the claim of
+>   the maker payment, as before. A claim that does not leads to the wait that
+>   follows the taker payment's output (B8), in a form of its own: *after a
+>   claim*.
+> - *Before the help end* (the swap start plus 1.75 times the lock duration,
+>   status note above), that wait acts as after a refund that the watcher did
+>   not send: it sends the maker's claim again, and the last claim seen if it
+>   disappears; it never sends or starts a refund. The first send comes one
+>   search interval after the wait's first round, as after a resume.
+> - *From the help end on*, each round of that wait:
+>   1. looks at the maker payment first. If the maker payment is claimed (in
+>      practice by the taker's own claim), the watcher follows that claim as
+>      in the wait for the claim of the maker payment to become final (B8,
+>      B9), with the latest maker's claim seen, and never starts a refund of
+>      the taker payment. If the maker payment is refunded (a refund that is
+>      final at the swap's confirmation count), the watcher does not claim it
+>      and starts its refund of the taker payment, also while the maker's
+>      claim is still seen and not final, because that refund is the taker's
+>      only way back. A watcher that has acted in this job (below) starts it
+>      at once; any other watcher starts it once the refund may start. If the
+>      maker's claim of the taker payment is final by then, nothing is left to
+>      do and the job ends with the error outcome. A refund of the maker
+>      payment that is not yet final holds any refund for that round, as an
+>      undetermined answer does (item 3);
+>   2. otherwise, if the round sees the maker's claim of the taker payment,
+>      not yet final, the watcher claims the maker payment for the taker at
+>      once, without waiting for that claim to become final;
+>   3. otherwise, if the output reads as not spent, the watcher starts its
+>      refund once the refund may start, but only in a round in which the look
+>      at the maker payment gave a determined answer that it is not spent (a
+>      determined answer that it is not found counts as not claimed). An
+>      undetermined answer or an error holds the refund for that round only;
+>      a refusal of the fetch or the search of the maker payment stops the
+>      job, as in the other waits.
+>   Once a refund has started, B8 and the status note above hold as after the
+>   watcher's own refund. At any time, a final refund of the taker payment
+>   ends the job, and a final maker's claim leads to the claim of the maker
+>   payment, unless the maker payment is refunded (then the job ends with the
+>   error outcome, as in item 1).
+> - *A watcher that has acted.* A watcher has acted in a job when the job has
+>   noted a transaction of its own: its claim of the maker payment or its
+>   refund of the taker payment, as the job noted it after an accepted send,
+>   and as its stored record keeps it across a restart. Sending the maker's
+>   claim again is not a transaction of its own and does not count. A send
+>   that the backend refused does not count until a later send of the same
+>   transaction is accepted, even though it was already published on the
+>   transaction-helper topic. A resumed job whose own refund was sent but
+>   whose record of it could not be written counts as not acted, although it
+>   still recognizes that refund as its own.
+> - *A claim of the maker payment that loses to the maker's refund.* In the
+>   wait for the claim of the maker payment to become final (B8, B9), a final
+>   refund of the maker payment ended the job. It now leads to the wait after
+>   a claim, marked as entered with the maker payment refunded, for every job:
+>   whether the claim that lost was the watcher's own or the taker's. That
+>   wait starts the refund of the taker payment at once for a job that has
+>   acted and once the refund may start for any other, or ends the job with
+>   the error outcome when the maker's claim of the taker payment is final.
+>   In that marked wait, a look that finds the maker payment claimed leads
+>   to the wait for that claim to become final only when the look one
+>   search interval later finds it claimed again; any other answer keeps
+>   the marked wait. So two backends that disagree cannot make the job
+>   switch between the two waits without a pause.
+> - *A wait that starts after the help end.* With a factor for the end of the
+>   wait for the taker's own claim of 1.75 or more, the wait after a claim
+>   starts at or after the help end, so only the rules from the help end on
+>   apply. The help end bounds only this wait and the wait after a refund; the
+>   resend of the maker's claim during the wait for the taker's own claim
+>   (status note "the maker's claim is sent again") is not bounded by it.
+> - *Why, and the trade-off.* From the taker lock time on, a refund of the
+>   taker payment can replace a maker's claim that is not final. A claim of
+>   the maker payment made before then could give the taker both payments, so
+>   before the help end the watcher waits for finality. Waiting without a
+>   bound would harm an offline taker instead: a maker's claim that stays
+>   unconfirmed lets the maker refund its own payment from the maker payment's
+>   lock time on, and the taker would lose its payment without getting the
+>   maker's. So from the help end on the watcher claims the maker payment
+>   while the maker's claim is still seen, which leaves a quarter of the lock
+>   duration before the maker payment's lock time. The taker can still end
+>   with both payments if a refund replaces the maker's claim after that; the
+>   maker can prevent it by getting its claim confirmed. A refund is started
+>   only when the maker payment is known not to be claimed, so the watcher
+>   never starts a refund for a taker that already claimed the maker payment.
+> - *What it is not.* It does not change the wait for the taker's own claim
+>   before its end or the wait after a refund, and in the wait for the claim
+>   of the maker payment to become final only a final refund of the maker
+>   payment changes, as above. After the watcher's own refund, B8 and the
+>   status note above hold unchanged, without the look at the maker payment.
+
 ## 9.10C Reference Answers of the 2026-12-26 Watcher-Families Round
 
 > **Status (2026-12-26; KDF Spec Reader, watcher-families round).** This is
@@ -2442,3 +2543,12 @@ V3. The publish-subscribe overlay the substrate rides on is
   which found no shared sequence; `tools/clean_room_gate.py` was not
   run. *Measure:* 0.01 on the chapter 01 R35 basis. No sentence of this
   chapter is changed.
+- *Reloaded-original addition (2026-12-27): a claim that is not final does
+  not lead to the claim of the maker payment at once (§9.10B B8).* A status
+  note of this date, at the end of §9.10B, records that a maker's claim of
+  the taker payment that is not yet final leads to the wait that follows the
+  taker payment, which claims the maker payment from the help end on while
+  that claim is still seen, and refunds the taker payment only when the maker
+  payment is known not to be claimed or is refunded. *Inputs:* the
+  maintainer's decisions of 2026-12-27 and this repository's own code. No
+  reference input was used. It needs no Dirty Gate pass.

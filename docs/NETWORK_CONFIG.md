@@ -474,8 +474,8 @@ an SLP token's platform as well: a BCH platform whose `bchd_urls` name exactly o
 for the token's reads, its activation answer carries `"swap_evidence_single_bchd_host": true`, and
 one warning names the platform. A refund of the node's own payment is sent on one host's answer
 when fewer than two hosts answer, with this setting `true` or `false`, in a swap of version two
-only once the swap has reached a refund step; it counts as done only once the refund is confirmed
-by agreed reads (see
+only from a refund step or from `recover_funds_of_swap`; it counts as done only once the refund is
+confirmed by agreed reads (see
 [CRD ch.51 §51.6G](reloaded-rewrite/51-legacy-v1-swap-state-machine.md), and for swaps of
 version two [CRD ch.52](reloaded-rewrite/52-swap-v2-state-machine.md) after R34). This is a Reloaded
 addition; the row in [GLEEC_COMPATIBILITY](GLEEC_COMPATIBILITY.md) describes it.
@@ -488,7 +488,7 @@ addition; the row in [GLEEC_COMPATIBILITY](GLEEC_COMPATIBILITY.md) describes it.
 > limitations list them. Finish version-two swaps in the old node before moving, and for any
 > version-two swap list servers on three or more hosts for both coins and keep them reachable until
 > the swap has finished: with two hosts, one that stops answering before the swap has reached a
-> refund step ends it this way. A fix is planned for the next version.
+> refund step ends it this way. From 0.7.0, `recover_funds_of_swap` recovers these four endings.
 
 ### Swap evidence readiness
 
@@ -538,18 +538,28 @@ The request `node_status` (mmrpc 2.0, param `coin`) shows this for an EVM coin, 
 - how deep it was seen to read (`lookback`), and whether its log reads in the hourly check failed at the HTTP level
   (`log_probe_failed`: `null`, or the reason `slow_down` or `http_status` and the time);
 - whether the swap contract and fee calls work;
-- the time of its last check, and whether it is able.
+- the time of its last check, and whether it is able;
+- how many requests were sent to it since the platform coin was activated (for a token too), in all and by method
+  (`calls`).
 
-The answer also gives the swap depth and the number of able hosts. A token answers its platform's nodes. The request
-sends nothing to a node and changes nothing, and its answer holds no URL path, query, key or error text of a node.
-Another coin family answers `FamilyNotSupported`.
+The answer also gives the swap depth and the number of able hosts, the time the request counts started
+(`calls_since`) and the same counts by what started the requests (`calls_by_caller`, for example `my_balance`,
+`order_check`, `swap` or `node_check`; work not tagged counts as `other`). A token answers its platform's nodes.
+The request sends nothing to a node and changes nothing, and its answer holds no URL path, query, key or error text
+of a node. Another coin family answers `FamilyNotSupported`.
+
+Once an hour, when requests were sent in that hour, the node writes one INFO line per EVM platform with the hour's
+total, by method and by caller, for example
+`[ETH] EVM node requests in the last 3600 s: 412; by method: eth_call 230, ...`. The line names no node. Requests to
+TRON nodes are not counted.
 
 > **Compatibility:** a KDF Reloaded addition. GLEEC KDF has no such request. See
 > [GLEEC compatibility](GLEEC_COMPATIBILITY.md).
 
 Read more: CRD chapter 35 (status note of 2026-12-19 after T35.56), chapter 51 (status note of 2026-12-19 on hosts
 that can read the swap history) and chapter 64 (status note of 2026-12-19 after D64.3); for the filter route, chapter 17
-(status note of 2026-12-21 after R17.8.2).
+(status note of 2026-12-21 after R17.8.2); for the request counts, chapter 35 (status note of 2026-12-26 after
+T35.67).
 
 ### EVM node API keys
 
@@ -872,6 +882,11 @@ watcher claimed or refunded for it, the swap shows that in `my_swap_status`, als
 - If a refund of the taker payment was sent by the watcher or sent by the taker, and the watcher then sees the maker's
   claim instead, it sends the claim again instead of its own refund until the swap start plus 1.75 times the lock
   duration, and acts as before after that. This is a fixed bound, not a setting.
+- If the maker's claim of the taker payment is not yet final where the watcher would claim the maker payment for the
+  taker, it sends that claim again and starts no refund until the same bound. After that it claims the maker payment
+  while the maker's claim is still seen, and refunds the taker payment only when the maker payment is known not to be
+  claimed. If the maker payment is refunded instead, the watcher refunds the taker payment: at once when it has
+  already claimed or refunded for this swap, otherwise once the refund may start.
 - Jobs are kept over a restart. A job is stored once the swap's trading fee was checked, in the file
   `RELOADED_WATCHER_JOBS.db` next to `MM2.db` in the wallet's folder under `dbdir`. After a restart each stored job
   continues once both of its coins are activated, with its deadlines counted from the swap's start, so a swap whose
