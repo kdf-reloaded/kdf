@@ -95,7 +95,10 @@ The taker jobs and the maker job are built together in the first version (decisi
   which the watcher looks and resends. A wait or margin is counted from where it starts today (a lock time, or
   the first sight of a spend); the latest time of decision 2 is counted from the swap start. A limit that
   protects a party stays in force: nothing that must be sent before the maker payment's lock time is moved
-  past it.
+  past it. That holds for the taker's claim of the maker payment and for the refund of the taker payment: the
+  refund is sent before 2 × the lock duration from the swap start, whatever `refund_start_factor` and the
+  spread add up to. The spread applies to v1 jobs as well; that part is built under plan
+  `v1-watchers-more-families` (PR #724), together with its change to the end of a v1 job's help.
 
 ## 5. What a watcher checks
 
@@ -273,9 +276,12 @@ Maintainer, 2026-12-26:
 3. Each transaction is signed at one fee. Several fee levels are a later, deliberate option, switched on in the
    node's configuration and per swap (section 10).
 4. A watcher that holds the maker's job stops sending the maker's refund by lock time once it sees the maker's
-   claim of the taker payment, and resends that claim. It returns to the refund only after a refund of the taker
-   payment is final and a safe margin has passed after that, so that the state is clear and the maker has had
-   time to act itself (section 6).
+   claim of the taker payment, and resends that claim. It returns to the refund only after another spend of the
+   taker payment is final and a safe margin has passed after that, so that the state is clear and the maker has
+   had time to act itself (section 6).
+   - *Clarification of 2026-12-27:* "another spend" is a spend on the refund branch of the taker-payment script,
+     which reveals no secret. A final spend that reveals the maker's secret is the maker's claim, whatever its
+     identifier, and ends the refund for good (section 6).
 5. The margins use the `watcher_conf` members and values of v1. No new key (section 4).
 6. The three jobs of one swap count as three against a watcher's limits (section 4).
 
