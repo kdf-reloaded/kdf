@@ -1,6 +1,6 @@
 # Plan: the start path of version-two swaps
 
-**Status:** planning — **Last reviewed:** 2026-12-26
+**Status:** planning — **Last reviewed:** 2026-12-27
 
 **CRD:** ch.13 §13.7B (tags on orders, the choice at swap start, the order-message members), ch.52 (the status
 note of 2026-12-26 after R5 on the fresh start, the pointer after R20, R51, R52, R59), ch.59 (the pointer after
@@ -111,10 +111,10 @@ step.
 
 ## 5. Questions for the maintainer
 
-All six are decided (see Decisions). Question 4 needed no decision here: the order-book mark is decided in the
-discussion of plan [`forced-single-host-evidence`](forced-single-host-evidence.md), where the options are to
-carry the mark only in the order-creation message and announce the order again to change it, to give it a
-message of its own, or to put no mark on the wire.
+Questions 1, 2, 3, 5 and 6 are decided (see Decisions). Question 4 is left to the discussion of plan
+[`forced-single-host-evidence`](forced-single-host-evidence.md), where the options are to carry the order-book mark
+only in the order-creation message and announce the order again to change it, to give it a message of its own, or to
+put no mark on the wire.
 
 ## Decisions
 

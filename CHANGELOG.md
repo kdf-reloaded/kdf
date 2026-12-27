@@ -94,8 +94,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   family to the NU8 line, with the measured effects on ARRR sending and on the wallet database, and the license
   question of one new crate; the move waits for the answer of that crate's authors; in PR #740.
 - [`v2-swap-start-path`](docs/plans/v2-swap-start-path.md) — new, planning: the tag of a new order, the choice
-  between the legacy and the version-two machines at swap start, the fresh start for UTXO and EVM pairs, and six
-  questions for the maintainer; in PR #737.
+  between the legacy and the version-two machines at swap start, the fresh start for UTXO and EVM pairs, with the
+  maintainer's decisions; in PR #737.
 
 ## [0.6.1-beta.1] — unreleased
 
