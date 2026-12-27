@@ -20,6 +20,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   transaction: it does not change how the job ends and is not published to other nodes. Settings and details:
   [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PR #730; CRD ch.09 §9.10B, status note of
   2026-12-26.
+- **After a refund, a watcher helps the maker's claim until a time bound.** When a refund of the taker payment was sent
+  by the watcher or sent by the taker, and the watcher then sees the maker's claim of that payment instead, it sends
+  the claim again instead of its own refund, also when the claim is no longer seen, until the swap start plus 1.75 times
+  the lock duration. After that it acts as before. Once the claim is confirmed, the watcher claims the maker payment for
+  the taker, as before. The bound leaves a quarter of the lock duration for that claim before the maker can refund its
+  own payment. Detail: PR #739; CRD ch.09 §9.10B, status note of 2026-12-26 ("after a refund").
+
+#### UTXO coins and Electrum
+
+- **The expiry of a withdraw's entry reads less from a full node, and the record of a coin's own sends takes less
+  memory.** To time how long the entry of a broadcast withdraw stays, a UTXO coin on a full node now asks only the
+  header of each of the last eleven blocks, not the whole block with its list of transactions. A node that cannot
+  answer that is asked for the whole blocks, as before. The record of the coin's own sends now keeps each send's
+  inputs and change in a smaller form; this matters for a node that runs many swaps, because the entries of swap
+  sends stay until the coin is disabled. Which coins are offered for a spend, and when an entry expires, is
+  unchanged. Detail: PR #728; CRD ch.38 R38.5B.10.
+
+### Tests
+
+- **The formatting and clippy checks skip the same vendored packages, named in one list.** The root `Cargo.toml`
+  lists the vendored workspace packages under `[workspace.metadata.provenance]`, and the `fmt` job, the `clippy`
+  job and the pre-commit hook take every other package, through `scripts/first-party-packages.sh`. Before, they
+  skipped the packages under a `*-patched/` directory, and only the `clippy` job also skipped the two vendored
+  Lightning crates under `mm2src/coins/`; the formatting checks now skip them too. The script fails when a package
+  under a `*-patched/` directory is not listed or a listed package does not exist. Only CI and developer tooling
+  changed. Detail: PR #722.
 
 ### Plans touched
 
@@ -35,6 +61,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   the wording of the error. The open point on the pass-through of the pin is closed for the daemon,
   which reads no server list from the coins file; the rest is work in the coins repository and the
   wallets. Detail: PR #725; CRD ch.38 R38.6.4n, D38.6.4n.1.
+- [`clippy-ci-gate`](docs/plans/clippy-ci-gate.md) — §3 built: one vendored-package list in `Cargo.toml` that the
+  `fmt` job, the `clippy` job and the pre-commit hook read, in PR #722.
+- [`withdraw-entry-expiry-by-block-time`](docs/plans/withdraw-entry-expiry-by-block-time.md) — the points carried
+  over from the code review of PR #674: the header-only read on a full node and the smaller record built, the
+  longer life of an entry on a sleeping computer left as it is, in PR #728.
+- Status lines of 16 plans brought up to date with what is merged:
+  [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md),
+  [`crate-versioning`](docs/plans/crate-versioning.md),
+  [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md),
+  [`qtum-qrc20-stabilization`](docs/plans/qtum-qrc20-stabilization.md),
+  [`rpc-api-reference-wire-parity`](docs/plans/rpc-api-reference-wire-parity.md),
+  [`startup-clock-check`](docs/plans/startup-clock-check.md),
+  [`swap-chain-reading-correctness`](docs/plans/swap-chain-reading-correctness.md),
+  [`swap-confirmation-wait-failover`](docs/plans/swap-confirmation-wait-failover.md),
+  [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md),
+  [`swap-v2-chain-read-agreement`](docs/plans/swap-v2-chain-read-agreement.md),
+  [`tendermint-activation-features`](docs/plans/tendermint-activation-features.md),
+  [`tron-swap-support`](docs/plans/tron-swap-support.md), [`utxo-header-layouts`](docs/plans/utxo-header-layouts.md),
+  [`v1-taker-watchers`](docs/plans/v1-taker-watchers.md),
+  [`withdraw-entry-expiry-by-block-time`](docs/plans/withdraw-entry-expiry-by-block-time.md),
+  [`zec-v5-transactions`](docs/plans/zec-v5-transactions.md). `swap-chain-reading-correctness` is now done; the others
+  keep their open status, with a current list of what is built and what is left. Two body rows that still named
+  merged work as open are corrected (`zec-v5-transactions` Z10, `0.6.0-crd-parity-gaps` B-3); in PR #721.
 - [`zec-v5-transactions`](docs/plans/zec-v5-transactions.md) — done: ZEC sends in the version-5 format and pays
   ZIP 317 fees since 0.5.0, reads version 7 and selects ZIP 317 under NU8 since 0.6.1, and the shared coins file
   carries the ZEC entry; the move of the Zcash libraries continues in `zcash-library-nu8-move`; in PR #740.

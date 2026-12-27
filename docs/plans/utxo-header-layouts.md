@@ -1,6 +1,6 @@
 # Plan: one file per UTXO header layout
 
-**Status:** planning (structure decided, not started) — **Last reviewed:** 2026-12-17
+**Status:** in progress (L1 to L3 built in PRs #669, #681 and #684; open: L4, the coins file, after the v0.6.0 release, and L5, v0.7.0 or later) — **Last reviewed:** 2026-12-26
 
 > **Context:** UTXO chains use many block header layouts. Today their readers sit in one file, and adding a layout means
 > editing about six `match` blocks in three crates. This plan moves every layout into its own file behind one interface,
