@@ -681,6 +681,13 @@ to `MakerPaymentRefundRequired`.
 > give it today, and §51.6L R136 binds it. No sentence of this chapter is
 > changed.
 
+> *Pointer (2026-12-26, KDF Spec Reader; passed the KDF Dirty Gate on
+> 2026-12-26, measure 0.01).* Which signatures make the reference maker accept the taker's
+> payment-spend preimage message in `TakerPaymentReceived`, and whether
+> the message is tied to the gossip peer that delivered it, is recorded
+> in the status note of this date after R51. No sentence of R19 is
+> changed.
+
 **R20.** *The propagation gate.* Before committing its own payment, the
 maker MUST establish that the taker's funding transaction is actually on
 the network. The gate MUST be: poll the taker coin for the transaction
@@ -1569,6 +1576,51 @@ also has an absolute deadline — the ⅔ deadline of R11 for the maker, the
 ⅓ deadline of R24 for the taker — that deadline bounds the *chain*
 waits of that stage and is separate from the message budget.
 
+> *Status note (2026-12-26, KDF Spec Reader; passed the KDF Dirty
+> Gate on 2026-12-26, measure 0.01). The maker's acceptance of the taker's payment-spend preimage
+> message.* Read at the rows `v2.6.0-beta` and `v3.0.0-beta` of
+> [chapter 02](02-baseline-state.md) §2.15A, identical at both. It adds
+> facts to R19, R47 and R49 and changes no sentence of them.
+>
+> 1. *Envelope key.* The reference maker takes the message into the
+>    swap's inbox only when the signed envelope of chapter 33 §33.3.1
+>    carries the counterparty key pinned at swap start and its signature
+>    over the payload verifies against that key (R47). On the maker side
+>    the pinned key is the public key that signed the taker's connect
+>    message in order matching. The taker signs every version-two
+>    message of the swap with the same key: its per-swap key where the
+>    swap has one, its persistent peer-to-peer key otherwise (R47).
+> 2. *Inner signature.* After taking the message, the maker checks the
+>    taker's signature over the spend preimage against the taker's
+>    public key for the taker coin, the one the taker sent in the
+>    negotiation (R19's validation step). On a UTXO taker coin the
+>    signature hash type follows the dex-fee form: one mode for a
+>    standard fee, another for a fee with burn and for no fee
+>    ([chapter 15](15-swap-v2-utxo-path.md), chapter 16 §16.5). On an
+>    EVM taker coin the
+>    message is never awaited, because the maker runs
+>    `TakerPaymentReceivedAndPreimageValidationSkipped`
+>    ([chapter 17](17-swap-v2-evm-path.md) §17.5.1).
+> 3. *No tie to the gossip peer.* The receive path reads only the topic
+>    and the message bytes. It does not look at the gossip author, the
+>    gossip signature, or the peer that forwarded the message. Acceptance
+>    rests on the envelope key alone.
+> 4. *A copy from a third node.* An identical signed copy, published or
+>    forwarded by any node, is accepted like the original. This holds
+>    while the maker runs the swap, so that its inbox exists (R48). The
+>    copy fills the preimage slot, or overwrites an unread earlier copy
+>    with the same bytes (R49). A copy published anew by another node
+>    carries that node's own gossip sequence number, so its gossip
+>    message identifier differs from the original's (chapter 28 R13),
+>    and the duplicate cache does not drop it as already seen. The
+>    message carries no freshness value of its own. The checks of item
+>    1, the swap identifier check of R47 and the preimage validation of
+>    item 2 bind it to the swap and to the taker's keys.
+> 5. *Consequence for a version-two watcher (informative).* A third
+>    node can relay the taker's signed preimage message to the maker,
+>    and the maker accepts it. A third node cannot create one: that
+>    needs the taker's envelope key and the taker's coin key.
+
 **R52.** *Repeat-until-cancelled broadcast, and repeat-until-state-exit
 broadcast.* Outgoing messages other than the two refusals MUST be
 broadcast on a repeating interval. Two cancellation disciplines exist
@@ -1638,6 +1690,43 @@ no watcher-outcome events and its persisted log MUST NOT contain any.
 > maker and taker record shapes there (chapter 51 R50D item 2.1). A
 > version-two status report would therefore be a Reloaded-original
 > addition that no reference node reads.
+
+> *Status note (2026-12-26, KDF Spec Reader; passed the KDF Dirty
+> Gate on 2026-12-26, measure 0.01). R56 re-checked at the reference rows.* Read at the rows
+> `v2.6.0-beta` and `v3.0.0-beta` of
+> [chapter 02](02-baseline-state.md) §2.15A, identical at both, for the
+> 0.7.0 planning of watchers for version-two swaps. R56 holds as
+> written; no sentence of it is changed.
+>
+> 1. *The two switches.* No version-two code path reads `is_watcher` or
+>    `use_watchers` (chapter 09 R22). This covers the maker and taker
+>    machines, their shared runner, the version-two status RPCs, and the
+>    choice to start a version-two swap in order matching. In the
+>    reference, `use_watchers` is read by the legacy taker only.
+>    `is_watcher` is read at two points shared by every swap version:
+>    the gossip dispatcher decodes a message on the watcher topic only
+>    when it is set, and legacy coin activation subscribes to the
+>    watcher topic only when it is set (chapter 09 §9.10A item 12).
+> 2. *Watcher topic.* No version-two path publishes on the watcher
+>    topic or subscribes to it. A version-two swap publishes and
+>    subscribes only on its own per-swap version-two topic (R5, R47).
+>    The watcher message format has a single variant, the legacy taker
+>    payload of chapter 09, and nothing of version two is carried in
+>    it.
+> 3. *Reward flag.* The version-two refund calls pass the watcher-reward
+>    flag of chapter 09 R18 as a fixed off value.
+> 4. *Reloaded.* Reloaded's version-two machines, runner and status
+>    RPCs read neither switch and use no watcher topic either (this
+>    repository's code, checked 2026-12-26).
+> 5. *For the plan (informative).* A version-two watcher therefore has
+>    no reference counterpart to be compatible with. Any message it
+>    uses, and any topic it uses, would be a Reloaded-original
+>    addition. On the EVM leg, the version-two contracts accept a claim
+>    or a refund only from the party it pays
+>    ([chapter 17](17-swap-v2-evm-path.md), the status note of this
+>    date after §17.2.2). So a watcher cannot send one on a party's
+>    behalf there. What a third node can do with a version-two message
+>    is in the status note of this date after R51.
 
 ## 52.8 Bound Reserved-Funds Semantics
 
@@ -3180,3 +3269,38 @@ divergence rather than resolving it.
     was judged forced (record and API wire shape).
   - *Measure:* 0.03 on the R35 basis, PASS, no leak findings; the
     reference-state check was clean.
+- *KDF Spec Reader addition of 2026-12-26 (passed the KDF Dirty Gate on
+  2026-12-26, measure 0.01, no leak findings, chapter 02 reference-state
+  check clean, in one pass with the chapter 17 and chapter 09 additions
+  and the chapter 02 row `etomic-swap dev (as of 2026-03-04)` of that
+  date):* the status note of that date after R56 (the switches and the
+  watcher topic re-checked), the status note of that date after R51 (the
+  maker's acceptance of the taker's payment-spend preimage message) and
+  the pointer of that date after R19. Forbidden-class input taken, under
+  the chapter-01 two-team procedure, at the rows `v2.6.0-beta` and
+  `v3.0.0-beta`. The inputs were: the version-two machines and runner,
+  the version-two message receive path, the gossip dispatcher's
+  watcher-topic branch, legacy coin activation's subscriptions, the
+  maker side of order matching as far as the pinned key goes, and the
+  UTXO payment-spend preimage check. This repository's own code was read
+  for item 4 of the R56 note. No source text, private helper structure,
+  log or error string, or internal decomposition was copied. No sentence
+  of the chapter is changed. Scope attestation of the clearance, run by
+  a context other than the one that authored the additions (chapter 01
+  R41):
+  - *Extent:* the version-two contract ABIs (maker, taker, NFT maker),
+    the version-two EVM and NFT coin operations, the version-two maker
+    and taker machines and their runner, the version-two status RPCs,
+    the version-two message receive path, the gossip dispatcher's
+    watcher-topic branch, the points where the watcher switches are
+    read, the topic subscriptions of legacy coin activation, and the
+    order-matching start of a version-two swap. Twelve source files
+    compared at each of the rows `v2.6.0-beta` and `v3.0.0-beta`, plus
+    a search across the whole record at both rows for the two
+    switches, the watcher topic and the reward flag.
+  - *Method:* reading, combined with a mechanical comparison of
+    six-word sequences between the added text and the compared files,
+    which found no shared sequence. `tools/clean_room_gate.py` was not
+    run.
+  - *Measure:* 0.01 on the chapter 01 R35 discretionary-expression
+    basis.

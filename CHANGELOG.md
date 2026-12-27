@@ -21,6 +21,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PR #730; CRD ch.09 §9.10B, status note of
   2026-12-26.
 
+#### UTXO coins and Electrum
+
+- **The expiry of a withdraw's entry reads less from a full node, and the record of a coin's own sends takes less
+  memory.** To time how long the entry of a broadcast withdraw stays, a UTXO coin on a full node now asks only the
+  header of each of the last eleven blocks, not the whole block with its list of transactions. A node that cannot
+  answer that is asked for the whole blocks, as before. The record of the coin's own sends now keeps each send's
+  inputs and change in a smaller form; this matters for a node that runs many swaps, because the entries of swap
+  sends stay until the coin is disabled. Which coins are offered for a spend, and when an entry expires, is
+  unchanged. Detail: PR #728; CRD ch.38 R38.5B.10.
+
 ### Tests
 
 - **The formatting and clippy checks skip the same vendored packages, named in one list.** The root `Cargo.toml`
@@ -47,6 +57,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   wallets. Detail: PR #725; CRD ch.38 R38.6.4n, D38.6.4n.1.
 - [`clippy-ci-gate`](docs/plans/clippy-ci-gate.md) — §3 built: one vendored-package list in `Cargo.toml` that the
   `fmt` job, the `clippy` job and the pre-commit hook read, in PR #722.
+- [`withdraw-entry-expiry-by-block-time`](docs/plans/withdraw-entry-expiry-by-block-time.md) — the points carried
+  over from the code review of PR #674: the header-only read on a full node and the smaller record built, the
+  longer life of an entry on a sleeping computer left as it is, in PR #728.
 - Status lines of 16 plans brought up to date with what is merged:
   [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md),
   [`crate-versioning`](docs/plans/crate-versioning.md),

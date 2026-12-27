@@ -147,6 +147,106 @@ bytes32 takerSecretHash, bytes32 makerSecretHash,
 uint256 fundingLockTime, uint256 paymentLockTime)` plus token
 address for the ERC-20 variant.
 
+> *Status note (2026-12-26, KDF Spec Reader; passed the KDF Dirty
+> Gate on 2026-12-26, measure 0.01). Who may call a release method, and whom it pays.* Source: the
+> public ABI files of the maker, taker and NFT-maker contracts at the
+> rows `v2.6.0-beta` and `v3.0.0-beta` of
+> [chapter 02](02-baseline-state.md) §2.15A (identical at both), and the
+> MIT-licensed contract source in the sibling public swap-contract
+> repository at the row `etomic-swap dev (as of 2026-03-04)`. The rule
+> below holds at every commit of that repository that contains the
+> standalone version-two contracts. Whether the contracts deployed on a
+> given chain were built from that source was not checked.
+>
+> *The rule.* Neither contract checks the caller against a stored
+> address. When a payment is sent, the contract stores a 20-byte digest
+> (RIPEMD-160) over the payment's terms. The terms are: the amount (on
+> the taker contract also the dex fee), the taker's and the maker's
+> addresses, both secret hashes, and the token address (zero for the
+> native coin). On the NFT-maker contract the token id takes the place
+> of the amount, and an ERC-1155 payment adds its unit count. A release
+> call supplies those terms again, but the
+> caller's own address always fills the slot of the party the method
+> serves. A secret, where the method takes one, is hashed with SHA-256
+> into its hash slot. If the recomputed digest differs from the stored
+> one, the call reverts. So only the account named for that role at
+> payment time can complete the call. A call from any other account
+> reverts and moves nothing. That account pays its own gas; the
+> payment stays as it was. Every release method pays the caller. No
+> method takes a recipient argument, and none pays a third account.
+>
+> | Method | Caller must be | State required | Time condition | Pays |
+> |---|---|---|---|---|
+> | `spendMakerPayment` (taker claims the maker payment) | the taker the maker named | sent | none | the amount to the caller |
+> | `refundMakerPaymentTimelock` | the maker who sent the payment | sent | at or after the payment lock time | the amount to the caller |
+> | `refundMakerPaymentSecret` | the maker who sent the payment | sent | none | the amount to the caller |
+> | `spendTakerPayment` (maker claims the taker payment) | the maker the taker named | approved | none | the amount to the caller, the dex fee to the fee address |
+> | `refundTakerPaymentTimelock` | the taker who sent the payment | sent or approved | sent: at or after the funding lock time; approved: at or after the payment lock time | the amount plus the dex fee to the caller |
+> | `refundTakerPaymentSecret` | the taker who sent the payment | sent (not after approval) | none | the amount plus the dex fee to the caller |
+> | NFT spends, ERC-721 and ERC-1155 | the taker the maker named, and an externally owned account | sent | none | the token to the caller |
+> | NFT refunds, timelock and secret | the maker who sent the payment | sent | timelock form: at or after the payment lock time; secret form: none | the token to the caller |
+>
+> The fee address is fixed when the taker contract is deployed
+> (§17.7). `takerPaymentApprove` releases nothing, but the same rule
+> holds for it: only the taker who sent the payment can approve it.
+> The fungible methods do not refuse a contract account. The two NFT
+> spends refuse any caller that is not the account that signed the
+> transaction, so a contract cannot call them even for the taker.
+>
+> *Which secret each method takes.* `spendMakerPayment` and
+> `spendTakerPayment` both take the **maker** secret.
+> `refundMakerPaymentSecret` and `refundTakerPaymentSecret` both take
+> the **taker** secret. The events that carry a secret are
+> `TakerPaymentSpent` (the maker secret) and `TakerPaymentRefundedSecret`
+> (the taker secret). `MakerPaymentSpent` and
+> `MakerPaymentRefundedSecret` carry only the payment id.
+>
+> *Corrections to this chapter.* No cleared sentence is edited; the
+> following statements are corrected here.
+>
+> - "Releases funds to caller" (§17.2.1) is right about the payee. But
+>   the caller can only be the taker the maker named; it is not open to
+>   any account that knows the secret.
+> - §17.2.2 and §17.5.6 say the maker passes the taker secret to
+>   `spendTakerPayment`. It passes the maker secret; the secret checked
+>   there is the maker's.
+> - §17.2.2 and §17.5.4 say the taker's secret refund reveals the maker
+>   secret. It reveals the taker's own secret, and only before the
+>   payment is approved.
+> - §17.4.3 and §17.5.6 name keccak-256 as the secret hash the contract
+>   checks. The contracts use SHA-256, as chapter 33's status note on
+>   the 32-byte secret hash says. keccak-256 remains right for selectors
+>   and event topics.
+> - §17.0's "the counterparty's secret" holds for the taker's claim and
+>   the maker's secret refund. The maker's claim takes its own secret,
+>   and the taker's secret refund takes its own secret.
+> - §17.0 and §17.4.1 say the contract recomputes the payment id. It
+>   does not. The id is a key the payer chooses and the contract only
+>   requires to be unused. The digest above is what ties a payment to
+>   its terms.
+> - §17.5.4 gates the taker's timelock refund on the payment lock time
+>   alone. Before approval, the funding lock time governs.
+> - §17.2.3 lists a secret in `MakerPaymentSpent` and in
+>   `MakerPaymentRefundedSecret`. Neither carries one.
+> - §17.5.7 describes the secret-extraction direction wrongly. The
+>   maker secret reaches the taker through the maker's claim of the
+>   taker payment: in its call data and in the `TakerPaymentSpent`
+>   event. The taker then uses it to claim the maker payment. That
+>   claim carries the same secret, which the maker already holds.
+>
+> *Reloaded.* Reloaded's version-two EVM calls already pass the maker
+> secret to the maker's claim and the taker secret to the taker's secret
+> refund, and check the 32-byte secret hash with SHA-256 (this
+> repository's code, checked 2026-12-26). The errors above are in this
+> chapter's text only.
+>
+> *For a version-two watcher (informative).* On EVM no third account
+> can claim or refund a version-two payment for either party, not even
+> with every secret known. A watcher for a version-two EVM leg would
+> need a contract that accepts a non-party caller and pays the named
+> party. That needs a contract redeployment, as §17.11 says of the
+> reward; the reward argument alone would not be enough.
+
 ### 17.2.3 Events
 
 Both contracts emit per-action events that consumers filter by
@@ -165,6 +265,13 @@ topic:
 The on-disk ABI JSON files (one per contract) carry the canonical
 ABI shape and are loaded at coin activation to drive calldata
 encoding and event decoding.
+
+> *Correction pointer (2026-12-26, KDF Spec Reader; passed the KDF
+> Dirty Gate on 2026-12-26, measure 0.01).* At the reference rows `MakerPaymentSpent` and
+> `MakerPaymentRefundedSecret` carry only the payment id. The secret
+> fields are in the two taker-contract events listed above; the status
+> note of this date after §17.2.2 says which secret each one carries.
+> No sentence of this section is changed.
 
 ---
 
@@ -240,6 +347,12 @@ committed `makerSecretHash`.
 - *Secret refund* — cooperative abort. The maker passes the
   *taker* secret (which the maker learned via the cooperative-spend
   protocol); the contract recomputes the hash and releases.
+
+> *Pointer (2026-12-26, KDF Spec Reader; passed the KDF Dirty Gate on
+> 2026-12-26, measure 0.01).* Both refunds and the taker's claim of §17.4.3 succeed only when the
+> caller is the party the method serves, and they pay only that
+> caller. The secret hash checked is SHA-256. See the status note of
+> this date after §17.2.2. No sentence of this section is changed.
 
 ---
 
@@ -343,6 +456,14 @@ is `Sent`.
   `refundTakerPaymentSecret(id, makerSecret)`; the contract
   recomputes the hash and releases.
 
+> *Correction pointer (2026-12-26, KDF Spec Reader; passed the KDF
+> Dirty Gate on 2026-12-26, measure 0.01).* The secret refund takes the taker's own secret, not the
+> maker secret, and is accepted only before the payment is approved.
+> Before approval, the timelock refund waits for the funding lock time;
+> after approval, for the payment lock time. Both refunds pay only the
+> taker that sent the payment, as its caller. See the status note of
+> this date after §17.2.2. No sentence of this section is changed.
+
 ### 17.5.5 Searching for the funding spend
 
 Given a funding tx hash, polls `eth_getLogs` for the matching
@@ -369,6 +490,15 @@ loaded ABI, and extracts the `makerSecret` argument. This is the
 EVM analogue of the UTXO "secret-in-script_sig" reveal. The
 symmetric path extracts the `takerSecret` from a maker-issued
 `spendTakerPayment` calldata.
+
+> *Correction pointer (2026-12-26, KDF Spec Reader; passed the KDF
+> Dirty Gate on 2026-12-26, measure 0.01).* This section and §17.5.6 are corrected by the status
+> note of this date after §17.2.2. The maker's `spendTakerPayment`
+> takes the maker secret, checked against its SHA-256 hash. It reveals
+> that secret in its call data and in the `TakerPaymentSpent` event,
+> and the taker reads it from there. The contract pays the claim only
+> to the maker the taker named, as its caller. No sentence of either
+> section is changed.
 
 ---
 
@@ -1374,6 +1504,14 @@ V1-only opt-in on the EVM path. Extending it to V2 EVM requires
 contract redeployment with a `watcherReward` argument across the
 relevant entry points.
 
+> *Pointer (2026-12-26, KDF Spec Reader; passed the KDF Dirty Gate on
+> 2026-12-26, measure 0.01).* A reward argument alone would not make a version-two EVM watcher
+> possible. Every release method of the published version-two contracts accepts
+> only the party it serves as caller and pays only that caller (the
+> status note of this date after §17.2.2). A redeployment for watchers
+> would also need a release path open to a non-party caller that still
+> pays the named party. No sentence of this section is changed.
+
 ---
 
 ## 17.12 Tests
@@ -1854,3 +1992,50 @@ The chapter relies on one baseline-state claim:
   these points was not checked. It takes no forbidden-class input, so
   chapter 01 R38 is not engaged and no gate pass is required. No cleared
   sentence was edited.
+- *Spec Reader addition (2026-12-26) -- the status note of 2026-12-26
+  after §17.2.2 and the five pointers of that date after §17.2.3, §17.4.4,
+  §17.5.4, §17.5.7 and §17.11.* Authored by the KDF Spec Reader. Inputs:
+  the public ABI files of the maker, taker and NFT-maker contracts at the
+  rows `v2.6.0-beta` and `v3.0.0-beta` of chapter 02 §2.15A; the
+  version-two EVM coin operations at those rows, read only for which
+  secret each call passes; and this repository's own code. The notes
+  record contract behavior, public ABI method and event names and
+  Reloaded's own behavior; no private implementation expression. They
+  take forbidden-class input, so chapter 01 R38 is engaged and a KDF
+  Dirty Gate pass is required. *Dirty Gate clearance:* **passed the KDF
+  Dirty Gate** on 2026-12-26 (PASS, 0.01, no leaks, chapter 02
+  reference-state check clean), in one pass with the chapter 52 and
+  chapter 09 additions and the chapter 02 row of that date, run by a
+  context other than the one that authored them (chapter 01 R41). No
+  cleared sentence was edited. Its record:
+  - *Extent.* The version-two contract ABIs (maker, taker, NFT maker),
+    the version-two EVM and NFT coin operations, the version-two maker
+    and taker machines and their runner, the version-two status RPCs,
+    the version-two message receive path, the gossip dispatcher's
+    watcher-topic branch, the points where the watcher switches are
+    read, the topic subscriptions of legacy coin activation, and the
+    order-matching start of a version-two swap. Twelve source files
+    compared at each of the rows `v2.6.0-beta` and `v3.0.0-beta`, plus
+    a search across the whole record at both rows for the two
+    switches, the watcher topic and the reward flag.
+  - *Method.* By reading, combined with a mechanical comparison of
+    six-word sequences between the added text and the compared files,
+    which found no shared sequence. `tools/clean_room_gate.py` was not
+    run.
+  - *Measure.* 0.01 on the chapter 01 R35 discretionary-expression
+    basis.
+  - *Sibling-repository citation (chapter 01 R14):* the public
+    swap-contract repository `KomodoPlatform/etomic-swap` (mirrored
+    commit-for-commit at `GLEECBTC/etomic-swap`; both serve the same
+    `dev` tip). The earliest commit containing the standalone version-two
+    maker, taker and NFT-maker contracts is
+    `d2de9a539818af6cfabd6e7b26c19c9565ffa268` (2024-04-17). The state
+    read is the row `etomic-swap dev (as of 2026-03-04)`. The contracts'
+    license is MIT by their SPDX headers. Not part of the forbidden
+    corpus. Between the earliest commit and that row the contracts
+    changed only in formatting, compiler pin, and the dropped refusal
+    of a zero dex fee on the ERC-20 taker payment. The caller and payee
+    rule did not change.
+  - *Not determined:* whether the contract code deployed at the
+    addresses in the coins file was built from that source (no on-chain
+    code comparison was made).
