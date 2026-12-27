@@ -1428,6 +1428,61 @@ B13. **Tests this section adds** (beside those of the plan). A job received
 > - A watcher that holds a secret from the maker's claim still never sends
 >   its refund of the taker payment.
 
+> **Status note (2026-12-26, Reloaded-original, clean side; maintainer
+> decision of 2026-12-26): after a refund, the watcher helps the maker's claim
+> until a time bound.** This note adds to B8 and to the status note of the
+> same date above ("the maker's claim is sent again"); their text stays as
+> written.
+>
+> - *When it applies.* The watcher follows the taker payment's output (B8)
+>   after one of two things: it has sent its own refund of the taker payment,
+>   or it has seen a refund of the taker payment that it did not send.
+> - *What.* In a round in which the watcher sees the maker's claim of the
+>   taker payment, and that claim is not yet final, it does not send its own
+>   refund again. Instead it sends that claim again, the claim seen in that
+>   round, as the same bytes and in the same way as the status note above
+>   describes: it is not the watcher's own transaction, it is not published on
+>   the transaction-helper topic, and a refusal because the transaction is
+>   already known is the normal answer. The first send comes one search
+>   interval after the claim was first seen in this wait. A resumed job comes
+>   back to this wait through the search of the taker payment and starts it
+>   afresh, so its first send comes one search interval after it sees the
+>   claim again. Once the claim is final, the watcher claims the maker payment
+>   for the taker, as B8 says.
+> - *A claim that disappears.* If the output reads as not spent in a later
+>   round, the watcher sends the last claim it saw again, at each search
+>   interval, because the claim has no time limit and stays valid. It neither
+>   sends its own refund again nor starts a refund of its own. A round that
+>   sees a refund that is not yet final sends nothing and keeps the last claim
+>   seen.
+> - *The time bound.* All of this holds only before the *help end*: the swap
+>   start plus 1.75 times the lock duration. That is a quarter of the lock
+>   duration before the maker payment's lock time (the swap start plus twice
+>   the lock duration, chapter 51 R24). The help end is fixed and not
+>   configurable. After the watcher's own refund, which starts at the refund
+>   start (the swap start plus `refund_start_factor` times the lock duration,
+>   1.5 by default), the help lasts at most 1.75 minus that factor lock
+>   durations, a quarter at the default, and with a factor of 1.75 or more it
+>   never applies. After a refund sent by the taker, which can be seen from
+>   the taker lock time on, the help can start from then and last up to three
+>   quarters of the lock duration. From the help end on, the watcher acts as
+>   B8 says without this note: it sends its refund again as B8 says, or starts
+>   its refund when it has not sent one, the output reads as not spent and the
+>   refund may start. It does not send the maker's claim. If the maker's claim
+>   becomes final after the help end, the watcher still claims the maker
+>   payment for the taker.
+> - *Why the bound.* If the maker's claim became final close to the maker
+>   payment's lock time, the taker could lose its payment without getting the
+>   maker's, because the maker can refund its own payment from that lock time
+>   on. The quarter of the lock duration is left for the watcher's claim of
+>   the maker payment to get into a block before the maker payment's lock
+>   time. The maker's start may lie up to 60 seconds before the taker's
+>   (chapter 51 R24), so the real margin can be that much shorter; with the
+>   release lock durations (at least 7800 seconds) it is still at least about
+>   31 minutes.
+> - *What it is not.* The watcher never sends the maker's claim and its own
+>   refund in the same round. It does not build or sign anything new.
+
 ## 9.10C Reference Answers of the 2026-12-26 Watcher-Families Round
 
 > **Status (2026-12-26; KDF Spec Reader, watcher-families round).** This is
@@ -2298,6 +2353,13 @@ V3. The publish-subscribe overlay the substrate rides on is
   taker payment again. *Inputs:* the maintainer's decision of 2026-12-26 and
   this repository's own code. No reference input was used. It needs no Dirty
   Gate pass.
+- *Reloaded-original addition (2026-12-26): after a refund, the watcher
+  helps the maker's claim until a time bound (§9.10B B8).* A status note of
+  this date, at the end of §9.10B, records that the watcher sends the
+  maker's claim of the taker payment again instead of its own refund until
+  the swap start plus 1.75 times the lock duration. *Inputs:* the
+  maintainer's decision of 2026-12-26 and this repository's own code. No
+  reference input was used. It needs no Dirty Gate pass.
 - *Scoped addition (2026-12-26, KDF Spec Reader, watcher-families round) --
   §9.10C with its three code-quality findings, the status notes of that date
   under R10a and after §9.10A item 10, the addition of that date to §9.13,
