@@ -25,7 +25,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   the claim again instead of its own refund, also when the claim is no longer seen, until the swap start plus 1.75 times
   the lock duration. After that it acts as before. Once the claim is confirmed, the watcher claims the maker payment for
   the taker, as before. The bound leaves a quarter of the lock duration for that claim before the maker can refund its
-  own payment. Detail: PR #STEP1B; CRD ch.09 §9.10B, status note of 2026-12-26 ("after a refund").
+  own payment. Detail: PR #739; CRD ch.09 §9.10B, status note of 2026-12-26 ("after a refund").
 
 ### Plans touched
 

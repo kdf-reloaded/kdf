@@ -1338,7 +1338,7 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   confirmed or the job ends; after a refund, it does so instead of its own refund until a quarter of the lock duration
   before the maker payment's lock time. No transaction changes, so no switch exists for these differences; row in
   [`docs/GLEEC_COMPATIBILITY.md`](docs/GLEEC_COMPATIBILITY.md), operator settings in
-  [`docs/NETWORK_CONFIG.md`](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PRs #712, #713, #715, #730 and #STEP1B;
+  [`docs/NETWORK_CONFIG.md`](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PRs #712, #713, #715, #730 and #739;
   plan [`v1-taker-watchers`](docs/plans/v1-taker-watchers.md); CRD ch.09 §9.10B and its status notes.
 
 ### Removed / disabled in KDF Reloaded
