@@ -107,10 +107,18 @@ The taker jobs and the maker job are built together in the first version (decisi
 
   A deadline wins over the spread and over the settings. A time that the spread or a setting puts past a
   deadline is cut to the deadline, and the watcher logs a warning when it admits a job with a setting cut this
-  way. A longer interval between two looks never makes the watcher miss a deadline. A deadline that has passed
-  when the watcher gets to it means at once. The limits after the maker payment's lock time guard nothing of
-  this kind and keep their spread in full: the refunds by lock time of the maker payment and of the funding,
-  and the return of decision 4.
+  way. A deadline that has passed when the watcher gets to it means at once. The limits after the maker
+  payment's lock time guard nothing of this kind and keep their spread in full: the refunds by lock time of
+  the maker payment and of the funding, and the return of decision 4.
+- **Looks around the deadlines (decision 12).** A margin can be shorter than one `search_interval`, so a single
+  failed read at a deadline could push the next try past the lock time. The watcher therefore looks exactly at
+  the refund deadline and exactly at the claim deadline, whatever its interval. From the refund deadline on it
+  looks more often. Between two looks it pauses
+  `min(interval with the spread, the smaller of the two margins / 3)`, and at least 1 s. With margins of 180 s
+  and the default interval that is 60 s. This holds for every wait that follows the taker payment, before and
+  after a claim or refund is seen. The deadlines do not move. The watcher logs a warning when it admits a job
+  whose refund deadline is at or before the taker payment's lock time; only the short lock durations of a lab
+  reach that.
 - **v1 jobs.** The same rules apply to v1 jobs; that part is built under plan `v1-watchers-more-families`
   (PR #724).
 
@@ -240,7 +248,7 @@ broadcast, again right after it, then on the repeat interval of v1, and at once 
 | 0 | this plan; the cleared reference facts (PR #734) | review |
 | 1 | coin methods and the watcher side for all four jobs, with the CRD section. Inert: nothing publishes a job yet | phase 0 |
 | 2 | the taker and maker side: build, store, publish, send the stored transaction. Switched on together with the start path | step 1 and step 6 of plan `v2-swap-start`; the change of section 7 |
-| 3 | lab: three nodes, UTXO to UTXO; L1, L2, L3, C1 and C2; a restart of the watcher, and of each party, in the middle of a job; a 0.6.0 watcher that is the only relay between the party and the watcher; the return of decision 4; a maker's claim that confirms under another identifier than the one first seen, after which no refund is sent; a refund of the taker payment that competes with the maker's claim (decision 10); a setting cut by a deadline (decision 8) | phase 2 |
+| 3 | lab: three nodes, UTXO to UTXO; L1, L2, L3, C1 and C2; a restart of the watcher, and of each party, in the middle of a job; a 0.6.0 watcher that is the only relay between the party and the watcher; the return of decision 4; a maker's claim that confirms under another identifier than the one first seen, after which no refund is sent; a refund of the taker payment that competes with the maker's claim (decision 10); a setting cut by a deadline (decision 8); a failed coin read at each deadline, with the next look before the lock time (decision 12) | phase 2 |
 | 4 | pairs with one EVM leg (section 10) | phase 3 |
 
 Each phase is one PR or more, with its CRD text, tests and lab rows.
@@ -327,3 +335,7 @@ Maintainer, 2026-12-27:
     the taker's claim of the maker payment only once the maker's claim is final, and at the claim deadline in
     any case.
 11. A job ends when it is settled, or 30 days after its last lock time.
+12. The watcher looks exactly at the refund deadline and at the claim deadline. From the refund deadline on it
+    pauses `min(delayed interval, the smaller of the two margins / 3)`, at least 1 s, between two looks, in the
+    waits that follow the taker payment, before and after a claim or refund. The deadlines do not move. It warns
+    when it admits a job whose refund deadline is at or before the taker payment's lock time.
