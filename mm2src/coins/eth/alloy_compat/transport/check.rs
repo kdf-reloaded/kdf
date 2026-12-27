@@ -2,13 +2,14 @@
 //! items (c) and (d)).
 
 use super::judge::{ExchangeReport, Judged, Verdict};
-use super::{describe, exchange, AlloyTransport, Inner, Node, Wire};
+use super::{describe, exchange, AlloyTransport, Inner, Methods, Node, Wire};
 use crate::eth::alloy_compat::node_set::{outcome_of, CheckFailure, CheckOutcome, CheckTicket, CheckWait, KindTicket,
                                          NodePlace, NonceKind};
 use crate::node_health::{AnswerTo, FailureReason, LeftOutCause, NodeHealth, NodeState};
 use alloy::rpc::json_rpc::{ResponsePacket, ResponsePayload};
 use common::executor::spawn;
 use common::now_float;
+use common::request_caller::{with_caller, RequestCaller};
 use futures::future::{select, Either};
 use serde_json::{json, Value as Json};
 
@@ -236,6 +237,9 @@ impl AlloyTransport {
 impl AskedNode {
     /// One question to the node. One of the check is not reported, because the check is reported as a whole; of one
     /// that was asked for the kind alone an answer is reported, and of its failures only a `slow_down`.
+    ///
+    /// Every question, of the check and for the kind alike, counts under `node_check`, whoever's request started it (CRD
+    /// ch.35, status note of 2026-12-26 after T35.67, item 2).
     async fn ask(&self, method: &str, params: Json, bound_s: f64, to: AnswerTo) -> Judged {
         let body = question(method, params);
         let report = match to {
@@ -244,7 +248,16 @@ impl AskedNode {
                 Some(ExchangeReport::begin(self.node.place.as_ref(), method, bound_s).of_kind_question())
             },
         };
-        exchange(&self.wire, &self.node, false, &body, to, bound_s, report).await
+        let sent = exchange(
+            &self.wire,
+            &self.node,
+            Methods::Single(method),
+            &body,
+            to,
+            bound_s,
+            report,
+        );
+        with_caller(RequestCaller::NodeCheck, sent).await
     }
 
     /// The question for the kind that stayed unknown after a check.

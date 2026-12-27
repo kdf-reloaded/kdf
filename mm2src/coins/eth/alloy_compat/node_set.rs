@@ -12,6 +12,7 @@
 //! - [`NonceKind`] — which nonce request a node serves.
 //! - [`CheckOutcome`] / [`CheckFailure`] — how a check ended.
 //! - `NodeSet::capabilities` — what each node can do for a swap (CRD ch.35, status note of 2026-12-19 after T35.56).
+//! - `NodeSet::calls` — the requests sent to each node (CRD ch.35, status note of 2026-12-26 after T35.67).
 //!
 //! # Invariants
 //!
@@ -21,6 +22,7 @@
 //!   and by `host[:port]` in an error text.
 
 use super::transport::NODE_CUTOFF_S;
+use crate::eth::eth_call_counts::CallCounts;
 use crate::eth::eth_node_capability::NodeCapabilities;
 use crate::node_health::{FailureOutcome, FailureReason, NodeFailure, NodeHealth, NodeHealthBook, NodeHoldSettings,
                          NodeState};
@@ -115,6 +117,8 @@ pub(crate) struct NodeSet {
     silence_s: f64,
     /// What each node can do for a swap (CRD ch.35, status note of 2026-12-19 after T35.56, item 1).
     capabilities: NodeCapabilities,
+    /// The requests sent to each node (CRD ch.35, status note of 2026-12-26 after T35.67).
+    calls: CallCounts,
 }
 
 impl fmt::Debug for NodeSet {
@@ -148,12 +152,14 @@ impl NodeSet {
             .iter()
             .map(|node| node.slot.line("", &host_only(&node.url), ""))
             .collect();
+        let ticker = nodes.first().map_or("", |node| node.slot.ticker());
         Arc::new(NodeSet {
             book: NodeHealthBook::new(nodes.len(), settings),
             nodes: nodes.iter().map(set_node).collect(),
             reports: Mutex::new(()),
             silence_s,
             capabilities: NodeCapabilities::new(names),
+            calls: CallCounts::new(ticker, nodes.len(), now_float()),
         })
     }
 
@@ -173,6 +179,9 @@ impl NodeSet {
 
     /// What each node can do for a swap; the tokens of the platform share it.
     pub(crate) fn capabilities(&self) -> &NodeCapabilities { &self.capabilities }
+
+    /// The requests sent to the nodes since the set was made; the tokens of the platform count on it.
+    pub(crate) fn calls(&self) -> &CallCounts { &self.calls }
 }
 
 /// One node of a [`NodeSet`].

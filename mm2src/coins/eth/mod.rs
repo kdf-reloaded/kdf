@@ -98,6 +98,7 @@ pub mod nft_swap_v2 {
 }
 
 mod eth_activation;
+mod eth_call_counts;
 mod eth_claim_fee_raise;
 mod eth_gas_limit;
 mod eth_impl;
@@ -127,6 +128,7 @@ pub mod wc_integration;
 mod wire_types;
 // Re-export split module contents for backward-compatible access paths
 pub use eth_activation::*;
+pub use eth_call_counts::CallTotals;
 pub use eth_gas_limit::*;
 pub use eth_impl::*;
 pub use eth_logs_window::FilterLogs;

@@ -9,6 +9,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 <!-- How to add an entry: put it under the matching ### group and #### area (add the area heading if it is missing), as a bold one-sentence summary in plain words, then the detail, ending with "Detail: PR #N; CRD ch.X RY". A change that an older version can no longer read or undo, or that needs a step from the user before or after upgrading, also gets an emphasized plain-words item under "### Breaking changes and upgrade notes" at the top of the section. -->
 <!-- The same PR updates every affected document: the CRD chapter, the plan body and its "Plans touched" row, RELOADED_VS_GLEEC.md, docs/GLEEC_COMPATIBILITY.md and "Known limitations" below; a plan's Status line is left to the maintainer. -->
 
+### Added
+
+#### EVM nodes
+
+- **`node_status` shows how many requests were sent to each EVM node, and an hourly log line sums them up.** For an
+  EVM coin, `node_status` now gives per node the number of requests sent to it since the platform was activated, in
+  all and by method (`calls`), the same counts by what started them, such as `my_balance`, `order_check` or `swap`
+  (`calls_by_caller`), and the time the counts started (`calls_since`). Once an hour, when requests were sent in that
+  hour, one INFO line per platform gives the hour's total by method and by caller; it names no node. TRON coins are
+  not counted. No request to a node changes. Details:
+  [EVM nodes that can read the swap history](docs/NETWORK_CONFIG.md#evm-nodes-that-can-read-the-swap-history).
+  Detail: PR #727; CRD ch.35, status note of 2026-12-26 after T35.67; ch.64, status note of 2026-12-26.
+
 ### Changed
 
 #### Swaps
@@ -48,6 +61,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Tests
 
+- **A test on a local EVM chain counts the requests of a client loop.** It activates a platform coin and a token
+  on a `geth --dev` node, places maker orders, runs passes of balance, order book, order update and trade preview
+  requests, and prints the counts of `node_status` as the baseline for later savings. It checks that each balance
+  request sends one request to the node and that the order book and a price-only order update send none. It runs in
+  the CI job `evm-geth-tests`. Detail: PR #727; CRD ch.35 T35.69.
 - **The formatting and clippy checks skip the same vendored packages, named in one list.** The root `Cargo.toml`
   lists the vendored workspace packages under `[workspace.metadata.provenance]`, and the `fmt` job, the `clippy`
   job and the pre-commit hook take every other package, through `scripts/first-party-packages.sh`. Before, they
@@ -58,6 +76,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Plans touched
 
+- [`evm-call-grouping-and-caching`](docs/plans/evm-call-grouping-and-caching.md) — in progress: Stage 0 (request
+  counters and the bot-loop test) in PR #727.
 - [`solana-support`](docs/plans/solana-support.md) — SOL and SPL swaps planned for 0.7.0, built and tested on devnet;
   mainnet swaps stay off while no mainnet swap program is deployed; steps S6c, S6b (Token-2022), S11c, S11d and
   S11f, in PR #723.
@@ -93,6 +113,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   [`zec-v5-transactions`](docs/plans/zec-v5-transactions.md). `swap-chain-reading-correctness` is now done; the others
   keep their open status, with a current list of what is built and what is left. Two body rows that still named
   merged work as open are corrected (`zec-v5-transactions` Z10, `0.6.0-crd-parity-gaps` B-3); in PR #721.
+- [`v2-swap-watchers`](docs/plans/v2-swap-watchers.md) — new, planning: watchers for both parties of a
+  version-two swap on UTXO legs, with the jobs, the message, the checks, the phases and the maintainer's decisions;
+  in PR #738.
+- [`zec-v5-transactions`](docs/plans/zec-v5-transactions.md) — done: ZEC sends in the version-5 format and pays
+  ZIP 317 fees since 0.5.0, reads version 7 and selects ZIP 317 under NU8 since 0.6.1, and the shared coins file
+  carries the ZEC entry; the move of the Zcash libraries continues in `zcash-library-nu8-move`; in PR #740.
+- [`zcash-library-nu8-move`](docs/plans/zcash-library-nu8-move.md) — new, planning: moving the whole Zcash library
+  family to the NU8 line, with the measured effects on ARRR sending and on the wallet database, and the license
+  question of one new crate; the move waits for the answer of that crate's authors; in PR #740.
 
 ## [0.6.1-beta.1] — unreleased
 
