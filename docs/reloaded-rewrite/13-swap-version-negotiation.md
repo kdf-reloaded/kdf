@@ -177,6 +177,19 @@ R13. **Single dispatch predicate.** The dispatch decision
 > specified. The single-byte values bound by R4 are 1 (legacy),
 > 2 (V2), and 3 (non-fungible-token-extended).
 
+> **Pointer (2026-12-26, KDF Spec Reader; passed the KDF Dirty Gate
+> on 2026-12-26, measure 0.03, attestation in chapter 18 §18.10).** At
+> the rows `v2.6.0-beta` and `v3.0.0-beta` of chapter 02
+> §2.15A, a negotiated V2 value of R11 is necessary for the V2
+> machines but not sufficient: at swap start each side also requires
+> that both coins of the pair belong to a family with V2 coin
+> operations (a standard UTXO coin or an EVM-family coin, in any
+> combination), and for every other pair it runs the legacy machines
+> without a message, a decline or a change of the announced values.
+> The Tendermint case and the rule that binds Reloaded for it are
+> [Chapter 18](18-tendermint-ibc-htlc.md) R18.11.59 -- R18.11.61. No
+> sentence of R11 or R13 is changed.
+
 ## 13.6 Tests
 
 The version-negotiation substrate shall be covered by
