@@ -25,7 +25,12 @@ pub const STANDARD_OUTPUT_SIZE: u64 = 34;
 /// The Zcash network branch ids from NU7 on that select the ZIP 317 rule. The branch id alone is not
 /// unique (a coin that carries Zcash's Sapling id `0x76b809bb` is not a ZIP 317 coin), so the rule also
 /// requires `overwintered` and `txversion` 5.
-pub const ZIP317_BRANCH_IDS: &[u32] = &[0x7719_0AD9];
+pub const ZIP317_BRANCH_IDS: &[u32] = &[
+    // NU7.
+    0x7719_0AD9,
+    // NU8, the network upgrade after NU7 (mainnet activation height 3,685,000 in the Zcash library).
+    0x42E1_3092,
+];
 /// The only transaction version the rule applies to.
 pub const ZIP317_TX_VERSION: i32 = 5;
 
@@ -215,6 +220,10 @@ mod tests {
         assert!(conf_selects_zip317(&zec(json!("0x77190ad9"))));
         assert!(conf_selects_zip317(&zec(json!("77190ad9"))));
         assert!(conf_selects_zip317(&zec(json!("0x77190AD9"))));
+        // ZEC, version 5, NU8, with and without the prefix.
+        assert!(conf_selects_zip317(&zec(json!("0x42e13092"))));
+        assert!(conf_selects_zip317(&zec(json!("42e13092"))));
+        assert!(conf_selects_zip317(&zec(json!("0x42E13092"))));
         // An unknown branch id falls back to the per-kilobyte rule.
         assert!(!conf_selects_zip317(&zec(json!("0x12345678"))));
         // ZEC version 4 (NU5's id 0xc2d6d0b4 or the older 0x37a5165b) stays per kilobyte.
@@ -222,6 +231,8 @@ mod tests {
         assert!(!conf_selects_zip317(&zec_v4));
         let zec_v4_nu7 = json!({"overwintered": 1, "txversion": 4, "consensus_branch_id": "0x77190ad9"});
         assert!(!conf_selects_zip317(&zec_v4_nu7), "version 4 never selects the rule");
+        let zec_v4_nu8 = json!({"overwintered": 1, "txversion": 4, "consensus_branch_id": "0x42e13092"});
+        assert!(!conf_selects_zip317(&zec_v4_nu8), "version 4 never selects the rule");
         // FLUX: Zcash's Sapling id with version 4.
         let flux = json!({"overwintered": 1, "txversion": 4, "consensus_branch_id": "0x76b809bb", "txfee": 10000});
         assert!(!conf_selects_zip317(&flux));
@@ -246,11 +257,15 @@ mod tests {
         assert!(conf_selects_zip317(&no_txfee));
         let zero_txfee = json!({"overwintered": 1, "txversion": 5, "consensus_branch_id": "0x77190ad9", "txfee": 0});
         assert!(conf_selects_zip317(&zero_txfee));
+        let no_txfee_nu8 = json!({"overwintered": 1, "txversion": 5, "consensus_branch_id": "0x42e13092"});
+        assert!(conf_selects_zip317(&no_txfee_nu8));
     }
 
     #[test]
     fn test_selects_zip317_parsed_values() {
         assert!(selects_zip317(true, 5, Some(0x7719_0AD9)));
+        assert!(selects_zip317(true, 5, Some(0x42E1_3092)));
+        assert!(!selects_zip317(true, 4, Some(0x42E1_3092)));
         assert!(!selects_zip317(true, 5, Some(0x76b8_09bb)));
         assert!(!selects_zip317(true, 5, None));
         assert!(!selects_zip317(true, 4, Some(0x7719_0AD9)));

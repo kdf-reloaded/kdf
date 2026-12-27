@@ -1391,6 +1391,33 @@ B13. **Tests this section adds** (beside those of the plan). A job received
 >   errors. A row this build cannot show is skipped with one warning per
 >   call, and the count of the list still includes it.
 
+> **Status note (2026-12-26, Reloaded-original, clean side; maintainer
+> decision of 2026-12-26): the maker's claim is sent again.** This note adds
+> to B8 and B9; their text stays as written.
+>
+> - *What.* Once the watcher has found the maker's claim of the taker
+>   payment, it keeps that transaction's bytes. While that claim is not final
+>   at the swap's confirmation count, the watcher broadcasts the same bytes
+>   again at each search interval: during the wait for the taker's own claim
+>   (item 2.4, B8) and during the wait for the claim of the maker payment to
+>   become final, whether that claim is the watcher's own or the taker's.
+>   The first send comes one search interval after each of these waits
+>   starts.
+> - *Why.* A watcher that uses the secret for the taker also helps the
+>   maker's claim confirm, so the job acts in the interest of both parties.
+>   The transaction is the maker's own and can pay nobody but the maker.
+> - *What it is not.* It is not the watcher's own transaction: it is not
+>   recorded as such, does not change the job's outcome, and is not published
+>   on the transaction-helper topic. A refusal, for example because the
+>   transaction is already known, is the normal answer and not an error; it
+>   neither stops the job nor delays the next step.
+> - *When it stops.* Once the claim is final at the swap's confirmation
+>   count, the watcher stops sending it and does not check its finality
+>   again; the end checks of B9 use the same kept answer. It also stops
+>   when the job leaves those waits or ends (B9).
+> - A watcher that holds a secret from the maker's claim still never sends
+>   its refund of the taker payment.
+
 ## 9.10C Reference Answers of the 2026-12-26 Watcher-Families Round
 
 > **Status (2026-12-26; KDF Spec Reader, watcher-families round).** This is
@@ -2255,6 +2282,12 @@ V3. The publish-subscribe overlay the substrate rides on is
   (§9.10B B12).* A second status note of this date, at the end of §9.10B,
   records the method `watcher::jobs`. *Inputs:* this repository's own code
   and plan. No reference input was used. It needs no Dirty Gate pass.
+- *Reloaded-original addition (2026-12-26): the maker's claim is sent again
+  (§9.10B B8, B9).* A status note of this date, at the end of §9.10B,
+  records that the watcher broadcasts the maker's unconfirmed claim of the
+  taker payment again. *Inputs:* the maintainer's decision of 2026-12-26 and
+  this repository's own code. No reference input was used. It needs no Dirty
+  Gate pass.
 - *Scoped addition (2026-12-26, KDF Spec Reader, watcher-families round) --
   §9.10C with its three code-quality findings, the status notes of that date
   under R10a and after §9.10A item 10, the addition of that date to §9.13,
