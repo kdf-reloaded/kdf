@@ -3186,12 +3186,48 @@ pub(super) enum RecoverableTakerRefund<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin
 }
 
 /// The refund step of a taker swap whose last event is `Aborted` with the reason variant its refund step ends
-/// with at the bound of its reads, right after the refund-required event of that step. `None` for every other
-/// ending.
+/// with at the bound of its reads, right after the refund-required event of that step. Also the refund step that
+/// holds the funds of a swap whose read outside a refund step ended at its bound, judged the same way by the event
+/// before `Aborted` and the reason variant (docs/plans/v2-recovery-of-capped-endings.md): after `TakerPaymentSent`
+/// or `TakerPaymentSentAndPreimageSendingSkipped` with `MakerDidNotSpendInTime`, the refund of the taker payment;
+/// after `MakerPaymentAndFundingSpendPreimgReceived` with `MakerPaymentNotConfirmedInTime`, the refund of the taker
+/// funding. Each of these states reaches `Aborted` with that variant only at the bound of its read, with its payment
+/// or funding on chain; the step repeats every read it rests on. `None` for every other ending.
 pub(super) fn recoverable_taker_refund<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2>(
     events: &[TakerSwapEvent],
 ) -> Option<RecoverableTakerRefund<M, T>> {
     match events {
+        [.., TakerSwapEvent::TakerPaymentSent {
+            taker_payment,
+            negotiation_data,
+            ..
+        }
+        | TakerSwapEvent::TakerPaymentSentPreimageSendingSkipped {
+            taker_payment,
+            negotiation_data,
+            ..
+        }, TakerSwapEvent::Aborted {
+            reason: reason @ AbortReason::MakerDidNotSpendInTime(_),
+        }] => Some(RecoverableTakerRefund::Payment(TakerPaymentRefundRequired::new(
+            taker_payment.clone(),
+            negotiation_data.clone(),
+            reason.clone(),
+        ))),
+        [.., TakerSwapEvent::MakerPaymentAndFundingSpendPreimgReceived {
+            maker_coin_start_block,
+            taker_coin_start_block,
+            negotiation_data,
+            taker_funding,
+            ..
+        }, TakerSwapEvent::Aborted {
+            reason: reason @ AbortReason::MakerPaymentNotConfirmedInTime(_),
+        }] => Some(RecoverableTakerRefund::Funding(TakerFundingRefundRequired::new(
+            *maker_coin_start_block,
+            *taker_coin_start_block,
+            negotiation_data.clone(),
+            taker_funding.clone(),
+            reason.clone(),
+        ))),
         [.., TakerSwapEvent::TakerPaymentRefundRequired {
             taker_payment,
             negotiation_data,
@@ -3222,11 +3258,11 @@ pub(super) fn recoverable_taker_refund<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin
     }
 }
 
-/// `recover_funds_of_swap` for a taker swap of version two. A swap that ended at the bound of its refund step
-/// runs one attempt of that step with fresh reads; it refunds only when every read gave an answer the refund may
-/// rest on. A funding found spent into the taker payment goes on with one attempt of the refund of that payment.
-/// The answer is the RPC's existing one; a swap with any other ending gets the RPC's existing "not recoverable"
-/// answer.
+/// `recover_funds_of_swap` for a taker swap of version two. A swap that ended at the bound of its refund step, or
+/// at the bound of a read outside a refund step ([`recoverable_taker_refund`]), runs one attempt of the refund step
+/// that holds its funds with fresh reads; it refunds only when every read gave an answer the refund may rest on. A
+/// funding found spent into the taker payment goes on with one attempt of the refund of that payment. The answer is
+/// the RPC's existing one; a swap with any other ending gets the RPC's existing "not recoverable" answer.
 pub(super) async fn recover_taker_swap_v2<M, T>(
     uuid: Uuid,
     repr: TakerSwapDbRepr,
