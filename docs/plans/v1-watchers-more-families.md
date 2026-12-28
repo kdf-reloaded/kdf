@@ -193,9 +193,9 @@ Decided on 2026-12-27, the same for v1 and v2 watchers:
   its time bound). Once the maker's claim of the taker payment is seen and is not final, the watcher holds its
   refund of the taker payment back and sends that claim again until the refund deadline. From the refund deadline
   on, it may send its refund again or start one, each time only after a look in that round that found the maker
-  payment not claimed. From the claim deadline on, it claims the maker payment while that claim is still seen
-  (above). The refund is not given up for good: a seen claim may never confirm, and the claim of the maker payment
-  may miss the maker lock time, so the refund keeps a second chance on the other coin.
+  payment not claimed, or found it refunded. From the claim deadline on, it claims the maker payment while that
+  claim is still seen (above). The refund is not given up for good: a seen claim may never confirm, and the claim of
+  the maker payment may miss the maker lock time, so the refund keeps a second chance on the other coin.
 - **The taker's own chance.** The watcher waits for the taker's own claim until the swap start plus
   `wait_maker_payment_spend_factor` times the lock duration (default 1.0), delayed, never past the claim
   deadline.
