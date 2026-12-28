@@ -151,12 +151,14 @@ Every check is a read and costs nothing:
   while that claim is unconfirmed. Until the wait of decision 9 ends, it leaves the taker's claim of the maker
   payment to the taker. After that, if the maker payment is still unspent, it completes the taker's claim with
   the secret, sends it as decision 13 says, and follows it until it is final:
-  - before the taker payment's lock time: at once;
+  - before the taker payment's lock time, once the wait for the taker's own claim has ended: at once on the
+    maker's claim of the taker payment;
   - from the taker payment's lock time on: once the maker's claim is final, whether a refund of the taker
-    payment is seen or not, and at the claim deadline in any case. From that lock time the refund branch is
-    open, so a claim that is not final can still lose to a refund.
+    payment is seen or not, and never past the claim deadline. From that lock time the refund branch is open,
+    so a claim that is not final can still lose to a refund;
+  - from the claim deadline on: while the maker's claim is still seen.
 
-  A maker's claim first seen after the wait is answered at once, subject to decision 13.
+  A maker's claim first seen after the wait is answered the same way.
 - Refunded by the taker: the job ends.
 - Unspent at the taker payment's lock time plus the refund margin of section 4, which the spread stretches from
   the lock time, and at the refund deadline at the latest: the watcher sends the refund and follows it. If the
@@ -351,7 +353,7 @@ Maintainer, 2026-12-27:
 
 Maintainer, 2026-12-28:
 
-13. In place of decision 10: from the taker payment's lock time on, a watcher sends the taker's claim of the maker
-    payment only once the maker's claim of the taker payment is final, whether a refund of the taker payment is
-    seen or not, and never later than the claim deadline. Before the taker payment's lock time it sends the
-    claim at once (section 6).
+13. In place of decision 10. Before the taker payment's lock time, once the wait for the taker's own claim has
+    ended, the watcher claims the maker payment at once on the maker's claim of the taker payment. From the taker
+    payment's lock time on, it waits for the maker's claim to become final, refund seen or not, never past the
+    claim deadline. From the claim deadline on, it claims while the maker's claim is still seen (section 6).
