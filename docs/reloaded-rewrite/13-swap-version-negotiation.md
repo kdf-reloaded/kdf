@@ -555,7 +555,7 @@ R22. **Legacy and swap-version scope.** The legacy flat dispatcher
 >    maker order carry their tags as item 1.3 states.
 > 2. *The choice at start.* Each side decides as item 3 states, with two
 >    refusals, both before anything moves; a refused start writes no
->    record, sends no message and is logged.
+>    record, sends no swap message and is logged.
 >    1. A tag other than `1` or `2`, on either side, is refused, also
 >       against an order whose tag is `1`. No reference peer sends such a
 >       tag, so no reference peer meets this refusal.

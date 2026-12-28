@@ -325,7 +325,7 @@ every reserved-amount entry the swap holds (R59).
 >    state, after a runtime error, or after a failed write of the finished
 >    mark (R59). This holds for a resumed swap too, and answers the
 >    code-quality finding above. A start whose lock or record write fails
->    releases only the chain places.
+>    releases the chain places, and the lock if it took one.
 > 4. *The dex-fee columns of a new record* are written as §52.10A item
 >    2.2 states: the maker writes the estimate made without the taker's
 >    key, the taker the fee its funding is built with. The known limit on

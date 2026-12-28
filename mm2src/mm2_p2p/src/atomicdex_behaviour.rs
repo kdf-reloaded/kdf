@@ -157,8 +157,7 @@ pub enum AdexBehaviourCmd {
         /// Subscribe to this topic
         topic: String,
     },
-    /// Leave a topic this node subscribed to. A relay stays subscribed to every topic, so the command has no
-    /// effect there.
+    /// Leave a topic this node subscribed to.
     Unsubscribe {
         /// Unsubscribe from this topic
         topic: String,

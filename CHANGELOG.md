@@ -168,7 +168,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   endings are recovered and their abort texts changed, in PR #726; section 4, the entries of refused calls, is open.
 - [`v2-swap-start-path`](docs/plans/v2-swap-start-path.md) — new, planning: the tag of a new order, the choice
   between the legacy and the version-two machines at swap start, the fresh start for UTXO and EVM pairs, with the
-  maintainer's decisions; in PR #737.
+  maintainer's decisions; in PR #737. Step 1 progress (the UTXO start and the taker's room check before it); in PR
+  #748.
 
 ## [0.6.1-beta.1] — unreleased
 

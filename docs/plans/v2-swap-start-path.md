@@ -96,6 +96,10 @@ In short, from ch.13 §13.7B and the ch.52 note after R5 (the rows `v2.6.0-beta`
    refusals of items 2 and 3; the fresh start of both machines for such pairs; the release of item 5; the fixed
    policy of item 6; the members of item 7. Every other pair keeps the tag `1`, so this step can be released on
    its own.
+   *Progress 2026-12-28:* in PR #748. Before the start, the taker checks and reserves its chain places as the
+   legacy taker does at its fee step. For a version-two taker the funding is the first send, so this is the same
+   check moved before the start and needs no separate decision (CRD ch.52, status note of 2026-12-28 after R5,
+   item 1).
 2. **The EVM start.** The tag `2` and the fresh start for EVM pairs and mixed UTXO and EVM pairs, when every EVM
    coin of the pair has its version-two contracts.
 3. **The faster repeats** of section 3 item 8.
