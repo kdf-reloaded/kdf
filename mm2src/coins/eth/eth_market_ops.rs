@@ -88,6 +88,43 @@ impl MarketCoinOps for EthCoin {
         )
     }
 
+    fn my_balance_by_mode(&self, mode: ReadMode) -> BalanceFut<CoinBalance> {
+        // CRD ch.35, status note of 2026-12-27 after T35.69, item 1: a fresh read is the plain read.
+        if mode == ReadMode::Fresh {
+            return MarketCoinOps::my_balance(self);
+        }
+        let coin = self.clone();
+        let fut = async move {
+            let units = coin.balance_units_by_mode(mode).await?;
+            let spendable = u256_to_big_decimal(units, coin.decimals).mm_err(BalanceError::from)?;
+            Ok(CoinBalance {
+                spendable,
+                unspendable: BigDecimal::from(0),
+            })
+        };
+        Box::new(fut.boxed().compat())
+    }
+
+    fn my_spendable_balance_by_mode(&self, mode: ReadMode) -> BalanceFut<BigDecimal> {
+        Box::new(
+            self.my_balance_by_mode(mode)
+                .map(|CoinBalance { spendable, .. }| spendable),
+        )
+    }
+
+    fn base_coin_balance_by_mode(&self, mode: ReadMode) -> BalanceFut<BigDecimal> {
+        // The TRON family keeps no cached read; a fresh read is the plain read (item 1).
+        if mode == ReadMode::Fresh || self.is_tron_family() {
+            return MarketCoinOps::base_coin_balance(self);
+        }
+        let coin = self.clone();
+        let fut = async move {
+            let wei = coin.platform_balance_units_by_mode(mode).await?;
+            Ok(u256_to_big_decimal(wei, 18).mm_err(BalanceError::from)?)
+        };
+        Box::new(fut.boxed().compat())
+    }
+
     fn platform_ticker(&self) -> &str {
         match &self.coin_type {
             EthCoinType::Eth => self.ticker(),
@@ -119,9 +156,11 @@ impl MarketCoinOps for EthCoin {
         let selfi = self.clone();
         let fut = async move {
             let provider = selfi.alloy_provider();
-            let pending = assert_send_future(provider.send_raw_transaction(&bytes))
-                .await
-                .map_err(|e| selfi.broadcast_error_text(e.to_string()))?;
+            let sent = assert_send_future(provider.send_raw_transaction(&bytes)).await;
+            // CRD ch.35, status note of 2026-12-27 after T35.69, item 3: a raw transaction sent by request drops the
+            // cached reads of the platform after the attempt, whatever its outcome.
+            selfi.drop_cached_reads();
+            let pending = sent.map_err(|e| selfi.broadcast_error_text(e.to_string()))?;
             let hash = *pending.tx_hash();
             // CRD ch.35, status note of 2026-12-14 after T35.41, item 2: an accepted transaction of the coin's own
             // address, or of an address whose nonce this node has read, is recorded as an accepted broadcast of its
@@ -144,9 +183,11 @@ impl MarketCoinOps for EthCoin {
         let selfi = self.clone();
         let fut = async move {
             let provider = selfi.alloy_provider();
-            let pending = assert_send_future(provider.send_raw_transaction(&bytes))
-                .await
-                .map_err(|e| selfi.broadcast_error_text(e.to_string()))?;
+            let sent = assert_send_future(provider.send_raw_transaction(&bytes)).await;
+            // CRD ch.35, status note of 2026-12-27 after T35.69, item 3: a raw transaction sent by request drops the
+            // cached reads of the platform after the attempt, whatever its outcome.
+            selfi.drop_cached_reads();
+            let pending = sent.map_err(|e| selfi.broadcast_error_text(e.to_string()))?;
             let hash = *pending.tx_hash();
             // CRD ch.35, status note of 2026-12-14 after T35.41, item 2: an accepted transaction of the coin's own
             // address, or of an address whose nonce this node has read, is recorded as an accepted broadcast of its

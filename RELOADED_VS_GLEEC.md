@@ -1697,6 +1697,10 @@ behavior, except for `swap_key_check`; the row of each switch in
   that key too, so the check refuses nothing; `false` only turns off the guard.
 - `fee_estimate_cache_secs: 0`, with no per-coin value — no fee reading is reused between
   requests.
+- `balance_cache_secs: 0` in the entry of every EVM coin — every balance and allowance read sends its request; by
+  default `my_balance` and the order-time checks take them from a cache that lives up to 60 seconds and that every
+  own broadcast of the platform drops. The request keys `fresh` of `my_balance` and `cached` of
+  `get_token_allowance` are Reloaded additions; a request without them is answered in the same form as before.
 - `electrum_spread_reads: false` — every read-only Electrum query goes to the highest-ranked
   connected server first. The near factor `electrum_spread_near_factor` and the near offset
   `electrum_spread_near_offset_ms`, which limit spreading to the servers with the shortest round

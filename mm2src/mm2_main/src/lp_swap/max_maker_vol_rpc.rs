@@ -1,5 +1,5 @@
 use coins::request_fee_scope::with_request_fee_scope;
-use coins::{is_tron_ticker_without_swaps, lp_coinfind_or_err, CoinFindError, FeeCapBelowBaseFee};
+use coins::{is_tron_ticker_without_swaps, lp_coinfind_or_err, CoinFindError, FeeCapBelowBaseFee, ReadMode};
 use common::mm_number::{MmNumber, MmNumberMultiRepr};
 use common::request_caller::{with_caller, RequestCaller};
 use common::HttpStatusCode;
@@ -172,7 +172,9 @@ async fn max_maker_vol_impl(
         volume,
         balance,
         locked_by_swaps,
-    } = get_max_maker_vol(&ctx, &coin).await.mm_err(Into::into)?;
+    } = get_max_maker_vol(&ctx, &coin, ReadMode::Cached)
+        .await
+        .mm_err(Into::into)?;
 
     // The answer shows the amounts at the coin's decimals; `rational` and `fraction` stay exact.
     let decimals = coin.decimals();

@@ -41,8 +41,8 @@ use coins::one_host_refund::{within, OneHostScope};
 use coins::saved_payment::SwapPaymentArgs;
 use coins::swap_evidence::{is_mined_and_failed, is_not_in_sent_state, is_undetermined};
 use coins::{CanRefundHtlc, ClaimGasStep, DexFee, FeeApproxStage, FoundSwapTxSpend, LegacyClaimant, MmCoinEnum,
-            PaymentInstructions, TradeFee, TradePreimageValue, TransactionEnum, TransactionErr, TransactionFut,
-            ValidateFeeArgs, ValidatePaymentInput};
+            PaymentInstructions, ReadMode, TradeFee, TradePreimageValue, TransactionEnum, TransactionErr,
+            TransactionFut, ValidateFeeArgs, ValidatePaymentInput};
 use common::custom_futures::FutureTimerExt;
 use common::log::{debug, error, id_for_log, info, warn};
 use common::mm_number::{BigDecimal, MmNumber};
@@ -882,6 +882,7 @@ impl MakerSwap {
             maker_payment_trade_fee: maker_payment_trade_fee.clone(),
             taker_payment_spend_trade_fee: taker_payment_spend_trade_fee.clone(),
         };
+        // CRD ch.35, status note of 2026-12-27 after T35.69, item 1: a swap start reads fresh.
         match check_balance_for_maker_swap(
             &self.ctx,
             &self.maker_coin,
@@ -890,6 +891,7 @@ impl MakerSwap {
             Some(&self.uuid),
             Some(params),
             stage,
+            ReadMode::Fresh,
         )
         .await
         {
@@ -4358,6 +4360,10 @@ pub struct MakerSwapPreparedParams {
 }
 
 /// Returns the spendable balance of `my_coin` that the check read.
+///
+/// `mode` says how the balances and the allowance are read (CRD ch.35, status note of 2026-12-27 after T35.69, item 4).
+/// A [`FeeApproxStage::StartSwap`] stage always reads fresh, whatever `mode` says.
+#[allow(clippy::too_many_arguments)]
 pub async fn check_balance_for_maker_swap(
     ctx: &MmArc,
     my_coin: &MmCoinEnum,
@@ -4366,7 +4372,14 @@ pub async fn check_balance_for_maker_swap(
     swap_uuid: Option<&Uuid>,
     prepared_params: Option<MakerSwapPreparedParams>,
     stage: FeeApproxStage,
+    mode: ReadMode,
 ) -> CheckBalanceResult<BigDecimal> {
+    // Item 1: a swap start never reads from the cache, even when a caller passes the cached mode by mistake.
+    let mode = if matches!(stage, FeeApproxStage::StartSwap) {
+        ReadMode::Fresh
+    } else {
+        mode
+    };
     let (maker_payment_trade_fee, taker_payment_spend_trade_fee) = match prepared_params {
         Some(MakerSwapPreparedParams {
             maker_payment_trade_fee,
@@ -4375,7 +4388,7 @@ pub async fn check_balance_for_maker_swap(
         None => {
             let preimage_value = TradePreimageValue::Exact(volume.to_decimal());
             let maker_payment_trade_fee = my_coin
-                .get_sender_trade_fee(preimage_value, stage.clone())
+                .get_sender_trade_fee_by_mode(preimage_value, stage.clone(), mode)
                 .await
                 .mm_err(|e| CheckBalanceError::from_trade_preimage_error(e, my_coin.ticker()))?;
             let taker_payment_spend_trade_fee = other_coin
@@ -4388,8 +4401,8 @@ pub async fn check_balance_for_maker_swap(
     };
 
     let my_coin_balance =
-        check_my_coin_balance_for_swap(ctx, my_coin, swap_uuid, volume, maker_payment_trade_fee, None).await?;
-    check_other_coin_balance_for_swap(ctx, other_coin, swap_uuid, taker_payment_spend_trade_fee).await?;
+        check_my_coin_balance_for_swap(ctx, my_coin, swap_uuid, volume, maker_payment_trade_fee, None, mode).await?;
+    check_other_coin_balance_for_swap(ctx, other_coin, swap_uuid, taker_payment_spend_trade_fee, mode).await?;
     Ok(my_coin_balance)
 }
 
@@ -4453,12 +4466,23 @@ pub async fn maker_swap_trade_preimage(
         .map_to_mm(TradePreimageRpcError::from)?;
     let base_coin_ticker = base_coin.ticker();
     let rel_coin_ticker = rel_coin.ticker();
+    // CRD ch.35, status note of 2026-12-27 after T35.69, item 4: `trade_preimage` reads through the cache.
     let volume = if req.max {
-        let balance = base_coin.my_spendable_balance().compat().await.mm_err(Into::into)?;
-        calc_max_maker_vol(ctx, &base_coin, &balance, FeeApproxStage::TradePreimage)
+        let balance = base_coin
+            .my_spendable_balance_by_mode(ReadMode::Cached)
+            .compat()
             .await
-            .mm_err(Into::into)?
-            .volume
+            .mm_err(Into::into)?;
+        calc_max_maker_vol(
+            ctx,
+            &base_coin,
+            &balance,
+            FeeApproxStage::TradePreimage,
+            ReadMode::Cached,
+        )
+        .await
+        .mm_err(Into::into)?
+        .volume
     } else {
         // The minimum is a requirement: rounded up at the base coin's decimals; the volume is truncated.
         let decimals = base_coin.decimals();
@@ -4485,7 +4509,7 @@ pub async fn maker_swap_trade_preimage(
 
     let preimage_value = TradePreimageValue::Exact(volume.to_decimal());
     let base_coin_fee = base_coin
-        .get_sender_trade_fee(preimage_value, FeeApproxStage::TradePreimage)
+        .get_sender_trade_fee_by_mode(preimage_value, FeeApproxStage::TradePreimage, ReadMode::Cached)
         .await
         .mm_err(|e| TradePreimageRpcError::from_trade_preimage_error(e, base_coin_ticker))?;
     let rel_coin_fee = rel_coin
@@ -4497,7 +4521,7 @@ pub async fn maker_swap_trade_preimage(
     if req.max {
         // Note the `calc_max_maker_vol` returns [`CheckBalanceError::NotSufficientBalance`] error if the balance of `base_coin` is not sufficient.
         // So we have to check the balance of the other coin only.
-        check_other_coin_balance_for_swap(ctx, &rel_coin, None, rel_coin_fee.clone())
+        check_other_coin_balance_for_swap(ctx, &rel_coin, None, rel_coin_fee.clone(), ReadMode::Cached)
             .await
             .mm_err(Into::into)?
     } else {
@@ -4513,6 +4537,7 @@ pub async fn maker_swap_trade_preimage(
             None,
             Some(prepared_params),
             FeeApproxStage::TradePreimage,
+            ReadMode::Cached,
         )
         .await
         .mm_err(Into::into)?;
@@ -4553,20 +4578,32 @@ pub struct CoinVolumeInfo {
     pub locked_by_swaps: MmNumber,
 }
 
-/// Get max maker volume by fetching spendable balance first.
-pub async fn get_max_maker_vol(ctx: &MmArc, my_coin: &MmCoinEnum) -> CheckBalanceResult<CoinVolumeInfo> {
-    let my_balance = my_coin.my_spendable_balance().compat().await.mm_err(Into::into)?;
-    calc_max_maker_vol(ctx, my_coin, &my_balance, FeeApproxStage::OrderIssue).await
+/// Get max maker volume by fetching spendable balance first. `mode` says how the balances and the allowance are read
+/// (CRD ch.35, status note of 2026-12-27 after T35.69, item 4).
+pub async fn get_max_maker_vol(
+    ctx: &MmArc,
+    my_coin: &MmCoinEnum,
+    mode: ReadMode,
+) -> CheckBalanceResult<CoinVolumeInfo> {
+    let my_balance = my_coin
+        .my_spendable_balance_by_mode(mode)
+        .compat()
+        .await
+        .mm_err(Into::into)?;
+    calc_max_maker_vol(ctx, my_coin, &my_balance, FeeApproxStage::OrderIssue, mode).await
 }
 
 /// Calculate max Maker volume.
 /// Returns [`CheckBalanceError::NotSufficientBalance`] if the balance is not sufficient.
 /// Note the function checks base coin balance if the trade fee should be paid in base coin.
+/// `mode` says how the platform balance and the allowance are read (CRD ch.35, status note of 2026-12-27 after T35.69,
+/// item 4).
 pub async fn calc_max_maker_vol(
     ctx: &MmArc,
     coin: &MmCoinEnum,
     balance: &BigDecimal,
     stage: FeeApproxStage,
+    mode: ReadMode,
 ) -> CheckBalanceResult<CoinVolumeInfo> {
     let ticker = coin.ticker();
     let locked = get_locked_amount(ctx, ticker);
@@ -4575,7 +4612,7 @@ pub async fn calc_max_maker_vol(
 
     let preimage_value = TradePreimageValue::UpperBound(vol.to_decimal());
     let trade_fee = coin
-        .get_sender_trade_fee(preimage_value, stage)
+        .get_sender_trade_fee_by_mode(preimage_value, stage, mode)
         .await
         .mm_err(|e| CheckBalanceError::from_trade_preimage_error(e, ticker))?;
 
@@ -4590,7 +4627,7 @@ pub async fn calc_max_maker_vol(
         vol = &vol - &trade_fee.amount;
         required_to_pay_fee = trade_fee.amount;
     } else {
-        let base_coin_balance = coin.base_coin_balance().compat().await.mm_err(Into::into)?;
+        let base_coin_balance = coin.base_coin_balance_by_mode(mode).compat().await.mm_err(Into::into)?;
         check_base_coin_balance_for_swap(ctx, &MmNumber::from(base_coin_balance), trade_fee.clone(), None).await?;
     }
     let min_tx_amount = MmNumber::from(coin.min_tx_amount());

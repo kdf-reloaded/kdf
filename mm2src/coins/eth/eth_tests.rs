@@ -87,10 +87,6 @@ pub(super) fn eth_coin_for_test_with_providers(
     netid: u16,
     decimals: u8,
 ) -> (MmArc, EthCoin) {
-    let key_pair = KeyPair::from_secret_slice(
-        &hex::decode("809465b17d0a4ddb3e4c69e8f23c2cabad868f51f8bed5c765ad1d6516c3306f").unwrap(),
-    )
-    .unwrap();
     let conf = json!({
         "netid": netid,
         "coins":[
@@ -104,9 +100,36 @@ pub(super) fn eth_coin_for_test_with_providers(
         EthCoinType::Erc20 { .. } => "JST".to_string(),
         EthCoinType::Tron | EthCoinType::Trc20 { .. } => panic!("TRON not used in this test helper"),
     };
+    let eth_coin = eth_coin_on_ctx(
+        &ctx,
+        &ticker,
+        coin_type,
+        web3,
+        web3_instances,
+        fallback_swap_contract,
+        decimals,
+    );
+    (ctx, eth_coin)
+}
 
+/// The coin of [`eth_coin_for_test_with_providers`] on a context the caller made, under `ticker`, so that a platform
+/// coin and its tokens can share one context and its coins file.
+pub(super) fn eth_coin_on_ctx(
+    ctx: &MmArc,
+    ticker: &str,
+    coin_type: EthCoinType,
+    web3: crate::eth::alloy_compat::KdfProvider,
+    web3_instances: Vec<Web3Instance>,
+    fallback_swap_contract: Option<Address>,
+    decimals: u8,
+) -> EthCoin {
+    let key_pair = KeyPair::from_secret_slice(
+        &hex::decode("809465b17d0a4ddb3e4c69e8f23c2cabad868f51f8bed5c765ad1d6516c3306f").unwrap(),
+    )
+    .unwrap();
+    let ticker = ticker.to_owned();
     let my_addr = key_pair.address();
-    let eth_coin = EthCoin(Arc::new(EthCoinImpl {
+    EthCoin(Arc::new(EthCoinImpl {
         swap_evidence: crate::SwapEvidencePolicy::NotAdopted,
         coin_type,
         decimals,
@@ -141,8 +164,7 @@ pub(super) fn eth_coin_for_test_with_providers(
         gas_limit_v2: EthGasLimitV2::default(),
         estimate_gas_mult: None,
         taker_fee_quote_at_limit: true,
-    }));
-    (ctx, eth_coin)
+    }))
 }
 
 fn eth_hd_coin_for_test(coin_type: EthCoinType) -> (MmArc, EthCoin, Address) {

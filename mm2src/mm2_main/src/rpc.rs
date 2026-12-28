@@ -1554,6 +1554,7 @@ mod server_tests {
             &trx,
             "TRADE",
             FeeApproxStage::TradePreimage,
+            coins::ReadMode::Cached,
         ))
         .expect("a taker volume");
         let (status, body) = call_v2(

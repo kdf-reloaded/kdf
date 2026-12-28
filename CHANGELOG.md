@@ -24,6 +24,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+#### EVM nodes
+
+- **The balance and allowance reads of the order-time checks are kept for up to a minute, so a client's repeated
+  requests send fewer requests to the nodes.** For an EVM platform coin and its tokens, `my_balance`, the checks of
+  `setprice`, `update_maker_order`, `trade_preimage`, `max_maker_vol` and `max_taker_vol`, the maker balance watch and
+  the order loop now take the balances and the token allowance for the swap contract from a cache shared by the
+  platform and its tokens. A token's check reads the platform coin's balance from the platform coin's own entry, so it
+  is read once per platform. An entry lives up to `balance_cache_secs` seconds, a coins-file key from 0 to 3600 (0
+  switches the cache off for that coin, absent is 60, a token's own value wins over its platform's, any other value
+  fails the activation). Every broadcast the node makes on the platform drops all its entries, also a broadcast that
+  fails, and disabling a coin drops its entries. The swap starts, `buy` and `sell`, the payments and withdraw still
+  read with a request, as before. `my_balance` takes an optional `fresh` and `get_token_allowance` an optional
+  `cached`: the two keys are named the other way round because their defaults differ. `my_balance` without `fresh`
+  comes through the cache and with `"fresh": true` is read with a request whose answer is stored. `get_token_allowance`
+  without `cached` is read with a request as before and with `"cached": true` comes through the cache for the named
+  spender. A value of another type is an error naming the key. TRON coins are not cached. Detail: PR #TBD; CRD ch.35,
+  status note of 2026-12-27 after T35.69.
+- **More requests reuse the fee reading of a chain.** `get_trade_fee` and `get_eth_estimated_fee_per_gas` now take
+  their fee readings like the order-posting requests: a platform coin and its tokens share one reading per chain for
+  the coin's `fee_estimate_cache_secs`. The EIP-1559 estimate is kept per chain and estimator, and only for this
+  request; the fee stream, withdraw, the swaps and the gas-limit estimations read fresh, as before. Each pass of the
+  order loop's re-check of the own orders that are missing from the order book reads its fees in one request scope
+  and its balances through the cache above, so twenty passes within one lifetime read each input once. Detail: PR #TBD;
+  CRD ch.57, status note of 2026-12-27 after R57.2.7.
+
 #### Swaps
 
 - **A watcher helps the maker's claim confirm.** Once the maker has claimed the taker payment, a watcher sends that
@@ -55,8 +80,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **A test on a local EVM chain counts the requests of a client loop.** It activates a platform coin and a token
   on a `geth --dev` node, places maker orders, runs passes of balance, order book, order update and trade preview
   requests, and prints the counts of `node_status` as the baseline for later savings. It checks that each balance
-  request sends one request to the node and that the order book and a price-only order update send none. It runs in
-  the CI job `evm-geth-tests`. Detail: PR #727; CRD ch.35 T35.69.
+  request with `"fresh": true` sends one request to the node, that a plain balance request within the cache lifetime
+  sends none, and that the order book and a price-only order update send none. It runs in the CI job
+  `evm-geth-tests`. Detail: PR #727 and PR #TBD; CRD ch.35 T35.69.
 - **The formatting and clippy checks skip the same vendored packages, named in one list.** The root `Cargo.toml`
   lists the vendored workspace packages under `[workspace.metadata.provenance]`, and the `fmt` job, the `clippy`
   job and the pre-commit hook take every other package, through `scripts/first-party-packages.sh`. Before, they
@@ -68,7 +94,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Plans touched
 
 - [`evm-call-grouping-and-caching`](docs/plans/evm-call-grouping-and-caching.md) — in progress: Stage 0 (request
-  counters and the bot-loop test) in PR #727.
+  counters and the bot-loop test) in PR #727; Stage 1 items 1 to 6 (cached balance and allowance reads, the wider fee
+  reuse) and the order loop's part of item 9 in PR #TBD. The balance watch of a whole platform with one grouped call
+  moves to the Multicall step.
 - [`solana-support`](docs/plans/solana-support.md) — SOL and SPL swaps planned for 0.7.0, built and tested on devnet;
   mainnet swaps stay off while no mainnet swap program is deployed; steps S6c, S6b (Token-2022), S11c, S11d and
   S11f, in PR #723.

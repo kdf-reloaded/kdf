@@ -299,6 +299,21 @@ little.
 - Bound the order loop's reconciliation of missing own orders: once per coin per
   maximum-age window, inside a fee scope.
 
+> **Progress (2026-12-27).** Items 1 to 6 and the order loop's part of item 9 are built in PR #TBD, bound in CRD
+> ch.35 (status note of 2026-12-27 after T35.69, test rows T35.70 to T35.75) and ch.57 (status note of 2026-12-27
+> after R57.2.7, test rows T16 and T17). The two kinds of read are a read mode that the shared checks take; a swap
+> start reads fresh whatever mode it is given, and `buy`/`sell` read fresh (decision D9). The cache is one map per
+> platform, kept in memory by the node, keyed by the own address and the asset, and for an allowance also by the
+> spender. An entry lives up to `balance_cache_secs` seconds, 0 to 3600 in the coins file, 60 if absent (decision D1),
+> for balances and allowances alike. Every own broadcast of the platform drops all its entries, also one that fails,
+> and a read in flight across a drop does not store its answer. `my_balance` takes `fresh` (decision D8);
+> `get_token_allowance` reads fresh by default and takes `cached: true`. Concurrent misses of one entry share one
+> request. `get_trade_fee` and `get_eth_estimated_fee_per_gas` take their fee readings through a request scope, the
+> EIP-1559 estimate only on the path of that request; each pass of the order loop's re-check reads its fees in one
+> scope and its balances through the cache, so twenty passes within one lifetime read each input once. The loop keeps
+> its pace; no time bound was added. The change signals (item 7), Multicall (item 8) and the balance watch of a whole
+> platform with one grouped call (the rest of item 9) are not built; the last moves to the Multicall step.
+
 ### Expected effect on the measured loop
 
 Rough estimate, to be replaced by stage 0 counters:

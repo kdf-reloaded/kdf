@@ -1522,8 +1522,10 @@ fn t35_69_added(before: &Json, after: &Json, caller: &str) -> std::collections::
 
 /// CRD ch.35 T35.69, the bot-loop baseline: on a local `geth --dev` chain with ETH and one token (JST) enabled and two
 /// maker orders placed, three passes of `my_balance` for both coins, `orderbook`, a price-only `update_maker_order`
-/// and `trade_preimage`. The counts of `node_status` are printed as the baseline; each `my_balance` adds one request
-/// under `my_balance`, `update_maker_order` and `orderbook` add none under their callers, and the totals agree.
+/// and `trade_preimage`. The counts of `node_status` are printed as the baseline; `update_maker_order` and `orderbook`
+/// add none under their callers, and the totals agree. With the cache of the balances (status note of 2026-12-27 after
+/// T35.69, item 8), the first `my_balance` of a coin in a time of `balance_cache_secs` adds one request under
+/// `my_balance` and later ones in that time add none; a `my_balance` with `fresh: true` adds one request each.
 #[test]
 #[cfg(not(target_arch = "wasm32"))]
 fn t35_69_the_bot_loop_baseline() {
@@ -1536,8 +1538,9 @@ fn t35_69_the_bot_loop_baseline() {
         },
     };
     let jst_addr = checksum_address(&geth.deploy(TEST_ERC20_BYTECODE, ""));
+    // The lifetime of the cached balances outlasts the test, so that an entry ends only by a drop or a fresh read.
     let coins = json!([
-        {"coin":"ETH","name":"ethereum","chain_id":geth.chain_id,"protocol":{"type":"ETH","protocol_data":{"chain_id":geth.chain_id}}},
+        {"coin":"ETH","name":"ethereum","chain_id":geth.chain_id,"balance_cache_secs":3600,"protocol":{"type":"ETH","protocol_data":{"chain_id":geth.chain_id}}},
         {"coin":"JST","name":"jst","chain_id":geth.chain_id,"protocol":{"type":"ERC20","protocol_data":{"platform":"ETH","contract_address":jst_addr}}}
     ]);
     let mm = MarketMakerIt::start(
@@ -1580,13 +1583,35 @@ fn t35_69_the_bot_loop_baseline() {
             json!({ "userpass": mm.userpass, "method": "my_balance", "coin": coin }),
         )
     };
+    let fresh_balance = |coin: &str| {
+        t35_69_rpc(
+            &mm,
+            json!({ "userpass": mm.userpass, "method": "my_balance", "coin": coin, "fresh": true }),
+        )
+    };
+    // The first `my_balance` of the coin sends its request and fills the entry; the next one is answered from it.
+    let before_first = t35_69_counts(&mm, "ETH");
     let address = balance("ETH")["address"].as_str().expect("ETH address").to_owned();
+    let after_first = t35_69_counts(&mm, "ETH");
+    assert_eq!(
+        t35_69_added(&before_first, &after_first, "my_balance"),
+        [("eth_getBalance".to_owned(), 1)].into_iter().collect(),
+        "the first my_balance of ETH"
+    );
+    balance("ETH");
+    let after_second = t35_69_counts(&mm, "ETH");
+    assert_eq!(
+        t35_69_added(&after_first, &after_second, "my_balance"),
+        Default::default(),
+        "the second my_balance of ETH"
+    );
     geth.fund_eth(&address, 10_000_000_000_000_000_000); // 10 ETH
     geth.send_call(
         &jst_addr,
         &erc20_transfer_call(&address, 1000u128 * 1_000_000_000_000_000_000),
     );
-    let funded = |coin: &str| BigDecimal::from_str(balance(coin)["balance"].as_str().expect("balance")).unwrap();
+    // The funding was sent by another node, so the cached entries do not know it: the balances are read fresh.
+    let funded = |coin: &str| BigDecimal::from_str(fresh_balance(coin)["balance"].as_str().expect("balance")).unwrap();
     assert_eq!(funded("ETH"), BigDecimal::from(10), "the funded ETH balance");
     assert_eq!(funded("JST"), BigDecimal::from(1000), "the funded JST balance");
 
@@ -1612,20 +1637,36 @@ fn t35_69_the_bot_loop_baseline() {
     t35_69_agreeing_total(&start);
     log!({"T35.69 counts before the loop: {}", start});
     for pass in 0..PASSES {
+        // A plain `my_balance` is answered from the entry that the fresh read before the loop (or of the pass
+        // before) stored; one with `fresh: true` adds one request.
         let before = t35_69_counts(&mm, "ETH");
         balance("ETH");
-        let after_eth = t35_69_counts(&mm, "ETH");
+        let after_plain_eth = t35_69_counts(&mm, "ETH");
         assert_eq!(
-            t35_69_added(&before, &after_eth, "my_balance"),
-            [("eth_getBalance".to_owned(), 1)].into_iter().collect(),
+            t35_69_added(&before, &after_plain_eth, "my_balance"),
+            Default::default(),
             "pass {pass}: my_balance of ETH"
         );
+        fresh_balance("ETH");
+        let after_eth = t35_69_counts(&mm, "ETH");
+        assert_eq!(
+            t35_69_added(&after_plain_eth, &after_eth, "my_balance"),
+            [("eth_getBalance".to_owned(), 1)].into_iter().collect(),
+            "pass {pass}: my_balance of ETH with fresh: true"
+        );
         balance("JST");
+        let after_plain_jst = t35_69_counts(&mm, "ETH");
+        assert_eq!(
+            t35_69_added(&after_eth, &after_plain_jst, "my_balance"),
+            Default::default(),
+            "pass {pass}: my_balance of JST"
+        );
+        fresh_balance("JST");
         let after_jst = t35_69_counts(&mm, "ETH");
         assert_eq!(
-            t35_69_added(&after_eth, &after_jst, "my_balance"),
+            t35_69_added(&after_plain_jst, &after_jst, "my_balance"),
             [("eth_call".to_owned(), 1)].into_iter().collect(),
-            "pass {pass}: my_balance of JST"
+            "pass {pass}: my_balance of JST with fresh: true"
         );
         t35_69_rpc(
             &mm,

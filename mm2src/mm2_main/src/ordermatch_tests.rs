@@ -25067,3 +25067,8 @@ mod claim_fee_minimum_tests;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "lp_ordermatch/failed_read_keep_tests.rs"]
 mod failed_read_keep_tests;
+
+// The test listens on a loopback socket.
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "lp_ordermatch/order_loop_read_reuse_tests.rs"]
+mod order_loop_read_reuse_tests;
