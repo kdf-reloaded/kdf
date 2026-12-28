@@ -5,9 +5,10 @@ describes how watchers work in KDF Reloaded for legacy (v1) swaps and for versio
 planned for release 0.7.0: who takes part, what a watcher holds, what it checks, when it acts and what it stores.
 Every section says what is built and what is planned, and ends with the plan or CRD item its rules come from.
 
-**Status:** 2026-12-28. Built on `dev`: v1 taker jobs for the UTXO-standard, BCH and QTUM families, kept over a
-restart (released in 0.6.0-beta.1), and three follow-ups of those jobs (not released yet). Planned: the common
-time rules of section 7, more v1 coin families, v1 maker-side jobs and every v2 job. Section 12 has the detail.
+**Status:** 2026-12-29. Built on `dev`: v1 taker jobs for the UTXO-standard, BCH and QTUM families, kept over a
+restart (released in 0.6.0-beta.1), and, not released yet, three follow-ups of those jobs and the time rules of
+section 7 for them. Planned: more v1 coin families, v1 maker-side jobs and every v2 job. Section 12 has the
+detail.
 
 ## Contents
 
@@ -125,7 +126,7 @@ and defaults, and adds no key.
 |---|---|---|
 | `wait_taker_payment` | `60` | Seconds a v1 job waits before it first looks for the taker payment (at least 0). |
 | `wait_maker_payment_spend_factor` | `1.0` | How long the watcher leaves the taker's claim to the taker, as a factor of the lock duration, counted from the swap start. |
-| `refund_start_factor` | `1.5` | Sets the refund margin: (factor − 1) × the lock duration (section 7.2). For the taker payment the refund then starts at the swap start plus factor × the lock duration. |
+| `refund_start_factor` | `1.5` | Sets the refund margin: (factor − 1) × the lock duration (section 7.2). For the taker payment the refund then starts at that payment's lock time plus the refund margin, made longer by the job's spread (section 7.4). |
 | `search_interval` | `300` | Seconds between two looks at the outputs, and between two resends (at least 1). |
 
 A missing member takes its default. Unknown members are ignored. A member of the wrong type makes the node use
@@ -146,7 +147,7 @@ watcher then works in this order:
    does the job count against the watcher's limits, and only then is it stored.
 2. **Payment check.** After `wait_taker_payment` it looks for the taker payment and checks it. A payment that is
    not yet on the chain, or a read that fails, is tried again every 15 seconds until the swap start plus 4/5 of
-   the lock duration.
+   the lock duration. The job's spread makes both a little longer (section 7.4).
 3. **Search.** At each `search_interval` it searches for a spend of the taker payment's output.
    - *Refunded by the taker:* the job ends.
    - *Claimed by the maker:* the watcher reads the secret from the claim and checks it against the swap's hash.
@@ -158,8 +159,8 @@ watcher then works in this order:
      sends the pre-signed refund as it received it.
 4. **After a refund the job goes on.** It follows the taker payment's output until one spend of it is final. If
    that spend is the maker's claim, the watcher claims the maker payment for the taker. While the maker's claim
-   is seen and not final, the watcher sends that claim again in place of its own refund, up to a time bound
-   (section 7.9).
+   is seen and not final, the watcher sends that claim again in place of its own refund, until the refund
+   deadline (section 7.7).
 5. **If the maker payment is refunded,** the taker cannot claim it, so the watcher refunds the taker payment: at
    once when it has already claimed or refunded for this swap, otherwise once the refund may start. If the
    maker's claim of the taker payment is final by then, nothing is left to do, and the job ends with the error
@@ -361,7 +362,7 @@ Every check is a read of the chain or of the message and costs the watcher nothi
 |---|---|---|
 | The sender's stake | the fee transaction: every input signed by the signing key, not confirmed before the taker-coin start block, a lock time not older than the lock duration, and its fee output pays the coin's fee address | the funding output: script and amount |
 | The taker payment | every input signed by the signing key; output 0 pays the swap script built from the taker payment's lock time, the secret hash and both keys; the pre-signed refund carries that script; confirmations as the message asks, at most one | it spends the funding as the two parties agreed, and its output pays the taker-payment script |
-| The maker payment | fetched by its identifier when the watcher waits for the taker's own claim; before a refund from the time bound on, a look that it is not claimed | script and amount |
+| The maker payment | fetched by its identifier when the watcher waits for the taker's own claim; from the refund deadline on, before a refund after a seen maker's claim, a look that it is not claimed, or is refunded | script and amount |
 | The pre-signed transactions | the script carried by the refund, as above | each spends the expected output, its lock time and sequence fit its use, and its signature verifies against the signer's key. Where it pays is the signer's choice |
 | The secret | read from the maker's claim and checked against the swap's hash before any use | read from the chain and checked against the hash |
 | Before a refund | an answer that the output is not spent, and the coin's own check that the lock time has passed on the chain | the output is unspent at its lock time plus the refund margin |
@@ -374,8 +375,9 @@ and 6.
 
 ## 7. Time rules
 
-The rules of sections 7.1 to 7.8 are the planned form, the same for v1 and v2 watchers. Section 7.9 says what the
-v1 jobs on `dev` do today. A v1/v2 split is marked where the two differ.
+The rules of sections 7.1 to 7.8 are the same for v1 and v2 watchers. They are built for the v1 taker job and
+planned for the v1 maker-side jobs and for the v2 jobs. Section 7.9 adds what is particular to the built v1 taker
+job. A v1/v2 split is marked where the two differ.
 
 ### 7.1 Lock times
 
@@ -389,11 +391,15 @@ lock durations of 7,800, 31,200 or 78,000 seconds.
 | Maker payment | start + 2 × lock duration | start + 2 × lock duration |
 | Taker funding | none | start + 3 × lock duration |
 
-A deadline uses the real lock time, not this arithmetic. In v1 the watcher reads it from the maker payment's
-script. In v2 the message gives it and the script confirms it.
+A deadline uses the real lock time, not this arithmetic. In v1 the watcher reads it, when the job starts, from
+the script of the maker payment that the pre-signed claim spends. It accepts a lock time from the taker payment's
+lock time up to the swap start plus twice the lock duration plus 10 minutes. A job whose lock time lies outside
+that range, or cannot be read, ends at once with the error outcome. In v2 the message gives the lock time and the
+script confirms it.
 
 Sources: [plan `v2-swap-watchers`][p-v2], sections 2 and 4 ("Deadlines"); [plan `v1-watchers-more-families`][p-v1f],
-"Time limits (all steps)"; [CRD ch.51][ch51], R24; [CRD ch.09][ch09], §9.10A items 1 and 16.
+"Time limits (all steps)" and the progress note of 2026-12-28; [CRD ch.51][ch51], R24; [CRD ch.09][ch09], §9.10A
+items 1 and 16 and the §9.10B status note of 2026-12-27 ("each watcher job keeps two deadlines").
 
 ### 7.2 Two margins
 
@@ -531,36 +537,42 @@ Sources: [plan `v2-swap-watchers`][p-v2], section 6 and decisions 9, 13 and 14;
 
 | Job | Ends |
 |---|---|
-| v1 taker job | when it is settled, or at its time limit. Built today: the taker payment's lock time plus 30 days. Planned: 30 days after the maker payment's lock time, which is the common rule. A job that reaches the limit unsettled ends with the error outcome |
+| v1 taker job | when it is settled, or 30 days after the maker payment's lock time, which is the last lock time of a v1 swap. A job that reaches the limit unsettled ends with the error outcome |
 | v1 maker job (planned) | when it is settled, or 30 days after the last lock time |
 | v2 job (planned) | when every output it follows has a final spend, or 30 days after the last lock time in its message |
 
 "Settled" for a v1 taker job means a final spend of the taker payment and, after a claim, the final claim of the
-maker payment. The earlier of the two ends counts in every row. The end gets no spread. The move of the v1 taker
-job's limit to the common rule is decided; it is built with the fourth part of step 1 of plan
-`v1-watchers-more-families`, and that plan's text follows then.
+maker payment. The earlier of the two ends counts in every row. The end gets no spread. The released versions
+0.6.0-beta.1 and 0.6.1-beta.1 end a v1 taker job 30 days after the taker payment's lock time; a job stored by
+such a version gets the new end when it resumes.
 
-Sources: [CRD ch.09][ch09], §9.10B B9; [plan `v2-swap-watchers`][p-v2], section 6 and decision 11;
-[plan `v1-watchers-more-families`][p-v1f], "Time limits (all steps)".
+Sources: [CRD ch.09][ch09], §9.10B B9 and the status note of 2026-12-27 ("each watcher job keeps two deadlines");
+[plan `v2-swap-watchers`][p-v2], section 6 and decision 11; [plan `v1-watchers-more-families`][p-v1f], "Time
+limits (all steps)" and the progress note of 2026-12-28.
 
-### 7.9 What the v1 jobs on `dev` do today
+### 7.9 The v1 taker job as built
 
-The v1 taker jobs that are built follow the same order of steps, with these differences:
+The v1 taker jobs on `dev` follow sections 7.1 to 7.8 since PR #757. That change is not in a release yet. Four
+details are particular to these jobs:
 
-- there is no spread, and no deadline is computed from a coin's margin;
-- the refund of the taker payment starts at the swap start plus `refund_start_factor` × the lock duration;
-- one fixed time bound, the *help end*, stands where the two deadlines will stand: the swap start plus 1.75 × the
-  lock duration, a quarter of a lock duration before the maker payment's lock time. It is not a setting;
-- before the help end, a maker's claim that is not final leads to a wait in which the watcher sends that claim
-  again and starts no refund. From the help end on, the watcher claims the maker payment while the maker's claim
-  is still seen, and it may send its refund again.
+- **Rounds by phase.** In every wait that follows the taker payment after a claim or a refund, a round works by
+  the phase it falls into: before the refund deadline, from the refund deadline on, or from the claim deadline on
+  (section 7.7). A round sends the maker's claim again or a refund, never both. A wait that begins in a later
+  phase applies that phase from its first round.
+- **The look before a refund** (section 7.7) has four answers. The maker payment is not spent, or is refunded:
+  the refund may go. It is claimed: the job goes on to wait for that claim to be final. No clear answer: the
+  refund is held for that round. The maker coin refuses the look: the job ends with the error outcome.
+- **Shorter pauses.** The spread also stretches the poll of the taker-payment check, the wait for the taker
+  payment to appear, and the pauses between two fee checks, after a failed check that the payment can be
+  refunded, and between two reads of the secret. A pause never runs past the bound it waits for.
+- **Jobs stored by an earlier version** resume with a spread of 0 and with the job end of section 7.8.
 
-The fourth part of step 1 of plan `v1-watchers-more-families` replaces the help end by the refund deadline where
-a refund is held back and by the claim deadline where the claim of the maker payment is held back, and adds the
-spread.
+A deadline says by when an action starts at the latest. It never stops an action that is still possible after it,
+such as a refund of the taker payment after the maker payment was refunded, or a resend of a transaction already
+sent.
 
-Sources: [CRD ch.09][ch09], §9.10B B8 and the status notes of 2026-12-26 ("after a refund") and 2026-12-27;
-[plan `v1-watchers-more-families`][p-v1f], the progress notes of 2026-12-26 and 2026-12-27.
+Sources: [CRD ch.09][ch09], §9.10B B8 and the status notes of 2026-12-26 ("after a refund") and 2026-12-27 (both);
+[plan `v1-watchers-more-families`][p-v1f], the progress notes of 2026-12-26, 2026-12-27 and 2026-12-28.
 
 ### 7.10 A worked timeline
 
@@ -575,6 +587,7 @@ of 150 s. Times are seconds after the swap start.
 
 | Event | Formula | Spread 0 | Spread 0.05 | Spread 0.10 |
 |---|---|---|---|---|
+| The taker-payment check ends (v1) | 6,240 × (1 + spread) | 6,240 (1 h 44 min) | 6,552 | 6,864 |
 | The taker's own chance ends | 7,800 × (1 + spread) | 7,800 (2 h 10 min) | 8,190 | 8,580 |
 | The refund of the taker payment starts | 7,800 + 3,900 × (1 + spread) | 11,700 (3 h 15 min) | 11,895 | 12,090 |
 | Refund deadline | fixed | 14,970 (4 h 9 min 30 s) | 14,970 | 14,970 |
@@ -598,10 +611,8 @@ Reading the table:
   9,000, not final. That is after the taker payment's lock time and after the taker's own chance, so the watcher
   waits for the claim to be final and sends it again meanwhile. If the claim is final at 9,600, the watcher
   claims the maker payment then. If it is still not final at 15,150 and still seen, the watcher claims then.
-- The job's end: 30 days are 2,592,000 s. A v1 taker job on `dev` today ends at the latest at 7,800 + 2,592,000
-  = 2,599,800; under the common rule it ends at 15,600 + 2,592,000 = 2,607,600. A v2 job ends at the latest at
-  23,400 + 2,592,000 = 2,615,400.
-- For comparison, the v1 jobs on `dev` today use the help end of 1.75 × 7,800 = 13,650 (section 7.9).
+- The job's end: 30 days are 2,592,000 s. A v1 taker job ends at the latest at 15,600 + 2,592,000 = 2,607,600.
+  A v2 job ends at the latest at 23,400 + 2,592,000 = 2,615,400.
 
 Sources: the rules of sections 7.1 to 7.9; the numbers are this document's own arithmetic.
 
@@ -655,29 +666,31 @@ Sources: [plan `v2-swap-watchers`][p-v2], Context, sections 6 ("Publication"), 7
 |---|---|
 | File | `RELOADED_WATCHER_JOBS.db`, a SQLite file of KDF Reloaded's own, in the wallet's database directory next to `MM2.db` |
 | Table | `reloaded_watcher_jobs` |
-| Layout version | 1, kept in SQLite's `user_version`. A file with a newer layout is refused and left untouched |
+| Layout version | 2, kept in SQLite's `user_version`. A file with layout 1 is brought to layout 2 when the watcher opens it. A file with a newer layout is refused and left untouched, so a version that knows only layout 1 does not resume the jobs of a layout 2 file |
 | Key of a row | fee identifier, signing key and taker-payment identifier |
-| A row holds | the swap identifier, both tickers, the message with its pre-signed transactions, the furthest check the job passed (the fee check or the payment check), the job's end and, once known, when the job ended, its outcome and the identifier of the watcher's own claim or refund |
+| A row holds | the swap identifier, both tickers, the message with its pre-signed transactions, the furthest check the job passed (the fee check or the payment check), the job's spread (section 7.4), the job's end and, once known, when the job ended, its outcome and the identifier of the watcher's own claim or refund |
 | A row never holds | a secret. A watcher has no private key of a party to store |
 
 - A job is stored once its fee check has passed. A job that fails before leaves no row.
 - A node that is not a watcher never creates the file. If the file cannot be opened, the node still starts and
   keeps its jobs in memory only. The browser build always keeps jobs in memory only.
 - **After a restart** each stored job resumes once both of its coins are activated. It resumes after the
-  furthest check it passed; that check is not run again. Its time limits count from the swap start, not from the
-  restart. The later steps find their answers again from the chain. A resumed job counts toward the limits but is
-  not refused by them, and the transaction-index condition applies at every resume. A job that ends because the
-  node stops does not store an end, so it resumes. A row that cannot be read is ended with the error outcome.
+  furthest check it passed; that check is not run again. Its time limits do not start again: its waits keep
+  their beginnings and the stored spread, and its deadlines are read again from the pre-signed claim and the
+  coins' entries. The later steps find their answers again from the chain. A resumed job counts toward the
+  limits but is not refused by them, and the transaction-index condition applies at every resume. A job that ends
+  because the node stops does not store an end, so it resumes. A row that cannot be read is ended with the error
+  outcome.
 - **Deletion.** A row is deleted 7 days after its job ended. Until then the same message starts no new job.
 - **Listing.** The method `watcher::jobs` (mmrpc 2.0, native builds) lists the stored jobs one page at a time. It
   shows no message, no transaction bytes and no key. It opens the file read-only and never creates it.
 
-Planned: the row also keeps the job's spread (section 7.4) and a protocol field, and v2 jobs are kept in the same
-table and listed by the same method.
+Planned: the row also keeps a protocol field, and v2 jobs are kept in the same table and listed by the same
+method.
 
-Sources: [CRD ch.09][ch09], §9.10B B12 and the two status notes of 2026-12-24; [CRD ch.44][ch44], R44.9.5 and its
-status update of 2026-12-24; [plan `v1-taker-watchers`][p-v1t], PR 5 and PR 6; [plan `v2-swap-watchers`][p-v2],
-sections 4 and 8.
+Sources: [CRD ch.09][ch09], §9.10B B12, the two status notes of 2026-12-24 and the status note of 2026-12-27
+("each watcher job keeps two deadlines"); [CRD ch.44][ch44], R44.9.5 and its status update of 2026-12-24;
+[plan `v1-taker-watchers`][p-v1t], PR 5 and PR 6; [plan `v2-swap-watchers`][p-v2], sections 4 and 8.
 
 ### 9.2 The party-side store of pre-signed transactions (planned for v2)
 
@@ -773,22 +786,22 @@ D5; [CRD ch.17][ch17], the status note of 2026-12-26 after §17.2.2.
 
 ## 12. Status
 
-Built on `dev` on 2026-12-28:
+Built on `dev` on 2026-12-29:
 
 | What | Where it is described | Release |
 |---|---|---|
 | v1 taker jobs for UTXO-standard, BCH and QTUM: both sides, the settings, admission and limits | plan [`v1-taker-watchers`][p-v1t], step 1; [CRD ch.09][ch09] §9.10B | 0.6.0-beta.1 |
 | Watcher jobs kept over a restart, and the method `watcher::jobs` | the same plan, step 2 | 0.6.0-beta.1 |
 | The watcher sends the maker's claim again | plan [`v1-watchers-more-families`][p-v1f], step 1 | not released yet |
-| After a refund, the watcher helps the maker's claim until the help end | the same step | not released yet |
+| After a refund, the watcher helps the maker's claim until the refund deadline | the same step | not released yet |
 | A claim that is not final does not lead to the claim of the maker payment at once | the same step | not released yet |
+| The time rules of section 7 for the v1 taker jobs: the two deadlines, the spread, the looks at the deadlines, the look before a refund after a seen claim, and the job end 30 days after the maker payment's lock time | the same step (its fourth part) and "Time limits (all steps)"; [CRD ch.09][ch09] §9.10B, status note of 2026-12-27 ("each watcher job keeps two deadlines") | not released yet |
 
 Planned:
 
 | What | Plan |
 |---|---|
-| The time rules of section 7 for the v1 jobs that are built | [`v1-watchers-more-families`][p-v1f], step 1 (its fourth part) and "Time limits (all steps)" |
-| v1 taker jobs for ARRR, SLP and Siacoin | the same plan, steps 2 to 4 |
+| v1 taker jobs for ARRR, SLP and Siacoin | [`v1-watchers-more-families`][p-v1f], steps 2 to 4 |
 | v1 maker-side jobs | the same plan, step 5 |
 | v1 refund-only jobs for QRC20 and TRON; EVM and ERC-20 through the reward form | the same plan, steps 6 and 7 |
 | v2 jobs: coin methods and the watcher side (phase 1), the party side (phase 2), lab tests (phase 3) | [`v2-swap-watchers`][p-v2], target 0.7.0, next to plan [`v2-swap-start`][p-v2s] |
