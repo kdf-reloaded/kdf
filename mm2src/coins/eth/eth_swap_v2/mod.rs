@@ -160,7 +160,8 @@ where
 
 impl EthCoin {
     /// Signs and sends the call `data` to the swap contract `contract` with the gas limit `gas_limit` and no value:
-    /// a version-two claim or refund of a swap payment. The send is [`EthCoin::sign_and_send_transaction`]; its
+    /// a version-two claim or refund of a swap payment, or the approve that moves the taker funding into the taker
+    /// payment ([`EthCoin::taker_payment_approve`]). The send is [`EthCoin::sign_and_send_transaction`]; its
     /// outcome follows CRD ch.51 R27a item 3 ([`v2_swap_send_outcome`]), the look asking the nodes of the coin
     /// ([`EthCoin::v2_swap_tx_shown`]). A failed send that counts as sent is then handled as a broadcast a node took
     /// ([`EthCoin::handle_v2_swap_send_as_taken`]).

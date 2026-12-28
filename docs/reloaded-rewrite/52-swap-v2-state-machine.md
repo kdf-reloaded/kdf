@@ -1553,11 +1553,12 @@ happen.
 > taker payment (R31), the two maker refunds (R21) and the three taker
 > refunds (R34), on UTXO and EVM coins. Such a transaction spends a fixed
 > output, and on an EVM coin it is signed at a fixed nonce, so a backend
-> that has a transaction with its id has this one. On an EVM coin a send
-> that counts as sent is then handled as a broadcast a node took (chapter
-> 35 R35.1.12 and its status notes). The sends of the maker payment and of
-> the taker funding are not changed. The aborts of R44 stay for a send that
-> the backend neither takes nor shows.
+> that has a transaction with its id has this one. On an EVM coin the
+> nonce of a send that counts as sent is recorded, and the look after the
+> send of chapter 35 R35.1.12 and its status notes is started for it. The
+> sends of the maker payment and of the taker funding are not changed, nor
+> are the sends of an NFT swap. The aborts of R44 stay for a send that the
+> backend neither takes nor shows.
 
 **R45.** *No counterparty penalty.* The version-two machines MUST NOT
 record a counterparty penalty on any transition. The legacy penalty

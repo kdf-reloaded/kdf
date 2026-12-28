@@ -270,7 +270,7 @@ impl EthCoin {
         args: &GenTakerFundingSpendArgs<'_, Self>,
     ) -> Result<SignedEthTx, TransactionErr> {
         let gas_limit = match self.coin_type {
-            EthCoinType::Eth | EthCoinType::Erc20 { .. } => U256::from(self.gas_limit_v2.taker.approve_payment),
+            EthCoinType::Eth | EthCoinType::Erc20 { .. } => self.gas_limit_v2.taker.approve_payment,
             // TRON approve flow lives in the TRON pipeline. Gated. P10.2.5.
             EthCoinType::Tron | EthCoinType::Trc20 { .. } => {
                 return Err(TransactionErr::Plain(ERRL!(
@@ -289,14 +289,7 @@ impl EthCoin {
                 .await
         );
 
-        self.sign_and_send_transaction(
-            U256::from(ZERO_VALUE),
-            Action::Call(taker_swap_v2_contract),
-            data,
-            gas_limit,
-        )
-        .compat()
-        .await
+        self.send_v2_swap_spend(taker_swap_v2_contract, data, gas_limit).await
     }
 }
 

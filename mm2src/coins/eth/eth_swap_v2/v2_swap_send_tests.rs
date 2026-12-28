@@ -6,8 +6,8 @@
 
 use super::*;
 use crate::eth::eth_gas_limit_call_site_tests::eth_coin;
-use crate::eth::{KeyPair, Public, UnSignedEthTx};
-use crate::{FeeCapBelowBaseFee, RefundMakerPaymentSecretArgs};
+use crate::eth::{KeyPair, Public, UnSignedEthTx, TAKER_SWAP_V2};
+use crate::{FeeCapBelowBaseFee, GenTakerFundingSpendArgs, RefundMakerPaymentSecretArgs};
 use common::block_on;
 use mocktopus::mocking::*;
 use serde_json::json;
@@ -189,4 +189,65 @@ fn a_maker_secret_refund_follows_the_rule() {
         )))
     });
     assert!(matches!(refund(&coin), Err(TransactionErr::Plain(ref text)) if text == "Waiting for NONCE_LOCK stopped"));
+}
+
+/// The approve that moves the taker funding into the taker payment goes through the rule: with the send mocked to
+/// fail as already held, the approve answers the kept transaction; with the send mocked to fail before signing, it
+/// answers that error. Both are decided without a look, so no node is asked.
+#[test]
+fn a_taker_payment_approve_follows_the_rule() {
+    let coin = eth_coin(json!({}));
+    let dex_fee = U256::from(1_000u64);
+    let funding_data = TAKER_SWAP_V2
+        .function("ethTakerPayment")
+        .unwrap()
+        .encode_input(&[
+            Token::FixedBytes(vec![0x44; 32]),
+            Token::Uint(dex_fee),
+            Token::Address(Address::from_slice(&[0x66; 20])),
+            Token::FixedBytes(vec![0x11; 32]),
+            Token::FixedBytes(vec![0x22; 32]),
+            Token::Uint(1_800_000_000u64.into()),
+            Token::Uint(1_800_003_600u64.into()),
+        ])
+        .unwrap();
+    let key = KeyPair::from_secret_slice(&[0x18; 32]).unwrap();
+    let funding = UnSignedEthTx {
+        nonce: 4.into(),
+        value: dex_fee + U256::from(1_000_000u64),
+        action: Action::Call(Address::from_slice(&[0x6b; 20])),
+        data: funding_data,
+        gas: 150_000.into(),
+        gas_price: 1_000_000_000u64.into(),
+    }
+    .sign(key.secret(), None);
+    let approve = |coin: &EthCoin| {
+        let (maker_pub, taker_pub) = (Public::from_slice(&[0x02; 64]), Public::from_slice(&[0x03; 64]));
+        block_on(coin.taker_payment_approve(&GenTakerFundingSpendArgs {
+            funding_tx: &funding,
+            maker_pub: &maker_pub,
+            taker_pub: &taker_pub,
+            funding_time_lock: 1_800_000_000,
+            taker_secret_hash: &[0x11; 32],
+            taker_payment_time_lock: 1_800_003_600,
+            maker_secret_hash: &[0x22; 32],
+        }))
+    };
+    let approve_gas = U256::from(coin.gas_limit_v2.taker.approve_payment);
+
+    EthCoin::sign_and_send_transaction.mock_safe(move |_, value, _action, _data, gas| {
+        assert_eq!(value, U256::from(ZERO_VALUE));
+        assert_eq!(gas, approve_gas, "the gas limit of the approve changed");
+        MockResult::Return(Box::new(futures01::future::err::<SignedEthTx, TransactionErr>(
+            broadcast_failed(FailedBroadcastKind::NodeAlreadyHasIt, "already known"),
+        )))
+    });
+    assert_eq!(approve(&coin).unwrap(), signed_spend());
+
+    EthCoin::sign_and_send_transaction.mock_safe(|_, _value, _action, _data, _gas| {
+        MockResult::Return(Box::new(futures01::future::err::<SignedEthTx, TransactionErr>(
+            TransactionErr::Plain("Waiting for NONCE_LOCK stopped".to_owned()),
+        )))
+    });
+    assert!(matches!(approve(&coin), Err(TransactionErr::Plain(ref text)) if text == "Waiting for NONCE_LOCK stopped"));
 }
