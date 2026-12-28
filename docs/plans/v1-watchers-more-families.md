@@ -1,6 +1,6 @@
 # Plan: v1 watchers for more coin families, maker-side jobs and watcher follow-ups
 
-**Status:** planning (family order proposed; Spec Reader questions open) — **Last reviewed:** 2026-12-26
+**Status:** planning (family order proposed; Spec Reader questions open) — **Last reviewed:** 2026-12-28
 
 > **Context:** plan [`v1-taker-watchers`](v1-taker-watchers.md) made the v1 taker watcher work for the
 > UTXO-standard, BCH and QTUM families and kept watcher jobs over a restart (PRs #691, #698, #703, #706, #712, #713
@@ -177,9 +177,9 @@ Decided on 2026-12-27, the same for v1 and v2 watchers:
     admitted, and its refund waits for the taker lock time, as the coin's refundability check requires.
   - The job's end gets no delay. A taker job ends when it is settled, or 30 days after the maker payment's lock
     time, the last lock time of the swap, as a maker job does (decided on 2026-12-28).
-  - A look runs exactly at each deadline: a pause of the waits that follow the taker payment ends at the next
-    deadline still ahead, so the first round after a deadline comes at that deadline, not up to one search
-    interval after it.
+  - A look runs exactly at the refund deadline and at the claim deadline: a pause of the waits that follow the taker
+    payment ends at the next of these two deadlines still ahead, so the first round after a deadline comes at that
+    deadline, not up to one search interval after it.
   - From the refund deadline on, the waits that follow the taker payment, before and after a claim or refund,
     look at least every third of the smaller of the two coins' margins (at least 1 second), so that one
     undetermined answer does not push an action past its deadline.
@@ -195,7 +195,8 @@ Decided on 2026-12-27, the same for v1 and v2 watchers:
   on, it may send its refund again or start one, each time only after a look in that round that found the maker
   payment not claimed, or found it refunded. From the claim deadline on, it claims the maker payment while that
   claim is still seen (above). The refund is not given up for good: a seen claim may never confirm, and the claim of
-  the maker payment may miss the maker lock time, so the refund keeps a second chance on the other coin.
+  the maker payment may miss the maker lock time, so the taker keeps the refund of its own payment as a second
+  chance.
 - **The taker's own chance.** The watcher waits for the taker's own claim until the swap start plus
   `wait_maker_payment_spend_factor` times the lock duration (default 1.0), delayed, never past the claim
   deadline.
