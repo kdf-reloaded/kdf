@@ -13,8 +13,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - **A watcher node's stored jobs get a new file layout.** The file `RELOADED_WATCHER_JOBS.db` gets one more value
   per job, and its layout version rises by one. An older version refuses the whole file, so *after a downgrade a
-  watcher does not resume the jobs it had in progress*; it starts new jobs as before. Detail: PR #757; CRD ch.09
-  §9.10B, status note of 2026-12-27 ("each watcher job keeps two deadlines").
+  watcher does not resume the jobs it had in progress*; it starts new jobs as before. After an upgrade, a job stored
+  by an earlier version continues with no delay, and its end moves to 30 days after the maker payment's lock time;
+  its stored record is updated when it resumes. Detail: PR #757; CRD ch.09 §9.10B, status note of 2026-12-27 ("each
+  watcher job keeps two deadlines").
 - **`recover_funds_of_swap` refuses a version-two swap it cannot recover with a new text.** The old text said that
   only a swap that ended at the deadline of its refund step is recovered; the new one says that only a swap that
   ended at the deadline of its refund step, or at the deadline of a chain read with its own funds on chain, is
@@ -104,14 +106,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   seconds, or 600 seconds without one. Each job also draws a delay of 0 to 10 percent, kept over a restart, that
   makes its own waits that much longer: the end of the taker-payment check, the wait for the taker's own claim, the
   refund start and the intervals and pauses. This way the watchers of one swap do not all act at the same moment.
-  The deadlines are never delayed, and they win over the delay and over `watcher_conf`: a factor set past its
-  deadline is cut to it, with a warning when the job starts. When the wait for the taker's own claim ends before the
-  taker payment's lock time, a maker's claim that is not final leads to the claim of the maker payment at once. From
-  the refund deadline on, a watcher that has seen the maker's claim sends or starts a refund only after it has found
-  the maker payment not claimed, or refunded. A job now ends 30 days after the maker payment's lock time, instead of
-  the taker payment's. A job whose claim carries a lock time outside the expected range ends at once with an error.
-  Settings and details: [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PR #757; CRD ch.09 §9.10B,
-  status note of 2026-12-27 ("each watcher job keeps two deadlines").
+  The deadlines and the job's end are never delayed, and the deadlines win over the delay and over `watcher_conf`: a
+  factor set past its deadline is cut to it, with a warning when the job starts. When the wait for the taker's own
+  claim ends before the taker payment's lock time, a maker's claim that is not final leads to the claim of the maker
+  payment at once. From the refund deadline on, a watcher that has seen the maker's claim sends or starts a refund
+  only after it has found the maker payment not claimed, or refunded. A job now ends 30 days after the maker
+  payment's lock time, instead of the taker payment's. A job whose claim carries a lock time outside the expected
+  range ends at once with an error. Settings and details: [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers).
+  Detail: PR #757; CRD ch.09 §9.10B, status note of 2026-12-27 ("each watcher job keeps two deadlines").
 
 #### UTXO coins and Electrum
 

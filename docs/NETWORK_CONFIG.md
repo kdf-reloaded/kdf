@@ -909,9 +909,10 @@ watcher claimed or refunded for it, the swap shows that in `my_swap_status`, als
   otherwise once the refund may start.
 - Jobs are kept over a restart. A job is stored once the swap's trading fee was checked, in the file
   `RELOADED_WATCHER_JOBS.db` next to `MM2.db` in the wallet's folder under `dbdir`. After a restart each stored job
-  continues once both of its coins are activated, with the same deadlines and the same delay, so a swap whose
-  taker went offline is still claimed or refunded. The file belongs to the wallet that took the jobs: a node started
-  with another wallet does not continue them. Back the file up with the rest of `dbdir`.
+  continues once both of its coins are activated, with the same deadlines and the same delay (a job stored by an
+  earlier version runs with no delay), so a swap whose taker went offline is still claimed or refunded. The file
+  belongs to the wallet that took the jobs: a node started with another wallet does not continue them. Back the file
+  up with the rest of `dbdir`.
 - A job's record is kept for 7 days after the job ended. Until then the same swap data starts no new job, even when
   the taker hands it again.
 - A watcher does not watch a coin it activated with a hardware wallet, although a watcher signs nothing.
