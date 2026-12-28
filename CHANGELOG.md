@@ -41,8 +41,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   is read once per platform. An entry lives up to `balance_cache_secs` seconds, a coins-file key from 0 to 3600 (0
   switches the cache off for that coin, absent is 60, a token's own value wins over its platform's, any other value
   fails the activation). Every broadcast the node makes on the platform drops all its entries, also a broadcast that
-  fails, and disabling a coin drops its entries. The swap starts, `buy` and `sell`, the payments and withdraw still
-  read with a request, as before. `my_balance` takes an optional `fresh` and `get_token_allowance` an optional
+  fails, and disabling a coin drops its entries. For a settle time after a broadcast (three times the platform's
+  `avg_blocktime`, at least 15 seconds) nothing is stored, so an amount the node answers before the transaction is
+  mined is not kept; a transaction mined later still leaves the earlier amount until its entry ends. The swap starts,
+  `buy` and `sell`, the payments and withdraw still read with a request, as before. `my_balance` takes an optional `fresh` and `get_token_allowance` an optional
   `cached`: the two keys are named the other way round because their defaults differ. `my_balance` without `fresh`
   comes through the cache and with `"fresh": true` is read with a request whose answer is stored. `get_token_allowance`
   without `cached` is read with a request as before and with `"cached": true` comes through the cache for the named

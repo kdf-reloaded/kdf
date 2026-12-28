@@ -11,7 +11,9 @@
 //! # Crate exports
 //!
 //! - [`EvmReadCache`] — the node's cache, one map per platform, kept in the `CoinsContext`.
-//! - [`balance_cache_secs_from`] — the `balance_cache_secs` of a coin's entries, as the activation validates it.
+//! - [`ReadCacheTimes`] — the lifetime of a coin's entries and its settle time after a broadcast, read once at the
+//!   activation, which validates `balance_cache_secs` with them.
+//! - [`balance_cache_secs_from`] — the `balance_cache_secs` of a coin's entries.
 //! - The cached reads of an [`EthCoin`]: `balance_units_by_mode`, `platform_balance_units_by_mode`,
 //!   `allowance_by_mode`, `refreshed_balance` (also public, for `my_balance` with `fresh: true`) and
 //!   `drop_cached_reads`.
@@ -23,6 +25,9 @@
 //!   only while the generation is unchanged, so the cache never holds an amount read before the latest drop (item 3).
 //! - Reads of one entry that miss at the same time share one request, and every joiner gets its answer or its error
 //!   (item 5). A drop ends the sharing: a read after it starts a request of its own.
+//! - For the settle time after a broadcast drop, a read sends its own request, joins and starts no shared request,
+//!   and stores nothing, also when its answer comes after the settle time (item 3). A drop by a disable, a
+//!   registration or `make_passive` starts no settle time.
 //! - The lock is never held across an `.await`, and a request is never sent under it.
 
 use super::{error, u256_to_big_decimal, BigDecimal, EthCoin, EthCoinType, Future01CompatExt, MmArc, Web3RpcResult,
@@ -46,6 +51,10 @@ pub(crate) const BALANCE_CACHE_KEY: &str = "balance_cache_secs";
 pub(crate) const DEFAULT_BALANCE_CACHE_SECS: u64 = 60;
 /// The largest lifetime, in seconds (item 3).
 pub(crate) const MAX_BALANCE_CACHE_SECS: u64 = 3600;
+/// The shortest settle time after a broadcast, in milliseconds (item 3).
+const MIN_SETTLE_MS: u64 = 15_000;
+/// The settle time is this many times the platform's `avg_blocktime` (item 3).
+const SETTLE_BLOCKS: f64 = 3.0;
 
 /// The `balance_cache_secs` of the first of `entries` that carries the key, else [`DEFAULT_BALANCE_CACHE_SECS`].
 /// Pass the coin's own coins-file entry first and, for a token, its platform coin's entry second: a token's own value
@@ -63,6 +72,56 @@ pub(crate) fn balance_cache_secs_from(entries: &[&Json]) -> Result<u64, String> 
                 "{BALANCE_CACHE_KEY} must be an integer from 0 to {MAX_BALANCE_CACHE_SECS}, got {value}"
             )),
         },
+    }
+}
+
+/// The settle time after a broadcast, in milliseconds (item 3): three times the `avg_blocktime` of `platform_entry`,
+/// the platform coin's coins-file entry, at least 15 seconds and at most `lifetime_secs`. An `avg_blocktime` that is
+/// absent or not a positive number gives 15 seconds; the key has other uses, so it fails no activation here.
+pub(crate) fn settle_ms_from(platform_entry: &Json, lifetime_secs: u64) -> u64 {
+    let from_blocks = platform_entry
+        .get("avg_blocktime")
+        .and_then(Json::as_f64)
+        .filter(|secs| secs.is_finite() && *secs > 0.)
+        // A float-to-integer cast saturates, so a huge value gives the largest settle time, which the lifetime bounds.
+        .map_or(0, |secs| (secs * SETTLE_BLOCKS * 1000.) as u64);
+    from_blocks.max(MIN_SETTLE_MS).min(lifetime_secs.saturating_mul(1000))
+}
+
+/// The lifetime of a coin's entries and its settle time after a broadcast (item 3), read once at the activation of
+/// the coin and kept on it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ReadCacheTimes {
+    /// The lifetime of an entry the coin reads, in seconds; 0 switches the cache off for the coin.
+    pub(crate) lifetime_secs: u64,
+    /// The settle time after a broadcast drop for the reads of the coin, in milliseconds; at most the lifetime.
+    pub(crate) settle_ms: u64,
+}
+
+impl ReadCacheTimes {
+    /// The times of a coin from its own coins-file entry `own` and, for a token, its platform coin's entry
+    /// `platform`. The lifetime is the coin's own `balance_cache_secs`, else the platform's, else 60; the settle time
+    /// follows the platform coin's `avg_blocktime` (`own` for a platform coin).
+    ///
+    /// # Errors
+    ///
+    /// An unusable `balance_cache_secs`, as [`balance_cache_secs_from`] names it.
+    pub(crate) fn from_confs(own: &Json, platform: Option<&Json>) -> Result<Self, String> {
+        let lifetime_secs = balance_cache_secs_from(&[own, platform.unwrap_or(&Json::Null)])?;
+        Ok(ReadCacheTimes {
+            lifetime_secs,
+            settle_ms: settle_ms_from(platform.unwrap_or(own), lifetime_secs),
+        })
+    }
+}
+
+impl Default for ReadCacheTimes {
+    /// The times of a coin with no coins-file entry: a lifetime of 60 seconds and a settle time of 15 seconds.
+    fn default() -> Self {
+        ReadCacheTimes {
+            lifetime_secs: DEFAULT_BALANCE_CACHE_SECS,
+            settle_ms: MIN_SETTLE_MS,
+        }
     }
 }
 
@@ -104,10 +163,36 @@ struct Entry {
 struct PlatformReads {
     /// Raised by every drop (item 3).
     generation: u64,
+    /// The time of the latest broadcast drop, in milliseconds of the cache's clock; the settle time runs from it.
+    broadcast_ms: Option<u64>,
     entries: HashMap<ReadKey, Entry>,
     /// The request in flight for an entry: its number and a weak handle of the shared request, as a
     /// `WeakShared<FlightFuture<E>>` of the error type of the entry's kind.
     flights: HashMap<ReadKey, (u64, Box<dyn Any + Send + Sync>)>,
+}
+
+impl PlatformReads {
+    /// Drops every entry and every request in flight, and raises the generation (item 3).
+    fn drop_all(&mut self) {
+        self.generation += 1;
+        self.entries.clear();
+        self.flights.clear();
+    }
+
+    /// Whether `now` is within the settle time `settle_ms` after the latest broadcast drop (item 3).
+    fn settling(&self, now: u64, settle_ms: u64) -> bool {
+        self.broadcast_ms.is_some_and(|at| now.saturating_sub(at) < settle_ms)
+    }
+}
+
+/// What a cached read found under the lock.
+enum Lookup<E, F> {
+    /// A young entry.
+    Stored(U256),
+    /// The shared request of the entry, joined or started.
+    Flight(Shared<FlightFuture<E>>),
+    /// Within the settle time: `fetch` is sent on its own, and its answer is not stored.
+    Alone(F),
 }
 
 /// The cache of the node: one map per platform, keyed by the platform's ticker, shared by the platform coin and its
@@ -139,65 +224,78 @@ impl EvmReadCache {
 
     fn now(&self) -> u64 { (self.clock.read())() }
 
-    /// A cached read (items 2, 3 and 5): the entry `key` of `platform` if it is younger than `lifetime_secs`, else the
-    /// answer of `fetch`, shared with the reads of the entry that miss meanwhile. An answer is stored when the
-    /// platform's generation did not change since the request started; an error is returned and never stored. With
-    /// `lifetime_secs` 0 the cache is off for the asking coin: `fetch` is sent, and nothing is read or stored.
+    /// A cached read (items 2, 3 and 5): the entry `key` of `platform` if it is younger than the lifetime of `times`,
+    /// else the answer of `fetch`, shared with the reads of the entry that miss meanwhile. An answer is stored when the
+    /// platform's generation did not change since the request started; an error is returned and never stored. With a
+    /// lifetime of 0 the cache is off for the asking coin: `fetch` is sent, and nothing is read or stored. A read that
+    /// starts within the settle time of `times` after a broadcast drop sends `fetch` on its own and stores nothing.
     pub(crate) async fn read<E, F>(
         self: &Arc<Self>,
         platform: &str,
         key: ReadKey,
-        lifetime_secs: u64,
+        times: ReadCacheTimes,
         fetch: F,
     ) -> Result<U256, E>
     where
         E: Clone + Send + Sync + 'static,
         F: Future<Output = Result<U256, E>> + Send + 'static,
     {
-        if lifetime_secs == 0 {
+        if times.lifetime_secs == 0 {
             return fetch.await;
         }
-        let flight = {
+        let lookup = {
             let mut platforms = self.platforms.lock();
             let reads = platforms.entry(platform.to_owned()).or_default();
             let now = self.now();
-            if let Some(entry) = reads.entries.get(&key) {
+            if reads.settling(now, times.settle_ms) {
+                Lookup::Alone(fetch)
+            } else if let Some(amount) = reads.entries.get(&key).and_then(|entry| {
                 let young = now
                     .checked_sub(entry.read_ms)
-                    .is_some_and(|age| age < lifetime_secs.saturating_mul(1000));
-                if young {
-                    return Ok(entry.amount);
-                }
-            }
-            let joined = reads
-                .flights
-                .get(&key)
-                .and_then(|(_, weak)| weak.downcast_ref::<WeakShared<FlightFuture<E>>>())
-                .and_then(WeakShared::upgrade);
-            match joined {
-                Some(flight) => flight,
-                None => self.start_flight(reads, platform, key, fetch),
+                    .is_some_and(|age| age < times.lifetime_secs.saturating_mul(1000));
+                young.then_some(entry.amount)
+            }) {
+                Lookup::Stored(amount)
+            } else {
+                let joined = reads
+                    .flights
+                    .get(&key)
+                    .and_then(|(_, weak)| weak.downcast_ref::<WeakShared<FlightFuture<E>>>())
+                    .and_then(WeakShared::upgrade);
+                Lookup::Flight(match joined {
+                    Some(flight) => flight,
+                    None => self.start_flight(reads, platform, key, fetch),
+                })
             }
         };
-        flight.await
+        match lookup {
+            Lookup::Stored(amount) => Ok(amount),
+            Lookup::Flight(flight) => flight.await,
+            Lookup::Alone(fetch) => fetch.await,
+        }
     }
 
     /// A read that sends its request whatever the cache holds and stores its answer as a new entry (item 6,
-    /// `my_balance` with `fresh: true`), under the same generation rule as [`Self::read`]. With `lifetime_secs` 0
-    /// nothing is stored.
+    /// `my_balance` with `fresh: true`), under the same generation rule as [`Self::read`]. With a lifetime of 0, and
+    /// for a read that starts within the settle time after a broadcast drop (item 3), nothing is stored.
     pub(crate) async fn refresh<E, F>(
         &self,
         platform: &str,
         key: ReadKey,
-        lifetime_secs: u64,
+        times: ReadCacheTimes,
         fetch: F,
     ) -> Result<U256, E>
     where
         F: Future<Output = Result<U256, E>>,
     {
-        let generation = self.platforms.lock().entry(platform.to_owned()).or_default().generation;
+        let (generation, settling) = {
+            let now = self.now();
+            let mut platforms = self.platforms.lock();
+            let reads = platforms.entry(platform.to_owned()).or_default();
+            (reads.generation, reads.settling(now, times.settle_ms))
+        };
         let outcome = fetch.await;
-        if let (Ok(amount), true) = (&outcome, lifetime_secs > 0) {
+        if let (Ok(amount), true) = (&outcome, times.lifetime_secs > 0 && !settling) {
             self.store(platform, key, generation, *amount);
         }
         outcome
@@ -250,14 +348,22 @@ impl EvmReadCache {
         }
     }
 
-    /// Drops every entry of `platform`, all addresses and assets, and raises its generation (item 3): every broadcast
-    /// of the platform and its tokens, and the platform's disable.
-    pub(crate) fn drop_platform(&self, platform: &str) {
+    /// Drops every entry of `platform` and starts its settle time (item 3): every broadcast of the platform and its
+    /// tokens, after the attempt.
+    pub(crate) fn drop_after_broadcast(&self, platform: &str) {
+        let now = self.now();
         let mut platforms = self.platforms.lock();
         let reads = platforms.entry(platform.to_owned()).or_default();
-        reads.generation += 1;
-        reads.entries.clear();
-        reads.flights.clear();
+        // Under the same lock as the drop, so that no read sees the new generation without the settle time.
+        reads.drop_all();
+        reads.broadcast_ms = Some(now);
+    }
+
+    /// Drops every entry of `platform`, all addresses and assets, and raises its generation (item 3): the platform's
+    /// disable, registration and `make_passive`. It starts no settle time and leaves a running one as it is.
+    pub(crate) fn drop_platform(&self, platform: &str) {
+        let mut platforms = self.platforms.lock();
+        platforms.entry(platform.to_owned()).or_default().drop_all();
     }
 
     /// Drops the entries of the token whose contract is `token` on `platform`, and raises the platform's generation
@@ -282,24 +388,15 @@ impl EvmReadCache {
 }
 
 impl EthCoin {
-    /// The node's cache and the lifetime of this coin's entries, in seconds (item 3): the coin's own
-    /// `balance_cache_secs`, else its platform's, else 60. `None` for the TRON family, which keeps no cached read, and
-    /// when the node's context is gone.
-    fn read_cache(&self) -> Option<(Arc<EvmReadCache>, u64)> {
+    /// The node's cache and this coin's times (item 3), as its activation read them. `None` for the TRON family,
+    /// which keeps no cached read, and when the node's context is gone.
+    fn read_cache(&self) -> Option<(Arc<EvmReadCache>, ReadCacheTimes)> {
         if self.is_tron_family() {
             return None;
         }
         let ctx = MmArc::from_weak(&self.ctx)?;
         let cache = CoinsContext::from_ctx(&ctx).ok()?.evm_read_cache.clone();
-        let own = crate::coin_conf(&ctx, &self.ticker);
-        let platform = crate::coin_conf(&ctx, &self.gas_price_chain());
-        // The activation refused an invalid value, so this is not reached with one; if it ever is, the coin reads
-        // without the cache.
-        let secs = balance_cache_secs_from(&[&own, &platform]).unwrap_or_else(|e| {
-            error!("{}: no balance cache lifetime, reading afresh: {e}", self.ticker);
-            0
-        });
-        Some((cache, secs))
+        Some((cache, self.read_cache_times))
     }
 
     /// The key of the coin's own balance: the platform coin's, or the token's.
@@ -318,9 +415,9 @@ impl EthCoin {
     pub(crate) async fn balance_units_by_mode(&self, mode: ReadMode) -> Result<U256, MmError<BalanceError>> {
         let fetch = EthCoin::my_balance(self).compat();
         match (mode, self.read_cache()) {
-            (ReadMode::Cached, Some((cache, secs))) => {
+            (ReadMode::Cached, Some((cache, times))) => {
                 cache
-                    .read(&self.gas_price_chain(), self.own_balance_key(), secs, fetch)
+                    .read(&self.gas_price_chain(), self.own_balance_key(), times, fetch)
                     .await
             },
             _ => fetch.await,
@@ -332,12 +429,12 @@ impl EthCoin {
     pub(crate) async fn platform_balance_units_by_mode(&self, mode: ReadMode) -> Result<U256, MmError<BalanceError>> {
         let fetch = self.eth_balance().compat();
         match (mode, self.read_cache()) {
-            (ReadMode::Cached, Some((cache, secs))) => {
+            (ReadMode::Cached, Some((cache, times))) => {
                 let key = ReadKey::Balance {
                     owner: self.my_address,
                     token: None,
                 };
-                cache.read(&self.gas_price_chain(), key, secs, fetch).await
+                cache.read(&self.gas_price_chain(), key, times, fetch).await
             },
             _ => fetch.await,
         }
@@ -353,13 +450,13 @@ impl EthCoin {
             EthCoinType::Eth | EthCoinType::Tron | EthCoinType::Trc20 { .. } => return fetch.await,
         };
         match (mode, self.read_cache()) {
-            (ReadMode::Cached, Some((cache, secs))) => {
+            (ReadMode::Cached, Some((cache, times))) => {
                 let key = ReadKey::Allowance {
                     owner: self.my_address,
                     token,
                     spender,
                 };
-                cache.read(&self.gas_price_chain(), key, secs, fetch).await
+                cache.read(&self.gas_price_chain(), key, times, fetch).await
             },
             _ => fetch.await,
         }
@@ -370,9 +467,9 @@ impl EthCoin {
     pub async fn refreshed_balance(&self) -> Result<CoinBalance, MmError<BalanceError>> {
         let fetch = EthCoin::my_balance(self).compat();
         let units = match self.read_cache() {
-            Some((cache, secs)) => {
+            Some((cache, times)) => {
                 cache
-                    .refresh(&self.gas_price_chain(), self.own_balance_key(), secs, fetch)
+                    .refresh(&self.gas_price_chain(), self.own_balance_key(), times, fetch)
                     .await?
             },
             None => fetch.await?,
@@ -384,14 +481,14 @@ impl EthCoin {
         })
     }
 
-    /// Drops every cached read of the coin's platform (item 3). Called after every broadcast attempt of the platform
-    /// and its tokens, whatever its outcome.
+    /// Drops every cached read of the coin's platform and starts its settle time (item 3). Called after every
+    /// broadcast attempt of the platform and its tokens, whatever its outcome.
     pub(crate) fn drop_cached_reads(&self) {
         let Some(ctx) = MmArc::from_weak(&self.ctx) else {
             return;
         };
         match CoinsContext::from_ctx(&ctx) {
-            Ok(coins_ctx) => coins_ctx.evm_read_cache.drop_platform(&self.gas_price_chain()),
+            Ok(coins_ctx) => coins_ctx.evm_read_cache.drop_after_broadcast(&self.gas_price_chain()),
             Err(e) => error!("{}: the cached reads could not be dropped: {e}", self.ticker),
         }
     }
@@ -443,6 +540,14 @@ mod tests {
         (cache, now)
     }
 
+    /// The times of a coin with the lifetime `lifetime_secs` and no `avg_blocktime`.
+    fn times(lifetime_secs: u64) -> ReadCacheTimes {
+        ReadCacheTimes {
+            lifetime_secs,
+            settle_ms: settle_ms_from(&Json::Null, lifetime_secs),
+        }
+    }
+
     fn counted(sent: &Arc<AtomicUsize>, amount: u64) -> impl Future<Output = Result<U256, String>> + Send + 'static {
         let sent = sent.clone();
         async move {
@@ -470,21 +575,88 @@ mod tests {
     }
 
     #[test]
+    fn the_settle_time_is_three_blocks_at_least_15_seconds_and_at_most_the_lifetime() {
+        let settle = |platform: Json, lifetime_secs| settle_ms_from(&platform, lifetime_secs);
+        assert_eq!(settle(json!({ "avg_blocktime": 12 }), 60), 36_000);
+        assert_eq!(settle(json!({ "avg_blocktime": 2 }), 60), 15_000);
+        assert_eq!(settle(json!({}), 60), 15_000);
+        assert_eq!(settle(Json::Null, 60), 15_000);
+        assert_eq!(settle(json!({ "avg_blocktime": 12 }), 10), 10_000);
+        assert_eq!(settle(json!({}), 10), 10_000);
+        assert_eq!(settle(json!({ "avg_blocktime": 0.25 }), 60), 15_000);
+        assert_eq!(settle(json!({ "avg_blocktime": 7.5 }), 60), 22_500);
+        for not_positive in [json!(0), json!(-12), json!("12"), Json::Null] {
+            assert_eq!(settle(json!({ "avg_blocktime": not_positive }), 60), 15_000);
+        }
+        // A token's settle time follows its platform coin's `avg_blocktime`, a platform coin's its own.
+        let platform = json!({ "avg_blocktime": 12 });
+        let token = json!({ "avg_blocktime": 600 });
+        assert_eq!(
+            ReadCacheTimes::from_confs(&token, Some(&platform)).unwrap().settle_ms,
+            36_000
+        );
+        assert_eq!(ReadCacheTimes::from_confs(&platform, None).unwrap().settle_ms, 36_000);
+        assert_eq!(
+            ReadCacheTimes::default(),
+            ReadCacheTimes::from_confs(&Json::Null, None).unwrap()
+        );
+    }
+
+    #[test]
+    fn within_the_settle_time_a_read_goes_alone_and_stores_nothing() {
+        let (cache, now) = on_clock();
+        let sent = Arc::new(AtomicUsize::new(0));
+        cache.drop_after_broadcast(PLATFORM);
+        now.fetch_add(1_000, Ordering::SeqCst);
+        // Two reads that miss together each send their own request.
+        let (open, gate) = oneshot::channel();
+        let gate = gate.shared();
+        let mut reads: Vec<_> = (0..2)
+            .map(|_| Box::pin(cache.read(PLATFORM, key(1), times(60), gated(&sent, &gate))))
+            .collect();
+        block_on(async {
+            for read in reads.iter_mut() {
+                assert!(futures::poll!(read.as_mut()).is_pending());
+            }
+        });
+        // The answer comes after the settle time, and is still not stored.
+        now.fetch_add(15_000, Ordering::SeqCst);
+        open.send(Ok(3)).unwrap();
+        assert!(block_on(join_all(reads)).iter().all(|got| *got == Ok(U256::from(3))));
+        assert_eq!(sent.load(Ordering::SeqCst), 2);
+        assert_eq!(cache.stored(PLATFORM, &key(1)), None);
+        // After the settle time a read stores again.
+        block_on(cache.read(PLATFORM, key(1), times(60), counted(&sent, 4))).unwrap();
+        assert_eq!(cache.stored(PLATFORM, &key(1)), Some(U256::from(4)));
+    }
+
+    #[test]
+    fn a_drop_by_a_disable_starts_no_settle_time() {
+        let (cache, _) = on_clock();
+        let sent = Arc::new(AtomicUsize::new(0));
+        cache.drop_platform(PLATFORM);
+        cache.drop_token(PLATFORM, Address::from_low_u64_be(77));
+        block_on(cache.read(PLATFORM, key(1), times(60), counted(&sent, 1))).unwrap();
+        block_on(cache.read(PLATFORM, key(1), times(60), counted(&sent, 2))).unwrap();
+        assert_eq!(sent.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn an_entry_lives_for_its_lifetime() {
         let (cache, now) = on_clock();
         let sent = Arc::new(AtomicUsize::new(0));
         assert_eq!(
-            block_on(cache.read(PLATFORM, key(1), 10, counted(&sent, 5))),
+            block_on(cache.read(PLATFORM, key(1), times(10), counted(&sent, 5))),
             Ok(U256::from(5))
         );
         assert_eq!(
-            block_on(cache.read(PLATFORM, key(1), 10, counted(&sent, 6))),
+            block_on(cache.read(PLATFORM, key(1), times(10), counted(&sent, 6))),
             Ok(U256::from(5))
         );
         assert_eq!(sent.load(Ordering::SeqCst), 1);
         now.fetch_add(10_000, Ordering::SeqCst);
         assert_eq!(
-            block_on(cache.read(PLATFORM, key(1), 10, counted(&sent, 6))),
+            block_on(cache.read(PLATFORM, key(1), times(10), counted(&sent, 6))),
             Ok(U256::from(6))
         );
         assert_eq!(sent.load(Ordering::SeqCst), 2);
@@ -495,7 +667,7 @@ mod tests {
         let (cache, _) = on_clock();
         let (answer, answered) = oneshot::channel::<u64>();
         let fetch = async move { Ok::<_, String>(U256::from(answered.await.unwrap())) };
-        let mut read = Box::pin(cache.read(PLATFORM, key(1), 10, fetch));
+        let mut read = Box::pin(cache.read(PLATFORM, key(1), times(10), fetch));
         block_on(async { assert!(futures::poll!(read.as_mut()).is_pending()) });
         cache.drop_platform(PLATFORM);
         answer.send(9).unwrap();
@@ -523,7 +695,7 @@ mod tests {
             let (open, gate) = oneshot::channel();
             let gate = gate.shared();
             let mut reads: Vec<_> = (0..10)
-                .map(|_| Box::pin(cache.read(PLATFORM, key(1), 10, gated(&sent, &gate))))
+                .map(|_| Box::pin(cache.read(PLATFORM, key(1), times(10), gated(&sent, &gate))))
                 .collect();
             block_on(async {
                 for read in reads.iter_mut() {
@@ -550,8 +722,8 @@ mod tests {
             token: Some(token),
         };
         let sent = Arc::new(AtomicUsize::new(0));
-        block_on(cache.read(PLATFORM, key(1), 10, counted(&sent, 1))).unwrap();
-        block_on(cache.read(PLATFORM, token_key, 10, counted(&sent, 2))).unwrap();
+        block_on(cache.read(PLATFORM, key(1), times(10), counted(&sent, 1))).unwrap();
+        block_on(cache.read(PLATFORM, token_key, times(10), counted(&sent, 2))).unwrap();
         cache.drop_token(PLATFORM, token);
         assert_eq!(cache.stored(PLATFORM, &key(1)), Some(U256::from(1)));
         assert_eq!(cache.stored(PLATFORM, &token_key), None);

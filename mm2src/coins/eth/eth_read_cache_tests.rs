@@ -497,10 +497,91 @@ fn t35_71_every_broadcast_drops_every_entry_of_the_platform() {
         chain.fill_entries();
         chain.node.clear();
         broadcast(&chain);
+        // Past the settle time (15 s without an `avg_blocktime`) and within the lifetime of the entries filled before
+        // the broadcast, so that a request shows the drop and not the settle time.
+        chain.advance_secs(SETTLE_SECS);
         chain.node.clear();
         chain.fill_entries();
         chain.assert_each_entry_read_once(name);
     }
+}
+
+/// The settle time after a broadcast of the chain's coins, which give no `avg_blocktime`, in seconds.
+const SETTLE_SECS: u64 = 15;
+
+#[test]
+fn t35_71_within_the_settle_time_after_a_broadcast_a_read_sends_a_request_and_stores_nothing() {
+    let chain = chain();
+    cached_balance(&chain.eth);
+    block_on(chain.eth.send_raw_tx_bytes(&[1, 2, 3]).compat()).unwrap();
+    chain.advance_secs(1);
+    chain.node.clear();
+    // One second after the broadcast each cached read sends its request, and none is stored.
+    chain.node.set_eth(4);
+    assert_eq!(cached_balance(&chain.eth), units(4));
+    assert_eq!(cached_balance(&chain.eth), units(4));
+    cached_allowance(&chain.jst, chain.swap_contract());
+    cached_allowance(&chain.jst, chain.swap_contract());
+    assert_eq!(chain.node.count(ETH_BALANCE), 2);
+    assert_eq!(chain.node.count(&allowance_of(JST, chain.swap_contract())), 2);
+    // So does `my_balance` with `fresh: true`.
+    block_on(chain.eth.refreshed_balance()).unwrap();
+    cached_balance(&chain.eth);
+    assert_eq!(chain.node.count(ETH_BALANCE), 4, "the fresh answer was not stored");
+    // Reads that start within the settle time and are answered after it share no request and store nothing.
+    chain.node.reads_wait.store(true, Ordering::SeqCst);
+    let readers: Vec<_> = (0..2)
+        .map(|_| {
+            let jst = chain.jst.clone();
+            std::thread::spawn(move || block_on(jst.my_balance_by_mode(ReadMode::Cached).compat()))
+        })
+        .collect();
+    let started = std::time::Instant::now();
+    while chain.node.waiting.lock().unwrap().len() < 2 && started.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        chain.node.waiting.lock().unwrap().len(),
+        2,
+        "each read sent its own request"
+    );
+    chain.advance_secs(SETTLE_SECS);
+    chain.node.release();
+    for reader in readers {
+        reader.join().unwrap().unwrap();
+    }
+    chain.node.clear();
+    // After the settle time a read stores its answer again.
+    cached_balance(&chain.jst);
+    cached_balance(&chain.jst);
+    cached_balance(&chain.eth);
+    cached_balance(&chain.eth);
+    assert_eq!(
+        chain.node.count(&balance_of(JST)),
+        1,
+        "the late answers were not stored; this read stored"
+    );
+    assert_eq!(chain.node.count(ETH_BALANCE), 1);
+}
+
+#[test]
+fn t35_71_the_settle_time_follows_the_platforms_avg_blocktime() {
+    let chain = chain_with(json!({ "avg_blocktime": 12 }), json!({}));
+    block_on(chain.jst.send_raw_tx_bytes(&[1, 2, 3]).compat()).unwrap();
+    chain.advance_secs(35);
+    chain.node.clear();
+    cached_balance(&chain.jst);
+    cached_balance(&chain.jst);
+    assert_eq!(
+        chain.node.count(&balance_of(JST)),
+        2,
+        "within the 36 s of three blocks of 12 s"
+    );
+    chain.advance_secs(1);
+    chain.node.clear();
+    cached_balance(&chain.jst);
+    cached_balance(&chain.jst);
+    assert_eq!(chain.node.count(&balance_of(JST)), 1);
 }
 
 #[test]
@@ -517,6 +598,8 @@ fn t35_71_a_read_started_before_a_broadcast_and_answered_after_it_does_not_store
     chain.node.set_eth(4);
     chain.node.release();
     assert_eq!(read.join().unwrap().unwrap().spendable, units(4));
+    // Past the settle time, so that a request shows the generation rule and not the settle time.
+    chain.advance_secs(SETTLE_SECS);
     chain.node.clear();
     cached_balance(&chain.eth);
     assert_eq!(chain.node.count(ETH_BALANCE), 1, "the answer was not stored");
@@ -538,11 +621,24 @@ fn t35_71_disabling_the_token_drops_its_entries_and_disabling_the_platform_drops
     assert_eq!(chain.node.count(&balance_of(JST)), 1);
     assert_eq!(chain.node.count(&allowance_of(JST, chain.swap_contract())), 1);
     assert_eq!(chain.node.count(&allowance_of(JST, addr(ROUTER))), 1);
+    // A disable starts no settle time: the entries read again right after it are stored.
+    chain.node.clear();
+    chain.fill_entries();
+    assert!(
+        chain.node.seen.lock().unwrap().is_empty(),
+        "stored after the token's disable"
+    );
 
     block_on(disable_platform_with_dependents(&chain.ctx, "ETH")).unwrap();
     chain.node.clear();
     chain.fill_entries();
     chain.assert_each_entry_read_once("the platform's disable");
+    chain.node.clear();
+    chain.fill_entries();
+    assert!(
+        chain.node.seen.lock().unwrap().is_empty(),
+        "stored after the platform's disable"
+    );
 }
 
 // ---- T35.72 -------------------------------------------------------------------------------------------------------
@@ -632,6 +728,8 @@ fn t35_73_the_allowance_for_the_swap_contract_is_read_once_within_the_lifetime_a
     order_fee(&chain);
     assert_eq!(chain.node.count(&label), 1);
     block_on(chain.jst.approve(chain.swap_contract(), U256::max_value()).compat()).unwrap();
+    // Past the settle time after the approval's broadcast; the entry read before it would still be young.
+    chain.advance_secs(SETTLE_SECS);
     chain.node.clear();
     order_fee(&chain);
     order_fee(&chain);

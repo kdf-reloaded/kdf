@@ -1958,7 +1958,8 @@ impl EthCoin {
             .map_to_mm(Erc20BuildError::InvalidConfig)?;
         // CRD ch.35, status note of 2026-12-27 after T35.69, item 3: the token's own `balance_cache_secs`, else the
         // platform coin's.
-        super::balance_cache_secs_from(&[&conf, &crate::coin_conf(&ctx, &self.ticker)])
+        // The settle time after a broadcast follows the platform coin's `avg_blocktime`; both are kept on the token.
+        let read_cache_times = super::ReadCacheTimes::from_confs(&conf, Some(&crate::coin_conf(&ctx, &self.ticker)))
             .map_to_mm(Erc20BuildError::InvalidConfig)?;
         // The token's own `estimate_gas_mult` member, else the platform coin's (CRD R57.5.3b item 1).
         let estimate_gas_mult = estimate_gas_mult_from_confs(&[&conf])
@@ -2000,6 +2001,7 @@ impl EthCoin {
             (gas_limit, gas_limit_v2),
             estimate_gas_mult,
             claim_fee_raise_cap,
+            read_cache_times,
         ))
     }
 
@@ -2014,6 +2016,7 @@ impl EthCoin {
         (gas_limit, gas_limit_v2): (EthGasLimit, EthGasLimitV2),
         estimate_gas_mult: Option<f64>,
         claim_fee_raise_cap: Option<U256>,
+        read_cache_times: super::ReadCacheTimes,
     ) -> EthCoin {
         let token_impl = EthCoinImpl {
             signer: self.signer.clone(),
@@ -2054,6 +2057,7 @@ impl EthCoin {
             // A token keeps its own hashes (CRD ch.35, status note of 2026-12-14 after R35.1.12, item 2).
             kept_send_looks: Default::default(),
             claim_fee_raise_cap,
+            read_cache_times,
         };
         EthCoin(Arc::new(token_impl))
     }

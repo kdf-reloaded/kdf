@@ -141,8 +141,8 @@ pub use eth_node_capability::{spawn_platform_node_probe, swap_depth, CallState, 
 pub use eth_nodes::EnableWait;
 pub(crate) use eth_nodes::{nodes_to_ask, usable_hosts, with_the_rest};
 pub(crate) use eth_nonce_round::NonceRound;
-pub(crate) use eth_read_cache::balance_cache_secs_from;
 pub(crate) use eth_read_cache::EvmReadCache;
+pub(crate) use eth_read_cache::ReadCacheTimes;
 pub(crate) use eth_stale_nonce::{AcceptedNonces, NonceLockGuard, NonceLocks, BUILD_NONCE_STEP_LIMIT_S};
 pub use eth_types::*;
 pub(crate) use secret_hash_value::{check_payment_secret_hash_arg, contract_secret_hash};

@@ -2181,6 +2181,16 @@ never wait under item 2.
 >      transaction sent by request. The entries are dropped also when the
 >      broadcast fails, since a failed broadcast may still have reached the
 >      chain.
+>    - A settle time follows each broadcast drop, since the node may still
+>      answer with the amount from before the transaction is mined. Within
+>      it, each cached read of the platform sends its own request and stores
+>      nothing; a read that starts within it does not store its answer, also
+>      when the answer comes after it. `my_balance` with `fresh: true` stores
+>      nothing within it either. The settle time is three times the
+>      platform's `avg_blocktime`, at least 15 seconds, and at most the
+>      lifetime of the asking coin; an `avg_blocktime` that is absent or not
+>      a positive number gives 15 seconds. A drop by a disable has no settle
+>      time.
 >    - The platform's disable drops its cache; a token's disable drops the
 >      token's entries.
 >    - A read that was in flight when entries were dropped does not store
@@ -2231,12 +2241,15 @@ never wait under item 2.
 >    that adds one request each.
 >
 > The cache is local, is not peer-visible and changes no wire format. A
-> client sees a balance up to `balance_cache_secs` old, unless an own
-> broadcast dropped it or it asks with `fresh: true`. A check that passes on
-> a cached balance can at worst let an order be placed with a volume that
-> the swap start, which reads fresh, then refuses; the same happens today
-> when the balance is spent between placing and matching. The reference's
-> behavior was not checked.
+> client sees a balance up to `balance_cache_secs` old, unless it asks with
+> `fresh: true`. After an own broadcast the cache stores nothing for the
+> settle time, so the first amount it stores again is read at least that
+> long after the broadcast; a transaction mined later than that still
+> leaves the amount from before it until the entry ends. A check that
+> passes on a cached balance can at worst let an order be placed with a
+> volume that the swap start, which reads fresh, then refuses; the same
+> happens today when the balance is spent between placing and matching. The
+> reference's behavior was not checked.
 >
 > T35.70 *Cached balance reads.* Scripted nodes; a platform coin and a token:
 > - two `my_balance` calls of one coin within the lifetime send one request;
@@ -2252,8 +2265,13 @@ never wait under item 2.
 > T35.71 *Drops.* After a withdraw of the platform coin, a withdraw of the
 > token, an approval, and a broadcast that fails, the next cached read of
 > each entry of the platform sends a request. A read started before a
-> broadcast and answered after it does not store its answer. Disabling the
-> token drops its entries; disabling the platform drops all.
+> broadcast and answered after it does not store its answer. One second
+> after a broadcast, a cached read sends a request and stores nothing, and
+> so does `my_balance` with `fresh: true`; a read after the settle time
+> stores its answer. With `avg_blocktime` 12 the settle time is 36 seconds,
+> with 2 it is 15 seconds, without the key it is 15 seconds, and with a
+> lifetime of 10 seconds it is 10 seconds. Disabling the token drops its
+> entries, with no settle time; disabling the platform drops all.
 >
 > T35.72 *One request for one entry.* Ten cached reads of one entry that
 > start together send one request and all get its answer; when that request

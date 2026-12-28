@@ -127,6 +127,13 @@ pub(super) fn eth_coin_on_ctx(
         &hex::decode("809465b17d0a4ddb3e4c69e8f23c2cabad868f51f8bed5c765ad1d6516c3306f").unwrap(),
     )
     .unwrap();
+    // The times of the cached reads as the activation reads them: from the coin's own coins-file entry and, for a
+    // token, its platform coin's.
+    let platform_conf = match &coin_type {
+        EthCoinType::Erc20 { platform, .. } => Some(crate::coin_conf(ctx, platform)),
+        _ => None,
+    };
+    let read_cache_times = ReadCacheTimes::from_confs(&crate::coin_conf(ctx, ticker), platform_conf.as_ref()).unwrap();
     let ticker = ticker.to_owned();
     let my_addr = key_pair.address();
     EthCoin(Arc::new(EthCoinImpl {
@@ -155,6 +162,7 @@ pub(super) fn eth_coin_on_ctx(
         custom_token: false,
         kept_send_looks: Default::default(),
         claim_fee_raise_cap: None,
+        read_cache_times,
         chain_id: None,
         logs_block_range: DEFAULT_LOGS_BLOCK_RANGE,
         logs_window: Default::default(),
@@ -263,6 +271,7 @@ pub(super) fn eth_hd_coin_for_test_with_providers(
         custom_token: false,
         kept_send_looks: Default::default(),
         claim_fee_raise_cap: None,
+        read_cache_times: Default::default(),
         chain_id: None,
         logs_block_range: DEFAULT_LOGS_BLOCK_RANGE,
         logs_window: Default::default(),
@@ -451,6 +460,7 @@ fn test_wait_for_payment_spend_timeout() {
         custom_token: false,
         kept_send_looks: Default::default(),
         claim_fee_raise_cap: None,
+        read_cache_times: Default::default(),
         chain_id: None,
         logs_block_range: DEFAULT_LOGS_BLOCK_RANGE,
         logs_window: Default::default(),
@@ -635,6 +645,7 @@ mod search_for_swap_tx_spend_scripted {
             custom_token: false,
             kept_send_looks: Default::default(),
             claim_fee_raise_cap: None,
+            read_cache_times: Default::default(),
             chain_id: None,
             logs_block_range,
             logs_window: Default::default(),
@@ -3160,6 +3171,7 @@ fn test_message_hash() {
         custom_token: false,
         kept_send_looks: Default::default(),
         claim_fee_raise_cap: None,
+        read_cache_times: Default::default(),
         chain_id: None,
         logs_block_range: DEFAULT_LOGS_BLOCK_RANGE,
         logs_window: Default::default(),
@@ -3217,6 +3229,7 @@ fn test_sign_verify_message() {
         custom_token: false,
         kept_send_looks: Default::default(),
         claim_fee_raise_cap: None,
+        read_cache_times: Default::default(),
         chain_id: None,
         logs_block_range: DEFAULT_LOGS_BLOCK_RANGE,
         logs_window: Default::default(),
@@ -3421,6 +3434,7 @@ pub(super) fn trezor_eth_coin_for_test(coin_type: EthCoinType) -> (MmArc, EthCoi
         custom_token: false,
         kept_send_looks: Default::default(),
         claim_fee_raise_cap: None,
+        read_cache_times: Default::default(),
         chain_id: Some(1),
         logs_block_range: DEFAULT_LOGS_BLOCK_RANGE,
         logs_window: Default::default(),
@@ -4063,6 +4077,7 @@ mod swap_send_path_wire_form {
             custom_token: false,
             kept_send_looks: Default::default(),
             claim_fee_raise_cap: None,
+            read_cache_times: Default::default(),
             chain_id: Some(POLYGON_CHAIN_ID),
             logs_block_range: DEFAULT_LOGS_BLOCK_RANGE,
             logs_window: Default::default(),
