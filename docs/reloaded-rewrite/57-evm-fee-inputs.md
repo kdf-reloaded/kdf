@@ -907,20 +907,26 @@ one-change rule as R57.5.4.
 > R57.6.2. A V2 `approve_payment` is used as configured, with no estimate.
 
 > **Pointer (2026-12-28, KDF Spec Reader; passed the KDF Dirty Gate on
-> 2026-12-28, measure 0.02).** Two facts of the rows `v2.6.0-beta` and `v3.0.0-beta`, recorded
-> in [chapter 17](17-swap-v2-evm-path.md) R17.10.2 and its corrections
-> note. (1) `approve_payment` prices the taker contract's
-> `takerPaymentApprove` call, which the taker makes after a platform-coin
-> funding and after a token funding alike. It does not price the ERC-20
-> allowance call, so the "token-allowance call" in the `taker` scope of
-> R57.6.1 reads as that taker-contract call. (2) A version-two token
-> payment whose allowance to the version-two contract is short is
-> preceded by an ERC-20 `approve` whose gas limit is a node estimate, and
-> the reference scales that estimate by `estimate_gas_mult` exactly as it
-> scales the legacy `approve`. So at both rows the multiplier reaches two
-> transactions on the swap path, not the one that R57.5.3b item 5 names.
-> The start estimates of a version-two swap use the legacy limits of
-> R57.5.2, not those of R57.6.2. No sentence of this chapter is changed.
+> 2026-12-28, measure 0.02).** Two facts of the rows `v2.6.0-beta` and
+> `v3.0.0-beta`, recorded in [chapter 17](17-swap-v2-evm-path.md)
+> R17.10.2 and its corrections note. (1) `approve_payment` prices the
+> taker contract's `takerPaymentApprove` call, which the taker makes
+> after a platform-coin funding and after a token funding alike. It does
+> not price the ERC-20 allowance call, so the "token-allowance call" in
+> the `taker` scope of R57.6.1 reads as that taker-contract call. (2) A
+> version-two token payment whose allowance to the version-two contract
+> is short is preceded by an ERC-20 `approve` whose gas limit is a node
+> estimate, and the reference scales that estimate by `estimate_gas_mult`
+> exactly as it scales the legacy `approve`. So at both rows the
+> multiplier reaches two transactions on the swap path, not the one that
+> R57.5.3b item 5 names.
+> This project's own version-two allowance `approve` is estimated and
+> left unscaled (the *As built (2026-10-28, PR #107) -- R57.5.3b* note
+> above, its finding against item 5), so on that transaction this project
+> diverges from the reference; whether to scale it is an open decision of
+> this project (chapter 17, the *Reloaded* line of R17.10.2). The start
+> estimates of a version-two swap use the legacy limits of R57.5.2, not
+> those of R57.6.2. No sentence of this chapter is changed.
 
 ---
 

@@ -1521,13 +1521,16 @@ and refund actions.
    carries a version-two contract address. For a standard UTXO coin the
    field is absent. Presence is therefore decided per coin, not per pair:
    in a pair of a UTXO coin and an EVM coin exactly one of the two fields
-   is present, in a pair of two EVM coins both are.
+   is present, in a pair of two EVM coins both are. This does not match
+   chapter 33 R6 and chapter 52 R72, which require both fields for any
+   pair with an EVM side; neither rule says what a UTXO coin's field
+   would then carry.
 2. *What the receiver does with it.* Neither role reads it for any
    decision. It is not length-checked, not compared with the receiver's
    own configuration, and its absence is not refused. The receiver copies
    it into the negotiation data of its next event (chapter 52 §52.10A,
    member names there) and never reads it back, also not on a resume
-   (chapter 52 §52.10A item 3). The field is opaque.
+   (chapter 52 §52.10A item 6.3). The field is opaque.
 3. *What the two sides must agree on instead.* Each role takes its
    version-two contract addresses from its own activation only
    ([chapter 35](35-evm-v2-activation-rpcs.md), `swap_v2_contracts`). When
@@ -1545,8 +1548,13 @@ and refund actions.
    effect on a reference peer; and a node of this project MUST accept
    whatever a reference peer sends there (chapter 52 R72).
 
-*Reloaded:* feeds which address this project puts into the two fields
-for an EVM coin, and whether it compares them with anything.
+*Reloaded:* feeds an open decision of this project on the two fields:
+whether it keeps chapter 33 R6 and chapter 52 R72 (both fields present
+whenever a side is an EVM coin, with a stated content for a UTXO coin's
+field) or follows the reference's per-coin presence of item 1; which
+address it puts into an EVM coin's field; and whether it compares the
+fields with anything. Either presence rule is accepted by a reference
+peer (item 4).
 
 **R17.10.2. The trade-fee estimate and balance check before a version-two
 EVM swap starts.**
@@ -1624,13 +1632,21 @@ EVM swap starts.**
 *Reloaded:* feeds whether this project's start estimate and balance
 check keep the reference's legacy-shaped figures or price the
 version-two calls, the version-two allowance and the
-`takerPaymentApprove` call.
+`takerPaymentApprove` call. It also feeds a known divergence of the send:
+this project estimates the gas limit of its version-two allowance
+`approve` and leaves the estimate unscaled (chapter 57, the *As built
+(2026-10-28, PR #107)* note to R57.5.3b), while the reference scales it by
+`estimate_gas_mult` (item 6); whether to scale it is this project's
+decision.
 
 **R17.10.3. The dex-fee waiver for an EVM taker.**
 
 1. *Never applied.* The waiver of [chapter 16](16-swap-v2-pre-burn-output.md)
    R7 compares the taker's taker-coin swap public key, byte for byte and
-   without conversion, with the waiver key, which both rows hold in its
+   without conversion, with the burn key resolved by chapter 16 R4. An
+   EVM coin, platform coin or token, has no burn key of its own at either
+   row: the value it reports is the network's waiver key itself, so the
+   resolved key is that network key, which both rows hold only in its
    33-byte compressed form. For an EVM taker coin the key the taker
    derives for itself and the key it sends in negotiation is the 64-byte
    uncompressed key without its prefix byte. The two never compare equal,
@@ -1738,8 +1754,10 @@ swap sends.
 4. *The first contact.* A role's first transaction to a version-two
    contract is its own payment, sent with a fixed gas limit
    (chapter 57 §57.6), so no gas estimate touches the contract before it.
-   Validation of the counterparty's payment works on the transaction's
-   destination and call data only. The first read of a version-two
+   Validation of the counterparty's payment, the maker payment and the
+   taker funding alike, works on the transaction's sender, destination,
+   value and call data only and reads no contract state, at both rows (see
+   the corrections note below). The first read of a version-two
    contract's state comes after the maker's payment, when the maker looks
    for the taker's approval of the funding.
 5. *Consequence (public EVM semantics, not observed).* A call that carries
@@ -1765,6 +1783,24 @@ version-two addresses before it tags an order `2` or starts a swap.
 > the funding into the payment state, not an allowance update. The ERC-20
 > allowance is granted by a separate ERC-20 `approve` before the funding
 > (R17.10.2 item 6).
+>
+> Payment validation reads no contract state. At both rows the
+> validation of a maker payment and of a taker funding checks the
+> transaction's sender, destination, value and call data against the
+> negotiated terms, and nothing else. So step 4 of §17.4.2 (reading the
+> maker payment's state through a contract call), the "read
+> `takerPayments[id]` state" of the *Validate funding* row of the table in
+> §17.5, and the contract-call read of the funding's state in the *Funding
+> validate* paragraph of §17.5.3 do not hold at the reference rows. The
+> first read of a version-two contract's state comes later (R17.10.6
+> item 4).
+>
+> Swap-contract field presence. Chapter 33 R6 and chapter 52 R72 require
+> both swap-contract fields whenever one side of the pair is an EVM coin.
+> At both rows the field of a standard UTXO coin is absent, also in a pair
+> with an EVM coin (R17.10.1 item 1). Both rules state more than the
+> reference does; which rule this project follows is its own decision
+> (the *Reloaded* line of R17.10.1).
 
 **T17.10.1. The swap-contract fields** (R17.10.1). A lab row with a
 reference node as maker of a pair of a standard UTXO coin and an EVM coin
@@ -2403,3 +2439,42 @@ The chapter relies on one baseline-state claim:
     names, and dex-fee variant names. No private identifier, error or log
     string, copied comment, module tree, internal test name or
     transcribed body was found.
+- *Review revision (2026-12-28) -- §17.10.1 and the six pointers of that
+  date in chapters 13, 16, 33, 50, 52 and 57.* After a review of the
+  additions above, before they were merged, the KDF Spec Reader changed
+  its own uncommitted text only; no cleared sentence was edited. The
+  changes: R17.10.1, the corrections note and the chapter 33 and 52
+  pointers now say that the reference's per-coin presence of the
+  swap-contract fields does not match chapter 33 R6 and chapter 52 R72,
+  and the *Reloaded* line of R17.10.1 states the presence rule as an open
+  decision of this project. R17.10.6 item 4 states that validation of the
+  maker payment and of the taker funding reads no contract state at
+  either row, and the corrections note names the three passages of
+  §17.4.2, §17.5 and §17.5.3 that say otherwise. The *Reloaded* line of
+  R17.10.2 and the chapter 57 pointer name this project's unscaled
+  estimate of the version-two allowance `approve` as a divergence from
+  the reference, with a pointer to the chapter 57 *As built* note of
+  PR #107. R17.10.3 item 1 states that an EVM coin has no burn key of its
+  own, so the resolved key is the network's 33-byte key. R17.10.1 item 2
+  cites chapter 52 §52.10A item 6.3 in place of item 3. The chapter 50
+  pointer no longer calls R50.24 an early refusal: it acts at the swap
+  send, which for the maker comes after the taker's funding. The six
+  pointers were rewrapped to the chapter width. *Dirty Gate clearance:*
+  **passed the KDF Dirty Gate** on 2026-12-28 (PASS, 0.00, delta only),
+  compared at the rows `v2.6.0-beta` and `v3.0.0-beta` of chapter 02
+  §2.15A, in a pass run by a context other than the one that authored the
+  revision (chapter 01 R41). Its record:
+  - *Extent.* The working-tree delta against the committed state of this
+    section in chapters 13, 16, 17, 33, 50, 52 and 57: the swap-contract
+    fields of the negotiation, the EVM coin's burn and waiver key, the
+    validation of the version-two maker payment and taker funding, and the
+    scaling of the allowance `approve` estimate. About seven reference
+    source files per row were read, plus targeted searches. The rest of
+    the additions was not gated again; the clearance entry above covers it.
+  - *Method.* By reading, combined with mechanical searches and a
+    comparison of the payment-validation area between the two rows. The
+    delta embeds no source-code block. The cross-references inside this
+    repository were checked and resolve.
+  - *Measure.* 0.00 on the chapter 01 R35 discretionary-expression basis.
+    Every matching token is a public configuration key, a public ABI name,
+    or already in gated text.

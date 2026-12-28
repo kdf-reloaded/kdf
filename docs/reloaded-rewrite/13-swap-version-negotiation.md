@@ -574,13 +574,13 @@ R22. **Legacy and swap-version scope.** The legacy flat dispatcher
 >    requirement of item 2. This node always sets both members.
 
 > **Pointer (2026-12-28, KDF Spec Reader; passed the KDF Dirty Gate on
-> 2026-12-28, measure 0.02).** Item 3.2 of the note of 2026-12-26 tests the coin family only.
-> At the reference rows a version-two start with an EVM coin is also not
-> refused for a hardware-wallet signer, whose run then stops abruptly
-> before any transaction, nor for a configured version-two contract
-> address that holds no code, which is never checked. See
-> [chapter 17](17-swap-v2-evm-path.md) R17.10.5 and R17.10.6. No sentence
-> of this chapter is changed.
+> 2026-12-28, measure 0.02).** Item 3.2 of the note of 2026-12-26 tests
+> the coin family only. At the reference rows a version-two start with an
+> EVM coin is also not refused for a hardware-wallet signer, whose run
+> then stops abruptly before any transaction, nor for a configured
+> version-two contract address that holds no code, which is never
+> checked. See [chapter 17](17-swap-v2-evm-path.md) R17.10.5 and
+> R17.10.6. No sentence of this chapter is changed.
 
 ## 13.8 Invariants
 
