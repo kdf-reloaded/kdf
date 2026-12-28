@@ -1027,6 +1027,17 @@ pub trait MarketCoinOps {
 
     /// Base coin balance for tokens, e.g. ETH balance in ERC20 case
     fn base_coin_balance(&self) -> BalanceFut<BigDecimal>;
+
+    /// [`Self::my_balance`] read in `mode` (CRD ch.35, status note of 2026-12-27 after T35.69, item 1). A coin without
+    /// a read cache ignores the mode and reads as [`Self::my_balance`] does.
+    fn my_balance_by_mode(&self, _mode: ReadMode) -> BalanceFut<CoinBalance> { self.my_balance() }
+
+    /// [`Self::my_spendable_balance`] read in `mode`; see [`Self::my_balance_by_mode`].
+    fn my_spendable_balance_by_mode(&self, _mode: ReadMode) -> BalanceFut<BigDecimal> { self.my_spendable_balance() }
+
+    /// [`Self::base_coin_balance`] read in `mode`; see [`Self::my_balance_by_mode`].
+    fn base_coin_balance_by_mode(&self, _mode: ReadMode) -> BalanceFut<BigDecimal> { self.base_coin_balance() }
+
     fn platform_ticker(&self) -> &str;
 
     /// Receives raw transaction bytes in hexadecimal format as input and returns tx hash in hexadecimal format
@@ -1420,6 +1431,17 @@ pub trait MmCoin: SwapOps + WatcherOps + MarketCoinOps + fmt::Debug + Send + Syn
         value: TradePreimageValue,
         stage: FeeApproxStage,
     ) -> TradePreimageResult<TradeFee>;
+
+    /// [`Self::get_sender_trade_fee`] with the balance and allowance reads it makes taken in `mode` (CRD ch.35, status
+    /// note of 2026-12-27 after T35.69, item 4). A coin without a read cache ignores the mode.
+    async fn get_sender_trade_fee_by_mode(
+        &self,
+        value: TradePreimageValue,
+        stage: FeeApproxStage,
+        _mode: ReadMode,
+    ) -> TradePreimageResult<TradeFee> {
+        self.get_sender_trade_fee(value, stage).await
+    }
 
     /// Get fee to be paid by receiver per whole swap and check if the wallet has sufficient balance to pay the fee.
     fn get_receiver_trade_fee(&self, stage: FeeApproxStage) -> TradePreimageFut<TradeFee>;

@@ -15,7 +15,7 @@ use mm2_core::mm_ctx::MmArc;
 use mm2_err_handle::prelude::*;
 
 use crate::eth::{u256_to_big_decimal, valid_addr_from_str, wei_from_big_decimal, BytesJson, EthCoin};
-use crate::{lp_coinfind_or_err, CoinFindError, MmCoinEnum};
+use crate::{lp_coinfind_or_err, CoinFindError, MmCoinEnum, ReadMode};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -24,6 +24,19 @@ pub struct GetTokenAllowanceRequest {
     pub coin: String,
     /// 0x-prefixed spender address (e.g. the aggregation router).
     pub spender: String,
+    /// `true` reads the allowance through the cache of the coin's platform (CRD ch.35, status note of 2026-12-27 after
+    /// T35.69, item 6); absent or `false` reads it with a request and stores nothing, as before.
+    #[serde(default, deserialize_with = "deserialize_cached")]
+    pub cached: bool,
+}
+
+/// `cached` is a boolean; a value of another type is an error naming the key (CRD ch.35, status note of 2026-12-27
+/// after T35.69, item 6).
+fn deserialize_cached<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    let value = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
+    value
+        .as_bool()
+        .ok_or_else(|| serde::de::Error::custom(format!("`cached` must be a boolean, got {value}")))
 }
 
 #[derive(Debug, Deserialize)]
@@ -94,9 +107,10 @@ pub async fn get_token_allowance(
     let coin = eth_coin_from_ticker(&ctx, &req.coin).await?;
     let spender = valid_addr_from_str(&req.spender).map_to_mm(Erc20AllowanceError::InvalidAddress)?;
 
+    // Without `cached` the plain read, which stores nothing; with it the cached read for the named spender.
+    let mode = if req.cached { ReadMode::Cached } else { ReadMode::Fresh };
     let wei = coin
-        .allowance(spender)
-        .compat()
+        .allowance_by_mode(spender, mode)
         .await
         .mm_err(|e| Erc20AllowanceError::Transport(e.to_string()))?;
 

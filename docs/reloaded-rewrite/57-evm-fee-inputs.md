@@ -281,6 +281,64 @@ another chain resolves its own.
 > platform's or its own reading, whichever came first. The Tron coin types
 > resolve no legacy gas price through this path.
 
+> **Status note (2026-12-27, Reloaded-original, clean side; maintainer
+> decisions of 2026-12-27).** *The fee reuse for more ordinary callers.*
+> Stage 1 of the plan `evm-call-grouping-and-caching`, fee part. This note
+> widens who takes the reuse of R57.2.6 and R57.2.7. No existing sentence is
+> changed, and no fee reading of a swap or a broadcast changes.
+>
+> 1. *More callers in a request scope.* These now take their fee readings
+>    through the request scope of chapter 38 R38.6.6j, with its short cache,
+>    lifetimes and keys (R57.2.6, R57.2.7, chapter 38 R38.6.6k):
+>    - the `get_trade_fee` request;
+>    - the `get_eth_estimated_fee_per_gas` request;
+>    - each pass of the order loop's re-check of own maker orders that are
+>      missing from the local order book, for the coins it reads.
+>
+>    Inside the scope the legacy gas price follows R57.2.6 and R57.2.7 as
+>    before.
+> 2. *The EIP-1559 estimate.* The estimate that
+>    `get_eth_estimated_fee_per_gas` returns (chapter 56) is reused like the
+>    legacy gas price: one reading per chain, keyed by the platform coin and
+>    by the estimator the request names (the node fee-history estimator, or
+>    the configured gas service), judged against the lifetime of the coin
+>    that asks. The reading is stored only after a successful estimate.
+>    These stay fresh and neither read nor write the cache:
+>    - the fee fields of a gas-limit estimation request (chapter 56 R6, as
+>      R57.2.6 already says);
+>    - the fee of a transaction about to be signed, a swap's own
+>      transactions, the fee raise of a claim, and a withdraw;
+>    - the fee stream, which keeps polling fresh like the balance stream.
+> 3. *The order loop's re-check.* The re-check of a missing own maker order
+>    runs as often as before, so a missing order is restored as soon as
+>    before. Its balance and allowance reads go through the cache of chapter
+>    35 (status note of 2026-12-27 after T35.69) and its fee reading through
+>    the scope, so it sends at most one request per balance or allowance
+>    entry per `balance_cache_secs` and one fee reading per fee lifetime,
+>    however often the loop runs.
+>
+> A fee reading served from the cache is up to one fee lifetime old, as for
+> the order-posting requests today; `fee_estimate_cache_secs` 0 keeps every
+> reading fresh, as before. The reference's behavior was not checked.
+>
+> T16 *More callers reuse the fee reading.* Scripted nodes; a platform coin
+> and a token of one chain:
+> - two `get_trade_fee` requests of the platform and the token within the
+>   lifetime resolve the legacy gas price once;
+> - two `get_eth_estimated_fee_per_gas` requests of the platform and the
+>   token with the same estimator within the lifetime send one
+>   `eth_feeHistory`; a request with the other estimator is read on its own;
+>   with `fee_estimate_cache_secs` 0 each request reads;
+> - a failed estimate stores nothing;
+> - a gas-limit estimation inside an order-posting request after a cached
+>   estimate still fetches its fee fields; the fee stream and a withdraw
+>   read fresh after a cached estimate.
+>
+> T17 *The order loop's re-check.* With one own maker order of a token kept
+> missing from the local order book, twenty passes of the order loop within
+> one lifetime send at most one `eth_getBalance`, one allowance `eth_call`,
+> one `eth_call` of the token's balance and one legacy gas-price resolution.
+
 ## 57.3 The proportional-increase arithmetic
 
 > **Clearance (chapter 01 T1, R40).** The forbidden-class-sourced
@@ -905,6 +963,28 @@ one-change rule as R57.5.4.
 > with the sub-object and member names of R57.6.2 (`maker`, `taker`, `nft_maker`), inherited
 > by a token as a whole block from its platform coin, and the V2 defaults are the table of
 > R57.6.2. A V2 `approve_payment` is used as configured, with no estimate.
+
+> **Pointer (2026-12-28, KDF Spec Reader; passed the KDF Dirty Gate on
+> 2026-12-28, measure 0.02).** Two facts of the rows `v2.6.0-beta` and
+> `v3.0.0-beta`, recorded in [chapter 17](17-swap-v2-evm-path.md)
+> R17.10.2 and its corrections note. (1) `approve_payment` prices the
+> taker contract's `takerPaymentApprove` call, which the taker makes
+> after a platform-coin funding and after a token funding alike. It does
+> not price the ERC-20 allowance call, so the "token-allowance call" in
+> the `taker` scope of R57.6.1 reads as that taker-contract call. (2) A
+> version-two token payment whose allowance to the version-two contract
+> is short is preceded by an ERC-20 `approve` whose gas limit is a node
+> estimate, and the reference scales that estimate by `estimate_gas_mult`
+> exactly as it scales the legacy `approve`. So at both rows the
+> multiplier reaches two transactions on the swap path, not the one that
+> R57.5.3b item 5 names.
+> This project's own version-two allowance `approve` is estimated and
+> left unscaled (the *As built (2026-10-28, PR #107) -- R57.5.3b* note
+> above, its finding against item 5), so on that transaction this project
+> diverges from the reference; whether to scale it is an open decision of
+> this project (chapter 17, the *Reloaded* line of R17.10.2). The start
+> estimates of a version-two swap use the legacy limits of R57.5.2, not
+> those of R57.6.2. No sentence of this chapter is changed.
 
 ---
 
@@ -2117,3 +2197,11 @@ pre-anchor baseline code.*
   clean-side note closing the §57.7 code-quality finding on the Cosmos-family
   form points at this repository's code. It takes no forbidden-class input, so
   chapter 01 R38 is not engaged and no gate pass is required.
+- *Clean-side addition of 2026-12-27 -- the status note after the as-built
+  note of R57.2.7 (the fee reuse for more ordinary callers) with the test
+  rows T16 and T17.*
+  Reloaded-original; it records the maintainer's decisions of 2026-12-27 on
+  the plan `evm-call-grouping-and-caching` and rests on chapters 35, 38 and
+  56 and this repository's code. It takes no forbidden-class input, so
+  chapter 01 R38 is not engaged and no gate pass is required. No cleared
+  sentence was edited.

@@ -25147,6 +25147,11 @@ mod claim_fee_minimum_tests;
 #[path = "lp_ordermatch/failed_read_keep_tests.rs"]
 mod failed_read_keep_tests;
 
+// The test listens on a loopback socket.
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "lp_ordermatch/order_loop_read_reuse_tests.rs"]
+mod order_loop_read_reuse_tests;
+
 /// The order-matching side of the start of version-two swaps (CRD ch.13 §13.7B; plan `v2-swap-start-path` section 3
 /// items 2, 3 and 7).
 mod v2_swap_start_tests {

@@ -1,5 +1,6 @@
 use super::ser::FeePerGasEstimated;
-use crate::{lp_coinfind, MmCoinEnum};
+use crate::request_fee_scope::{memoize_shared, with_request_fee_scope, FeeReadKind};
+use crate::{lp_coinfind, MarketCoinOps, MmCoinEnum};
 use common::HttpStatusCode;
 use derive_more::Display;
 use mm2_core::mm_ctx::MmArc;
@@ -53,10 +54,23 @@ pub async fn get_eth_estimated_fee_per_gas(
         // before the gas API or a node is asked (CRD ch.21 D7).
         Ok(Some(MmCoinEnum::EthCoin(coin))) if !coin.is_tron_family() => {
             let use_simple = matches!(req.estimator_type, EstimatorType::Simple);
-            let fee = coin
-                .get_eip1559_gas_fee(use_simple)
-                .await
-                .map_err(|e| GetFeeEstimationRequestError::Internal(e.to_string()))?;
+            // CRD ch.57, status note of 2026-12-27 after R57.2.7, items 1 and 2: the request takes its estimate through
+            // a request scope, one reading per chain and estimator, judged against the lifetime of the asking coin.
+            // Only this request memoizes the estimate: every other caller of `get_eip1559_gas_fee` reads fresh.
+            let kind = FeeReadKind::EvmFeePerGas {
+                gas_service: !use_simple,
+            };
+            let fee = with_request_fee_scope(
+                &ctx,
+                memoize_shared(
+                    kind,
+                    &coin.gas_price_chain(),
+                    coin.ticker(),
+                    coin.get_eip1559_gas_fee(use_simple),
+                ),
+            )
+            .await
+            .map_err(|e| GetFeeEstimationRequestError::Internal(e.to_string()))?;
             let ser_fee =
                 FeePerGasEstimated::try_from(fee).map_err(|e| GetFeeEstimationRequestError::Internal(e.to_string()))?;
             Ok(ser_fee)
