@@ -1002,6 +1002,27 @@ The chapter relies on one baseline-state claim:
   additions embed no code blocks, so the repository's clean-room gate tool
   was not applicable. *Measure:* 0.03 on the R35 basis. The comparison
   concerns expression; it does not attest the accuracy of the statements.
+- *Added 2026-12-28, KDF Spec Reader, for step S1 of the 0.7.0 Tendermint
+  swaps-on work -- §18.11.22 (R18.11.74 -- R18.11.85, T18.11.22 --
+  T18.11.27), the pointer after D18.11.2 and the pointer after D18.11.4.*
+  Distilled under the two-team procedure of chapter 01 §1.4A from the rows
+  `v2.6.0-beta`, `v3.0.0-beta` and `dev (as of 2026-03-27)`, read
+  read-only, for the lock duration of a pair with a Tendermint coin, the
+  block lock of both payments, the payment validation, the protocol
+  information in the match messages and at swap start, the swap-start
+  choice of the legacy machines, and the broadcast of a finished swap's
+  record; and from the row `main (as of 2026-10-07)`, compared with
+  `v3.0.0-beta` by a row-to-row difference only. No untabled state was read
+  and no row was added to chapter 02 §2.15A. Behavior and public wire shape
+  only; no private identifier, function body, helper decomposition, error,
+  log, comment or test text was reproduced. R18.11.79 -- R18.11.85 are
+  Reloaded-original and implement D18.11.1, D18.11.2 and D18.11.4; they were
+  written by this dirty-side author and travel with the subsection through
+  the gate. The *Our side* note rests on this repository's own tree.
+  *Dirty Gate clearance (chapter 01 T1, R40).* **KDF Dirty Gate: PASS on
+  2026-12-28, measure 0.03, no leaks.** The pass covered §18.11.22, the
+  pointer after D18.11.2 and the pointer after D18.11.4; its extent, method
+  and measure are recorded in the status block of §18.11.22.
 
 ---
 
@@ -1128,6 +1149,14 @@ zero the hash lock is the plain SHA-256 of the secret. The module accepts
   The choice is made per swap when the match is made, and the saved swap
   keeps it. *Not implemented yet: a later change implements it, and its
   rule lands with that change.*
+
+> **Pointer (2026-12-28, KDF Spec Reader; passed the KDF Dirty Gate on
+> 2026-12-28, measure 0.03, attestation in §18.11.22).** The seconds figure behind R18.11.1 at the reference, the
+> complete list of checks behind R18.11.5, and a precision on the hash-lock
+> comparison of R18.11.3 are in §18.11.22 (R18.11.74 -- R18.11.76 and the
+> precision note after R18.11.76). The rules that implement D18.11.1 and
+> D18.11.2 are R18.11.79 -- R18.11.85 there. No sentence of this section is
+> changed.
 
 ### 18.11.2 Fee and gas for create, claim and the dex fee
 
@@ -1654,6 +1683,13 @@ swaps return:
   one-sentence addition to R59.4A.1 naming the empty-first-value case.
   The key name goes into the R59.4A.4 table with the rule that implements
   D18.11.2.
+
+  > **Pointer (2026-12-28, KDF Spec Reader; passed the KDF Dirty Gate on
+  > 2026-12-28, measure 0.03, attestation in §18.11.22).** Decided 2026-12-26 by the maintainer: option (a),
+  > as the plan of the Tendermint swaps-on work records. The key, its bytes,
+  > the acceptance check that replaces the decline of R18.11.34, and the row
+  > for the R59.4A.4 table are in §18.11.22 (R18.11.79, R18.11.80 and the
+  > input note for Chapter 59 there). No sentence of D18.11.4 is changed.
 
 Tests (derivable from the rules above; T18.11.n is new numbering for
 this section):
@@ -2340,3 +2376,328 @@ T18.11.10 -- T18.11.16):
   side answers `NotSufficientBaseCoinBalance` naming the platform coin. At
   a Reloaded node `trade_preimage` with the token on either side answers
   `NotSufficientBaseCoinBalance`.
+
+### 18.11.22 Lock choice per swap: what the reference does, and the rules for it
+
+> **Status (2026-12-28; KDF Spec Reader). Clearance (chapter 01 T1, R40):
+> passed the KDF Dirty Gate on 2026-12-28, measure 0.03, no leaks.** The
+> pass covered this subsection, the pointer after D18.11.2 and the pointer
+> after D18.11.4. *Extent:* the Tendermint coin's and token's swap surface,
+> compared at `v3.0.0-beta` (with `dev (as of 2026-03-27)`, tree-identical
+> to it) and at `v2.6.0-beta`, and at `main (as of 2026-10-07)` by
+> difference only. *Method:* reading at the tabled states, read-only
+> difference comparisons, and a forced-versus-free judgment of every token
+> and statement. *Measure:* 0.03 on the discretionary-expression basis of
+> chapter 01 R35. The comparison concerns expression; it does not attest
+> the accuracy of the statements. Written for step S1 of the 0.7.0 work that turns Tendermint
+> swaps back on, under the two-team procedure of chapter 01 §1.4A.
+> Inputs: the rows `v2.6.0-beta`, `v3.0.0-beta` and `dev (as of
+> 2026-03-27)` of chapter 02 §2.15A, read read-only (the last is
+> tree-identical to `v3.0.0-beta`); the row `main (as of 2026-10-07)`,
+> compared with `v3.0.0-beta` by a row-to-row difference only (no source
+> change); chapter 51 §51.6K and chapter 59 §59.4A, §59.4C; this
+> repository's own tree; and a clean-side draft of 2026-11-10 for the same
+> step, which was never part of this chapter and whose statements were
+> checked against the rows above. No untabled state was read and no row was
+> added to chapter 02 §2.15A. The reading was of source only; nothing here
+> was observed on a running reference node.
+> **Numbering:** rules continue at R18.11.74 after R18.11.73, tests at
+> T18.11.22 after T18.11.21; no decision is added (the next free number
+> stays D18.11.14). R18.11.74 -- R18.11.78 state reference behavior;
+> R18.11.79 -- R18.11.85 are Reloaded-original and implement D18.11.1 and
+> D18.11.2 (decided 2026-11-09, option (c)) and D18.11.4 (decided
+> 2026-12-26, option (a)). *Not implemented yet: R18.11.79 -- R18.11.85
+> land with step S1.* The subsection completes R18.11.1, R18.11.3,
+> R18.11.5, R18.11.29 -- R18.11.34, R18.11.60 and the decisions named; it
+> restates none of them and edits no sentence of this chapter.
+
+**What the reference does.**
+
+- **R18.11.74.** *The seconds figure behind the block lock.* At both release
+  rows the seconds figure that R18.11.1 turns into a block count is the
+  lock duration of the swap's coin pair of
+  [Chapter 51](51-legacy-v1-swap-state-machine.md) §51.6K (R119 --
+  R125), computed by each side on its own at swap start and kept with the
+  swap's start parameters. The family adds no input of its own: no
+  Tendermint ticker is in the fixed list of R123, the coin's own
+  notarization requirement is always false (R18.11.18), and the coin's
+  `avg_blocktime`, chain, denomination, account prefix and protocol
+  information take no part. For a pair with a Tendermint coin or token the
+  figure is therefore the base value of 7,800 seconds, or four times it
+  when the other coin of the pair is named in R123 or when a notarization
+  flag of the swap's settings is set. A flag that an order sets explicitly
+  for the Tendermint coin (the `base_nota` or `rel_nota` parameter) counts
+  as well: the coin does not refuse it, although it has no notarization.
+  The Lightning case and the plain form of §51.6K apply as to every pair.
+  Nothing else varies from swap to swap.
+- **R18.11.75.** *One figure for both payments; the negotiated locktimes
+  stay apart from the on-chain lock.* At both rows the maker payment and
+  the taker payment on a Tendermint coin or token each carry the
+  `time_lock` that R18.11.1 gives for that one lock duration. Neither the
+  maker payment locktime of Chapter 51 R10 nor the taker payment locktime
+  enters it, and neither does the role. The absolute locktimes of the
+  negotiation (R10, R11, R125) are computed and checked as for any coin
+  and are independent of the block count: no negotiation message carries
+  the block count, and no negotiation check reads it. A different on-chain
+  lock therefore changes no negotiation message and no negotiation
+  outcome; it is seen only by the payment validation of R18.11.76. The same
+  seconds figure is the bound the reference gives the broadcast of the
+  HTLC creation (the finding at the end of §18.11.9). *Worked case
+  (informative):* with `avg_blocktime` 6 and the base value, both payments
+  lock for 1,300 blocks, about 7,800 seconds, while the swap machine fixes
+  the maker payment locktime at the start time plus 15,600 seconds.
+- **R18.11.76.** *Payment validation at the reference, complete
+  (completes R18.11.5).* The receiving side (the taker for the maker
+  payment, the maker for the taker payment) makes these checks, and no
+  others; a token makes them with its own denomination and decimals and
+  with its platform coin's account, account prefix, `avg_blocktime` and
+  nodes:
+
+  | Check | What is required |
+  | --- | --- |
+  | form | the supplied bytes decode as a Cosmos SDK transaction (body, auth info, signatures), and its body holds exactly one message |
+  | dialect | the receiver's own account prefix selects a dialect (R18.11.23); otherwise the validation fails |
+  | message | the one message's value decodes as that dialect's create-HTLC message, with valid bech32 accounts; its type URL is not read |
+  | equality | the decoded message equals, field for field, the message the receiver builds itself: `sender` is the account of the counterparty's HTLC public key for this coin under the receiver's prefix; `to` is the receiver's own account; `amount` is a list of exactly one coin, of the payment denomination, whose amount is the swap amount in base units of that coin's decimals, compared as a number; `hash_lock` is the lower-case hex of the swap's secret hash, compared as text; `timestamp` is 0; `time_lock` is the block count R18.11.1 gives for the lock duration (R18.11.74), with the receiver's own `avg_blocktime` and clamp; in the Iris dialect `receiver_on_other_chain` and `sender_on_other_chain` are empty and `transfer` is false |
+  | node copy | the transaction a node returns for the upper-case hex SHA-256 of the supplied bytes, through the tx service's `GetTx` query, encodes to exactly the supplied bytes; an answer without a transaction fails |
+  | HTLC record | the HTLC under the id of R18.11.12, computed from the expected sender, the receiver's own account, the expected coin and the secret hash, exists (an answer without a record fails, R18.11.53) and is in state `Open`; any other state, `Completed` and `Refunded` included, fails with the distinct unexpected-payment-state error |
+
+  Not read: the memo, the fee, the gas limit, the timeout height, the
+  signer information, the result code and height of the node's copy, the
+  absolute payment locktime the swap machine passes, and the other machine
+  inputs that only other coin families use. The validation runs once per
+  swap, directly after the confirmation wait of R18.11.18 on the same
+  transaction, which has already treated a non-zero result code as a
+  failure; it is not repeated. A failure records, on the taker,
+  `MakerPaymentValidateFailed` and `Finished`, with no taker payment sent;
+  on the maker, `TakerPaymentValidateFailed` and
+  `MakerPaymentWaitRefundStarted`, followed by the refund chain that on
+  this family ends with the refund-failed event of R18.11.15. Every check
+  has that same outcome; which check failed shows only in the event's
+  error text, which is not bound.
+
+> **Precision on R18.11.3.** The case-insensitive comparison of hash locks
+> that R18.11.3 names is that of the own-payment check (R18.11.22). The
+> payment validation of R18.11.76 compares the hash-lock text exactly, and
+> the reference itself writes lower case. A create-HTLC message whose hash
+> lock is upper-case hex therefore fails a reference receiver's validation;
+> a Reloaded node MUST write the hash lock in lower case. R18.11.3's
+> requirement to accept either case on input is this project's own
+> tolerance and changes no outcome toward a reference sender. R18.11.3 is
+> not edited.
+
+- **R18.11.77.** *No capability and no protocol information at swap start.*
+  At both rows the family has no notion of a capability: it sends an empty
+  value and accepts every value unread (R18.11.29, R18.11.30), and its
+  lock is fixed by R18.11.74 and R18.11.75 alone. Neither swap start reads
+  protocol information: what each side's start takes from the order and
+  the match message (among it the coins, the amounts, the swap versions and
+  the confirmation and notarization settings) does not include it. A value
+  in the layout of D18.11.4 option (a), one MessagePack nil followed by
+  a capability word, is one of the longer values of R18.11.33: it is
+  accepted unread, stored and re-sent with the order, and carried
+  unchanged by a relay (Chapter 59 §59.4B). Its first value does not
+  decode as an address format, so the generic presentation step falls back
+  to the standard format (Chapter 59 R59.4.7 item 5), which this family's
+  address derivation does not use (R18.11.32); the order is shown under the
+  account of its public key. In the match messages the two members are
+  placed as follows: in `MakerReserved` the base member belongs to the
+  maker coin and the rel member to the taker coin; in `TakerRequest` they
+  follow the request's own base and rel, so the maker coin is the base of a
+  buy request and the rel of a sell request. The maker builds the values of
+  its reservation from its coins when it reserves, not from the stored
+  order.
+- **R18.11.78.** *Legacy-only pairs (checked again; R18.11.60 holds).* What
+  makes a Tendermint pair legacy-only at both rows is the swap-start choice
+  of R18.11.60 by coin pair, and only that. The order builders give every
+  order the version tag of the node's setting, whatever its coins, and no
+  match message, acceptance check or refusal treats a Tendermint coin as
+  special for the version. When a legacy swap finishes, a reference node
+  broadcasts its record, secrets hidden, on the swap's topic as JSON; a
+  reference receiver decodes such a record with unknown members ignored and
+  keeps it for its swap statistics. A member that Reloaded adds to the data
+  of the `Started` event (R18.11.82) is therefore ignored by a reference
+  node that receives such a record.
+
+> **Code-quality finding (informative; trigger: apparent with little
+> extra effort).** At both rows the coin's activation accepts an
+> `avg_blocktime` of 0 (any whole number from 0 to 255 passes), and every
+> later block-count computation (the payment send and the payment
+> validation of R18.11.76) then divides by it, which aborts the swap task
+> instead of answering an error. Proposed fix: refuse 0 at activation. This
+> repository already does (as-built note under R18.11.1).
+
+**The rules for Reloaded (Reloaded-original).**
+
+- **R18.11.79.** *The capability word.* A Tendermint platform coin, and a
+  token through its platform coin, SHALL send as its protocol information,
+  in every message that carries one (the order announcement,
+  `TakerRequest`, `MakerReserved`), one MessagePack nil followed by the
+  capability word of Chapter 59 R59.4A.1 that declares the key
+  `maker_lock_x2` (D18.11.4 option (a)): the bytes `c0 81 ad` (nil, a map
+  of one entry, a text of 13 bytes), the 13 ASCII bytes of the key, and
+  `c3` (true), 17 bytes in all. The key declares that
+  this node builds the block lock of a Tendermint maker payment from the
+  multiplied maker lock (R18.11.83) and requires at least that lock from a
+  maker payment it validates (R18.11.84), whenever both sides of the swap
+  declare the key for the maker coin (R18.11.81). The value is the same in
+  every message and both roles, and is not derived from the amount, the
+  configuration, the chain or the IBC channels. The opt-in condition of
+  Chapter 59 R59.4A.4 is met by R18.11.30 and R18.11.33 (the input note
+  after R18.11.33). The family's required set of Chapter 59 R59.4C.1 is
+  empty: no counterparty is declined for lacking the key, so no order of
+  the family is left out of an answer by §59.4C.
+- **R18.11.80.** *Acceptance check.* While the build's Tendermint swap
+  switch is on, the acceptance check of the coin and the token SHALL accept
+  every counterparty value, absent, empty or of any content, as the
+  reference does (R18.11.30); the word is read only for the choice of
+  R18.11.81, by the reading of Chapter 59 R59.4A.2 (unknown keys ignored, a
+  key whose value is not `true` not declared, a malformed or absent word
+  declaring nothing). This replaces the decline of a non-empty value, as
+  R18.11.34 requires. While the switch is off, the check declines every
+  value, unchanged.
+- **R18.11.81.** *The choice is made at the match.* At swap start each
+  side SHALL derive the swap's lock choice from exactly two values: the
+  maker coin's protocol information in the `TakerRequest` and in the
+  `MakerReserved` of this match (R18.11.77 places them). The choice is
+  *multiplied* exactly when the maker coin is a Tendermint platform coin
+  or token and both values declare `maker_lock_x2`; it is *base* in every
+  other case, a maker coin of another family included. The taker coin's
+  values and the order announcement are not read. Both sides see the same
+  two values, so they reach the same choice without a message. Nothing is
+  declined and there is no switch (D18.11.2). The swap-version
+  announcements do not enter: such a pair runs the legacy machines
+  (R18.11.61).
+- **R18.11.82.** *The saved swap keeps the choice.* The data of the
+  `Started` event of the legacy maker and taker records SHALL carry the
+  member `maker_lock_multiplied` with the value `true` when the choice is
+  multiplied, and SHALL omit it otherwise. An absent member reads as base,
+  so every record saved by an earlier build or by a reference node, and
+  every record of another coin family, reads unchanged. A resumed swap,
+  restart and manual recovery read the member and never derive the choice
+  again. The member is visible wherever the `Started` data is shown
+  (`my_swap_status`, `my_recent_swaps`) and nowhere else; a reference
+  node ignores it (R18.11.78).
+- **R18.11.83.** *Lock derivation under each choice.* The seconds figure
+  that R18.11.1 divides by `avg_blocktime` and clamps into [50, 34560]
+  SHALL be a figure the swap machine holds, never an absolute locktime
+  minus the current time:
+  - *base*: the lock duration (R18.11.74) for the maker payment and for
+    the taker payment, exactly as at the reference (R18.11.75);
+  - *multiplied*: for the maker payment, the maker payment locktime minus
+    the swap's start time, that is the lock duration times the taker
+    coin's maker-locktime multiplier, rounded up (Chapter 51 R10; 2 in
+    this repository, chapter 51 §51.6K finding); for the taker payment,
+    still the lock duration.
+
+  Only `time_lock` depends on the choice. Every other field and property of
+  the create transaction (R18.11.2 -- R18.11.4, §18.11.2) and the
+  negotiation (R18.11.75) is the same under both choices.
+  *Informative:* the clamp can shorten a multiplied lock. With the
+  settings form and a pair factor of four, the multiplied figure exceeds
+  34,560 blocks only at an `avg_blocktime` of 1, where it is clamped to
+  34,560 blocks against a base of 31,200; with the plain form and a factor
+  of ten, both figures reach the clamp at an `avg_blocktime` of 1 or 2, and
+  the multiplied lock then gives no margin over the base.
+- **R18.11.84.** *Validation under each choice.* Toward every counterparty
+  the receiving side SHALL make all checks of R18.11.76, with the
+  `time_lock` requirement read as follows: under *base*, and for every
+  taker payment under either choice, `time_lock` equals the block count
+  R18.11.83 gives for that payment; under *multiplied*, the taker requires
+  the maker payment's `time_lock` to be **at least** the block count
+  R18.11.83 gives for the multiplied maker lock, any larger value the
+  module accepts passing. The outcomes of R18.11.76 are unchanged: the same
+  events, and the distinct unexpected-payment-state error for a record
+  that is not `Open`. A maker that declares the key and then builds a base
+  lock toward a capable taker therefore fails the taker's validation
+  before the taker pays.
+- **R18.11.85.** *Log.* At swap start the node SHALL log one debug line
+  naming the swap, the maker coin and the choice. The choice appears in no
+  RPC answer other than through the `Started` data of R18.11.82.
+
+| Maker | Taker | Choice | What happens |
+| --- | --- | --- | --- |
+| Reloaded with this change | Reloaded with this change | multiplied | the maker payment locks for the multiplied figure; the taker requires at least that |
+| Reloaded with this change | reference, or any node without the key | base | the maker builds the reference lock, and the reference taker's equality check passes |
+| reference, or any node without the key | Reloaded with this change | base | the taker accepts the reference lock by the equality check, as a reference taker would |
+
+> **Why asymmetric (informative).** Toward a counterparty without the key
+> the halved margin of the code-quality finding under R18.11.5 stays as it
+> is between two reference nodes; the reference's equality check leaves no
+> other choice that still swaps (D18.11.1). Between two nodes that both
+> declare the key the multiplied lock closes the gap, and the at-least
+> check also lets a capable taker accept a maker whose `avg_blocktime` is
+> smaller than its own, which the equality check refuses (the divergence
+> note under R18.11.5).
+
+> **Input for Chapter 59 (this note does not edit Chapter 59).** The row
+> for the table of R59.4A.4: `| maker_lock_x2 | Tendermint coin and token
+> (Chapter 18) | This node builds the Tendermint maker payment with the
+> multiplied maker lock and requires at least that lock from a maker
+> payment, when both sides declare the key for the maker coin. |
+> Chapter 18 R18.11.79 -- R18.11.84 |`. The sentence for R59.4A.1 that
+> D18.11.4 option (a) asks for: a coin whose first value is empty sends one
+> MessagePack nil as its first value when it sends a word. The family
+> requires nothing, so R59.4C.1 needs no line for it ("for every other
+> coin, nothing" already covers it).
+
+> **Our side (informative, from this repository's tree).** Today the coin
+> and the token send an empty value, decline a non-empty value, and decline
+> every value while the swap switch is off (R18.11.34); the create message
+> takes its seconds figure from the absolute locktime minus the current
+> time, and the payment validation checks the hash lock (without regard to
+> case), the sender, the receiver and the amount only (§18.11.10, first two
+> differences). The protocol-information methods of this repository take no
+> amount and no lock duration (Chapter 59 D1); R18.11.79 -- R18.11.81 need
+> neither. Step S1 closes the first two differences of §18.11.10 through
+> R18.11.83 and R18.11.84.
+
+Tests (derivable from the rules above; the numbering continues apart from
+T18.11.17 -- T18.11.21):
+
+- **T18.11.22.** *Seconds figure and block count (R18.11.74, R18.11.75).*
+  A pair of a Tendermint coin and a UTXO coin without notarization gives
+  7,800 seconds; a pair with a coin whose orderbook ticker is `BTC` gives
+  31,200 seconds under the settings form; an order that sets the
+  notarization flag of its Tendermint coin gives 31,200 seconds. With
+  `avg_blocktime` 6 the block counts are 1,300 and 5,200, for the maker
+  and the taker payment alike under the reference rule.
+- **T18.11.23.** *The choice (R18.11.81).* For a Tendermint maker coin and
+  for a token maker coin: both values declare the key gives multiplied;
+  only one declares it, neither does, a word with the key `false`, a word
+  with unknown keys only, a truncated word, and absent values give base. A
+  maker coin of another family with both values declaring the key gives
+  base. A Tendermint taker coin with both values declaring the key gives
+  base, and its taker payment carries the base block count. Buy and sell
+  requests both locate the maker coin's member correctly.
+- **T18.11.24.** *Protocol information and acceptance (R18.11.79,
+  R18.11.80).* The coin and the token produce exactly the bytes of
+  R18.11.79 in the order announcement, `TakerRequest` and `MakerReserved`.
+  With the switch on, the acceptance check accepts an absent value, an
+  empty value, the word, a word with unknown keys and arbitrary bytes; with
+  the switch off, it declines each of them. An orderbook entry with the word
+  shows the account of its public key (T18.11.2).
+- **T18.11.25.** *Saved choice (R18.11.82).* A record whose `Started` data
+  holds `maker_lock_multiplied` `true` resumes with the multiplied lock
+  without reading protocol information; a record without the member, and a
+  reference record, resume with the base lock.
+- **T18.11.26.** *Validation, one deviation at a time (R18.11.76,
+  R18.11.84; mocked node).* A payment that satisfies every check passes.
+  Each of these fails: two messages; another sender; another `to`; two
+  coins; another denomination; an amount one base unit off; a `timestamp`
+  other than 0; in the Iris dialect a non-empty other-chain field and
+  `transfer` true; a node copy that differs; no transaction at the node; no
+  HTLC record; state `Completed`; state `Refunded` (the last two with the
+  unexpected-payment-state error). Under base, `time_lock` one block more
+  and one block less each fail. Under multiplied, the base block count
+  fails, the multiplied block count passes, and one block more passes. A
+  create message written by this repository carries a lower-case hash lock.
+- **T18.11.27.** *Lab rows against reference release binaries (R6
+  observation, black box; swap switch on).* A Reloaded maker with a
+  reference taker (`v2.6.0-beta` on netid 8762, `v3.0.0-beta` on netid
+  6133): the maker payment's `time_lock` is the base block count and the
+  swap completes; a reference maker with a Reloaded taker: the same; two
+  Reloaded nodes: the maker payment's `time_lock` on chain is the
+  multiplied block count, the taker payment's the base block count, and the
+  swap completes. These are rows 1 to 3 of the plan's list of lab rows
+  still owed.
