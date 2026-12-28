@@ -87,7 +87,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   of the taker funding into the taker payment, the two maker refunds and the three taker refunds) now counts as sent
   when the node answers that it already has it, and after any other error the node is asked once more for the
   transaction by its id: one it shows counts as sent too. This holds for UTXO coins and for EVM coins; the sends of
-  the maker payment and of the taker funding are not changed. Detail: CRD ch.52, status note of 2026-12-28 after R44.
+  the maker payment and of the taker funding are not changed. Detail: PR #745; CRD ch.52, status note of 2026-12-28
+  after R44.
 
 ### Tests
 
