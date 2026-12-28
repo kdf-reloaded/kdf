@@ -1333,11 +1333,13 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   and refuses swap data whose start lies more than 10 minutes ahead. It keeps its jobs over a restart, in a file of
   its own next to `MM2.db` (GLEEC KDF keeps none), and a job's record refuses the same swap data until 7 days after
   the job ended, where a watcher that keeps its jobs only in memory starts a new job when the data comes again. The
-  KDF Reloaded method `watcher::jobs` (native builds only) lists the stored jobs. No transaction changes, so no
-  switch exists for these differences; row in
+  KDF Reloaded method `watcher::jobs` (native builds only) lists the stored jobs. A KDF Reloaded watcher also sends
+  the maker's claim of the taker payment again, as the same bytes, at each search interval until that claim is
+  confirmed or the job ends; after a refund, it does so instead of its own refund until a quarter of the lock duration
+  before the maker payment's lock time. No transaction changes, so no switch exists for these differences; row in
   [`docs/GLEEC_COMPATIBILITY.md`](docs/GLEEC_COMPATIBILITY.md), operator settings in
-  [`docs/NETWORK_CONFIG.md`](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PRs #712, #713 and #715; plan
-  [`v1-taker-watchers`](docs/plans/v1-taker-watchers.md); CRD ch.09 §9.10B and its status notes.
+  [`docs/NETWORK_CONFIG.md`](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PRs #712, #713, #715, #730 and #739;
+  plan [`v1-taker-watchers`](docs/plans/v1-taker-watchers.md); CRD ch.09 §9.10B and its status notes.
 
 ### Removed / disabled in KDF Reloaded
 

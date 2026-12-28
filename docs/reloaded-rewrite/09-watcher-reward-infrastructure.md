@@ -304,6 +304,14 @@ R10a. **No watcher assists a no-fee swap.** A taker whose
         length-checked field rather than an accident.
         Recorded as D5.
 
+      > **Status note (2026-12-26, KDF Spec Reader, watcher-families
+      > round; passed the KDF Dirty Gate on 2026-12-26, measure 0.02;
+      > attestation in §9.15).** Re-read at the rows
+      > `v2.6.0-beta` and `v3.0.0-beta`: R10a holds at both. §9.10C
+      > item N adds that the no-fee taker still publishes its payload
+      > and records `WatcherMessageSent`, and that a relay propagates
+      > the payload although every watcher refuses it.
+
 R10b. **What the watcher's fee validation checks (reference contract).**
       *(Passed the KDF Dirty Gate on 2026-11-04, measure 0.05; Spec Reader 2026-11-04, rows
       `v2.6.0-beta` and `v3.0.0-beta` of chapter 02 §2.15A, identical
@@ -453,6 +461,16 @@ R18. **`watcher_reward` field placeholder.** The codebase
      policy in the future is an additive change at known
      construction sites; activating the field is deferred
      work (D1).
+
+     > *Pointer (2026-12-26, KDF Spec Reader; passed the KDF Dirty
+     > Gate on 2026-12-26, measure 0.01).* Version-two swaps and watchers are re-checked at the
+     > reference rows in [chapter 52](52-swap-v2-state-machine.md):
+     > the status notes of that date after R56 (no switch, no watcher
+     > topic) and after R51 (what a third node can do with the taker's
+     > signed preimage message). The version-two EVM contracts accept a
+     > claim or a refund only from the party it pays
+     > ([chapter 17](17-swap-v2-evm-path.md), the status note of that
+     > date after §17.2.2). No sentence of this chapter is changed.
 
 ## 9.10 Entry-Point Wiring
 
@@ -893,6 +911,12 @@ lock time, the field is not used.
    interface bundled with the build no longer has any of the reward-form
    methods. So even a build that has the feature cannot encode either watcher
    action. At `v2.6.0-beta` the bundled interface has them.
+
+> **Status note (2026-12-26, KDF Spec Reader, watcher-families round;
+> passed the KDF Dirty Gate on 2026-12-26, measure 0.02; attestation in
+> §9.15).** The reward question that item 10.3 and
+> item 15 hold back is answered in §9.10C, items E1 to E9. This item's text
+> stays as written.
 
 **Item 11 — Tokens.** QRC20 opts out at both rows: it keeps the trait default
 and implements no watcher method. An ERC-20 token is the same coin
@@ -1377,6 +1401,457 @@ B13. **Tests this section adds** (beside those of the plan). A job received
 >   errors. A row this build cannot show is skipped with one warning per
 >   call, and the count of the list still includes it.
 
+> **Status note (2026-12-26, Reloaded-original, clean side; maintainer
+> decision of 2026-12-26): the maker's claim is sent again.** This note adds
+> to B8 and B9; their text stays as written.
+>
+> - *What.* Once the watcher has found the maker's claim of the taker
+>   payment, it keeps that transaction's bytes. While that claim is not final
+>   at the swap's confirmation count, the watcher broadcasts the same bytes
+>   again at each search interval: during the wait for the taker's own claim
+>   (item 2.4, B8) and during the wait for the claim of the maker payment to
+>   become final, whether that claim is the watcher's own or the taker's.
+>   The first send comes one search interval after each of these waits
+>   starts.
+> - *Why.* A watcher that uses the secret for the taker also helps the
+>   maker's claim confirm, so the job acts in the interest of both parties.
+>   The transaction is the maker's own and can pay nobody but the maker.
+> - *What it is not.* It is not the watcher's own transaction: it is not
+>   recorded as such, does not change the job's outcome, and is not published
+>   on the transaction-helper topic. A refusal, for example because the
+>   transaction is already known, is the normal answer and not an error; it
+>   neither stops the job nor delays the next step.
+> - *When it stops.* Once the claim is final at the swap's confirmation
+>   count, the watcher stops sending it and does not check its finality
+>   again; the end checks of B9 use the same kept answer. It also stops
+>   when the job leaves those waits or ends (B9).
+> - A watcher that holds a secret from the maker's claim still never sends
+>   its refund of the taker payment.
+
+> **Status note (2026-12-26, Reloaded-original, clean side; maintainer
+> decision of 2026-12-26): after a refund, the watcher helps the maker's claim
+> until a time bound.** This note adds to B8 and to the status note of the
+> same date above ("the maker's claim is sent again"); their text stays as
+> written.
+>
+> - *When it applies.* The watcher follows the taker payment's output (B8)
+>   after one of two things: it has sent its own refund of the taker payment,
+>   or it has seen a refund of the taker payment that it did not send.
+> - *What.* In a round in which the watcher sees the maker's claim of the
+>   taker payment, and that claim is not yet final, it does not send its own
+>   refund again. Instead it sends that claim again, the claim seen in that
+>   round, as the same bytes and in the same way as the status note above
+>   describes: it is not the watcher's own transaction, it is not published on
+>   the transaction-helper topic, and a refusal because the transaction is
+>   already known is the normal answer. The first send comes one search
+>   interval after the claim was first seen in this wait. A resumed job comes
+>   back to this wait through the search of the taker payment and starts it
+>   afresh, so its first send comes one search interval after it sees the
+>   claim again. Once the claim is final, the watcher claims the maker payment
+>   for the taker, as B8 says.
+> - *A claim that disappears.* If the output reads as not spent in a later
+>   round, the watcher sends the last claim it saw again, at each search
+>   interval, because the claim has no time limit and stays valid. It neither
+>   sends its own refund again nor starts a refund of its own. A round that
+>   sees a refund that is not yet final sends nothing and keeps the last claim
+>   seen.
+> - *The time bound.* All of this holds only before the *help end*: the swap
+>   start plus 1.75 times the lock duration. That is a quarter of the lock
+>   duration before the maker payment's lock time (the swap start plus twice
+>   the lock duration, chapter 51 R24). The help end is fixed and not
+>   configurable. After the watcher's own refund, which starts at the refund
+>   start (the swap start plus `refund_start_factor` times the lock duration,
+>   1.5 by default), the help lasts at most 1.75 minus that factor lock
+>   durations, a quarter at the default, and with a factor of 1.75 or more it
+>   never applies. After a refund sent by the taker, which can be seen from
+>   the taker lock time on, the help can start from then and last up to three
+>   quarters of the lock duration. From the help end on, the watcher acts as
+>   B8 says without this note: it sends its refund again as B8 says, or starts
+>   its refund when it has not sent one, the output reads as not spent and the
+>   refund may start. It does not send the maker's claim. If the maker's claim
+>   becomes final after the help end, the watcher still claims the maker
+>   payment for the taker.
+> - *Why the bound.* If the maker's claim became final close to the maker
+>   payment's lock time, the taker could lose its payment without getting the
+>   maker's, because the maker can refund its own payment from that lock time
+>   on. The quarter of the lock duration is left for the watcher's claim of
+>   the maker payment to get into a block before the maker payment's lock
+>   time. The maker's start may lie up to 60 seconds before the taker's
+>   (chapter 51 R24), so the real margin can be that much shorter; with the
+>   release lock durations (at least 7800 seconds) it is still at least about
+>   31 minutes.
+> - *What it is not.* The watcher never sends the maker's claim and its own
+>   refund in the same round. It does not build or sign anything new.
+
+## 9.10C Reference Answers of the 2026-12-26 Watcher-Families Round
+
+> **Status (2026-12-26; KDF Spec Reader, watcher-families round).** This is
+> a reference record, read at the rows
+> `v2.6.0-beta` and `v3.0.0-beta` of chapter 02 §2.15A. The two rows behave
+> alike in every item below except where an item names a difference. The
+> candidate is this section, the status notes of 2026-12-26 under R10a and
+> after §9.10A item 10, the addition of the same date to §9.13, the footer
+> item of the same date in §9.15, and the status note of the same date under
+> chapter 51 R68. **Gate status: passed the KDF Dirty Gate on 2026-12-26,
+> measure 0.02, no findings (chapter 01 R40).** The clearance is complete and
+> not pending. The scope attestation is in the footer item of that date in
+> §9.15.
+>
+> The items record what the reference does. On their own they bind nothing in
+> Reloaded. Where an item disagrees with earlier text of this chapter, the
+> earlier text stays as written and item R names the difference. Each item is
+> named after the question it answers in the project's watcher-families
+> question batch (G1 to G3, E1 to E9), plus item N for the queued question on
+> the no-fee taker. This was a source reading only; nothing was run on a
+> reference node. The record answers the reward question that §9.10A held
+> back; it does not cover the second swap-protocol version.
+
+**Terms used below.** *The variable* is the process environment variable
+`USE_WATCHER_REWARD` of §9.10A item 10.4; it counts as set when it is present
+with any value. *The reward form* is the set of swap-contract methods with
+the three extra arguments: `ethPaymentReward`, `erc20PaymentReward`,
+`receiverSpendReward` and `senderRefundReward`. *The plain form* is
+`ethPayment`, `erc20Payment`, `receiverSpend` and `senderRefund`. The three
+extra arguments are, in order: a reward-target code (`uint8`), a
+contract-reward flag (`bool`) and a reward amount (`uint256`). The
+reward-target codes are: 0, no target; 1, the contract; 2, the payment's
+sender; 3, the payment's spender; 4, the payment's receiver. On an EVM chain
+the reference writes only the codes 0 to 3.
+
+**Item G1 — A payload whose coins do not opt in.**
+
+1. *Where it is dropped.* A node with `is_watcher` set decodes the payload
+   (§9.10A item 20) and applies the admission conditions of §9.10A item 16,
+   the opt-in test (R16) among them. The opt-in test and the test that both
+   coins are enabled use only the node's own coin registry, not a chain or
+   network request. A payload whose taker coin or maker coin does not opt in
+   is dropped at admission, with a log line, before any request to a chain
+   backend, and it leaves no de-duplication entry behind (R14). The same holds for every family the
+   question lists: an SLP token, ARRR, Siacoin, QRC20, and an EVM coin or
+   ERC-20 token without the variable. A TRON coin is a variant of the EVM
+   coin implementation at both rows and follows the same variable; with the
+   variable unset it opts out. What a watcher does with a TRON payload when
+   the variable is set was not followed in this round. A TRON coin cannot be
+   activated through the legacy `enable` route at the reference
+   ([chapter 21](21-tron-integration.md)), so it never subscribes the watcher
+   topic there (§9.10A item 12).
+2. *Propagation.* A payload that decodes is propagated exactly as an
+   accepted one, whatever the admission steps decide: a relay propagates it,
+   and a non-relay propagates nothing. Only a payload that fails to decode is
+   held back by the consumer of a node with `is_watcher` set (§9.10A item
+   20.3). A node without `is_watcher` does not decode it, and a relay
+   forwards it as R23 says.
+
+**Item G2 — Variant indices of the watcher message.** At both rows the
+message of the watcher topic has exactly one variant, index 0, the taker
+payload. No index above 0 is defined, reserved or read anywhere in the node:
+the watcher topic has a single consumer, the decoder of §9.10A item 20, and
+no other code decodes watcher-topic messages. The maker side has no watcher
+message at either row (§9.10A item 15). A Reloaded-only variant with index 1
+or higher collides with nothing at the reference. A reference watcher fails
+to decode it and drops it, as §9.10A item 20 records.
+
+**Item G3 — The transaction-helper topic for coins that are not native-mode
+UTXO coins.**
+
+1. *Receiving.* The receiver behaves the same for every family. It looks up
+   the coin by the topic's ticker. For a coin it has not enabled it does
+   nothing more, and a relay propagates the message. For an enabled coin it
+   decodes the whole message with that coin's own transaction decoder. If
+   that fails, it logs an error and drops the message without propagating
+   it. If the decode succeeds, the message is broadcast only when the coin
+   reads its chain through a native daemon, and a relay propagates it. The
+   native-daemon test covers the UTXO-standard, QTUM, QRC20, BCH and SLP
+   families and, on native builds, ARRR. It never covers an EVM coin, an
+   ERC-20 token, Siacoin, Tendermint or Lightning. For those families the
+   receiver never broadcasts, and a message that decodes produces no log.
+2. *What this means for real messages.* Every publisher wraps the
+   transaction in the signed envelope (R24 item 5), and the receiver does not
+   unwrap it (chapter 51 R50B, reference note). So the finding of that note
+   applies to every family here as well: the envelope is not a transaction
+   of the coin's family, the decode fails, and the message is logged,
+   dropped and not propagated by that node's consumer. A relay's forwarding
+   on receipt (chapter 28 R11a) is not affected.
+3. *Subscription.* Only the legacy `enable` route subscribes the topic, and
+   only for a coin that passes the native-daemon test of item 1. So an SLP,
+   QRC20 or ARRR coin on a native daemon subscribes; an EVM coin and Siacoin
+   never do.
+
+**Item E1 — When a reference node pays with the reward form.**
+
+1. *Who decides.* Each side decides for itself, from its own process
+   environment. A maker or taker swap whose node has the variable set at
+   the swap's start step treats the whole swap as a reward swap; otherwise
+   it is a plain swap. No negotiation message carries the choice, and
+   neither side asks the other. An EVM or ERC-20 payment of a reward swap is
+   made with the reward form; a payment of a plain swap with the plain form.
+   The choice is held in memory only and is not saved with the swap; item E3
+   says what this does after a restart.
+2. *The one message that carries reward data.* A taker whose swap is a
+   reward swap, and whose taker coin is an EVM coin or ERC-20 token, adds the
+   maker-payment reward it expects to its `TakerFee` message when the maker
+   coin is also an EVM coin or ERC-20 token. The `TakerFee` payload then has
+   its second form: instead of the bare transaction bytes it is a
+   two-element array of the transaction bytes and the instruction bytes. The
+   instruction bytes are the reward amount as a UTF-8 decimal string, in
+   whole units of the EVM platform coin. The maker records the parsed amount
+   in `MakerPaymentInstructionsReceived` (chapter 51 R16). A maker coin that
+   is not EVM never yields instructions. The maker's `MakerPayment` message
+   never carries reward instructions for an EVM taker coin, and an EVM taker
+   that receives instructions there refuses them and ends the swap.
+3. *How the amount is set.* The base value is the platform coin's gas price
+   for swap transactions at that moment (chapters 56 and 57), multiplied by a
+   fixed gas amount: 70,000 at `v2.6.0-beta` and 150,000 at `v3.0.0-beta`.
+   The gas-price read is retried every 10 seconds until a deadline. At
+   `v3.0.0-beta` the payer multiplies the amount by 1.5 when it builds the
+   payment; at `v2.6.0-beta` it writes the amount unchanged.
+4. *Taker payment, EVM taker coin.* Target code 1 when the maker coin is an
+   EVM coin or token, otherwise 2. The contract-reward flag is false. The
+   amount is the base value in the platform coin's units. For the coin the
+   payment's value is the trade amount plus the reward. For an ERC-20 token
+   the token amount is the trade amount and the reward is the call's whole
+   value in the platform coin.
+5. *Maker payment, EVM maker coin.* Target code 0 when the taker coin is an
+   EVM coin or token, otherwise 3. The contract-reward flag is true exactly
+   when the taker coin is an EVM coin or token. The amount is the taker's
+   announced amount of item 2 when there is one. Otherwise the maker computes
+   it. For the coin it is the base value. For an ERC-20 token it is the base
+   value when the taker coin is EVM. When the taker coin is not EVM, it is
+   the base value converted into the token through the node's price source
+   (the same endpoints as chapter 62). The value of the call:
+   - for the coin, the trade amount, plus the reward unless the target is 0
+     and the flag is false;
+   - for a token with target 3, the reward is added to the token amount and
+     the value is zero;
+   - for a token with target 0 and the flag set, the reward is the call's
+     value in the platform coin.
+6. *UTXO-family side of a reward swap.* With the variable set, a taker whose
+   taker coin is UTXO-standard or BCH adds a reward to its taker payment's
+   HTLC output value, with target code 4 in its own accounting, and only
+   when the maker coin is an EVM coin or token. Otherwise the reward cannot
+   be computed and the taker payment is not sent. The amount is the base
+   value converted into the taker coin: by the trade's own price when the
+   maker coin is the EVM platform coin itself, otherwise through the price
+   source. A UTXO maker coin adds no reward to the maker payment. Every
+   other taker coin has no reward computation, so with the variable set a
+   reference taker cannot send a taker payment in it: QRC20, SLP, ARRR,
+   Tendermint, Siacoin and the rest. For QTUM the computation is an
+   unimplemented placeholder; see the finding below.
+
+**Item E2 — Accepting a counterparty payment made with the reward form.**
+
+1. *The form must match.* Both the maker's check of the taker payment and
+   the taker's check of the maker payment decode the payment's call input
+   as one method only: the reward form in a reward swap, the plain form in a
+   plain swap. A call whose selector is not that method's is refused. So a
+   validator without the variable refuses a reward-form payment, and a
+   validator with the variable refuses a plain-form one. A maker that
+   refuses the taker payment goes to its refund of the maker payment; a
+   taker that refuses the maker payment ends the swap without paying.
+2. *What a reward-form check covers, beyond the plain checks.* The target
+   code and the contract-reward flag must equal what the validator computes
+   for that payment by the rules of item E1. The reward amount is compared
+   with the validator's own estimate at validation time, or with the
+   announced amount where the validator has one. A maker that received an
+   announced amount of item E1.2 uses it as its expected value for the taker
+   payment too. The value of the call, and for a token the token amount,
+   must equal the trade amount plus the reward wherever item E1 adds it.
+   - *Amount band at `v2.6.0-beta`:* within 10 % of the expected value,
+     above and below.
+   - *Amount band at `v3.0.0-beta`:* at least 90 % of it, with no upper
+     bound.
+   - Every check of a counterparty's payment uses the band, also where the
+     expected value is an announced amount. A maker that has an announced
+     amount builds its own maker payment with it (multiplied by 1.5 at
+     `v3.0.0-beta`).
+3. *At `v3.0.0-beta`.* The bundled contract interface there has no
+   reward-form method (§9.10A item 10.5). A validator without the variable
+   refuses a reward-form payment by item 1. A validator with the variable
+   fails because it cannot load the method it needs, and refuses as well. A
+   payer with the variable cannot encode a reward-form payment and does not
+   send one: its payment step fails and the swap ends. So at
+   `v3.0.0-beta` no reward-form payment is made or accepted.
+4. *Against Reloaded (this repository, checked 2026-12-26; not
+   corpus-sourced).* Reloaded's EVM payment check recognizes only the plain
+   form, and its legacy `TakerFee` message is only the bare byte-string
+   form. So a reference node with the variable set cannot complete a legacy
+   EVM swap with a Reloaded node. A reference node without the variable
+   (the released default) pays and expects the plain form, as Reloaded does.
+
+> **Code-quality finding (informative; trigger: apparent while reading).**
+> At both rows, the check of an ERC-20 payment made with the plain form
+> does not compare the payment's token amount with the trade amount. It
+> compares the amount only inside the reward-form branch. The value of the
+> call is checked to be zero, and the contract state only to be "sent". So
+> a reference maker would accept a plain ERC-20 taker payment carrying less
+> than the agreed amount, and a reference taker would do the same for a
+> maker payment. The fix is to compare the token amount argument with the
+> trade amount in the plain form as well. *This repository (checked
+> 2026-12-26; not corpus-sourced):* Reloaded's ERC-20 check already compares
+> the amount argument, so no change is needed on the Reloaded side.
+
+> **Code-quality finding (informative; trigger: an unimplemented placeholder
+> apparent while reading).** At both rows, the QTUM coin's reward
+> computations for the taker and the maker are placeholders that stop the
+> running task when reached. With the variable set, a reference swap whose
+> taker coin or maker coin is QTUM reaches one of them at its payment or
+> validation step. The fix is to answer with a reward error, as every other
+> family without a reward computation does.
+
+**Item E3 — A party's own claim or refund of a reward-form payment.** In a
+reward swap a node claims the counterparty's EVM payment with
+`receiverSpendReward` and refunds its own with `senderRefundReward`. It
+copies the payment call's three extra arguments unchanged, and names itself
+as the receiver of the claim or the sender of the refund. In a plain swap it
+uses the plain form. Before either call it reads the payment's state through
+the `payments` view and goes on only while the state is "sent". The
+reference node itself sends nothing to anyone as a reward. The contract's
+code is not part of the historical record, only its interface. So which
+account the contract pays the reward to is a property of the deployed
+contract. The reference expects the caller of a reward-form claim or refund
+to receive it, so a party that acts for itself gets the reward back.
+
+Because the reward choice is held in memory only (item E1.1), a reward swap
+that is resumed from its saved record runs as a plain swap. Its claim and
+refund then decode the reward-form payment as the plain form, and that
+fails.
+
+> **Code-quality finding (informative; trigger: apparent while reading).**
+> The reward choice of item E1.1 is set at the swap's start step and is not
+> part of the saved record. A reward swap resumed after a restart cannot
+> claim or refund its EVM payments, because it uses the plain form for a
+> payment made with the reward form. The fix is to save the choice with the
+> swap, for example in its start event, and read it back on resume.
+
+**Item E4 — Contract address.** The reward form lives at the same contract
+address as the plain form. No separate address and no separate coin setting
+exist for it. A party's own payment, claim and refund go to the swap's
+negotiated contract address, as in a plain swap. The watcher accepts a taker
+payment that called either the coin's configured `swap_contract_address` or
+its `fallback_swap_contract`, and sends its own call to the contract that
+the payment called (§9.10A item 10.1). The activation parameter
+`contract_supports_watchers` is read and stored at both rows, but it decides
+nothing ([chapter 35](35-evm-v2-activation-rpcs.md)).
+
+**Item E5 — The template positions for an EVM coin.** In the claim template
+position the taker puts the maker payment's own signed transaction,
+RLP-encoded, when the maker coin is EVM. In the refund template position it
+puts its own taker payment's signed transaction when the taker coin is EVM.
+Where the other coin is UTXO, its position holds the template of §9.10A item
+3. The taker builds the templates and publishes only when `use_watchers` is
+on and both coins opt in (§9.10A item 7.1). An EVM coin without the variable
+opts out, so nothing is published for that swap. At `v3.0.0-beta`, a build
+without the non-default build feature of §9.10A item 10.4 cannot produce the
+EVM position. If the variable is set there, the taker logs the failure and
+publishes nothing. It records no `WatcherMessageSent`. In practice a
+`v3.0.0-beta` swap with an EVM payment and the variable set does not get
+this far (item E2.3).
+
+**Item E6 — How the EVM watcher finds spends, and when its own call counts
+as done.**
+
+1. *The taker payment.* The watcher checks the taker payment once, after the
+   wait and the confirmation rule of §9.10A item 1 (that wait is common to
+   every family). The payment must be in the reward form: the watcher
+   decodes it as the reward-form payment only, so it refuses a plain-form
+   taker payment. Beyond the sender (the address of the payload signer's
+   key), the contract (item E4), the swap id, the receiver (the address of
+   the payload's maker key), the secret hash and the lock time, it checks:
+   - the payment's state through `payments`: "sent" or "spent";
+   - the target code and the contract-reward flag against its own taker
+     rule of item E1.4;
+   - the reward amount against its own estimate at that moment, with the
+     band of item E2.2;
+   - for a token, that the call's value equals the reward amount.
+   It does not check the value of a coin payment.
+2. *A spend of the taker payment.* The watcher searches the event logs of
+   the contract that the taker payment called, from the payload's taker-coin
+   start block, as chapter 51 R87 item 2 describes. A `ReceiverSpent` log
+   with the payment's id is a claim; a `SenderRefunded` log is a refund. The
+   claim's secret is read from its call input (chapter 51 R86). At
+   `v2.6.0-beta` the watcher accepts only a `receiverSpendReward` claim
+   there; any other call is an error that stops it without claiming. At
+   `v3.0.0-beta` either claim method is accepted.
+3. *A spend of the maker payment.* The wait of §9.10A item 2.4 uses chapter
+   51 R87 item 1 on the maker payment: `ReceiverSpent` logs only, of the
+   contract the maker payment called, from the payload's maker-coin start
+   block, until the deadline.
+4. *Its own call.* The watcher's claim or refund counts as done once the
+   node accepts the transaction and reports the watcher account's nonce
+   above the call's nonce. The node is polled every second without a bound.
+   No receipt is read, no execution status is checked and no confirmation is
+   counted. The watcher then stops with the claimed or refunded outcome.
+
+**Item E7 — QRC20 and the reward form.** No. At both rows a QRC20 swap
+never pays with the reward form. Its payment, claim and refund calls are
+always the plain form, whatever the variable says, and it recognizes only
+plain-form calls. A QRC20 payment carrying a reward-form call is not
+recognized as a swap payment and is refused. A QRC20 coin has no reward
+computation. So with the variable set, a reference swap whose taker coin or
+maker coin is QRC20 fails at its payment step, or at the check of the QRC20
+payment (item E1.6).
+
+**Item E8 — Storage and events of a reward-form payment.** The reference
+reads a reward-form payment through the same surface as a plain one:
+- the `payments` view, keyed by the 32-byte payment id; of its three
+  outputs (a 20-byte hash, a 64-bit lock time and an 8-bit state) the
+  reference reads only the state, for both forms, and never the stored hash
+  or lock time;
+- the same three events, `PaymentSent`, `ReceiverSpent` and
+  `SenderRefunded`. In the bundled interface of `v2.6.0-beta` they are
+  declared once for both forms, and the id is their first argument, not
+  indexed.
+
+A party finds its own earlier payment by the `PaymentSent` log whose data
+begins with the id. Claims and refunds are found by the logs of
+item E6, whatever form the payment used. The interface declares no
+reward-specific event or view. Whether the deployed contract really keeps a
+reward-form payment in the same storage is a property of that contract, not
+of the historical record. The reference relies on it in every read above.
+
+**Item E9 — Reward amount and gas price at the time of the watcher's call.**
+The reward is fixed in the payment when the payer builds it (item E1.3); it
+cannot change afterwards. The watcher compares it with its own estimate only
+once, when it checks the taker payment (item E6.1). A reward below the band
+stops the watcher there with an error, and so does one above the band at
+`v2.6.0-beta`. When it later claims or refunds, the watcher does not compare
+the reward with the gas cost of its call and skips nothing. It sends the
+call at the coin's current swap gas price, with the coin's configured gas
+limit for that operation (§9.10A item 10.1). The watcher does not check the
+maker payment's reward at all.
+
+**Item N — A taker that pays no DEX fee (network burn or waiver key).** This
+confirms R10a at both rows and adds three points.
+1. *The hand-off is not skipped.* The no-fee taker records an empty fee
+   identifier (chapter 51 R14). It still builds both templates when
+   `use_watchers` is on and both coins opt in. It publishes the payload with
+   an empty fee field, records `WatcherMessageSent`, and repeats the payload
+   on the cadence of §9.10A item 18. No other value and no sentinel is sent
+   in the fee field.
+2. *The watcher refuses it at admission.* A reference watcher decodes the
+   payload and refuses it on the 32-byte step of §9.10A item 16 (R6a). That
+   happens before any chain lookup and before the fee validation of R10b,
+   which it never reaches. The refusal is logged and leaves no
+   de-duplication entry behind. Every later copy is refused the same way.
+3. *Propagation.* The payload decodes, so a relay propagates it as item G1.2
+   says.
+
+**Item R — Where this record differs from earlier text of this chapter.** The
+earlier text stays as written (chapter 01).
+- *§9.10A item 10.3 and item 15:* the reward question they held back is
+  answered by items E1 to E9.
+- *§9.10A item 10.1:* "the watcher always uses the reward form" holds for
+  its EVM calls, and also for its check of the taker payment (item E6.1),
+  so a reference EVM watcher helps only a taker whose EVM payment is in the
+  reward form.
+- *R16 and R17's reference-position note:* the EVM opt-in also governs the
+  reward form of the swap itself (item E1.1); the two cannot be set apart at
+  the reference.
+- *R10a:* confirmed at both rows; item N adds that the taker still
+  publishes.
+- *R18 and D1:* the field there is the second protocol version's refund
+  argument and is unrelated to the legacy reward form of these items.
+
 ## 9.11 Tests
 
 T1. **Topic-shape test.** The substrate shall include a
@@ -1526,6 +2001,15 @@ D6. **Per-node de-duplication keyed on a variable-length field.**
   - BIP 113 (median-time-past lock-time rule), through chapter 51 R88
     (item 5).
   - the public gossipsub specification, through chapter 28 R11a (item 12).
+- *Added 2026-12-26 with §9.10C (passed the KDF Dirty Gate on 2026-12-26,
+  measure 0.02, as part of that candidate):*
+  - the public interface of the legacy EVM swap contract as bundled at each
+    reference row: its method names, argument order and types, the
+    `payments` view and its three outputs, and the three events with their
+    non-indexed arguments (items E1 to E8). The contract's code is not part
+    of the historical record and was not read.
+  - the Ethereum contract ABI encoding (four-byte selector, then the
+    arguments), and the RLP encoding of a signed transaction (item E5).
 
 ## 9.14 Baseline Verifications
 
@@ -1863,3 +2347,98 @@ V3. The publish-subscribe overlay the substrate rides on is
   (§9.10B B12).* A second status note of this date, at the end of §9.10B,
   records the method `watcher::jobs`. *Inputs:* this repository's own code
   and plan. No reference input was used. It needs no Dirty Gate pass.
+- *Reloaded-original addition (2026-12-26): the maker's claim is sent again
+  (§9.10B B8, B9).* A status note of this date, at the end of §9.10B,
+  records that the watcher broadcasts the maker's unconfirmed claim of the
+  taker payment again. *Inputs:* the maintainer's decision of 2026-12-26 and
+  this repository's own code. No reference input was used. It needs no Dirty
+  Gate pass.
+- *Reloaded-original addition (2026-12-26): after a refund, the watcher
+  helps the maker's claim until a time bound (§9.10B B8).* A status note of
+  this date, at the end of §9.10B, records that the watcher sends the
+  maker's claim of the taker payment again instead of its own refund until
+  the swap start plus 1.75 times the lock duration. *Inputs:* the
+  maintainer's decision of 2026-12-26 and this repository's own code. No
+  reference input was used. It needs no Dirty Gate pass.
+- *Scoped addition (2026-12-26, KDF Spec Reader, watcher-families round) --
+  §9.10C with its three code-quality findings, the status notes of that date
+  under R10a and after §9.10A item 10, the addition of that date to §9.13,
+  and the status note of that date under chapter 51 R68.* **KDF Dirty Gate:
+  PASS on 2026-12-26, measure 0.02, no leak findings (chapter 01 R40).** The
+  reference-state check found every row name used to be tabled and to be the
+  state compared.
+
+  *Dirty Gate clearance (chapter 01 T1, R40).* The clearance covers the
+  candidate this item names. It is complete and not pending. The gate
+  classified the contract method, view and event names and the argument
+  codes as public, forced interface, and the gas amounts, the 1.5 factor,
+  the validation band and the retry interval as interop behavior constants.
+  The three elements of the R39 scope attestation, in corpus-free terms:
+  - *Extent.* The legacy (v1) watcher-reward and EVM swap-contract surface:
+    reward computation and validation, the message shape that carries
+    payment instructions, the selection of a reward swap in the maker and
+    taker machines, and the bundled legacy contract interface. The
+    comparison was at `v2.6.0-beta` and at `v3.0.0-beta`, with about seven
+    files at each row. Watcher admission, propagation and the
+    transaction-helper receiver were read only as far as needed to classify
+    the lines; they had no full accuracy review.
+  - *Method.* Reading, with a token search of every code token and numeric
+    constant of the candidate at both tagged commits. This repository's gate
+    script was not run.
+  - *Measure.* 0.02, on the basis of chapter 01 R35.
+
+  *Inputs.* The forbidden corpus at the rows `v2.6.0-beta` and
+  `v3.0.0-beta` of chapter 02 §2.15A, both read from their tagged commits.
+  It was consulted only to establish:
+  - how a watcher admits, drops and propagates a payload whose coins do not
+    opt in, and which variants the watcher message has;
+  - what a receiver of the transaction-helper topic does for each coin
+    family, and which activation route subscribes it;
+  - when a legacy maker or taker uses the reward form of the EVM swap
+    contract, how the reward arguments and amount are set, and which message
+    carries reward data;
+  - how a counterparty payment in either form is validated, and what a party
+    calls when it claims or refunds for itself;
+  - the contract address the reward form uses, and the EVM template
+    positions of the payload;
+  - how the EVM watcher validates the taker payment, finds spends, and
+    treats its own call;
+  - QRC20's use of the reward form, the storage and events read for a
+    reward-form payment, and how the reward relates to gas at the watcher's
+    call;
+  - what the taker and the watcher do in a swap that pays no DEX fee.
+
+  *What crosses.* Behavior; the operator-facing environment variable
+  `USE_WATCHER_REWARD`; dictated configuration and activation keys
+  (`is_watcher`, `use_watchers`, `swap_contract_address`,
+  `fallback_swap_contract`, `contract_supports_watchers`); public contract
+  method, view and event names with their argument order, types and on-chain
+  codes; public event and wire message names; and wire-observable encoding
+  facts. No private identifier, function body, helper decomposition, error,
+  log or comment text was reproduced.
+
+  *Other inputs.* This repository's own code, for two cross-checks: the
+  form of Reloaded's legacy `TakerFee` message, and which form and which
+  arguments Reloaded's EVM payment check accepts. None of these is
+  corpus-sourced.
+
+  *Not covered.* The second swap-protocol version. What a watcher does with
+  a TRON payload when the variable is set. Nothing was run.
+- *KDF Spec Reader addition (2026-12-26): pointer after R18.* A
+  cross-reference to the chapter 52 and chapter 17 notes of that date on
+  version-two swaps and watchers. It states no reference fact beyond
+  those notes, and is gated together with them. *Dirty Gate clearance:*
+  **passed the KDF Dirty Gate** on 2026-12-26 (PASS, 0.01, no leaks), in
+  one pass with those notes, run by a context other than the one that
+  authored them (chapter 01 R41). *Extent:* the version-two contract
+  ABIs, the version-two EVM and NFT coin operations, the version-two
+  machines, runner, status RPCs and message receive path, the gossip
+  dispatcher's watcher-topic branch, where the watcher switches are
+  read, the topic subscriptions of legacy coin activation and the
+  order-matching start of a version-two swap; twelve source files at
+  each of the rows `v2.6.0-beta` and `v3.0.0-beta`, plus a search across
+  the whole record for the switches, the topic and the reward flag.
+  *Method:* reading plus a mechanical six-word-sequence comparison,
+  which found no shared sequence; `tools/clean_room_gate.py` was not
+  run. *Measure:* 0.01 on the chapter 01 R35 basis. No sentence of this
+  chapter is changed.
