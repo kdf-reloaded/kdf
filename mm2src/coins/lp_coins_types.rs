@@ -1454,6 +1454,15 @@ impl Add for CoinBalance {
         }
     }
 }
+/// How a balance or allowance read of an order-time check is made (CRD ch.35, status note of 2026-12-27 after T35.69,
+/// item 1). Only the EVM family keeps a cache; every other coin reads as before whatever the mode.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReadMode {
+    /// The read sends its request, as the plain reads do. Swap starts, swap state machines and `buy`/`sell` read so.
+    Fresh,
+    /// The read may be answered from the short-lived cache of the coin's platform (item 4).
+    Cached,
+}
 /// The approximation is needed to cover the dynamic miner fee changing during a swap.
 #[derive(Clone, Debug)]
 pub enum FeeApproxStage {

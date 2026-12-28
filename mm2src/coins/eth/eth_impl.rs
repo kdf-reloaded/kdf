@@ -1088,10 +1088,11 @@ pub(crate) async fn withdraw_impl_with_progress(
             tx_object["data"] = serde_json::json!(format!("0x{}", hex::encode(&plan.unsigned.data)));
         }
 
-        let tx_hash = metamask_arc
-            .eth_send_transaction(tx_object)
-            .await
-            .mm_err(|e| WithdrawError::Transport(e.to_string()))?;
+        let sent = metamask_arc.eth_send_transaction(tx_object).await;
+        // CRD ch.35, status note of 2026-12-27 after T35.69, item 3: a send through an external signer drops the cached
+        // reads of the platform after the attempt, whatever its outcome.
+        coin.drop_cached_reads();
+        let tx_hash = sent.mm_err(|e| WithdrawError::Transport(e.to_string()))?;
 
         // CRD R47.5.6a -- best-effort `tx_hex`. The wallet already broadcast the
         // transaction (R47.5.6), so no detached, re-broadcastable raw signed
@@ -1711,7 +1712,11 @@ pub(crate) async fn sign_and_send_transaction_paced_impl(
     // CRD ch.35 R35.1.12 step 2: the transaction goes to the nodes of the read ([`PendingNonce::nodes`]),
     // concurrently, instead of through the failover path. Wire-level method (`eth_sendRawTransaction`) and the
     // broadcast bytes are unchanged.
-    if let Err(failed) = broadcast_signed_tx(&pending.nodes, &bytes).await {
+    let broadcast = broadcast_signed_tx(&pending.nodes, &bytes).await;
+    // CRD ch.35, status note of 2026-12-27 after T35.69, item 3: the cached reads of the platform are dropped after the
+    // attempt, whatever its outcome, since a failed broadcast may still have reached the chain.
+    coin.drop_cached_reads();
+    if let Err(failed) = broadcast {
         let kind = failed.kind;
         // CRD ch.56 R5 / D5(b): a rejection for a fee cap below the base fee is returned typed, with the signed
         // transaction kept as for any failed broadcast; it is neither retried nor signed again.
@@ -1812,7 +1817,10 @@ pub(crate) async fn sign_and_send_at_nonce(
     .map_err(AtNonceSendError::NotSigned)?;
     let bytes = rlp::encode(&signed).to_vec();
     hand_over_built(|| TransactionEnum::from(signed.clone())).await;
-    let taken = match broadcast_signed_tx(nodes, &bytes).await {
+    let broadcast = broadcast_signed_tx(nodes, &bytes).await;
+    // CRD ch.35, status note of 2026-12-27 after T35.69, item 3: dropped after the attempt, whatever its outcome.
+    coin.drop_cached_reads();
+    let taken = match broadcast {
         Ok(()) => Ok(()),
         Err(failed)
             if failed.kind == crate::FailedBroadcastKind::NodeAlreadyHasIt
@@ -1948,6 +1956,11 @@ impl EthCoin {
         // CRD ch.38 R38.6.6k item 1: the token's own `fee_estimate_cache_secs`, else the platform coin's.
         crate::request_fee_scope::per_coin_fee_estimate_cache_secs(&[&conf, &crate::coin_conf(&ctx, &self.ticker)])
             .map_to_mm(Erc20BuildError::InvalidConfig)?;
+        // CRD ch.35, status note of 2026-12-27 after T35.69, item 3: the token's own `balance_cache_secs`, else the
+        // platform coin's.
+        // The settle time after a broadcast follows the platform coin's `avg_blocktime`; both are kept on the token.
+        let read_cache_times = super::ReadCacheTimes::from_confs(&conf, Some(&crate::coin_conf(&ctx, &self.ticker)))
+            .map_to_mm(Erc20BuildError::InvalidConfig)?;
         // The token's own `estimate_gas_mult` member, else the platform coin's (CRD R57.5.3b item 1).
         let estimate_gas_mult = estimate_gas_mult_from_confs(&[&conf])
             .map_to_mm(|e| Erc20BuildError::InvalidConfig(e.to_string()))?
@@ -1988,6 +2001,7 @@ impl EthCoin {
             (gas_limit, gas_limit_v2),
             estimate_gas_mult,
             claim_fee_raise_cap,
+            read_cache_times,
         ))
     }
 
@@ -2002,6 +2016,7 @@ impl EthCoin {
         (gas_limit, gas_limit_v2): (EthGasLimit, EthGasLimitV2),
         estimate_gas_mult: Option<f64>,
         claim_fee_raise_cap: Option<U256>,
+        read_cache_times: super::ReadCacheTimes,
     ) -> EthCoin {
         let token_impl = EthCoinImpl {
             signer: self.signer.clone(),
@@ -2042,6 +2057,7 @@ impl EthCoin {
             // A token keeps its own hashes (CRD ch.35, status note of 2026-12-14 after R35.1.12, item 2).
             kept_send_looks: Default::default(),
             claim_fee_raise_cap,
+            read_cache_times,
         };
         EthCoin(Arc::new(token_impl))
     }
@@ -4993,6 +5009,8 @@ impl EthCoin {
         };
         let raw = rlp::encode(kept).to_vec();
         let answer = rebroadcast_signed_tx(&nodes, &raw).await;
+        // CRD ch.35, status note of 2026-12-27 after T35.69, item 3: dropped after the attempt, whatever its outcome.
+        self.drop_cached_reads();
         if answer == PaymentRebroadcast::Held && self.guards_stale_nonce() {
             let (chain, addr) = (self.nonce_chain(), self.my_address);
             coins_ctx
