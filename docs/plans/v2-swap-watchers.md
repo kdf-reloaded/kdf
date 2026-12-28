@@ -86,19 +86,44 @@ The taker jobs and the maker job are built together in the first version (decisi
   funding identifier and the signer's key, with a protocol field. Each job of a swap is admitted and counted on
   its own, so one swap takes up to three places of a watcher's limits.
 - **Settings.** `is_watcher`, `use_watchers` and `watcher_conf` as in v1, with the v1 members and defaults. No
-  new key. A watcher sends a refund by lock time at that lock time plus (`refund_start_factor` − 1) × the lock
-  duration, which is half a lock duration by default. It looks at the outputs every `search_interval`.
+  new key. A watcher sends a refund by lock time at that lock time plus the refund margin. The refund margin is
+  (`refund_start_factor` − 1) × the lock duration and at least 0, half a lock duration by default. The watcher
+  leaves the taker's claim to the taker until the start time plus `wait_maker_payment_spend_factor` × the lock
+  duration, which is the taker payment's lock time by default (decision 9). It looks at the outputs every
+  `search_interval`.
 - **Spread (decision 7).** Watchers that hold the same job should not all act in the same moment. When a watcher
   admits a job, it draws one random factor between 0 and 0.10 and keeps it in the job's row, so it is the same
-  after a restart. Every time limit of that job is made longer by that factor and never shorter: the wait of
-  decision 2 and its latest time, the margins after a lock time, the margin of decision 4, and the intervals at
-  which the watcher looks and resends. A wait or margin is counted from where it starts today (a lock time, or
-  the first sight of a spend); the latest time of decision 2 is counted from the swap start. A limit that
-  protects a party stays in force: nothing that must be sent before the maker payment's lock time is moved
-  past it. That holds for the taker's claim of the maker payment and for the refund of the taker payment: the
-  refund is sent before 2 × the lock duration from the swap start, whatever `refund_start_factor` and the
-  spread add up to. The spread applies to v1 jobs as well; that part is built under plan
-  `v1-watchers-more-families` (PR #724), together with its change to the end of a v1 job's help.
+  after a restart. Every wait of that job is made longer by that factor and never shorter: the wait of
+  decision 9, the refund margin after a lock time or after the first sight of a spend (decision 4), and the
+  intervals at which the watcher looks and resends. A wait is counted from where it starts today: the swap
+  start, a lock time, or the first sight of a spend.
+- **Deadlines (decision 8).** A deadline is a time by which a transaction must be sent so that a party does not
+  lose coins. It is the real lock time, as the message gives it and the script confirms it, minus the coin's
+  margin. The coin's margin is 3 × the coin's average block time and at least 60 s; where the coin's entry
+  gives no average block time, it is 600 s. It is not the refund margin of the settings. A v2 job has two
+  deadlines:
+  - the claim deadline, for the taker's claim of the maker payment: the maker payment's lock time minus the
+    maker coin's margin;
+  - the refund deadline, for the watcher's refund of the taker payment: the claim deadline minus the taker
+    coin's margin. If the maker's claim wins against the refund, that much time is still left before the claim
+    deadline.
+
+  A deadline wins over the spread and over the settings. A time that the spread or a setting puts past a
+  deadline is cut to the deadline, and the watcher logs a warning when it admits a job with a setting cut this
+  way. A deadline that has passed when the watcher gets to it means at once. The limits after the maker
+  payment's lock time guard nothing of this kind and keep their spread in full: the refunds by lock time of
+  the maker payment and of the funding, and the return of decision 4.
+- **Looks around the deadlines (decision 12).** A coin's margin can be shorter than one `search_interval`, so a
+  single failed read at a deadline could push the next try past the lock time. The watcher therefore looks
+  exactly at the refund deadline and exactly at the claim deadline, whatever its interval. From the refund
+  deadline on it looks more often. Between two looks it pauses
+  `min(interval with the spread, the smaller of the two coins' margins / 3)`, and at least 1 s. Where both
+  coins' margins are 180 s and the interval is the default, that is 60 s. This holds for every wait that
+  follows the taker payment, before and after a claim or refund is seen. The deadlines do not move. The watcher
+  logs a warning when it admits a job whose refund deadline is at or before the taker payment's lock time; only
+  the short lock durations of a lab reach that.
+- **v1 jobs.** The same rules apply to v1 jobs; that part is built under plan `v1-watchers-more-families`
+  (PR #724).
 
 ## 5. What a watcher checks
 
@@ -117,18 +142,27 @@ Every check is a read and costs nothing:
 
 - Converted into the taker payment: the taker payment job takes over. Its message may arrive before or after.
 - Refunded by the taker: the job ends.
-- Unspent at the funding lock time plus the margin of section 4: the watcher sends the funding refund and follows
-  it until it is final.
+- Unspent at the funding lock time plus the refund margin of section 4: the watcher sends the funding refund and
+  follows it until it is final.
 
 **Taker payment job.** The watcher follows the taker payment's output.
 
 - Claimed by the maker: the watcher reads the secret and checks it against the hash. It resends the maker's claim
-  while that claim is unconfirmed. After the wait of decision 2 it completes the taker's claim of the maker
-  payment with the secret, sends it, and follows it until it is final.
+  while that claim is unconfirmed. Until the wait of decision 9 ends, it leaves the taker's claim of the maker
+  payment to the taker. After that, if the maker payment is still unspent, it completes the taker's claim with
+  the secret, sends it as decision 13 says, and follows it until it is final:
+  - before the taker payment's lock time, once the wait for the taker's own claim has ended: at once on the
+    maker's claim of the taker payment;
+  - from the taker payment's lock time on: once the maker's claim is final, whether a refund of the taker
+    payment is seen or not, and never past the claim deadline. From that lock time the refund branch is open,
+    so a claim that is not final can still lose to a refund;
+  - from the claim deadline on: while the maker's claim is still seen.
+
+  A maker's claim first seen after the wait is answered the same way.
 - Refunded by the taker: the job ends.
-- Unspent at the start time plus `refund_start_factor` × the lock duration (1.5 by default, always before 2 ×):
-  the watcher sends the refund and follows it. If the maker's claim is mined instead, the watcher goes to the
-  claim.
+- Unspent at the taker payment's lock time plus the refund margin of section 4, which the spread stretches from
+  the lock time, and at the refund deadline at the latest: the watcher sends the refund and follows it. If the
+  maker's claim is mined instead, the watcher goes to the claim.
 
 **Maker refund job.** The watcher follows the maker payment's output, and through the funding output also the
 taker payment.
@@ -139,10 +173,11 @@ taker payment.
 - The maker's claim of the taker payment is seen, mined or not: the watcher stops sending the refund by lock
   time. It resends the last claim it saw until that claim is final (the Resend job). It returns to the refund
   only as "The one return" below says.
-- Unspent at the maker payment's lock time plus the margin of section 4, and no claim of the maker seen: the
-  watcher sends the refund by lock time.
+- Unspent at the maker payment's lock time plus the refund margin of section 4, and no claim of the maker seen:
+  the watcher sends the refund by lock time.
 
-**The end of a job.** A job ends when every output it follows has a final spend.
+**The end of a job.** A job ends when every output it follows has a final spend, or 30 days after the last lock
+time in its message, whichever comes first (decision 11).
 
 **What a watcher never sends.** Once the maker's secret is public, the maker payment belongs to the taker. The
 secret is public when the maker's claim of the taker payment is seen, mined or not. From then on a watcher sends
@@ -160,15 +195,15 @@ the maker's job sends the maker's refund by lock time when all of these hold:
 
 - the taker payment has a spend that takes the refund branch and reveals no secret, with the confirmations that
   the swap requires;
-- the margin of section 4 has passed since the watcher first saw it with those confirmations, so that the state
-  is settled and the maker has had time to act itself;
-- the maker payment is unspent, and its lock time plus the same margin has passed.
+- the refund margin of section 4 has passed since the watcher first saw it with those confirmations, so that the
+  state is settled and the maker has had time to act itself;
+- the maker payment is unspent, and its lock time plus the refund margin has passed.
 
 A final spend that reveals the maker's secret is the maker's claim, whatever its identifier. After it the
 watcher never sends the maker's refund.
 
 The taker's refund of the taker payment has no such return. For the taker the watcher claims the maker payment
-instead (decision 2).
+instead (decisions 9 and 13).
 
 **Publication.** The taker publishes the funding job when the funding is signed and the payment job when the
 conversion is signed. The maker publishes its job when its payment is signed. Each is published before the
@@ -220,7 +255,7 @@ broadcast, again right after it, then on the repeat interval of v1, and at once 
 | 0 | this plan; the cleared reference facts (PR #734) | review |
 | 1 | coin methods and the watcher side for all four jobs, with the CRD section. Inert: nothing publishes a job yet | phase 0 |
 | 2 | the taker and maker side: build, store, publish, send the stored transaction. Switched on together with the start path | step 1 and step 6 of plan `v2-swap-start`; the change of section 7 |
-| 3 | lab: three nodes, UTXO to UTXO; L1, L2, L3, C1 and C2; a restart of the watcher, and of each party, in the middle of a job; a 0.6.0 watcher that is the only relay between the party and the watcher; the return of decision 4; a maker's claim that confirms under another identifier than the one first seen, after which no refund is sent | phase 2 |
+| 3 | lab: three nodes, UTXO to UTXO; L1, L2, L3, C1 and C2; a restart of the watcher, and of each party, in the middle of a job; a 0.6.0 watcher that is the only relay between the party and the watcher; the return of decision 4; a maker's claim that confirms under another identifier than the one first seen, after which no refund is sent; a maker's claim seen after the taker payment's lock time, with and without a competing refund of the taker payment (decision 13); a setting cut by a deadline (decision 8); a failed coin read at each deadline, with the next look before the lock time (decision 12) | phase 2 |
 | 4 | pairs with one EVM leg (section 10) | phase 3 |
 
 Each phase is one PR or more, with its CRD text, tests and lab rows.
@@ -249,7 +284,7 @@ Each phase is one PR or more, with its CRD text, tests and lab rows.
 
 ## 11. Risks
 
-- **A watcher claims while the taker is on its way back.** The wait of decision 2 leaves the taker time to act
+- **A watcher claims while the taker is on its way back.** The wait of decision 9 leaves the taker time to act
   alone. Because both send the same transaction, a race has no loser.
 - **A fee that is too low when the transaction is needed.** With one fee, a transaction signed at the start may
   wait when fees rise. The party's own node can still build a new one when it returns; a watcher cannot. The fee
@@ -258,10 +293,13 @@ Each phase is one PR or more, with its CRD text, tests and lab rows.
   of v1 apply to each verified job (section 4).
 - **A return to the maker's refund that rests on a spend that is later reorganized away.** The return of
   decision 4 counts only a spend on the refund branch, and waits for the confirmations that the swap requires
-  and then for the margin of section 4. The lab rows of phase 3 cover this path.
+  and then for the refund margin of section 4. The lab rows of phase 3 cover this path.
 - **An older watcher.** A reference watcher or a 0.6.0 Reloaded watcher starts nothing for the new variant; as a
   relay it still forwards it on receipt (section 4). A party cannot know whether any watcher holds its job, as
   in v1.
+- **A deadline counts the sending, not the confirmation.** The coin's margin of section 4 is three average blocks. On
+  a slow or full chain a transaction sent at its deadline may still be unconfirmed at the lock time. By default
+  the watcher acts well before its deadlines; they only bound the spread and the settings.
 
 ## Decisions
 
@@ -273,6 +311,7 @@ Maintainer, 2026-12-26:
    watcher first saw the maker's claim. Where the coin's entry gives no average block time, it is half of the
    lock duration. The claim is sent no later than the start time plus 1.5 × the lock duration, and at once when
    the maker claimed after the taker payment's lock time.
+   - *Replaced on 2026-12-27 by decision 9.*
 3. Each transaction is signed at one fee. Several fee levels are a later, deliberate option, switched on in the
    node's configuration and per swap (section 10).
 4. A watcher that holds the maker's job stops sending the maker's refund by lock time once it sees the maker's
@@ -283,9 +322,39 @@ Maintainer, 2026-12-26:
      which reveals no secret. A final spend that reveals the maker's secret is the maker's claim, whatever its
      identifier, and ends the refund for good (section 6).
 5. The margins use the `watcher_conf` members and values of v1. No new key (section 4).
+   - *Note of 2026-12-28:* the margins here are the refund margins of section 4.
 6. The three jobs of one swap count as three against a watcher's limits (section 4).
 
 Maintainer, 2026-12-27:
 
 7. Each watcher adds a random delay of 0 to 10 % to every time limit of a job, bounds and intervals alike, and
    never acts earlier. The delay is drawn once per job and kept over a restart (section 4).
+   - *Amended on 2026-12-27 by decision 8:* a deadline wins over the delay.
+8. A time by which a watcher must send a transaction so that a party does not lose coins is a deadline. It is
+   the real lock time minus a margin of 3 × the coin's average block time, at least 60 s, and 600 s where the
+   coin's entry gives no average block time. The taker's claim of the maker payment has the maker payment's lock
+   time minus the maker coin's margin. The watcher's refund of the taker payment has that time minus the taker
+   coin's margin as well. A deadline wins over the random delay of decision 7 and over the settings. The
+   watcher's own waits, and the limits after the maker payment's lock time, keep the delay in full (section 4).
+9. In place of decision 2: a watcher leaves the taker's claim to the taker until the start time plus
+   `wait_maker_payment_spend_factor` × the lock duration (1.0 by default), with the delay of decision 7 and
+   never past the claim deadline. A maker's claim first seen after that time is answered at once, subject to
+   decision 10. The latest time of 1.5 × the lock duration and the wait by block time are gone.
+   - *Note of 2026-12-28:* decision 13 stands where this names decision 10.
+10. While a refund of the taker payment competes with the maker's claim and neither is final, the watcher sends
+    the taker's claim of the maker payment only once the maker's claim is final, and at the claim deadline in
+    any case.
+    - *Replaced on 2026-12-28 by decision 13.*
+11. A job ends when it is settled, or 30 days after its last lock time.
+12. The watcher looks exactly at the refund deadline and at the claim deadline. From the refund deadline on it
+    pauses `min(delayed interval, the smaller of the two margins / 3)`, at least 1 s, between two looks, in the
+    waits that follow the taker payment, before and after a claim or refund. The deadlines do not move. It warns
+    when it admits a job whose refund deadline is at or before the taker payment's lock time.
+    - *Note of 2026-12-28:* the two margins here are the two coins' margins of decision 8.
+
+Maintainer, 2026-12-28:
+
+13. In place of decision 10. Before the taker payment's lock time, once the wait for the taker's own claim has
+    ended, the watcher claims the maker payment at once on the maker's claim of the taker payment. From the taker
+    payment's lock time on, it waits for the maker's claim to become final, refund seen or not, never past the
+    claim deadline. From the claim deadline on, it claims while the maker's claim is still seen (section 6).

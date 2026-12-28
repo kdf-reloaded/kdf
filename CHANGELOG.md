@@ -169,6 +169,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   CRD ch.18 §18.11.21 (PR #732): the per-swap lock choice, the refund by the chain, the query and fee result codes,
   two-node agreement, saved records from other nodes, switching the swaps on, and then swaps of a WalletConnect coin,
   one PR each; in PR #746.
+- [`v2-swap-watchers`](docs/plans/v2-swap-watchers.md) — the watcher's time limits reworked. A deadline is the
+  real lock time minus the coin's margin of three average blocks, and it wins over the random delay and over the
+  settings. The wait before the taker's claim follows `wait_maker_payment_spend_factor`. From the taker payment's
+  lock time on, that claim waits for the maker's claim to be final. A job ends 30 days after its last lock time
+  at the latest, and the watcher looks exactly at each deadline. Decisions 8 to 13; decisions 2 and 10 are
+  replaced; in PR #741.
+- [`withdraw-entry-expiry-by-block-time`](docs/plans/withdraw-entry-expiry-by-block-time.md) — the status line
+  names the three review points as built (PR #728); in PR #741.
 
 ## [0.6.1-beta.1] — unreleased
 
