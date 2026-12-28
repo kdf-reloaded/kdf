@@ -299,7 +299,7 @@ little.
 - Bound the order loop's reconciliation of missing own orders: once per coin per
   maximum-age window, inside a fee scope.
 
-> **Progress (2026-12-27).** Items 1 to 6 and the order loop's part of item 9 are built in PR #TBD, bound in CRD
+> **Progress (2026-12-27).** Items 1 to 6 and the order loop's part of item 9 are built in PR #750, bound in CRD
 > ch.35 (status note of 2026-12-27 after T35.69, test rows T35.70 to T35.75) and ch.57 (status note of 2026-12-27
 > after R57.2.7, test rows T16 and T17). The two kinds of read are a read mode that the shared checks take; a swap
 > start reads fresh whatever mode it is given, and `buy`/`sell` read fresh (decision D9). The cache is one map per

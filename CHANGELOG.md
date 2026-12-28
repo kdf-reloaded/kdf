@@ -46,14 +46,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `cached`: the two keys are named the other way round because their defaults differ. `my_balance` without `fresh`
   comes through the cache and with `"fresh": true` is read with a request whose answer is stored. `get_token_allowance`
   without `cached` is read with a request as before and with `"cached": true` comes through the cache for the named
-  spender. A value of another type is an error naming the key. TRON coins are not cached. Detail: PR #TBD; CRD ch.35,
+  spender. A value of another type is an error naming the key. TRON coins are not cached. Detail: PR #750; CRD ch.35,
   status note of 2026-12-27 after T35.69.
 - **More requests reuse the fee reading of a chain.** `get_trade_fee` and `get_eth_estimated_fee_per_gas` now take
   their fee readings like the order-posting requests: a platform coin and its tokens share one reading per chain for
   the coin's `fee_estimate_cache_secs`. The EIP-1559 estimate is kept per chain and estimator, and only for this
   request; the fee stream, withdraw, the swaps and the gas-limit estimations read fresh, as before. Each pass of the
   order loop's re-check of the own orders that are missing from the order book reads its fees in one request scope
-  and its balances through the cache above, so twenty passes within one lifetime read each input once. Detail: PR #TBD;
+  and its balances through the cache above, so twenty passes within one lifetime read each input once. Detail: PR #750;
   CRD ch.57, status note of 2026-12-27 after R57.2.7.
 
 #### Swaps
@@ -122,7 +122,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   requests, and prints the counts of `node_status` as the baseline for later savings. It checks that each balance
   request with `"fresh": true` sends one request to the node, that a plain balance request within the cache lifetime
   sends none, and that the order book and a price-only order update send none. It runs in the CI job
-  `evm-geth-tests`. Detail: PR #727 and PR #TBD; CRD ch.35 T35.69.
+  `evm-geth-tests`. Detail: PR #727 and PR #750; CRD ch.35 T35.69.
 - **The formatting and clippy checks skip the same vendored packages, named in one list.** The root `Cargo.toml`
   lists the vendored workspace packages under `[workspace.metadata.provenance]`, and the `fmt` job, the `clippy`
   job and the pre-commit hook take every other package, through `scripts/first-party-packages.sh`. Before, they
@@ -135,7 +135,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - [`evm-call-grouping-and-caching`](docs/plans/evm-call-grouping-and-caching.md) — in progress: Stage 0 (request
   counters and the bot-loop test) in PR #727; Stage 1 items 1 to 6 (cached balance and allowance reads, the wider fee
-  reuse) and the order loop's part of item 9 in PR #TBD. The balance watch of a whole platform with one grouped call
+  reuse) and the order loop's part of item 9 in PR #750. The balance watch of a whole platform with one grouped call
   moves to the Multicall step.
 - [`solana-support`](docs/plans/solana-support.md) — SOL and SPL swaps planned for 0.7.0, built and tested on devnet;
   mainnet swaps stay off while no mainnet swap program is deployed; steps S6c, S6b (Token-2022), S11c, S11d and
