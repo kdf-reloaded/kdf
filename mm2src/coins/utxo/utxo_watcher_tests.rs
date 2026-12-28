@@ -402,6 +402,64 @@ fn the_redeem_script_is_the_second_push_of_the_claim_template() {
     );
 }
 
+/// T (CRD ch.09 §9.10B, status note of 2026-12-27 on the two deadlines): the lock time the watcher takes its deadlines
+/// from is the lock-time push of the maker payment's HTLC redeem script, as the crate's own script builder writes it,
+/// also when read out of a claim template; a script of another shape gives an error that carries no byte of it.
+#[test]
+fn the_lock_time_is_read_from_the_htlc_redeem_script_of_the_claim_template() {
+    let secret_hash = dhash160(&SECRET).to_vec();
+    let (maker, taker) = (fixed_key(0x21), fixed_key(0x22));
+    for lock_time in [MAKER_LOCK, TAKER_LOCK, 1, u32::MAX] {
+        let redeem = payment_script(lock_time, &secret_hash, maker.public(), taker.public());
+        assert_eq!(
+            utxo_common::watcher_redeem_script_lock_time(&redeem).unwrap(),
+            lock_time
+        );
+        let script_sig = Builder::default()
+            .push_data(&[0x30; 71])
+            .push_data(&redeem)
+            .into_bytes();
+        let template = serialize(&pinned_template(script_sig)).take();
+        let read = utxo_common::watcher_claim_redeem_script(&template)
+            .and_then(|script| utxo_common::watcher_redeem_script_lock_time(&script));
+        assert_eq!(read, Ok(lock_time));
+    }
+
+    let not_htlc = "the redeem script does not begin with an HTLC lock-time branch";
+    let lock = MAKER_LOCK.to_le_bytes();
+    for script in [
+        Builder::default().into_bytes(),
+        Builder::default()
+            .push_bytes(&lock)
+            .push_opcode(Opcode::OP_CHECKLOCKTIMEVERIFY)
+            .into_bytes(),
+        Builder::default()
+            .push_opcode(Opcode::OP_IF)
+            .push_bytes(&lock[..3])
+            .push_opcode(Opcode::OP_CHECKLOCKTIMEVERIFY)
+            .into_bytes(),
+        Builder::default()
+            .push_opcode(Opcode::OP_IF)
+            .push_bytes(&lock)
+            .push_opcode(Opcode::OP_DROP)
+            .into_bytes(),
+        Builder::default()
+            .push_opcode(Opcode::OP_IF)
+            .push_bytes(&lock)
+            .into_bytes(),
+    ] {
+        assert_eq!(
+            utxo_common::watcher_redeem_script_lock_time(&script),
+            Err(not_htlc.to_owned())
+        );
+    }
+    // A push whose length runs past the end of the script cannot be read.
+    assert_eq!(
+        utxo_common::watcher_redeem_script_lock_time(&[Opcode::OP_IF as u8, 0x04, 0x01]),
+        Err("the redeem script cannot be read".to_owned())
+    );
+}
+
 /// The coinbase transaction of the Bitcoin genesis block and its displayed transaction id.
 const GENESIS_TX: &str = "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff4d04ffff001d0104455468652054696d65732030332f4a616e2f32303039204368616e63656c6c6f72206f6e206272696e6b206f66207365636f6e64206261696c6f757420666f722062616e6b73ffffffff0100f2052a01000000434104678afdb0fe5548271967f1a67130b7105cd6a828e03909a67962e0ea1f61deb649f6bc3f4cef38c4f35504e51ec112de5c384df7ba0b8d578a4c702b6bf11d5fac00000000";
 const GENESIS_TXID: &str = "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b";

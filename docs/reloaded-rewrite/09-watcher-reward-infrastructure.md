@@ -1584,6 +1584,185 @@ B13. **Tests this section adds** (beside those of the plan). A job received
 >   payment changes, as above. After the watcher's own refund, B8 and the
 >   status note above hold unchanged, without the look at the maker payment.
 
+> **Status note (2026-12-27, Reloaded-original, clean side; maintainer
+> decisions of 2026-12-27 and 2026-12-28): each watcher job keeps two
+> deadlines taken from the maker payment's lock time, and delays its own waits
+> by a random share of up to a tenth.** This note adds to B3, B7, B8, B9 and
+> to the status notes of 2026-12-26 and 2026-12-27 above; their text stays as
+> written. Where they name the help end (the swap start plus 1.75 times the
+> lock duration), this note replaces it as described below. No reference input
+> was used. It needs no Dirty Gate pass.
+>
+> - *Deadlines and waits.* A *deadline* comes from the protocol. It is the
+>   earliest moment the other party can take the funds that an action
+>   protects, less a margin. A *wait* is the watcher's own choice: how long a
+>   party is left to act alone, the search interval and the other pauses, and
+>   the job's end.
+> - *The maker payment's lock time* is read from the claim template: it is the
+>   lock time in the script of the maker payment that the template spends. It
+>   is not computed from the swap start and the lock duration. The job reads
+>   it when it starts, before its first time limit. A template whose lock time
+>   cannot be read stops the job at once with the error outcome, as a claim
+>   template that cannot be used already does. A lock time that lies outside
+>   the window from the taker lock time up to the swap start plus twice the
+>   lock duration plus the admission's allowance for a swap start ahead of the
+>   clock stops the job at once in the same way.
+> - *The margin of a coin* is 3 times the average block time of the coin's
+>   entry, at least 60 seconds; 600 seconds when the entry gives no average
+>   block time.
+> - *The two deadlines.*
+>   - The *claim deadline*: the maker payment's lock time less the margin of
+>     the maker coin. From that lock time on, the maker can refund its
+>     payment, so the claim of the maker payment for the taker must be sent
+>     before then.
+>   - The *refund deadline*: the claim deadline less the margin of the taker
+>     coin. The refund of the taker payment can be raced by the maker's claim
+>     of it. When the maker's claim wins, the claim of the maker payment must
+>     still be sent by the claim deadline, so the refund's deadline is one
+>     more margin earlier.
+>   - A deadline only says by when an action starts at the latest. It never
+>     stops an action that is still possible after it, such as a refund of the
+>     taker payment after the maker payment was refunded, or a send again of a
+>     transaction already sent.
+> - *The waits get the delay.* When a job starts, the watcher draws one share,
+>   uniformly from 0 to 10 percent in steps of one hundredth of a percent. The
+>   job keeps it in its stored record and uses the same share again after a
+>   restart. A job stored before this change has no share recorded and runs
+>   with no delay. The share makes longer, and never shorter:
+>   - each wait the watcher chooses, from where that wait begins: the end of
+>     the taker-payment check (B3, B7) is the swap start plus 0.8 times the
+>     lock duration, made longer by the share; the end of the wait for the
+>     taker's own claim (B8) is the swap start plus
+>     `wait_maker_payment_spend_factor` times the lock duration, made longer
+>     by the share; and the refund start is the taker lock time plus
+>     (`refund_start_factor` − 1) times the lock duration, made longer by the
+>     share (by default 1.5 to 1.55 times the lock duration after the swap
+>     start). A factor below 1 gives no wait after the taker lock time; the
+>     coin's refundability check holds the refund until then anyway;
+>   - each pause and interval of the job: the search interval and every send
+>     again at it, the poll of the taker-payment check, the wait for the taker
+>     payment to appear, the pause between two checks of the taker fee, the
+>     pause after a failed refundability check, and each pause between two
+>     reads of the secret, its cap included. A pause still never runs past the
+>     bound it waits for.
+> - *The deadlines win.* They win over the delay and over the configuration:
+>   - the end of the wait for the taker's own claim is never later than the
+>     claim deadline;
+>   - the refund start is never later than the refund deadline, and the wait
+>     for a spend of the taker payment runs a round at the refund start, so
+>     the refund starts at that second, not up to one search interval later.
+>   A configured factor that puts its bound, without the delay, at or after
+>   its deadline is logged as a warning when the job starts, and the deadline
+>   applies. A refund deadline at or before the taker lock time is also logged
+>   as a warning when the job starts: the coin's refundability check holds the
+>   refund until the taker lock time, so it cannot start by that deadline.
+>   Release lock durations do not reach this; short lock durations with large
+>   margins can.
+> - *Not delayed.* The deadlines themselves. The job's end (B9, as moved
+>   below) and the limit of the secret read, which is the same time. The lock
+>   times of the payments and the coin's refundability check,
+>   including a wait whose length the coin's answer gives. The node's own
+>   timers, which belong to no job (the sweep of the stored jobs, how long an
+>   ended job is kept, the rate limits of log lines, the admission's limit on
+>   a swap start ahead of the clock). The time limits of the coin calls
+>   themselves. The taker's repeat of its watcher payload.
+> - *The job's end follows the last lock time* (maintainer decision of
+>   2026-12-28). B9's limit becomes the maker payment's lock time plus 30
+>   days, 30 days after the last lock time of the swap, as for the jobs on the
+>   maker side. The limit of the secret read moves with it. A resumed job,
+>   also one stored before this change, ends at the new limit, and its stored
+>   record is updated to that end when it resumes.
+> - *The help end is replaced by the two deadlines.* The status notes of
+>   2026-12-26 and 2026-12-27 above use one help end for two kinds of limit.
+>   Each now takes the deadline of the action it holds back. In every form of
+>   the wait that follows the taker payment after a refund or after a claim
+>   (B8; after the watcher's own refund, after a refund that it did not send,
+>   and after a claim), each round now works by these phases:
+>   1. before the refund deadline, as before the help end: once the maker's
+>      claim of the taker payment has been seen in this run of the wait, that
+>      claim is sent again, and the watcher's own refund is not sent again and
+>      no refund is started. Before such a claim is seen, the rules of the
+>      earlier notes apply unchanged (a refused refund of the watcher's own is
+>      sent again, and after a refund that it did not send, once that refund
+>      is gone, a refund starts at the refund start). The form entered with
+>      the maker payment refunded keeps its own rule: it looks at the maker
+>      payment and may refund from its first round;
+>   2. from the refund deadline on, the refund rules that applied from the
+>      help end apply: the watcher sends its own refund again, or starts its
+>      refund on the conditions of those notes (in the wait after a claim,
+>      items 1 and 3 of the status note "a claim that is not final does not
+>      lead to the claim of the maker payment at once"). A round of this phase
+>      that sends no refund (it neither starts one nor sends the watcher's own
+>      again) and sees the maker's claim of the taker payment, not yet final,
+>      still sends that claim again; a round never sends both;
+>   3. from the claim deadline on, also the claim rule: a round that sees the
+>      maker's claim of the taker payment, not yet final, claims the maker
+>      payment for the taker at once (item 2 of that status note), unless the
+>      maker payment is refunded, and does not send the maker's claim again.
+>      This now applies to the waits after a refund as well: while a refund of
+>      the taker payment competes with the maker's claim, the claim of the
+>      maker payment waits for that claim to become final only up to the claim
+>      deadline, and at the deadline it is sent in any case. The job then
+>      follows that claim as in the wait for the claim of the maker payment to
+>      become final (B8, B9), also after the watcher's own refund, which it
+>      then no longer sends again.
+>   A round runs at each deadline: a pause of these waits ends at the next of
+>   the two deadlines still ahead, so the first round of a phase comes at its
+>   deadline, not up to one search interval after it. From the refund deadline
+>   on, the waits that follow the taker payment, before and after a claim or
+>   refund, also look more often: a pause is at most a third of the smaller of
+>   the two coins' margins (at least 1 second, and not delayed), so a round
+>   whose answer is undetermined is tried again well before the next deadline.
+>   The end of the wait for the taker's own claim is never later than the
+>   claim deadline, so the wait after a claim starts at the claim deadline at
+>   the latest; a wait that starts in a later phase applies that phase from
+>   its first round.
+> - *A refund after a seen claim looks at the maker payment first* (maintainer
+>   decision of 2026-12-28, the same for v1 and v2 watchers). From the refund
+>   deadline on, in every form of these waits, once the maker's claim of the
+>   taker payment has been seen in the current run of the wait, a round sends
+>   the watcher's own refund again, or starts a refund, only after a look at
+>   the maker payment in that round found it not claimed: not spent, or
+>   refunded. A look that finds it claimed hands over to the wait for that
+>   claim to become final, as in the wait after a claim. A look with no
+>   determined answer holds the refund for that round, which then sends the
+>   maker's claim again if that round's search sees it. A look that the maker
+>   coin refuses stops the job with the error outcome, as it does in the wait
+>   after a claim. This extends the look of the wait after a claim to the
+>   waits after a refund: the watcher's own, and one that it did not send.
+> - *A wait for the taker's own claim that ends before the taker lock time*
+>   (maintainer decision of 2026-12-28). When the end of that wait, with its
+>   delay, comes before the taker payment's lock time (the swap start plus the
+>   lock duration), which can happen with `wait_maker_payment_spend_factor`
+>   below 1 or when the claim deadline cuts that wait, a maker's claim of the
+>   taker payment that is not yet final at that end leads to the claim of the
+>   maker payment at once, as a final one does, because no refund of the taker
+>   payment can replace that claim before the taker lock time. The test is the
+>   time, not the factor: a factor below 1 whose delayed end comes at or after
+>   the taker lock time follows the rule below. From the taker lock time on, a
+>   claim that is not final leads to the wait after a claim, as above.
+> - *Effect with release values.* At a lock duration of 7800 seconds and a
+>   block time of 60 seconds on both coins (margin 180 seconds), the claim
+>   deadline is 180 seconds and the refund deadline 360 seconds before the
+>   maker payment's lock time, and the default waits (the end of the wait for
+>   the taker's own claim at 1.0 to 1.1 times the lock duration, the refund
+>   start at 1.5 to 1.55 times) are never cut. With a maker coin of 600
+>   seconds' block time (margin 1800 seconds), the claim deadline is about
+>   1.77 times the lock duration after the swap start; with such a taker coin
+>   as well, the refund deadline is about 1.54 times, and a delayed refund
+>   start later than that is cut to it.
+> - *Why.* A watcher is a safety net that acts when a party does not act
+>   although it should. Its own waits are spread between the watchers of a job
+>   by the share, so that they do not all act at the same moment. Where an
+>   action protects funds against a lock time, the protocol sets the limit,
+>   and neither the spread nor the configuration may move the action past it.
+> - *The stored record.* The file of the stored jobs gets the share as a new
+>   value of each row, and its layout version rises by one. An older build
+>   refuses the whole file after this change, as it refuses every newer
+>   layout, so jobs in progress are not resumed after a downgrade. The
+>   deadlines are not stored: a resumed job reads them again from its template
+>   and the coins' entries.
+
 ## 9.10C Reference Answers of the 2026-12-26 Watcher-Families Round
 
 > **Status (2026-12-26; KDF Spec Reader, watcher-families round).** This is
@@ -2552,3 +2731,12 @@ V3. The publish-subscribe overlay the substrate rides on is
   payment is known not to be claimed or is refunded. *Inputs:* the
   maintainer's decisions of 2026-12-27 and this repository's own code. No
   reference input was used. It needs no Dirty Gate pass.
+- *Reloaded-original addition (2026-12-27): each watcher job keeps two
+  deadlines taken from the maker payment's lock time and delays its own waits
+  by a random share of up to a tenth (§9.10B B3, B7, B8, B9).* A status note
+  of this date, at the end of §9.10B, records the claim deadline and the
+  refund deadline of a job, the margin they keep from the lock times, the
+  random share that stretches each wait from where it begins, and how the
+  deadlines replace the help end. *Inputs:* the maintainer's decisions of
+  2026-12-27 and 2026-12-28 and this repository's own code. No reference input
+  was used. It needs no Dirty Gate pass.

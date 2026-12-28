@@ -38,7 +38,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -77,15 +77,35 @@ const WAIT_MAKER_PAYMENT_SPEND_FACTOR_DEFAULT: f64 = 1.0;
 /// Default poll interval when searching for taker payment spend (seconds).
 const SEARCH_INTERVAL_DEFAULT_SECS: f64 = 300.0;
 
-/// Factor applied to lock_duration to compute refund deadline.
-/// refund_start = swap_started_at + (lock_duration * REFUND_START_FACTOR)
+/// Default factor of the lock duration at which the refund starts: the refund start is the taker lock time plus
+/// (`refund_start_factor` − 1) times the lock duration, made longer by the job's delay share and never later than the
+/// refund deadline (CRD ch.09 §9.10B, status note of 2026-12-27 on the two deadlines).
 const REFUND_START_FACTOR: f64 = 1.5;
 
-/// The factor of the lock duration that gives the help end (CRD ch.09 §9.10B, status note of 2026-12-26 "after a
-/// refund, the watcher helps the maker's claim until a time bound"): help_end = swap_started_at + (lock_duration *
-/// CLAIM_HELP_END_FACTOR), a quarter of the lock duration before the maker payment's lock time. It is fixed and not
-/// configurable; with a `refund_start_factor` of 1.75 or more the help after the watcher's own refund never applies.
-const CLAIM_HELP_END_FACTOR: f64 = 1.75;
+/// The largest delay share a job draws, in hundredths of a percent: 10 percent (CRD ch.09 §9.10B, status note of
+/// 2026-12-27 on the two deadlines). A share is drawn uniformly from 0 to this, once per job.
+pub(crate) const MAX_DELAY_SHARE: u16 = 1000;
+
+/// The unit of a delay share: a share of `s` makes a wait of `w` seconds `w * s / DELAY_SHARE_UNIT` seconds longer.
+const DELAY_SHARE_UNIT: u64 = 10_000;
+
+/// The margin of a coin is this many average block times of its entry (status note of 2026-12-27 on the two
+/// deadlines).
+const MARGIN_BLOCK_TIMES: f64 = 3.0;
+
+/// The smallest margin of a coin, in seconds.
+const MIN_MARGIN_SECS: u64 = 60;
+
+/// The margin of a coin whose entry gives no average block time (no `avg_blocktime`, or one that is not a positive
+/// finite number), in seconds.
+const MARGIN_WITHOUT_BLOCK_TIME_SECS: u64 = 600;
+
+/// From the refund deadline on, a pause of the waits that follow the taker payment is at most the smaller of the two
+/// coins' margins divided by this.
+const DEADLINE_POLL_MARGIN_PARTS: f64 = 3.0;
+
+/// The shortest pause of the waits that follow the taker payment from the refund deadline on, in seconds.
+const MIN_DEADLINE_POLL_SECS: f64 = 1.0;
 
 /// The poll interval of the taker-payment check (CRD ch.09 §9.10A item 1.2, §9.10B B7): a payment that is not found,
 /// not confirmed or not readable is looked at again after this many seconds.
@@ -200,8 +220,9 @@ impl TakerSwapWatcherData {
     /// otherwise position 14, which then serves both coins (CRD ch.09 §9.10B, the second status note of 2026-12-23).
     fn maker_taker_coin_key(&self) -> &[u8] { self.maker_taker_coin_pub.as_deref().unwrap_or(&self.maker_pub) }
 
-    /// The job's end (CRD ch.09 §9.10B B9): the taker lock time plus 30 days, the limit the secret read already uses.
-    fn job_end(&self) -> u64 { secret_wait_limit(self.taker_locktime()) }
+    /// The bound of the job's run before it has read the maker payment's lock time (CRD ch.09 §9.10B B9): the taker
+    /// lock time plus 30 days. Once the job has read that lock time, [`JobTiming::job_end`] replaces it.
+    fn provisional_job_end(&self) -> u64 { secret_wait_limit(self.taker_locktime()) }
 
     /// The key of the job of this payload, signed by `publisher` (CRD ch.09 §9.10B B6).
     fn job_key(&self, publisher: &[u8]) -> JobKey {
@@ -279,9 +300,37 @@ fn default_wait_maker_payment_spend_factor() -> f64 { WAIT_MAKER_PAYMENT_SPEND_F
 fn default_search_interval() -> f64 { SEARCH_INTERVAL_DEFAULT_SECS }
 fn default_refund_start_factor() -> f64 { REFUND_START_FACTOR }
 
+/// `factor` times `lock_duration`, in whole seconds; 0 for a factor that is not positive.
+fn factor_secs(factor: f64, lock_duration: u64) -> u64 { (factor * lock_duration as f64) as u64 }
+
 /// `start` plus `factor` times `lock_duration`, in seconds.
+#[cfg(test)]
 fn start_plus_factor(start: u64, factor: f64, lock_duration: u64) -> u64 {
-    start.saturating_add((factor * lock_duration as f64) as u64)
+    start.saturating_add(factor_secs(factor, lock_duration))
+}
+
+/// The end of a wait of `length` seconds that begins at `begin`, made longer by the delay share `share` (hundredths of
+/// a percent): `begin + length + length * share / 10000`, in whole seconds, saturating (CRD ch.09 §9.10B, status note of
+/// 2026-12-27 on the two deadlines). A share of 0 gives the end without the delay.
+fn delayed_end(begin: u64, length: u64, share: u16) -> u64 {
+    begin
+        .saturating_add(length)
+        .saturating_add(length.saturating_mul(u64::from(share)) / DELAY_SHARE_UNIT)
+}
+
+/// The margin of a coin from its entry `entry` in the coins configuration, in seconds (status note of 2026-12-27 on the
+/// two deadlines): 3 times its `avg_blocktime` (seconds, possibly fractional), rounded up and at least
+/// [`MIN_MARGIN_SECS`]; [`MARGIN_WITHOUT_BLOCK_TIME_SECS`] when the entry has no `avg_blocktime` or one that is not a
+/// positive finite number.
+fn coin_margin_secs(entry: &Json) -> u64 {
+    let block_time = entry
+        .get("avg_blocktime")
+        .and_then(Json::as_f64)
+        .filter(|secs| secs.is_finite() && *secs > 0.);
+    match block_time {
+        Some(secs) => ((MARGIN_BLOCK_TIMES * secs).ceil() as u64).max(MIN_MARGIN_SECS),
+        None => MARGIN_WITHOUT_BLOCK_TIME_SECS,
+    }
 }
 
 // ── What a job uses of a coin and of the node ────────────────────────
@@ -351,6 +400,9 @@ pub(crate) trait WatcherCoin: Send + Sync {
     fn insert_secret(&self, claim_template: &[u8], secret: &[u8; 32]) -> Result<Vec<u8>, String>;
     /// The redeem script of the maker payment's HTLC: the second push of the claim template's first scriptSig.
     fn claim_redeem_script(&self, claim_template: &[u8]) -> Result<Vec<u8>, String>;
+    /// The lock time in the script of the maker payment that the claim template spends, in seconds since the epoch
+    /// (CRD ch.09 §9.10B, status note of 2026-12-27 on the two deadlines).
+    fn claim_lock_time(&self, claim_template: &[u8]) -> Result<u64, String>;
     async fn can_refund(&self, locktime: u64) -> Result<CanRefundHtlc, String>;
     async fn send_raw(&self, tx: &[u8]) -> Result<String, String>;
     /// Whether `tx` has `confirmations` (notarized when `requires_nota`) now.
@@ -434,6 +486,12 @@ impl WatcherCoin for MmCoinEnum {
         coins::utxo::utxo_common::watcher_claim_redeem_script(claim_template)
     }
 
+    fn claim_lock_time(&self, claim_template: &[u8]) -> Result<u64, String> {
+        // The lock-time push of the redeem script that the claim template carries (UTXO templates).
+        let redeem_script = coins::utxo::utxo_common::watcher_claim_redeem_script(claim_template)?;
+        coins::utxo::utxo_common::watcher_redeem_script_lock_time(&redeem_script).map(u64::from)
+    }
+
     async fn can_refund(&self, locktime: u64) -> Result<CanRefundHtlc, String> {
         (**self).can_refund_htlc(locktime).compat().await
     }
@@ -477,6 +535,11 @@ pub(crate) trait WatcherEnv: Send + Sync {
     fn any_lock_duration(&self) -> bool;
     /// The node's `watcher_conf`, read now.
     fn watcher_conf(&self) -> WatcherConf;
+    /// A new job's delay share, drawn uniformly from 0 to [`MAX_DELAY_SHARE`] hundredths of a percent (CRD ch.09
+    /// §9.10B, status note of 2026-12-27 on the two deadlines).
+    fn draw_delay_share(&self) -> u16;
+    /// The entry of the coin `ticker` in the node's coins configuration; `Json::Null` when it has none.
+    fn coin_entry(&self, ticker: &str) -> Json;
     /// The raw public key of the active network's DEX fee address.
     fn fee_addr(&self) -> Result<Vec<u8>, String>;
     /// Whether the swap `uuid` is one of the node's own swaps.
@@ -596,6 +659,9 @@ pub(crate) struct StoredJob {
     pub(crate) ended: Option<(u64, StoredOutcome)>,
     /// The identifier of the watcher's own claim or refund once the coin accepted it.
     pub(crate) own_tx_id: Option<Vec<u8>>,
+    /// The job's delay share, in hundredths of a percent (CRD ch.09 §9.10B, status note of 2026-12-27 on the two
+    /// deadlines); `None` for a job stored before the share was kept, which runs with no delay.
+    pub(crate) delay_share: Option<u16>,
 }
 
 /// A stored job that has not ended and cannot be read: a value this build does not write. It is ended by its key with
@@ -615,6 +681,9 @@ pub(crate) trait WatcherStore: Send + Sync {
     fn set_check(&self, key: &JobKey, check: StoredCheck) -> Result<(), String>;
     /// Records the identifier of the watcher's own claim or refund of the job of `key`.
     fn set_own_tx(&self, key: &JobKey, tx_id: &[u8]) -> Result<(), String>;
+    /// Records the job's end (B9) of the job of `key`: a resumed row stored with an earlier end gets the end its job
+    /// runs to.
+    fn set_job_end(&self, key: &JobKey, job_end: u64) -> Result<(), String>;
     /// Records the end of the job of `key` at `ended_at` with `outcome`, unless the job has ended already: the first
     /// recorded end is kept.
     fn set_ended(&self, key: &JobKey, ended_at: u64, outcome: StoredOutcome) -> Result<(), String>;
@@ -657,6 +726,13 @@ impl WatcherEnv for NodeEnv {
     fn any_lock_duration(&self) -> bool { ANY_LOCK_DURATION }
 
     fn watcher_conf(&self) -> WatcherConf { WatcherConf::from_node_conf(&self.ctx.conf) }
+
+    fn draw_delay_share(&self) -> u16 {
+        use rand::Rng;
+        rand::thread_rng().gen_range(0..=MAX_DELAY_SHARE)
+    }
+
+    fn coin_entry(&self, ticker: &str) -> Json { coins::coin_conf(&self.ctx, ticker) }
 
     fn fee_addr(&self) -> Result<Vec<u8>, String> {
         // The DEX fee address of the active network (CRD ch.16 R14, ch.08 R16), which the coin does not know.
@@ -1224,14 +1300,15 @@ pub(crate) async fn admit(
 
 // ── Secret wait ──────────────────────────────────────────────────────
 
-/// [`WatcherStateMachineCtx::job_end`] from the taker payment's lock time: the look-back of a finished swap's claim
-/// (30 days) after it.
-fn secret_wait_limit(taker_locktime: u64) -> u64 { taker_locktime.saturating_add(REOPEN_LOOKBACK_SECS) }
+/// [`WatcherStateMachineCtx::job_end`] from a lock time: [`REOPEN_LOOKBACK_SECS`] (30 days) after it. The look-back of a
+/// finished swap's claim on the taker side counts from the maker payment's lock time too, so the watcher's job ends
+/// when that look-back ends (CRD ch.09 §9.10B B9, decision of 2026-12-28).
+fn secret_wait_limit(lock_time: u64) -> u64 { lock_time.saturating_add(REOPEN_LOOKBACK_SECS) }
 
 /// The pause after the undetermined read number `round` (counted from 1) of the secret: `first_secs`, doubled
-/// with each round, and at most [`SECRET_REREAD_CAP_SECS`].
-fn secret_reread_pause_secs(first_secs: f64, round: u32) -> f64 {
-    doubling_pause_secs(first_secs, round, SECRET_REREAD_CAP_SECS)
+/// with each round, and at most `cap_secs` ([`SECRET_REREAD_CAP_SECS`] made longer by the job's delay share).
+fn secret_reread_pause_secs(first_secs: f64, cap_secs: f64, round: u32) -> f64 {
+    doubling_pause_secs(first_secs, round, cap_secs)
 }
 
 /// How the watcher's read of the secret of a found spend ended.
@@ -1251,14 +1328,16 @@ enum SecretWait {
 struct SecretWaitPace<'a> {
     /// The pause after the first undetermined read, and the longest step in which a pause is slept.
     first_pause_secs: f64,
+    /// The longest pause between two reads.
+    cap_secs: f64,
     now_secs: &'a (dyn Fn() -> u64 + Sync),
     sleep: &'a (dyn Fn(f64) -> BoxFuture<'static, ()> + Sync),
 }
 
 /// Reads the secret of a found spend with `read` until it is read, the read fails otherwise, the node is stopping
 /// (`is_stopping`), or `limit_secs` (seconds since the epoch) has passed with the read still undetermined (CRD
-/// ch.51 §51.6G R100 items 3 and 9). The pause between two reads doubles with each round up to
-/// [`SECRET_REREAD_CAP_SECS`], and never runs past the limit; it is slept in steps of at most the first pause, with
+/// ch.51 §51.6G R100 items 3 and 9). The pause between two reads doubles with each round up to the pace's cap, and
+/// never runs past the limit; it is slept in steps of at most the first pause, with
 /// a check for a stop of the node before each step. The first undetermined read is logged at WARN, the later ones at
 /// DEBUG.
 async fn wait_for_secret<F, Fut>(
@@ -1297,7 +1376,8 @@ where
             ticker,
             reason
         );
-        let mut left = secret_reread_pause_secs(pace.first_pause_secs, round).min((limit_secs - now) as f64);
+        let mut left =
+            secret_reread_pause_secs(pace.first_pause_secs, pace.cap_secs, round).min((limit_secs - now) as f64);
         while left > 0. {
             if is_stopping() {
                 return SecretWait::Stopping;
@@ -1331,6 +1411,100 @@ pub enum WatcherResult {
     StoppedOnError(String),
 }
 
+// ── Deadlines and delay (CRD ch.09 §9.10B, status note of 2026-12-27 on the two deadlines) ──
+
+/// What a job's deadlines and delayed waits come from: its delay share, the maker payment's lock time and the two
+/// coins' margins. The share is drawn when the job starts and stored with it; the lock time and the margins are read
+/// when the job starts and again when it resumes, and are not stored.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct JobTiming {
+    /// The delay share, in hundredths of a percent, from 0 to [`MAX_DELAY_SHARE`].
+    share: u16,
+    /// The lock time in the script of the maker payment that the claim template spends.
+    maker_lock_time: u64,
+    /// The margin of the maker coin, in seconds ([`coin_margin_secs`]).
+    maker_margin: u64,
+    /// The margin of the taker coin, in seconds.
+    taker_margin: u64,
+}
+
+impl JobTiming {
+    /// The claim deadline: the maker payment's lock time less the maker coin's margin. From that lock time on the maker
+    /// can refund its payment, so the claim of the maker payment for the taker must be sent before then.
+    fn claim_deadline(&self) -> u64 { self.maker_lock_time.saturating_sub(self.maker_margin) }
+
+    /// The refund deadline: the claim deadline less the taker coin's margin. When the maker's claim of the taker payment
+    /// wins over the refund, the claim of the maker payment must still be sent by the claim deadline.
+    fn refund_deadline(&self) -> u64 { self.claim_deadline().saturating_sub(self.taker_margin) }
+
+    /// The longest pause of the waits that follow the taker payment from the refund deadline on: a third of the smaller
+    /// margin, at least [`MIN_DEADLINE_POLL_SECS`], and not delayed.
+    fn deadline_poll_secs(&self) -> f64 {
+        (self.maker_margin.min(self.taker_margin) as f64 / DEADLINE_POLL_MARGIN_PARTS).max(MIN_DEADLINE_POLL_SECS)
+    }
+
+    /// `secs` made longer by the share: `secs + secs * share / 10000`.
+    fn delayed_secs(&self, secs: f64) -> f64 { secs + secs * f64::from(self.share) / DELAY_SHARE_UNIT as f64 }
+
+    /// The job's end (CRD ch.09 §9.10B B9, decision of 2026-12-28): the maker payment's lock time plus 30 days, 30 days
+    /// after the last lock time of the swap; also the limit of the secret read. Never delayed.
+    fn job_end(&self) -> u64 { secret_wait_limit(self.maker_lock_time) }
+}
+
+/// The window of the maker payment's lock time that a job accepts (status note of 2026-12-27 on the two deadlines,
+/// maintainer decision of 2026-12-28): from the taker lock time up to the swap start plus twice the lock duration plus
+/// [`MAX_START_SKEW_SECS`], the admission's allowance for a swap start ahead of the clock. Both bounds are included.
+fn maker_lock_time_window(data: &TakerSwapWatcherData) -> (u64, u64) {
+    let upper = data
+        .swap_started_at
+        .saturating_add(data.lock_duration.saturating_mul(2))
+        .saturating_add(MAX_START_SKEW_SECS);
+    (data.taker_locktime(), upper)
+}
+
+/// Reads the timing of a job of `data` with the delay share `share`: the maker payment's lock time from the claim
+/// template through `maker_coin`, and the two coins' margins from their entries through `env`.
+///
+/// # Errors
+///
+/// The reason the claim template's lock time cannot be read, or why it is not accepted: a lock time outside
+/// [`maker_lock_time_window`]. It names no byte of the template.
+fn read_job_timing(
+    env: &dyn WatcherEnv,
+    data: &TakerSwapWatcherData,
+    maker_coin: &dyn WatcherCoin,
+    share: u16,
+) -> Result<JobTiming, String> {
+    let maker_lock_time = maker_coin
+        .claim_lock_time(&data.maker_payment_spend_preimage)
+        .map_err(|e| format!("the lock time of the claim template cannot be read: {e}"))?;
+    let (lower, upper) = maker_lock_time_window(data);
+    if maker_lock_time < lower || maker_lock_time > upper {
+        return Err(format!(
+            "the lock time of the claim template, {maker_lock_time}, is outside the expected window from {lower} to \
+             {upper}"
+        ));
+    }
+    Ok(JobTiming {
+        share,
+        maker_lock_time,
+        maker_margin: coin_margin_secs(&env.coin_entry(&data.maker_coin)),
+        taker_margin: coin_margin_secs(&env.coin_entry(&data.taker_coin)),
+    })
+}
+
+/// The waits the watcher chooses and that get the delay share, each from where it begins. Where a wait begins and how
+/// long it is without the delay is set in [`WatcherStateMachineCtx::chosen_wait`] alone.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ChosenWait {
+    /// The end of the taker-payment check (B3, B7).
+    PaymentCheck,
+    /// The end of the wait for the taker's own claim of the maker payment (B8).
+    MakerSpendWait,
+    /// The refund start.
+    RefundStart,
+}
+
 // ── Watcher State Machine Context ────────────────────────────────────
 
 /// Shared context accessible by all watcher states.
@@ -1360,6 +1534,8 @@ pub(crate) struct WatcherStateMachineCtx {
     own_tx_id: Option<Vec<u8>>,
     /// The job resumed from its stored row (CRD ch.09 §9.10B B12): its refund may have been sent before the restart.
     resumed: bool,
+    /// The job's delay share, the maker payment's lock time and the coins' margins.
+    timing: JobTiming,
 }
 
 impl WatcherStateMachineCtx {
@@ -1423,6 +1599,7 @@ impl WatcherStateMachineCtx {
                     job_end: self.job_end(),
                     ended: None,
                     own_tx_id: None,
+                    delay_share: Some(self.timing.share),
                 })
             });
         match written {
@@ -1482,43 +1659,127 @@ impl WatcherStateMachineCtx {
 
     fn taker_locktime(&self) -> u64 { self.data.taker_locktime() }
 
-    fn refund_start_time(&self) -> u64 {
-        start_plus_factor(
-            self.data.swap_started_at,
-            self.conf.refund_start_factor,
-            self.data.lock_duration,
-        )
+    /// Where the wait `wait` begins and how long it is without the delay, in seconds (status note of 2026-12-27 on the
+    /// two deadlines): the taker-payment check from the swap start for four fifths of the lock duration; the wait for
+    /// the taker's own claim from the swap start for `wait_maker_payment_spend_factor` times the lock duration; the
+    /// refund start from the taker lock time for (`refund_start_factor` − 1) times the lock duration, none for a factor
+    /// below 1.
+    fn chosen_wait(&self, wait: ChosenWait) -> (u64, u64) {
+        let (start, lock) = (self.data.swap_started_at, self.data.lock_duration);
+        match wait {
+            ChosenWait::PaymentCheck => (
+                start,
+                lock.saturating_mul(PAYMENT_CHECK_LIMIT_NUMERATOR) / PAYMENT_CHECK_LIMIT_DENOMINATOR,
+            ),
+            ChosenWait::MakerSpendWait => (start, factor_secs(self.conf.wait_maker_payment_spend_factor, lock)),
+            ChosenWait::RefundStart => (
+                self.taker_locktime(),
+                factor_secs(self.conf.refund_start_factor, lock).saturating_sub(lock),
+            ),
+        }
     }
 
-    /// Until when the watcher that follows the taker payment after a refund sends the maker's claim of it again
-    /// instead of its own refund (CRD ch.09 §9.10B, status note of 2026-12-26 "after a refund, the watcher helps the
-    /// maker's claim until a time bound").
-    fn claim_help_end(&self) -> u64 {
-        start_plus_factor(
-            self.data.swap_started_at,
-            CLAIM_HELP_END_FACTOR,
-            self.data.lock_duration,
-        )
+    /// The end of the wait `wait` without the delay.
+    fn undelayed_end(&self, wait: ChosenWait) -> u64 {
+        let (begin, length) = self.chosen_wait(wait);
+        begin.saturating_add(length)
     }
 
-    /// The end of the wait for the taker's own claim of the maker payment (CRD ch.09 §9.10B B8).
-    fn maker_spend_wait_end(&self) -> u64 {
-        start_plus_factor(
-            self.data.swap_started_at,
-            self.conf.wait_maker_payment_spend_factor,
-            self.data.lock_duration,
-        )
+    /// The end of the wait `wait` made longer by the job's delay share.
+    fn delayed_end(&self, wait: ChosenWait) -> u64 {
+        let (begin, length) = self.chosen_wait(wait);
+        delayed_end(begin, length, self.timing.share)
     }
 
-    /// When the taker-payment check gives up (CRD ch.09 §9.10A item 1.2, §9.10B B3).
-    fn payment_check_limit(&self) -> u64 {
-        self.data.swap_started_at.saturating_add(
-            self.data.lock_duration.saturating_mul(PAYMENT_CHECK_LIMIT_NUMERATOR) / PAYMENT_CHECK_LIMIT_DENOMINATOR,
-        )
+    /// The claim deadline (status note of 2026-12-27 on the two deadlines); never delayed.
+    fn claim_deadline(&self) -> u64 { self.timing.claim_deadline() }
+
+    /// The refund deadline; never delayed.
+    fn refund_deadline(&self) -> u64 { self.timing.refund_deadline() }
+
+    /// The refund start: the delayed refund start, never later than the refund deadline.
+    fn refund_start_time(&self) -> u64 { self.delayed_end(ChosenWait::RefundStart).min(self.refund_deadline()) }
+
+    /// The end of the wait for the taker's own claim of the maker payment (CRD ch.09 §9.10B B8): delayed, and never
+    /// later than the claim deadline.
+    fn maker_spend_wait_end(&self) -> u64 { self.delayed_end(ChosenWait::MakerSpendWait).min(self.claim_deadline()) }
+
+    /// When the taker-payment check gives up (CRD ch.09 §9.10A item 1.2, §9.10B B3), delayed.
+    fn payment_check_limit(&self) -> u64 { self.delayed_end(ChosenWait::PaymentCheck) }
+
+    /// A pause or interval of `secs` that the job takes from its configuration or from a constant, made longer by the
+    /// job's delay share.
+    fn delayed_secs(&self, secs: f64) -> f64 { self.timing.delayed_secs(secs) }
+
+    /// The search interval, made longer by the job's delay share.
+    fn search_pause(&self) -> f64 { self.delayed_secs(self.conf.search_interval) }
+
+    /// The pause at the end of a round of the waits that follow the taker payment at `now`: the delayed search interval,
+    /// from the refund deadline on at most [`JobTiming::deadline_poll_secs`], and ending at the next of the two
+    /// deadlines still ahead, so that a round runs at each deadline.
+    fn follow_pause(&self, now: u64) -> f64 {
+        let mut pause = self.search_pause();
+        if now >= self.refund_deadline() {
+            pause = pause.min(self.timing.deadline_poll_secs());
+        }
+        match [self.refund_deadline(), self.claim_deadline()]
+            .into_iter()
+            .find(|deadline| *deadline > now)
+        {
+            Some(deadline) => pause.min((deadline - now) as f64),
+            None => pause,
+        }
+    }
+
+    /// The WARN lines of the job's timing (status note of 2026-12-27 on the two deadlines): a configured factor whose
+    /// bound, without the delay, lies at or after its deadline, and a refund deadline at or before the taker lock time.
+    fn timing_warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if self.undelayed_end(ChosenWait::MakerSpendWait) >= self.claim_deadline() {
+            warnings.push(format!(
+                "the wait_maker_payment_spend_factor {} ends the wait for the taker's claim at or after the claim \
+                 deadline {}; the deadline applies",
+                self.conf.wait_maker_payment_spend_factor,
+                self.claim_deadline()
+            ));
+        }
+        if self.undelayed_end(ChosenWait::RefundStart) >= self.refund_deadline() {
+            warnings.push(format!(
+                "the refund_start_factor {} puts the refund start at or after the refund deadline {}; the deadline \
+                 applies",
+                self.conf.refund_start_factor,
+                self.refund_deadline()
+            ));
+        }
+        if self.refund_deadline() <= self.taker_locktime() {
+            warnings.push(format!(
+                "the refund deadline {} is at or before the taker lock time {}; the refund cannot start by it",
+                self.refund_deadline(),
+                self.taker_locktime()
+            ));
+        }
+        warnings
+    }
+
+    /// Logs the job's timing when it starts and when it resumes: one DEBUG line with the share, the maker payment's lock
+    /// time and the two deadlines, and the WARN lines of [`Self::timing_warnings`].
+    fn log_timing(&self) {
+        debug!(
+            "Watcher {}: delay share {} hundredths of a percent, maker payment lock time {}, claim deadline {}, refund \
+             deadline {}",
+            self.log_id(),
+            self.timing.share,
+            self.timing.maker_lock_time,
+            self.claim_deadline(),
+            self.refund_deadline()
+        );
+        for warning in self.timing_warnings() {
+            warn!("Watcher {}: {}", self.log_id(), warning);
+        }
     }
 
     /// The job's end (CRD ch.09 §9.10B B9), also the limit of the secret read (CRD ch.51 §51.6G R100 items 3 and 9).
-    fn job_end(&self) -> u64 { self.data.job_end() }
+    fn job_end(&self) -> u64 { self.timing.job_end() }
 
     /// The swap's confirmation count for a transaction of the taker coin: the payload's count and notarization flag.
     fn taker_finality(&self) -> (u64, bool) {
@@ -1688,8 +1949,8 @@ impl WatcherStateMachineCtx {
     /// stored row held it on a resume. The resend of the maker's claim is never noted and does not count.
     fn has_acted(&self) -> bool { self.own_tx_id.is_some() }
 
-    /// One look at the maker payment in the wait that follows the taker payment after a claim, from the help end on
-    /// (status note of 2026-12-27): the payment is fetched into `maker_payment` when it is not fetched yet, then its
+    /// One look at the maker payment in the wait that follows the taker payment after a claim, from the refund deadline
+    /// on (status notes of 2026-12-27): the payment is fetched into `maker_payment` when it is not fetched yet, then its
     /// spend is searched with the claim's redeem script. `Err` is a refusal of the fetch or of the search, which stops
     /// the job.
     async fn look_at_maker_payment(
@@ -1747,8 +2008,8 @@ impl WatcherStateMachineCtx {
     }
 }
 
-/// What one look at the maker payment answered in the wait that follows the taker payment after a claim, from the help
-/// end on (CRD ch.09 §9.10B, status note of 2026-12-27).
+/// What one look at the maker payment answered in the wait that follows the taker payment after a claim, from the
+/// refund deadline on (CRD ch.09 §9.10B, status notes of 2026-12-27).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MakerLook {
     /// The maker payment is claimed, in practice by the taker's own claim.
@@ -1897,7 +2158,7 @@ enum FollowEntry {
     /// After a maker's claim of the taker payment that was not final where it led to the claim of the maker payment
     /// before (status note of 2026-12-27): `taker_spend` is that claim, and `maker_refunded` marks an entry with the
     /// maker payment already refunded (a final refund seen while the claim of the maker payment was followed), which
-    /// applies the rules from the help end on from the first round.
+    /// looks at the maker payment and applies its refund rules from the first round, whatever the time.
     AfterClaim { taker_spend: Vec<u8>, maker_refunded: bool },
 }
 
@@ -1912,13 +2173,16 @@ impl FollowEntry {
 }
 
 /// Follows the taker payment's output until one spend of it is final (CRD ch.09 §9.10B B8), sending a refused refund
-/// again (plan D7). Before the help end it sends the maker's claim of the taker payment again instead of the refund
-/// and does not start a refund once it has seen that claim (status note of 2026-12-26 "after a refund, the watcher
-/// helps the maker's claim until a time bound"). Entered after a claim (status note of 2026-12-27), it acts before the
-/// help end as after a refund it did not send, but never starts a refund; from the help end on it looks at the maker
-/// payment first in each round, claims the maker payment on a maker's claim that is not final, and starts a refund
-/// only when the maker payment is known not to be claimed. Entered with the maker payment refunded, it acts as from
-/// the help end on from its first round.
+/// again (plan D7). Each round works by the two deadlines (status note of 2026-12-27 on the two deadlines), which
+/// replace the help end of the status notes of 2026-12-26 and 2026-12-27. Before the refund deadline it sends the
+/// maker's claim of the taker payment again instead of the refund and does not start a refund once it has seen that
+/// claim. From the refund deadline on the refund rules apply: the watcher's own refund is sent again, or a refund
+/// starts; entered after a claim, the round looks at the maker payment first and starts a refund only when the maker
+/// payment is known not to be claimed. A round that sends no refund sends a maker's claim that is not final again.
+/// From the claim deadline on, a maker's claim that is not final leads to the claim of the maker payment in every
+/// form, unless the maker payment is refunded. A round runs at each deadline, and from the refund deadline on the
+/// rounds come more often. Entered with the maker payment refunded, it looks at the maker payment and applies its
+/// refund rules from its first round.
 pub(crate) struct FollowTakerPayment {
     payment: Vec<u8>,
     entry: FollowEntry,
@@ -2015,7 +2279,9 @@ impl State for ValidateTakerFee {
                 TAKER_FEE_VALIDATION_ATTEMPTS,
                 reason
             );
-            if attempt < TAKER_FEE_VALIDATION_ATTEMPTS && !ctx.pause(TAKER_FEE_VALIDATION_RETRY_SECS).await {
+            if attempt < TAKER_FEE_VALIDATION_ATTEMPTS
+                && !ctx.pause(ctx.delayed_secs(TAKER_FEE_VALIDATION_RETRY_SECS)).await
+            {
                 return stopping::<Self>();
             }
         }
@@ -2034,7 +2300,7 @@ impl State for ValidateTakerPayment {
 
     async fn on_changed(self: Box<Self>, ctx: &mut Self::Ctx) -> StateResult<Self::Ctx, Self::Result> {
         // Item 1.1: one wait before the first check.
-        if !ctx.pause(ctx.conf.wait_taker_payment).await {
+        if !ctx.pause(ctx.delayed_secs(ctx.conf.wait_taker_payment)).await {
             return stopping::<Self>();
         }
         let Ok(payment_tx_hash) = <[u8; 32]>::try_from(ctx.data.taker_payment_hash.as_slice()) else {
@@ -2089,11 +2355,12 @@ impl State for ValidateTakerPayment {
             }
             if ctx.env.now() >= limit {
                 return stop::<Self>(
-                    "the taker payment check gave up at the swap start plus four fifths of the lock duration"
+                    "the taker payment check gave up at the swap start plus four fifths of the lock duration, made \
+                     longer by the job's delay share"
                         .to_owned(),
                 );
             }
-            if !ctx.pause(PAYMENT_CHECK_POLL_SECS).await {
+            if !ctx.pause(ctx.delayed_secs(PAYMENT_CHECK_POLL_SECS)).await {
                 return stopping::<Self>();
             }
         }
@@ -2131,7 +2398,7 @@ impl State for ResumeTakerPaymentSpend {
                     debug!("Watcher {}: the taker payment is not fetched yet: {}", ctx.log_id(), e);
                 },
             }
-            if !ctx.pause(ctx.conf.search_interval).await {
+            if !ctx.pause(ctx.search_pause()).await {
                 return stopping::<Self>();
             }
         }
@@ -2219,7 +2486,18 @@ impl State for WaitForTakerPaymentSpend {
                     error_log.note(&ctx.data.uuid, ctx.taker_coin.coin_ticker(), Read::Look, &e);
                 },
             }
-            if !ctx.pause(ctx.conf.search_interval).await {
+            // The status note of 2026-12-27 on the two deadlines: a round runs at the refund start, so the refund
+            // starts at that second; from the refund deadline on the rounds come more often, so that an undetermined
+            // round at the refund start is tried again before the claim deadline.
+            let now = ctx.env.now();
+            let mut pause = ctx.search_pause();
+            if now >= ctx.refund_deadline() {
+                pause = pause.min(ctx.timing.deadline_poll_secs());
+            }
+            if now < refund_start {
+                pause = pause.min((refund_start - now) as f64);
+            }
+            if !ctx.pause(pause).await {
                 return stopping::<Self>();
             }
         }
@@ -2246,8 +2524,8 @@ impl State for WaitForTakerClaim {
             claim_finality.next_round();
             let now = ctx.env.now();
             if now >= wait_end {
-                // The status note of 2026-12-27: only a final claim leads to the claim of the maker payment at once;
-                // the kept answer, or this round's one look.
+                // The status note of 2026-12-27: a final claim leads to the claim of the maker payment at once; the
+                // kept answer, or this round's one look.
                 if claim_finality.is_final(ctx, &self.taker_spend).await {
                     info!(
                         "Watcher {}: the taker did not claim the maker payment in time; claiming for it",
@@ -2258,6 +2536,23 @@ impl State for WaitForTakerClaim {
                         taker_spend: self.taker_spend,
                         maker_payment,
                         taker_spend_final: true,
+                    });
+                }
+                // The status note of 2026-12-27 on the two deadlines (decision of 2026-12-28): a wait whose end, with
+                // its delay, comes before the taker lock time claims at once on a claim that is not final either: no
+                // refund of the taker payment can replace that claim before the taker lock time. The test is the time,
+                // not the factor.
+                if wait_end < ctx.taker_locktime() {
+                    info!(
+                        "Watcher {}: the taker did not claim the maker payment in time, before the taker lock time; \
+                         claiming for it",
+                        ctx.log_id()
+                    );
+                    return Self::change_state(SpendMakerPayment {
+                        payment: self.payment,
+                        taker_spend: self.taker_spend,
+                        maker_payment,
+                        taker_spend_final: false,
                     });
                 }
                 info!(
@@ -2312,7 +2607,7 @@ impl State for WaitForTakerClaim {
                 ctx.resend_makers_claim(&mut claim_finality, &self.taker_spend).await;
             }
             first_round = false;
-            let step = ctx.conf.search_interval.min((wait_end - now) as f64);
+            let step = ctx.search_pause().min((wait_end - now) as f64);
             if !ctx.pause(step).await {
                 return stopping::<Self>();
             }
@@ -2330,7 +2625,8 @@ impl State for SpendMakerPayment {
         let now = || env.now();
         let sleep = |secs: f64| env.sleep(secs);
         let pace = SecretWaitPace {
-            first_pause_secs: ctx.conf.search_interval,
+            first_pause_secs: ctx.search_pause(),
+            cap_secs: ctx.delayed_secs(SECRET_REREAD_CAP_SECS),
             now_secs: &now,
             sleep: &sleep,
         };
@@ -2479,7 +2775,7 @@ impl State for ConfirmMakerPaymentSpend {
                 ctx.resend_makers_claim(&mut claim_finality, &self.taker_spend).await;
             }
             first_round = false;
-            if !ctx.pause(ctx.conf.search_interval).await {
+            if !ctx.pause(ctx.search_pause()).await {
                 return stopping::<Self>();
             }
         }
@@ -2500,6 +2796,7 @@ impl State for RefundTakerPayment {
         loop {
             let pause = match ctx.taker_coin.can_refund(locktime).await {
                 Ok(CanRefundHtlc::CanRefundNow) => break,
+                // A length the coin's answer gives is not delayed (status note of 2026-12-27 on the two deadlines).
                 Ok(CanRefundHtlc::HaveToWait(secs)) => {
                     debug!("Watcher {}: waiting {}s before refund is possible", ctx.log_id(), secs);
                     secs as f64
@@ -2510,7 +2807,7 @@ impl State for RefundTakerPayment {
                     } else {
                         error!("Watcher {}: can_refund_htlc error: {}", ctx.log_id(), e);
                     }
-                    REFUND_GATE_RETRY_SECS
+                    ctx.delayed_secs(REFUND_GATE_RETRY_SECS)
                 },
             };
             if !ctx.pause(pause).await {
@@ -2539,7 +2836,11 @@ impl State for FollowTakerPayment {
         let mut search_log = WaitLog::new();
         // The first round follows the send at once; a refused refund is sent again from the next round on.
         let mut first_round = true;
-        let help_end = ctx.claim_help_end();
+        // The two deadlines (status note of 2026-12-27 on the two deadlines), which replace the help end of the status
+        // notes of 2026-12-26 and 2026-12-27: before the refund deadline no refund is started or sent again once the
+        // maker's claim was seen; from the claim deadline on a maker's claim that is not final leads to the claim of
+        // the maker payment.
+        let (refund_deadline, claim_deadline) = (ctx.refund_deadline(), ctx.claim_deadline());
         // The last maker's claim of the taker payment seen not final in this run of the state (status note of
         // 2026-12-26 "after a refund, the watcher helps the maker's claim until a time bound"). It starts empty at
         // each entry, also on a resume and after a claim (status note of 2026-12-27), so the first send of the claim
@@ -2555,7 +2856,7 @@ impl State for FollowTakerPayment {
             } => (Some(taker_spend.clone()), *maker_refunded),
             FollowEntry::OwnRefund(_) | FollowEntry::SeenRefund => (None, false),
         };
-        // The maker payment once fetched, for the look at it from the help end on in the form after a claim.
+        // The maker payment once fetched, for the look at it from the refund deadline on in the form after a claim.
         let mut maker_payment: Option<Vec<u8>> = None;
         // In the form entered with the maker payment refunded: the previous round's look found the maker payment
         // claimed. Only a second such look in a row hands over to the wait for the claims to be final, one search
@@ -2563,14 +2864,20 @@ impl State for FollowTakerPayment {
         // pause (status note of 2026-12-27).
         let mut claimed_last_round = false;
         loop {
+            let now = ctx.env.now();
+            let (refund_phase, claim_phase) = (now >= refund_deadline, now >= claim_deadline);
             // What the round sends again, never both: the watcher's refund (plan D7) or the last claim seen.
             let mut resend = false;
             let mut send_claim = false;
-            // The status note of 2026-12-27, in the form after a claim from the help end on, and from its first round
-            // in the form entered with the maker payment refunded: the round looks at the maker payment first. `None`
-            // in every other round.
+            // The form after a refund that the watcher did not send starts its refund in this round.
+            let mut start_refund = false;
+            // This round's search found the maker's claim of the taker payment, not final.
+            let mut round_saw_claim = false;
+            // The status note of 2026-12-27, in the form after a claim from the refund deadline on, and from its first
+            // round in the form entered with the maker payment refunded: the round looks at the maker payment first.
+            // `None` in every other round.
             let mut maker_look = None;
-            if let (Some(entry_claim), true) = (entry_claim.as_ref(), entered_refunded || ctx.env.now() >= help_end) {
+            if let (Some(entry_claim), true) = (entry_claim.as_ref(), entered_refunded || refund_phase) {
                 let redeem_script = match ctx.claim_redeem_script() {
                     Ok(script) => script,
                     Err(e) => return stop::<Self>(format!("the claim template cannot be used: {e}")),
@@ -2585,7 +2892,7 @@ impl State for FollowTakerPayment {
                             ctx.log_id()
                         );
                         first_round = false;
-                        if !ctx.pause(ctx.conf.search_interval).await {
+                        if !ctx.pause(ctx.search_pause()).await {
                             return stopping::<Self>();
                         }
                         continue;
@@ -2630,13 +2937,13 @@ impl State for FollowTakerPayment {
                     }
                 },
                 // B8: once the maker's claim is final it has won, and the watcher claims the maker payment for the
-                // taker, also after the help end. Before that the claim can still lose to the refund, and a claim of
-                // the maker payment then would give the taker both payments: the watcher keeps following. Before the
-                // help end it sends the claim again from its second sighting in this run on, not its refund; from
-                // the help end on it resends its refund as B8 says (status note of 2026-12-26 "after a refund, the
-                // watcher helps the maker's claim until a time bound"). In the form after a claim from the help end on
-                // it claims the maker payment at once instead, unless the maker payment is refunded (status note of
-                // 2026-12-27).
+                // taker, at any time. Before that the claim can still lose to the refund, and a claim of the maker
+                // payment then could give the taker both payments: before the claim deadline the watcher keeps
+                // following. Before the refund deadline it sends the claim again from its second sighting in this run
+                // on, not its refund; from the refund deadline on it resends its refund as B8 says (status note of
+                // 2026-12-26) and sends the claim again in a round that sends no refund. From the claim deadline on it
+                // claims the maker payment at once in every form, unless the maker payment is refunded (status notes
+                // of 2026-12-27).
                 Ok(Spend::Claimed(taker_spend)) => {
                     if ctx.taker_tx_final(&taker_spend).await {
                         if maker_refunded {
@@ -2659,60 +2966,62 @@ impl State for FollowTakerPayment {
                             taker_spend_final: true,
                         });
                     }
-                    if maker_look.is_some() {
-                        if !maker_refunded {
-                            // No gate on the look: if the taker already claimed, the send fails and the next state
-                            // finds the taker's claim.
-                            info!(
-                                "Watcher {}: the help end has passed and the claim of the taker payment is not final \
-                                 yet; claiming for the taker",
-                                ctx.log_id()
-                            );
-                            return Self::change_state(SpendMakerPayment {
-                                payment: self.payment,
-                                taker_spend,
-                                maker_payment,
-                                taker_spend_final: false,
-                            });
-                        }
-                        // The maker's claim that is not final does not hold this refund: the maker payment is gone.
-                        if ctx.has_acted() || refund_may_start(ctx.env.now(), ctx.refund_start_time(), true) {
+                    if maker_refunded {
+                        // The maker's claim that is not final does not hold this refund: the maker payment is gone. The
+                        // claim is not sent again: it could only take the taker payment as well.
+                        if ctx.has_acted() || refund_may_start(now, ctx.refund_start_time(), true) {
                             info!(
                                 "Watcher {}: the maker payment is refunded; refunding the taker payment",
                                 ctx.log_id()
                             );
                             return Self::change_state(RefundTakerPayment { payment: self.payment });
                         }
-                    } else if ctx.env.now() < help_end {
-                        send_claim = last_claim.is_some();
+                    } else if claim_phase {
+                        // No gate on a look: if the taker already claimed, the send fails and the next state finds
+                        // the taker's claim.
+                        info!(
+                            "Watcher {}: the claim deadline has passed and the claim of the taker payment is not final \
+                             yet; claiming for the taker",
+                            ctx.log_id()
+                        );
+                        return Self::change_state(SpendMakerPayment {
+                            payment: self.payment,
+                            taker_spend,
+                            maker_payment,
+                            taker_spend_final: false,
+                        });
                     } else {
-                        resend = self.refused && !first_round;
+                        // From the refund deadline on, a refused refund of the watcher's own is sent again; a round
+                        // that sends no refund sends the claim again, as before the refund deadline.
+                        resend = refund_phase && self.refused && !first_round && self.entry.own_refund().is_some();
+                        send_claim = !resend && last_claim.is_some();
                     }
                     // A claim may be replaced, for example by a fee bump: the latest one seen is the one sent.
                     last_claim = Some(taker_spend);
+                    round_saw_claim = true;
                 },
-                // A claim seen in an earlier round has no time limit and stays valid: before the help end it is sent
-                // again, and the watcher neither resends its refund nor starts one. A round that looked at the maker
-                // payment never sends it.
-                Ok(Spend::NotSpent) if maker_look.is_none() && last_claim.is_some() && ctx.env.now() < help_end => {
+                // A claim seen in an earlier round has no time limit and stays valid: before the refund deadline it is
+                // sent again, and the watcher neither resends its refund nor starts one. A round that looked at the
+                // maker payment never sends it.
+                Ok(Spend::NotSpent) if maker_look.is_none() && last_claim.is_some() && !refund_phase => {
                     send_claim = true
                 },
                 Ok(Spend::NotSpent) => match (&self.entry, maker_look) {
                     // A determined "not spent" in a later round: the refund is sent again, refused or accepted.
                     (FollowEntry::OwnRefund(_), _) => resend = !first_round,
                     // The taker's refund that was seen is gone: the watcher refunds once the refund may start.
-                    (FollowEntry::SeenRefund, _) if refund_may_start(ctx.env.now(), ctx.refund_start_time(), true) => {
-                        return Self::change_state(RefundTakerPayment { payment: self.payment });
+                    (FollowEntry::SeenRefund, _) if refund_may_start(now, ctx.refund_start_time(), true) => {
+                        start_refund = true;
                     },
                     (FollowEntry::SeenRefund, _) => (),
-                    // After a claim, no refund starts before the help end (unless entered with the maker payment
+                    // After a claim, no refund starts before the refund deadline (unless entered with the maker payment
                     // refunded, which looks at it from the first round).
                     (FollowEntry::AfterClaim { .. }, None) => (),
-                    // From the help end on, or with the maker payment refunded: at once when the maker payment is
-                    // refunded and the job has acted, once the refund may start when it is refunded or determined not
-                    // spent; an unknown answer holds the refund for this round.
+                    // From the refund deadline on, or with the maker payment refunded: at once when the maker payment
+                    // is refunded and the job has acted, once the refund may start when it is refunded or determined
+                    // not spent; an unknown answer holds the refund for this round.
                     (FollowEntry::AfterClaim { .. }, Some(look)) => {
-                        let may_start = refund_may_start(ctx.env.now(), ctx.refund_start_time(), true);
+                        let may_start = refund_may_start(now, ctx.refund_start_time(), true);
                         let starts = match maker_refunded {
                             true => ctx.has_acted() || may_start,
                             false => look == MakerLook::NotSpent && may_start,
@@ -2737,6 +3046,49 @@ impl State for FollowTakerPayment {
                     e
                 ),
             }
+            // The decision of 2026-12-28 ("a refund after a seen claim looks at the maker payment first"): in the forms
+            // after a refund, from the refund deadline on and once the maker's claim was seen in this run of the wait,
+            // a round sends the watcher's own refund again, or starts a refund, only after a look at the maker payment
+            // found it not claimed. A claimed maker payment hands over to the wait for that claim to become final; an
+            // answer that is not determined holds the refund for the round, which then sends the maker's claim again
+            // if it sees it.
+            let look_first = match &self.entry {
+                FollowEntry::OwnRefund(_) => resend,
+                FollowEntry::SeenRefund => start_refund,
+                FollowEntry::AfterClaim { .. } => false,
+            };
+            if let (true, true, Some(claim)) = (look_first, refund_phase, last_claim.as_ref()) {
+                let redeem_script = match ctx.claim_redeem_script() {
+                    Ok(script) => script,
+                    Err(e) => return stop::<Self>(format!("the claim template cannot be used: {e}")),
+                };
+                match ctx.look_at_maker_payment(&mut maker_payment, &redeem_script).await {
+                    Ok(MakerLook::NotSpent | MakerLook::Refunded) => (),
+                    Ok(MakerLook::Claimed) => {
+                        info!(
+                            "Watcher {}: the maker payment is claimed; following its claim instead of refunding",
+                            ctx.log_id()
+                        );
+                        return Self::change_state(ConfirmMakerPaymentSpend {
+                            payment: self.payment,
+                            taker_spend: claim.clone(),
+                            maker_payment,
+                            our_claim: None,
+                            refused: false,
+                            taker_spend_final: false,
+                        });
+                    },
+                    Ok(MakerLook::Unknown) => {
+                        resend = false;
+                        start_refund = false;
+                        send_claim = round_saw_claim;
+                    },
+                    Err(e) => return stop::<Self>(e),
+                }
+            }
+            if start_refund {
+                return Self::change_state(RefundTakerPayment { payment: self.payment });
+            }
             if let (true, Some(claim)) = (send_claim, last_claim.as_deref()) {
                 ctx.send_makers_claim(claim).await;
             } else if let (true, Some(refund)) = (resend, self.entry.own_refund()) {
@@ -2745,7 +3097,7 @@ impl State for FollowTakerPayment {
                 ctx.resend(false, refund, "refund of the taker payment").await;
             }
             first_round = false;
-            if !ctx.pause(ctx.conf.search_interval).await {
+            if !ctx.pause(ctx.follow_pause(ctx.env.now())).await {
                 return stopping::<Self>();
             }
         }
@@ -2844,10 +3196,11 @@ pub(crate) async fn watch_payload(
     data: TakerSwapWatcherData,
     publisher: Vec<u8>,
 ) -> Option<WatcherResult> {
-    let (swap_id, end, key) = (data.uuid, data.job_end(), data.job_key(&publisher));
+    let (swap_id, key) = (data.uuid, data.job_key(&publisher));
     let mark = Arc::new(StoreMark::default());
+    mark.end.store(data.provisional_job_end(), Ordering::SeqCst);
     let job = admit_and_run(env.clone(), jobs, data, publisher, mark.clone()).boxed();
-    run_until_end(env, swap_id, key, end, mark, job).await
+    run_until_end(env, swap_id, key, mark, job).await
 }
 
 /// What a job's stored row is, shared between its state machine and [`run_until_end`].
@@ -2857,22 +3210,35 @@ pub(crate) struct StoreMark {
     stored: AtomicBool,
     /// A failed write of the row was logged at WARN already (one WARN per job).
     warned: AtomicBool,
+    /// The job's end: [`TakerSwapWatcherData::provisional_job_end`] until the job has read the maker payment's lock
+    /// time, then [`JobTiming::job_end`].
+    end: AtomicU64,
 }
 
-/// Runs `job` until it ends or until the job's end `end` (CRD ch.09 §9.10B B9). A job that reaches its end ends with
-/// the error outcome, which its row then stores (B12) before the job's entry is released.
+/// Runs `job` until it ends or until the job's end in `mark` (CRD ch.09 §9.10B B9): a later end that the job set once
+/// it read the maker payment's lock time is waited for in turn. A job that reaches its end ends with the error outcome,
+/// which its row then stores (B12) before the job's entry is released.
 async fn run_until_end(
     env: Arc<dyn WatcherEnv>,
     swap_id: Uuid,
     key: JobKey,
-    end: u64,
     mark: Arc<StoreMark>,
     job: BoxFuture<'static, Option<WatcherResult>>,
 ) -> Option<WatcherResult> {
-    match select(job, env.sleep_until(end)).await {
-        Either::Left((result, _)) => result,
-        Either::Right(((), job)) => {
-            let text = "the job reached its end (the taker lock time plus 30 days) unsettled".to_owned();
+    let mut job = job;
+    loop {
+        let end = mark.end.load(Ordering::SeqCst);
+        let job_at_end = match select(job, env.sleep_until(end)).await {
+            Either::Left((result, _)) => return result,
+            Either::Right(((), job)) => job,
+        };
+        if mark.end.load(Ordering::SeqCst) > end {
+            job = job_at_end;
+            continue;
+        }
+        let job = job_at_end;
+        {
+            let text = "the job reached its end (the maker payment's lock time plus 30 days) unsettled".to_owned();
             warn!("Watcher {}: stopped with error: {}", id_for_log(&swap_id), text);
             if mark.stored.load(Ordering::SeqCst) {
                 if let Some(store) = env.store() {
@@ -2892,8 +3258,8 @@ async fn run_until_end(
             }
             // Dropping the job releases its entry, its fee-check slot or queue place and its counts.
             drop(job);
-            Some(WatcherResult::StoppedOnError(text))
-        },
+            return Some(WatcherResult::StoppedOnError(text));
+        }
     }
 }
 
@@ -2934,6 +3300,17 @@ async fn admit_and_run(
         data.taker_coin,
         data.maker_coin
     );
+    // The status note of 2026-12-27 on the two deadlines: the share is drawn and the lock time and the margins are read
+    // when the job starts, before its first time limit. A template whose lock time cannot be read stops the job at
+    // once, before any send; the job has no stored row yet.
+    let timing = match read_job_timing(env.as_ref(), &data, maker_coin.as_ref(), env.draw_delay_share()) {
+        Ok(timing) => timing,
+        Err(e) => {
+            let text = format!("the claim template cannot be used: {e}");
+            warn!("Watcher {}: stopped with error: {}", id_for_log(&data.uuid), text);
+            return Some(WatcherResult::StoppedOnError(text));
+        },
+    };
     let conf = env.watcher_conf();
     let machine_ctx = WatcherStateMachineCtx {
         env,
@@ -2951,7 +3328,14 @@ async fn admit_and_run(
         store_mark: mark,
         own_tx_id: None,
         resumed: false,
+        timing,
     };
+    machine_ctx.log_timing();
+    // B9 (decision of 2026-12-28): from here on the job runs until the maker payment's lock time plus 30 days.
+    machine_ctx
+        .store_mark
+        .end
+        .store(machine_ctx.job_end(), Ordering::SeqCst);
     Some(StateMachine::from_ctx(machine_ctx).run(ValidateTakerFee).await)
 }
 
@@ -3028,10 +3412,8 @@ pub(crate) async fn resume_stored_jobs(env: Arc<dyn WatcherEnv>, jobs: Arc<Watch
         if jobs.state.lock().resumed.contains(&row.key) || jobs.holds_entry(&row.key) {
             continue;
         }
-        if row.job_end <= env.now() {
-            end_unresumed(env.as_ref(), store.as_ref(), &row, "its end passed before it resumed");
-            continue;
-        }
+        // The job's end is read from the claim template when the job resumes (decision of 2026-12-28), also for a
+        // row stored with the earlier end: `resume_stored_job` ends a row whose end passed.
         if let Some(job) = resume_stored_job(&env, &jobs, store.as_ref(), row).await {
             started.push(job);
         }
@@ -3080,6 +3462,29 @@ async fn resume_stored_job(
             },
         }
     }
+    // The status note of 2026-12-27 on the two deadlines: the stored share is used again, and a row stored before it was
+    // kept runs with no delay; the lock time and the margins are read again. A template whose lock time cannot be read
+    // ends the job with the error outcome, before any send.
+    let share = row.delay_share.unwrap_or(0);
+    let timing = match read_job_timing(env.as_ref(), &data, maker_coin.as_ref(), share) {
+        Ok(timing) => timing,
+        Err(e) => {
+            end_unresumed(
+                env.as_ref(),
+                store,
+                &row,
+                &format!("its claim template cannot be used: {e}"),
+            );
+            return None;
+        },
+    };
+    // B9 (decision of 2026-12-28): the job's end is the maker payment's lock time plus 30 days, also for a row stored
+    // before it was; the stored end is not used.
+    let end = timing.job_end();
+    if end <= env.now() {
+        end_unresumed(env.as_ref(), store, &row, "its end passed before it resumed");
+        return None;
+    }
     let entry = jobs.take_entry(row.key.clone())?;
     // A row resumes once per node run; a resume refused above does not count.
     if !jobs.state.lock().resumed.insert(row.key.clone()) {
@@ -3097,10 +3502,25 @@ async fn resume_stored_job(
         data.maker_coin,
         after
     );
-    let (swap_id, end) = (data.uuid, data.job_end());
+    // B9 (decision of 2026-12-28): a row stored with an earlier end gets the end its job now runs to, once, so that the
+    // listing, the daily sweep and the run agree. A failed write is logged as the job's one WARN; the job goes on.
+    let mut warned = false;
+    if row.job_end != end {
+        if let Err(e) = store.set_job_end(&row.key, end) {
+            jobs.state.lock().store_write_warns += 1;
+            warn!(
+                "Watcher {}: the stored job was not updated (the job's end): {}; the job goes on",
+                id_for_log(&data.uuid),
+                e
+            );
+            warned = true;
+        }
+    }
+    let swap_id = data.uuid;
     let mark = Arc::new(StoreMark {
         stored: AtomicBool::new(true),
-        warned: AtomicBool::new(false),
+        warned: AtomicBool::new(warned),
+        end: AtomicU64::new(end),
     });
     let machine_ctx = WatcherStateMachineCtx {
         env: env.clone(),
@@ -3118,7 +3538,9 @@ async fn resume_stored_job(
         store_mark: mark.clone(),
         own_tx_id: row.own_tx_id,
         resumed: true,
+        timing,
     };
+    machine_ctx.log_timing();
     let check = row.check;
     // The checks that passed are not run again, and the fee age check of R10b does not apply; the deadlines count
     // from the swap start.
@@ -3130,7 +3552,7 @@ async fn resume_stored_job(
         })
     }
     .boxed();
-    Some(run_until_end(env.clone(), swap_id, row.key, end, mark, job).boxed())
+    Some(run_until_end(env.clone(), swap_id, row.key, mark, job).boxed())
 }
 
 /// The sweep of the stored jobs (B12): a row that has not resumed (no job holds its entry) and whose end has passed, or
@@ -3232,12 +3654,13 @@ fn start_stored_jobs(ctx: &MmArc) {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
-    use crate::mm2::database::watcher_jobs::TestWalletDir;
+    use crate::mm2::database::watcher_jobs::{open_store, TestWalletDir};
+    use crate::mm2::lp_swap::watcher_jobs_rpc::list_watcher_jobs;
     use common::block_on;
     use futures::task::{Context, Poll, Waker};
     use std::cell::{Cell, RefCell};
     use std::pin::Pin;
-    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64};
     use std::sync::Mutex;
 
     thread_local! {
@@ -3256,6 +3679,7 @@ mod tests {
 
     const TEST_PACE: SecretWaitPace<'static> = SecretWaitPace {
         first_pause_secs: 300.,
+        cap_secs: SECRET_REREAD_CAP_SECS,
         now_secs: &test_now,
         sleep: &test_sleep,
     };
@@ -3311,11 +3735,14 @@ mod tests {
     /// holds at [`SECRET_REREAD_CAP_SECS`].
     #[test]
     fn r100_the_secret_reread_pause_doubles_and_holds_at_the_cap() {
-        let pauses: Vec<f64> = (1..=7).map(|round| secret_reread_pause_secs(300., round)).collect();
+        let cap = SECRET_REREAD_CAP_SECS;
+        let pauses: Vec<f64> = (1..=7)
+            .map(|round| secret_reread_pause_secs(300., cap, round))
+            .collect();
         assert_eq!(pauses, [300., 600., 1200., 2400., 3600., 3600., 3600.]);
         assert_eq!(SECRET_REREAD_CAP_SECS, 3600.);
-        assert_eq!(secret_reread_pause_secs(300., u32::MAX), SECRET_REREAD_CAP_SECS);
-        assert_eq!(secret_reread_pause_secs(7200., 1), SECRET_REREAD_CAP_SECS);
+        assert_eq!(secret_reread_pause_secs(300., cap, u32::MAX), SECRET_REREAD_CAP_SECS);
+        assert_eq!(secret_reread_pause_secs(7200., cap, 1), SECRET_REREAD_CAP_SECS);
     }
 
     /// The watcher reads an undetermined secret again with doubling pauses, never past its limit, and stops at the
@@ -3473,6 +3900,15 @@ mod tests {
     const START: u64 = 1_700_000_000;
     const LOCK: u64 = 7_800;
     const TAKER_LOCK: u64 = START + LOCK;
+    /// The lock time of the maker payment that the test coins' claim template spends: start + 2 × lock.
+    const MAKER_LOCK: u64 = START + 2 * LOCK;
+    /// The deadlines of [`payload`] with the test coins' entries (an average block time of 60 seconds, a margin of 180
+    /// seconds on both coins): the claim deadline 180 seconds and the refund deadline 360 seconds before
+    /// [`MAKER_LOCK`].
+    const CLAIM_DEADLINE: u64 = MAKER_LOCK - 180;
+    const REFUND_DEADLINE: u64 = MAKER_LOCK - 360;
+    /// The job's end of [`payload`]: the maker payment's lock time plus 30 days (decision of 2026-12-28).
+    const JOB_END: u64 = MAKER_LOCK + REOPEN_LOOKBACK_SECS;
     const PUBLISHER: [u8; 33] = [2; 33];
     const CLAIM_TEMPLATE: &[u8] = b"claim-template";
     const REFUND_TEMPLATE: &[u8] = b"refund-template";
@@ -3571,6 +4007,15 @@ mod tests {
         stopping: AtomicBool,
         /// The store of the jobs kept over a restart; none unless a test gives one.
         store: Mutex<Option<Arc<MemStore>>>,
+        /// A store in a file, used instead of `store` when a test gives one.
+        file_store: Mutex<Option<Arc<dyn WatcherStore>>>,
+        /// The delay share a new job draws, and how many shares were drawn.
+        share: AtomicU16,
+        draws: AtomicUsize,
+        /// The coins' entries by ticker; a coin without one has an average block time of 60 seconds.
+        coin_entries: Mutex<HashMap<String, Json>>,
+        /// Each pause the job asked for, in seconds, in order.
+        pauses: Mutex<Vec<f64>>,
     }
 
     impl TestEnv {
@@ -3585,6 +4030,11 @@ mod tests {
                 published: Mutex::default(),
                 stopping: AtomicBool::new(false),
                 store: Mutex::new(None),
+                file_store: Mutex::new(None),
+                share: AtomicU16::new(0),
+                draws: AtomicUsize::new(0),
+                coin_entries: Mutex::default(),
+                pauses: Mutex::default(),
             })
         }
 
@@ -3598,6 +4048,7 @@ mod tests {
         fn now(&self) -> u64 { self.clock.now() }
 
         fn sleep(&self, secs: f64) -> BoxFuture<'static, ()> {
+            self.pauses.lock().unwrap().push(secs);
             self.clock.advance(secs);
             YieldOnce(false).boxed()
         }
@@ -3615,6 +4066,20 @@ mod tests {
         fn any_lock_duration(&self) -> bool { self.any_lock_duration.load(Ordering::SeqCst) }
 
         fn watcher_conf(&self) -> WatcherConf { WatcherConf::from_node_conf(&self.conf.lock().unwrap()) }
+
+        fn draw_delay_share(&self) -> u16 {
+            self.draws.fetch_add(1, Ordering::SeqCst);
+            self.share.load(Ordering::SeqCst)
+        }
+
+        fn coin_entry(&self, ticker: &str) -> Json {
+            self.coin_entries
+                .lock()
+                .unwrap()
+                .get(ticker)
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({"coin": ticker, "avg_blocktime": 60}))
+        }
 
         fn fee_addr(&self) -> Result<Vec<u8>, String> { Ok(vec![0xfe; 33]) }
 
@@ -3640,6 +4105,9 @@ mod tests {
         }
 
         fn store(&self) -> Option<Arc<dyn WatcherStore>> {
+            if let Some(file) = self.file_store.lock().unwrap().clone() {
+                return Some(file);
+            }
             self.store
                 .lock()
                 .unwrap()
@@ -3695,6 +4163,8 @@ mod tests {
         htlc_maker_key: Option<Vec<u8>>,
         /// The maker's key of each payment check and each search of the taker payment, in order.
         maker_keys_asked: Mutex<Vec<Vec<u8>>>,
+        /// The lock time the claim template's script gives: [`MAKER_LOCK`] unless a test says otherwise.
+        claim_lock_time: Script<Result<u64, String>>,
         /// The moment of the latest search of a payment and the number of searches at that moment, for
         /// [`TestCoin::guard_loop`].
         searches_at_one_moment: Mutex<(u64, usize)>,
@@ -3739,6 +4209,7 @@ mod tests {
                 final_looks: Mutex::default(),
                 htlc_maker_key: None,
                 maker_keys_asked: Mutex::default(),
+                claim_lock_time: script(|_, _| Ok(MAKER_LOCK)),
                 searches_at_one_moment: Mutex::default(),
             }
         }
@@ -3875,6 +4346,11 @@ mod tests {
         fn claim_redeem_script(&self, claim_template: &[u8]) -> Result<Vec<u8>, String> {
             assert_eq!(claim_template, CLAIM_TEMPLATE);
             Ok(b"redeem-script".to_vec())
+        }
+
+        fn claim_lock_time(&self, claim_template: &[u8]) -> Result<u64, String> {
+            assert_eq!(claim_template, CLAIM_TEMPLATE);
+            call(&self.claim_lock_time, self.clock.now(), 0)
         }
 
         async fn can_refund(&self, _locktime: u64) -> Result<CanRefundHtlc, String> {
@@ -4188,18 +4664,18 @@ mod tests {
     fn watcher_conf_is_read_when_a_job_starts() {
         let node = node();
         refund_sent_once_found(&node);
-        *node.env.conf.lock().unwrap() = serde_json::json!({"watcher_conf": {"refund_start_factor": 2.0}});
+        *node.env.conf.lock().unwrap() = serde_json::json!({"watcher_conf": {"refund_start_factor": 1.7}});
         // The configuration changes while the job runs.
         let env = node.env.clone();
         *node.taker.payment.lock().unwrap() = Box::new(move |_, _| {
-            *env.conf.lock().unwrap() = serde_json::json!({"watcher_conf": {"refund_start_factor": 3.0}});
+            *env.conf.lock().unwrap() = serde_json::json!({"watcher_conf": {"refund_start_factor": 1.9}});
             Ok(WatcherAnswer::Passed(PAYMENT.to_vec()))
         });
         assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
         let refund_at = node.taker.sent.lock().unwrap()[0].0;
-        assert!(refund_at >= START + 2 * LOCK, "{refund_at}");
-        assert!(
-            refund_at < START + 3 * LOCK,
+        assert_eq!(
+            refund_at,
+            start_plus_factor(START, 1.7, LOCK),
             "the change during the job does not apply to it"
         );
 
@@ -4207,7 +4683,10 @@ mod tests {
         node.taker.sent.lock().unwrap().clear();
         node.clock.set(START + 10);
         assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
-        assert!(node.taker.sent.lock().unwrap()[0].0 >= START + 3 * LOCK);
+        assert_eq!(
+            node.taker.sent.lock().unwrap()[0].0,
+            start_plus_factor(START, 1.9, LOCK)
+        );
     }
 
     // ── Admission, step by step (CRD ch.09 §9.10B B6) ────────────────
@@ -4672,15 +5151,15 @@ mod tests {
             |taker| taker.taker_search = script(|_, _| claimed(MAKERS_CLAIM)),
             |maker| {
                 let claim = claim_with_secret();
-                maker.maker_search = script(move |now, _| match now >= START + 2 * LOCK {
+                maker.maker_search = script(move |now, _| match now >= START + LOCK * 19 / 10 {
                     true => claimed(&claim),
                     false => spend(Spend::NotSpent),
                 });
             },
         );
-        *node.env.conf.lock().unwrap() = serde_json::json!({"watcher_conf": {"wait_maker_payment_spend_factor": 2.0}});
+        *node.env.conf.lock().unwrap() = serde_json::json!({"watcher_conf": {"wait_maker_payment_spend_factor": 1.9}});
         assert_eq!(node.run(), Some(WatcherResult::ClaimedByWatcher));
-        assert!(node.maker.sent.lock().unwrap()[0].0 >= START + 2 * LOCK);
+        assert_eq!(node.maker.sent.lock().unwrap()[0].0, START + LOCK * 19 / 10);
     }
 
     /// B8: after the watcher's refund, the maker's claim of the taker payment becomes final; the watcher reads the
@@ -4768,11 +5247,11 @@ mod tests {
         let node = node_with(|taker| taker.send = script(|_, _| Err("refused".into())), |_| ());
         assert!(matches!(node.run(), Some(WatcherResult::StoppedOnError(text)) if text.contains("unsettled")));
         assert!(node.taker.sent().len() > 100);
-        assert!(node.clock.now() >= payload().job_end());
+        assert!(node.clock.now() >= JOB_END);
         assert!(node.state().entries.is_empty() && node.state().jobs_total == 0);
     }
 
-    /// B9: a job that is not settled at the taker lock time plus 30 days ends with the error outcome.
+    /// B9: a job that is not settled at the maker payment's lock time plus 30 days ends with the error outcome.
     #[test]
     fn a_job_unsettled_at_its_end_ends_with_the_error_outcome() {
         let node = node_with(
@@ -4780,14 +5259,14 @@ mod tests {
             |_| (),
         );
         assert!(matches!(node.run(), Some(WatcherResult::StoppedOnError(text)) if text.contains("unsettled")));
-        assert!(node.clock.now() >= TAKER_LOCK + REOPEN_LOOKBACK_SECS);
+        assert!(node.clock.now() >= JOB_END);
     }
 
     /// B9: a coin method that never returns ends at the job's end, which releases the entry and the counts.
     #[test]
     fn a_coin_method_that_never_returns_ends_at_the_jobs_end() {
         let node = node();
-        *node.taker.payment_hangs_until.lock().unwrap() = Some(payload().job_end());
+        *node.taker.payment_hangs_until.lock().unwrap() = Some(JOB_END);
         assert!(matches!(node.run(), Some(WatcherResult::StoppedOnError(text)) if text.contains("unsettled")));
         let state = node.state();
         assert!(state.entries.is_empty());
@@ -4960,9 +5439,11 @@ mod tests {
     // ── Round 2: finality of the maker's claim after a refund, the own claim without a fetch, floors, identifiers ──
 
     /// B8: after the watcher's refund, a claim of the taker payment that is found but never becomes final does not lead
-    /// to a claim of the maker payment; the refused refund is still sent again, and the job ends at its end.
+    /// to a claim of the maker payment before the claim deadline; the refused refund is still sent again. At the claim
+    /// deadline the maker payment is claimed (status note of 2026-12-27 on the two deadlines), and the job ends at its
+    /// end.
     #[test]
-    fn after_the_refund_a_claim_that_never_becomes_final_leads_to_no_claim_of_the_maker_payment() {
+    fn after_the_refund_a_claim_that_never_becomes_final_leads_to_the_claim_of_the_maker_payment_at_the_deadline() {
         let node = node_with(|taker| taker.send = script(|_, _| Err("refused".into())), |_| ());
         node.taker.never_final.lock().unwrap().push(MAKERS_CLAIM.to_vec());
         let taker = node.taker.clone();
@@ -4971,9 +5452,19 @@ mod tests {
             false => claimed(MAKERS_CLAIM),
         });
         assert!(matches!(node.run(), Some(WatcherResult::StoppedOnError(text)) if text.contains("unsettled")));
-        assert!(node.maker.sent().is_empty(), "no claim of the maker payment");
+        assert_eq!(
+            node.maker.sent.lock().unwrap()[0].0,
+            CLAIM_DEADLINE,
+            "the claim of the maker payment"
+        );
         assert!(node.taker.sent().len() > 2, "the refund is sent again");
-        assert!(node.env.published().iter().all(|(ticker, _)| ticker == "TAKER"));
+        let published = node.env.published();
+        assert!(
+            published
+                .iter()
+                .all(|(ticker, tx)| ticker == "TAKER" || (ticker == "MAKER" && *tx == claim_with_secret())),
+            "the maker's claim of the taker payment is not published"
+        );
     }
 
     /// B8: after the watcher's refund, a claim of the taker payment that does not become final and is then replaced by
@@ -4999,7 +5490,7 @@ mod tests {
     /// payment only once it is final.
     #[test]
     fn after_the_refund_the_maker_payment_is_claimed_once_the_makers_claim_is_final() {
-        let final_from = START + 2 * LOCK;
+        let final_from = START + 14_000;
         let node = node_with(
             |taker| taker.finality = script(move |now, _| now >= final_from),
             |maker| {
@@ -5543,6 +6034,10 @@ mod tests {
             self.update(key, |row| row.own_tx_id = Some(tx_id.to_vec()))
         }
 
+        fn set_job_end(&self, key: &JobKey, job_end: u64) -> Result<(), String> {
+            self.update(key, |row| row.job_end = job_end)
+        }
+
         fn set_ended(&self, key: &JobKey, ended_at: u64, outcome: StoredOutcome) -> Result<(), String> {
             self.update(key, |row| {
                 if row.ended.is_none() {
@@ -5626,6 +6121,8 @@ mod tests {
             env.add(self.maker.clone());
             *env.conf.lock().unwrap() = self.env.conf.lock().unwrap().clone();
             *env.store.lock().unwrap() = self.env.store.lock().unwrap().clone();
+            *env.file_store.lock().unwrap() = self.env.file_store.lock().unwrap().clone();
+            *env.coin_entries.lock().unwrap() = self.env.coin_entries.lock().unwrap().clone();
             Node {
                 clock: self.clock.clone(),
                 env,
@@ -5749,7 +6246,7 @@ mod tests {
             "the payload as received"
         );
         assert_eq!(row.check, StoredCheck::Payment);
-        assert_eq!(row.job_end, TAKER_LOCK + REOPEN_LOOKBACK_SECS);
+        assert_eq!(row.job_end, JOB_END);
         assert!(
             row.own_tx_id.as_deref() == Some(REFUND_TEMPLATE),
             "the refund's identifier"
@@ -6014,7 +6511,7 @@ mod tests {
         let resumed = restarted.resume();
         assert_eq!(resumed.len(), 1);
         // The job holds its entry; the sweep past the job's end leaves its row to it.
-        node.clock.set(payload().job_end() + 1);
+        node.clock.set(JOB_END + 1);
         restarted.sweep();
         assert!(node.row().unwrap().ended.is_none());
         drop(resumed);
@@ -6084,7 +6581,7 @@ mod tests {
     fn a_row_whose_end_passed_before_the_restart_is_ended_with_the_error_outcome() {
         let node = refund_scenario();
         node.crash_when(passed_check(StoredCheck::Payment));
-        node.clock.set(payload().job_end());
+        node.clock.set(JOB_END);
         let restarted = node.restarted();
         restarted.sweep();
         assert!(matches!(
@@ -6097,7 +6594,7 @@ mod tests {
         // A resume pass ends such a row too.
         let node = refund_scenario();
         node.crash_when(passed_check(StoredCheck::Payment));
-        node.clock.set(payload().job_end() + 1);
+        node.clock.set(JOB_END + 1);
         let restarted = node.restarted();
         assert!(restarted.resume().is_empty());
         assert!(matches!(
@@ -6231,9 +6728,10 @@ mod tests {
             maker_coin: other.maker_coin.clone(),
             payload: mm2_p2p::encode_message(&other).unwrap(),
             check: StoredCheck::Payment,
-            job_end: other.job_end(),
+            job_end: JOB_END,
             ended: None,
             own_tx_id: None,
+            delay_share: None,
         }
     }
 
@@ -6750,34 +7248,39 @@ mod tests {
     }
 
     // ── After a refund, the watcher helps the maker's claim until a time bound (CRD ch.09 §9.10B, status note of
-    // 2026-12-26) ──
+    // 2026-12-26; the help end replaced by the two deadlines in the status note on the two deadlines) ──
 
-    /// The help end of [`payload`]: start + 1.75 × lock.
-    const HELP_END: u64 = START + LOCK * 7 / 4;
-
-    /// When the watcher sends its refund with the default refund start: at the first search at or after start + 1.5 ×
-    /// lock, the searches running at start + 70 + 300·k.
-    const REFUND_AT: u64 = START + 11_770;
+    /// When the watcher sends its refund with the default refund start: exactly at start + 1.5 × lock, the wait for a
+    /// spend of the taker payment running a round at the refund start.
+    const REFUND_AT: u64 = START + 11_700;
 
     /// The maker's claim of the taker payment before it was replaced, for example by a fee bump.
     const MAKERS_EARLIER_CLAIM: &[u8] = b"makers-claim-before-a-fee-bump";
 
     /// The moment of round `k` of the wait that follows the watcher's refund sent at [`REFUND_AT`] (round 0 follows
-    /// the send at once).
-    fn round(k: u64) -> u64 { REFUND_AT + 300 * k }
+    /// the send at once): 300 seconds apart up to round 11 (start + 15,000), round 12 at the refund deadline, rounds
+    /// 13 and 14 60 seconds apart, round 15 at the claim deadline.
+    fn round(k: u64) -> u64 { follow_rounds(REFUND_AT).nth(k as usize).unwrap() }
 
     /// The seconds since the watcher's first send on the taker coin (its refund), if it sent one.
     fn since_refund(taker: &TestCoin, now: u64) -> Option<u64> {
         taker.sent.lock().unwrap().first().map(|(at, _)| now - at)
     }
 
+    /// The round of the wait that follows the watcher's first send on the taker coin (its refund) that runs at `now`,
+    /// counted from 0 at the send, if the watcher sent one.
+    fn round_after_refund(taker: &TestCoin, now: u64) -> Option<u64> {
+        let first_send = taker.sent.lock().unwrap().first().map(|(at, _)| *at)?;
+        Some(follow_rounds(first_send).take_while(|at| *at <= now).count() as u64 - 1)
+    }
+
     /// Scripts the search of the taker payment: not spent until the watcher's refund is sent, then `after(k)` in round
     /// `k` after the send.
     fn follow_after_refund(node: &Node, after: impl Fn(u64) -> Result<SpendSearch, String> + Send + 'static) {
         let taker = node.taker.clone();
-        *node.taker.taker_search.lock().unwrap() = Box::new(move |now, _| match since_refund(&taker, now) {
+        *node.taker.taker_search.lock().unwrap() = Box::new(move |now, _| match round_after_refund(&taker, now) {
             None => spend(Spend::NotSpent),
-            Some(secs) => after(secs / 300),
+            Some(k) => after(k),
         });
     }
 
@@ -6785,23 +7288,24 @@ mod tests {
     fn claim_final_from_round(node: &Node, k: u64) {
         let taker = node.taker.clone();
         *node.taker.finality.lock().unwrap() =
-            Box::new(move |now, _| since_refund(&taker, now).is_some_and(|secs| secs >= 300 * k));
+            Box::new(move |now, _| round_after_refund(&taker, now).is_some_and(|round| round >= k));
     }
 
     /// A node whose watcher claims the maker payment once the maker's claim of the taker payment is final; `refused`
     /// makes the taker coin's backend refuse every send, the refund included.
     fn help_node(refused: bool) -> Node {
-        node_with(
+        let node = node_with(
             |taker| {
                 if refused {
                     taker.send = script(|_, _| Err("refused".into()));
                 }
             },
-            |maker| {
-                let claim = claim_with_secret();
-                maker.maker_search = script(move |_, _| claimed(&claim));
-            },
-        )
+            |_| (),
+        );
+        // The maker payment reads not spent until the watcher claims it, so that a look at it before a refund finds it
+        // not claimed (decision of 2026-12-28).
+        maker_spend_until_watchers_claim(&node, |_| spend(Spend::NotSpent));
+        node
     }
 
     /// Every send on the taker coin, with its moment. (t6) No round sends both the maker's claim and the refund: the
@@ -6818,23 +7322,33 @@ mod tests {
         rounds.into_iter().map(|at| (at, tx.to_vec())).collect()
     }
 
-    /// The test moments sit where the scenarios need them: the help end is fixed at start + 1.75 × lock, between
-    /// rounds 6 and 7 after the watcher's refund.
+    /// The rounds after the watcher's refund sit where the scenarios need them: the refund exactly at the refund start,
+    /// the rounds at the search interval up to the refund deadline, a round at each deadline, and from the refund
+    /// deadline on a round every 60 seconds (a third of the 180-second margins). A refused refund is sent again in
+    /// every round in which the taker payment reads not spent.
     #[test]
-    fn the_help_end_is_start_plus_seven_quarters_of_the_lock_duration() {
-        assert_eq!(CLAIM_HELP_END_FACTOR, 1.75);
-        assert_eq!(start_plus_factor(START, CLAIM_HELP_END_FACTOR, LOCK), HELP_END);
-        assert!(round(6) < HELP_END && round(7) >= HELP_END);
-        assert_eq!((REFUND_AT - START - 70) % 300, 0);
-        let refund_start = start_plus_factor(START, REFUND_START_FACTOR, LOCK);
-        assert!(REFUND_AT >= refund_start && REFUND_AT - 300 < refund_start);
+    fn the_rounds_after_the_watchers_refund_sit_at_the_deadlines() {
+        assert_eq!(start_plus_factor(START, REFUND_START_FACTOR, LOCK), REFUND_AT);
+        assert_eq!(round(11), START + 15_000);
+        assert_eq!(round(12), REFUND_DEADLINE);
+        assert_eq!([round(13), round(14)], [REFUND_DEADLINE + 60, REFUND_DEADLINE + 120]);
+        assert_eq!(round(15), CLAIM_DEADLINE);
+        assert_eq!(round(16), CLAIM_DEADLINE + 60);
+        let node = help_node(true);
+        follow_after_refund(&node, |k| match k {
+            0..=16 => spend(Spend::NotSpent),
+            _ => refunded(REFUND_TEMPLATE),
+        });
+        assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
+        assert_eq!(taker_sends(&node), sends_of(REFUND_TEMPLATE, (0..=16).map(round)));
+        assert_eq!(node.clock.now(), round(17));
     }
 
-    /// (t1) A maker's claim seen not final before the help end: the refused refund is not sent again; the claim is
-    /// sent at each search interval from its second round on; once it is final, the maker payment is claimed for the
-    /// taker.
+    /// (t1) A maker's claim seen not final before the refund deadline: the refused refund is not sent again; the claim
+    /// is sent at each search interval from its second round on; once it is final, the maker payment is claimed for
+    /// the taker.
     #[test]
-    fn before_the_help_end_a_seen_makers_claim_is_sent_instead_of_the_refund() {
+    fn before_the_refund_deadline_a_seen_makers_claim_is_sent_instead_of_the_refund() {
         let node = help_node(true);
         follow_after_refund(&node, |k| match k {
             0 => spend(Spend::NotSpent),
@@ -6859,77 +7373,77 @@ mod tests {
         );
     }
 
-    /// (t2) A maker's claim seen not final across the help end: it is sent before the help end; from the first round at
-    /// or after it the refused refund is sent again and the claim no more. With an accepted refund, a seen claim leads
-    /// to no send at all from the help end on.
+    /// (t2) A maker's claim seen not final across the refund deadline: it is sent before the refund deadline; from the
+    /// round exactly at the refund deadline the refused refund is sent again and the claim no more. With an accepted
+    /// refund, the rounds from the refund deadline send no refund, so they still send the claim.
     #[test]
-    fn a_makers_claim_not_final_across_the_help_end_is_sent_only_before_it() {
+    fn a_makers_claim_not_final_across_the_refund_deadline_gives_way_to_a_refused_refund_from_it() {
         for refused in [true, false] {
             let node = help_node(refused);
             follow_after_refund(&node, |k| match k {
                 0 => spend(Spend::NotSpent),
                 _ => claimed(MAKERS_CLAIM),
             });
-            claim_final_from_round(&node, 10);
+            claim_final_from_round(&node, 14);
             assert_eq!(node.run(), Some(WatcherResult::ClaimedByWatcher));
-            let refunds_after = match refused {
-                true => vec![round(7), round(8), round(9)],
-                false => vec![],
+            let from_the_refund_deadline = match refused {
+                true => sends_of(REFUND_TEMPLATE, [round(12), round(13)]),
+                false => sends_of(MAKERS_CLAIM, [round(12), round(13)]),
             };
             let expected = [
                 sends_of(REFUND_TEMPLATE, [REFUND_AT]),
-                sends_of(MAKERS_CLAIM, (2..=6).map(round)),
-                sends_of(REFUND_TEMPLATE, refunds_after),
+                sends_of(MAKERS_CLAIM, (2..=11).map(round)),
+                from_the_refund_deadline,
             ]
             .concat();
             assert_eq!(taker_sends(&node), expected, "refused: {refused}");
-            assert_eq!(*node.maker.sent.lock().unwrap(), [(round(10), claim_with_secret())]);
+            assert_eq!(*node.maker.sent.lock().unwrap(), [(round(14), claim_with_secret())]);
         }
     }
 
-    /// (t3) A maker's claim seen first only after the help end is never sent: the refused refund is sent again as
-    /// before this note.
+    /// (t3) A maker's claim seen first only from the refund deadline on is not sent while the refused refund is: the
+    /// refund is sent again in every round.
     #[test]
-    fn a_makers_claim_seen_first_after_the_help_end_is_never_sent() {
+    fn a_makers_claim_seen_first_from_the_refund_deadline_is_not_sent_while_the_refused_refund_is() {
         let node = help_node(true);
         follow_after_refund(&node, |k| match k {
-            0..=6 => spend(Spend::NotSpent),
+            0..=11 => spend(Spend::NotSpent),
             _ => claimed(MAKERS_CLAIM),
         });
-        claim_final_from_round(&node, 10);
+        claim_final_from_round(&node, 14);
         assert_eq!(node.run(), Some(WatcherResult::ClaimedByWatcher));
-        let expected = sends_of(REFUND_TEMPLATE, [REFUND_AT].into_iter().chain((1..=9).map(round)));
+        let expected = sends_of(REFUND_TEMPLATE, (0..=13).map(round));
         assert_eq!(taker_sends(&node), expected);
-        assert_eq!(*node.maker.sent.lock().unwrap(), [(round(10), claim_with_secret())]);
+        assert_eq!(*node.maker.sent.lock().unwrap(), [(round(14), claim_with_secret())]);
     }
 
-    /// (t4) A maker's claim that disappears before the help end: the last claim seen is sent at each search interval
-    /// until the help end, the accepted refund is not; from the help end on the refund is sent again and the claim
-    /// is not.
+    /// (t4) A maker's claim that disappears before the refund deadline: the last claim seen is sent at each search
+    /// interval until the refund deadline, the accepted refund is not; from the round exactly at the refund deadline
+    /// the refund is sent again and the claim is not.
     #[test]
-    fn a_makers_claim_that_disappears_is_sent_again_until_the_help_end() {
+    fn a_makers_claim_that_disappears_is_sent_again_until_the_refund_deadline() {
         let node = help_node(false);
         node.taker.never_final.lock().unwrap().push(MAKERS_CLAIM.to_vec());
         follow_after_refund(&node, |k| match k {
             1 => claimed(MAKERS_CLAIM),
-            0 | 2..=9 => spend(Spend::NotSpent),
+            0 | 2..=14 => spend(Spend::NotSpent),
             _ => refunded(REFUND_TEMPLATE),
         });
         assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
         let expected = [
             sends_of(REFUND_TEMPLATE, [REFUND_AT]),
-            sends_of(MAKERS_CLAIM, (2..=6).map(round)),
-            sends_of(REFUND_TEMPLATE, (7..=9).map(round)),
+            sends_of(MAKERS_CLAIM, (2..=11).map(round)),
+            sends_of(REFUND_TEMPLATE, (12..=14).map(round)),
         ]
         .concat();
         assert_eq!(taker_sends(&node), expected);
-        assert_eq!(node.clock.now(), round(10));
+        assert_eq!(node.clock.now(), round(15));
         assert!(node.maker.sent().is_empty());
         assert_eq!(node.env.published(), [("TAKER".to_owned(), REFUND_TEMPLATE.to_vec())]);
     }
 
-    /// (t4) A maker's claim seen, then not spent, then seen again before the help end: the second sighting sends at
-    /// once, because the claim was seen in an earlier round.
+    /// (t4) A maker's claim seen, then not spent, then seen again before the refund deadline: the second sighting
+    /// sends at once, because the claim was seen in an earlier round.
     #[test]
     fn a_makers_claim_seen_again_after_a_not_spent_round_is_sent_at_once() {
         let node = help_node(false);
@@ -6948,10 +7462,12 @@ mod tests {
         assert_eq!(*node.maker.sent.lock().unwrap(), [(round(4), claim_with_secret())]);
     }
 
-    /// (t5) A maker's claim that becomes final after the help end, even after the maker payment's lock time (start + 2
-    /// × lock), still leads to the claim of the maker payment for the taker.
+    /// (t5) A maker's claim that is not final at the claim deadline, while the watcher's accepted refund competes with
+    /// it: the round exactly at the claim deadline claims the maker payment for the taker and does not send the
+    /// maker's claim; the job then follows that claim until it is final, after the maker payment's lock time (start +
+    /// 2 × lock).
     #[test]
-    fn a_makers_claim_final_after_the_help_end_still_leads_to_the_claim_of_the_maker_payment() {
+    fn a_makers_claim_not_final_at_the_claim_deadline_leads_to_the_claim_of_the_maker_payment_there() {
         let final_from = START + 2 * LOCK + 600;
         let node = help_node(false);
         *node.taker.finality.lock().unwrap() = Box::new(move |now, _| now >= final_from);
@@ -6960,24 +7476,28 @@ mod tests {
             _ => claimed(MAKERS_CLAIM),
         });
         assert_eq!(node.run(), Some(WatcherResult::ClaimedByWatcher));
+        let until_the_claim_deadline: Vec<(u64, Vec<u8>)> = taker_sends(&node)
+            .into_iter()
+            .filter(|(at, _)| *at <= CLAIM_DEADLINE)
+            .collect();
         let expected = [
             sends_of(REFUND_TEMPLATE, [REFUND_AT]),
-            sends_of(MAKERS_CLAIM, (2..=6).map(round)),
+            sends_of(MAKERS_CLAIM, (2..=14).map(round)),
         ]
         .concat();
-        assert_eq!(taker_sends(&node), expected);
-        let first_round_final = (0..).map(round).find(|at| *at >= final_from).unwrap();
+        assert_eq!(until_the_claim_deadline, expected);
         assert_eq!(*node.maker.sent.lock().unwrap(), [(
-            first_round_final,
+            CLAIM_DEADLINE,
             claim_with_secret()
         )]);
+        assert_eq!(refunds_sent(&node), [REFUND_AT], "the refund is not sent again");
     }
 
-    /// (t7) A refund of the taker was seen, then replaced by the maker's claim: before the help end the claim is sent
-    /// and, once it is gone, the last claim seen; the wait does not start the watcher's refund although the refund may
-    /// start. From the help end on it does.
+    /// (t7) A refund of the taker was seen, then replaced by the maker's claim: before the refund deadline the claim is
+    /// sent and, once it is gone, the last claim seen; the wait does not start the watcher's refund although the
+    /// refund may start. The round exactly at the refund deadline starts it.
     #[test]
-    fn after_a_seen_refund_the_makers_claim_is_helped_and_the_refund_waits_for_the_help_end() {
+    fn after_a_seen_refund_the_makers_claim_is_helped_and_the_refund_waits_for_the_refund_deadline() {
         let node = help_node(false);
         node.taker.never_final.lock().unwrap().push(TAKERS_REFUND.to_vec());
         node.taker.never_final.lock().unwrap().push(MAKERS_CLAIM.to_vec());
@@ -6997,13 +7517,15 @@ mod tests {
         });
         assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
         // The claim is first seen at start + 9070, in the wait that follows the taker's refund seen at start + 8170.
-        let claim_rounds = (0..).map(|k| START + 9_370 + 300 * k).take_while(|at| *at < HELP_END);
+        let claim_rounds = (0..)
+            .map(|k| START + 9_370 + 300 * k)
+            .take_while(|at| *at < REFUND_DEADLINE);
         let expected = [
             sends_of(MAKERS_CLAIM, claim_rounds),
-            sends_of(REFUND_TEMPLATE, [round(7)]),
+            sends_of(REFUND_TEMPLATE, [REFUND_DEADLINE]),
         ]
         .concat();
-        assert_eq!(expected.len(), 16);
+        assert_eq!(expected.len(), 21);
         assert!(
             expected.iter().any(|(at, _)| *at >= START + LOCK * 3 / 2),
             "past the refund start"
@@ -7040,31 +7562,33 @@ mod tests {
         assert_eq!(*node.maker.sent.lock().unwrap(), [(round(6), claim_with_secret())]);
     }
 
-    /// With a refund start factor of 1.75 or more, the help after the watcher's refund never applies: the refused
-    /// refund is sent again in the rounds that see the maker's claim, and the claim is never sent.
+    /// With a refund start factor that puts the refund start past the refund deadline, the refund starts at the
+    /// refund deadline and the help after the watcher's refund never applies: the refused refund is sent again in the
+    /// rounds that see the maker's claim, and the claim is never sent.
     #[test]
-    fn with_a_late_refund_start_the_help_never_applies() {
+    fn with_a_refund_start_at_the_refund_deadline_the_help_never_applies() {
         let node = help_node(true);
-        *node.env.conf.lock().unwrap() = serde_json::json!({"watcher_conf": {"refund_start_factor": 1.8}});
+        *node.env.conf.lock().unwrap() = serde_json::json!({"watcher_conf": {"refund_start_factor": 1.96}});
         follow_after_refund(&node, |k| match k {
             0 => spend(Spend::NotSpent),
             _ => claimed(MAKERS_CLAIM),
         });
-        claim_final_from_round(&node, 4);
+        claim_final_from_round(&node, 2);
         assert_eq!(node.run(), Some(WatcherResult::ClaimedByWatcher));
-        let sent = taker_sends(&node);
-        let refund_at = sent[0].0;
-        assert!(refund_at >= START + LOCK * 9 / 5);
-        // The refund, then the refund again in rounds 1 to 3, which see the claim; round 4 sees it final.
-        let expected = sends_of(REFUND_TEMPLATE, (0..4).map(|k| refund_at + 300 * k));
-        assert_eq!(sent, expected);
+        // The refund, then the refund again in round 1, which sees the claim; round 2 sees it final.
+        let expected = sends_of(REFUND_TEMPLATE, [REFUND_DEADLINE, REFUND_DEADLINE + 60]);
+        assert_eq!(taker_sends(&node), expected);
+        assert_eq!(*node.maker.sent.lock().unwrap(), [(
+            REFUND_DEADLINE + 120,
+            claim_with_secret()
+        )]);
     }
 
     /// (t9) A resumed job comes back to the wait through the search of the taker payment: the refund it sees there,
     /// although its own from before the restart, leads to the wait without a refund of its own. The claim seen before
-    /// the restart is not carried: the first send comes one search interval after the claim is seen again. After the
-    /// help end, a not-spent output starts the refund (published, as a refund the wait starts is), which an own refund
-    /// carried into the wait would not be.
+    /// the restart is not carried: the first send comes one search interval after the claim is seen again. From the
+    /// refund deadline on, a not-spent output starts the refund (published, as a refund the wait starts is), which an
+    /// own refund carried into the wait would not be.
     #[test]
     fn a_resumed_job_helps_the_makers_claim_from_one_interval_after_it_sees_it_again() {
         let node = help_node(false).with_store();
@@ -7108,19 +7632,21 @@ mod tests {
             2,
             "the search of the resume and the first round of the wait"
         );
-        // Seen again at resume + 300; sent from resume + 600; the last claim seen until the help end (resume + 980).
-        assert!(resumed_at + 900 < HELP_END && resumed_at + 1_200 >= HELP_END);
+        // Seen again at resume + 300; sent from resume + 600; the last claim seen until the refund deadline (resume +
+        // 2640), the last regular round before it at resume + 2400.
+        assert_eq!(REFUND_DEADLINE - resumed_at, 2_640);
         let expected = [
             sends_of(REFUND_TEMPLATE, [REFUND_AT]),
-            sends_of(MAKERS_CLAIM, [round(2), resumed_at + 600, resumed_at + 900]),
-            sends_of(REFUND_TEMPLATE, [resumed_at + 1_200]),
+            sends_of(MAKERS_CLAIM, [round(2)]),
+            sends_of(MAKERS_CLAIM, (2..=8).map(|k| resumed_at + 300 * k)),
+            sends_of(REFUND_TEMPLATE, [REFUND_DEADLINE]),
         ]
         .concat();
         assert_eq!(taker_sends(&node), expected);
         assert_eq!(
             restarted.env.published(),
             [("TAKER".to_owned(), REFUND_TEMPLATE.to_vec())],
-            "the refund the wait started after the help end"
+            "the refund the wait started at the refund deadline"
         );
         assert!(node.maker.sent().is_empty());
         assert_eq!(
@@ -7129,75 +7655,9 @@ mod tests {
         );
     }
 
-    /// When the watcher of [`pinned_help_node`] sends its refund: at the first search at or after start + 1.5 × lock,
-    /// the searches running at start + 150 + 300·k.
-    const PINNED_REFUND_AT: u64 = START + 11_850;
-
-    /// The moment of round `k` of the wait that follows the refund sent at [`PINNED_REFUND_AT`].
-    fn pinned_round(k: u64) -> u64 { PINNED_REFUND_AT + 300 * k }
-
-    /// A [`help_node`] whose first search runs at start + 150 (`wait_taker_payment` 140 after the job starts at start
-    /// + 10): round 6 after the watcher's refund falls exactly on the help end.
-    fn pinned_help_node(refused: bool) -> Node {
-        let node = help_node(refused);
-        *node.env.conf.lock().unwrap() = serde_json::json!({"watcher_conf": {"wait_taker_payment": 140}});
-        node
-    }
-
-    /// The round exactly at the help end already acts as from the help end on: a maker's claim seen there, not final,
-    /// is not sent, and the refused refund is sent again.
-    #[test]
-    fn at_exactly_the_help_end_a_seen_makers_claim_is_no_longer_sent() {
-        assert_eq!(pinned_round(6), HELP_END);
-        let refund_start = start_plus_factor(START, REFUND_START_FACTOR, LOCK);
-        assert!(PINNED_REFUND_AT >= refund_start && PINNED_REFUND_AT - 300 < refund_start);
-        let node = pinned_help_node(true);
-        follow_after_refund(&node, |k| match k {
-            0 => spend(Spend::NotSpent),
-            _ => claimed(MAKERS_CLAIM),
-        });
-        claim_final_from_round(&node, 8);
-        assert_eq!(node.run(), Some(WatcherResult::ClaimedByWatcher));
-        let expected = [
-            sends_of(REFUND_TEMPLATE, [PINNED_REFUND_AT]),
-            sends_of(MAKERS_CLAIM, (2..=5).map(pinned_round)),
-            sends_of(REFUND_TEMPLATE, [pinned_round(6), pinned_round(7)]),
-        ]
-        .concat();
-        assert_eq!(taker_sends(&node), expected);
-        assert_eq!(*node.maker.sent.lock().unwrap(), [(
-            pinned_round(8),
-            claim_with_secret()
-        )]);
-    }
-
-    /// The round exactly at the help end already acts as from the help end on: after a maker's claim that
-    /// disappeared, a not-spent round there sends the accepted refund again, not the last claim seen.
-    #[test]
-    fn at_exactly_the_help_end_a_not_spent_round_sends_the_refund_and_not_the_last_claim() {
-        assert_eq!(pinned_round(6), HELP_END);
-        let node = pinned_help_node(false);
-        node.taker.never_final.lock().unwrap().push(MAKERS_CLAIM.to_vec());
-        follow_after_refund(&node, |k| match k {
-            1 => claimed(MAKERS_CLAIM),
-            0 | 2..=8 => spend(Spend::NotSpent),
-            _ => refunded(REFUND_TEMPLATE),
-        });
-        assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
-        let expected = [
-            sends_of(REFUND_TEMPLATE, [PINNED_REFUND_AT]),
-            sends_of(MAKERS_CLAIM, (2..=5).map(pinned_round)),
-            sends_of(REFUND_TEMPLATE, (6..=8).map(pinned_round)),
-        ]
-        .concat();
-        assert_eq!(taker_sends(&node), expected);
-        assert_eq!(node.clock.now(), pinned_round(9));
-        assert!(node.maker.sent().is_empty());
-        assert_eq!(node.env.published(), [("TAKER".to_owned(), REFUND_TEMPLATE.to_vec())]);
-    }
-
-    /// A refund that is not final, seen between the maker's claim and a not-spent round before the help end: the round
-    /// that sees the refund sends nothing, and the not-spent rounds after it send the last claim seen, not the refund.
+    /// A refund that is not final, seen between the maker's claim and a not-spent round before the refund deadline:
+    /// the round that sees the refund sends nothing, and the not-spent rounds after it send the last claim seen, not
+    /// the refund.
     #[test]
     fn a_refund_seen_between_the_claim_and_a_not_spent_round_keeps_the_last_claim() {
         let node = help_node(false);
@@ -7228,13 +7688,10 @@ mod tests {
     /// The first search at or after the taker lock time: the searches of the taker payment run at start + 70 + 300·k.
     const CLAIM_AT: u64 = START + 7_870;
 
-    /// The first round at or after the help end of the wait that follows the taker payment after a claim entered at
-    /// [`CLAIM_AT`].
-    const AT_HELP_END: u64 = START + 13_870;
-
-    /// The first round at or after the refund start with a refund start factor of 3.0 (start + 23,400) of the wait
-    /// entered at [`CLAIM_AT`].
-    const AT_LATE_REFUND_START: u64 = START + 23_470;
+    /// When a job that has not acted starts its refund in the wait entered with the maker payment refunded, which sees
+    /// that refund at start + 9070: at the first round at or after the refund start (start + 11,700); the rounds of
+    /// that wait run at the search interval and are cut only at the deadlines.
+    const MARKED_REFUND_AT: u64 = START + 11_770;
 
     /// The maker's refund of the maker payment.
     const MAKERS_REFUND: &[u8] = b"makers-refund-of-the-maker-payment";
@@ -7287,23 +7744,30 @@ mod tests {
         *node.env.conf.lock().unwrap() = serde_json::json!({"watcher_conf": {"refund_start_factor": 3.0}});
     }
 
-    /// The test moments sit where the scenarios need them.
+    /// The test moments sit where the scenarios need them: the wait after a claim entered at [`CLAIM_AT`] runs a
+    /// round exactly at each deadline, the last regular round before the refund deadline at start + 15,070.
     #[test]
     fn the_moments_of_the_scenarios_after_a_claim() {
         assert_eq!((CLAIM_AT - START - 70) % 300, 0);
         const { assert!(CLAIM_AT >= TAKER_LOCK && CLAIM_AT - 300 < TAKER_LOCK) };
-        const { assert!(AT_HELP_END >= HELP_END && AT_HELP_END - 300 < HELP_END) };
-        assert_eq!((AT_HELP_END - CLAIM_AT) % 300, 0);
-        let late = start_plus_factor(START, 3.0, LOCK);
-        assert!(AT_LATE_REFUND_START >= late && AT_LATE_REFUND_START - 300 < late);
-        assert_eq!((AT_LATE_REFUND_START - CLAIM_AT) % 300, 0);
-        // The maker's refunds below come after the maker payment's lock time.
-        const { assert!(START + 2 * LOCK < START + 16_000) };
+        let rounds: Vec<u64> = follow_rounds(CLAIM_AT).take_while(|at| *at <= CLAIM_DEADLINE).collect();
+        assert_eq!(rounds[rounds.len() - 5..], [
+            START + 15_070,
+            REFUND_DEADLINE,
+            REFUND_DEADLINE + 60,
+            REFUND_DEADLINE + 120,
+            CLAIM_DEADLINE
+        ]);
+        let refund_start = start_plus_factor(START, REFUND_START_FACTOR, LOCK);
+        assert!(MARKED_REFUND_AT >= refund_start && MARKED_REFUND_AT - 300 < refund_start);
+        assert_eq!((MARKED_REFUND_AT - START - 9_070) % 300, 0);
+        // The maker's refunds at start + 16,000 below come after the maker payment's lock time.
+        const { assert!(MAKER_LOCK < START + 16_000) };
     }
 
     /// (c1) The wait for the taker's own claim ends with the maker's claim not final: no claim of the maker payment at
     /// the wait end; the job follows the taker payment, sends the claim from the second round on, and claims the maker
-    /// payment once the claim is final, before the help end.
+    /// payment once the claim is final, before the refund deadline.
     #[test]
     fn c1_a_claim_not_final_at_the_end_of_the_wait_is_followed_until_it_is_final() {
         let final_from = TAKER_LOCK + 1_000;
@@ -7393,14 +7857,14 @@ mod tests {
     }
 
     /// (c5) A job resumed after its own refund finds the maker's claim, not final, and its own refund wins before the
-    /// help end: the job ends refunded by the watcher, and the maker payment is never claimed.
+    /// refund deadline: the job ends refunded by the watcher, and the maker payment is never claimed.
     #[test]
     fn c5_a_resumed_job_whose_own_refund_wins_over_a_claim_not_final_ends_refunded_by_the_watcher() {
         let node = node().with_store();
         node.taker.never_final.lock().unwrap().push(MAKERS_CLAIM.to_vec());
         node.crash_when(|node| node.row().is_some_and(|row| row.own_tx_id.is_some()));
         let resumed_at = node.clock.now();
-        assert!(resumed_at >= REFUND_AT && resumed_at + 900 < HELP_END);
+        assert!(resumed_at >= REFUND_AT && resumed_at + 900 < REFUND_DEADLINE);
         *node.taker.taker_search.lock().unwrap() = Box::new(move |now, _| match now < resumed_at + 900 {
             true => claimed(MAKERS_CLAIM),
             false => refunded(REFUND_TEMPLATE),
@@ -7465,64 +7929,43 @@ mod tests {
         );
     }
 
-    /// (c8) Wait-end factor 0.5: the follow wait after a claim starts before the taker lock time and acts as before
-    /// the help end: the claim is sent from the second round on, the maker payment is not looked at, and the maker
-    /// payment is claimed once the claim is final.
+    /// (c9) Wait-end factor 1.955: the follow wait after a claim starts between the two deadlines, so it applies the
+    /// refund phase from its first round: it looks at the maker payment, sends the maker's claim that is not final
+    /// from its second round on and no refund, and the round exactly at the claim deadline claims the maker payment
+    /// without sending that claim.
     #[test]
-    fn c8_a_follow_wait_after_a_claim_starting_before_the_taker_lock_acts_as_before_the_help_end() {
+    fn c9_a_follow_wait_after_a_claim_starting_between_the_deadlines_sends_the_claim_until_the_claim_deadline() {
         let node = node_with(
             |taker| taker.taker_search = script(|_, _| claimed(MAKERS_CLAIM)),
             |_| (),
         );
-        let wait_end = wait_end_factor(&node, 0.5);
-        assert!(wait_end < TAKER_LOCK);
-        let final_from = wait_end + 900;
-        *node.taker.finality.lock().unwrap() = Box::new(move |now, _| now >= final_from);
+        let wait_end = wait_end_factor(&node, 1.955);
+        assert!(wait_end > REFUND_DEADLINE && wait_end + 120 < CLAIM_DEADLINE);
+        *node.taker.finality.lock().unwrap() = Box::new(|now, _| now >= CLAIM_DEADLINE + 600);
         maker_spend_until_watchers_claim(&node, |_| spend(Spend::NotSpent));
         assert_eq!(node.run(), Some(WatcherResult::ClaimedByWatcher));
-        assert_eq!(*node.maker.sent.lock().unwrap(), [(final_from, claim_with_secret())]);
+        assert_eq!(
+            node.maker.sent.lock().unwrap()[0],
+            (CLAIM_DEADLINE, claim_with_secret())
+        );
         let sends_in_follow: Vec<u64> = makers_claim_sends(&node)
             .into_iter()
-            .filter(|at| *at >= wait_end)
+            .filter(|at| *at >= wait_end && *at <= CLAIM_DEADLINE)
             .collect();
-        assert_eq!(sends_in_follow, [wait_end + 300, wait_end + 600]);
-        let fetches_before_the_claim: Vec<u64> = node
-            .maker
-            .fetch_calls
-            .lock()
-            .unwrap()
-            .iter()
-            .copied()
-            .filter(|at| *at < final_from)
-            .collect();
-        assert_eq!(fetches_before_the_claim, [START + 70], "no fetch in the follow wait");
-        assert!(refunds_sent(&node).is_empty());
-    }
-
-    /// (c9) Wait-end factor 2.0: the follow wait after a claim starts after the help end, so its first round looks at
-    /// the maker payment and claims it on the maker's claim that is not final, without sending that claim.
-    #[test]
-    fn c9_a_follow_wait_after_a_claim_starting_after_the_help_end_claims_in_its_first_round() {
-        let node = node_with(
-            |taker| taker.taker_search = script(|_, _| claimed(MAKERS_CLAIM)),
-            |_| (),
+        assert_eq!(sends_in_follow, [wait_end + 60, wait_end + 120]);
+        assert!(
+            makers_claim_looks(&node).contains(&wait_end),
+            "the look in the first round"
         );
-        let wait_end = wait_end_factor(&node, 2.0);
-        assert!(wait_end >= HELP_END);
-        *node.taker.finality.lock().unwrap() = Box::new(move |now, _| now >= wait_end + 600);
-        maker_spend_until_watchers_claim(&node, |_| spend(Spend::NotSpent));
-        assert_eq!(node.run(), Some(WatcherResult::ClaimedByWatcher));
-        assert_eq!(*node.maker.sent.lock().unwrap(), [(wait_end, claim_with_secret())]);
-        assert!(!makers_claim_sends(&node).contains(&wait_end));
         assert!(refunds_sent(&node).is_empty());
     }
 
     /// (c10) The taker claims the maker payment itself during the follow wait, and the maker's claim drops out: at the
-    /// help end no refund is sent, and the job follows the taker's claim until it ends claimed by the taker.
+    /// refund deadline no refund is sent, and the job follows the taker's claim until it ends claimed by the taker.
     #[test]
-    fn c10_the_takers_own_claim_seen_at_the_help_end_is_followed_and_no_refund_starts() {
+    fn c10_the_takers_own_claim_seen_at_the_refund_deadline_is_followed_and_no_refund_starts() {
         let node = node_with(
-            |taker| taker.finality = script(|now, _| now >= START + 14_500),
+            |taker| taker.finality = script(|now, _| now >= REFUND_DEADLINE + 500),
             |maker| {
                 maker.maker_search = script(|now, _| match now >= START + 9_000 {
                     true => claimed(TAKERS_CLAIM),
@@ -7540,31 +7983,39 @@ mod tests {
         assert!(node.env.published().is_empty());
         assert_eq!(
             node.clock.now(),
-            AT_HELP_END + 900,
+            REFUND_DEADLINE + 600,
             "the wait for the claims to be final"
         );
     }
 
-    /// (c11) The maker's claim stays seen and not final at the help end, the maker payment unspent: the watcher claims
-    /// the maker payment in the first round at or after the help end.
+    /// (c11) The maker's claim stays seen and not final at the claim deadline, the maker payment unspent: the watcher
+    /// claims the maker payment in the round exactly at the claim deadline; the rounds between the deadlines send the
+    /// maker's claim.
     #[test]
-    fn c11_a_claim_not_final_at_the_help_end_leads_to_the_claim_of_the_maker_payment_there() {
-        let node = node_with(|taker| taker.finality = script(|now, _| now >= START + 15_000), |_| ());
+    fn c11_a_claim_not_final_at_the_claim_deadline_leads_to_the_claim_of_the_maker_payment_there() {
+        let node = node_with(
+            |taker| taker.finality = script(|now, _| now >= CLAIM_DEADLINE + 600),
+            |_| (),
+        );
         seen_from_taker_lock(&node, |_| claimed(MAKERS_CLAIM));
         maker_spend_until_watchers_claim(&node, |_| spend(Spend::NotSpent));
         assert_eq!(node.run(), Some(WatcherResult::ClaimedByWatcher));
-        assert_eq!(*node.maker.sent.lock().unwrap(), [(AT_HELP_END, claim_with_secret())]);
+        assert_eq!(*node.maker.sent.lock().unwrap(), [(
+            CLAIM_DEADLINE,
+            claim_with_secret()
+        )]);
         let sends = makers_claim_sends(&node);
-        assert!(sends.contains(&(AT_HELP_END - 300)) && !sends.contains(&AT_HELP_END));
+        assert!(sends.contains(&REFUND_DEADLINE) && sends.contains(&(CLAIM_DEADLINE - 60)));
+        assert!(!sends.contains(&CLAIM_DEADLINE));
         assert!(refunds_sent(&node).is_empty());
     }
 
-    /// (c12) The maker's claim disappears before the help end and the maker payment is unspent: from the help end on
-    /// the watcher starts its refund (the refund may start), and it never claims the maker payment. A second case: the
-    /// wait after a claim starts after the refund start and its rounds see the output not spent from the first; no
-    /// refund starts before the help end.
+    /// (c12) The maker's claim disappears before the refund deadline and the maker payment is unspent: the round
+    /// exactly at the refund deadline starts the watcher's refund (the refund may start), and it never claims the
+    /// maker payment. A second case: the wait after a claim starts after the refund start and its rounds see the
+    /// output not spent from the first; no refund starts before the refund deadline.
     #[test]
-    fn c12_a_claim_that_disappears_leads_to_the_refund_from_the_help_end_on() {
+    fn c12_a_claim_that_disappears_leads_to_the_refund_from_the_refund_deadline_on() {
         let node = node();
         node.taker.never_final.lock().unwrap().push(MAKERS_CLAIM.to_vec());
         seen_from_taker_lock(&node, |now| match now < START + 9_000 {
@@ -7572,9 +8023,9 @@ mod tests {
             false => spend(Spend::NotSpent),
         });
         assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
-        assert_eq!(refunds_sent(&node), [AT_HELP_END]);
+        assert_eq!(refunds_sent(&node), [REFUND_DEADLINE]);
         assert!(node.maker.sent().is_empty());
-        assert!(makers_claim_sends(&node).iter().all(|at| *at < HELP_END));
+        assert!(makers_claim_sends(&node).iter().all(|at| *at < REFUND_DEADLINE));
 
         let node = node_with(|_| (), |_| ());
         node.taker.never_final.lock().unwrap().push(MAKERS_CLAIM.to_vec());
@@ -7589,24 +8040,24 @@ mod tests {
             }
         });
         let wait_end = wait_end_factor(&node, 1.6);
-        assert!(wait_end > start_plus_factor(START, REFUND_START_FACTOR, LOCK) && wait_end < HELP_END);
+        assert!(wait_end > start_plus_factor(START, REFUND_START_FACTOR, LOCK) && wait_end < REFUND_DEADLINE);
         assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
-        let first_at_help_end = (0..).map(|k| wait_end + 300 * k).find(|at| *at >= HELP_END).unwrap();
-        assert_eq!(refunds_sent(&node), [first_at_help_end]);
+        assert_eq!(refunds_sent(&node), [REFUND_DEADLINE]);
         assert!(node.maker.sent().is_empty());
     }
 
-    /// (c13) Refund start factor 3.0: the follow wait after a claim still runs after the maker payment's lock time;
-    /// the maker refunds the maker payment while its claim of the taker payment is seen and not final; the watcher
-    /// starts its refund once the refund may start and does not claim the maker payment. A second case: the same
-    /// with the taker payment's output not spent.
+    /// (c13) Refund start factor 3.0 is cut to the refund deadline. The maker payment reads refunded (the test coins
+    /// answer so) from start + 15,000, while the maker's claim of the taker payment is seen again and not final: the
+    /// round exactly at the refund deadline looks at the maker payment first and starts the refund, does not send the
+    /// maker's claim, and the maker payment is not claimed. A second case: the same with the taker payment's output
+    /// not spent.
     #[test]
-    fn c13_a_refunded_maker_payment_leads_to_the_refund_at_the_refund_start_while_the_claim_is_seen() {
+    fn c13_a_refunded_maker_payment_leads_to_the_refund_at_the_refund_deadline_while_the_claim_is_seen() {
         for claim_seen_again in [true, false] {
             let node = node_with(
                 |_| (),
                 |maker| {
-                    maker.maker_search = script(|now, _| match now >= START + 16_000 {
+                    maker.maker_search = script(|now, _| match now >= START + 15_000 {
                         true => refunded(MAKERS_REFUND),
                         false => spend(Spend::NotSpent),
                     })
@@ -7615,30 +8066,30 @@ mod tests {
             late_refund_start(&node);
             node.taker.never_final.lock().unwrap().push(MAKERS_CLAIM.to_vec());
             seen_from_taker_lock(&node, move |now| {
-                if now < START + 9_000 || (claim_seen_again && now >= START + 16_000) {
+                if now < START + 9_000 || (claim_seen_again && now >= START + 15_000) {
                     claimed(MAKERS_CLAIM)
                 } else {
                     spend(Spend::NotSpent)
                 }
             });
             assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
-            assert_eq!(
-                refunds_sent(&node),
-                [AT_LATE_REFUND_START],
+            assert_eq!(refunds_sent(&node), [REFUND_DEADLINE], "seen again: {claim_seen_again}");
+            assert!(node.maker.sent().is_empty(), "seen again: {claim_seen_again}");
+            assert!(
+                makers_claim_sends(&node).iter().all(|at| *at < REFUND_DEADLINE),
                 "seen again: {claim_seen_again}"
             );
-            assert!(node.maker.sent().is_empty(), "seen again: {claim_seen_again}");
         }
     }
 
-    /// (c15) A watcher that has acted: its own claim of the maker payment, sent at the help end on a maker's claim not
-    /// final, loses to the maker's refund after the maker payment's lock time; with refund start factor 3.0 the
-    /// watcher starts its refund of the taker payment at once, not at the refund start. A second case: the maker's
-    /// claim of the taker payment is final by then, and the job ends with the error outcome, without a loop.
+    /// (c15) A watcher that has acted: its own claim of the maker payment, sent at the claim deadline on a maker's
+    /// claim not final, loses to the maker's refund after the maker payment's lock time; the watcher starts its refund
+    /// of the taker payment in the round that sees the maker's refund. A second case: the maker's claim of the taker
+    /// payment is final by then, and the job ends with the error outcome, without a loop.
     #[test]
     fn c15_an_acted_watchers_claim_that_loses_to_the_makers_refund_leads_to_the_refund_at_once() {
-        // The first round of the wait that follows the claim of the maker payment at or after start + 16,000.
-        let refund_seen_at = AT_HELP_END + 300 * 8;
+        // The first round at or after start + 16,000 of the wait that follows the claim of the maker payment.
+        let refund_seen_at = CLAIM_DEADLINE + 600;
         assert!(refund_seen_at >= START + 16_000 && refund_seen_at - 300 < START + 16_000);
         for maker_claim_final in [false, true] {
             let node = node_with(
@@ -7651,7 +8102,6 @@ mod tests {
                 },
             )
             .with_store();
-            late_refund_start(&node);
             match maker_claim_final {
                 true => *node.taker.finality.lock().unwrap() = Box::new(|now, _| now >= START + 16_000),
                 false => node.taker.never_final.lock().unwrap().push(MAKERS_CLAIM.to_vec()),
@@ -7659,7 +8109,7 @@ mod tests {
             seen_from_taker_lock(&node, |_| claimed(MAKERS_CLAIM));
             let result = node.run();
             let claims = node.maker.sent.lock().unwrap().clone();
-            assert_eq!(claims[0], (AT_HELP_END, claim_with_secret()));
+            assert_eq!(claims[0], (CLAIM_DEADLINE, claim_with_secret()));
             assert!(
                 claims.iter().all(|(at, _)| *at < refund_seen_at),
                 "no claim after the refund"
@@ -7682,15 +8132,15 @@ mod tests {
         }
     }
 
-    /// (c16) A watcher that has not acted: the first round from the help end on finds the maker payment refunded
-    /// while the maker's claim is seen and not final; with refund start factor 3.0 the watcher neither claims the
-    /// maker payment nor refunds until the refund start.
+    /// (c16) A watcher that has not acted: the round exactly at the refund deadline finds the maker payment refunded
+    /// while the maker's claim is seen and not final; the refund may start there (refund start factor 3.0, cut to
+    /// the refund deadline), so the watcher refunds and neither claims the maker payment nor sends the maker's claim.
     #[test]
-    fn c16_a_watcher_that_has_not_acted_refunds_a_refunded_maker_payment_only_at_the_refund_start() {
+    fn c16_a_watcher_that_has_not_acted_refunds_a_refunded_maker_payment_at_the_refund_deadline() {
         let node = node_with(
             |_| (),
             |maker| {
-                maker.maker_search = script(|now, _| match now >= HELP_END {
+                maker.maker_search = script(|now, _| match now >= REFUND_DEADLINE {
                     true => refunded(MAKERS_REFUND),
                     false => spend(Spend::NotSpent),
                 })
@@ -7701,23 +8151,22 @@ mod tests {
         node.taker.never_final.lock().unwrap().push(MAKERS_CLAIM.to_vec());
         seen_from_taker_lock(&node, |_| claimed(MAKERS_CLAIM));
         assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
-        assert_eq!(refunds_sent(&node), [AT_LATE_REFUND_START]);
+        assert_eq!(refunds_sent(&node), [REFUND_DEADLINE]);
         assert!(node.maker.sent().is_empty(), "the maker payment is not claimed");
         assert!(
-            makers_claim_sends(&node).iter().all(|at| *at < HELP_END),
-            "no send of the maker's claim from the help end on"
+            makers_claim_sends(&node).iter().all(|at| *at < REFUND_DEADLINE),
+            "no send of the maker's claim from the refund deadline on"
         );
     }
 
     /// (c17) A job resumed after its own refund was noted enters the follow wait after a claim and sees a refunded
-    /// maker payment: it counts as acted and refunds at once, not at the refund start.
+    /// maker payment in the round at the refund deadline: it counts as acted and refunds there.
     #[test]
     fn c17_a_resumed_job_with_its_refund_noted_counts_as_acted() {
         let node = node().with_store();
         node.taker.never_final.lock().unwrap().push(MAKERS_CLAIM.to_vec());
         node.crash_when(|node| node.row().is_some_and(|row| row.own_tx_id.is_some()));
         assert_eq!(node.row().unwrap().own_tx_id, Some(REFUND_TEMPLATE.to_vec()));
-        let resumed_at = node.clock.now();
         let taker = node.taker.clone();
         *node.taker.taker_search.lock().unwrap() =
             Box::new(
@@ -7726,23 +8175,22 @@ mod tests {
                     false => claimed(MAKERS_CLAIM),
                 },
             );
-        *node.maker.maker_search.lock().unwrap() = Box::new(|now, _| match now >= HELP_END {
+        *node.maker.maker_search.lock().unwrap() = Box::new(|now, _| match now >= REFUND_DEADLINE {
             true => refunded(MAKERS_REFUND),
             false => spend(Spend::NotSpent),
         });
         let restarted = node.restarted();
         late_refund_start(&restarted);
         assert_eq!(restarted.resume_one(), Some(WatcherResult::RefundedByWatcher));
-        let first_at_help_end = (0..).map(|k| resumed_at + 300 * k).find(|at| *at >= HELP_END).unwrap();
-        assert_eq!(refunds_sent(&node), [REFUND_AT, first_at_help_end]);
+        assert_eq!(refunds_sent(&node), [REFUND_AT, REFUND_DEADLINE]);
         assert!(node.maker.sent().is_empty());
     }
 
-    /// (c18) A watcher that has not acted: the taker's own claim of the maker payment, found by the look at the help
-    /// end, loses to the maker's refund; the wait for the claims to be final sees the final refund, and with refund
-    /// start factor 3.0 the refund of the taker payment starts at the refund start.
+    /// (c18) A watcher that has not acted: the taker's own claim of the maker payment, found by the look at the refund
+    /// deadline, loses to the maker's refund after the maker payment's lock time; the wait for the claims to be final
+    /// sees the final refund, and the refund of the taker payment starts there, the refund start being past.
     #[test]
-    fn c18_the_takers_claim_that_loses_to_the_makers_refund_leads_to_the_refund_at_the_refund_start() {
+    fn c18_the_takers_claim_that_loses_to_the_makers_refund_leads_to_the_refund() {
         let node = node_with(
             |_| (),
             |maker| {
@@ -7757,23 +8205,26 @@ mod tests {
                 })
             },
         );
-        late_refund_start(&node);
         node.taker.never_final.lock().unwrap().push(MAKERS_CLAIM.to_vec());
         seen_from_taker_lock(&node, |now| match now < START + 9_000 {
             true => claimed(MAKERS_CLAIM),
             false => spend(Spend::NotSpent),
         });
         assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
-        assert_eq!(refunds_sent(&node), [AT_LATE_REFUND_START]);
+        // The first round at or after start + 16,000 of the wait for the claims, which starts at the refund deadline.
+        let refund_seen_at = REFUND_DEADLINE + 900;
+        assert!(refund_seen_at >= START + 16_000 && refund_seen_at - 300 < START + 16_000);
+        assert_eq!(refunds_sent(&node), [refund_seen_at]);
         assert!(node.maker.sent().is_empty());
         assert!(
-            makers_claim_sends(&node).contains(&(AT_HELP_END + 300)),
+            makers_claim_sends(&node).contains(&(REFUND_DEADLINE + 300)),
             "the wait for the claims to be final ran"
         );
     }
 
-    /// (c19) A refund of the maker payment seen but not final in a round from the help end on, the taker payment's
-    /// output not spent: no refund in that round; once the maker's refund is final, the refund starts.
+    /// (c19) A refund of the maker payment seen but not final in the round at the refund deadline, the taker payment's
+    /// output not spent: no refund in that round; once the maker's refund is final, the refund starts, in a round 60
+    /// seconds apart from the one before.
     #[test]
     fn c19_a_makers_refund_not_final_holds_the_refund_until_it_is_final() {
         let node = node_with(
@@ -7783,7 +8234,7 @@ mod tests {
                     true => refunded(MAKERS_REFUND),
                     false => spend(Spend::NotSpent),
                 });
-                maker.finality = script(|now, _| now >= START + 14_500);
+                maker.finality = script(|now, _| now >= REFUND_DEADLINE + 100);
             },
         );
         node.taker.never_final.lock().unwrap().push(MAKERS_CLAIM.to_vec());
@@ -7792,19 +8243,19 @@ mod tests {
             false => spend(Spend::NotSpent),
         });
         assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
-        assert_eq!(refunds_sent(&node), [AT_HELP_END + 900]);
+        assert_eq!(refunds_sent(&node), [REFUND_DEADLINE + 120]);
         assert!(node.maker.sent().is_empty());
     }
 
-    /// (c14) At the help end the look at the maker payment is undetermined and the output reads not spent: no refund
-    /// in that round; the next round reads a determined "not spent" and the refund starts. A fetch that determines the
-    /// maker payment is not found counts as not claimed.
+    /// (c14) At the refund deadline the look at the maker payment is undetermined and the output reads not spent: no
+    /// refund in that round; the next round, 60 seconds later, reads a determined "not spent" and the refund starts. A
+    /// fetch that determines the maker payment is not found counts as not claimed.
     #[test]
     fn c14_an_undetermined_look_at_the_maker_payment_holds_the_refund_for_its_round() {
         let node = node_with(
             |_| (),
             |maker| {
-                maker.maker_search = script(|now, _| match now < AT_HELP_END + 300 {
+                maker.maker_search = script(|now, _| match now < REFUND_DEADLINE + 60 {
                     true => spend(Spend::Undetermined(undetermined_read())),
                     false => spend(Spend::NotSpent),
                 })
@@ -7816,7 +8267,7 @@ mod tests {
             false => spend(Spend::NotSpent),
         });
         assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
-        assert_eq!(refunds_sent(&node), [AT_HELP_END + 300]);
+        assert_eq!(refunds_sent(&node), [REFUND_DEADLINE + 60]);
 
         let node = node_with(
             |_| (),
@@ -7828,17 +8279,16 @@ mod tests {
             false => spend(Spend::NotSpent),
         });
         assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
-        assert_eq!(refunds_sent(&node), [AT_HELP_END]);
+        assert_eq!(refunds_sent(&node), [REFUND_DEADLINE]);
     }
-
-    /// (c20) The wait for the claims to be final sees a final refund of the maker payment before the help end (the
+    /// (c20) The wait for the claims to be final sees a final refund of the maker payment before the refund deadline (the
     /// test coins answer so): the wait that follows the taker payment, marked as entered with the maker payment
-    /// refunded, applies the rules from the help end on from its first round. A job that has acted (its own claim of
+    /// refunded, applies the rules from the refund deadline on from its first round. A job that has acted (its own claim of
     /// the maker payment) starts its refund at once, before the refund start, while the maker's claim of the taker
     /// payment reads not final after a reorganization. A job that has not acted (the taker's own claim lost) starts it
-    /// at the refund start, not at the help end.
+    /// at the refund start, not at the refund deadline.
     #[test]
-    fn c20_a_maker_refund_final_before_the_help_end_leads_to_the_refund_without_waiting_for_the_help_end() {
+    fn c20_a_maker_refund_final_before_the_refund_deadline_leads_to_the_refund_without_waiting_for_it() {
         // Acted: the claim found at the taker lock answers final there only, so the watcher claims at once; the
         // watcher's refund is final from the round after its send.
         let node = node_with(
@@ -7899,9 +8349,9 @@ mod tests {
             });
         assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
         // The taker's claim is seen at start + 3,070 and the maker's refund at start + 9,070; the refund starts at the
-        // first round at or after the refund start (start + 11,700), not at the help end.
-        assert_eq!(refunds_sent(&node), [REFUND_AT]);
-        const { assert!(REFUND_AT < HELP_END) };
+        // first round at or after the refund start (start + 11,700), not at the refund deadline.
+        assert_eq!(refunds_sent(&node), [MARKED_REFUND_AT]);
+        const { assert!(MARKED_REFUND_AT < REFUND_DEADLINE) };
         assert!(node.maker.sent().is_empty());
     }
 
@@ -7984,7 +8434,1137 @@ mod tests {
                 false => claimed(MAKERS_CLAIM),
             });
         assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
-        assert_eq!(refunds_sent(&node), [REFUND_AT]);
+        assert_eq!(refunds_sent(&node), [MARKED_REFUND_AT]);
         assert!(node.maker.sent().is_empty());
+    }
+
+    // ── Two deadlines from the maker payment's lock time, and a random delay of the job's own waits (CRD ch.09 §9.10B,
+    // status note of 2026-12-27 on the two deadlines) ──
+
+    /// A context of a job of [`payload`] with the lock duration `lock` and the configuration `conf` on `node`, with
+    /// `timing`, for the checks of the moments it computes.
+    fn ctx_of(node: &Node, lock: u64, conf: Json, timing: JobTiming) -> WatcherStateMachineCtx {
+        let mut data = payload();
+        data.lock_duration = lock;
+        *node.env.conf.lock().unwrap() = conf;
+        let entry = node.jobs.take_entry(data.job_key(&PUBLISHER)).unwrap();
+        WatcherStateMachineCtx {
+            env: node.env.clone(),
+            jobs: node.jobs.clone(),
+            data,
+            conf: node.env.watcher_conf(),
+            taker_coin: node.taker.clone(),
+            maker_coin: node.maker.clone(),
+            publisher: PUBLISHER.to_vec(),
+            fee_check_slot: None,
+            job_count: None,
+            taker_cursor: None,
+            maker_cursor: None,
+            _entry: entry,
+            store_mark: Arc::default(),
+            own_tx_id: None,
+            resumed: false,
+            timing,
+        }
+    }
+
+    fn timing(share: u16, maker_lock_time: u64, maker_margin: u64, taker_margin: u64) -> JobTiming {
+        JobTiming {
+            share,
+            maker_lock_time,
+            maker_margin,
+            taker_margin,
+        }
+    }
+
+    /// Gives both test coins the average block time `secs`; `None` gives them an entry without one.
+    fn block_times(node: &Node, maker: Option<f64>, taker: Option<f64>) {
+        let entry = |secs: Option<f64>| match secs {
+            Some(secs) => serde_json::json!({ "avg_blocktime": secs }),
+            None => serde_json::json!({}),
+        };
+        let mut entries = node.env.coin_entries.lock().unwrap();
+        entries.insert("MAKER".to_owned(), entry(maker));
+        entries.insert("TAKER".to_owned(), entry(taker));
+    }
+
+    fn pauses(node: &Node) -> Vec<f64> { node.env.pauses.lock().unwrap().clone() }
+
+    fn searches(node: &Node) -> Vec<u64> { node.taker.search_at.lock().unwrap().clone() }
+
+    /// The moments of the rounds of a wait that follows the taker payment from `from` on, with the deadlines of
+    /// [`payload`] and share 0: 300 seconds apart before the refund deadline, a round at it, then 60 seconds apart (a
+    /// third of the 180-second margins) with a round at the claim deadline.
+    fn follow_rounds(from: u64) -> impl Iterator<Item = u64> {
+        std::iter::successors(Some(from), |&at| {
+            let pause = if at >= REFUND_DEADLINE { 60 } else { 300 };
+            let next = [REFUND_DEADLINE, CLAIM_DEADLINE]
+                .into_iter()
+                .find(|deadline| *deadline > at);
+            Some(next.map_or(at + pause, |deadline| (at + pause).min(deadline)))
+        })
+    }
+
+    /// (e1) The share is drawn once per job, from the test environment, and stored at the insert; the node draws it in
+    /// 0 to 1000.
+    #[test]
+    fn e1_the_share_is_drawn_once_per_job_and_stored_at_the_insert() {
+        let node = refund_scenario();
+        node.env.share.store(437, Ordering::SeqCst);
+        assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
+        assert_eq!(node.env.draws.load(Ordering::SeqCst), 1, "one draw");
+        assert_eq!(node.row().unwrap().delay_share, Some(437));
+
+        let env = NodeEnv {
+            ctx: ctx_with(serde_json::json!({})),
+        };
+        let draws: Vec<u16> = (0..10_000).map(|_| env.draw_delay_share()).collect();
+        assert_eq!(MAX_DELAY_SHARE, 1000);
+        assert!(draws.iter().all(|share| *share <= MAX_DELAY_SHARE));
+        assert!(draws.iter().any(|share| *share < 100) && draws.iter().any(|share| *share > 900));
+    }
+
+    /// (e1) A resumed job uses the stored share and does not draw: with share 1000 its refund starts at the taker lock
+    /// time plus half the lock duration made longer by a tenth (start + 12,090), not at start + 11,700. A row stored
+    /// before the share was kept (NULL) resumes with share 0.
+    #[test]
+    fn e1_a_resumed_job_uses_the_stored_share_and_a_row_without_one_runs_with_share_0() {
+        for stored in [Some(1000), None] {
+            let node = refund_scenario();
+            node.env.share.store(1000, Ordering::SeqCst);
+            node.crash_when(passed_check(StoredCheck::Fee));
+            assert_eq!(node.row().unwrap().delay_share, Some(1000));
+            node.store().update(&job_key(), |row| row.delay_share = stored).unwrap();
+            let restarted = node.restarted();
+            restarted.env.share.store(0, Ordering::SeqCst);
+            assert_eq!(restarted.resume_one(), Some(WatcherResult::RefundedByWatcher));
+            assert_eq!(restarted.env.draws.load(Ordering::SeqCst), 0, "no draw on a resume");
+            let refund_at = match stored {
+                Some(_) => START + 12_090,
+                None => START + 11_700,
+            };
+            assert_eq!(refunds_sent(&node), [refund_at], "stored: {stored:?}");
+        }
+    }
+
+    /// (e2) The deadlines come from the lock time of the claim template, not from the swap start and the lock duration:
+    /// a maker's claim seen not final from the taker lock time on leads to the claim of the maker payment exactly at
+    /// that lock time less the maker coin's margin.
+    #[test]
+    fn e2_the_deadlines_come_from_the_lock_time_of_the_claim_template() {
+        for lock_time in [START + 2 * LOCK - 60, START + 2 * LOCK + 500] {
+            let node = node();
+            *node.maker.claim_lock_time.lock().unwrap() = Box::new(move |_, _| Ok(lock_time));
+            node.taker.never_final.lock().unwrap().push(MAKERS_CLAIM.to_vec());
+            seen_from_taker_lock(&node, |_| claimed(MAKERS_CLAIM));
+            maker_spend_until_watchers_claim(&node, |_| spend(Spend::NotSpent));
+            *node.maker.finality.lock().unwrap() = Box::new(|_, _| false);
+            node.crash_when(|node| !node.maker.sent().is_empty());
+            assert_eq!(
+                node.maker.sent.lock().unwrap()[0].0,
+                lock_time - 180,
+                "lock time {lock_time}"
+            );
+            let sends = makers_claim_sends(&node);
+            assert!(sends.contains(&(lock_time - 360)), "a round at the refund deadline");
+        }
+    }
+
+    /// (e2) A claim template whose lock time cannot be read stops the job with the error outcome at once: before the
+    /// fee check and any send. A resumed job whose template's lock time cannot be read is ended with the error outcome
+    /// and does not run.
+    #[test]
+    fn e2_a_template_whose_lock_time_cannot_be_read_stops_the_job_before_any_send() {
+        let unreadable = || -> Script<Result<u64, String>> {
+            script(|_, _| Err("the redeem script does not begin with an HTLC lock-time branch".to_owned()))
+        };
+        let node = node_with(|_| (), |maker| maker.claim_lock_time = unreadable()).with_store();
+        let result = node.run();
+        assert!(
+            matches!(&result, Some(WatcherResult::StoppedOnError(text))
+                if text.contains("the claim template cannot be used") && text.contains("lock time")),
+            "{result:?}"
+        );
+        assert_eq!(node.taker.fee_calls.load(Ordering::SeqCst), 0, "before the fee check");
+        assert!(node.taker.sent().is_empty() && node.maker.sent().is_empty() && node.env.published().is_empty());
+        assert!(node.row().is_none(), "no row");
+        let state = node.state();
+        assert!(state.entries.is_empty());
+        assert_eq!((state.jobs_total, state.running_fee_checks), (0, 0));
+        drop(state);
+
+        let node = refund_scenario();
+        node.crash_when(passed_check(StoredCheck::Payment));
+        *node.maker.claim_lock_time.lock().unwrap() = Box::new(|_, _| Err("the redeem script cannot be read".into()));
+        let restarted = node.restarted();
+        assert!(restarted.resume().is_empty(), "the job does not run");
+        assert_eq!(
+            node.row().unwrap().ended.map(|(_, outcome)| outcome),
+            Some(StoredOutcome::StoppedOnError)
+        );
+        assert!(node.taker.sent().is_empty());
+    }
+
+    /// (e3) The margin of a coin: 3 times its average block time, rounded up and at least 60 seconds; 600 seconds
+    /// without a positive finite block time.
+    #[test]
+    fn e3_the_margin_of_a_coin() {
+        let margin = |entry: Json| coin_margin_secs(&entry);
+        for (block_time, expected) in [
+            (serde_json::json!(60), 180),
+            (serde_json::json!(10), 60),
+            (serde_json::json!(0.25), 60),
+            (serde_json::json!(600), 1800),
+            (serde_json::json!(20.4), 62),
+            (serde_json::json!(0), 600),
+            (serde_json::json!(-60), 600),
+            (serde_json::json!("60"), 600),
+            (Json::Null, 600),
+        ] {
+            assert_eq!(
+                margin(serde_json::json!({ "avg_blocktime": block_time })),
+                expected,
+                "{block_time}"
+            );
+        }
+        assert_eq!(margin(serde_json::json!({"coin": "MAKER"})), 600, "no member");
+        assert_eq!(margin(Json::Null), 600, "no entry");
+    }
+
+    /// (e4) The claim deadline is the lock time less the maker coin's margin, the refund deadline the claim deadline less
+    /// the taker coin's margin; the share does not move them.
+    #[test]
+    fn e4_the_deadlines() {
+        for share in [0, 1, 500, 1000] {
+            let timing = timing(share, START + 15_600, 180, 300);
+            assert_eq!(timing.claim_deadline(), START + 15_420, "share {share}");
+            assert_eq!(timing.refund_deadline(), START + 15_120, "share {share}");
+        }
+        assert_eq!(timing(0, 100, 180, 300).claim_deadline(), 0, "saturating");
+        assert_eq!(timing(0, 200, 180, 300).refund_deadline(), 0, "saturating");
+        let node = node();
+        let ctx = ctx_of(&node, LOCK, serde_json::json!({}), timing(1000, MAKER_LOCK, 180, 180));
+        assert_eq!(
+            (ctx.claim_deadline(), ctx.refund_deadline()),
+            (CLAIM_DEADLINE, REFUND_DEADLINE)
+        );
+    }
+
+    /// (e5) Share 1000 at the release lock durations, with margins that do not cut: the check limit at 0.88 L, the end
+    /// of the wait for the taker's claim at 1.1 L (factor 1.0), the refund start at 1.55 L (factor 1.5: the taker lock
+    /// time plus 0.5 L made longer by the share). No delayed wait is earlier than without the delay, and share 0 gives
+    /// exactly the moment without it.
+    #[test]
+    fn e5_the_delayed_waits() {
+        for lock in RELEASE_LOCK_DURATIONS {
+            let at = |tenths_of_percent: u64| START + lock * tenths_of_percent / 1000;
+            let node = node();
+            let ctx = ctx_of(
+                &node,
+                lock,
+                serde_json::json!({}),
+                timing(1000, START + 10 * lock, 180, 180),
+            );
+            assert_eq!(ctx.payment_check_limit(), at(880), "lock {lock}");
+            assert_eq!(ctx.maker_spend_wait_end(), at(1100), "lock {lock}");
+            assert_eq!(ctx.refund_start_time(), at(1550), "lock {lock}");
+            for share in [0, 1, 500, 999, 1000] {
+                let node = node_with(|_| (), |_| ());
+                let ctx = ctx_of(
+                    &node,
+                    lock,
+                    serde_json::json!({}),
+                    timing(share, START + 10 * lock, 180, 180),
+                );
+                for (wait, undelayed) in [
+                    (ChosenWait::PaymentCheck, at(800)),
+                    (ChosenWait::MakerSpendWait, at(1000)),
+                    (ChosenWait::RefundStart, at(1500)),
+                ] {
+                    assert_eq!(ctx.undelayed_end(wait), undelayed, "lock {lock}, {wait:?}");
+                    assert!(
+                        ctx.delayed_end(wait) >= undelayed,
+                        "lock {lock}, share {share}, {wait:?}"
+                    );
+                    if share == 0 {
+                        assert_eq!(ctx.delayed_end(wait), undelayed, "lock {lock}, {wait:?}");
+                    }
+                }
+            }
+        }
+        assert_eq!(delayed_end(u64::MAX - 5, 100, 1000), u64::MAX, "saturating");
+    }
+
+    /// (e6) The deadlines win over the delay and the configuration: lock 7800, the lock time at start + 15,600, margins
+    /// of 1800 seconds (claim deadline start + 13,800, refund deadline start + 12,000), share 1000.
+    #[test]
+    fn e6_the_cuts_at_the_deadlines_and_their_warnings() {
+        let node = node();
+        let late = timing(1000, START + 15_600, 1800, 1800);
+        let with = |conf: Json| ctx_of(&node, LOCK, serde_json::json!({ "watcher_conf": conf }), late);
+        let ctx = with(serde_json::json!({"refund_start_factor": 1.5}));
+        assert_eq!(ctx.delayed_end(ChosenWait::RefundStart), START + 12_090);
+        assert_eq!(ctx.refund_start_time(), START + 12_000);
+        assert!(ctx.timing_warnings().is_empty(), "{:?}", ctx.timing_warnings());
+        drop(ctx);
+        let ctx = with(serde_json::json!({"refund_start_factor": 1.6}));
+        assert_eq!(ctx.delayed_end(ChosenWait::RefundStart), START + 12_948);
+        assert_eq!(ctx.refund_start_time(), START + 12_000);
+        let warnings = ctx.timing_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("refund_start_factor 1.6"), "{warnings:?}");
+        drop(ctx);
+        for share in [0, 1000] {
+            let node = node_with(|_| (), |_| ());
+            let mut late = late;
+            late.share = share;
+            let ctx = ctx_of(
+                &node,
+                LOCK,
+                serde_json::json!({"watcher_conf": {"refund_start_factor": 0.5}}),
+                late,
+            );
+            assert_eq!(
+                ctx.refund_start_time(),
+                TAKER_LOCK,
+                "no wait after the taker lock time, share {share}"
+            );
+        }
+        let ctx = with(serde_json::json!({"wait_maker_payment_spend_factor": 1.9}));
+        assert_eq!(ctx.maker_spend_wait_end(), START + 13_800);
+        let warnings = ctx.timing_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("wait_maker_payment_spend_factor 1.9"),
+            "{warnings:?}"
+        );
+        drop(ctx);
+        let ctx = with(serde_json::json!({"wait_maker_payment_spend_factor": 1.0}));
+        assert_eq!(ctx.maker_spend_wait_end(), START + 8_580, "not cut");
+        assert!(ctx.timing_warnings().is_empty());
+        drop(ctx);
+
+        // A refund deadline before the taker lock time: lock 900, the lock time at start + 1800, no block time on either
+        // coin (margins 600): the refund deadline start + 600 lies before the taker lock time start + 900.
+        let node = node_with(|_| (), |_| ());
+        let ctx = ctx_of(&node, 900, serde_json::json!({}), timing(0, START + 1_800, 600, 600));
+        assert_eq!(
+            (ctx.refund_deadline(), ctx.taker_locktime()),
+            (START + 600, START + 900)
+        );
+        let at_or_before_lock = ctx
+            .timing_warnings()
+            .into_iter()
+            .filter(|warning| warning.contains("at or before the taker lock time"))
+            .count();
+        assert_eq!(at_or_before_lock, 1);
+    }
+
+    /// (e6) With the deadlines above and refund start factor 1.5, the refund starts exactly at the refund deadline,
+    /// between two regular rounds of the wait for a spend of the taker payment (330 seconds apart from start + 76).
+    #[test]
+    fn e6_the_refund_starts_exactly_at_the_refund_deadline_between_two_rounds() {
+        let node = refund_scenario();
+        node.env.share.store(1000, Ordering::SeqCst);
+        block_times(&node, Some(600.), Some(600.));
+        *node.maker.claim_lock_time.lock().unwrap() = Box::new(|_, _| Ok(START + 15_600));
+        assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
+        assert_eq!(refunds_sent(&node), [START + 12_000]);
+        let before: Vec<u64> = searches(&node).into_iter().filter(|at| *at < START + 12_000).collect();
+        assert_eq!(before[0], START + 76);
+        assert_eq!(*before.last().unwrap(), START + 76 + 330 * 36);
+        assert!(before.windows(2).all(|pair| pair[1] - pair[0] == 330));
+    }
+
+    /// (e7) With share 1000 every pause the job takes from its configuration or a constant is a tenth longer: the
+    /// one wait before the payment check 66, the poll of the payment check 16.5, the pause between two checks of the
+    /// taker fee 11, the search interval 330 (also every send again of a refused refund), the pause after a failed
+    /// refundability check 33; a pause the coin's answer gives (600) is not.
+    #[test]
+    fn e7_the_pauses_are_delayed_by_the_share() {
+        let node = node_with(
+            |taker| {
+                taker.fee = script(|_, calls| match calls {
+                    0 => Ok(WatcherAnswer::NotYet("not yet".into())),
+                    _ => Ok(WatcherAnswer::Passed(())),
+                });
+                taker.payment = script(|_, calls| match calls {
+                    0 => Ok(WatcherAnswer::NotYet("one confirmation missing".into())),
+                    _ => Ok(WatcherAnswer::Passed(PAYMENT.to_vec())),
+                });
+                taker.send = script(|_, _| Err("refused".into()));
+            },
+            |_| (),
+        );
+        node.env.share.store(1000, Ordering::SeqCst);
+        let taker = node.taker.clone();
+        *node.taker.can_refund.lock().unwrap() = Box::new(move |now, _| match now {
+            _ if now < START + 12_150 => Err("the chain time cannot be read".into()),
+            _ if now < START + 12_700 => Ok(CanRefundHtlc::HaveToWait(600)),
+            _ => Ok(CanRefundHtlc::CanRefundNow),
+        });
+        *node.taker.taker_search.lock().unwrap() = Box::new(move |now, _| {
+            match taker.sent().iter().filter(|tx| *tx == REFUND_TEMPLATE).count() >= 3 && now >= START + 14_000 {
+                true => refunded(REFUND_TEMPLATE),
+                false => spend(Spend::NotSpent),
+            }
+        });
+        assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
+        let pauses = pauses(&node);
+        assert_eq!(pauses[..3], [11., 66., 16.5], "fee retry, one wait, payment poll");
+        // The search interval, cut once to reach the delayed refund start (start + 12,090).
+        let start_of_spend_wait = START + 10 + 11 + 66 + 17;
+        let searches = searches(&node);
+        assert_eq!(searches[0], start_of_spend_wait);
+        assert!(pauses[3..].iter().take(35).all(|pause| *pause == 330.), "{pauses:?}");
+        assert!(pauses.contains(&33.), "the refundability retry");
+        assert!(
+            pauses.contains(&600.) && !pauses.contains(&660.),
+            "the coin's wait is not delayed"
+        );
+        let refunds = refunds_sent(&node);
+        assert!(refunds.len() >= 3);
+        assert!(refunds.windows(2).all(|pair| pair[1] - pair[0] == 330), "{refunds:?}");
+        assert!(*refunds.last().unwrap() < REFUND_DEADLINE);
+    }
+
+    /// (e7) With share 1000 the pauses between two reads of the secret double from 330 seconds up to a cap of 3960; the
+    /// end of the wait for the taker's own claim, cut to reach it, is reached at its second.
+    #[test]
+    fn e7_the_secret_reads_and_the_wait_end_are_delayed_by_the_share() {
+        let read_at = Arc::new(Mutex::new(Vec::new()));
+        let reads = read_at.clone();
+        let node = node_with(
+            |taker| {
+                taker.taker_search = script(|_, _| claimed(MAKERS_CLAIM));
+                taker.secret = script(move |now, _| {
+                    let mut reads = reads.lock().unwrap();
+                    reads.push(now);
+                    match reads.len() < 8 {
+                        true => Err(undetermined_read()),
+                        false => Ok(SECRET.to_vec()),
+                    }
+                });
+            },
+            |_| (),
+        );
+        node.env.share.store(1000, Ordering::SeqCst);
+        maker_spend_until_watchers_claim(&node, |_| spend(Spend::NotSpent));
+        assert_eq!(node.run(), Some(WatcherResult::ClaimedByWatcher));
+        let reads = read_at.lock().unwrap().clone();
+        // The wait for the taker's claim ends at start + 1.1 × lock = start + 8580, cut from a round at start + 8326.
+        assert_eq!(reads[0], START + 8_580);
+        assert!(
+            pauses(&node).contains(&254.),
+            "the last pause of the wait, from start + 8326"
+        );
+        let offsets: Vec<u64> = reads.iter().map(|at| at - reads[0]).collect();
+        assert_eq!(offsets, [0, 330, 990, 2_310, 4_950, 8_910, 12_870, 16_830]);
+    }
+
+    /// (e8) With share 1000 the job's end, the limit of the secret read and the stored job end do not move: a secret that
+    /// stays undetermined is read up to the maker payment's lock time plus 30 days exactly.
+    #[test]
+    fn e8_the_job_end_is_not_delayed() {
+        let node = node_with(
+            |taker| {
+                taker.taker_search = script(|_, _| claimed(MAKERS_CLAIM));
+                taker.secret = script(|_, _| Err(undetermined_read()));
+            },
+            |_| (),
+        )
+        .with_store();
+        node.env.share.store(1000, Ordering::SeqCst);
+        assert!(matches!(node.run(), Some(WatcherResult::StoppedOnError(_))));
+        assert_eq!(node.clock.now(), JOB_END);
+        assert_eq!(node.row().unwrap().job_end, JOB_END);
+        let node = node_with(|_| (), |_| ());
+        let ctx = ctx_of(&node, LOCK, serde_json::json!({}), timing(1000, MAKER_LOCK, 180, 180));
+        assert_eq!(ctx.job_end(), JOB_END);
+    }
+
+    /// The wait after a claim with the deadlines of (e6) and share 0: the maker's claim is seen not final from the taker
+    /// lock time on (the search at start + 7870) until `seen_until`, the maker payment determined not spent.
+    fn after_claim_with_late_deadlines(seen_until: u64) -> Node {
+        let node = node();
+        block_times(&node, Some(600.), Some(600.));
+        *node.maker.claim_lock_time.lock().unwrap() = Box::new(|_, _| Ok(START + 15_600));
+        node.taker.never_final.lock().unwrap().push(MAKERS_CLAIM.to_vec());
+        seen_from_taker_lock(&node, move |now| match now < seen_until {
+            true => claimed(MAKERS_CLAIM),
+            false => spend(Spend::NotSpent),
+        });
+        maker_spend_until_watchers_claim(&node, |_| spend(Spend::NotSpent));
+        node
+    }
+
+    /// (e9) After a claim, by phase: before the refund deadline the maker's claim is sent again and no refund starts;
+    /// once the claim is gone and the maker payment is determined not spent, the refund starts exactly at the refund
+    /// deadline (start + 12,000), between two regular rounds (start + 11,770 and start + 12,070).
+    #[test]
+    fn e9_after_a_claim_the_refund_starts_exactly_at_the_refund_deadline() {
+        let node = after_claim_with_late_deadlines(START + 11_000);
+        assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
+        assert_eq!(refunds_sent(&node), [START + 12_000]);
+        assert!(searches(&node).contains(&(START + 11_770)));
+        // The last claim seen is sent again in the rounds before the refund deadline, also once it is gone.
+        let sends = makers_claim_sends(&node);
+        assert_eq!(sends.last(), Some(&(START + 11_770)));
+        assert!(node.maker.sent().is_empty());
+    }
+
+    /// (e9) After a claim, by phase: the maker's claim stays seen and not final between the two deadlines; it is sent
+    /// again there and the maker payment is not claimed; the round exactly at the claim deadline (start + 13,800)
+    /// claims the maker payment and does not send the maker's claim.
+    #[test]
+    fn e9_after_a_claim_between_the_deadlines_the_claim_is_sent_and_at_the_claim_deadline_the_maker_payment_claimed() {
+        let node = after_claim_with_late_deadlines(u64::MAX);
+        node.crash_when(|node| !node.maker.sent().is_empty());
+        assert_eq!(node.maker.sent.lock().unwrap()[0].0, START + 13_800);
+        let between: Vec<u64> = makers_claim_sends(&node)
+            .into_iter()
+            .filter(|at| *at >= START + 12_000)
+            .collect();
+        assert_eq!(between[0], START + 12_000, "a round at the refund deadline");
+        assert!(between.iter().all(|at| *at < START + 13_800), "{between:?}");
+        assert!(between.len() >= 6);
+        assert!(refunds_sent(&node).is_empty());
+    }
+
+    /// (e10) After the watcher's own refund (refused, at start + 11,700): before the refund deadline it sends the
+    /// maker's claim; from the round exactly at the refund deadline it sends its refund again; exactly at the claim
+    /// deadline it claims the maker payment on the maker's claim that is not final, and then follows that claim without
+    /// sending its refund again.
+    #[test]
+    fn e10_after_the_own_refund_the_deadlines_move_from_the_claim_to_the_refund_to_the_claim_of_the_maker_payment() {
+        let node = help_node(true);
+        let taker = node.taker.clone();
+        *node.taker.taker_search.lock().unwrap() = Box::new(move |now, _| match since_refund(&taker, now) {
+            None | Some(0) => spend(Spend::NotSpent),
+            Some(_) => claimed(MAKERS_CLAIM),
+        });
+        *node.taker.finality.lock().unwrap() = Box::new(|now, _| now >= CLAIM_DEADLINE + 600);
+        assert_eq!(node.run(), Some(WatcherResult::ClaimedByWatcher));
+        let rounds: Vec<u64> = follow_rounds(REFUND_AT)
+            .take_while(|at| *at <= CLAIM_DEADLINE)
+            .collect();
+        let before: Vec<u64> = rounds
+            .iter()
+            .copied()
+            .filter(|at| *at < REFUND_DEADLINE)
+            .skip(2)
+            .collect();
+        let between: Vec<u64> = rounds
+            .iter()
+            .copied()
+            .filter(|at| *at >= REFUND_DEADLINE && *at < CLAIM_DEADLINE)
+            .collect();
+        assert_eq!(between, [REFUND_DEADLINE, REFUND_DEADLINE + 60, REFUND_DEADLINE + 120]);
+        let expected = [
+            sends_of(REFUND_TEMPLATE, [REFUND_AT]),
+            sends_of(MAKERS_CLAIM, before),
+            sends_of(REFUND_TEMPLATE, between),
+            // The wait for the claims to be final sends the maker's claim again one search interval later.
+            sends_of(MAKERS_CLAIM, [CLAIM_DEADLINE + 300]),
+        ]
+        .concat();
+        assert_eq!(taker_sends(&node), expected);
+        assert_eq!(*node.maker.sent.lock().unwrap(), [(
+            CLAIM_DEADLINE,
+            claim_with_secret()
+        )]);
+    }
+
+    /// (e11) After a refund it did not send, with a maker's claim not final seen at the claim deadline: the round exactly
+    /// at the claim deadline claims the maker payment.
+    #[test]
+    fn e11_after_a_seen_refund_a_claim_not_final_at_the_claim_deadline_leads_to_the_claim_of_the_maker_payment() {
+        let node = help_node(false);
+        node.taker.never_final.lock().unwrap().push(TAKERS_REFUND.to_vec());
+        *node.taker.finality.lock().unwrap() = Box::new(|now, _| now >= CLAIM_DEADLINE + 600);
+        *node.taker.taker_search.lock().unwrap() = Box::new(move |now, _| {
+            if now < START + 8_000 {
+                spend(Spend::NotSpent)
+            } else if now < START + 9_000 {
+                refunded(TAKERS_REFUND)
+            } else {
+                claimed(MAKERS_CLAIM)
+            }
+        });
+        assert_eq!(node.run(), Some(WatcherResult::ClaimedByWatcher));
+        assert_eq!(*node.maker.sent.lock().unwrap(), [(
+            CLAIM_DEADLINE,
+            claim_with_secret()
+        )]);
+        let sends = makers_claim_sends(&node);
+        assert!(sends.contains(&REFUND_DEADLINE) && sends.contains(&(CLAIM_DEADLINE - 60)));
+        assert!(!sends.contains(&CLAIM_DEADLINE));
+        assert!(refunds_sent(&node).is_empty());
+    }
+
+    /// (e12) Wait-end factor 2.0: the wait for the taker's own claim is cut to the claim deadline, and the wait after a
+    /// claim that starts there claims the maker payment in its first round.
+    #[test]
+    fn e12_a_wait_end_past_the_claim_deadline_is_cut_to_it_and_the_claim_rule_applies_at_once() {
+        let node = node_with(
+            |taker| taker.taker_search = script(|_, _| claimed(MAKERS_CLAIM)),
+            |_| (),
+        );
+        assert_eq!(wait_end_factor(&node, 2.0), START + 2 * LOCK);
+        node.taker.never_final.lock().unwrap().push(MAKERS_CLAIM.to_vec());
+        maker_spend_until_watchers_claim(&node, |_| spend(Spend::NotSpent));
+        node.crash_when(|node| !node.maker.sent().is_empty());
+        assert_eq!(node.maker.sent.lock().unwrap()[0].0, CLAIM_DEADLINE);
+        assert!(!makers_claim_sends(&node).contains(&CLAIM_DEADLINE));
+        assert!(refunds_sent(&node).is_empty());
+    }
+
+    /// (e14) With share 1000 and margins of 180 seconds, the rounds that follow the watcher's refund are 330 seconds
+    /// apart before the refund deadline and 60 seconds apart from it, with a round at each deadline; a round that is
+    /// undetermined at the claim deadline is followed by the next one 60 seconds later. With margins of 1800 and 60
+    /// seconds, and of 60 seconds on both coins, the rounds from the refund deadline are 20 seconds apart.
+    #[test]
+    fn e14_from_the_refund_deadline_the_follow_rounds_come_more_often() {
+        for (maker, taker, claim_deadline, refund_deadline, poll) in [
+            (60., 60., CLAIM_DEADLINE, REFUND_DEADLINE, 60),
+            (600., 20., START + 13_800, START + 13_740, 20),
+            (10., 10., START + 15_540, START + 15_480, 20),
+        ] {
+            let node = node();
+            node.env.share.store(1000, Ordering::SeqCst);
+            block_times(&node, Some(maker), Some(taker));
+            let taker_coin = node.taker.clone();
+            *node.taker.taker_search.lock().unwrap() = Box::new(move |now, _| {
+                if taker_coin.sent().is_empty() {
+                    spend(Spend::NotSpent)
+                } else if now < claim_deadline + 100 {
+                    spend(Spend::Undetermined(undetermined_read()))
+                } else {
+                    refunded(REFUND_TEMPLATE)
+                }
+            });
+            assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
+            let refund_at = START + 12_090;
+            assert_eq!(refunds_sent(&node), [refund_at], "margins {maker} {taker}");
+            let follow: Vec<u64> = searches(&node).into_iter().filter(|at| *at >= refund_at).collect();
+            let mut before: Vec<u64> = follow.iter().copied().filter(|at| *at < refund_deadline).collect();
+            before.dedup();
+            assert!(before.windows(2).all(|pair| pair[1] - pair[0] == 330), "{before:?}");
+            let from: Vec<u64> = follow.iter().copied().filter(|at| *at >= refund_deadline).collect();
+            assert_eq!(from[0], refund_deadline, "a round at the refund deadline");
+            assert!(from.contains(&claim_deadline), "a round at the claim deadline");
+            assert!(
+                from.contains(&(claim_deadline + poll)),
+                "the next round after an undetermined one"
+            );
+            assert!(from.windows(2).all(|pair| pair[1] - pair[0] <= poll), "{from:?}");
+        }
+        assert_eq!(timing(0, 0, 1, 2).deadline_poll_secs(), 1., "at least 1 second");
+        assert_eq!(timing(1000, 0, 60, 60).deadline_poll_secs(), 20., "not delayed");
+        assert_eq!(timing(0, 0, 1800, 60).deadline_poll_secs(), 20., "the smaller margin");
+    }
+
+    /// (e15) Refund start factor 1.96 is cut to the refund deadline (start + 15,240) with a warning: the round of the
+    /// wait for a spend at the refund deadline reads undetermined, and the next round, 60 seconds later, starts the
+    /// refund.
+    #[test]
+    fn e15_from_the_refund_deadline_the_spend_wait_rounds_come_more_often() {
+        let node = node();
+        *node.env.conf.lock().unwrap() = serde_json::json!({"watcher_conf": {"refund_start_factor": 1.96}});
+        let taker = node.taker.clone();
+        *node.taker.taker_search.lock().unwrap() = Box::new(move |now, _| {
+            if !taker.sent().is_empty() {
+                refunded(REFUND_TEMPLATE)
+            } else if now == REFUND_DEADLINE {
+                spend(Spend::Undetermined(undetermined_read()))
+            } else {
+                spend(Spend::NotSpent)
+            }
+        });
+        assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
+        let searches = searches(&node);
+        assert!(searches.contains(&(START + 70 + 300 * 50)));
+        assert!(searches.contains(&REFUND_DEADLINE));
+        assert_eq!(refunds_sent(&node), [REFUND_DEADLINE + 60]);
+        let ctx_node = node_with(|_| (), |_| ());
+        let ctx = ctx_of(
+            &ctx_node,
+            LOCK,
+            serde_json::json!({"watcher_conf": {"refund_start_factor": 1.96}}),
+            timing(0, MAKER_LOCK, 180, 180),
+        );
+        assert_eq!(ctx.refund_start_time(), REFUND_DEADLINE);
+        assert_eq!(ctx.timing_warnings().len(), 1);
+    }
+
+    /// The form entered with the maker payment refunded keeps its rules before the refund deadline: a job that has acted
+    /// starts its refund at once, and one that has not at the refund start, both before the refund deadline.
+    #[test]
+    fn the_marked_wait_applies_its_refund_rules_before_the_refund_deadline() {
+        let node = node_with(
+            |_| (),
+            |maker| {
+                maker.maker_search = script(|now, _| match now >= START + 9_000 {
+                    true => refunded(MAKERS_REFUND),
+                    false => spend(Spend::NotSpent),
+                })
+            },
+        );
+        node.maker.never_final.lock().unwrap().push(claim_with_secret());
+        let taker = node.taker.clone();
+        *node.taker.finality.lock().unwrap() = Box::new(move |now, _| {
+            now == CLAIM_AT
+                || taker
+                    .sent
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(at, tx)| tx == REFUND_TEMPLATE && *at < now)
+        });
+        seen_from_taker_lock(&node, |_| claimed(MAKERS_CLAIM));
+        assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
+        let refunds = refunds_sent(&node);
+        assert_eq!(refunds.len(), 1);
+        assert!(
+            refunds[0] < start_plus_factor(START, REFUND_START_FACTOR, LOCK),
+            "at once: {refunds:?}"
+        );
+        assert!(refunds[0] < REFUND_DEADLINE);
+    }
+
+    /// (e16) The wait for the taker's own claim ends, with its delay, before the taker lock time (factor 0.5, share
+    /// 1000: start + 0.55 × lock): a maker's claim that is not final there leads to the claim of the maker payment at
+    /// that moment, without the wait after a claim. Factor 1.0 (the end at the taker lock time) and factor 0.95 at share
+    /// 1000 (the delayed end start + 1.045 × lock, after the taker lock time although the factor is below 1) go to the
+    /// wait after a claim: no claim of the maker payment at the wait end, the maker's claim sent from the second round
+    /// of that wait, and the claim of the maker payment once the maker's claim is final.
+    #[test]
+    fn e16_a_wait_end_before_the_taker_lock_time_claims_at_once_on_a_claim_not_final() {
+        let node_for = |factor: f64, share: u16, final_from: u64| {
+            let node = node_with(
+                |taker| taker.taker_search = script(|_, _| claimed(MAKERS_CLAIM)),
+                |_| (),
+            );
+            node.env.share.store(share, Ordering::SeqCst);
+            wait_end_factor(&node, factor);
+            *node.taker.finality.lock().unwrap() = Box::new(move |now, _| now >= final_from);
+            maker_spend_until_watchers_claim(&node, |_| spend(Spend::NotSpent));
+            node
+        };
+
+        let wait_end = delayed_end(START, factor_secs(0.5, LOCK), 1000);
+        assert_eq!(wait_end, START + LOCK * 55 / 100);
+        let node = node_for(0.5, 1000, wait_end + 900);
+        assert_eq!(node.run(), Some(WatcherResult::ClaimedByWatcher));
+        assert_eq!(
+            node.maker.sent.lock().unwrap()[0],
+            (wait_end, claim_with_secret()),
+            "at the wait end, the maker's claim not final"
+        );
+        assert!(refunds_sent(&node).is_empty());
+
+        for (factor, share, pause) in [(1.0, 0u16, 300), (0.95, 1000, 330)] {
+            let wait_end = delayed_end(START, factor_secs(factor, LOCK), share);
+            assert!(wait_end >= TAKER_LOCK, "factor {factor}");
+            let final_from = wait_end + 1_000;
+            let node = node_for(factor, share, final_from);
+            assert_eq!(node.run(), Some(WatcherResult::ClaimedByWatcher), "factor {factor}");
+            let claims = node.maker.sent.lock().unwrap().clone();
+            assert!(
+                claims.iter().all(|(at, _)| *at >= final_from),
+                "factor {factor}: {claims:?}"
+            );
+            let sends_in_follow: Vec<u64> = makers_claim_sends(&node)
+                .into_iter()
+                .filter(|at| *at >= wait_end && *at < final_from)
+                .collect();
+            assert_eq!(
+                sends_in_follow,
+                [wait_end + pause, wait_end + 2 * pause, wait_end + 3 * pause],
+                "factor {factor}: the wait after a claim"
+            );
+        }
+        assert!(
+            factor_secs(0.95, LOCK) < LOCK,
+            "the undelayed end of factor 0.95 is before the taker lock time"
+        );
+    }
+
+    /// (Item 9) A maker payment whose lock time is later than the taker lock time plus the lock duration (start + 2 ×
+    /// lock + 600, the upper bound of the window): a secret that stays undetermined keeps the job running past the taker lock time plus 30 days, up to the
+    /// maker payment's lock time plus 30 days, the stored end.
+    #[test]
+    fn the_job_end_follows_the_maker_payments_lock_time() {
+        // The latest lock time the window takes (item 11): start + 2 × lock + the start-skew allowance.
+        let maker_lock = START + 2 * LOCK + MAX_START_SKEW_SECS;
+        let read_at = Arc::new(Mutex::new(Vec::new()));
+        let reads = read_at.clone();
+        let node = node_with(
+            |taker| {
+                taker.taker_search = script(|_, _| claimed(MAKERS_CLAIM));
+                taker.secret = script(move |now, _| {
+                    reads.lock().unwrap().push(now);
+                    Err(undetermined_read())
+                });
+            },
+            |maker| maker.claim_lock_time = script(move |_, _| Ok(maker_lock)),
+        )
+        .with_store();
+        assert!(matches!(node.run(), Some(WatcherResult::StoppedOnError(_))));
+        assert_eq!(node.clock.now(), maker_lock + REOPEN_LOOKBACK_SECS);
+        assert_eq!(node.row().unwrap().job_end, maker_lock + REOPEN_LOOKBACK_SECS);
+        let reads = read_at.lock().unwrap().clone();
+        assert!(
+            reads.iter().any(|at| *at > TAKER_LOCK + REOPEN_LOOKBACK_SECS),
+            "still running past the taker lock time plus 30 days"
+        );
+        assert!(reads.iter().all(|at| *at <= maker_lock + REOPEN_LOOKBACK_SECS));
+    }
+
+    /// (Item 9) A row stored with the earlier end (the taker lock time plus 30 days) resumes after that end and ends at
+    /// the maker payment's lock time plus 30 days.
+    #[test]
+    fn a_row_stored_with_the_earlier_end_resumes_and_ends_at_the_new_one() {
+        let node = node_with(
+            |taker| {
+                taker.taker_search = script(|_, _| claimed(MAKERS_CLAIM));
+                taker.secret = script(|_, _| Err(undetermined_read()));
+            },
+            |_| (),
+        )
+        .with_store();
+        node.crash_when(passed_check(StoredCheck::Payment));
+        node.store()
+            .update(&job_key(), |row| {
+                row.job_end = TAKER_LOCK + REOPEN_LOOKBACK_SECS;
+                row.delay_share = None;
+            })
+            .unwrap();
+        node.clock.set(TAKER_LOCK + REOPEN_LOOKBACK_SECS + 1);
+        let restarted = node.restarted();
+        let result = restarted.resume_one();
+        assert!(matches!(result, Some(WatcherResult::StoppedOnError(_))), "{result:?}");
+        assert_eq!(node.clock.now(), JOB_END);
+        assert_eq!(node.row().unwrap().job_end, JOB_END, "the new end is stored (item 12)");
+    }
+
+    /// The maker payment reads `look(now)` from the refund deadline on until the watcher claims it, then that claim.
+    fn maker_look_from_the_refund_deadline(
+        node: &Node,
+        look: fn(u64) -> Result<SpendSearch, String>,
+    ) -> Arc<Mutex<Vec<u64>>> {
+        let looks = Arc::new(Mutex::new(Vec::new()));
+        let (maker, at) = (node.maker.clone(), looks.clone());
+        *node.maker.maker_search.lock().unwrap() = Box::new(move |now, _| {
+            at.lock().unwrap().push(now);
+            match (maker.sent.lock().unwrap().is_empty(), now >= REFUND_DEADLINE) {
+                (false, _) => claimed(&claim_with_secret()),
+                (true, true) => look(now),
+                (true, false) => spend(Spend::NotSpent),
+            }
+        });
+        looks
+    }
+
+    /// (e17) After the watcher's own refund (refused), the maker's claim seen not final from round 1: before the refund
+    /// deadline the claim is sent again and the maker payment is not looked at; from the refund deadline on, a round
+    /// that would send the refund again looks at the maker payment first. Claimed: the refund is not sent again and the
+    /// job follows that claim, which ends claimed by the taker. Not spent: the refund is sent again. Not determined: the
+    /// claim is sent again, not the refund.
+    #[test]
+    fn e17_after_the_own_refund_a_resend_from_the_refund_deadline_looks_at_the_maker_payment_first() {
+        let claim_seen = |node: &Node| {
+            follow_after_refund(node, |k| match k {
+                0 => spend(Spend::NotSpent),
+                _ => claimed(MAKERS_CLAIM),
+            })
+        };
+
+        let node = help_node(true);
+        claim_seen(&node);
+        *node.taker.finality.lock().unwrap() = Box::new(|now, _| now >= REFUND_DEADLINE + 300);
+        let looks = maker_look_from_the_refund_deadline(&node, |_| claimed(TAKERS_CLAIM));
+        assert_eq!(node.run(), Some(WatcherResult::ClaimedByTaker));
+        assert_eq!(
+            refunds_sent(&node),
+            [REFUND_AT],
+            "no resend after the look found the maker payment claimed"
+        );
+        assert!(node.maker.sent().is_empty());
+        let looks = looks.lock().unwrap().clone();
+        assert!(
+            looks.iter().all(|at| *at >= REFUND_DEADLINE),
+            "no look before the refund deadline: {looks:?}"
+        );
+        assert_eq!(looks[0], REFUND_DEADLINE);
+
+        let node = help_node(true);
+        claim_seen(&node);
+        claim_final_from_round(&node, 14);
+        let looks = maker_look_from_the_refund_deadline(&node, |_| spend(Spend::NotSpent));
+        assert_eq!(node.run(), Some(WatcherResult::ClaimedByWatcher));
+        let expected = [
+            sends_of(REFUND_TEMPLATE, [REFUND_AT]),
+            sends_of(MAKERS_CLAIM, (2..=11).map(round)),
+            sends_of(REFUND_TEMPLATE, [round(12), round(13)]),
+        ]
+        .concat();
+        assert_eq!(taker_sends(&node), expected);
+        let looks = looks.lock().unwrap().clone();
+        assert!(looks.contains(&round(12)) && looks.contains(&round(13)), "{looks:?}");
+
+        let node = help_node(true);
+        claim_seen(&node);
+        claim_final_from_round(&node, 14);
+        maker_look_from_the_refund_deadline(&node, |_| spend(Spend::Undetermined(undetermined_read())));
+        assert_eq!(node.run(), Some(WatcherResult::ClaimedByWatcher));
+        let expected = [
+            sends_of(REFUND_TEMPLATE, [REFUND_AT]),
+            sends_of(MAKERS_CLAIM, (2..=13).map(round)),
+        ]
+        .concat();
+        assert_eq!(taker_sends(&node), expected);
+        assert_eq!(*node.maker.sent.lock().unwrap(), [(round(14), claim_with_secret())]);
+    }
+
+    /// (e18) After a refund it did not send, replaced by the maker's claim, which then disappears: the round at the
+    /// refund deadline would start the refund; it looks at the maker payment first, finds it claimed, and follows that
+    /// claim: no refund starts, the maker's claim is sent again while it is not final, and the job ends claimed by the
+    /// taker. With the maker payment not spent the refund starts there, as (t7) shows.
+    #[test]
+    fn e18_after_a_seen_refund_a_refund_start_from_the_refund_deadline_looks_at_the_maker_payment_first() {
+        let node = help_node(false);
+        node.taker.never_final.lock().unwrap().push(TAKERS_REFUND.to_vec());
+        *node.taker.finality.lock().unwrap() = Box::new(|now, _| now >= REFUND_DEADLINE + 500);
+        *node.taker.taker_search.lock().unwrap() = Box::new(|now, _| {
+            if now < START + 8_000 {
+                spend(Spend::NotSpent)
+            } else if now < START + 9_000 {
+                refunded(TAKERS_REFUND)
+            } else if now < START + 10_000 {
+                claimed(MAKERS_CLAIM)
+            } else {
+                spend(Spend::NotSpent)
+            }
+        });
+        let looks = maker_look_from_the_refund_deadline(&node, |_| claimed(TAKERS_CLAIM));
+        assert_eq!(node.run(), Some(WatcherResult::ClaimedByTaker));
+        assert!(refunds_sent(&node).is_empty(), "no refund starts");
+        assert!(node.env.published().is_empty());
+        // The round at the refund deadline hands over without a send; the wait for the claim's finality then sends
+        // the maker's claim again while it is not final (status note of 2026-12-26).
+        let sends = makers_claim_sends(&node);
+        assert!(!sends.contains(&REFUND_DEADLINE), "{sends:?}");
+        assert!(sends.iter().any(|at| *at > REFUND_DEADLINE), "{sends:?}");
+        assert!(sends.iter().all(|at| *at < REFUND_DEADLINE + 500), "{sends:?}");
+        assert_eq!(looks.lock().unwrap()[0], REFUND_DEADLINE);
+    }
+
+    /// (Item 11) The window of the maker payment's lock time: from the taker lock time up to start + 2 × lock + the
+    /// start-skew allowance, both included. Just outside either bound, a new job stops with the error outcome before
+    /// the fee check, with no row, and a resumed job is ended with the error outcome and does not run; the text names
+    /// the values. Exactly on either bound, the job starts and resumes.
+    #[test]
+    fn the_maker_lock_time_is_accepted_only_within_its_window() {
+        let upper = START + 2 * LOCK + MAX_START_SKEW_SECS;
+        assert_eq!(maker_lock_time_window(&payload()), (TAKER_LOCK, upper));
+        for lock_time in [TAKER_LOCK - 1, upper + 1] {
+            let node = node().with_store();
+            *node.maker.claim_lock_time.lock().unwrap() = Box::new(move |_, _| Ok(lock_time));
+            let result = node.run();
+            assert!(
+                matches!(&result, Some(WatcherResult::StoppedOnError(text))
+                    if text.contains("outside the expected window")
+                        && text.contains(&lock_time.to_string())
+                        && text.contains(&TAKER_LOCK.to_string())
+                        && text.contains(&upper.to_string())),
+                "{result:?}"
+            );
+            assert_eq!(node.taker.fee_calls.load(Ordering::SeqCst), 0, "before the fee check");
+            assert!(node.row().is_none(), "no row");
+            assert!(node.taker.sent().is_empty() && node.maker.sent().is_empty());
+
+            let node = refund_scenario();
+            node.crash_when(passed_check(StoredCheck::Payment));
+            *node.maker.claim_lock_time.lock().unwrap() = Box::new(move |_, _| Ok(lock_time));
+            assert!(
+                node.restarted().resume().is_empty(),
+                "lock time {lock_time}: the job does not run"
+            );
+            assert_eq!(
+                node.row().unwrap().ended.map(|(_, outcome)| outcome),
+                Some(StoredOutcome::StoppedOnError)
+            );
+            assert!(node.taker.sent().is_empty());
+        }
+        for lock_time in [TAKER_LOCK, upper] {
+            let node = refund_scenario();
+            *node.maker.claim_lock_time.lock().unwrap() = Box::new(move |_, _| Ok(lock_time));
+            node.crash_when(passed_check(StoredCheck::Payment));
+            assert_eq!(node.row().unwrap().job_end, lock_time + REOPEN_LOOKBACK_SECS);
+            assert_eq!(
+                node.restarted().resume().len(),
+                1,
+                "lock time {lock_time}: the job resumes"
+            );
+        }
+    }
+
+    /// (Item 12) A row stored with the earlier end (the taker lock time plus 30 days), in the node's file: when it
+    /// resumes, its stored end becomes the maker payment's lock time plus 30 days before the job runs a round, and the
+    /// `watcher::jobs` listing shows that end; the job then ends there.
+    #[test]
+    fn a_resumed_old_row_gets_the_new_end_stored_and_listed() {
+        let node = node_with(
+            |taker| {
+                taker.taker_search = script(|_, _| claimed(MAKERS_CLAIM));
+                taker.secret = script(|_, _| Err(undetermined_read()));
+            },
+            |_| (),
+        )
+        .with_store();
+        node.crash_when(passed_check(StoredCheck::Payment));
+        let mut old = node.row().unwrap();
+        old.job_end = TAKER_LOCK + REOPEN_LOOKBACK_SECS;
+        old.delay_share = None;
+        let dir = TestWalletDir::new("old-row-end");
+        let file: Arc<dyn WatcherStore> = Arc::new(open_store(dir.path()).unwrap());
+        file.insert(&old).unwrap();
+        *node.env.file_store.lock().unwrap() = Some(file.clone());
+        let listed_end = || {
+            let request = serde_json::from_value(serde_json::json!({})).unwrap();
+            let response = list_watcher_jobs(dir.path(), request, |_| ()).unwrap();
+            let response = serde_json::to_value(response).unwrap();
+            assert_eq!(response["jobs"].as_array().unwrap().len(), 1);
+            response["jobs"][0]["job_end"].as_u64().unwrap()
+        };
+        let stored_end = || match file.not_ended().unwrap().as_slice() {
+            [Ok(row)] => Some(row.job_end),
+            _ => None,
+        };
+        assert_eq!(listed_end(), TAKER_LOCK + REOPEN_LOOKBACK_SECS);
+
+        node.clock.set(TAKER_LOCK + REOPEN_LOOKBACK_SECS + 1);
+        let restarted = node.restarted();
+        let mut resumed = restarted.resume();
+        assert_eq!(resumed.len(), 1, "the old row resumes");
+        assert_eq!(stored_end(), Some(JOB_END), "stored at the resume, before the job runs");
+        assert_eq!(listed_end(), JOB_END);
+        let result = block_on(resumed.remove(0));
+        assert!(matches!(result, Some(WatcherResult::StoppedOnError(_))), "{result:?}");
+        assert_eq!(node.clock.now(), JOB_END);
+        assert_eq!(listed_end(), JOB_END, "the ended job is listed with the same end");
+    }
+
+    /// The taker payment's search of (t7): the taker's refund seen, then replaced by the maker's claim, which then
+    /// disappears; the watcher's own refund is found once it was sent. Neither the taker's refund nor the maker's claim
+    /// becomes final.
+    fn seen_refund_then_claim_gone(node: &Node) {
+        node.taker.never_final.lock().unwrap().push(TAKERS_REFUND.to_vec());
+        node.taker.never_final.lock().unwrap().push(MAKERS_CLAIM.to_vec());
+        let taker = node.taker.clone();
+        *node.taker.taker_search.lock().unwrap() = Box::new(move |now, _| {
+            if now < START + 8_000 {
+                spend(Spend::NotSpent)
+            } else if now < START + 9_000 {
+                refunded(TAKERS_REFUND)
+            } else if now < START + 10_000 {
+                claimed(MAKERS_CLAIM)
+            } else if taker.sent().contains(&REFUND_TEMPLATE.to_vec()) {
+                refunded(REFUND_TEMPLATE)
+            } else {
+                spend(Spend::NotSpent)
+            }
+        });
+    }
+
+    /// (Item 13) After a seen refund, the maker's claim seen and gone: the round at the refund deadline that would start
+    /// the refund looks at the maker payment first. Not spent: the refund starts in that round. Not determined at the
+    /// refund deadline and not spent from the next round on: that round starts no refund and sends nothing, and the
+    /// refund starts one round (60 seconds) later.
+    #[test]
+    fn after_a_seen_refund_a_look_not_spent_starts_the_refund_and_one_not_determined_holds_it_for_the_round() {
+        let node = help_node(false);
+        seen_refund_then_claim_gone(&node);
+        let looks = maker_look_from_the_refund_deadline(&node, |_| spend(Spend::NotSpent));
+        assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
+        assert_eq!(refunds_sent(&node), [REFUND_DEADLINE]);
+        assert_eq!(looks.lock().unwrap()[0], REFUND_DEADLINE);
+        let sends = makers_claim_sends(&node);
+        assert!(
+            !sends.is_empty() && sends.iter().all(|at| *at < REFUND_DEADLINE),
+            "{sends:?}"
+        );
+
+        let node = help_node(false);
+        seen_refund_then_claim_gone(&node);
+        let looks = maker_look_from_the_refund_deadline(&node, |now| match now > REFUND_DEADLINE {
+            true => spend(Spend::NotSpent),
+            false => spend(Spend::Undetermined(undetermined_read())),
+        });
+        assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
+        assert_eq!(refunds_sent(&node), [REFUND_DEADLINE + 60]);
+        let looks = looks.lock().unwrap().clone();
+        assert_eq!(looks[0], REFUND_DEADLINE);
+        assert!(looks.contains(&(REFUND_DEADLINE + 60)), "{looks:?}");
+        let sends = makers_claim_sends(&node);
+        assert!(
+            sends.iter().all(|at| *at < REFUND_DEADLINE),
+            "no send in the held round: {sends:?}"
+        );
+    }
+
+    /// (Item 15) After the watcher's own refund (refused), the maker's claim seen not final from round 1: the look at the
+    /// maker payment at the refund deadline is refused by the maker coin. The job stops with the error outcome in that
+    /// round, which sends neither the refund nor the claim.
+    #[test]
+    fn after_the_own_refund_a_refused_look_stops_the_job() {
+        let node = help_node(true);
+        node.taker.never_final.lock().unwrap().push(MAKERS_CLAIM.to_vec());
+        follow_after_refund(&node, |k| match k {
+            0 => spend(Spend::NotSpent),
+            _ => claimed(MAKERS_CLAIM),
+        });
+        let looks =
+            maker_look_from_the_refund_deadline(&node, |_| spend(Spend::Refused("the client is shut down".to_owned())));
+        let result = node.run();
+        assert!(
+            matches!(&result, Some(WatcherResult::StoppedOnError(text)) if text.contains("refused")),
+            "{result:?}"
+        );
+        assert_eq!(node.clock.now(), REFUND_DEADLINE);
+        assert_eq!(*looks.lock().unwrap(), [REFUND_DEADLINE]);
+        assert_eq!(refunds_sent(&node), [REFUND_AT], "no resend of the refund");
+        let sends = makers_claim_sends(&node);
+        assert!(
+            !sends.is_empty() && sends.iter().all(|at| *at < REFUND_DEADLINE),
+            "{sends:?}"
+        );
+        assert!(node.maker.sent().is_empty());
+    }
+
+    /// (Item 15) After a seen refund, the maker's claim seen and gone: the look at the maker payment at the refund
+    /// deadline is refused by the maker coin. The job stops with the error outcome in that round, which starts no refund
+    /// and sends no claim.
+    #[test]
+    fn after_a_seen_refund_a_refused_look_stops_the_job() {
+        let node = help_node(false);
+        seen_refund_then_claim_gone(&node);
+        let looks =
+            maker_look_from_the_refund_deadline(&node, |_| spend(Spend::Refused("the client is shut down".to_owned())));
+        let result = node.run();
+        assert!(
+            matches!(&result, Some(WatcherResult::StoppedOnError(text)) if text.contains("refused")),
+            "{result:?}"
+        );
+        assert_eq!(node.clock.now(), REFUND_DEADLINE);
+        assert_eq!(*looks.lock().unwrap(), [REFUND_DEADLINE]);
+        assert!(refunds_sent(&node).is_empty(), "no refund starts");
+        let sends = makers_claim_sends(&node);
+        assert!(
+            !sends.is_empty() && sends.iter().all(|at| *at < REFUND_DEADLINE),
+            "{sends:?}"
+        );
+        assert!(node.env.published().is_empty() && node.maker.sent().is_empty());
     }
 }
