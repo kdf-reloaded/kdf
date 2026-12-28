@@ -87,9 +87,9 @@ The taker jobs and the maker job are built together in the first version (decisi
   its own, so one swap takes up to three places of a watcher's limits.
 - **Settings.** `is_watcher`, `use_watchers` and `watcher_conf` as in v1, with the v1 members and defaults. No
   new key. A watcher sends a refund by lock time at that lock time plus the refund margin. The refund margin is
-  (`refund_start_factor` − 1) × the lock duration, half a lock duration by default. The watcher leaves the
-  taker's claim to the taker until the start time plus `wait_maker_payment_spend_factor` × the lock duration,
-  which is the taker payment's lock time by default (decision 9). It looks at the outputs every
+  (`refund_start_factor` − 1) × the lock duration and at least 0, half a lock duration by default. The watcher
+  leaves the taker's claim to the taker until the start time plus `wait_maker_payment_spend_factor` × the lock
+  duration, which is the taker payment's lock time by default (decision 9). It looks at the outputs every
   `search_interval`.
 - **Spread (decision 7).** Watchers that hold the same job should not all act in the same moment. When a watcher
   admits a job, it draws one random factor between 0 and 0.10 and keeps it in the job's row, so it is the same
@@ -322,6 +322,7 @@ Maintainer, 2026-12-26:
      which reveals no secret. A final spend that reveals the maker's secret is the maker's claim, whatever its
      identifier, and ends the refund for good (section 6).
 5. The margins use the `watcher_conf` members and values of v1. No new key (section 4).
+   - *Note of 2026-12-28:* the margins here are the refund margins of section 4.
 6. The three jobs of one swap count as three against a watcher's limits (section 4).
 
 Maintainer, 2026-12-27:
