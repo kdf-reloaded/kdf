@@ -36,20 +36,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **The balance and allowance reads of the order-time checks are kept for up to a minute, so a client's repeated
   requests send fewer requests to the nodes.** For an EVM platform coin and its tokens, `my_balance`, the checks of
   `setprice`, `update_maker_order`, `trade_preimage`, `max_maker_vol` and `max_taker_vol`, the maker balance watch and
-  the order loop now take the balances and the token allowance for the swap contract from a cache shared by the
-  platform and its tokens. A token's check reads the platform coin's balance from the platform coin's own entry, so it
-  is read once per platform. An entry lives up to `balance_cache_secs` seconds, a coins-file key from 0 to 3600 (0
-  switches the cache off for that coin, absent is 60, a token's own value wins over its platform's, any other value
-  fails the activation). Every broadcast the node makes on the platform drops all its entries, also a broadcast that
-  fails, and disabling a coin drops its entries. For a settle time after a broadcast (three times the platform's
-  `avg_blocktime`, at least 15 seconds) nothing is stored, so an amount the node answers before the transaction is
-  mined is not kept; a transaction mined later still leaves the earlier amount until its entry ends. The swap starts,
-  `buy` and `sell`, the payments and withdraw still read with a request, as before. `my_balance` takes an optional `fresh` and `get_token_allowance` an optional
-  `cached`: the two keys are named the other way round because their defaults differ. `my_balance` without `fresh`
-  comes through the cache and with `"fresh": true` is read with a request whose answer is stored. `get_token_allowance`
-  without `cached` is read with a request as before and with `"cached": true` comes through the cache for the named
-  spender. A value of another type is an error naming the key. TRON coins are not cached. Detail: PR #750; CRD ch.35,
-  status note of 2026-12-27 after T35.69.
+  the order loop now take the balances and the token allowance for the swap contract from a cache shared by the platform
+  and its tokens. A token's check reads the platform coin's balance from the platform coin's own entry, so it is read
+  once per platform. An entry lives up to `balance_cache_secs` seconds, a coins-file key from 0 to 3600 (0 switches the
+  cache off for that coin, absent is 60, a token's own value wins over its platform's, any other value fails the
+  activation). Every broadcast the node makes on the platform drops all its entries, also a broadcast that fails, and
+  disabling a coin drops its entries. For a settle time after a broadcast (three times the platform's `avg_blocktime`,
+  at least 15 seconds) nothing is stored, so an amount the node answers before the transaction is mined is not kept; a
+  transaction mined later still leaves the earlier amount until its entry ends. The swap starts, `buy` and `sell`, the
+  payments and withdraw still read with a request, as before. `my_balance` takes an optional `fresh` and
+  `get_token_allowance` an optional `cached`: the two keys are named the other way round because their defaults differ.
+  `my_balance` without `fresh` comes through the cache and with `"fresh": true` is read with a request whose answer is
+  stored. `get_token_allowance` without `cached` is read with a request as before and with `"cached": true` comes
+  through the cache for the named spender. A value of another type is an error naming the key. TRON coins are not
+  cached. Detail: PR #750; CRD ch.35, status note of 2026-12-27 after T35.69.
 - **More requests reuse the fee reading of a chain.** `get_trade_fee` and `get_eth_estimated_fee_per_gas` now take
   their fee readings like the order-posting requests: a platform coin and its tokens share one reading per chain for
   the coin's `fee_estimate_cache_secs`. The EIP-1559 estimate is kept per chain and estimator, and only for this

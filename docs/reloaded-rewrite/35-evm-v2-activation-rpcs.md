@@ -2189,8 +2189,11 @@ never wait under item 2.
 >      nothing within it either. The settle time is three times the
 >      platform's `avg_blocktime`, at least 15 seconds, and at most the
 >      lifetime of the asking coin; an `avg_blocktime` that is absent or not
->      a positive number gives 15 seconds. A drop by a disable has no settle
->      time.
+>      a positive number gives 15 seconds. A coin does not use an entry
+>      that was read within its own settle time after the latest broadcast
+>      drop, so an entry stored early by a coin with a shorter lifetime is
+>      not served to a coin with a longer settle time. A drop by a disable
+>      has no settle time.
 >    - The platform's disable drops its cache; a token's disable drops the
 >      token's entries.
 >    - A read that was in flight when entries were dropped does not store
@@ -2270,8 +2273,12 @@ never wait under item 2.
 > so does `my_balance` with `fresh: true`; a read after the settle time
 > stores its answer. With `avg_blocktime` 12 the settle time is 36 seconds,
 > with 2 it is 15 seconds, without the key it is 15 seconds, and with a
-> lifetime of 10 seconds it is 10 seconds. Disabling the token drops its
-> entries, with no settle time; disabling the platform drops all.
+> lifetime of 10 seconds it is 10 seconds. On a platform with
+> `avg_blocktime` 12, a token with `balance_cache_secs` 10 stores the
+> platform balance 12 seconds after a broadcast; the platform coin's read at
+> 40 seconds does not use that entry and sends a request. Disabling the
+> token drops its entries, with no settle time; disabling the platform
+> drops all.
 >
 > T35.72 *One request for one entry.* Ten cached reads of one entry that
 > start together send one request and all get its answer; when that request

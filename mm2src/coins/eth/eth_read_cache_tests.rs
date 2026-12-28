@@ -585,6 +585,29 @@ fn t35_71_the_settle_time_follows_the_platforms_avg_blocktime() {
 }
 
 #[test]
+fn t35_71_an_entry_a_token_stored_within_the_platforms_settle_time_is_not_used_by_the_platform() {
+    // The platform's settle time is 36 s (three blocks of 12 s); the token's is its lifetime of 10 s.
+    let chain = chain_with(json!({ "avg_blocktime": 12 }), json!({ "balance_cache_secs": 10 }));
+    let platform_balance =
+        |coin: &EthCoin| block_on(coin.base_coin_balance_by_mode(ReadMode::Cached).compat()).unwrap();
+    block_on(chain.jst.send_raw_tx_bytes(&[1, 2, 3]).compat()).unwrap();
+    // At 12 s the token's check stores the platform balance, which may be from before the transaction is mined.
+    chain.advance_secs(12);
+    chain.node.clear();
+    assert_eq!(platform_balance(&chain.jst), units(5));
+    assert_eq!(platform_balance(&chain.jst), units(5));
+    assert_eq!(chain.node.count(ETH_BALANCE), 1, "the token stored the entry");
+    // At 40 s the platform coin does not use that entry, though it is young for it: it sends a request and uses the
+    // new answer, which it stores.
+    chain.node.set_eth(4);
+    chain.advance_secs(28);
+    chain.node.clear();
+    assert_eq!(platform_balance(&chain.eth), units(4));
+    assert_eq!(platform_balance(&chain.eth), units(4));
+    assert_eq!(chain.node.count(ETH_BALANCE), 1);
+}
+
+#[test]
 fn t35_71_a_read_started_before_a_broadcast_and_answered_after_it_does_not_store_its_answer() {
     let chain = chain();
     chain.node.reads_wait.store(true, Ordering::SeqCst);

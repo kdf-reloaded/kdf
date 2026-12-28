@@ -28,6 +28,8 @@
 //! - For the settle time after a broadcast drop, a read sends its own request, joins and starts no shared request,
 //!   and stores nothing, also when its answer comes after the settle time (item 3). A drop by a disable, a
 //!   registration or `make_passive` starts no settle time.
+//! - A coin never uses an entry read within its own settle time after the latest broadcast drop, also when a coin
+//!   with a shorter settle time (a shorter lifetime) stored it (item 3).
 //! - The lock is never held across an `.await`, and a request is never sent under it.
 
 use super::{error, u256_to_big_decimal, BigDecimal, EthCoin, EthCoinType, Future01CompatExt, MmArc, Web3RpcResult,
@@ -228,7 +230,9 @@ impl EvmReadCache {
     /// else the answer of `fetch`, shared with the reads of the entry that miss meanwhile. An answer is stored when the
     /// platform's generation did not change since the request started; an error is returned and never stored. With a
     /// lifetime of 0 the cache is off for the asking coin: `fetch` is sent, and nothing is read or stored. A read that
-    /// starts within the settle time of `times` after a broadcast drop sends `fetch` on its own and stores nothing.
+    /// starts within the settle time of `times` after a broadcast drop sends `fetch` on its own and stores nothing. An
+    /// entry read within the settle time of `times` after the latest broadcast drop, which a coin with a shorter one
+    /// stored, is not used.
     pub(crate) async fn read<E, F>(
         self: &Arc<Self>,
         platform: &str,
@@ -247,13 +251,17 @@ impl EvmReadCache {
             let mut platforms = self.platforms.lock();
             let reads = platforms.entry(platform.to_owned()).or_default();
             let now = self.now();
+            let broadcast_ms = reads.broadcast_ms;
             if reads.settling(now, times.settle_ms) {
                 Lookup::Alone(fetch)
             } else if let Some(amount) = reads.entries.get(&key).and_then(|entry| {
                 let young = now
                     .checked_sub(entry.read_ms)
                     .is_some_and(|age| age < times.lifetime_secs.saturating_mul(1000));
-                young.then_some(entry.amount)
+                // An entry that a coin with a shorter settle time stored within this coin's settle time after the
+                // latest broadcast drop is a miss for this coin (item 3).
+                let settled = broadcast_ms.is_none_or(|at| entry.read_ms >= at.saturating_add(times.settle_ms));
+                (young && settled).then_some(entry.amount)
             }) {
                 Lookup::Stored(amount)
             } else {
