@@ -508,6 +508,45 @@ While only Reloaded sends it, it also marks a node as Reloaded.
 > (passed the KDF Dirty Gate on 2026-11-20). Nothing in this section is
 > changed by it.
 
+> **Status note (2026-12-28, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-28).** *A key that selects the swap version.*
+> This note adds one key to the keys in use of R59.4A.4. No sentence
+> above is changed.
+>
+> - *Key:* `swap_v2_1`.
+> - *Coin family:* a standard UTXO coin
+>   ([Chapter 15](15-swap-v2-utxo-path.md), status note of 2026-12-28);
+>   an EVM coin later ([Chapter 17](17-swap-v2-evm-path.md), status note
+>   of 2026-12-28).
+> - *Meaning:* this node runs a version-two swap with the coin.
+> - *Required by:* none; it selects the swap version
+>   ([Chapter 13](13-swap-version-negotiation.md), status note of
+>   2026-12-28, *Version two only between nodes of this project*).
+>
+> 1. *Who adds it.* The order-match layer adds the key to the coin's
+>    word, by the layout of R59.4A.1 and merged with any key the coin
+>    declares itself, when the setting `use_trading_proto_v2` is the
+>    JSON value `true`, the build is native and this node can run a
+>    version-two swap with the coin. The coin's first value is unchanged.
+> 2. *Who reads it.* No acceptance check reads it, so its absence
+>    declines nothing under R59.4A.5. It is read for the swap version
+>    only: a peer whose values lack it is matched for the legacy swap.
+>    One case is declined by the order-match layer itself: a taker whose
+>    request sent the tag `2` does not connect a reservation with the tag
+>    `2` whose values lack the key for either coin (R59.3.2). R59.4A.6
+>    applies to it: the debug line names it, and the info line counts it.
+> 3. *Opt-in.* For a standard UTXO coin the answer R59.4A.4 asks for is
+>    R59.4.7 item 2. An EVM coin publishes empty protocol information
+>    (R59.4.7 item 1), so its first value is the MessagePack nil and the
+>    word follows it; at the reference rows an EVM coin accepts every
+>    value (R59.4.7 item 2). No EVM coin sends it in this release.
+> 4. *Older releases of this project.* A node of 0.6.x reads only the
+>    first value, as the reference does (R59.4A.3). Tests decode the
+>    three messages, the order-book answer and the synchronization side
+>    channel with the message types of 0.6.x and pass the values through
+>    its acceptance check. The address an order book shows for an order
+>    is the same with the key as without it.
+
 ## 59.4B What a relay returns for an order's protocol information
 
 *(Passed the KDF Dirty Gate on 2026-11-20, measure 0.01, attestation in
@@ -1746,3 +1785,8 @@ its gating is not.*
   and `v3.0.0-beta`, under the chapter-01 two-team procedure. No source
   text, private helper structure, log or error string, or internal
   decomposition was copied. No sentence of this chapter is changed.
+- *Reloaded-original addition (2026-12-28): the status note at the end of
+  §59.4A on the key `swap_v2_1`.* It records the maintainer's decisions of
+  2026-12-28 and relies only on the cleared facts of R59.4.7. Written from
+  this repository's own code. The forbidden corpus was not consulted, and
+  it needs no Dirty Gate pass. No cleared sentence was edited.

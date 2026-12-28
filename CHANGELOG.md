@@ -28,6 +28,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   releases its topic, inbox and reserved amounts on every exit, a runtime error included, and its lock follows the
   legacy timing. Detail: PR #748; plan `v2-swap-start-path` step 1; CRD ch.13, status note of 2026-12-28 at the end
   of §13.7B; ch.52, status note of 2026-12-28 after R5.
+- **A version-two swap starts only between two KDF Reloaded nodes; with any other node the match runs the legacy
+  swap.** In orders, requests and reservations, each coin's protocol information carries the capability key
+  `swap_v2_1` when this node can run a version-two swap with the coin (in this release, a standard UTXO coin with
+  `use_trading_proto_v2` set to `true`). A request carries the tag `2` only when every order in the node's order book
+  that it can match declares the key for both coins, a reservation carries `2` only for such a request, and a swap
+  starts as version two only when the other side declared the key for both coins. A GLEEC KDF node or a KDF Reloaded
+  node of 0.6.x never declares it, so a match with it runs the legacy swap, also when both set
+  `use_trading_proto_v2`; both read the longer protocol information as before and show the same addresses. A taker
+  that sent `2` does not connect a reservation with `2` that lacks the key. Detail: PR #NNN; plan
+  `v2-swap-start-path` section 3 item 10; CRD ch.13, status note of 2026-12-28 *Version two only between nodes of
+  this project*; ch.59, status note of 2026-12-28 at the end of §59.4A.
 
 #### EVM nodes
 
@@ -224,7 +235,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`v2-swap-start-path`](docs/plans/v2-swap-start-path.md) — new, planning: the tag of a new order, the choice
   between the legacy and the version-two machines at swap start, the fresh start for UTXO and EVM pairs, with the
   maintainer's decisions; in PR #737. Step 1 progress (the UTXO start and the taker's room check before it); in PR
-  #748. The balance check at the first state corrected before step 2; in PR #755.
+  #748. The balance check at the first state corrected before step 2; in PR #755. Version two only between nodes
+  of this project (section 3 item 10, the key `swap_v2_1`); in PR #NNN.
 - [`tendermint-activation-features`](docs/plans/tendermint-activation-features.md) — status note: item 6, the task
   form of `enable_tendermint_token`, is to be built in 0.7.0, mirroring `task::enable_erc20`; item 7, hardware
   signing, is parked until the Trezor firmware supports Cosmos; new section *Tendermint swaps on* (0.7.0), built on
