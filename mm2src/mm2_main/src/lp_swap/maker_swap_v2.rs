@@ -49,7 +49,7 @@ use serde::{Deserialize, Serialize};
 use std::marker::PhantomData;
 use uuid::Uuid;
 
-use super::display_amounts::{display_rounded_up, display_truncated};
+use super::check_balance::check_balance_for_v2_swap_start;
 use super::evidence_wait::{recovery_unanswered_text, Read};
 use super::one_host_followup::OneHostTry;
 use super::one_host_v2::{one_more_attempt_at_bound, refund_send_failed_on_one_host, refund_sent_on_one_host, strict,
@@ -1500,22 +1500,18 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for I
             },
         };
 
-        // Balance check: verify maker has sufficient funds for the swap amount plus network fees.
-        let spendable = match sm.maker_coin.my_spendable_balance().compat().await {
-            Ok(b) => b,
-            Err(e) => {
-                let reason = AbortReason::InternalError(format!("Failed to get spendable balance: {}", e));
-                return Self::change_state(Aborted::new(reason), sm).await;
-            },
-        };
-        let required = sm.maker_volume.to_decimal() + maker_payment_trade_fee.amount.to_decimal();
-        if spendable < required {
-            let reason = AbortReason::InternalError(format!(
-                "Insufficient balance: need {} but have {}",
-                // The need is a requirement (rounded up), the balance is truncated, at the coin's decimals.
-                display_rounded_up(&required, sm.maker_coin.decimals()),
-                display_truncated(&spendable, sm.maker_coin.decimals())
-            ));
+        if let Err(e) = check_balance_for_v2_swap_start(
+            &sm.ctx,
+            &sm.uuid,
+            &sm.maker_coin,
+            sm.maker_volume.clone(),
+            maker_payment_trade_fee.clone(),
+            &sm.taker_coin,
+            taker_payment_spend_trade_fee.clone(),
+        )
+        .await
+        {
+            let reason = AbortReason::BalanceCheckFailure(e.into_inner().to_string());
             return Self::change_state(Aborted::new(reason), sm).await;
         }
 

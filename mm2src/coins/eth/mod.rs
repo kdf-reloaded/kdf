@@ -189,6 +189,7 @@ mod eth_read_cache_tests;
 #[cfg(test)] mod eth_stale_nonce_tests;
 #[cfg(test)] mod eth_swap_evidence_tests;
 #[cfg(test)] mod eth_tests;
+#[cfg(test)] mod eth_v2_allowance_tests;
 #[cfg(test)] mod fee_service_url_tests;
 #[cfg(test)] mod typed_tx_vector_tests;
 // Local `geth --dev` integration tests for the v1 ETH/ERC20 HTLC payment +
