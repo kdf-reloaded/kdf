@@ -1143,7 +1143,7 @@ pub(crate) async fn maker_swap_start(
                 fmt = "Entering the version-two maker swap {}/{} with uuid: {}",
                 maker_coin.ticker(),
                 taker_coin.ticker(),
-                uuid
+                id_for_log(&uuid)
             );
             let start = FreshSwapV2 {
                 ctx: ctx.clone(),
@@ -1165,7 +1165,7 @@ pub(crate) async fn maker_swap_start(
             return;
         },
         Err(refusal) => {
-            log::warn!("Swap {} not started: {}", uuid, refusal);
+            log::warn!("Swap {} not started: {}", id_for_log(&uuid), refusal);
             release_swap_places(&ctx, &uuid);
             return;
         },
@@ -1315,7 +1315,7 @@ pub(crate) async fn taker_swap_start(
                 fmt = "Entering the version-two taker swap {}/{} with uuid: {}",
                 maker_coin.ticker(),
                 taker_coin.ticker(),
-                uuid
+                id_for_log(&uuid)
             );
             let start = FreshSwapV2 {
                 ctx: ctx.clone(),
@@ -1337,7 +1337,7 @@ pub(crate) async fn taker_swap_start(
             return;
         },
         Err(refusal) => {
-            log::warn!("Swap {} not started: {}", uuid, refusal);
+            log::warn!("Swap {} not started: {}", id_for_log(&uuid), refusal);
             return;
         },
     }
