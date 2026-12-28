@@ -458,6 +458,44 @@ corresponding reason of R22. On success it MUST transition to
 `Initialized`, whose event carries both start-block heights and both
 trade-fee estimates.
 
+> **Status note (2026-12-28, Reloaded-original, clean side).** *The
+> balance check at the first state, in this project.* The check of this
+> rule, and the taker's check at its own first state, did not hold three
+> points of this rule. The amounts that other swaps had reserved were not
+> left out. The maker did not count the receiver-side estimate. And the
+> send fee of a token, which its platform coin pays, was added to the
+> token amount and compared with the token balance, so the platform
+> coin's balance was not checked. A swap could therefore start and send,
+> and then fail to pay a later fee; its funds came back by refund after
+> the lock time. This note states the check as this project now runs it,
+> for both roles. No existing sentence is changed.
+>
+> 1. *Per coin.* The check sums what the swap needs in each coin. The
+>    own coin needs its amount: for the maker, the maker volume; for the
+>    taker, the taker volume plus the total dex-fee spend plus the premium
+>    (the note of 2026-12-22 after R58, item 5). Each of the two estimates
+>    is added to the coin that pays it, so two amounts in one coin are
+>    counted together. An estimate that is paid out of the trading volume
+>    counts nothing, the predicate of R62.
+> 2. *Other swaps.* For each coin, the spendable balance less the amounts
+>    reserved by other swaps (R61), the swap itself excluded, must cover
+>    the sum. A fee coin that is neither swap coin is read as the paying
+>    coin's platform balance.
+> 3. *The reason.* A shortfall, or a balance that cannot be read, ends
+>    the swap with the balance-check reason of R22 (for the taker, its own
+>    list), whose text names the coin, the amount available, the amount
+>    required and the amounts locked by other swaps.
+> 4. *The taker.* Item 6 of the note of 2026-12-22 after R58 still holds
+>    for the dex fee. The send fee is no longer part of the taker coin's
+>    amount; it is added to the coin that pays it, which for a UTXO taker
+>    coin is the same coin. The taker now also counts the receiver-side
+>    estimate, the fee to spend the maker payment.
+> 5. *Not changed.* The legacy check of chapter 51 is unchanged. A
+>    failure to read a start height or a fee estimate still ends the swap
+>    with an internal error instead of its own reason of R22.
+>
+> The reference was not checked for this note. Test row T34.
+
 **R13.** *Negotiate.* `Initialized` MUST begin repeatedly broadcasting
 the maker's negotiation message (R52) and then wait for the taker's
 negotiation message within the negotiation budget (R51). It MUST then
@@ -2922,6 +2960,24 @@ items 5 and 6).* For the taker:
   the premium, the send fee and the dex fee; when the dex fee cannot be
   computed, the required amount is an error, not a smaller amount.
 
+**T34.** *The balance check at the first state (the status note of
+2026-12-28 after R12).* For each role:
+- another swap's reservation in the own coin, or in the coin of either
+  estimate, is subtracted; the swap's own reservation is not;
+- an estimate paid from the balance is checked, and one paid out of the
+  trading volume counts nothing;
+- a token's send fee is checked in its platform coin, and a platform
+  coin short of it refuses although the token balance would cover the
+  amount and the fee;
+- two amounts in one coin are summed: the maker volume and both
+  estimates for an ETH maker coin with an ERC20 taker coin on the same
+  chain, and the two fees for two tokens on one platform;
+- another swap's lock in a shared platform coin is subtracted once;
+- a shortfall ends the swap with the balance-check reason.
+For the taker funding of an ERC20 taker coin, an allowance below the
+payment plus the dex fee is raised, and one that covers both is not
+(chapter 17 §17.5.3).
+
 ## 52.13 Deferred Work
 
 **D1.** *A structured refusal taxonomy.* R38 and R39 bind seven
@@ -3402,3 +3458,9 @@ divergence rather than resolving it.
     run.
   - *Measure:* 0.01 on the chapter 01 R35 discretionary-expression
     basis.
+- *Clean-side addition of 2026-12-28:* the status note of that date
+  after R12 (the balance check at the first state, per coin, for both
+  roles) and the test row T34. Reloaded-original; it rests on R12, R58,
+  R61, R62, chapter 17 §17.5.3 and this repository's code. No
+  forbidden-class input, so chapter 01 R38 is not engaged and no gate
+  pass is required. No cleared sentence was edited.
