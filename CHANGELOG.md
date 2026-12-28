@@ -147,6 +147,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   question of one new crate; the move waits for the answer of that crate's authors; in PR #740.
 - [`v2-recovery-of-capped-endings`](docs/plans/v2-recovery-of-capped-endings.md) — sections 1 to 3 built: the four
   endings are recovered and their abort texts changed, in PR #726; section 4, the entries of refused calls, is open.
+- [`v2-swap-start-path`](docs/plans/v2-swap-start-path.md) — new, planning: the tag of a new order, the choice
+  between the legacy and the version-two machines at swap start, the fresh start for UTXO and EVM pairs, with the
+  maintainer's decisions; in PR #737.
 
 ## [0.6.1-beta.1] — unreleased
 
