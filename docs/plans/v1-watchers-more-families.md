@@ -174,12 +174,13 @@ Decided on 2026-12-27, the same for v1 and v2 watchers:
     configuration says. A configured factor past its deadline is cut to it, with a warning when the job starts.
   - The job's end gets no delay.
   - From the refund deadline on, the waits that follow the taker payment, before and after a claim or refund,
-    look at least every third of the
-    smaller of the two coins' margins (at least 1 second), so that one undetermined answer does not push an action
-    past its deadline.
-- **Racing claim and refund.** While a refund of the taker payment competes with the maker's claim of it, the
-  claim of the maker payment waits for the maker's claim to become final up to the claim deadline, and is sent
-  then in any case.
+    look at least every third of the smaller of the two coins' margins (at least 1 second), so that one
+    undetermined answer does not push an action past its deadline.
+- **The claim of the maker payment after the taker lock time.** Before the taker payment's lock time (the swap start
+  plus the lock duration), the watcher claims the maker payment at once on the maker's claim of the taker payment.
+  From that lock time on, a refund of the taker payment can replace the maker's claim, so the watcher waits for that
+  claim to become final before it claims the maker payment, whether a refund is seen or not, and never past the
+  claim deadline: from the claim deadline on, it claims the maker payment while the maker's claim is still seen.
 - **The taker's own chance.** The watcher waits for the taker's own claim until the swap start plus
   `wait_maker_payment_spend_factor` times the lock duration (default 1.0), delayed, never past the claim
   deadline.
