@@ -5,7 +5,8 @@ use super::failed_read_keep::{self, keeps_after_failed_read};
 use super::*;
 use crate::mm2::lp_swap::chain_places::{check_swap_room, maker_places, release_swap_places, taker_places, SwapLeg};
 use crate::mm2::lp_swap::swap_v2_common::FreshSwapV2;
-use crate::mm2::lp_swap::swap_v2_start::{choose_swap_start, fresh_secret, new_order_swap_version, start_maker_swap_v2,
+use crate::mm2::lp_swap::swap_v2_start::{choose_swap_start, coin_lacking_swap_v2, declares_swap_v2, fresh_secret,
+                                         new_order_swap_version, own_protocol_info, start_maker_swap_v2,
                                          start_taker_swap_v2, v2_secret_hash_algo, StartRefusal, SwapStart};
 use crate::mm2::rpc::legacy_adapter::{legacy_bare, legacy_bare_body, legacy_error, legacy_error_body, legacy_result};
 use coins::request_fee_scope::with_request_fee_scope;
@@ -924,6 +925,30 @@ pub(crate) fn declining_coin_ticker(
     }
 }
 
+/// The coin, of the taker's maker coin `base_coin` and taker coin `rel_coin`, whose protocol information in a
+/// reservation with the tag `2` does not declare the key `swap_v2_1`, when this taker's request sent the tag `2`
+/// (`own_tag`). `None` when the request sent another tag, for a reservation with another tag, and for one that
+/// declares the key for both coins (the maintainer's decisions of 2026-12-28). A reservation with the tag `2` that
+/// answers a request with the tag `1` is not declined: a peer of an older release or of another implementation may
+/// answer so, and the swap then runs as the legacy swap, since the own tag is `1`.
+pub(crate) fn v2_reservation_lacking_key(
+    own_tag: SwapVersion,
+    base_coin: &MmCoinEnum,
+    rel_coin: &MmCoinEnum,
+    reserved: &MakerReserved,
+) -> Option<String> {
+    if own_tag.version != TPU_SWAP_VERSION || reserved.swap_version.version != TPU_SWAP_VERSION {
+        return None;
+    }
+    coin_lacking_swap_v2(
+        base_coin.ticker(),
+        &reserved.base_protocol_info,
+        rel_coin.ticker(),
+        &reserved.rel_protocol_info,
+    )
+    .map(str::to_owned)
+}
+
 /// The info line for a taker's selection pass that ended without a connect while at least one reservation
 /// was declined by a coin acceptance check (CRD ch.59 R59.4A.6). `None` when nothing was declined.
 pub(crate) fn declined_reservations_summary(taker_order_uuid: &Uuid, declined: usize) -> Option<String> {
@@ -967,7 +992,8 @@ pub(crate) fn chain_disagreement(first: &MmCoinEnum, second: &MmCoinEnum) -> Opt
 }
 
 /// The maker's choice at swap start (CRD ch.13 §13.7B item 3.1): its own tag is the one its reservation sent (see
-/// `sent_swap_version`), the other tag is the request's. Answers the own tag too, which a version-two record stores.
+/// `sent_swap_version`), the other tag is the request's, and version two needs the key `swap_v2_1` for both coins in
+/// the request (the maintainer's decision of 2026-12-28). Answers the own tag too, which a version-two record stores.
 pub(crate) fn maker_start_choice(
     maker_match: &MakerMatch,
     maker_coin: &MmCoinEnum,
@@ -979,26 +1005,26 @@ pub(crate) fn maker_start_choice(
         &reserved.base_protocol_info,
         &reserved.rel_protocol_info,
     );
-    let choice = choose_swap_start(own_tag, maker_match.request.swap_version, maker_coin, taker_coin);
+    let request = &maker_match.request;
+    let declared = declares_swap_v2(&request.base_protocol_info, &request.rel_protocol_info);
+    let choice = choose_swap_start(own_tag, request.swap_version, declared, maker_coin, taker_coin);
     (own_tag, choice)
 }
 
 /// The taker's choice at swap start (CRD ch.13 §13.7B item 3.1): its own tag is the one its request sent (see
-/// `sent_swap_version`), the other tag is the reservation's. Answers the own tag too, which a version-two record
-/// stores.
+/// `TakerOrder::sent_swap_version`), the other tag is the reservation's, and version two needs the key `swap_v2_1`
+/// for both coins in the reservation (the maintainer's decision of 2026-12-28). Answers the own tag too, which a
+/// version-two record stores.
 pub(crate) fn taker_start_choice(
     taker_order: &TakerOrder,
     taker_match: &TakerMatch,
     maker_coin: &MmCoinEnum,
     taker_coin: &MmCoinEnum,
 ) -> (SwapVersion, Result<SwapStart, StartRefusal>) {
-    let request = &taker_order.request;
-    let own_tag = sent_swap_version(
-        request.swap_version,
-        &request.base_protocol_info,
-        &request.rel_protocol_info,
-    );
-    let choice = choose_swap_start(own_tag, taker_match.reserved.swap_version, maker_coin, taker_coin);
+    let own_tag = taker_order.sent_swap_version();
+    let reserved = &taker_match.reserved;
+    let declared = declares_swap_v2(&reserved.base_protocol_info, &reserved.rel_protocol_info);
+    let choice = choose_swap_start(own_tag, reserved.swap_version, declared, maker_coin, taker_coin);
     (own_tag, choice)
 }
 
@@ -1835,7 +1861,7 @@ async fn reconcile_missing_own_maker_orders_pass(ctx: &MmArc, ordermatch_ctx: &O
         }
 
         // notify other nodes only if maker order is still there keeping maker_orders locked during the operation
-        reannounce_missing_own_order(ctx, &order, base.coin_protocol_info(), rel.coin_protocol_info());
+        reannounce_missing_own_order(ctx, &order, own_protocol_info(ctx, &base), own_protocol_info(ctx, &rel));
     }
 
     for uuid in to_cancel {
@@ -2037,8 +2063,8 @@ pub(crate) async fn handle_timed_out_taker_orders_with(
             maker_order_created_p2p_notify(
                 ctx.clone(),
                 &maker_order,
-                base.coin_protocol_info(),
-                rel.coin_protocol_info(),
+                own_protocol_info(&ctx, &base),
+                own_protocol_info(&ctx, &rel),
             );
         }
     }
@@ -2398,7 +2424,28 @@ pub(crate) async fn process_maker_reserved(ctx: MmArc, from_pubkey: H256Json, re
                         );
                         false
                     },
-                    None => true,
+                    // The maintainer's decisions of 2026-12-28: when the request sent the tag `2`, a reservation with
+                    // the tag `2` that does not declare the key `swap_v2_1` for both coins is declined, as an
+                    // acceptance check declines.
+                    None => match v2_reservation_lacking_key(
+                        my_order.sent_swap_version(),
+                        &base_coin,
+                        &rel_coin,
+                        &reserved_msg,
+                    ) {
+                        Some(ticker) => {
+                            declined += 1;
+                            log::debug!(
+                                "Declined reservation of maker order {} for taker order {}: it carries the swap \
+                                 version tag 2 and its protocol information of {} does not declare swap_v2_1",
+                                reserved_msg.maker_order_uuid,
+                                reserved_msg.taker_order_uuid,
+                                ticker
+                            );
+                            false
+                        },
+                        None => true,
+                    },
                 }
             } else {
                 false
@@ -2687,6 +2734,7 @@ pub(crate) async fn process_taker_request(ctx: MmArc, from_pubkey: H256Json, tak
             };
             if accepted {
                 let reserved = reservation_for(
+                    &ctx,
                     &order,
                     &taker_request,
                     (&base_coin, &rel_coin),
@@ -2714,11 +2762,13 @@ pub(crate) async fn process_taker_request(ctx: MmArc, from_pubkey: H256Json, tak
     }
 }
 
-/// The reservation the maker sends for an accepted request: the order's tag, and always both protocol-information
-/// members, so that a tag other than `1` sits where the receiver reads it (CRD ch.13 §13.7B items 1.3 and 2; plan
-/// `v2-swap-start-path` section 3 item 7). `coins` are the order's base and rel coins, `amounts` the reserved base
-/// and rel amounts.
+/// The reservation the maker sends for an accepted request, always with both protocol-information members, so that a
+/// tag other than `1` sits where the receiver reads it (CRD ch.13 §13.7B items 1.3 and 2; plan `v2-swap-start-path`
+/// section 3 item 7). It carries the order's tag when the request carried the tag `2` and declared the key
+/// `swap_v2_1` for both coins, and the tag `1` otherwise (the maintainer's decision of 2026-12-28). `coins` are the
+/// order's base and rel coins, `amounts` the reserved base and rel amounts.
 pub(crate) fn reservation_for(
+    ctx: &MmArc,
     order: &MakerOrder,
     taker_request: &TakerRequest,
     coins: (&MmCoinEnum, &MmCoinEnum),
@@ -2727,6 +2777,13 @@ pub(crate) fn reservation_for(
 ) -> MakerReserved {
     let (base_coin, rel_coin) = coins;
     let (base_amount, rel_amount) = amounts;
+    let offers_v2 = taker_request.swap_version.version == TPU_SWAP_VERSION
+        && declares_swap_v2(&taker_request.base_protocol_info, &taker_request.rel_protocol_info);
+    let swap_version = if offers_v2 {
+        order.swap_version
+    } else {
+        SwapVersion::default()
+    };
     MakerReserved {
         dest_pub_key: taker_request.sender_pubkey,
         sender_pubkey: our_public_id,
@@ -2744,9 +2801,9 @@ pub(crate) fn reservation_for(
                 rel_nota: rel_coin.requires_notarization(),
             })
         }),
-        base_protocol_info: Some(base_coin.coin_protocol_info()),
-        rel_protocol_info: Some(rel_coin.coin_protocol_info()),
-        swap_version: order.swap_version,
+        base_protocol_info: Some(own_protocol_info(ctx, base_coin)),
+        rel_protocol_info: Some(own_protocol_info(ctx, rel_coin)),
+        swap_version,
     }
 }
 
@@ -3380,7 +3437,7 @@ async fn place_taker_order(
     if let Some(timeout) = req.timeout {
         order_builder = order_builder.with_timeout(timeout);
     }
-    let order = order_builder.build().map_to_mm(|e| {
+    let mut order = order_builder.build().map_to_mm(|e| {
         TakerOrderError::from_taker_order_build_error(
             e,
             base_coin.ticker(),
@@ -3389,6 +3446,9 @@ async fn place_taker_order(
             rel_coin.decimals(),
         )
     })?;
+    order.request.base_protocol_info = Some(own_protocol_info(ctx, base_coin));
+    order.request.rel_protocol_info = Some(own_protocol_info(ctx, rel_coin));
+    order.request_offers_swap_v2 = request_offers_v2(ctx, &order);
 
     // The save comes first (CRD ch.32 R-GH8a): a failed save returns its error with nothing subscribed and no
     // request sent.
@@ -3415,6 +3475,71 @@ async fn place_taker_order(
     let response = TakerOrderResponse(order.clone());
     my_taker_orders.insert(order.request.uuid, order);
     Ok(response)
+}
+
+/// Whether a new taker request offers version two, that is goes out with the order's tag `2` rather than `1` (the
+/// maintainer's decision of 2026-12-28). The request is one broadcast that any maker holding a matching order may
+/// answer, so it offers version two only when the order's tag is `2` and every order of another node in this node's
+/// book that the request can match by its coins and its `match_by` declares the key `swap_v2_1` for both coins, and
+/// there is at least one. An order named in `match_by` that the book does not hold counts as one without the key.
+pub(crate) fn request_offers_v2(ctx: &MmArc, order: &TakerOrder) -> bool {
+    let request = &order.request;
+    if request.swap_version.version != TPU_SWAP_VERSION {
+        return false;
+    }
+    let (Ok(ordermatch_ctx), Ok(my_pub)) = (OrdermatchContext::from_ctx(ctx), mm2_internal_pubkey_hex(ctx)) else {
+        return false;
+    };
+    let (base, rel) = match request.action {
+        TakerAction::Buy => (order.base_orderbook_ticker(), order.rel_orderbook_ticker()),
+        TakerAction::Sell => (order.rel_orderbook_ticker(), order.base_orderbook_ticker()),
+    };
+    let orderbook = ordermatch_ctx.orderbook.lock();
+    let answerable = |order: &&OrderbookItem| {
+        order.base == base && order.rel == rel && !is_my_order(&order.pubkey, &my_pub, &orderbook.my_p2p_pubkeys)
+    };
+    let declares = |order: &OrderbookItem| {
+        declares_swap_v2(
+            &Some(order.base_protocol_info.clone()),
+            &Some(order.rel_protocol_info.clone()),
+        )
+    };
+    match &request.match_by {
+        MatchBy::Orders(named) => {
+            let mut candidates = 0;
+            for uuid in named {
+                match orderbook.order_set.get(uuid) {
+                    None => return false,
+                    Some(order) if answerable(&order) => {
+                        if !declares(order) {
+                            return false;
+                        }
+                        candidates += 1;
+                    },
+                    Some(_) => (),
+                }
+            }
+            candidates > 0
+        },
+        match_by => {
+            let named_pubkey = |order: &OrderbookItem| match match_by {
+                MatchBy::Pubkeys(pubkeys) => pubkeys
+                    .iter()
+                    .any(|pubkey| order.pubkey.get(2..) == Some(hex::encode(pubkey.0).as_str())),
+                _ => true,
+            };
+            let mut candidates = orderbook
+                .unordered
+                .get(&(base.to_owned(), rel.to_owned()))
+                .into_iter()
+                .flatten()
+                .filter_map(|uuid| orderbook.order_set.get(uuid))
+                .filter(answerable)
+                .filter(|order| named_pubkey(order))
+                .peekable();
+            candidates.peek().is_some() && candidates.all(declares)
+        },
+    }
 }
 
 /// Created when maker order is matched with taker request
@@ -4060,8 +4185,8 @@ async fn create_maker_order_impl(ctx: &MmArc, req: SetPriceReq) -> Result<MakerO
         maker_order_created_p2p_notify(
             ctx.clone(),
             &locked_order,
-            base_coin.coin_protocol_info(),
-            rel_coin.coin_protocol_info(),
+            own_protocol_info(ctx, &base_coin),
+            own_protocol_info(ctx, &rel_coin),
         );
     } else if let Some(reason) = &paused_reason {
         ordermatch_ctx.evidence_pause.lock().log_new_order_paused(format!(

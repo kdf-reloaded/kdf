@@ -139,11 +139,7 @@ pub(crate) fn sent_swap_version(
 
 impl From<TakerOrder> for new_protocol::OrdermatchMessage {
     fn from(taker_order: TakerOrder) -> Self {
-        let swap_version = sent_swap_version(
-            taker_order.request.swap_version,
-            &taker_order.request.base_protocol_info,
-            &taker_order.request.rel_protocol_info,
-        );
+        let swap_version = taker_order.sent_swap_version();
         new_protocol::OrdermatchMessage::TakerRequest(new_protocol::TakerRequest {
             base_amount: taker_order.request.get_base_amount().to_ratio(),
             rel_amount: taker_order.request.get_rel_amount().to_ratio(),
@@ -907,6 +903,7 @@ impl<'a> TakerOrderBuilder<'a> {
             base_orderbook_ticker: self.base_orderbook_ticker,
             rel_orderbook_ticker: self.rel_orderbook_ticker,
             p2p_privkey,
+            request_offers_swap_v2: false,
         })
     }
 
@@ -938,6 +935,7 @@ impl<'a> TakerOrderBuilder<'a> {
             base_orderbook_ticker: None,
             rel_orderbook_ticker: None,
             p2p_privkey: None,
+            request_offers_swap_v2: false,
         }
     }
 }
@@ -978,6 +976,11 @@ pub struct TakerOrder {
     /// A custom priv key for more privacy to prevent linking orders of the same node between each other
     /// Commonly used with privacy coins (ARRR, ZCash, etc.)
     pub(crate) p2p_privkey: Option<SerializableSecp256k1Keypair>,
+    /// Whether the request offers version two, that is goes out with the order's tag rather than `1` (the
+    /// maintainer's decision of 2026-12-28; see `request_offers_v2`). The order's own tag stays in the request, so
+    /// that a maker order made from this order keeps it.
+    #[serde(default)]
+    pub(crate) request_offers_swap_v2: bool,
 }
 
 /// Result of match_reserved function
@@ -990,6 +993,19 @@ pub(crate) enum MatchReservedResult {
 }
 
 impl TakerOrder {
+    /// The tag this order's request sends, which is also this node's own tag when its swap starts: `1` unless the
+    /// request offers version two, and otherwise the order's tag as `sent_swap_version` lets it go out.
+    pub(crate) fn sent_swap_version(&self) -> SwapVersion {
+        if !self.request_offers_swap_v2 {
+            return SwapVersion::default();
+        }
+        sent_swap_version(
+            self.request.swap_version,
+            &self.request.base_protocol_info,
+            &self.request.rel_protocol_info,
+        )
+    }
+
     pub(crate) fn is_cancellable(&self) -> bool { self.matches.is_empty() }
 
     pub(crate) fn match_reserved(&self, reserved: &MakerReserved) -> MatchReservedResult {

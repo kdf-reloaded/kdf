@@ -5,6 +5,8 @@
 //!
 //! # Public exports
 //! - [`new_order_swap_version`] — the tag of a new maker or taker order.
+//! - [`own_protocol_info`], [`coin_lacking_swap_v2`] — the key `swap_v2_1` in the protocol information this node
+//!   sends, and the coin whose protocol information a peer sent without it.
 //! - [`choose_swap_start`], [`SwapStart`], [`StartRefusal`] — the choice at swap start, the same for both roles.
 //! - [`v2_secret_hash_algo`] — the secret-hash algorithm of a version-two swap.
 //! - [`fresh_secret`], [`start_maker_swap_v2`], [`start_taker_swap_v2`] — the fresh start and run of each role.
@@ -13,11 +15,17 @@
 //! - A node of this project puts the tag `2` only on an order whose pair it can run as a version-two swap; in this
 //!   step that is a pair of two standard UTXO coins, on a native build, with the setting `use_trading_proto_v2` set to
 //!   the JSON value `true`. Every other order carries `1`, and `3` is never put.
+//! - The protocol information of a coin carries the capability key `swap_v2_1` (CRD ch.59 §59.4A) exactly when this
+//!   node can run a version-two swap with the coin, by the same conditions; in this step only a standard UTXO coin
+//!   declares it. A version-two swap starts only with a peer whose message declares it for both coins (the
+//!   maintainer's decision of 2026-12-28). The key is not a security boundary: it only keeps a peer of another
+//!   implementation, or of an older release, on the legacy swap.
 //! - A tag other than a missing tag, `1` or `2` refuses the swap before anything moves, also against a tag `1`
 //!   (plan section 3 item 3, a recorded divergence that no reference peer triggers).
 //! - A version-two swap that this node cannot carry out is refused before anything moves; a failed version-two swap
 //!   is never restarted as a legacy one.
 
+use coins::coin_protocol_capability::{add_capability, declares_capability, CAPABILITY_SWAP_V2_1};
 use coins::utxo::utxo_standard::UtxoStandardCoin;
 use coins::{DexFee, MakerCoinSwapOpsV2, MmCoin, MmCoinEnum, TakerCoinSwapOpsV2};
 use common::log::{id_for_log, warn};
@@ -41,21 +49,57 @@ fn build_runs_v2() -> bool { cfg!(not(target_arch = "wasm32")) }
 /// item 1.1). A missing key, `false` and any value that is not a boolean read as not allowed.
 fn setting_allows_v2(ctx: &MmArc) -> bool { ctx.conf["use_trading_proto_v2"].as_bool() == Some(true) }
 
-/// Whether this node can run a version-two swap for a pair of these two coins in this step: two standard UTXO coins.
-fn pair_runs_v2_here(first: &MmCoinEnum, second: &MmCoinEnum) -> bool {
-    matches!((first, second), (MmCoinEnum::UtxoCoin(_), MmCoinEnum::UtxoCoin(_)))
+/// Whether this node can run a version-two swap with `coin` in this step: the setting allows version two, the build
+/// is native and the coin is a standard UTXO coin. EVM coins follow when their version-two start is built.
+fn coin_runs_v2_here(ctx: &MmArc, coin: &MmCoinEnum) -> bool {
+    setting_allows_v2(ctx) && build_runs_v2() && matches!(coin, MmCoinEnum::UtxoCoin(_))
 }
 
 /// The tag of a new maker or taker order of the coins `base` and `rel`: `2` only when the setting allows version two
 /// and this node can run a version-two swap for the pair, otherwise `1` (plan `v2-swap-start-path` section 3 item 1,
 /// a compatible divergence from the setting-only tag of CRD ch.13 §13.7B item 1.2). The tag is never `3`.
 pub(crate) fn new_order_swap_version(ctx: &MmArc, base: &MmCoinEnum, rel: &MmCoinEnum) -> SwapVersion {
-    let version = if setting_allows_v2(ctx) && build_runs_v2() && pair_runs_v2_here(base, rel) {
+    let version = if coin_runs_v2_here(ctx, base) && coin_runs_v2_here(ctx, rel) {
         TPU_SWAP_VERSION
     } else {
         LEGACY_SWAP_VERSION
     };
     SwapVersion { version }
+}
+
+/// The protocol information this node sends for `coin` in an order, a request or a reservation: the coin's own, with
+/// the key `swap_v2_1` merged into its capability word when this node can run a version-two swap with the coin (CRD
+/// ch.59 R59.4A.1).
+pub(crate) fn own_protocol_info(ctx: &MmArc, coin: &MmCoinEnum) -> Vec<u8> {
+    let info = coin.coin_protocol_info();
+    if coin_runs_v2_here(ctx, coin) {
+        add_capability(info, CAPABILITY_SWAP_V2_1)
+    } else {
+        info
+    }
+}
+
+/// The first of the two coins, named `base` and `rel`, whose protocol information a peer sent without the key
+/// `swap_v2_1`, read fail-closed (CRD ch.59 R59.4A.2); `None` when both declare it. A key declared for one coin only
+/// counts as absent.
+pub(crate) fn coin_lacking_swap_v2<'a>(
+    base: &'a str,
+    base_info: &Option<Vec<u8>>,
+    rel: &'a str,
+    rel_info: &Option<Vec<u8>>,
+) -> Option<&'a str> {
+    if !declares_capability(base_info, CAPABILITY_SWAP_V2_1) {
+        Some(base)
+    } else if !declares_capability(rel_info, CAPABILITY_SWAP_V2_1) {
+        Some(rel)
+    } else {
+        None
+    }
+}
+
+/// Whether a peer's two protocol-information values both declare the key `swap_v2_1`.
+pub(crate) fn declares_swap_v2(base_info: &Option<Vec<u8>>, rel_info: &Option<Vec<u8>>) -> bool {
+    coin_lacking_swap_v2("base", base_info, "rel", rel_info).is_none()
 }
 
 /// What a side runs when its swap starts.
@@ -107,12 +151,14 @@ fn is_v2_family(coin: &MmCoinEnum) -> bool {
 
 /// The choice at swap start, the same for both roles (CRD ch.13 §13.7B item 3; plan `v2-swap-start-path` section 3
 /// items 2 and 3). `own` is this node's tag (its order's for the maker, its request's for the taker) and `other` the
-/// other side's (the request's for the maker, the reservation's for the taker).
+/// other side's (the request's for the maker, the reservation's for the taker). `other_declares_v2` is whether the
+/// other side's message declared the key `swap_v2_1` for both coins (the maintainer's decision of 2026-12-28).
 ///
 /// Both tags are checked first, so an unknown value refuses the swap whatever the other tag is. If either tag is
-/// `1` the legacy swap runs. If both are `2`, a pair of two coins of the version-two families runs the version-two
-/// machines, and any other pair the legacy swap. In this step only a pair of two standard UTXO coins on a native
-/// build is carried out; any other pair of the version-two families is refused as not carried out.
+/// `1`, or the other side did not declare the key for both coins, the legacy swap runs. If both are `2`, a pair of
+/// two coins of the version-two families runs the version-two machines, and any other pair the legacy swap. In this
+/// step only a pair of two standard UTXO coins on a native build is carried out; any other pair of the version-two
+/// families is refused as not carried out.
 ///
 /// # Errors
 ///
@@ -120,6 +166,7 @@ fn is_v2_family(coin: &MmCoinEnum) -> bool {
 pub(crate) fn choose_swap_start(
     own: SwapVersion,
     other: SwapVersion,
+    other_declares_v2: bool,
     maker_coin: &MmCoinEnum,
     taker_coin: &MmCoinEnum,
 ) -> Result<SwapStart, StartRefusal> {
@@ -127,7 +174,7 @@ pub(crate) fn choose_swap_start(
         TagClass::Legacy => return Ok(SwapStart::Legacy),
         TagClass::V2 => (),
     }
-    if !is_v2_family(maker_coin) || !is_v2_family(taker_coin) {
+    if !other_declares_v2 || !is_v2_family(maker_coin) || !is_v2_family(taker_coin) {
         return Ok(SwapStart::Legacy);
     }
     match (maker_coin, taker_coin) {

@@ -858,6 +858,7 @@ fn a_converted_taker_order_is_judged_too() {
             base_orderbook_ticker: None,
             rel_orderbook_ticker: None,
             p2p_privkey: None,
+            request_offers_swap_v2: false,
         };
         let uuid = taker.request.uuid;
         lab.node.save(&[], &[&taker]);
