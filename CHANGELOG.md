@@ -126,6 +126,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`v2-swap-start`](docs/plans/v2-swap-start.md) — new, planning: the order of work toward starting new
   version-two swaps, the questions for the maintainer and for the Spec Reader, and a check of three older swap
   plans against what 0.5 and 0.6 built; in PR #720.
+- [`v1-watchers-more-families`](docs/plans/v1-watchers-more-families.md) — new, planning: v1 watchers for ARRR, SLP,
+  Siacoin, QRC20, EVM, ERC-20 and TRON, maker-side jobs, watcher follow-ups (first the resend of the maker's claim)
+  and B-7; the proposed order and the questions for the reference come first, in PR #724.
+- [`v1-taker-watchers`](docs/plans/v1-taker-watchers.md) — a note pointing to the follow-up plan.
+- [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — a note that B-7 moves to the follow-up plan.
 - [`electrum-tls-server-authentication`](docs/plans/electrum-tls-server-authentication.md) — the two
   review follow-ups are built. A pin's colons are ignored wherever they stand, as before, and the
   documentation now says so. The warning for a server whose key matches no pin no longer depends on
@@ -170,6 +175,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   between the legacy and the version-two machines at swap start, the fresh start for UTXO and EVM pairs, with the
   maintainer's decisions; in PR #737. Step 1 progress (the UTXO start and the taker's room check before it); in PR
   #748.
+- [`tendermint-activation-features`](docs/plans/tendermint-activation-features.md) — status note: item 6, the task
+  form of `enable_tendermint_token`, is to be built in 0.7.0, mirroring `task::enable_erc20`; item 7, hardware
+  signing, is parked until the Trezor firmware supports Cosmos; new section *Tendermint swaps on* (0.7.0), built on
+  CRD ch.18 §18.11.21 (PR #732): the per-swap lock choice, the refund by the chain, the query and fee result codes,
+  two-node agreement, saved records from other nodes, switching the swaps on, and then swaps of a WalletConnect coin,
+  one PR each; in PR #746.
 
 ## [0.6.1-beta.1] — unreleased
 
