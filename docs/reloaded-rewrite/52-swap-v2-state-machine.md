@@ -483,13 +483,18 @@ trade-fee estimates.
 >    coin's platform balance.
 > 3. *The reason.* A shortfall, or a balance that cannot be read, ends
 >    the swap with the balance-check reason of R22 (for the taker, its own
->    list), whose text names the coin, the amount available, the amount
->    required and the amounts locked by other swaps.
+>    list). For a shortfall, its text names the coin, the amount
+>    available, the amount required and the amounts locked by other
+>    swaps; for a balance that cannot be read, it carries the error of
+>    the read.
 > 4. *The taker.* Item 6 of the note of 2026-12-22 after R58 still holds
 >    for the dex fee. The send fee is no longer part of the taker coin's
 >    amount; it is added to the coin that pays it, which for a UTXO taker
 >    coin is the same coin. The taker now also counts the receiver-side
 >    estimate, the fee to spend the maker payment.
+>    The last bullet of T33, which names the send fee as part of the
+>    amount the taker's check requires, is superseded for the send fee
+>    by this item: the send fee is checked in the coin that pays it.
 > 5. *Not changed.* The legacy check of chapter 51 is unchanged. A
 >    failure to read a start height or a fee estimate still ends the swap
 >    with an internal error instead of its own reason of R22.

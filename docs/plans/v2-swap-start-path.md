@@ -107,6 +107,10 @@ In short, from ch.13 §13.7B and the ch.52 note after R5 (the rows `v2.6.0-beta`
    status note of 2026-12-28 after R12).
 2. **The EVM start.** The tag `2` and the fresh start for EVM pairs and mixed UTXO and EVM pairs, when every EVM
    coin of the pair has its version-two contracts.
+   With it, at the latest: a failure to read a start height or a fee estimate at the first state ends the swap
+   with its own abort reason of ch.52 R22 (and the taker's list) instead of an internal error; and the taker's
+   send-fee estimate is asked for the whole amount the funding moves (the volume, the premium and the dex
+   fee), which for an ERC20 taker coin decides whether the estimate includes an approve.
 3. **The faster repeats** of section 3 item 8.
 4. **Lab rows** of step 7 of the umbrella plan: a version-two swap started by the other implementation and taken
    by this project, as maker and as taker, for UTXO and EVM pairs; and the reverse, recorded as a divergence if
