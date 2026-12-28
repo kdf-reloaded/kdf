@@ -4,6 +4,9 @@ use super::claim_fee_minimum::{admits_request, hide_order, hold_missing_order, i
 use super::failed_read_keep::{self, keeps_after_failed_read};
 use super::*;
 use crate::mm2::lp_swap::chain_places::{check_swap_room, maker_places, release_swap_places, taker_places, SwapLeg};
+use crate::mm2::lp_swap::swap_v2_common::FreshSwapV2;
+use crate::mm2::lp_swap::swap_v2_start::{choose_swap_start, fresh_secret, new_order_swap_version, start_maker_swap_v2,
+                                         start_taker_swap_v2, v2_secret_hash_algo, StartRefusal, SwapStart};
 use crate::mm2::rpc::legacy_adapter::{legacy_bare, legacy_bare_body, legacy_error, legacy_error_body, legacy_result};
 use coins::request_fee_scope::with_request_fee_scope;
 use common::log::id_for_log;
@@ -960,11 +963,60 @@ pub(crate) fn chain_disagreement(first: &MmCoinEnum, second: &MmCoinEnum) -> Opt
     first.chain_disagreement().or_else(|| second.chain_disagreement())
 }
 
+/// The maker's choice at swap start (CRD ch.13 §13.7B item 3.1): its own tag is the one its reservation sent (see
+/// `sent_swap_version`), the other tag is the request's. Answers the own tag too, which a version-two record stores.
+pub(crate) fn maker_start_choice(
+    maker_match: &MakerMatch,
+    maker_coin: &MmCoinEnum,
+    taker_coin: &MmCoinEnum,
+) -> (SwapVersion, Result<SwapStart, StartRefusal>) {
+    let reserved = &maker_match.reserved;
+    let own_tag = sent_swap_version(
+        reserved.swap_version,
+        &reserved.base_protocol_info,
+        &reserved.rel_protocol_info,
+    );
+    let choice = choose_swap_start(own_tag, maker_match.request.swap_version, maker_coin, taker_coin);
+    (own_tag, choice)
+}
+
+/// The taker's choice at swap start (CRD ch.13 §13.7B item 3.1): its own tag is the one its request sent (see
+/// `sent_swap_version`), the other tag is the reservation's. Answers the own tag too, which a version-two record
+/// stores.
+pub(crate) fn taker_start_choice(
+    taker_order: &TakerOrder,
+    taker_match: &TakerMatch,
+    maker_coin: &MmCoinEnum,
+    taker_coin: &MmCoinEnum,
+) -> (SwapVersion, Result<SwapStart, StartRefusal>) {
+    let request = &taker_order.request;
+    let own_tag = sent_swap_version(
+        request.swap_version,
+        &request.base_protocol_info,
+        &request.rel_protocol_info,
+    );
+    let choice = choose_swap_start(own_tag, taker_match.reserved.swap_version, maker_coin, taker_coin);
+    (own_tag, choice)
+}
+
+/// A valid full key that tests pass as the signer of a connect message.
+#[cfg(test)]
+pub(crate) fn test_connect_signer() -> secp256k1::PublicKey {
+    let secret = secp256k1::SecretKey::from_slice(&[1; 32]).expect("a valid secret key");
+    secp256k1::PublicKey::from_secret_key(&secp256k1::Secp256k1::new(), &secret)
+}
+
+/// Spawns the maker's swap start. `counterparty` is the full key of the signer of the accepted `TakerConnect`.
 #[cfg_attr(test, mockable)]
-pub(crate) fn lp_connect_start_bob(ctx: MmArc, maker_match: MakerMatch, maker_order: MakerOrder) {
+pub(crate) fn lp_connect_start_bob(
+    ctx: MmArc,
+    maker_match: MakerMatch,
+    maker_order: MakerOrder,
+    counterparty: secp256k1::PublicKey,
+) {
     spawn(with_caller(
         RequestCaller::Swap,
-        maker_swap_start(ctx, maker_match, maker_order),
+        maker_swap_start(ctx, maker_match, maker_order, counterparty),
     ));
 }
 
@@ -986,8 +1038,15 @@ pub(crate) fn taker_lock_duration_tickers(order: &TakerOrder) -> (&str, &str) {
     }
 }
 
-/// The maker side of a matched order: finds the coins and starts the swap, unless a rule refuses it.
-pub(crate) async fn maker_swap_start(ctx: MmArc, maker_match: MakerMatch, maker_order: MakerOrder) {
+/// The maker side of a matched order: finds the coins and starts the swap, unless a rule refuses it. The legacy or
+/// the version-two swap is chosen from the two tags and the coins (CRD ch.13 §13.7B item 3); `counterparty` is the
+/// full key of the signer of the accepted `TakerConnect`, the only sender a version-two swap accepts messages from.
+pub(crate) async fn maker_swap_start(
+    ctx: MmArc,
+    maker_match: MakerMatch,
+    maker_order: MakerOrder,
+    counterparty: secp256k1::PublicKey,
+) {
     // aka "maker_loop"
     // A swap not started releases the places its match reserved in the chains of unconfirmed transactions; a
     // started swap releases them when its run ends.
@@ -1068,6 +1127,49 @@ pub(crate) async fn maker_swap_start(ctx: MmArc, maker_match: MakerMatch, maker_
     // CRD ch.51 §51.6K R124/R127: the rule takes the orderbook tickers of the order, not the coins' own tickers.
     let (maker_coin_name, taker_coin_name) = maker_lock_duration_tickers(&maker_order);
     let lock_time = lp_atomic_locktime(maker_coin_name, taker_coin_name, atomic_locktime_v);
+    // CRD ch.13 §13.7B item 3: the protocol, from this node's tag (as its reservation sent it) and the request's tag;
+    // plan `v2-swap-start-path` section 3 items 2 to 4. A refusal comes before anything moves.
+    let reserved = &maker_match.reserved;
+    let (own_tag, choice) = maker_start_choice(&maker_match, &maker_coin, &taker_coin);
+    match choice {
+        Ok(SwapStart::Legacy) => (),
+        Ok(SwapStart::V2Utxo {
+            maker_coin: v2_maker_coin,
+            taker_coin: v2_taker_coin,
+        }) => {
+            log_tag!(
+                ctx,
+                "";
+                fmt = "Entering the version-two maker swap {}/{} with uuid: {}",
+                maker_coin.ticker(),
+                taker_coin.ticker(),
+                id_for_log(&uuid)
+            );
+            let start = FreshSwapV2 {
+                ctx: ctx.clone(),
+                uuid,
+                maker_coin: v2_maker_coin,
+                taker_coin: v2_taker_coin,
+                maker_volume: reserved.get_base_amount().clone(),
+                taker_volume: reserved.get_rel_amount().clone(),
+                started_at: now_ms() / 1000,
+                lock_duration: lock_time,
+                conf_settings: my_conf_settings,
+                secret: fresh_secret(),
+                secret_hash_algo: v2_secret_hash_algo(&maker_coin, &taker_coin),
+                counterparty_p2p_pub: counterparty,
+                swap_version: own_tag.version,
+            };
+            // A failed version-two swap is never restarted as a legacy one.
+            start_maker_swap_v2(start).await;
+            return;
+        },
+        Err(refusal) => {
+            log::warn!("Swap {} not started: {}", id_for_log(&uuid), refusal);
+            release_swap_places(&ctx, &uuid);
+            return;
+        },
+    }
     log_tag!(
         ctx,
         "";
@@ -1098,15 +1200,28 @@ pub(crate) async fn maker_swap_start(ctx: MmArc, maker_match: MakerMatch, maker_
     run_maker_swap(RunMakerSwapInput::StartNew(maker_swap), ctx).await;
 }
 
-pub(crate) fn lp_connected_alice(ctx: MmArc, taker_order: TakerOrder, taker_match: TakerMatch) {
+/// Spawns the taker's swap start. `counterparty` is the full key of the signer of the accepted `MakerConnected`.
+pub(crate) fn lp_connected_alice(
+    ctx: MmArc,
+    taker_order: TakerOrder,
+    taker_match: TakerMatch,
+    counterparty: secp256k1::PublicKey,
+) {
     spawn(with_caller(
         RequestCaller::Swap,
-        taker_swap_start(ctx, taker_order, taker_match),
+        taker_swap_start(ctx, taker_order, taker_match, counterparty),
     ));
 }
 
-/// The taker side of a matched order: checks the pair and starts the swap (aka "taker_loop").
-pub(crate) async fn taker_swap_start(ctx: MmArc, taker_order: TakerOrder, taker_match: TakerMatch) {
+/// The taker side of a matched order: checks the pair and starts the swap (aka "taker_loop"). The legacy or the
+/// version-two swap is chosen from the two tags and the coins (CRD ch.13 §13.7B item 3); `counterparty` is the full
+/// key of the signer of the accepted `MakerConnected`, the only sender a version-two swap accepts messages from.
+pub(crate) async fn taker_swap_start(
+    ctx: MmArc,
+    taker_order: TakerOrder,
+    taker_match: TakerMatch,
+    counterparty: secp256k1::PublicKey,
+) {
     let maker = bits256::from(taker_match.reserved.sender_pubkey.0);
     let taker_coin_ticker = taker_order.taker_coin_ticker();
     let taker_coin = match lp_coinfind(&ctx, taker_coin_ticker).await {
@@ -1185,6 +1300,47 @@ pub(crate) async fn taker_swap_start(ctx: MmArc, taker_order: TakerOrder, taker_
     // CRD ch.51 §51.6K R124/R127: the rule takes the orderbook tickers of the order, not the coins' own tickers.
     let (maker_coin_name, taker_coin_name) = taker_lock_duration_tickers(&taker_order);
     let locktime = lp_atomic_locktime(maker_coin_name, taker_coin_name, atomic_locktime_v);
+    // CRD ch.13 §13.7B item 3: the protocol, from this node's tag (as its request sent it) and the reservation's tag;
+    // plan `v2-swap-start-path` section 3 items 2 to 4. A refusal comes before anything moves.
+    let (own_tag, choice) = taker_start_choice(&taker_order, &taker_match, &maker_coin, &taker_coin);
+    match choice {
+        Ok(SwapStart::Legacy) => (),
+        Ok(SwapStart::V2Utxo {
+            maker_coin: v2_maker_coin,
+            taker_coin: v2_taker_coin,
+        }) => {
+            log_tag!(
+                ctx,
+                "";
+                fmt = "Entering the version-two taker swap {}/{} with uuid: {}",
+                maker_coin.ticker(),
+                taker_coin.ticker(),
+                id_for_log(&uuid)
+            );
+            let start = FreshSwapV2 {
+                ctx: ctx.clone(),
+                uuid,
+                maker_coin: v2_maker_coin,
+                taker_coin: v2_taker_coin,
+                maker_volume: maker_amount,
+                taker_volume: taker_amount,
+                started_at: now_ms() / 1000,
+                lock_duration: locktime,
+                conf_settings: my_conf_settings,
+                secret: fresh_secret(),
+                secret_hash_algo: v2_secret_hash_algo(&maker_coin, &taker_coin),
+                counterparty_p2p_pub: counterparty,
+                swap_version: own_tag.version,
+            };
+            // A failed version-two swap is never restarted as a legacy one.
+            start_taker_swap_v2(start, (&maker_coin, &taker_coin)).await;
+            return;
+        },
+        Err(refusal) => {
+            log::warn!("Swap {} not started: {}", id_for_log(&uuid), refusal);
+            return;
+        },
+    }
     log_tag!(
         ctx,
         "";
@@ -2266,7 +2422,14 @@ pub(crate) async fn process_maker_reserved(ctx: MmArc, from_pubkey: H256Json, re
     }
 }
 
-pub(crate) async fn process_maker_connected(ctx: MmArc, from_pubkey: H256Json, connected: MakerConnected) {
+/// Handles a `MakerConnected`. `from_pubkey` is its signer's key without the prefix, `counterparty` the same key in
+/// full, which a version-two swap pins its inbox to (CRD ch.52 R5).
+pub(crate) async fn process_maker_connected(
+    ctx: MmArc,
+    from_pubkey: H256Json,
+    counterparty: secp256k1::PublicKey,
+    connected: MakerConnected,
+) {
     log::debug!("Processing MakerConnected {:?}", connected);
     let ordermatch_ctx = OrdermatchContext::from_ctx(&ctx).unwrap();
     let our_public_id = ctx.public_id().unwrap();
@@ -2320,7 +2483,12 @@ pub(crate) async fn process_maker_connected(ctx: MmArc, from_pubkey: H256Json, c
     let _ = ctx.event_stream_manager.send_fn(&StreamerId::OrderStatus, || {
         order_events::OrderStatusEvent::TakerConnected(order_match.clone())
     });
-    lp_connected_alice(ctx.clone(), my_order_entry.get().clone(), order_match.clone());
+    lp_connected_alice(
+        ctx.clone(),
+        my_order_entry.get().clone(),
+        order_match.clone(),
+        counterparty,
+    );
     // remove the matched order immediately
     let order = my_order_entry.remove();
     delete_my_taker_order(ctx, order, TakerOrderCancellationReason::Fulfilled)
@@ -2498,27 +2666,13 @@ pub(crate) async fn process_taker_request(ctx: MmArc, from_pubkey: H256Json, tak
                 }
             };
             if accepted {
-                let reserved = MakerReserved {
-                    dest_pub_key: taker_request.sender_pubkey,
-                    sender_pubkey: our_public_id,
-                    base: order.base_orderbook_ticker().to_owned(),
-                    base_amount: base_amount.clone(),
-                    rel_amount: rel_amount.clone(),
-                    rel: order.rel_orderbook_ticker().to_owned(),
-                    taker_order_uuid: taker_request.uuid,
-                    maker_order_uuid: *uuid,
-                    conf_settings: order.conf_settings.or_else(|| {
-                        Some(OrderConfirmationsSettings {
-                            base_confs: base_coin.required_confirmations(),
-                            base_nota: base_coin.requires_notarization(),
-                            rel_confs: rel_coin.required_confirmations(),
-                            rel_nota: rel_coin.requires_notarization(),
-                        })
-                    }),
-                    base_protocol_info: Some(base_coin.coin_protocol_info()),
-                    rel_protocol_info: Some(rel_coin.coin_protocol_info()),
-                    swap_version: order.swap_version,
-                };
+                let reserved = reservation_for(
+                    &order,
+                    &taker_request,
+                    (&base_coin, &rel_coin),
+                    (base_amount.clone(), rel_amount.clone()),
+                    our_public_id,
+                );
                 let topic = order.orderbook_topic();
                 log::debug!("Request matched sending reserved {:?}", reserved);
                 broadcast_ordermatch_message(&ctx, vec![topic], reserved.clone().into(), order.p2p_keypair());
@@ -2540,7 +2694,50 @@ pub(crate) async fn process_taker_request(ctx: MmArc, from_pubkey: H256Json, tak
     }
 }
 
-pub(crate) async fn process_taker_connect(ctx: MmArc, sender_pubkey: H256Json, connect_msg: TakerConnect) {
+/// The reservation the maker sends for an accepted request: the order's tag, and always both protocol-information
+/// members, so that a tag other than `1` sits where the receiver reads it (CRD ch.13 §13.7B items 1.3 and 2; plan
+/// `v2-swap-start-path` section 3 item 7). `coins` are the order's base and rel coins, `amounts` the reserved base
+/// and rel amounts.
+pub(crate) fn reservation_for(
+    order: &MakerOrder,
+    taker_request: &TakerRequest,
+    coins: (&MmCoinEnum, &MmCoinEnum),
+    amounts: (MmNumber, MmNumber),
+    our_public_id: H256Json,
+) -> MakerReserved {
+    let (base_coin, rel_coin) = coins;
+    let (base_amount, rel_amount) = amounts;
+    MakerReserved {
+        dest_pub_key: taker_request.sender_pubkey,
+        sender_pubkey: our_public_id,
+        base: order.base_orderbook_ticker().to_owned(),
+        base_amount,
+        rel_amount,
+        rel: order.rel_orderbook_ticker().to_owned(),
+        taker_order_uuid: taker_request.uuid,
+        maker_order_uuid: order.uuid,
+        conf_settings: order.conf_settings.or_else(|| {
+            Some(OrderConfirmationsSettings {
+                base_confs: base_coin.required_confirmations(),
+                base_nota: base_coin.requires_notarization(),
+                rel_confs: rel_coin.required_confirmations(),
+                rel_nota: rel_coin.requires_notarization(),
+            })
+        }),
+        base_protocol_info: Some(base_coin.coin_protocol_info()),
+        rel_protocol_info: Some(rel_coin.coin_protocol_info()),
+        swap_version: order.swap_version,
+    }
+}
+
+/// Handles a `TakerConnect`. `sender_pubkey` is its signer's key without the prefix, `counterparty` the same key in
+/// full, which a version-two swap pins its inbox to (CRD ch.52 R5).
+pub(crate) async fn process_taker_connect(
+    ctx: MmArc,
+    sender_pubkey: H256Json,
+    counterparty: secp256k1::PublicKey,
+    connect_msg: TakerConnect,
+) {
     log::debug!("Processing TakerConnect {:?}", connect_msg);
     let ordermatch_ctx = OrdermatchContext::from_ctx(&ctx).unwrap();
     let our_public_id = ctx.public_id().unwrap();
@@ -2607,7 +2804,7 @@ pub(crate) async fn process_taker_connect(ctx: MmArc, sender_pubkey: H256Json, c
             order_events::OrderStatusEvent::MakerConnected(order_match.clone())
         });
         my_order.started_swaps.push(order_match.request.uuid);
-        lp_connect_start_bob(ctx.clone(), order_match, my_order.clone());
+        lp_connect_start_bob(ctx.clone(), order_match, my_order.clone(), counterparty);
         let topic = my_order.orderbook_topic();
         broadcast_ordermatch_message(&ctx, vec![topic], connected.into(), my_order.p2p_keypair());
 
@@ -3154,7 +3351,9 @@ async fn place_taker_order(
         .with_sender_pubkey(H256Json::from(our_public_id.bytes))
         .with_save_in_history(req.save_in_history)
         .with_base_orderbook_ticker(ordermatch_ctx.orderbook_ticker(base_coin.ticker()))
-        .with_rel_orderbook_ticker(ordermatch_ctx.orderbook_ticker(rel_coin.ticker()));
+        .with_rel_orderbook_ticker(ordermatch_ctx.orderbook_ticker(rel_coin.ticker()))
+        // CRD ch.13 §13.7B item 1; plan `v2-swap-start-path` section 3 item 1.
+        .with_swap_version(new_order_swap_version(ctx, base_coin, rel_coin));
     if let Some(timeout) = req.timeout {
         order_builder = order_builder.with_timeout(timeout);
     }
@@ -3771,7 +3970,9 @@ async fn create_maker_order_impl(ctx: &MmArc, req: SetPriceReq) -> Result<MakerO
         .with_save_in_history(req.save_in_history)
         .with_base_orderbook_ticker(ordermatch_ctx.orderbook_ticker(base_coin.ticker()))
         .with_rel_orderbook_ticker(ordermatch_ctx.orderbook_ticker(rel_coin.ticker()))
-        .with_timeout(req.timeout_in_minutes);
+        .with_timeout(req.timeout_in_minutes)
+        // CRD ch.13 §13.7B item 1; plan `v2-swap-start-path` section 3 item 1.
+        .with_swap_version(new_order_swap_version(ctx, &base_coin, &rel_coin));
 
     let new_order = builder.build().map_to_mm(|e| {
         SetPriceError::from_maker_order_build_error(e, &req.base, &req.rel, base_coin.decimals(), rel_coin.decimals())

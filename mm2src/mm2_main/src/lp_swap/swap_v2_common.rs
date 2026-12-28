@@ -11,7 +11,8 @@
 //! - [`SwapRecreateCtx`] — context plumbed through state-machine recreate
 //! - `MakerSwapStorage`, `TakerSwapStorage` — `StateMachineStorage`
 //!   impls (SQLite native / no-op WASM)
-//! - [`acquire_reentrancy_lock_impl`], [`spawn_reentrancy_lock_renew`]
+//! - [`spawn_reentrancy_lock_renew`], and the R6 lock of version-two runs (`acquire_v2_swap_lock`,
+//!   [`V2_SWAP_LOCK_TTL`], [`V2_SWAP_LOCK_RENEW_INTERVAL`])
 //! - On native: `read_swap_v2_events`, `get_swap_type` for RPC dispatch
 //! - On `pub(super)`: `swap_kickstart_handler_for_{maker,taker}` and
 //!   the [`GetSwapCoins`] trait used by recovery
@@ -38,12 +39,15 @@ use common::executor::{spawn, Timer};
 use common::log::log_crate::Level;
 use common::log::{error, id_for_log, info, warn};
 use derive_more::Display;
+use futures::future::{abortable, AbortHandle};
 use mm2_core::mm_ctx::MmArc;
 use mm2_err_handle::prelude::*;
 use mm2_state_machine::storable_state_machine::{StateMachineDbRepr, StateMachineStorage, StorableStateMachine};
 use rpc::v1::types::Bytes as BytesJson;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+#[cfg(test)] use mocktopus::macros::*;
 
 use super::chain_places::{hold_places_of_resumed_swap, SwapPlacesGuard};
 use super::evidence_wait::{funding_refund_cap_text, funding_refund_gate_cap_text, maker_refund_cap_text,
@@ -974,25 +978,65 @@ pub struct StoredTakerNegotiationData {
 
 // Reentrancy lock helpers ----------------------------------------------------
 
-/// Acquire a reentrancy lock for the given swap UUID.
-pub async fn acquire_reentrancy_lock_impl(
-    ctx: &MmArc,
-    uuid: Uuid,
-    ttl_sec: f64,
-) -> Result<SwapLock, MmError<SwapStateMachineError>> {
-    match SwapLock::lock(ctx, uuid, ttl_sec).await {
-        Ok(Some(lock)) => Ok(lock),
-        Ok(None) => MmError::err(SwapStateMachineError::ReentrancyLock(format!(
-            "Swap {} is already locked by another instance",
-            uuid
-        ))),
-        Err(e) => MmError::err(SwapStateMachineError::ReentrancyLock(e.to_string())),
-    }
+/// Time-to-live of the swap lock of a version-two swap, fresh or resumed (CRD ch.52 R6, the same value as the
+/// legacy swap lock of ch.51 R5, in the same lock namespace).
+pub const V2_SWAP_LOCK_TTL: f64 = 40.0;
+
+/// How often a version-two run renews its swap lock: strictly more often than [`V2_SWAP_LOCK_TTL`] (CRD ch.52 R6).
+pub const V2_SWAP_LOCK_RENEW_INTERVAL: f64 = 30.0;
+
+/// How long a version-two run waits before its one retry when the swap lock is held: one full time-to-live (CRD
+/// ch.52 R6). A function so that a test can shorten the wait.
+#[cfg_attr(test, mockable)]
+pub(super) fn v2_lock_retry_wait(ttl_sec: f64) -> f64 { ttl_sec }
+
+/// Takes the swap lock of a version-two swap by CRD ch.52 R6, for a fresh start and a resume alike: one attempt;
+/// if the lock is held, one wait of a full time-to-live and exactly one retry; if it is still held, the
+/// lock-contention error, before any event. An error of the lock itself ends the attempt at once.
+pub(super) async fn acquire_v2_swap_lock(ctx: &MmArc, uuid: Uuid) -> Result<SwapLock, MmError<SwapStateMachineError>> {
+    lock_with_one_retry(
+        || SwapLock::lock(ctx, uuid, V2_SWAP_LOCK_TTL),
+        v2_lock_retry_wait(V2_SWAP_LOCK_TTL),
+        uuid,
+    )
+    .await
 }
 
-/// Spawn a background loop that periodically touches the swap lock to renew its TTL.
-pub fn spawn_reentrancy_lock_renew(lock: SwapLock, interval_sec: f64) {
-    spawn(async move {
+/// The retry sequence of [`acquire_v2_swap_lock`], over any way to try the lock.
+pub(super) async fn lock_with_one_retry<L, F, Fut>(
+    mut try_lock: F,
+    wait_sec: f64,
+    uuid: Uuid,
+) -> Result<L, MmError<SwapStateMachineError>>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = super::swap_lock::SwapLockResult<Option<L>>>,
+{
+    for attempt in 0..2 {
+        match try_lock().await {
+            Ok(Some(lock)) => return Ok(lock),
+            Ok(None) if attempt == 0 => {
+                info!(
+                    "Swap {} lock is held by another run; waiting {} s before the one retry",
+                    id_for_log(&uuid),
+                    wait_sec
+                );
+                Timer::sleep(wait_sec).await;
+            },
+            Ok(None) => break,
+            Err(e) => return MmError::err(SwapStateMachineError::ReentrancyLock(e.to_string())),
+        }
+    }
+    MmError::err(SwapStateMachineError::ReentrancyLock(format!(
+        "Swap {} is already locked by another instance",
+        uuid
+    )))
+}
+
+/// Spawn a background loop that periodically touches the swap lock to renew its TTL. The answer stops the loop:
+/// aborting it drops the lock, which removes its file if the lock is still this run's (CRD ch.52 R5, R6, R59).
+pub fn spawn_reentrancy_lock_renew(lock: SwapLock, interval_sec: f64) -> AbortHandle {
+    let (renew, handle) = abortable(async move {
         loop {
             Timer::sleep(interval_sec).await;
             if let Err(e) = lock.touch().await {
@@ -1002,6 +1046,75 @@ pub fn spawn_reentrancy_lock_renew(lock: SwapLock, interval_sec: f64) {
             }
         }
     });
+    spawn(async move {
+        // An aborted renewal is the normal end of a run.
+        let _ = renew.await;
+    });
+    handle
+}
+
+/// The inputs of a fresh version-two start, the same for both roles (CRD ch.52 the status note after R5, item 2;
+/// plan `v2-swap-start-path` section 3 item 4). The premium is zero and the message key is the node's persistent
+/// peer-to-peer key (ch.52 R47), so neither is an input; the dex fee is computed inside the machine.
+pub(crate) struct FreshSwapV2<MakerCoin, TakerCoin> {
+    pub ctx: MmArc,
+    /// The identifier of the taker request, on both sides.
+    pub uuid: Uuid,
+    pub maker_coin: MakerCoin,
+    pub taker_coin: TakerCoin,
+    /// The base amount of the reservation.
+    pub maker_volume: common::mm_number::MmNumber,
+    /// The rel amount of the reservation.
+    pub taker_volume: common::mm_number::MmNumber,
+    /// The node's clock, in seconds, when the machine is created.
+    pub started_at: u64,
+    /// One value for the pair, by the legacy rule (ch.51 §51.6K).
+    pub lock_duration: u64,
+    /// Chosen as for a legacy swap.
+    pub conf_settings: super::SwapConfirmationsSettings,
+    /// 32 fresh random bytes: the maker secret, or the taker's immediate-refund secret of the funding.
+    pub secret: [u8; 32],
+    /// From the two coins' families (ch.52 the status note after R70).
+    pub secret_hash_algo: crypto::secret_hash_algo::SecretHashAlgo,
+    /// The signer of the connect message the start follows: `TakerConnect` for the maker, `MakerConnected` for the
+    /// taker. The per-swap inbox accepts messages only from this key (R5).
+    pub counterparty_p2p_pub: secp256k1::PublicKey,
+    /// This node's own tag: its order's tag for the maker, its request's tag for the taker.
+    pub swap_version: u8,
+}
+
+/// The confirmation-order policy of version-two swaps. It is fixed, at the same values for a fresh start and a
+/// resume; no setting and no RPC member selects another one, and the stricter alternatives stay in the machines as
+/// unused internal values (CRD ch.52 the status note after R5, item 6, with R20 and R30; plan `v2-swap-start-path`
+/// section 3 item 6).
+pub(super) struct ConfirmationOrderPolicy {
+    /// The maker waits for the taker funding's confirmations before it sends its payment (`false`: visibility is
+    /// enough).
+    pub(super) maker_requires_taker_funding_confirm: bool,
+    /// The maker waits for the confirmation of its claim of the taker payment before `Completed`.
+    pub(super) maker_requires_taker_payment_spend_confirm: bool,
+    /// The taker waits for the maker payment's confirmations before it spends its funding.
+    pub(super) taker_requires_maker_payment_confirm: bool,
+    /// The taker waits for the confirmation of its claim of the maker payment before `Completed`.
+    pub(super) taker_requires_maker_payment_spend_confirm: bool,
+}
+
+/// The only confirmation-order policy a version-two machine runs with.
+pub(super) const V2_CONFIRMATION_ORDER_POLICY: ConfirmationOrderPolicy = ConfirmationOrderPolicy {
+    maker_requires_taker_funding_confirm: false,
+    maker_requires_taker_payment_spend_confirm: true,
+    taker_requires_maker_payment_confirm: true,
+    taker_requires_maker_payment_spend_confirm: true,
+};
+
+/// Logs how a version-two run ended with an error: the stop of the node at info level, as it is not an error of the
+/// swap; anything else as an error. Shared by the fresh start and the resume.
+pub(super) fn log_v2_run_end(uuid: &Uuid, e: &MmError<SwapStateMachineError>) {
+    if e.get_inner().is_node_stop() {
+        info!("swap {}: {}", id_for_log(uuid), e.get_inner());
+    } else {
+        error!("Error {} on trying to run the swap {}", e, id_for_log(uuid));
+    }
 }
 
 // StateMachineDbRepr impls ---------------------------------------------------
@@ -1808,11 +1921,7 @@ pub(super) async fn swap_kickstart_handler<
 
     if let Err(e) = state_machine.kickstart(state).await {
         // The end of a run by the stop of the node is not an error of the swap.
-        if e.get_inner().is_node_stop() {
-            info!("swap {}: {}", id_for_log(&uuid), e.get_inner());
-        } else {
-            error!("Error {} on trying to run the swap {}", e, id_for_log(&uuid));
-        }
+        log_v2_run_end(&uuid, &e);
     }
 }
 
@@ -4814,7 +4923,12 @@ mod tests {
             };
             block_on(coins_ctx.add_coin(active_taker_coin)).unwrap();
             let _lock = match end {
-                KickStartEnd::Locked => block_on(SwapLock::lock(&ctx, uuid, 40.)).unwrap(),
+                KickStartEnd::Locked => {
+                    // The one wait of CRD ch.52 R6 is shortened, so the retry finds the lock still held.
+                    use mocktopus::mocking::{MockResult, Mockable};
+                    v2_lock_retry_wait.mock_safe(|_| MockResult::Return(0.));
+                    block_on(SwapLock::lock(&ctx, uuid, 40.)).unwrap()
+                },
                 _ => None,
             };
             let swap_version = match end {
@@ -4864,13 +4978,14 @@ mod tests {
                     block_on(swap_kickstart_handler_for_taker(ctx.clone(), repr, storage, uuid));
                 }
             };
-            // The start of a run with an unusable counterparty key panics after the state machine took its places and
-            // entered itself among the active swaps; its thread ends there, as in a node.
+            // The start of a run with an unusable counterparty key panics after the state machine took its places,
+            // before its inbox and its entry among the active swaps (the order of CRD ch.52 R5); its thread ends there,
+            // as in a node.
             let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
             let started = matches!(end, KickStartEnd::StoppedAfterStart);
             assert_eq!(ended.is_err(), started, "{end:?}");
             let swap_ctx = crate::mm2::lp_swap::SwapsContext::from_ctx(&ctx).unwrap();
-            assert_eq!(!swap_ctx.active_swaps_v2_snapshot().is_empty(), started, "{end:?}");
+            assert!(swap_ctx.active_swaps_v2_snapshot().is_empty(), "{end:?}");
             (reserved(&maker_coin), reserved(&taker_coin))
         }
 
@@ -5279,5 +5394,82 @@ mod tests {
             assert!(block_on(storage.has_record_for(&uuid)).unwrap());
             assert!(!block_on(storage.has_record_for(&wrong_uuid)).unwrap());
         }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod v2_start_lock_and_policy_tests {
+    use super::*;
+    use crate::mm2::lp_swap::swap_lock::SwapLockError;
+    use common::block_on;
+
+    /// Runs the retry sequence over a lock whose attempts answer `answers` in turn, with no wait, and returns the
+    /// outcome and how many attempts were made.
+    fn retry_over(answers: Vec<Result<bool, ()>>) -> (Result<(), MmError<SwapStateMachineError>>, usize) {
+        let mut attempts = 0;
+        let outcome = block_on(lock_with_one_retry(
+            || {
+                let answer = match answers[attempts] {
+                    Ok(true) => Ok(Some(())),
+                    Ok(false) => Ok(None),
+                    Err(()) => MmError::err(SwapLockError::InternalError("disk".into())),
+                };
+                attempts += 1;
+                async move { answer }
+            },
+            0.,
+            Uuid::new_v4(),
+        ));
+        (outcome, attempts)
+    }
+
+    /// CRD ch.52 R6: one attempt; if the lock is held, one wait and exactly one retry; if it is still held, the
+    /// lock-contention error. An error of the lock itself ends the attempt at once.
+    #[test]
+    fn the_v2_lock_is_retried_exactly_once() {
+        let (outcome, attempts) = retry_over(vec![Ok(true)]);
+        assert!(outcome.is_ok() && attempts == 1, "a free lock is taken at once");
+
+        let (outcome, attempts) = retry_over(vec![Ok(false), Ok(true)]);
+        assert!(
+            outcome.is_ok() && attempts == 2,
+            "a lock freed during the wait is taken by the retry"
+        );
+
+        let (outcome, attempts) = retry_over(vec![Ok(false), Ok(false)]);
+        assert_eq!(attempts, 2, "more or fewer than one retry");
+        assert!(
+            matches!(
+                outcome.unwrap_err().into_inner(),
+                SwapStateMachineError::ReentrancyLock(_)
+            ),
+            "a lock still held is not the lock-contention error"
+        );
+
+        let (outcome, attempts) = retry_over(vec![Err(())]);
+        assert_eq!(attempts, 1, "an error of the lock was retried");
+        assert!(outcome.is_err());
+    }
+
+    /// The lock values of CRD ch.52 R6: a forty-second time-to-live, renewed every thirty seconds, and a wait of one
+    /// full time-to-live before the retry.
+    #[test]
+    fn the_v2_lock_values_are_those_of_r6() {
+        assert_eq!(V2_SWAP_LOCK_TTL, 40.);
+        assert_eq!(V2_SWAP_LOCK_RENEW_INTERVAL, 30.);
+        const { assert!(V2_SWAP_LOCK_RENEW_INTERVAL < V2_SWAP_LOCK_TTL) };
+        assert_eq!(v2_lock_retry_wait(V2_SWAP_LOCK_TTL), V2_SWAP_LOCK_TTL);
+    }
+
+    /// The fixed confirmation-order policy (CRD ch.52 the status note after R5, item 6; plan `v2-swap-start-path`
+    /// section 3 item 6): the maker proceeds on the visibility of the taker funding, the taker waits for the maker
+    /// payment's confirmations, and both wait for the confirmation of their own claim.
+    #[test]
+    fn the_confirmation_order_policy_keeps_its_defaults() {
+        let policy = &V2_CONFIRMATION_ORDER_POLICY;
+        assert!(!policy.maker_requires_taker_funding_confirm);
+        assert!(policy.maker_requires_taker_payment_spend_confirm);
+        assert!(policy.taker_requires_maker_payment_confirm);
+        assert!(policy.taker_requires_maker_payment_spend_confirm);
     }
 }
