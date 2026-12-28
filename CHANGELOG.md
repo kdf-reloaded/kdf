@@ -107,7 +107,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   lock time. This applied to the UTXO start added in this release. Both roles now sum what the swap needs in each
   coin, the fees included, leave out what other swaps reserved, and end with the balance-check reason when a coin
   falls short. The ERC20 allowance of the taker funding now covers the payment and the dex fee. The legacy swap's
-  check is not changed. Detail: PR #NNN; CRD ch.52, status note of 2026-12-28 after R12.
+  check is not changed. Detail: PR #755; CRD ch.52, status note of 2026-12-28 after R12.
 
 ### Tests
 
@@ -182,7 +182,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`v2-swap-start-path`](docs/plans/v2-swap-start-path.md) — new, planning: the tag of a new order, the choice
   between the legacy and the version-two machines at swap start, the fresh start for UTXO and EVM pairs, with the
   maintainer's decisions; in PR #737. Step 1 progress (the UTXO start and the taker's room check before it); in PR
-  #748. The balance check at the first state corrected before step 2; in PR #NNN.
+  #748. The balance check at the first state corrected before step 2; in PR #755.
 - [`tendermint-activation-features`](docs/plans/tendermint-activation-features.md) — status note: item 6, the task
   form of `enable_tendermint_token`, is to be built in 0.7.0, mirroring `task::enable_erc20`; item 7, hardware
   signing, is parked until the Trezor firmware supports Cosmos; new section *Tendermint swaps on* (0.7.0), built on

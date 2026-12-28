@@ -102,8 +102,8 @@ In short, from ch.13 §13.7B and the ch.52 note after R5 (the rows `v2.6.0-beta`
    item 1).
    *Progress 2026-12-28, the balance check:* the balance check at the first state of both roles did not hold
    ch.52 R12: it did not leave out other swaps' reservations, the maker did not count the receiver-side estimate,
-   and a token's send fee was not checked in its platform coin. Until PR #NNN is merged, a version-two swap can
-   start against balance that other swaps hold. PR #NNN corrects it, before the tag `2` of step 2 (CRD ch.52,
+   and a token's send fee was not checked in its platform coin. Until PR #755 is merged, a version-two swap can
+   start against balance that other swaps hold. PR #755 corrects it, before the tag `2` of step 2 (CRD ch.52,
    status note of 2026-12-28 after R12).
 2. **The EVM start.** The tag `2` and the fresh start for EVM pairs and mixed UTXO and EVM pairs, when every EVM
    coin of the pair has its version-two contracts.
