@@ -137,7 +137,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   plans against what 0.5 and 0.6 built; in PR #720.
 - [`v1-watchers-more-families`](docs/plans/v1-watchers-more-families.md) — new, planning: v1 watchers for ARRR, SLP,
   Siacoin, QRC20, EVM, ERC-20 and TRON, maker-side jobs, watcher follow-ups (first the resend of the maker's claim)
-  and B-7; the proposed order and the questions for the reference come first, in PR #724.
+  and B-7; the proposed order and the questions for the reference come first, in PR #724. The time limits take the
+  zero floor of the refund margin, the warning for an early refund deadline, a look at the refund deadline and at
+  the claim deadline, the taker job's end after the maker lock time and the common rule for a seen claim that is not
+  final; in PR #752.
 - [`v1-taker-watchers`](docs/plans/v1-taker-watchers.md) — a note pointing to the follow-up plan.
 - [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — a note that B-7 moves to the follow-up plan.
 - [`electrum-tls-server-authentication`](docs/plans/electrum-tls-server-authentication.md) — the two
