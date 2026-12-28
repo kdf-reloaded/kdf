@@ -1336,29 +1336,34 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   not checked. No message between the peers and nothing that a peer validates changes, so no switch exists. Detail:
   PR #648; CRD ch.51, status note of 2026-12-17 after R29.
 
-- **Swap watchers work for UTXO, BCH and QTUM coins, with Reloaded differences.** A watcher finishes a legacy swap for
-  a taker that went offline. `is_watcher`, `use_watchers` and `watcher_conf` mean the same as in GLEEC KDF, and
-  watchers work between both implementations. A coin takes part only when it holds its own private key, for the
-  three families alike; a coin activated with a hardware wallet does not, also not on a watcher. Siacoin no longer
-  takes part, as in GLEEC KDF. Both hand the swap data right after the taker payment and then every 600 seconds
-  while the taker waits; a KDF Reloaded taker also hands it once before its payment is sent and at once when a swap
-  resumes. Its data carries one more position, the maker's key on the taker coin, which GLEEC KDF watchers ignore,
-  so a swap whose HD maker holds different keys on its two coins is finished only by KDF Reloaded watchers. It
-  records a watcher's claim or refund also while the swap runs, and logs a warning where GLEEC KDF fails to load the
-  swap. A KDF Reloaded watcher listens on every activation route, limits its jobs (64 per taker key, 512 in total),
-  needs a transaction index on a coin's own daemon, tries failed reads and refused sends again until the job ends,
-  and refuses swap data whose start lies more than 10 minutes ahead. It keeps its jobs over a restart, in a file of
-  its own next to `MM2.db` (GLEEC KDF keeps none), and a job's record refuses the same swap data until 7 days after
-  the job ended, where a watcher that keeps its jobs only in memory starts a new job when the data comes again. The
-  KDF Reloaded method `watcher::jobs` (native builds only) lists the stored jobs. A KDF Reloaded watcher also sends
-  the maker's claim of the taker payment again, as the same bytes, at each search interval until that claim is
-  confirmed or the job ends; after a refund, it does so instead of its own refund until a quarter of the lock duration
-  before the maker payment's lock time. It claims the maker payment at once only on a final maker's claim of the
-  taker payment; with a claim that is not final it waits until the same bound, and when the maker payment is
-  refunded it refunds the taker payment. No transaction changes, so no switch exists for these differences; row in
-  [`docs/GLEEC_COMPATIBILITY.md`](docs/GLEEC_COMPATIBILITY.md), operator settings in
-  [`docs/NETWORK_CONFIG.md`](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PRs #712, #713, #715, #730, #739 and #742;
-  plan [`v1-taker-watchers`](docs/plans/v1-taker-watchers.md); CRD ch.09 §9.10B and its status notes.
+- **Swap watchers work for UTXO, BCH and QTUM coins, with Reloaded differences.** A watcher finishes a legacy
+  swap for a taker that went offline. `is_watcher`, `use_watchers` and `watcher_conf` mean the same as in GLEEC
+  KDF, and watchers work between both implementations. A coin takes part only when it holds its own private key,
+  for the three families alike; a coin activated with a hardware wallet does not, also not on a watcher. Siacoin
+  no longer takes part, as in GLEEC KDF. Both hand the swap data right after the taker payment and then every
+  600 seconds while the taker waits; a KDF Reloaded taker also hands it once before its payment is sent and at
+  once when a swap resumes. Its data carries one more position, the maker's key on the taker coin, which GLEEC
+  KDF watchers ignore, so a swap whose HD maker holds different keys on its two coins is finished only by KDF
+  Reloaded watchers. It records a watcher's claim or refund also while the swap runs, and logs a warning where
+  GLEEC KDF fails to load the swap. A KDF Reloaded watcher listens on every activation route, limits its jobs (64
+  per taker key, 512 in total), needs a transaction index on a coin's own daemon, tries failed reads and refused
+  sends again until the job ends (30 days after the maker payment's lock time), and refuses swap data whose
+  start lies more than 10 minutes ahead. It keeps its jobs over a restart, in a file of its own next to `MM2.db`
+  (GLEEC KDF keeps none), and a job's record refuses the same swap data until 7 days after the job ended, where a
+  watcher that keeps its jobs only in memory starts a new job when the data comes again. The KDF Reloaded method
+  `watcher::jobs` (native builds only) lists the stored jobs. A KDF Reloaded watcher also sends the maker's claim
+  of the taker payment again, as the same bytes, at each search interval until that claim is confirmed or the job
+  ends; after a refund, it does so instead of its own refund until its refund deadline, the maker payment's lock
+  time less one margin of each coin (3 average block times, at least 60 seconds, 600 seconds without an average
+  block time). It claims the maker payment at once only on a final maker's claim of the taker payment, or when
+  the wait for the taker's own claim ends before the taker payment's lock time; with a claim that is not final
+  it waits, at the latest until its claim deadline, one margin of the maker coin before the maker payment's lock
+  time, and when the maker payment is refunded it refunds the taker payment. Each job makes its own waits 0 to 10
+  percent longer, so that the watchers of one swap do not act at the same moment; the deadlines and the job's end
+  are never delayed, and the deadlines win over `watcher_conf`. No transaction changes, so no switch exists for
+  these differences; row in [`docs/GLEEC_COMPATIBILITY.md`](docs/GLEEC_COMPATIBILITY.md), operator settings in
+  [`docs/NETWORK_CONFIG.md`](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PRs #712, #713, #715, #730, #739, #742
+  and #757; plan [`v1-taker-watchers`](docs/plans/v1-taker-watchers.md); CRD ch.09 §9.10B and its status notes.
 
 ### Removed / disabled in KDF Reloaded
 

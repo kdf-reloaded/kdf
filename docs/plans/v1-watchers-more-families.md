@@ -240,6 +240,13 @@ PR 1a, Reloaded-original, no reference input:
 >   - the help end, replaced by the refund deadline where a refund is held back and by the claim deadline where
 >     the claim of the maker payment is held back.
 
+> **Progress (2026-12-28).** PR 1d is PR #757. Besides the time limits above, it builds three decisions of
+> 2026-12-28: the maker payment's lock time read from the claim template is accepted only from the taker lock time
+> up to the swap start plus twice the lock duration plus the admission's start-skew allowance, and outside that
+> range the job stops with the error outcome; in the waits after a refund, a refund after a seen maker's claim is
+> sent or started only after a look at the maker payment; and the job ends 30 days after the maker payment's lock
+> time, which a resumed older row also gets stored. PR 1d is the last PR of Step 1 decided so far.
+
 Later follow-ups go into this step as separate PRs when they are decided, for example an indication in
 `watcher::jobs` of whether the job store is open. Resending the taker's payment is not decided and not part of
 this plan.

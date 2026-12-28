@@ -194,7 +194,7 @@ fn skipped_rows_warning(skipped: &SkippedRows) -> Option<String> {
 ///
 /// [`WatcherJobsError::InvalidLimit`] for a `limit` above [`MAX_LIMIT`]; [`WatcherJobsError::NewerLayout`] and
 /// [`WatcherJobsError::StoreReadError`] when the file exists and cannot be read.
-fn list_watcher_jobs(
+pub(super) fn list_watcher_jobs(
     dbdir: &Path,
     req: WatcherJobsRequest,
     warn: impl FnOnce(String),
@@ -272,6 +272,7 @@ mod tests {
             job_end,
             ended: None,
             own_tx_id: None,
+            delay_share: Some(u16::from(n)),
         }
     }
 

@@ -11,6 +11,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Breaking changes and upgrade notes
 
+- **A watcher node's stored jobs get a new file layout.** The file `RELOADED_WATCHER_JOBS.db` gets one more value
+  per job, and its layout version rises by one. An older version refuses the whole file, so *after a downgrade a
+  watcher does not resume the jobs it had in progress*; it starts new jobs as before. After an upgrade, a job stored
+  by an earlier version continues with no delay, and its end moves to 30 days after the maker payment's lock time;
+  its stored record is updated when it resumes. Detail: PR #757; CRD ch.09 §9.10B, status note of 2026-12-27 ("each
+  watcher job keeps two deadlines").
 - **`recover_funds_of_swap` refuses a version-two swap it cannot recover with a new text.** The old text said that
   only a swap that ended at the deadline of its refund step is recovered; the new one says that only a swap that
   ended at the deadline of its refund step, or at the deadline of a chain read with its own funds on chain, is
@@ -78,21 +84,36 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   transaction: it does not change how the job ends and is not published to other nodes. Settings and details:
   [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PR #730; CRD ch.09 §9.10B, status note of
   2026-12-26.
-- **After a refund, a watcher helps the maker's claim until a time bound.** When a refund of the taker payment was sent
-  by the watcher or sent by the taker, and the watcher then sees the maker's claim of that payment instead, it sends
-  the claim again instead of its own refund, also when the claim is no longer seen, until the swap start plus 1.75 times
-  the lock duration. After that it acts as before. Once the claim is confirmed, the watcher claims the maker payment for
-  the taker, as before. The bound leaves a quarter of the lock duration for that claim before the maker can refund its
-  own payment. Detail: PR #739; CRD ch.09 §9.10B, status note of 2026-12-26 ("after a refund").
+- **After a refund, a watcher helps the maker's claim until a time bound.** When a refund of the taker payment was
+  sent by the watcher or sent by the taker, and the watcher then sees the maker's claim of that payment instead, it
+  sends the claim again instead of its own refund, also when the claim is no longer seen, until the job's refund
+  deadline (see the entry on watcher deadlines below). After that it acts as before. Once the claim is confirmed,
+  the watcher claims the maker payment for the taker, as before. Detail: PR #739; CRD ch.09 §9.10B, status note of
+  2026-12-26 ("after a refund").
 - **A watcher claims the maker payment at once only after a final claim of the taker payment.** When the maker's
   claim of the taker payment is not yet final where the watcher would claim the maker payment for the taker, the
-  watcher now sends that claim again and starts no refund, until the swap start plus 1.75 times the lock duration.
-  After that it claims the maker payment while the maker's claim is still seen, and refunds the taker payment only
-  when the maker payment is known not to be claimed. When the maker payment is refunded instead, also after a claim
-  of it by the watcher or by the taker, the job no longer ends there: the watcher refunds the taker payment, at once
-  when it has already claimed or refunded for this swap and otherwise once the refund may start. Settings and
-  details: [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PR #742; CRD ch.09 §9.10B, status note of
-  2026-12-27.
+  watcher now sends that claim again and starts no refund, until the job's refund deadline. After that it refunds
+  the taker payment only when the maker payment is known not to be claimed, and from the claim deadline on it claims
+  the maker payment while the maker's claim is still seen. When the maker payment is refunded instead, also after a
+  claim of it by the watcher or by the taker, the job no longer ends there: the watcher refunds the taker payment,
+  at once when it has already claimed or refunded for this swap and otherwise once the refund may start. Settings
+  and details: [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PR #742; CRD ch.09 §9.10B, status note
+  of 2026-12-27.
+- **A watcher's time limits follow two deadlines from the maker payment's lock time, and each job delays its own
+  waits a little.** Each watcher job reads the lock time from the script of the maker payment that the taker's claim
+  spends. Its *claim deadline* is that lock time less the margin of the maker coin, and its *refund deadline* is one
+  margin of the taker coin earlier. A coin's margin is 3 times its `avg_blocktime` from the coins file, at least 60
+  seconds, or 600 seconds without one. Each job also draws a delay of 0 to 10 percent, kept over a restart, that
+  makes its own waits that much longer: the end of the taker-payment check, the wait for the taker's own claim, the
+  refund start and the intervals and pauses. This way the watchers of one swap do not all act at the same moment.
+  The deadlines and the job's end are never delayed, and the deadlines win over the delay and over `watcher_conf`: a
+  factor set past its deadline is cut to it, with a warning when the job starts. When the wait for the taker's own
+  claim ends before the taker payment's lock time, a maker's claim that is not final leads to the claim of the maker
+  payment at once. From the refund deadline on, a watcher that has seen the maker's claim sends or starts a refund
+  only after it has found the maker payment not claimed, or refunded. A job now ends 30 days after the maker
+  payment's lock time, instead of the taker payment's. A job whose claim carries a lock time outside the expected
+  range ends at once with an error. Settings and details: [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers).
+  Detail: PR #757; CRD ch.09 §9.10B, status note of 2026-12-27 ("each watcher job keeps two deadlines").
 
 #### UTXO coins and Electrum
 
@@ -178,7 +199,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   and B-7; the proposed order and the questions for the reference come first, in PR #724. The time limits take the
   zero floor of the refund margin, the warning for an early refund deadline, a look at the refund deadline and at
   the claim deadline, the taker job's end after the maker lock time and the common rule for a seen claim that is not
-  final; in PR #752.
+  final; in PR #752. A progress note for PR 1d, in PR #757.
 - [`v1-taker-watchers`](docs/plans/v1-taker-watchers.md) — a note pointing to the follow-up plan.
 - [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — a note that B-7 moves to the follow-up plan.
 - [`electrum-tls-server-authentication`](docs/plans/electrum-tls-server-authentication.md) — the two
