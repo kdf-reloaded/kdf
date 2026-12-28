@@ -175,7 +175,8 @@ Decided on 2026-12-27, the same for v1 and v2 watchers:
     configuration says. A configured factor past its deadline is cut to it, with a warning when the job starts.
     A refund deadline at or before the taker lock time also gives a warning when the job starts: the job is still
     admitted, and its refund waits for the taker lock time, as the coin's refundability check requires.
-  - The job's end gets no delay.
+  - The job's end gets no delay. A taker job ends when it is settled, or 30 days after the maker payment's lock
+    time, the last lock time of the swap, as a maker job does (decided on 2026-12-28).
   - A look runs exactly at each deadline: a pause of the waits that follow the taker payment ends at the next
     deadline still ahead, so the first round after a deadline comes at that deadline, not up to one search
     interval after it.
@@ -188,6 +189,13 @@ Decided on 2026-12-27, the same for v1 and v2 watchers:
   refund of the taker payment can replace the maker's claim, so the watcher waits for that claim to become final
   before it claims the maker payment, whether a refund is seen or not, and never past the claim deadline: from the
   claim deadline on, it claims the maker payment while the maker's claim is still seen.
+- **A maker's claim that is seen and not final** (decided on 2026-12-28, the same for v1 and v2 watchers; X8 with
+  its time bound). Once the maker's claim of the taker payment is seen and is not final, the watcher holds its
+  refund of the taker payment back and sends that claim again until the refund deadline. From the refund deadline
+  on, it may send its refund again or start one, each time only after a look in that round that found the maker
+  payment not claimed. From the claim deadline on, it claims the maker payment while that claim is still seen
+  (above). The refund is not given up for good: a seen claim may never confirm, and the claim of the maker payment
+  may miss the maker lock time, so the refund keeps a second chance on the other coin.
 - **The taker's own chance.** The watcher waits for the taker's own claim until the swap start plus
   `wait_maker_payment_spend_factor` times the lock duration (default 1.0), delayed, never past the claim
   deadline.
