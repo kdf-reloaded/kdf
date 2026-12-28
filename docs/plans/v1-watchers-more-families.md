@@ -143,6 +143,50 @@ For the maintainer, through the orchestrator. The reference answers to G1–G3 a
 | X7 | TRON | (a) refund-only jobs from a pre-signed refund, if the expiration limit and the reference-block age limit of the TRON network leave the refund valid at the taker lock time with a margin; (b) no v1 watcher for TRON | **(a)**, if the check of the limits holds. Decided 2026-12-26: (a), if the limits hold |
 | X8 | A maker's claim that competes with the watcher's own refund of the taker payment (after the refund, B8). Today the watcher keeps sending its refund until the claim is final. If the refund wins, the secret is public through the claim, so the taker gets its payment back and can also claim the maker payment | (a) as today; (b) once the maker's claim is seen, the watcher stops sending its refund, sends the maker's claim again instead (as in Step 1) and claims the maker payment for the taker once the claim is final; (c) as (b), but it sends its refund again if the maker's claim disappears from the backend | **(b)**, as a small PR in Step 1; Step 1's first PR leaves that state as it is. Open point for that PR's status note: (b) needs a time bound. If the maker's claim becomes final too close to the maker lock time, the maker can refund its payment and the taker loses both, so (b) applies only while the maker lock time minus a margin is ahead, and after that the watcher acts as in (a). Decided 2026-12-26: (b), with that time bound |
 
+## Time limits (all steps)
+
+Decided on 2026-12-27, the same for v1 and v2 watchers:
+
+- **Deadlines and waits.**
+  - A *deadline* comes from the protocol. It is the earliest moment the other party can take the funds that an
+    action protects, read from the lock time in the payment's script itself (not computed from the swap start
+    and the lock duration), less the margin of the action's coin.
+  - A *wait* is the watcher's own choice: how long a party is left to act alone, the intervals and pauses, and
+    the job's end.
+- **The margin of a coin:** 3 times the average block time of its coins-file entry, at least 60 seconds; 600
+  seconds when the entry gives no block time.
+- **Deadlines:**
+  - the claim of the maker payment for the taker: by the maker payment's lock time less the maker coin's margin
+    (the *claim deadline*);
+  - the watcher's refund of the taker payment: by the claim deadline less the taker coin's margin. The refund can
+    be raced by the maker's claim, and the claim of the maker payment must still make its own deadline after that;
+  - a maker-side claim payload (Step 5): published by the taker lock time less the taker coin's margin; watchers
+    may still send it again after that;
+  - TRON (Step 6): a job is admitted only if its refund template stays valid until the refund deadline plus the
+    TRON coin's margin.
+- **Waits get a random delay, and deadlines win.**
+  - Each job draws one share of 0 to 10 percent, keeps it over a restart, and stretches each wait by it from
+    where that wait begins: the refund start is the taker lock time plus (`refund_start_factor` − 1) times the
+    lock duration, stretched (by default 1.5 to 1.55 times the lock duration after the swap start); the wait for
+    the taker's own claim and the end of the taker-payment check begin at the swap start; intervals and pauses are
+    stretched by their own length. The delay never shortens a wait, and it never moves a deadline.
+  - Every action that guards a deadline is started by that deadline at the latest, whatever the delay or the
+    configuration says. A configured factor past its deadline is cut to it, with a warning when the job starts.
+  - The job's end gets no delay.
+  - From the refund deadline on, the waits that follow the taker payment, before and after a claim or refund,
+    look at least every third of the
+    smaller of the two coins' margins (at least 1 second), so that one undetermined answer does not push an action
+    past its deadline.
+- **Racing claim and refund.** While a refund of the taker payment competes with the maker's claim of it, the
+  claim of the maker payment waits for the maker's claim to become final up to the claim deadline, and is sent
+  then in any case.
+- **The taker's own chance.** The watcher waits for the taker's own claim until the swap start plus
+  `wait_maker_payment_spend_factor` times the lock duration (default 1.0), delayed, never past the claim
+  deadline.
+- **Maker side (Step 5).** The refund of the maker payment starts at the maker payment's lock time plus
+  (`refund_start_factor` − 1) times the lock duration, that wait stretched by the share. A maker job ends when it
+  is settled, or 30 days after the last lock time.
+
 ## Step 1: follow-ups for the families that take part now
 
 PR 1a, Reloaded-original, no reference input:
@@ -160,6 +204,24 @@ PR 1a, Reloaded-original, no reference input:
 > **Progress (2026-12-26).** PR 1a is PR #730, merged. PR 1b follows decision X8 (b): after a refund, while it
 > follows the taker payment, the watcher sends the maker's claim again instead of its own refund, until the swap
 > start plus 1.75 times the lock duration. Its clean-side status note goes into ch.09 §9.10B with that PR.
+
+> **Progress (2026-12-27).** PR 1b is PR #739, merged. PR 1c is PR #742, merged. PR 1d follows. Each has its
+> clean-side status note in ch.09 §9.10B:
+>
+> - **PR 1c:** a maker's claim of the taker payment that is not final no longer leads to the claim of the maker
+>   payment at once.
+>   - Before the help end, the watcher waits for that claim to become final, and sends it again meanwhile.
+>   - From the help end on, it claims the maker payment while the maker's claim is still seen.
+>   - It refunds the taker payment only when the maker payment is known not to be claimed, or is refunded.
+>   - After a refund of the maker payment, only a watcher that has already claimed or refunded for the swap
+>     refunds at once; the others wait for the refund start.
+>
+>   PR 1c keeps the help end of PR 1b (the swap start plus 1.75 times the lock duration) as it was reviewed.
+> - **PR 1d** brings the time limits above to the Step 1 jobs:
+>   - the two deadlines, taken from the lock time in the maker payment's script;
+>   - the random delay of the watcher's own waits, cut at the deadlines;
+>   - the help end, replaced by the refund deadline where a refund is held back and by the claim deadline where
+>     the claim of the maker payment is held back.
 
 Later follow-ups go into this step as separate PRs when they are decided, for example an indication in
 `watcher::jobs` of whether the job store is open. Resending the taker's payment is not decided and not part of
