@@ -116,6 +116,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   under a `*-patched/` directory is not listed or a listed package does not exist. Only CI and developer tooling
   changed. Detail: PR #722.
 
+### Documentation
+
+- **Swap watchers have an architecture document.** [`docs/WATCHER_ARCHITECTURE.md`](docs/WATCHER_ARCHITECTURE.md)
+  describes how watchers work for legacy (v1) and version-two swaps in the form planned for 0.7.0: the principles,
+  the roles and settings, the jobs per coin family, the message and admission, what a watcher checks, the time
+  rules with a worked timeline, what the party's own node does, restarts and storage, and compatibility with older
+  watchers. Each section says what is built and what is planned, and names the plan or CRD item its rules come
+  from. No code changed. Detail: PR #751.
+
 ### Plans touched
 
 - [`evm-call-grouping-and-caching`](docs/plans/evm-call-grouping-and-caching.md) — in progress: Stage 0 (request
@@ -189,6 +198,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   replaced; in PR #741.
 - [`withdraw-entry-expiry-by-block-time`](docs/plans/withdraw-entry-expiry-by-block-time.md) — the status line
   names the three review points as built (PR #728); in PR #741.
+- [`v2-swap-watchers`](docs/plans/v2-swap-watchers.md) — while the maker's claim of the taker payment is seen and
+  not final, the watcher holds its refund of the taker payment back only until the refund deadline, as the v1
+  jobs do, instead of never sending it. The end of a job gets no random delay. Decision 14; in PR #751.
 
 ## [0.6.1-beta.1] — unreleased
 
