@@ -13,7 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - **A watcher node's stored jobs get a new file layout.** The file `RELOADED_WATCHER_JOBS.db` gets one more value
   per job, and its layout version rises by one. An older version refuses the whole file, so *after a downgrade a
-  watcher does not resume the jobs it had in progress*; it starts new jobs as before. Detail: PR #1D; CRD ch.09
+  watcher does not resume the jobs it had in progress*; it starts new jobs as before. Detail: PR #757; CRD ch.09
   §9.10B, status note of 2026-12-27 ("each watcher job keeps two deadlines").
 - **`recover_funds_of_swap` refuses a version-two swap it cannot recover with a new text.** The old text said that
   only a swap that ended at the deadline of its refund step is recovered; the new one says that only a swap that
@@ -110,7 +110,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   the refund deadline on, a watcher that has seen the maker's claim sends or starts a refund only after it has found
   the maker payment not claimed, or refunded. A job now ends 30 days after the maker payment's lock time, instead of
   the taker payment's. A job whose claim carries a lock time outside the expected range ends at once with an error.
-  Settings and details: [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PR #1D; CRD ch.09 §9.10B,
+  Settings and details: [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PR #757; CRD ch.09 §9.10B,
   status note of 2026-12-27 ("each watcher job keeps two deadlines").
 
 #### UTXO coins and Electrum
@@ -189,7 +189,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   and B-7; the proposed order and the questions for the reference come first, in PR #724. The time limits take the
   zero floor of the refund margin, the warning for an early refund deadline, a look at the refund deadline and at
   the claim deadline, the taker job's end after the maker lock time and the common rule for a seen claim that is not
-  final; in PR #752.
+  final; in PR #752. A progress note for PR 1d, in PR #757.
 - [`v1-taker-watchers`](docs/plans/v1-taker-watchers.md) — a note pointing to the follow-up plan.
 - [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — a note that B-7 moves to the follow-up plan.
 - [`electrum-tls-server-authentication`](docs/plans/electrum-tls-server-authentication.md) — the two
