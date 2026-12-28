@@ -506,7 +506,7 @@ factor of 1.0 the taker's own chance ends at the taker payment's lock time or la
 | When | What the watcher does |
 |---|---|
 | Until the refund deadline | it holds its refund back and sends the maker's claim again |
-| From the refund deadline on | it may send its refund, each time only after a look that found the maker payment not claimed or refunded |
+| From the refund deadline on | it may send its refund, each time only after a look that found the maker payment not claimed, or found it refunded |
 
 A refund is held back, and not given up, because a maker's claim that never becomes final must not block the
 taker's refund for good: the claim of the maker payment has a fixed fee and can miss the maker payment's lock

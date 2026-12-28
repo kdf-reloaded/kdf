@@ -166,8 +166,8 @@ Every check is a read and costs nothing:
   maker's claim is mined instead, the watcher goes to the claim.
 - The maker's claim is seen and not final when the refund is due (decision 14): the watcher holds the refund back
   and sends the maker's claim again until the refund deadline. From the refund deadline on it may send the
-  refund, each time only after a look that found the maker payment neither claimed nor refunded. From the claim
-  deadline on it claims the maker payment at once while the maker's claim is still seen (decision 13).
+  refund, each time only after a look that found the maker payment not claimed, or found it refunded. From the
+  claim deadline on it claims the maker payment at once while the maker's claim is still seen (decision 13).
 
 **Maker refund job.** The watcher follows the maker payment's output, and through the funding output also the
 taker payment.
@@ -378,7 +378,7 @@ Maintainer, 2026-12-28:
     claim deadline. From the claim deadline on, it claims while the maker's claim is still seen (section 6).
 14. While the maker's claim of the taker payment is seen and not final, the watcher holds back the refund of the
     taker payment and sends the maker's claim again, until the refund deadline. From the refund deadline on it
-    may send the refund, only after a look that found the maker payment neither claimed nor refunded. From the
-    claim deadline on it claims the maker payment at once while the maker's claim is seen (decision 13). This is
+    may send the refund, only after a look that found the maker payment not claimed, or found it refunded. From
+    the claim deadline on it claims the maker payment at once while the maker's claim is seen (decision 13). This is
     the rule of the v1 jobs. It concerns the taker's refund of the taker payment only; the maker's refund and its
     one return keep decision 4.
