@@ -36,7 +36,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   starts as version two only when the other side declared the key for both coins. A GLEEC KDF node or a KDF Reloaded
   node of 0.6.x never declares it, so a match with it runs the legacy swap, also when both set
   `use_trading_proto_v2`; both read the longer protocol information as before and show the same addresses. A taker
-  that sent `2` does not connect a reservation with `2` that lacks the key. Detail: PR #NNN; plan
+  that sent `2` does not connect a reservation with `2` that lacks the key. Detail: PR #758; plan
   `v2-swap-start-path` section 3 item 10; CRD ch.13, status note of 2026-12-28 *Version two only between nodes of
   this project*; ch.59, status note of 2026-12-28 at the end of §59.4A.
 
@@ -236,7 +236,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   between the legacy and the version-two machines at swap start, the fresh start for UTXO and EVM pairs, with the
   maintainer's decisions; in PR #737. Step 1 progress (the UTXO start and the taker's room check before it); in PR
   #748. The balance check at the first state corrected before step 2; in PR #755. Version two only between nodes
-  of this project (section 3 item 10, the key `swap_v2_1`); in PR #NNN.
+  of this project (section 3 item 10, the key `swap_v2_1`); in PR #758.
 - [`tendermint-activation-features`](docs/plans/tendermint-activation-features.md) — status note: item 6, the task
   form of `enable_tendermint_token`, is to be built in 0.7.0, mirroring `task::enable_erc20`; item 7, hardware
   signing, is parked until the Trezor firmware supports Cosmos; new section *Tendermint swaps on* (0.7.0), built on

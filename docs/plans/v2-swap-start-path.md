@@ -95,7 +95,7 @@ In short, from ch.13 §13.7B and the ch.52 note after R5 (the rows `v2.6.0-beta`
     request carries `2` only when every order it can match declares the key for both coins, a reservation carries
     `2` only for such a request, and a taker that sent `2` does not connect a reservation with `2` without the key.
     The key is not a security boundary. The order messages gain no member, so item 9 stands. Built for standard
-    UTXO coins in PR #NNN; an EVM coin declares the key with step 2.
+    UTXO coins in PR #758; an EVM coin declares the key with step 2.
 
 ## 4. Steps
 
