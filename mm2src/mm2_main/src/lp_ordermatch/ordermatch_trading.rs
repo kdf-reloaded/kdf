@@ -8,6 +8,7 @@ use crate::mm2::lp_swap::swap_v2_common::FreshSwapV2;
 use crate::mm2::lp_swap::swap_v2_start::{choose_swap_start, fresh_secret, new_order_swap_version, start_maker_swap_v2,
                                          start_taker_swap_v2, v2_secret_hash_algo, StartRefusal, SwapStart};
 use crate::mm2::rpc::legacy_adapter::{legacy_bare, legacy_bare_body, legacy_error, legacy_error_body, legacy_result};
+use coins::coin_protocol_capability::maker_lock_is_multiplied;
 use coins::request_fee_scope::with_request_fee_scope;
 use common::log::id_for_log;
 use common::request_caller::{with_caller, RequestCaller};
@@ -1183,6 +1184,12 @@ pub(crate) async fn maker_swap_start(
     if let Err(e) = insert_new_swap_to_db(ctx.clone(), maker_coin.ticker(), taker_coin.ticker(), uuid, now).await {
         error!("Error {} on new swap insertion", e);
     }
+    // CRD ch.18 R18.11.81: the lock choice, from the maker coin's member of the request and of the reservation.
+    let lock_multiplied = maker_lock_is_multiplied(
+        &maker_coin,
+        maker_match.request.base_protocol_info_for_maker(),
+        &maker_match.reserved.base_protocol_info,
+    );
     let maker_swap = MakerSwap::new(
         ctx.clone(),
         alice,
@@ -1196,7 +1203,8 @@ pub(crate) async fn maker_swap_start(
         taker_coin,
         lock_time,
         maker_order.p2p_privkey.map(SerializableSecp256k1Keypair::into_inner),
-    );
+    )
+    .with_lock_multiplied(lock_multiplied);
     run_maker_swap(RunMakerSwapInput::StartNew(maker_swap), ctx).await;
 }
 
@@ -1353,6 +1361,12 @@ pub(crate) async fn taker_swap_start(
     if let Err(e) = insert_new_swap_to_db(ctx.clone(), taker_coin.ticker(), maker_coin.ticker(), uuid, now).await {
         error!("Error {} on new swap insertion", e);
     }
+    // CRD ch.18 R18.11.81: the lock choice, from the maker coin's member of the request and of the reservation.
+    let lock_multiplied = maker_lock_is_multiplied(
+        &maker_coin,
+        taker_order.request.base_protocol_info_for_maker(),
+        &taker_match.reserved.base_protocol_info,
+    );
     let taker_swap = TakerSwap::new(
         ctx.clone(),
         maker,
@@ -1366,7 +1380,8 @@ pub(crate) async fn taker_swap_start(
         taker_coin,
         locktime,
         taker_order.p2p_privkey.map(SerializableSecp256k1Keypair::into_inner),
-    );
+    )
+    .with_lock_multiplied(lock_multiplied);
     run_taker_swap(RunTakerSwapInput::StartNew(taker_swap), ctx).await
 }
 

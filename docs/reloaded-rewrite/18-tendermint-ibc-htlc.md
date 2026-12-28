@@ -2689,6 +2689,28 @@ T18.11.10 -- T18.11.16):
 > neither. Step S1 closes the first two differences of §18.11.10 through
 > R18.11.83 and R18.11.84.
 
+> **As-built note (2026-12-28; PR #756).** R18.11.79 -- R18.11.85 are built
+> and stay behind the Tendermint swap switch. The coin and the token send
+> the 25 bytes of R18.11.79; while the switch is on the acceptance check
+> accepts every value (R18.11.80), so the decline of R18.11.34 and the
+> sentence under *Our side* above no longer describe the code; while it is
+> off the check declines every value. The choice (R18.11.81) is made in
+> the match step of each role from the two values and is carried into the
+> machine, which writes `maker_lock_multiplied` into the `Started` data
+> only when it is `true` (R18.11.82). The machines hold the seconds figure
+> of each payment (R18.11.83) and pass it to the coin through the send and
+> validate operations that take a block lock; the operations without a
+> block lock answer an error for this family, so no block count is derived
+> from an absolute locktime and the clock. The payment validation makes
+> every check of the table of R18.11.76, with the hash lock compared
+> exactly and written in lower case, and the block count rule of
+> R18.11.84. The maker's broadcast bound is the seconds figure of the
+> payment sent, so under the multiplied choice it is the multiplied figure.
+> A pair with a Tendermint coin or token already starts the legacy
+> machines (R18.11.61), and a test now holds it (T18.11.17, the part that
+> needs no chain). The note on the refund deadline after R18.11.84 is not
+> built; it is settled with the change that implements R18.11.17.
+
 Tests (derivable from the rules above; the numbering continues apart from
 T18.11.17 -- T18.11.21):
 

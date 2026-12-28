@@ -177,6 +177,14 @@ impl CreateHtlcMsg {
         }
     }
 
+    /// Returns the inner field `time_lock`, a block count.
+    pub(crate) fn time_lock(&self) -> u64 {
+        match self {
+            Self::Iris(inner) => inner.time_lock,
+            Self::Nucleus(inner) => inner.time_lock,
+        }
+    }
+
     /// Generates `Any` from the inner CreateHTLC message.
     pub(crate) fn to_any(&self) -> Result<Any, ErrorReport> {
         match self {

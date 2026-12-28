@@ -1,5 +1,6 @@
 use super::htlc::HtlcType;
 use super::rpc::*;
+use crate::coin_protocol_capability::{append_capability_word, CAPABILITY_MAKER_LOCK_MULTIPLIED};
 use crate::eth::SwapGasFeePolicy;
 use crate::node_url::host_only;
 use crate::{HistorySyncState, PrivKeyNotAllowed, PrivKeyPolicy, TransactionEnum, WithdrawFee};
@@ -697,13 +698,19 @@ pub(super) fn tendermint_wallet_only(
         || custom_token
 }
 
-/// Whether a Tendermint coin accepts the protocol information of a counterparty's order (CRD ch.18 R18.11.25).
+/// Whether a Tendermint coin accepts the protocol information of a counterparty's order (CRD ch.18 R18.11.80).
 ///
-/// Reloaded advertises no protocol information for the family and accepts no IBC-routed swap, so any
-/// non-empty information (where a routing channel would travel) is declined, as is every match while swaps are
-/// switched off in this build.
-pub(super) fn tendermint_protocol_info_supported(swaps_available: bool, info: &Option<Vec<u8>>) -> bool {
-    swaps_available && info.as_ref().is_none_or(|info| info.is_empty())
+/// While swaps are switched on in this build, every value is accepted, absent, empty or of any content, as the
+/// reference does (R18.11.30); the capability word is read only for the choice of the maker lock (R18.11.81). While
+/// swaps are switched off, every match is declined, whatever the value is.
+pub(super) fn tendermint_protocol_info_supported(swaps_available: bool) -> bool { swaps_available }
+
+/// The protocol information of a Tendermint coin and of a token through its platform coin (CRD ch.18 R18.11.79): one
+/// MessagePack nil as the empty first value (D18.11.4 option (a)), then the capability word that declares
+/// `maker_lock_multiplied`. The same bytes go into every message and both roles.
+pub(super) fn tendermint_protocol_info() -> Vec<u8> {
+    const MSGPACK_NIL: u8 = 0xc0;
+    append_capability_word(vec![MSGPACK_NIL], &[CAPABILITY_MAKER_LOCK_MULTIPLIED])
 }
 
 pub(crate) fn account_id_from_privkey(priv_key: &[u8], prefix: &str) -> MmResult<AccountId, TendermintInitErrorKind> {

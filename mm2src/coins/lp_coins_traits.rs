@@ -198,6 +198,53 @@ pub trait SwapOps {
         swap_contract_address: &Option<BytesJson>,
     ) -> TransactionFut;
 
+    /// [`SwapOps::send_maker_payment`] for a swap machine that holds the block lock figure of the payment (CRD ch.18
+    /// R18.11.83). A coin whose payment lock is a block count takes the figure from `lock`; every other coin ignores
+    /// it, which is the default.
+    #[allow(clippy::too_many_arguments)]
+    fn send_maker_payment_with_block_lock(
+        &self,
+        _lock: PaymentBlockLock,
+        time_lock: u32,
+        maker_pub: &[u8],
+        taker_pub: &[u8],
+        secret_hash: &[u8],
+        amount: BigDecimal,
+        swap_contract_address: &Option<BytesJson>,
+    ) -> TransactionFut {
+        self.send_maker_payment(
+            time_lock,
+            maker_pub,
+            taker_pub,
+            secret_hash,
+            amount,
+            swap_contract_address,
+        )
+    }
+
+    /// [`SwapOps::send_taker_payment`] with the block lock figure of the payment; see
+    /// [`SwapOps::send_maker_payment_with_block_lock`].
+    #[allow(clippy::too_many_arguments)]
+    fn send_taker_payment_with_block_lock(
+        &self,
+        _lock: PaymentBlockLock,
+        time_lock: u32,
+        taker_pub: &[u8],
+        maker_pub: &[u8],
+        secret_hash: &[u8],
+        amount: BigDecimal,
+        swap_contract_address: &Option<BytesJson>,
+    ) -> TransactionFut {
+        self.send_taker_payment(
+            time_lock,
+            taker_pub,
+            maker_pub,
+            secret_hash,
+            amount,
+            swap_contract_address,
+        )
+    }
+
     fn send_maker_spends_taker_payment(
         &self,
         taker_payment_tx: &[u8],
@@ -319,6 +366,27 @@ pub trait SwapOps {
     fn validate_maker_payment(&self, input: ValidatePaymentInput) -> Box<dyn Future<Item = (), Error = String> + Send>;
 
     fn validate_taker_payment(&self, input: ValidatePaymentInput) -> Box<dyn Future<Item = (), Error = String> + Send>;
+
+    /// [`SwapOps::validate_maker_payment`] with the block lock the machine asks of the payment (CRD ch.18 R18.11.84).
+    /// A coin whose payment lock is a block count checks it against `lock`; every other coin ignores it, which is the
+    /// default.
+    fn validate_maker_payment_with_block_lock(
+        &self,
+        input: ValidatePaymentInput,
+        _lock: PaymentBlockLock,
+    ) -> Box<dyn Future<Item = (), Error = String> + Send> {
+        self.validate_maker_payment(input)
+    }
+
+    /// [`SwapOps::validate_taker_payment`] with the block lock the machine asks of the payment; see
+    /// [`SwapOps::validate_maker_payment_with_block_lock`].
+    fn validate_taker_payment_with_block_lock(
+        &self,
+        input: ValidatePaymentInput,
+        _lock: PaymentBlockLock,
+    ) -> Box<dyn Future<Item = (), Error = String> + Send> {
+        self.validate_taker_payment(input)
+    }
 
     fn check_if_my_payment_sent(
         &self,

@@ -7,7 +7,8 @@
 //!
 //! Public exports:
 //!
-//! - [`CAPABILITY_TX_V6`] and [`CAPABILITY_SIGHASH_SUFFIX`], the keys in use (R59.4A.4);
+//! - [`CAPABILITY_TX_V6`], [`CAPABILITY_SIGHASH_SUFFIX`] and [`CAPABILITY_MAKER_LOCK_MULTIPLIED`], the keys in use
+//!   (R59.4A.4);
 //! - [`append_capability_word`], the writer (R59.4A.1);
 //! - [`declared_capabilities`], [`DeclaredCapabilities`] and [`declares_capability`], the fail-closed
 //!   reader (R59.4A.2);
@@ -43,6 +44,11 @@ pub const CAPABILITY_TX_V6: &str = "tx_v6";
 /// (CRD ch.59 R59.4A.4; the rule that requires it is bound in ch.61 R61.5A). BC2 swaps require a
 /// counterparty that signs with the suffix.
 pub const CAPABILITY_SIGHASH_SUFFIX: &str = "sighash_suffix";
+
+/// Capability key: this node builds the block lock of a Tendermint maker payment from the multiplied maker lock and
+/// requires at least that lock from a maker payment it validates, when both sides of the swap declare the key for the
+/// maker coin (CRD ch.18 R18.11.79 -- R18.11.84). The saved `Started` member of the swap has the same name.
+pub const CAPABILITY_MAKER_LOCK_MULTIPLIED: &str = "maker_lock_multiplied";
 
 /// The shortest gap between two warnings about declined counterparties (CRD ch.61 R61.5A.5).
 pub(crate) const DECLINE_WARNING_INTERVAL_SECS: u64 = 3_600;
@@ -157,6 +163,23 @@ fn push_str(out: &mut Vec<u8>, s: &str) {
 /// that requires a capability can call it from its acceptance check (R59.4A.5). Fail-closed.
 pub fn declares_capability(info: &Option<Vec<u8>>, key: &str) -> bool {
     declared_capabilities(info.as_deref()).declares(key)
+}
+
+/// The lock choice of a swap at its start (CRD ch.18 R18.11.81): `true` (multiplied) exactly when the maker coin is a
+/// Tendermint platform coin or token and both `request_info` and `reserved_info` declare
+/// [`CAPABILITY_MAKER_LOCK_MULTIPLIED`]. They are the maker coin's member of the `TakerRequest` and of the
+/// `MakerReserved` of the match; no other value is read. In every other case, a maker coin of another family
+/// included, the choice is base (`false`).
+pub fn maker_lock_is_multiplied(
+    maker_coin: &MmCoinEnum,
+    request_info: &Option<Vec<u8>>,
+    reserved_info: &Option<Vec<u8>>,
+) -> bool {
+    matches!(
+        maker_coin,
+        MmCoinEnum::TendermintCoin(_) | MmCoinEnum::TendermintToken(_)
+    ) && declares_capability(request_info, CAPABILITY_MAKER_LOCK_MULTIPLIED)
+        && declares_capability(reserved_info, CAPABILITY_MAKER_LOCK_MULTIPLIED)
 }
 
 /// The keys of `required` that `info` does not declare, in the order of `required` (CRD ch.59 R59.4C.2).
