@@ -5397,7 +5397,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod v2_start_lock_and_policy_tests {
     use super::*;
     use crate::mm2::lp_swap::swap_lock::SwapLockError;
