@@ -224,6 +224,20 @@ swap where at least one side is an EVM chain.
 > receipt are bound by [chapter 52](52-swap-v2-state-machine.md) R25
 > check 3 and R71.
 
+> **Pointer (2026-12-28, KDF Spec Reader; passed the KDF Dirty Gate on
+> 2026-12-28, measure 0.02).** At the rows `v2.6.0-beta` and
+> `v3.0.0-beta` presence is decided per coin, not per pair: the field of
+> an EVM coin carries that coin's legacy (version-one) swap-contract
+> address, never a version-two one, and the field of a standard UTXO coin
+> is absent, also when the other coin of the pair is an EVM coin. R6
+> above, which requires both fields for any swap with an EVM side,
+> therefore does not match the reference; nor does chapter 52 R72, which
+> restates it. The receiver neither checks nor uses either field, so a
+> reference peer accepts either rule. Which rule this project follows,
+> and what it would put in a UTXO coin's field under R6, is an open
+> decision of this project. See [chapter 17](17-swap-v2-evm-path.md)
+> R17.10.1. No sentence of this chapter is changed.
+
 ### 33.3.3 `Abort`
 
 A negotiation-abort message with a free-text reason.
