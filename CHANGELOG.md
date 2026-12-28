@@ -158,6 +158,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`v2-swap-start-path`](docs/plans/v2-swap-start-path.md) — new, planning: the tag of a new order, the choice
   between the legacy and the version-two machines at swap start, the fresh start for UTXO and EVM pairs, with the
   maintainer's decisions; in PR #737.
+- [`tendermint-activation-features`](docs/plans/tendermint-activation-features.md) — status note: item 6, the task
+  form of `enable_tendermint_token`, is to be built in 0.7.0, mirroring `task::enable_erc20`; item 7, hardware
+  signing, is parked until the Trezor firmware supports Cosmos; new section *Tendermint swaps on* (0.7.0), built on
+  CRD ch.18 §18.11.21 (PR #732): the per-swap lock choice, the refund by the chain, the query and fee result codes,
+  two-node agreement, saved records from other nodes, switching the swaps on, and then swaps of a WalletConnect coin,
+  one PR each; in PR #746.
 
 ## [0.6.1-beta.1] — unreleased
 
