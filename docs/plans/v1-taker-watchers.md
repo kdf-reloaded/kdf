@@ -12,6 +12,9 @@
 > it. Then it keeps watcher jobs over a restart. Neither step changes a swap transaction or a swap message.
 > The reference behavior is CRD ch.09 §9.10A (items 1–21) with ch.09 R6a, R6b, R10b, R22–R24. This plan names
 > items of §9.10A as "item N".
+>
+> **Note (2026-12-26).** The other coin families and the maker-side job, left out here, are taken up in plan
+> [`v1-watchers-more-families`](v1-watchers-more-families.md), together with the watcher follow-ups.
 
 ## Scope
 
