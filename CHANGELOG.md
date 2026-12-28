@@ -18,6 +18,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+#### Swaps
+
+- **Version-two swaps start for pairs of two UTXO coins.** With `use_trading_proto_v2` set to `true` in `MM2.json`,
+  a new order or request of two standard UTXO coins carries the version tag `2`, and a match whose two sides both
+  carry `2` starts the version-two swap on both roles. Every other pair, and every node without the setting, starts
+  the legacy swap as before; pairs with an EVM coin follow in a later step. A tag other than `1` or `2` from either
+  side is refused before anything moves, and so is a version-two match this node cannot run. A version-two swap now
+  releases its topic, inbox and reserved amounts on every exit, a runtime error included, and its lock follows the
+  legacy timing. Detail: PR #N; plan `v2-swap-start-path` step 1; CRD ch.13, status note of 2026-12-28 at the end of
+  §13.7B; ch.52, status note of 2026-12-28 after R5.
+
 #### EVM nodes
 
 - **`node_status` shows how many requests were sent to each EVM node, and an hourly log line sums them up.** For an

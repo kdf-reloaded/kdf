@@ -537,6 +537,42 @@ R22. **Legacy and swap-version scope.** The legacy flat dispatcher
 >    sent or validated. R3's NFT predicate and R14's outcome type are
 >    Reloaded-original (chapter 17 §17.9).
 
+> **Status note (2026-12-28, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-26).** *The tag and the choice at start in this
+> project, first step: pairs of two standard UTXO coins.* This note
+> records sections 3 items 1 to 3 and 7, and section 4 step 1, of plan
+> [`v2-swap-start-path`](../plans/v2-swap-start-path.md). No sentence of
+> the note above is changed.
+>
+> 1. *The tag of a new order.* A new maker order and a new taker request
+>    get the tag `2` only when the startup configuration has
+>    `use_trading_proto_v2` set to the JSON value `true` and this node can
+>    run a version-two swap for the pair. In this step that means both
+>    coins are standard UTXO coins and the node is not a WebAssembly
+>    build. Every other order gets `1`. This differs from item 1.2 and is
+>    compatible: a reference peer runs a legacy swap when either tag is
+>    `1` (item 3.1). The reservation and a taker order turned into a
+>    maker order carry their tags as item 1.3 states.
+> 2. *The choice at start.* Each side decides as item 3 states, with two
+>    refusals, both before anything moves; a refused start writes no
+>    record, sends no message and is logged.
+>    1. A tag other than `1` or `2`, on either side, is refused, also
+>       against an order whose tag is `1`. No reference peer sends such a
+>       tag, so no reference peer meets this refusal.
+>    2. A pair with two tags `2` that item 3.2 sends to the version-two
+>       machines is refused when this node cannot run that swap. In this
+>       step that is every pair with an EVM coin of the ETH platform or
+>       its tokens.
+>
+>    Every other family runs a legacy swap, as item 3.3 states; TRON
+>    coins are among them. A changed setting does not change the choice,
+>    and a version-two swap that failed is never run again as a legacy
+>    one.
+> 3. *The protocol-information members.* A request or a reservation whose
+>    tag is not `1` and that lacks a protocol-information member is sent
+>    with the tag `1` and a warning in the log, which meets the
+>    requirement of item 2. This node always sets both members.
+
 ## 13.8 Invariants
 
 | Invariant                                                | Bound by  |

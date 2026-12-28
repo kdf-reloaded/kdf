@@ -303,6 +303,38 @@ every reserved-amount entry the swap holds (R59).
 > already binds this project to release them on every exit; no change to
 > R59 is proposed.
 
+> **Status note (2026-12-28, Reloaded-original, clean side).** *The fresh
+> start in this project, first step.* For a pair of two standard UTXO
+> coins that chapter 13 §13.7B and its note of this date send to the
+> version-two machines, each role starts its machine with the inputs of
+> item 2 of the note above and the start sequence of its item 3.2. These
+> points are this project's own:
+>
+> 1. *The taker's room check.* Before the start sequence the taker runs
+>    the check of free chain places that a legacy taker runs at its fee
+>    step, and reserves the places. When there is no room it starts no
+>    swap, writes no record and logs the refusal. This differs from item
+>    3.3 of the note above.
+> 2. *The lock.* The lock of R6 is taken with its time-to-live of forty
+>    seconds, one wait of a full time-to-live and one retry, and is
+>    refreshed every thirty seconds. The refresh stops when the run ends.
+>    This holds for a resumed swap too.
+> 3. *Release on every exit.* After a start sequence that succeeded, the
+>    topic, the inbox, the active-swap entry, every reserved amount and the
+>    chain places are released however the run ends: through a final
+>    state, after a runtime error, or after a failed write of the finished
+>    mark (R59). This holds for a resumed swap too, and answers the
+>    code-quality finding above. A start whose lock or record write fails
+>    releases only the chain places.
+> 4. *The dex-fee columns of a new record* are written as §52.10A item
+>    2.2 states: the maker writes the estimate made without the taker's
+>    key, the taker the fee its funding is built with. The known limit on
+>    these columns in item 8 of the note of §52.10A no longer holds for a
+>    record written from now on.
+> 5. *The confirmation-order policy* of item 6 of the note above is one
+>    fixed value in the code, read by a fresh start and by a resume; a
+>    test pins it.
+
 **R6.** *Single runner per swap.* Before any state runs, the runner MUST
 acquire a per-swap-identifier exclusion lock with a forty-second
 time-to-live. If the lock is held, the runner MUST wait one full
