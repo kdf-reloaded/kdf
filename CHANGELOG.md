@@ -22,6 +22,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+#### Swaps
+
+- **Version-two swaps start for pairs of two UTXO coins.** With `use_trading_proto_v2` set to `true` in `MM2.json`,
+  a new order or request of two standard UTXO coins carries the version tag `2`, and a match whose two sides both
+  carry `2` starts the version-two swap on both roles. Every other pair, and every node without the setting, starts
+  the legacy swap as before; pairs with an EVM coin follow in a later step. A tag other than `1` or `2` from either
+  side is refused before anything moves, and so is a version-two match this node cannot run. A version-two swap now
+  releases its topic, inbox and reserved amounts on every exit, a runtime error included, and its lock follows the
+  legacy timing. Detail: PR #748; plan `v2-swap-start-path` step 1; CRD ch.13, status note of 2026-12-28 at the end
+  of §13.7B; ch.52, status note of 2026-12-28 after R5.
+
 #### EVM nodes
 
 - **`node_status` shows how many requests were sent to each EVM node, and an hourly log line sums them up.** For an
@@ -34,6 +45,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   Detail: PR #727; CRD ch.35, status note of 2026-12-26 after T35.67; ch.64, status note of 2026-12-26.
 
 ### Changed
+
+#### EVM nodes
+
+- **The balance and allowance reads of the order-time checks are kept for up to a minute, so a client's repeated
+  requests send fewer requests to the nodes.** For an EVM platform coin and its tokens, `my_balance`, the checks of
+  `setprice`, `update_maker_order`, `trade_preimage`, `max_maker_vol` and `max_taker_vol`, the maker balance watch and
+  the order loop now take the balances and the token allowance for the swap contract from a cache shared by the platform
+  and its tokens. A token's check reads the platform coin's balance from the platform coin's own entry, so it is read
+  once per platform. An entry lives up to `balance_cache_secs` seconds, a coins-file key from 0 to 3600 (0 switches the
+  cache off for that coin, absent is 60, a token's own value wins over its platform's, any other value fails the
+  activation). Every broadcast the node makes on the platform drops all its entries, also a broadcast that fails, and
+  disabling a coin drops its entries. For a settle time after a broadcast (three times the platform's `avg_blocktime`,
+  at least 15 seconds) nothing is stored, so an amount the node answers before the transaction is mined is not kept; a
+  transaction mined later still leaves the earlier amount until its entry ends. The swap starts, `buy` and `sell`, the
+  payments and withdraw still read with a request, as before. `my_balance` takes an optional `fresh` and
+  `get_token_allowance` an optional `cached`: the two keys are named the other way round because their defaults differ.
+  `my_balance` without `fresh` comes through the cache and with `"fresh": true` is read with a request whose answer is
+  stored. `get_token_allowance` without `cached` is read with a request as before and with `"cached": true` comes
+  through the cache for the named spender. A value of another type is an error naming the key. TRON coins are not
+  cached. Detail: PR #750; CRD ch.35, status note of 2026-12-27 after T35.69.
+- **More requests reuse the fee reading of a chain.** `get_trade_fee` and `get_eth_estimated_fee_per_gas` now take
+  their fee readings like the order-posting requests: a platform coin and its tokens share one reading per chain for
+  the coin's `fee_estimate_cache_secs`. The EIP-1559 estimate is kept per chain and estimator, and only for this
+  request; the fee stream, withdraw, the swaps and the gas-limit estimations read fresh, as before. Each pass of the
+  order loop's re-check of the own orders that are missing from the order book reads its fees in one request scope
+  and its balances through the cache above, so twenty passes within one lifetime read each input once. Detail: PR #750;
+  CRD ch.57, status note of 2026-12-27 after R57.2.7.
 
 #### Swaps
 
@@ -100,14 +138,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   a second host; they say what the call does. `my_swap_recovery_status` shows these swaps as recoverable. The answer
   that refuses every other ending has a new text (see the upgrade note above). Detail: PR #726; CRD ch.51, status
   notes of 2026-12-26; ch.52, status notes of 2026-12-26 after R18, R19, R30 and R31.
+- **A version-two swap counts a send its node already has as sent.** A claim or refund of a version-two swap that a
+  node answered with "already known", or that reached the chain although the send reported an error, ended the swap
+  with an abort although the transaction was out. Each transaction that spends a swap output (both claims, the move
+  of the taker funding into the taker payment, the two maker refunds and the three taker refunds) now counts as sent
+  when the node answers that it already has it, and after any other error the node is asked once more for the
+  transaction by its id: one it shows counts as sent too. This holds for UTXO coins and for EVM coins; the sends of
+  the maker payment and of the taker funding are not changed. Detail: PR #745; CRD ch.52, status note of 2026-12-28
+  after R44.
 
 ### Tests
 
 - **A test on a local EVM chain counts the requests of a client loop.** It activates a platform coin and a token
   on a `geth --dev` node, places maker orders, runs passes of balance, order book, order update and trade preview
   requests, and prints the counts of `node_status` as the baseline for later savings. It checks that each balance
-  request sends one request to the node and that the order book and a price-only order update send none. It runs in
-  the CI job `evm-geth-tests`. Detail: PR #727; CRD ch.35 T35.69.
+  request with `"fresh": true` sends one request to the node, that a plain balance request within the cache lifetime
+  sends none, and that the order book and a price-only order update send none. It runs in the CI job
+  `evm-geth-tests`. Detail: PR #727 and PR #750; CRD ch.35 T35.69.
 - **The formatting and clippy checks skip the same vendored packages, named in one list.** The root `Cargo.toml`
   lists the vendored workspace packages under `[workspace.metadata.provenance]`, and the `fmt` job, the `clippy`
   job and the pre-commit hook take every other package, through `scripts/first-party-packages.sh`. Before, they
@@ -116,16 +163,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   under a `*-patched/` directory is not listed or a listed package does not exist. Only CI and developer tooling
   changed. Detail: PR #722.
 
+### Documentation
+
+- **Swap watchers have an architecture document.** [`docs/WATCHER_ARCHITECTURE.md`](docs/WATCHER_ARCHITECTURE.md)
+  describes how watchers work for legacy (v1) and version-two swaps in the form planned for 0.7.0: the principles,
+  the roles and settings, the jobs per coin family, the message and admission, what a watcher checks, the time
+  rules with a worked timeline, what the party's own node does, restarts and storage, and compatibility with older
+  watchers. Each section says what is built and what is planned, and names the plan or CRD item its rules come
+  from. No code changed. Detail: PR #751.
+
 ### Plans touched
 
 - [`evm-call-grouping-and-caching`](docs/plans/evm-call-grouping-and-caching.md) — in progress: Stage 0 (request
-  counters and the bot-loop test) in PR #727.
+  counters and the bot-loop test) in PR #727; Stage 1 items 1 to 6 (cached balance and allowance reads, the wider fee
+  reuse) and the order loop's part of item 9 in PR #750. The balance watch of a whole platform with one grouped call
+  moves to the Multicall step.
 - [`solana-support`](docs/plans/solana-support.md) — SOL and SPL swaps planned for 0.7.0, built and tested on devnet;
   mainnet swaps stay off while no mainnet swap program is deployed; steps S6c, S6b (Token-2022), S11c, S11d and
   S11f, in PR #723.
 - [`v2-swap-start`](docs/plans/v2-swap-start.md) — new, planning: the order of work toward starting new
   version-two swaps, the questions for the maintainer and for the Spec Reader, and a check of three older swap
   plans against what 0.5 and 0.6 built; in PR #720.
+- [`v1-watchers-more-families`](docs/plans/v1-watchers-more-families.md) — new, planning: v1 watchers for ARRR, SLP,
+  Siacoin, QRC20, EVM, ERC-20 and TRON, maker-side jobs, watcher follow-ups (first the resend of the maker's claim)
+  and B-7; the proposed order and the questions for the reference come first, in PR #724. The time limits take the
+  zero floor of the refund margin, the warning for an early refund deadline, a look at the refund deadline and at
+  the claim deadline, the taker job's end after the maker lock time and the common rule for a seen claim that is not
+  final; in PR #752.
+- [`v1-taker-watchers`](docs/plans/v1-taker-watchers.md) — a note pointing to the follow-up plan.
+- [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — a note that B-7 moves to the follow-up plan.
 - [`electrum-tls-server-authentication`](docs/plans/electrum-tls-server-authentication.md) — the two
   review follow-ups are built. A pin's colons are ignored wherever they stand, as before, and the
   documentation now says so. The warning for a server whose key matches no pin no longer depends on
@@ -166,8 +232,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   question of one new crate; the move waits for the answer of that crate's authors; in PR #740.
 - [`v2-recovery-of-capped-endings`](docs/plans/v2-recovery-of-capped-endings.md) — sections 1 to 3 built: the four
   endings are recovered and their abort texts changed, in PR #726; section 4, the entries of refused calls, is open.
+- [`v2-swap-start-path`](docs/plans/v2-swap-start-path.md) — new, planning: the tag of a new order, the choice
+  between the legacy and the version-two machines at swap start, the fresh start for UTXO and EVM pairs, with the
+  maintainer's decisions; in PR #737. Step 1 progress (the UTXO start and the taker's room check before it); in PR
+  #748.
+- [`tendermint-activation-features`](docs/plans/tendermint-activation-features.md) — status note: item 6, the task
+  form of `enable_tendermint_token`, is to be built in 0.7.0, mirroring `task::enable_erc20`; item 7, hardware
+  signing, is parked until the Trezor firmware supports Cosmos; new section *Tendermint swaps on* (0.7.0), built on
+  CRD ch.18 §18.11.21 (PR #732): the per-swap lock choice, the refund by the chain, the query and fee result codes,
+  two-node agreement, saved records from other nodes, switching the swaps on, and then swaps of a WalletConnect coin,
+  one PR each; in PR #746.
+- [`v2-swap-watchers`](docs/plans/v2-swap-watchers.md) — the watcher's time limits reworked. A deadline is the
+  real lock time minus the coin's margin of three average blocks, and it wins over the random delay and over the
+  settings. The wait before the taker's claim follows `wait_maker_payment_spend_factor`. From the taker payment's
+  lock time on, that claim waits for the maker's claim to be final. A job ends 30 days after its last lock time
+  at the latest, and the watcher looks exactly at each deadline. Decisions 8 to 13; decisions 2 and 10 are
+  replaced; in PR #741.
+- [`withdraw-entry-expiry-by-block-time`](docs/plans/withdraw-entry-expiry-by-block-time.md) — the status line
+  names the three review points as built (PR #728); in PR #741.
+- [`v2-swap-watchers`](docs/plans/v2-swap-watchers.md) — while the maker's claim of the taker payment is seen and
+  not final, the watcher holds its refund of the taker payment back only until the refund deadline, as the v1
+  jobs do, instead of never sending it. The end of a job gets no random delay. Decision 14; in PR #751.
 
-## [0.6.1-beta.1] — unreleased
+## [0.6.1-beta.1] — 2026-12-28
 
 ### Fixed
 
@@ -182,13 +269,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     nowhere, the same shape as a version 5 coinbase.
   - *Post-quantum parts:* inputs and outputs of the new post-quantum kind are listed after the ordinary ones, in
     the order in which outputs are numbered on the chain.
-  - *Not changed:* version 4, 5 and 6 transactions are read as before, and a version 7 transaction with another
+  - *Not changed:* version 4 and 5 transactions are read as before, and a version 6 or 7 transaction with another
     version group id is still refused. The node does not build or sign version 7 transactions; ZEC sends stay
     version 5.
   - *Dependencies:* the newer library is a second copy next to the one the shielded coins (ARRR) use, which stays at
     the release of 0.6.0. Only the reader uses it. Two libraries that the shielded coins share with it move to a
     newer patch release: `incrementalmerkletree` from 0.9.0 to 0.9.1 and `sinsemilla` from 0.2.0 to 0.2.1.
   - Detail: PR #729; issue #699.
+- **ZEC version 6 transactions made since NU8 are read.** Since NU8, wallets send version 6 transactions under the
+  NU8 consensus branch id `0x42E13092`. 0.6.0 refused each of them with "invalid consensus branch id 0x42e13092", so
+  such a payment was missing from the history. The node now reads version 6 with the same newer library release as
+  version 7, which knows NU8. Valid version 6 transactions from before NU8 are read with the same result as before.
+  - *Tested:* a test reads every pair of transaction version and consensus branch id that the library allows from
+    NU5 on: version 5 under each branch id from NU5 to NU8, version 6 under NU6.3, NU7 and NU8, and version 7 under
+    NU8. Version 5 stays on the shared parser. A version 6 transaction with a branch id that no library release
+    knows is still refused with an error.
+  - Detail: PR #743; issue #699.
 - **ZEC pays the ZIP 317 fee again with the current coins entry.** The shared coins file names the NU8 branch id
   `42e13092` for ZEC since 2026-12-17. 0.6.0 chose the ZIP 317 fee only for NU7's branch id, so with that entry it
   paid a fee by size from the entry's `txfee` instead. The NU8 branch id now selects ZIP 317 as NU7's does, under
@@ -196,8 +292,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Plans touched
 
-- [`docs/plans/zec-v5-transactions.md`](docs/plans/zec-v5-transactions.md): Z4 notes the version 7 reader, Z9 is
-  done in the shared coins file, Z10 notes the NU8 branch id.
+- [`docs/plans/zec-v5-transactions.md`](docs/plans/zec-v5-transactions.md): Z4 notes the version 7 reader and the
+  version 6 reader for NU8, Z9 is done in the shared coins file, Z10 notes the NU8 branch id.
 
 ## [0.6.0-beta.1] — 2026-12-26
 
@@ -7860,7 +7956,8 @@ Tag `v0.2.0-beta.1` (2026-08-05) was cut on `staging` from the development line 
 2026-11-08; until then its entries were listed under 0.3.0-alpha.1. The correction of its KMD fee
 entry is in the 0.3.0-alpha.1 section (the entry marked "Superseded (issue #11)").
 
-[Unreleased]: https://github.com/kdf-reloaded/kdf/compare/v0.6.0-beta.1...HEAD
+[Unreleased]: https://github.com/kdf-reloaded/kdf/compare/v0.6.1-beta.1...HEAD
+[0.6.1-beta.1]: https://github.com/kdf-reloaded/kdf/compare/v0.6.0-beta.1...v0.6.1-beta.1
 [0.6.0-beta.1]: https://github.com/kdf-reloaded/kdf/compare/v0.5.3-beta.1...v0.6.0-beta.1
 [0.5.3-beta.1]: https://github.com/kdf-reloaded/kdf/compare/v0.5.2-beta.1...v0.5.3-beta.1
 [0.5.2-beta.1]: https://github.com/kdf-reloaded/kdf/compare/v0.5.1-beta.1...v0.5.2-beta.1

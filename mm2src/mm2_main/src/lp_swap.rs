@@ -106,7 +106,8 @@ pub(crate) use refund_retry::{retried_refund_rejection, NON_FINAL_REFUND_RETRY_S
 
 #[allow(unused_imports)]
 pub use dex_fee::{compute_dex_fee, compute_dex_fee_with_taker_pubkey, dex_fee_amount, dex_fee_amount_from_taker_coin};
-pub(crate) use dex_fee::{compute_dex_fee_v2_with_taker_pubkey_from_coin, dex_fee_rate, dex_fee_threshold};
+pub(crate) use dex_fee::{compute_dex_fee_v2_from_coin, compute_dex_fee_v2_with_taker_pubkey_from_coin, dex_fee_rate,
+                         dex_fee_threshold};
 #[path = "lp_swap/evidence_wait.rs"] mod evidence_wait;
 #[path = "lp_swap/kept_send_follow.rs"] mod kept_send_follow;
 #[path = "lp_swap/legacy_claim_wait.rs"] mod legacy_claim_wait;
@@ -150,6 +151,11 @@ pub mod nft_maker_swap_v2;
 #[path = "lp_swap/swap_v2_record_tests.rs"]
 mod swap_v2_record_tests;
 #[path = "lp_swap/swap_v2_rpcs.rs"] pub(crate) mod swap_v2_rpcs;
+#[path = "lp_swap/swap_v2_start.rs"]
+pub(crate) mod swap_v2_start;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "lp_swap/swap_v2_start_tests.rs"]
+mod swap_v2_start_tests;
 #[path = "lp_swap/swap_versioning.rs"] pub mod swap_versioning;
 #[path = "lp_swap/swap_watcher.rs"] pub mod swap_watcher;
 #[path = "lp_swap/taker_swap.rs"] mod taker_swap;
@@ -160,6 +166,10 @@ pub(crate) mod unfinished_swaps_view;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "lp_swap/v2_send_fee_reservation_tests.rs"]
 mod v2_send_fee_reservation_tests;
+// The tests of the cached balance and allowance reads listen on a loopback socket.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "lp_swap/evm_read_cache_tests.rs"]
+pub(crate) mod evm_read_cache_tests;
 // The browser build keeps no stored watcher jobs (plan D8 (a)), so the listing is native-only.
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "lp_swap/watcher_jobs_rpc.rs"]
@@ -2194,7 +2204,7 @@ mod secret_hash_algo_selection_tests {
     /// CRD ch.21 R21.B6, ch.51 R72: the selection over real coins of the EVM
     /// variant, which holds TRX and TRC20 next to ETH and ERC20.
     #[cfg(not(target_arch = "wasm32"))]
-    mod with_real_coins {
+    pub(crate) mod with_real_coins {
         use super::*;
         use coins::eth::eth_coin_from_conf_and_request;
         use coins::eth::tron::tron_coin_from_conf_and_request;
@@ -2226,7 +2236,7 @@ mod secret_hash_algo_selection_tests {
             MmCoinEnum::from(coin)
         }
 
-        fn trx(ctx: &MmArc) -> MmCoinEnum {
+        pub(crate) fn trx(ctx: &MmArc) -> MmCoinEnum {
             tron(
                 ctx,
                 "TRX",
@@ -2245,7 +2255,7 @@ mod secret_hash_algo_selection_tests {
 
         /// A loopback JSON-RPC node that answers every request with a string result, which is all the build of an
         /// EVM coin asks (the client version). Its thread stops when the value is dropped.
-        struct EvmStub {
+        pub(crate) struct EvmStub {
             url: String,
             stop: Arc<AtomicBool>,
         }
@@ -2287,7 +2297,7 @@ mod secret_hash_algo_selection_tests {
         }
 
         impl EvmStub {
-            fn start() -> Self {
+            pub(crate) fn start() -> Self {
                 let listener = TcpListener::bind("127.0.0.1:0").expect("bind the stub node");
                 let port = listener.local_addr().expect("local address").port();
                 listener.set_nonblocking(true).expect("non-blocking listener");
@@ -2314,7 +2324,7 @@ mod secret_hash_algo_selection_tests {
             }
         }
 
-        fn evm(ctx: &MmArc, node: &EvmStub, conf: Json) -> MmCoinEnum {
+        pub(crate) fn evm(ctx: &MmArc, node: &EvmStub, conf: Json) -> MmCoinEnum {
             let ticker = conf["coin"].as_str().unwrap();
             let protocol = CoinProtocol::from_conf_json(conf["protocol"].clone()).unwrap();
             let request = json::json!({

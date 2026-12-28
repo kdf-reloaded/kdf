@@ -157,6 +157,11 @@ pub enum AdexBehaviourCmd {
         /// Subscribe to this topic
         topic: String,
     },
+    /// Leave a topic this node subscribed to.
+    Unsubscribe {
+        /// Unsubscribe from this topic
+        topic: String,
+    },
     PublishMsg {
         topics: Vec<String>,
         msg: Vec<u8>,
@@ -500,6 +505,12 @@ impl AtomicDexBehaviour {
                 let topic = Topic::new(topic);
                 if let Err(e) = swarm.behaviour_mut().gossipsub.subscribe(&topic) {
                     error!("Error subscribing to topic {}: {:?}", topic, e);
+                }
+            },
+            AdexBehaviourCmd::Unsubscribe { topic } => {
+                let topic = Topic::new(topic);
+                if let Err(e) = swarm.behaviour_mut().gossipsub.unsubscribe(&topic) {
+                    error!("Error unsubscribing from topic {}: {:?}", topic, e);
                 }
             },
             AdexBehaviourCmd::PublishMsg { topics, msg, priority } => {

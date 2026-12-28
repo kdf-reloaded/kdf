@@ -4,13 +4,14 @@ use super::*;
 use crate::broadcast_watch::{hand_over_built, hand_over_outcome, is_electrum_refusal, outcome_of};
 use crate::claim_fee_limit::{ClaimFeeLimit, ClaimFeeLimitSource};
 use crate::request_fee_scope;
-use crate::saved_fee::{SaveFirst, SaveSignedFee, SavedTx};
+use crate::saved_fee::{broadcast_then_look, SaveFirst, SaveSignedFee, SavedTx};
 use crate::saved_payment::SwapPaymentArgs;
 use crate::swap_evidence::SwapEvidencePolicy;
 use crate::utxo::claim_fee_raise::{legacy_claim_sequence_and_lock_time, SpendLockTime};
 use crate::utxo::min_fee_retry::{raise_to_kept_rate, read_fee_estimate, send_with_min_fee_retry, BuildFailure,
                                  BuiltSend, FeeEstimate, InputCheck, SendRate};
 use crate::utxo::rpc_clients::SpentOutputInfo;
+use crate::utxo::utxo_tx_shown;
 use crate::utxo::zip317::{self, Zip317Bytes};
 use crate::{SpendSafeAmountError, SwapKeyDisagreement};
 use chain::TxHashAlgo;
@@ -2331,9 +2332,39 @@ where
         .await
     );
 
-    let tx_fut = coin.as_ref().rpc_client.send_transaction(&transaction).compat();
-    try_tx_s!(tx_fut.await, transaction);
-    Ok(transaction)
+    broadcast_v2_swap_spend(coin, transaction).await
+}
+
+/// Broadcasts `tx`, a version-two swap transaction that spends a swap output, and returns it once it counts as sent
+/// (CRD ch.51 R27a item 3). An answer that means the backend already has the transaction, waiting or in a block,
+/// counts as sent; after any other error the backend is asked once more for the transaction by its id, and a
+/// transaction it shows counts as sent too. `tx` spends a fixed outpoint, so a transaction the backend shows under
+/// the same id is this one.
+///
+/// # Errors
+///
+/// The error of the broadcast, when the backend does not show the transaction after it; the error keeps `tx`.
+pub(crate) async fn broadcast_v2_swap_spend<T>(coin: &T, tx: UtxoTx) -> Result<UtxoTx, TransactionErr>
+where
+    T: UtxoCommonOps,
+{
+    let sent = broadcast_then_look(
+        || async {
+            coin.as_ref()
+                .rpc_client
+                .send_transaction(&tx)
+                .compat()
+                .await
+                .map(|_| ())
+                .map_err(|e| format!("{}:{}] {:?}", file!(), line!(), e))
+        },
+        || utxo_tx_shown(coin.as_ref(), &tx),
+    )
+    .await;
+    match sent {
+        Ok(()) => Ok(tx),
+        Err(text) => Err(TransactionErr::TxRecoverable(TransactionEnum::from(tx), text)),
+    }
 }
 
 /// §15.4.3 — Maker timelock-refund of the maker payment.
@@ -3135,9 +3166,7 @@ where
     tx.inputs = vec![signed_input];
     tx.tx_hash_algo = coin.as_ref().tx_hash_algo;
 
-    let tx_fut = coin.as_ref().rpc_client.send_transaction(&tx).compat();
-    try_tx_s!(tx_fut.await, tx);
-    Ok(tx)
+    broadcast_v2_swap_spend(coin, tx).await
 }
 
 /// §15.5.9 — Timelock-refund of a taker-payment (post cooperative funding spend).
@@ -3672,9 +3701,7 @@ where
     tx.inputs = vec![signed_input];
     tx.tx_hash_algo = coin.as_ref().tx_hash_algo;
 
-    let tx_fut = coin.as_ref().rpc_client.send_transaction(&tx).compat();
-    try_tx_s!(tx_fut.await, tx);
-    Ok(tx)
+    broadcast_v2_swap_spend(coin, tx).await
 }
 
 /// §15.5.14 — Poll the chain from `from_block` for any transaction spending

@@ -1286,13 +1286,18 @@ fn lp_connect_start_bob_should_not_be_invoked_if_order_match_already_connected()
     }
 
     static mut CONNECT_START_CALLED: bool = false;
-    lp_connect_start_bob.mock_safe(|_, _, _| {
+    lp_connect_start_bob.mock_safe(|_, _, _, _| {
         let _: () = unsafe { CONNECT_START_CALLED = true };
         MockResult::Return(())
     });
 
     let connect: TakerConnect = json::from_str(r#"{"taker_order_uuid":"2f9afe84-7a89-4194-8947-45fba563118f","maker_order_uuid":"5f6516ea-ccaa-453a-9e37-e1c2c0d527e3","method":"connect","sender_pubkey":"031d4256c4bc9f99ac88bf3dba21773132281f65f9bf23a59928bce08961e2f3","dest_pub_key":"c6a78589e18b482aea046975e6d0acbdea7bf7dbf04d9d5bd67fda917815e3ed"}"#).unwrap();
-    block_on(process_taker_connect(ctx, connect.sender_pubkey, connect));
+    block_on(process_taker_connect(
+        ctx,
+        connect.sender_pubkey,
+        test_connect_signer(),
+        connect,
+    ));
     assert!(unsafe { !CONNECT_START_CALLED });
 }
 
@@ -8582,7 +8587,7 @@ mod tendermint_saved_orders {
             let mut node = Restart::new(conf_with_a_wallet_only_test_coin());
             node.activate(&TEST_COINS);
             let _unready = mock_readiness(&["REL"]);
-            lp_connect_start_bob.mock_safe(|_, _, _| panic!("no swap starts from a request alone"));
+            lp_connect_start_bob.mock_safe(|_, _, _, _| panic!("no swap starts from a request alone"));
             let unready = announceable("BASE", "REL");
             let healthy = announceable("BASE", "OTHER");
             add_maker(&node, &unready);
@@ -8628,7 +8633,7 @@ mod tendermint_saved_orders {
                 };
                 MockResult::Return(Box::pin(async move { result }))
             });
-            lp_connect_start_bob.mock_safe(|_, _, _| panic!("no swap starts from a request alone"));
+            lp_connect_start_bob.mock_safe(|_, _, _, _| panic!("no swap starts from a request alone"));
             let order = announceable("BASE", "REL");
             add_maker(&node, &order);
             maker_order_created_p2p_notify(node.ctx.clone(), &order, vec![], vec![]);
@@ -9227,7 +9232,7 @@ mod tendermint_saved_orders {
             let mut node = Restart::new(conf_with_a_wallet_only_test_coin());
             node.activate(&TEST_COINS);
             let asks = mock_full_chains(&["BASE"]);
-            lp_connect_start_bob.mock_safe(|_, _, _| panic!("no swap starts from a request alone"));
+            lp_connect_start_bob.mock_safe(|_, _, _, _| panic!("no swap starts from a request alone"));
             let full = announceable("BASE", "REL");
             let roomy = announceable("OTHER", "REL");
             add_maker(&node, &full);
@@ -9387,7 +9392,7 @@ mod tendermint_saved_orders {
             octx.wait_trie_ops_flushed();
             node.published();
             let unready = mock_readiness_of(&["REL"], NotReadyKind::ChainTimeUnreadable);
-            lp_connect_start_bob.mock_safe(|_, _, _| panic!("no swap starts from a request alone"));
+            lp_connect_start_bob.mock_safe(|_, _, _, _| panic!("no swap starts from a request alone"));
 
             block_on(check_round_then_keep_alives(&node.ctx, &octx, &pubkey));
             assert_eq!(keep_alive_pairs(&node.published()), vec!["BASE:OTHER"]);
@@ -9529,7 +9534,7 @@ mod tendermint_saved_orders {
             fn a_wallet_scan_behind_its_tip_pauses_the_orders_until_the_scan_is_done() {
                 let (mut node, scanning) = node_with_two_orders();
                 let scan = mock_wallet_scan(scan_at(100, 100));
-                lp_connect_start_bob.mock_safe(|_, _, _| panic!("no swap starts from a request alone"));
+                lp_connect_start_bob.mock_safe(|_, _, _, _| panic!("no swap starts from a request alone"));
                 let octx = node.octx();
                 let pubkey = pubkey(&node);
 
@@ -11008,7 +11013,7 @@ mod tendermint_saved_orders {
     fn a_taker_request_for_an_order_of_an_untradable_pair_gets_no_reservation() {
         let mut node = Restart::new(conf_with_a_wallet_only_test_coin());
         node.activate(&TEST_COINS);
-        lp_connect_start_bob.mock_safe(|_, _, _| panic!("no swap starts from a request alone"));
+        lp_connect_start_bob.mock_safe(|_, _, _, _| panic!("no swap starts from a request alone"));
         let wallet_only_rel = announceable("BASE", "WONLY");
         let wallet_only_base = announceable("WONLY", "REL");
         let plain = announceable("BASE", "REL");
@@ -11052,7 +11057,7 @@ mod tendermint_saved_orders {
     #[test]
     fn a_maker_order_kept_at_startup_is_not_matched() {
         let mut node = Restart::new(conf_with_a_wallet_only_test_coin());
-        lp_connect_start_bob.mock_safe(|_, _, _| panic!("no swap starts from a kept order"));
+        lp_connect_start_bob.mock_safe(|_, _, _, _| panic!("no swap starts from a kept order"));
         let mut kept = announceable("BASE", "WONLY");
         let request = request_for(&kept);
         let reserved = MakerReserved {
@@ -11078,7 +11083,12 @@ mod tendermint_saved_orders {
             taker_order_uuid: request.uuid,
             maker_order_uuid: kept.uuid,
         };
-        block_on(process_taker_connect(node.ctx.clone(), request.sender_pubkey, connect));
+        block_on(process_taker_connect(
+            node.ctx.clone(),
+            request.sender_pubkey,
+            test_connect_signer(),
+            connect,
+        ));
         block_on(process_taker_request(
             node.ctx.clone(),
             H256Json::default(),
@@ -11157,7 +11167,7 @@ mod tendermint_saved_orders {
             let places = mock_ledger(&[]);
             let started: Arc<Mutex<Vec<Uuid>>> = Default::default();
             let log = started.clone();
-            lp_connect_start_bob.mock_safe(move |_, _, order| {
+            lp_connect_start_bob.mock_safe(move |_, _, order, _| {
                 log.lock().unwrap().push(order.uuid);
                 MockResult::Return(())
             });
@@ -11180,7 +11190,12 @@ mod tendermint_saved_orders {
             };
             let order_mutex = node.octx().maker_orders_ctx.lock().get_order(&order.uuid).unwrap();
             let locked_order = order_mutex.try_lock().unwrap();
-            let mut handling = Box::pin(process_taker_connect(node.ctx.clone(), sender, connect));
+            let mut handling = Box::pin(process_taker_connect(
+                node.ctx.clone(),
+                sender,
+                test_connect_signer(),
+                connect,
+            ));
             assert!((&mut handling).now_or_never().is_none(), "waits for the order");
             drop(locked_order);
             if replaced {
@@ -11219,7 +11234,7 @@ mod tendermint_saved_orders {
 
         for with_second in [false, true] {
             let places = mock_ledger(&[]);
-            lp_connect_start_bob.mock_safe(|_, _, _| panic!("no swap starts from a request alone"));
+            lp_connect_start_bob.mock_safe(|_, _, _, _| panic!("no swap starts from a request alone"));
             let mut node = Restart::new(conf_with_a_wallet_only_test_coin());
             node.activate(&TEST_COINS);
             let mut orders = vec![announceable("BASE", "REL")];
@@ -24285,7 +24300,12 @@ mod t05_12b_swap_key_check_tests {
         let ctx = ctx_with(json!({}), false, &["ETH", "JST"]);
         let maker_order: MakerOrder = json::from_str(MATCHED_ORDER_JSON).unwrap();
         let maker_match = maker_order.matches.values().next().cloned().unwrap();
-        block_on(maker_swap_start(ctx.clone(), maker_match, maker_order));
+        block_on(maker_swap_start(
+            ctx.clone(),
+            maker_match,
+            maker_order,
+            test_connect_signer(),
+        ));
         assert!(
             ASKED.load(Ordering::SeqCst),
             "the start did not ask whether the servers agree"
@@ -24395,7 +24415,12 @@ mod t05_12b_swap_key_check_tests {
         let ctx = ctx_with(json!({}), false, &["ETH", "JST"]);
         let maker_order: MakerOrder = json::from_str(MATCHED_ORDER_JSON).unwrap();
         let maker_match = maker_order.matches.values().next().cloned().unwrap();
-        block_on(maker_swap_start(ctx.clone(), maker_match, maker_order));
+        block_on(maker_swap_start(
+            ctx.clone(),
+            maker_match,
+            maker_order,
+            test_connect_signer(),
+        ));
         assert!(
             ASKED.load(Ordering::SeqCst),
             "the start did not ask for the swap-evidence policy"
@@ -24493,7 +24518,12 @@ mod t05_12b_swap_key_check_tests {
         let ctx = ctx_with(json!({}), false, &["ETH", "JST"]);
         let maker_order: MakerOrder = json::from_str(MATCHED_ORDER_JSON).unwrap();
         let maker_match = maker_order.matches.values().next().cloned().unwrap();
-        block_on(maker_swap_start(ctx.clone(), maker_match, maker_order));
+        block_on(maker_swap_start(
+            ctx.clone(),
+            maker_match,
+            maker_order,
+            test_connect_signer(),
+        ));
         assert!(ASKED.load(Ordering::SeqCst), "the start did not ask the clock gate");
         assert_eq!(crate::mm2::lp_swap::running_swaps_num(&ctx), 0);
     }
@@ -24525,7 +24555,12 @@ mod t05_12b_swap_key_check_tests {
             connected: None,
             last_updated: now_ms(),
         };
-        block_on(taker_swap_start(ctx.clone(), taker_order, taker_match));
+        block_on(taker_swap_start(
+            ctx.clone(),
+            taker_order,
+            taker_match,
+            test_connect_signer(),
+        ));
         assert!(ASKED.load(Ordering::SeqCst), "the start did not ask the clock gate");
         assert_eq!(crate::mm2::lp_swap::running_swaps_num(&ctx), 0);
     }
@@ -24582,7 +24617,7 @@ mod t05_12b_swap_key_check_tests {
             deleted_log.lock().unwrap().push(format!("{} {}", order.uuid, reason));
             MockResult::Return(Box::new(futures01::future::ok(())))
         });
-        lp_connect_start_bob.mock_safe(|_, _, _| panic!("no swap starts for a pair that fails the rule"));
+        lp_connect_start_bob.mock_safe(|_, _, _, _| panic!("no swap starts for a pair that fails the rule"));
 
         let (base, rel) = pair("ETH", "KMD");
         let order = MakerOrderBuilder::new(&base, &rel)
@@ -25067,3 +25102,184 @@ mod claim_fee_minimum_tests;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "lp_ordermatch/failed_read_keep_tests.rs"]
 mod failed_read_keep_tests;
+
+// The test listens on a loopback socket.
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "lp_ordermatch/order_loop_read_reuse_tests.rs"]
+mod order_loop_read_reuse_tests;
+
+/// The order-matching side of the start of version-two swaps (CRD ch.13 §13.7B; plan `v2-swap-start-path` section 3
+/// items 2, 3 and 7).
+mod v2_swap_start_tests {
+    use super::*;
+    use crate::mm2::lp_swap::swap_v2_start::{StartRefusal, SwapStart};
+    use crate::mm2::lp_swap::swap_versioning::UnknownTag;
+
+    fn tag(version: u8) -> SwapVersion { SwapVersion { version } }
+
+    fn request(swap_version: u8, protocol_info: bool) -> TakerRequest {
+        TakerRequest {
+            base: "ETH".into(),
+            rel: "JST".into(),
+            uuid: Uuid::new_v4(),
+            dest_pub_key: H256Json::default(),
+            sender_pubkey: H256Json::default(),
+            base_amount: MmNumber::from(1),
+            rel_amount: MmNumber::from(1),
+            action: TakerAction::Buy,
+            match_by: MatchBy::Any,
+            conf_settings: None,
+            base_protocol_info: protocol_info.then(Vec::new),
+            rel_protocol_info: protocol_info.then(Vec::new),
+            swap_version: tag(swap_version),
+        }
+    }
+
+    fn reserved(swap_version: u8, protocol_info: bool) -> MakerReserved {
+        MakerReserved {
+            base_protocol_info: protocol_info.then(Vec::new),
+            rel_protocol_info: protocol_info.then(Vec::new),
+            swap_version: tag(swap_version),
+            conf_settings: Some(OrderConfirmationsSettings::default()),
+            ..MakerReserved::default()
+        }
+    }
+
+    fn maker_match(own: (u8, bool), other: u8) -> MakerMatch {
+        MakerMatch {
+            request: request(other, true),
+            reserved: reserved(own.0, own.1),
+            connect: None,
+            connected: None,
+            last_updated: 0,
+        }
+    }
+
+    fn taker_side(own: (u8, bool), other: u8) -> (TakerOrder, TakerMatch) {
+        let (base, rel) = (
+            MmCoinEnum::Test(TestCoin::new("ETH")),
+            MmCoinEnum::Test(TestCoin::new("JST")),
+        );
+        let mut order = TakerOrderBuilder::new(&base, &rel)
+            .with_conf_settings(OrderConfirmationsSettings::default())
+            .build_unchecked();
+        order.request.swap_version = tag(own.0);
+        if !own.1 {
+            order.request.base_protocol_info = None;
+        }
+        let taker_match = TakerMatch {
+            reserved: reserved(other, true),
+            connect: TakerConnect {
+                sender_pubkey: H256Json::default(),
+                dest_pub_key: H256Json::default(),
+                maker_order_uuid: Uuid::new_v4(),
+                taker_order_uuid: Uuid::new_v4(),
+            },
+            connected: None,
+            last_updated: 0,
+        };
+        (order, taker_match)
+    }
+
+    fn kind(choice: &Result<SwapStart, StartRefusal>) -> String {
+        match choice {
+            Ok(SwapStart::Legacy) => "legacy".into(),
+            Ok(SwapStart::V2Utxo { .. }) => "v2".into(),
+            Err(refusal) => format!("{refusal:?}"),
+        }
+    }
+
+    /// CRD ch.13 §13.7B item 3.1: the maker's own tag is the one its reservation sent, the other tag is the
+    /// request's; the taker's own tag is the one its request sent, the other tag is the reservation's. A tag `2` sent
+    /// without both protocol-information members went out as `1`, so it counts as `1`. An unknown tag on either side
+    /// refuses the start (plan `v2-swap-start-path` section 3 item 3). Two test coins are not of a version-two family,
+    /// so two tags `2` run the legacy swap.
+    #[test]
+    fn each_role_chooses_from_its_sent_tag_and_the_other_sides_tag() {
+        let (eth, jst) = (
+            MmCoinEnum::Test(TestCoin::new("ETH")),
+            MmCoinEnum::Test(TestCoin::new("JST")),
+        );
+        let refused_other = |t: u8| format!("{:?}", StartRefusal::UnknownTag(UnknownTag { tag: t, own: false }));
+        let refused_own = |t: u8| format!("{:?}", StartRefusal::UnknownTag(UnknownTag { tag: t, own: true }));
+        let cases: Vec<((u8, bool), u8, u8, String)> = vec![
+            ((1, true), 1, 1, "legacy".into()),
+            ((2, true), 2, 2, "legacy".into()),
+            ((2, false), 2, 1, "legacy".into()),
+            ((1, true), 7, 1, refused_other(7)),
+            ((2, true), 0, 2, refused_other(0)),
+            ((5, true), 1, 5, refused_own(5)),
+        ];
+        for (own, other, sent, expected) in cases {
+            let (own_tag, choice) = maker_start_choice(&maker_match(own, other), &eth, &jst);
+            assert_eq!(own_tag, tag(sent), "maker {own:?} {other}");
+            assert_eq!(kind(&choice), expected, "maker {own:?} {other}");
+
+            let (order, taker_match) = taker_side(own, other);
+            let (own_tag, choice) = taker_start_choice(&order, &taker_match, &eth, &jst);
+            assert_eq!(own_tag, tag(sent), "taker {own:?} {other}");
+            assert_eq!(kind(&choice), expected, "taker {own:?} {other}");
+        }
+    }
+
+    fn wire_tag(message: new_protocol::OrdermatchMessage) -> (SwapVersion, bool) {
+        match message {
+            new_protocol::OrdermatchMessage::TakerRequest(request) => (
+                request.swap_version,
+                request.base_protocol_info.is_some() && request.rel_protocol_info.is_some(),
+            ),
+            new_protocol::OrdermatchMessage::MakerReserved(reserved) => (
+                reserved.swap_version,
+                reserved.base_protocol_info.is_some() && reserved.rel_protocol_info.is_some(),
+            ),
+            _ => panic!("not a request or a reservation"),
+        }
+    }
+
+    /// CRD ch.13 §13.7B item 2 with plan `v2-swap-start-path` section 3 item 7: a request or a reservation whose tag is
+    /// not `1` goes out with both protocol-information members, and the guard sends `1` when a member is missing.
+    #[test]
+    fn a_tag_other_than_1_goes_out_only_with_both_protocol_members() {
+        assert_eq!(wire_tag(reserved(2, true).into()), (tag(2), true));
+        assert_eq!(wire_tag(reserved(2, false).into()), (tag(1), false));
+        assert_eq!(wire_tag(reserved(1, false).into()), (tag(1), false));
+
+        let (order, _) = taker_side((2, true), 1);
+        assert_eq!(
+            wire_tag(order.into()),
+            (tag(2), true),
+            "a built request carries both members"
+        );
+        let (order, _) = taker_side((2, false), 1);
+        assert_eq!(wire_tag(order.into()).0, tag(1));
+    }
+
+    /// The reservation of an accepted request carries the order's own tag and always both protocol-information
+    /// members (CRD ch.13 §13.7B items 1.3 and 2).
+    #[test]
+    fn a_reservation_carries_the_orders_tag_and_both_protocol_members() {
+        let (base, rel) = (
+            MmCoinEnum::Test(TestCoin::new("ETH")),
+            MmCoinEnum::Test(TestCoin::new("JST")),
+        );
+        for version in [1, 2] {
+            let order = MakerOrderBuilder::new(&base, &rel)
+                .with_max_base_vol(1.into())
+                .with_price(1.into())
+                .with_swap_version(tag(version))
+                .build_unchecked();
+            let request = request(1, true);
+            let reserved = reservation_for(
+                &order,
+                &request,
+                (&base, &rel),
+                (MmNumber::from(1), MmNumber::from(1)),
+                H256Json::default(),
+            );
+            assert_eq!(reserved.swap_version, tag(version));
+            assert!(reserved.base_protocol_info.is_some() && reserved.rel_protocol_info.is_some());
+            assert_eq!(reserved.maker_order_uuid, order.uuid);
+            assert_eq!(reserved.taker_order_uuid, request.uuid);
+        }
+    }
+}

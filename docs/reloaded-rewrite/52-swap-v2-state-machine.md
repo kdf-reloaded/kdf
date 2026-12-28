@@ -303,6 +303,38 @@ every reserved-amount entry the swap holds (R59).
 > already binds this project to release them on every exit; no change to
 > R59 is proposed.
 
+> **Status note (2026-12-28, Reloaded-original, clean side).** *The fresh
+> start in this project, first step.* For a pair of two standard UTXO
+> coins that chapter 13 §13.7B and its note of this date send to the
+> version-two machines, each role starts its machine with the inputs of
+> item 2 of the note above and the start sequence of its item 3.2. These
+> points are this project's own:
+>
+> 1. *The taker's room check.* Before the start sequence the taker runs
+>    the check of free chain places that a legacy taker runs at its fee
+>    step, and reserves the places. When there is no room it starts no
+>    swap, writes no record and logs the refusal. This differs from item
+>    3.3 of the note above.
+> 2. *The lock.* The lock of R6 is taken with its time-to-live of forty
+>    seconds, one wait of a full time-to-live and one retry, and is
+>    refreshed every thirty seconds. The refresh stops when the run ends.
+>    This holds for a resumed swap too.
+> 3. *Release on every exit.* After a start sequence that succeeded, the
+>    topic, the inbox, the active-swap entry, every reserved amount and the
+>    chain places are released however the run ends: through a final
+>    state, after a runtime error, or after a failed write of the finished
+>    mark (R59). This holds for a resumed swap too, and answers the
+>    code-quality finding above. A start whose lock or record write fails
+>    releases the chain places, and the lock if it took one.
+> 4. *The dex-fee columns of a new record* are written as §52.10A item
+>    2.2 states: the maker writes the estimate made without the taker's
+>    key, the taker the fee its funding is built with. The known limit on
+>    these columns in item 8 of the note of §52.10A no longer holds for a
+>    record written from now on.
+> 5. *The confirmation-order policy* of item 6 of the note above is one
+>    fixed value in the code, read by a fresh start and by a resume; a
+>    test pins it.
+
 **R6.** *Single runner per swap.* Before any state runs, the runner MUST
 acquire a per-swap-identifier exclusion lock with a forty-second
 time-to-live. If the lock is held, the runner MUST wait one full
@@ -1541,6 +1573,25 @@ discriminant alone. Implementations MUST NOT "fix" this by re-routing
 those transitions to a refund-terminal event, because the refund did not
 happen.
 
+> **Status note (2026-12-28, Reloaded-original, clean side).** *A send the
+> backend already has counts as sent.* Each transaction of a version-two
+> swap that spends a swap output is broadcast as chapter 51 R27a item 3
+> states for saved bytes. An answer that means the backend already has the
+> transaction, waiting or in a block, counts as sent. After any other error
+> the backend is asked once more for the transaction by its id, and one it
+> shows counts as sent too. Only when it does not is the error returned,
+> and the step goes on as its rule states for a failed send. These are the
+> claims of both roles (R19, R32), the move of the taker funding into the
+> taker payment (R31), the two maker refunds (R21) and the three taker
+> refunds (R34), on UTXO and EVM coins. Such a transaction spends a fixed
+> output, and on an EVM coin it is signed at a fixed nonce, so a backend
+> that has a transaction with its id has this one. On an EVM coin the
+> nonce of a send that counts as sent is recorded, and the look after the
+> send of chapter 35 R35.1.12 and its status notes is started for it. The
+> sends of the maker payment and of the taker funding are not changed, nor
+> are the sends of an NFT swap. The aborts of R44 stay for a send that the
+> backend neither takes nor shows.
+
 **R45.** *No counterparty penalty.* The version-two machines MUST NOT
 record a counterparty penalty on any transition. The legacy penalty
 contract of chapter 51 R40 is legacy-only, and its interaction with
@@ -2093,6 +2144,22 @@ bytes; the taker MUST parse it with the taker coin's public address
 parser and MUST refuse and abort if it does not parse (R25 check 7).
 Neither role MUST attempt to interpret an address for a chain other than
 the one the field names.
+
+> **Pointer (2026-12-28, KDF Spec Reader; passed the KDF Dirty Gate on
+> 2026-12-28, measure 0.02).** What the reference rows put into the two
+> swap-contract fields for an EVM coin (the legacy contract address,
+> present per coin) and how peers with different version-two contract
+> addresses fail instead (at R17 step 1 or R29 step 1) is recorded in
+> [chapter 17](17-swap-v2-evm-path.md) R17.10.1. Its per-coin presence
+> does not match the first sentence of R72 above (with chapter 33 R6):
+> at the reference a standard UTXO coin's field is absent also when the
+> other coin is an EVM coin. Which presence rule this project follows is
+> an open decision of this project (the *Reloaded* line of R17.10.1).
+> The same section records, for EVM coins, the start estimate and balance
+> check of R12 and its taker counterpart (R17.10.2), the `approve` wait
+> inside the sends of R17 step 4 and R27, which the receive budgets of
+> R51 do not bound (R17.10.4), and the hardware-wallet case (R17.10.5).
+> No sentence of this chapter is changed.
 
 **R73.** *Swap identifier.* The swap identifier carried by every message
 MUST be the swap's 16-byte identifier and MUST equal the identifier the

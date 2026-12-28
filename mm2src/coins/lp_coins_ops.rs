@@ -806,7 +806,9 @@ pub async fn get_trade_fee(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>, S
     if is_tron_ticker_without_swaps(&ctx, &ticker) {
         return ERR!("Coin {} is wallet only", ticker);
     }
-    let fee_info = try_s!(coin.get_trade_fee().compat().await);
+    // CRD ch.57, status note of 2026-12-27 after R57.2.7, item 1: the request takes its fee readings through a request
+    // scope.
+    let fee_info = try_s!(crate::request_fee_scope::with_request_fee_scope(&ctx, coin.get_trade_fee().compat()).await);
     let res = try_s!(json::to_vec(&json!({
         "result": {
             "coin": fee_info.coin,
@@ -903,6 +905,7 @@ pub async fn disable_coin_of_instance(ctx: &MmArc, ticker: &str, instance: Optio
     match coins.remove(ticker) {
         Some((removed, work)) => {
             coins_ctx.fee_estimate_cache.forget_coin(ticker);
+            coins_ctx.forget_cached_reads(&removed);
             end_removed_instance_work(&removed, &work);
             end_event_streams_of(ctx, ticker);
             forget_token_records(&coins, &removed, ticker);
@@ -932,6 +935,7 @@ pub async fn disable_platform_with_dependents(ctx: &MmArc, platform: &str) -> Re
         match coins.remove(&ticker) {
             Some((removed, work)) => {
                 coins_ctx.fee_estimate_cache.forget_coin(&ticker);
+                coins_ctx.forget_cached_reads(&removed);
                 end_removed_instance_work(&removed, &work);
                 end_event_streams_of(ctx, &ticker);
                 forget_token_records(&coins, &removed, &ticker);

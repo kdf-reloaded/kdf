@@ -105,6 +105,12 @@ Read the breaking changes in the [`CHANGELOG`](CHANGELOG.md) before you upgrade.
 
 Read the breaking changes in the [`CHANGELOG`](CHANGELOG.md) before you upgrade.
 
+### 0.6.1-beta.1 (2026-12-28)
+
+- ZEC: transactions in the new version 6 and version 7 formats (Zcash network upgrade NU8) are read, so the history, a
+  coinbase payment and a spend lookup that meet one no longer fail, and ZEC pays the ZIP 317 fee again with the
+  current coins entry.
+
 ## Next
 
 These are the next larger pieces of work. No version or date is assigned to them here.
