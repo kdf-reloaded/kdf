@@ -112,7 +112,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   the roles and settings, the jobs per coin family, the message and admission, what a watcher checks, the time
   rules with a worked timeline, what the party's own node does, restarts and storage, and compatibility with older
   watchers. Each section says what is built and what is planned, and names the plan or CRD item its rules come
-  from. No code changed.
+  from. No code changed. Detail: PR #751.
 
 ### Plans touched
 
