@@ -13,6 +13,16 @@ use coins::request_fee_scope::with_request_fee_scope;
 use common::log::id_for_log;
 use common::request_caller::{with_caller, RequestCaller};
 
+/// CRD ch.18 R18.11.77, R18.11.81: the two protocol-information members the lock choice reads, both of the maker
+/// coin. In a reservation the maker coin is the base of the maker's order, whichever way the request goes; in the
+/// request it is the base member of a buy and the rel member of a sell.
+pub(crate) fn lock_choice_members<'a>(
+    request: &'a TakerRequest,
+    reserved: &'a MakerReserved,
+) -> (&'a Option<Vec<u8>>, &'a Option<Vec<u8>>) {
+    (request.base_protocol_info_for_maker(), &reserved.base_protocol_info)
+}
+
 #[cfg(feature = "ibc-routing-for-swaps")]
 fn tendermint_chain_id_from_conf(conf: &Json, platform_conf: Option<&Json>) -> Option<String> {
     let protocol: CoinProtocol = json::from_value(conf["protocol"].clone()).ok()?;
@@ -1185,11 +1195,8 @@ pub(crate) async fn maker_swap_start(
         error!("Error {} on new swap insertion", e);
     }
     // CRD ch.18 R18.11.81: the lock choice, from the maker coin's member of the request and of the reservation.
-    let lock_multiplied = maker_lock_is_multiplied(
-        &maker_coin,
-        maker_match.request.base_protocol_info_for_maker(),
-        &maker_match.reserved.base_protocol_info,
-    );
+    let (request_info, reserved_info) = lock_choice_members(&maker_match.request, &maker_match.reserved);
+    let lock_multiplied = maker_lock_is_multiplied(&maker_coin, request_info, reserved_info);
     let maker_swap = MakerSwap::new(
         ctx.clone(),
         alice,
@@ -1362,11 +1369,8 @@ pub(crate) async fn taker_swap_start(
         error!("Error {} on new swap insertion", e);
     }
     // CRD ch.18 R18.11.81: the lock choice, from the maker coin's member of the request and of the reservation.
-    let lock_multiplied = maker_lock_is_multiplied(
-        &maker_coin,
-        taker_order.request.base_protocol_info_for_maker(),
-        &taker_match.reserved.base_protocol_info,
-    );
+    let (request_info, reserved_info) = lock_choice_members(&taker_order.request, &taker_match.reserved);
+    let lock_multiplied = maker_lock_is_multiplied(&maker_coin, request_info, reserved_info);
     let taker_swap = TakerSwap::new(
         ctx.clone(),
         maker,

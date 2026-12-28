@@ -10,7 +10,8 @@ use super::legacy_claim_wait::{broadcast_recorded_claim, classify_claim_look, ma
                                send_legacy_claim, wait_for_own_claim, ClaimLook, ClaimRecheck, ClaimWait,
                                ClaimWaitEnd, ClaimWaitPacing, OwnClaim, RecheckTexts, RecordedClaimSent,
                                CLAIM_WAIT_PACING};
-use super::lock_choice::{lock_choice_name, maker_payment_block_lock, taker_payment_block_lock};
+use super::lock_choice::{lock_choice_name, maker_payment_block_lock, taker_payment_block_lock,
+                         MAKER_PAYMENT_LOCKTIME_MULTIPLIER};
 use super::one_host_followup::{one_host_refund_text, OneHostTry};
 use super::payment_retry::{PaymentRole, SavedPayment};
 use super::pubkey_banning::ban_pubkey_on_failed_swap;
@@ -1014,7 +1015,7 @@ impl MakerSwap {
             maker_payment_requires_nota: Some(self.conf_settings.maker_coin_nota),
             taker_payment_confirmations: self.conf_settings.taker_coin_confs,
             taker_payment_requires_nota: Some(self.conf_settings.taker_coin_nota),
-            maker_payment_lock: started_at + self.payment_locktime * 2,
+            maker_payment_lock: started_at + self.payment_locktime * MAKER_PAYMENT_LOCKTIME_MULTIPLIER,
             my_persistent_pub: self.my_persistent_pub.into(),
             uuid: self.uuid,
             maker_coin_start_block,
@@ -1034,7 +1035,7 @@ impl MakerSwap {
         // CRD ch.18 R18.11.85: one debug line at swap start.
         debug!(
             "Swap {} lock choice: maker coin {}, {}",
-            self.uuid,
+            id_for_log(&self.uuid),
             self.maker_coin.ticker(),
             lock_choice_name(self.lock_multiplied)
         );

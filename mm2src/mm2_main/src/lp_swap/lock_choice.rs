@@ -17,8 +17,10 @@
 
 use coins::PaymentBlockLock;
 
-/// The maker payment locktime of the legacy swap as a multiple of the lock duration (CRD ch.51 R10).
-const MAKER_PAYMENT_LOCKTIME_MULTIPLIER: u64 = 2;
+/// The maker payment locktime of the legacy swap as a multiple of the lock duration (CRD ch.51 R10). The maker
+/// machine sets its payment locktime with it, the taker machine checks the maker's payment locktime with it, and
+/// the figure the taker asks of a multiplied maker payment uses it.
+pub(super) const MAKER_PAYMENT_LOCKTIME_MULTIPLIER: u64 = 2;
 
 /// The word of a lock choice, for the debug line at swap start (R18.11.85).
 pub(super) fn lock_choice_name(multiplied: bool) -> &'static str {
@@ -83,7 +85,7 @@ mod tests {
     #[test]
     fn the_figures_follow_the_choice() {
         let (lock_duration, started_at) = (7_800, 1_700_000_000);
-        let maker_lock = started_at + lock_duration * 2;
+        let maker_lock = started_at + lock_duration * MAKER_PAYMENT_LOCKTIME_MULTIPLIER;
 
         let base = maker_payment_block_lock(false, lock_duration, maker_lock, started_at);
         assert_eq!((base.seconds, base.at_least), (7_800, false));
@@ -107,7 +109,7 @@ mod tests {
     fn the_taker_asks_the_figure_the_maker_sends() {
         for lock_duration in [7_800, 31_200] {
             let started_at = 1_700_000_000;
-            let maker_lock = started_at + lock_duration * 2;
+            let maker_lock = started_at + lock_duration * MAKER_PAYMENT_LOCKTIME_MULTIPLIER;
             let sent = maker_payment_block_lock(true, lock_duration, maker_lock, started_at);
             let asked = maker_payment_block_lock_to_validate(true, lock_duration);
             assert_eq!(asked.seconds, sent.seconds);

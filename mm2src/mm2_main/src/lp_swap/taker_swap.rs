@@ -11,7 +11,8 @@ use super::kept_send_follow::{followed_send, kept_refund_is_held, tx_of_the_fail
 use super::legacy_claim_wait::{broadcast_recorded_claim, classify_claim_look, identifier, own_payment_allows_claim,
                                recheck_confirmed_claim, secret_of_claim_again, send_legacy_claim, ClaimLook,
                                ClaimRecheck, OwnClaim, RecheckTexts, RecordedClaimSent, CLAIM_WAIT_PACING};
-use super::lock_choice::{lock_choice_name, maker_payment_block_lock_to_validate, taker_payment_block_lock};
+use super::lock_choice::{lock_choice_name, maker_payment_block_lock_to_validate, taker_payment_block_lock,
+                         MAKER_PAYMENT_LOCKTIME_MULTIPLIER};
 use super::maker_swap::OWN_REFUND_READ_SECS;
 use super::one_host_followup::{one_host_refund_text, OneHostTry};
 use super::payment_retry::{without_signed_bytes, CopyBeforeBroadcast, PaymentRole, SavedPayment,
@@ -2378,7 +2379,7 @@ impl TakerSwap {
         // CRD ch.18 R18.11.85: one debug line at swap start.
         debug!(
             "Swap {} lock choice: maker coin {}, {}",
-            self.uuid,
+            id_for_log(&self.uuid),
             self.maker_coin.ticker(),
             lock_choice_name(self.lock_multiplied)
         );
@@ -2412,7 +2413,8 @@ impl TakerSwap {
             )]));
         }
 
-        let expected_lock_time = maker_data.started_at() + self.r().data.lock_duration * 2;
+        let expected_lock_time =
+            maker_data.started_at() + self.r().data.lock_duration * MAKER_PAYMENT_LOCKTIME_MULTIPLIER;
         if maker_data.payment_locktime() != expected_lock_time {
             return Ok((Some(TakerSwapCommand::Finish), vec![TakerSwapEvent::NegotiateFailed(
                 ERRL!(

@@ -2704,8 +2704,9 @@ T18.11.10 -- T18.11.16):
 > from an absolute locktime and the clock. The payment validation makes
 > every check of the table of R18.11.76, with the hash lock compared
 > exactly and written in lower case, and the block count rule of
-> R18.11.84. The maker's broadcast bound is the seconds figure of the
-> payment sent, so under the multiplied choice it is the multiplied figure.
+> R18.11.84. The seconds figure of the payment sent is also passed as the
+> broadcast bound, which the send does not use; the timeout height bounds
+> the inclusion.
 > A pair with a Tendermint coin or token already starts the legacy
 > machines (R18.11.61), and a test now holds it (T18.11.17, the part that
 > needs no chain). The note on the refund deadline after R18.11.84 is not

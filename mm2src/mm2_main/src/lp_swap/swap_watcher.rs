@@ -2066,6 +2066,9 @@ impl State for ValidateTakerPayment {
                 requires_notarization: ctx.data.taker_payment_requires_nota == Some(true),
                 min_block_number: ctx.data.taker_coin_start_block,
             };
+            // The Tendermint family answers an error to this call (its payment checks need the block lock figure).
+            // The family has no watchers; watcher support for it must switch this call to
+            // `validate_taker_payment_with_block_lock`.
             match ctx.taker_coin.validate_taker_payment(input).await {
                 Ok(WatcherAnswer::Passed(payment)) => {
                     info!("Watcher {}: taker payment validated", ctx.log_id());
