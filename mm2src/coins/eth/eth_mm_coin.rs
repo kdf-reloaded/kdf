@@ -2,6 +2,8 @@
 
 use super::*;
 use crate::rpc_command::init_withdraw::{InitWithdrawCoin, WithdrawInProgressStatus, WithdrawTaskHandle};
+#[cfg(not(target_arch = "wasm32"))]
+use common::request_caller::{with_caller, RequestCaller};
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct EthTxFeeDetails {
@@ -205,7 +207,8 @@ impl MmCoin for EthCoin {
         }
         cfg_native! {
             let coin = self.clone();
-            let fut = async move {
+            // Its node requests count under `history` (CRD ch.35, status note of 2026-12-26 after T35.67, item 2).
+            let fut = with_caller(RequestCaller::History, async move {
                 match coin.coin_type {
                     EthCoinType::Eth => coin.process_eth_history(&ctx).await,
                     EthCoinType::Erc20 { ref token_addr, .. } => coin.process_erc20_history(*token_addr, &ctx).await,
@@ -213,7 +216,7 @@ impl MmCoin for EthCoin {
                     EthCoinType::Tron | EthCoinType::Trc20 { .. } => {},
                 }
                 Ok(())
-            };
+            });
             Box::new(fut.boxed().compat())
         }
     }

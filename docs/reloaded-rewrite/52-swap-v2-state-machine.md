@@ -586,6 +586,17 @@ arrives as a message (chapter 51 R42).
 > lets a fresh version-two swap start is a later step. No sentence of
 > R18 is changed.
 
+> *Status note (2026-12-26, Reloaded-original; maintainer's decision of
+> 2026-12-26).* The abort at the bound of the search for the funding
+> spend (the note of 2026-11-24 above) is recovered by
+> `recover_funds_of_swap`: one attempt of the refund of the maker
+> payment ([chapter 51](51-legacy-v1-swap-state-machine.md), the second
+> status note of 2026-12-26 after the note of 2026-11-26 on the
+> recovery). Its text no longer names a node on a second host or
+> `swap_evidence_node`: it says that the call, run once the servers of
+> the swap's coins answer again, refunds the maker payment. No sentence
+> of R18 is changed.
+
 **R19.** *Spend the taker payment.* `TakerPaymentReceived` MUST wait for
 the taker payment to reach the order's configured taker-coin
 confirmation and notarisation settings, with the ⅔ deadline of R11 as
@@ -687,6 +698,18 @@ to `MakerPaymentRefundRequired`.
 > the message is tied to the gossip peer that delivered it, is recorded
 > in the status note of this date after R51. No sentence of R19 is
 > changed.
+
+> *Status note (2026-12-26, Reloaded-original; maintainer's decision of
+> 2026-12-26).* The abort at the bound of the read of the taker
+> payment's confirmation (the note of 2026-11-24 above) is recovered by
+> `recover_funds_of_swap`: one attempt of the refund of the maker
+> payment, with the look at the taker payment that keeps two agreeing
+> hosts ([chapter 51](51-legacy-v1-swap-state-machine.md), the second
+> status note of 2026-12-26 after the note of 2026-11-26 on the
+> recovery). Its text no longer names a node on a second host or
+> `swap_evidence_node`: it says that the call, run once the servers of
+> the swap's coins answer again, refunds the maker payment. No sentence
+> of R19 is changed.
 
 **R20.** *The propagation gate.* Before committing its own payment, the
 maker MUST establish that the taker's funding transaction is actually on
@@ -979,6 +1002,17 @@ that may still be replaced.
 > after the ⅓ deadline counts as not read in time. A determined failure
 > keeps R30's transition.
 
+> *Status note (2026-12-26, Reloaded-original; maintainer's decision of
+> 2026-12-26).* The abort at the bound of the read of the maker
+> payment's confirmation (the note of 2026-11-24 above) is recovered by
+> `recover_funds_of_swap`: one attempt of the refund of the taker
+> funding ([chapter 51](51-legacy-v1-swap-state-machine.md), the second
+> status note of 2026-12-26 after the note of 2026-11-26 on the
+> recovery). Its text no longer names a node on a second host or
+> `swap_evidence_node`: it says that the call, run once the servers of
+> the swap's coins answer again, refunds the taker funding. No sentence
+> of R30 is changed.
+
 **R31.** *Send the taker payment.* Both `MakerPaymentConfirmed` and the
 direct branch of R29 MUST co-sign and broadcast the funding spend that
 converts the funding output into the taker payment (chapter 15 R23).
@@ -1057,6 +1091,19 @@ both transition to `TakerPaymentSpent`.
 >    This project's notes cited above diverge on purpose: an undetermined
 >    read builds no refund and is waited on up to the bound of chapter 51
 >    §51.6G R100 item 9.
+
+> *Status note (2026-12-26, Reloaded-original; maintainer's decision of
+> 2026-12-26).* The abort at the bound of the search for the spend of
+> the taker payment (the note of 2026-11-24 above) is recovered by
+> `recover_funds_of_swap`: one attempt of the refund of the taker
+> payment, after the look for the maker's spend of it
+> ([chapter 51](51-legacy-v1-swap-state-machine.md), the second status
+> note of 2026-12-26 after the note of 2026-11-26 on the recovery). Its
+> text no longer names a node on a second host or `swap_evidence_node`:
+> it says that the call, run once the servers of the swap's coins answer
+> again, looks for the maker's claim of the taker payment and otherwise
+> refunds it. The refund step's own text is unchanged. No sentence of
+> R31 is changed.
 
 **R32.** *Claim the maker payment.* `TakerPaymentSpent` MUST extract the
 maker's secret from the observed spend of the taker payment
@@ -1493,6 +1540,25 @@ the events preceding it, and MUST NOT infer it from the terminal
 discriminant alone. Implementations MUST NOT "fix" this by re-routing
 those transitions to a refund-terminal event, because the refund did not
 happen.
+
+> **Status note (2026-12-28, Reloaded-original, clean side).** *A send the
+> backend already has counts as sent.* Each transaction of a version-two
+> swap that spends a swap output is broadcast as chapter 51 R27a item 3
+> states for saved bytes. An answer that means the backend already has the
+> transaction, waiting or in a block, counts as sent. After any other error
+> the backend is asked once more for the transaction by its id, and one it
+> shows counts as sent too. Only when it does not is the error returned,
+> and the step goes on as its rule states for a failed send. These are the
+> claims of both roles (R19, R32), the move of the taker funding into the
+> taker payment (R31), the two maker refunds (R21) and the three taker
+> refunds (R34), on UTXO and EVM coins. Such a transaction spends a fixed
+> output, and on an EVM coin it is signed at a fixed nonce, so a backend
+> that has a transaction with its id has this one. On an EVM coin the
+> nonce of a send that counts as sent is recorded, and the look after the
+> send of chapter 35 R35.1.12 and its status notes is started for it. The
+> sends of the maker payment and of the taker funding are not changed, nor
+> are the sends of an NFT swap. The aborts of R44 stay for a send that the
+> backend neither takes nor shows.
 
 **R45.** *No counterparty penalty.* The version-two machines MUST NOT
 record a counterparty penalty on any transition. The legacy penalty

@@ -53,6 +53,7 @@ use common::executor::Timer;
 use common::log::log_crate::Level;
 use common::log::{debug, error, id_for_log, info, warn};
 use common::mm_number::{BigDecimal, MmNumber};
+use common::request_caller::{with_caller, RequestCaller};
 use common::{bits256, now_ms, HttpStatusCode};
 use crypto::privkey::SerializableSecp256k1Keypair;
 use derive_more::Display;
@@ -5573,7 +5574,11 @@ pub async fn max_taker_vol_v2(
     req: MaxTakerVolV2Request,
 ) -> MmResult<TradingVolumeResponse, TradingRpcError> {
     let scope_ctx = ctx.clone();
-    with_request_fee_scope(&scope_ctx, max_taker_vol_v2_impl(ctx, req)).await
+    with_caller(
+        RequestCaller::MaxVolume,
+        with_request_fee_scope(&scope_ctx, max_taker_vol_v2_impl(ctx, req)),
+    )
+    .await
 }
 
 async fn max_taker_vol_v2_impl(
@@ -5625,7 +5630,11 @@ pub async fn min_trading_vol_v2(
 
 pub async fn max_taker_vol(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>, String> {
     let scope_ctx = ctx.clone();
-    with_request_fee_scope(&scope_ctx, max_taker_vol_impl(ctx, req)).await
+    with_caller(
+        RequestCaller::MaxVolume,
+        with_request_fee_scope(&scope_ctx, max_taker_vol_impl(ctx, req)),
+    )
+    .await
 }
 
 async fn max_taker_vol_impl(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>, String> {
