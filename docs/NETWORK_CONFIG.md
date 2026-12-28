@@ -474,8 +474,8 @@ an SLP token's platform as well: a BCH platform whose `bchd_urls` name exactly o
 for the token's reads, its activation answer carries `"swap_evidence_single_bchd_host": true`, and
 one warning names the platform. A refund of the node's own payment is sent on one host's answer
 when fewer than two hosts answer, with this setting `true` or `false`, in a swap of version two
-only once the swap has reached a refund step; it counts as done only once the refund is confirmed
-by agreed reads (see
+only from a refund step or from `recover_funds_of_swap`; it counts as done only once the refund is
+confirmed by agreed reads (see
 [CRD ch.51 §51.6G](reloaded-rewrite/51-legacy-v1-swap-state-machine.md), and for swaps of
 version two [CRD ch.52](reloaded-rewrite/52-swap-v2-state-machine.md) after R34). This is a Reloaded
 addition; the row in [GLEEC_COMPATIBILITY](GLEEC_COMPATIBILITY.md) describes it.
@@ -488,7 +488,7 @@ addition; the row in [GLEEC_COMPATIBILITY](GLEEC_COMPATIBILITY.md) describes it.
 > limitations list them. Finish version-two swaps in the old node before moving, and for any
 > version-two swap list servers on three or more hosts for both coins and keep them reachable until
 > the swap has finished: with two hosts, one that stops answering before the swap has reached a
-> refund step ends it this way. A fix is planned for the next version.
+> refund step ends it this way. From 0.7.0, `recover_funds_of_swap` recovers these four endings.
 
 ### Swap evidence readiness
 
@@ -882,6 +882,11 @@ watcher claimed or refunded for it, the swap shows that in `my_swap_status`, als
 - If a refund of the taker payment was sent by the watcher or sent by the taker, and the watcher then sees the maker's
   claim instead, it sends the claim again instead of its own refund until the swap start plus 1.75 times the lock
   duration, and acts as before after that. This is a fixed bound, not a setting.
+- If the maker's claim of the taker payment is not yet final where the watcher would claim the maker payment for the
+  taker, it sends that claim again and starts no refund until the same bound. After that it claims the maker payment
+  while the maker's claim is still seen, and refunds the taker payment only when the maker payment is known not to be
+  claimed. If the maker payment is refunded instead, the watcher refunds the taker payment: at once when it has
+  already claimed or refunded for this swap, otherwise once the refund may start.
 - Jobs are kept over a restart. A job is stored once the swap's trading fee was checked, in the file
   `RELOADED_WATCHER_JOBS.db` next to `MM2.db` in the wallet's folder under `dbdir`. After a restart each stored job
   continues once both of its coins are activated, with its deadlines counted from the swap's start, so a swap whose
