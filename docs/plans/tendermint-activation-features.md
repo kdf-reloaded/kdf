@@ -213,7 +213,7 @@ on* below.
 > every match, and a saved order is kept but never announced. Work on the swaps was started on 2026-11-10 and parked
 > the same day by the maintainer's decision, before any code was committed; it starts again from `dev` at
 > 0.7.0-alpha.1. Governing CRD: ch.18 §18.11 (the swap behavior of the reference and the decisions D18.11.1 --
-> D18.11.4, D18.11.10 -- D18.11.13; §18.11.21 lands with draft PR #732), ch.13 (the pointer after R13), ch.36,
+> D18.11.4, D18.11.10 -- D18.11.13; §18.11.21 merged with PR #732), ch.13 (the pointer after R13), ch.36,
 > ch.51 (R18, R100, R137, §51.6M), ch.59 §59.4A and ch.60.
 
 ### What exists on `dev`
@@ -272,7 +272,7 @@ on* below.
 ### Spec Reader answers (2026-12-26)
 
 The six questions sent on 2026-12-26 are answered in CRD ch.18 §18.11.21 (R18.11.59 -- R18.11.73, T18.11.17 --
-T18.11.21), which passed the Dirty Gate on 2026-12-26 and lands with draft PR #732.
+T18.11.21), which passed the Dirty Gate on 2026-12-26 and was merged with PR #732.
 
 1. *Version two* (R18.11.59 -- R18.11.61, pointer after ch.13 R13): the family has no version-two swap at the
    reference. A pair with a Tendermint coin or token runs the legacy protocol even when both sides announce version
@@ -314,7 +314,7 @@ One pull request each. Every change before S6 stays behind the switch, so nothin
   bytes, and the state `Open` (ch.18 §18.11.10, the open differences).
 - A pair with a Tendermint coin or token starts the legacy machines whatever the peers announce (R18.11.61), with a
   test for both announcements (T18.11.17).
-- CRD: Reloaded-original rules in ch.18 with this change. Lab: rows 1 to 3 of *Still owed* below.
+- CRD: Reloaded-original rules in ch.18 with this change. Lab: rows 1 to 3, 5 and 9 of *Still owed* below.
 
 #### S2. Refund by the chain, restart and recovery
 
@@ -328,17 +328,17 @@ One pull request each. Every change before S6 stays behind the switch, so nothin
   every text that would name it: the look of ch.51 R137 item 1, which names the refund's hash, and the answer of
   manual recovery. Otherwise those texts name the SHA-256 of the empty byte string (correction note after
   R18.11.69).
-- The public irismod source (`modules/htlc` as of commit `6b0685e98`, the last change to the module on `master`)
-  refunds an expired HTLC at the start of the block whose height is the expiration height, before that block's
-  transactions, and a claim requires the state `Open`. So a claim counts only when it is included in an earlier block;
-  one in the expiry block or later fails with the module's "htlc not open" error (code 13). The claim deadline of a
-  swap is therefore the block before the expiration height. This covers the Iris dialect (`irismod.htlc`) only; the
-  Nucleus dialect (`nucleus.htlc`) needs its own check. Both are to be confirmed on a lab chain, since the module
-  version a chain runs may differ (T18.11.19).
+- The public irismod source (`modules/htlc` as of commit `6b0685e98`, the last change to the module on `master` as of
+  2026-12-26) refunds an expired HTLC at the start of the block whose height is the expiration height, before that
+  block's transactions, and a claim requires the state `Open`. So a claim counts only when it is included in an
+  earlier block; one in the expiry block or later fails with the module's "htlc not open" error (code 13). The claim
+  deadline of a swap is therefore the block before the expiration height. This covers the Iris dialect
+  (`irismod.htlc`) only; the Nucleus dialect (`nucleus.htlc`) needs its own check. Both are to be confirmed on a lab
+  chain, since the module version a chain runs may differ (T18.11.19).
 - The rules of 0.6.0 for a legacy taker's claim (claiming until the claim or the maker's refund is in; ch.51 §51.6M)
   and the Tendermint item of [swap-recovery-made-complete.md](swap-recovery-made-complete.md) (item 7, what a refused
   broadcast is), with the HTLC state as the proof of a refund.
-- Lab: rows 4, 9 and 10 of *Still owed* below; they need a lab build with short lock times.
+- Lab: rows 4 and 10 of *Still owed* below; they need a lab build with short lock times.
 
 #### S3. Query and fee result codes
 
@@ -378,7 +378,8 @@ own. Records written by Reloaded need not load elsewhere.
   they describe is reached once Tendermint swaps are switched on; while the switch is off, orders of the family are
   refused before any balance check.
 - Rows 1 to 12 of *Still owed* below have passed, on the build of this change or on a lab build of an earlier change
-  of this section with the switch set. Row 13 belongs to S7.
+  of this section with the switch set. Rows 6, 7, 8 and 12 run on the lab build of this change. Row 13 belongs to
+  S7.
 
 #### S7. Swaps of a WalletConnect coin
 
@@ -411,13 +412,13 @@ Comes after S6, so that switching swaps on does not wait for a lab row that need
 
 | Step | Needs | Size |
 |---|---|---|
-| S1 | PR #732 merged | medium to large |
-| S2 | PR #732 merged | medium |
+| S1 | none | medium to large |
+| S2 | none | medium |
 | S3 | none | small |
 | S4 | none | small to medium |
-| S5 | PR #732 merged | small |
-| S7 | S6; the real-wallet lab row | medium |
+| S5 | none | small |
 | S6 | S1 to S5, the lab rows | small |
+| S7 | S6; the real-wallet lab row | medium |
 
 ## Lab rows owed before swaps are switched on
 
@@ -463,6 +464,9 @@ ch.18 T18.11.3 names them (rows 2, 3, 5 and 9 to 12).
 13. A WalletConnect coin in a swap, with a real wallet (S7): a complete swap in each role, every step approved in the
     wallet; a refusal in the wallet and a lost session, each ending with that step's failure event; the HTLC key
     equal to the account public key (T18.11.11).
+
+Row 13 does not cover lab row L3 of item 1a: L3 checks the WalletConnect activation and a signed withdraw on ATOM,
+which cannot swap. One session with the same wallet can run L3 first and then row 13.
 
 ### What the WalletConnect lab row needs on the maintainer's side
 
