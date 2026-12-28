@@ -473,6 +473,57 @@ async fn test_subscribe_propagates_to_remote_peer() {
     let _ = &mut relay;
 }
 
+/// A light client that leaves a topic it subscribed to (`AdexBehaviourCmd::Unsubscribe`) must surface as an
+/// `Unsubscribed` event on the connected relay. The version-two swap leaves its per-swap topic this way when its
+/// run ends (CRD ch.52 R5, R59).
+#[tokio::test]
+async fn test_unsubscribe_propagates_to_remote_peer() {
+    let _ = env_logger::try_init();
+
+    let topic = "tp3-smoke-unsubscribe".to_owned();
+
+    let relay_subs: Arc<Mutex<Vec<libp2p::gossipsub::TopicHash>>> = Arc::new(Mutex::new(Vec::new()));
+    let relay_unsubs: Arc<Mutex<Vec<libp2p::gossipsub::TopicHash>>> = Arc::new(Mutex::new(Vec::new()));
+    let (relay_subs_cpy, relay_unsubs_cpy) = (relay_subs.clone(), relay_unsubs.clone());
+
+    let relay_port = next_port();
+    let mut relay = Node::spawn(relay_port, vec![], move |_cmd_tx, event| match event {
+        AdexBehaviourEvent::Subscribed { topic, .. } => relay_subs_cpy.lock().unwrap().push(topic),
+        AdexBehaviourEvent::Unsubscribed { topic, .. } => relay_unsubs_cpy.lock().unwrap().push(topic),
+        _ => (),
+    })
+    .await;
+
+    let mut subscriber = Node::spawn_light(vec![relay_port], |_, _| ()).await;
+    subscriber.wait_peers(1).await;
+
+    subscriber
+        .send_cmd(AdexBehaviourCmd::Subscribe { topic: topic.clone() })
+        .await;
+    for _ in 0..30 {
+        if relay_subs.lock().unwrap().iter().any(|t| t.as_str() == topic) {
+            break;
+        }
+        async_std::task::sleep(Duration::from_millis(500)).await;
+    }
+    subscriber
+        .send_cmd(AdexBehaviourCmd::Unsubscribe { topic: topic.clone() })
+        .await;
+
+    let mut got = false;
+    for _ in 0..30 {
+        if relay_unsubs.lock().unwrap().iter().any(|t| t.as_str() == topic) {
+            got = true;
+            break;
+        }
+        async_std::task::sleep(Duration::from_millis(500)).await;
+    }
+    let observed = relay_unsubs.lock().unwrap().clone();
+    assert!(got, "relay never observed Unsubscribed event for {topic}: {observed:?}",);
+
+    let _ = &mut relay;
+}
+
 /// Light publisher → relay → light subscriber. The subscriber must
 /// receive a `Message` event for the payload broadcast by the publisher
 /// after both lights have joined the topic mesh through the relay.

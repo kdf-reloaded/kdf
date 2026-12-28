@@ -18,6 +18,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+#### Swaps
+
+- **Version-two swaps start for pairs of two UTXO coins.** With `use_trading_proto_v2` set to `true` in `MM2.json`,
+  a new order or request of two standard UTXO coins carries the version tag `2`, and a match whose two sides both
+  carry `2` starts the version-two swap on both roles. Every other pair, and every node without the setting, starts
+  the legacy swap as before; pairs with an EVM coin follow in a later step. A tag other than `1` or `2` from either
+  side is refused before anything moves, and so is a version-two match this node cannot run. A version-two swap now
+  releases its topic, inbox and reserved amounts on every exit, a runtime error included, and its lock follows the
+  legacy timing. Detail: PR #748; plan `v2-swap-start-path` step 1; CRD ch.13, status note of 2026-12-28 at the end
+  of §13.7B; ch.52, status note of 2026-12-28 after R5.
+
 #### EVM nodes
 
 - **`node_status` shows how many requests were sent to each EVM node, and an hourly log line sums them up.** For an
@@ -145,6 +156,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`v2-swap-start`](docs/plans/v2-swap-start.md) — new, planning: the order of work toward starting new
   version-two swaps, the questions for the maintainer and for the Spec Reader, and a check of three older swap
   plans against what 0.5 and 0.6 built; in PR #720.
+- [`v1-watchers-more-families`](docs/plans/v1-watchers-more-families.md) — new, planning: v1 watchers for ARRR, SLP,
+  Siacoin, QRC20, EVM, ERC-20 and TRON, maker-side jobs, watcher follow-ups (first the resend of the maker's claim)
+  and B-7; the proposed order and the questions for the reference come first, in PR #724.
+- [`v1-taker-watchers`](docs/plans/v1-taker-watchers.md) — a note pointing to the follow-up plan.
+- [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — a note that B-7 moves to the follow-up plan.
 - [`electrum-tls-server-authentication`](docs/plans/electrum-tls-server-authentication.md) — the two
   review follow-ups are built. A pin's colons are ignored wherever they stand, as before, and the
   documentation now says so. The warning for a server whose key matches no pin no longer depends on
@@ -187,13 +203,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   endings are recovered and their abort texts changed, in PR #726; section 4, the entries of refused calls, is open.
 - [`v2-swap-start-path`](docs/plans/v2-swap-start-path.md) — new, planning: the tag of a new order, the choice
   between the legacy and the version-two machines at swap start, the fresh start for UTXO and EVM pairs, with the
-  maintainer's decisions; in PR #737.
+  maintainer's decisions; in PR #737. Step 1 progress (the UTXO start and the taker's room check before it); in PR
+  #748.
 - [`tendermint-activation-features`](docs/plans/tendermint-activation-features.md) — status note: item 6, the task
   form of `enable_tendermint_token`, is to be built in 0.7.0, mirroring `task::enable_erc20`; item 7, hardware
   signing, is parked until the Trezor firmware supports Cosmos; new section *Tendermint swaps on* (0.7.0), built on
   CRD ch.18 §18.11.21 (PR #732): the per-swap lock choice, the refund by the chain, the query and fee result codes,
   two-node agreement, saved records from other nodes, switching the swaps on, and then swaps of a WalletConnect coin,
   one PR each; in PR #746.
+- [`v2-swap-watchers`](docs/plans/v2-swap-watchers.md) — the watcher's time limits reworked. A deadline is the
+  real lock time minus the coin's margin of three average blocks, and it wins over the random delay and over the
+  settings. The wait before the taker's claim follows `wait_maker_payment_spend_factor`. From the taker payment's
+  lock time on, that claim waits for the maker's claim to be final. A job ends 30 days after its last lock time
+  at the latest, and the watcher looks exactly at each deadline. Decisions 8 to 13; decisions 2 and 10 are
+  replaced; in PR #741.
+- [`withdraw-entry-expiry-by-block-time`](docs/plans/withdraw-entry-expiry-by-block-time.md) — the status line
+  names the three review points as built (PR #728); in PR #741.
 
 ## [0.6.1-beta.1] — unreleased
 

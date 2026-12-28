@@ -119,8 +119,31 @@ impl TakerRequest {
     }
 }
 
+/// The tag a request or a reservation actually sends: a tag other than `1` needs both protocol-information members
+/// before it on the positional wire, so a message that lacks either sends the tag `1` instead (CRD ch.13 §13.7B item
+/// 2; plan `v2-swap-start-path` section 3 item 7). The same value is this node's own tag when its swap starts.
+pub(crate) fn sent_swap_version(
+    tag: SwapVersion,
+    base_protocol_info: &Option<Vec<u8>>,
+    rel_protocol_info: &Option<Vec<u8>>,
+) -> SwapVersion {
+    if tag.is_legacy() || (base_protocol_info.is_some() && rel_protocol_info.is_some()) {
+        return tag;
+    }
+    log::warn!(
+        "The swap version tag {} is sent as 1: a protocol-information member is missing",
+        tag.version
+    );
+    SwapVersion::default()
+}
+
 impl From<TakerOrder> for new_protocol::OrdermatchMessage {
     fn from(taker_order: TakerOrder) -> Self {
+        let swap_version = sent_swap_version(
+            taker_order.request.swap_version,
+            &taker_order.request.base_protocol_info,
+            &taker_order.request.rel_protocol_info,
+        );
         new_protocol::OrdermatchMessage::TakerRequest(new_protocol::TakerRequest {
             base_amount: taker_order.request.get_base_amount().to_ratio(),
             rel_amount: taker_order.request.get_rel_amount().to_ratio(),
@@ -132,7 +155,7 @@ impl From<TakerOrder> for new_protocol::OrdermatchMessage {
             conf_settings: taker_order.request.conf_settings.unwrap(),
             base_protocol_info: taker_order.request.base_protocol_info,
             rel_protocol_info: taker_order.request.rel_protocol_info,
-            swap_version: taker_order.request.swap_version,
+            swap_version,
         })
     }
 }
@@ -777,6 +800,12 @@ impl<'a> TakerOrderBuilder<'a> {
         self
     }
 
+    /// The swap version tag of the order (CRD ch.13 §13.7B item 1; see `new_order_swap_version`).
+    pub(crate) fn with_swap_version(mut self, swap_version: SwapVersion) -> Self {
+        self.swap_version = swap_version;
+        self
+    }
+
     pub fn with_base_orderbook_ticker(mut self, ticker: Option<String>) -> Self {
         self.base_orderbook_ticker = ticker;
         self
@@ -1397,7 +1426,7 @@ impl<'a> MakerOrderBuilder<'a> {
             rel_orderbook_ticker: None,
             p2p_privkey: None,
             timeout_in_minutes: None,
-            swap_version: SwapVersion::default(),
+            swap_version: self.swap_version,
         }
     }
 }
@@ -1660,6 +1689,11 @@ impl MakerReserved {
 
 impl From<MakerReserved> for new_protocol::OrdermatchMessage {
     fn from(maker_reserved: MakerReserved) -> Self {
+        let swap_version = sent_swap_version(
+            maker_reserved.swap_version,
+            &maker_reserved.base_protocol_info,
+            &maker_reserved.rel_protocol_info,
+        );
         new_protocol::OrdermatchMessage::MakerReserved(new_protocol::MakerReserved {
             base_amount: maker_reserved.get_base_amount().to_ratio(),
             rel_amount: maker_reserved.get_rel_amount().to_ratio(),
@@ -1670,7 +1704,7 @@ impl From<MakerReserved> for new_protocol::OrdermatchMessage {
             conf_settings: maker_reserved.conf_settings.unwrap(),
             base_protocol_info: maker_reserved.base_protocol_info,
             rel_protocol_info: maker_reserved.rel_protocol_info,
-            swap_version: maker_reserved.swap_version,
+            swap_version,
         })
     }
 }
