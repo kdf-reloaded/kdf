@@ -26,8 +26,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   the legacy swap as before; pairs with an EVM coin follow in a later step. A tag other than `1` or `2` from either
   side is refused before anything moves, and so is a version-two match this node cannot run. A version-two swap now
   releases its topic, inbox and reserved amounts on every exit, a runtime error included, and its lock follows the
-  legacy timing. Detail: PR #748; plan `v2-swap-start-path` step 1; CRD ch.13, status note of 2026-12-28 at the end of
-  §13.7B; ch.52, status note of 2026-12-28 after R5.
+  legacy timing. Detail: PR #748; plan `v2-swap-start-path` step 1; CRD ch.13, status note of 2026-12-28 at the end
+  of §13.7B; ch.52, status note of 2026-12-28 after R5.
 
 #### EVM nodes
 
