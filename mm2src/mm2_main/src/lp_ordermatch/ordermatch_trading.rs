@@ -593,14 +593,17 @@ impl BalanceUpdateOrdermatchHandler {
         }
         // Get the max maker available volume to check if the wallet balances are sufficient for the issued maker orders.
         // Note although the maker orders are issued already, but they are not matched yet, so pass the `OrderIssue` stage.
-        let new_volume = match calc_max_maker_vol(&ctx, coin, new_balance, FeeApproxStage::OrderIssue).await {
-            Ok(info) => info.volume,
-            Err(e) if e.get_inner().not_sufficient_balance() => MmNumber::from(0),
-            Err(e) => {
-                log::warn!("Couldn't handle the 'balance_updated' event: {}", e);
-                return;
-            },
-        };
+        // CRD ch.35, status note of 2026-12-27 after T35.69, item 4: the recalculation after a balance change reads
+        // through the cache.
+        let new_volume =
+            match calc_max_maker_vol(&ctx, coin, new_balance, FeeApproxStage::OrderIssue, ReadMode::Cached).await {
+                Ok(info) => info.volume,
+                Err(e) if e.get_inner().not_sufficient_balance() => MmNumber::from(0),
+                Err(e) => {
+                    log::warn!("Couldn't handle the 'balance_updated' event: {}", e);
+                    return;
+                },
+            };
 
         let ordermatch_ctx = OrdermatchContext::from_ctx(&ctx).unwrap();
         let my_maker_orders = ordermatch_ctx.maker_orders_ctx.lock().clone_orders();
@@ -1677,7 +1680,16 @@ pub(crate) fn own_order_is_paused(ordermatch_ctx: &OrdermatchContext, alb_pair: 
 /// fee) take network round trips, so no order's lock is held across them: the lock is taken briefly to copy the
 /// tickers, and again to apply the result. The balance of a base coin is read once per pass, however many missing
 /// orders it has.
+///
+/// A pass takes its balance and allowance reads through the cache of the balances and allowances (CRD ch.35, status
+/// note of 2026-12-27 after T35.69, item 4) and its fee readings through one request scope (CRD ch.57, status note of
+/// 2026-12-27 after R57.2.7, items 1 and 3). It runs as often as before.
 pub(crate) async fn reconcile_missing_own_maker_orders(ctx: &MmArc, ordermatch_ctx: &OrdermatchContext) {
+    with_request_fee_scope(ctx, reconcile_missing_own_maker_orders_pass(ctx, ordermatch_ctx)).await
+}
+
+/// One pass of [`reconcile_missing_own_maker_orders`], inside its request scope.
+async fn reconcile_missing_own_maker_orders_pass(ctx: &MmArc, ordermatch_ctx: &OrdermatchContext) {
     let mut missing_uuids = Vec::new();
     let mut to_cancel = Vec::new();
     {
@@ -1745,9 +1757,17 @@ pub(crate) async fn reconcile_missing_own_maker_orders(ctx: &MmArc, ordermatch_c
             continue;
         }
         if !max_vols.contains_key(&base_ticker) {
-            let max_vol = match base.my_spendable_balance().compat().await {
+            let max_vol = match base.my_spendable_balance_by_mode(ReadMode::Cached).compat().await {
                 Ok(current_balance) => {
-                    match calc_max_maker_vol(ctx, &base, &current_balance, FeeApproxStage::OrderIssue).await {
+                    match calc_max_maker_vol(
+                        ctx,
+                        &base,
+                        &current_balance,
+                        FeeApproxStage::OrderIssue,
+                        ReadMode::Cached,
+                    )
+                    .await
+                    {
                         Ok(info) => Ok(info.volume),
                         Err(e) => Err((e.to_string(), e.get_inner().not_sufficient_balance())),
                     }
@@ -3214,6 +3234,8 @@ async fn taker_order_impl(
         TakerAction::Buy => (&rel_coin, &base_coin, &req.volume * &req.price),
         TakerAction::Sell => (&base_coin, &rel_coin, req.volume.clone()),
     };
+    // CRD ch.35, status note of 2026-12-27 after T35.69, item 4 (decision D9): the check of `buy` and `sell` reads
+    // fresh.
     check_balance_for_taker_swap(
         ctx,
         my_coin,
@@ -3222,6 +3244,7 @@ async fn taker_order_impl(
         None,
         None,
         FeeApproxStage::OrderIssue,
+        ReadMode::Fresh,
     )
     .await
     .mm_err(TakerOrderError::from)?;
@@ -3699,12 +3722,15 @@ pub(crate) async fn cancel_orders_on_error<T, E>(ctx: &MmArc, req: &SetPriceReq,
     Err(error)
 }
 
+/// The maximum maker volume of `my_coin` for `other_coin`. `mode` says how the balances and the allowance are read (CRD
+/// ch.35, status note of 2026-12-27 after T35.69, item 4).
 pub(crate) async fn get_max_volume<E: MakerVolumeError>(
     ctx: &MmArc,
     my_coin: &MmCoinEnum,
     other_coin: &MmCoinEnum,
+    mode: ReadMode,
 ) -> Result<MmNumber, MmError<E>> {
-    get_max_volume_and_balance::<E>(ctx, my_coin, other_coin)
+    get_max_volume_and_balance::<E>(ctx, my_coin, other_coin, mode)
         .await
         .map(|(volume, _balance)| volume)
 }
@@ -3714,20 +3740,25 @@ async fn get_max_volume_and_balance<E: MakerVolumeError>(
     ctx: &MmArc,
     my_coin: &MmCoinEnum,
     other_coin: &MmCoinEnum,
+    mode: ReadMode,
 ) -> Result<(MmNumber, BigDecimal), MmError<E>> {
-    let my_balance = my_coin.my_spendable_balance().compat().await.mm_err(E::from)?;
+    let my_balance = my_coin
+        .my_spendable_balance_by_mode(mode)
+        .compat()
+        .await
+        .mm_err(E::from)?;
     // first check if `rel_coin` balance is sufficient
     let other_coin_trade_fee = other_coin
         .get_receiver_trade_fee(FeeApproxStage::OrderIssue)
         .compat()
         .await
         .mm_err(|e| E::from_receiver_fee_error(e, other_coin.ticker()))?;
-    check_other_coin_balance_for_swap(ctx, other_coin, None, other_coin_trade_fee)
+    check_other_coin_balance_for_swap(ctx, other_coin, None, other_coin_trade_fee, mode)
         .await
         .mm_err(E::from)?;
     // calculate max maker volume
     // note the `calc_max_maker_vol` returns [`CheckBalanceError::NotSufficientBalance`] error if the balance of `base_coin` is not sufficient
-    let info = calc_max_maker_vol(ctx, my_coin, &my_balance, FeeApproxStage::OrderIssue)
+    let info = calc_max_maker_vol(ctx, my_coin, &my_balance, FeeApproxStage::OrderIssue, mode)
         .await
         .mm_err(E::from)?;
     Ok((info.volume, my_balance))
@@ -3910,8 +3941,9 @@ async fn create_maker_order_impl(ctx: &MmArc, req: SetPriceReq) -> Result<MakerO
 
     // The spendable balance of the base coin that the checks above read seeds the balance watch (CRD ch.60
     // R60.4.6 item 3); it is the quantity the watch polls.
+    // CRD ch.35, status note of 2026-12-27 after T35.69, item 4: the checks of `setprice` read through the cache.
     let (volume, base_balance_read) = if req.max {
-        get_max_volume_and_balance::<SetPriceError>(ctx, &base_coin, &rel_coin)
+        get_max_volume_and_balance::<SetPriceError>(ctx, &base_coin, &rel_coin, ReadMode::Cached)
             .or_else(|e| cancel_orders_on_error(ctx, &req, e))
             .await?
     } else {
@@ -3923,6 +3955,7 @@ async fn create_maker_order_impl(ctx: &MmArc, req: SetPriceReq) -> Result<MakerO
             None,
             None,
             FeeApproxStage::OrderIssue,
+            ReadMode::Cached,
         )
         .or_else(|e| cancel_orders_on_error(ctx, &req, e))
         .await
@@ -4224,9 +4257,11 @@ async fn update_maker_order_impl(
     check_pre_trade_spend_safety(ctx, &base_coin, &rel_coin, min_volume_after_update, &new_price).await?;
 
     // Calculate order volume and add to update_msg if new_volume is found in the request
+    // CRD ch.35, status note of 2026-12-27 after T35.69, item 4: the checks of `update_maker_order` read through the
+    // cache.
     let new_volume = if req.max.unwrap_or(false) {
-        let max_volume =
-            get_max_volume::<UpdateMakerOrderError>(ctx, &base_coin, &rel_coin).await? + reserved_amount.clone();
+        let max_volume = get_max_volume::<UpdateMakerOrderError>(ctx, &base_coin, &rel_coin, ReadMode::Cached).await?
+            + reserved_amount.clone();
         update_msg.with_new_max_volume(max_volume.clone().into());
         max_volume
     } else if Option::is_some(&req.volume_delta) {
@@ -4244,6 +4279,7 @@ async fn update_maker_order_impl(
             None,
             None,
             FeeApproxStage::OrderIssue,
+            ReadMode::Cached,
         )
         .await
         .mm_err(UpdateMakerOrderError::from)?;

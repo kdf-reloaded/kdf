@@ -169,6 +169,10 @@ mod v2_send_fee_reservation_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "lp_swap/v2_start_balance_tests.rs"]
 mod v2_start_balance_tests;
+// The tests of the cached balance and allowance reads listen on a loopback socket.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "lp_swap/evm_read_cache_tests.rs"]
+pub(crate) mod evm_read_cache_tests;
 // The browser build keeps no stored watcher jobs (plan D8 (a)), so the listing is native-only.
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "lp_swap/watcher_jobs_rpc.rs"]

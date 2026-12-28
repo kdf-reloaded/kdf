@@ -46,7 +46,7 @@ use coins::request_fee_scope::with_request_fee_scope;
 use coins::saved_payment::SwapPaymentArgs;
 use coins::swap_evidence::is_undetermined;
 use coins::{is_tron_ticker_without_swaps, lp_coinfind, CanRefundHtlc, ClaimGasStep, DexFee, FeeApproxStage,
-            FoundSwapTxSpend, LegacyClaimant, MmCoinEnum, PaymentInstructions, TradeFee, TradePreimageValue,
+            FoundSwapTxSpend, LegacyClaimant, MmCoinEnum, PaymentInstructions, ReadMode, TradeFee, TradePreimageValue,
             TransactionFut, ValidatePaymentInput};
 use common::custom_futures::FutureTimerExt;
 use common::executor::Timer;
@@ -2278,6 +2278,7 @@ impl TakerSwap {
             taker_payment_trade_fee: taker_payment_trade_fee.clone(),
             maker_payment_spend_trade_fee: maker_payment_spend_trade_fee.clone(),
         };
+        // CRD ch.35, status note of 2026-12-27 after T35.69, item 1: a swap start reads fresh.
         let check_balance_f = check_balance_for_taker_swap(
             &self.ctx,
             &self.taker_coin,
@@ -2286,6 +2287,7 @@ impl TakerSwap {
             Some(&self.uuid),
             Some(params),
             stage,
+            ReadMode::Fresh,
         );
         if let Err(e) = check_balance_f.await {
             return Ok((Some(TakerSwapCommand::Finish), vec![TakerSwapEvent::StartFailed(
@@ -5317,6 +5319,11 @@ pub struct TakerSwapPreparedParams {
     maker_payment_spend_trade_fee: TradeFee,
 }
 
+/// Checks the balances of a taker swap of `volume` of `my_coin` for `other_coin`.
+///
+/// `mode` says how the balances and the allowance are read (CRD ch.35, status note of 2026-12-27 after T35.69, item 4).
+/// A [`FeeApproxStage::StartSwap`] stage always reads fresh, whatever `mode` says.
+#[allow(clippy::too_many_arguments)]
 pub async fn check_balance_for_taker_swap(
     ctx: &MmArc,
     my_coin: &MmCoinEnum,
@@ -5325,7 +5332,14 @@ pub async fn check_balance_for_taker_swap(
     swap_uuid: Option<&Uuid>,
     prepared_params: Option<TakerSwapPreparedParams>,
     stage: FeeApproxStage,
+    mode: ReadMode,
 ) -> CheckBalanceResult<()> {
+    // Item 1: a swap start never reads from the cache, even when a caller passes the cached mode by mistake.
+    let mode = if matches!(stage, FeeApproxStage::StartSwap) {
+        ReadMode::Fresh
+    } else {
+        mode
+    };
     let params = match prepared_params {
         Some(params) => params,
         None => {
@@ -5337,7 +5351,7 @@ pub async fn check_balance_for_taker_swap(
                 .mm_err(|e| CheckBalanceError::from_trade_preimage_error(e, my_coin.ticker()))?;
             let preimage_value = TradePreimageValue::Exact(volume.to_decimal());
             let taker_payment_trade_fee = my_coin
-                .get_sender_trade_fee(preimage_value, stage.clone())
+                .get_sender_trade_fee_by_mode(preimage_value, stage.clone(), mode)
                 .await
                 .mm_err(|e| CheckBalanceError::from_trade_preimage_error(e, my_coin.ticker()))?;
             let maker_payment_spend_trade_fee = other_coin
@@ -5366,10 +5380,12 @@ pub async fn check_balance_for_taker_swap(
         volume,
         params.taker_payment_trade_fee,
         Some(taker_fee),
+        mode,
     )
     .await?;
     if !params.maker_payment_spend_trade_fee.paid_from_trading_vol {
-        check_other_coin_balance_for_swap(ctx, other_coin, swap_uuid, params.maker_payment_spend_trade_fee).await?;
+        check_other_coin_balance_for_swap(ctx, other_coin, swap_uuid, params.maker_payment_spend_trade_fee, mode)
+            .await?;
     }
     Ok(())
 }
@@ -5457,9 +5473,10 @@ pub async fn taker_swap_trade_preimage(
         .await
         .mm_err(|e| TradePreimageRpcError::from_trade_preimage_error(e, my_coin_ticker))?;
 
+    // CRD ch.35, status note of 2026-12-27 after T35.69, item 4: `trade_preimage` reads through the cache.
     let preimage_value = TradePreimageValue::Exact(my_coin_volume.to_decimal());
     let my_coin_trade_fee = my_coin
-        .get_sender_trade_fee(preimage_value, stage.clone())
+        .get_sender_trade_fee_by_mode(preimage_value, stage.clone(), ReadMode::Cached)
         .await
         .mm_err(|e| TradePreimageRpcError::from_trade_preimage_error(e, my_coin_ticker))?;
     let other_coin_trade_fee = other_coin
@@ -5482,6 +5499,7 @@ pub async fn taker_swap_trade_preimage(
         None,
         Some(prepared_params),
         stage,
+        ReadMode::Cached,
     )
     .await
     .mm_err(Into::into)?;
@@ -5597,14 +5615,15 @@ async fn max_taker_vol_v2_impl(
         return MmError::err(TradingRpcError::CoinIsWalletOnly { coin: req.coin });
     }
     let other_coin = req.trade_with.as_ref().unwrap_or(&req.coin);
-    let max_vol = match calc_max_taker_vol(&ctx, &coin, other_coin, FeeApproxStage::TradePreimage).await {
-        Ok(max_vol) => max_vol,
-        Err(e) if e.get_inner().not_sufficient_balance() => {
-            warn!("{}", e);
-            MmNumber::from(0)
-        },
-        Err(e) => return MmError::err(TradingRpcError::Internal(e.to_string())),
-    };
+    let max_vol =
+        match calc_max_taker_vol(&ctx, &coin, other_coin, FeeApproxStage::TradePreimage, ReadMode::Cached).await {
+            Ok(max_vol) => max_vol,
+            Err(e) if e.get_inner().not_sufficient_balance() => {
+                warn!("{}", e);
+                MmNumber::from(0)
+            },
+            Err(e) => return MmError::err(TradingRpcError::Internal(e.to_string())),
+        };
 
     // The answer shows the volume at the coin's decimals; `amount_fraction` and `amount_rat` stay exact.
     Ok(TradingVolumeResponse {
@@ -5649,7 +5668,7 @@ async fn max_taker_vol_impl(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>, 
         return ERR!("Coin {} is wallet only", req.coin);
     }
     let other_coin = req.trade_with.as_ref().unwrap_or(&req.coin);
-    let fut = calc_max_taker_vol(&ctx, &coin, other_coin, FeeApproxStage::TradePreimage);
+    let fut = calc_max_taker_vol(&ctx, &coin, other_coin, FeeApproxStage::TradePreimage, ReadMode::Cached);
     let max_vol = match fut.await {
         Ok(max_vol) => max_vol,
         Err(e) if e.get_inner().not_sufficient_balance() => {
@@ -5691,21 +5710,29 @@ async fn max_taker_vol_impl(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>, 
 /// - `max_fee_to_send_taker_fee = fee_to_send_taker_fee(max_dex_fee)`
 ///
 /// After that `min_max_vol = balance - locked_amount - max_trade_fee - max_fee_to_send_taker_fee - dex_fee(max_vol)` can be solved as in the first case.
+///
+/// `mode` says how the balance and the allowance are read (CRD ch.35, status note of 2026-12-27 after T35.69, item 4).
 pub async fn calc_max_taker_vol(
     ctx: &MmArc,
     coin: &MmCoinEnum,
     other_coin: &str,
     stage: FeeApproxStage,
+    mode: ReadMode,
 ) -> CheckBalanceResult<MmNumber> {
     let my_coin = coin.ticker();
-    let balance: MmNumber = coin.my_spendable_balance().compat().await.mm_err(Into::into)?.into();
+    let balance: MmNumber = coin
+        .my_spendable_balance_by_mode(mode)
+        .compat()
+        .await
+        .mm_err(Into::into)?
+        .into();
     let locked = get_locked_amount(ctx, my_coin);
     let min_tx_amount = MmNumber::from(coin.min_tx_amount());
 
     let max_possible = &balance - &locked;
     let preimage_value = TradePreimageValue::UpperBound(max_possible.to_decimal());
     let max_trade_fee = coin
-        .get_sender_trade_fee(preimage_value, stage.clone())
+        .get_sender_trade_fee_by_mode(preimage_value, stage.clone(), mode)
         .await
         .mm_err(|e| CheckBalanceError::from_trade_preimage_error(e, my_coin))?;
 

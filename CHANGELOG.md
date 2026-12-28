@@ -42,6 +42,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+#### EVM nodes
+
+- **The balance and allowance reads of the order-time checks are kept for up to a minute, so a client's repeated
+  requests send fewer requests to the nodes.** For an EVM platform coin and its tokens, `my_balance`, the checks of
+  `setprice`, `update_maker_order`, `trade_preimage`, `max_maker_vol` and `max_taker_vol`, the maker balance watch and
+  the order loop now take the balances and the token allowance for the swap contract from a cache shared by the platform
+  and its tokens. A token's check reads the platform coin's balance from the platform coin's own entry, so it is read
+  once per platform. An entry lives up to `balance_cache_secs` seconds, a coins-file key from 0 to 3600 (0 switches the
+  cache off for that coin, absent is 60, a token's own value wins over its platform's, any other value fails the
+  activation). Every broadcast the node makes on the platform drops all its entries, also a broadcast that fails, and
+  disabling a coin drops its entries. For a settle time after a broadcast (three times the platform's `avg_blocktime`,
+  at least 15 seconds) nothing is stored, so an amount the node answers before the transaction is mined is not kept; a
+  transaction mined later still leaves the earlier amount until its entry ends. The swap starts, `buy` and `sell`, the
+  payments and withdraw still read with a request, as before. `my_balance` takes an optional `fresh` and
+  `get_token_allowance` an optional `cached`: the two keys are named the other way round because their defaults differ.
+  `my_balance` without `fresh` comes through the cache and with `"fresh": true` is read with a request whose answer is
+  stored. `get_token_allowance` without `cached` is read with a request as before and with `"cached": true` comes
+  through the cache for the named spender. A value of another type is an error naming the key. TRON coins are not
+  cached. Detail: PR #750; CRD ch.35, status note of 2026-12-27 after T35.69.
+- **More requests reuse the fee reading of a chain.** `get_trade_fee` and `get_eth_estimated_fee_per_gas` now take
+  their fee readings like the order-posting requests: a platform coin and its tokens share one reading per chain for
+  the coin's `fee_estimate_cache_secs`. The EIP-1559 estimate is kept per chain and estimator, and only for this
+  request; the fee stream, withdraw, the swaps and the gas-limit estimations read fresh, as before. Each pass of the
+  order loop's re-check of the own orders that are missing from the order book reads its fees in one request scope
+  and its balances through the cache above, so twenty passes within one lifetime read each input once. Detail: PR #750;
+  CRD ch.57, status note of 2026-12-27 after R57.2.7.
+
 #### Swaps
 
 - **A watcher helps the maker's claim confirm.** Once the maker has claimed the taker payment, a watcher sends that
@@ -114,8 +141,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **A test on a local EVM chain counts the requests of a client loop.** It activates a platform coin and a token
   on a `geth --dev` node, places maker orders, runs passes of balance, order book, order update and trade preview
   requests, and prints the counts of `node_status` as the baseline for later savings. It checks that each balance
-  request sends one request to the node and that the order book and a price-only order update send none. It runs in
-  the CI job `evm-geth-tests`. Detail: PR #727; CRD ch.35 T35.69.
+  request with `"fresh": true` sends one request to the node, that a plain balance request within the cache lifetime
+  sends none, and that the order book and a price-only order update send none. It runs in the CI job
+  `evm-geth-tests`. Detail: PR #727 and PR #750; CRD ch.35 T35.69.
 - **The formatting and clippy checks skip the same vendored packages, named in one list.** The root `Cargo.toml`
   lists the vendored workspace packages under `[workspace.metadata.provenance]`, and the `fmt` job, the `clippy`
   job and the pre-commit hook take every other package, through `scripts/first-party-packages.sh`. Before, they
@@ -124,10 +152,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   under a `*-patched/` directory is not listed or a listed package does not exist. Only CI and developer tooling
   changed. Detail: PR #722.
 
+### Documentation
+
+- **Swap watchers have an architecture document.** [`docs/WATCHER_ARCHITECTURE.md`](docs/WATCHER_ARCHITECTURE.md)
+  describes how watchers work for legacy (v1) and version-two swaps in the form planned for 0.7.0: the principles,
+  the roles and settings, the jobs per coin family, the message and admission, what a watcher checks, the time
+  rules with a worked timeline, what the party's own node does, restarts and storage, and compatibility with older
+  watchers. Each section says what is built and what is planned, and names the plan or CRD item its rules come
+  from. No code changed. Detail: PR #751.
+
 ### Plans touched
 
 - [`evm-call-grouping-and-caching`](docs/plans/evm-call-grouping-and-caching.md) — in progress: Stage 0 (request
-  counters and the bot-loop test) in PR #727.
+  counters and the bot-loop test) in PR #727; Stage 1 items 1 to 6 (cached balance and allowance reads, the wider fee
+  reuse) and the order loop's part of item 9 in PR #750. The balance watch of a whole platform with one grouped call
+  moves to the Multicall step.
 - [`solana-support`](docs/plans/solana-support.md) — SOL and SPL swaps planned for 0.7.0, built and tested on devnet;
   mainnet swaps stay off while no mainnet swap program is deployed; steps S6c, S6b (Token-2022), S11c, S11d and
   S11f, in PR #723.
@@ -136,7 +175,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   plans against what 0.5 and 0.6 built; in PR #720.
 - [`v1-watchers-more-families`](docs/plans/v1-watchers-more-families.md) — new, planning: v1 watchers for ARRR, SLP,
   Siacoin, QRC20, EVM, ERC-20 and TRON, maker-side jobs, watcher follow-ups (first the resend of the maker's claim)
-  and B-7; the proposed order and the questions for the reference come first, in PR #724.
+  and B-7; the proposed order and the questions for the reference come first, in PR #724. The time limits take the
+  zero floor of the refund margin, the warning for an early refund deadline, a look at the refund deadline and at
+  the claim deadline, the taker job's end after the maker lock time and the common rule for a seen claim that is not
+  final; in PR #752.
 - [`v1-taker-watchers`](docs/plans/v1-taker-watchers.md) — a note pointing to the follow-up plan.
 - [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — a note that B-7 moves to the follow-up plan.
 - [`electrum-tls-server-authentication`](docs/plans/electrum-tls-server-authentication.md) — the two
@@ -197,8 +239,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   replaced; in PR #741.
 - [`withdraw-entry-expiry-by-block-time`](docs/plans/withdraw-entry-expiry-by-block-time.md) — the status line
   names the three review points as built (PR #728); in PR #741.
+- [`v2-swap-watchers`](docs/plans/v2-swap-watchers.md) — while the maker's claim of the taker payment is seen and
+  not final, the watcher holds its refund of the taker payment back only until the refund deadline, as the v1
+  jobs do, instead of never sending it. The end of a job gets no random delay. Decision 14; in PR #751.
 
-## [0.6.1-beta.1] — unreleased
+## [0.6.1-beta.1] — 2026-12-28
 
 ### Fixed
 
@@ -7900,7 +7945,8 @@ Tag `v0.2.0-beta.1` (2026-08-05) was cut on `staging` from the development line 
 2026-11-08; until then its entries were listed under 0.3.0-alpha.1. The correction of its KMD fee
 entry is in the 0.3.0-alpha.1 section (the entry marked "Superseded (issue #11)").
 
-[Unreleased]: https://github.com/kdf-reloaded/kdf/compare/v0.6.0-beta.1...HEAD
+[Unreleased]: https://github.com/kdf-reloaded/kdf/compare/v0.6.1-beta.1...HEAD
+[0.6.1-beta.1]: https://github.com/kdf-reloaded/kdf/compare/v0.6.0-beta.1...v0.6.1-beta.1
 [0.6.0-beta.1]: https://github.com/kdf-reloaded/kdf/compare/v0.5.3-beta.1...v0.6.0-beta.1
 [0.5.3-beta.1]: https://github.com/kdf-reloaded/kdf/compare/v0.5.2-beta.1...v0.5.3-beta.1
 [0.5.2-beta.1]: https://github.com/kdf-reloaded/kdf/compare/v0.5.1-beta.1...v0.5.2-beta.1

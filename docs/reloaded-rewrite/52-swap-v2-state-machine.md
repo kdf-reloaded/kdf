@@ -2188,6 +2188,22 @@ parser and MUST refuse and abort if it does not parse (R25 check 7).
 Neither role MUST attempt to interpret an address for a chain other than
 the one the field names.
 
+> **Pointer (2026-12-28, KDF Spec Reader; passed the KDF Dirty Gate on
+> 2026-12-28, measure 0.02).** What the reference rows put into the two
+> swap-contract fields for an EVM coin (the legacy contract address,
+> present per coin) and how peers with different version-two contract
+> addresses fail instead (at R17 step 1 or R29 step 1) is recorded in
+> [chapter 17](17-swap-v2-evm-path.md) R17.10.1. Its per-coin presence
+> does not match the first sentence of R72 above (with chapter 33 R6):
+> at the reference a standard UTXO coin's field is absent also when the
+> other coin is an EVM coin. Which presence rule this project follows is
+> an open decision of this project (the *Reloaded* line of R17.10.1).
+> The same section records, for EVM coins, the start estimate and balance
+> check of R12 and its taker counterpart (R17.10.2), the `approve` wait
+> inside the sends of R17 step 4 and R27, which the receive budgets of
+> R51 do not bound (R17.10.4), and the hardware-wallet case (R17.10.5).
+> No sentence of this chapter is changed.
+
 **R73.** *Swap identifier.* The swap identifier carried by every message
 MUST be the swap's 16-byte identifier and MUST equal the identifier the
 topic denotes; a mismatch or a wrong length MUST cause the payload to be

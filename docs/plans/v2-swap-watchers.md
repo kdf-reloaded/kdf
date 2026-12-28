@@ -23,8 +23,9 @@ to the start path of plan [`v2-swap-start`](v2-swap-start.md) (its step 6).
   later protocol version and is not part of this plan.
 - **No secret is given to a watcher.** It holds transactions that a party signed in advance and that pay only
   that party. A secret enters such a transaction only after it is public on the chain.
-- **A watcher acts honestly for both parties.** It never sends a transaction that takes from one party what the
-  swap already gave it (section 6, last point).
+- **A watcher acts honestly for both parties.** It does not send a transaction that takes from one party what the
+  swap already gave it. One case is bounded instead of excluded, to protect the taker: the refund of the taker
+  payment from the refund deadline on (section 6, decision 14).
 - **UTXO legs only.** On EVM, every release method of the v2 contracts accepts only the party it serves as caller
   and pays only that caller (ch.17, the status note after §17.2.2). No third account can claim or refund there.
 
@@ -163,6 +164,10 @@ Every check is a read and costs nothing:
 - Unspent at the taker payment's lock time plus the refund margin of section 4, which the spread stretches from
   the lock time, and at the refund deadline at the latest: the watcher sends the refund and follows it. If the
   maker's claim is mined instead, the watcher goes to the claim.
+- The maker's claim is seen and not final when the refund is due (decision 14): the watcher holds the refund back
+  and sends the maker's claim again until the refund deadline. From the refund deadline on it may send the
+  refund, each time only after a look that found the maker payment not claimed, or found it refunded. From the
+  claim deadline on it claims the maker payment at once while the maker's claim is still seen (decision 13).
 
 **Maker refund job.** The watcher follows the maker payment's output, and through the funding output also the
 taker payment.
@@ -179,12 +184,20 @@ taker payment.
 **The end of a job.** A job ends when every output it follows has a final spend, or 30 days after the last lock
 time in its message, whichever comes first (decision 11).
 
-**What a watcher never sends.** Once the maker's secret is public, the maker payment belongs to the taker. The
-secret is public when the maker's claim of the taker payment is seen, mined or not. From then on a watcher sends
-neither the taker's refund of the taker payment nor the maker's refund of the maker payment, whichever job it
-holds. It resends the last claim it saw. A claim that disappears from the watcher's backend changes nothing. A
-watcher that stops costs a party time. A refund sent next to a claim that confirms later would cost a party its
-coins.
+**What a watcher holds back once the maker's secret is public.** The secret is public when the maker's claim of
+the taker payment is seen, mined or not. From then on the maker payment is meant for the taker, and the watcher
+resends the last claim it saw. A claim that disappears from the watcher's backend changes nothing.
+
+- The maker's refund of the maker payment is not sent again, whichever job the watcher holds, except by the one
+  return below.
+- The taker's refund of the taker payment is held back until the refund deadline, and from then on follows
+  decision 14. A maker's claim that never becomes final must not block that refund for good: the watcher's claim
+  of the maker payment has a fixed fee and can miss the maker payment's lock time, and the taker would then have
+  neither payment.
+
+A watcher that stops costs a party time. A refund sent next to a claim that confirms later can cost a party its
+coins. So the taker never ends with neither payment because of a watcher's rule, and it can end with both in one
+case only: the maker's claim is still not final at the refund deadline (section 11).
 
 **The one return to the maker's refund (decision 4).** The taker-payment script has two branches (ch.15 R9):
 the refund by lock time, which reveals no secret, and the spend with the maker's secret. The watcher judges a
@@ -202,8 +215,8 @@ the maker's job sends the maker's refund by lock time when all of these hold:
 A final spend that reveals the maker's secret is the maker's claim, whatever its identifier. After it the
 watcher never sends the maker's refund.
 
-The taker's refund of the taker payment has no such return. For the taker the watcher claims the maker payment
-instead (decisions 9 and 13).
+The taker's refund of the taker payment needs no such return: it is held back only until the refund deadline
+(decision 14), and the watcher claims the maker payment for the taker as decisions 9 and 13 say.
 
 **Publication.** The taker publishes the funding job when the funding is signed and the payment job when the
 conversion is signed. The maker publishes its job when its payment is signed. Each is published before the
@@ -255,7 +268,7 @@ broadcast, again right after it, then on the repeat interval of v1, and at once 
 | 0 | this plan; the cleared reference facts (PR #734) | review |
 | 1 | coin methods and the watcher side for all four jobs, with the CRD section. Inert: nothing publishes a job yet | phase 0 |
 | 2 | the taker and maker side: build, store, publish, send the stored transaction. Switched on together with the start path | step 1 and step 6 of plan `v2-swap-start`; the change of section 7 |
-| 3 | lab: three nodes, UTXO to UTXO; L1, L2, L3, C1 and C2; a restart of the watcher, and of each party, in the middle of a job; a 0.6.0 watcher that is the only relay between the party and the watcher; the return of decision 4; a maker's claim that confirms under another identifier than the one first seen, after which no refund is sent; a maker's claim seen after the taker payment's lock time, with and without a competing refund of the taker payment (decision 13); a setting cut by a deadline (decision 8); a failed coin read at each deadline, with the next look before the lock time (decision 12) | phase 2 |
+| 3 | lab: three nodes, UTXO to UTXO; L1, L2, L3, C1 and C2; a restart of the watcher, and of each party, in the middle of a job; a 0.6.0 watcher that is the only relay between the party and the watcher; the return of decision 4; a maker's claim that confirms under another identifier than the one first seen, after which no refund is sent; a maker's claim seen after the taker payment's lock time, with and without a competing refund of the taker payment (decision 13); a maker's claim that stays not final up to the refund deadline, with the refund sent after it (decision 14); a setting cut by a deadline (decision 8); a failed coin read at each deadline, with the next look before the lock time (decision 12) | phase 2 |
 | 4 | pairs with one EVM leg (section 10) | phase 3 |
 
 Each phase is one PR or more, with its CRD text, tests and lab rows.
@@ -294,6 +307,10 @@ Each phase is one PR or more, with its CRD text, tests and lab rows.
 - **A return to the maker's refund that rests on a spend that is later reorganized away.** The return of
   decision 4 counts only a spend on the refund branch, and waits for the confirmations that the swap requires
   and then for the refund margin of section 4. The lab rows of phase 3 cover this path.
+- **The taker ends with both payments.** This can happen in one case: the maker's claim is still not final at the
+  refund deadline, the watcher's refund is mined, and the claim of the maker payment sent at the claim deadline
+  is mined too. The maker has from its own broadcast until the refund deadline to get its claim mined. The other
+  choice, never to refund, could leave the taker with neither payment (decision 14).
 - **An older watcher.** A reference watcher or a 0.6.0 Reloaded watcher starts nothing for the new variant; as a
   relay it still forwards it on receipt (section 4). A party cannot know whether any watcher holds its job, as
   in v1.
@@ -330,6 +347,7 @@ Maintainer, 2026-12-27:
 7. Each watcher adds a random delay of 0 to 10 % to every time limit of a job, bounds and intervals alike, and
    never acts earlier. The delay is drawn once per job and kept over a restart (section 4).
    - *Amended on 2026-12-27 by decision 8:* a deadline wins over the delay.
+   - *Note of 2026-12-28:* the end of a job (decision 11) gets no delay.
 8. A time by which a watcher must send a transaction so that a party does not lose coins is a deadline. It is
    the real lock time minus a margin of 3 × the coin's average block time, at least 60 s, and 600 s where the
    coin's entry gives no average block time. The taker's claim of the maker payment has the maker payment's lock
@@ -358,3 +376,9 @@ Maintainer, 2026-12-28:
     ended, the watcher claims the maker payment at once on the maker's claim of the taker payment. From the taker
     payment's lock time on, it waits for the maker's claim to become final, refund seen or not, never past the
     claim deadline. From the claim deadline on, it claims while the maker's claim is still seen (section 6).
+14. While the maker's claim of the taker payment is seen and not final, the watcher holds back the refund of the
+    taker payment and sends the maker's claim again, until the refund deadline. From the refund deadline on it
+    may send the refund, only after a look that found the maker payment not claimed, or found it refunded. From
+    the claim deadline on it claims the maker payment at once while the maker's claim is seen (decision 13). This is
+    the rule of the v1 jobs. It concerns the taker's refund of the taker payment only; the maker's refund and its
+    one return keep decision 4.
