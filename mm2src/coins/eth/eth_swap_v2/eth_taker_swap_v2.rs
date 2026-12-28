@@ -179,7 +179,11 @@ impl EthCoin {
                 token_addr,
             } => {
                 let data = try_tx_s!(self.prepare_taker_erc20_funding_data(&funding_args, *token_addr).await);
-                self.handle_allowance(taker_swap_v2_contract, payment_amount, args.funding_time_lock)
+                // The contract pulls the payment and the dex fee (CRD ch.17 §17.5.3).
+                let allowance_needed = payment_amount.checked_add(dex_fee).ok_or_else(|| {
+                    TransactionErr::Plain(ERRL!("Overflow occurred while calculating the required allowance"))
+                })?;
+                self.handle_allowance(taker_swap_v2_contract, allowance_needed, args.funding_time_lock)
                     .await?;
                 self.sign_and_send_transaction(
                     U256::from(ZERO_VALUE),

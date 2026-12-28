@@ -49,7 +49,7 @@ use serde::{Deserialize, Serialize};
 use std::marker::PhantomData;
 use uuid::Uuid;
 
-use super::display_amounts::{display_rounded_up, display_truncated};
+use super::check_balance::check_balance_for_v2_swap_start;
 use super::evidence_wait::{recovery_unanswered_text, Read};
 use super::one_host_followup::OneHostTry;
 use super::one_host_v2::{on_funding_branch, one_more_attempt_at_bound, refund_send_failed_on_one_host,
@@ -499,15 +499,16 @@ where
         ))
     }
 
-    /// The balance the taker needs at initialisation: the volume, the total dex-fee spend, the premium and the fee
-    /// to send the taker payment (ch.52, the status note after R58, item 6).
+    /// What the taker funding takes from the taker coin besides the fee to send it: the volume, the total dex-fee
+    /// spend and the premium (ch.52, the status note after R58, item 6). The balance check at initialisation adds
+    /// the send fee in the coin that pays it.
     ///
     /// # Errors
     ///
     /// When the dex fee cannot be computed (see `taker_dex_fee_total_spend`).
-    pub(super) fn taker_start_required_balance(&self, taker_payment_fee: &MmNumber) -> Result<MmNumber, String> {
+    pub(super) fn taker_start_required_amount(&self) -> Result<MmNumber, String> {
         let dex_fee = self.taker_dex_fee_total_spend()?;
-        Ok(&(&(&self.taker_volume + &dex_fee) + &self.taker_premium) + taker_payment_fee)
+        Ok(&(&self.taker_volume + &dex_fee) + &self.taker_premium)
     }
 
     /// Reserve both halves of the short-lived (R58) reservation: the taker's
@@ -1828,29 +1829,26 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for I
             },
         };
 
-        // Inline balance check: taker needs to cover volume + total dex-fee spend + premium + payment fee
-        // (`taker_start_required_balance`). A dex fee that cannot be computed aborts before `Initialized`.
-        let spendable = match sm.taker_coin.my_spendable_balance().compat().await {
-            Ok(b) => b,
-            Err(e) => {
-                let reason = AbortReason::InternalError(format!("Failed to get spendable balance: {}", e));
-                return Self::change_state(Aborted::new(reason), sm).await;
-            },
-        };
-        let required = match sm.taker_start_required_balance(&taker_payment_trade_fee.amount) {
-            Ok(required) => required.to_decimal(),
+        // A dex fee that cannot be computed aborts before `Initialized`.
+        let required = match sm.taker_start_required_amount() {
+            Ok(required) => required,
             Err(e) => {
                 let reason = AbortReason::InternalError(format!("Failed to compute the dex fee: {}", e));
                 return Self::change_state(Aborted::new(reason), sm).await;
             },
         };
-        if spendable < required {
-            let reason = AbortReason::InternalError(format!(
-                "Insufficient balance: need {} but have {}",
-                // The need is a requirement (rounded up), the balance is truncated, at the coin's decimals.
-                display_rounded_up(&required, sm.taker_coin.decimals()),
-                display_truncated(&spendable, sm.taker_coin.decimals())
-            ));
+        if let Err(e) = check_balance_for_v2_swap_start(
+            &sm.ctx,
+            &sm.uuid,
+            &sm.taker_coin,
+            required,
+            taker_payment_trade_fee.clone(),
+            &sm.maker_coin,
+            maker_payment_spend_trade_fee.clone(),
+        )
+        .await
+        {
+            let reason = AbortReason::BalanceCheckFailure(e.into_inner().to_string());
             return Self::change_state(Aborted::new(reason), sm).await;
         }
 

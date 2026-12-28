@@ -403,8 +403,10 @@ impl EthCoin {
         }
     }
 
-    /// Approves the swap contract to spend up to `payment_amount` of
+    /// Approves the swap contract to spend up to `required_allowance` of
     /// the underlying ERC-20 if the existing allowance is insufficient.
+    /// The caller names everything the contract pulls: the maker payment
+    /// amount, or the taker payment amount plus the dex fee.
     ///
     /// Approves `U256::max_value()` to avoid having to re-approve on
     /// every swap; this matches established ERC-20 wallet patterns.
@@ -414,7 +416,7 @@ impl EthCoin {
     async fn handle_allowance(
         &self,
         swap_contract: Address,
-        payment_amount: U256,
+        required_allowance: U256,
         time_lock: u64,
     ) -> Result<(), TransactionErr> {
         let allowed = self
@@ -423,9 +425,9 @@ impl EthCoin {
             .await
             .map_err(|e| TransactionErr::Plain(ERRL!("{}", e)))?;
 
-        if allowed < payment_amount {
+        if allowed < required_allowance {
             let approved_tx = self.approve(swap_contract, U256::max_value()).compat().await?;
-            self.wait_for_required_allowance(swap_contract, payment_amount, time_lock)
+            self.wait_for_required_allowance(swap_contract, required_allowance, time_lock)
                 .compat()
                 .await
                 .map_err(|e| {

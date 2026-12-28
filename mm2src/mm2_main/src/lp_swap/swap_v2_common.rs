@@ -134,8 +134,8 @@ pub enum AbortReason {
     #[display(fmt = "Taker payment refund failed: {}", _0)]
     TakerPaymentRefundFailed(String),
     // The discriminants of the five reference vocabularies that the list above lacks, each with the value type of
-    // its table (CRD ch.52 §52.10A item 4, item 7.5). This node reads them from stored records and does not write
-    // them itself.
+    // its table (CRD ch.52 §52.10A item 4, item 7.5). This node reads them from stored records and writes only
+    // `BalanceCheckFailure` itself, at the balance check of the first state (R12).
     #[display(fmt = "Failed to get maker coin block: {}", _0)]
     FailedToGetMakerCoinBlock(String),
     #[display(fmt = "Failed to get taker coin block: {}", _0)]
