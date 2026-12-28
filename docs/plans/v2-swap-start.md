@@ -74,7 +74,7 @@ after that answer has passed the Dirty Gate.
    and starts nothing new for a coin family whose chain reads do not follow R100. Families: UTXO and EVM first,
    one family per PR; every other family stays legacy until it has its own check. This step closes step 4 of
    plan [`swap-v2-chain-read-agreement`](swap-v2-chain-read-agreement.md). With questions 1 to 5. Its own plan
-   is written once the answers have passed the Dirty Gate. The watchers of version-two swaps are designed next to
+   is written once the answers have passed the Dirty Gate: [`v2-swap-start-path`](v2-swap-start-path.md). The watchers of version-two swaps are designed next to
    it, in a plan of their own.
 7. **Lab rows across implementations.** A version-two swap started by the other implementation and taken by
    KDF Reloaded must work, both as maker and as taker. A swap started by KDF Reloaded with the other

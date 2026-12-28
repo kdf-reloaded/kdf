@@ -7,6 +7,7 @@
 use async_trait::async_trait;
 use common::executor::Timer;
 use common::log;
+use common::request_caller::{with_caller, RequestCaller};
 use derive_more::Display;
 use futures::future::{select, Either};
 use http::StatusCode;
@@ -139,7 +140,7 @@ impl EventStreamer for FeeEstimatorStreamer {
             let start = common::now_float();
 
             // Re-estimate and broadcast unconditionally (timer-paced, not emit-on-change).
-            match coin.get_eip1559_gas_fee(use_simple).await {
+            match with_caller(RequestCaller::Stream, coin.get_eip1559_gas_fee(use_simple)).await {
                 Ok(fee) => match FeePerGasEstimated::try_from(fee) {
                     Ok(estimate) => match serde_json::to_value(&estimate) {
                         Ok(payload) => broadcaster.broadcast(Event::new(sid.clone(), payload)),

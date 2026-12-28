@@ -41,6 +41,7 @@
 use super::alloy_compat::assert_send_future;
 use super::alloy_compat::provider::{provider_noting_log_failures, provider_with_cutoff};
 use super::alloy_compat::transport::{LogFailureNote, NODE_CUTOFF_S};
+use super::eth_call_counts::{CallCounts, CallTotals};
 #[cfg(test)] use super::eth_logs_window::BackgroundOwner;
 use super::eth_logs_window::{lookback_failure, FilterLogs, REORG_MARGIN_BLOCKS};
 use super::*;
@@ -52,7 +53,8 @@ use alloy::providers::Provider as _;
 use alloy::rpc::json_rpc::RpcError;
 use common::log::{debug, info, warn};
 use common::now_float;
-use futures::future::{abortable, BoxFuture};
+use common::request_caller::{with_caller, RequestCaller};
+use futures::future::{abortable, join, BoxFuture};
 use parking_lot::Mutex as PlMutex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future as StdFuture;
@@ -656,16 +658,20 @@ fn got_answer<T, E>(outcome: &Result<T, RpcError<E>>) -> bool {
 /// R43.1E.5 item 4): it is registered with that instance's `CoinWork` before this returns, and ends when the instance
 /// is removed. Outside any scope it goes to the node's list. Nothing runs for a token, a TRON coin or a coin without
 /// nodes.
+///
+/// The hourly line of the requests sent to the platform's nodes runs in the same task and ends with it (CRD ch.35,
+/// status note of 2026-12-26 after T35.67, item 5).
 pub fn spawn_platform_node_probe(ctx: &MmArc, ticker: &str) {
     let (task_ctx, ticker) = (ctx.clone(), ticker.to_owned());
     let probe = async move {
         let found = crate::lp_coinfind_registered(&task_ctx, &ticker).await;
         drop(task_ctx);
         if let Ok(Some(crate::MmCoinEnum::EthCoin(coin))) = found {
-            // The probe holds the instance weakly, so it ends with it.
-            if let Some(probe) = coin.node_probe(Arc::new(SystemClock)) {
+            // The probe and the lines hold the instance weakly, so they end with it.
+            let clock: Arc<dyn ProbeClock> = Arc::new(SystemClock);
+            if let (Some(probe), Some(lines)) = (coin.node_probe(clock.clone()), coin.call_count_lines(clock)) {
                 drop(coin);
-                probe.await;
+                join(probe, lines).await;
             }
         }
     };
@@ -686,6 +692,19 @@ pub fn spawn_platform_node_probe(ctx: &MmArc, ticker: &str) {
     });
 }
 
+/// Spawns `work` as work of `owner`, until it ends or the owner ends it (tests).
+#[cfg(test)]
+fn start_owned(work: impl StdFuture<Output = ()> + Send + 'static, owner: BackgroundOwner) {
+    let (task, handle) = abortable(work);
+    common::executor::spawn(async move {
+        let Some(registration) = owner.register(&handle).await else {
+            return;
+        };
+        task.await.ok();
+        registration.release(&handle);
+    });
+}
+
 impl EthCoin {
     /// The probe of this platform's nodes (item 3): each node now, then once an hour, the first time at a random point
     /// of its first hour; it ends when the instance is gone. `None` for a token, a TRON coin and a coin without nodes.
@@ -702,14 +721,18 @@ impl EthCoin {
         let Some(probe) = self.node_probe(clock) else {
             return false;
         };
-        let (task, handle) = abortable(probe);
-        common::executor::spawn(async move {
-            let Some(registration) = owner.register(&handle).await else {
-                return;
-            };
-            task.await.ok();
-            registration.release(&handle);
-        });
+        start_owned(probe, owner);
+        true
+    }
+
+    /// Starts the lines of the requests sent to this platform's nodes on `clock`, as work of `owner` (tests). The answer is
+    /// whether they started.
+    #[cfg(test)]
+    pub(crate) fn start_call_count_lines_with(&self, clock: Arc<dyn ProbeClock>, owner: BackgroundOwner) -> bool {
+        let Some(lines) = self.call_count_lines(clock) else {
+            return false;
+        };
+        start_owned(lines, owner);
         true
     }
 
@@ -745,6 +768,9 @@ impl EthCoin {
     pub(crate) fn node_status(&self) -> NodeStatus {
         let now = now_float();
         let w = self.logs_window();
+        // The counts of the platform's nodes, in one snapshot (CRD ch.35, status note of 2026-12-26 after T35.67,
+        // item 4).
+        let calls = self.call_counts().map(CallCounts::view);
         let mut nodes: Vec<(usize, NodeStatusEntry)> = self
             .web3_instances
             .iter()
@@ -784,6 +810,10 @@ impl EthCoin {
                 let entry = NodeStatusEntry {
                     name: host_only(&instance.url),
                     position: place.position(),
+                    calls: calls
+                        .as_ref()
+                        .and_then(|calls| calls.nodes.get(place.index()).cloned())
+                        .unwrap_or_default(),
                     hold,
                     logs: if logs.is_refused() { "refused" } else { "serving" },
                     logs_refused_at: logs.refused_at,
@@ -807,12 +837,16 @@ impl EthCoin {
             platform: self.platform_ticker().to_owned(),
             swap_depth_blocks: self.node_capabilities().and_then(NodeCapabilities::depth),
             able_hosts: self.able_hosts(),
+            calls_since: calls.as_ref().map(|calls| calls.since),
             nodes: nodes.into_iter().map(|(_, entry)| entry).collect(),
+            calls_by_caller: calls.map(|calls| calls.by_caller).unwrap_or_default(),
         }
     }
 }
 
-/// The answer of `node_status` for an EVM coin (ch.64, status note of 2026-12-19 after D64.3, item 2).
+/// The answer of `node_status` for an EVM coin (ch.64, status note of 2026-12-19 after D64.3, item 2). `calls_since` and
+/// `calls_by_caller` are the counts of the requests sent to the platform's nodes (ch.64, status note of 2026-12-26):
+/// when they started, `null` for a coin without nodes, and those of each caller that sent a request.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct NodeStatus {
     pub family: &'static str,
@@ -820,16 +854,20 @@ pub struct NodeStatus {
     pub platform: String,
     pub swap_depth_blocks: Option<u64>,
     pub able_hosts: usize,
+    pub calls_since: Option<u64>,
     pub nodes: Vec<NodeStatusEntry>,
+    pub calls_by_caller: BTreeMap<&'static str, CallTotals>,
 }
 
 /// One node of a [`NodeStatus`]. It names the node by its host-only form and holds no node error text. `filter_logs`
 /// and `logs_via` are the fields of the filter route (CRD ch.64, status note of 2026-12-21), `log_probe_failed` the mark
-/// of a failed log probe (CRD ch.64, status note of 2026-12-23).
+/// of a failed log probe (CRD ch.64, status note of 2026-12-23), `calls` the requests sent to the node (CRD ch.64,
+/// status note of 2026-12-26).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct NodeStatusEntry {
     pub name: String,
     pub position: usize,
+    pub calls: CallTotals,
     pub hold: Option<NodeHold>,
     pub logs: &'static str,
     pub logs_refused_at: Option<u64>,
@@ -909,9 +947,10 @@ async fn probe_when_free(coin: &Weak<EthCoinImpl>, index: usize, clock: &dyn Pro
 impl EthCoin {
     /// One probe of `instance`, a node of this platform (items 2 and 3), at most [`PROBE_NODE_BOUND_S`] long, each of
     /// its requests at most [`NODE_CUTOFF_S`]. Its answers count for node health as any other answer does. The time it
-    /// ended is kept.
+    /// ended is kept. Its requests count under `probe` (CRD ch.35, status note of 2026-12-26 after T35.67, item 2).
     pub(crate) async fn probe_node(&self, instance: &Web3Instance, clock: &dyn ProbeClock) {
-        within(clock, PROBE_NODE_BOUND_S, self.probe_requests(instance, clock)).await;
+        let requests = within(clock, PROBE_NODE_BOUND_S, self.probe_requests(instance, clock));
+        with_caller(RequestCaller::Probe, requests).await;
         let capabilities = instance.place.set().capabilities();
         capabilities.probe_ended(instance.place.index(), clock.now().max(0.) as u64);
     }

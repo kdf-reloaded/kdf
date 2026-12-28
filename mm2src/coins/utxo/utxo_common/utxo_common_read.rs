@@ -4,11 +4,9 @@
 use chain::{OpaqueTx, OutPoint, TransactionInput, TransactionOutput};
 use keys::hash::H256;
 use primitives::bytes::Bytes;
-use zcash_primitives::transaction::Transaction as ZTransaction;
-use zcash_primitives_v7::transaction::{coinbase::is_coinbase as is_v7_coinbase, Transaction as ZTransactionV7};
-use zcash_protocol::consensus::BranchId;
+use zcash_primitives_v7::transaction::{coinbase::is_coinbase as is_v7_coinbase, Transaction as ZTransactionV7,
+                                       TxVersion as TxVersionV7};
 use zcash_protocol_v7::consensus::BranchId as BranchIdV7;
-use zcash_protocol_v7::constants::{V7_TX_VERSION, V7_VERSION_GROUP_ID};
 
 use super::UtxoTx;
 
@@ -17,21 +15,8 @@ use super::UtxoTx;
 /// goes through the library" (the literal wording of D39.11.4V.3) is a change of this one value to 5.
 pub(crate) const LIBRARY_READER_FROM_VERSION: u32 = 6;
 
-// The transaction version of ZIP 248 and its version group id, as the Zcash library defines them (the version group
-// id is the same on every network), select the newer Zcash library of `read_with_library_v7`; every other version
-// reads as before.
 /// The commitment format byte of a post-quantum output; the only format the version 7 transaction defines.
 const V7_PQ_OUTPUT_FORMAT: u8 = 0;
-
-/// Whether these bytes are the header of a ZIP 248 version 7 transaction: version 7 and its version group id.
-fn is_zip248_v7(bytes: &[u8]) -> bool {
-    overwintered_version(bytes) == Some(V7_TX_VERSION)
-        && bytes
-            .get(4..8)
-            .and_then(|group| <[u8; 4]>::try_from(group).ok())
-            .map(u32::from_le_bytes)
-            == Some(V7_VERSION_GROUP_ID)
-}
 
 /// The version number of an overwintered transaction header, or `None` for a transaction that is not
 /// overwintered (or too short to tell).
@@ -57,95 +42,28 @@ pub(crate) fn library_reads_first(bytes: &[u8]) -> bool {
 /// Not for a site that signs or modifies the transaction: those keep calling `deserialize`, which
 /// refuses a version above 5.
 pub fn read_utxo_tx(bytes: &[u8]) -> Result<UtxoTx, serialization::Error> {
-    if is_zip248_v7(bytes) {
-        return read_with_library_v7(bytes);
-    }
     if library_reads_first(bytes) {
         return read_with_library(bytes);
     }
     serialization::deserialize::<_, UtxoTx>(bytes)
 }
 
+/// Reads a version 6 or a ZIP 248 version 7 transaction with the newer of the two Zcash library copies, the one
+/// that knows every consensus branch id a version 6 transaction is sent under (NU6.3, NU7 and NU8) and the version 7
+/// format. The library reads the version and its version group id from the header and refuses every other
+/// combination. The result keeps the bytes as received and the library's transaction id in an [`OpaqueTx`], and
+/// the inputs, outputs, lock time, expiry height and branch id next to them.
+///
+/// Two parts exist in version 7 only. Post-quantum inputs and outputs follow the legacy ones; the version 6 layout
+/// has no place for them, so a version 6 transaction has none. A version 7 coinbase transaction has no
+/// transparent input: the library marks it by a coinbase bundle, and the block height is the expiry height. The
+/// version 5 coinbase has one input with a null previous output, and that is the shape every other reader of
+/// `UtxoTx` knows (`is_coinbase`, the history collector's skip of a null previous output), so a version 7 coinbase
+/// is given that one marker input: null previous output, empty script, final sequence number. The bytes and the
+/// transaction id are the received ones, so the marker is not part of them. A version 6 coinbase carries its null
+/// input in the bytes and is read as it is.
 fn read_with_library(bytes: &[u8]) -> Result<UtxoTx, serialization::Error> {
     // The library reader stops after the transaction; the shared parser refuses bytes behind it, so does this.
-    let mut rest: &[u8] = bytes;
-    let ztx = ZTransaction::read(&mut rest, BranchId::Sapling)
-        .map_err(|e| serialization::Error::Custom(format!("Zcash reader: {e}")))?;
-    if !rest.is_empty() {
-        return Err(serialization::Error::UnreadData);
-    }
-    let word = |range: std::ops::Range<usize>| -> Result<u32, serialization::Error> {
-        let raw: [u8; 4] = bytes
-            .get(range)
-            .and_then(|slice| slice.try_into().ok())
-            .ok_or(serialization::Error::UnexpectedEnd)?;
-        Ok(u32::from_le_bytes(raw))
-    };
-    let header = word(0..4)?;
-    let version_group_id = word(4..8)?;
-    let version = header & 0x7FFF_FFFF;
-
-    let (inputs, outputs) = match ztx.transparent_bundle() {
-        Some(bundle) => (
-            bundle
-                .vin
-                .iter()
-                .map(|input| TransactionInput {
-                    previous_output: OutPoint {
-                        hash: H256::from(*input.prevout().hash()),
-                        index: input.prevout().n(),
-                    },
-                    script_sig: Bytes::from(input.script_sig().0 .0.clone()),
-                    sequence: input.sequence(),
-                    script_witness: vec![],
-                })
-                .collect(),
-            bundle
-                .vout
-                .iter()
-                .map(|output| TransactionOutput {
-                    value: u64::from(output.value()),
-                    script_pubkey: Bytes::from(output.script_pubkey().0 .0.clone()),
-                })
-                .collect(),
-        ),
-        None => (vec![], vec![]),
-    };
-    // Only versions 5 and above carry the branch id; the shared parser keeps it zero for the others.
-    let consensus_branch_id = if version >= 5 {
-        u32::from(ztx.consensus_branch_id())
-    } else {
-        0
-    };
-
-    Ok(UtxoTx {
-        version: version as i32,
-        overwintered: true,
-        version_group_id,
-        inputs,
-        outputs,
-        lock_time: ztx.lock_time(),
-        expiry_height: u32::from(ztx.expiry_height()),
-        zcash: true,
-        consensus_branch_id,
-        opaque: Some(OpaqueTx {
-            raw: Bytes::from(bytes.to_vec()),
-            txid: H256::from(*ztx.txid().as_ref()),
-        }),
-        ..Default::default()
-    })
-}
-
-/// Reads a ZIP 248 version 7 transaction with the newer Zcash library, which is the one that
-/// knows the format. The result has the meaning of [`read_with_library`]: the bytes as received and the library's
-/// transaction id in an [`OpaqueTx`], and the inputs, outputs, lock time and expiry height next to them.
-///
-/// A version 7 coinbase transaction has no transparent input: the library marks it by a coinbase bundle, and the
-/// block height is the expiry height. The version 5 coinbase has one input with a null previous output, and that
-/// is the shape every other reader of `UtxoTx` knows (`is_coinbase`, the history collector's skip of a null
-/// previous output), so a version 7 coinbase is given that one marker input: null previous output, empty script,
-/// final sequence number. The bytes and the transaction id are the received ones, so the marker is not part of them.
-fn read_with_library_v7(bytes: &[u8]) -> Result<UtxoTx, serialization::Error> {
     let mut rest: &[u8] = bytes;
     let ztx = ZTransactionV7::read(&mut rest, BranchIdV7::Nu8)
         .map_err(|e| serialization::Error::Custom(format!("Zcash reader: {e}")))?;
@@ -215,7 +133,7 @@ fn read_with_library_v7(bytes: &[u8]) -> Result<UtxoTx, serialization::Error> {
         ),
         None => (vec![], vec![]),
     };
-    if inputs.is_empty() && is_v7_coinbase(&ztx) {
+    if ztx.version() == TxVersionV7::V7 && inputs.is_empty() && is_v7_coinbase(&ztx) {
         inputs.push(TransactionInput {
             previous_output: OutPoint::null(),
             script_sig: Bytes::default(),
@@ -305,6 +223,10 @@ mod tests {
     use script::{Builder, Opcode, SignatureVersion, TransactionInputSigner};
     use serialization::serialize;
     use zcash_primitives::transaction::TxVersion;
+    use zcash_primitives_v7::transaction::{Authorized as AuthorizedV7, TransactionData as TransactionDataV7};
+    use zcash_protocol::consensus::BranchId;
+    use zcash_protocol_v7::consensus::BlockHeight as BlockHeightV7;
+    use zcash_protocol_v7::value::{ZatBalance as ZatBalanceV7, Zatoshis as ZatoshisV7};
 
     // The empty NU7 version-6 transaction and its transaction id are the ones of the zcash_primitives 0.31.1
     // test `nu7_v6_encoding_and_digests_are_feature_independent` (src/transaction/tests.rs of that crate, licensed
@@ -547,7 +469,6 @@ mod tests {
     fn a_version_7_transaction_with_another_version_group_id_is_not_read() {
         let mut bytes = hex::decode(MAINNET_V7_COINBASE).unwrap();
         bytes[4] ^= 0x01;
-        assert!(!is_zip248_v7(&bytes));
         assert!(read_utxo_tx(&bytes).is_err());
         // Cut short or followed by more bytes, a mainnet version 7 transaction is refused as well.
         let valid = hex::decode(MAINNET_V7_COINBASE).unwrap();
@@ -560,14 +481,262 @@ mod tests {
     }
 
     #[test]
-    fn only_a_version_7_header_with_the_zip248_group_id_goes_to_the_newer_library() {
-        let header = |version: u32, group: u32| [(version | (1 << 31)).to_le_bytes(), group.to_le_bytes()].concat();
-        assert!(is_zip248_v7(&header(7, 0x8787_A320)));
-        assert!(!is_zip248_v7(&header(7, 0x7461_6368)));
-        assert!(!is_zip248_v7(&header(6, 0x8787_A320)));
-        assert!(!is_zip248_v7(&header(8, 0x8787_A320)));
-        assert!(!is_zip248_v7(&[0x07, 0, 0, 0, 0x20, 0xa3, 0x87, 0x87]));
-        assert!(!is_zip248_v7(&[0x07, 0, 0, 0x80]));
+    fn only_a_version_and_group_id_pair_the_library_defines_is_read() {
+        // A version 7 body under another version number, and a version 6 body under the version 7 group id.
+        let with_header = |hex_body: &str, version: u32, group: u32| {
+            let mut bytes = hex::decode(hex_body).unwrap();
+            bytes[..4].copy_from_slice(&(version | (1 << 31)).to_le_bytes());
+            bytes[4..8].copy_from_slice(&group.to_le_bytes());
+            bytes
+        };
+        assert!(read_utxo_tx(&with_header(MAINNET_V7_COINBASE, 7, 0x8787_A320)).is_ok());
+        assert!(read_utxo_tx(&with_header(MAINNET_V7_COINBASE, 6, 0x8787_A320)).is_err());
+        assert!(read_utxo_tx(&with_header(MAINNET_V7_COINBASE, 8, 0x8787_A320)).is_err());
+        assert!(read_utxo_tx(&with_header(MAINNET_V7_COINBASE, 7, 0x7461_6368)).is_err());
+        assert!(read_utxo_tx(&with_header(EMPTY_V6, 6, 0xD884_B698)).is_ok());
+        assert!(read_utxo_tx(&with_header(EMPTY_V6, 6, 0x8787_A320)).is_err());
+        assert!(read_utxo_tx(&with_header(EMPTY_V6, 7, 0xD884_B698)).is_err());
+    }
+
+    // A mainnet version 6 payment on the NU8 branch (block 3721962), as the chain serves it.
+    const MAINNET_V6_NU8: &str = "0600008098b684d89230e1420000000061cb3800010047f422197495ef0a06f8e3d19e2e266f11ae4ecbec14d0ca583cfb30e63d82010000006b48304502210095e364497f29bfc131d1f84d75979ec25b129d93e7ce8e8e47af37f3319a11b502203a8f32b04301d1f0ceb53c6be8fec7cf7d4161c950ff2f4e9e0ad0fd5f3d41fe01210216d2e5aea585789dfde4aaddfdff7419a1768754fc029cd5de752642db10886cffffffff01a0fd0200000000001976a91493700b2e08232d0d464df191909e49b7e9ef9bee88ac00000000";
+    const MAINNET_V6_NU8_TXID: &str = "94b768c17a37041a282f6ea13482f4a53b3dcca5c8fd27657ed1f939b5e84352";
+    // A mainnet version 7 payment that is not a coinbase (block 3721959); output 1 of it is spent by the payment above.
+    const MAINNET_V7_PAYMENT: &str = "0700008020a387879230e1425fcb3800020000d007000000000000050030f8ffffffffffff01000074013c33edd8d6761473ac76d44fe32e75034f1631c2383b0bbcc4eeb31b84b1029900000000ffffffff02a0860100000000001976a91493700b2e08232d0d464df191909e49b7e9ef9bee88ac70050300000000001976a91494fa622f61c4360777f5e0b1842c17a2cce5b19388ac0000000000000100006e01006b483045022100e67eb51a837d03e518414d326303c665a3de09baeffd2ec6545abfa34be62e9c02203afd9ddb52a9358661ef889299b0c796f1444aec5417587d2e17941b394e440101210216d2e5aea585789dfde4aaddfdff7419a1768754fc029cd5de752642db10886c";
+    const MAINNET_V7_PAYMENT_TXID: &str = "823de630fb3c58cad014eccb4eae116f262e9ed1e3f8060aef95741922f44700";
+
+    fn p2pkh_hex(key_hash: &str) -> String { format!("76a914{key_hash}88ac") }
+
+    #[test]
+    fn a_mainnet_version_6_payment_on_the_nu8_branch_is_read_with_the_chain_txid() {
+        let bytes = hex::decode(MAINNET_V6_NU8).unwrap();
+        let tx = read_utxo_tx(&bytes).expect("a version 6 transaction on the NU8 branch is read");
+        assert_eq!((tx.version, tx.overwintered, tx.zcash), (6, true, true));
+        assert_eq!(tx.version_group_id, 0xD884_B698);
+        assert_eq!(tx.consensus_branch_id, 0x42E1_3092);
+        assert_eq!(tx.hash().reversed().to_string(), MAINNET_V6_NU8_TXID);
+        assert_eq!(serialize(&tx).take(), bytes);
+        assert_eq!((tx.lock_time, tx.expiry_height), (0, 3_722_081));
+        assert_eq!(tx.inputs.len(), 1);
+        assert_eq!(
+            tx.inputs[0].previous_output.hash.reversed().to_string(),
+            MAINNET_V7_PAYMENT_TXID
+        );
+        assert_eq!(tx.inputs[0].previous_output.index, 1);
+        assert_eq!(tx.outputs.len(), 1);
+        assert_eq!(tx.outputs[0].value, 196_000);
+        assert_eq!(
+            hex::encode(tx.outputs[0].script_pubkey.to_vec()),
+            p2pkh_hex("93700b2e08232d0d464df191909e49b7e9ef9bee")
+        );
+        assert!(!tx.is_coinbase());
+        // The older library copy does not know the NU8 branch id, and the shared parser has no version 6 layout.
+        assert!(zcash_primitives::transaction::Transaction::read(bytes.as_slice(), BranchId::Sapling).is_err());
+        assert!(serialization::deserialize::<_, UtxoTx>(bytes.as_slice()).is_err());
+        // The signer refuses it as every other transaction the library read.
+        let signer = TransactionInputSigner::from_transaction(tx, 0);
+        let script_code = script::Script::from(Bytes::default());
+        let result = signer.signature_hash(0, 1, &script_code, SignatureVersion::Base, 1);
+        assert_eq!(result, Err(script::SignatureHashError::ReadByLibrary));
+    }
+
+    #[test]
+    fn a_mainnet_version_7_payment_is_read_with_the_chain_txid_its_input_and_both_outputs() {
+        let bytes = hex::decode(MAINNET_V7_PAYMENT).unwrap();
+        let tx = read_utxo_tx(&bytes).expect("a mainnet version 7 payment is read");
+        assert_eq!((tx.version, tx.overwintered, tx.zcash), (7, true, true));
+        assert_eq!(tx.version_group_id, 0x8787_A320);
+        assert_eq!(tx.consensus_branch_id, 0x42E1_3092);
+        assert_eq!(tx.hash().reversed().to_string(), MAINNET_V7_PAYMENT_TXID);
+        assert_eq!(serialize(&tx).take(), bytes);
+        assert_eq!(tx.expiry_height, 3_722_079);
+        assert_eq!(tx.inputs.len(), 1);
+        assert_eq!(
+            tx.inputs[0].previous_output.hash.reversed().to_string(),
+            "9902b1841bb3eec4bc0b3b38c231164f03752ee34fd476ac731476d6d8ed333c"
+        );
+        assert_eq!(tx.inputs[0].previous_output.index, 0);
+        assert!(!tx.inputs[0].script_sig.is_empty());
+        assert!(!tx.is_coinbase());
+        assert_eq!(tx.outputs.len(), 2);
+        assert_eq!(tx.outputs[0].value, 100_000);
+        assert_eq!(
+            hex::encode(tx.outputs[0].script_pubkey.to_vec()),
+            p2pkh_hex("93700b2e08232d0d464df191909e49b7e9ef9bee")
+        );
+        assert_eq!(tx.outputs[1].value, 198_000);
+        assert_eq!(
+            hex::encode(tx.outputs[1].script_pubkey.to_vec()),
+            p2pkh_hex("94fa622f61c4360777f5e0b1842c17a2cce5b193")
+        );
+    }
+
+    /// Every consensus branch of the newer library, by an exhaustive match: a branch added in a later release of
+    /// the library does not compile here until it is listed, and so is not missed by the matrix below.
+    fn every_branch_of_the_newer_library() -> Vec<BranchIdV7> {
+        use BranchIdV7::*;
+        let all = [
+            Sprout, Overwinter, Sapling, Blossom, Heartwood, Canopy, Nu5, Nu6, Nu6_1, Nu6_2, Nu6_3, Nu7, Nu8,
+        ];
+        for branch in all {
+            match branch {
+                Sprout | Overwinter | Sapling | Blossom | Heartwood | Canopy | Nu5 | Nu6 | Nu6_1 | Nu6_2 | Nu6_3
+                | Nu7 | Nu8 => {},
+            }
+        }
+        all.to_vec()
+    }
+
+    /// The input value of [`newer_library_tx`]; its two outputs pay 100,000 and 45,000, so the fee is 5,000.
+    const MATRIX_INPUT_VALUE: u64 = 150_000;
+
+    /// A transparent-only transaction built with the newer library: one input (output 2 of `[9; 32]`), two P2PKH
+    /// outputs. The transparent bundle is the one of a version 5 transaction of the older library, read back by the
+    /// newer one.
+    fn newer_library_tx(version: TxVersionV7, branch: BranchIdV7) -> ZTransactionV7 {
+        let mut v5 = Vec::new();
+        transparent_tx(TxVersion::V5, Some(([9; 32], 2)), vec![0x51], &[
+            (100_000, P2PKH.to_vec()),
+            (45_000, P2PKH.to_vec()),
+        ])
+        .write(&mut v5)
+        .unwrap();
+        let bundle = ZTransactionV7::read(v5.as_slice(), BranchIdV7::Nu5)
+            .unwrap()
+            .transparent_bundle()
+            .cloned();
+        assert!(bundle.is_some());
+        let expiry = BlockHeightV7::from_u32(3_800_000);
+        let data = match version {
+            TxVersionV7::V5 => {
+                TransactionDataV7::<AuthorizedV7>::from_parts(version, branch, 0, expiry, bundle, None, None, None)
+                    .unwrap()
+            },
+            TxVersionV7::V6 => {
+                TransactionDataV7::<AuthorizedV7>::from_parts_v6(branch, 0, expiry, bundle, None, None, None)
+            },
+            TxVersionV7::V7 => TransactionDataV7::<AuthorizedV7>::from_parts_v7(
+                branch,
+                0,
+                expiry,
+                ZatBalanceV7::from_i64(5_000).unwrap(),
+                |_| Some(ZatoshisV7::from_u64(MATRIX_INPUT_VALUE).unwrap()),
+                ZatoshisV7::ZERO,
+                ZatoshisV7::from_u64(5_000).unwrap(),
+                bundle,
+                None,
+                None,
+                None,
+            )
+            .unwrap(),
+            other => panic!("not in the matrix: {other:?}"),
+        };
+        data.freeze().unwrap()
+    }
+
+    #[test]
+    fn every_version_and_branch_pair_the_newer_library_calls_valid_is_read() {
+        use BranchIdV7::*;
+        let matrix: [(TxVersionV7, u32, &[(BranchIdV7, u32)]); 3] = [
+            (TxVersionV7::V5, 5, &[
+                (Nu5, 0xC2D6_D0B4),
+                (Nu6, 0xC8E7_1055),
+                (Nu6_1, 0x4DEC_4DF0),
+                (Nu6_2, 0x5437_F330),
+                (Nu6_3, 0x37A5_165B),
+                (Nu7, 0x7719_0AD9),
+                (Nu8, 0x42E1_3092),
+            ]),
+            (TxVersionV7::V6, 6, &[
+                (Nu6_3, 0x37A5_165B),
+                (Nu7, 0x7719_0AD9),
+                (Nu8, 0x42E1_3092),
+            ]),
+            (TxVersionV7::V7, 7, &[(Nu8, 0x42E1_3092)]),
+        ];
+        let branches = every_branch_of_the_newer_library();
+        // The matrix is exactly what the library calls valid, and version 7 is exactly where the branch says so.
+        for (version, _, rows) in &matrix {
+            let valid: Vec<BranchIdV7> = branches
+                .iter()
+                .copied()
+                .filter(|b| version.valid_in_branch(*b))
+                .collect();
+            let listed: Vec<BranchIdV7> = rows.iter().map(|(branch, _)| *branch).collect();
+            assert_eq!(valid, listed, "{version:?}");
+        }
+        let v7_branches: Vec<BranchIdV7> = branches
+            .iter()
+            .copied()
+            .filter(|b| b.supports_v7_transactions())
+            .collect();
+        assert_eq!(v7_branches, vec![Nu8]);
+
+        for (version, number, rows) in &matrix {
+            for (branch, id) in rows.iter() {
+                let what = format!("version {number} on {branch:?}");
+                assert_eq!(u32::from(*branch), *id, "{what}: branch id");
+                let built = newer_library_tx(*version, *branch);
+                let mut bytes = Vec::new();
+                built.write(&mut bytes).unwrap();
+
+                let tx = read_utxo_tx(&bytes).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                assert_eq!(tx.version, *number as i32, "{what}: version");
+                assert_eq!(tx.consensus_branch_id, *id, "{what}: branch id read");
+                assert_eq!(tx.hash().take(), *built.txid().as_ref(), "{what}: transaction id");
+                assert_eq!(serialize(&tx).take(), bytes, "{what}: bytes");
+                assert_eq!(tx.expiry_height, 3_800_000, "{what}: expiry height");
+                assert_eq!(tx.inputs.len(), 1, "{what}: inputs");
+                assert_eq!(
+                    tx.inputs[0].previous_output.hash,
+                    H256::from([9; 32]),
+                    "{what}: spent output"
+                );
+                assert_eq!(tx.inputs[0].previous_output.index, 2, "{what}: spent output index");
+                let values: Vec<u64> = tx.outputs.iter().map(|output| output.value).collect();
+                assert_eq!(values, vec![100_000, 45_000], "{what}: outputs");
+                // Version 5 stays on the shared parser; the others are read by the library.
+                assert_eq!(tx.opaque.is_none(), *number == 5, "{what}: reader");
+
+                if *number == 6 {
+                    // What the older library copy read before: the same transaction id, branch id and fields for
+                    // the branches it knows, and a refusal of the NU8 branch id.
+                    let older = zcash_primitives::transaction::Transaction::read(bytes.as_slice(), BranchId::Sapling);
+                    if *branch == Nu8 {
+                        assert!(older.is_err(), "{what}: the older library copy refuses it");
+                    } else {
+                        let older = older.unwrap_or_else(|e| panic!("{what}: {e}"));
+                        assert_eq!(tx.hash().take(), *older.txid().as_ref(), "{what}: older transaction id");
+                        assert_eq!(tx.consensus_branch_id, u32::from(older.consensus_branch_id()), "{what}");
+                        assert_eq!(tx.lock_time, older.lock_time(), "{what}: lock time");
+                        assert_eq!(tx.expiry_height, u32::from(older.expiry_height()), "{what}");
+                        let older_values: Vec<u64> = older
+                            .transparent_bundle()
+                            .unwrap()
+                            .vout
+                            .iter()
+                            .map(|output| u64::from(output.value()))
+                            .collect();
+                        assert_eq!(values, older_values, "{what}: older outputs");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_version_6_transaction_with_a_branch_id_no_library_knows_is_refused() {
+        // The placeholder of the unstable NuTachyon branch (not compiled in) and an arbitrary value.
+        for unknown in [0xFFFF_FFFCu32, 0x1234_5678] {
+            let mut bytes = hex::decode(EMPTY_V6).unwrap();
+            bytes[8..12].copy_from_slice(&unknown.to_le_bytes());
+            match read_utxo_tx(&bytes) {
+                Err(serialization::Error::Custom(message)) => {
+                    assert!(message.starts_with("Zcash reader: "), "{unknown:#x}: {message}")
+                },
+                other => panic!("{unknown:#x}: {other:?}"),
+            }
+        }
     }
 
     /// A transaction read by the library is never signed: the signer refuses it by its own error.

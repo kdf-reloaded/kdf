@@ -465,9 +465,11 @@ The developer-facing rule (mandatory for AI assistants, strong recommendation fo
   EVM coin or ERC20 token, each configured node of the platform: its host-only name and position, its hold, whether it
   serves `eth_getLogs`, how its logs are read now, the state of its filter route and its log window, how deep it was
   seen to read, whether the swap contract and fee calls work,
-  its last check, and whether it can read the swap history; plus the swap depth and the number of able hosts. It is
-  read-only and sends nothing to a node. GLEEC KDF has no such request. Contract: CRD ch.64, status note of 2026-12-19
-  after D64.3; ch.35, status note of 2026-12-19 after T35.56; for the filter route, ch.64, status note of 2026-12-21.
+  its last check, whether it can read the swap history, and the requests sent to it since activation, by method;
+  plus the swap depth, the number of able hosts and the same request counts by what started them. It is read-only
+  and sends nothing to a node. GLEEC KDF has no such request. Contract: CRD ch.64, status note of 2026-12-19 after
+  D64.3; ch.35, status note of 2026-12-19 after T35.56; for the filter route, ch.64, status note of 2026-12-21; for
+  the request counts, ch.35, status note of 2026-12-26 after T35.67.
 - **API keys in request headers for EVM nodes, and request headers by host.** An entry of an EVM `nodes` list may
   carry a `headers` object that goes to that node only, as a TRON entry already can. The top-level `MM2.json` key
   `node_headers` maps a host to headers that go to every `https` node of exactly that host, on EVM and TRON coins; a
@@ -502,13 +504,14 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   an entry with `"sent_on_one_host": true`. Claims, reads of the counterparty's payment and reads that conclude keep
   the rule above. This is a Reloaded addition and makes no parity claim; no message and no transaction a peer
   validates changes. CRD ch.51 §51.6G, status note of 2026-12-19.
-- **The same holds for version-two swaps, with `recovered_later` in their answers.** KDF Reloaded's version-two
-  swap engine sends a refund of the node's own payment on one host's answer in `recover_funds_of_swap` and, once
-  the bounded wait has run out, in its three refund steps, which then end in `Aborted` with their usual reason.
-  A version-two swap that cannot get two agreeing hosts before it has reached a refund step (for example, with two
-  hosts listed, one stops answering before the lock time of the taker payment and stays silent for the hour after
-  it) does not get there and ends in `Aborted` without a refund (CHANGELOG, Known limitations). The taker's refund
-  of its funding before the lock time, which reveals the taker's secret, always needs two agreeing hosts.
+- **The same holds for version-two swaps, with `recovered_later` in their answers.** KDF Reloaded's version-two swap
+  engine sends a refund of the node's own payment on one host's answer in `recover_funds_of_swap` and, once the
+  bounded wait has run out, in its three refund steps, which then end in `Aborted` with their usual reason. A
+  version-two swap that cannot get two agreeing hosts before it has reached a refund step (for example, with two
+  hosts listed, one stops answering before the lock time of the taker payment and stays silent for the hour after it)
+  does not get there and ends in `Aborted` without a refund. `recover_funds_of_swap` then runs one attempt of the
+  refund step that holds the funds, under the same one-host rule (CRD ch.51, status notes of 2026-12-26). The taker's
+  refund of its funding before the lock time, which reveals the taker's secret, always needs two agreeing hosts.
   `my_swap_status`, `my_recent_swaps` and `my_swap_recovery_status` carry `recovered_later` for a failed version-two
   swap too. This is a Reloaded addition and makes no parity claim; no message and no transaction a peer validates
   changes. CRD ch.52, status note of 2026-12-22 after R34.
@@ -1336,9 +1339,11 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   KDF Reloaded method `watcher::jobs` (native builds only) lists the stored jobs. A KDF Reloaded watcher also sends
   the maker's claim of the taker payment again, as the same bytes, at each search interval until that claim is
   confirmed or the job ends; after a refund, it does so instead of its own refund until a quarter of the lock duration
-  before the maker payment's lock time. No transaction changes, so no switch exists for these differences; row in
+  before the maker payment's lock time. It claims the maker payment at once only on a final maker's claim of the
+  taker payment; with a claim that is not final it waits until the same bound, and when the maker payment is
+  refunded it refunds the taker payment. No transaction changes, so no switch exists for these differences; row in
   [`docs/GLEEC_COMPATIBILITY.md`](docs/GLEEC_COMPATIBILITY.md), operator settings in
-  [`docs/NETWORK_CONFIG.md`](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PRs #712, #713, #715, #730 and #739;
+  [`docs/NETWORK_CONFIG.md`](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PRs #712, #713, #715, #730, #739 and #742;
   plan [`v1-taker-watchers`](docs/plans/v1-taker-watchers.md); CRD ch.09 §9.10B and its status notes.
 
 ### Removed / disabled in KDF Reloaded
