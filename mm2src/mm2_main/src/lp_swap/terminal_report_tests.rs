@@ -161,6 +161,7 @@ fn maker_started(uuid: Uuid, maker_coin: &str, taker_coin: &str, ephemeral: bool
         taker_coin_htlc_privkey: Some(SerializableSecp256k1Keypair::new([8; 32]).unwrap()),
         taker_coin_htlc_pubkey: Some(key33(&taker_persistent_key())),
         p2p_privkey: ephemeral.then(|| SerializableSecp256k1Keypair::new([9; 32]).unwrap()),
+        maker_lock_multiplied: false,
     }
 }
 
@@ -193,6 +194,7 @@ fn taker_started(uuid: Uuid, maker_coin: &str, taker_coin: &str, ephemeral: bool
         taker_coin_htlc_privkey: Some(SerializableSecp256k1Keypair::new([8; 32]).unwrap()),
         taker_coin_htlc_pubkey: Some(key33(&taker_persistent_key())),
         p2p_privkey: ephemeral.then(|| SerializableSecp256k1Keypair::new([9; 32]).unwrap()),
+        maker_lock_multiplied: false,
     }
 }
 

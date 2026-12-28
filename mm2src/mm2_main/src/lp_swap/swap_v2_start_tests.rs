@@ -127,6 +127,59 @@ fn the_choice_at_swap_start_follows_the_table() {
     );
 }
 
+/// CRD ch.18 R18.11.61 (T18.11.17, the part that needs no chain): a pair with a Tendermint coin or token on either side
+/// starts the legacy machines whatever the two sides announce, with both tags `2` and with one of them, against a UTXO
+/// coin and against an EVM coin.
+#[test]
+fn a_pair_with_a_tendermint_coin_or_token_starts_the_legacy_machines_whatever_the_tags() {
+    use coins::tendermint::{tendermint_coin_from_conf_and_request, TendermintToken};
+
+    let ctx = node_with_swaps_dir();
+    let conf = json!({
+        "coin": "IRIS", "avg_blocktime": 5, "mm2": 1,
+        "protocol": { "type": "TENDERMINT", "protocol_data": {
+            "denom": "uiris", "decimals": 6, "account_prefix": "iaa", "chain_id": "irishub-1" } },
+    });
+    let rpc_node = serde_json::from_value(json!({ "url": "http://127.0.0.1:1" })).unwrap();
+    let platform = block_on(tendermint_coin_from_conf_and_request(
+        &ctx,
+        "IRIS".to_owned(),
+        &conf,
+        vec![rpc_node],
+        &[0x11; 32],
+        false,
+    ))
+    .unwrap_or_else(|e| panic!("cannot build the Tendermint platform: {e}"));
+    let token = TendermintToken::from_protocol("IRIS-NYAN".to_owned(), platform.clone(), 6, "unyan")
+        .unwrap_or_else(|e| panic!("cannot build the Tendermint token: {e}"));
+    let (iris, nyan) = (MmCoinEnum::from(platform), MmCoinEnum::from(token));
+    let utxo = utxo_coin(&ctx, "T");
+    let node = EvmStub::start();
+    let eth = eth(&ctx, &node);
+
+    for (maker_coin, taker_coin) in [
+        (&iris, &utxo),
+        (&utxo, &iris),
+        (&nyan, &utxo),
+        (&utxo, &nyan),
+        (&iris, &eth),
+        (&eth, &iris),
+        (&nyan, &eth),
+        (&eth, &nyan),
+        (&iris, &nyan),
+    ] {
+        for (own, other) in [(2, 2), (1, 2), (2, 1), (1, 1)] {
+            assert_eq!(
+                outcome(choose_swap_start(tag(own), tag(other), maker_coin, taker_coin)),
+                "legacy",
+                "own {own}, other {other}, {}/{}",
+                maker_coin.ticker(),
+                taker_coin.ticker()
+            );
+        }
+    }
+}
+
 /// Plan `v2-swap-start-path` section 3 item 1: the tag `2` only with the setting `true` and a pair this node can run
 /// as version two (two standard UTXO coins in this step); otherwise `1`.
 #[test]

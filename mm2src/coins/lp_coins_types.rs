@@ -610,6 +610,18 @@ pub struct ValidatePaymentInput {
     pub try_spv_proof_until: u64,
     pub confirmations: u64,
 }
+
+/// The block lock that the swap machine asks of one payment on a coin whose payment lock is a block count (CRD ch.18
+/// R18.11.83, R18.11.84). The machine holds the seconds figure; the coin turns it into blocks with its own block time.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PaymentBlockLock {
+    /// The seconds figure of this payment.
+    pub seconds: u64,
+    /// When a payment is validated: the payment may carry any block count that is at least the one the figure gives,
+    /// instead of exactly it.
+    pub at_least: bool,
+}
+
 /// Input for watcher-side taker fee validation (CRD ch.09 R10b, §9.10B B3).
 #[derive(Clone, Debug)]
 pub struct WatcherValidateTakerFeeInput {

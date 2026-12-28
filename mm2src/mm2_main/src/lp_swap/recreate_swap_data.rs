@@ -152,6 +152,8 @@ fn recreate_maker_swap(ctx: MmArc, taker_swap: TakerSavedSwap) -> RecreateSwapRe
         taker_coin_htlc_privkey: None,
         taker_coin_htlc_pubkey: negotiated_event.taker_coin_htlc_pubkey,
         p2p_privkey: None,
+        // Both sides reach the same lock choice from the same two values (CRD ch.18 R18.11.81).
+        maker_lock_multiplied: started_event.maker_lock_multiplied,
     });
     maker_swap.events.push(MakerSavedEvent {
         timestamp: started_event_timestamp,
@@ -356,6 +358,8 @@ async fn recreate_taker_swap(ctx: MmArc, maker_swap: MakerSavedSwap) -> Recreate
         taker_coin_htlc_privkey: None,
         taker_coin_htlc_pubkey: negotiated_event.taker_coin_htlc_pubkey,
         p2p_privkey: None,
+        // Both sides reach the same lock choice from the same two values (CRD ch.18 R18.11.81).
+        maker_lock_multiplied: started_event.maker_lock_multiplied,
     });
     taker_swap.events.push(TakerSavedEvent {
         timestamp: started_event_timestamp,

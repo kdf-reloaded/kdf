@@ -391,6 +391,15 @@ A writer lists only the capabilities it declares, each with the value
 `true`, with the keys in ascending byte order, so the same set always
 gives the same bytes. Nothing after the word is defined.
 
+> **Status note (2026-12-28; Reloaded-original, from Chapter 18
+> R18.11.79).** A coin whose first value is empty sends one MessagePack nil
+> as its first value when it sends a word, so that the reader of R59.4A.2
+> skips that one value and reads the word that follows. The Tendermint
+> family is the case: its word is the nil, then the map. The family
+> requires no capability of its counterparty, so R59.4C.1 needs no line
+> for it ("for every other coin, nothing" covers it). No sentence of
+> R59.4A.1 is changed.
+
 **R59.4A.2** *Reading.* A reader shall determine the declared
 capabilities in three steps:
 
@@ -442,6 +451,7 @@ chapter. The keys in use:
 | --- | --- | --- | --- |
 | `tx_v6` | shielded coin (Chapter 39) | This node builds and spends the version-6 transaction format of the Ironwood upgrade. | Chapter 39 R39.6.4f |
 | `sighash_suffix` | UTXO-family coin with a non-zero sighash suffix (Chapter 61) | This node signs every spend of the coin with the coin's configured sighash suffix. | Chapter 61 R61.5A.2 |
+| `maker_lock_multiplied` | Tendermint coin and token (Chapter 18) | This node builds the Tendermint maker payment with the multiplied maker lock and requires at least that lock from a maker payment, when both sides declare the key for the maker coin. | Chapter 18 R18.11.79 -- R18.11.84 |
 
 **R59.4A.5** *Who decides.* The order-match layer shall carry the
 protocol information unchanged in all three messages and in the side
