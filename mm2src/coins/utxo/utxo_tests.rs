@@ -17419,6 +17419,10 @@ mod min_fee_retry_tests;
 mod saved_fee_tests;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "v2_spend_broadcast_tests.rs"]
+mod v2_spend_broadcast_tests;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "claim_fee_raise_tests.rs"]
 mod claim_fee_raise_tests;
 
