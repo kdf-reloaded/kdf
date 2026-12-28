@@ -58,9 +58,11 @@ These hold for v1 and v2 alike, unless a line says otherwise.
    nothing new for a party.
 4. **A pre-signed transaction pays the address its signer chose.** The party's signature covers every output, so
    a watcher cannot change where the coins go. It changes nothing but the open place for the secret.
-5. **A watcher acts honestly for both parties.** It never sends a transaction that takes from one party what the
-   swap already gave it. Once the maker's secret is public, the maker payment belongs to the taker, and the
-   watcher helps the maker's own claim confirm.
+5. **A watcher acts honestly for both parties.** It does not send a transaction that takes from one party what
+   the swap already gave it. Once the maker's secret is public, the maker payment is meant for the taker, and
+   the watcher helps the maker's own claim confirm. One case is bounded instead of excluded: a taker never ends
+   with neither payment because of a watcher's rule, and it can end with both only when the maker's claim is
+   still not final at the refund deadline (section 7.7).
 6. **A watcher is a fallback.** The defaults leave a party time to act itself before a watcher acts for it.
 
 | A watcher can | A watcher cannot |
@@ -218,11 +220,12 @@ Three transactions are never given to a watcher: the taker's refund of the fundi
 it reveals that secret; the maker's claim of the taker payment, because it needs the maker's secret; and the
 conversion of the funding, because the taker signs it only after it has checked the maker payment.
 
-**What a v2 watcher never sends.** The maker's secret is public once the maker's claim of the taker payment is
-seen, mined or not. From then on a watcher sends neither the taker's refund of the taker payment nor the maker's
-refund of the maker payment, whichever job it holds. It sends the last claim it saw again. A claim that
-disappears from its backend changes nothing. A watcher that stops costs a party time; it must not cost a party
-its coins.
+**What a v2 watcher holds back once the maker's secret is public.** The maker's secret is public once the
+maker's claim of the taker payment is seen, mined or not. From then on the watcher sends the last claim it saw
+again, and a claim that disappears from its backend changes nothing. It does not send the maker's refund of the
+maker payment again, whichever job it holds, except by the one return below. It holds the taker's refund of the
+taker payment back until the refund deadline, and from then on follows the rule of section 7.7. A watcher that
+stops costs a party time; a refund sent next to a claim that confirms later can cost a party its coins.
 
 **The one return to the maker's refund.** The taker-payment script has two branches: the refund by lock time,
 which reveals no secret, and the spend with the maker's secret. The watcher judges a spend of the taker payment
@@ -447,8 +450,7 @@ begins, so its end is: begin + length × (1 + spread).
 | Looks and resends | the look before | `search_interval` | 300 s | section 7.6 |
 
 A maker's claim that the watcher first sees after the taker's own chance has ended is answered without a further
-wait, under the rule of section 7.7. The end of a job (section 7.8) gets no spread: plan
-`v1-watchers-more-families` says so, and the stretched waits that plan `v2-swap-watchers` lists do not include it.
+wait, under the rule of section 7.7. The end of a job (section 7.8) gets no spread.
 
 Sources: [plan `v2-swap-watchers`][p-v2], section 4 ("Settings", "Spread") and decisions 7 and 9;
 [plan `v1-watchers-more-families`][p-v1f], "Time limits (all steps)".
@@ -485,27 +487,43 @@ Sources: [plan `v2-swap-watchers`][p-v2], section 4 ("Looks around the deadlines
 
 When the maker has claimed the taker payment, the watcher may claim the maker payment for the taker. From the
 taker payment's lock time on, the refund branch of that payment is open too, so a maker's claim that is not final
-can still lose to a refund. The rule keeps both parties whole: the taker does not end with both payments, and it
-does not end with none.
+can still lose to a refund. The rule has two parts, and both are the same for v1 and v2.
+
+**The claim of the maker payment.**
 
 | When | What the watcher does |
 |---|---|
-| Before the taker payment's lock time, once the taker's own chance has ended | it claims the maker payment at once on the maker's claim of the taker payment |
+| Before the taker payment's lock time (the swap start plus the lock duration), once the taker's own chance has ended | it claims the maker payment at once on the maker's claim of the taker payment |
 | From the taker payment's lock time on | it waits until the maker's claim is final, whether a refund of the taker payment is seen or not, and never past the claim deadline |
-| From the claim deadline on | it claims the maker payment while the maker's claim is still seen |
+| From the claim deadline on | it claims the maker payment at once while the maker's claim is still seen |
 
 While it waits, the watcher sends the maker's claim again, which helps that claim confirm. With the default
 factor of 1.0 the taker's own chance ends at the taker payment's lock time or later, so the first row needs a
 `wait_maker_payment_spend_factor` below 1.0.
 
-The two versions differ in what follows a maker's claim that was seen and is not final:
+**The refund of the taker payment, while the maker's claim is seen and not final.**
 
-- **v1:** the watcher holds its refund of the taker payment back and sends the maker's claim instead, until the
-  refund deadline. From the refund deadline on it may send its refund again, and it starts a refund only after a
-  look that found the maker payment not claimed.
-- **v2:** the watcher never sends the taker's refund once the maker's claim was seen (section 4.3).
+| When | What the watcher does |
+|---|---|
+| Until the refund deadline | it holds its refund back and sends the maker's claim again |
+| From the refund deadline on | it may send its refund, each time only after a look that found the maker payment not claimed or refunded |
 
-Sources: [plan `v2-swap-watchers`][p-v2], section 6 and decisions 9 and 13;
+A refund is held back, and not given up, because a maker's claim that never becomes final must not block the
+taker's refund for good: the claim of the maker payment has a fixed fee and can miss the maker payment's lock
+time, and the taker would then have neither payment.
+
+What this means for the two parties:
+
+- The taker never ends with neither payment because of a watcher's rule.
+- The taker can end with both payments in one case only: the maker's claim is still not final at the refund
+  deadline, the refund is mined, and the claim of the maker payment sent at the claim deadline is mined too.
+- A maker therefore has from its own broadcast until the refund deadline to get its claim of the taker payment
+  mined. With the defaults that deadline is close to the maker payment's lock time (section 7.10).
+
+This rule concerns the taker's refund of the taker payment only. In v2 the maker's refund of the maker payment
+keeps its own rule and its one return (section 4.3).
+
+Sources: [plan `v2-swap-watchers`][p-v2], section 6 and decisions 9, 13 and 14;
 [plan `v1-watchers-more-families`][p-v1f], "Time limits (all steps)", decision X8 and the progress note of
 2026-12-27; [CRD ch.09][ch09], §9.10B status notes of 2026-12-26 ("after a refund") and 2026-12-27.
 
@@ -513,12 +531,14 @@ Sources: [plan `v2-swap-watchers`][p-v2], section 6 and decisions 9 and 13;
 
 | Job | Ends |
 |---|---|
-| v1 taker job (built) | when it is settled, or at the taker payment's lock time plus 30 days. A job that reaches the limit unsettled ends with the error outcome |
+| v1 taker job | when it is settled, or at its time limit. Built today: the taker payment's lock time plus 30 days. Planned: 30 days after the maker payment's lock time, which is the common rule. A job that reaches the limit unsettled ends with the error outcome |
 | v1 maker job (planned) | when it is settled, or 30 days after the last lock time |
 | v2 job (planned) | when every output it follows has a final spend, or 30 days after the last lock time in its message |
 
 "Settled" for a v1 taker job means a final spend of the taker payment and, after a claim, the final claim of the
-maker payment. The earlier of the two ends counts in every row. The end gets no spread.
+maker payment. The earlier of the two ends counts in every row. The end gets no spread. The move of the v1 taker
+job's limit to the common rule is decided; it is built with the fourth part of step 1 of plan
+`v1-watchers-more-families`, and that plan's text follows then.
 
 Sources: [CRD ch.09][ch09], §9.10B B9; [plan `v2-swap-watchers`][p-v2], section 6 and decision 11;
 [plan `v1-watchers-more-families`][p-v1f], "Time limits (all steps)".
@@ -578,8 +598,9 @@ Reading the table:
   9,000, not final. That is after the taker payment's lock time and after the taker's own chance, so the watcher
   waits for the claim to be final and sends it again meanwhile. If the claim is final at 9,600, the watcher
   claims the maker payment then. If it is still not final at 15,150 and still seen, the watcher claims then.
-- The job's end: 30 days are 2,592,000 s. A v1 taker job ends at the latest at 7,800 + 2,592,000 = 2,599,800. A
-  v2 job ends at the latest at 23,400 + 2,592,000 = 2,615,400.
+- The job's end: 30 days are 2,592,000 s. A v1 taker job on `dev` today ends at the latest at 7,800 + 2,592,000
+  = 2,599,800; under the common rule it ends at 15,600 + 2,592,000 = 2,607,600. A v2 job ends at the latest at
+  23,400 + 2,592,000 = 2,615,400.
 - For comparison, the v1 jobs on `dev` today use the help end of 1.75 × 7,800 = 13,650 (section 7.9).
 
 Sources: the rules of sections 7.1 to 7.9; the numbers are this document's own arithmetic.

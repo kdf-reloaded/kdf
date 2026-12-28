@@ -186,6 +186,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   replaced; in PR #741.
 - [`withdraw-entry-expiry-by-block-time`](docs/plans/withdraw-entry-expiry-by-block-time.md) — the status line
   names the three review points as built (PR #728); in PR #741.
+- [`v2-swap-watchers`](docs/plans/v2-swap-watchers.md) — while the maker's claim of the taker payment is seen and
+  not final, the watcher holds its refund of the taker payment back only until the refund deadline, as the v1
+  jobs do, instead of never sending it. The end of a job gets no random delay. Decision 14; in PR #751.
 
 ## [0.6.1-beta.1] — unreleased
 
