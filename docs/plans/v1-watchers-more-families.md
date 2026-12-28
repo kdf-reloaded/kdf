@@ -167,12 +167,18 @@ Decided on 2026-12-27, the same for v1 and v2 watchers:
 - **Waits get a random delay, and deadlines win.**
   - Each job draws one share of 0 to 10 percent, keeps it over a restart, and stretches each wait by it from
     where that wait begins: the refund start is the taker lock time plus (`refund_start_factor` − 1) times the
-    lock duration, stretched (by default 1.5 to 1.55 times the lock duration after the swap start); the wait for
+    lock duration, stretched (by default 1.5 to 1.55 times the lock duration after the swap start); a factor below
+    1 gives no wait after the taker lock time, so a refund is never scheduled before its lock time; the wait for
     the taker's own claim and the end of the taker-payment check begin at the swap start; intervals and pauses are
     stretched by their own length. The delay never shortens a wait, and it never moves a deadline.
   - Every action that guards a deadline is started by that deadline at the latest, whatever the delay or the
     configuration says. A configured factor past its deadline is cut to it, with a warning when the job starts.
+    A refund deadline at or before the taker lock time also gives a warning when the job starts: the job is still
+    admitted, and its refund waits for the taker lock time, as the coin's refundability check requires.
   - The job's end gets no delay.
+  - A look runs exactly at each deadline: a pause of the waits that follow the taker payment ends at the next
+    deadline still ahead, so the first round after a deadline comes at that deadline, not up to one search
+    interval after it.
   - From the refund deadline on, the waits that follow the taker payment, before and after a claim or refund,
     look at least every third of the smaller of the two coins' margins (at least 1 second), so that one
     undetermined answer does not push an action past its deadline.
@@ -186,8 +192,8 @@ Decided on 2026-12-27, the same for v1 and v2 watchers:
   `wait_maker_payment_spend_factor` times the lock duration (default 1.0), delayed, never past the claim
   deadline.
 - **Maker side (Step 5).** The refund of the maker payment starts at the maker payment's lock time plus
-  (`refund_start_factor` − 1) times the lock duration, that wait stretched by the share. A maker job ends when it
-  is settled, or 30 days after the last lock time.
+  (`refund_start_factor` − 1) times the lock duration (none for a factor below 1), that wait stretched by the
+  share. A maker job ends when it is settled, or 30 days after the last lock time.
 
 ## Step 1: follow-ups for the families that take part now
 
