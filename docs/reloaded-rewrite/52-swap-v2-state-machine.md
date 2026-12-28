@@ -2155,12 +2155,11 @@ the one the field names.
 > at the reference a standard UTXO coin's field is absent also when the
 > other coin is an EVM coin. Which presence rule this project follows is
 > an open decision of this project (the *Reloaded* line of R17.10.1).
-> The same section records,
-> for EVM coins, the start estimate and balance check of R12 and its taker
-> counterpart (R17.10.2), the `approve` wait inside the sends of R17 step
-> 4 and R27, which the receive budgets of R51 do not bound (R17.10.4), and
-> the hardware-wallet case (R17.10.5). No sentence of this chapter is
-> changed.
+> The same section records, for EVM coins, the start estimate and balance
+> check of R12 and its taker counterpart (R17.10.2), the `approve` wait
+> inside the sends of R17 step 4 and R27, which the receive budgets of
+> R51 do not bound (R17.10.4), and the hardware-wallet case (R17.10.5).
+> No sentence of this chapter is changed.
 
 **R73.** *Swap identifier.* The swap identifier carried by every message
 MUST be the swap's 16-byte identifier and MUST equal the identifier the

@@ -2442,7 +2442,7 @@ The chapter relies on one baseline-state claim:
 - *Review revision (2026-12-28) -- §17.10.1 and the six pointers of that
   date in chapters 13, 16, 33, 50, 52 and 57.* After a review of the
   additions above, before they were merged, the KDF Spec Reader changed
-  its own uncommitted text only; no cleared sentence was edited. The
+  its own unmerged text only; no cleared sentence was edited. The
   changes: R17.10.1, the corrections note and the chapter 33 and 52
   pointers now say that the reference's per-coin presence of the
   swap-contract fields does not match chapter 33 R6 and chapter 52 R72,
