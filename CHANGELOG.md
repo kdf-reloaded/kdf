@@ -185,7 +185,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   [`docs/WATCHER_ARCHITECTURE.md`](docs/WATCHER_ARCHITECTURE.md) follows PR #757: for the v1 taker jobs it now
   describes the two deadlines, the delay of each job, the looks at the deadlines, the job end 30 days after the
   maker payment's lock time and the new layout of the stored jobs as built, and no longer describes the fixed
-  bound they replaced. No code changed.
+  bound they replaced. No code changed. Detail: PR #759.
 
 ### Plans touched
 
