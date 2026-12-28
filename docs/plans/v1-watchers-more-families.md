@@ -176,11 +176,12 @@ Decided on 2026-12-27, the same for v1 and v2 watchers:
   - From the refund deadline on, the waits that follow the taker payment, before and after a claim or refund,
     look at least every third of the smaller of the two coins' margins (at least 1 second), so that one
     undetermined answer does not push an action past its deadline.
-- **The claim of the maker payment after the taker lock time.** Before the taker payment's lock time (the swap start
-  plus the lock duration), the watcher claims the maker payment at once on the maker's claim of the taker payment.
-  From that lock time on, a refund of the taker payment can replace the maker's claim, so the watcher waits for that
-  claim to become final before it claims the maker payment, whether a refund is seen or not, and never past the
-  claim deadline: from the claim deadline on, it claims the maker payment while the maker's claim is still seen.
+- **The claim of the maker payment after the taker lock time** (decided on 2026-12-28). Before the taker payment's
+  lock time (the swap start plus the lock duration), once the wait for the taker's own claim (below) has ended, the
+  watcher claims the maker payment at once on the maker's claim of the taker payment. From that lock time on, a
+  refund of the taker payment can replace the maker's claim, so the watcher waits for that claim to become final
+  before it claims the maker payment, whether a refund is seen or not, and never past the claim deadline: from the
+  claim deadline on, it claims the maker payment while the maker's claim is still seen.
 - **The taker's own chance.** The watcher waits for the taker's own claim until the swap start plus
   `wait_maker_payment_spend_factor` times the lock duration (default 1.0), delayed, never past the claim
   deadline.
