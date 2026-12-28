@@ -1541,6 +1541,25 @@ discriminant alone. Implementations MUST NOT "fix" this by re-routing
 those transitions to a refund-terminal event, because the refund did not
 happen.
 
+> **Status note (2026-12-28, Reloaded-original, clean side).** *A send the
+> backend already has counts as sent.* Each transaction of a version-two
+> swap that spends a swap output is broadcast as chapter 51 R27a item 3
+> states for saved bytes. An answer that means the backend already has the
+> transaction, waiting or in a block, counts as sent. After any other error
+> the backend is asked once more for the transaction by its id, and one it
+> shows counts as sent too. Only when it does not is the error returned,
+> and the step goes on as its rule states for a failed send. These are the
+> claims of both roles (R19, R32), the move of the taker funding into the
+> taker payment (R31), the two maker refunds (R21) and the three taker
+> refunds (R34), on UTXO and EVM coins. Such a transaction spends a fixed
+> output, and on an EVM coin it is signed at a fixed nonce, so a backend
+> that has a transaction with its id has this one. On an EVM coin the
+> nonce of a send that counts as sent is recorded, and the look after the
+> send of chapter 35 R35.1.12 and its status notes is started for it. The
+> sends of the maker payment and of the taker funding are not changed, nor
+> are the sends of an NFT swap. The aborts of R44 stay for a send that the
+> backend neither takes nor shows.
+
 **R45.** *No counterparty penalty.* The version-two machines MUST NOT
 record a counterparty penalty on any transition. The legacy penalty
 contract of chapter 51 R40 is legacy-only, and its interaction with

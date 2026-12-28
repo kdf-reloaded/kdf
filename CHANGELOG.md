@@ -81,6 +81,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   a second host; they say what the call does. `my_swap_recovery_status` shows these swaps as recoverable. The answer
   that refuses every other ending has a new text (see the upgrade note above). Detail: PR #726; CRD ch.51, status
   notes of 2026-12-26; ch.52, status notes of 2026-12-26 after R18, R19, R30 and R31.
+- **A version-two swap counts a send its node already has as sent.** A claim or refund of a version-two swap that a
+  node answered with "already known", or that reached the chain although the send reported an error, ended the swap
+  with an abort although the transaction was out. Each transaction that spends a swap output (both claims, the move
+  of the taker funding into the taker payment, the two maker refunds and the three taker refunds) now counts as sent
+  when the node answers that it already has it, and after any other error the node is asked once more for the
+  transaction by its id: one it shows counts as sent too. This holds for UTXO coins and for EVM coins; the sends of
+  the maker payment and of the taker funding are not changed. Detail: PR #745; CRD ch.52, status note of 2026-12-28
+  after R44.
 
 ### Tests
 
