@@ -190,7 +190,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`withdraw-entry-expiry-by-block-time`](docs/plans/withdraw-entry-expiry-by-block-time.md) — the status line
   names the three review points as built (PR #728); in PR #741.
 
-## [0.6.1-beta.1] — unreleased
+## [0.6.1-beta.1] — 2026-12-28
 
 ### Fixed
 
@@ -7892,7 +7892,8 @@ Tag `v0.2.0-beta.1` (2026-08-05) was cut on `staging` from the development line 
 2026-11-08; until then its entries were listed under 0.3.0-alpha.1. The correction of its KMD fee
 entry is in the 0.3.0-alpha.1 section (the entry marked "Superseded (issue #11)").
 
-[Unreleased]: https://github.com/kdf-reloaded/kdf/compare/v0.6.0-beta.1...HEAD
+[Unreleased]: https://github.com/kdf-reloaded/kdf/compare/v0.6.1-beta.1...HEAD
+[0.6.1-beta.1]: https://github.com/kdf-reloaded/kdf/compare/v0.6.0-beta.1...v0.6.1-beta.1
 [0.6.0-beta.1]: https://github.com/kdf-reloaded/kdf/compare/v0.5.3-beta.1...v0.6.0-beta.1
 [0.5.3-beta.1]: https://github.com/kdf-reloaded/kdf/compare/v0.5.2-beta.1...v0.5.3-beta.1
 [0.5.2-beta.1]: https://github.com/kdf-reloaded/kdf/compare/v0.5.1-beta.1...v0.5.2-beta.1
