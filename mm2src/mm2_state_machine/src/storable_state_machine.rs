@@ -7,7 +7,7 @@
 //! - Recovery: recreate a machine from stored events and resume
 
 use crate::prelude::*;
-use crate::state_machine::{ChangeGuard, ErrorGuard};
+use crate::state_machine::{ChangeGuard, ErrorGuard, ResultGuard};
 use async_trait::async_trait;
 
 /// Marker for the very first state of a storable machine. This state has no
@@ -160,7 +160,11 @@ pub trait StorableStateMachine: Send + Sync + Sized + 'static {
     /// Initialize any additional runtime context (spawn background tasks, etc.).
     fn init_additional_context(&mut self);
 
-    /// Clean up runtime context on completion.
+    /// Clean up the runtime context that [`StorableStateMachine::init_additional_context`] set up. It is called once
+    /// whenever a run that got past its start ends: after a final state (once the machine is marked finished), after
+    /// a failure to mark it finished, and after an error of a state or a transition. It is not called when the start
+    /// itself failed, as nothing was set up then and the machine's identifier may belong to another run (CRD ch.52
+    /// R5, R59).
     fn clean_up_context(&mut self);
 
     /// Decide, before anything of a transition happens, whether its event is applied and stored and whether the
@@ -191,8 +195,9 @@ impl<T: StorableStateMachine> !StandardStateMachine for T {}
 impl<T: StorableState> !InitialState for T {}
 
 // Provide StateMachineTrait implementation for all StorableStateMachines.
-// on_start persists the initial representation and acquires the reentrancy lock.
-// on_finished marks the machine complete and cleans up context.
+// on_start acquires the reentrancy lock, persists the initial representation and sets up the runtime context.
+// on_finished marks the machine complete. run cleans up the runtime context on every end of a run that got past
+// its start.
 #[async_trait]
 impl<T: StorableStateMachine> StateMachineTrait for T {
     type Result = T::Result;
@@ -212,8 +217,26 @@ impl<T: StorableStateMachine> StateMachineTrait for T {
 
     async fn on_finished(&mut self) -> Result<(), T::Error> {
         self.mark_finished().await?;
-        self.clean_up_context();
         Ok(())
+    }
+
+    /// Drives the machine like the default run, and cleans up its runtime context whenever the run ends after its
+    /// start: after a final state, once the machine is marked finished or failed to be; and after an error of a
+    /// state or a transition. The clean-up is called here, in the same task and at once, not left to a drop or a
+    /// restart (CRD ch.52 R5, R59). A failed start ends the run with its error and cleans up nothing.
+    async fn run(&mut self, mut state: Box<dyn State<StateMachine = Self>>) -> Result<Self::Result, Self::Error> {
+        self.on_start().await?;
+        let outcome = loop {
+            match state.on_changed(self).await {
+                StateResult::ChangeState(ChangeGuard { next }) => {
+                    state = next;
+                },
+                StateResult::Finish(ResultGuard { result }) => break self.on_finished().await.map(|()| result),
+                StateResult::Error(ErrorGuard { error }) => break Err(error),
+            }
+        };
+        self.clean_up_context();
+        outcome
     }
 }
 
@@ -301,6 +324,8 @@ mod tests {
     struct MockStorage {
         unfinished: HashMap<usize, Vec<TestEvent>>,
         finished: HashMap<usize, Vec<TestEvent>>,
+        /// Marking a machine finished fails.
+        fail_mark: bool,
     }
 
     impl MockStorage {
@@ -308,9 +333,14 @@ mod tests {
             MockStorage {
                 unfinished: HashMap::new(),
                 finished: HashMap::new(),
+                fail_mark: false,
             }
         }
     }
+
+    /// The storage could not do what it was asked.
+    #[derive(Debug, Eq, PartialEq)]
+    struct StorageFailure;
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum TestEvent {
@@ -331,22 +361,25 @@ mod tests {
     impl StateMachineStorage for MockStorage {
         type MachineId = usize;
         type DbRepr = TestRepr;
-        type Error = Infallible;
+        type Error = StorageFailure;
 
-        async fn store_repr(&mut self, _id: usize, _repr: TestRepr) -> Result<(), Infallible> { Ok(()) }
-        async fn get_repr(&self, _id: usize) -> Result<TestRepr, Infallible> { Ok(TestRepr) }
-        async fn has_record_for(&mut self, _id: &usize) -> Result<bool, Infallible> { Ok(false) }
+        async fn store_repr(&mut self, _id: usize, _repr: TestRepr) -> Result<(), StorageFailure> { Ok(()) }
+        async fn get_repr(&self, _id: usize) -> Result<TestRepr, StorageFailure> { Ok(TestRepr) }
+        async fn has_record_for(&mut self, _id: &usize) -> Result<bool, StorageFailure> { Ok(false) }
 
-        async fn store_event(&mut self, id: usize, event: TestEvent) -> Result<(), Infallible> {
+        async fn store_event(&mut self, id: usize, event: TestEvent) -> Result<(), StorageFailure> {
             self.unfinished.entry(id).or_default().push(event);
             Ok(())
         }
 
-        async fn get_unfinished(&self) -> Result<Vec<usize>, Infallible> {
+        async fn get_unfinished(&self) -> Result<Vec<usize>, StorageFailure> {
             Ok(self.unfinished.keys().copied().collect())
         }
 
-        async fn mark_finished(&mut self, id: usize) -> Result<(), Infallible> {
+        async fn mark_finished(&mut self, id: usize) -> Result<(), StorageFailure> {
+            if self.fail_mark {
+                return Err(StorageFailure);
+            }
             let events = self.unfinished.remove(&id).unwrap();
             self.finished.insert(id, events);
             Ok(())
@@ -359,10 +392,14 @@ mod tests {
     enum TestError {
         /// The run was ended by the answer of the machine.
         Ended,
+        /// The machine could not start.
+        NotStarted,
+        /// The storage failed.
+        Storage,
     }
 
-    impl From<Infallible> for TestError {
-        fn from(never: Infallible) -> Self { match never {} }
+    impl From<StorageFailure> for TestError {
+        fn from(_: StorageFailure) -> Self { TestError::Storage }
     }
 
     /// How the machine answers the transition into the state that emits `at`.
@@ -379,6 +416,12 @@ mod tests {
         applied: Vec<TestEvent>,
         /// The answer of the machine to one event; every other event is stored and the run goes on.
         answer_at: Option<(TestEvent, Mode)>,
+        /// The start fails at its first step, the reentrancy lock.
+        fail_start: bool,
+        /// How many times the runtime context was set up.
+        context_inits: usize,
+        /// How many times the runtime context was cleaned up.
+        clean_ups: usize,
     }
 
     impl TestMachine {
@@ -388,6 +431,9 @@ mod tests {
                 storage,
                 applied: Vec::new(),
                 answer_at: None,
+                fail_start: false,
+                context_inits: 0,
+                clean_ups: 0,
             }
         }
     }
@@ -420,10 +466,15 @@ mod tests {
             Ok((RestoredMachine { machine }, state))
         }
 
-        async fn acquire_reentrancy_lock(&self) -> Result<(), TestError> { Ok(()) }
+        async fn acquire_reentrancy_lock(&self) -> Result<(), TestError> {
+            if self.fail_start {
+                return Err(TestError::NotStarted);
+            }
+            Ok(())
+        }
         fn spawn_reentrancy_lock_renew(&mut self, _guard: ()) {}
-        fn init_additional_context(&mut self) {}
-        fn clean_up_context(&mut self) {}
+        fn init_additional_context(&mut self) { self.context_inits += 1; }
+        fn clean_up_context(&mut self) { self.clean_ups += 1; }
         fn before_store(&mut self, event: &TestEvent) -> TransitionAnswer<TestError> {
             match self.answer_at {
                 Some((at, Mode::StoreAndEnd)) if at == *event => TransitionAnswer::StoreAndEnd(TestError::Ended),
@@ -600,5 +651,59 @@ mod tests {
             Some(&all),
             "the resumed run did not finish"
         );
+        assert_eq!(restored.machine.clean_ups, 1, "the resumed run did not clean up once");
+    }
+
+    /// A run that reached its final state is marked finished and cleans up its runtime context once.
+    #[test]
+    fn a_finished_run_cleans_up_once() {
+        let (result, machine) = run_with_answer(None);
+        assert_eq!(result, Ok(()), "the run did not end normally");
+        assert_eq!(machine.context_inits, 1, "the runtime context was not set up once");
+        assert_eq!(machine.clean_ups, 1, "the runtime context was not cleaned up once");
+    }
+
+    /// A run that a state or a transition ended with an error cleans up its runtime context once, at once.
+    #[test]
+    fn a_run_ended_by_an_error_cleans_up_once() {
+        for mode in [Mode::StoreAndEnd, Mode::EndWithoutStoring] {
+            let (result, machine) = run_with_answer(Some((TestEvent::EnteredC, mode)));
+            assert_eq!(result, Err(TestError::Ended), "the run did not end with the error");
+            assert_eq!(machine.clean_ups, 1, "the runtime context was not cleaned up once");
+            assert!(machine.storage.finished.is_empty(), "the machine was marked finished");
+        }
+    }
+
+    /// A run whose start failed sets up nothing and cleans up nothing.
+    #[test]
+    fn a_run_whose_start_failed_cleans_up_nothing() {
+        let mut machine = TestMachine::new(1, MockStorage::empty());
+        machine.fail_start = true;
+        let result = block_on(machine.run(Box::new(StateA)));
+        assert_eq!(
+            result,
+            Err(TestError::NotStarted),
+            "the run did not end with the start error"
+        );
+        assert_eq!(machine.context_inits, 0, "the runtime context was set up");
+        assert_eq!(machine.clean_ups, 0, "the runtime context was cleaned up");
+        assert!(machine.applied.is_empty(), "a state ran");
+    }
+
+    /// A run that reached its final state but could not be marked finished ends with the storage error and still
+    /// cleans up its runtime context once.
+    #[test]
+    fn a_run_that_could_not_be_marked_finished_cleans_up_once() {
+        let mut storage = MockStorage::empty();
+        storage.fail_mark = true;
+        let mut machine = TestMachine::new(1, storage);
+        let result = block_on(machine.run(Box::new(StateA)));
+        assert_eq!(
+            result,
+            Err(TestError::Storage),
+            "the run did not end with the storage error"
+        );
+        assert_eq!(machine.clean_ups, 1, "the runtime context was not cleaned up once");
+        assert!(machine.storage.finished.is_empty(), "the machine was marked finished");
     }
 }
