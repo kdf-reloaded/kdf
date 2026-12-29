@@ -1640,15 +1640,17 @@ pub struct TransactionIdentifier {
 }
 
 impl TransactionIdentifier {
-    /// The identifier of `tx`, a transaction the node found or sent. A placeholder that stands for a refund by the
-    /// chain keeps the HTLC id and the closing height it carries (CRD ch.18 D18.11.3 option (b)).
-    /// Whether this is the placeholder of a claim read from the HTLC record: empty transaction bytes and the SHA-256 of
-    /// the empty byte string as the hash. The caller also asks the coin whether it refunds payments by the chain.
+    /// Whether this is the placeholder of a claim read from the HTLC record: empty transaction bytes, the SHA-256 of
+    /// the empty byte string as the hash, and no refund by the chain (that placeholder has the same bytes and hash).
+    /// The caller also asks the coin whether it refunds payments by the chain.
     pub(crate) fn is_record_claim_placeholder(&self) -> bool {
         self.tx_hex.0.is_empty()
+            && self.chain_refund.is_none()
             && hex::encode(&self.tx_hash.0) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     }
 
+    /// The identifier of `tx`, a transaction the node found or sent. A placeholder that stands for a refund by the
+    /// chain keeps the HTLC id and the closing height it carries (CRD ch.18 D18.11.3 option (b)).
     pub(crate) fn of_transaction(tx: &TransactionEnum) -> TransactionIdentifier {
         // The stand-in for a claim that was not found is named by the empty placeholder (item 2 of the note).
         if let Some((tx_hex, tx_hash)) = tx.record_claim_placeholder() {

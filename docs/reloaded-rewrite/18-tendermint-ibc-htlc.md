@@ -1340,8 +1340,9 @@ The module refunds an expired HTLC itself; there is no refund message
 >      with the refund-failed event, with a text saying that the payment
 >      was claimed by the other side and its secret was not read, once
 >      the maker payment is refunded or the maker coin's refund gate
->      allows its refund. A maker needs no claim
->      transaction, because it knows its own secret: the state alone
+>      answers that the maker payment has reached its refund time (by
+>      the wall clock for a coin with the default gate). A maker needs no
+>      claim transaction, because it knows its own secret: the state alone
 >      leads it on (maintainer's decision of 2026-12-29). A maker with a
 >      recorded taker payment claims that payment first, and writes the
 >      refund-failed event only when the claim fails or is past its
@@ -1479,8 +1480,8 @@ The module refunds an expired HTLC itself; there is no refund message
 > read from the HTLC record, not by a hash. Until the stand-in or the
 > claim is found, the taker's refund look keeps waiting and its
 > undetermined-look cap does not end the step; that search ends once
-> the maker coin's refund gate allows the maker's refund or the maker
-> payment is refunded. Rebuilding a taker record from a maker record
+> the maker coin's refund gate answers that the maker payment has
+> reached its refund time, or the maker payment is refunded. Rebuilding a taker record from a maker record
 > takes the maker's own secret where the identifier is that placeholder.
 > The lab rows of T18.11.19 are not part of this change.
 

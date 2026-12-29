@@ -706,7 +706,7 @@ fn tm_chain_refund_the_record_of_each_dialect_keeps_its_secret() {
             &bytes,
         )
         .expect("a record");
-        assert_eq!(record.secret(), Some("abcd"), "{}", chain.ticker());
+        assert!(record.secret() == Some("abcd"), "{}", chain.ticker());
     }
 }
 
@@ -750,14 +750,14 @@ fn tm_chain_refund_a_record_secret_that_is_not_usable_leaves_the_claim_not_found
         let fx = fixture(chain);
         let (payment, id) = own_payment(&fx, chain);
         let other_secret = hex::encode([0x45u8; 32]);
-        for record_secret in ["", "zz", "4444", other_secret.as_str()] {
+        for (case, record_secret) in ["", "zz", "4444", other_secret.as_str()].into_iter().enumerate() {
             completed_without_a_claim(&fx, chain, &id, record_secret);
             let err = search_my(&fx, &payment).expect_err("no claim and no usable secret");
             assert!(crate::swap_evidence::is_claim_unseen(&err), "{err}");
             assert!(!crate::swap_evidence::is_undetermined(&err), "{err}");
             assert!(
                 matches!(look(&fx, &payment), Ok(OwnPaymentLook::Completed)),
-                "{record_secret}"
+                "case {case} of the unusable record secrets"
             );
         }
     }

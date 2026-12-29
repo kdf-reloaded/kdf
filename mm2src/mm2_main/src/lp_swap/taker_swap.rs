@@ -11032,7 +11032,7 @@ mod taker_swap_tests {
 
         let (_, events) = block_on(taker_swap.refund_taker_payment_paced(cap_pacing())).unwrap();
 
-        assert!(refund_failed_text_of(&events).contains("can now be refunded by the maker"));
+        assert!(refund_failed_text_of(&events).contains("has reached its refund time"));
     }
 
     /// N2: a gate that says to wait, or one that cannot be read, keeps the search going, past any time on the clock,
@@ -13665,11 +13665,14 @@ mod taker_swap_tests {
                 &coins::tendermint::CosmosTransaction::claim_from_record(vec![1], vec![2]).into(),
             );
             assert!(placeholder.is_record_claim_placeholder());
+            // The placeholder of a refund by the chain has the same bytes and hash, and is not this one.
+            assert!(!super::chain_refund_identifier().is_record_claim_placeholder());
             // (identifier, the coin refunds by the chain)
             let cases = [
                 (placeholder.clone(), false),
                 (TransactionIdentifier::empty(), true),
                 (TransactionIdentifier::empty(), false),
+                (super::chain_refund_identifier(), true),
             ];
             for (recorded, by_chain) in cases {
                 let now = start_clock();

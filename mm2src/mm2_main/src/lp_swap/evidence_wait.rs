@@ -221,11 +221,11 @@ pub(crate) fn refund_in_text(tx: &coins::TransactionEnum) -> String {
 }
 
 /// The text of the event that ends the taker's search for the secret of a claim it cannot read, once the maker payment
-/// can be refunded by the maker. `ticker` is the taker coin's, `maker_ticker` the maker coin's.
+/// has reached its refund time. `ticker` is the taker coin's, `maker_ticker` the maker coin's.
 pub(crate) fn claimed_secret_unread_text(ticker: &str, maker_ticker: &str) -> String {
     format!(
         "{ticker} taker payment was claimed by the other side, but its secret could not be read; the {maker_ticker} \
-         maker payment can now be refunded by the maker; manual recovery applies"
+         maker payment has reached its refund time; manual recovery applies"
     )
 }
 
