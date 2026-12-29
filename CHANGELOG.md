@@ -157,6 +157,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   falls short. The ERC20 allowance of the taker funding now covers the payment and the dex fee. The legacy swap's
   check is not changed. Detail: PR #755; CRD ch.52, status note of 2026-12-28 after R12.
 
+#### ARRR and other shielded coins
+
+- **A shielded coin that declares both a sighash suffix and version 6 transactions sends them in one word.** The
+  protocol information of an order carries one map of the capabilities a coin declares, and a peer reads only that
+  first map. A shielded coin whose entry set a non-zero `sighash_suffix` sent the suffix map and then a second map
+  for `tx_v6`, so peers did not see `tx_v6` and declined its orders where they require it. No swap was at risk. The
+  coin now sends one map with both keys in ascending order. Only an entry without `overwintered: 1` could carry a
+  suffix, because activation refuses a suffix on an overwintered entry; ARRR as configured sends the same bytes as
+  before, and so does every coin that declares one key or none. Detail: CRD ch.59 R59.4A.1.
+
 ### Tests
 
 - **A test on a local EVM chain counts the requests of a client loop.** It activates a platform coin and a token
