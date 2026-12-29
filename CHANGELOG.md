@@ -316,6 +316,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`v1-watchers-more-families`](docs/plans/v1-watchers-more-families.md) — Step 1 names its planned
   follow-ups: the end of the shorter pause, the back-off, and the unclear look from the refund deadline on. In
   PR #764.
+- [`v2-swap-watchers`](docs/plans/v2-swap-watchers.md) — admission of a v2 job gets bounds: a length bound on
+  every field of the message, a bounded waiting room for a message whose output is not on the chain yet, the node's
+  swap minimum as the least value of the output, and the kind of job as part of the job's key. Decisions 19 to 22.
+- [`v1-watchers-more-families`](docs/plans/v1-watchers-more-families.md) — Step 5 names what a watcher checks on
+  the chain before it sends a maker's claim again, and when the maker may publish that claim; Step 7 names the
+  limits on a watcher's own contract call.
 
 ## [0.6.1-beta.1] — 2026-12-28
 
