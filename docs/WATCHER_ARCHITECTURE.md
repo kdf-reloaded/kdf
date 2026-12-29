@@ -156,7 +156,8 @@ watcher then works in this order:
      puts the secret into the pre-signed claim and sends it under the rule of section 7.7, then follows that
      claim until it is final.
    - *Not spent at the refund start:* after the coin's own check that the payment can be refunded, the watcher
-     sends the pre-signed refund as it received it.
+     sends the pre-signed refund as it received it. While that check answers "not yet", the search goes on in
+     every round, and a claim or refund found then is handled as above (section 7.6).
 4. **After a refund the job goes on.** It follows the taker payment's output until one spend of it is final. If
    that spend is the maker's claim, the watcher claims the maker payment for the taker. While the maker's claim
    is seen and not final, the watcher sends that claim again in place of its own refund, until the refund
@@ -224,8 +225,9 @@ conversion of the funding, because the taker signs it only after it has checked 
 **What a v2 watcher holds back once the maker's secret is public.** The maker's secret is public once the
 maker's claim of the taker payment is seen, mined or not. From then on the watcher sends the last claim it saw
 again, and a claim that disappears from its backend changes nothing. It does not send the maker's refund of the
-maker payment again, whichever job it holds, except by the one return below. It holds the taker's refund of the
-taker payment back until the refund deadline, and from then on follows the rule of section 7.7. A watcher that
+maker payment again, whichever job it holds, except by the one return below. Before each send of that refund it
+looks at the taker payment in the same round (section 7.6). It holds the taker's refund of the taker payment back
+until the refund deadline, and from then on follows the rule of section 7.7. A watcher that
 stops costs a party time; a refund sent next to a claim that confirms later can cost a party its coins.
 
 **The one return to the maker's refund.** The taker-payment script has two branches: the refund by lock time,
@@ -365,7 +367,7 @@ Every check is a read of the chain or of the message and costs the watcher nothi
 | The maker payment | fetched by its identifier when the watcher waits for the taker's own claim; from the refund deadline on, before a refund after a seen maker's claim, a look that it is not claimed, or is refunded | script and amount |
 | The pre-signed transactions | the script carried by the refund, as above | each spends the expected output, its lock time and sequence fit its use, and its signature verifies against the signer's key. Where it pays is the signer's choice |
 | The secret | read from the maker's claim and checked against the swap's hash before any use | read from the chain and checked against the hash |
-| Before a refund | an answer that the output is not spent, and the coin's own check that the lock time has passed on the chain | the output is unspent at its lock time plus the refund margin |
+| Before a refund | an answer that the output is not spent, and the coin's own check that the lock time has passed on the chain | the output is unspent at its lock time plus the refund margin, by clear looks of the same round (section 7.6) |
 
 The v1 checks include no amount, because the v1 message carries none.
 
@@ -472,21 +474,40 @@ Sources: [plan `v2-swap-watchers`][p-v2], section 4 ("Settings", "Spread") and d
 Sources: [plan `v2-swap-watchers`][p-v2], section 4 ("Deadlines") and decisions 7 and 8;
 [plan `v1-watchers-more-families`][p-v1f], "Time limits (all steps)".
 
-### 7.6 Looks near the deadlines
+### 7.6 Looks: in every wait, and near the deadlines
 
-A coin's margin can be shorter than one `search_interval`, so one failed read at a deadline could push the next
-try past the lock time. Therefore:
+**No wait stops the looks.** In each round of every wait the watcher first looks at every output the job
+follows and acts on what it finds; only then does it send anything. This holds also while a refund is due and
+the chain does not accept it yet.
+
+- A pause between two rounds is never longer than `search_interval` with the spread, whatever wait the coin's
+  own answer names.
+- A refund is sent only in a round whose looks gave clear answers. A look that fails or stays unclear holds the
+  refund for that round. It is never taken as "not spent" or as "no claim seen".
+- No wait is open-ended. Each ends at the job's end at the latest (section 7.8). A chain that stands still, or a
+  backend that gives no clear answer, keeps a job waiting until then and no longer.
+- A held refund backs off. A refund is held while it is due and the chain does not accept it yet, or while a
+  look stays unclear. Where no deadline is ahead, each further round that changes nothing doubles the pause,
+  from `search_interval` with the spread up to one hour with the spread, as the reads of the secret do. That is
+  from the maker payment's lock time on for a refund of the taker payment, and from the start for the v2
+  refunds of the funding and of the maker payment. A round that finds a change goes back to the interval.
+
+**Near the deadlines.** A coin's margin can be shorter than one `search_interval`, so one failed read at a
+deadline could push the next try past the lock time. Therefore:
 
 - the watcher looks exactly at the refund deadline and exactly at the claim deadline, whatever its interval;
 - from the refund deadline on, the pause between two looks is
   `min(search_interval with the spread, the smaller of the two coins' margins / 3)`, and at least 1 second. With
   two margins of 180 s and the default interval that is 60 s;
-- this holds for every wait that follows the taker payment, before and after a claim or refund is seen;
+- this holds for every wait that follows the taker payment, before and after a claim or refund is seen, and for
+  the wait in which a refund of the taker payment is due and not yet accepted, there until the maker payment's
+  lock time;
 - the deadlines do not move;
 - the watcher logs a warning when it admits a job whose refund deadline is at or before the taker payment's lock
   time. Only the short lock durations of a test lab reach that.
 
-Sources: [plan `v2-swap-watchers`][p-v2], section 4 ("Looks around the deadlines") and decision 12;
+Sources: [plan `v2-swap-watchers`][p-v2], section 4 ("Looks around the deadlines", "Every wait looks", "Every
+wait has an end", "A held refund backs off") and decisions 12, 15 and 16;
 [plan `v1-watchers-more-families`][p-v1f], "Time limits (all steps)".
 
 ### 7.7 A claim that races a refund
@@ -612,6 +633,10 @@ Reading the table:
   9,000, not final. That is after the taker payment's lock time and after the taker's own chance, so the watcher
   waits for the claim to be final and sends it again meanwhile. If the claim is final at 9,600, the watcher
   claims the maker payment then. If it is still not final at 15,150 and still seen, the watcher claims then.
+- A refund that the chain does not accept yet (section 7.6): with a spread of 0 the refund of the taker payment
+  is due at 11,700, and the chain answers "not yet". The watcher looks again every 300 s, from 14,970 every
+  60 s, and exactly at 14,970 and at 15,150. A maker's claim that appears meanwhile is found in the next round.
+  From 15,600 on, rounds that change nothing double the pause: 300, 600, 1,200, 2,400, then 3,600 s.
 - The job's end: 30 days are 2,592,000 s. A v1 taker job ends at the latest at 15,600 + 2,592,000 = 2,607,600.
   A v2 job ends at the latest at 23,400 + 2,592,000 = 2,615,400.
 
@@ -797,6 +822,7 @@ Built on `dev` on 2026-12-29:
 | After a refund, the watcher helps the maker's claim until the refund deadline | the same step | not released yet |
 | A claim that is not final does not lead to the claim of the maker payment at once | the same step | not released yet |
 | The time rules of section 7 for the v1 taker jobs: the two deadlines, the spread, the looks at the deadlines, the look before a refund after a seen claim, and the job end 30 days after the maker payment's lock time | the same step (its fourth part) and "Time limits (all steps)"; [CRD ch.09][ch09] §9.10B, status note of 2026-12-27 ("each watcher job keeps two deadlines") | not released yet |
+| The looks go on while a refund is due and not yet accepted, and a held refund backs off (section 7.6) | the same step | not released yet |
 
 Planned:
 

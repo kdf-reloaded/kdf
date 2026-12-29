@@ -207,6 +207,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   describes the two deadlines, the delay of each job, the looks at the deadlines, the job end 30 days after the
   maker payment's lock time and the new layout of the stored jobs as built, and no longer describes the fixed
   bound they replaced. No code changed. Detail: PR #759.
+- **The watcher architecture document says that no wait stops a watcher's looks.** Section 7.6 of
+  [`docs/WATCHER_ARCHITECTURE.md`](docs/WATCHER_ARCHITECTURE.md) now describes the looks in every round of every
+  wait, also while a refund is due and the chain does not accept it yet, the end of every wait at the job's end,
+  and the growing pauses of a held refund. No code changed.
 
 ### Plans touched
 
@@ -290,6 +294,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`v2-swap-watchers`](docs/plans/v2-swap-watchers.md) — while the maker's claim of the taker payment is seen and
   not final, the watcher holds its refund of the taker payment back only until the refund deadline, as the v1
   jobs do, instead of never sending it. The end of a job gets no random delay. Decision 14; in PR #751.
+- [`v2-swap-watchers`](docs/plans/v2-swap-watchers.md) — no wait of a watcher job stops its looks: in every
+  round, also while a refund is due and the chain does not accept it yet, the watcher first looks at every output
+  the job follows, pauses no longer than its search interval, and sends a refund only after clear answers. Every
+  wait ends at the job's end, and a held refund backs off up to one hour once no deadline is ahead. Decisions 15
+  and 16.
 
 ## [0.6.1-beta.1] — 2026-12-28
 
