@@ -210,6 +210,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Plans touched
 
+- [`claim-care-by-chain-time`](docs/plans/claim-care-by-chain-time.md) — new, planning: the care of a swap's own
+  claim (sending it again and raising its fee) ends by the claimed coin's chain time, not by the wall clock, for
+  legacy and version-two swaps; a fee raise only after a new block; and no swap starts on a coin whose chain shows no
+  new block for too long, with a measured block time per family; in PR #762.
 - [`evm-call-grouping-and-caching`](docs/plans/evm-call-grouping-and-caching.md) — in progress: Stage 0 (request
   counters and the bot-loop test) in PR #727; Stage 1 items 1 to 6 (cached balance and allowance reads, the wider fee
   reuse) and the order loop's part of item 9 in PR #750. The balance watch of a whole platform with one grouped call
