@@ -1406,7 +1406,7 @@ The module refunds an expired HTLC itself; there is no refund message
 > 7. Item 7: no send after the deadline; a sent transaction is waited for
 >    up to its timeout height.
 >
-> **As built (2026-12-29; PR #760).** The node carries the refund by the chain inside the
+> **As built (2026-12-29; PR #761).** The node carries the refund by the chain inside the
 > Tendermint transaction value: the placeholder is the default raw
 > transaction plus the optional `chain_refund` member, so every consumer of
 > a found refund keeps working and the text sites read the member. The
