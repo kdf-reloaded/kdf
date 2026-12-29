@@ -211,10 +211,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Plans touched
 
 - [`claim-care-by-chain-time`](docs/plans/claim-care-by-chain-time.md) — new, planning: the care of a swap's own
-  claim (sending it again and raising its fee) ends by a chain fact of the claimed coin, not by the wall clock, for
-  legacy and version-two swaps (which chain fact gives the care up is still open); a Tendermint refund gate by the
-  HTLC's expiry height; a fee raise only after a new block; and no order is placed, matched or started on a coin
-  whose chain shows no new block for too long, with a measured block time per family; in PR #762.
+  claim (sending it again and raising its fee) ends only when the claim or the counterparty's refund is confirmed,
+  for legacy and version-two swaps; a party's long waits end 30 days after the swap's last lock time and stay
+  recoverable; the version-two searches for a claim read on instead of ending after an hour; one back-off rule for
+  party waits; a Tendermint refund gate by the HTLC's state and expiry height; a fee raise only after a new block;
+  the stale-tip warning in every wait that depends on a chain's time; and no order is announced, matched or started
+  on a coin whose chain shows no new block for too long, with a measured block time per family; in PR #762.
 - [`evm-call-grouping-and-caching`](docs/plans/evm-call-grouping-and-caching.md) — in progress: Stage 0 (request
   counters and the bot-loop test) in PR #727; Stage 1 items 1 to 6 (cached balance and allowance reads, the wider fee
   reuse) and the order loop's part of item 9 in PR #750. The balance watch of a whole platform with one grouped call
