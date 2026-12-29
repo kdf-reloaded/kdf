@@ -252,10 +252,13 @@ pub(super) fn read_ended_line(uuid: &Uuid, ticker: &str, claim: &TransactionIden
 /// The INFO line of a look that found a spend with the swap's secret by another transaction than the current claim.
 pub(super) fn claim_adopted_line(uuid: &Uuid, ticker: &str, claim: &TransactionIdentifier) -> String {
     format!(
-        "Swap {}: the {} payment is spent by {:02x}, which carries the swap's secret; that claim is read from now on",
+        "Swap {}: the {} payment is spent by {}, which carries the swap's secret; that claim is read from now on",
         id_for_log(uuid),
         ticker,
-        claim.tx_hash
+        match claim.is_record_claim_placeholder() {
+            true => super::evidence_wait::CLAIM_FROM_RECORD_TEXT.to_owned(),
+            false => format!("{:02x}", claim.tx_hash),
+        }
     )
 }
 
@@ -404,6 +407,8 @@ pub(super) async fn wait_for_own_claim<C: OwnClaim + ?Sized>(
             }
             // R130 item 2: a look at the counterparty's payment before each resend.
             match party.look_at_claimed_payment(pacing.look_bound_secs).await {
+                // The claim read from the HTLC record was never sent; the state of the HTLC says it is final.
+                ClaimLook::Spent(tx) if tx.is_claim_from_record() => return ClaimWaitEnd::Confirmed,
                 ClaimLook::Spent(tx) => {
                     claim = identifier(&tx);
                     broadcast_stopped = false;
@@ -451,6 +456,8 @@ pub(super) async fn wait_for_own_claim<C: OwnClaim + ?Sized>(
             // R138 due at the same time, and a replacement that was sent moves that broadcast an interval on.
             raise.attempted((pacing.now_secs)(), &pacing);
             let raise_now = match party.look_at_claimed_payment(pacing.look_bound_secs).await {
+                // The claim read from the HTLC record was never sent; the state of the HTLC says it is final.
+                ClaimLook::Spent(tx) if tx.is_claim_from_record() => return ClaimWaitEnd::Confirmed,
                 ClaimLook::Spent(tx) => {
                     if tx.tx_hash() != claim.tx_hash {
                         claim = identifier(&tx);
@@ -507,6 +514,8 @@ pub(super) async fn wait_for_own_claim<C: OwnClaim + ?Sized>(
             let newest = raise.as_ref().and_then(ClaimRaise::newest).cloned();
             // R138 item 2: a look before each broadcast.
             match party.look_at_claimed_payment(pacing.look_bound_secs).await {
+                // The claim read from the HTLC record was never sent; the state of the HTLC says it is final.
+                ClaimLook::Spent(tx) if tx.is_claim_from_record() => return ClaimWaitEnd::Confirmed,
                 ClaimLook::Spent(tx) if tx.tx_hash() == claim.tx_hash => (),
                 ClaimLook::Spent(tx) => {
                     claim = identifier(&tx);

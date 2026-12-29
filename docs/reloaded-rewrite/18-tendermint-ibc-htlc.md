@@ -1332,11 +1332,15 @@ The module refunds an expired HTLC itself; there is no refund message
 >      already takes when it finds that claim. When the search finds no
 >      claim, the taker reads the secret from the module's HTLC record,
 >      which keeps it after a claim in both dialects (public module
->      source), and takes the same path with that secret, so it claims
->      the maker payment; a record secret that does not match the swap's
->      secret hash is not used, and the taker then keeps searching and
->      does not write the refund-failed event while the HTLC is
->      `Completed`. A maker needs no claim
+>      source; to be confirmed by a required lab row of step S6), and takes
+>      the same path with that secret, so it claims the maker payment; a
+>      record secret that does not match the swap's secret hash is not
+>      used, and the taker then keeps searching and does not write the
+>      refund-failed event while the HTLC is `Completed`. The search ends
+>      with the refund-failed event, with a text saying that the payment
+>      was claimed by the other side and its secret was not read, once
+>      the maker payment is refunded or the maker coin's refund gate
+>      allows its refund. A maker needs no claim
 >      transaction, because it knows its own secret: the state alone
 >      leads it on (maintainer's decision of 2026-12-29). A maker with a
 >      recorded taker payment claims that payment first, and writes the
@@ -1421,7 +1425,10 @@ The module refunds an expired HTLC itself; there is no refund message
 >    the secret from the HTLC record, and a record secret that does not
 >    match leads to no refund-failed event; `Open` past the expiry height
 >    plus ten and past the machine's refund deadline writes the
->    refund-failed event, and not before both.
+>    refund-failed event, and not before both; the taker's search for a
+>    secret it cannot read ends once the maker payment is refunded or
+>    can be; a maker whose taker-payment HTLC is `Completed` finishes
+>    with its claim counted as confirmed.
 > 3. Item 3: the event round-trips with and without `chain_refund`, and a
 >    reference record with a null payload loads as before.
 > 4. Item 4: the recovery answer and the look name the HTLC id and the
@@ -1466,9 +1473,14 @@ The module refunds an expired HTLC itself; there is no refund message
 > only the record's secret, after checking it against the secret hash; it
 > is never broadcast, every reader of a found claim reads the secret from
 > it, and a record keeps for it the empty placeholder identifier of item 3
-> without the `chain_refund` member. Until the stand-in or the claim is
-> found, the taker's refund look keeps waiting and its undetermined-look
-> cap does not end the step. Rebuilding a taker record from a maker record
+> without the `chain_refund` member. The stand-in is final: a maker that
+> finds one for the taker payment counts its claim as confirmed without
+> a confirmation read, in the swap and in recovery, and logs name it as
+> read from the HTLC record, not by a hash. Until the stand-in or the
+> claim is found, the taker's refund look keeps waiting and its
+> undetermined-look cap does not end the step; that search ends once
+> the maker coin's refund gate allows the maker's refund or the maker
+> payment is refunded. Rebuilding a taker record from a maker record
 > takes the maker's own secret where the identifier is that placeholder.
 > The lab rows of T18.11.19 are not part of this change.
 

@@ -3,10 +3,10 @@ use super::check_balance::{check_my_coin_balance_for_swap, CheckBalanceError, Ch
 use super::claim_request::ClaimRequests;
 use super::claim_retry::{still_claiming_text, ClaimRetry};
 use super::display_amounts::DisplayDecimals;
-use super::evidence_wait::{chain_refund_overdue_text, clock_secs, doubling_pause_secs, non_final_retry_text,
-                           refund_by_text, refund_cap_text, refund_gate_cap_text, refund_in_text,
-                           retry_while_undetermined, secret_unread_maker_refunded_text, undetermined_refund_deadline,
-                           with_fix_hint, Read, WaitLog};
+use super::evidence_wait::{chain_refund_overdue_text, claimed_secret_unread_text, clock_secs, doubling_pause_secs,
+                           non_final_retry_text, refund_by_text, refund_cap_text, refund_gate_cap_text,
+                           refund_in_text, retry_while_undetermined, secret_unread_maker_refunded_text, spend_in_text,
+                           undetermined_refund_deadline, with_fix_hint, Read, WaitLog};
 use super::kept_send_follow::{followed_send, kept_refund_is_held, tx_of_the_failure_event, wait_if_followed,
                               with_wait_end, FollowedStep, KeptSendEnd, KeptSendPacing, KEPT_SEND_PACING};
 use super::legacy_claim_wait::{broadcast_recorded_claim, classify_claim_look, identifier, own_payment_allows_claim,
@@ -3649,8 +3649,7 @@ impl TakerSwap {
             },
         };
         drop(send_abort_handle);
-        let tx_hash = tx.tx_hash();
-        log!({"Taker payment spend tx {:02x}", tx_hash });
+        log!({"Taker payment spend tx {}", spend_in_text(&tx) });
         // A claim the node could not find, stood in for by the secret of the module's record, is named by the empty
         // placeholder; the secret is read from the claim itself.
         let tx_ident = TransactionIdentifier::of_transaction(&tx);
@@ -3745,10 +3744,10 @@ impl TakerSwap {
                     match spend_secret(&self.maker_coin, secret_hash, &claim.tx_hex()).await {
                         Ok(secret) => {
                             info!(
-                                "Swap {}: the {} maker payment is claimed by {:02x}, a watcher's claim that carries the swap's secret; it is recorded and its confirmation is followed",
+                                "Swap {}: the {} maker payment is claimed by {}, a watcher's claim that carries the swap's secret; it is recorded and its confirmation is followed",
                                 uuid,
                                 maker_ticker,
-                                claim.tx_hash()
+                                spend_in_text(&claim)
                             );
                             return SecretOfSpend::ClaimedByWatcher {
                                 secret,
@@ -3762,9 +3761,9 @@ impl TakerSwap {
                         },
                         // The claim stays the evidence; the next round reads it again.
                         Err(e) => debug!(
-                            "Swap {}: the secret of the claim {:02x} on {} was not read: {}",
+                            "Swap {}: the secret of the claim {} on {} was not read: {}",
                             uuid,
-                            claim.tx_hash(),
+                            spend_in_text(&claim),
                             maker_ticker,
                             self.without_node_names(&e)
                         ),
@@ -4313,9 +4312,21 @@ impl TakerSwap {
                     // An own payment the other side has claimed has no refund to give up on: the search goes on until the
                     // claim, or the secret in the module's record, is read (CRD ch.18, status note of 2026-12-29
                     // after D18.11.3, item 2).
-                    if !coins::swap_evidence::is_claim_unseen(&reason)
-                        && undetermined_refund_deadline(self.wait_refund_until(), *first_could_act)
-                            .is_some_and(|deadline| now >= deadline)
+                    // The search ends only when the maker payment can be refunded by the maker; no wall clock ends it.
+                    if coins::swap_evidence::is_claim_unseen(&reason) {
+                        if self.maker_payment_can_be_refunded(pacing.chain_look_timeout_secs).await {
+                            return Some((Some(TakerSwapCommand::Finish), vec![
+                                TakerSwapEvent::TakerPaymentRefundFailed(
+                                    ERRL!(
+                                        "{}",
+                                        claimed_secret_unread_text(self.taker_coin.ticker(), self.maker_coin.ticker())
+                                    )
+                                    .into(),
+                                ),
+                            ]));
+                        }
+                    } else if undetermined_refund_deadline(self.wait_refund_until(), *first_could_act)
+                        .is_some_and(|deadline| now >= deadline)
                     {
                         if one_host.start_at_cap() {
                             continue;
@@ -4333,11 +4344,30 @@ impl TakerSwap {
         }
     }
 
+    /// Whether the maker payment can be refunded by the maker: the look at it finds its refund final, or the maker
+    /// coin's refund gate at the maker payment's lock time answers that the refund can be made now. A look or a gate
+    /// that cannot be read, or a gate that says to wait, is no.
+    async fn maker_payment_can_be_refunded(&self, bound_secs: f64) -> bool {
+        if let ClaimLook::Refunded(refund) = self.look_at_claimed_payment(bound_secs).await {
+            if self.spend_of_maker_payment_is_final(&refund, clock_secs()).await {
+                return true;
+            }
+        }
+        let lock = self.maker_payment_lock.load(Ordering::Relaxed);
+        matches!(
+            self.maker_coin
+                .can_refund_htlc(lock)
+                .compat()
+                .timeout_secs(bound_secs)
+                .await,
+            Ok(Ok(CanRefundHtlc::CanRefundNow))
+        )
+    }
+
     /// The outcome of a spend of the taker payment whose secret is proven by the swap's hash: the swap goes on to
     /// spend the maker payment (CRD ch.51 R31a).
     fn claim_outcome(&self, tx: coins::TransactionEnum, secret: H256Json) -> RefundChainLook {
-        let tx_hash = tx.tx_hash();
-        log!({"Swap {}: the maker spent the taker payment in {:02x}, spending the maker payment", self.uuid, tx_hash});
+        log!({"Swap {}: the maker spent the taker payment in {}, spending the maker payment", self.uuid, spend_in_text(&tx)});
         RefundChainLook::Outcome(Some(TakerSwapCommand::SpendMakerPayment), vec![
             TakerSwapEvent::TakerPaymentSpent(TakerPaymentSpentData {
                 transaction: TransactionIdentifier::of_transaction(&tx),
@@ -4350,11 +4380,11 @@ impl TakerSwap {
     /// `tx` of the taker payment: no event, one line, and the finish. The swap does not go back to the claim stage.
     fn spend_ends_refund(&self, tx: &coins::TransactionEnum) -> RefundChainLook {
         info!(
-            "Swap {}: the {} taker payment is spent by {:02x}, so it is not refunded; the maker's refund of the maker \
+            "Swap {}: the {} taker payment is spent by {}, so it is not refunded; the maker's refund of the maker \
              payment is confirmed, and the swap ends",
             id_for_log(&self.uuid),
             self.taker_coin.ticker(),
-            tx.tx_hash()
+            spend_in_text(tx)
         );
         RefundChainLook::Outcome(Some(TakerSwapCommand::Finish), Vec::new())
     }
@@ -4979,9 +5009,9 @@ impl TakerSwap {
                             return answer;
                         }
                         return ERR!(
-                            "Maker payment was already spent by {} tx {:02x} (matched the {})",
+                            "Maker payment was already spent by {} tx {} (matched the {})",
                             self.maker_coin.ticker(),
-                            tx.tx_hash(),
+                            spend_in_text(&tx),
                             $maker_key.kind.label()
                         );
                     },
@@ -5202,10 +5232,10 @@ impl TakerSwap {
         match taker_payment_spend {
             Some(spend) => match spend {
                 FoundSwapTxSpend::Spent(tx) if refunds_own_payment => ERR!(
-                    "The {} taker payment was spent by tx {:02x}, so it cannot be refunded; the maker's refund of the \
+                    "The {} taker payment was spent by tx {}, so it cannot be refunded; the maker's refund of the \
                      maker payment is confirmed, and nothing was built (matched the {})",
                     self.taker_coin.ticker(),
-                    tx.tx_hash(),
+                    spend_in_text(&tx),
                     taker_key.kind.label()
                 ),
                 FoundSwapTxSpend::Spent(tx) => {
@@ -10896,7 +10926,12 @@ mod taker_swap_tests {
         static ANSWERS: [OwnLook; 1] = [look_open];
         // The lock time passed a day ago: the refund deadline and the cap of an undetermined read are long past.
         let (taker_swap, _published) = taker_swap_ready_to_refund(86_400 * 2);
+        with_a_maker_payment(&taker_swap);
         start_test_clock();
+        // The maker payment is neither refunded nor can it be refunded yet.
+        maker_payment_search_answering(|| Ok(None));
+        TestCoin::can_refund_htlc
+            .mock_safe(|_, _| MockResult::Return(Box::new(futures01::future::ok(CanRefundHtlc::HaveToWait(10)))));
         TestCoin::search_for_swap_tx_spend_my.mock_safe(|_, _, _, _, _, _, _, _| {
             let search = SEARCHES.fetch_add(1, Ordering::SeqCst);
             let answer = if search < 6 {
@@ -10915,6 +10950,136 @@ mod taker_swap_tests {
 
         assert_goes_on_to_spend_the_maker_payment(next, &events, &taker_swap);
         assert!(SEARCHES.load(Ordering::SeqCst) >= 7);
+    }
+
+    fn maker_payment_search_answering(answer: fn() -> Result<Option<FoundSwapTxSpend>, String>) {
+        TestCoin::search_for_swap_tx_spend_other
+            .mock_safe(move |_, _, _, _, _, _, _, _| MockResult::Return(Box::pin(futures::future::ready(answer()))));
+    }
+
+    /// Mocks the taker's own search: six answers "claim shown, not found", each taking 1,000 s on the test clock,
+    /// then the maker's claim.
+    fn own_search_claim_not_found_six_times(searches: &'static std::sync::atomic::AtomicUsize) {
+        use std::sync::atomic::Ordering;
+        TestCoin::search_for_swap_tx_spend_my.mock_safe(move |_, _, _, _, _, _, _, _| {
+            let answer = if searches.fetch_add(1, Ordering::SeqCst) < 6 {
+                advance_test_clock(UNDETERMINED_ANSWER_SECS);
+                Err(coins::swap_evidence::claim_unseen("ClaimHtlcTxNotFound"))
+            } else {
+                Ok(Some(spent_by_the_maker()))
+            };
+            MockResult::Return(Box::pin(futures::future::ready(answer)))
+        });
+    }
+
+    fn with_a_maker_payment(taker_swap: &TakerSwap) {
+        taker_swap.w().maker_payment = Some(TransactionIdentifier {
+            tx_hex: vec![5u8].into(),
+            tx_hash: vec![6u8].into(),
+            chain_refund: None,
+        });
+    }
+
+    fn refund_failed_text_of(events: &[TakerSwapEvent]) -> String {
+        match events {
+            [TakerSwapEvent::TakerPaymentRefundFailed(error)] => error.error.clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// N2: the own HTLC is claimed, no claim is found and no secret is usable; the search ends when the look at the
+    /// maker payment finds its refund, whatever the gate says.
+    #[test]
+    fn the_search_for_an_unreadable_secret_ends_when_the_maker_payment_is_refunded() {
+        use std::sync::atomic::AtomicUsize;
+        static SEARCHES: AtomicUsize = AtomicUsize::new(0);
+        static LOOKS: AtomicUsize = AtomicUsize::new(0);
+        static ANSWERS: [OwnLook; 1] = [look_open];
+        let (taker_swap, _published) = taker_swap_ready_to_refund(86_400 * 2);
+        with_a_maker_payment(&taker_swap);
+        start_test_clock();
+        own_search_claim_not_found_six_times(&SEARCHES);
+        maker_payment_search_answering(|| Ok(Some(FoundSwapTxSpend::Refunded(eth_tx_for_test().into()))));
+        TestCoin::can_refund_htlc
+            .mock_safe(|_, _| MockResult::Return(Box::new(futures01::future::ok(CanRefundHtlc::HaveToWait(10)))));
+        mock_chain_refunding_coin(&ANSWERS, &LOOKS);
+
+        let (_, events) = block_on(taker_swap.refund_taker_payment_paced(cap_pacing())).unwrap();
+
+        let text = refund_failed_text_of(&events);
+        assert!(
+            text.ends_with(&claimed_secret_unread_text("ticker", "ticker")),
+            "{text}"
+        );
+        assert!(text.contains("manual recovery applies"), "{text}");
+    }
+
+    /// N2: the maker coin's refund gate answers that the refund can be made now.
+    #[test]
+    fn the_search_for_an_unreadable_secret_ends_when_the_maker_refund_gate_opens() {
+        use std::sync::atomic::AtomicUsize;
+        static SEARCHES: AtomicUsize = AtomicUsize::new(0);
+        static LOOKS: AtomicUsize = AtomicUsize::new(0);
+        static ANSWERS: [OwnLook; 1] = [look_open];
+        let (taker_swap, _published) = taker_swap_ready_to_refund(86_400 * 2);
+        with_a_maker_payment(&taker_swap);
+        start_test_clock();
+        own_search_claim_not_found_six_times(&SEARCHES);
+        maker_payment_search_answering(|| Ok(None));
+        TestCoin::can_refund_htlc
+            .mock_safe(|_, _| MockResult::Return(Box::new(futures01::future::ok(CanRefundHtlc::CanRefundNow))));
+        mock_chain_refunding_coin(&ANSWERS, &LOOKS);
+
+        let (_, events) = block_on(taker_swap.refund_taker_payment_paced(cap_pacing())).unwrap();
+
+        assert!(refund_failed_text_of(&events).contains("can now be refunded by the maker"));
+    }
+
+    /// N2: a gate that says to wait, or one that cannot be read, keeps the search going, past any time on the clock,
+    /// until the claim is found.
+    #[test]
+    fn the_search_for_an_unreadable_secret_goes_on_while_the_maker_gate_waits_or_cannot_be_read() {
+        use std::sync::atomic::AtomicUsize;
+        static LOOKS: AtomicUsize = AtomicUsize::new(0);
+        static ANSWERS: [OwnLook; 1] = [look_open];
+        static WAITING: AtomicUsize = AtomicUsize::new(0);
+        static UNREADABLE: AtomicUsize = AtomicUsize::new(0);
+        for (searches, gate_waits) in [(&WAITING, true), (&UNREADABLE, false)] {
+            let (taker_swap, _published) = taker_swap_ready_to_refund(86_400 * 2);
+            with_a_maker_payment(&taker_swap);
+            start_test_clock();
+            own_search_claim_not_found_six_times(searches);
+            maker_payment_search_answering(|| Ok(None));
+            if gate_waits {
+                TestCoin::can_refund_htlc.mock_safe(|_, _| {
+                    MockResult::Return(Box::new(futures01::future::ok(CanRefundHtlc::HaveToWait(10))))
+                });
+            } else {
+                TestCoin::can_refund_htlc.mock_safe(|_, _| {
+                    MockResult::Return(Box::new(futures01::future::err("the node does not answer".to_owned())))
+                });
+            }
+            TestCoin::extract_secret.mock_safe(|_, _, _| MockResult::Return(Ok(MAKER_SECRET.to_vec())));
+            mock_chain_refunding_coin(&ANSWERS, &LOOKS);
+
+            let (next, events) = block_on(taker_swap.refund_taker_payment_paced(cap_pacing())).unwrap();
+
+            assert_goes_on_to_spend_the_maker_payment(next, &events, &taker_swap);
+            assert!(searches.load(std::sync::atomic::Ordering::SeqCst) >= 7);
+        }
+    }
+
+    /// A claim read from the HTLC record is named in a log line without a hash.
+    #[test]
+    fn a_claim_read_from_the_htlc_record_is_named_without_a_hash_in_the_text_of_a_line() {
+        let FoundSwapTxSpend::Spent(claim) = claim_from_the_record() else {
+            unreachable!()
+        };
+        assert_eq!(spend_in_text(&claim), "the claim read from the HTLC record");
+        assert_eq!(
+            spend_in_text(&eth_tx_for_test().into()),
+            format!("{:02x}", eth_tx_for_test().tx_hash())
+        );
     }
 
     /// The same read as any other undetermined look is still capped: only a claim that is shown and not found has no
@@ -13446,6 +13611,85 @@ mod taker_swap_tests {
 
         fn confirm(swap: &TakerSwap) -> (Option<TakerSwapCommand>, Vec<TakerSwapEvent>) {
             block_on(swap.confirm_maker_payment_spend(pacing(), followed::QUICK)).unwrap()
+        }
+
+        /// The taker's claim stage with the claim read from the HTLC record (the module shows the maker payment
+        /// claimed, no claim is found): the claim is recorded as the empty placeholder, the confirm stage ends with
+        /// `MakerPaymentSpendConfirmed`, and no claim is sent, broadcast, raised or read for confirmation and no
+        /// claim variant is recorded.
+        #[test]
+        fn a_claim_read_from_the_htlc_record_is_final_in_the_claim_stages_and_nothing_is_sent_or_recorded() {
+            let now = start_clock();
+            let mut swap = taker_swap_with_the_secret(now + 3_600);
+            let dbdir = with_a_record_of_its_own(&mut swap);
+            swap.resumed_at_claim_step.store(true, Ordering::Relaxed);
+            TestCoin::refunds_own_payment_by_chain.mock_safe(|_| MockResult::Return(true));
+            let stand_in: TransactionEnum =
+                coins::tendermint::CosmosTransaction::claim_from_record(vec![1, 2, 3], vec![4]).into();
+            script(Chain {
+                looks: [Look::Spent(stand_in.clone())].into(),
+                ..Default::default()
+            });
+
+            let (next, events) = block_on(swap.spend_maker_payment_following(pacing(), followed::QUICK)).unwrap();
+
+            assert!(
+                matches!(next, Some(TakerSwapCommand::ConfirmMakerPaymentSpend)),
+                "{next:?}"
+            );
+            let [TakerSwapEvent::MakerPaymentSpent(recorded)] = events.as_slice() else {
+                panic!("{events:?}")
+            };
+            assert!(recorded.tx_hex.0.is_empty(), "no bytes of the stand-in are recorded");
+            assert_eq!(*recorded, TransactionIdentifier::of_transaction(&stand_in));
+            swap.apply_event(events[0].clone());
+
+            let (next, events) = confirm(&swap);
+
+            assert!(matches!(next, Some(TakerSwapCommand::Finish)), "{next:?}");
+            assert_eq!(events, [TakerSwapEvent::MakerPaymentSpendConfirmed]);
+            assert_eq!(ops(), ["look"], "no send, broadcast, raise or confirmation read");
+            assert!(
+                crate::mm2::lp_swap::taker_swap::taker_swap_tests::recovery_stage_two::entries_of(&swap).is_empty(),
+                "no claim is recorded for recovery"
+            );
+            std::fs::remove_dir_all(dbdir).ok();
+        }
+
+        /// An empty recorded claim ends the confirm stage early only when it carries the placeholder hash and the
+        /// coin refunds its payments by the chain. Otherwise the stage takes its old path: the recorded claim is read
+        /// for confirmation.
+        #[test]
+        fn an_empty_recorded_claim_without_the_placeholder_hash_or_the_chain_refund_takes_the_old_path() {
+            let placeholder = TransactionIdentifier::of_transaction(
+                &coins::tendermint::CosmosTransaction::claim_from_record(vec![1], vec![2]).into(),
+            );
+            assert!(placeholder.is_record_claim_placeholder());
+            // (identifier, the coin refunds by the chain)
+            let cases = [
+                (placeholder.clone(), false),
+                (TransactionIdentifier::empty(), true),
+                (TransactionIdentifier::empty(), false),
+            ];
+            for (recorded, by_chain) in cases {
+                let now = start_clock();
+                let swap = taker_swap_with_the_secret(now + 3_600);
+                swap.apply_event(TakerSwapEvent::MakerPaymentSpent(recorded));
+                if by_chain {
+                    TestCoin::refunds_own_payment_by_chain.mock_safe(|_| MockResult::Return(true));
+                } else {
+                    TestCoin::refunds_own_payment_by_chain.mock_safe(|_| MockResult::Return(false));
+                }
+                script(Chain {
+                    reads: [Ok(())].into(),
+                    ..Default::default()
+                });
+
+                let (_, events) = confirm(&swap);
+
+                assert_eq!(events, [TakerSwapEvent::MakerPaymentSpendConfirmed]);
+                assert_eq!(ops(), ["read"], "the recorded claim was read for its confirmation");
+            }
         }
 
         fn confirm_failed_text(events: &[TakerSwapEvent]) -> String {

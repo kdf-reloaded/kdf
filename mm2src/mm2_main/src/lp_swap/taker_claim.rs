@@ -24,7 +24,7 @@ use crate::mm2::lp_swap::claim_retry::{after_kept_claim, claim_failure_kind, cla
                                        look_may_be_followed_by_a_send, next_resend_at, next_try, not_past_the_lead,
                                        state_was_not_read, unconfirmed_refund_pause_secs, unread_claim_text,
                                        AfterKeptClaim, ClaimRetry, UnansweredLooks, QUICK_TRIES};
-use crate::mm2::lp_swap::evidence_wait::{refund_in_text, Read, WaitLog};
+use crate::mm2::lp_swap::evidence_wait::{refund_in_text, spend_in_text, Read, WaitLog};
 use crate::mm2::lp_swap::kept_send_follow::{ask_again, followed_send, wait_if_followed, with_wait_end, FollowedStep,
                                             KeptSendEnd, KeptSendPacing, KEPT_SEND_PACING, STATE_NOT_READ};
 use crate::mm2::lp_swap::legacy_claim_wait::{claim_adopted_line, identifier, read_ended_line, rebroadcast_line,
@@ -434,10 +434,10 @@ impl TakerSwap {
                         pace.report(
                             Level::Info,
                             format!(
-                                "Swap {}: the {} maker payment is spent by {:02x}, which carries the swap's secret; recording it as the claim",
+                                "Swap {}: the {} maker payment is spent by {}, which carries the swap's secret; recording it as the claim",
                                 uuid,
                                 ticker,
-                                tx.tx_hash()
+                                spend_in_text(&tx)
                             ),
                         );
                         let claim = identifier(&tx);
@@ -853,6 +853,10 @@ impl TakerSwap {
     /// look in seconds since the epoch.
     pub(super) async fn claim_of_maker_payment_is_final(&self, claim: &TransactionEnum, now: u64) -> bool {
         let confirmations = std::cmp::max(1, self.r().data.maker_payment_confirmations);
+        // The claim read from the HTLC record was never sent; the state of the HTLC is the answer already.
+        if claim.is_claim_from_record() {
+            return true;
+        }
         if confirmations == 1 {
             return self.spend_of_maker_payment_is_final(claim, now).await;
         }
@@ -1026,6 +1030,14 @@ impl TakerSwap {
             unread_claim_warned: false,
             raise,
         };
+        // The recorded claim is the empty placeholder: the module shows the maker payment claimed, and no claim was
+        // sent by this swap. The state of the HTLC is final; nothing is read, sent again or recorded as a claim.
+        if run.claim.is_record_claim_placeholder() && coin.refunds_own_payment_by_chain() {
+            run.stage.finish(ClaimStage::Ending, Err(NoClaim::Finishing));
+            return Ok((Some(TakerSwapCommand::Finish), vec![
+                TakerSwapEvent::MakerPaymentSpendConfirmed,
+            ]));
+        }
         let mut warned = false;
         loop {
             if self.ctx.is_stopping() {
@@ -1257,6 +1269,13 @@ impl TakerSwap {
             let may_send = look_may_be_followed_by_a_send(&look, is_utxo, false);
             let agreed_unspent = matches!(look, ClaimLook::Nothing);
             match look {
+                // The claim read from the HTLC record was never sent: the state of the HTLC is final.
+                ClaimLook::Spent(tx) if tx.is_claim_from_record() => {
+                    run.stage.finish(ClaimStage::Ending, Err(NoClaim::Finishing));
+                    return Some((Some(TakerSwapCommand::Finish), vec![
+                        TakerSwapEvent::MakerPaymentSpendConfirmed,
+                    ]));
+                },
                 ClaimLook::Spent(tx) => {
                     run.unanswered.answered();
                     run.refund_looks = 0;

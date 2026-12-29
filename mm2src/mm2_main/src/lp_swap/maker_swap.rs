@@ -3,7 +3,8 @@ use super::check_balance::{check_base_coin_balance_for_swap, check_my_coin_balan
 use super::display_amounts::{display_decimals, display_rounded_up, display_truncated, DisplayDecimals};
 use super::evidence_wait::{chain_refund_overdue_text, clock_secs, maker_refund_cap_text, maker_refund_gate_cap_text,
                            non_final_retry_text, own_payment_claimed_text, refund_by_text, refund_in_text,
-                           retry_while_undetermined, undetermined_refund_deadline, with_fix_hint, Read, WaitLog};
+                           retry_while_undetermined, spend_in_text, undetermined_refund_deadline, with_fix_hint, Read,
+                           WaitLog};
 use super::kept_send_follow::{followed_send, kept_refund_is_held, tx_of_the_failure_event, wait_if_followed,
                               with_wait_end, FollowedStep, KeptSendEnd, KeptSendPacing, KEPT_SEND_PACING};
 use super::legacy_claim_wait::{broadcast_recorded_claim, classify_claim_look, maker_claim_ended_at_once_text,
@@ -484,6 +485,11 @@ async fn confirm_found_spend(
     confirmations: u64,
     bound_secs: u64,
 ) -> Result<(), String> {
+    // The claim read from the HTLC record was never sent: no transaction of it exists to confirm. The state of the
+    // HTLC, read from the chain, is the answer already.
+    if tx.is_claim_from_record() {
+        return Ok(());
+    }
     coin.wait_for_confirmations(
         &tx.tx_hex(),
         confirmations,
@@ -2566,11 +2572,9 @@ impl MakerSwap {
                         );
                         let mut events = Vec::with_capacity(2);
                         if self.r().taker_payment_spend.is_none() {
-                            events.push(MakerSwapEvent::TakerPaymentSpent(TransactionIdentifier {
-                                tx_hex: tx.tx_hex().into(),
-                                tx_hash: tx.tx_hash(),
-                                chain_refund: None,
-                            }));
+                            events.push(MakerSwapEvent::TakerPaymentSpent(
+                                TransactionIdentifier::of_transaction(&tx),
+                            ));
                         }
                         events.push(MakerSwapEvent::TakerPaymentSpendConfirmed);
                         return Ok((Some(MakerSwapCommand::Finish), events));
@@ -3062,9 +3066,9 @@ impl MakerSwap {
                             return answer;
                         }
                         return ERR!(
-                            "Taker payment was already spent by {} tx {:02x} (matched the {})",
+                            "Taker payment was already spent by {} tx {} (matched the {})",
                             selfi.taker_coin.ticker(),
-                            tx.tx_hash(),
+                            spend_in_text(&tx),
                             taker_key.kind.label()
                         );
                     },
@@ -7762,6 +7766,29 @@ mod maker_swap_tests {
         assert_record_unchanged_by_refusal(&maker_swap);
     }
 
+    /// The claim is read from the HTLC record: the recovery counts it as the confirmed claim without a confirmation
+    /// read, so the refusal is that of a claim that was sent, not the one of a claim found and not confirmed.
+    #[test]
+    fn test_recover_funds_lost_claim_read_from_the_htlc_record_is_final_without_a_confirmation() {
+        static REFUND_BUILT: AtomicBool = AtomicBool::new(false);
+        let maker_swap = maker_swap_with_sent_taker_payment_spend();
+        let err = recover_after_lost_claim(
+            &maker_swap,
+            || {
+                Ok(Some(FoundSwapTxSpend::Spent(
+                    coins::tendermint::CosmosTransaction::claim_from_record(vec![1, 2, 3], vec![4]).into(),
+                )))
+            },
+            || Err("not confirmed".to_owned()),
+            &REFUND_BUILT,
+        )
+        .expect_err("Expected an error");
+        assert!(err.contains(SENT_SPEND_REFUSAL), "{err}");
+        assert!(!err.contains("found but not confirmed"), "{err}");
+        assert!(!REFUND_BUILT.load(Ordering::SeqCst));
+        assert_record_unchanged_by_refusal(&maker_swap);
+    }
+
     /// R83 item 4: nothing spent the taker payment; the refusal says to repeat the call.
     #[test]
     fn test_recover_funds_lost_claim_unspent_taker_payment_is_refused_with_a_repeat_note() {
@@ -10680,6 +10707,46 @@ mod maker_swap_tests {
     }
 
     fn checks_asked() -> Vec<u64> { CHECKS_ASKED.with(|asked| asked.borrow().clone()) }
+
+    fn claim_from_the_record_found() -> Result<Option<FoundSwapTxSpend>, String> {
+        Ok(Some(FoundSwapTxSpend::Spent(
+            coins::tendermint::CosmosTransaction::claim_from_record(vec![1, 2, 3], vec![4]).into(),
+        )))
+    }
+
+    /// The claim of the taker payment is read from the HTLC record (the module shows it claimed, no claim is found):
+    /// the refund step ends with `TakerPaymentSpendConfirmed` without a confirmation read, and the claim is recorded
+    /// as the empty placeholder, not with its bytes.
+    #[test]
+    fn a_claim_read_from_the_htlc_record_is_final_without_a_confirmation_and_is_recorded_as_the_placeholder() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SENDS: AtomicUsize = AtomicUsize::new(0);
+        static SEARCHES: AtomicUsize = AtomicUsize::new(0);
+        static CHECKS: AtomicUsize = AtomicUsize::new(0);
+        let (maker_swap, mut published) = maker_swap_after_the_claim_step(100, vec![spend_failed_event()]);
+        mock_gate_open_counting(Box::leak(Box::new(AtomicUsize::new(0))));
+        mock_taker_payment_search(claim_from_the_record_found, &SEARCHES);
+        mock_spend_confirmation(|| Err("not confirmed".to_owned()), &CHECKS);
+        mock_refund_counting(&SENDS);
+
+        let (next, events) = block_on(maker_swap.refund_maker_payment_retrying(0.01)).unwrap();
+
+        assert!(matches!(next, Some(MakerSwapCommand::Finish)));
+        match events.as_slice() {
+            [MakerSwapEvent::TakerPaymentSpent(ident), MakerSwapEvent::TakerPaymentSpendConfirmed] => {
+                assert!(ident.tx_hex.0.is_empty(), "no bytes of the stand-in are recorded");
+                assert_eq!(
+                    ident.tx_hash.0,
+                    hex::decode("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855").unwrap()
+                );
+                assert!(ident.chain_refund.is_none());
+            },
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(CHECKS.load(Ordering::SeqCst), 0, "no confirmation is read");
+        assert_eq!(SENDS.load(Ordering::SeqCst), 0, "no refund is built");
+        assert_eq!(published_count(&mut published), 0);
+    }
 
     /// Maintainer decision of 2026-12-18: the refund step's look counts the maker's claim as confirmed only with the
     /// swap's own taker-coin count. A claim with one confirmation of three holds the refund, is looked at again, writes

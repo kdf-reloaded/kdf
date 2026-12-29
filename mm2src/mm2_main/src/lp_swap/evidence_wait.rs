@@ -199,6 +199,18 @@ pub(crate) fn refund_by_text(tx: &coins::TransactionEnum, prefix: &str) -> Strin
     }
 }
 
+/// The name of a claim that was not found and is stood in for by the secret of the HTLC record: it has no hash.
+pub(crate) const CLAIM_FROM_RECORD_TEXT: &str = "the claim read from the HTLC record";
+
+/// The text of a found spend in a line of the form "by {spend}": the transaction hash, or for the stand-in of a claim
+/// that was not found a name without a hash (a hash of it exists on no chain).
+pub(crate) fn spend_in_text(tx: &coins::TransactionEnum) -> String {
+    if tx.is_claim_from_record() {
+        return CLAIM_FROM_RECORD_TEXT.to_owned();
+    }
+    format!("{:02x}", tx.tx_hash())
+}
+
 /// The same for a text of the form "in {refund}": the transaction hash, or for a refund by the chain the block of its
 /// closing height and the HTLC id.
 pub(crate) fn refund_in_text(tx: &coins::TransactionEnum) -> String {
@@ -206,6 +218,15 @@ pub(crate) fn refund_in_text(tx: &coins::TransactionEnum) -> String {
         Some(refund) => format!("the block {} (HTLC {})", refund.closed_block, refund.htlc_id),
         None => format!("{:02x}", tx.tx_hash()),
     }
+}
+
+/// The text of the event that ends the taker's search for the secret of a claim it cannot read, once the maker payment
+/// can be refunded by the maker. `ticker` is the taker coin's, `maker_ticker` the maker coin's.
+pub(crate) fn claimed_secret_unread_text(ticker: &str, maker_ticker: &str) -> String {
+    format!(
+        "{ticker} taker payment was claimed by the other side, but its secret could not be read; the {maker_ticker} \
+         maker payment can now be refunded by the maker; manual recovery applies"
+    )
 }
 
 /// The text of the event that ends the taker's wait for the secret of the maker's spend of the taker payment

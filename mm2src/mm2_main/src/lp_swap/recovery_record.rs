@@ -577,6 +577,10 @@ fn is_other_claim_of_run(entry: &RecoveryEntry, coin: &str) -> bool {
 /// and the recovery see every variant. An entry of the same transaction is not written twice. At
 /// [`MAX_CLAIM_VARIANT_ENTRIES`] such entries the oldest of them gives way to the new one.
 pub(super) async fn record_claim_variant(ctx: &MmArc, uuid: &Uuid, coin: &str, tx: &TransactionEnum) {
+    // The claim read from the HTLC record was never sent: there is no variant to keep.
+    if tx.is_claim_from_record() {
+        return;
+    }
     let at = now_ms();
     let entry = RecoveryEntry {
         started_at: at,
