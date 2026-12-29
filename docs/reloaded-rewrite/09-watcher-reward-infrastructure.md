@@ -1763,6 +1763,72 @@ B13. **Tests this section adds** (beside those of the plan). A job received
 >   deadlines are not stored: a resumed job reads them again from its template
 >   and the coins' entries.
 
+> **Status note (2026-12-29, Reloaded-original, clean side; maintainer
+> decisions of 2026-12-29): the wait for the refund to become possible keeps
+> searching the taker payment.** This note adds to item 5 of §9.10A, to B8 and
+> to the status notes of 2026-12-26 to 2026-12-28 above; their text stays as
+> written. No reference input was used. It needs no Dirty Gate pass.
+>
+> - *The gap.* A job that decided to refund the taker payment waited for the
+>   taker coin to let the refund go (the coin's refundability check, item 5)
+>   and did nothing else meanwhile. It did not search the taker payment, and
+>   it slept a pause that the coin's answer gave in full. When the taker
+>   coin's chain stalls, its chain time can stay before the taker payment's
+>   lock time for a long time. A maker's claim of the taker payment can then
+>   wait in that chain's mempool, with the secret public in it, while the
+>   maker coin goes on. The job did not see that claim, so it did not claim
+>   the maker payment before the maker payment's lock time; the claim came
+>   only after the job's own refund, if at all.
+> - *Each round searches.* Each round of that wait searches the taker payment
+>   first. Only a determined "not spent" goes on to the refundability check,
+>   and the refund is sent when the coin lets it go in that round. The first
+>   round of the wait is the exception: it goes to the refundability check
+>   with the answer that led to the wait, which is always one that would let
+>   it go there (a determined "not spent", or, after a refund of the maker
+>   payment, a claim that is not final). So the move into the wait is never
+>   followed by a second search at the same moment. A round whose search is
+>   not determined, not readable yet or failed sends no refund and waits for
+>   the next round, also when the coin would let the refund go (maintainer
+>   decision of 2026-12-29): a refund follows only a determined answer, as a
+>   refund from the refund deadline on follows only a look that found the
+>   maker payment not claimed. A search that the taker coin refuses stops the
+>   job with the error outcome, as it does in the wait for the spend.
+> - *A claim found.* A maker's claim of the taker payment found in such a
+>   round leads where the wait for the spend would lead with the same answer
+>   at that time: before the taker lock time to the wait for the taker's own
+>   claim; from the taker lock time on, a final claim to the claim of the
+>   maker payment and a claim that is not final to the wait after a claim. The
+>   wait after a claim then applies the rule of 2026-12-28: it holds the
+>   refund and sends the maker's claim again before the refund deadline,
+>   refunds from the refund deadline on only after a look found the maker
+>   payment not claimed, and claims the maker payment from the claim deadline
+>   on. In a v1 swap the secret is public only in that claim, so the search
+>   for the claim is the search for the secret.
+> - *A refund found.* A refund of the taker payment found in such a round
+>   leads to the wait after a refund that the watcher did not send.
+> - *After a refund of the maker payment.* A job that came to the refund wait
+>   because the maker payment was refunded has nothing left to claim. There, a
+>   maker's claim that is not final does not hold the refund and is not sent
+>   again: the round goes on to the refundability check as on "not spent". A
+>   final claim stops the job with the error outcome, as in the wait after a
+>   claim. A refund found leads as above.
+> - *The pauses.* A pause of that wait is the shorter of the coin's answer
+>   (not delayed) and the search interval (delayed), and after a failed
+>   refundability check the shorter of its retry pause (delayed) and the
+>   search interval. It ends at the next of the two deadlines still ahead, so
+>   a round runs at each deadline. From the refund deadline on it is also at
+>   most the short pause of the waits that follow the taker payment.
+> - *Moves between the waits.* The wait after a claim comes to the refund wait
+>   only on a determined "not spent" or, with the maker payment refunded, on a
+>   claim that is not final, which the refund wait does not hand back; the
+>   refund wait goes back only on a claim it found without that mark. A claim
+>   that two backends see differently therefore moves the job between the two
+>   waits at most once per round, never without a pause, because the first
+>   round of the refund wait does not search again.
+> - *Why.* A refund that the taker coin does not let go yet protects nothing,
+>   while the secret may already be public. The watcher keeps looking for the
+>   one thing that lets it act for the taker on the other coin.
+
 ## 9.10C Reference Answers of the 2026-12-26 Watcher-Families Round
 
 > **Status (2026-12-26; KDF Spec Reader, watcher-families round).** This is
@@ -2740,3 +2806,12 @@ V3. The publish-subscribe overlay the substrate rides on is
   deadlines replace the help end. *Inputs:* the maintainer's decisions of
   2026-12-27 and 2026-12-28 and this repository's own code. No reference input
   was used. It needs no Dirty Gate pass.
+- *Reloaded-original addition (2026-12-29): the wait for the refund to become
+  possible keeps searching the taker payment (§9.10A item 5, §9.10B B8).* A
+  status note of this date, at the end of §9.10B, records that each round of
+  that wait searches the taker payment, that a refund goes only after a
+  determined "not spent", that a maker's claim found there leads to the claim
+  of the maker payment or to the wait after a claim, and how the pauses of
+  that wait are cut at the deadlines. *Inputs:* the maintainer's decisions of
+  2026-12-29 and this repository's own code. No reference input was used. It
+  needs no Dirty Gate pass.
