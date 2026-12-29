@@ -210,7 +210,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **The watcher architecture document says that no wait stops a watcher's looks.** Section 7.6 of
   [`docs/WATCHER_ARCHITECTURE.md`](docs/WATCHER_ARCHITECTURE.md) now describes the looks in every round of every
   wait, also while a refund is due and the chain does not accept it yet, the end of every wait at the job's end,
-  and the growing pauses of a held refund. No code changed. Detail: PR #764.
+  and the growing pauses of a long wait, which are planned. No code changed. Detail: PR #764.
 
 ### Plans touched
 
@@ -297,8 +297,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`v2-swap-watchers`](docs/plans/v2-swap-watchers.md) — no wait of a watcher job stops its looks: in every
   round, also while a refund is due and the chain does not accept it yet, the watcher first looks at every output
   the job follows, pauses no longer than its search interval, and sends a refund only after clear answers. Every
-  wait ends at the job's end, and a held refund backs off up to one hour once no deadline is ahead. Decisions 15
-  and 16; in PR #764.
+  wait ends at the job's end. Once no deadline is ahead, the shorter pause near the deadlines ends and a long
+  wait backs off up to one hour, but only while no spend is seen and not final. Decisions 15 to 17; in PR #764.
 
 ## [0.6.1-beta.1] — 2026-12-28
 
