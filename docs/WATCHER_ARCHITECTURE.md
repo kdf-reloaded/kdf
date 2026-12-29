@@ -126,7 +126,7 @@ and defaults, and adds no key.
 |---|---|---|
 | `wait_taker_payment` | `60` | Seconds a v1 job waits before it first looks for the taker payment (at least 0). |
 | `wait_maker_payment_spend_factor` | `1.0` | How long the watcher leaves the taker's claim to the taker, as a factor of the lock duration, counted from the swap start. |
-| `refund_start_factor` | `1.5` | Sets the refund margin: (factor − 1) × the lock duration (section 7.2). For the taker payment the refund then starts at that payment's lock time plus the refund margin, made longer by the job's spread (section 7.4). |
+| `refund_start_factor` | `1.5` | Sets the refund margin: (factor − 1) × the lock duration (section 7.2). For the taker payment the refund then starts at that payment's lock time plus the refund margin, made longer by the job's spread (section 7.4), and never after the refund deadline (section 7.3). |
 | `search_interval` | `300` | Seconds between two looks at the outputs, and between two resends (at least 1). |
 
 A missing member takes its default. Unknown members are ignored. A member of the wrong type makes the node use
@@ -391,11 +391,11 @@ lock durations of 7,800, 31,200 or 78,000 seconds.
 | Maker payment | start + 2 × lock duration | start + 2 × lock duration |
 | Taker funding | none | start + 3 × lock duration |
 
-A deadline uses the real lock time, not this arithmetic. In v1 the watcher reads it, when the job starts, from
-the script of the maker payment that the pre-signed claim spends. It accepts a lock time from the taker payment's
-lock time up to the swap start plus twice the lock duration plus 10 minutes. A job whose lock time lies outside
-that range, or cannot be read, ends at once with the error outcome. In v2 the message gives the lock time and the
-script confirms it.
+A deadline uses the real lock time, not this arithmetic. In v1 the watcher reads it, when the job starts and
+again when it resumes, from the script of the maker payment that the pre-signed claim spends. It accepts a lock
+time from the taker payment's lock time up to the swap start plus twice the lock duration plus 10 minutes. A job
+whose lock time lies outside that range, or cannot be read, ends at once with the error outcome. In v2 the
+message gives the lock time and the script confirms it.
 
 Sources: [plan `v2-swap-watchers`][p-v2], sections 2 and 4 ("Deadlines"); [plan `v1-watchers-more-families`][p-v1f],
 "Time limits (all steps)" and the progress note of 2026-12-28; [CRD ch.51][ch51], R24; [CRD ch.09][ch09], §9.10A
@@ -562,9 +562,10 @@ details are particular to these jobs:
 - **The look before a refund** (section 7.7) has four answers. The maker payment is not spent, or is refunded:
   the refund may go. It is claimed: the job goes on to wait for that claim to be final. No clear answer: the
   refund is held for that round. The maker coin refuses the look: the job ends with the error outcome.
-- **Shorter pauses.** The spread also stretches the poll of the taker-payment check, the wait for the taker
+- **The other pauses.** The spread also stretches the poll of the taker-payment check, the wait for the taker
   payment to appear, and the pauses between two fee checks, after a failed check that the payment can be
-  refunded, and between two reads of the secret. A pause never runs past the bound it waits for.
+  refunded, and between two reads of the secret. A pause in a wait that follows the taker payment, and a pause
+  between two reads of the secret, never runs past the bound it waits for.
 - **Jobs stored by an earlier version** resume with a spread of 0 and with the job end of section 7.8.
 
 A deadline says by when an action starts at the latest. It never stops an action that is still possible after it,
