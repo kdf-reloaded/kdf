@@ -604,9 +604,11 @@ R22. **Legacy and swap-version scope.** The legacy flat dispatcher
 >    `match_by` that the book does not hold counts as one without the
 >    key. Otherwise the request carries `1`. The order keeps its own tag,
 >    so a taker order turned into a maker order carries `2`.
-> 3. *The reservation.* A maker answers with its order's tag only a
->    request that carries `2` and declares the key for both coins, and
->    with `1` otherwise.
+> 3. *The reservation.* A maker answers with its order's tag only when
+>    the request carries `2` and declares the key for both coins and the
+>    maker declares the key for both coins itself. Otherwise it answers
+>    with `1`, so a saved order with the tag `2` on a node that no longer
+>    runs version two is answered with `1`.
 > 4. *The taker's selection.* A taker whose request carried `2` does not
 >    connect a reservation with the tag `2` that lacks the key for either
 >    coin, as after a declined acceptance check (chapter 59 R59.4A.5 and
