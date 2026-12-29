@@ -4,6 +4,7 @@
 //! The coin talks to the scripted node of the swap-flow tests. No chain is used.
 
 use super::super::htlc::QueryHtlcResponse;
+use super::super::tendermint_helpers::{BroadcastFailure, SentTxEnd};
 use super::*;
 use crate::OwnPaymentLook;
 use std::sync::atomic::AtomicUsize;
@@ -229,6 +230,12 @@ fn tm_chain_refund_the_look_for_a_refunded_and_a_completed_htlc() {
             Ok(OwnPaymentLook::Settled(FoundSwapTxSpend::Spent(_)))
         ));
 
+        // A completed HTLC whose claim the search does not find: the state alone is the answer.
+        let mut script = ChainScript::new(chain, 9_000);
+        script.htlc = Some((id.clone(), STATE_COMPLETED, 5_000, 5_001));
+        script.install(&fx);
+        assert!(matches!(look(&fx, &payment), Ok(OwnPaymentLook::Completed)));
+
         // No record: an error, never an answer.
         ChainScript::new(chain, 9_000).install(&fx);
         assert!(look(&fx, &payment).is_err());
@@ -354,7 +361,7 @@ fn send_a_message(fx: &Fixture, chain: Chain, timeout: Duration) -> Result<(Stri
         .expect("a claim-HTLC message")
         .msg_payload;
     let fee = Fee::from_amount_and_gas(coin_of(chain, 5_000), 125_000u64);
-    common::block_on(fx.coin.common_send_raw_tx_bytes(any, fee, 200, "", timeout))
+    common::block_on(fx.coin.swap_send_raw_tx_bytes(any, fee, 200, "", timeout))
 }
 
 #[test]
@@ -452,4 +459,77 @@ fn tm_chain_refund_a_broadcast_the_node_refused_is_not_waited_for() {
         other => panic!("expected the refusal, got {other:?}"),
     }
     assert_eq!(looks.load(Ordering::SeqCst), 0);
+}
+
+/// The same message sent as a transaction that is not a swap's (staking, for one).
+fn send_a_message_as_staking(fx: &Fixture, chain: Chain) -> Result<(String, cosmrs::tx::Raw), TransactionErr> {
+    let any = fx
+        .coin
+        .gen_claim_htlc_tx("AB".repeat(32), &PREIMAGE)
+        .expect("a claim-HTLC message")
+        .msg_payload;
+    let fee = Fee::from_amount_and_gas(coin_of(chain, 5_000), 125_000u64);
+    common::block_on(
+        fx.coin
+            .common_send_raw_tx_bytes(any, fee, 200, "", Duration::from_secs(60)),
+    )
+}
+
+#[test]
+fn tm_chain_refund_a_broadcast_with_an_unknown_outcome_is_not_waited_for_when_it_is_not_a_swaps() {
+    let chain = Chain::Iris;
+    let fx = fixture(chain);
+    // The look would find the transaction included from its first request on; a staking send does not look.
+    let mut script = ChainScript::new(chain, 100);
+    script.broadcast = Some(commit_timeout());
+    script.sent_found_from = Some((1, 0));
+    let looks = script.install(&fx);
+
+    match send_a_message_as_staking(&fx, chain) {
+        Err(TransactionErr::Plain(text)) => assert!(text.contains("Transaction failed"), "{text}"),
+        other => panic!("expected the failure as it arises, got {other:?}"),
+    }
+    assert_eq!(looks.load(Ordering::SeqCst), 0);
+    assert_eq!(fx.node.requests("broadcast_tx_commit").len(), 1);
+}
+
+#[test]
+fn tm_chain_refund_bytes_that_do_not_encode_a_transaction_are_not_sent() {
+    let chain = Chain::Iris;
+    let fx = fixture(chain);
+    let mut script = ChainScript::new(chain, 100);
+    script.broadcast = Some(commit_answer());
+    script.install(&fx);
+
+    let failure = common::block_on(fx.coin.broadcast_tx_bytes(&[0xff, 0xff, 0xff])).expect_err("not a transaction");
+    assert!(matches!(failure, BroadcastFailure::NotSent(_)), "{failure:?}");
+    assert!(!failure.outcome_is_unknown());
+    assert!(fx.node.requests("broadcast_tx_commit").is_empty());
+}
+
+static WAIT_CLOCK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The injected clock: every read is 100 ms later than the one before.
+fn wait_clock_ms() -> u64 { WAIT_CLOCK_MS.fetch_add(100, Ordering::SeqCst) + 100 }
+
+#[test]
+fn tm_chain_refund_the_wait_ends_with_an_unknown_outcome_when_the_height_cannot_be_read() {
+    let chain = Chain::Iris;
+    let fx = fixture(chain);
+    // The node finds nothing of the transaction and does not answer the height.
+    fx.node.answer(|method, params| match method {
+        "abci_query" if params["path"] == "/cosmos.tx.v1beta1.Service/GetTx" => {
+            Some(abci_value(&GetTxResponse::default().encode_to_vec()))
+        },
+        _ => None,
+    });
+    WAIT_CLOCK_MS.store(0, Ordering::SeqCst);
+
+    // The timeout height is expected at 1,000 ms on the injected clock; the poll pause is 10 ms.
+    let end = common::block_on(
+        fx.coin
+            .wait_for_sent_tx(&"AB".repeat(32), 200, 1_000, wait_clock_ms, 0.01),
+    );
+    assert!(matches!(end, SentTxEnd::OutcomeUnknown));
+    assert!(WAIT_CLOCK_MS.load(Ordering::SeqCst) >= 1_000);
 }

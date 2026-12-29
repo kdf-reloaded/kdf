@@ -28,6 +28,7 @@ use crate::mm2::lp_swap::recovery_record::record_confirmed_claim;
 use crate::mm2::lp_swap::swap_lock::run_until_lock_lost;
 use crate::mm2::lp_swap::swap_v2_common::RecoveryInFlight;
 use coins::TransactionEnum;
+use common::log::id_for_log;
 use futures::future::BoxFuture;
 
 /// How far back the lock time of the maker payment may be for a finished swap to be looked at, in seconds. The
@@ -533,7 +534,7 @@ async fn reopen_for_refund(
         format!(
             "Swap {}: the {} maker payment was refunded to the maker in {} and the {} taker payment is not spent \
              by the maker; the swap is reopened and resumed at the refund of the taker payment",
-            uuid,
+            id_for_log(&uuid),
             maker_ticker,
             refund_in_text(refund),
             taker_ticker

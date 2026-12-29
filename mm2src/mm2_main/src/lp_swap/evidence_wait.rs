@@ -175,7 +175,8 @@ pub(crate) fn funding_refund_gate_cap_text(ticker: &str, reason: &str) -> String
 /// machine's own refund deadline has passed.
 pub(crate) fn chain_refund_overdue_text(ticker: &str, owner: &str) -> String {
     format!(
-        "The chain did not refund the {owner} payment on {ticker} within the blocks the wait for its refund allows;          the payment is not refunded; run `recover_funds_of_swap` to look at it again"
+        "The chain did not refund the {owner} payment on {ticker} within the blocks the wait for its refund allows; \
+         the payment is not refunded; run `recover_funds_of_swap` to look at it again"
     )
 }
 
@@ -310,9 +311,9 @@ impl WaitLog {
         let (level, text) = self.next_line(ticker, read, reason);
         let first = level == Level::Warn;
         if first {
-            warn!("Swap {}: {}", swap_uuid, text);
+            warn!("Swap {}: {}", id_for_log(swap_uuid), text);
         } else {
-            debug!("Swap {}: {}", swap_uuid, text);
+            debug!("Swap {}: {}", id_for_log(swap_uuid), text);
         }
         debug!(
             "Swap {}: {} on {}: {}",
@@ -609,6 +610,20 @@ mod tests {
         assert!(
             !text.contains("mandatory-script-verify"),
             "the node text must stay out of the line"
+        );
+    }
+}
+
+#[cfg(test)]
+mod chain_refund_text_tests {
+    use super::chain_refund_overdue_text;
+
+    #[test]
+    fn the_overdue_text_is_one_sentence_with_single_spaces() {
+        assert_eq!(
+            chain_refund_overdue_text("IRIS", "maker"),
+            "The chain did not refund the maker payment on IRIS within the blocks the wait for its refund allows; the \
+             payment is not refunded; run `recover_funds_of_swap` to look at it again"
         );
     }
 }

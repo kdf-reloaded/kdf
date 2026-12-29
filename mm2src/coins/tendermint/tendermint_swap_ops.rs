@@ -162,7 +162,7 @@ impl TendermintCoin {
             );
 
             let (_tx_id, tx_raw) = try_tx_s!(
-                coin.common_send_raw_tx_bytes(tx_payload, fee, timeout_height, &memo, Duration::from_secs(30),)
+                coin.swap_send_raw_tx_bytes(tx_payload, fee, timeout_height, &memo, Duration::from_secs(30),)
                     .await
             );
 
@@ -219,7 +219,7 @@ impl TendermintCoin {
             );
 
             let (_tx_id, tx_raw) = try_tx_s!(
-                coin.common_send_raw_tx_bytes(
+                coin.swap_send_raw_tx_bytes(
                     create_htlc_tx.msg_payload,
                     fee,
                     timeout_height,
@@ -276,7 +276,7 @@ impl TendermintCoin {
             );
 
             let (_tx_id, tx_raw) = try_tx_s!(
-                coin.common_send_raw_tx_bytes(
+                coin.swap_send_raw_tx_bytes(
                     claim_htlc_tx.msg_payload,
                     fee,
                     timeout_height,

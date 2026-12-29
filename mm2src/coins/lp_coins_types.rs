@@ -157,6 +157,9 @@ pub enum OwnPaymentLook {
     /// The payment is still open. `overdue` tells that the chain height is past the expiry height plus the grace of
     /// blocks, so the chain's refund is no longer awaited.
     Open { overdue: bool },
+    /// The payment is claimed by the other side, and the claim transaction was not found; the state of the payment
+    /// alone says it. The owner of the payment needs no more, because it knows its own secret.
+    Completed,
 }
 
 /// The debug form names the transaction by its id. An error that keeps a signed transaction, such as

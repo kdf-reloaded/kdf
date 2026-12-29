@@ -1327,10 +1327,12 @@ The module refunds an expired HTLC itself; there is no refund message
 >    often than every five seconds:
 >    - `Refunded`: the refund event of item 3, then the events the machine
 >      already writes after a successful refund;
->    - `Completed`: the counterparty claimed, the claim found by the
->      transaction search of R18.11.16. A taker takes the path it already
->      takes when it finds the maker's claim. A maker with a recorded
->      taker payment claims that payment first, and writes the
+>    - `Completed`: the counterparty claimed. A taker finds the maker's
+>      claim by the transaction search of R18.11.16 and takes the path it
+>      already takes when it finds that claim. A maker needs no claim
+>      transaction, because it knows its own secret: the state alone
+>      leads it on (maintainer's decision of 2026-12-29). A maker with a
+>      recorded taker payment claims that payment first, and writes the
 >      refund-failed event only when the claim fails or is past its
 >      deadline; a maker without one writes the refund-failed event at
 >      once;
@@ -1376,11 +1378,21 @@ The module refunds an expired HTLC itself; there is no refund message
 >    module refunds an expired HTLC at the start of the block of its
 >    expiry height); the Nucleus dialect is treated the same until the lab
 >    row of T18.11.19 shows otherwise.
-> 7. *The broadcast and its deadline.* The broadcast sends nothing once
->    the deadline it is given has passed. A transaction already sent is
->    waited for until it is included, its delivery fails, or the chain
->    passes its `timeout_height`; the deadline does not cut that wait
->    short, because the transaction can be included until then.
+> 7. *The broadcast and its deadline.* The broadcast of a swap
+>    transaction sends nothing once the deadline it is given has passed.
+>    A failure that leaves no doubt that no node received the
+>    transaction, such as no node to send to or a transaction that cannot
+>    be encoded, is a definite failure and is not waited for; this is
+>    decided by the kind of the error, not by its text. A transaction
+>    whose outcome is unknown after it was sent is waited for until it is
+>    included, its delivery fails, or the chain passes its
+>    `timeout_height`; the deadline does not cut that wait short, because
+>    the transaction can be included until then. When the chain height
+>    cannot be read, the wait ends at the time the timeout height is
+>    expected to be reached at the coin's `avg_blocktime`, with an error
+>    that the outcome is unknown. Other transactions of the family, such
+>    as staking, are broadcast as before this note (maintainer's decision
+>    of 2026-12-29).
 > 8. *Records read by other implementations.* A record with
 >    `chain_refund` is not guaranteed to load in other implementations;
 >    this project's policy requires loading in one direction only (their
@@ -1404,25 +1416,31 @@ The module refunds an expired HTLC itself; there is no refund message
 >    expiry height, a broadcast one block earlier; the lab row of
 >    T18.11.19 for both dialects.
 > 7. Item 7: no send after the deadline; a sent transaction is waited for
->    up to its timeout height.
+>    up to its timeout height; a failure with no node to send to is not
+>    waited for; the wait ends when the height cannot be read; a staking
+>    broadcast behaves as before.
 >
-> **As built (2026-12-29; PR #761).** The node carries the refund by the chain inside the
-> Tendermint transaction value: the placeholder is the default raw
-> transaction plus the optional `chain_refund` member, so every consumer of
-> a found refund keeps working and the text sites read the member. The
-> refund event identifier gained the optional `chain_refund` member
-> (`htlc_id`, `closed_block`), written only for a refund by the chain.
-> The wait of item 2 is a provided capability of the swap trait (off by
-> default, on for the Tendermint coin and its tokens), so other families
-> are unchanged. For the maker, a `Completed` state found while waiting
-> leads to the claim of a recorded taker payment, under the guard of
-> item 6; the refund-failed event, with a text saying that the payment
-> was claimed by the other side, follows only when there is no recorded
-> taker payment or its claim fails. A broadcast error that is
-> neither a failed check nor a failed delivery is treated as an unknown
-> outcome, and the sent transaction is waited for as item 7 says. The
-> claim guard of item 6 refuses when the HTLC record cannot be read or is
-> missing. The lab rows of T18.11.19 are not part of this change.
+> **As built (2026-12-29; PR #761).** The node carries the refund by the
+> chain inside the Tendermint transaction value: the placeholder is the
+> default raw transaction plus the optional `chain_refund` member, so every
+> consumer of a found refund keeps working and the text sites read the
+> member. The refund event identifier gained the optional `chain_refund`
+> member (`htlc_id`, `closed_block`), written only for a refund by the
+> chain. The wait of item 2 is a provided capability of the swap trait
+> (off by default, on for the Tendermint coin and its tokens), so other
+> families are unchanged. For the maker, a `Completed` state found while
+> waiting, with or without the claim transaction found, leads to the claim
+> of a recorded taker payment under the guard of item 6; the refund-failed
+> event, with a text saying that the payment was claimed by the other
+> side, follows only when there is no recorded taker payment or its claim
+> fails. A broadcast failure has a kind set where it arises: not sent (the
+> bytes do not encode, or no node client), refused (a failed check or
+> delivery), a sequence mismatch, or unknown (the node call failed after
+> the send was tried). Only the HTLC creation and claim sends of a swap
+> check their deadline and wait for an unknown outcome as item 7 says;
+> every other broadcast of the family, staking included, behaves as before.
+> The claim guard of item 6 refuses when the HTLC record cannot be read or
+> is missing. The lab rows of T18.11.19 are not part of this change.
 
 ### 18.11.5 Confirmations, reorgs and claim polling
 

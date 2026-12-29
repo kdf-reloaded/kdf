@@ -30,7 +30,7 @@ use std::str::FromStr;
 const HTLC_REFUNDED_BY_CHAIN: &str = "The HTLC was refunded by the chain";
 
 /// Whether a node's answer to a broadcast says it already holds the transaction (its cache has it).
-fn broadcast_error_is_already_known(error: &str) -> bool { error.contains("tx already exists in cache") }
+pub(super) fn broadcast_error_is_already_known(error: &str) -> bool { error.contains("tx already exists in cache") }
 
 impl MarketCoinOps for TendermintCoin {
     fn ticker(&self) -> &str { &self.ticker }
@@ -96,50 +96,9 @@ impl MarketCoinOps for TendermintCoin {
     }
 
     fn send_raw_tx_bytes(&self, tx: &[u8]) -> Box<dyn futures01::Future<Item = String, Error = String> + Send> {
-        try_fus!(Raw::from_bytes(tx));
-
         let coin = self.clone();
         let tx_bytes = tx.to_owned();
-        let fut = async move {
-            let client = try_s!(coin.rpc_client().await);
-            let outcome = client.broadcast_tx_commit(tx_bytes.clone()).await;
-            // The node already holds this exact transaction (broadcast before, possibly already included): the
-            // broadcast succeeded earlier, so the answer is the transaction's hash, unless the chain shows it failed
-            // (CRD ch.36 R36.14.15, as-built note of 2026-11-17). It serves every broadcast of this coin.
-            if let Err(e) = &outcome {
-                if broadcast_error_is_already_known(&e.to_string()) {
-                    let hash = hex::encode_upper(sha256(&tx_bytes).as_slice());
-                    if let Ok(Some(cosmrs::tendermint::abci::Code::Err(code))) =
-                        coin.get_tx_status_code_or_none(hash.clone()).await
-                    {
-                        return ERR!("Tx deliver failed with code {}", code);
-                    }
-                    return Ok(hash);
-                }
-            }
-            let broadcast_res = try_s!(outcome);
-
-            if broadcast_res.check_tx.log.contains(ACCOUNT_SEQUENCE_ERR)
-                || broadcast_res.tx_result.log.contains(ACCOUNT_SEQUENCE_ERR)
-            {
-                return ERR!(
-                    "{}. check_tx log: {}, deliver_tx log: {}",
-                    ACCOUNT_SEQUENCE_ERR,
-                    broadcast_res.check_tx.log,
-                    broadcast_res.tx_result.log
-                );
-            }
-
-            if !broadcast_res.check_tx.code.is_ok() {
-                return ERR!("Tx check failed {:?}", broadcast_res.check_tx);
-            }
-
-            if !broadcast_res.tx_result.code.is_ok() {
-                return ERR!("Tx deliver failed {:?}", broadcast_res.tx_result);
-            }
-
-            Ok(broadcast_res.hash.to_string())
-        };
+        let fut = async move { coin.broadcast_tx_bytes(&tx_bytes).await.map_err(|e| e.to_string()) };
         Box::new(fut.boxed().compat())
     }
 

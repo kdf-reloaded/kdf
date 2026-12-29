@@ -2373,7 +2373,8 @@ impl MakerSwap {
                         TransactionIdentifier::of_transaction(&tx),
                     ))]);
                 },
-                Ok(Ok(OwnPaymentLook::Settled(FoundSwapTxSpend::Spent(_)))) => {
+                // The maker needs no claim transaction to know that its payment was claimed: the state is enough.
+                Ok(Ok(OwnPaymentLook::Settled(FoundSwapTxSpend::Spent(_)) | OwnPaymentLook::Completed)) => {
                     info!(
                         "Swap {}: the maker payment on {} is claimed by the other side",
                         id_for_log(&self.uuid),
@@ -8479,6 +8480,10 @@ mod maker_swap_tests {
         )))
     }
 
+    fn look_completed_without_the_claim() -> Result<coins::OwnPaymentLook, String> {
+        Ok(coins::OwnPaymentLook::Completed)
+    }
+
     fn look_failed() -> Result<coins::OwnPaymentLook, String> { Err("the node does not answer".to_owned()) }
 
     /// A maker coin that refunds its payments by the chain: its look answers `answers[n]` at the n-th look and the
@@ -8673,6 +8678,61 @@ mod maker_swap_tests {
                 .any(|e| matches!(e, MakerSwapEvent::MakerPaymentWaitRefundStarted { .. })),
             "{events:?}"
         );
+    }
+
+    /// A completed HTLC whose claim the transaction search does not find: the state alone leads the maker on, and
+    /// with a recorded taker payment it claims that payment.
+    #[test]
+    fn the_maker_claims_the_taker_payment_when_the_claim_of_its_own_is_not_found() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static LOOKS: AtomicUsize = AtomicUsize::new(0);
+        static CLAIMS: AtomicUsize = AtomicUsize::new(0);
+        static ANSWERS: [OwnLook; 1] = [look_completed_without_the_claim];
+        let (maker_swap, _published) = maker_swap_ready_to_refund(0);
+        {
+            let mut w = maker_swap.w();
+            w.taker_payment = Some(TransactionIdentifier {
+                tx_hex: vec![3u8].into(),
+                tx_hash: vec![4u8].into(),
+                chain_refund: None,
+            });
+            w.data.started_at = now_ms() / 1000;
+            w.data.lock_duration = 100_000;
+        }
+        mock_chain_refunding_coin(&ANSWERS, &LOOKS);
+        TestCoin::send_maker_spends_taker_payment.mock_safe(|_, _, _, _, _, _, _| {
+            CLAIMS.fetch_add(1, Ordering::SeqCst);
+            MockResult::Return(Box::new(futures01::future::err(TransactionErr::Plain(
+                "the claim is refused".into(),
+            ))))
+        });
+
+        let (command, events) = block_on(maker_swap.refund_maker_payment_retrying(0.01)).unwrap();
+
+        assert!(matches!(command, Some(MakerSwapCommand::Finish)));
+        assert!(CLAIMS.load(Ordering::SeqCst) >= 1);
+        assert!(
+            matches!(events.last(), Some(MakerSwapEvent::MakerPaymentRefundFailed(_))),
+            "{events:?}"
+        );
+    }
+
+    /// The same state without a recorded taker payment ends the step at once.
+    #[test]
+    fn the_maker_ends_at_once_on_a_completed_state_without_a_taker_payment() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static LOOKS: AtomicUsize = AtomicUsize::new(0);
+        static ANSWERS: [OwnLook; 1] = [look_completed_without_the_claim];
+        let (maker_swap, _published) = maker_swap_ready_to_refund(0);
+        mock_chain_refunding_coin(&ANSWERS, &LOOKS);
+
+        let (_, events) = block_on(maker_swap.refund_maker_payment_retrying(0.01)).unwrap();
+
+        assert!(
+            matches!(events.as_slice(), [MakerSwapEvent::MakerPaymentRefundFailed(_)]),
+            "{events:?}"
+        );
+        assert_eq!(LOOKS.load(Ordering::SeqCst), 1);
     }
 
     /// A look that fails is read again; the wait does not end on it before the cap of an undetermined read.
