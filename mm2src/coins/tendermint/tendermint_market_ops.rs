@@ -3,7 +3,7 @@
 //! Provides market-facing operations: balance queries, transaction broadcast,
 //! confirmation waiting, block height, and display helpers.
 
-use super::htlc::{CreateHtlcMsg, CreateHtlcProto, HtlcType, HTLC_STATE_REFUNDED};
+use super::htlc::{CreateHtlcMsg, CreateHtlcProto, HtlcType, HTLC_STATE_COMPLETED, HTLC_STATE_REFUNDED};
 use super::rpc::*;
 use super::tendermint_helpers::TendermintCommons;
 use super::tendermint_types::*;
@@ -180,6 +180,7 @@ impl MarketCoinOps for TendermintCoin {
                             signatures: tx.signatures,
                         },
                         chain_refund: None,
+                        claim_from_record: false,
                     }));
                 }
 
@@ -189,6 +190,13 @@ impl MarketCoinOps for TendermintCoin {
                 match coin.query_htlc(htlc_id.clone()).await {
                     Ok(response) if response.htlc_state() == Some(HTLC_STATE_REFUNDED) => {
                         return Err(TransactionErr::Plain(HTLC_REFUNDED_BY_CHAIN.into()));
+                    },
+                    // A claimed HTLC whose claim the search does not find: the secret in the module's record stands
+                    // in for it when it proves itself (item 2). Otherwise the search goes on.
+                    Ok(response) if response.htlc_state() == Some(HTLC_STATE_COMPLETED) => {
+                        if let Some(tx) = coin.claim_from_record(&htlc_id, &response, &secret_hash) {
+                            return Ok(tx);
+                        }
                     },
                     Ok(_) => (),
                     Err(e) => common::log::debug!("The read of the HTLC {} failed: {}", htlc_id, e.get_inner()),
@@ -211,6 +219,7 @@ impl MarketCoinOps for TendermintCoin {
         Ok(TransactionEnum::CosmosTransaction(CosmosTransaction {
             data: tx_raw,
             chain_refund: None,
+            claim_from_record: false,
         }))
     }
 

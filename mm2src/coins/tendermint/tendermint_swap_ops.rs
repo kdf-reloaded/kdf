@@ -7,7 +7,7 @@
 use super::htlc::{ClaimHtlcMsg, ClaimHtlcProto, CreateHtlcMsg, CreateHtlcProto, HtlcType, HTLC_STATE_COMPLETED,
                   HTLC_STATE_OPEN, HTLC_STATE_REFUNDED};
 use super::rpc::*;
-use super::tendermint_helpers::TendermintCommons;
+use super::tendermint_helpers::{SwapSendKind, TendermintCommons};
 use super::tendermint_types::*;
 use crate::utxo::sat_from_big_decimal;
 use crate::{DexFee, DexFeeBurnDestination, FoundSwapTxSpend, MarketCoinOps, NegotiateSwapContractAddrErr,
@@ -162,13 +162,21 @@ impl TendermintCoin {
             );
 
             let (_tx_id, tx_raw) = try_tx_s!(
-                coin.swap_send_raw_tx_bytes(tx_payload, fee, timeout_height, &memo, Duration::from_secs(30),)
-                    .await
+                coin.swap_send_raw_tx_bytes(
+                    tx_payload,
+                    fee,
+                    timeout_height,
+                    &memo,
+                    Duration::from_secs(30),
+                    SwapSendKind::Other,
+                )
+                .await
             );
 
             Ok(TransactionEnum::CosmosTransaction(CosmosTransaction {
                 data: tx_raw.into(),
                 chain_refund: None,
+                claim_from_record: false,
             }))
         };
 
@@ -225,6 +233,7 @@ impl TendermintCoin {
                     timeout_height,
                     TX_DEFAULT_MEMO,
                     Duration::from_secs(time_lock_duration),
+                    SwapSendKind::Other,
                 )
                 .await
             );
@@ -232,6 +241,7 @@ impl TendermintCoin {
             Ok(TransactionEnum::CosmosTransaction(CosmosTransaction {
                 data: tx_raw.into(),
                 chain_refund: None,
+                claim_from_record: false,
             }))
         };
 
@@ -282,6 +292,7 @@ impl TendermintCoin {
                     timeout_height,
                     TX_DEFAULT_MEMO,
                     Duration::from_secs(120),
+                    SwapSendKind::Claim,
                 )
                 .await
             );
@@ -289,6 +300,7 @@ impl TendermintCoin {
             Ok(TransactionEnum::CosmosTransaction(CosmosTransaction {
                 data: tx_raw.into(),
                 chain_refund: None,
+                claim_from_record: false,
             }))
         };
 
@@ -640,6 +652,7 @@ impl TendermintCoin {
             Ok(Some(TransactionEnum::CosmosTransaction(CosmosTransaction {
                 data: try_s!(TxRaw::decode(raw_tx.tx.as_slice())),
                 chain_refund: None,
+                claim_from_record: false,
             })))
         };
 
@@ -1004,9 +1017,13 @@ impl SwapOps for TendermintCoin {
         _search_from_block: u64,
         _swap_contract_address: &Option<BytesJson>,
     ) -> Result<Option<FoundSwapTxSpend>, String> {
-        self.search_for_swap_tx_spend(tx, secret_hash)
-            .await
-            .map_err(|e| e.to_string())
+        self.search_for_swap_tx_spend(tx, secret_hash).await.map_err(|e| {
+            if matches!(e.get_inner(), SearchForSwapTxSpendErr::ClaimHtlcTxNotFound) {
+                crate::swap_evidence::claim_unseen(&e.to_string())
+            } else {
+                e.to_string()
+            }
+        })
     }
 
     async fn search_for_swap_tx_spend_other(
@@ -1019,9 +1036,13 @@ impl SwapOps for TendermintCoin {
         _search_from_block: u64,
         _swap_contract_address: &Option<BytesJson>,
     ) -> Result<Option<FoundSwapTxSpend>, String> {
-        self.search_for_swap_tx_spend(tx, secret_hash)
-            .await
-            .map_err(|e| e.to_string())
+        self.search_for_swap_tx_spend(tx, secret_hash).await.map_err(|e| {
+            if matches!(e.get_inner(), SearchForSwapTxSpendErr::ClaimHtlcTxNotFound) {
+                crate::swap_evidence::claim_unseen(&e.to_string())
+            } else {
+                e.to_string()
+            }
+        })
     }
 
     fn refunds_own_payment_by_chain(&self) -> bool { true }

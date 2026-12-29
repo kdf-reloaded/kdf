@@ -145,6 +145,26 @@ impl TransactionEnum {
             _ => None,
         }
     }
+
+    /// Whether this is the stand-in for the claim of a Tendermint HTLC that the node could not find, built from the
+    /// secret the module's record holds (CRD ch.18, status note of 2026-12-29 after D18.11.3, item 2). Its bytes carry
+    /// the secret and were never sent, so a record names it by the empty placeholder and not by them.
+    pub fn is_claim_from_record(&self) -> bool {
+        match self {
+            TransactionEnum::CosmosTransaction(tx) => tx.claim_from_record,
+            _ => false,
+        }
+    }
+
+    /// The identifier a record holds for the stand-in claim of [`Self::is_claim_from_record`]: the bytes and the hash
+    /// of the empty placeholder of D18.11.3 option (b), with the transaction itself left out. `None` for any other
+    /// transaction.
+    pub fn record_claim_placeholder(&self) -> Option<(Vec<u8>, BytesJson)> {
+        match self {
+            TransactionEnum::CosmosTransaction(tx) if tx.claim_from_record => Some((Vec::new(), tx.placeholder_hash())),
+            _ => None,
+        }
+    }
 }
 
 /// What a coin that refunds its payments by the chain shows of its own payment (CRD ch.18, status note of 2026-12-29

@@ -236,13 +236,7 @@ pub(super) enum ClaimWaitEnd {
     },
 }
 
-pub(super) fn identifier(tx: &TransactionEnum) -> TransactionIdentifier {
-    TransactionIdentifier {
-        tx_hex: tx.tx_hex().into(),
-        tx_hash: tx.tx_hash(),
-        chain_refund: None,
-    }
-}
+pub(super) fn identifier(tx: &TransactionEnum) -> TransactionIdentifier { TransactionIdentifier::of_transaction(tx) }
 
 /// The DEBUG line of a read that ended without the confirmation of `claim`.
 pub(super) fn read_ended_line(uuid: &Uuid, ticker: &str, claim: &TransactionIdentifier, error: &str) -> String {

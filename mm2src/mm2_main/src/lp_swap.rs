@@ -1643,6 +1643,14 @@ impl TransactionIdentifier {
     /// The identifier of `tx`, a transaction the node found or sent. A placeholder that stands for a refund by the
     /// chain keeps the HTLC id and the closing height it carries (CRD ch.18 D18.11.3 option (b)).
     pub(crate) fn of_transaction(tx: &TransactionEnum) -> TransactionIdentifier {
+        // The stand-in for a claim that was not found is named by the empty placeholder (item 2 of the note).
+        if let Some((tx_hex, tx_hash)) = tx.record_claim_placeholder() {
+            return TransactionIdentifier {
+                tx_hex: tx_hex.into(),
+                tx_hash,
+                chain_refund: None,
+            };
+        }
         TransactionIdentifier {
             tx_hex: tx.tx_hex().into(),
             tx_hash: tx.tx_hash(),

@@ -588,6 +588,8 @@ struct IrisHtlcWire {
     id: String,
     #[prost(string, tag = "7")]
     hash_lock: String,
+    #[prost(string, tag = "8")]
+    secret: String,
     #[prost(uint64, tag = "10")]
     expiration_height: u64,
     #[prost(int32, tag = "11")]
@@ -608,6 +610,8 @@ struct NucleusHtlcWire {
     id: String,
     #[prost(string, tag = "5")]
     hash_lock: String,
+    #[prost(string, tag = "6")]
+    secret: String,
     #[prost(uint64, tag = "8")]
     expiration_height: u64,
     #[prost(int32, tag = "9")]
@@ -647,11 +651,25 @@ fn htlc_answer_at_heights(
     expiration_height: u64,
     closed_block: u64,
 ) -> Json {
+    htlc_answer_with_secret(chain, id, state, hash_lock, expiration_height, closed_block, "")
+}
+
+/// The same with the secret the module's record holds (empty for an HTLC that was not claimed).
+fn htlc_answer_with_secret(
+    chain: Chain,
+    id: &str,
+    state: i32,
+    hash_lock: String,
+    expiration_height: u64,
+    closed_block: u64,
+    secret: &str,
+) -> Json {
     let bytes = match chain {
         Chain::Iris => IrisHtlcAnswer {
             htlc: Some(IrisHtlcWire {
                 id: id.to_owned(),
                 hash_lock,
+                secret: secret.to_owned(),
                 expiration_height,
                 state,
                 closed_block,
@@ -662,6 +680,7 @@ fn htlc_answer_at_heights(
             htlc: Some(NucleusHtlcWire {
                 id: id.to_owned(),
                 hash_lock,
+                secret: secret.to_owned(),
                 expiration_height,
                 state,
                 closed_block,
@@ -1365,6 +1384,7 @@ fn raw_tx_enum(bytes: &[u8]) -> TransactionEnum {
     TransactionEnum::CosmosTransaction(CosmosTransaction {
         data: TxRaw::decode(bytes).expect("a raw transaction"),
         chain_refund: None,
+        claim_from_record: false,
     })
 }
 
@@ -1761,6 +1781,7 @@ fn tm_flow_search_for_swap_tx_spend_of_a_refunded_htlc_is_the_placeholder_with_t
 
         let expected = TransactionEnum::CosmosTransaction(CosmosTransaction {
             data: TxRaw::default(),
+            claim_from_record: false,
             chain_refund: Some(crate::ChainRefund {
                 htlc_id: id,
                 closed_block: closing_height,

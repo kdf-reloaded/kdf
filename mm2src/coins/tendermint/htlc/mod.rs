@@ -333,6 +333,16 @@ impl QueryHtlcResponse {
         }
     }
 
+    /// Returns the inner field `secret`: the secret in the module's record, which a claim sets and nothing removes
+    /// (CRD ch.18, status note of 2026-12-29 after D18.11.3, item 2). `None` when the module holds no HTLC; the value
+    /// is empty for an HTLC that was not claimed.
+    pub(crate) fn secret(&self) -> Option<&str> {
+        match self {
+            Self::Iris(inner) => Some(inner.htlc.as_ref()?.secret.as_str()),
+            Self::Nucleus(inner) => Some(inner.htlc.as_ref()?.secret.as_str()),
+        }
+    }
+
     /// Returns the inner field `closed_block`: the block height at which the module closed the HTLC (claimed or
     /// refunded it). `None` when the module holds no HTLC; the value is meaningful for a closed HTLC only.
     pub(crate) fn closed_block(&self) -> Option<u64> {
