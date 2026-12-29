@@ -380,9 +380,10 @@ and 6.
 ## 7. Time rules
 
 The rules of sections 7.1 to 7.8 are the same for v1 and v2 watchers. They are built for the v1 taker job and
-planned for the v1 maker-side jobs and for the v2 jobs. One part is planned for the v1 taker job too: the
-back-off of long waits and the end of the shorter pause at the maker payment's lock time (section 7.6).
-Section 7.9 adds what is particular to the built v1 taker job. A v1/v2 split is marked where the two differ.
+planned for the v1 maker-side jobs and for the v2 jobs. Three parts of section 7.6 are planned for the v1 taker
+job too: the back-off of long waits, the end of the shorter pause at the maker payment's lock time, and the rule
+for an unclear look from the refund deadline on. Section 7.9 adds what is particular to the built v1 taker job.
+A v1/v2 split is marked where the two differ.
 
 ### 7.1 Lock times
 
@@ -506,6 +507,22 @@ interval. Two conditions keep a wait from backing off too early:
 
 Until this part is built, a v1 taker job keeps the shorter pause from the refund deadline until its end.
 
+**An unclear look from the refund deadline on.** This part is planned, for the v1 taker job as well
+(section 12). Before the refund deadline an unclear look holds a refund, as above. From the refund deadline on,
+an unclear look at the taker payment no longer holds the watcher's refund of the taker payment:
+
+- a refund that the chain cannot take is refused and costs nothing, while a refund that is never sent can cost
+  the taker its payment, and a watcher has no operator who could repair its backend in time;
+- the condition on the maker payment stays (section 7.7: not claimed, or refunded). For that look the answer of
+  one host is taken when the other is silent;
+- between two attempts the watcher changes the pair of hosts it asks, and leaves out a host that disagreed or
+  was silent in the attempt before;
+- the v2 refunds of the funding and of the maker payment have no deadline and keep the hold.
+
+The operator of a watcher does best with the coin's own daemon or with `swap_evidence_node`, or at least with
+three hosts of different operators in the coin's node list. Until this part is built, an unclear look at the
+taker payment holds a v1 taker job's refund at every time.
+
 **Near the deadlines.** A coin's margin can be shorter than one `search_interval`, so one failed read at a
 deadline could push the next try past the lock time. Therefore:
 
@@ -520,7 +537,8 @@ deadline could push the next try past the lock time. Therefore:
   time. Only the short lock durations of a test lab reach that.
 
 Sources: [plan `v2-swap-watchers`][p-v2], section 4 ("Looks around the deadlines", "Every wait looks", "Every
-wait has an end", "Long waits back off") and decisions 12 and 15 to 17;
+wait has an end", "Long waits back off", "An unclear look from the refund deadline on") and decisions 12 and
+15 to 18;
 [plan `v1-watchers-more-families`][p-v1f], "Time limits (all steps)".
 
 ### 7.7 A claim that races a refund
@@ -848,6 +866,7 @@ Planned:
 | What | Plan |
 |---|---|
 | For the v1 taker jobs: the shorter pause ends at the maker payment's lock time, and long waits back off (section 7.6) | [`v1-watchers-more-families`][p-v1f], step 1 (a later part); [`v2-swap-watchers`][p-v2], decisions 16 and 17 |
+| For the v1 taker jobs: from the refund deadline on an unclear look at the taker payment does not hold the refund, and the pairs of hosts change between attempts (section 7.6) | [`v2-swap-watchers`][p-v2], decision 18 |
 | v1 taker jobs for ARRR, SLP and Siacoin | [`v1-watchers-more-families`][p-v1f], steps 2 to 4 |
 | v1 maker-side jobs | the same plan, step 5 |
 | v1 refund-only jobs for QRC20 and TRON; EVM and ERC-20 through the reward form | the same plan, steps 6 and 7 |

@@ -298,7 +298,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   round, also while a refund is due and the chain does not accept it yet, the watcher first looks at every output
   the job follows, pauses no longer than its search interval, and sends a refund only after clear answers. Every
   wait ends at the job's end. Once no deadline is ahead, the shorter pause near the deadlines ends and a long
-  wait backs off up to one hour, but only while no spend is seen and not final. Decisions 15 to 17; in PR #764.
+  wait backs off up to one hour, but only while no spend is seen and not final. From the refund deadline on, an
+  unclear look at the taker payment no longer holds the refund of the taker payment. Decisions 15 to 18; in
+  PR #764.
 
 ## [0.6.1-beta.1] — 2026-12-28
 
