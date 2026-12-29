@@ -175,7 +175,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   otherwise by the claim deadline at the latest; a taker's refund found there is followed. The refund goes only
   after a search answered that the taker payment is not spent; a round whose search has no clear answer sends no
   refund, also when the coin would let it go. The pauses of that wait are never longer than the search interval and
-  are cut at the deadlines. See [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PR #1E; CRD ch.09
+  are cut at the deadlines. See [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PR #763; CRD ch.09
   §9.10B, status note of 2026-12-29 ("the wait for the refund to become possible keeps searching the taker
   payment").
 
@@ -236,7 +236,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   and B-7; the proposed order and the questions for the reference come first, in PR #724. The time limits take the
   zero floor of the refund margin, the warning for an early refund deadline, a look at the refund deadline and at
   the claim deadline, the taker job's end after the maker lock time and the common rule for a seen claim that is not
-  final; in PR #752. A progress note for PR 1d, in PR #757. The step for PR 1e, in PR #1E.
+  final; in PR #752. A progress note for PR 1d, in PR #757. The step for PR 1e, in PR #763.
 - [`v1-taker-watchers`](docs/plans/v1-taker-watchers.md) — a note pointing to the follow-up plan.
 - [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — a note that B-7 moves to the follow-up plan.
 - [`electrum-tls-server-authentication`](docs/plans/electrum-tls-server-authentication.md) — the two
