@@ -155,6 +155,38 @@ fn a_request_in_a_pause_gives_one_look_and_one_send() {
     assert_eq!(claims.count(), 1);
 }
 
+/// CRD ch.51 T91 (§51.6M, status note of 2026-12-29, item 3): the answer to a request whose try a server refused for a
+/// signature of the claim names the kind by the phrase, for the coin of the claim, and holds no part of the server
+/// text.
+#[test]
+fn t91_a_requested_claim_refused_for_its_signatures_answers_the_phrase() {
+    use crate::mm2::lp_swap::kept_send_follow::scripted::{assert_no_server_text, refused_by_server,
+                                                          refused_signature_reasons};
+
+    for (reason, group) in refused_signature_reasons() {
+        let entered = start_clock();
+        let node = Node::new(entered + 100 * HOUR);
+        let refused = Err(TransactionErr::Plain(refused_by_server(reason)));
+        script(Chain {
+            sends: [failed_send(), failed_send(), failed_send(), refused, Ok(tx(5))].into(),
+            then_read: confirms(&[5]),
+            ..Default::default()
+        });
+        let (swap, command) = start(&node);
+        let calls = ask_at(&swap, [entered + 35]);
+        assert_eq!(run(&swap, command, followed::QUICK), claimed_by(5));
+        let phrase = group.phrase(swap.maker_coin.ticker());
+        let ends = calls.ends();
+        assert!(
+            matches!(&ends[..], [Err(NoClaim::SendFailed { kind, .. })] if *kind == phrase),
+            "the answer to the request does not name the refusal of the signatures by the phrase"
+        );
+        if let [Err(end)] = &ends[..] {
+            assert_no_server_text(&end.text(swap.maker_coin.ticker()));
+        }
+    }
+}
+
 /// A request while the run looks, and one while it sends: no further try, and the end of the running one is the answer
 /// of both.
 #[test]

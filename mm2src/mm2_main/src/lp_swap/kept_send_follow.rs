@@ -888,6 +888,99 @@ pub(crate) mod scripted {
             "a send that is not followed wrote a line of a wait"
         );
     }
+
+    // ---- CRD ch.51 T91: a refusal of the signatures (§51.6M, status note of 2026-12-29) ----
+
+    /// The host of the server of [`refused_by_server`]; no phrase and no line may carry it.
+    pub(crate) const LEAKY_HOST: &str = "leaky-host.example";
+    /// The URL in the text of [`refused_by_server`]; no phrase and no line may carry it.
+    pub(crate) const LEAKY_URL: &str = "https://leaky-host.example:50002/electrum";
+    /// The transaction in hex that the server quotes in [`refused_by_server`]; no phrase and no line may carry it.
+    pub(crate) const LEAKY_TX_HEX: &str = "0100000001e9a54be30d6481d6e4b9e943cfb8d7e7b908c6909d762c59f94b6b23533bbe32";
+
+    /// The error text of a broadcast that an Electrum server refused with the node's `reason`, followed by the
+    /// transaction in hex.
+    pub(crate) fn refused_by_server(reason: &str) -> String {
+        format!(
+            "utxo_common_tx.rs:1] JsonRpcError {{ client_info: \"coin: RIN\", request: \
+             \"blockchain.transaction.broadcast\", error: Response(\"{LEAKY_HOST}:50002\", Object({{\"code\": \
+             Number(1), \"message\": String(\"the transaction was rejected by network rules.\\n\\n{reason}\\n\
+             [{LEAKY_TX_HEX}]\")}})) }} ({LEAKY_URL})"
+        )
+    }
+
+    /// The reasons of the two groups of item 1 that the checks below use, with the group each one gives.
+    pub(crate) fn refused_signature_reasons() -> [(&'static str, coins::utxo::utxo_common::SignatureRefusal); 2] {
+        use coins::utxo::utxo_common::SignatureRefusal;
+        [
+            ("old-style-sig-fork-id", SignatureRefusal::SignatureType),
+            (
+                "mandatory-script-verify-flag-failed (Signature must be zero for failed CHECK(MULTI)SIG operation)",
+                SignatureRefusal::Signature,
+            ),
+        ]
+    }
+
+    /// Asserts that `text` holds no part of the text of [`refused_by_server`] but the phrase.
+    pub(crate) fn assert_no_server_text(text: &str) {
+        for part in [
+            LEAKY_HOST,
+            LEAKY_URL,
+            LEAKY_TX_HEX,
+            &LEAKY_TX_HEX[..16],
+            "sig-fork-id",
+            "script-verify",
+        ] {
+            assert!(!text.contains(part), "the phrase holds a part of the server text");
+        }
+    }
+
+    /// CRD ch.51 T91 (§51.6M, status note of 2026-12-29, item 3), for one send of a coin without the read: a send that
+    /// a server refused for a signature writes one line at the error level with the swap, the role, the coin, the
+    /// step and the phrase; when the step stores the text of its failure event (`stored_is_event`), that text starts
+    /// with the phrase, before the send's error. For an error that kept the transaction and for one that did not.
+    pub(crate) fn check_a_refused_signature_is_named(step: &Step, stored_is_event: bool) {
+        use crate::mm2::lp_swap::signature_refusal::take_refused_signature_lines;
+
+        let no_read = Coin {
+            has_read: false,
+            ..COIN
+        };
+        for (reason, group) in refused_signature_reasons() {
+            let text = refused_by_server(reason);
+            for err in [
+                TransactionErr::TxRecoverable(kept_tx(), text.clone()),
+                TransactionErr::Plain(text.clone()),
+            ] {
+                take_refused_signature_lines();
+                let run = (step.run)(no_read, err, QUICK);
+                assert!(run.sent.is_none(), "a refused send was recorded as sent");
+                let phrase = group.phrase(&run.ticker);
+                if stored_is_event {
+                    let stored = run.stored.as_deref().unwrap_or_default();
+                    let error = stored.strip_prefix(&format!("{phrase}; ")).unwrap_or_default();
+                    assert!(
+                        error.contains(reason),
+                        "the stored text does not start with the phrase, followed by the send's error"
+                    );
+                }
+                let line = format!(
+                    "Swap {} ({} {}, {}): {}",
+                    id_for_log(&run.uuid),
+                    step.role,
+                    step.step.name(),
+                    run.ticker,
+                    phrase
+                );
+                assert!(
+                    take_refused_signature_lines() == [line.clone()],
+                    "not one line at the error level per refused broadcast"
+                );
+                assert_no_server_text(&line);
+                assert_no_server_text(&phrase);
+            }
+        }
+    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

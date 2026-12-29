@@ -125,6 +125,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   payment's lock time, instead of the taker payment's. A job whose claim carries a lock time outside the expected
   range ends at once with an error. Settings and details: [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers).
   Detail: PR #757; CRD ch.09 §9.10B, status note of 2026-12-27 ("each watcher job keeps two deadlines").
+- **When a node refuses a swap transaction for its signature type, the swap now says so and points to the coins
+  file.** A node can refuse a payment, the taker fee, a claim or a refund because the transaction is signed for the
+  wrong type, for example when a coin's entry lacks its signature settings. The stored error of the step, the answer
+  of `recover_funds_of_swap` about a claim that is still being tried, and one line at the error level now name the
+  refusal and ask to check `fork_id` and `signature_version` of the coin in the coins file. The phrase and the line
+  hold no text of the server, no address and no transaction. The tries and the events of the swap are unchanged.
+  Detail: CRD ch.51 §51.6M, status note of 2026-12-29.
 
 #### UTXO coins and Electrum
 
