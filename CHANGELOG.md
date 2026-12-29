@@ -165,7 +165,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   for `tx_v6`, so peers did not see `tx_v6` and declined its orders where they require it. No swap was at risk. The
   coin now sends one map with both keys in ascending order. Only an entry without `overwintered: 1` could carry a
   suffix, because activation refuses a suffix on an overwintered entry; ARRR as configured sends the same bytes as
-  before, and so does every coin that declares one key or none. Detail: CRD ch.59 R59.4A.1.
+  before, and so does every coin that declares one key or none. Detail: PR #760; CRD ch.59 R59.4A.1.
 
 ### Tests
 
