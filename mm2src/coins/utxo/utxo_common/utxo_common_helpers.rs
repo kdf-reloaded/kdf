@@ -766,11 +766,28 @@ pub fn set_requires_notarization(coin: &UtxoCoinFields, requires_nota: bool) {
 /// (CRD ch.61 R61.5A.1). The word is sent at all times. A coin with a zero suffix sends the address
 /// format bytes alone, as before.
 pub fn coin_protocol_info<T: UtxoCommonOps>(coin: &T) -> Vec<u8> {
-    let address_format = rmp_serde::to_vec(coin.addr_format()).expect("Serialization should not fail");
-    if coin.as_ref().conf.sighash_suffix != 0 {
-        append_capability_word(address_format, &[CAPABILITY_SIGHASH_SUFFIX])
+    append_capability_word(
+        encoded_address_format(coin),
+        &declared_capability_keys(&coin.as_ref().conf),
+    )
+}
+
+/// The first value of the protocol information of a UTXO-family coin: its encoded address format.
+///
+/// # Panics
+///
+/// Only if the address format fails to encode as MessagePack, which none of its forms does.
+pub fn encoded_address_format<T: UtxoCommonOps>(coin: &T) -> Vec<u8> {
+    rmp_serde::to_vec(coin.addr_format()).expect("Serialization should not fail")
+}
+
+/// The capability keys a UTXO-family coin with the configuration `conf` declares (CRD ch.61 R61.5A.1):
+/// `sighash_suffix` when the resolved suffix is non-zero, nothing otherwise.
+pub fn declared_capability_keys(conf: &UtxoCoinConf) -> Vec<&'static str> {
+    if conf.sighash_suffix != 0 {
+        vec![CAPABILITY_SIGHASH_SUFFIX]
     } else {
-        address_format
+        Vec::new()
     }
 }
 
