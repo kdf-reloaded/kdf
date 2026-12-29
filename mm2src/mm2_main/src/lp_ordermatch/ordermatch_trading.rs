@@ -2461,8 +2461,8 @@ pub(crate) async fn process_maker_reserved(ctx: MmArc, from_pubkey: H256Json, re
                             log::debug!(
                                 "Declined reservation of maker order {} for taker order {}: it carries the swap \
                                  version tag 2 and its protocol information of {} does not declare swap_v2_1",
-                                reserved_msg.maker_order_uuid,
-                                reserved_msg.taker_order_uuid,
+                                id_for_log(&reserved_msg.maker_order_uuid),
+                                id_for_log(&reserved_msg.taker_order_uuid),
                                 ticker
                             );
                             false
