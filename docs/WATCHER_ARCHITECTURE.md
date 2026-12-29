@@ -82,7 +82,9 @@ What a party has to accept:
 - **No watcher may be there.** A party cannot know whether any watcher holds its job. It should keep its node
   running where it can.
 - **The message is public.** Every node on the topic sees the pre-signed transactions and can send them. They
-  still pay only their signer, and the chain still enforces their lock times.
+  still pay only their signer, and the chain still enforces their lock times. A rule in this document that says
+  a watcher holds a transaction back describes a watcher that follows this document; it does not bind another
+  holder of the message. The times a party can rely on are therefore the lock times, as without watchers.
 - **The fee is fixed at signing.** A pre-signed transaction may be sent hours later, when its fee may be too low.
   A watcher cannot raise it, and sending the same bytes again does not help. The party's own node can still build
   a new transaction when it returns.
@@ -480,17 +482,18 @@ Sources: [plan `v2-swap-watchers`][p-v2], section 4 ("Deadlines") and decisions 
 follows and acts on what it finds; only then does it send anything. This holds also while a refund is due and
 the chain does not accept it yet.
 
-- A pause between two rounds is never longer than `search_interval` with the spread, whatever wait the coin's
-  own answer names.
+- The coin's own answer never makes a pause longer: where it names a longer wait, the pause is still
+  `search_interval` with the spread. The only longer pauses are those of a held refund that backs off (below).
 - A refund is sent only in a round whose looks gave clear answers. A look that fails or stays unclear holds the
   refund for that round. It is never taken as "not spent" or as "no claim seen".
 - No wait is open-ended. Each ends at the job's end at the latest (section 7.8). A chain that stands still, or a
   backend that gives no clear answer, keeps a job waiting until then and no longer.
 - A held refund backs off. A refund is held while it is due and the chain does not accept it yet, or while a
   look stays unclear. Where no deadline is ahead, each further round that changes nothing doubles the pause,
-  from `search_interval` with the spread up to one hour with the spread, as the reads of the secret do. That is
-  from the maker payment's lock time on for a refund of the taker payment, and from the start for the v2
-  refunds of the funding and of the maker payment. A round that finds a change goes back to the interval.
+  from `search_interval` with the spread up to one hour with the spread, as the reads of the secret do. For a
+  refund of the taker payment that is from the maker payment's lock time on. For the v2 refunds of the funding
+  and of the maker payment it is once the refund has been held for as long as the refund margin. A round that
+  finds a change goes back to the interval.
 
 **Near the deadlines.** A coin's margin can be shorter than one `search_interval`, so one failed read at a
 deadline could push the next try past the lock time. Therefore:
@@ -542,10 +545,15 @@ time, and the taker would then have neither payment.
 What this means for the two parties:
 
 - The taker never ends with neither payment because of a watcher's rule.
-- The taker can end with both payments in one case only: the maker's claim is still not final at the refund
-  deadline, the refund is mined, and the claim of the maker payment sent at the claim deadline is mined too.
-- A maker therefore has from its own broadcast until the refund deadline to get its claim of the taker payment
-  mined. With the defaults that deadline is close to the maker payment's lock time (section 7.10).
+- With watchers that follow these rules, the taker can end with both payments in one case only: the maker's
+  claim is still not final at the refund deadline, the refund is mined, and the claim of the maker payment sent
+  at the claim deadline is mined too.
+- With such watchers a maker has from its own broadcast until the refund deadline to get its claim of the taker
+  payment mined. With the defaults that deadline is close to the maker payment's lock time (section 7.10).
+- A maker should not count on that time. The pre-signed refund is public (section 2), and from the taker
+  payment's lock time on the chain accepts it from anyone. A maker's claim should be mined before that lock
+  time, as without watchers. In the same way a taker's claim of the maker payment should be mined before the
+  maker payment's lock time.
 
 This rule concerns the taker's refund of the taker payment only. In v2 the maker's refund of the maker payment
 keeps its own rule and its one return (section 4.3).
