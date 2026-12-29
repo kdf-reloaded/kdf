@@ -89,6 +89,13 @@ In short, from ch.13 §13.7B and the ch.52 note after R5 (the rows `v2.6.0-beta`
    not tolerate an appended member, which matters for the order-book mark of plan
    [`forced-single-host-evidence`](forced-single-host-evidence.md) section 3, whose discussion decides how the
    mark travels.
+10. **Only between nodes of this project** (decision of 2026-12-28). A version-two swap starts only when the other
+    side declares the capability key `swap_v2_1` for both coins in its protocol information (ch.59 §59.4A); with any
+    other peer, the other implementation or an older release of this project, the match runs the legacy swap. A
+    request carries `2` only when every order it can match declares the key for both coins, a reservation carries
+    `2` only for such a request, and a taker that sent `2` does not connect a reservation with `2` without the key.
+    The key is not a security boundary. The order messages gain no member, so item 9 stands. Built for standard
+    UTXO coins in PR #758; an EVM coin declares the key with step 2.
 
 ## 4. Steps
 
@@ -111,10 +118,13 @@ In short, from ch.13 §13.7B and the ch.52 note after R5 (the rows `v2.6.0-beta`
    with its own abort reason of ch.52 R22 (and the taker's list) instead of an internal error; and the taker's
    send-fee estimate is asked for the whole amount the funding moves (the volume, the premium and the dex
    fee), which for an ERC20 taker coin decides whether the estimate includes an approve.
+   The EVM coins declare the key `swap_v2_1` of section 3 item 10 with it.
 3. **The faster repeats** of section 3 item 8.
 4. **Lab rows** of step 7 of the umbrella plan: a version-two swap started by the other implementation and taken
    by this project, as maker and as taker, for UTXO and EVM pairs; and the reverse, recorded as a divergence if
    it fails.
+   *Changed 2026-12-28:* by section 3 item 10, a match with the other implementation runs the legacy swap. These
+   rows check that it does, in both roles; the version-two rows run between two nodes of this project.
 5. **Documents.** The CRD notes for the decisions below and the divergences of section 3 items 1 and 3, the
    CHANGELOG, `RELOADED_VS_GLEEC.md` and `docs/GLEEC_COMPATIBILITY.md`. The known limitation "Version-two swaps
    are not ready in this release" is replaced at the release (step 8 of the umbrella plan).
@@ -144,3 +154,12 @@ put no mark on the wire.
     with a test that pins the defaults.
   - A tag other than `1` needs both protocol-information members: a test pins them, and a guard at runtime sends
     the tag `1` when a member is missing.
+- 2026-12-28, maintainer:
+  - Version-two swaps run only between nodes of this project. With the other implementation, or an older release
+    of this project, the match runs the legacy swap. What is worth taking from the reference's version-two swap is
+    taken, but compatibility with it is not a goal.
+  - The signal is the capability key `swap_v2_1` in each coin's protocol information, an EVM coin with a nil first
+    value. An appended member of the order messages, considered first, was dropped for it: it reaches neither the
+    order-update message nor the synchronization answers.
+  - A request carries `2` only when every order it can match declares the key for both coins; a reservation with
+    `2` that lacks the key is not connected (by this project's reading, only when the request sent `2`).

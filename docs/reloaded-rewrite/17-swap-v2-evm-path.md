@@ -1848,6 +1848,19 @@ with a version-two contract address that holds no code activates, makes
 orders and starts a swap, and its node request log shows no code read of
 that address before its payment is sent.
 
+> **Status note (2026-12-28, Reloaded-original, clean side).** *The
+> capability key of an EVM coin.* An EVM coin publishes empty protocol
+> information (chapter 59 R59.4.7 item 1). When this project's EVM
+> version-two start is built (plan `v2-swap-start-path` step 2), an EVM
+> coin declares the key `swap_v2_1` of
+> [chapter 59](59-legacy-ordermatch-negotiation.md) §59.4A with the
+> MessagePack nil as its first value and the word after it. At the
+> reference rows an EVM coin accepts every value (R59.4.7 item 2). In
+> this release the layout is built and tested, but no EVM coin sends
+> it, so an EVM coin's protocol information stays empty. See
+> [chapter 13](13-swap-version-negotiation.md), status note of
+> 2026-12-28, *Version two only between nodes of this project*.
+
 ---
 
 ## 17.11 Watcher reward
@@ -2478,3 +2491,8 @@ The chapter relies on one baseline-state claim:
   - *Measure.* 0.00 on the chapter 01 R35 discretionary-expression basis.
     Every matching token is a public configuration key, a public ABI name,
     or already in gated text.
+- *Reloaded-original addition (2026-12-28): the status note at the end of
+  §17.10.1 on the key `swap_v2_1`.* Written from this repository's own code
+  and the cleared facts of chapter 59 R59.4.7. The forbidden corpus was not
+  consulted, and it needs no Dirty Gate pass. No cleared sentence was
+  edited.

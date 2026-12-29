@@ -25,6 +25,7 @@
 
 use super::claim_fee_minimum::{bring_orders_in_line, is_not_announced_by_the_round, refresh_limits};
 use super::*;
+use crate::mm2::lp_swap::swap_v2_start::own_protocol_info;
 use common::custom_futures::FutureTimerExt;
 use futures::future::join_all;
 
@@ -458,8 +459,8 @@ pub(crate) async fn refresh_maker_pauses(ctx: &MmArc, ordermatch_ctx: &Ordermatc
         maker_order_created_p2p_notify(
             ctx.clone(),
             &order,
-            base_coin.coin_protocol_info(),
-            rel_coin.coin_protocol_info(),
+            own_protocol_info(ctx, base_coin),
+            own_protocol_info(ctx, rel_coin),
         );
     }
 

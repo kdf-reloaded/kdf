@@ -7,12 +7,15 @@ use super::maker_swap_v2::MakerSwapEvent;
 use super::secret_hash_algo_selection_tests::with_real_coins::{evm, trx, EvmStub};
 use super::swap_lock::{SwapLock, SwapLockOps};
 use super::swap_v2_common::{FreshSwapV2, MakerSwapStorage, TakerSwapStorage};
-use super::swap_v2_start::{choose_swap_start, new_order_swap_version, start_maker_swap_v2, start_taker_swap_v2,
-                           v2_secret_hash_algo, StartRefusal, SwapStart};
+use super::swap_v2_start::{choose_swap_start, coin_lacking_swap_v2, declares_swap_v2, new_order_swap_version,
+                           own_protocol_info, start_maker_swap_v2, start_taker_swap_v2, v2_secret_hash_algo,
+                           StartRefusal, SwapStart};
 use super::swap_versioning::{SwapVersion, UnknownTag};
 use super::taker_swap_v2::TakerSwapEvent;
 use super::{get_locked_amount, swap_v2_topic, SwapConfirmationsSettings, SwapsContext};
 use crate::mm2::lp_network::P2PContext;
+use coins::coin_protocol_capability::{add_capability, append_capability_word, declared_capabilities,
+                                      CAPABILITY_SIGHASH_SUFFIX, CAPABILITY_SWAP_V2_1};
 use coins::utxo::utxo_standard::UtxoStandardCoin;
 use coins::{CommonSwapOpsV2, MmCoinEnum, TestCoin};
 use common::block_on;
@@ -55,7 +58,9 @@ fn eth(ctx: &MmArc, node: &EvmStub) -> MmCoinEnum {
 /// CRD ch.13 §13.7B item 3 with the decisions of plan `v2-swap-start-path` section 3 items 2 and 3: missing or `1`
 /// is legacy, `2` is version two, any other value on either side is refused before anything moves (also against a
 /// tag `1`), and with both tags `2` a pair of two standard UTXO coins runs version two, a pair with an EVM coin is
-/// refused as not carried out in this step, and every other pair is legacy.
+/// refused as not carried out in this step, and every other pair is legacy. Version two also needs the other side to
+/// have declared the key `swap_v2_1` for both coins; without it two tags `2` run the legacy swap, while an unknown tag
+/// is refused all the same (the maintainer's decision of 2026-12-28).
 #[test]
 fn the_choice_at_swap_start_follows_the_table() {
     let ctx = node_with_swaps_dir();
@@ -65,23 +70,39 @@ fn the_choice_at_swap_start_follows_the_table() {
     let eth = eth(&ctx, &node);
     let trx = trx(&ctx);
 
-    let cases: Vec<(u8, u8, &MmCoinEnum, &MmCoinEnum, &str)> = vec![
-        (1, 1, &m, &t, "legacy"),
-        (1, 2, &m, &t, "legacy"),
-        (2, 1, &m, &t, "legacy"),
-        (2, 2, &m, &t, "v2 M/T"),
-        (0, 1, &m, &t, "refused: this node's swap version tag 0 is not 1 or 2"),
+    let cases: Vec<(u8, u8, bool, &MmCoinEnum, &MmCoinEnum, &str)> = vec![
+        (1, 1, true, &m, &t, "legacy"),
+        (1, 2, true, &m, &t, "legacy"),
+        (2, 1, true, &m, &t, "legacy"),
+        (2, 2, true, &m, &t, "v2 M/T"),
+        (
+            0,
+            1,
+            true,
+            &m,
+            &t,
+            "refused: this node's swap version tag 0 is not 1 or 2",
+        ),
         (
             1,
             0,
+            true,
             &m,
             &t,
             "refused: the other side's swap version tag 0 is not 1 or 2",
         ),
-        (3, 2, &m, &t, "refused: this node's swap version tag 3 is not 1 or 2"),
+        (
+            3,
+            2,
+            true,
+            &m,
+            &t,
+            "refused: this node's swap version tag 3 is not 1 or 2",
+        ),
         (
             1,
             9,
+            true,
             &test_coin,
             &test_coin,
             "refused: the other side's swap version tag 9 is not 1 or 2",
@@ -89,6 +110,7 @@ fn the_choice_at_swap_start_follows_the_table() {
         (
             2,
             2,
+            true,
             &m,
             &eth,
             "refused: a version-two swap was negotiated, and this node cannot run one for M/ETH",
@@ -96,6 +118,7 @@ fn the_choice_at_swap_start_follows_the_table() {
         (
             2,
             2,
+            true,
             &eth,
             &t,
             "refused: a version-two swap was negotiated, and this node cannot run one for ETH/T",
@@ -103,33 +126,60 @@ fn the_choice_at_swap_start_follows_the_table() {
         (
             2,
             2,
+            true,
             &eth,
             &eth,
             "refused: a version-two swap was negotiated, and this node cannot run one for ETH/ETH",
         ),
-        (1, 2, &m, &eth, "legacy"),
-        (2, 2, &m, &test_coin, "legacy"),
-        (2, 2, &trx, &t, "legacy"),
-        (2, 2, &eth, &trx, "legacy"),
+        (1, 2, true, &m, &eth, "legacy"),
+        (2, 2, true, &m, &test_coin, "legacy"),
+        (2, 2, true, &trx, &t, "legacy"),
+        (2, 2, true, &eth, &trx, "legacy"),
+        (2, 2, false, &m, &t, "legacy"),
+        (2, 2, false, &m, &eth, "legacy"),
+        (2, 2, false, &eth, &eth, "legacy"),
+        (1, 1, false, &m, &t, "legacy"),
+        (
+            0,
+            1,
+            false,
+            &m,
+            &t,
+            "refused: this node's swap version tag 0 is not 1 or 2",
+        ),
+        (
+            2,
+            9,
+            false,
+            &m,
+            &t,
+            "refused: the other side's swap version tag 9 is not 1 or 2",
+        ),
     ];
-    for (own, other, maker_coin, taker_coin, expected) in cases {
+    for (own, other, declared, maker_coin, taker_coin, expected) in cases {
         assert_eq!(
-            outcome(choose_swap_start(tag(own), tag(other), maker_coin, taker_coin)),
+            outcome(choose_swap_start(
+                tag(own),
+                tag(other),
+                declared,
+                maker_coin,
+                taker_coin
+            )),
             expected,
-            "own {own}, other {other}, {}/{}",
+            "own {own}, other {other}, declared {declared}, {}/{}",
             maker_coin.ticker(),
             taker_coin.ticker()
         );
     }
     assert_eq!(
-        choose_swap_start(tag(0), tag(1), &m, &t).err(),
+        choose_swap_start(tag(0), tag(1), true, &m, &t).err(),
         Some(StartRefusal::UnknownTag(UnknownTag { tag: 0, own: true }))
     );
 }
 
 /// CRD ch.18 R18.11.61 (T18.11.17, the part that needs no chain): a pair with a Tendermint coin or token on either side
-/// starts the legacy machines whatever the two sides announce, with both tags `2` and with one of them, against a UTXO
-/// coin and against an EVM coin.
+/// starts the legacy machines whatever the two sides announce, with both tags `2` and with one of them, with and
+/// without the key `swap_v2_1`, against a UTXO coin and against an EVM coin.
 #[test]
 fn a_pair_with_a_tendermint_coin_or_token_starts_the_legacy_machines_whatever_the_tags() {
     use coins::tendermint::{tendermint_coin_from_conf_and_request, TendermintToken};
@@ -168,11 +218,20 @@ fn a_pair_with_a_tendermint_coin_or_token_starts_the_legacy_machines_whatever_th
         (&eth, &nyan),
         (&iris, &nyan),
     ] {
-        for (own, other) in [(2, 2), (1, 2), (2, 1), (1, 1)] {
+        for (own, other, declared) in [(2, 2), (1, 2), (2, 1), (1, 1)]
+            .into_iter()
+            .flat_map(|(own, other)| [(own, other, true), (own, other, false)])
+        {
             assert_eq!(
-                outcome(choose_swap_start(tag(own), tag(other), maker_coin, taker_coin)),
+                outcome(choose_swap_start(
+                    tag(own),
+                    tag(other),
+                    declared,
+                    maker_coin,
+                    taker_coin
+                )),
                 "legacy",
-                "own {own}, other {other}, {}/{}",
+                "own {own}, other {other}, declared {declared}, {}/{}",
                 maker_coin.ticker(),
                 taker_coin.ticker()
             );
@@ -208,6 +267,72 @@ fn a_new_order_carries_2_only_for_a_pair_this_node_runs_as_version_two() {
         let off = with_setting(setting.clone());
         assert_eq!(new_order_swap_version(&off, &m, &t), tag(1), "setting {setting}");
     }
+}
+
+/// The maintainer's decision of 2026-12-28: the protocol information this node sends carries the key `swap_v2_1`
+/// exactly for a coin it can run a version-two swap with, by the conditions of the tag (the setting `true`, a native
+/// build, a standard UTXO coin in this step), merged into the coin's one capability word (CRD ch.59 R59.4A.1). An EVM
+/// coin does not declare it yet; its layout, a nil and the word, is built and read in the coins crate.
+#[test]
+fn the_key_swap_v2_1_is_declared_for_a_coin_this_node_runs_as_version_two() {
+    let with_setting = |setting: serde_json::Value| {
+        mm2_core::mm_ctx::MmCtxBuilder::default()
+            .with_conf(json!({ "netid": 8762, "use_trading_proto_v2": setting }))
+            .into_mm_arc()
+    };
+    let probe = node_with_swaps_dir();
+    let m = utxo_coin(&probe, "M");
+    let test_coin = MmCoinEnum::Test(TestCoin::new("TEST"));
+    let node = EvmStub::start();
+    let eth = eth(&probe, &node);
+
+    let on = with_setting(json!(true));
+    let info = own_protocol_info(&on, &m);
+    assert_eq!(info, add_capability(m.coin_protocol_info(), CAPABILITY_SWAP_V2_1));
+    assert!(declared_capabilities(Some(&info)).declares(CAPABILITY_SWAP_V2_1));
+    assert!(
+        info.starts_with(&m.coin_protocol_info()),
+        "the first value is unchanged"
+    );
+    assert_eq!(
+        own_protocol_info(&on, &eth),
+        Vec::<u8>::new(),
+        "the EVM start is a later step"
+    );
+    assert_eq!(own_protocol_info(&on, &test_coin), Vec::<u8>::new());
+    for setting in [json!(false), json!("true"), json!(1), serde_json::Value::Null] {
+        let off = with_setting(setting.clone());
+        assert_eq!(own_protocol_info(&off, &m), m.coin_protocol_info(), "setting {setting}");
+    }
+}
+
+/// A key declared for one of the two coins only counts as absent; so does any value that does not declare it.
+#[test]
+fn the_key_counts_only_when_both_coins_declare_it() {
+    let first = rmp_serde::to_vec(&json!({ "format": "standard" })).unwrap();
+    let with = Some(add_capability(first.clone(), CAPABILITY_SWAP_V2_1));
+    let merged = Some(add_capability(
+        append_capability_word(first.clone(), &[CAPABILITY_SIGHASH_SUFFIX]),
+        CAPABILITY_SWAP_V2_1,
+    ));
+    let evm = Some(add_capability(Vec::new(), CAPABILITY_SWAP_V2_1));
+    let without = [
+        None,
+        Some(Vec::new()),
+        Some(first.clone()),
+        Some(append_capability_word(first.clone(), &[CAPABILITY_SIGHASH_SUFFIX])),
+    ];
+    assert!(declares_swap_v2(&with, &with));
+    assert!(declares_swap_v2(&with, &merged));
+    assert!(declares_swap_v2(&evm, &with));
+    for absent in &without {
+        assert!(!declares_swap_v2(&with, absent), "{absent:?}");
+        assert!(!declares_swap_v2(absent, &with), "{absent:?}");
+        assert_eq!(coin_lacking_swap_v2("M", &with, "T", absent), Some("T"));
+        assert_eq!(coin_lacking_swap_v2("M", absent, "T", &with), Some("M"));
+        assert_eq!(coin_lacking_swap_v2("M", absent, "T", absent), Some("M"));
+    }
+    assert_eq!(coin_lacking_swap_v2("M", &with, "T", &merged), None);
 }
 
 /// CRD ch.52 the status note after R70: the 20-byte form for two UTXO coins, the 32-byte form with an EVM coin.

@@ -582,6 +582,51 @@ R22. **Legacy and swap-version scope.** The legacy flat dispatcher
 > checked. See [chapter 17](17-swap-v2-evm-path.md) R17.10.5 and
 > R17.10.6. No sentence of this chapter is changed.
 
+> **Status note (2026-12-28, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-28).** *Version two only between nodes of this
+> project.* A version-two swap starts only when both sides are nodes of
+> this project that can run it. With any other peer -- the reference, or
+> an older release of this project -- the match runs the legacy swap.
+> The reference's version-two swap is not a compatibility target. No
+> sentence of the notes above is changed; the status note of 2026-12-28
+> above gains the conditions below.
+>
+> 1. *The signal.* Each coin's protocol information carries the
+>    capability key `swap_v2_1` exactly when this node can run a
+>    version-two swap with the coin, by the conditions of item 1 of the
+>    status note above ([chapter 59](59-legacy-ordermatch-negotiation.md),
+>    status note of 2026-12-28 at the end of §59.4A). No order message
+>    gains a member, so item 5 is untouched.
+> 2. *The request.* A taker request goes out with the order's tag `2`
+>    only when every order of another node in this node's order book that
+>    the request can match, by its coins and its `match_by`, declares the
+>    key for both coins, and there is at least one. An order named in
+>    `match_by` that the book does not hold counts as one without the
+>    key. Otherwise the request carries `1`. The order keeps its own tag,
+>    so a taker order turned into a maker order carries `2`.
+> 3. *The reservation.* A maker answers with its order's tag only when
+>    the request carries `2` and declares the key for both coins and the
+>    maker declares the key for both coins itself. Otherwise it answers
+>    with `1`, so a saved order with the tag `2` on a node that no longer
+>    runs version two is answered with `1`.
+> 4. *The taker's selection.* A taker whose request carried `2` does not
+>    connect a reservation with the tag `2` that lacks the key for either
+>    coin, as after a declined acceptance check (chapter 59 R59.4A.5 and
+>    R59.4A.6). A taker whose request carried `1` handles every
+>    reservation as before, and its swap is legacy.
+> 5. *The choice at start.* Item 3 of §13.7B and item 2 of the status
+>    note above hold with one more condition: version two also needs the
+>    other side's message to declare the key for both coins (the request
+>    for the maker, the reservation for the taker). Otherwise the swap is
+>    legacy. A tag other than `1` or `2` is still refused first.
+> 6. *Not a security boundary.* The key only keeps a peer of another
+>    implementation, or of an older release, on the legacy swap. A peer
+>    can declare it without running version two; nothing in the
+>    version-two machines relies on it.
+>
+> A taker order saved before this change loads as one whose request did
+> not offer version two.
+
 ## 13.8 Invariants
 
 | Invariant                                                | Bound by  |
@@ -704,3 +749,8 @@ V3. The five-stage HTLC swap dance is present at the
   log or error string, or internal decomposition was copied; the names
   given are public RPC, configuration, activation-member and wire
   message names. No sentence of the chapter is changed.
+- *Reloaded-original addition (2026-12-28): the status note *Version two
+  only between nodes of this project* at the end of §13.7B.* It records the
+  maintainer's decisions of 2026-12-28. Written from this repository's own
+  order-match and swap-start code. The forbidden corpus was not consulted,
+  and it needs no Dirty Gate pass. No cleared sentence was edited.
