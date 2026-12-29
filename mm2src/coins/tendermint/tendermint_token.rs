@@ -446,6 +446,18 @@ impl SwapOps for TendermintToken {
             .await
     }
 
+    fn refunds_own_payment_by_chain(&self) -> bool { true }
+
+    fn chain_refund_poll_secs(&self) -> f64 { self.platform_coin.block_poll_secs() }
+
+    async fn look_at_own_payment_for_chain_refund(
+        &self,
+        payment_tx: &[u8],
+        secret_hash: &[u8],
+    ) -> Result<crate::OwnPaymentLook, String> {
+        self.platform_coin.look_at_own_payment(payment_tx, secret_hash).await
+    }
+
     fn extract_secret(&self, secret_hash: &[u8], spend_tx: &[u8]) -> Result<Vec<u8>, String> {
         self.platform_coin.extract_secret(secret_hash, spend_tx)
     }

@@ -58,6 +58,7 @@ fn ident_of(tx: &TransactionEnum) -> TransactionIdentifier {
     TransactionIdentifier {
         tx_hex: tx.tx_hex().into(),
         tx_hash: tx.tx_hash(),
+        chain_refund: None,
     }
 }
 
