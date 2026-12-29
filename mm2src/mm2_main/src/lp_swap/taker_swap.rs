@@ -11,6 +11,8 @@ use super::kept_send_follow::{followed_send, kept_refund_is_held, tx_of_the_fail
 use super::legacy_claim_wait::{broadcast_recorded_claim, classify_claim_look, identifier, own_payment_allows_claim,
                                recheck_confirmed_claim, secret_of_claim_again, send_legacy_claim, ClaimLook,
                                ClaimRecheck, OwnClaim, RecheckTexts, RecordedClaimSent, CLAIM_WAIT_PACING};
+use super::lock_choice::{lock_choice_name, maker_payment_block_lock_to_validate, taker_payment_block_lock,
+                         MAKER_PAYMENT_LOCKTIME_MULTIPLIER};
 use super::maker_swap::OWN_REFUND_READ_SECS;
 use super::one_host_followup::{one_host_refund_text, OneHostTry};
 use super::payment_retry::{without_signed_bytes, CopyBeforeBroadcast, PaymentRole, SavedPayment,
@@ -46,8 +48,8 @@ use coins::request_fee_scope::with_request_fee_scope;
 use coins::saved_payment::SwapPaymentArgs;
 use coins::swap_evidence::is_undetermined;
 use coins::{is_tron_ticker_without_swaps, lp_coinfind, CanRefundHtlc, ClaimGasStep, DexFee, FeeApproxStage,
-            FoundSwapTxSpend, LegacyClaimant, MmCoinEnum, PaymentInstructions, ReadMode, TradeFee, TradePreimageValue,
-            TransactionFut, ValidatePaymentInput};
+            FoundSwapTxSpend, LegacyClaimant, MmCoinEnum, PaymentBlockLock, PaymentInstructions, ReadMode, TradeFee,
+            TradePreimageValue, TransactionFut, ValidatePaymentInput};
 use common::custom_futures::FutureTimerExt;
 use common::executor::Timer;
 use common::log::log_crate::Level;
@@ -829,6 +831,11 @@ pub struct TakerSwapData {
     pub taker_coin_htlc_pubkey: Option<H264Json>,
     /// Temporary privkey used to sign P2P messages when applicable
     pub p2p_privkey: Option<SerializableSecp256k1Keypair>,
+    /// Whether the block lock of the maker payment is the multiplied one (CRD ch.18 R18.11.82). Written as `true`
+    /// when the swap's lock choice is multiplied and omitted otherwise; an absent member reads as the base choice,
+    /// which also reads every record saved before it existed or by another node.
+    #[serde(default, skip_serializing_if = "coins::swap_evidence::is_false")]
+    pub maker_lock_multiplied: bool,
 }
 
 impl TakerSwapData {
@@ -951,6 +958,9 @@ pub struct TakerSwap {
     mutable: RwLock<TakerSwapMut>,
     conf_settings: SwapConfirmationsSettings,
     payment_locktime: u64,
+    /// The lock choice a swap that starts now saves in its `Started` data (CRD ch.18 R18.11.81, R18.11.82). It is
+    /// read at the start only; a swap that is restored reads the choice from its saved data and never derives it.
+    lock_multiplied: bool,
     p2p_privkey: Option<KeyPair>,
     /// Whether this process started the swap (`RunTakerSwapInput::StartNew`) rather than restoring it from
     /// its saved log. Set only by `run_taker_swap`; a swap restored by any other path stays `false` and
@@ -2113,6 +2123,7 @@ impl TakerSwap {
             errors: PaMutex::new(Vec::new()),
             conf_settings,
             payment_locktime,
+            lock_multiplied: false,
             p2p_privkey,
             started_in_this_process: AtomicBool::new(false),
             resumed_at_payment_step: AtomicBool::new(false),
@@ -2142,6 +2153,20 @@ impl TakerSwap {
             }),
             ctx,
         }
+    }
+
+    /// The block lock the taker asks of the maker payment, from the start data the swap holds, whether the swap
+    /// started in this run or was restored: the choice is read from the data and never derived again (CRD ch.18
+    /// R18.11.82, R18.11.84).
+    fn maker_payment_block_lock_asked(&self) -> PaymentBlockLock {
+        let r = self.r();
+        maker_payment_block_lock_to_validate(r.data.maker_lock_multiplied, r.data.lock_duration)
+    }
+
+    /// Sets the lock choice that the swap saves when it starts (CRD ch.18 R18.11.81): `true` is multiplied.
+    pub(crate) fn with_lock_multiplied(mut self, multiplied: bool) -> Self {
+        self.lock_multiplied = multiplied;
+        self
     }
 
     /// Returns the network configuration for this swap's netid.
@@ -2350,7 +2375,16 @@ impl TakerSwap {
             taker_coin_htlc_privkey,
             taker_coin_htlc_pubkey: Some(taker_coin_htlc_pubkey.into()),
             p2p_privkey: self.p2p_privkey.map(SerializableSecp256k1Keypair::from),
+            maker_lock_multiplied: self.lock_multiplied,
         };
+
+        // CRD ch.18 R18.11.85: one debug line at swap start.
+        debug!(
+            "Swap {} lock choice: maker coin {}, {}",
+            id_for_log(&self.uuid),
+            self.maker_coin.ticker(),
+            lock_choice_name(self.lock_multiplied)
+        );
 
         Ok((Some(TakerSwapCommand::Negotiate), vec![TakerSwapEvent::Started(data)]))
     }
@@ -2381,7 +2415,8 @@ impl TakerSwap {
             )]));
         }
 
-        let expected_lock_time = maker_data.started_at() + self.r().data.lock_duration * 2;
+        let expected_lock_time =
+            maker_data.started_at() + self.r().data.lock_duration * MAKER_PAYMENT_LOCKTIME_MULTIPLIER;
         if maker_data.payment_locktime() != expected_lock_time {
             return Ok((Some(TakerSwapCommand::Finish), vec![TakerSwapEvent::NegotiateFailed(
                 ERRL!(
@@ -2813,6 +2848,8 @@ impl TakerSwap {
             try_spv_proof_until: self.r().data.maker_payment_wait,
             confirmations,
         };
+        // CRD ch.18 R18.11.84: exactly the base lock, or at least the multiplied one when the saved choice says so.
+        let maker_lock = self.maker_payment_block_lock_asked();
         // CRD ch.51 §51.6G R100 item 3: a payment check that rests on an undetermined read is repeated until the
         // step's own deadline.
         let maker_payment_wait = self.r().data.maker_payment_wait;
@@ -2822,7 +2859,11 @@ impl TakerSwap {
             Read::MakerPaymentCheck,
             recheck_secs,
             maker_payment_wait,
-            || self.maker_coin.validate_maker_payment(validate_input.clone()).compat(),
+            || {
+                self.maker_coin
+                    .validate_maker_payment_with_block_lock(validate_input.clone(), maker_lock)
+                    .compat()
+            },
         )
         .await;
 
@@ -3068,7 +3109,10 @@ impl TakerSwap {
                         ]));
                     }
 
-                    let payment_fut = self.taker_coin.send_taker_payment(
+                    // CRD ch.18 R18.11.83: the taker payment carries the base block lock under either choice.
+                    let block_lock = taker_payment_block_lock(self.r().data.lock_duration);
+                    let payment_fut = self.taker_coin.send_taker_payment_with_block_lock(
+                        block_lock,
                         self.r().data.taker_payment_lock as u32,
                         &*self.r().my_taker_coin_htlc_pub,
                         &*self.r().other_taker_coin_htlc_pub,
@@ -9785,6 +9829,49 @@ mod taker_swap_tests {
             7800,
             None,
         )
+    }
+
+    /// CRD ch.18 R18.11.82 (T18.11.25), taker role: the `Started` data names the choice only when it is multiplied,
+    /// and a record without the member reads as base.
+    #[test]
+    fn the_started_data_names_the_lock_choice_only_when_multiplied() {
+        let base = serde_json::to_value(TakerSwapData::default()).unwrap();
+        assert!(base.get("maker_lock_multiplied").is_none(), "{base}");
+        let multiplied = serde_json::to_value(TakerSwapData {
+            maker_lock_multiplied: true,
+            ..TakerSwapData::default()
+        })
+        .unwrap();
+        assert_eq!(multiplied["maker_lock_multiplied"], json!(true));
+
+        let without: TakerSwapData = serde_json::from_value(base).unwrap();
+        assert!(!without.maker_lock_multiplied);
+        let with: TakerSwapData = serde_json::from_value(multiplied).unwrap();
+        assert!(with.maker_lock_multiplied);
+    }
+
+    /// CRD ch.18 R18.11.82, R18.11.84 (T18.11.25), taker role: what the taker asks of the maker payment is read from
+    /// the saved start data and never derived again, whatever the choice the constructor was given.
+    #[test]
+    fn the_block_lock_asked_of_the_maker_payment_follows_the_saved_choice() {
+        let key_pair =
+            key_pair_from_seed("spice describe gravity federal blast come thank unfair canal monkey style afraid")
+                .unwrap();
+        let data = |multiplied: bool| TakerSwapData {
+            lock_duration: 7_800,
+            maker_lock_multiplied: multiplied,
+            ..TakerSwapData::default()
+        };
+        for (saved, constructor, seconds, at_least) in [
+            (true, false, 15_600, true),
+            (false, true, 7_800, false),
+            (false, false, 7_800, false),
+        ] {
+            let swap = taker_swap_for_negotiation(test_ctx_with_netid(key_pair)).with_lock_multiplied(constructor);
+            swap.apply_event(TakerSwapEvent::Started(data(saved)));
+            let lock = swap.maker_payment_block_lock_asked();
+            assert_eq!((lock.seconds, lock.at_least), (seconds, at_least));
+        }
     }
 
     /// ch.51 R63: the key on the wire is the one the coin derived, per coin.

@@ -302,6 +302,8 @@ One pull request each. Every change before S6 stays behind the switch, so nothin
 
 #### S1. Lock choice per swap
 
+*Built in PR #756, behind the swap switch (CRD ch.18 §18.11.22, as-built note).*
+
 - The capability word in the protocol information of the coin and its tokens, in the layout of D18.11.4 (*Decided*,
   item 8: one MessagePack nil, then the word; the sentence for ch.59 lands with this change). The decline
   of non-empty protocol information (R18.11.34) is replaced by the reading of ch.59 R59.4A.2: the word is read,

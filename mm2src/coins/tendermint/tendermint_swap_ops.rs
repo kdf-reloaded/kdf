@@ -10,8 +10,9 @@ use super::rpc::*;
 use super::tendermint_helpers::TendermintCommons;
 use super::tendermint_types::*;
 use crate::utxo::sat_from_big_decimal;
-use crate::{DexFee, DexFeeBurnDestination, FoundSwapTxSpend, MarketCoinOps, NegotiateSwapContractAddrErr, SwapOps,
-            TransactionEnum, TransactionErr, TransactionFut, ValidateFeeArgs, ValidatePaymentInput};
+use crate::{DexFee, DexFeeBurnDestination, FoundSwapTxSpend, MarketCoinOps, NegotiateSwapContractAddrErr,
+            PaymentBlockLock, SwapOps, TransactionEnum, TransactionErr, TransactionFut, ValidateFeeArgs,
+            ValidatePaymentInput};
 use bigdecimal::BigDecimal;
 use common::{drop_mutability, now_ms};
 use cosmrs::proto::cosmos::bank::v1beta1::{Input as InputProto, MsgMultiSend as MsgMultiSendProto,
@@ -40,6 +41,16 @@ const SECRET_LEN: usize = 32;
 /// The answer of `check_if_my_payment_sent` of the Tendermint coin and token (CRD ch.18 R18.11.22).
 pub(super) const PAYMENT_SENT_NEEDS_AMOUNT: &str =
     "The Tendermint payment lookup needs the payment amount: use check_if_my_payment_sent_for_amount";
+
+/// The answer of the payment sends and checks that carry no block lock figure (CRD ch.18 R18.11.83): the figure is held
+/// by the swap machine and never derived from an absolute locktime and the clock.
+pub(super) const PAYMENT_NEEDS_LOCK_FIGURE: &str =
+    "The Tendermint payment needs the block lock figure of the swap: use the \
+     send and validate methods with a block lock";
+
+/// The beginning of the error of a payment whose HTLC is not open (CRD ch.18 R18.11.76): the distinct
+/// unexpected-payment-state error.
+pub(super) const UNEXPECTED_PAYMENT_STATE: &str = "Unexpected payment state:";
 
 // ————————————————————————————————————————————————————————————————
 // Denom-parameterised helpers (pub(super) for token reuse)
@@ -396,15 +407,22 @@ impl TendermintCoin {
         Box::new(fut.boxed().compat())
     }
 
-    /// Validate an HTLC payment (maker or taker) for a given denom.
+    /// Validate an HTLC payment (maker or taker) for a given denom (CRD ch.18 R18.11.76, R18.11.84).
     ///
-    /// `sender_pubkey` is the raw compressed pubkey of the payment creator.
+    /// `sender_pubkey` is the raw compressed pubkey of the payment creator. `lock` is the block lock the swap machine
+    /// asks of this payment: the block count of its seconds figure, at this coin's `avg_blocktime`, is required
+    /// exactly, or as a minimum when `lock.at_least` is set.
+    ///
+    /// The checks are made in the order of the table of R18.11.76: the form (one message), the dialect, the message
+    /// (decoded as the dialect's create-HTLC message), the equality with the message the receiver builds itself, the
+    /// node's copy of the transaction and the HTLC record in state `Open`.
     pub(super) fn validate_payment_for_denom(
         &self,
         input: ValidatePaymentInput,
         sender_pubkey: &[u8],
         denom: Denom,
         decimals: u8,
+        lock: PaymentBlockLock,
     ) -> Box<dyn futures01::Future<Item = (), Error = String> + Send> {
         let sender_hash = dhash160(sender_pubkey);
         let expected_sender = try_fus!(AccountId::new(
@@ -413,62 +431,93 @@ impl TendermintCoin {
         ));
         let my_account_id = self.account_id.clone();
         let account_prefix = self.protocol_info.account_prefix.clone();
+        let expected_blocks = self.estimate_blocks_from_duration(lock.seconds) as u64;
+        let coin = self.clone();
         let fut = async move {
             let tx = try_s!(cosmrs::Tx::from_bytes(&input.payment_tx));
-            let msg = try_s!(tx.body.messages.first().ok_or("Tx body couldn't be read."));
+            // The form: the body holds exactly one message.
+            let msg = match tx.body.messages.as_slice() {
+                [msg] => msg,
+                messages => {
+                    return Err(format!(
+                        "The payment holds {} messages, expected exactly one",
+                        messages.len()
+                    ))
+                },
+            };
 
             let htlc_type = try_s!(HtlcType::from_str(&account_prefix));
             let htlc_proto = try_s!(CreateHtlcProto::decode(htlc_type, msg.value.as_slice()));
-
-            // Check secret hash before consuming the proto.
-            let expected_hash = hex::encode(&input.secret_hash).to_uppercase();
-            if htlc_proto.hash_lock().to_uppercase() != expected_hash {
-                return Err(format!(
-                    "Invalid secret hash: {}, expected {}",
-                    htlc_proto.hash_lock(),
-                    expected_hash
-                ));
-            }
-
             let htlc = try_s!(CreateHtlcMsg::try_from(htlc_proto));
 
-            // Verify sender.
-            if htlc.sender() != &expected_sender {
-                return Err(format!(
-                    "HTLC sender {} does not match expected {}",
-                    htlc.sender(),
-                    expected_sender
-                ));
-            }
-
-            // Verify receiver is our address.
-            if htlc.to() != &my_account_id {
-                return Err(format!(
-                    "HTLC receiver {} does not match our address {}",
-                    htlc.to(),
-                    my_account_id
-                ));
-            }
-
-            // Verify amount.
+            // The equality: field for field the message the receiver would build itself. Only `time_lock` is read
+            // from the payment; the block count has its own rule below.
             let expected_sat = try_s!(sat_from_big_decimal(&input.amount, decimals));
             let expected_coin = Coin {
                 denom,
                 amount: (expected_sat as u64).into(),
             };
-            if !htlc
-                .amount()
-                .iter()
-                .any(|c| c.denom == expected_coin.denom && c.amount == expected_coin.amount)
-            {
+            let expected = CreateHtlcMsg::new(
+                htlc_type,
+                expected_sender.clone(),
+                my_account_id,
+                vec![expected_coin.clone()],
+                hex::encode(&input.secret_hash),
+                0,
+                htlc.time_lock(),
+            );
+            if htlc != expected {
                 return Err(format!(
-                    "Invalid HTLC amount: {:?}, expected {:?}",
-                    htlc.amount(),
-                    expected_coin
+                    "The HTLC message {:?} differs from the expected {:?}",
+                    htlc, expected
                 ));
             }
 
-            Ok(())
+            // The block lock.
+            let time_lock = htlc.time_lock();
+            if lock.at_least {
+                if time_lock < expected_blocks {
+                    return Err(format!(
+                        "The HTLC time lock {} blocks is less than the required {} blocks",
+                        time_lock, expected_blocks
+                    ));
+                }
+            } else if time_lock != expected_blocks {
+                return Err(format!(
+                    "The HTLC time lock {} blocks is not the expected {} blocks",
+                    time_lock, expected_blocks
+                ));
+            }
+
+            // The node must hold the very transaction that was supplied (its hash is the SHA-256 of the raw
+            // bytes, upper-case hex).
+            let tx_hash = hex::encode_upper(kdf_crypto::sha256(&input.payment_tx).as_slice());
+            let node_tx = coin.request_tx(tx_hash.clone()).await.map_err(|e| {
+                format!(
+                    "The payment tx {} cannot be fetched from the node: {}",
+                    tx_hash,
+                    e.into_inner()
+                )
+            })?;
+            if node_tx.encode_to_vec() != input.payment_tx {
+                return Err(format!(
+                    "The payment tx {} differs from the copy held by the node",
+                    tx_hash
+                ));
+            }
+
+            // The HTLC record exists and is open.
+            let htlc_id =
+                coin.calculate_htlc_id(&expected_sender, &coin.account_id, &[expected_coin], &input.secret_hash);
+            let response = try_s!(coin.query_htlc(htlc_id.clone()).await);
+            match response.htlc_state() {
+                None => Err(format!("The module holds no HTLC {}", htlc_id)),
+                Some(HTLC_STATE_OPEN) => Ok(()),
+                Some(state) => Err(format!(
+                    "{} {} of the HTLC {}",
+                    UNEXPECTED_PAYMENT_STATE, state, htlc_id
+                )),
+            }
         };
 
         Box::new(fut.boxed().compat())
@@ -672,19 +721,49 @@ impl SwapOps for TendermintCoin {
         )
     }
 
+    /// Answers an error: the block lock figure comes from the swap machine (CRD ch.18 R18.11.83), through
+    /// [`SwapOps::send_maker_payment_with_block_lock`].
     fn send_maker_payment(
         &self,
-        time_lock: u32,
+        _time_lock: u32,
+        _maker_pub: &[u8],
+        _taker_pub: &[u8],
+        _secret_hash: &[u8],
+        _amount: BigDecimal,
+        _swap_contract_address: &Option<BytesJson>,
+    ) -> TransactionFut {
+        Box::new(futures01::future::err(TransactionErr::Plain(
+            PAYMENT_NEEDS_LOCK_FIGURE.into(),
+        )))
+    }
+
+    /// Answers an error, as [`SwapOps::send_maker_payment`] of this coin does.
+    fn send_taker_payment(
+        &self,
+        _time_lock: u32,
+        _taker_pub: &[u8],
+        _maker_pub: &[u8],
+        _secret_hash: &[u8],
+        _amount: BigDecimal,
+        _swap_contract_address: &Option<BytesJson>,
+    ) -> TransactionFut {
+        Box::new(futures01::future::err(TransactionErr::Plain(
+            PAYMENT_NEEDS_LOCK_FIGURE.into(),
+        )))
+    }
+
+    fn send_maker_payment_with_block_lock(
+        &self,
+        lock: PaymentBlockLock,
+        _time_lock: u32,
         _maker_pub: &[u8],
         taker_pub: &[u8],
         secret_hash: &[u8],
         amount: BigDecimal,
         _swap_contract_address: &Option<BytesJson>,
     ) -> TransactionFut {
-        let now_sec = (now_ms() / 1000) as u32;
-        let duration = time_lock.saturating_sub(now_sec) as u64;
         self.send_htlc_for_denom(
-            duration,
+            lock.seconds,
             taker_pub,
             secret_hash,
             amount,
@@ -693,19 +772,18 @@ impl SwapOps for TendermintCoin {
         )
     }
 
-    fn send_taker_payment(
+    fn send_taker_payment_with_block_lock(
         &self,
-        time_lock: u32,
+        lock: PaymentBlockLock,
+        _time_lock: u32,
         _taker_pub: &[u8],
         maker_pub: &[u8],
         secret_hash: &[u8],
         amount: BigDecimal,
         _swap_contract_address: &Option<BytesJson>,
     ) -> TransactionFut {
-        let now_sec = (now_ms() / 1000) as u32;
-        let duration = time_lock.saturating_sub(now_sec) as u64;
         self.send_htlc_for_denom(
-            duration,
+            lock.seconds,
             maker_pub,
             secret_hash,
             amount,
@@ -793,9 +871,27 @@ impl SwapOps for TendermintCoin {
         )
     }
 
+    /// Answers an error: the block lock comes from the swap machine (CRD ch.18 R18.11.84), through
+    /// [`SwapOps::validate_maker_payment_with_block_lock`].
     fn validate_maker_payment(
         &self,
+        _input: ValidatePaymentInput,
+    ) -> Box<dyn futures01::Future<Item = (), Error = String> + Send> {
+        Box::new(futures01::future::err(PAYMENT_NEEDS_LOCK_FIGURE.to_string()))
+    }
+
+    /// Answers an error, as [`SwapOps::validate_maker_payment`] of this coin does.
+    fn validate_taker_payment(
+        &self,
+        _input: ValidatePaymentInput,
+    ) -> Box<dyn futures01::Future<Item = (), Error = String> + Send> {
+        Box::new(futures01::future::err(PAYMENT_NEEDS_LOCK_FIGURE.to_string()))
+    }
+
+    fn validate_maker_payment_with_block_lock(
+        &self,
         input: ValidatePaymentInput,
+        lock: PaymentBlockLock,
     ) -> Box<dyn futures01::Future<Item = (), Error = String> + Send> {
         let sender_pub = input.maker_pub.clone();
         self.validate_payment_for_denom(
@@ -803,12 +899,14 @@ impl SwapOps for TendermintCoin {
             &sender_pub,
             self.protocol_info.denom.clone(),
             self.protocol_info.decimals,
+            lock,
         )
     }
 
-    fn validate_taker_payment(
+    fn validate_taker_payment_with_block_lock(
         &self,
         input: ValidatePaymentInput,
+        lock: PaymentBlockLock,
     ) -> Box<dyn futures01::Future<Item = (), Error = String> + Send> {
         let sender_pub = input.taker_pub.clone();
         self.validate_payment_for_denom(
@@ -816,6 +914,7 @@ impl SwapOps for TendermintCoin {
             &sender_pub,
             self.protocol_info.denom.clone(),
             self.protocol_info.decimals,
+            lock,
         )
     }
 

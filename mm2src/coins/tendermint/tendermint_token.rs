@@ -5,16 +5,16 @@
 //! platform coin.
 
 use super::tendermint_helpers::TendermintCommons;
-use super::tendermint_swap_ops::PAYMENT_SENT_NEEDS_AMOUNT;
+use super::tendermint_swap_ops::{PAYMENT_NEEDS_LOCK_FIGURE, PAYMENT_SENT_NEEDS_AMOUNT};
 use super::tendermint_types::*;
 use super::wc_integration::signed_fee_of;
 use crate::utxo::sat_from_big_decimal;
 use crate::utxo::utxo_common::{big_decimal_from_sat, big_decimal_from_sat_unsigned};
 use crate::{BalanceFut, CoinBalance, DexFee, FeeApproxStage, FoundSwapTxSpend, HistorySyncState, MarketCoinOps,
-            MmCoin, NegotiateSwapContractAddrErr, RawTransactionError, RawTransactionFut, RawTransactionRequest,
-            RawTransactionRes, SignRawTransactionRequest, SignatureError, SignatureResult, SwapOps, TradeFee,
-            TradePreimageError, TradePreimageFut, TradePreimageResult, TradePreimageValue, TransactionDetails,
-            TransactionEnum, TransactionErr, TransactionFut, TransactionType, TxFeeDetails,
+            MmCoin, NegotiateSwapContractAddrErr, PaymentBlockLock, RawTransactionError, RawTransactionFut,
+            RawTransactionRequest, RawTransactionRes, SignRawTransactionRequest, SignatureError, SignatureResult,
+            SwapOps, TradeFee, TradePreimageError, TradePreimageFut, TradePreimageResult, TradePreimageValue,
+            TransactionDetails, TransactionEnum, TransactionErr, TransactionFut, TransactionType, TxFeeDetails,
             UnexpectedDerivationMethod, ValidateAddressResult, ValidateFeeArgs, ValidatePaymentInput,
             VerificationError, VerificationResult, WatcherOps, WithdrawError, WithdrawFut, WithdrawRequest,
             TENDERMINT_SWAPS_AVAILABLE};
@@ -171,19 +171,49 @@ impl SwapOps for TendermintToken {
             .send_taker_fee_for_denom(dex_fee, self.denom.clone(), self.decimals, fee_addr, uuid)
     }
 
+    /// Answers an error, as the platform coin's does: the block lock figure comes from the swap machine (CRD ch.18
+    /// R18.11.83).
     fn send_maker_payment(
         &self,
-        time_lock: u32,
+        _time_lock: u32,
+        _maker_pub: &[u8],
+        _taker_pub: &[u8],
+        _secret_hash: &[u8],
+        _amount: BigDecimal,
+        _swap_contract_address: &Option<BytesJson>,
+    ) -> TransactionFut {
+        Box::new(futures01::future::err(TransactionErr::Plain(
+            PAYMENT_NEEDS_LOCK_FIGURE.into(),
+        )))
+    }
+
+    /// Answers an error, as [`SwapOps::send_maker_payment`] of this token does.
+    fn send_taker_payment(
+        &self,
+        _time_lock: u32,
+        _taker_pub: &[u8],
+        _maker_pub: &[u8],
+        _secret_hash: &[u8],
+        _amount: BigDecimal,
+        _swap_contract_address: &Option<BytesJson>,
+    ) -> TransactionFut {
+        Box::new(futures01::future::err(TransactionErr::Plain(
+            PAYMENT_NEEDS_LOCK_FIGURE.into(),
+        )))
+    }
+
+    fn send_maker_payment_with_block_lock(
+        &self,
+        lock: PaymentBlockLock,
+        _time_lock: u32,
         _maker_pub: &[u8],
         taker_pub: &[u8],
         secret_hash: &[u8],
         amount: BigDecimal,
         _swap_contract_address: &Option<BytesJson>,
     ) -> TransactionFut {
-        let now_sec = (now_ms() / 1000) as u32;
-        let duration = time_lock.saturating_sub(now_sec) as u64;
         self.platform_coin.send_htlc_for_denom(
-            duration,
+            lock.seconds,
             taker_pub,
             secret_hash,
             amount,
@@ -192,19 +222,18 @@ impl SwapOps for TendermintToken {
         )
     }
 
-    fn send_taker_payment(
+    fn send_taker_payment_with_block_lock(
         &self,
-        time_lock: u32,
+        lock: PaymentBlockLock,
+        _time_lock: u32,
         _taker_pub: &[u8],
         maker_pub: &[u8],
         secret_hash: &[u8],
         amount: BigDecimal,
         _swap_contract_address: &Option<BytesJson>,
     ) -> TransactionFut {
-        let now_sec = (now_ms() / 1000) as u32;
-        let duration = time_lock.saturating_sub(now_sec) as u64;
         self.platform_coin.send_htlc_for_denom(
-            duration,
+            lock.seconds,
             maker_pub,
             secret_hash,
             amount,
@@ -301,22 +330,41 @@ impl SwapOps for TendermintToken {
         )
     }
 
+    /// Answers an error, as the platform coin's does: the block lock comes from the swap machine (CRD ch.18
+    /// R18.11.84).
     fn validate_maker_payment(
         &self,
+        _input: ValidatePaymentInput,
+    ) -> Box<dyn futures01::Future<Item = (), Error = String> + Send> {
+        Box::new(futures01::future::err(PAYMENT_NEEDS_LOCK_FIGURE.to_string()))
+    }
+
+    /// Answers an error, as [`SwapOps::validate_maker_payment`] of this token does.
+    fn validate_taker_payment(
+        &self,
+        _input: ValidatePaymentInput,
+    ) -> Box<dyn futures01::Future<Item = (), Error = String> + Send> {
+        Box::new(futures01::future::err(PAYMENT_NEEDS_LOCK_FIGURE.to_string()))
+    }
+
+    fn validate_maker_payment_with_block_lock(
+        &self,
         input: ValidatePaymentInput,
+        lock: PaymentBlockLock,
     ) -> Box<dyn futures01::Future<Item = (), Error = String> + Send> {
         let sender_pub = input.maker_pub.clone();
         self.platform_coin
-            .validate_payment_for_denom(input, &sender_pub, self.denom.clone(), self.decimals)
+            .validate_payment_for_denom(input, &sender_pub, self.denom.clone(), self.decimals, lock)
     }
 
-    fn validate_taker_payment(
+    fn validate_taker_payment_with_block_lock(
         &self,
         input: ValidatePaymentInput,
+        lock: PaymentBlockLock,
     ) -> Box<dyn futures01::Future<Item = (), Error = String> + Send> {
         let sender_pub = input.taker_pub.clone();
         self.platform_coin
-            .validate_payment_for_denom(input, &sender_pub, self.denom.clone(), self.decimals)
+            .validate_payment_for_denom(input, &sender_pub, self.denom.clone(), self.decimals, lock)
     }
 
     /// Answers an error, as the platform coin's does: the lookup needs the amount (CRD ch.18 R18.11.22).
@@ -835,14 +883,13 @@ impl MmCoin for TendermintToken {
 
     fn mature_confirmations(&self) -> Option<u32> { None }
 
-    fn coin_protocol_info(&self) -> Vec<u8> { Vec::new() }
+    fn coin_protocol_info(&self) -> Vec<u8> { tendermint_protocol_info() }
 
     /// Declines every new match while [`TENDERMINT_SWAPS_AVAILABLE`] is `false`, so an order saved before the
-    /// switch was turned off, or a peer's request against one, cannot start a new swap. It also declines a match
-    /// whose counterparty information is not empty, which is where an IBC routing channel would travel
-    /// (CRD ch.18 R18.11.25). This is asked only when an order is matched, never by a swap that is running,
-    /// being kick-started or recovered.
-    fn is_coin_protocol_supported(&self, info: &Option<Vec<u8>>) -> bool {
-        tendermint_protocol_info_supported(TENDERMINT_SWAPS_AVAILABLE, info)
+    /// switch was turned off, or a peer's request against one, cannot start a new swap. While it is `true`, every
+    /// value is accepted (CRD ch.18 R18.11.80); the capability word is read only when a swap starts. This is asked
+    /// only when an order is matched, never by a swap that is running, being kick-started or recovered.
+    fn is_coin_protocol_supported(&self, _info: &Option<Vec<u8>>) -> bool {
+        tendermint_protocol_info_supported(TENDERMINT_SWAPS_AVAILABLE)
     }
 }

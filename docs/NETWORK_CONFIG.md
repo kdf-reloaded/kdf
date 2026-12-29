@@ -875,23 +875,44 @@ watcher claimed or refunded for it, the swap shows that in `my_swap_status`, als
   coin counts as having none. No restart is needed: the node takes jobs within about 5 minutes after the index
   is complete. A coin read through Electrum needs nothing.
 - The node takes at most 64 jobs from one taker key and 512 in total, counted after the swap's trading fee was
-  checked. A job ends when its swap is settled, or 30 days after the taker's lock time.
+  checked. A job ends when its swap is settled, or 30 days after the maker payment's lock time.
 - Once the maker has claimed the taker payment, the watcher sends that claim again at each search interval until
   it is confirmed or the job ends, to help it confirm. The claim is the maker's own transaction and pays only the
   maker. A backend that answers that it already knows the transaction is the normal case.
-- If a refund of the taker payment was sent by the watcher or sent by the taker, and the watcher then sees the maker's
-  claim instead, it sends the claim again instead of its own refund until the swap start plus 1.75 times the lock
-  duration, and acts as before after that. This is a fixed bound, not a setting.
+- Each job keeps two deadlines, read from the lock time in the script of the maker payment that the taker's claim
+  spends. The *claim deadline* is that lock time less the margin of the maker coin: by then the watcher claims the
+  maker payment for the taker. The *refund deadline* is the claim deadline less the margin of the taker coin: by
+  then it starts its refund of the taker payment. A coin's margin is 3 times the `avg_blocktime` of its coins-file
+  entry, at least 60 seconds, and 600 seconds when the entry has none. The deadlines are not settings. A job whose
+  claim carries a lock time outside the range from the taker payment's lock time to the swap start plus twice the
+  lock duration plus 10 minutes ends at once with an error.
+- Each job draws a delay of 0 to 10 percent when it starts and keeps it over a restart. It makes the job's own waits
+  that much longer: the end of the check of the taker payment, the wait for the taker's own claim
+  (`wait_maker_payment_spend_factor`), the refund start (`refund_start_factor`, the part after the taker payment's
+  lock time) and every interval and pause, `search_interval` included. This way the watchers of one swap do not all
+  act at the same moment. The deadlines and the job's end are never delayed. The deadlines win over the delay and
+  over `watcher_conf`: a factor that puts its wait at or past its deadline is cut to the deadline, with a warning in
+  the log when the job starts. A refund deadline at or before the taker payment's lock time is also logged as a
+  warning; the refund still waits for that lock time. With the default settings, a lock duration of 7800 seconds and
+  coins with an average block time of at most 5 minutes, nothing is cut.
+- If a refund of the taker payment was sent by the watcher or sent by the taker, and the watcher then sees the
+  maker's claim instead, it sends the claim again instead of its own refund until the refund deadline. From then on
+  it sends its refund again or starts one only after it has found the maker payment not claimed, or refunded, and
+  from the claim deadline on it claims the maker payment for the taker while the maker's claim is still seen.
 - If the maker's claim of the taker payment is not yet final where the watcher would claim the maker payment for the
-  taker, it sends that claim again and starts no refund until the same bound. After that it claims the maker payment
-  while the maker's claim is still seen, and refunds the taker payment only when the maker payment is known not to be
-  claimed. If the maker payment is refunded instead, the watcher refunds the taker payment: at once when it has
-  already claimed or refunded for this swap, otherwise once the refund may start.
+  taker, it sends that claim again and starts no refund until the refund deadline. After that it refunds the taker
+  payment only when the maker payment is known not to be claimed, and from the claim deadline on it claims the maker
+  payment while the maker's claim is still seen. When the wait for the taker's own claim ends before the taker
+  payment's lock time (possible with a `wait_maker_payment_spend_factor` below 1), it claims the maker payment at
+  once, because no refund can replace the maker's claim before that lock time. If the maker payment is refunded
+  instead, the watcher refunds the taker payment: at once when it has already claimed or refunded for this swap,
+  otherwise once the refund may start.
 - Jobs are kept over a restart. A job is stored once the swap's trading fee was checked, in the file
   `RELOADED_WATCHER_JOBS.db` next to `MM2.db` in the wallet's folder under `dbdir`. After a restart each stored job
-  continues once both of its coins are activated, with its deadlines counted from the swap's start, so a swap whose
-  taker went offline is still claimed or refunded. The file belongs to the wallet that took the jobs: a node started
-  with another wallet does not continue them. Back the file up with the rest of `dbdir`.
+  continues once both of its coins are activated, with the same deadlines and the same delay (a job stored by an
+  earlier version runs with no delay), so a swap whose taker went offline is still claimed or refunded. The file
+  belongs to the wallet that took the jobs: a node started with another wallet does not continue them. Back the file
+  up with the rest of `dbdir`.
 - A job's record is kept for 7 days after the job ended. Until then the same swap data starts no new job, even when
   the taker hands it again.
 - A watcher does not watch a coin it activated with a hardware wallet, although a watcher signs nothing.

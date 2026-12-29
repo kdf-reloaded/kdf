@@ -21582,7 +21582,8 @@ mod negotiation_failure_penalty {
 mod t14_capability_word_tests {
     use super::*;
     use crate::mm2::lp_swap::{active_swaps, list_banned_pubkeys_rpc};
-    use coins::coin_protocol_capability::{append_capability_word, declares_capability, CAPABILITY_SIGHASH_SUFFIX,
+    use coins::coin_protocol_capability::{append_capability_word, declares_capability,
+                                          CAPABILITY_MAKER_LOCK_MULTIPLIED, CAPABILITY_SIGHASH_SUFFIX,
                                           CAPABILITY_TX_V6};
     use coins::{CoinsContext, MarketCoinOps, MmCoinEnum};
     use common::mm_number::BigRational;
@@ -21623,6 +21624,18 @@ mod t14_capability_word_tests {
         assert_eq!(formats[0], AddressFormat::Standard);
         assert_eq!(formats[1], AddressFormat::Segwit);
         assert!(matches!(formats[2], AddressFormat::CashAddress { .. }));
+    }
+
+    /// CRD ch.18 R18.11.32, T18.11.2: the word of a Tendermint coin begins with one MessagePack nil, which is not an
+    /// address format, so the order book falls back to the standard format whether the value holds the word, is
+    /// empty or holds other bytes; the entry is shown under the account of the order's public key.
+    #[test]
+    fn t18_11_2_the_tendermint_word_leaves_the_reported_address_format_standard() {
+        let word = append_capability_word(vec![0xc0], &[CAPABILITY_MAKER_LOCK_MULTIPLIED]);
+        assert_eq!(word.len(), 25);
+        assert_eq!(addr_format_from_protocol_info(&word), AddressFormat::Standard);
+        assert_eq!(addr_format_from_protocol_info(&[]), AddressFormat::Standard);
+        assert_eq!(addr_format_from_protocol_info(b"channel-0"), AddressFormat::Standard);
     }
 
     // --- (e) carriage ---
@@ -21680,6 +21693,37 @@ mod t14_capability_word_tests {
         let (_, secret) = pubkey_and_secret_for_test("t14-carriage");
         let encoded = encode_and_sign(&msg, &secret).unwrap();
         decode_signed::<new_protocol::OrdermatchMessage>(&encoded).unwrap().0
+    }
+
+    /// CRD ch.18 R18.11.77, R18.11.81 (T18.11.23 (a)): the lock choice reads the maker coin's member of the request and
+    /// of the reservation. The maker coin is the base of a buy request and the rel of a sell request; in the
+    /// reservation it is always the base of the maker's order.
+    #[test]
+    fn t18_11_23_a_buy_and_a_sell_request_locate_the_maker_coin_member() {
+        let maker_member = vec![0xc0, 0x01];
+        let taker_member = vec![0xc0, 0x02];
+        let reserved_maker = vec![0xc0, 0x03];
+        let reserved_taker = vec![0xc0, 0x04];
+        let reserved = MakerReserved::from_new_proto_and_pubkey(
+            wire_maker_reserved(Some(reserved_maker.clone()), Some(reserved_taker)),
+            H256Json::default(),
+        );
+
+        // Buy: the taker buys the base from the maker, so the maker coin is the request's base.
+        let mut buy = wire_taker_request(Some(maker_member.clone()), Some(taker_member.clone()));
+        buy.action = TakerAction::Buy;
+        let buy = TakerRequest::from_new_proto_and_pubkey(buy, H256Json::default());
+        let (request_info, reserved_info) = lock_choice_members(&buy, &reserved);
+        assert_eq!(request_info.as_ref(), Some(&maker_member));
+        assert_eq!(reserved_info.as_ref(), Some(&reserved_maker));
+
+        // Sell: the taker sells the base, so the maker coin is the request's rel.
+        let mut sell = wire_taker_request(Some(taker_member.clone()), Some(maker_member.clone()));
+        sell.action = TakerAction::Sell;
+        let sell = TakerRequest::from_new_proto_and_pubkey(sell, H256Json::default());
+        let (request_info, reserved_info) = lock_choice_members(&sell, &reserved);
+        assert_eq!(request_info.as_ref(), Some(&maker_member));
+        assert_eq!(reserved_info.as_ref(), Some(&reserved_maker));
     }
 
     #[test]

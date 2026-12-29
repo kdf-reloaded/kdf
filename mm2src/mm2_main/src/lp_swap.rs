@@ -100,6 +100,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[path = "lp_swap/dex_fee.rs"] mod dex_fee;
 #[path = "lp_swap/display_amounts.rs"]
 pub(crate) mod display_amounts;
+#[path = "lp_swap/lock_choice.rs"] mod lock_choice;
 pub(crate) use recovery_bound::{recover_within, HtlcDetectionParams, RecoveryStage, RecoveryStages,
                                 RECOVER_FUNDS_TOTAL_BOUND};
 pub(crate) use refund_retry::{retried_refund_rejection, NON_FINAL_REFUND_RETRY_SECS};

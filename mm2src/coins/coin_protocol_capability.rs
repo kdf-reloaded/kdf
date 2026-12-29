@@ -7,8 +7,8 @@
 //!
 //! Public exports:
 //!
-//! - [`CAPABILITY_TX_V6`], [`CAPABILITY_SIGHASH_SUFFIX`] and [`CAPABILITY_SWAP_V2_1`], the keys in use
-//!   (R59.4A.4);
+//! - [`CAPABILITY_TX_V6`], [`CAPABILITY_SIGHASH_SUFFIX`], [`CAPABILITY_MAKER_LOCK_MULTIPLIED`] and
+//!   [`CAPABILITY_SWAP_V2_1`], the keys in use (R59.4A.4);
 //! - [`append_capability_word`], the writer (R59.4A.1), and [`add_capability`], which merges one key
 //!   into the word a value already carries;
 //! - [`declared_capabilities`], [`DeclaredCapabilities`] and [`declares_capability`], the fail-closed
@@ -45,6 +45,11 @@ pub const CAPABILITY_TX_V6: &str = "tx_v6";
 /// (CRD ch.59 R59.4A.4; the rule that requires it is bound in ch.61 R61.5A). BC2 swaps require a
 /// counterparty that signs with the suffix.
 pub const CAPABILITY_SIGHASH_SUFFIX: &str = "sighash_suffix";
+
+/// Capability key: this node builds the block lock of a Tendermint maker payment from the multiplied maker lock and
+/// requires at least that lock from a maker payment it validates, when both sides of the swap declare the key for the
+/// maker coin (CRD ch.18 R18.11.79 -- R18.11.84). The saved `Started` member of the swap has the same name.
+pub const CAPABILITY_MAKER_LOCK_MULTIPLIED: &str = "maker_lock_multiplied";
 
 /// Capability key: this node runs a version-two swap with the coin (the maintainer's decision of
 /// 2026-12-28 under CRD ch.13 §13.7B). It is declared by the order-match layer, not by the coin, and it
@@ -189,6 +194,23 @@ fn push_str(out: &mut Vec<u8>, s: &str) {
 /// that requires a capability can call it from its acceptance check (R59.4A.5). Fail-closed.
 pub fn declares_capability(info: &Option<Vec<u8>>, key: &str) -> bool {
     declared_capabilities(info.as_deref()).declares(key)
+}
+
+/// The lock choice of a swap at its start (CRD ch.18 R18.11.81): `true` (multiplied) exactly when the maker coin is a
+/// Tendermint platform coin or token and both `request_info` and `reserved_info` declare
+/// [`CAPABILITY_MAKER_LOCK_MULTIPLIED`]. They are the maker coin's member of the `TakerRequest` and of the
+/// `MakerReserved` of the match; no other value is read. In every other case, a maker coin of another family
+/// included, the choice is base (`false`).
+pub fn maker_lock_is_multiplied(
+    maker_coin: &MmCoinEnum,
+    request_info: &Option<Vec<u8>>,
+    reserved_info: &Option<Vec<u8>>,
+) -> bool {
+    matches!(
+        maker_coin,
+        MmCoinEnum::TendermintCoin(_) | MmCoinEnum::TendermintToken(_)
+    ) && declares_capability(request_info, CAPABILITY_MAKER_LOCK_MULTIPLIED)
+        && declares_capability(reserved_info, CAPABILITY_MAKER_LOCK_MULTIPLIED)
 }
 
 /// The keys of `required` that `info` does not declare, in the order of `required` (CRD ch.59 R59.4C.2).
@@ -912,6 +934,26 @@ mod tests {
         assert_eq!(merged[0], 0xc0);
         assert!(declares_capability(&Some(merged.clone()), CAPABILITY_TX_V6));
         assert!(declares_capability(&Some(merged), CAPABILITY_SWAP_V2_1));
+    }
+
+    /// A Tendermint coin publishes a nil and the word {`maker_lock_multiplied`} (CRD ch.18 R18.11.79). The key
+    /// merges into that one word, after the nil, and both keys read back.
+    #[test]
+    fn swap_v2_1_merges_into_the_tendermint_word() {
+        let tendermint = append_capability_word(vec![0xc0], &[CAPABILITY_MAKER_LOCK_MULTIPLIED]);
+        let info = add_capability(tendermint, CAPABILITY_SWAP_V2_1);
+        let expected = append_capability_word(vec![0xc0], &[CAPABILITY_SWAP_V2_1, CAPABILITY_MAKER_LOCK_MULTIPLIED]);
+        assert_eq!(info, expected);
+        let read = declared_capabilities(Some(&info));
+        assert!(read.declares(CAPABILITY_MAKER_LOCK_MULTIPLIED));
+        assert!(read.declares(CAPABILITY_SWAP_V2_1));
+        assert!(declares_capability(
+            &Some(info.clone()),
+            CAPABILITY_MAKER_LOCK_MULTIPLIED
+        ));
+        // `maker_lock_multiplied` sorts before `swap_v2_1`.
+        assert_eq!(&info[..3], &[0xc0, 0x82, 0xb5]);
+        assert_eq!(&info[3..24], CAPABILITY_MAKER_LOCK_MULTIPLIED.as_bytes());
     }
 
     #[test]

@@ -512,6 +512,39 @@ pub fn watcher_claim_redeem_script(claim_template: &[u8]) -> Result<Vec<u8>, Str
     claim_template_parts(claim_template).map(|(_, _, redeem_script)| redeem_script)
 }
 
+/// The lock time of the maker payment's HTLC, read from its redeem script (CRD ch.09 §9.10B, status note of
+/// 2026-12-27 "each watcher job keeps two deadlines taken from the maker payment's lock time"): the 4-byte
+/// little-endian push that follows the script's first `OP_IF` and comes before `OP_CHECKLOCKTIMEVERIFY`, as
+/// [`payment_script`] builds it. The watcher takes its deadlines from it.
+///
+/// # Errors
+///
+/// A script that cannot be read, or that does not begin with `OP_IF`, a 4-byte push and `OP_CHECKLOCKTIMEVERIFY`. No
+/// text carries the script's bytes.
+pub fn watcher_redeem_script_lock_time(redeem_script: &[u8]) -> Result<u32, String> {
+    let script: Script = redeem_script.to_vec().into();
+    let mut instructions = script.iter();
+    let mut next = || {
+        instructions
+            .next()
+            .transpose()
+            .map_err(|_| "the redeem script cannot be read".to_owned())
+    };
+    let not_htlc = || "the redeem script does not begin with an HTLC lock-time branch".to_owned();
+    match next()? {
+        Some(instruction) if instruction.opcode == Opcode::OP_IF => (),
+        _ => return Err(not_htlc()),
+    }
+    let lock_time = match next()?.and_then(|instruction| instruction.data) {
+        Some(data) => <[u8; 4]>::try_from(data).map_err(|_| not_htlc())?,
+        None => return Err(not_htlc()),
+    };
+    match next()? {
+        Some(instruction) if instruction.opcode == Opcode::OP_CHECKLOCKTIMEVERIFY => Ok(u32::from_le_bytes(lock_time)),
+        _ => Err(not_htlc()),
+    }
+}
+
 /// A search answer without a spend.
 fn search_answer(spend: WatcherSpend, cursor: Option<WatcherSearchCursor>) -> Result<WatcherSpendSearch, String> {
     Ok(WatcherSpendSearch { spend, cursor })

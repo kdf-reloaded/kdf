@@ -9,9 +9,20 @@ use crate::mm2::lp_swap::swap_v2_start::{choose_swap_start, coin_lacking_swap_v2
                                          new_order_swap_version, own_protocol_info, start_maker_swap_v2,
                                          start_taker_swap_v2, v2_secret_hash_algo, StartRefusal, SwapStart};
 use crate::mm2::rpc::legacy_adapter::{legacy_bare, legacy_bare_body, legacy_error, legacy_error_body, legacy_result};
+use coins::coin_protocol_capability::maker_lock_is_multiplied;
 use coins::request_fee_scope::with_request_fee_scope;
 use common::log::id_for_log;
 use common::request_caller::{with_caller, RequestCaller};
+
+/// CRD ch.18 R18.11.77, R18.11.81: the two protocol-information members the lock choice reads, both of the maker
+/// coin. In a reservation the maker coin is the base of the maker's order, whichever way the request goes; in the
+/// request it is the base member of a buy and the rel member of a sell.
+pub(crate) fn lock_choice_members<'a>(
+    request: &'a TakerRequest,
+    reserved: &'a MakerReserved,
+) -> (&'a Option<Vec<u8>>, &'a Option<Vec<u8>>) {
+    (request.base_protocol_info_for_maker(), &reserved.base_protocol_info)
+}
 
 #[cfg(feature = "ibc-routing-for-swaps")]
 fn tendermint_chain_id_from_conf(conf: &Json, platform_conf: Option<&Json>) -> Option<String> {
@@ -1212,6 +1223,9 @@ pub(crate) async fn maker_swap_start(
     if let Err(e) = insert_new_swap_to_db(ctx.clone(), maker_coin.ticker(), taker_coin.ticker(), uuid, now).await {
         error!("Error {} on new swap insertion", e);
     }
+    // CRD ch.18 R18.11.81: the lock choice, from the maker coin's member of the request and of the reservation.
+    let (request_info, reserved_info) = lock_choice_members(&maker_match.request, &maker_match.reserved);
+    let lock_multiplied = maker_lock_is_multiplied(&maker_coin, request_info, reserved_info);
     let maker_swap = MakerSwap::new(
         ctx.clone(),
         alice,
@@ -1225,7 +1239,8 @@ pub(crate) async fn maker_swap_start(
         taker_coin,
         lock_time,
         maker_order.p2p_privkey.map(SerializableSecp256k1Keypair::into_inner),
-    );
+    )
+    .with_lock_multiplied(lock_multiplied);
     run_maker_swap(RunMakerSwapInput::StartNew(maker_swap), ctx).await;
 }
 
@@ -1382,6 +1397,9 @@ pub(crate) async fn taker_swap_start(
     if let Err(e) = insert_new_swap_to_db(ctx.clone(), taker_coin.ticker(), maker_coin.ticker(), uuid, now).await {
         error!("Error {} on new swap insertion", e);
     }
+    // CRD ch.18 R18.11.81: the lock choice, from the maker coin's member of the request and of the reservation.
+    let (request_info, reserved_info) = lock_choice_members(&taker_order.request, &taker_match.reserved);
+    let lock_multiplied = maker_lock_is_multiplied(&maker_coin, request_info, reserved_info);
     let taker_swap = TakerSwap::new(
         ctx.clone(),
         maker,
@@ -1395,7 +1413,8 @@ pub(crate) async fn taker_swap_start(
         taker_coin,
         locktime,
         taker_order.p2p_privkey.map(SerializableSecp256k1Keypair::into_inner),
-    );
+    )
+    .with_lock_multiplied(lock_multiplied);
     run_taker_swap(RunTakerSwapInput::StartNew(taker_swap), ctx).await
 }
 
