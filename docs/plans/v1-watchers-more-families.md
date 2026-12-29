@@ -247,6 +247,27 @@ PR 1a, Reloaded-original, no reference input:
 > sent or started only after a look at the maker payment; and the job ends 30 days after the maker payment's lock
 > time, which a resumed older row also gets stored. PR 1d is the last PR of Step 1 decided so far.
 
+PR 1e, Reloaded-original, no reference input (maintainer decisions of 2026-12-29):
+
+- **The wait for the refund keeps searching the taker payment.** A job that decided to refund waited only for the
+  taker coin to let the refund go, and slept a pause that the coin's answer gave in full. When the taker coin's
+  chain stalls, a maker's claim of the taker payment can wait in its mempool with the secret public, while the job
+  does not see it and so does not claim the maker payment before the maker payment's lock time. Now each round of
+  that wait searches the taker payment first, except the first, which uses the answer that led to the wait:
+  - a determined "not spent" goes on to the refundability check, and the refund is sent when the coin lets it go;
+  - a round whose search has no determined answer sends no refund, also when the coin would let it go;
+  - a maker's claim found leads where the wait for the spend would lead: from the taker lock time on, a final claim
+    to the claim of the maker payment and a claim that is not final to the wait after a claim, which applies the
+    rule of 2026-12-28;
+  - a refund found leads to the wait after a refund that the watcher did not send;
+  - a job that came to the refund wait because the maker payment was refunded has nothing to claim: a claim that is
+    not final does not hold its refund.
+- The pauses of that wait are cut like those of the waits that follow the taker payment: never longer than the
+  search interval, shorter from the refund deadline on, and a round at each deadline.
+- Tests: the stalled taker coin with the maker's claim found while the job waits, entered from the wait for the
+  spend and after a refund the watcher did not send; a final claim; an undetermined search while the coin lets the
+  refund go; the entry with the maker payment refunded; a refund found; the rounds at both deadlines.
+
 Later follow-ups go into this step as separate PRs when they are decided, for example an indication in
 `watcher::jobs` of whether the job store is open. Resending the taker's payment is not decided and not part of
 this plan.
