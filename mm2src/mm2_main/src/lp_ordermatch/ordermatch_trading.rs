@@ -961,10 +961,14 @@ pub(crate) fn v2_reservation_lacking_key(
 }
 
 /// The info line for a taker's selection pass that ended without a connect while at least one reservation
-/// was declined by a coin acceptance check (CRD ch.59 R59.4A.6). `None` when nothing was declined.
+/// was declined by a coin acceptance check or for a missing key `swap_v2_1` (CRD ch.59 R59.4A.6; see
+/// `v2_reservation_lacking_key`). `None` when nothing was declined.
 pub(crate) fn declined_reservations_summary(taker_order_uuid: &Uuid, declined: usize) -> Option<String> {
     (declined > 0).then(|| {
-        format!("Taker order {taker_order_uuid}: {declined} reservation(s) declined by a coin acceptance check")
+        format!(
+            "Taker order {taker_order_uuid}: {declined} reservation(s) declined by a coin acceptance check or for a \
+             missing swap_v2_1 key"
+        )
     })
 }
 
@@ -2784,8 +2788,11 @@ pub(crate) async fn process_taker_request(ctx: MmArc, from_pubkey: H256Json, tak
 /// The reservation the maker sends for an accepted request, always with both protocol-information members, so that a
 /// tag other than `1` sits where the receiver reads it (CRD ch.13 §13.7B items 1.3 and 2; plan `v2-swap-start-path`
 /// section 3 item 7). It carries the order's tag when the request carried the tag `2` and declared the key
-/// `swap_v2_1` for both coins, and the tag `1` otherwise (the maintainer's decision of 2026-12-28). `coins` are the
-/// order's base and rel coins, `amounts` the reserved base and rel amounts.
+/// `swap_v2_1` for both coins, and this node declares the key for both of its own coins in the reservation (see
+/// `own_protocol_info`); otherwise the tag `1` (the maintainer's decisions of 2026-12-28). So a saved order with the
+/// tag `2` answers with `1` once this node no longer runs version two with its coins, for instance after a restart
+/// with `use_trading_proto_v2` off, and its swap runs as the legacy swap. `coins` are the order's base and rel coins,
+/// `amounts` the reserved base and rel amounts.
 pub(crate) fn reservation_for(
     ctx: &MmArc,
     order: &MakerOrder,
@@ -2796,8 +2803,11 @@ pub(crate) fn reservation_for(
 ) -> MakerReserved {
     let (base_coin, rel_coin) = coins;
     let (base_amount, rel_amount) = amounts;
+    let base_protocol_info = Some(own_protocol_info(ctx, base_coin));
+    let rel_protocol_info = Some(own_protocol_info(ctx, rel_coin));
     let offers_v2 = taker_request.swap_version.version == TPU_SWAP_VERSION
-        && declares_swap_v2(&taker_request.base_protocol_info, &taker_request.rel_protocol_info);
+        && declares_swap_v2(&taker_request.base_protocol_info, &taker_request.rel_protocol_info)
+        && declares_swap_v2(&base_protocol_info, &rel_protocol_info);
     let swap_version = if offers_v2 {
         order.swap_version
     } else {
@@ -2820,8 +2830,8 @@ pub(crate) fn reservation_for(
                 rel_nota: rel_coin.requires_notarization(),
             })
         }),
-        base_protocol_info: Some(own_protocol_info(ctx, base_coin)),
-        rel_protocol_info: Some(own_protocol_info(ctx, rel_coin)),
+        base_protocol_info,
+        rel_protocol_info,
         swap_version,
     }
 }

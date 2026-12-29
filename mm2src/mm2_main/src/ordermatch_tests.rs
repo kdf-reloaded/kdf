@@ -22183,6 +22183,12 @@ mod t14_capability_word_tests {
         assert!(one.contains("1 reservation(s) declined"), "{one}");
         let three = declined_reservations_summary(&uuid, 3).unwrap();
         assert!(three.contains("3 reservation(s) declined"), "{three}");
+        assert_eq!(
+            three,
+            format!(
+                "Taker order {uuid}: 3 reservation(s) declined by a coin acceptance check or for a missing swap_v2_1 key"
+            )
+        );
     }
 
     #[test]
@@ -25448,14 +25454,14 @@ mod v2_swap_start_tests {
 
     /// The reservation of an accepted request always carries both protocol-information members (CRD ch.13 §13.7B
     /// items 1.3 and 2). It carries the order's own tag for a request with the tag `2` that declares the key for both
-    /// coins, and `1` for every other request; a key declared for one coin only counts as absent.
+    /// coins, while this node declares the key for both of its own coins, and `1` otherwise; a key declared for one
+    /// coin only counts as absent. A saved order with the tag `2` on a node that no longer runs version two with its
+    /// coins (the setting off, or coins that do not run it) answers with `1` and without the key, and the maker's own
+    /// tag at swap start is that `1`, so its swap runs as the legacy swap.
     #[test]
     fn a_reservation_offers_the_orders_tag_only_to_a_request_with_tag_2_that_declares_the_key() {
-        let ctx = test_ctx();
-        let (base, rel) = (
-            MmCoinEnum::Test(TestCoin::new("ETH")),
-            MmCoinEnum::Test(TestCoin::new("JST")),
-        );
+        let on = node_running_v2();
+        let (m, t) = (utxo_coin(&on, "M"), utxo_coin(&on, "T"));
         let (with, plain) = (Some(declaring()), Some(descriptor()));
         let cases = [
             (2, with.clone(), with.clone(), true),
@@ -25466,32 +25472,74 @@ mod v2_swap_start_tests {
             (1, with.clone(), with.clone(), false),
             (7, with.clone(), with.clone(), false),
         ];
-        for version in [1, 2] {
-            let order = MakerOrderBuilder::new(&base, &rel)
+        let order_of = |base: &MmCoinEnum, rel: &MmCoinEnum, version: u8| {
+            MakerOrderBuilder::new(base, rel)
                 .with_max_base_vol(1.into())
                 .with_price(1.into())
                 .with_swap_version(tag(version))
-                .build_unchecked();
+                .build_unchecked()
+        };
+        let reserve = |ctx: &MmArc, order: &MakerOrder, request: &TakerRequest, coins: (&MmCoinEnum, &MmCoinEnum)| {
+            reservation_for(
+                ctx,
+                order,
+                request,
+                coins,
+                (MmNumber::from(1), MmNumber::from(1)),
+                H256Json::default(),
+            )
+        };
+        for version in [1, 2] {
+            let order = order_of(&m, &t, version);
             for (request_tag, base_info, rel_info, offers) in cases.clone() {
                 let request = request_with(request_tag, base_info.clone(), rel_info.clone());
-                let reserved = reservation_for(
-                    &ctx,
-                    &order,
-                    &request,
-                    (&base, &rel),
-                    (MmNumber::from(1), MmNumber::from(1)),
-                    H256Json::default(),
-                );
+                let reserved = reserve(&on, &order, &request, (&m, &t));
                 let expected = if offers { version } else { 1 };
                 assert_eq!(
                     reserved.swap_version,
                     tag(expected),
                     "order {version}, request {request_tag} {base_info:?} {rel_info:?}"
                 );
-                assert!(reserved.base_protocol_info.is_some() && reserved.rel_protocol_info.is_some());
+                assert!(declares_capability(&reserved.base_protocol_info, CAPABILITY_SWAP_V2_1));
+                assert!(declares_capability(&reserved.rel_protocol_info, CAPABILITY_SWAP_V2_1));
                 assert_eq!(reserved.maker_order_uuid, order.uuid);
                 assert_eq!(reserved.taker_order_uuid, request.uuid);
             }
+        }
+
+        // This node does not declare the key for its own coins: the setting off, or coins that do not run version two.
+        let off = test_ctx();
+        let (eth, jst) = (
+            MmCoinEnum::Test(TestCoin::new("ETH")),
+            MmCoinEnum::Test(TestCoin::new("JST")),
+        );
+        for (name, ctx, base, rel) in [
+            ("setting off", &off, &m, &t),
+            ("coins that do not run version two", &on, &eth, &jst),
+        ] {
+            let order = order_of(base, rel, 2);
+            let request = request_with(2, with.clone(), with.clone());
+            let reserved = reserve(ctx, &order, &request, (base, rel));
+            assert_eq!(reserved.swap_version, tag(1), "{name}");
+            assert_eq!(reserved.base_protocol_info, Some(base.coin_protocol_info()), "{name}");
+            assert_eq!(reserved.rel_protocol_info, Some(rel.coin_protocol_info()), "{name}");
+            assert!(
+                !declares_capability(&reserved.base_protocol_info, CAPABILITY_SWAP_V2_1),
+                "{name}"
+            );
+            assert!(
+                !declares_capability(&reserved.rel_protocol_info, CAPABILITY_SWAP_V2_1),
+                "{name}"
+            );
+            let maker_match = MakerMatch {
+                request,
+                reserved,
+                connect: None,
+                connected: None,
+                last_updated: 0,
+            };
+            let (own_tag, choice) = maker_start_choice(&maker_match, base, rel);
+            assert_eq!((own_tag, kind(&choice)), (tag(1), "legacy".to_owned()), "{name}");
         }
     }
 
