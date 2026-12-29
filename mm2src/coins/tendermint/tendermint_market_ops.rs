@@ -3,7 +3,7 @@
 //! Provides market-facing operations: balance queries, transaction broadcast,
 //! confirmation waiting, block height, and display helpers.
 
-use super::htlc::{CreateHtlcMsg, CreateHtlcProto, HtlcType};
+use super::htlc::{CreateHtlcMsg, CreateHtlcProto, HtlcType, HTLC_STATE_REFUNDED};
 use super::rpc::*;
 use super::tendermint_helpers::TendermintCommons;
 use super::tendermint_types::*;
@@ -24,6 +24,10 @@ use kdf_crypto::sha256;
 use mm2_err_handle::prelude::*;
 use rpc::v1::types::Bytes as BytesJson;
 use std::str::FromStr;
+
+/// The error of the wait for the claim of an HTLC that the chain has refunded meanwhile (CRD ch.18, status note of
+/// 2026-12-29 after D18.11.3, item 5).
+const HTLC_REFUNDED_BY_CHAIN: &str = "The HTLC was refunded by the chain";
 
 /// Whether a node's answer to a broadcast says it already holds the transaction (its cache has it).
 fn broadcast_error_is_already_known(error: &str) -> bool { error.contains("tx already exists in cache") }
@@ -216,7 +220,19 @@ impl MarketCoinOps for TendermintCoin {
                             auth_info_bytes: try_tx_s!(tx.auth_info.into_bytes()),
                             signatures: tx.signatures,
                         },
+                        chain_refund: None,
                     }));
+                }
+
+                // CRD ch.18, status note of 2026-12-29 after D18.11.3, item 5: an HTLC the chain has refunded is
+                // never claimed, so the wait for the claim ends at once; the swap machine goes on to its refund
+                // step. A read that fails is read again with the next round.
+                match coin.query_htlc(htlc_id.clone()).await {
+                    Ok(response) if response.htlc_state() == Some(HTLC_STATE_REFUNDED) => {
+                        return Err(TransactionErr::Plain(HTLC_REFUNDED_BY_CHAIN.into()));
+                    },
+                    Ok(_) => (),
+                    Err(e) => common::log::debug!("The read of the HTLC {} failed: {}", htlc_id, e.get_inner()),
                 }
 
                 let now_sec = now_ms() / 1000;
@@ -233,7 +249,10 @@ impl MarketCoinOps for TendermintCoin {
 
     fn tx_enum_from_bytes(&self, bytes: &[u8]) -> Result<TransactionEnum, String> {
         let tx_raw: TxRaw = Message::decode(bytes).map_err(|e| format!("Failed to decode TxRaw: {}", e))?;
-        Ok(TransactionEnum::CosmosTransaction(CosmosTransaction { data: tx_raw }))
+        Ok(TransactionEnum::CosmosTransaction(CosmosTransaction {
+            data: tx_raw,
+            chain_refund: None,
+        }))
     }
 
     fn current_block(&self) -> Box<dyn futures01::Future<Item = u64, Error = String> + Send> {

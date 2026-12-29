@@ -320,6 +320,9 @@ One pull request each. Every change before S6 stays behind the switch, so nothin
 
 #### S2. Refund by the chain, restart and recovery
 
+*Built in PR #760, behind the swap switch (CRD ch.18, status note of 2026-12-29 after D18.11.3, and its as-built
+note).*
+
 - The family is auto-refundable in the sense of ch.51 R18: the swap waits by height for the chain's refund (R18.11.17)
   and finishes with the refund event and the marker of D18.11.3. A claim found during the wait ends it as a spend.
 - The broadcast honors the deadline it is given (ch.18 §18.11.10 names that it does not).

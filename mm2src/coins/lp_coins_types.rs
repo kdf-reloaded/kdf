@@ -124,6 +124,41 @@ pub enum TransactionEnum {
     /// A Solana wire transaction (CRD ch.40 R40.6D.9): the swap's payment, claim, refund and dex fee.
     SolanaTransaction(solana::SolanaSwapTx),
 }
+
+/// A refund the chain made by itself (CRD ch.18, status note of 2026-12-29 after D18.11.3, item 3): the id of the
+/// refunded HTLC and the block height at which the module closed it. A swap record holds it as the member
+/// `chain_refund` of the refund event's identifier.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ChainRefund {
+    /// The HTLC id (upper-case hex).
+    pub htlc_id: String,
+    /// The closing height the module recorded.
+    pub closed_block: u64,
+}
+
+impl TransactionEnum {
+    /// The refund by the chain this transaction stands for: the placeholder of a refunded Tendermint HTLC carries it
+    /// (CRD ch.18 D18.11.3 option (b)). `None` for every real transaction.
+    pub fn chain_refund(&self) -> Option<&ChainRefund> {
+        match self {
+            TransactionEnum::CosmosTransaction(tx) => tx.chain_refund.as_ref(),
+            _ => None,
+        }
+    }
+}
+
+/// What a coin that refunds its payments by the chain shows of its own payment (CRD ch.18, status note of 2026-12-29
+/// after D18.11.3, item 2): the payment is settled (spent by the other side or refunded by the chain), or it is still
+/// open, and then whether the chain is past the point where the wait for its refund ends.
+#[derive(Debug, PartialEq)]
+pub enum OwnPaymentLook {
+    /// The payment is claimed or refunded; the spend or the refund as the coin's search answers it.
+    Settled(FoundSwapTxSpend),
+    /// The payment is still open. `overdue` tells that the chain height is past the expiry height plus the grace of
+    /// blocks, so the chain's refund is no longer awaited.
+    Open { overdue: bool },
+}
+
 /// The debug form names the transaction by its id. An error that keeps a signed transaction, such as
 /// [`TransactionErr::TxRecoverable`], is printed with it, and the content of the transaction does not belong there.
 impl fmt::Debug for TransactionEnum {

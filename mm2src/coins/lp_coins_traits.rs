@@ -686,6 +686,27 @@ pub trait SwapOps {
     /// `true`, a coin of the TRON family `false`.
     fn reads_own_refund_before_refund_send(&self) -> bool { false }
 
+    /// Whether the chain refunds this coin's own payment by itself, so that the swap machine broadcasts no refund and
+    /// waits for the chain's refund instead (CRD ch.18, status note of 2026-12-29 after D18.11.3, item 2). The default
+    /// is `false`; a Tendermint coin and token answer `true`.
+    fn refunds_own_payment_by_chain(&self) -> bool { false }
+
+    /// The interval in seconds at which the machine polls [`SwapOps::look_at_own_payment_for_chain_refund`] (the same
+    /// note, item 2). Only a coin that [`SwapOps::refunds_own_payment_by_chain`] has a figure of its own.
+    fn chain_refund_poll_secs(&self) -> f64 { 5. }
+
+    /// The state of the coin's own payment `payment_tx` while the chain's refund is awaited: settled (spent by the other
+    /// side or refunded by the chain), or open, and then whether the wait for the chain's refund is overdue (the same
+    /// note, item 2). Asked of a coin that [`SwapOps::refunds_own_payment_by_chain`] only; the default answers an
+    /// error.
+    async fn look_at_own_payment_for_chain_refund(
+        &self,
+        _payment_tx: &[u8],
+        _secret_hash: &[u8],
+    ) -> Result<crate::OwnPaymentLook, String> {
+        ERR!("The coin does not refund its payments by the chain")
+    }
+
     /// Broadcasts the recorded bytes `tx_hex` of a legacy claim or refund again, builds nothing, and tells the outcome
     /// (CRD ch.51 R117 item 4). Asked of a covered coin only ([`SwapOps::legacy_htlc_spend_is_covered`]); the default
     /// sends nothing and answers that the outcome is not known.

@@ -24,7 +24,7 @@ use crate::mm2::lp_swap::claim_retry::{after_kept_claim, claim_failure_kind, cla
                                        look_may_be_followed_by_a_send, next_resend_at, next_try, not_past_the_lead,
                                        state_was_not_read, unconfirmed_refund_pause_secs, unread_claim_text,
                                        AfterKeptClaim, ClaimRetry, UnansweredLooks, QUICK_TRIES};
-use crate::mm2::lp_swap::evidence_wait::{Read, WaitLog};
+use crate::mm2::lp_swap::evidence_wait::{refund_in_text, Read, WaitLog};
 use crate::mm2::lp_swap::kept_send_follow::{ask_again, followed_send, wait_if_followed, with_wait_end, FollowedStep,
                                             KeptSendEnd, KeptSendPacing, KEPT_SEND_PACING, STATE_NOT_READ};
 use crate::mm2::lp_swap::legacy_claim_wait::{claim_adopted_line, identifier, read_ended_line, rebroadcast_line,
@@ -44,7 +44,6 @@ use common::log::id_for_log;
 use common::log::log_crate::Level;
 use common::now_ms;
 use futures::compat::Future01CompatExt;
-use rpc::v1::types::Bytes as BytesJson;
 use std::sync::atomic::Ordering;
 
 /// How long one read may wait for the first confirmation of the maker's refund, in seconds.
@@ -294,23 +293,16 @@ impl ConfirmRun<'_> {
 }
 
 /// The text of a claim that ends because the maker's refund `refund_hash` is confirmed.
-fn refunded_text(ticker: &str, refund_hash: &BytesJson, unspent: &str) -> String {
-    format!(
-        "The maker refunded its {ticker} payment in {refund_hash:02x}; the maker payment cannot be claimed{unspent}"
-    )
+fn refunded_text(ticker: &str, refund: &str, unspent: &str) -> String {
+    format!("The maker refunded its {ticker} payment in {refund}; the maker payment cannot be claimed{unspent}")
 }
 
 /// The text of a recorded claim that is not confirmed and cannot be any more (R131 item 3): the fixed opening phrase,
 /// the coin, the claim and the maker's refund.
-fn refunded_after_claim_text(
-    ticker: &str,
-    claim: &TransactionIdentifier,
-    refund_hash: &BytesJson,
-    unspent: &str,
-) -> String {
+fn refunded_after_claim_text(ticker: &str, claim: &TransactionIdentifier, refund: &str, unspent: &str) -> String {
     format!(
         "{OWN_CLAIM_NOT_CONFIRMED_PHRASE}the {ticker} claim {:02x} is not confirmed and the maker refunded its payment \
-         in {refund_hash:02x}{unspent}",
+         in {refund}{unspent}",
         claim.tx_hash
     )
 }
@@ -458,7 +450,7 @@ impl TakerSwap {
                         if self.refund_is_confirmed(&refund, pace).await {
                             let look = self.look_at_taker_payment(pace.claim.look_bound_secs).await;
                             let unspent = self.unspent_taker_payment_note(look);
-                            let text = refunded_text(ticker, &refund.tx_hash(), unspent.as_str());
+                            let text = refunded_text(ticker, &refund_in_text(&refund), unspent.as_str());
                             guard.finish(ClaimStage::Ending, Err(NoClaim::Refunded));
                             return self
                                 .end_on_confirmed_refund(look, TakerSwapEvent::MakerPaymentSpendFailed(text.into()));
@@ -879,9 +871,9 @@ impl TakerSwap {
         pace.report(
             level,
             format!(
-                "Swap {}: the maker's refund {:02x} of its {} payment is not confirmed; nothing is sent, and the payment is looked at again",
+                "Swap {}: the maker's refund {} of its {} payment is not confirmed; nothing is sent, and the payment is looked at again",
                 id_for_log(&self.uuid),
-                refund.tx_hash(),
+                refund_in_text(refund),
                 self.maker_coin.ticker()
             ),
         );
@@ -1288,7 +1280,7 @@ impl TakerSwap {
                     if self.refund_is_confirmed(&refund, pace).await {
                         let look = self.look_at_taker_payment(pace.claim.look_bound_secs).await;
                         let unspent = self.unspent_taker_payment_note(look);
-                        let text = refunded_after_claim_text(ticker, &run.claim, &refund.tx_hash(), &unspent);
+                        let text = refunded_after_claim_text(ticker, &run.claim, &refund_in_text(&refund), &unspent);
                         run.stage.finish(ClaimStage::Ending, Err(NoClaim::Refunded));
                         // R131 item 2: no refund chain follows while the taker payment is spent.
                         return Some(self.end_on_confirmed_refund(

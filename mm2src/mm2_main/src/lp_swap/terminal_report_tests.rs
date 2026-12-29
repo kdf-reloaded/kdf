@@ -87,6 +87,7 @@ pub(super) fn failed_tx(n: u8) -> TransactionIdentifier {
     TransactionIdentifier {
         tx_hex: BytesJson::from(vec![0xf0 + n; 40]),
         tx_hash: BytesJson::from(vec![0xe0 + n; 32]),
+        chain_refund: None,
     }
 }
 

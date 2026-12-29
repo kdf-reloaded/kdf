@@ -1384,6 +1384,7 @@ mod tests {
         super::super::TransactionIdentifier {
             tx_hex: BytesJson::from(vec![byte; 4]),
             tx_hash: BytesJson::from(vec![byte; 32]),
+            chain_refund: None,
         }
     }
 

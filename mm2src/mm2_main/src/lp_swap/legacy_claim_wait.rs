@@ -9,7 +9,7 @@
 //! `taker_claim.rs` and shares the look, the claim and the resend of a failed claim with the maker's.
 
 use super::claim_fee_raise::{raise_pending_claim, send_fresh_claim, start_raise, ClaimRaise, RaiseAsk, RaiseEnd};
-use super::evidence_wait::clock_secs;
+use super::evidence_wait::{clock_secs, refund_in_text};
 use super::payment_retry::without_signed_bytes;
 use super::recovery_record::{record_claim_variant, record_run_send_failure};
 use super::swap_v2_common::log_own_claim_line;
@@ -230,7 +230,9 @@ pub(super) enum ClaimWaitEnd {
     /// A look found the counterparty's payment refunded (R131 item 2, R133 item 2).
     Refunded {
         claim: TransactionIdentifier,
-        refund_hash: BytesJson,
+        /// How the refund is named in a text: its transaction hash, or for a refund by the chain the closing height and
+        /// the HTLC id (CRD ch.18, status note of 2026-12-29 after D18.11.3, item 4).
+        refund: String,
     },
 }
 
@@ -238,6 +240,7 @@ pub(super) fn identifier(tx: &TransactionEnum) -> TransactionIdentifier {
     TransactionIdentifier {
         tx_hex: tx.tx_hex().into(),
         tx_hash: tx.tx_hash(),
+        chain_refund: None,
     }
 }
 
@@ -416,7 +419,7 @@ pub(super) async fn wait_for_own_claim<C: OwnClaim + ?Sized>(
                 ClaimLook::Refunded(tx) => {
                     return ClaimWaitEnd::Refunded {
                         claim,
-                        refund_hash: tx.tx_hash(),
+                        refund: refund_in_text(&tx),
                     }
                 },
                 ClaimLook::Undetermined(reason) => report(
@@ -469,7 +472,7 @@ pub(super) async fn wait_for_own_claim<C: OwnClaim + ?Sized>(
                 ClaimLook::Refunded(tx) => {
                     return ClaimWaitEnd::Refunded {
                         claim,
-                        refund_hash: tx.tx_hash(),
+                        refund: refund_in_text(&tx),
                     }
                 },
                 // The reason may name nodes: this line leaves it out.
@@ -521,7 +524,7 @@ pub(super) async fn wait_for_own_claim<C: OwnClaim + ?Sized>(
                 ClaimLook::Refunded(tx) => {
                     return ClaimWaitEnd::Refunded {
                         claim,
-                        refund_hash: tx.tx_hash(),
+                        refund: refund_in_text(&tx),
                     }
                 },
                 ClaimLook::Undetermined(reason) => report(
@@ -569,9 +572,9 @@ pub(super) fn maker_claim_ended_at_once_text(ticker: &str, end: &ClaimWaitEnd) -
             "The {ticker} spend {:02x} of the taker payment was mined and failed after the {attempts} resends of this run",
             claim.tx_hash
         )),
-        ClaimWaitEnd::Refunded { claim, refund_hash } => Some(format!(
-            "The taker refunded the taker payment on {ticker} in {:02x} before the spend {:02x} was confirmed",
-            refund_hash, claim.tx_hash
+        ClaimWaitEnd::Refunded { claim, refund } => Some(format!(
+            "The taker refunded the taker payment on {ticker} in {refund} before the spend {:02x} was confirmed",
+            claim.tx_hash
         )),
         ClaimWaitEnd::Confirmed | ClaimWaitEnd::AtDeadline { .. } => None,
     }
@@ -631,11 +634,11 @@ where
             }
         },
         ClaimLook::Refunded(refund) => {
-            let hash = refund.tx_hash();
+            let hash = refund_in_text(&refund);
             match refund_is_final(refund).await {
                 Ok(()) => Ok(ClaimRecheck::RefundOwnPayment),
                 Err(reason) => ERR!(
-                    "The {}'s refund {:02x} of the {} on {} is found and not confirmed yet ({}); nothing was built",
+                    "The {}'s refund {} of the {} on {} is found and not confirmed yet ({}); nothing was built",
                     texts.counterparty,
                     hash,
                     texts.payment,
@@ -689,10 +692,10 @@ pub(super) fn own_payment_allows_claim<E: Display>(
     match read {
         Ok(Ok(None | Some(FoundSwapTxSpend::Spent(_)))) => Ok(()),
         Ok(Ok(Some(FoundSwapTxSpend::Refunded(refund)))) => ERR!(
-            "The {} on {} is refunded in {:02x}, so no claim is sent; nothing was built",
+            "The {} on {} is refunded in {}, so no claim is sent; nothing was built",
             payment,
             ticker,
-            refund.tx_hash()
+            refund_in_text(&refund)
         ),
         Ok(Ok(Some(FoundSwapTxSpend::RefundedWithoutTx))) => ERR!(
             "The {} on {} is refunded (the swap contract shows it; no node returned the refund's transaction), so no \

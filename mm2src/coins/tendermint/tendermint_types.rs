@@ -481,6 +481,20 @@ impl Deref for TendermintCoin {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CosmosTransaction {
     pub data: TxRaw,
+    /// Set on the placeholder that stands for a refund the chain made by itself (CRD ch.18 D18.11.3 option (b)):
+    /// the HTLC id and the closing height. `None` for every transaction that was signed and sent.
+    pub chain_refund: Option<crate::ChainRefund>,
+}
+
+impl CosmosTransaction {
+    /// The placeholder transaction that stands for a refund the chain made by itself (CRD ch.18 D18.11.3 option (b)):
+    /// no transaction bytes, and the HTLC id and the closing height of the refund.
+    pub fn refund_by_chain(refund: crate::ChainRefund) -> Self {
+        CosmosTransaction {
+            data: TxRaw::default(),
+            chain_refund: Some(refund),
+        }
+    }
 }
 
 impl crate::Transaction for CosmosTransaction {
@@ -494,7 +508,12 @@ impl crate::Transaction for CosmosTransaction {
 }
 
 impl From<cosmrs::tx::Raw> for CosmosTransaction {
-    fn from(raw: cosmrs::tx::Raw) -> Self { CosmosTransaction { data: raw.into() } }
+    fn from(raw: cosmrs::tx::Raw) -> Self {
+        CosmosTransaction {
+            data: raw.into(),
+            chain_refund: None,
+        }
+    }
 }
 
 // ————————————————————————————————————————————————————————————————

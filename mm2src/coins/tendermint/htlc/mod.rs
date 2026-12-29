@@ -323,4 +323,22 @@ impl QueryHtlcResponse {
             Self::Nucleus(inner) => Some(&inner.htlc.as_ref()?.hash_lock),
         }
     }
+
+    /// Returns the inner field `expiration_height`: the block height the module recorded as the expiry of the HTLC
+    /// (CRD ch.18, status note of 2026-12-29 after D18.11.3, item 1). `None` when the module holds no HTLC.
+    pub(crate) fn expiration_height(&self) -> Option<u64> {
+        match self {
+            Self::Iris(inner) => Some(inner.htlc.as_ref()?.expiration_height),
+            Self::Nucleus(inner) => Some(inner.htlc.as_ref()?.expiration_height),
+        }
+    }
+
+    /// Returns the inner field `closed_block`: the block height at which the module closed the HTLC (claimed or
+    /// refunded it). `None` when the module holds no HTLC; the value is meaningful for a closed HTLC only.
+    pub(crate) fn closed_block(&self) -> Option<u64> {
+        match self {
+            Self::Iris(inner) => Some(inner.htlc.as_ref()?.closed_block),
+            Self::Nucleus(inner) => Some(inner.htlc.as_ref()?.closed_block),
+        }
+    }
 }

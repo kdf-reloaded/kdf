@@ -144,6 +144,7 @@ mod tests {
         TransactionIdentifier {
             tx_hex: Vec::new().into(),
             tx_hash: Vec::new().into(),
+            chain_refund: None,
         }
     }
 

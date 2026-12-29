@@ -169,6 +169,44 @@ pub(crate) fn funding_refund_gate_cap_text(ticker: &str, reason: &str) -> String
     cap_text(Read::Gate, ticker, reason, "taker funding")
 }
 
+/// The text of the event that ends the refund step of `owner` (`maker` or `taker`) whose payment on `ticker` the chain
+/// did not refund by the time the wait for the chain's refund ends (CRD ch.18, status note of 2026-12-29 after
+/// D18.11.3, item 2): the chain is past the expiry height of the payment's HTLC by the blocks of the wait, and the
+/// machine's own refund deadline has passed.
+pub(crate) fn chain_refund_overdue_text(ticker: &str, owner: &str) -> String {
+    format!(
+        "The chain did not refund the {owner} payment on {ticker} within the blocks the wait for its refund allows;          the payment is not refunded; run `recover_funds_of_swap` to look at it again"
+    )
+}
+
+/// The text of the event that ends the maker's refund step whose payment on `ticker` the other side has claimed: the
+/// payment is not refunded, and there is nothing to wait for.
+pub(crate) fn own_payment_claimed_text(ticker: &str) -> String {
+    format!("The maker payment on {ticker} was claimed by the other side; it is not refunded")
+}
+
+/// How a text names a refund `tx` that was found: a refund the chain made by itself by the HTLC id and the closing
+/// height, any other by `prefix` and the transaction hash (CRD ch.18, status note of 2026-12-29 after D18.11.3,
+/// item 4).
+pub(crate) fn refund_by_text(tx: &coins::TransactionEnum, prefix: &str) -> String {
+    match tx.chain_refund() {
+        Some(refund) => format!(
+            "the chain (HTLC {}, closing height {})",
+            refund.htlc_id, refund.closed_block
+        ),
+        None => format!("{prefix} {:02x}", tx.tx_hash()),
+    }
+}
+
+/// The same for a text of the form "in {refund}": the transaction hash, or for a refund by the chain the block of its
+/// closing height and the HTLC id.
+pub(crate) fn refund_in_text(tx: &coins::TransactionEnum) -> String {
+    match tx.chain_refund() {
+        Some(refund) => format!("the block {} (HTLC {})", refund.closed_block, refund.htlc_id),
+        None => format!("{:02x}", tx.tx_hash()),
+    }
+}
+
 /// The text of the event that ends the taker's wait for the secret of the maker's spend of the taker payment
 /// (`ticker`) once the maker's refund `refund_hash` of its payment (`maker_ticker`) is final: the claim of the maker
 /// payment cannot succeed any more. `reason` is the last error of the read; it only decides the kind and is not part

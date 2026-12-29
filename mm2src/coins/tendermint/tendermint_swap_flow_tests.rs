@@ -588,8 +588,12 @@ struct IrisHtlcWire {
     id: String,
     #[prost(string, tag = "7")]
     hash_lock: String,
+    #[prost(uint64, tag = "10")]
+    expiration_height: u64,
     #[prost(int32, tag = "11")]
     state: i32,
+    #[prost(uint64, tag = "12")]
+    closed_block: u64,
 }
 
 #[derive(prost::Message)]
@@ -604,8 +608,12 @@ struct NucleusHtlcWire {
     id: String,
     #[prost(string, tag = "5")]
     hash_lock: String,
+    #[prost(uint64, tag = "8")]
+    expiration_height: u64,
     #[prost(int32, tag = "9")]
     state: i32,
+    #[prost(uint64, tag = "10")]
+    closed_block: u64,
 }
 
 #[derive(prost::Message)]
@@ -622,14 +630,31 @@ fn htlc_answer(chain: Chain, id: &str, state: i32) -> Json {
     htlc_answer_with_lock(chain, id, state, hex::encode(secret_hash()))
 }
 
+/// The expiry height of the HTLC records the tests script unless a test names one.
+const DEFAULT_EXPIRATION_HEIGHT: u64 = 5_000;
+
 /// The HTLC query answer for an HTLC that the module recorded with the given hash lock text.
 fn htlc_answer_with_lock(chain: Chain, id: &str, state: i32, hash_lock: String) -> Json {
+    htlc_answer_at_heights(chain, id, state, hash_lock, DEFAULT_EXPIRATION_HEIGHT, 0)
+}
+
+/// The HTLC query answer for an HTLC the module recorded with the given expiry and closing heights.
+fn htlc_answer_at_heights(
+    chain: Chain,
+    id: &str,
+    state: i32,
+    hash_lock: String,
+    expiration_height: u64,
+    closed_block: u64,
+) -> Json {
     let bytes = match chain {
         Chain::Iris => IrisHtlcAnswer {
             htlc: Some(IrisHtlcWire {
                 id: id.to_owned(),
                 hash_lock,
+                expiration_height,
                 state,
+                closed_block,
             }),
         }
         .encode_to_vec(),
@@ -637,7 +662,9 @@ fn htlc_answer_with_lock(chain: Chain, id: &str, state: i32, hash_lock: String) 
             htlc: Some(NucleusHtlcWire {
                 id: id.to_owned(),
                 hash_lock,
+                expiration_height,
                 state,
+                closed_block,
             }),
         }
         .encode_to_vec(),
@@ -1337,6 +1364,7 @@ fn sent_check(fx: &Fixture, other: &[u8], amount: &str) -> Result<Option<Transac
 fn raw_tx_enum(bytes: &[u8]) -> TransactionEnum {
     TransactionEnum::CosmosTransaction(CosmosTransaction {
         data: TxRaw::decode(bytes).expect("a raw transaction"),
+        chain_refund: None,
     })
 }
 
@@ -1708,21 +1736,45 @@ fn tm_flow_search_for_swap_tx_spend_of_a_completed_htlc_is_the_claim() {
 }
 
 #[test]
-fn tm_flow_search_for_swap_tx_spend_today_gives_an_empty_tx_for_a_refunded_htlc() {
-    // CRD ch.18 §18.3.1: a refund is made by the chain, not by a transaction of ours, so there is no refund
-    // transaction to report. Today a refunded HTLC is reported as `Refunded` with an empty transaction (gap G3),
-    // which the swap state machine cannot tell from a real one. The later fix changes the answer to the outcome
-    // the state machine recognizes, and this test then expects it.
-    let fx = fixture(Chain::Iris);
-    let (payment, id) = own_payment(&fx, Chain::Iris);
-    script_htlc(&fx, Chain::Iris, &id, STATE_REFUNDED, Vec::new());
+fn tm_flow_search_for_swap_tx_spend_of_a_refunded_htlc_is_the_placeholder_with_the_chain_refund() {
+    // CRD ch.18 §18.3.1 and the status note of 2026-12-29 after D18.11.3, items 1 and 3: a refund is made by the
+    // chain, not by a transaction of ours, so the refunded outcome carries the empty placeholder transaction, and with
+    // it the HTLC id and the closing height the module recorded.
+    for chain in Chain::BOTH {
+        let fx = fixture(chain);
+        let (payment, id) = own_payment(&fx, chain);
+        let closing_height = 4_321;
+        fx.node.answer({
+            let id = id.clone();
+            move |method, params| match method {
+                "abci_query" if params["path"] == chain.query_path() => Some(htlc_answer_at_heights(
+                    chain,
+                    &id,
+                    STATE_REFUNDED,
+                    hex::encode(secret_hash()),
+                    4_300,
+                    closing_height,
+                )),
+                _ => None,
+            }
+        });
 
-    let empty = TransactionEnum::CosmosTransaction(CosmosTransaction { data: TxRaw::default() });
-    assert_eq!(
-        search_my(&fx, &payment),
-        Ok(Some(FoundSwapTxSpend::Refunded(empty.clone())))
-    );
-    assert_eq!(search_other(&fx, &payment), Ok(Some(FoundSwapTxSpend::Refunded(empty))));
+        let expected = TransactionEnum::CosmosTransaction(CosmosTransaction {
+            data: TxRaw::default(),
+            chain_refund: Some(crate::ChainRefund {
+                htlc_id: id,
+                closed_block: closing_height,
+            }),
+        });
+        assert_eq!(
+            search_my(&fx, &payment),
+            Ok(Some(FoundSwapTxSpend::Refunded(expected.clone())))
+        );
+        assert_eq!(
+            search_other(&fx, &payment),
+            Ok(Some(FoundSwapTxSpend::Refunded(expected)))
+        );
+    }
 }
 
 #[test]
@@ -2006,10 +2058,15 @@ fn tm_flow_wait_for_tx_spend_keeps_polling_past_a_failed_claim() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn tm_flow_refund_methods_today_answer_the_auto_refund_error() {
-    // CRD ch.18 §18.3.1: the chain refunds an expired HTLC by itself; the refund methods are to answer an outcome
-    // the swap state machine recognizes as "no refund transaction is needed". Today both answer a plain error
-    // with a fixed text (gap G3). The later fix changes the answer, and this test then expects the new outcome.
+fn tm_flow_refund_methods_answer_the_auto_refund_error() {
+    // CRD ch.18 §18.3.1 and the status note of 2026-12-29 after D18.11.3, item 2: the chain refunds an expired HTLC by
+    // itself, so a swap machine that finds the coin refunds its payments by the chain never calls the refund methods
+    // (it waits for the chain's refund instead). Called all the same, both answer a plain error with a fixed text and
+    // ask the node nothing.
+    for chain in Chain::BOTH {
+        let fx = fixture(chain);
+        assert!(fx.coin.refunds_own_payment_by_chain());
+    }
     for chain in Chain::BOTH {
         let fx = fixture(chain);
         let peer = pubkey(&PEER_KEY);
@@ -3430,6 +3487,7 @@ fn tm_act_hd_withdrawal_is_signed_with_the_key_at_the_path() {
     }
 }
 
+mod chain_refund_tests;
 mod priority_fee_tests;
 mod tx_history_tests;
 mod wallet_connect_tests;

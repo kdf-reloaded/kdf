@@ -1632,9 +1632,24 @@ pub struct TransactionIdentifier {
     tx_hex: BytesJson,
     /// Transaction hash in hexadecimal format
     tx_hash: BytesJson,
+    /// Set on the identifier of a refund that the chain made by itself (CRD ch.18, status note of 2026-12-29 after
+    /// D18.11.3, item 3): the HTLC id and the closing height. Written only for such a refund; a record without it reads
+    /// as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    chain_refund: Option<coins::ChainRefund>,
 }
 
 impl TransactionIdentifier {
+    /// The identifier of `tx`, a transaction the node found or sent. A placeholder that stands for a refund by the
+    /// chain keeps the HTLC id and the closing height it carries (CRD ch.18 D18.11.3 option (b)).
+    pub(crate) fn of_transaction(tx: &TransactionEnum) -> TransactionIdentifier {
+        TransactionIdentifier {
+            tx_hex: tx.tx_hex().into(),
+            tx_hash: tx.tx_hash(),
+            chain_refund: tx.chain_refund().cloned(),
+        }
+    }
+
     /// The empty transaction identifier of CRD ch.51 R14: empty transaction bytes and an empty hash. A refund event
     /// carries it when the swap contract shows the refund and no node returned its transaction (CRD ch.51, status
     /// note of 2026-12-19 after R118, item 3).
@@ -1642,6 +1657,7 @@ impl TransactionIdentifier {
         TransactionIdentifier {
             tx_hex: Vec::new().into(),
             tx_hash: Vec::new().into(),
+            chain_refund: None,
         }
     }
 }
