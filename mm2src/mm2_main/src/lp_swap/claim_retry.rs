@@ -230,6 +230,8 @@ pub(super) fn unread_claim_text(ticker: &str, hash: &BytesJson, lock: u64) -> St
 /// The kind of a failed broadcast and of a fee cap below the base fee come before it: the coin sets them in the type
 /// of the error, not in a node's text. The kind of an undetermined answer stays ahead of the phrase alone, as it is
 /// ahead of those two phrases. Every text without a refusal of the signatures keeps the kind it had before the note.
+/// With a refusal for the fee, a refusal of the signatures and the marker of an undetermined answer in one text, the
+/// kind for the fee wins over the undetermined kind and carries the phrase first (status note of 2026-12-30, item 4).
 pub(super) fn claim_failure_kind(err: &TransactionErr, wait_end: Option<&'static str>, ticker: &str) -> String {
     let text = err.get_plain_text_format();
     let signature = signature_refusal(&text).map(|refusal| refusal.phrase(ticker));
@@ -592,6 +594,24 @@ mod tests {
         for (place, (err, wait_end, expected)) in cases.into_iter().enumerate() {
             assert_eq!(claim_failure_kind(&err, wait_end, "RIN"), expected, "case {place}");
         }
+    }
+
+    /// CRD ch.51 T92 (§51.6M, status note of 2026-12-30, item 4): a text with a refusal for the fee, a refusal of the
+    /// signatures and the marker of an undetermined answer gives the kind for the fee with the phrase first, not the
+    /// undetermined kind; the end of the wait goes last.
+    #[test]
+    fn t92_the_fee_kind_wins_over_the_undetermined_kind_with_the_phrase_first() {
+        const HOST: &str = "node-a.example:50002";
+        let clause = "(fee below the node's minimum: sent again at 3895 base units per kilobyte and refused again)";
+        let text = format!(
+            "{} {} {clause}",
+            undetermined("the nodes disagree", &[HOST]),
+            refused_by_electrum(HOST, "old-style-sig-fork-id")
+        );
+        assert_eq!(
+            claim_failure_kind(&TransactionErr::TxRecoverable(tx(), text), Some(NO_NODE_HELD_IT), "RIN"),
+            format!("{SIGNATURE_TYPE_PHRASE}; the claim was refused for its fee {clause}; {NO_NODE_HELD_IT}")
+        );
     }
 
     /// CRD ch.51 T91, no leak: for a refusal whose server text holds a host name, a URL and a transaction in hex, the

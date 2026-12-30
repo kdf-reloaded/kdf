@@ -35,7 +35,8 @@
 
 use super::rpc_clients::{is_not_in_mempool_error, UtxoRpcError};
 use super::utxo_common::{address_from_pubkey, htlc_spend_fee_for_shape_at, p2sh_spend_to_p2pkh_bytes,
-                         p2sh_spending_tx_at_lock_time, payment_script, read_utxo_tx, DEFAULT_SWAP_VOUT};
+                         p2sh_spending_tx_at_lock_time, payment_script, read_utxo_tx, signature_refusal,
+                         SignatureRefusal, DEFAULT_SWAP_VOUT};
 use super::{UtxoCoinConf, UtxoCommonOps, UtxoTx};
 use crate::saved_fee::{answer_means_already_known, refused_as_input_spent};
 use crate::utxo::min_fee_retry::{named_rate, parse_refusal, raise_to_kept_rate, refused_tx_size};
@@ -187,6 +188,9 @@ pub(crate) fn fee_within_cap(wanted: u64, cap: u64, needs: FeeNeeds) -> Option<u
 pub(crate) enum AnswerKind {
     /// The replacement was taken, or the node holds it already.
     Sent,
+    /// The node refused the replacement for its signatures, with the group of the refusal (CRD ch.51 §51.6M, status
+    /// note of 2026-12-30, item 2).
+    RefusedForSignatures(SignatureRefusal),
     /// The node asks for a higher fee.
     RefusedForFee,
     /// The pending transaction does not signal replaceability.
@@ -198,6 +202,11 @@ pub(crate) enum AnswerKind {
 }
 
 /// The kind of the answer of a broadcast: `None` when it was taken, otherwise the text of its error.
+///
+/// A text that says a node holds the replacement already is [`AnswerKind::Sent`] whatever else it holds. A refusal for
+/// the signatures is told apart only when the text holds none of the other answers: it takes the place of
+/// [`AnswerKind::Other`] (CRD ch.51 §51.6M, status note of 2026-12-30, item 2). A text that also holds a refusal for
+/// the fee, a pending claim that cannot be replaced or an input that is missing or spent keeps the kind it had before.
 pub(crate) fn answer_kind(error: Option<&str>) -> AnswerKind {
     let Some(text) = error else {
         return AnswerKind::Sent;
@@ -213,6 +222,8 @@ pub(crate) fn answer_kind(error: Option<&str>) -> AnswerKind {
         AnswerKind::NotReplaceable
     } else if refused_as_input_spent(text) {
         AnswerKind::InputMissingOrSpent
+    } else if let Some(refusal) = signature_refusal(text) {
+        AnswerKind::RefusedForSignatures(refusal)
     } else {
         AnswerKind::Other
     }
@@ -510,7 +521,9 @@ async fn read_fees<T: UtxoCommonOps>(coin: &T, shape: &ClaimShape, base: u64) ->
 /// becomes the cap, and when the cap is not enough for a replacement nothing is sent ([`fee_within_cap`],
 /// [`ClaimReplacement::AtCap`]); otherwise the replacement is built, signed and broadcast. When it is refused for its
 /// fee and the refusal names a minimum above that fee, one more replacement at that minimum follows at once (the model
-/// is CRD ch.38 R38.6.6o, whose switch applies).
+/// is CRD ch.38 R38.6.6o, whose switch applies). A replacement refused for its signatures, the first or that second
+/// one, ends the attempt with [`ClaimReplacement::RefusedForSignatures`], which carries the group of the refusal and
+/// no text of a node. It is told apart only when the text holds no other answer ([`answer_kind`]).
 ///
 /// The fees are read before the record of spent outputs is locked, as every send of the wallet waits for that lock; an
 /// error of these reads is answered only at its place in the order above.
@@ -653,6 +666,7 @@ pub async fn replace_pending_claim<T: UtxoCommonOps>(coin: &T, claim: PendingCla
                     },
                 }
             },
+            AnswerKind::RefusedForSignatures(refusal) => refused_for_signatures(first_refused, refusal),
             AnswerKind::NotReplaceable => ClaimReplacement::NotReplaceable { node_answered: true },
             AnswerKind::InputMissingOrSpent => refused_or(
                 first_refused,
@@ -672,6 +686,21 @@ fn refused_or(first_refused: Option<(UtxoTx, u64)>, end: ClaimReplacement) -> Cl
             named_min_rate: Some(rate),
         },
         None => end,
+    }
+}
+
+/// The answer of an attempt whose replacement the nodes refused for its signatures with `refusal` (CRD ch.51 §51.6M,
+/// status note of 2026-12-30, item 2). When the first replacement of the attempt was refused for its fee, the answer
+/// carries it and the minimum it named, as they are the floor of the next attempt ([`refused_or`]).
+fn refused_for_signatures(first_refused: Option<(UtxoTx, u64)>, refusal: SignatureRefusal) -> ClaimReplacement {
+    let (fee_floor, named_min_rate) = match first_refused {
+        Some((tx, rate)) => (Some(tx.into()), Some(rate)),
+        None => (None, None),
+    };
+    ClaimReplacement::RefusedForSignatures {
+        refusal,
+        fee_floor,
+        named_min_rate,
     }
 }
 

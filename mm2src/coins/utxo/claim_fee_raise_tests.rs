@@ -4,12 +4,12 @@
 
 use super::order_posting_latency::script_hashes_of_test_coin;
 use super::*;
-use crate::utxo::claim_fee_raise::{raised_by_step, SEQUENCE_REPLACEABLE};
+use crate::utxo::claim_fee_raise::{named_minimum_rate, raised_by_step, SEQUENCE_REPLACEABLE};
 use crate::utxo::min_fee_retry::MinFeeRetry;
 use crate::utxo::rpc_clients::electrum_rpc_client::electrum_client_over_stub;
 use crate::utxo::rpc_clients::electrum_stub_server::StubServer;
 use crate::utxo::utxo_builder::{UnrecognisedEnumPolicy, UtxoConfError};
-use crate::utxo::utxo_common::read_utxo_tx;
+use crate::utxo::utxo_common::{read_utxo_tx, SignatureRefusal};
 use crate::{ClaimReplacement, LegacyClaimant, PendingClaimReplacement};
 use chain::constants::SEQUENCE_FINAL;
 
@@ -1016,4 +1016,114 @@ fn only_the_claim_of_the_swap_on_a_gated_coin_is_replaced() {
         ClaimReplacement::NotSent(_)
     ));
     assert_eq!(server.requests(BROADCAST), broadcasts);
+}
+
+/// CRD ch.51 T92 (§51.6M, status note of 2026-12-30, item 2): a replacement the server refuses for its signatures is
+/// answered with the group of the refusal and no text of the server, and nothing more is broadcast in the attempt.
+#[test]
+fn t92_a_replacement_refused_for_its_signatures_answers_the_group() {
+    const HOST: &str = "leaky-host.example:50002";
+    let (coin, server) = gated_coin();
+    let pending = claim(&coin);
+    show(&server, &pending, 0);
+    list_outputs_of(&server, &[&pending]);
+    for (reason, group) in [
+        ("old-style-sig-fork-id", SignatureRefusal::SignatureType),
+        (
+            "mandatory-script-verify-flag-failed (Signature must use SIGHASH_FORKID)",
+            SignatureRefusal::Signature,
+        ),
+    ] {
+        let before = server.requests(BROADCAST);
+        server.set_error(BROADCAST, &format!("{HOST} refused it: {reason}"));
+        let answer = replace(&coin, HTLC_VALUE, &[&pending], None);
+        assert_eq!(server.requests(BROADCAST), before + 1, "more than one broadcast");
+        let text = format!("{answer:?}");
+        match answer {
+            ClaimReplacement::RefusedForSignatures {
+                refusal,
+                fee_floor: None,
+                named_min_rate: None,
+            } => assert_eq!(refusal, group, "the answer carries another group"),
+            _ => panic!("the replacement is not answered as refused for its signatures"),
+        }
+        for part in [HOST, "leaky-host", reason, "sig-fork-id", "SIGHASH_FORKID"] {
+            assert!(!text.contains(part), "the answer holds a part of the server text");
+        }
+    }
+}
+
+/// CRD ch.51 T92, item 2, mutation s5: the first replacement of an attempt refused for its fee with a named minimum,
+/// and the one at that minimum refused for its signatures, answer the group with the first one as the floor and the
+/// minimum it named; the next attempt raises from them.
+#[test]
+fn t92_a_second_replacement_refused_for_its_signatures_keeps_the_floor_of_the_first() {
+    let (coin, server) = gated_coin();
+    let pending = claim(&coin);
+    show(&server, &pending, 0);
+    list_outputs_of(&server, &[&pending]);
+    let before = server.requests(BROADCAST);
+    server.set_error(BROADCAST, "node.example:50002 refused it: new-style-sig-fork-id");
+    server.set_error_times(BROADCAST, &refusal_naming(2_500), 1);
+    let answer = replace(&coin, HTLC_VALUE, &[&pending], None);
+    let sent = broadcast_txs(&server).split_off(before);
+    assert_eq!(sent.len(), 2, "the replacement at the named minimum is not broadcast");
+    let (floor, rate) = match answer {
+        ClaimReplacement::RefusedForSignatures {
+            refusal: SignatureRefusal::SignatureType,
+            fee_floor: Some(floor),
+            named_min_rate: Some(rate),
+        } => (utxo_tx(floor), rate),
+        _ => panic!("the mixed case is not answered as refused for its signatures with the floor"),
+    };
+    assert_eq!(floor, sent[0], "the floor is not the first replacement");
+    assert_eq!(
+        Some(rate),
+        named_minimum_rate(&refusal_naming(2_500), serialize(&sent[0]).len() as u64),
+        "the minimum is not the one the first refusal named"
+    );
+
+    server.clear_error(BROADCAST);
+    let next = sent_tx(block_on(replace_from(
+        &coin,
+        HTLC_VALUE,
+        &[&pending],
+        Some(&floor),
+        Some(rate),
+    )));
+    assert!(
+        fee_of(&next, HTLC_VALUE) >= 2_500,
+        "the next attempt does not pay the named minimum"
+    );
+}
+
+/// CRD ch.51 T92, item 2 (review round 1; mutation s7): a refusal that names a minimum and also holds a refusal for the
+/// signatures, as the joined text of several servers can, is a refusal for the fee: the second replacement at that
+/// minimum follows at once, as without the refusal for the signatures.
+#[test]
+fn t92_a_refusal_for_the_fee_beside_one_for_the_signatures_gets_the_second_replacement() {
+    let (coin, server) = gated_coin();
+    let pending = claim(&coin);
+    show(&server, &pending, 0);
+    list_outputs_of(&server, &[&pending]);
+    let before = server.requests(BROADCAST);
+    let joined = format!(
+        "{}; node-b.example:50002: mandatory-script-verify-flag-failed (Signature must use SIGHASH_FORKID)",
+        refusal_naming(2_500)
+    );
+    server.set_error_times(BROADCAST, &joined, 1);
+
+    let replacement = sent_tx(replace(&coin, HTLC_VALUE, &[&pending], None));
+
+    let sent = broadcast_txs(&server).split_off(before);
+    assert_eq!(sent.len(), 2, "the replacement at the named minimum is not broadcast");
+    assert!(
+        fee_of(&sent[0], HTLC_VALUE) < 900,
+        "the first replacement is not the one raised by the step"
+    );
+    assert_eq!(sent[1], replacement, "the answer is not the second replacement");
+    assert!(
+        (2_500..2_600).contains(&fee_of(&replacement, HTLC_VALUE)),
+        "the second replacement does not pay the named minimum"
+    );
 }

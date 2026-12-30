@@ -871,3 +871,48 @@ fn t83_the_own_payment_read_before_a_claim_sent_again_keeps_two_hosts() {
         assert_record_unchanged(&swap, &saved, dbdir);
     }
 }
+
+/// CRD ch.51 T92 (§51.6M, status note of 2026-12-30, items 1 and 3; mutation s6): recorded bytes that the servers
+/// refuse for their signature type write the line of the step "claim broadcast" at each call, with no part of the
+/// server's text, and the call goes on to a new claim as before. A refusal of no group writes no line.
+#[test]
+fn t92_recorded_bytes_refused_for_their_signatures_are_named_at_each_call() {
+    use crate::mm2::lp_swap::signature_refusal::take_refused_signature_lines;
+    use coins::utxo::utxo_common::SignatureRefusal;
+
+    let (swap, saved, dbdir) = confirmed_swap();
+    TestCoin::claim_is_utxo_transaction.mock_safe(|_| MockResult::Return(true));
+    mock_tx_reading();
+    let line = format!(
+        "Swap {} (taker claim broadcast, ticker): {}",
+        id_for_log(&swap.uuid),
+        SignatureRefusal::SignatureType.phrase("ticker")
+    );
+    take_refused_signature_lines();
+    for (refusal, named) in [
+        ("node.example:50002: new-style-sig-fork-id (code 16)", true),
+        ("node.example:50002: OLD-STYLE-SIG-FORK-ID (code 16)", true),
+        ("node.example:50002: bad-txns-in-belowout (code 16)", false),
+    ] {
+        script(Chain {
+            looks: [Look::Nothing].into(),
+            broadcast_refusal: Some(refusal.to_owned()),
+            ..Default::default()
+        });
+        let recovered = recover(&swap).unwrap();
+        assert_eq!(recovered.transaction, tx(1001));
+        assert_eq!(broadcasts(), [recorded_claim().tx_hex()]);
+        assert_eq!(sent_steps(), [None]);
+        let lines = take_refused_signature_lines();
+        match named {
+            true => {
+                assert!(lines == [line.clone()], "the call does not write the line once");
+                for part in ["node.example", "50002", "sig-fork-id", "code 16"] {
+                    assert!(!lines[0].contains(part), "the line holds a part of the server text");
+                }
+            },
+            false => assert!(lines.is_empty(), "a refusal of no group is named"),
+        }
+    }
+    assert_record_unchanged(&swap, &saved, dbdir);
+}

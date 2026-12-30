@@ -350,6 +350,8 @@ impl OwnClaim for MakerSwap {
 
     fn claim_uuid(&self) -> &Uuid { &self.uuid }
 
+    fn claim_role(&self) -> &'static str { "maker" }
+
     fn claim_coin(&self) -> &MmCoinEnum { &self.taker_coin }
 
     /// The coin's spend search of the taker payment, bounded (R130 item 2, R138 item 2).
@@ -3133,7 +3135,7 @@ impl MakerSwap {
             // A claim sent again on a coin whose claim is a UTXO-based transaction broadcasts the recorded bytes first.
             if let Some(recorded) = again.as_ref().and_then(|again| again.recorded_bytes.as_ref()) {
                 let ticker = selfi.taker_coin.ticker();
-                match broadcast_recorded_claim(&selfi.taker_coin, recorded).await {
+                match broadcast_recorded_claim(&selfi.taker_coin, recorded, &selfi.uuid, "maker").await {
                     RecordedClaimSent::Taken(transaction) => {
                         return Ok(RecoveredSwap {
                             action: RecoveredSwapAction::SpentOtherPayment,
