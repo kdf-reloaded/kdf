@@ -233,6 +233,17 @@ key `03a778…bf5c` (full values in §16.1.1). The waiver exists so
 that the key holder does not pay a fee on its own trades (R16
 covers the version-two helper semantics).
 
+> **Pointer (2026-12-28, KDF Spec Reader; passed the KDF Dirty Gate on
+> 2026-12-28, measure 0.02).** On the version-two protocol the
+> comparison of step 1 never matches when the taker coin is an EVM coin:
+> at both reference rows the taker's EVM swap key is 64 bytes
+> (uncompressed, no prefix) and is compared without conversion with the
+> 33-byte waiver key. "It applies to every taker coin family" therefore
+> does not hold for an EVM taker coin; a UTXO taker coin facing an EVM
+> maker coin is waived as stated, and R12B is unaffected. See
+> [chapter 17](17-swap-v2-evm-path.md) R17.10.3. No sentence of this
+> chapter is changed.
+
 **R8.** The OP_RETURN split path MUST take the base fee (the
 dust-floored total of chapter 08 R6), the coin's
 minimum-transmissible amount, and the network-level fee-share

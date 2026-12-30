@@ -1,6 +1,6 @@
 # Plan: check the computer's clock against NTP servers at start and while running
 
-**Status:** planning (post-beta; ordered 2026-11-14; implemented in draft PR #348, not merged; D1 and D2 decided) — **Last reviewed:** 2026-11-14
+**Status:** in progress (built in PR #348, merged 2026-11-15; D1 and D2 decided; open points O9 and O10 not built) — **Last reviewed:** 2026-12-26
 
 > **Context.** Swaps depend on the computer's clock: lock times, the deadlines of each swap step and the
 > started-at comparison of the version-2 swaps are all wall-clock times. Peers already check each other's clocks

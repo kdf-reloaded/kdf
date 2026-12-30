@@ -2,17 +2,22 @@
 //! T35.57 to T35.61) and the answer of `node_status` (CRD ch.64, status note of 2026-12-19 after D64.3; test row
 //! T64.9), with the filter route of a refused node (ch.35, status note of 2026-12-21 after T35.61, row T35.62; ch.64,
 //! status note of 2026-12-21, row T64.10), and the mark of a node whose probe log reads fail at the HTTP level (ch.35,
-//! status note of 2026-12-23 after T35.62, row T35.67; ch.64, status note of 2026-12-23).
+//! status note of 2026-12-23 after T35.62, row T35.67; ch.64, status note of 2026-12-23), and the count of the requests
+//! sent to the nodes (ch.35, status note of 2026-12-26 after T35.67, row T35.68 from its fifth bullet; ch.64, status note
+//! of 2026-12-26).
 //!
 //! Every node is a stub of the transport tests, so nothing reaches a network. The probe runs on a clock the test
 //! holds: no timer of the probe ends unless the test ends it, and its random delays are fixed. A test waits for the
 //! probe by watching what it asks of the clock, never for a span of time.
 
+use super::alloy_compat::node_set::NonceKind;
 use super::alloy_compat::provider::provider_from_transport;
-use super::alloy_compat::transport::test_support::{captured_log_lines_of_this_thread, error_body, install_log_capture,
-                                                   result_body, stub_nodes_of_a_set, Call, Reply, StubNodes};
+use super::alloy_compat::transport::test_support::{captured_log_lines, captured_log_lines_of_this_thread, error_body,
+                                                   install_log_capture, result_body, stub_nodes_of_a_set, Call, Reply,
+                                                   StubNodes};
 use super::alloy_compat::transport::NODE_CUTOFF_S;
 use super::alloy_compat::KdfProvider;
+use super::eth_call_counts::CALL_COUNT_LINE_EVERY_S;
 use super::eth_logs_window::{BackgroundOwner, REFUSED_RETRY_S};
 use super::eth_node_capability::{AnswerSeen, EntryView, NodeCapabilities, ProbeClock, AFTER_HOLD_DELAY_S, FEE_METHODS,
                                  PROBE_EVERY_S, PROBE_NODE_BOUND_S};
@@ -23,6 +28,7 @@ use crate::node_health::{FailureReason, NodeFailure};
 use crate::rpc_command::node_status::{node_status_rpc, NodeStatusError, NodeStatusRequest};
 use crate::CoinsContext;
 use alloy::providers::Provider as _;
+use common::request_caller::{with_caller, RequestCaller};
 use common::HttpStatusCode;
 use futures::channel::oneshot;
 use futures::future::BoxFuture;
@@ -326,13 +332,16 @@ impl Drop for Platform {
 
 impl Platform {
     /// The platform ETH over the nodes `urls`, each with its script.
-    fn new(urls: &[&str], scripts: &[Script]) -> Platform {
+    fn new(urls: &[&str], scripts: &[Script]) -> Platform { Platform::listed_as("ETH", urls, scripts) }
+
+    /// [`Platform::new`] whose nodes were listed by the activation request of `ticker`, which the lines about them name.
+    fn listed_as(ticker: &str, urls: &[&str], scripts: &[Script]) -> Platform {
         let world = Arc::new(World::default());
         for (url, script) in urls.iter().zip(scripts) {
             world.scripts.lock().unwrap().insert(host_of(url), script.clone());
         }
         let handler_world = world.clone();
-        let nodes = stub_nodes_of_a_set("ETH", urls, 1_000., move |call| answer(&handler_world, call));
+        let nodes = stub_nodes_of_a_set(ticker, urls, 1_000., move |call| answer(&handler_world, call));
         let (ctx, coin) = eth_coin_for_test_with_providers(
             EthCoinType::Eth,
             provider_from_transport(nodes.failover.clone()),
@@ -1563,6 +1572,14 @@ fn t64_9_node_status_lists_the_nodes_of_an_evm_platform() {
         .refused_at
         .unwrap();
     let unknown_fees = json!({ "eth_feeHistory": "unknown", "eth_gasPrice": "unknown" });
+    // Nothing was sent: the counts are zero since the set was made (CRD ch.64, status note of 2026-12-26).
+    let since = status["calls_since"].as_u64().expect("no calls_since");
+    let now = common::now_float() as u64;
+    assert!(
+        since <= now && since + 600 >= now,
+        "calls_since {since} is not the start of the counts"
+    );
+    let no_calls = json!({ "total": 0, "by_method": {} });
     assert_eq!(
         status,
         json!({
@@ -1571,10 +1588,13 @@ fn t64_9_node_status_lists_the_nodes_of_an_evm_platform() {
             "platform": "ETH",
             "swap_depth_blocks": D,
             "able_hosts": 2,
+            "calls_since": since,
+            "calls_by_caller": {},
             "nodes": [
                 {
                     "name": "https://a.example",
                     "position": 1,
+                    "calls": no_calls,
                     "hold": { "reason": FailureReason::Unreachable.name(), "until": until },
                     "logs": "serving",
                     "logs_refused_at": null,
@@ -1591,6 +1611,7 @@ fn t64_9_node_status_lists_the_nodes_of_an_evm_platform() {
                 {
                     "name": "https://b.example:8545",
                     "position": 2,
+                    "calls": no_calls,
                     "hold": null,
                     "logs": "refused",
                     "logs_refused_at": refused_at,
@@ -1607,6 +1628,7 @@ fn t64_9_node_status_lists_the_nodes_of_an_evm_platform() {
                 {
                     "name": "http://c.example:8545",
                     "position": 3,
+                    "calls": no_calls,
                     "hold": null,
                     "logs": "serving",
                     "logs_refused_at": null,
@@ -1643,6 +1665,8 @@ fn t64_9_node_status_lists_the_nodes_of_an_evm_platform() {
     assert_eq!(token_status["nodes"], status["nodes"]);
     assert_eq!(token_status["able_hosts"], status["able_hosts"]);
     assert_eq!(token_status["swap_depth_blocks"], status["swap_depth_blocks"]);
+    assert_eq!(token_status["calls_since"], status["calls_since"]);
+    assert_eq!(token_status["calls_by_caller"], status["calls_by_caller"]);
 }
 
 fn status_call(ctx: &MmArc, coin: &str) -> Result<Json, NodeStatusError> {
@@ -1737,4 +1761,203 @@ fn t64_10_node_status_shows_the_filter_route() {
     let status = serde_json::to_value(platform.coin.node_status()).unwrap();
     assert_eq!(status["nodes"][0]["filter_logs"], json!({ "state": "unknown" }));
     assert_eq!(status["nodes"][0]["logs_via"], json!("get_logs"));
+}
+
+// ---- T35.68 The count of the requests sent to the nodes ----
+
+impl Platform {
+    /// Every node has passed its check: a request goes to the nodes in their order and makes no check first.
+    fn pass_checks(&self) {
+        for place in &self.nodes.places {
+            place.pass_for_test(NonceKind::TransactionCount);
+        }
+    }
+
+    /// The answer of `node_status` for the platform.
+    fn status(&self) -> Json { serde_json::to_value(self.coin.node_status()).unwrap() }
+
+    /// One `eth_blockNumber` over the platform's failover path, under the caller of the code that calls this.
+    fn block_number(&self) {
+        let provider = provider_from_transport(self.nodes.failover.clone());
+        common::block_on(provider.client().request_noparams::<String>("eth_blockNumber")).expect("eth_blockNumber");
+    }
+}
+
+/// The balance of `coin` read under `caller`.
+fn balance_under(coin: &EthCoin, caller: RequestCaller) {
+    common::block_on(with_caller(caller, coin.my_balance().compat())).expect("the balance");
+}
+
+/// The sum of `total` over the values of `object`.
+fn total_of(values: impl IntoIterator<Item = Json>) -> u64 {
+    values
+        .into_iter()
+        .map(|totals| totals["total"].as_u64().expect("no total"))
+        .sum()
+}
+
+/// T35.68: a read started under `my_balance` counts under `my_balance`, and a read whose start sets no caller under
+/// `other`.
+#[test]
+fn t35_68_a_read_counts_under_the_caller_that_started_it() {
+    let platform = Platform::new(&[A], &[Script::default()]);
+    platform.pass_checks();
+    balance_under(&platform.coin, RequestCaller::MyBalance);
+    common::block_on(platform.coin.my_balance().compat()).expect("the balance without a caller");
+    assert_eq!(
+        platform.status()["calls_by_caller"],
+        json!({
+            "my_balance": { "total": 1, "by_method": { "eth_getBalance": 1 } },
+            "other": { "total": 1, "by_method": { "eth_getBalance": 1 } },
+        }),
+        "the counts by caller"
+    );
+}
+
+/// T35.68: a read started under `my_balance` that starts a read under `probe` counts that read under `probe`.
+#[test]
+fn t35_68_a_probe_read_started_under_my_balance_counts_under_probe() {
+    let platform = Platform::new(&[A], &[Script::default()]);
+    platform.pass_checks();
+    let clock = TestClock::new();
+    let probe = platform.coin.probe_node(platform.instance(A), &*clock);
+    common::block_on(with_caller(RequestCaller::MyBalance, probe));
+    let sent = platform.asked(A).len() as u64;
+    assert!(sent > 0, "the probe sent nothing");
+    let by_caller = platform.status()["calls_by_caller"].clone();
+    let callers: Vec<&String> = by_caller.as_object().unwrap().keys().collect();
+    assert_eq!(callers, ["probe"], "the probe's reads counted under another caller");
+    assert_eq!(
+        by_caller["probe"]["total"],
+        json!(sent),
+        "the probe's count is not what it sent"
+    );
+}
+
+/// T35.68: a token's read counts on its platform's count, and `node_status` of the token shows the platform's counts.
+#[test]
+fn t35_68_a_tokens_read_counts_on_its_platform() {
+    let platform = Platform::new(&[A, B], &[Script::default(), Script::default()]);
+    platform.pass_checks();
+    let token = common::block_on(platform.coin.erc20_token_from_conf_or_contract(
+        "JST".to_owned(),
+        Address::from_low_u64_be(7),
+        1,
+        false,
+    ))
+    .expect("the token");
+    balance_under(&token, RequestCaller::MyBalance);
+    let status = platform.status();
+    assert_eq!(
+        status["calls_by_caller"]["my_balance"],
+        json!({ "total": 1, "by_method": { "eth_call": 1 } }),
+        "the token's read is not on its platform's count"
+    );
+    let token_status = serde_json::to_value(token.node_status()).unwrap();
+    for field in ["calls_since", "calls_by_caller"] {
+        assert_eq!(token_status[field], status[field], "the token shows another {field}");
+    }
+    for position in [0, 1] {
+        assert_eq!(
+            token_status["nodes"][position]["calls"], status["nodes"][position]["calls"],
+            "the token shows other counts of node {position}"
+        );
+    }
+}
+
+/// T35.68: `node_status` shows `calls_since`, `calls` of each node and `calls_by_caller`, and the totals of the nodes
+/// and of the callers are the same number.
+#[test]
+fn t35_68_node_status_shows_the_counts_and_their_totals_agree() {
+    let failing = Script {
+        others_fail: true,
+        ..Script::default()
+    };
+    let platform = Platform::new(&[A, B], &[failing, Script::default()]);
+    platform.pass_checks();
+    // a fails the balance read, which moves on to b; b answers the next read first.
+    balance_under(&platform.coin, RequestCaller::MyBalance);
+    platform.block_number();
+    let status = platform.status();
+    let since = platform.coin.call_counts().unwrap().view().since;
+    assert_eq!(
+        status["calls_since"],
+        json!(since),
+        "calls_since is not the start of the counts"
+    );
+    let calls: Vec<Json> = status["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|node| node["calls"].clone())
+        .collect();
+    assert_eq!(
+        calls,
+        vec![
+            json!({ "total": 1, "by_method": { "eth_getBalance": 1 } }),
+            json!({ "total": 2, "by_method": { "eth_blockNumber": 1, "eth_getBalance": 1 } }),
+        ],
+        "the counts of the nodes"
+    );
+    assert_eq!(
+        status["calls_by_caller"],
+        json!({
+            "my_balance": { "total": 2, "by_method": { "eth_getBalance": 2 } },
+            "other": { "total": 1, "by_method": { "eth_blockNumber": 1 } },
+        }),
+        "the counts by caller"
+    );
+    let by_caller = status["calls_by_caller"].as_object().unwrap().values().cloned();
+    assert_eq!(total_of(calls), total_of(by_caller), "the totals do not agree");
+}
+
+/// T35.68: the line appears after a window of 3600 s with requests, with both lists sorted by count, and does not
+/// appear after a window without requests.
+#[test]
+fn t35_68_the_line_follows_a_window_with_requests_and_none_an_empty_one() {
+    let captured = install_log_capture();
+    // A ticker of its own, so that no other test writes a line this one reads.
+    let platform = Platform::listed_as("CNTLINE", &[A], &[Script::default()]);
+    platform.pass_checks();
+    let clock = TestClock::new();
+    let owner = BackgroundOwner::of_work(platform.ctx.weak(), platform.work.clone());
+    assert!(
+        platform.coin.start_call_count_lines_with(clock.clone(), owner),
+        "the platform starts no lines"
+    );
+    let windows = |count: usize| {
+        wait_until("the timer of the next window", || {
+            clock.asked(CALL_COUNT_LINE_EVERY_S) == count
+        })
+    };
+    windows(1);
+    balance_under(&platform.coin, RequestCaller::MyBalance);
+    balance_under(&platform.coin, RequestCaller::MyBalance);
+    platform.block_number();
+    // The window with requests ends; then one without any.
+    assert_eq!(clock.fire(|secs| secs == CALL_COUNT_LINE_EVERY_S), 1);
+    windows(2);
+    assert_eq!(clock.fire(|secs| secs == CALL_COUNT_LINE_EVERY_S), 1);
+    windows(3);
+    assert_eq!(
+        platform.coin.call_counts().unwrap().take_window_line(),
+        None,
+        "a line for a window without requests"
+    );
+    if !captured {
+        return;
+    }
+    let lines: Vec<String> = captured_log_lines()
+        .into_iter()
+        .filter(|line| line.contains("[CNTLINE] EVM node requests"))
+        .collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "not one line for two windows, one of them empty: {lines:?}"
+    );
+    let expected =
+        "[CNTLINE] EVM node requests in the last 3600 s: 3; by method: eth_getBalance 2, eth_blockNumber 1; \
+                    by caller: my_balance 2, other 1";
+    assert!(lines[0].ends_with(expected), "the line: {}", lines[0]);
 }

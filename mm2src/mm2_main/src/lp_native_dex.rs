@@ -22,6 +22,7 @@ use common::executor::{spawn, spawn_boxed, Timer};
 use common::log::{error, info, warn};
 use common::msgpack_bounds::dropped_peer_values;
 use common::now_ms;
+use common::request_caller::{with_caller, RequestCaller};
 use crypto::{CryptoCtx, CryptoInitError, EncryptedMnemonicData, HwError, HwProcessingError};
 use derive_more::Display;
 use kdf_crypto::sha256;
@@ -569,7 +570,8 @@ pub async fn lp_init_continue(ctx: MmArc) -> MmInitResult<()> {
     // an order and start new swap that might get started 2 times because of kick-start
     kick_start(ctx.clone()).await?;
 
-    spawn(lp_ordermatch_loop(ctx.clone()));
+    // The order loop repeats the order checks; a swap or watch it spawns names its own caller (CRD ch.35).
+    spawn(with_caller(RequestCaller::OrderCheck, lp_ordermatch_loop(ctx.clone())));
 
     spawn(broadcast_maker_orders_keep_alive_loop(ctx.clone()));
     // The pause checks of the own maker orders run in their own loop, so a slow check never holds up a keep-alive.

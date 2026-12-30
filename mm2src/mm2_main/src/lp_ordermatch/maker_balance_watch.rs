@@ -8,7 +8,8 @@
 //! [`MAKER_BALANCE_WATCH_INTERVAL_SECS`], then finds its registration gone and ends without reading.
 //! A new watch for the same coin gets a new generation, so an old task can never poll for it.
 use super::*;
-use coins::CoinsContext;
+use coins::{CoinsContext, ReadMode};
+use common::request_caller::{with_caller, RequestCaller};
 use std::future::Future;
 
 /// The fixed pause between two polls of one watch (R60.4.6 item 1). The sleep comes first. It is not read from
@@ -145,11 +146,10 @@ pub(crate) fn start_maker_balance_watch(
         Some(generation) => generation,
         None => return,
     };
-    spawn(run_maker_balance_watch(
-        ctx.weak(),
-        ticker.to_owned(),
-        generation,
-        Timer::sleep,
+    // The task is spawned, so the caller of the start does not reach it: the watch names itself (CRD ch.35).
+    spawn(with_caller(
+        RequestCaller::BalanceWatch,
+        run_maker_balance_watch(ctx.weak(), ticker.to_owned(), generation, Timer::sleep),
     ));
 }
 
@@ -205,7 +205,8 @@ async fn poll_maker_balance(ctx: &MmArc, ticker: &str, generation: u64) -> bool 
             return true;
         },
     };
-    let balance = match coin.my_spendable_balance().compat().await {
+    // CRD ch.35, status note of 2026-12-27 after T35.69, item 4: the balance watch reads through the cache.
+    let balance = match coin.my_spendable_balance_by_mode(ReadMode::Cached).compat().await {
         Ok(balance) => balance,
         Err(e) => {
             log::warn!("Balance watch of {}: !my_spendable_balance: {}", ticker, e);

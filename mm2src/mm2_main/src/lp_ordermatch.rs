@@ -23,7 +23,8 @@ use best_orders::BestOrdersAction;
 use blake2::digest::{Update, VariableOutput};
 use blake2::Blake2bVar;
 use coins::utxo::UtxoAddressFormat;
-use coins::{coin_conf, find_pair, lp_coinfind, BalanceTradeFeeUpdatedHandler, CoinProtocol, FeeApproxStage, MmCoinEnum};
+use coins::{coin_conf, find_pair, lp_coinfind, BalanceTradeFeeUpdatedHandler, CoinProtocol, FeeApproxStage,
+            MmCoinEnum, ReadMode};
 use common::executor::{spawn, Timer};
 use common::log::{error, LogOnError};
 use common::mm_number::{BigDecimal, BigRational, Fraction, MmNumber, MmNumberMultiRepr, RenderedDecimal};
@@ -66,7 +67,8 @@ use crate::mm2::lp_network::{broadcast_p2p_msg_with_priority, connected_relays, 
                              Libp2pPeerId, P2PRequest};
 use crate::mm2::lp_swap::{calc_max_maker_vol, check_balance_for_maker_swap, check_balance_for_taker_swap,
                           check_other_coin_balance_for_swap, insert_new_swap_to_db, is_pubkey_banned,
-                          lp_atomic_locktime, run_maker_swap, run_taker_swap, swap_versioning::SwapVersion,
+                          lp_atomic_locktime, run_maker_swap, run_taker_swap,
+                          swap_versioning::{SwapVersion, TPU_SWAP_VERSION},
                           AtomicLocktimeVersion, MakerSwap, RunMakerSwapInput, RunTakerSwapInput,
                           SwapConfirmationsSettings, TakerSwap};
 

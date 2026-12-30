@@ -566,15 +566,14 @@ impl MmCoin for TendermintCoin {
 
     fn mature_confirmations(&self) -> Option<u32> { None }
 
-    fn coin_protocol_info(&self) -> Vec<u8> { Vec::new() }
+    fn coin_protocol_info(&self) -> Vec<u8> { tendermint_protocol_info() }
 
     /// Declines every new match while [`TENDERMINT_SWAPS_AVAILABLE`] is `false`, so an order saved before the
-    /// switch was turned off, or a peer's request against one, cannot start a new swap. It also declines a match
-    /// whose counterparty information is not empty, which is where an IBC routing channel would travel
-    /// (CRD ch.18 R18.11.25). This is asked only when an order is matched, never by a swap that is running,
-    /// being kick-started or recovered.
-    fn is_coin_protocol_supported(&self, info: &Option<Vec<u8>>) -> bool {
-        tendermint_protocol_info_supported(TENDERMINT_SWAPS_AVAILABLE, info)
+    /// switch was turned off, or a peer's request against one, cannot start a new swap. While it is `true`, every
+    /// value is accepted (CRD ch.18 R18.11.80); the capability word is read only when a swap starts. This is asked
+    /// only when an order is matched, never by a swap that is running, being kick-started or recovered.
+    fn is_coin_protocol_supported(&self, _info: &Option<Vec<u8>>) -> bool {
+        tendermint_protocol_info_supported(TENDERMINT_SWAPS_AVAILABLE)
     }
 }
 

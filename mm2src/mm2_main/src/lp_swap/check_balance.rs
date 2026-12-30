@@ -1,7 +1,7 @@
 use super::display_amounts::{display_decimals, display_rounded_up, display_truncated};
 use super::taker_swap::MaxTakerVolumeLessThanDust;
 use super::{get_locked_amount, get_locked_amount_by_other_swaps};
-use coins::{BalanceError, FeeCapBelowBaseFee, MmCoinEnum, TradeFee, TradePreimageError};
+use coins::{BalanceError, FeeCapBelowBaseFee, MmCoin, MmCoinEnum, ReadMode, TradeFee, TradePreimageError};
 use common::log::debug;
 use common::mm_number::{BigDecimal, MmNumber};
 use derive_more::Display;
@@ -17,6 +17,9 @@ pub type CheckBalanceResult<T> = Result<T, MmError<CheckBalanceError>>;
 /// `swap_uuid` is used if our swap is running already and we should except this swap locked amount from the following calculations.
 ///
 /// Returns the spendable balance of `coin` that the check read.
+///
+/// `mode` says how the balances are read (CRD ch.35, status note of 2026-12-27 after T35.69, item 4): the order-time
+/// checks pass [`ReadMode::Cached`], `buy`/`sell` and the swaps [`ReadMode::Fresh`].
 pub async fn check_my_coin_balance_for_swap(
     ctx: &MmArc,
     coin: &MmCoinEnum,
@@ -24,10 +27,15 @@ pub async fn check_my_coin_balance_for_swap(
     volume: MmNumber,
     mut trade_fee: TradeFee,
     taker_fee: Option<TakerFeeAdditionalInfo>,
+    mode: ReadMode,
 ) -> CheckBalanceResult<BigDecimal> {
     let ticker = coin.ticker();
     debug!("Check my_coin '{}' balance for swap", ticker);
-    let spendable_balance = coin.my_spendable_balance().compat().await.mm_err(Into::into)?;
+    let spendable_balance = coin
+        .my_spendable_balance_by_mode(mode)
+        .compat()
+        .await
+        .mm_err(Into::into)?;
     let balance = MmNumber::from(spendable_balance.clone());
 
     let locked = match swap_uuid {
@@ -57,7 +65,12 @@ pub async fn check_my_coin_balance_for_swap(
     let total_trade_fee = if ticker == trade_fee.coin {
         trade_fee.amount
     } else {
-        let base_coin_balance: MmNumber = coin.base_coin_balance().compat().await.mm_err(Into::into)?.into();
+        let base_coin_balance: MmNumber = coin
+            .base_coin_balance_by_mode(mode)
+            .compat()
+            .await
+            .mm_err(Into::into)?
+            .into();
         check_base_coin_balance_for_swap(ctx, &base_coin_balance, trade_fee, swap_uuid).await?;
         MmNumber::from(0)
     };
@@ -88,18 +101,25 @@ pub async fn check_my_coin_balance_for_swap(
     Ok(spendable_balance)
 }
 
+/// Checks that the balance of `coin` covers `trade_fee`. `mode` is as for [`check_my_coin_balance_for_swap`].
 pub async fn check_other_coin_balance_for_swap(
     ctx: &MmArc,
     coin: &MmCoinEnum,
     swap_uuid: Option<&Uuid>,
     trade_fee: TradeFee,
+    mode: ReadMode,
 ) -> CheckBalanceResult<()> {
     if trade_fee.paid_from_trading_vol {
         return Ok(());
     }
     let ticker = coin.ticker();
     debug!("Check other_coin '{}' balance for swap", ticker);
-    let balance: MmNumber = coin.my_spendable_balance().compat().await.mm_err(Into::into)?.into();
+    let balance: MmNumber = coin
+        .my_spendable_balance_by_mode(mode)
+        .compat()
+        .await
+        .mm_err(Into::into)?
+        .into();
 
     let locked = match swap_uuid {
         Some(u) => get_locked_amount_by_other_swaps(ctx, u, ticker),
@@ -126,10 +146,105 @@ pub async fn check_other_coin_balance_for_swap(
             ));
         }
     } else {
-        let base_coin_balance: MmNumber = coin.base_coin_balance().compat().await.mm_err(Into::into)?.into();
+        let base_coin_balance: MmNumber = coin
+            .base_coin_balance_by_mode(mode)
+            .compat()
+            .await
+            .mm_err(Into::into)?
+            .into();
         check_base_coin_balance_for_swap(ctx, &base_coin_balance, trade_fee, swap_uuid).await?;
     }
 
+    Ok(())
+}
+
+/// Where the v2 start check reads the balance of a coin it needs.
+enum BalanceSource<'a> {
+    /// The coin's own spendable balance.
+    Spendable(&'a dyn MmCoin),
+    /// The balance of the coin's platform coin, which pays the coin's fees.
+    Platform(&'a dyn MmCoin),
+}
+
+/// The balance check of the first state of a version-two swap, for either role (CRD ch.52 R12, R61, R62; the status
+/// note of 2026-12-26 after R5, item 3.3).
+///
+/// What the swap needs is summed per coin: `my_amount` in `my_coin`, and each fee under the coin that pays it unless
+/// it is paid out of the trading volume. A fee in `my_coin` or `other_coin` is read from that coin's spendable
+/// balance; any other fee coin is the paying coin's platform coin, read through `base_coin_balance`. Every balance is
+/// read in [`ReadMode::Fresh`], never from a read cache. Each coin's available balance is its balance less what the
+/// other swaps reserve in it, from the legacy registry and the version-two ledger; `swap_uuid`'s own reservations are
+/// not counted.
+///
+/// `my_amount` is what the payment takes from `my_coin` besides the fee to send it: the maker volume, or the taker
+/// volume with the dex fee and the premium. `send_fee` is the fee to send that payment, `receive_fee` the fee to
+/// spend the payment from `other_coin`.
+///
+/// # Errors
+///
+/// When a balance cannot be read, or a coin's available balance does not cover the sum the swap needs from it:
+/// [`CheckBalanceError::NotSufficientBalance`] for `my_coin`, [`CheckBalanceError::NotSufficientBaseCoinBalance`]
+/// for any other coin.
+pub(super) async fn check_balance_for_v2_swap_start(
+    ctx: &MmArc,
+    swap_uuid: &Uuid,
+    my_coin: &dyn MmCoin,
+    my_amount: MmNumber,
+    send_fee: TradeFee,
+    other_coin: &dyn MmCoin,
+    receive_fee: TradeFee,
+) -> CheckBalanceResult<()> {
+    let mut required = vec![(
+        my_coin.ticker().to_owned(),
+        my_amount,
+        BalanceSource::Spendable(my_coin),
+    )];
+    for (fee, payer) in [(send_fee, my_coin), (receive_fee, other_coin)] {
+        if fee.paid_from_trading_vol {
+            continue;
+        }
+        if let Some((_, amount, _)) = required.iter_mut().find(|(ticker, ..)| *ticker == fee.coin) {
+            *amount += fee.amount;
+            continue;
+        }
+        let source = if fee.coin == other_coin.ticker() {
+            BalanceSource::Spendable(other_coin)
+        } else {
+            BalanceSource::Platform(payer)
+        };
+        required.push((fee.coin, fee.amount, source));
+    }
+
+    for (ticker, required, source) in required {
+        let balance = match source {
+            BalanceSource::Spendable(coin) => coin.my_spendable_balance_by_mode(ReadMode::Fresh),
+            BalanceSource::Platform(coin) => coin.base_coin_balance_by_mode(ReadMode::Fresh),
+        };
+        let balance = MmNumber::from(balance.compat().await.mm_err(CheckBalanceError::from)?);
+        let locked = get_locked_amount_by_other_swaps(ctx, swap_uuid, &ticker);
+        let available = &balance - &locked;
+        debug!(
+            "{} balance {:?}, locked {:?}, required {:?}",
+            ticker,
+            balance.to_fraction(),
+            locked.to_fraction(),
+            required.to_fraction()
+        );
+        if available < required {
+            let err = if ticker == my_coin.ticker() {
+                CheckBalanceError::not_sufficient_balance_shown(
+                    &ticker,
+                    my_coin.decimals(),
+                    &available,
+                    &required,
+                    &locked,
+                )
+            } else {
+                not_sufficient_base_coin_balance_shown(ctx, &ticker, &available, &required, &locked).await
+            };
+            return MmError::err(err);
+        }
+    }
     Ok(())
 }
 
@@ -160,16 +275,27 @@ pub async fn check_base_coin_balance_for_swap(
         locked.to_fraction()
     );
     if available < required {
-        let decimals = display_decimals(ctx, ticker).await;
-        MmError::err(CheckBalanceError::NotSufficientBaseCoinBalance {
-            coin: ticker.to_owned(),
-            available: display_truncated(&available.to_decimal(), decimals),
-            // A requirement is rounded up, an amount that is available or locked is truncated.
-            required: display_rounded_up(&required.to_decimal(), decimals),
-            locked_by_swaps: Some(display_truncated(&locked.to_decimal(), decimals)),
-        })
+        MmError::err(not_sufficient_base_coin_balance_shown(ctx, ticker, &available, &required, &locked).await)
     } else {
         Ok(())
+    }
+}
+
+/// The `NotSufficientBaseCoinBalance` of a check of `ticker`, whose figures are cut at the coin's display decimals.
+async fn not_sufficient_base_coin_balance_shown(
+    ctx: &MmArc,
+    ticker: &str,
+    available: &MmNumber,
+    required: &MmNumber,
+    locked: &MmNumber,
+) -> CheckBalanceError {
+    let decimals = display_decimals(ctx, ticker).await;
+    CheckBalanceError::NotSufficientBaseCoinBalance {
+        coin: ticker.to_owned(),
+        available: display_truncated(&available.to_decimal(), decimals),
+        // A requirement is rounded up, an amount that is available or locked is truncated.
+        required: display_rounded_up(&required.to_decimal(), decimals),
+        locked_by_swaps: Some(display_truncated(&locked.to_decimal(), decimals)),
     }
 }
 

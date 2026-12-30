@@ -237,6 +237,14 @@ pub struct VerboseBlock {
 
 pub type RpcReqSub<T> = async_oneshot::Sender<Result<T, JsonRpcError>>;
 
+/// The part of a `getblockheader` verbose answer that the block window reads: the block time (CRD ch.38 R38.5B.10
+/// item 5).
+#[derive(Debug, Deserialize)]
+pub struct VerboseBlockHeaderTime {
+    /// Block time in seconds since epoch (Jan 1 1970 GMT), the same field as [`VerboseBlock::time`].
+    pub time: u32,
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct ListUnspentArgs {
     min_conf: i32,
@@ -735,17 +743,36 @@ impl NativeClient {
         Ok(times)
     }
 
+    /// The block time of each height of `heights`, in that order, read from the block headers only: the header and
+    /// the block carry the same time, and the header leaves out the block's transaction list.
+    async fn header_times(&self, heights: std::ops::Range<u64>) -> UtxoRpcResult<Vec<u32>> {
+        let mut times = Vec::new();
+        for height in heights {
+            let block_hash = self.get_block_hash(height).compat().await?;
+            times.push(self.get_block_header_time(block_hash).compat().await?.time);
+        }
+        Ok(times)
+    }
+
     /// The block times of the window of `count` blocks that ends at `starting_block`, read block by block. The
     /// median time past reads the same heights when the node gives no `mediantime`; the expiry of a withdraw entry
-    /// always reads them, because it needs the times and not their median (CRD ch.38 R38.5B.10 item 5).
+    /// always reads them, because it needs the times and not their median (CRD ch.38 R38.5B.10 item 5). The window
+    /// asks the block headers; a node that fails that read is asked the full blocks instead, as the median time past
+    /// does, so the times are the same.
     pub(crate) fn window_block_times(&self, starting_block: u64, count: NonZeroU64) -> UtxoRpcFut<Vec<u32>> {
         let from = if starting_block <= count.get() {
             0
         } else {
             starting_block - count.get() + 1
         };
+        let heights = from..starting_block.saturating_add(1);
         let selfi = self.clone();
-        let fut = async move { selfi.block_times(from..starting_block.saturating_add(1)).await };
+        let fut = async move {
+            match selfi.header_times(heights.clone()).await {
+                Ok(times) => Ok(times),
+                Err(_) => selfi.block_times(heights).await,
+            }
+        };
         Box::new(fut.boxed().compat())
     }
 }
@@ -785,6 +812,13 @@ impl NativeClientImpl {
     pub fn get_block(&self, hash: H256Json) -> UtxoRpcFut<VerboseBlock> {
         let verbose = true;
         Box::new(rpc_func!(self, "getblock", hash, verbose).map_to_mm_fut(UtxoRpcError::from))
+    }
+
+    /// https://developer.bitcoin.org/reference/rpc/getblockheader.html
+    /// The verbose answer, of which only the block time is read.
+    pub fn get_block_header_time(&self, hash: H256Json) -> UtxoRpcFut<VerboseBlockHeaderTime> {
+        let verbose = true;
+        Box::new(rpc_func!(self, "getblockheader", hash, verbose).map_to_mm_fut(UtxoRpcError::from))
     }
 
     /// https://developer.bitcoin.org/reference/rpc/getblockhash.html

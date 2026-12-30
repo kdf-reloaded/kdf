@@ -324,21 +324,28 @@ fn ironwood_build_refused_at(activation_time: Option<u32>, v6_supported: bool, n
     now_sec >= u64::from(activation_time)
 }
 
-/// The protocol information a shielded coin publishes (CRD ch.39 R39.6.4f(a)): its encoded address
-/// format unchanged, followed by the capability word {`tx_v6`: `true`} when the coin has an Ironwood
-/// upgrade (a time or a height known for it) and the build constructs version-6 transactions. The word
-/// is sent at all times, not only inside the window of [`v6_counterparty_required_at`].
+/// The protocol information a shielded coin publishes (CRD ch.59 R59.4A.1, CRD ch.39 R39.6.4f(a)): its
+/// encoded address format unchanged, followed by one capability word holding every key the coin declares,
+/// in ascending byte order:
+///
+/// - `utxo_keys`, the keys the coin declares as a UTXO-family coin (`sighash_suffix`, CRD ch.61 R61.5A.1);
+/// - `tx_v6` when the coin has an Ironwood upgrade (a time or a height known for it) and the build
+///   constructs version-6 transactions. It is sent at all times, not only inside the window of
+///   [`v6_counterparty_required_at`].
+///
+/// A coin that declares no key sends the address format alone.
 fn v6_protocol_info(
     address_format: Vec<u8>,
+    utxo_keys: &[&'static str],
     activation_time: Option<u32>,
     activation_height: Option<u32>,
     v6_supported: bool,
 ) -> Vec<u8> {
+    let mut keys = utxo_keys.to_vec();
     if v6_supported && (activation_time.is_some() || activation_height.is_some()) {
-        append_capability_word(address_format, &[CAPABILITY_TX_V6])
-    } else {
-        address_format
+        keys.push(CAPABILITY_TX_V6);
     }
+    append_capability_word(address_format, &keys)
 }
 
 /// Whether the acceptance check must require the `tx_v6` word of the counterparty as of `now_sec`
@@ -1790,6 +1797,7 @@ mod ironwood_v6_counterparty_tests {
     fn sent_by(params: &ZcoinConsensusParams, ticker: &str, v6_supported: bool) -> Vec<u8> {
         v6_protocol_info(
             first_value(),
+            &[],
             configured_or_builtin_ironwood_time(params, ticker),
             params.effective_ironwood_activation_height(),
             v6_supported,
@@ -2223,6 +2231,101 @@ mod ironwood_v6_counterparty_tests {
         let requiring = coins.iter().filter(|coin| !coin.required.is_empty()).count();
         assert_eq!(requiring, 5);
     }
+
+    // --- CRD ch.59 R59.4A.1: a shielded coin with a sighash suffix sends one word, not two ---
+
+    /// The word {"sighash_suffix": true}: map(1), str(14) "sighash_suffix", true.
+    const SUFFIX_WORD: [u8; 17] = [
+        0x81, 0xae, b's', b'i', b'g', b'h', b'a', b's', b'h', b'_', b's', b'u', b'f', b'f', b'i', b'x', 0xc3,
+    ];
+    /// The word {"sighash_suffix": true, "tx_v6": true}: map(2), the two keys in ascending byte order.
+    const SUFFIX_AND_V6_WORD: [u8; 24] = [
+        0x82, 0xae, b's', b'i', b'g', b'h', b'a', b's', b'h', b'_', b's', b'u', b'f', b'f', b'i', b'x', 0xc3, 0xa5,
+        b't', b'x', b'_', b'v', b'6', 0xc3,
+    ];
+
+    /// The bytes a shielded coin sends for `params`, with the `utxo_keys` it declares as a UTXO-family coin.
+    fn sent_with_keys(params: &ZcoinConsensusParams, ticker: &str, utxo_keys: &[&'static str]) -> Vec<u8> {
+        v6_protocol_info(
+            first_value(),
+            utxo_keys,
+            configured_or_builtin_ironwood_time(params, ticker),
+            params.effective_ironwood_activation_height(),
+            true,
+        )
+    }
+
+    /// Asserts that `sent` is the first value followed by exactly one complete MessagePack value.
+    fn assert_one_value_after_the_first(sent: &[u8]) {
+        use crate::coin_protocol_capability::skip_value;
+        let first_end = skip_value(sent, 0).expect("the first value is complete");
+        assert_eq!(&sent[..first_end], first_value().as_slice());
+        assert_eq!(skip_value(sent, first_end), Some(sent.len()), "{sent:?}");
+    }
+
+    #[test]
+    fn a_shielded_coin_with_a_suffix_and_tx_v6_sends_one_word_with_both_keys() {
+        use crate::coin_protocol_capability::{declared_capabilities, CAPABILITY_SIGHASH_SUFFIX};
+
+        let arrr = arrr_params(json!({}));
+        let first = first_value();
+        let expected = [first.as_slice(), &SUFFIX_AND_V6_WORD].concat();
+        // The order the keys are handed in plays no part.
+        for keys in [&[CAPABILITY_SIGHASH_SUFFIX][..], &[
+            CAPABILITY_SIGHASH_SUFFIX,
+            CAPABILITY_TX_V6,
+        ]] {
+            let sent = sent_with_keys(&arrr, "ARRR", keys);
+            assert_eq!(sent, expected);
+            assert_one_value_after_the_first(&sent);
+            let declared = declared_capabilities(Some(&sent));
+            assert!(declared.declares(CAPABILITY_SIGHASH_SUFFIX));
+            assert!(declared.declares(CAPABILITY_TX_V6));
+        }
+        // A configured height is an upgrade too.
+        let height = arrr_params(json!({"ironwood_activation_height": 4_161_185u32}));
+        assert_eq!(sent_with_keys(&height, "OTHER", &[CAPABILITY_SIGHASH_SUFFIX]), expected);
+    }
+
+    #[test]
+    fn a_shielded_coin_declaring_one_key_sends_the_same_bytes_as_before() {
+        use crate::coin_protocol_capability::CAPABILITY_SIGHASH_SUFFIX;
+
+        let arrr = arrr_params(json!({}));
+        let first = first_value();
+
+        // `tx_v6` alone: the bytes of R39.6.4f(a).
+        let v6_only = sent_with_keys(&arrr, "ARRR", &[]);
+        assert_eq!(v6_only, [first.as_slice(), &WORD].concat());
+        assert_one_value_after_the_first(&v6_only);
+
+        // `sighash_suffix` alone (no Ironwood upgrade, or a build without version 6): the bytes the UTXO
+        // family sends for a non-zero suffix (CRD ch.61 R61.5A.1).
+        let suffix_only = [first.as_slice(), &SUFFIX_WORD].concat();
+        assert_eq!(
+            suffix_only,
+            append_capability_word(first.clone(), &[CAPABILITY_SIGHASH_SUFFIX])
+        );
+        assert_eq!(
+            sent_with_keys(&arrr, "OTHER", &[CAPABILITY_SIGHASH_SUFFIX]),
+            suffix_only
+        );
+        let without_v6 = v6_protocol_info(
+            first.clone(),
+            &[CAPABILITY_SIGHASH_SUFFIX],
+            configured_or_builtin_ironwood_time(&arrr, "ARRR"),
+            arrr.effective_ironwood_activation_height(),
+            BUILD_WITHOUT_V6,
+        );
+        assert_eq!(without_v6, suffix_only);
+        assert_one_value_after_the_first(&suffix_only);
+
+        // Neither key: the address format alone.
+        assert_eq!(sent_with_keys(&arrr, "OTHER", &[]), first);
+        // A single key never gives the address format alone.
+        assert_ne!(v6_only, first);
+        assert_ne!(suffix_only, first);
+    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -2556,6 +2659,53 @@ mod light_backend_tests {
         }
         .mode()
         .is_light());
+    }
+
+    /// CRD ch.59 R59.4A.1: a shielded entry with a non-zero `sighash_suffix` and without `overwintered: 1`
+    /// passes the transparent build of activation (the configuration check refuses the suffix only together
+    /// with `overwintered`), so the coin declares `sighash_suffix`, and with an Ironwood upgrade it sends one
+    /// word holding both keys.
+    #[test]
+    fn a_shielded_entry_with_a_suffix_is_built_and_sends_one_word() {
+        use crate::coin_protocol_capability::{declared_capabilities, CAPABILITY_SIGHASH_SUFFIX};
+
+        let ctx = MmCtxBuilder::default().into_mm_arc();
+        let params = UtxoActivationParams::from_legacy_req(&json!({ "method": "enable" })).unwrap();
+        let light = || ZcoinBackend::Light {
+            light_wallet_d_servers: vec!["https://lightd1.example:443".to_owned()],
+            electrum_servers: Vec::new(),
+        };
+
+        let conf = json!({ "coin": "ARRR", "txfee": 10000, "sighash_suffix": "0x01324342" });
+        let builder = builder_for(&ctx, &conf, &params, light());
+        let fields = block_on(builder.build_utxo_fields_with_iguana_priv_key(&[1; 32])).unwrap();
+        assert_eq!(fields.conf.sighash_suffix, 0x0132_4342);
+        let keys = utxo_common::declared_capability_keys(&fields.conf);
+        assert_eq!(keys, vec![CAPABILITY_SIGHASH_SUFFIX]);
+
+        let address_format = rmp_serde::to_vec(&crate::utxo::UtxoAddressFormat::Standard).unwrap();
+        let consensus_params = arrr_protocol_info().consensus_params;
+        let sent = v6_protocol_info(
+            address_format.clone(),
+            &keys,
+            configured_or_builtin_ironwood_time(&consensus_params, "ARRR"),
+            consensus_params.effective_ironwood_activation_height(),
+            true,
+        );
+        assert_eq!(
+            sent,
+            append_capability_word(address_format, &[CAPABILITY_SIGHASH_SUFFIX, CAPABILITY_TX_V6])
+        );
+        let declared = declared_capabilities(Some(&sent));
+        assert!(declared.declares(CAPABILITY_SIGHASH_SUFFIX) && declared.declares(CAPABILITY_TX_V6));
+
+        // With `overwintered: 1` the same suffix is refused by the configuration check.
+        let overwintered = json!({
+            "coin": "ARRR", "overwintered": 1, "txversion": 4, "txfee": 10000, "sighash_suffix": "0x01324342"
+        });
+        let builder = builder_for(&ctx, &overwintered, &params, light());
+        let err = block_on(builder.build_utxo_fields_with_iguana_priv_key(&[1; 32])).unwrap_err();
+        assert!(err.to_string().contains("'sighash_suffix'"), "{err}");
     }
 }
 
@@ -4549,7 +4699,8 @@ impl MmCoin for ZCoin {
     fn coin_protocol_info(&self) -> Vec<u8> {
         let (time, height) = self.v6_capability_inputs();
         v6_protocol_info(
-            utxo_common::coin_protocol_info(self),
+            utxo_common::encoded_address_format(self),
+            &utxo_common::declared_capability_keys(&self.utxo_arc.conf),
             time,
             height,
             IRONWOOD_V6_SUPPORTED,

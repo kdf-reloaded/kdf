@@ -258,7 +258,7 @@ pub(crate) fn node_without_swaps_dir() -> MmArc {
 }
 
 /// The UTXO coin `ticker` of the node `ctx`.
-fn utxo_coin(ctx: &MmArc, ticker: &str) -> MmCoinEnum {
+pub(crate) fn utxo_coin(ctx: &MmArc, ticker: &str) -> MmCoinEnum {
     let confpath = std::env::temp_dir().join(format!("kdf-chain-places-{}.conf", Uuid::new_v4()));
     // No daemon listens on port 1.
     std::fs::write(&confpath, "rpcuser=user\nrpcpassword=password\nrpcport=1\n").unwrap();

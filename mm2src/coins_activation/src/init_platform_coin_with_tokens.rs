@@ -34,6 +34,7 @@ use crate::platform_coin_with_tokens::{enable_platform_coin_with_tokens_for_task
                                        PlatformWithTokensActivationOps};
 use crate::prelude::CurrentBlock;
 use async_trait::async_trait;
+use common::request_caller::{with_caller, RequestCaller};
 use common::{log, SuccessResponse};
 use crypto::hw_rpc_task::{HwConnectStatuses, HwRpcTaskAwaitingStatus, HwRpcTaskUserAction};
 use mm2_core::mm_ctx::MmArc;
@@ -167,7 +168,9 @@ where
         // through the per-platform `enable_platform_coin_with_task` hook (so a
         // hardware policy can drive the threaded device) and then runs the
         // shared token/balance/history/register tail (R48.2.3 / R48.6.2).
-        let result = enable_platform_coin_with_tokens_for_task::<Platform>(self.ctx, task_handle, self.request).await?;
+        // Its node requests count under `activation` (CRD ch.35, status note of 2026-12-26 after T35.67, item 2).
+        let activation = enable_platform_coin_with_tokens_for_task::<Platform>(self.ctx, task_handle, self.request);
+        let result = with_caller(RequestCaller::Activation, activation).await?;
 
         if Platform::REPORTS_BALANCE_AND_FINISHING_PROGRESS {
             // The platform is registered, so nothing turns the result into an error any more: a progress value that

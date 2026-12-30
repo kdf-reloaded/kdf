@@ -557,6 +557,20 @@ pub fn undetermined(reason: &str, nodes: &[&str]) -> String {
 /// that quotes it counts as undetermined; that errs toward waiting, the safe side.
 pub fn is_undetermined(err: &str) -> bool { err.contains(UNDETERMINED_PREFIX) }
 
+/// The start of the error text of a search that shows an own payment claimed by the other side while the claim
+/// itself is not found (a Tendermint HTLC in the state `Completed`, CRD ch.18, status note of 2026-12-29 after
+/// D18.11.3, item 2). The payment is settled, so the wait for the claim has no end by time: a later search finds
+/// the claim, or the secret in the module's record.
+pub const CLAIM_UNSEEN_PREFIX: &str = "the own payment is claimed and the claim is not found: ";
+
+/// The only constructor of the error text of a claim that is shown and not found: [`CLAIM_UNSEEN_PREFIX`] and the
+/// `reason`.
+pub fn claim_unseen(reason: &str) -> String { format!("{CLAIM_UNSEEN_PREFIX}{reason}") }
+
+/// The only test of an error text for a claim that is shown and not found. It looks for the prefix anywhere in the
+/// text, because `ERR!` puts a `file:line]` in front of it.
+pub fn is_claim_unseen(err: &str) -> bool { err.contains(CLAIM_UNSEEN_PREFIX) }
+
 /// The start of the error text of a confirmation wait whose transaction was mined but failed (an EVM receipt with
 /// a failed status), the one marker the engine matches on (see [`is_mined_and_failed`]). Only a coin whose mined
 /// transactions can fail writes it; a UTXO coin never does.

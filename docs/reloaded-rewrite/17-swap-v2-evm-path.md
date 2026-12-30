@@ -147,6 +147,106 @@ bytes32 takerSecretHash, bytes32 makerSecretHash,
 uint256 fundingLockTime, uint256 paymentLockTime)` plus token
 address for the ERC-20 variant.
 
+> *Status note (2026-12-26, KDF Spec Reader; passed the KDF Dirty
+> Gate on 2026-12-26, measure 0.01). Who may call a release method, and whom it pays.* Source: the
+> public ABI files of the maker, taker and NFT-maker contracts at the
+> rows `v2.6.0-beta` and `v3.0.0-beta` of
+> [chapter 02](02-baseline-state.md) §2.15A (identical at both), and the
+> MIT-licensed contract source in the sibling public swap-contract
+> repository at the row `etomic-swap dev (as of 2026-03-04)`. The rule
+> below holds at every commit of that repository that contains the
+> standalone version-two contracts. Whether the contracts deployed on a
+> given chain were built from that source was not checked.
+>
+> *The rule.* Neither contract checks the caller against a stored
+> address. When a payment is sent, the contract stores a 20-byte digest
+> (RIPEMD-160) over the payment's terms. The terms are: the amount (on
+> the taker contract also the dex fee), the taker's and the maker's
+> addresses, both secret hashes, and the token address (zero for the
+> native coin). On the NFT-maker contract the token id takes the place
+> of the amount, and an ERC-1155 payment adds its unit count. A release
+> call supplies those terms again, but the
+> caller's own address always fills the slot of the party the method
+> serves. A secret, where the method takes one, is hashed with SHA-256
+> into its hash slot. If the recomputed digest differs from the stored
+> one, the call reverts. So only the account named for that role at
+> payment time can complete the call. A call from any other account
+> reverts and moves nothing. That account pays its own gas; the
+> payment stays as it was. Every release method pays the caller. No
+> method takes a recipient argument, and none pays a third account.
+>
+> | Method | Caller must be | State required | Time condition | Pays |
+> |---|---|---|---|---|
+> | `spendMakerPayment` (taker claims the maker payment) | the taker the maker named | sent | none | the amount to the caller |
+> | `refundMakerPaymentTimelock` | the maker who sent the payment | sent | at or after the payment lock time | the amount to the caller |
+> | `refundMakerPaymentSecret` | the maker who sent the payment | sent | none | the amount to the caller |
+> | `spendTakerPayment` (maker claims the taker payment) | the maker the taker named | approved | none | the amount to the caller, the dex fee to the fee address |
+> | `refundTakerPaymentTimelock` | the taker who sent the payment | sent or approved | sent: at or after the funding lock time; approved: at or after the payment lock time | the amount plus the dex fee to the caller |
+> | `refundTakerPaymentSecret` | the taker who sent the payment | sent (not after approval) | none | the amount plus the dex fee to the caller |
+> | NFT spends, ERC-721 and ERC-1155 | the taker the maker named, and an externally owned account | sent | none | the token to the caller |
+> | NFT refunds, timelock and secret | the maker who sent the payment | sent | timelock form: at or after the payment lock time; secret form: none | the token to the caller |
+>
+> The fee address is fixed when the taker contract is deployed
+> (§17.7). `takerPaymentApprove` releases nothing, but the same rule
+> holds for it: only the taker who sent the payment can approve it.
+> The fungible methods do not refuse a contract account. The two NFT
+> spends refuse any caller that is not the account that signed the
+> transaction, so a contract cannot call them even for the taker.
+>
+> *Which secret each method takes.* `spendMakerPayment` and
+> `spendTakerPayment` both take the **maker** secret.
+> `refundMakerPaymentSecret` and `refundTakerPaymentSecret` both take
+> the **taker** secret. The events that carry a secret are
+> `TakerPaymentSpent` (the maker secret) and `TakerPaymentRefundedSecret`
+> (the taker secret). `MakerPaymentSpent` and
+> `MakerPaymentRefundedSecret` carry only the payment id.
+>
+> *Corrections to this chapter.* No cleared sentence is edited; the
+> following statements are corrected here.
+>
+> - "Releases funds to caller" (§17.2.1) is right about the payee. But
+>   the caller can only be the taker the maker named; it is not open to
+>   any account that knows the secret.
+> - §17.2.2 and §17.5.6 say the maker passes the taker secret to
+>   `spendTakerPayment`. It passes the maker secret; the secret checked
+>   there is the maker's.
+> - §17.2.2 and §17.5.4 say the taker's secret refund reveals the maker
+>   secret. It reveals the taker's own secret, and only before the
+>   payment is approved.
+> - §17.4.3 and §17.5.6 name keccak-256 as the secret hash the contract
+>   checks. The contracts use SHA-256, as chapter 33's status note on
+>   the 32-byte secret hash says. keccak-256 remains right for selectors
+>   and event topics.
+> - §17.0's "the counterparty's secret" holds for the taker's claim and
+>   the maker's secret refund. The maker's claim takes its own secret,
+>   and the taker's secret refund takes its own secret.
+> - §17.0 and §17.4.1 say the contract recomputes the payment id. It
+>   does not. The id is a key the payer chooses and the contract only
+>   requires to be unused. The digest above is what ties a payment to
+>   its terms.
+> - §17.5.4 gates the taker's timelock refund on the payment lock time
+>   alone. Before approval, the funding lock time governs.
+> - §17.2.3 lists a secret in `MakerPaymentSpent` and in
+>   `MakerPaymentRefundedSecret`. Neither carries one.
+> - §17.5.7 describes the secret-extraction direction wrongly. The
+>   maker secret reaches the taker through the maker's claim of the
+>   taker payment: in its call data and in the `TakerPaymentSpent`
+>   event. The taker then uses it to claim the maker payment. That
+>   claim carries the same secret, which the maker already holds.
+>
+> *Reloaded.* Reloaded's version-two EVM calls already pass the maker
+> secret to the maker's claim and the taker secret to the taker's secret
+> refund, and check the 32-byte secret hash with SHA-256 (this
+> repository's code, checked 2026-12-26). The errors above are in this
+> chapter's text only.
+>
+> *For a version-two watcher (informative).* On EVM no third account
+> can claim or refund a version-two payment for either party, not even
+> with every secret known. A watcher for a version-two EVM leg would
+> need a contract that accepts a non-party caller and pays the named
+> party. That needs a contract redeployment, as §17.11 says of the
+> reward; the reward argument alone would not be enough.
+
 ### 17.2.3 Events
 
 Both contracts emit per-action events that consumers filter by
@@ -165,6 +265,13 @@ topic:
 The on-disk ABI JSON files (one per contract) carry the canonical
 ABI shape and are loaded at coin activation to drive calldata
 encoding and event decoding.
+
+> *Correction pointer (2026-12-26, KDF Spec Reader; passed the KDF
+> Dirty Gate on 2026-12-26, measure 0.01).* At the reference rows `MakerPaymentSpent` and
+> `MakerPaymentRefundedSecret` carry only the payment id. The secret
+> fields are in the two taker-contract events listed above; the status
+> note of this date after §17.2.2 says which secret each one carries.
+> No sentence of this section is changed.
 
 ---
 
@@ -240,6 +347,12 @@ committed `makerSecretHash`.
 - *Secret refund* — cooperative abort. The maker passes the
   *taker* secret (which the maker learned via the cooperative-spend
   protocol); the contract recomputes the hash and releases.
+
+> *Pointer (2026-12-26, KDF Spec Reader; passed the KDF Dirty Gate on
+> 2026-12-26, measure 0.01).* Both refunds and the taker's claim of §17.4.3 succeed only when the
+> caller is the party the method serves, and they pay only that
+> caller. The secret hash checked is SHA-256. See the status note of
+> this date after §17.2.2. No sentence of this section is changed.
 
 ---
 
@@ -343,6 +456,14 @@ is `Sent`.
   `refundTakerPaymentSecret(id, makerSecret)`; the contract
   recomputes the hash and releases.
 
+> *Correction pointer (2026-12-26, KDF Spec Reader; passed the KDF
+> Dirty Gate on 2026-12-26, measure 0.01).* The secret refund takes the taker's own secret, not the
+> maker secret, and is accepted only before the payment is approved.
+> Before approval, the timelock refund waits for the funding lock time;
+> after approval, for the payment lock time. Both refunds pay only the
+> taker that sent the payment, as its caller. See the status note of
+> this date after §17.2.2. No sentence of this section is changed.
+
 ### 17.5.5 Searching for the funding spend
 
 Given a funding tx hash, polls `eth_getLogs` for the matching
@@ -369,6 +490,15 @@ loaded ABI, and extracts the `makerSecret` argument. This is the
 EVM analogue of the UTXO "secret-in-script_sig" reveal. The
 symmetric path extracts the `takerSecret` from a maker-issued
 `spendTakerPayment` calldata.
+
+> *Correction pointer (2026-12-26, KDF Spec Reader; passed the KDF
+> Dirty Gate on 2026-12-26, measure 0.01).* This section and §17.5.6 are corrected by the status
+> note of this date after §17.2.2. The maker's `spendTakerPayment`
+> takes the maker secret, checked against its SHA-256 hash. It reveals
+> that secret in its call data and in the `TakerPaymentSpent` event,
+> and the taker reads it from there. The contract pays the claim only
+> to the maker the taker named, as its caller. No sentence of either
+> section is changed.
 
 ---
 
@@ -1363,6 +1493,374 @@ selection and restart rules in §17.9 override the normal fungible
 maker-payment dispatch for maker-payment send, validate, spend,
 and refund actions.
 
+### 17.10.1 Reference behavior when a version-two swap starts with an EVM coin (KDF Spec Reader 2026-12-28)
+
+> **Status (2026-12-28, KDF Spec Reader).** Passed the KDF Dirty Gate on
+> 2026-12-28, measure 0.02; attestation in §17.16. Source: the rows
+> `v2.6.0-beta` and `v3.0.0-beta` of [chapter 02](02-baseline-state.md)
+> §2.15A. The two rows behave alike in every item below unless an item
+> says otherwise. The reading was of source only; nothing here was
+> observed on a running node. "EVM coin" means a coin of the ETH platform
+> family: the platform coin or one of its ERC-20 tokens; NFT coins are
+> left to §17.9. "Lock duration", "start time" and the state names are
+> those of [chapter 52](52-swap-v2-state-machine.md). No cleared sentence
+> of this chapter or of another chapter is changed; the corrections at the
+> end of this section are made by addition. Each requirement states what
+> the reference does; the *Reloaded* line under it names the decision of
+> this project that the answer feeds, and is not reference behavior.
+
+**R17.10.1. The swap-contract fields of the negotiation messages.**
+
+1. *What is sent.* In the maker's negotiation message and in the taker's
+   negotiation reply, each of the two per-coin swap-contract fields
+   (`maker_coin_swap_contract`, `taker_coin_swap_contract`,
+   [chapter 33](33-swap-v2-wire-schema-embedding.md) §33.3.2 and
+   §33.3.4) carries, for an EVM coin, that coin's **legacy (version-one)**
+   swap-contract address: the 20 bytes of the `swap_contract_address` it
+   was activated with (a token carries its platform coin's). It never
+   carries a version-two contract address. For a standard UTXO coin the
+   field is absent. Presence is therefore decided per coin, not per pair:
+   in a pair of a UTXO coin and an EVM coin exactly one of the two fields
+   is present, in a pair of two EVM coins both are. This does not match
+   chapter 33 R6 and chapter 52 R72, which require both fields for any
+   pair with an EVM side; neither rule says what a UTXO coin's field
+   would then carry.
+2. *What the receiver does with it.* Neither role reads it for any
+   decision. It is not length-checked, not compared with the receiver's
+   own configuration, and its absence is not refused. The receiver copies
+   it into the negotiation data of its next event (chapter 52 §52.10A,
+   member names there) and never reads it back, also not on a resume
+   (chapter 52 §52.10A item 6.3). The field is opaque.
+3. *What the two sides must agree on instead.* Each role takes its
+   version-two contract addresses from its own activation only
+   ([chapter 35](35-evm-v2-activation-rpcs.md), `swap_v2_contracts`). When
+   it validates the counterparty's payment it requires the transaction's
+   destination to equal its **own** configured contract: the maker
+   contract for a maker payment, the taker contract for a taker funding.
+   The negotiation neither carries nor compares version-two addresses, so
+   two peers configured with different version-two addresses find out
+   only at that validation: the maker at its funding validation
+   (chapter 52 R17 step 1, `Aborted`, nothing of its own committed), the
+   taker at its maker-payment validation (chapter 52 R29 step 1, its
+   funding already committed, so `TakerFundingRefundRequired`).
+4. *Interop consequence.* A reference peer accepts any content in either
+   field, or none, so what a node of this project sends there has no
+   effect on a reference peer; and a node of this project MUST accept
+   whatever a reference peer sends there (chapter 52 R72).
+
+*Reloaded:* feeds an open decision of this project on the two fields:
+whether it keeps chapter 33 R6 and chapter 52 R72 (both fields present
+whenever a side is an EVM coin, with a stated content for a UTXO coin's
+field) or follows the reference's per-coin presence of item 1; which
+address it puts into an EVM coin's field; and whether it compares the
+fields with anything. Either presence rule is accepted by a reference
+peer (item 4).
+
+**R17.10.2. The trade-fee estimate and balance check before a version-two
+EVM swap starts.**
+
+1. *No version-two estimate exists.* The first state of each role
+   (chapter 52 R12 for the maker, its taker counterpart for the taker)
+   obtains the same sender-side and receiver-side trade-fee estimates a
+   legacy swap uses, at the swap-start stage (the 3 percent raise of
+   [chapter 57](57-evm-fee-inputs.md) R57.3.3), with the gas price of the
+   coin's swap gas-fee policy. The per-coin version-two gas limits of
+   chapter 57 §57.6 are not used by any estimate.
+2. *The sender-side estimate (the role's own payment).* The value it is
+   computed for is the maker volume for the maker, and for the taker the
+   taker volume plus the premium plus the total dex-fee spend (computed
+   with the taker's key, R17.10.3).
+
+   | Own coin | Gas counted |
+   | --- | --- |
+   | Platform coin | the legacy `eth_payment` limit of the `gas_limit` block (chapter 57 R57.5.2), nothing else |
+   | ERC-20 token | the legacy `erc20_payment` limit; plus, only when the allowance the wallet has granted to the coin's **legacy** swap contract is below the value, a node gas estimate of an ERC-20 `approve` (the raw estimate, chapter 57 R57.5.3b item 6) |
+
+   The allowance granted to the version-two contracts is not read by the
+   estimate.
+3. *The receiver-side estimate (spending the incoming payment).* The
+   legacy `eth_receiver_spend` limit for a platform coin and the legacy
+   `erc20_receiver_spend` limit for a token. The version-two spend
+   limits are not used.
+4. *Not counted.* The version-two payment's own fixed limit; the taker's
+   `takerPaymentApprove` call, which the reference makes for a
+   platform-coin payment and for a token payment alike, under the
+   version-two `approve_payment` limit (see the corrections below); an
+   ERC-20 `approve` to a version-two contract whenever the legacy
+   allowance already suffices; any refund.
+5. *The coin each amount is checked in.* Every EVM fee figure is
+   denominated in the platform coin and is never marked as payable out of
+   the trading volume. Balances are taken net of what other swaps
+   reserve in the same coin.
+
+   | Role's own coin | Checked in the trading coin | Checked in the platform coin |
+   | --- | --- | --- |
+   | Platform coin, maker | maker volume plus the sender-side fee | (the same coin) |
+   | Platform coin, taker | taker volume plus premium plus dex fee plus the sender-side fee | (the same coin) |
+   | ERC-20 token, maker | maker volume, in the token | the sender-side fee |
+   | ERC-20 token, taker | taker volume plus premium plus dex fee, in the token | the sender-side fee |
+
+   The receiver-side fee is checked against the counterparty coin's own
+   balance when that coin is a platform coin, and against its platform
+   coin's balance when it is a token. The reference's reservation of a
+   token swap's platform-coin fee is invisible to these totals
+   (chapter 52 R58 and V5), so concurrent version-two token swaps on one
+   platform do not see each other's gas.
+6. *What happens at the send instead.* The allowance granted to the
+   version-two contract is read only when the role sends its token
+   payment, after the start: the maker compares it with its maker volume,
+   the taker with the taker volume plus the premium, **without the dex
+   fee**. When it is short, the role broadcasts an ERC-20 `approve` of
+   the largest representable amount to that version-two contract (gas
+   limit by node estimate, scaled by `estimate_gas_mult` where the coin
+   sets it), then waits as R17.10.4 states, then sends the payment. When
+   it is not short, no `approve` is sent. A platform-coin payment needs
+   no allowance.
+
+> **Code-quality finding (informative; trigger: a contradiction between
+> two things read side by side).** The taker contract pulls the payment
+> amount *plus the dex fee* from the taker when the token funding is
+> sent (§17.2.2, §17.5.3), but the reference taker compares the existing
+> allowance with the payment amount alone. A wallet whose allowance to the
+> version-two taker contract lies between the two amounts sends no
+> `approve`, and its funding transaction then fails on chain, its gas
+> spent. With the unlimited `approve` of item 6 this occurs only after an
+> allowance was set to a finite value by other means. Proposed fix for
+> this project: compare with the payment amount plus the dex fee, the
+> amount the contract pulls.
+
+*Reloaded:* feeds whether this project's start estimate and balance
+check keep the reference's legacy-shaped figures or price the
+version-two calls, the version-two allowance and the
+`takerPaymentApprove` call. It also feeds a known divergence of the send:
+this project estimates the gas limit of its version-two allowance
+`approve` and leaves the estimate unscaled (chapter 57, the *As built
+(2026-10-28, PR #107)* note to R57.5.3b), while the reference scales it by
+`estimate_gas_mult` (item 6); whether to scale it is this project's
+decision.
+
+**R17.10.3. The dex-fee waiver for an EVM taker.**
+
+1. *Never applied.* The waiver of [chapter 16](16-swap-v2-pre-burn-output.md)
+   R7 compares the taker's taker-coin swap public key, byte for byte and
+   without conversion, with the burn key resolved by chapter 16 R4. An
+   EVM coin, platform coin or token, has no burn key of its own at either
+   row: the value it reports is the network's waiver key itself, so the
+   resolved key is that network key, which both rows hold only in its
+   33-byte compressed form. For an EVM taker coin the key the taker
+   derives for itself and the key it sends in negotiation is the 64-byte
+   uncompressed key without its prefix byte. The two never compare equal,
+   so on the version-two protocol the waiver never applies when the taker
+   coin is an EVM coin: not at either row, not on either network, not for
+   the taker's own estimate, record and funding, and not for the maker's
+   recomputation after negotiation. A taker holding the waiver key's
+   private key pays the dex fee on an EVM taker coin.
+2. *What still applies.* When the taker coin is a standard UTXO coin and
+   the maker coin an EVM coin, the compared key is the taker's 33-byte
+   UTXO key and the waiver applies as chapter 16 R7 states. The
+   ticker exemption of chapter 16 R12B (netid 8762, `KMD` on either side)
+   is decided before the key comparison and is not affected.
+3. *Interop consequence.* The reference maker requires the dex-fee
+   argument of the taker funding to equal its own recomputation exactly,
+   and for a platform coin the transaction value to equal the payment plus
+   that fee. A taker that waives where the reference maker does not is
+   therefore refused at the maker's funding validation (chapter 52 R17
+   step 1); the maker aborts and the taker's funding goes to its refund.
+
+*Reloaded:* feeds whether this project keeps the never-matching
+comparison for an EVM taker, as interop with a reference maker requires,
+or records a divergence.
+
+**R17.10.4. The wait for an ERC-20 `approve` before a version-two payment.**
+
+1. *When there is a wait.* Only when R17.10.2 item 6 broadcast an
+   `approve`. A platform-coin payment and a token payment whose allowance
+   already suffices do not wait.
+2. *What the wait is.* The role reads the allowance at the node's latest
+   block every five seconds until it is at least the amount of R17.10.2
+   item 6. The first read that satisfies it ends the wait. The approve's
+   confirmations are not counted (the coin's confirmation setting is not
+   applied) and its receipt is not read; the wait ends on the node's view
+   of the allowance. A transport failure of a read is retried at the next
+   poll; any other error of the node ends the wait with an error.
+3. *What bounds it.* Only the lock time the send is given: for the maker
+   the maker payment locktime (start time plus two lock durations,
+   chapter 52 R11), for the taker the taker funding locktime (start time
+   plus three lock durations, chapter 52 R24). There is no fixed timeout,
+   and neither the counterparty's receive budget (chapter 52 R51, one
+   hundred and eighty seconds in total) nor the coin's confirmation
+   settings bound it.
+4. *When it expires.* The payment send fails. The maker then ends in
+   `Aborted` at chapter 52 R17 step 4, with the taker's funding already
+   committed; the taker ends in `Aborted` at chapter 52 R27, with only the
+   `approve` committed.
+5. *Consequence.* An `approve` that takes longer than the counterparty's
+   receive budget lets that budget run out first: a maker waiting for the
+   taker's funding information aborts (chapter 52 R16), a taker waiting
+   for the maker's payment message goes to its funding refund
+   (chapter 52 R28). The waiting role does not notice; when the allowance
+   arrives it still sends its payment, which then has no counterparty and
+   ends in its own refund path.
+
+*Reloaded:* feeds the bound this project puts on its own `approve` wait
+relative to the counterparty's receive budget.
+
+**R17.10.5. A hardware-wallet (Trezor) EVM signer in a version-two swap.**
+
+1. *No defined behavior.* The reference neither supports nor cleanly
+   refuses it. No check on the order, match or swap-start path refuses an
+   EVM coin activated under the hardware policy for a version-two swap.
+   The coin's version-two swap public key is not implemented for that
+   policy: the first time the swap needs it, the swap's run stops
+   abruptly (an unfinished branch), with no abort event and without the
+   finishing sequence of chapter 52 R5.
+2. *Where it stops.* If the hardware coin is the taker's taker coin: at
+   the start, while the taker's initial record is built (its dex fee is
+   computed from that key), before the record is written. If it is the
+   taker's maker coin: in the taker's `Initialized`, before its
+   negotiation reply. If it is either coin of the maker: in the maker's
+   `Initialized`, before its first negotiation message, when the record
+   already holds the `Initialized` event and its reservations exist. In
+   every case no transaction of either side has been sent. A resume of
+   such a record re-enters the same state and stops at the same point.
+3. *The send path.* The reference's swap-transaction send does refuse the
+   hardware policy with an ordinary error, a path shared with the legacy
+   protocol, but a version-two swap never reaches it.
+
+*Reloaded:* feeds whether this project refuses a version-two start with a
+hardware-wallet EVM coin before anything moves, as
+[chapter 50](50-evm-trezor-signing.md) R50.24 already requires of its
+swap sends.
+
+**R17.10.6. No check that the version-two contracts exist on chain.**
+
+1. *No code read.* The reference never reads the code at a configured
+   swap-contract address, legacy or version-two: not at activation, not
+   when an order is made, not when a swap starts, not before a send. Its
+   node client offers the code-read request, but nothing calls it.
+2. *What is checked.* Only configuration, at activation: through the
+   platform route of chapter 35, a trading-capable coin needs a non-zero
+   legacy `swap_contract_address`, and with `use_trading_proto_v2` set to
+   `true` also `swap_v2_contracts` with all three members non-zero. With
+   the setting off, a supplied `swap_v2_contracts` is kept without that
+   check. The legacy `enable` route binds no version-two contracts
+   (chapter 13 §13.7B item 1.6). At `v2.6.0-beta` the legacy address is
+   required non-zero also for a wallet-only coin; `v3.0.0-beta` exempts
+   wallet-only coins from both checks. Neither difference reaches a swap.
+3. *Before the start.* Nothing about version-two contracts is checked:
+   the coin test of chapter 13 §13.7B item 3.2 is a family test, and a
+   coin without version-two contracts fails only at the first step that
+   needs one (chapter 13 §13.7B item 4.3).
+4. *The first contact.* A role's first transaction to a version-two
+   contract is its own payment, sent with a fixed gas limit
+   (chapter 57 §57.6), so no gas estimate touches the contract before it.
+   Validation of the counterparty's payment, the maker payment and the
+   taker funding alike, works on the transaction's sender, destination,
+   value and call data only and reads no contract state, at both rows (see
+   the corrections note below). The first read of a version-two
+   contract's state comes after the maker's payment, when the maker looks
+   for the taker's approval of the funding.
+5. *Consequence (public EVM semantics, not observed).* A call that carries
+   value to an address without code succeeds and leaves the value at that
+   address, and a call to a token-pulling method there succeeds and moves
+   nothing. A configured version-two address without code is therefore
+   not detected by the reference before a platform-coin payment's value
+   has moved to it.
+
+*Reloaded:* feeds whether this project checks for code at the configured
+version-two addresses before it tags an order `2` or starts a swap.
+
+> **Corrections to this chapter (2026-12-28, KDF Spec Reader; by
+> addition).** No cleared sentence is edited; the following statements are
+> corrected here. At both rows the reference taker calls
+> `takerPaymentApprove` after a platform-coin funding as well as after a
+> token funding, under the `approve_payment` limit of chapter 57 R57.6.2.
+> `spendTakerPayment` requires the approved state for both asset kinds
+> (the status note after §17.2.2). So the "ERC-20 only" of §17.2.2, of the
+> *Sign and send funding spend* row of the table in §17.5, of §17.5.2 and
+> of the *Approval round* row of §17.6 does not hold, and neither does
+> §17.5.2's reason for the call: it is the taker's confirmation that moves
+> the funding into the payment state, not an allowance update. The ERC-20
+> allowance is granted by a separate ERC-20 `approve` before the funding
+> (R17.10.2 item 6).
+>
+> Payment validation reads no contract state. At both rows the
+> validation of a maker payment and of a taker funding checks the
+> transaction's sender, destination, value and call data against the
+> negotiated terms, and nothing else. So step 4 of §17.4.2 (reading the
+> maker payment's state through a contract call), the "read
+> `takerPayments[id]` state" of the *Validate funding* row of the table in
+> §17.5, and the contract-call read of the funding's state in the *Funding
+> validate* paragraph of §17.5.3 do not hold at the reference rows. The
+> first read of a version-two contract's state comes later (R17.10.6
+> item 4).
+>
+> Swap-contract field presence. Chapter 33 R6 and chapter 52 R72 require
+> both swap-contract fields whenever one side of the pair is an EVM coin.
+> At both rows the field of a standard UTXO coin is absent, also in a pair
+> with an EVM coin (R17.10.1 item 1). Both rules state more than the
+> reference does; which rule this project follows is its own decision
+> (the *Reloaded* line of R17.10.1).
+
+**T17.10.1. The swap-contract fields** (R17.10.1). A lab row with a
+reference node as maker of a pair of a standard UTXO coin and an EVM coin
+shows, in the reference's stored negotiation data, the EVM coin's legacy
+swap-contract address and a null for the UTXO coin. A negotiation reply
+whose fields carry 20 arbitrary bytes, or are left out, is accepted by
+the reference maker and the swap proceeds. A node of this project, as
+receiver, accepts a field that is absent, of any length, or different
+from its own configuration, and stores it unchanged.
+
+**T17.10.2. The start estimate** (R17.10.2). A lab row with a reference
+taker on an ERC-20 token whose allowance to the legacy contract is
+unlimited and to the version-two taker contract zero: the taker payment
+fee in its `Initialized` event equals the legacy `erc20_payment` limit
+times the raised gas price, with no `approve` part, and the swap then
+broadcasts an `approve` to the version-two contract before its funding.
+With the two allowances the other way round, the fee includes an
+`approve` estimate and no `approve` is broadcast. A platform-coin row
+shows the legacy `eth_payment` limit, not the version-two one.
+
+**T17.10.3. The waiver for an EVM taker** (R17.10.3). Where this project
+keeps the reference behavior: the dex fee computed for an EVM taker coin
+whose 64-byte key is the uncompressed form of the waiver key is not the
+no-fee variant, while a UTXO taker coin whose key equals the waiver key
+gets the no-fee variant. A reference maker refuses a taker funding whose
+dex-fee argument is zero for an EVM taker coin outside the R12B exemption.
+
+**T17.10.4. A slow `approve`** (R17.10.4). Against a stub EVM node that
+reports the raised allowance only after more than one hundred and eighty
+seconds, a reference taker keeps waiting after its maker has aborted,
+then sends its funding, and that funding ends in its refund; with the
+stub never raising the allowance, the taker ends in `Aborted` at its
+funding locktime with only the `approve` sent.
+
+**T17.10.5. A hardware-wallet EVM coin** (R17.10.5). A reference node
+with an EVM coin activated under the hardware policy, started as maker of
+a version-two swap of that coin: the record holds `Initialized` and no
+later event, no negotiation message and no transaction is sent, and the
+swap never reaches a final state. This needs a device and is a lab row,
+not an automated test.
+
+**T17.10.6. A version-two address without code** (R17.10.6). On a local
+development chain only, never with real funds: a reference node activated
+with a version-two contract address that holds no code activates, makes
+orders and starts a swap, and its node request log shows no code read of
+that address before its payment is sent.
+
+> **Status note (2026-12-28, Reloaded-original, clean side).** *The
+> capability key of an EVM coin.* An EVM coin publishes empty protocol
+> information (chapter 59 R59.4.7 item 1). When this project's EVM
+> version-two start is built (plan `v2-swap-start-path` step 2), an EVM
+> coin declares the key `swap_v2_1` of
+> [chapter 59](59-legacy-ordermatch-negotiation.md) §59.4A with the
+> MessagePack nil as its first value and the word after it. At the
+> reference rows an EVM coin accepts every value (R59.4.7 item 2). In
+> this release the layout is built and tested, but no EVM coin sends
+> it, so an EVM coin's protocol information stays empty. See
+> [chapter 13](13-swap-version-negotiation.md), status note of
+> 2026-12-28, *Version two only between nodes of this project*.
+
 ---
 
 ## 17.11 Watcher reward
@@ -1373,6 +1871,14 @@ watcher-reward feature (see
 V1-only opt-in on the EVM path. Extending it to V2 EVM requires
 contract redeployment with a `watcherReward` argument across the
 relevant entry points.
+
+> *Pointer (2026-12-26, KDF Spec Reader; passed the KDF Dirty Gate on
+> 2026-12-26, measure 0.01).* A reward argument alone would not make a version-two EVM watcher
+> possible. Every release method of the published version-two contracts accepts
+> only the party it serves as caller and pays only that caller (the
+> status note of this date after §17.2.2). A redeployment for watchers
+> would also need a release path open to a non-party caller that still
+> pays the named party. No sentence of this section is changed.
 
 ---
 
@@ -1854,3 +2360,139 @@ The chapter relies on one baseline-state claim:
   these points was not checked. It takes no forbidden-class input, so
   chapter 01 R38 is not engaged and no gate pass is required. No cleared
   sentence was edited.
+- *Spec Reader addition (2026-12-26) -- the status note of 2026-12-26
+  after §17.2.2 and the five pointers of that date after §17.2.3, §17.4.4,
+  §17.5.4, §17.5.7 and §17.11.* Authored by the KDF Spec Reader. Inputs:
+  the public ABI files of the maker, taker and NFT-maker contracts at the
+  rows `v2.6.0-beta` and `v3.0.0-beta` of chapter 02 §2.15A; the
+  version-two EVM coin operations at those rows, read only for which
+  secret each call passes; and this repository's own code. The notes
+  record contract behavior, public ABI method and event names and
+  Reloaded's own behavior; no private implementation expression. They
+  take forbidden-class input, so chapter 01 R38 is engaged and a KDF
+  Dirty Gate pass is required. *Dirty Gate clearance:* **passed the KDF
+  Dirty Gate** on 2026-12-26 (PASS, 0.01, no leaks, chapter 02
+  reference-state check clean), in one pass with the chapter 52 and
+  chapter 09 additions and the chapter 02 row of that date, run by a
+  context other than the one that authored them (chapter 01 R41). No
+  cleared sentence was edited. Its record:
+  - *Extent.* The version-two contract ABIs (maker, taker, NFT maker),
+    the version-two EVM and NFT coin operations, the version-two maker
+    and taker machines and their runner, the version-two status RPCs,
+    the version-two message receive path, the gossip dispatcher's
+    watcher-topic branch, the points where the watcher switches are
+    read, the topic subscriptions of legacy coin activation, and the
+    order-matching start of a version-two swap. Twelve source files
+    compared at each of the rows `v2.6.0-beta` and `v3.0.0-beta`, plus
+    a search across the whole record at both rows for the two
+    switches, the watcher topic and the reward flag.
+  - *Method.* By reading, combined with a mechanical comparison of
+    six-word sequences between the added text and the compared files,
+    which found no shared sequence. `tools/clean_room_gate.py` was not
+    run.
+  - *Measure.* 0.01 on the chapter 01 R35 discretionary-expression
+    basis.
+  - *Sibling-repository citation (chapter 01 R14):* the public
+    swap-contract repository `KomodoPlatform/etomic-swap` (mirrored
+    commit-for-commit at `GLEECBTC/etomic-swap`; both serve the same
+    `dev` tip). The earliest commit containing the standalone version-two
+    maker, taker and NFT-maker contracts is
+    `d2de9a539818af6cfabd6e7b26c19c9565ffa268` (2024-04-17). The state
+    read is the row `etomic-swap dev (as of 2026-03-04)`. The contracts'
+    license is MIT by their SPDX headers. Not part of the forbidden
+    corpus. Between the earliest commit and that row the contracts
+    changed only in formatting, compiler pin, and the dropped refusal
+    of a zero dex fee on the ERC-20 taker payment. The caller and payee
+    rule did not change.
+  - *Not determined:* whether the contract code deployed at the
+    addresses in the coins file was built from that source (no on-chain
+    code comparison was made).
+- *Spec Reader addition (2026-12-28) -- §17.10.1 (R17.10.1 to R17.10.6,
+  the corrections note of that date and T17.10.1 to T17.10.6), and the
+  pointers of that date in chapters 13, 16, 33, 50, 52 and 57.* Authored by
+  the KDF Spec Reader. Inputs: the rows `v2.6.0-beta` and `v3.0.0-beta` of
+  chapter 02 §2.15A (the version-two maker and taker machines, the
+  version-two EVM coin operations, the EVM coin's trade-fee estimates,
+  allowance handling, key derivation and swap-transaction send, the
+  shared swap balance checks and reservation totals, the dex-fee factory,
+  and EVM activation), public EVM and ERC-20 semantics, and this
+  repository's CRD. The additions record behavior, public wire, ABI and
+  configuration names only; no private implementation expression. They
+  take forbidden-class input, so chapter 01 R38 is engaged and a KDF
+  Dirty Gate pass is required. *Dirty Gate clearance:* pending; its verdict
+  and scope attestation are to be recorded in an entry added after this
+  one. No cleared sentence was edited.
+- *Dirty Gate clearance (2026-12-28) -- the additions named in the entry
+  above, and that entry.* **Passed the KDF Dirty Gate** on 2026-12-28
+  (PASS, 0.02, no findings), compared at the rows `v2.6.0-beta` and
+  `v3.0.0-beta` of chapter 02 §2.15A, in a pass run by a context other than
+  the one that authored them (chapter 01 R41). Its record:
+  - *Extent.* The version-two swap start path for EVM coins at both rows:
+    the version-two maker and taker state machines and their negotiation
+    messages; the EVM coin's version-two swap operations, allowance
+    handling and the wait for an allowance; the EVM trade-fee estimates
+    and swap balance checks; the EVM swap-key derivation per signing
+    policy, the dex-fee computation and its waiver comparison; EVM
+    activation of version-two contracts and the node code-read request.
+    About six source units per row were read in part; phrase searches
+    covered 1,506 source files across both rows.
+  - *Method.* By reading, combined with targeted phrase and identifier
+    searches at both rows, each row read at its full commit and not
+    through the working tree of the clone. The candidate embeds no
+    source-code block, so `tools/clean_room_gate.py` does not apply. A
+    further word-sequence check against comments and string literals
+    could not run in the gate's context, because the shell guard blocks
+    it there; that gap is left visible here, not worked around.
+  - *Measure.* 0.02 on the chapter 01 R35 discretionary-expression basis.
+    Every matching token passed the forced-versus-free test as dictated
+    or public, or as already established in cleared chapters: wire
+    fields, activation and coin-configuration keys (the gas-limit keys
+    and the gas-estimate multiplier among them), contract ABI method
+    names and the ERC-20 `approve`, serialized swap state and event
+    names, and dex-fee variant names. No private identifier, error or log
+    string, copied comment, module tree, internal test name or
+    transcribed body was found.
+- *Review revision (2026-12-28) -- §17.10.1 and the six pointers of that
+  date in chapters 13, 16, 33, 50, 52 and 57.* After a review of the
+  additions above, before they were merged, the KDF Spec Reader changed
+  its own unmerged text only; no cleared sentence was edited. The
+  changes: R17.10.1, the corrections note and the chapter 33 and 52
+  pointers now say that the reference's per-coin presence of the
+  swap-contract fields does not match chapter 33 R6 and chapter 52 R72,
+  and the *Reloaded* line of R17.10.1 states the presence rule as an open
+  decision of this project. R17.10.6 item 4 states that validation of the
+  maker payment and of the taker funding reads no contract state at
+  either row, and the corrections note names the three passages of
+  §17.4.2, §17.5 and §17.5.3 that say otherwise. The *Reloaded* line of
+  R17.10.2 and the chapter 57 pointer name this project's unscaled
+  estimate of the version-two allowance `approve` as a divergence from
+  the reference, with a pointer to the chapter 57 *As built* note of
+  PR #107. R17.10.3 item 1 states that an EVM coin has no burn key of its
+  own, so the resolved key is the network's 33-byte key. R17.10.1 item 2
+  cites chapter 52 §52.10A item 6.3 in place of item 3. The chapter 50
+  pointer no longer calls R50.24 an early refusal: it acts at the swap
+  send, which for the maker comes after the taker's funding. The six
+  pointers were rewrapped to the chapter width. *Dirty Gate clearance:*
+  **passed the KDF Dirty Gate** on 2026-12-28 (PASS, 0.00, delta only),
+  compared at the rows `v2.6.0-beta` and `v3.0.0-beta` of chapter 02
+  §2.15A, in a pass run by a context other than the one that authored the
+  revision (chapter 01 R41). Its record:
+  - *Extent.* The working-tree delta against the committed state of this
+    section in chapters 13, 16, 17, 33, 50, 52 and 57: the swap-contract
+    fields of the negotiation, the EVM coin's burn and waiver key, the
+    validation of the version-two maker payment and taker funding, and the
+    scaling of the allowance `approve` estimate. About seven reference
+    source files per row were read, plus targeted searches. The rest of
+    the additions was not gated again; the clearance entry above covers it.
+  - *Method.* By reading, combined with mechanical searches and a
+    comparison of the payment-validation area between the two rows. The
+    delta embeds no source-code block. The cross-references inside this
+    repository were checked and resolve.
+  - *Measure.* 0.00 on the chapter 01 R35 discretionary-expression basis.
+    Every matching token is a public configuration key, a public ABI name,
+    or already in gated text.
+- *Reloaded-original addition (2026-12-28): the status note at the end of
+  §17.10.1 on the key `swap_v2_1`.* Written from this repository's own code
+  and the cleared facts of chapter 59 R59.4.7. The forbidden corpus was not
+  consulted, and it needs no Dirty Gate pass. No cleared sentence was
+  edited.

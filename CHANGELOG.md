@@ -9,6 +9,389 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 <!-- How to add an entry: put it under the matching ### group and #### area (add the area heading if it is missing), as a bold one-sentence summary in plain words, then the detail, ending with "Detail: PR #N; CRD ch.X RY". A change that an older version can no longer read or undo, or that needs a step from the user before or after upgrading, also gets an emphasized plain-words item under "### Breaking changes and upgrade notes" at the top of the section. -->
 <!-- The same PR updates every affected document: the CRD chapter, the plan body and its "Plans touched" row, RELOADED_VS_GLEEC.md, docs/GLEEC_COMPATIBILITY.md and "Known limitations" below; a plan's Status line is left to the maintainer. -->
 
+### Breaking changes and upgrade notes
+
+- **Update every node before you enable swap watchers.** This version changes how a node reads the claims and
+  refunds of UTXO swap payments, which swap watchers rely on. *It is strongly recommended that every node that runs
+  as a watcher (`is_watcher`) or whose swaps use watchers (`use_watchers`) is updated to this version before watcher
+  functionality is enabled.* Nothing else is needed for the update. Detail: PR #768; CRD ch.51, status note of
+  2026-12-30 at the end of §51.6E.
+- **A watcher node's stored jobs get a new file layout.** The file `RELOADED_WATCHER_JOBS.db` gets one more value
+  per job, and its layout version rises by one. An older version refuses the whole file, so *after a downgrade a
+  watcher does not resume the jobs it had in progress*; it starts new jobs as before. After an upgrade, a job stored
+  by an earlier version continues with no delay, and its end moves to 30 days after the maker payment's lock time;
+  its stored record is updated when it resumes. Detail: PR #757; CRD ch.09 §9.10B, status note of 2026-12-27 ("each
+  watcher job keeps two deadlines").
+- **`recover_funds_of_swap` refuses a version-two swap it cannot recover with a new text.** The old text said that
+  only a swap that ended at the deadline of its refund step is recovered; the new one says that only a swap that
+  ended at the deadline of its refund step, or at the deadline of a chain read with its own funds on chain, is
+  recovered. *A client that matches the old text must be updated before upgrading.* Detail: PR #726.
+
+### Added
+
+#### Swaps
+
+- **Version-two swaps start for pairs of two UTXO coins.** With `use_trading_proto_v2` set to `true` in `MM2.json`,
+  a new order or request of two standard UTXO coins carries the version tag `2`, and a match whose two sides both
+  carry `2` starts the version-two swap on both roles. Every other pair, and every node without the setting, starts
+  the legacy swap as before; pairs with an EVM coin follow in a later step. A tag other than `1` or `2` from either
+  side is refused before anything moves, and so is a version-two match this node cannot run. A version-two swap now
+  releases its topic, inbox and reserved amounts on every exit, a runtime error included, and its lock follows the
+  legacy timing. Detail: PR #748; plan `v2-swap-start-path` step 1; CRD ch.13, status note of 2026-12-28 at the end
+  of §13.7B; ch.52, status note of 2026-12-28 after R5.
+- **A version-two swap starts only between two KDF Reloaded nodes; with any other node the match runs the legacy
+  swap.** In orders, requests and reservations, each coin's protocol information carries the capability key
+  `swap_v2_1` when this node can run a version-two swap with the coin (in this release, a standard UTXO coin with
+  `use_trading_proto_v2` set to `true`). A request carries the tag `2` only when every order in the node's order book
+  that it can match declares the key for both coins, a reservation carries `2` only for such a request, and a swap
+  starts as version two only when the other side declared the key for both coins. A GLEEC KDF node or a KDF Reloaded
+  node of 0.6.x never declares it, so a match with it runs the legacy swap, also when both set
+  `use_trading_proto_v2`; both read the longer protocol information as before and show the same addresses. A taker
+  that sent `2` does not connect a reservation with `2` that lacks the key. Detail: PR #758; plan
+  `v2-swap-start-path` section 3 item 10; CRD ch.13, status note of 2026-12-28 *Version two only between nodes of
+  this project*; ch.59, status note of 2026-12-28 at the end of §59.4A.
+
+#### EVM nodes
+
+- **`node_status` shows how many requests were sent to each EVM node, and an hourly log line sums them up.** For an
+  EVM coin, `node_status` now gives per node the number of requests sent to it since the platform was activated, in
+  all and by method (`calls`), the same counts by what started them, such as `my_balance`, `order_check` or `swap`
+  (`calls_by_caller`), and the time the counts started (`calls_since`). Once an hour, when requests were sent in that
+  hour, one INFO line per platform gives the hour's total by method and by caller; it names no node. TRON coins are
+  not counted. No request to a node changes. Details:
+  [EVM nodes that can read the swap history](docs/NETWORK_CONFIG.md#evm-nodes-that-can-read-the-swap-history).
+  Detail: PR #727; CRD ch.35, status note of 2026-12-26 after T35.67; ch.64, status note of 2026-12-26.
+
+### Changed
+
+#### EVM nodes
+
+- **The balance and allowance reads of the order-time checks are kept for up to a minute, so a client's repeated
+  requests send fewer requests to the nodes.** For an EVM platform coin and its tokens, `my_balance`, the checks of
+  `setprice`, `update_maker_order`, `trade_preimage`, `max_maker_vol` and `max_taker_vol`, the maker balance watch and
+  the order loop now take the balances and the token allowance for the swap contract from a cache shared by the platform
+  and its tokens. A token's check reads the platform coin's balance from the platform coin's own entry, so it is read
+  once per platform. An entry lives up to `balance_cache_secs` seconds, a coins-file key from 0 to 3600 (0 switches the
+  cache off for that coin, absent is 60, a token's own value wins over its platform's, any other value fails the
+  activation). Every broadcast the node makes on the platform drops all its entries, also a broadcast that fails, and
+  disabling a coin drops its entries. For a settle time after a broadcast (three times the platform's `avg_blocktime`,
+  at least 15 seconds) nothing is stored, so an amount the node answers before the transaction is mined is not kept; a
+  transaction mined later still leaves the earlier amount until its entry ends. The swap starts, `buy` and `sell`, the
+  payments and withdraw still read with a request, as before. `my_balance` takes an optional `fresh` and
+  `get_token_allowance` an optional `cached`: the two keys are named the other way round because their defaults differ.
+  `my_balance` without `fresh` comes through the cache and with `"fresh": true` is read with a request whose answer is
+  stored. `get_token_allowance` without `cached` is read with a request as before and with `"cached": true` comes
+  through the cache for the named spender. A value of another type is an error naming the key. TRON coins are not
+  cached. Detail: PR #750; CRD ch.35, status note of 2026-12-27 after T35.69.
+- **More requests reuse the fee reading of a chain.** `get_trade_fee` and `get_eth_estimated_fee_per_gas` now take
+  their fee readings like the order-posting requests: a platform coin and its tokens share one reading per chain for
+  the coin's `fee_estimate_cache_secs`. The EIP-1559 estimate is kept per chain and estimator, and only for this
+  request; the fee stream, withdraw, the swaps and the gas-limit estimations read fresh, as before. Each pass of the
+  order loop's re-check of the own orders that are missing from the order book reads its fees in one request scope
+  and its balances through the cache above, so twenty passes within one lifetime read each input once. Detail: PR #750;
+  CRD ch.57, status note of 2026-12-27 after R57.2.7.
+
+#### Swaps
+
+- **A watcher helps the maker's claim confirm.** Once the maker has claimed the taker payment, a watcher sends that
+  claim again, as the same bytes, at each search interval until it is confirmed at the swap's confirmation count or
+  the job ends. The claim is the maker's own transaction and pays only the maker. A backend that answers that it
+  already knows the transaction is the normal case and not an error. The resend is not the watcher's own
+  transaction: it does not change how the job ends and is not published to other nodes. Settings and details:
+  [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PR #730; CRD ch.09 §9.10B, status note of
+  2026-12-26.
+- **After a refund, a watcher helps the maker's claim until a time bound.** When a refund of the taker payment was
+  sent by the watcher or sent by the taker, and the watcher then sees the maker's claim of that payment instead, it
+  sends the claim again instead of its own refund, also when the claim is no longer seen, until the job's refund
+  deadline (see the entry on watcher deadlines below). After that it acts as before. Once the claim is confirmed,
+  the watcher claims the maker payment for the taker, as before. Detail: PR #739; CRD ch.09 §9.10B, status note of
+  2026-12-26 ("after a refund").
+- **A watcher claims the maker payment at once only after a final claim of the taker payment.** When the maker's
+  claim of the taker payment is not yet final where the watcher would claim the maker payment for the taker, the
+  watcher now sends that claim again and starts no refund, until the job's refund deadline. After that it refunds
+  the taker payment only when the maker payment is known not to be claimed, and from the claim deadline on it claims
+  the maker payment while the maker's claim is still seen. When the maker payment is refunded instead, also after a
+  claim of it by the watcher or by the taker, the job no longer ends there: the watcher refunds the taker payment,
+  at once when it has already claimed or refunded for this swap and otherwise once the refund may start. Settings
+  and details: [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PR #742; CRD ch.09 §9.10B, status note
+  of 2026-12-27.
+- **A watcher's time limits follow two deadlines from the maker payment's lock time, and each job delays its own
+  waits a little.** Each watcher job reads the lock time from the script of the maker payment that the taker's claim
+  spends. Its *claim deadline* is that lock time less the margin of the maker coin, and its *refund deadline* is one
+  margin of the taker coin earlier. A coin's margin is 3 times its `avg_blocktime` from the coins file, at least 60
+  seconds, or 600 seconds without one. Each job also draws a delay of 0 to 10 percent, kept over a restart, that
+  makes its own waits that much longer: the end of the taker-payment check, the wait for the taker's own claim, the
+  refund start and the intervals and pauses. This way the watchers of one swap do not all act at the same moment.
+  The deadlines and the job's end are never delayed, and the deadlines win over the delay and over `watcher_conf`: a
+  factor set past its deadline is cut to it, with a warning when the job starts. When the wait for the taker's own
+  claim ends before the taker payment's lock time, a maker's claim that is not final leads to the claim of the maker
+  payment at once. From the refund deadline on, a watcher that has seen the maker's claim sends or starts a refund
+  only after it has found the maker payment not claimed, or refunded. A job now ends 30 days after the maker
+  payment's lock time, instead of the taker payment's. A job whose claim carries a lock time outside the expected
+  range ends at once with an error. Settings and details: [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers).
+  Detail: PR #757; CRD ch.09 §9.10B, status note of 2026-12-27 ("each watcher job keeps two deadlines").
+- **From the maker payment's lock time on, a watcher job that only waits backs off.** Until now the waits that
+  follow the taker payment kept their short pause from the refund deadline until the job's end, 30 days later. The
+  short pause now ends at the maker payment's lock time. From then on each round that changes nothing doubles the
+  pause, from the search interval up to one hour, both with the job's delay, and a round that sees a change goes
+  back to the search interval. A job does not back off while it sees a spend of either payment that is not final
+  yet. This holds for every wait of the job, also while its refund of the taker payment waits for the taker coin. The
+  read of the secret of the maker's claim no longer doubles its pause before that lock time; it keeps the short
+  pauses and a look at each deadline, and so does the wait for a claim of the maker payment to become final.
+  Settings and details: [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PR #772; CRD ch.09 §9.10B,
+  status note of 2026-12-30.
+- **When a node refuses a swap transaction for its signature type, the swap now says so and points to the coins
+  file.** A node can refuse a payment, the taker fee, a claim or a refund because the transaction is signed for the
+  wrong type, for example when a coin's entry lacks its signature settings. The stored error of the step, the answer
+  of `recover_funds_of_swap` about a claim that is still being tried, and one line at the error level now name the
+  refusal and ask to check `fork_id` and `signature_version` of the coin in the coins file; when the fee of a claim
+  was refused as well, this reason comes first. The phrase and the line hold no text of the server, no address and
+  no transaction. The tries and the events of the swap are unchanged. Detail: PR #765; CRD ch.51 §51.6M, status note
+  of 2026-12-29.
+- **A claim that is broadcast again, or replaced at a raised fee, now also says when a node refuses it for its
+  signature type.** The same line at the error level is written when a node refuses for its signatures a claim that
+  is broadcast again while the swap waits for it, the recorded claim that a recovery broadcasts again, or a
+  replacement of a pending claim at a higher fee whose refusal gives no other reason. While a swap runs, the line is
+  written once per step until the swap restarts; a recovery writes it at each call. The line holds no text of the
+  server. What the swap does next is unchanged. Detail: PR #774; CRD ch.51 §51.6M, status note of 2026-12-30.
+
+#### UTXO coins and Electrum
+
+- **The expiry of a withdraw's entry reads less from a full node, and the record of a coin's own sends takes less
+  memory.** To time how long the entry of a broadcast withdraw stays, a UTXO coin on a full node now asks only the
+  header of each of the last eleven blocks, not the whole block with its list of transactions. A node that cannot
+  answer that is asked for the whole blocks, as before. The record of the coin's own sends now keeps each send's
+  inputs and change in a smaller form; this matters for a node that runs many swaps, because the entries of swap
+  sends stay until the coin is disabled. Which coins are offered for a spend, and when an entry expires, is
+  unchanged. Detail: PR #728; CRD ch.38 R38.5B.10.
+
+### Fixed
+
+#### Swaps
+
+- **`recover_funds_of_swap` recovers a version-two swap that ended at the deadline of a chain read outside its refund
+  steps.** Four such endings were refused although funds were on chain, a known limitation of 0.6.0: the taker's
+  search for the maker's claim of the taker payment, the taker's read of the maker payment's confirmation, the
+  maker's search for the spend of the taker funding, and the maker's read of the taker payment's confirmation. The
+  call now runs one attempt of the refund step that holds the funds, with fresh reads: the refund of the taker
+  payment (after a look for the maker's claim, which claims the maker payment when it is found), of the taker
+  funding, or of the maker payment. A refund may go out on one host's answer under the existing rule and counts as
+  done only once agreed reads confirm it. The abort texts of these endings no longer tell the user to add a server on
+  a second host; they say what the call does. `my_swap_recovery_status` shows these swaps as recoverable. The answer
+  that refuses every other ending has a new text (see the upgrade note above). Detail: PR #726; CRD ch.51, status
+  notes of 2026-12-26; ch.52, status notes of 2026-12-26 after R18, R19, R30 and R31.
+- **A version-two swap counts a send its node already has as sent.** A claim or refund of a version-two swap that a
+  node answered with "already known", or that reached the chain although the send reported an error, ended the swap
+  with an abort although the transaction was out. Each transaction that spends a swap output (both claims, the move
+  of the taker funding into the taker payment, the two maker refunds and the three taker refunds) now counts as sent
+  when the node answers that it already has it, and after any other error the node is asked once more for the
+  transaction by its id: one it shows counts as sent too. This holds for UTXO coins and for EVM coins; the sends of
+  the maker payment and of the taker funding are not changed. Detail: PR #745; CRD ch.52, status note of 2026-12-28
+  after R44.
+- **A version-two swap checks the balance it needs in each coin before it starts.** The check at the first state of
+  a version-two swap did not leave out the amounts other swaps had reserved, the maker did not count the fee to
+  spend the incoming payment, and a token's send fee was compared with the token balance instead of its platform
+  coin's. A swap could start and send, and then fail to pay a later fee, its funds coming back by refund after the
+  lock time. This applied to the UTXO start added in this release. Both roles now sum what the swap needs in each
+  coin, the fees included, leave out what other swaps reserved, and end with the balance-check reason when a coin
+  falls short. The ERC20 allowance of the taker funding now covers the payment and the dex fee. The legacy swap's
+  check is not changed. Detail: PR #755; CRD ch.52, status note of 2026-12-28 after R12.
+- **A version-two swap saves its funding and its payment before it broadcasts them.** On standard UTXO coins, the
+  taker funding and the maker payment are signed once and saved in a file of the swap's own,
+  `SWAPS/V2_SIGNED/<uuid>.json` in the database directory, before their broadcast. A step that runs again, for
+  example after a restart, broadcasts the saved transaction and signs nothing. *Do not delete or edit the file of a
+  swap that has not finished;* a file that cannot be read keeps the swap at its step on every start. The swap's
+  database row and its events are not changed. The taker now repeats its funding information for the whole wait for
+  the maker's payment, also after a restart. EVM coins are not changed. Detail: PR #773; plan `v2-swap-start-path`
+  step 1, *Added 2026-12-30*; CRD ch.52, status note of 2026-12-30 after R44.
+- **A watcher that waits to refund still claims the maker payment when the maker's claim appears.** A watcher job
+  that had decided to refund the taker payment waited for the taker coin to let the refund go and did not search the
+  taker payment meanwhile. When the taker coin's chain stalled, the watcher did not see a maker's claim of the taker
+  payment, and could miss the claim of the maker payment. Now each round of that wait searches the taker payment
+  first. A maker's claim found there leads to the claim of the maker payment, at once when the claim is final and
+  otherwise by the claim deadline at the latest; a taker's refund found there is followed. The refund goes only
+  after a search answered that the taker payment is not spent; a round whose search has no clear answer sends no
+  refund, also when the coin would let it go. The pauses of that wait are never longer than the search interval and
+  are cut at the deadlines. See [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PR #763; CRD ch.09
+  §9.10B, status note of 2026-12-29 ("the wait for the refund to become possible keeps searching the taker
+  payment").
+- **A node reads a spend of a UTXO swap payment as the script does.** Whether a found spend of a swap payment is a
+  claim or a refund was decided by the item at one fixed place of the spending input, and a spend in another valid
+  form was not recognized: a search reported an error for it, and a secret pushed in another form or at another
+  place was not found. Now the branch is read from the item that the payment script's branch test reads, by its
+  value, in any push form, and every spend found is a claim or a refund. The secret is the item whose hash matches
+  the swap's secret hash, at any place of the input. This holds for the standard UTXO coins, BCH, QTUM, SLP and the
+  transparent side of the shielded coin, in the taker's wait for the claim, in every spend search including
+  `recover_funds_of_swap`, in the agreement of chain reads, and for swap watchers. No transaction this node sends
+  changes. Detail: PR #768; CRD ch.51, status note of 2026-12-30 at the end of §51.6E.
+
+#### ARRR and other shielded coins
+
+- **A shielded coin that declares both a sighash suffix and version 6 transactions sends them in one word.** The
+  protocol information of an order carries one map of the capabilities a coin declares, and a peer reads only that
+  first map. A shielded coin whose entry set a non-zero `sighash_suffix` sent the suffix map and then a second map
+  for `tx_v6`, so peers did not see `tx_v6` and declined its orders where they require it. No swap was at risk. The
+  coin now sends one map with both keys in ascending order. Only an entry without `overwintered: 1` could carry a
+  suffix, because activation refuses a suffix on an overwintered entry; ARRR as configured sends the same bytes as
+  before, and so does every coin that declares one key or none. Detail: PR #760; CRD ch.59 R59.4A.1.
+
+### Tests
+
+- **A test on a local EVM chain counts the requests of a client loop.** It activates a platform coin and a token
+  on a `geth --dev` node, places maker orders, runs passes of balance, order book, order update and trade preview
+  requests, and prints the counts of `node_status` as the baseline for later savings. It checks that each balance
+  request with `"fresh": true` sends one request to the node, that a plain balance request within the cache lifetime
+  sends none, and that the order book and a price-only order update send none. It runs in the CI job
+  `evm-geth-tests`. Detail: PR #727 and PR #750; CRD ch.35 T35.69.
+- **The formatting and clippy checks skip the same vendored packages, named in one list.** The root `Cargo.toml`
+  lists the vendored workspace packages under `[workspace.metadata.provenance]`, and the `fmt` job, the `clippy`
+  job and the pre-commit hook take every other package, through `scripts/first-party-packages.sh`. Before, they
+  skipped the packages under a `*-patched/` directory, and only the `clippy` job also skipped the two vendored
+  Lightning crates under `mm2src/coins/`; the formatting checks now skip them too. The script fails when a package
+  under a `*-patched/` directory is not listed or a listed package does not exist. Only CI and developer tooling
+  changed. Detail: PR #722.
+
+### Documentation
+
+- **Swap watchers have an architecture document.** [`docs/WATCHER_ARCHITECTURE.md`](docs/WATCHER_ARCHITECTURE.md)
+  describes how watchers work for legacy (v1) and version-two swaps in the form planned for 0.7.0: the principles,
+  the roles and settings, the jobs per coin family, the message and admission, what a watcher checks, the time
+  rules with a worked timeline, what the party's own node does, restarts and storage, and compatibility with older
+  watchers. Each section says what is built and what is planned, and names the plan or CRD item its rules come
+  from. No code changed. Detail: PR #751.
+- **The watcher architecture document marks the v1 time rules as built.**
+  [`docs/WATCHER_ARCHITECTURE.md`](docs/WATCHER_ARCHITECTURE.md) follows PR #757: for the v1 taker jobs it now
+  describes the two deadlines, the delay of each job, the looks at the deadlines, the job end 30 days after the
+  maker payment's lock time and the new layout of the stored jobs as built, and no longer describes the fixed
+  bound they replaced. No code changed. Detail: PR #759.
+- **The watcher architecture document says that no wait stops a watcher's looks.** Section 7.6 of
+  [`docs/WATCHER_ARCHITECTURE.md`](docs/WATCHER_ARCHITECTURE.md) now describes the looks in every round of every
+  wait, also while a refund is due and the chain does not accept it yet, the end of every wait at the job's end,
+  and the growing pauses of a long wait, which are planned. No code changed. Detail: PR #764.
+- **The watcher architecture document lists the named exceptions of 0.7.0.** Section 11.1 of
+  [`docs/WATCHER_ARCHITECTURE.md`](docs/WATCHER_ARCHITECTURE.md) is one table of what release 0.7.0 does not cover
+  for v1 and v2 swaps and their watchers, each with the place it was decided and the reason. Section 4.4 follows
+  the scope of the v2 swap in 0.7.0: standard UTXO coins, experimental and opt-in. No code changed. Detail: PR
+  #771.
+
+### Plans touched
+
+- [`claim-care-by-chain-time`](docs/plans/claim-care-by-chain-time.md) — new, planning, in PR #762. The care of a
+  swap's own claim (sending it again and raising its fee) ends only when the claim or the counterparty's refund is
+  confirmed, for legacy and version-two swaps. A party's long waits end 30 days after the swap's last lock time and
+  stay recoverable. The version-two searches for a claim read on instead of ending after an hour. One back-off rule
+  covers party waits; their pauses do not grow while a claim races a refund. Tendermint gets a refund gate by the
+  HTLC's state and expiry height, and its taker's search for the secret ends only on a final refund. A claim fee is
+  raised only after a new block. The stale-tip warning is added to every wait that depends on a chain's time. No
+  order is announced, matched or started on a coin whose chain shows no new block for too long, with a measured
+  block time per family.
+- [`evm-call-grouping-and-caching`](docs/plans/evm-call-grouping-and-caching.md) — in progress: Stage 0 (request
+  counters and the bot-loop test) in PR #727; Stage 1 items 1 to 6 (cached balance and allowance reads, the wider fee
+  reuse) and the order loop's part of item 9 in PR #750. The balance watch of a whole platform with one grouped call
+  moves to the Multicall step.
+- [`solana-support`](docs/plans/solana-support.md) — SOL and SPL swaps planned for 0.7.0, built and tested on devnet;
+  mainnet swaps stay off while no mainnet swap program is deployed; steps S6c, S6b (Token-2022), S11c, S11d and
+  S11f, in PR #723.
+- [`v2-swap-start`](docs/plans/v2-swap-start.md) — new, planning: the order of work toward starting new
+  version-two swaps, the questions for the maintainer and for the Spec Reader, and a check of three older swap
+  plans against what 0.5 and 0.6 built; in PR #720. Status note: in 0.7.0 step 6 covers the standard UTXO coins, the
+  EVM family waits for new contracts, and question 3 is answered as opt-in; in PR #771.
+- [`v1-watchers-more-families`](docs/plans/v1-watchers-more-families.md) — new, planning: v1 watchers for ARRR, SLP,
+  Siacoin, QRC20, EVM, ERC-20 and TRON, maker-side jobs, watcher follow-ups (first the resend of the maker's claim)
+  and B-7; the proposed order and the questions for the reference come first, in PR #724. The time limits take the
+  zero floor of the refund margin, the warning for an early refund deadline, a look at the refund deadline and at
+  the claim deadline, the taker job's end after the maker lock time and the common rule for a seen claim that is not
+  final; in PR #752. A progress note for PR 1d, in PR #757. The step for PR 1e, in PR #763.
+- [`v1-taker-watchers`](docs/plans/v1-taker-watchers.md) — a note pointing to the follow-up plan. The spend search's
+  claim-or-refund rule now points at the ch.51 status note of 2026-12-30, in PR #768.
+- [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — a note that B-7 moves to the follow-up plan.
+- [`electrum-tls-server-authentication`](docs/plans/electrum-tls-server-authentication.md) — the two
+  review follow-ups are built. A pin's colons are ignored wherever they stand, as before, and the
+  documentation now says so. The warning for a server whose key matches no pin no longer depends on
+  the wording of the error. The open point on the pass-through of the pin is closed for the daemon,
+  which reads no server list from the coins file; the rest is work in the coins repository and the
+  wallets. Detail: PR #725; CRD ch.38 R38.6.4n, D38.6.4n.1.
+- [`clippy-ci-gate`](docs/plans/clippy-ci-gate.md) — §3 built: one vendored-package list in `Cargo.toml` that the
+  `fmt` job, the `clippy` job and the pre-commit hook read, in PR #722.
+- [`withdraw-entry-expiry-by-block-time`](docs/plans/withdraw-entry-expiry-by-block-time.md) — the points carried
+  over from the code review of PR #674: the header-only read on a full node and the smaller record built, the
+  longer life of an entry on a sleeping computer left as it is, in PR #728.
+- Status lines of 16 plans brought up to date with what is merged:
+  [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md),
+  [`crate-versioning`](docs/plans/crate-versioning.md),
+  [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md),
+  [`qtum-qrc20-stabilization`](docs/plans/qtum-qrc20-stabilization.md),
+  [`rpc-api-reference-wire-parity`](docs/plans/rpc-api-reference-wire-parity.md),
+  [`startup-clock-check`](docs/plans/startup-clock-check.md),
+  [`swap-chain-reading-correctness`](docs/plans/swap-chain-reading-correctness.md),
+  [`swap-confirmation-wait-failover`](docs/plans/swap-confirmation-wait-failover.md),
+  [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md),
+  [`swap-v2-chain-read-agreement`](docs/plans/swap-v2-chain-read-agreement.md),
+  [`tendermint-activation-features`](docs/plans/tendermint-activation-features.md),
+  [`tron-swap-support`](docs/plans/tron-swap-support.md), [`utxo-header-layouts`](docs/plans/utxo-header-layouts.md),
+  [`v1-taker-watchers`](docs/plans/v1-taker-watchers.md),
+  [`withdraw-entry-expiry-by-block-time`](docs/plans/withdraw-entry-expiry-by-block-time.md),
+  [`zec-v5-transactions`](docs/plans/zec-v5-transactions.md). `swap-chain-reading-correctness` is now done; the others
+  keep their open status, with a current list of what is built and what is left. Two body rows that still named
+  merged work as open are corrected (`zec-v5-transactions` Z10, `0.6.0-crd-parity-gaps` B-3); in PR #721.
+- [`v2-swap-watchers`](docs/plans/v2-swap-watchers.md) — new, planning: watchers for both parties of a
+  version-two swap on UTXO legs, with the jobs, the message, the checks, the phases and the maintainer's decisions;
+  in PR #738.
+- [`zec-v5-transactions`](docs/plans/zec-v5-transactions.md) — done: ZEC sends in the version-5 format and pays
+  ZIP 317 fees since 0.5.0, reads version 7 and selects ZIP 317 under NU8 since 0.6.1, and the shared coins file
+  carries the ZEC entry; the move of the Zcash libraries continues in `zcash-library-nu8-move`; in PR #740.
+- [`zcash-library-nu8-move`](docs/plans/zcash-library-nu8-move.md) — new, planning: moving the whole Zcash library
+  family to the NU8 line, with the measured effects on ARRR sending and on the wallet database, and the license
+  question of one new crate; the move waits for the answer of that crate's authors; in PR #740.
+- [`v2-recovery-of-capped-endings`](docs/plans/v2-recovery-of-capped-endings.md) — sections 1 to 3 built: the four
+  endings are recovered and their abort texts changed, in PR #726; section 4, the entries of refused calls, is open.
+- [`v2-swap-start-path`](docs/plans/v2-swap-start-path.md) — new, planning: the tag of a new order, the choice
+  between the legacy and the version-two machines at swap start, the fresh start for UTXO and EVM pairs, with the
+  maintainer's decisions; in PR #737. Step 1 progress (the UTXO start and the taker's room check before it); in PR
+  #748. The balance check at the first state corrected before step 2; in PR #755. Version two only between nodes
+  of this project (section 3 item 10, the key `swap_v2_1`); in PR #758. Status note: step 2, the EVM start, and
+  the EVM family are deferred until new version-two contracts exist, after 0.7.0; no start in the browser build; in
+  PR #771. Two steps added before step 2: the funding and the payment saved before their broadcast, in PR #773,
+  and the check that they are on the chain.
+- [`tendermint-activation-features`](docs/plans/tendermint-activation-features.md) — status note: item 6, the task
+  form of `enable_tendermint_token`, is to be built in 0.7.0, mirroring `task::enable_erc20`; item 7, hardware
+  signing, is parked until the Trezor firmware supports Cosmos; new section *Tendermint swaps on* (0.7.0), built on
+  CRD ch.18 §18.11.21 (PR #732): the per-swap lock choice, the refund by the chain, the query and fee result codes,
+  two-node agreement, saved records from other nodes, switching the swaps on, and then swaps of a WalletConnect coin,
+  one PR each; in PR #746. Step S1, the lock choice per swap, built behind the swap switch; in PR #756. Step S2,
+  the refund by the chain with restart and recovery, built behind the swap switch; in PR #761.
+- [`v2-swap-watchers`](docs/plans/v2-swap-watchers.md) — the watcher's time limits reworked. A deadline is the
+  real lock time minus the coin's margin of three average blocks, and it wins over the random delay and over the
+  settings. The wait before the taker's claim follows `wait_maker_payment_spend_factor`. From the taker payment's
+  lock time on, that claim waits for the maker's claim to be final. A job ends 30 days after its last lock time
+  at the latest, and the watcher looks exactly at each deadline. Decisions 8 to 13; decisions 2 and 10 are
+  replaced; in PR #741.
+- [`withdraw-entry-expiry-by-block-time`](docs/plans/withdraw-entry-expiry-by-block-time.md) — the status line
+  names the three review points as built (PR #728); in PR #741.
+- [`v2-swap-watchers`](docs/plans/v2-swap-watchers.md) — while the maker's claim of the taker payment is seen and
+  not final, the watcher holds its refund of the taker payment back only until the refund deadline, as the v1
+  jobs do, instead of never sending it. The end of a job gets no random delay. Decision 14; in PR #751.
+- [`v2-swap-watchers`](docs/plans/v2-swap-watchers.md) — no wait of a watcher job stops its looks: in every
+  round, also while a refund is due and the chain does not accept it yet, the watcher first looks at every output
+  the job follows, pauses no longer than its search interval, and sends a refund only after clear answers. Every
+  wait ends at the job's end. Once no deadline is ahead, the shorter pause near the deadlines ends and a long
+  wait backs off up to one hour, but only while no spend is seen that is not yet final. From the refund
+  deadline on, an unclear look at the taker payment no longer holds the refund of the taker payment. Decisions
+  15 to 18; in PR #764. The v1 part of decisions 16 and 17 is built; in PR #772.
+- [`v1-watchers-more-families`](docs/plans/v1-watchers-more-families.md) — Step 1 names its planned
+  follow-ups: the end of the shorter pause, the back-off, and the unclear look from the refund deadline on. In PR
+  #764. Step 5 names what a watcher checks on the chain before it sends a maker's claim again, and when the maker may
+  publish that claim; Step 7 names the limits on a watcher's own contract call. In PR #769. A progress note: the
+  end of the shorter pause and the back-off are built; in PR #772.
+- [`v2-swap-watchers`](docs/plans/v2-swap-watchers.md) — admission of a v2 job gets bounds: a length bound on
+  every field of the message, a bounded waiting room for a message whose output is not on the chain yet, the node's
+  swap minimum as the least value of the output, and the kind of job as part of the job's key. A checked message notes
+  its coin for the node's round of fee readings, and the looks of the waiting room get a total rate. Decisions 19 to
+  22. In PR #769. The scope of v2 watcher jobs in 0.7.0: swaps between two standard UTXO coins, coins
+  with segwit addresses included; no v2 swap with an EVM coin until new contracts, planned after 0.7.0; no v2 swap in
+  the browser build or with a hardware wallet; a v2 swap without a trading fee is watched like any other. Decisions
+  23 to 28. In PR #771.
+
 ## [0.6.2-beta.1] — unreleased
 
 ### Fixed

@@ -2038,6 +2038,272 @@ never wait under item 2.
 > swap log read that gets HTTP 429 sets no mark. The WARN line is written
 > once per node and session.
 
+> **Status note (2026-12-26, Reloaded-original, clean side; maintainer
+> decision of 2026-12-26).** *Counting the requests sent to EVM nodes.*
+> Stage 0 of the plan `evm-call-grouping-and-caching`: before any request is
+> saved, the node counts what it sends and who asked for it. This note adds
+> the count. No existing sentence is changed, and no request changes.
+>
+> 1. *What is counted.* Every JSON-RPC request the EVM coin layer sends to a
+>    node of the family's JSON-RPC platforms: the requests of R35.1.8 and of
+>    each node's direct transport, the checks of chapter 64 R64.6, the probe
+>    of the note after T35.56, and the filter route of chapter 17. The TRON
+>    family is not counted. One attempt at one node counts once, when it is
+>    sent, whether or not an answer comes. A request that moves on to a second
+>    node counts once at each node. An exchange kept past its cutoff
+>    (D35.11) is one attempt. Each request of a JSON-RPC batch counts as its
+>    own method.
+> 2. *Keys.* Each count has four keys: the platform (a token counts on its
+>    platform), the node (its R35.1.14 host name and position), the method,
+>    and the *caller*. The caller is a fixed word set where the read starts.
+>    It is never taken from a request or an answer.
+>    - `my_balance`: the balance requests of the client.
+>    - `balance_watch`: the maker balance watch, and the recalculation that
+>      follows a balance change.
+>    - `order_check`: the checks of `setprice`, `update_maker_order`,
+>      `buy`, `sell` and their order-loop repeats.
+>    - `trade_preimage`: `trade_preimage`.
+>    - `max_volume`: `max_maker_vol` and `max_taker_vol`.
+>    - `readiness`: the readiness check before a pause or a swap (chapter
+>      51 R100).
+>    - `probe`: the probe of the note after T35.56.
+>    - `node_check`: the checks of chapter 64 R64.6, whoever's request
+>      started them.
+>    - `swap`: the swap state machines, v1 and v2, and their recovery.
+>    - `withdraw`: withdraw and the broadcast of a signed transaction.
+>    - `history`: the transaction history.
+>    - `stream`: the balance and fee streams.
+>    - `activation`: the activation of a coin or token.
+>    - `other`: any read whose start sets no caller.
+>
+>    When a read with a caller starts another one, the inner caller counts.
+>    The caller does not pass to work started as a task of its own: such
+>    work counts under `other` unless it sets its own caller, so `other`
+>    can also hold reads of the swap, history and stream kinds. A token
+>    activated with a node list of its own counts on those nodes, apart
+>    from its platform, and gets no log line (item 5).
+> 3. *Lifetime.* The counts start at zero when the platform is activated,
+>    are kept in memory only, and end with the platform's coin session.
+> 4. *`node_status`.* The answer for an EVM coin gains:
+>    - `calls_since`: the Unix time in seconds at which the counts started,
+>      `null` for a coin without nodes;
+>    - in each element of `nodes`, `calls`: `{"total": n, "by_method":
+>      {"<method>": n, ...}}`;
+>    - `calls_by_caller`: `{"<caller>": {"total": n, "by_method":
+>      {"<method>": n, ...}}, ...}` over all nodes of the platform, with
+>      only the callers that sent a request.
+>
+>    The totals of `nodes` and of `calls_by_caller` add up to the same
+>    number.
+> 5. *Log line.* Every 3600 s, per platform, one INFO line in the R35.1.16
+>    form when at least one request was sent in that time:
+>    `[<ticker>] EVM node requests in the last 3600 s: <n>; by method:
+>    <method> <n>, ...; by caller: <caller> <n>, ...`. Each list is sorted
+>    by count, highest first. No line is written for a time without
+>    requests. The line names no node; the per-node counts are in
+>    `node_status`.
+>
+> A `node_status` field and a log line are not peer-visible, and counting
+> sends nothing, so no switch exists. The reference's behavior was not
+> checked.
+>
+> T35.68 *Counting the requests sent to EVM nodes.* Scripted nodes:
+> - A request answered by the first node counts once on that node.
+> - A request that fails at the first node and is answered by the second
+>   counts once on each.
+> - A batch of two methods counts each method once.
+> - A check before a request counts under `node_check`, whatever the
+>   request's caller.
+> - A read started under `my_balance` counts under `my_balance`.
+> - A read started under `my_balance` that starts a read under `probe`
+>   counts that read under `probe`.
+> - A read with no caller counts under `other`.
+> - A token's read counts on its platform.
+> - `node_status` shows `calls_since`, `calls` per node and
+>   `calls_by_caller`, and their totals agree.
+> - The log line appears after a 3600 s window with requests, with both
+>   lists sorted, and does not appear after a window without requests.
+>
+> T35.69 *The bot-loop baseline.* On a local EVM chain with the platform
+> coin and one token enabled and maker orders placed, a loop of client
+> requests (`my_balance` for both coins, `orderbook`, a price-only
+> `update_maker_order`, `trade_preimage`) runs for a fixed number of passes.
+> The counts in `node_status` are recorded in the test output as the
+> baseline of the plan. The test asserts:
+> - each `my_balance` call adds one request under `my_balance`
+>   (`eth_getBalance` for the platform coin, `eth_call` for the token);
+> - a price-only `update_maker_order` and `orderbook` add no request under
+>   their callers;
+> - the totals agree as in T35.68.
+
+> **Status note (2026-12-27, Reloaded-original, clean side; maintainer
+> decisions of 2026-12-26 and 2026-12-27).** *Cached balance and allowance
+> reads for the order-time checks.* Stage 1 of the plan
+> `evm-call-grouping-and-caching`, first part: the balance and allowance
+> reads that a client's order-time requests repeat are answered from a
+> short-lived cache. This note adds the cache. No existing sentence is
+> changed, and no request of a swap changes.
+>
+> 1. *Two ways to read.* The coin's balance read, the read of the platform
+>    coin's balance for a token's fee, and the read of a token's allowance
+>    for the swap contract stay as they are: each one sends a request. A
+>    *cached read* is a second way, used only by the callers of item 4. Only
+>    the plain way serves:
+>    - the balance and fee checks at the start of a swap, v1 and v2, maker
+>      and taker;
+>    - the agreed reads of chapter 51 R100 and every read under them;
+>    - the payment, spend and refund searches and the confirmation waits;
+>    - the nonce;
+>    - the allowance and fee readings before a payment, an approval or any
+>      other broadcast;
+>    - withdraw.
+> 2. *The cache.* One cache per platform, shared by the platform coin and its
+>    tokens. An entry is keyed by the own address and the asset (the platform
+>    coin, or a token's contract) and holds the amount and the time it was
+>    read. There are two kinds of entry: a balance, and a token's allowance
+>    for a spender (the swap contract, or the spender that a
+>    `get_token_allowance` request with `cached: true` names; the spender is
+>    part of the key). Only an answer is stored; an error is never
+>    stored, and the next read asks again. The cache is kept in memory only
+>    and ends with the platform's coin session.
+> 3. *How long an entry lives.*
+>    - An entry lives up to `balance_cache_secs` seconds, an integer from 0
+>      to 3600 in the coins-file entry, 60 if absent (decision D1). It holds
+>      for both kinds: an allowance entry lives as long as a balance entry
+>      of the same token. A token's own entry wins over its platform's. The
+>      value 0 switches the cache off for that coin: each read sends a
+>      request. Any other value makes the activation fail with an error
+>      naming the key.
+>    - Every broadcast the node makes on the platform drops every entry of
+>      the platform, all addresses and assets: a send or withdraw, an
+>      approval, a swap payment, spend or refund, a fee raise, a rebroadcast
+>      of a kept transaction, a send through an external signer, and a raw
+>      transaction sent by request. The entries are dropped also when the
+>      broadcast fails, since a failed broadcast may still have reached the
+>      chain.
+>    - A settle time follows each broadcast drop, since the node may still
+>      answer with the amount from before the transaction is mined. Within
+>      it, each cached read of the platform sends its own request and stores
+>      nothing; a read that starts within it does not store its answer, also
+>      when the answer comes after it. `my_balance` with `fresh: true` stores
+>      nothing within it either. The settle time is three times the
+>      platform's `avg_blocktime`, at least 15 seconds, and at most the
+>      lifetime of the asking coin; an `avg_blocktime` that is absent or not
+>      a positive number gives 15 seconds. A coin does not use an entry
+>      that was read within its own settle time after the latest broadcast
+>      drop, so an entry stored early by a coin with a shorter lifetime is
+>      not served to a coin with a longer settle time. A drop by a disable
+>      has no settle time.
+>    - The platform's disable drops its cache; a token's disable drops the
+>      token's entries.
+>    - A read that was in flight when entries were dropped does not store
+>      its answer, so the cache never holds an amount read before the latest
+>      drop.
+> 4. *Who reads through the cache.*
+>    - `my_balance`, unless the request gives `fresh: true` (decision D8,
+>      item 6);
+>    - the maker balance watch and the recalculation after a balance change;
+>    - the checks of `setprice`, `update_maker_order` (also with `max` and
+>      `volume_delta`), `trade_preimage`, `max_maker_vol` and
+>      `max_taker_vol`, and the repeats of these checks in the order loop;
+>    - in those checks, the platform coin's balance for a token's fee, which
+>      is the platform coin's own balance entry, so it is read once per
+>      platform and not once per token;
+>    - in those checks, a token's allowance for the swap contract in the fee
+>      of the token's payment.
+>
+>    - `get_token_allowance` with `cached: true` (item 6).
+>
+>    These read fresh as before: the check of `buy` and `sell` (decision D9),
+>    `get_token_allowance` without `cached: true`, the balance event stream,
+>    and every read of item 1.
+> 5. *One request for one entry.* Reads of the same entry that miss the cache
+>    at the same time share one request, and each gets its answer or its
+>    error.
+> 6. *The request keys.* The two requests ask for opposite things by default,
+>    so their keys are named the other way round:
+>    - `my_balance` takes an optional boolean `fresh`, `false` if absent, in
+>      both request forms (decision D8). Without it the balance comes
+>      through the cache. With `true` the balance is read with a request,
+>      and the answer is stored as a new entry. Other coins accept the key
+>      and read as before.
+>    - `get_token_allowance` takes an optional boolean `cached`, `false` if
+>      absent. Without it the allowance is read with a request, as before,
+>      and the answer is not stored. With `true` it comes through the cache,
+>      for any spender the request names: the swap contract's entry, or an
+>      entry for that spender.
+>
+>    A value of another type is an error naming the key.
+> 7. *Counting (status note above).* A read answered from the cache sends and
+>    counts nothing. A shared request counts once, under the caller of the
+>    read that sends it.
+> 8. *T35.69.* With the cache, the first `my_balance` of each coin in a time
+>    of `balance_cache_secs` adds one request under `my_balance`, and later
+>    ones in that time add none. T35.69 asserts this form instead of one
+>    request per call, and adds one `my_balance` with `fresh: true` per coin
+>    that adds one request each.
+>
+> The cache is local, is not peer-visible and changes no wire format. A
+> client sees a balance up to `balance_cache_secs` old, unless it asks with
+> `fresh: true`. After an own broadcast the cache stores nothing for the
+> settle time, so the first amount it stores again is read at least that
+> long after the broadcast; a transaction mined later than that still
+> leaves the amount from before it until the entry ends. A check that
+> passes on a cached balance can at worst let an order be placed with a
+> volume that the swap start, which reads fresh, then refuses; the same
+> happens today when the balance is spent between placing and matching. The
+> reference's behavior was not checked.
+>
+> T35.70 *Cached balance reads.* Scripted nodes; a platform coin and a token:
+> - two `my_balance` calls of one coin within the lifetime send one request;
+>   a call after the lifetime sends one more;
+> - `my_balance` with `fresh: true` sends a request each time and stores the
+>   answer: a plain call right after it sends nothing;
+> - with `balance_cache_secs` 0 each call sends a request;
+> - a read that fails stores nothing, and the next read sends a request;
+> - `balance_cache_secs` of 3601, a negative number or a string makes the
+>   activation fail with an error naming the key; a token's own value wins
+>   over its platform's.
+>
+> T35.71 *Drops.* After a withdraw of the platform coin, a withdraw of the
+> token, an approval, and a broadcast that fails, the next cached read of
+> each entry of the platform sends a request. A read started before a
+> broadcast and answered after it does not store its answer. One second
+> after a broadcast, a cached read sends a request and stores nothing, and
+> so does `my_balance` with `fresh: true`; a read after the settle time
+> stores its answer. With `avg_blocktime` 12 the settle time is 36 seconds,
+> with 2 it is 15 seconds, without the key it is 15 seconds, and with a
+> lifetime of 10 seconds it is 10 seconds. On a platform with
+> `avg_blocktime` 12, a token with `balance_cache_secs` 10 stores the
+> platform balance 12 seconds after a broadcast; the platform coin's read at
+> 40 seconds does not use that entry and sends a request. Disabling the
+> token drops its entries, with no settle time; disabling the platform
+> drops all.
+>
+> T35.72 *One request for one entry.* Ten cached reads of one entry that
+> start together send one request and all get its answer; when that request
+> fails, all get the error and nothing is stored. Reads of two different
+> entries send two requests.
+>
+> T35.73 *The platform balance shared by tokens.* Within one lifetime, the
+> `setprice` checks of two tokens of one platform and the platform coin's
+> `my_balance` send one `eth_getBalance`. A token's allowance for the swap
+> contract is read once within the token's lifetime, and once more after an
+> approval.
+>
+> T35.74 *The swap reads stay fresh.* With every entry of the platform
+> filled with a wrong amount, the balance checks of the v1 maker and taker
+> swap starts, the balance and fee reads of the v2 maker and taker starts,
+> the check of `buy` and `sell`, the allowance read before a payment,
+> `get_token_allowance` without `cached` and the balance stream each send
+> their request and use its answer.
+>
+> T35.75 *The request keys.* `get_token_allowance` with `cached: true` twice
+> within the lifetime sends one request, also for a spender other than the
+> swap contract, and the two spenders have separate entries; without
+> `cached` each call sends a request and stores nothing. `fresh` or `cached`
+> given as a string is an error naming the key.
+
 R35.1.13 **Token-metadata reads (informative; Reloaded choice).** In both
 reference rows the reads of an ERC-20 contract's `symbol` and `decimals`
 (`get_token_info`, and the on-chain decimals read of R35.1.2 phase 5) do not
@@ -4456,6 +4722,25 @@ is decided together with this item.
   rests on chapters 17 and 64 and on this repository's code. It takes no
   forbidden-class input, so chapter 01 R38 is not engaged and no gate pass is
   required. No cleared sentence was edited.
+- *Clean-side addition of 2026-12-26 -- the status note after T35.67
+  (counting the requests sent to EVM nodes) with the test rows T35.68 and
+  T35.69.*
+  Reloaded-original; it records the maintainer's decision of 2026-12-26
+  (decision D7 of the plan) and rests on the plan
+  `evm-call-grouping-and-caching`, chapters 17, 51 and 64, and this
+  repository's code. It takes no forbidden-class input, so
+  chapter 01 R38 is not engaged and no gate pass is required. No cleared
+  sentence was edited.
+- *Clean-side addition of 2026-12-27 -- the status note after T35.69
+  (cached balance and allowance reads for the order-time checks) with the
+  test rows T35.70 to T35.75.*
+  Reloaded-original; it records the maintainer's decisions of 2026-12-26
+  and 2026-12-27 (decisions D1, D8 and D9 of the plan, and the answers on
+  the allowance lifetime, `get_token_allowance` and the balance stream) and
+  rests on the plan
+  `evm-call-grouping-and-caching`, chapters 17, 51 and 57, and this
+  repository's code. It takes no forbidden-class input, so chapter 01 R38 is
+  not engaged and no gate pass is required. No cleared sentence was edited.
 - *Pointer added 2026-12-20 -- the note after the status note "TRON switched
   on" of 2026-11-20.* Reloaded-original; it names the status notes of that
   date in chapter 21 and states no behavior of its own. No forbidden-class

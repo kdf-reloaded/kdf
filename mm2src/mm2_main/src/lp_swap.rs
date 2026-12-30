@@ -100,13 +100,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[path = "lp_swap/dex_fee.rs"] mod dex_fee;
 #[path = "lp_swap/display_amounts.rs"]
 pub(crate) mod display_amounts;
+#[path = "lp_swap/lock_choice.rs"] mod lock_choice;
 pub(crate) use recovery_bound::{recover_within, HtlcDetectionParams, RecoveryStage, RecoveryStages,
                                 RECOVER_FUNDS_TOTAL_BOUND};
 pub(crate) use refund_retry::{retried_refund_rejection, NON_FINAL_REFUND_RETRY_SECS};
 
 #[allow(unused_imports)]
 pub use dex_fee::{compute_dex_fee, compute_dex_fee_with_taker_pubkey, dex_fee_amount, dex_fee_amount_from_taker_coin};
-pub(crate) use dex_fee::{compute_dex_fee_v2_with_taker_pubkey_from_coin, dex_fee_rate, dex_fee_threshold};
+pub(crate) use dex_fee::{compute_dex_fee_v2_from_coin, compute_dex_fee_v2_with_taker_pubkey_from_coin, dex_fee_rate,
+                         dex_fee_threshold};
 #[path = "lp_swap/evidence_wait.rs"] mod evidence_wait;
 #[path = "lp_swap/kept_send_follow.rs"] mod kept_send_follow;
 #[path = "lp_swap/legacy_claim_wait.rs"] mod legacy_claim_wait;
@@ -135,6 +137,7 @@ mod recovery_status_tests;
 #[path = "lp_swap/refund_retry.rs"] mod refund_retry;
 #[path = "lp_swap/resumed_payment.rs"] mod resumed_payment;
 #[path = "lp_swap/saved_swap.rs"] mod saved_swap;
+#[path = "lp_swap/signature_refusal.rs"] mod signature_refusal;
 #[path = "lp_swap/stale_tip_watch.rs"] mod stale_tip_watch;
 #[path = "lp_swap/swap_events.rs"] pub(crate) mod swap_events;
 #[path = "lp_swap/swap_lock.rs"] mod swap_lock;
@@ -150,6 +153,16 @@ pub mod nft_maker_swap_v2;
 #[path = "lp_swap/swap_v2_record_tests.rs"]
 mod swap_v2_record_tests;
 #[path = "lp_swap/swap_v2_rpcs.rs"] pub(crate) mod swap_v2_rpcs;
+#[path = "lp_swap/swap_v2_signed_store.rs"]
+mod swap_v2_signed_store;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "lp_swap/swap_v2_signed_store_tests.rs"]
+mod swap_v2_signed_store_tests;
+#[path = "lp_swap/swap_v2_start.rs"]
+pub(crate) mod swap_v2_start;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "lp_swap/swap_v2_start_tests.rs"]
+mod swap_v2_start_tests;
 #[path = "lp_swap/swap_versioning.rs"] pub mod swap_versioning;
 #[path = "lp_swap/swap_watcher.rs"] pub mod swap_watcher;
 #[path = "lp_swap/taker_swap.rs"] mod taker_swap;
@@ -160,6 +173,13 @@ pub(crate) mod unfinished_swaps_view;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "lp_swap/v2_send_fee_reservation_tests.rs"]
 mod v2_send_fee_reservation_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "lp_swap/v2_start_balance_tests.rs"]
+mod v2_start_balance_tests;
+// The tests of the cached balance and allowance reads listen on a loopback socket.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "lp_swap/evm_read_cache_tests.rs"]
+pub(crate) mod evm_read_cache_tests;
 // The browser build keeps no stored watcher jobs (plan D8 (a)), so the listing is native-only.
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "lp_swap/watcher_jobs_rpc.rs"]
@@ -1618,9 +1638,41 @@ pub struct TransactionIdentifier {
     tx_hex: BytesJson,
     /// Transaction hash in hexadecimal format
     tx_hash: BytesJson,
+    /// Set on the identifier of a refund that the chain made by itself (CRD ch.18, status note of 2026-12-29 after
+    /// D18.11.3, item 3): the HTLC id and the closing height. Written only for such a refund; a record without it reads
+    /// as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    chain_refund: Option<coins::ChainRefund>,
 }
 
 impl TransactionIdentifier {
+    /// Whether this is the placeholder of a claim read from the HTLC record: empty transaction bytes, the SHA-256 of
+    /// the empty byte string as the hash, and no refund by the chain (that placeholder has the same bytes and hash).
+    /// The caller also asks the coin whether it refunds payments by the chain.
+    pub(crate) fn is_record_claim_placeholder(&self) -> bool {
+        self.tx_hex.0.is_empty()
+            && self.chain_refund.is_none()
+            && hex::encode(&self.tx_hash.0) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+
+    /// The identifier of `tx`, a transaction the node found or sent. A placeholder that stands for a refund by the
+    /// chain keeps the HTLC id and the closing height it carries (CRD ch.18 D18.11.3 option (b)).
+    pub(crate) fn of_transaction(tx: &TransactionEnum) -> TransactionIdentifier {
+        // The stand-in for a claim that was not found is named by the empty placeholder (item 2 of the note).
+        if let Some((tx_hex, tx_hash)) = tx.record_claim_placeholder() {
+            return TransactionIdentifier {
+                tx_hex: tx_hex.into(),
+                tx_hash,
+                chain_refund: None,
+            };
+        }
+        TransactionIdentifier {
+            tx_hex: tx.tx_hex().into(),
+            tx_hash: tx.tx_hash(),
+            chain_refund: tx.chain_refund().cloned(),
+        }
+    }
+
     /// The empty transaction identifier of CRD ch.51 R14: empty transaction bytes and an empty hash. A refund event
     /// carries it when the swap contract shows the refund and no node returned its transaction (CRD ch.51, status
     /// note of 2026-12-19 after R118, item 3).
@@ -1628,6 +1680,7 @@ impl TransactionIdentifier {
         TransactionIdentifier {
             tx_hex: Vec::new().into(),
             tx_hash: Vec::new().into(),
+            chain_refund: None,
         }
     }
 }
@@ -2194,7 +2247,7 @@ mod secret_hash_algo_selection_tests {
     /// CRD ch.21 R21.B6, ch.51 R72: the selection over real coins of the EVM
     /// variant, which holds TRX and TRC20 next to ETH and ERC20.
     #[cfg(not(target_arch = "wasm32"))]
-    mod with_real_coins {
+    pub(crate) mod with_real_coins {
         use super::*;
         use coins::eth::eth_coin_from_conf_and_request;
         use coins::eth::tron::tron_coin_from_conf_and_request;
@@ -2226,7 +2279,7 @@ mod secret_hash_algo_selection_tests {
             MmCoinEnum::from(coin)
         }
 
-        fn trx(ctx: &MmArc) -> MmCoinEnum {
+        pub(crate) fn trx(ctx: &MmArc) -> MmCoinEnum {
             tron(
                 ctx,
                 "TRX",
@@ -2245,7 +2298,7 @@ mod secret_hash_algo_selection_tests {
 
         /// A loopback JSON-RPC node that answers every request with a string result, which is all the build of an
         /// EVM coin asks (the client version). Its thread stops when the value is dropped.
-        struct EvmStub {
+        pub(crate) struct EvmStub {
             url: String,
             stop: Arc<AtomicBool>,
         }
@@ -2287,7 +2340,7 @@ mod secret_hash_algo_selection_tests {
         }
 
         impl EvmStub {
-            fn start() -> Self {
+            pub(crate) fn start() -> Self {
                 let listener = TcpListener::bind("127.0.0.1:0").expect("bind the stub node");
                 let port = listener.local_addr().expect("local address").port();
                 listener.set_nonblocking(true).expect("non-blocking listener");
@@ -2314,7 +2367,7 @@ mod secret_hash_algo_selection_tests {
             }
         }
 
-        fn evm(ctx: &MmArc, node: &EvmStub, conf: Json) -> MmCoinEnum {
+        pub(crate) fn evm(ctx: &MmArc, node: &EvmStub, conf: Json) -> MmCoinEnum {
             let ticker = conf["coin"].as_str().unwrap();
             let protocol = CoinProtocol::from_conf_json(conf["protocol"].clone()).unwrap();
             let request = json::json!({

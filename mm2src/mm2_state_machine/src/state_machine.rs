@@ -107,7 +107,7 @@ pub enum StateResult<Machine: StateMachineTrait> {
 
 /// Wraps the next state box. Can only be constructed inside this crate.
 pub struct ChangeGuard<Machine: StateMachineTrait> {
-    next: Box<dyn State<StateMachine = Machine>>,
+    pub(crate) next: Box<dyn State<StateMachine = Machine>>,
 }
 
 impl<Machine: StateMachineTrait + 'static> ChangeGuard<Machine> {
@@ -120,7 +120,7 @@ impl<Machine: StateMachineTrait + 'static> ChangeGuard<Machine> {
 
 /// Wraps the terminal result. Can only be constructed inside this crate.
 pub struct ResultGuard<T> {
-    result: T,
+    pub(crate) result: T,
 }
 
 impl<T> ResultGuard<T> {
@@ -129,7 +129,7 @@ impl<T> ResultGuard<T> {
 
 /// Wraps an error that short-circuits execution. Can only be constructed inside this crate.
 pub struct ErrorGuard<E> {
-    error: E,
+    pub(crate) error: E,
 }
 
 impl<E> ErrorGuard<E> {

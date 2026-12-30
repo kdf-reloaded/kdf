@@ -57,6 +57,10 @@ pub enum FeeReadKind {
     UtxoRelayFee,
     /// The resolved legacy gas price of an EVM coin (R57.2.6).
     EvmGasPrice,
+    /// The EIP-1559 fee estimate that the `get_eth_estimated_fee_per_gas` request returns (ch.57, status note of
+    /// 2026-12-27 after R57.2.7, item 2): `gas_service` is `false` for the node fee-history estimator and `true` for the
+    /// configured gas service, as the request names it.
+    EvmFeePerGas { gas_service: bool },
 }
 
 /// The default lifetime (R38.6.6j item 2, R38.6.6k item 4), in seconds.

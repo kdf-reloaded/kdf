@@ -402,6 +402,64 @@ fn the_redeem_script_is_the_second_push_of_the_claim_template() {
     );
 }
 
+/// T (CRD ch.09 §9.10B, status note of 2026-12-27 on the two deadlines): the lock time the watcher takes its deadlines
+/// from is the lock-time push of the maker payment's HTLC redeem script, as the crate's own script builder writes it,
+/// also when read out of a claim template; a script of another shape gives an error that carries no byte of it.
+#[test]
+fn the_lock_time_is_read_from_the_htlc_redeem_script_of_the_claim_template() {
+    let secret_hash = dhash160(&SECRET).to_vec();
+    let (maker, taker) = (fixed_key(0x21), fixed_key(0x22));
+    for lock_time in [MAKER_LOCK, TAKER_LOCK, 1, u32::MAX] {
+        let redeem = payment_script(lock_time, &secret_hash, maker.public(), taker.public());
+        assert_eq!(
+            utxo_common::watcher_redeem_script_lock_time(&redeem).unwrap(),
+            lock_time
+        );
+        let script_sig = Builder::default()
+            .push_data(&[0x30; 71])
+            .push_data(&redeem)
+            .into_bytes();
+        let template = serialize(&pinned_template(script_sig)).take();
+        let read = utxo_common::watcher_claim_redeem_script(&template)
+            .and_then(|script| utxo_common::watcher_redeem_script_lock_time(&script));
+        assert_eq!(read, Ok(lock_time));
+    }
+
+    let not_htlc = "the redeem script does not begin with an HTLC lock-time branch";
+    let lock = MAKER_LOCK.to_le_bytes();
+    for script in [
+        Builder::default().into_bytes(),
+        Builder::default()
+            .push_bytes(&lock)
+            .push_opcode(Opcode::OP_CHECKLOCKTIMEVERIFY)
+            .into_bytes(),
+        Builder::default()
+            .push_opcode(Opcode::OP_IF)
+            .push_bytes(&lock[..3])
+            .push_opcode(Opcode::OP_CHECKLOCKTIMEVERIFY)
+            .into_bytes(),
+        Builder::default()
+            .push_opcode(Opcode::OP_IF)
+            .push_bytes(&lock)
+            .push_opcode(Opcode::OP_DROP)
+            .into_bytes(),
+        Builder::default()
+            .push_opcode(Opcode::OP_IF)
+            .push_bytes(&lock)
+            .into_bytes(),
+    ] {
+        assert_eq!(
+            utxo_common::watcher_redeem_script_lock_time(&script),
+            Err(not_htlc.to_owned())
+        );
+    }
+    // A push whose length runs past the end of the script cannot be read.
+    assert_eq!(
+        utxo_common::watcher_redeem_script_lock_time(&[Opcode::OP_IF as u8, 0x04, 0x01]),
+        Err("the redeem script cannot be read".to_owned())
+    );
+}
+
 /// The coinbase transaction of the Bitcoin genesis block and its displayed transaction id.
 const GENESIS_TX: &str = "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff4d04ffff001d0104455468652054696d65732030332f4a616e2f32303039204368616e63656c6c6f72206f6e206272696e6b206f66207365636f6e64206261696c6f757420666f722062616e6b73ffffffff0100f2052a01000000434104678afdb0fe5548271967f1a67130b7105cd6a828e03909a67962e0ea1f61deb649f6bc3f4cef38c4f35504e51ec112de5c384df7ba0b8d578a4c702b6bf11d5fac00000000";
 const GENESIS_TXID: &str = "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b";
@@ -809,8 +867,9 @@ fn show_history(server: &StubServer, payment: &UtxoTx, spend: Option<&UtxoTx>) {
     server.set_result("blockchain.scripthash.get_history", json!(history));
 }
 
-/// A spend of the payment of `swap` whose scriptSig selects neither branch.
-fn unclassified_spend(swap: &Swap) -> UtxoTx {
+/// A spend of the payment of `swap` whose branch item is a three-byte push of `0x02` bytes, which the script engine
+/// reads as true: the refund branch (CRD ch.51, status note of 2026-12-30 at the end of §51.6E).
+fn refund_with_a_three_byte_branch_item(swap: &Swap) -> UtxoTx {
     let mut spend = swap.spend(None);
     spend.inputs[0].script_sig = Builder::default()
         .push_bytes(&[1; 9])
@@ -836,8 +895,8 @@ fn taker_search_input<'a>(
     }
 }
 
-/// T: the taker-payment spend search over two agreeing Electrum servers: claim, refund, neither branch, not spent,
-/// undetermined, and a payment that does not pay the HTLC.
+/// T: the taker-payment spend search over two agreeing Electrum servers: claim, refund (also by another true branch
+/// item), not spent, undetermined, and a payment that does not pay the HTLC.
 #[test]
 fn the_taker_payment_spend_search_over_electrum() {
     block_on(async {
@@ -861,9 +920,12 @@ fn the_taker_payment_spend_search_over_electrum() {
         show(Some(&refund), Some(&refund));
         assert!(matches!(search().await.unwrap().spend, WatcherSpend::Refunded(_)));
 
-        let neither = unclassified_spend(&swap);
-        show(Some(&neither), Some(&neither));
-        assert!(search().await.is_err(), "neither branch is an error");
+        let other_true_item = refund_with_a_three_byte_branch_item(&swap);
+        show(Some(&other_true_item), Some(&other_true_item));
+        assert!(
+            matches!(search().await.unwrap().spend, WatcherSpend::Refunded(_)),
+            "another true branch item is a refund"
+        );
 
         show(None, None);
         assert!(
@@ -1399,14 +1461,56 @@ fn native_daemon_without_the_block_hash_argument_finds_the_spend() {
     assert!(matches!(found.spend, WatcherSpend::Claimed(_)), "the expected spend");
 }
 
-/// T: a spend whose scriptSig selects neither branch is an error on the daemon too.
+/// T: a spend whose branch item is another value that reads true is a refund on the daemon too (CRD ch.51, status
+/// note of 2026-12-30 at the end of §51.6E).
 #[test]
-fn native_spend_of_neither_branch_is_an_error() {
+fn native_spend_with_another_true_branch_item_is_a_refund() {
     let swap = Swap::new();
     let daemon = Daemon::new(START_BLOCK, START_BLOCK);
-    daemon.put(START_BLOCK, unclassified_spend(&swap));
+    daemon.put(START_BLOCK, refund_with_a_three_byte_branch_item(&swap));
     let coin = daemon.coin();
-    assert!(native_search(&coin, &swap, None).is_err());
+    let found = native_search(&coin, &swap, None).unwrap();
+    assert!(matches!(found.spend, WatcherSpend::Refunded(_)), "the expected spend");
+}
+
+/// (u8) T: a claim whose branch item is a one-byte zero push is a claim for the watcher: in the taker-payment search
+/// and in the maker-payment search (which has no secret hash) over two agreeing Electrum servers, and on the daemon
+/// (CRD ch.51, status note of 2026-12-30 at the end of §51.6E).
+#[test]
+fn a_claim_with_a_one_byte_zero_branch_item_is_a_claim_for_the_watcher() {
+    block_on(async {
+        let servers = start_servers(2).await;
+        let swap = Swap::new();
+        let coin = utxo_coin_from_fields(adopted_fields(&[&servers[0], &servers[1]], None));
+        let tx = serialize(&swap.payment).take();
+        let redeem = swap.redeem();
+        let claim = swap.claim_with_a_one_byte_zero_branch_item();
+        show_history(&servers[0], &swap.payment, Some(&claim));
+        show_history(&servers[1], &swap.payment, Some(&claim));
+        let taker = coin
+            .watcher_search_for_swap_tx_spend(taker_search_input(&swap, &tx, None))
+            .await
+            .unwrap();
+        assert!(
+            matches!(taker.spend, WatcherSpend::Claimed(_)),
+            "the taker payment search"
+        );
+        let maker = coin
+            .watcher_search_for_maker_payment_spend(maker_search_input(&tx, &redeem))
+            .await
+            .unwrap();
+        assert!(
+            matches!(maker.spend, WatcherSpend::Claimed(_)),
+            "the maker payment search"
+        );
+    });
+
+    let swap = Swap::new();
+    let daemon = Daemon::new(START_BLOCK, START_BLOCK);
+    daemon.put(START_BLOCK, swap.claim_with_a_one_byte_zero_branch_item());
+    let coin = daemon.coin();
+    let found = native_search(&coin, &swap, None).unwrap();
+    assert!(matches!(found.spend, WatcherSpend::Claimed(_)), "the daemon search");
 }
 
 /// T: a reorganization below the carried position is noticed by the carried block's hash, and the search reads

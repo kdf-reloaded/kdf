@@ -474,8 +474,8 @@ an SLP token's platform as well: a BCH platform whose `bchd_urls` name exactly o
 for the token's reads, its activation answer carries `"swap_evidence_single_bchd_host": true`, and
 one warning names the platform. A refund of the node's own payment is sent on one host's answer
 when fewer than two hosts answer, with this setting `true` or `false`, in a swap of version two
-only once the swap has reached a refund step; it counts as done only once the refund is confirmed
-by agreed reads (see
+only from a refund step or from `recover_funds_of_swap`; it counts as done only once the refund is
+confirmed by agreed reads (see
 [CRD ch.51 §51.6G](reloaded-rewrite/51-legacy-v1-swap-state-machine.md), and for swaps of
 version two [CRD ch.52](reloaded-rewrite/52-swap-v2-state-machine.md) after R34). This is a Reloaded
 addition; the row in [GLEEC_COMPATIBILITY](GLEEC_COMPATIBILITY.md) describes it.
@@ -488,7 +488,7 @@ addition; the row in [GLEEC_COMPATIBILITY](GLEEC_COMPATIBILITY.md) describes it.
 > limitations list them. Finish version-two swaps in the old node before moving, and for any
 > version-two swap list servers on three or more hosts for both coins and keep them reachable until
 > the swap has finished: with two hosts, one that stops answering before the swap has reached a
-> refund step ends it this way. A fix is planned for the next version.
+> refund step ends it this way. From 0.7.0, `recover_funds_of_swap` recovers these four endings.
 
 ### Swap evidence readiness
 
@@ -538,18 +538,28 @@ The request `node_status` (mmrpc 2.0, param `coin`) shows this for an EVM coin, 
 - how deep it was seen to read (`lookback`), and whether its log reads in the hourly check failed at the HTTP level
   (`log_probe_failed`: `null`, or the reason `slow_down` or `http_status` and the time);
 - whether the swap contract and fee calls work;
-- the time of its last check, and whether it is able.
+- the time of its last check, and whether it is able;
+- how many requests were sent to it since the platform coin was activated (for a token too), in all and by method
+  (`calls`).
 
-The answer also gives the swap depth and the number of able hosts. A token answers its platform's nodes. The request
-sends nothing to a node and changes nothing, and its answer holds no URL path, query, key or error text of a node.
-Another coin family answers `FamilyNotSupported`.
+The answer also gives the swap depth and the number of able hosts, the time the request counts started
+(`calls_since`) and the same counts by what started the requests (`calls_by_caller`, for example `my_balance`,
+`order_check`, `swap` or `node_check`; work not tagged counts as `other`). A token answers its platform's nodes.
+The request sends nothing to a node and changes nothing, and its answer holds no URL path, query, key or error text
+of a node. Another coin family answers `FamilyNotSupported`.
+
+Once an hour, when requests were sent in that hour, the node writes one INFO line per EVM platform with the hour's
+total, by method and by caller, for example
+`[ETH] EVM node requests in the last 3600 s: 412; by method: eth_call 230, ...`. The line names no node. Requests to
+TRON nodes are not counted.
 
 > **Compatibility:** a KDF Reloaded addition. GLEEC KDF has no such request. See
 > [GLEEC compatibility](GLEEC_COMPATIBILITY.md).
 
 Read more: CRD chapter 35 (status note of 2026-12-19 after T35.56), chapter 51 (status note of 2026-12-19 on hosts
 that can read the swap history) and chapter 64 (status note of 2026-12-19 after D64.3); for the filter route, chapter 17
-(status note of 2026-12-21 after R17.8.2).
+(status note of 2026-12-21 after R17.8.2); for the request counts, chapter 35 (status note of 2026-12-26 after
+T35.67).
 
 ### EVM node API keys
 
@@ -705,9 +715,10 @@ such server, by host and port, once per activation of the coin.
 ```
 
 The value is the SHA-256 digest of the server's public key, as 64 hexadecimal digits in upper or
-lower case, with colons between byte pairs allowed. It can also be an array of 1 to 4 such values,
-so that you can pin the next key before a server changes it. It works for `SSL` servers only, and
-not in a browser build, which does its own TLS and cannot pin.
+lower case. Colons are ignored wherever they stand; the usual form is 32 byte pairs separated by
+colons, as in `9F:2C:...:E1`. It can also be an array of 1 to 4 such values, so that you can pin
+the next key before a server changes it. It works for `SSL` servers only, and not in a browser
+build, which does its own TLS and cannot pin.
 
 With a pin, the node checks the key and nothing else: the certificate may be self-signed, expired
 or issued for another name, as long as it carries a pinned key and the server proves it holds that
@@ -740,11 +751,12 @@ alongside the current one, so that the switch does not lock you out.
 other failed handshake, with the text `the server's key does not match spki_sha256`. The server is
 suspended and tried again later, never removed, and every refusal is logged as a warning with the
 server's host and port, because it means either that the key changed or that someone is in the
-way. A pin that is not 64 hexadecimal digits (or an array that is empty, longer than 4, or holds a
-non-string) removes that server from the coin's list at activation, with the text `spki_sha256 is
-not a 64-digit hexadecimal SHA-256 digest`; the configured value is not repeated. A pin on a `TCP`
-server removes it too, with `spki_sha256 needs protocol SSL`, so that a pin that is not enforced
-never looks enforced. The coin's other servers are used.
+way. A pin that is not 64 hexadecimal digits once its colons are removed (or an array that is
+empty, longer than 4, or holds a non-string) removes that server from the coin's list at
+activation, with the text `spki_sha256 is not a 64-digit hexadecimal SHA-256 digest`; the
+configured value is not repeated. A pin on a `TCP` server removes it too, with `spki_sha256 needs
+protocol SSL`, so that a pin that is not enforced never looks enforced. The coin's other servers
+are used.
 
 > **Compatibility:** Komodo DeFi Framework and GLEEC KDF ignore `spki_sha256`, so an entry that
 > carries it still works there, without the pin. See [GLEEC compatibility](GLEEC_COMPATIBILITY.md).
@@ -863,12 +875,55 @@ watcher claimed or refunded for it, the swap shows that in `my_swap_status`, als
   coin counts as having none. No restart is needed: the node takes jobs within about 5 minutes after the index
   is complete. A coin read through Electrum needs nothing.
 - The node takes at most 64 jobs from one taker key and 512 in total, counted after the swap's trading fee was
-  checked. A job ends when its swap is settled, or 30 days after the taker's lock time.
+  checked. A job ends when its swap is settled, or 30 days after the maker payment's lock time.
+- Once the maker has claimed the taker payment, the watcher sends that claim again at each search interval until
+  it is confirmed or the job ends, to help it confirm. The claim is the maker's own transaction and pays only the
+  maker. A backend that answers that it already knows the transaction is the normal case.
+- Each job keeps two deadlines, read from the lock time in the script of the maker payment that the taker's claim
+  spends. The *claim deadline* is that lock time less the margin of the maker coin: by then the watcher claims the
+  maker payment for the taker. The *refund deadline* is the claim deadline less the margin of the taker coin: by
+  then it starts its refund of the taker payment. A coin's margin is 3 times the `avg_blocktime` of its coins-file
+  entry, at least 60 seconds, and 600 seconds when the entry has none. The deadlines are not settings. A job whose
+  claim carries a lock time outside the range from the taker payment's lock time to the swap start plus twice the
+  lock duration plus 10 minutes ends at once with an error.
+- Each job draws a delay of 0 to 10 percent when it starts and keeps it over a restart. It makes the job's own waits
+  that much longer: the end of the check of the taker payment, the wait for the taker's own claim
+  (`wait_maker_payment_spend_factor`), the refund start (`refund_start_factor`, the part after the taker payment's
+  lock time) and every interval and pause, `search_interval` included. This way the watchers of one swap do not all
+  act at the same moment. The deadlines and the job's end are never delayed. The deadlines win over the delay and
+  over `watcher_conf`: a factor that puts its wait at or past its deadline is cut to the deadline, with a warning in
+  the log when the job starts. A refund deadline at or before the taker payment's lock time is also logged as a
+  warning; the refund still waits for that lock time. With the default settings, a lock duration of 7800 seconds and
+  coins with an average block time of at most 5 minutes, nothing is cut.
+- If a refund of the taker payment was sent by the watcher or sent by the taker, and the watcher then sees the
+  maker's claim instead, it sends the claim again instead of its own refund until the refund deadline. From then on
+  it sends its refund again or starts one only after it has found the maker payment not claimed, or refunded, and
+  from the claim deadline on it claims the maker payment for the taker while the maker's claim is still seen.
+- If the maker's claim of the taker payment is not yet final where the watcher would claim the maker payment for the
+  taker, it sends that claim again and starts no refund until the refund deadline. After that it refunds the taker
+  payment only when the maker payment is known not to be claimed, and from the claim deadline on it claims the maker
+  payment while the maker's claim is still seen. When the wait for the taker's own claim ends before the taker
+  payment's lock time (possible with a `wait_maker_payment_spend_factor` below 1), it claims the maker payment at
+  once, because no refund can replace the maker's claim before that lock time. If the maker payment is refunded
+  instead, the watcher refunds the taker payment: at once when it has already claimed or refunded for this swap,
+  otherwise once the refund may start.
+- While the watcher waits for the taker coin to let its refund of the taker payment go, it keeps searching the taker
+  payment at each search interval, and more often from the refund deadline on. A maker's claim found then leads to
+  the claim of the maker payment as above, also when the taker coin's chain stalls before the taker payment's lock
+  time; a taker's refund found then is followed. The refund goes only after a search answered that the taker payment
+  is not spent. When the maker payment was refunded, a maker's claim that is not final does not hold the refund.
+- From the maker payment's lock time on, a job that only waits backs off. No deadline of the job is left then. Each
+  round that changes nothing doubles the pause, from `search_interval` up to one hour, both with the job's delay; a
+  round that sees a change goes back to `search_interval`. A job does not back off while it sees a spend of either
+  payment that is not final yet. Before that lock time the pauses stay short, with a look at each deadline; this
+  holds for the read of the secret of the maker's claim and for the wait for a claim of the maker payment to become
+  final too. The coin's own answer that the refund can go in some seconds only shortens a pause.
 - Jobs are kept over a restart. A job is stored once the swap's trading fee was checked, in the file
   `RELOADED_WATCHER_JOBS.db` next to `MM2.db` in the wallet's folder under `dbdir`. After a restart each stored job
-  continues once both of its coins are activated, with its deadlines counted from the swap's start, so a swap whose
-  taker went offline is still claimed or refunded. The file belongs to the wallet that took the jobs: a node started
-  with another wallet does not continue them. Back the file up with the rest of `dbdir`.
+  continues once both of its coins are activated, with the same deadlines and the same delay (a job stored by an
+  earlier version runs with no delay), so a swap whose taker went offline is still claimed or refunded. The file
+  belongs to the wallet that took the jobs: a node started with another wallet does not continue them. Back the file
+  up with the rest of `dbdir`.
 - A job's record is kept for 7 days after the job ended. Until then the same swap data starts no new job, even when
   the taker hands it again.
 - A watcher does not watch a coin it activated with a hardware wallet, although a watcher signs nothing.

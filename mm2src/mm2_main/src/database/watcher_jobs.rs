@@ -7,13 +7,19 @@
 //! touching `MM2.db`.
 //!
 //! A row holds the job's key, the swap's identifier and coins, the payload with its templates (never a secret), the
-//! furthest check the job passed, the job's end, and, once known, when the job ended, its outcome as a kind only and
-//! the identifier of the watcher's own claim or refund.
+//! furthest check the job passed, the job's end, the job's delay share (CRD ch.09 §9.10B, status note of 2026-12-27 on
+//! the two deadlines), and, once known, when the job ended, its outcome as a kind only and the identifier of the
+//! watcher's own claim or refund.
+//!
+//! Layout version 1 had no delay share. Opening a version-1 file adds the column in one transaction and raises the
+//! version to 2; its rows keep no share (NULL) and run with no delay. The deadlines are not stored: a resumed job reads
+//! them again. An older build refuses a version-2 file, as it refuses every newer layout.
 //!
 //! The RPC `watcher::jobs` lists the rows through [`list_stored_jobs`], which opens the file read-only and never
 //! creates it.
 
-use crate::mm2::lp_swap::swap_watcher::{JobKey, StoredCheck, StoredJob, StoredOutcome, UnreadableJob, WatcherStore};
+use crate::mm2::lp_swap::swap_watcher::{JobKey, StoredCheck, StoredJob, StoredOutcome, UnreadableJob, WatcherStore,
+                                        MAX_DELAY_SHARE};
 use db_common::sqlite::rusqlite::types::FromSql;
 use db_common::sqlite::rusqlite::{params, Connection, OptionalExtension, Result as SqlResult, Row};
 use std::collections::BTreeSet;
@@ -29,7 +35,11 @@ pub(crate) const WATCHER_JOBS_FILE: &str = "RELOADED_WATCHER_JOBS.db";
 /// Every new check code, outcome code or column meaning raises the version, not only a new column or table. An older
 /// build then refuses the whole file, as it refuses any newer layout, instead of reading a newer build's rows as
 /// unreadable and ending them after a downgrade.
-pub(crate) const WATCHER_JOBS_VERSION: i64 = 1;
+pub(crate) const WATCHER_JOBS_VERSION: i64 = 2;
+
+/// The first layout version whose table the listing reads: the listed columns are the same in every version from it
+/// on, so a file that the node has not opened since an upgrade still lists unchanged.
+const OLDEST_LISTED_VERSION: i64 = 1;
 
 /// The table of the stored watcher jobs, created when the file is opened and the table does not exist yet.
 const CREATE_WATCHER_JOBS_TABLE: &str = "CREATE TABLE IF NOT EXISTS reloaded_watcher_jobs (
@@ -45,19 +55,29 @@ const CREATE_WATCHER_JOBS_TABLE: &str = "CREATE TABLE IF NOT EXISTS reloaded_wat
     ended_at INTEGER,
     outcome INTEGER,
     own_tx_id BLOB,
+    delay_share INTEGER,
     PRIMARY KEY (fee_id, publisher, taker_payment_id)
 );";
 
+/// The change of a version-1 table to version 2: the delay share, NULL in the rows already stored.
+const ADD_DELAY_SHARE: &str = "ALTER TABLE reloaded_watcher_jobs ADD COLUMN delay_share INTEGER";
+
+/// Whether the table of the stored watcher jobs exists.
+const SELECT_TABLE: &str = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'reloaded_watcher_jobs'";
+
 const INSERT_JOB: &str =
     "INSERT INTO reloaded_watcher_jobs (fee_id, publisher, taker_payment_id, swap_id, taker_coin, \
-                          maker_coin, payload, furthest_check, job_end, ended_at, outcome, own_tx_id) VALUES (?1, ?2, \
-                          ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)";
+                          maker_coin, payload, furthest_check, job_end, ended_at, outcome, own_tx_id, delay_share) \
+                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)";
 
 const UPDATE_CHECK: &str = "UPDATE reloaded_watcher_jobs SET furthest_check = ?4 WHERE fee_id = ?1 AND publisher = ?2 \
                             AND taker_payment_id = ?3";
 
 const UPDATE_OWN_TX: &str = "UPDATE reloaded_watcher_jobs SET own_tx_id = ?4 WHERE fee_id = ?1 AND publisher = ?2 AND \
                              taker_payment_id = ?3";
+
+const UPDATE_JOB_END: &str = "UPDATE reloaded_watcher_jobs SET job_end = ?4 WHERE fee_id = ?1 AND publisher = ?2 AND \
+                              taker_payment_id = ?3";
 
 /// The first recorded end is kept: a job's own end and the sweep's never overwrite each other.
 const UPDATE_ENDED: &str = "UPDATE reloaded_watcher_jobs SET ended_at = ?4, outcome = ?5 WHERE fee_id = ?1 AND \
@@ -67,8 +87,8 @@ const SELECT_BY_KEY: &str = "SELECT 1 FROM reloaded_watcher_jobs WHERE fee_id = 
                              taker_payment_id = ?3";
 
 const SELECT_NOT_ENDED: &str = "SELECT fee_id, publisher, taker_payment_id, swap_id, taker_coin, maker_coin, payload, \
-                                furthest_check, job_end, ended_at, outcome, own_tx_id FROM reloaded_watcher_jobs \
-                                WHERE ended_at IS NULL";
+                                furthest_check, job_end, ended_at, outcome, own_tx_id, delay_share FROM \
+                                reloaded_watcher_jobs WHERE ended_at IS NULL";
 
 const DELETE_ENDED_BEFORE: &str = "DELETE FROM reloaded_watcher_jobs WHERE ended_at IS NOT NULL AND ended_at < ?1";
 
@@ -96,7 +116,8 @@ fn create_table(conn: &Connection) -> SqlResult<()> { conn.execute(CREATE_WATCHE
 fn layout_version(conn: &Connection) -> SqlResult<i64> { conn.query_row("PRAGMA user_version", [], |row| row.get(0)) }
 
 /// Brings the file of `conn` to the layout [`WATCHER_JOBS_VERSION`]: a new file (version 0) gets the table and the
-/// version in one transaction; a file at the version gets the table if it is missing.
+/// version in one transaction; a version-1 file gets the column of the delay share and the version in one transaction
+/// (or the table, if it is missing); a file at the version gets the table if it is missing.
 ///
 /// # Errors
 ///
@@ -106,6 +127,22 @@ fn prepare(conn: &mut Connection) -> Result<(), String> {
         0 => {
             let tx = conn.transaction().map_err(|e| e.to_string())?;
             create_table(&tx).map_err(|e| e.to_string())?;
+            tx.pragma_update(None, "user_version", WATCHER_JOBS_VERSION)
+                .map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())
+        },
+        1 => {
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            let has_table = tx
+                .query_row(SELECT_TABLE, [], |_| Ok(()))
+                .optional()
+                .map_err(|e| e.to_string())?
+                .is_some();
+            match has_table {
+                true => tx.execute(ADD_DELAY_SHARE, []).map(|_| ()),
+                false => create_table(&tx),
+            }
+            .map_err(|e| e.to_string())?;
             tx.pragma_update(None, "user_version", WATCHER_JOBS_VERSION)
                 .map_err(|e| e.to_string())?;
             tx.commit().map_err(|e| e.to_string())
@@ -155,6 +192,7 @@ pub(crate) fn insert(conn: &Connection, job: &StoredJob) -> SqlResult<()> {
         job.ended.map(|(at, _)| secs(at)).transpose()?,
         job.ended.map(|(_, outcome)| outcome.code()),
         job.own_tx_id,
+        job.delay_share,
     ])
     .map(|_| ())
 }
@@ -176,6 +214,16 @@ pub(crate) fn set_check(conn: &Connection, key: &JobKey, check: StoredCheck) -> 
 /// The SQLite error.
 pub(crate) fn set_own_tx(conn: &Connection, key: &JobKey, tx_id: &[u8]) -> SqlResult<()> {
     conn.execute(UPDATE_OWN_TX, params![key.0, key.1, key.2, tx_id])
+        .map(|_| ())
+}
+
+/// Sets the job's end (B9) of the job of `key`.
+///
+/// # Errors
+///
+/// The SQLite error.
+pub(crate) fn set_job_end(conn: &Connection, key: &JobKey, job_end: u64) -> SqlResult<()> {
+    conn.execute(UPDATE_JOB_END, params![key.0, key.1, key.2, secs(job_end)?])
         .map(|_| ())
 }
 
@@ -236,6 +284,15 @@ fn job_from_row(row: &Row<'_>) -> SqlResult<StoredJob> {
         )),
         (Some(_), None) => return Err(unreadable(10, "outcome")),
     };
+    let delay_share: Option<i64> = row.get(12)?;
+    let delay_share = delay_share
+        .map(|share| {
+            u16::try_from(share)
+                .ok()
+                .filter(|share| *share <= MAX_DELAY_SHARE)
+                .ok_or_else(|| unreadable(12, "delay share"))
+        })
+        .transpose()?;
     Ok(StoredJob {
         key: key_from_row(row)?,
         swap_id,
@@ -246,6 +303,7 @@ fn job_from_row(row: &Row<'_>) -> SqlResult<StoredJob> {
         job_end: non_negative(8, row.get(8)?)?,
         ended,
         own_tx_id: row.get(11)?,
+        delay_share,
     })
 }
 
@@ -378,7 +436,8 @@ fn listed_job_from_row(row: &Row<'_>) -> Result<ListedJob, &'static str> {
 
 /// Reads one page of the listing from the open file `conn`: `limit` jobs after the first `offset`, every job with
 /// `include_ended`, else the jobs not ended, and the number of jobs that pass that filter. The count and the page are
-/// read in one transaction, so that they agree. A file with layout version 0 was never prepared and holds no job.
+/// read in one transaction, so that they agree. A file with layout version 0 was never prepared and holds no job; a
+/// file from [`OLDEST_LISTED_VERSION`] up to this build's version is read as it is.
 ///
 /// A row of the page that this build cannot show is skipped and noted in [`ListedPage::skipped`]; it still counts in
 /// the total, which is read without reading the rows. A failure of a statement fails the whole read.
@@ -398,7 +457,7 @@ fn read_listing(
                 skipped: SkippedRows::default(),
             })
         },
-        WATCHER_JOBS_VERSION => (),
+        OLDEST_LISTED_VERSION..=WATCHER_JOBS_VERSION => (),
         newer if newer > WATCHER_JOBS_VERSION => return Err(ListingError::NewerLayout(newer)),
         _ => {
             return Err(ListingError::Read(
@@ -493,6 +552,10 @@ impl WatcherStore for SqliteWatcherStore {
         self.with_conn(|conn| set_own_tx(conn, key, tx_id))
     }
 
+    fn set_job_end(&self, key: &JobKey, job_end: u64) -> Result<(), String> {
+        self.with_conn(|conn| set_job_end(conn, key, job_end))
+    }
+
     fn set_ended(&self, key: &JobKey, ended_at: u64, outcome: StoredOutcome) -> Result<(), String> {
         self.with_conn(|conn| set_ended(conn, key, ended_at, outcome))
     }
@@ -563,6 +626,7 @@ mod tests {
             job_end: 1_700_000_000 + u64::from(n),
             ended: None,
             own_tx_id: None,
+            delay_share: Some(u16::from(n) * 50),
         }
     }
 
@@ -673,7 +737,7 @@ mod tests {
         assert_eq!(not_ended(&conn).unwrap().len(), 3);
     }
 
-    /// A new file gets the table and the layout version 1; the next opening reuses the file and its rows.
+    /// A new file gets the table and the layout version 2; the next opening reuses the file and its rows.
     #[test]
     fn a_new_file_gets_the_table_and_its_layout_version_and_is_reused() {
         let dir = TestWalletDir::new("reuse");
@@ -686,6 +750,161 @@ mod tests {
         let store = open_store(dir.path()).unwrap();
         let rows = readable(store.not_ended().unwrap());
         assert!(rows == [job(8)], "the row is kept");
+    }
+
+    /// The table of layout version 1, without the delay share.
+    const VERSION_1_TABLE: &str = "CREATE TABLE reloaded_watcher_jobs (
+        fee_id BLOB NOT NULL,
+        publisher BLOB NOT NULL,
+        taker_payment_id BLOB NOT NULL,
+        swap_id TEXT NOT NULL,
+        taker_coin TEXT NOT NULL,
+        maker_coin TEXT NOT NULL,
+        payload BLOB NOT NULL,
+        furthest_check INTEGER NOT NULL,
+        job_end INTEGER NOT NULL,
+        ended_at INTEGER,
+        outcome INTEGER,
+        own_tx_id BLOB,
+        PRIMARY KEY (fee_id, publisher, taker_payment_id)
+    );";
+
+    /// A file of layout version 1 in `dir` with one job not ended (job 9) and one ended (job 10), as a build before
+    /// the delay share wrote them.
+    fn version_1_file(dir: &TestWalletDir) {
+        let conn = Connection::open(dir.path().join(WATCHER_JOBS_FILE)).unwrap();
+        conn.execute(VERSION_1_TABLE, []).unwrap();
+        for (n, ended) in [
+            (9u8, None),
+            (10, Some((1_800_000_000i64, StoredOutcome::ClaimedByWatcher.code()))),
+        ] {
+            let job = job(n);
+            conn.execute(
+                "INSERT INTO reloaded_watcher_jobs (fee_id, publisher, taker_payment_id, swap_id, taker_coin, \
+                 maker_coin, payload, furthest_check, job_end, ended_at, outcome, own_tx_id) VALUES (?1, ?2, ?3, ?4, \
+                 ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL)",
+                params![
+                    job.key.0,
+                    job.key.1,
+                    job.key.2,
+                    job.swap_id.to_string(),
+                    job.taker_coin,
+                    job.maker_coin,
+                    job.payload,
+                    job.check.code(),
+                    job.job_end as i64,
+                    ended.map(|(at, _)| at),
+                    ended.map(|(_, outcome)| outcome),
+                ],
+            )
+            .unwrap();
+        }
+        conn.pragma_update(None, "user_version", 1).unwrap();
+    }
+
+    /// (e13) A new file has the column of the delay share; a stored share is read back as written.
+    #[test]
+    fn e13_a_new_file_has_the_delay_share_and_reads_it_back() {
+        let dir = TestWalletDir::new("share-new");
+        let conn = conn(&dir);
+        assert_eq!(layout_version(&conn).unwrap(), 2);
+        let mut with_share = job(11);
+        with_share.delay_share = Some(MAX_DELAY_SHARE);
+        insert(&conn, &with_share).unwrap();
+        assert!(only_not_ended(&conn) == with_share);
+        let mut without = job(12);
+        without.delay_share = None;
+        insert(&conn, &without).unwrap();
+        let rows = readable(not_ended(&conn).unwrap());
+        assert!(
+            rows.contains(&with_share) && rows.contains(&without),
+            "NULL reads as no share"
+        );
+    }
+
+    /// (e13) A file of layout version 1 is brought to version 2 when the node opens it: both rows are kept, the job not
+    /// ended reads with no share, and the ended one stays ended. The listing reads the file before and after.
+    #[test]
+    fn e13_a_version_1_file_is_upgraded_with_its_rows_kept_and_no_share() {
+        let dir = TestWalletDir::new("share-upgrade");
+        version_1_file(&dir);
+        let listed = list_stored_jobs(dir.path(), true, 10, 0).unwrap();
+        assert_eq!(
+            (listed.total, listed.jobs.len(), listed.skipped.count),
+            (2, 2, 0),
+            "before the upgrade"
+        );
+
+        let store = open_store(dir.path()).unwrap();
+        let mut expected = job(9);
+        expected.delay_share = None;
+        let rows = readable(store.not_ended().unwrap());
+        assert!(rows == [expected], "the job not ended, with no share");
+        assert!(store.contains(&key(10)).unwrap(), "the ended job is kept");
+        drop(store);
+        let conn = Connection::open(dir.path().join(WATCHER_JOBS_FILE)).unwrap();
+        assert_eq!(layout_version(&conn).unwrap(), WATCHER_JOBS_VERSION);
+        let ended: (i64, i64) = conn
+            .query_row(
+                "SELECT ended_at, outcome FROM reloaded_watcher_jobs WHERE swap_id = ?1",
+                [Uuid::from_bytes([10; 16]).to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(ended, (1_800_000_000, StoredOutcome::ClaimedByWatcher.code()));
+        drop(conn);
+        let listed = list_stored_jobs(dir.path(), true, 10, 0).unwrap();
+        assert_eq!(
+            (listed.total, listed.jobs.len(), listed.skipped.count),
+            (2, 2, 0),
+            "after the upgrade"
+        );
+
+        // The upgraded file is opened again as it is, and takes new rows with a share.
+        let store = open_store(dir.path()).unwrap();
+        store.insert(&job(13)).unwrap();
+        assert_eq!(readable(store.not_ended().unwrap()).len(), 2);
+    }
+
+    /// (e13) A version-1 file without the table gets the table of version 2.
+    #[test]
+    fn e13_a_version_1_file_without_the_table_gets_the_new_table() {
+        let dir = TestWalletDir::new("share-no-table");
+        let conn = Connection::open(dir.path().join(WATCHER_JOBS_FILE)).unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+        drop(conn);
+        let store = open_store(dir.path()).unwrap();
+        store.insert(&job(14)).unwrap();
+        assert!(readable(store.not_ended().unwrap()) == [job(14)]);
+    }
+
+    /// (e13) A share above 1000 or below 0 is a value this build does not write: the row is unreadable, with its key,
+    /// and is ended by its key.
+    #[test]
+    fn e13_a_share_out_of_range_makes_the_row_unreadable() {
+        let dir = TestWalletDir::new("share-range");
+        let conn = conn(&dir);
+        for n in 15..=17 {
+            insert(&conn, &job(n)).unwrap();
+        }
+        for (n, share) in [(15u8, 1001i64), (16, -1)] {
+            conn.execute(
+                "UPDATE reloaded_watcher_jobs SET delay_share = ?1 WHERE swap_id = ?2",
+                params![share, Uuid::from_bytes([n; 16]).to_string()],
+            )
+            .unwrap();
+        }
+        let rows = not_ended(&conn).unwrap();
+        let good: Vec<_> = rows.iter().filter_map(|row| row.as_ref().ok()).collect();
+        assert!(good == [&job(17)], "the good row");
+        let bad: Vec<_> = rows.iter().filter_map(|row| row.as_ref().err()).collect();
+        assert!(
+            bad.iter().map(|bad| bad.key.clone()).collect::<Vec<_>>() == [Some(key(15)), Some(key(16))],
+            "the keys of the unreadable rows"
+        );
+        set_ended(&conn, &key(15), 9, StoredOutcome::StoppedOnError).unwrap();
+        set_ended(&conn, &key(16), 9, StoredOutcome::StoppedOnError).unwrap();
+        assert!(readable(not_ended(&conn).unwrap()) == [job(17)]);
     }
 
     /// A file whose layout is newer than this build's is not opened, and is left as it is.

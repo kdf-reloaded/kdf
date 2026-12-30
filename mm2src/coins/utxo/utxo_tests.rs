@@ -17086,12 +17086,15 @@ mod swap_spend_by_consumed_input_tests {
     use serialization::serialize;
 
     const TIME_LOCK: u32 = 1_700_000_000;
-    const SECRET_HASH: [u8; 20] = [0x33; 20];
+    const SECRET: [u8; 32] = [0x44; 32];
+
+    /// The swap's secret hash: the hash160 of [`SECRET`].
+    fn secret_hash() -> Vec<u8> { dhash160(&SECRET).to_vec() }
 
     fn first_pub() -> keys::Public { *key_pair_from_seed("swap spend first").unwrap().public() }
     fn second_pub() -> keys::Public { *key_pair_from_seed("swap spend second").unwrap().public() }
 
-    fn redeem_script() -> Script { payment_script(TIME_LOCK, &SECRET_HASH, &first_pub(), &second_pub()) }
+    fn redeem_script() -> Script { payment_script(TIME_LOCK, &secret_hash(), &first_pub(), &second_pub()) }
 
     fn payment_script_pubkey() -> Vec<u8> {
         Builder::build_p2sh(&dhash160(&redeem_script()).into())
@@ -17114,7 +17117,7 @@ mod swap_spend_by_consumed_input_tests {
     fn claim_script_sig() -> Script {
         Builder::default()
             .push_data(&dummy_sig())
-            .push_data(&[0x44; 32])
+            .push_data(&SECRET)
             .push_opcode(Opcode::OP_0)
             .push_data(&redeem_script())
             .into_script()
@@ -17187,7 +17190,7 @@ mod swap_spend_by_consumed_input_tests {
     fn claim_in_second_input_is_spent() {
         let payment = payment_tx();
         let tx = spend_tx(&payment, 1, claim_script_sig(), unrelated_script_sig());
-        let found = found_swap_spend(info(tx, 1), TxHashAlgo::DSHA256).unwrap();
+        let found = found_swap_spend(info(tx, 1), TxHashAlgo::DSHA256, Some(&secret_hash())).unwrap();
         assert_eq!(kind_of(&found), "spent");
     }
 
@@ -17195,7 +17198,7 @@ mod swap_spend_by_consumed_input_tests {
     fn refund_in_second_input_is_refunded() {
         let payment = payment_tx();
         let tx = spend_tx(&payment, 1, refund_script_sig(), unrelated_script_sig());
-        let found = found_swap_spend(info(tx, 1), TxHashAlgo::DSHA256).unwrap();
+        let found = found_swap_spend(info(tx, 1), TxHashAlgo::DSHA256, Some(&secret_hash())).unwrap();
         assert_eq!(kind_of(&found), "refunded");
     }
 
@@ -17205,40 +17208,199 @@ mod swap_spend_by_consumed_input_tests {
     fn first_input_shaped_like_the_other_branch_does_not_decide() {
         let payment = payment_tx();
         let tx = spend_tx(&payment, 1, claim_script_sig(), refund_script_sig());
-        let found = found_swap_spend(info(tx, 1), TxHashAlgo::DSHA256).unwrap();
+        let found = found_swap_spend(info(tx, 1), TxHashAlgo::DSHA256, Some(&secret_hash())).unwrap();
         assert_eq!(kind_of(&found), "spent");
 
         let tx = spend_tx(&payment, 1, refund_script_sig(), claim_script_sig());
-        let found = found_swap_spend(info(tx, 1), TxHashAlgo::DSHA256).unwrap();
+        let found = found_swap_spend(info(tx, 1), TxHashAlgo::DSHA256, Some(&secret_hash())).unwrap();
         assert_eq!(kind_of(&found), "refunded");
     }
 
-    /// Input 0 has no swap instruction at all; the result comes from the input that spends the payment output.
+    /// Input 0 is a signature and a key; the result comes from the input that spends the payment output. Read on its
+    /// own, input 0 is a refund: the item below its last push, the signature, reads true (CRD ch.51, status note of
+    /// 2026-12-30 at the end of §51.6E).
     #[test]
     fn first_input_without_swap_instruction_is_not_an_error() {
         let payment = payment_tx();
         let tx = spend_tx(&payment, 1, claim_script_sig(), unrelated_script_sig());
-        assert!(found_swap_spend(info(tx.clone(), 0), TxHashAlgo::DSHA256).is_err());
         assert_eq!(
-            kind_of(&found_swap_spend(info(tx, 1), TxHashAlgo::DSHA256).unwrap()),
+            kind_of(&found_swap_spend(info(tx.clone(), 0), TxHashAlgo::DSHA256, Some(&secret_hash())).unwrap()),
+            "refunded"
+        );
+        assert_eq!(
+            kind_of(&found_swap_spend(info(tx, 1), TxHashAlgo::DSHA256, Some(&secret_hash())).unwrap()),
             "spent"
         );
     }
 
+    /// A swap input of a signature and a key is a refund: the item below the last push reads true. No input script
+    /// is an error any more (CRD ch.51, status note of 2026-12-30 at the end of §51.6E).
     #[test]
-    fn swap_input_without_swap_instruction_is_an_error_naming_the_input() {
+    fn swap_input_of_a_signature_and_a_key_is_a_refund() {
         let payment = payment_tx();
         let tx = spend_tx(&payment, 1, unrelated_script_sig(), claim_script_sig());
-        let err = found_swap_spend(info(tx, 1), TxHashAlgo::DSHA256).unwrap_err();
-        assert!(err.contains("input 1"), "{}", err);
+        let found = found_swap_spend(info(tx, 1), TxHashAlgo::DSHA256, Some(&secret_hash())).unwrap();
+        assert_eq!(kind_of(&found), "refunded");
     }
 
     #[test]
     fn input_index_out_of_range_is_an_error() {
         let payment = payment_tx();
         let tx = spend_tx(&payment, 1, claim_script_sig(), unrelated_script_sig());
-        let err = found_swap_spend(info(tx, 2), TxHashAlgo::DSHA256).unwrap_err();
+        let err = found_swap_spend(info(tx, 2), TxHashAlgo::DSHA256, Some(&secret_hash())).unwrap_err();
         assert!(err.contains("no input 2"), "{}", err);
+    }
+
+    // ---------- CRD ch.51, status note of 2026-12-30 at the end of §51.6E: the branch the script takes ----------
+
+    /// The bytes of one push of `data`, in its smallest form.
+    fn push(data: &[u8]) -> Vec<u8> { Builder::default().push_data(data).into_bytes().take() }
+
+    /// An input script of `parts`, each the raw bytes of one or more instructions, in order.
+    fn raw_script(parts: &[&[u8]]) -> Script { parts.concat().into() }
+
+    /// Branch items the script engine reads as false, in different push forms: the claim branch.
+    const CLAIM_BRANCH_ITEMS: [(&str, &[u8]); 6] = [
+        ("OP_0", &[0x00]),
+        ("a one-byte push of 0x00", &[0x01, 0x00]),
+        ("a two-byte push of 0x00 0x00", &[0x02, 0x00, 0x00]),
+        ("a one-byte push of 0x80", &[0x01, 0x80]),
+        ("a two-byte push of 0x00 0x80", &[0x02, 0x00, 0x80]),
+        ("an OP_PUSHDATA1 of zero length", &[0x4c, 0x00]),
+    ];
+
+    /// Branch items the script engine reads as true, in different push forms: the refund branch.
+    const REFUND_BRANCH_ITEMS: [(&str, &[u8]); 6] = [
+        ("OP_1", &[0x51]),
+        ("OP_2", &[0x52]),
+        ("OP_16", &[0x60]),
+        ("OP_1NEGATE", &[0x4f]),
+        ("a one-byte push of 0x01", &[0x01, 0x01]),
+        ("a two-byte push of 0x80 0x00", &[0x02, 0x80, 0x00]),
+    ];
+
+    /// `script_sig` as the swap input (input 1) of a spend of the payment, classified with and without the swap's
+    /// secret hash; both answers must be the same.
+    fn kind_of_swap_input(script_sig: Script) -> &'static str {
+        let payment = payment_tx();
+        let tx = spend_tx(&payment, 1, script_sig, unrelated_script_sig());
+        let with_hash =
+            kind_of(&found_swap_spend(info(tx.clone(), 1), TxHashAlgo::DSHA256, Some(&secret_hash())).unwrap());
+        let without_hash = kind_of(&found_swap_spend(info(tx, 1), TxHashAlgo::DSHA256, None).unwrap());
+        assert_eq!(with_hash, without_hash, "the secret hash given or not");
+        with_hash
+    }
+
+    /// The secret that the shared extraction reads from a spend of the payment whose swap input is `script_sig`.
+    fn extracted_secret(script_sig: Script) -> Result<Vec<u8>, String> {
+        let payment = payment_tx();
+        let tx = spend_tx(&payment, 1, script_sig, unrelated_script_sig());
+        utxo_common::extract_secret(&secret_hash(), &serialize(&tx).take())
+    }
+
+    /// (u1) A claim whose branch item reads false in any push form is a claim, and its secret is extracted.
+    #[test]
+    fn a_claim_branch_item_in_any_false_form_is_a_claim() {
+        for (form, item) in CLAIM_BRANCH_ITEMS {
+            let script_sig = raw_script(&[&push(&dummy_sig()), &push(&SECRET), item, &push(&redeem_script())]);
+            assert_eq!(kind_of_swap_input(script_sig.clone()), "spent", "{form}");
+            assert_eq!(extracted_secret(script_sig), Ok(SECRET.to_vec()), "{form}");
+        }
+    }
+
+    /// (u2) A spend whose branch item reads true in any push form is a refund.
+    #[test]
+    fn a_refund_branch_item_in_any_true_form_is_a_refund() {
+        for (form, item) in REFUND_BRANCH_ITEMS {
+            let script_sig = raw_script(&[&push(&dummy_sig()), item, &push(&redeem_script())]);
+            assert_eq!(kind_of_swap_input(script_sig), "refunded", "{form}");
+        }
+    }
+
+    /// (u3) A claim whose secret stands below an extra push, and one whose secret is an `OP_PUSHDATA1` push: both are
+    /// claims and their secret is extracted.
+    #[test]
+    fn a_claim_with_its_secret_at_another_position_or_in_another_push_form() {
+        let below_an_extra_push = raw_script(&[
+            &push(&[0x55; 3]),
+            &push(&dummy_sig()),
+            &push(&SECRET),
+            &[0x00],
+            &push(&redeem_script()),
+        ]);
+        let pushdata1_secret = raw_script(&[
+            &push(&dummy_sig()),
+            &[0x4c, 0x20],
+            &SECRET,
+            &[0x00],
+            &push(&redeem_script()),
+        ]);
+        for (what, script_sig) in [
+            ("below an extra push", below_an_extra_push),
+            ("an OP_PUSHDATA1 push", pushdata1_secret),
+        ] {
+            assert_eq!(kind_of_swap_input(script_sig.clone()), "spent", "{what}");
+            assert_eq!(extracted_secret(script_sig), Ok(SECRET.to_vec()), "{what}");
+        }
+    }
+
+    /// (u4) A spend whose branch item reads true is a refund also when the input pushes the preimage of the secret
+    /// hash: the branch decides, not the content.
+    #[test]
+    fn a_refund_branch_spend_that_also_pushes_the_preimage_is_a_refund() {
+        for (form, item) in [REFUND_BRANCH_ITEMS[0], REFUND_BRANCH_ITEMS[1], REFUND_BRANCH_ITEMS[4]] {
+            let script_sig = raw_script(&[&push(&dummy_sig()), &push(&SECRET), item, &push(&redeem_script())]);
+            assert_eq!(kind_of_swap_input(script_sig), "refunded", "{form}");
+        }
+    }
+
+    /// (u5) An input script that does not read as pushes is classified by its content: a claim when one of its
+    /// readable pushes is the preimage of the secret hash, otherwise a refund. A script of one push only is
+    /// classified the same way.
+    #[test]
+    fn an_input_script_that_does_not_read_as_pushes_is_classified_by_its_content() {
+        const OP_NOP: u8 = 0x61;
+        let payment = payment_tx();
+        let classify = |script_sig: Script, secret_hash: Option<&[u8]>| {
+            let tx = spend_tx(&payment, 1, script_sig, unrelated_script_sig());
+            kind_of(&found_swap_spend(info(tx, 1), TxHashAlgo::DSHA256, secret_hash).unwrap())
+        };
+        let hash = secret_hash();
+
+        // An instruction that pushes no value: the preimage is read, with the secret hash and with the hash the
+        // redeem script commits to.
+        let with_preimage = raw_script(&[
+            &push(&dummy_sig()),
+            &push(&SECRET),
+            &[0x00],
+            &[OP_NOP],
+            &push(&redeem_script()),
+        ]);
+        assert_eq!(classify(with_preimage.clone(), Some(&hash)), "spent");
+        assert_eq!(classify(with_preimage, None), "spent");
+        let without_preimage = raw_script(&[
+            &push(&dummy_sig()),
+            &push(&[9; 32]),
+            &[0x00],
+            &[OP_NOP],
+            &push(&redeem_script()),
+        ]);
+        assert_eq!(classify(without_preimage.clone(), Some(&hash)), "refunded");
+        assert_eq!(classify(without_preimage, None), "refunded");
+
+        // A truncated push: the pushes before it are read. Without the secret hash there is no readable redeem script.
+        let truncated = raw_script(&[&push(&dummy_sig()), &push(&SECRET), &[0x00], &[0x4c, 0x10, 1, 2, 3]]);
+        assert_eq!(classify(truncated.clone(), Some(&hash)), "spent");
+        assert_eq!(classify(truncated, None), "refunded");
+        let truncated_without_preimage = raw_script(&[&push(&dummy_sig()), &[0x20, 1, 2, 3]]);
+        assert_eq!(classify(truncated_without_preimage, Some(&hash)), "refunded");
+
+        // Fewer than two pushes.
+        assert_eq!(
+            classify(raw_script(&[&push(&redeem_script())]), Some(&hash)),
+            "refunded"
+        );
+        assert_eq!(classify(raw_script(&[]), Some(&hash)), "refunded");
     }
 
     /// The search of `search_for_swap_output_spend_of` through the native client, whose spend producer reports
@@ -17267,7 +17429,7 @@ mod swap_spend_by_consumed_input_tests {
             TIME_LOCK,
             &first_pub(),
             &second_pub(),
-            &SECRET_HASH,
+            &secret_hash(),
             PaymentOutputs {
                 tx_hash: payment.hash(),
                 spent_script_pubkey: payment.outputs[0].script_pubkey.clone(),
@@ -17419,6 +17581,10 @@ mod min_fee_retry_tests;
 mod saved_fee_tests;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "v2_spend_broadcast_tests.rs"]
+mod v2_spend_broadcast_tests;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "claim_fee_raise_tests.rs"]
 mod claim_fee_raise_tests;
 
@@ -17429,6 +17595,10 @@ mod claim_fee_limit_tests;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "saved_payment_tests.rs"]
 mod saved_payment_tests;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "v2_saved_send_tests.rs"]
+mod v2_saved_send_tests;
 
 // ------------------------------------------------------------------------------------------------------------
 // Confirmed outputs are spent first (CRD ch.38 R38.5B.4 step 3).

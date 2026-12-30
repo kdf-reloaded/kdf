@@ -22,6 +22,7 @@
 //    eth_nodes      – the nodes a direct path asks, the wait for the first usable one (CRD ch.35)
 //    eth_nonce_round – which nodes a round of nonce requests asks, and when it ends (CRD ch.35 R35.1.12)
 //    eth_look_after_send – the look after an accepted send (CRD ch.35 R35.1.12)
+//    eth_read_cache – the cached balance and allowance reads of the order-time checks (CRD ch.35)
 //    eth_saved_fee  – the taker fee a swap saved before its broadcast (CRD ch.51 R27)
 //    eth_second_broadcast – the nonce guard of a second broadcast of a signed transaction
 //    eth_swap_ops   – SwapOps + WatcherOps trait impls
@@ -70,7 +71,7 @@ pub(crate) use wire_types::{Action as TraceAction, BlockNumber, Bytes, CallReque
 pub(crate) use super::{BalanceError, BalanceFut, CoinBalance, CoinProtocol, CoinTransportMetrics, CoinsContext,
                        FeeApproxStage, FoundSwapTxSpend, HistorySyncState, MarketCoinOps, MmCoin,
                        NegotiateSwapContractAddrErr, NumConversError, NumConversResult, RawTransactionError,
-                       RawTransactionFut, RawTransactionRequest, RawTransactionRes, RawTransactionResult,
+                       RawTransactionFut, RawTransactionRequest, RawTransactionRes, RawTransactionResult, ReadMode,
                        RpcClientType, RpcTransportEventHandler, RpcTransportEventHandlerShared,
                        SignEthTransactionParams, SignRawTransactionEnum, SignRawTransactionRequest, SignatureError,
                        SignatureResult, SwapOps, TradeFee, TradePreimageError, TradePreimageFut, TradePreimageResult,
@@ -98,6 +99,7 @@ pub mod nft_swap_v2 {
 }
 
 mod eth_activation;
+mod eth_call_counts;
 mod eth_claim_fee_raise;
 mod eth_gas_limit;
 mod eth_impl;
@@ -108,6 +110,7 @@ mod eth_mm_coin;
 pub(crate) mod eth_node_capability;
 mod eth_nodes;
 mod eth_nonce_round;
+mod eth_read_cache;
 mod eth_saved_fee;
 mod eth_second_broadcast;
 mod eth_stale_nonce;
@@ -127,6 +130,7 @@ pub mod wc_integration;
 mod wire_types;
 // Re-export split module contents for backward-compatible access paths
 pub use eth_activation::*;
+pub use eth_call_counts::CallTotals;
 pub use eth_gas_limit::*;
 pub use eth_impl::*;
 pub use eth_logs_window::FilterLogs;
@@ -137,6 +141,8 @@ pub use eth_node_capability::{spawn_platform_node_probe, swap_depth, CallState, 
 pub use eth_nodes::EnableWait;
 pub(crate) use eth_nodes::{nodes_to_ask, usable_hosts, with_the_rest};
 pub(crate) use eth_nonce_round::NonceRound;
+pub(crate) use eth_read_cache::EvmReadCache;
+pub(crate) use eth_read_cache::ReadCacheTimes;
 pub(crate) use eth_stale_nonce::{AcceptedNonces, NonceLockGuard, NonceLocks, BUILD_NONCE_STEP_LIMIT_S};
 pub use eth_types::*;
 pub(crate) use secret_hash_value::{check_payment_secret_hash_arg, contract_secret_hash};
@@ -177,10 +183,13 @@ mod eth_nonce_one_rule_tests;
 mod eth_claim_fee_raise_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod eth_node_health_http_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod eth_read_cache_tests;
 #[cfg(test)] mod eth_secret_hash_tests;
 #[cfg(test)] mod eth_stale_nonce_tests;
 #[cfg(test)] mod eth_swap_evidence_tests;
 #[cfg(test)] mod eth_tests;
+#[cfg(test)] mod eth_v2_allowance_tests;
 #[cfg(test)] mod fee_service_url_tests;
 #[cfg(test)] mod typed_tx_vector_tests;
 // Local `geth --dev` integration tests for the v1 ETH/ERC20 HTLC payment +

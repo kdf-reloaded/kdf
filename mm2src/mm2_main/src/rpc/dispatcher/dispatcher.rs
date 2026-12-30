@@ -81,6 +81,7 @@ use coins_activation::{cancel_init_standalone_coin, cancel_l2_activation, enable
                        enable_tendermint_token, enable_token, init_l2, init_l2_status, init_l2_user_action,
                        init_standalone_coin, init_standalone_coin_status, init_standalone_coin_user_action};
 use common::log::{debug, warn};
+use common::request_caller::{with_caller, RequestCaller};
 use common::HttpStatusCode;
 use futures::Future as Future03;
 use http::Response;
@@ -260,13 +261,16 @@ async fn dispatcher_v2(request: MmRpcRequest, ctx: MmArc) -> DispatcherResult<Re
         "disable_coin" => handle_mmrpc(ctx, request, disable_coin_core).await,
         "electrum_servers" => handle_mmrpc(ctx, request, electrum_servers_rpc).await,
         "enable_bch_with_tokens" => handle_mmrpc(ctx, request, enable_platform_coin_with_tokens::<BchCoin>).await,
-        // `enable_erc20` and its alias `enable_nft` share one single-token handler (CRD ch. 35 R35.2.4).
-        "enable_erc20" => handle_mmrpc(ctx, request, enable_evm_token).await,
+        // `enable_erc20` and its alias `enable_nft` share one single-token handler (CRD ch. 35 R35.2.4). The node
+        // requests of the EVM activations count under `activation` (CRD ch.35, status note of 2026-12-26 after T35.67,
+        // item 2).
+        "enable_erc20" => with_caller(RequestCaller::Activation, handle_mmrpc(ctx, request, enable_evm_token)).await,
         "enable_eth_with_tokens" => {
             evm_swap_contract_members_strict(&ctx, &request.params)?;
-            handle_mmrpc(ctx, request, enable_platform_coin_with_tokens::<EthCoin>).await
+            let activation = handle_mmrpc(ctx, request, enable_platform_coin_with_tokens::<EthCoin>);
+            with_caller(RequestCaller::Activation, activation).await
         },
-        "enable_nft" => handle_mmrpc(ctx, request, enable_evm_token).await,
+        "enable_nft" => with_caller(RequestCaller::Activation, handle_mmrpc(ctx, request, enable_evm_token)).await,
         "enable_sia" => handle_mmrpc(ctx, request, init_standalone_coin::<SiaCoin>).await,
         "enable_slp" => handle_mmrpc(ctx, request, enable_token::<SlpToken>).await,
         // Solana (CRD ch.40 R40.1.1): the primary pair and the compatibility pair, on every target.
@@ -353,7 +357,13 @@ async fn dispatcher_v2(request: MmRpcRequest, ctx: MmArc) -> DispatcherResult<Re
         "setprice" => handle_mmrpc(ctx, request, set_price_core).await,
         "sign_message" => handle_mmrpc(ctx, request, sign_message).await,
         "stop" => handle_mmrpc(ctx, request, stop_core).await,
-        SWAP_RECOVERY_STATUS_METHOD => handle_mmrpc(ctx, request, swap_recovery_status_core).await,
+        SWAP_RECOVERY_STATUS_METHOD => {
+            with_caller(
+                RequestCaller::Swap,
+                handle_mmrpc(ctx, request, swap_recovery_status_core),
+            )
+            .await
+        },
         "start_simple_market_maker_bot" => handle_mmrpc(ctx, request, start_simple_market_maker_bot).await,
         "start_version_stat_collection" => handle_mmrpc(ctx, request, start_version_stat_collection).await,
         "stop_simple_market_maker_bot" => handle_mmrpc(ctx, request, stop_simple_market_maker_bot).await,

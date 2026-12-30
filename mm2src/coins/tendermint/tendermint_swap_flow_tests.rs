@@ -12,14 +12,15 @@
 //! throwaway keys; no address in this file holds funds.
 
 use super::htlc::{ClaimHtlcMsg, ClaimHtlcProto, CreateHtlcMsg, CreateHtlcProto, HtlcType, QueryHtlcRequestProto};
-use super::tendermint_types::{tendermint_protocol_info_supported, tendermint_wallet_only};
+use super::tendermint_types::{tendermint_protocol_info, tendermint_protocol_info_supported, tendermint_wallet_only};
 use super::{tendermint_coin_from_conf_and_request, tendermint_coin_from_conf_and_request_with_global_hd,
             CosmosTransaction, RpcNode, TendermintActivationPolicy, TendermintCoin, TendermintCoinImpl,
             TendermintConf, TendermintInitErrorKind, TendermintProtocolInfo, TendermintToken};
+use crate::coin_protocol_capability::{declares_capability, maker_lock_is_multiplied, CAPABILITY_MAKER_LOCK_MULTIPLIED};
 use crate::rpc_command::get_my_address::PathToAddress;
-use crate::{DexFee, DexFeeBurnDestination, FeeApproxStage, FoundSwapTxSpend, MarketCoinOps, MmCoin, PrivKeyPolicy,
-            SwapOps, TradePreimageValue, TransactionEnum, TransactionErr, ValidateFeeArgs, ValidatePaymentInput,
-            WithdrawRequest};
+use crate::{DexFee, DexFeeBurnDestination, FeeApproxStage, FoundSwapTxSpend, MarketCoinOps, MmCoin, MmCoinEnum,
+            PaymentBlockLock, PrivKeyPolicy, SwapOps, TradePreimageValue, TransactionEnum, TransactionErr,
+            ValidateFeeArgs, ValidatePaymentInput, WithdrawRequest};
 use bigdecimal::BigDecimal;
 use common::mm_number::MmNumber;
 use cosmrs::crypto::secp256k1::SigningKey;
@@ -587,8 +588,14 @@ struct IrisHtlcWire {
     id: String,
     #[prost(string, tag = "7")]
     hash_lock: String,
+    #[prost(string, tag = "8")]
+    secret: String,
+    #[prost(uint64, tag = "10")]
+    expiration_height: u64,
     #[prost(int32, tag = "11")]
     state: i32,
+    #[prost(uint64, tag = "12")]
+    closed_block: u64,
 }
 
 #[derive(prost::Message)]
@@ -603,8 +610,14 @@ struct NucleusHtlcWire {
     id: String,
     #[prost(string, tag = "5")]
     hash_lock: String,
+    #[prost(string, tag = "6")]
+    secret: String,
+    #[prost(uint64, tag = "8")]
+    expiration_height: u64,
     #[prost(int32, tag = "9")]
     state: i32,
+    #[prost(uint64, tag = "10")]
+    closed_block: u64,
 }
 
 #[derive(prost::Message)]
@@ -621,14 +634,45 @@ fn htlc_answer(chain: Chain, id: &str, state: i32) -> Json {
     htlc_answer_with_lock(chain, id, state, hex::encode(secret_hash()))
 }
 
+/// The expiry height of the HTLC records the tests script unless a test names one.
+const DEFAULT_EXPIRATION_HEIGHT: u64 = 5_000;
+
 /// The HTLC query answer for an HTLC that the module recorded with the given hash lock text.
 fn htlc_answer_with_lock(chain: Chain, id: &str, state: i32, hash_lock: String) -> Json {
+    htlc_answer_at_heights(chain, id, state, hash_lock, DEFAULT_EXPIRATION_HEIGHT, 0)
+}
+
+/// The HTLC query answer for an HTLC the module recorded with the given expiry and closing heights.
+fn htlc_answer_at_heights(
+    chain: Chain,
+    id: &str,
+    state: i32,
+    hash_lock: String,
+    expiration_height: u64,
+    closed_block: u64,
+) -> Json {
+    htlc_answer_with_secret(chain, id, state, hash_lock, expiration_height, closed_block, "")
+}
+
+/// The same with the secret the module's record holds (empty for an HTLC that was not claimed).
+fn htlc_answer_with_secret(
+    chain: Chain,
+    id: &str,
+    state: i32,
+    hash_lock: String,
+    expiration_height: u64,
+    closed_block: u64,
+    secret: &str,
+) -> Json {
     let bytes = match chain {
         Chain::Iris => IrisHtlcAnswer {
             htlc: Some(IrisHtlcWire {
                 id: id.to_owned(),
                 hash_lock,
+                secret: secret.to_owned(),
+                expiration_height,
                 state,
+                closed_block,
             }),
         }
         .encode_to_vec(),
@@ -636,7 +680,10 @@ fn htlc_answer_with_lock(chain: Chain, id: &str, state: i32, hash_lock: String) 
             htlc: Some(NucleusHtlcWire {
                 id: id.to_owned(),
                 hash_lock,
+                secret: secret.to_owned(),
+                expiration_height,
                 state,
+                closed_block,
             }),
         }
         .encode_to_vec(),
@@ -776,8 +823,30 @@ fn tm_flow_htlc_id_is_the_upper_case_sha256_of_hash_from_to_and_amount() {
 }
 
 // ---------------------------------------------------------------------------
-// validate_maker_payment / validate_taker_payment (§18.5)
+// validate_maker_payment / validate_taker_payment (§18.5, CRD ch.18 R18.11.76, R18.11.84)
 // ---------------------------------------------------------------------------
+
+/// The lock duration of the test swaps, in seconds; with the 5 second block time of the test chains it is 1,560
+/// blocks, and the multiplied figure (twice it) is 3,120 blocks.
+const LOCK_DURATION: u64 = 7_800;
+const BASE_BLOCKS: u64 = 1_560;
+const MULTIPLIED_BLOCKS: u64 = 3_120;
+
+/// The block lock a swap machine asks under the base choice: exactly the lock duration.
+fn base_lock() -> PaymentBlockLock {
+    PaymentBlockLock {
+        seconds: LOCK_DURATION,
+        at_least: false,
+    }
+}
+
+/// The block lock the taker asks of a maker payment under the multiplied choice: at least twice the lock duration.
+fn multiplied_lock() -> PaymentBlockLock {
+    PaymentBlockLock {
+        seconds: LOCK_DURATION * 2,
+        at_least: true,
+    }
+}
 
 fn payment_input(tx: Vec<u8>, taker_pub: Vec<u8>, maker_pub: Vec<u8>, amount: &str) -> ValidatePaymentInput {
     ValidatePaymentInput {
@@ -807,59 +876,153 @@ fn payment_tx(
     signed_tx_bytes(&fx.coin, chain, any)
 }
 
-/// The maker (the peer) paid us: validates the transaction as the maker payment of a 1.5 coin swap.
-fn validate_maker(fx: &Fixture, tx: Vec<u8>) -> Result<(), String> {
+/// The id the module records an HTLC of 1.5 coins from `sender` to us under.
+fn payment_htlc_id(fx: &Fixture, chain: Chain, sender: &AccountId) -> String {
+    sha256_upper(&[
+        secret_hash().as_slice(),
+        sender.to_bytes().as_slice(),
+        fx.coin.account_id.to_bytes().as_slice(),
+        format!("{}{}", AMOUNT_SAT, chain.denom()).as_bytes(),
+    ])
+}
+
+/// A node that holds `copy` as the transaction of the requested hash (none when `None`), and whose module holds the
+/// HTLC of 1.5 coins from the peer to us in `state` (no record when `None`).
+fn script_payment_node(fx: &Fixture, chain: Chain, copy: Option<Vec<u8>>, state: Option<i32>) {
+    let node_copy = GetTxResponse {
+        tx: copy.map(|bytes| Tx::decode(bytes.as_slice()).expect("a transaction")),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let id = payment_htlc_id(fx, chain, &account(chain, &pubkey(&PEER_KEY)));
+    fx.node.answer(move |method, params| match method {
+        "abci_query" if params["path"] == "/cosmos.tx.v1beta1.Service/GetTx" => Some(abci_value(&node_copy)),
+        "abci_query" if params["path"] == chain.query_path() => match state {
+            Some(state) if requested_htlc_id(params).as_deref() == Some(id.as_str()) => {
+                Some(htlc_answer(chain, &id, state))
+            },
+            _ => Some(abci_value(&[])),
+        },
+        _ => None,
+    });
+}
+
+/// The maker (the peer) paid us: validates the transaction as the maker payment of a 1.5 coin swap, with the node
+/// holding exactly that transaction and the HTLC open.
+fn validate_maker_with(fx: &Fixture, chain: Chain, tx: Vec<u8>, lock: PaymentBlockLock) -> Result<(), String> {
+    script_payment_node(fx, chain, Some(tx.clone()), Some(STATE_OPEN));
     let input = payment_input(tx, pubkey(&OWN_KEY), pubkey(&PEER_KEY), "1.5");
-    common::block_on(fx.coin.validate_maker_payment(input).compat())
+    common::block_on(fx.coin.validate_maker_payment_with_block_lock(input, lock).compat())
 }
 
 /// The taker (the peer) paid us: validates the transaction as the taker payment of a 1.5 coin swap.
-fn validate_taker(fx: &Fixture, tx: Vec<u8>) -> Result<(), String> {
+fn validate_taker_with(fx: &Fixture, chain: Chain, tx: Vec<u8>, lock: PaymentBlockLock) -> Result<(), String> {
+    script_payment_node(fx, chain, Some(tx.clone()), Some(STATE_OPEN));
     let input = payment_input(tx, pubkey(&PEER_KEY), pubkey(&OWN_KEY), "1.5");
-    common::block_on(fx.coin.validate_taker_payment(input).compat())
+    common::block_on(fx.coin.validate_taker_payment_with_block_lock(input, lock).compat())
+}
+
+/// A maker payment of the peer to us that satisfies every check under the base choice.
+fn good_payment(fx: &Fixture, chain: Chain) -> Vec<u8> {
+    payment_tx(
+        fx,
+        chain,
+        &account(chain, &pubkey(&PEER_KEY)),
+        &fx.coin.account_id.clone(),
+        coin_of(chain, AMOUNT_SAT),
+        hex::encode(secret_hash()),
+        BASE_BLOCKS,
+    )
 }
 
 #[test]
 fn tm_flow_validate_payment_accepts_a_matching_payment() {
+    // CRD ch.18 R18.11.76: a payment that satisfies every check passes, for the maker payment and the taker payment
+    // alike, in both dialects.
     for chain in Chain::BOTH {
         let fx = fixture(chain);
-        let peer = account(chain, &pubkey(&PEER_KEY));
-        let own = fx.coin.account_id.clone();
-        let hash_lock = hex::encode(secret_hash());
-
-        let tx = payment_tx(
-            &fx,
-            chain,
-            &peer,
-            &own,
-            coin_of(chain, AMOUNT_SAT),
-            hash_lock.clone(),
-            1_000,
-        );
-        assert_eq!(validate_maker(&fx, tx.clone()), Ok(()));
-        assert_eq!(validate_taker(&fx, tx), Ok(()));
-
-        // The hash lock is compared without regard to the letter case.
-        let tx = payment_tx(
-            &fx,
-            chain,
-            &peer,
-            &own,
-            coin_of(chain, AMOUNT_SAT),
-            hash_lock.to_uppercase(),
-            1_000,
-        );
-        assert_eq!(validate_maker(&fx, tx), Ok(()));
+        let tx = good_payment(&fx, chain);
+        assert_eq!(validate_maker_with(&fx, chain, tx.clone(), base_lock()), Ok(()));
+        assert_eq!(validate_taker_with(&fx, chain, tx, base_lock()), Ok(()));
     }
 }
 
 #[test]
-fn tm_flow_validate_payment_rejects_a_wrong_hash_lock() {
+fn tm_flow_validate_payment_asks_the_node_for_its_copy_and_the_htlc_by_their_names() {
+    // CRD ch.18 R18.11.76: the node copy is asked for by the upper-case hex SHA-256 of the supplied bytes, and the
+    // HTLC under the id of R18.11.12.
+    for chain in Chain::BOTH {
+        let fx = fixture(chain);
+        let tx = good_payment(&fx, chain);
+        assert_eq!(validate_maker_with(&fx, chain, tx.clone(), base_lock()), Ok(()));
+        let queries = fx.node.requests("abci_query");
+        let paths: Vec<&str> = queries.iter().filter_map(|q| q["path"].as_str()).collect();
+        assert!(paths.contains(&"/cosmos.tx.v1beta1.Service/GetTx"), "{paths:?}");
+        assert!(paths.contains(&chain.query_path()), "{paths:?}");
+        let get_tx = queries
+            .iter()
+            .find(|q| q["path"] == "/cosmos.tx.v1beta1.Service/GetTx")
+            .expect("a GetTx query");
+        let data = hex::decode(get_tx["data"].as_str().expect("query data")).expect("hex data");
+        let request = GetTxRequest::decode(data.as_slice()).expect("a GetTx request");
+        assert_eq!(request.hash, sha256_upper(&[tx.as_slice()]));
+        let id = payment_htlc_id(&fx, chain, &account(chain, &pubkey(&PEER_KEY)));
+        let htlc_query = queries
+            .iter()
+            .find(|q| q["path"] == chain.query_path())
+            .expect("an HTLC query");
+        assert_eq!(requested_htlc_id(htlc_query), Some(id));
+    }
+}
+
+/// The payment is refused, with the given text in the error, under the base choice and for both roles.
+fn assert_payment_refused(fx: &Fixture, chain: Chain, tx: Vec<u8>, needle: &str) {
+    let err = validate_maker_with(fx, chain, tx.clone(), base_lock()).expect_err("the maker payment is refused");
+    assert!(err.contains(needle), "{err}");
+    let err = validate_taker_with(fx, chain, tx, base_lock()).expect_err("the taker payment is refused");
+    assert!(err.contains(needle), "{err}");
+}
+
+#[test]
+fn tm_flow_validate_payment_refuses_a_transaction_without_exactly_one_message() {
+    // CRD ch.18 R18.11.76, the form: the body holds exactly one message.
+    for chain in Chain::BOTH {
+        let fx = fixture(chain);
+        let peer = account(chain, &pubkey(&PEER_KEY));
+        let own = fx.coin.account_id.clone();
+        let one = create_htlc_any(
+            chain,
+            &peer,
+            &own,
+            coin_of(chain, AMOUNT_SAT),
+            hex::encode(secret_hash()),
+            BASE_BLOCKS,
+        );
+        let two = signed_tx_with(&fx.coin, chain, vec![one.clone(), one], "");
+        assert_payment_refused(&fx, chain, two, "expected exactly one");
+        let none = signed_tx_with(&fx.coin, chain, vec![], "");
+        assert_payment_refused(&fx, chain, none, "expected exactly one");
+    }
+}
+
+#[test]
+fn tm_flow_validate_payment_refuses_a_message_that_is_not_a_create_htlc_message_of_the_dialect() {
+    // CRD ch.18 R18.11.76, the message: the value is decoded as the dialect's create message; a claim message is not.
+    let fx = fixture(Chain::Iris);
+    let claim = fx
+        .coin
+        .gen_claim_htlc_tx("00".repeat(32), &PREIMAGE)
+        .expect("a claim-HTLC message");
+    let tx = signed_tx_bytes(&fx.coin, Chain::Iris, claim.msg_payload);
+    assert_payment_refused(&fx, Chain::Iris, tx, "");
+}
+
+#[test]
+fn tm_flow_validate_payment_refuses_a_wrong_hash_lock() {
     let fx = fixture(Chain::Iris);
     let peer = account(Chain::Iris, &pubkey(&PEER_KEY));
     let own = fx.coin.account_id.clone();
     let other_hash = hex::encode(Sha256::digest(b"another preimage"));
-
     let tx = payment_tx(
         &fx,
         Chain::Iris,
@@ -867,96 +1030,316 @@ fn tm_flow_validate_payment_rejects_a_wrong_hash_lock() {
         &own,
         coin_of(Chain::Iris, AMOUNT_SAT),
         other_hash,
-        1_000,
+        BASE_BLOCKS,
     );
-    let err = validate_maker(&fx, tx).expect_err("the payment is refused");
-    assert!(err.contains("Invalid secret hash"), "{err}");
+    assert_payment_refused(&fx, Chain::Iris, tx, "differs from the expected");
 }
 
 #[test]
-fn tm_flow_validate_payment_rejects_a_wrong_sender() {
+fn tm_flow_validate_payment_compares_the_hash_lock_text_exactly() {
+    // CRD ch.18 precision on R18.11.3: the payment validation compares the hash-lock text exactly, so a create message
+    // whose hash lock is upper-case hex fails.
+    for chain in Chain::BOTH {
+        let fx = fixture(chain);
+        let peer = account(chain, &pubkey(&PEER_KEY));
+        let own = fx.coin.account_id.clone();
+        let tx = payment_tx(
+            &fx,
+            chain,
+            &peer,
+            &own,
+            coin_of(chain, AMOUNT_SAT),
+            hex::encode_upper(secret_hash()),
+            BASE_BLOCKS,
+        );
+        assert_payment_refused(&fx, chain, tx, "differs from the expected");
+    }
+}
+
+#[test]
+fn tm_flow_validate_payment_refuses_a_wrong_sender_or_receiver() {
     let fx = fixture(Chain::Iris);
+    let peer = account(Chain::Iris, &pubkey(&PEER_KEY));
     let third = account(Chain::Iris, &pubkey(&THIRD_KEY));
     let own = fx.coin.account_id.clone();
     let hash_lock = hex::encode(secret_hash());
+    let coin = coin_of(Chain::Iris, AMOUNT_SAT);
 
-    let tx = payment_tx(
+    let from_third = payment_tx(
         &fx,
         Chain::Iris,
         &third,
         &own,
-        coin_of(Chain::Iris, AMOUNT_SAT),
-        hash_lock,
-        1_000,
+        coin.clone(),
+        hash_lock.clone(),
+        BASE_BLOCKS,
     );
-    let err = validate_maker(&fx, tx).expect_err("the payment is refused");
-    assert!(err.contains("HTLC sender"), "{err}");
+    assert_payment_refused(&fx, Chain::Iris, from_third, "differs from the expected");
+    let to_third = payment_tx(&fx, Chain::Iris, &peer, &third, coin, hash_lock, BASE_BLOCKS);
+    assert_payment_refused(&fx, Chain::Iris, to_third, "differs from the expected");
 }
 
 #[test]
-fn tm_flow_validate_payment_rejects_a_wrong_receiver() {
-    let fx = fixture(Chain::Iris);
-    let peer = account(Chain::Iris, &pubkey(&PEER_KEY));
-    let third = account(Chain::Iris, &pubkey(&THIRD_KEY));
-    let hash_lock = hex::encode(secret_hash());
-
-    let tx = payment_tx(
-        &fx,
-        Chain::Iris,
-        &peer,
-        &third,
-        coin_of(Chain::Iris, AMOUNT_SAT),
-        hash_lock,
-        1_000,
-    );
-    let err = validate_maker(&fx, tx).expect_err("the payment is refused");
-    assert!(err.contains("HTLC receiver"), "{err}");
-}
-
-#[test]
-fn tm_flow_validate_payment_rejects_a_wrong_amount_or_denom() {
+fn tm_flow_validate_payment_refuses_a_wrong_amount_coin_count_or_denom() {
     let fx = fixture(Chain::Iris);
     let peer = account(Chain::Iris, &pubkey(&PEER_KEY));
     let own = fx.coin.account_id.clone();
     let hash_lock = hex::encode(secret_hash());
+    let chain = Chain::Iris;
 
-    for wrong in [
-        coin_of(Chain::Iris, AMOUNT_SAT - 1),
-        coin_of(Chain::Iris, AMOUNT_SAT + 1),
-        Coin {
+    // An amount one base unit off, and another denomination.
+    for wrong in [coin_of(chain, AMOUNT_SAT - 1), coin_of(chain, AMOUNT_SAT + 1), Coin {
+        denom: "uother".parse().expect("a valid denom"),
+        amount: AMOUNT_SAT.into(),
+    }] {
+        let tx = payment_tx(&fx, chain, &peer, &own, wrong, hash_lock.clone(), BASE_BLOCKS);
+        assert_payment_refused(&fx, chain, tx, "differs from the expected");
+    }
+
+    // Two coins, the expected one among them.
+    let two_coins = CreateHtlcMsg::new(
+        chain.htlc_type(),
+        peer.clone(),
+        own.clone(),
+        vec![coin_of(chain, AMOUNT_SAT), Coin {
             denom: "uother".parse().expect("a valid denom"),
-            amount: AMOUNT_SAT.into(),
-        },
-    ] {
-        let tx = payment_tx(&fx, Chain::Iris, &peer, &own, wrong, hash_lock.clone(), 1_000);
-        let err = validate_maker(&fx, tx).expect_err("the payment is refused");
-        assert!(err.contains("Invalid HTLC amount"), "{err}");
+            amount: 1u64.into(),
+        }],
+        hash_lock,
+        0,
+        BASE_BLOCKS,
+    )
+    .to_any()
+    .expect("a create-HTLC message");
+    let tx = signed_tx_bytes(&fx.coin, chain, two_coins);
+    assert_payment_refused(&fx, chain, tx, "differs from the expected");
+}
+
+#[test]
+fn tm_flow_validate_payment_refuses_a_timestamp_other_than_zero_and_foreign_iris_fields() {
+    // CRD ch.18 R18.11.76, the equality: `timestamp` is 0; in the Iris dialect the two other-chain fields are empty and
+    // `transfer` is false.
+    for chain in Chain::BOTH {
+        let fx = fixture(chain);
+        let peer = account(chain, &pubkey(&PEER_KEY));
+        let own = fx.coin.account_id.clone();
+        let build = |edit: &dyn Fn(&mut CreateHtlcMsg)| {
+            let mut msg = CreateHtlcMsg::new(
+                chain.htlc_type(),
+                peer.clone(),
+                own.clone(),
+                vec![coin_of(chain, AMOUNT_SAT)],
+                hex::encode(secret_hash()),
+                0,
+                BASE_BLOCKS,
+            );
+            edit(&mut msg);
+            signed_tx_bytes(&fx.coin, chain, msg.to_any().expect("a create-HTLC message"))
+        };
+
+        let with_timestamp = build(&|msg| match msg {
+            CreateHtlcMsg::Iris(m) => m.timestamp = 1,
+            CreateHtlcMsg::Nucleus(m) => m.timestamp = 1,
+        });
+        assert_payment_refused(&fx, chain, with_timestamp, "differs from the expected");
+
+        if let Chain::Iris = chain {
+            let with_receiver = build(&|msg| {
+                if let CreateHtlcMsg::Iris(m) = msg {
+                    m.receiver_on_other_chain = "other".to_owned();
+                }
+            });
+            assert_payment_refused(&fx, chain, with_receiver, "differs from the expected");
+            let with_sender = build(&|msg| {
+                if let CreateHtlcMsg::Iris(m) = msg {
+                    m.sender_on_other_chain = "other".to_owned();
+                }
+            });
+            assert_payment_refused(&fx, chain, with_sender, "differs from the expected");
+            let with_transfer = build(&|msg| {
+                if let CreateHtlcMsg::Iris(m) = msg {
+                    m.transfer = true;
+                }
+            });
+            assert_payment_refused(&fx, chain, with_transfer, "differs from the expected");
+        }
     }
 }
 
 #[test]
-fn tm_flow_validate_payment_today_accepts_any_time_lock() {
-    // CRD ch.18 §18.5: the payment is validated against the negotiated parameters, and the lock time is one of
-    // them. Today the time lock of the HTLC is not compared with the negotiated one at all (gap G1): a lock of
-    // one block and one of the chain's maximum are both accepted. The later fix turns these two into refusals.
-    let fx = fixture(Chain::Iris);
-    let peer = account(Chain::Iris, &pubkey(&PEER_KEY));
-    let own = fx.coin.account_id.clone();
-    let hash_lock = hex::encode(secret_hash());
+fn tm_flow_validate_payment_refuses_a_node_copy_that_differs_or_is_missing() {
+    // CRD ch.18 R18.11.76, the node copy: the transaction the node returns encodes to exactly the supplied bytes;
+    // an answer without a transaction fails.
+    for chain in Chain::BOTH {
+        let fx = fixture(chain);
+        let tx = good_payment(&fx, chain);
+        let other = signed_tx_with(&fx.coin, chain, vec![], "another transaction");
 
-    for blocks in [1, 34_560, 10_000_000] {
-        let tx = payment_tx(
+        script_payment_node(&fx, chain, Some(other), Some(STATE_OPEN));
+        let input = payment_input(tx.clone(), pubkey(&OWN_KEY), pubkey(&PEER_KEY), "1.5");
+        let err = common::block_on(
+            fx.coin
+                .validate_maker_payment_with_block_lock(input, base_lock())
+                .compat(),
+        )
+        .expect_err("the payment is refused");
+        assert!(err.contains("differs from the copy held by the node"), "{err}");
+
+        script_payment_node(&fx, chain, None, Some(STATE_OPEN));
+        let input = payment_input(tx, pubkey(&OWN_KEY), pubkey(&PEER_KEY), "1.5");
+        let err = common::block_on(
+            fx.coin
+                .validate_maker_payment_with_block_lock(input, base_lock())
+                .compat(),
+        )
+        .expect_err("the payment is refused");
+        assert!(err.contains("cannot be fetched from the node"), "{err}");
+    }
+}
+
+#[test]
+fn tm_flow_validate_payment_needs_an_open_htlc_record() {
+    // CRD ch.18 R18.11.76, the HTLC record: it exists (an answer without a record fails, R18.11.53) and is `Open`; a
+    // `Completed` or `Refunded` record fails with the distinct unexpected-payment-state error.
+    for chain in Chain::BOTH {
+        let fx = fixture(chain);
+        let tx = good_payment(&fx, chain);
+        let input = payment_input(tx.clone(), pubkey(&OWN_KEY), pubkey(&PEER_KEY), "1.5");
+
+        script_payment_node(&fx, chain, Some(tx.clone()), None);
+        let err = common::block_on(
+            fx.coin
+                .validate_maker_payment_with_block_lock(input.clone(), base_lock())
+                .compat(),
+        )
+        .expect_err("a payment without a record is refused");
+        assert!(err.contains("holds no HTLC"), "{err}");
+        assert!(!err.contains("Unexpected payment state"), "{err}");
+
+        for state in [STATE_COMPLETED, STATE_REFUNDED] {
+            script_payment_node(&fx, chain, Some(tx.clone()), Some(state));
+            let err = common::block_on(
+                fx.coin
+                    .validate_maker_payment_with_block_lock(input.clone(), base_lock())
+                    .compat(),
+            )
+            .expect_err("a payment that is not open is refused");
+            assert!(err.starts_with("Unexpected payment state:"), "{err}");
+        }
+    }
+}
+
+#[test]
+fn tm_flow_validate_payment_base_lock_is_exactly_the_expected_block_count() {
+    // CRD ch.18 R18.11.84: under the base choice, and for every taker payment, `time_lock` equals the block count of
+    // the lock duration at the receiver's own `avg_blocktime`: one block more and one block less each fail.
+    let chain = Chain::Iris;
+    let fx = fixture(chain);
+    let peer = account(chain, &pubkey(&PEER_KEY));
+    let own = fx.coin.account_id.clone();
+    let with_blocks = |blocks: u64| {
+        payment_tx(
             &fx,
-            Chain::Iris,
+            chain,
             &peer,
             &own,
-            coin_of(Chain::Iris, AMOUNT_SAT),
-            hash_lock.clone(),
+            coin_of(chain, AMOUNT_SAT),
+            hex::encode(secret_hash()),
             blocks,
-        );
-        assert_eq!(validate_maker(&fx, tx.clone()), Ok(()));
-        assert_eq!(validate_taker(&fx, tx), Ok(()));
+        )
+    };
+    assert_eq!(fx.coin.estimate_blocks_from_duration(LOCK_DURATION) as u64, BASE_BLOCKS);
+    assert_eq!(
+        validate_maker_with(&fx, chain, with_blocks(BASE_BLOCKS), base_lock()),
+        Ok(())
+    );
+    assert_eq!(
+        validate_taker_with(&fx, chain, with_blocks(BASE_BLOCKS), base_lock()),
+        Ok(())
+    );
+    for blocks in [BASE_BLOCKS - 1, BASE_BLOCKS + 1, 1, 34_560] {
+        let err = validate_maker_with(&fx, chain, with_blocks(blocks), base_lock()).expect_err("refused");
+        assert!(err.contains("is not the expected"), "{err}");
+        let err = validate_taker_with(&fx, chain, with_blocks(blocks), base_lock()).expect_err("refused");
+        assert!(err.contains("is not the expected"), "{err}");
     }
+    // A taker payment is validated exactly even under the multiplied choice: the machine passes the base figure.
+    assert!(validate_taker_with(&fx, chain, with_blocks(MULTIPLIED_BLOCKS), base_lock()).is_err());
+}
+
+#[test]
+fn tm_flow_validate_payment_multiplied_lock_is_at_least_the_multiplied_block_count() {
+    // CRD ch.18 R18.11.84: under the multiplied choice the taker requires the maker payment's `time_lock` to be at
+    // least the block count of the multiplied figure: the base count fails, the multiplied count and one more pass.
+    let chain = Chain::Iris;
+    let fx = fixture(chain);
+    let peer = account(chain, &pubkey(&PEER_KEY));
+    let own = fx.coin.account_id.clone();
+    let with_blocks = |blocks: u64| {
+        payment_tx(
+            &fx,
+            chain,
+            &peer,
+            &own,
+            coin_of(chain, AMOUNT_SAT),
+            hex::encode(secret_hash()),
+            blocks,
+        )
+    };
+    assert_eq!(
+        fx.coin.estimate_blocks_from_duration(LOCK_DURATION * 2) as u64,
+        MULTIPLIED_BLOCKS
+    );
+    for blocks in [BASE_BLOCKS, MULTIPLIED_BLOCKS - 1] {
+        let err = validate_maker_with(&fx, chain, with_blocks(blocks), multiplied_lock()).expect_err("refused");
+        assert!(err.contains("is less than the required"), "{err}");
+    }
+    for blocks in [MULTIPLIED_BLOCKS, MULTIPLIED_BLOCKS + 1, 34_560] {
+        assert_eq!(
+            validate_maker_with(&fx, chain, with_blocks(blocks), multiplied_lock()),
+            Ok(())
+        );
+    }
+}
+
+#[test]
+fn tm_flow_payment_sends_and_checks_without_a_block_lock_answer_an_error() {
+    // CRD ch.18 R18.11.83: the figure comes from the swap machine; the operations that carry only an absolute
+    // locktime never derive a block count from it and the clock.
+    let fx = fixture(Chain::Iris);
+    let tx = good_payment(&fx, Chain::Iris);
+    let hash = secret_hash();
+    let amount = BigDecimal::from_str("1.5").expect("an amount");
+    let token = TendermintToken::new(
+        "IRIS-NYAN".to_owned(),
+        fx.coin.clone(),
+        6,
+        "unyan".parse().expect("a denom"),
+    );
+    for swap in [&fx.coin as &dyn SwapOps, &token as &dyn SwapOps] {
+        let maker = common::block_on(
+            swap.send_maker_payment(2_000_000_000, &[], &pubkey(&PEER_KEY), &hash, amount.clone(), &None)
+                .compat(),
+        );
+        let taker = common::block_on(
+            swap.send_taker_payment(2_000_000_000, &[], &pubkey(&PEER_KEY), &hash, amount.clone(), &None)
+                .compat(),
+        );
+        for result in [maker, taker] {
+            let err = result.expect_err("the send needs the block lock");
+            assert!(format!("{err:?}").contains("needs the block lock figure"), "{err:?}");
+        }
+        let input = payment_input(tx.clone(), pubkey(&OWN_KEY), pubkey(&PEER_KEY), "1.5");
+        for result in [
+            common::block_on(swap.validate_maker_payment(input.clone()).compat()),
+            common::block_on(swap.validate_taker_payment(input).compat()),
+        ] {
+            let err = result.expect_err("the check needs the block lock");
+            assert!(err.contains("needs the block lock figure"), "{err}");
+        }
+    }
+    // Nothing was sent to a node.
+    assert!(fx.node.requests("abci_query").is_empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -1000,6 +1383,8 @@ fn sent_check(fx: &Fixture, other: &[u8], amount: &str) -> Result<Option<Transac
 fn raw_tx_enum(bytes: &[u8]) -> TransactionEnum {
     TransactionEnum::CosmosTransaction(CosmosTransaction {
         data: TxRaw::decode(bytes).expect("a raw transaction"),
+        chain_refund: None,
+        claim_from_record: false,
     })
 }
 
@@ -1371,21 +1756,46 @@ fn tm_flow_search_for_swap_tx_spend_of_a_completed_htlc_is_the_claim() {
 }
 
 #[test]
-fn tm_flow_search_for_swap_tx_spend_today_gives_an_empty_tx_for_a_refunded_htlc() {
-    // CRD ch.18 §18.3.1: a refund is made by the chain, not by a transaction of ours, so there is no refund
-    // transaction to report. Today a refunded HTLC is reported as `Refunded` with an empty transaction (gap G3),
-    // which the swap state machine cannot tell from a real one. The later fix changes the answer to the outcome
-    // the state machine recognizes, and this test then expects it.
-    let fx = fixture(Chain::Iris);
-    let (payment, id) = own_payment(&fx, Chain::Iris);
-    script_htlc(&fx, Chain::Iris, &id, STATE_REFUNDED, Vec::new());
+fn tm_flow_search_for_swap_tx_spend_of_a_refunded_htlc_is_the_placeholder_with_the_chain_refund() {
+    // CRD ch.18 §18.3.1 and the status note of 2026-12-29 after D18.11.3, items 1 and 3: a refund is made by the
+    // chain, not by a transaction of ours, so the refunded outcome carries the empty placeholder transaction, and with
+    // it the HTLC id and the closing height the module recorded.
+    for chain in Chain::BOTH {
+        let fx = fixture(chain);
+        let (payment, id) = own_payment(&fx, chain);
+        let closing_height = 4_321;
+        fx.node.answer({
+            let id = id.clone();
+            move |method, params| match method {
+                "abci_query" if params["path"] == chain.query_path() => Some(htlc_answer_at_heights(
+                    chain,
+                    &id,
+                    STATE_REFUNDED,
+                    hex::encode(secret_hash()),
+                    4_300,
+                    closing_height,
+                )),
+                _ => None,
+            }
+        });
 
-    let empty = TransactionEnum::CosmosTransaction(CosmosTransaction { data: TxRaw::default() });
-    assert_eq!(
-        search_my(&fx, &payment),
-        Ok(Some(FoundSwapTxSpend::Refunded(empty.clone())))
-    );
-    assert_eq!(search_other(&fx, &payment), Ok(Some(FoundSwapTxSpend::Refunded(empty))));
+        let expected = TransactionEnum::CosmosTransaction(CosmosTransaction {
+            data: TxRaw::default(),
+            claim_from_record: false,
+            chain_refund: Some(crate::ChainRefund {
+                htlc_id: id,
+                closed_block: closing_height,
+            }),
+        });
+        assert_eq!(
+            search_my(&fx, &payment),
+            Ok(Some(FoundSwapTxSpend::Refunded(expected.clone())))
+        );
+        assert_eq!(
+            search_other(&fx, &payment),
+            Ok(Some(FoundSwapTxSpend::Refunded(expected)))
+        );
+    }
 }
 
 #[test]
@@ -1669,10 +2079,15 @@ fn tm_flow_wait_for_tx_spend_keeps_polling_past_a_failed_claim() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn tm_flow_refund_methods_today_answer_the_auto_refund_error() {
-    // CRD ch.18 §18.3.1: the chain refunds an expired HTLC by itself; the refund methods are to answer an outcome
-    // the swap state machine recognizes as "no refund transaction is needed". Today both answer a plain error
-    // with a fixed text (gap G3). The later fix changes the answer, and this test then expects the new outcome.
+fn tm_flow_refund_methods_answer_the_auto_refund_error() {
+    // CRD ch.18 §18.3.1 and the status note of 2026-12-29 after D18.11.3, item 2: the chain refunds an expired HTLC by
+    // itself, so a swap machine that finds the coin refunds its payments by the chain never calls the refund methods
+    // (it waits for the chain's refund instead). Called all the same, both answer a plain error with a fixed text and
+    // ask the node nothing.
+    for chain in Chain::BOTH {
+        let fx = fixture(chain);
+        assert!(fx.coin.refunds_own_payment_by_chain());
+    }
     for chain in Chain::BOTH {
         let fx = fixture(chain);
         let peer = pubkey(&PEER_KEY);
@@ -2539,11 +2954,19 @@ fn tm_flow_the_wallet_only_answer_of_the_coin_and_token_follows_the_prefix() {
     assert!(token.wallet_only(&fx.ctx));
 }
 
+/// The 25 bytes of CRD ch.18 R18.11.79: a MessagePack nil, then a map of one entry whose key is the 21 ASCII bytes of
+/// `maker_lock_multiplied` and whose value is `true`.
+fn capability_bytes() -> Vec<u8> {
+    let mut bytes = vec![0xc0, 0x81, 0xb5];
+    bytes.extend_from_slice(b"maker_lock_multiplied");
+    bytes.push(0xc3);
+    bytes
+}
+
 #[test]
-fn tm_flow_ibc_routing_is_never_advertised_or_accepted() {
-    // CRD ch.18 R18.11.25: Reloaded advertises no protocol information for the family, so no IBC routing channel
-    // travels with an order, and it declines a match whose counterparty information is not empty. The decline
-    // does not depend on the `ibc-routing-for-swaps` feature: the check is in the coin.
+fn tm_flow_protocol_info_is_the_capability_word_in_every_form() {
+    // CRD ch.18 R18.11.79 (T18.11.1, T18.11.24): the coin and the token send exactly the 25 bytes, whatever the
+    // message and the role, and the generic reader of the word finds the key.
     let fx = fixture(Chain::Iris);
     let token = TendermintToken::new(
         "IRIS-NYAN".to_owned(),
@@ -2551,25 +2974,113 @@ fn tm_flow_ibc_routing_is_never_advertised_or_accepted() {
         6,
         "unyan".parse().expect("a denom"),
     );
-    assert!(fx.coin.coin_protocol_info().is_empty());
-    assert!(token.coin_protocol_info().is_empty());
+    assert_eq!(capability_bytes().len(), 25);
+    assert_eq!(tendermint_protocol_info(), capability_bytes());
+    assert_eq!(fx.coin.coin_protocol_info(), capability_bytes());
+    assert_eq!(token.coin_protocol_info(), capability_bytes());
+    assert!(declares_capability(
+        &Some(fx.coin.coin_protocol_info()),
+        CAPABILITY_MAKER_LOCK_MULTIPLIED
+    ));
+    // The family requires nothing of a counterparty (CRD ch.59 R59.4C.1).
+    assert!(fx.coin.required_counterparty_capabilities().is_empty());
+    assert!(token.required_counterparty_capabilities().is_empty());
+}
 
-    for swaps_available in [false, true] {
-        for info in [Some(vec![1u8]), Some(b"channel-0".to_vec()), Some(vec![0u8; 64])] {
-            assert!(!tendermint_protocol_info_supported(swaps_available, &info));
-        }
-    }
-    // Empty information is what a counterparty without routing sends; it is accepted when swaps are on.
-    assert!(tendermint_protocol_info_supported(true, &None));
-    assert!(tendermint_protocol_info_supported(true, &Some(Vec::new())));
-    assert!(!tendermint_protocol_info_supported(false, &None));
-    assert!(!tendermint_protocol_info_supported(false, &Some(Vec::new())));
-
+#[test]
+fn tm_flow_acceptance_check_accepts_every_value_with_the_switch_on_and_none_with_it_off() {
+    // CRD ch.18 R18.11.80 (T18.11.24): with the switch on every value is accepted, absent, empty or of any content;
+    // with it off every value is declined. The coin and the token are built with the switch off in this build.
+    let fx = fixture(Chain::Iris);
+    let token = TendermintToken::new(
+        "IRIS-NYAN".to_owned(),
+        fx.coin.clone(),
+        6,
+        "unyan".parse().expect("a denom"),
+    );
+    let mut unknown_keys = vec![0xc0, 0x81, 0xa3];
+    unknown_keys.extend_from_slice(b"abc");
+    unknown_keys.push(0xc3);
+    let values = [
+        None,
+        Some(Vec::new()),
+        Some(capability_bytes()),
+        Some(unknown_keys),
+        Some(vec![1u8]),
+        Some(b"channel-0".to_vec()),
+        Some(vec![0u8; 64]),
+    ];
+    assert!(tendermint_protocol_info_supported(true));
+    assert!(!tendermint_protocol_info_supported(false));
     // With the build switch off, as here, the coin and the token decline every match.
-    for info in [None, Some(Vec::new()), Some(vec![1u8])] {
-        assert!(!fx.coin.is_coin_protocol_supported(&info));
-        assert!(!token.is_coin_protocol_supported(&info));
+    for info in &values {
+        assert!(!fx.coin.is_coin_protocol_supported(info));
+        assert!(!token.is_coin_protocol_supported(info));
     }
+}
+
+#[test]
+fn tm_flow_lock_choice_is_multiplied_only_for_a_tendermint_maker_coin_with_both_values_declaring() {
+    // CRD ch.18 R18.11.81 (T18.11.23): both values declare the key gives multiplied, for a coin and for a token;
+    // only one, neither, a key with the value false, unknown keys only, a truncated word and absent values give base;
+    // a maker coin of another family gives base.
+    let fx = fixture(Chain::Iris);
+    let coin = MmCoinEnum::from(fx.coin.clone());
+    let token = MmCoinEnum::from(TendermintToken::new(
+        "IRIS-NYAN".to_owned(),
+        fx.coin.clone(),
+        6,
+        "unyan".parse().expect("a denom"),
+    ));
+    let word = Some(capability_bytes());
+    let mut key_false = capability_bytes();
+    let last = key_false.len() - 1;
+    key_false[last] = 0xc2;
+    let mut unknown_only = vec![0xc0, 0x81, 0xa3];
+    unknown_only.extend_from_slice(b"abc");
+    unknown_only.push(0xc3);
+    let truncated = capability_bytes()[..20].to_vec();
+
+    for maker_coin in [&coin, &token] {
+        assert!(maker_lock_is_multiplied(maker_coin, &word, &word));
+        assert!(!maker_lock_is_multiplied(maker_coin, &word, &None));
+        assert!(!maker_lock_is_multiplied(maker_coin, &None, &word));
+        assert!(!maker_lock_is_multiplied(maker_coin, &None, &None));
+        assert!(!maker_lock_is_multiplied(maker_coin, &Some(Vec::new()), &word));
+        assert!(!maker_lock_is_multiplied(maker_coin, &Some(key_false.clone()), &word));
+        assert!(!maker_lock_is_multiplied(
+            maker_coin,
+            &word,
+            &Some(unknown_only.clone())
+        ));
+        assert!(!maker_lock_is_multiplied(maker_coin, &word, &Some(truncated.clone())));
+    }
+    // A maker coin of another family: base, though both values declare the key.
+    let other = MmCoinEnum::from(crate::TestCoin::default());
+    assert!(!maker_lock_is_multiplied(&other, &word, &word));
+}
+
+#[test]
+fn tm_flow_block_counts_follow_the_seconds_figure_at_the_receiver_block_time() {
+    // CRD ch.18 R18.11.74, R18.11.75 (T18.11.22): with `avg_blocktime` 6 the base figure of 7,800 seconds is 1,300
+    // blocks and the figure of a pair with a slow coin, 31,200 seconds, is 5,200 blocks.
+    let node = FakeNode::start();
+    let ctx = MmCtxBuilder::new()
+        .with_conf(json!({ "netid": mm2_net_config::SUPPORTED_NETIDS[0] }))
+        .into_mm_arc();
+    let mut conf = Chain::Iris.conf();
+    conf["avg_blocktime"] = json!(6);
+    let coin = common::block_on(tendermint_coin_from_conf_and_request(
+        &ctx,
+        Chain::Iris.ticker().to_owned(),
+        &conf,
+        vec![RpcNode::for_test(&node.url())],
+        &OWN_KEY,
+        false,
+    ))
+    .unwrap_or_else(|e| panic!("cannot build the test coin: {}", e));
+    assert_eq!(coin.estimate_blocks_from_duration(7_800), 1_300);
+    assert_eq!(coin.estimate_blocks_from_duration(31_200), 5_200);
 }
 
 // ---------------------------------------------------------------------------
@@ -2997,6 +3508,7 @@ fn tm_act_hd_withdrawal_is_signed_with_the_key_at_the_path() {
     }
 }
 
+mod chain_refund_tests;
 mod priority_fee_tests;
 mod tx_history_tests;
 mod wallet_connect_tests;

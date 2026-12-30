@@ -817,6 +817,12 @@ pub(crate) async fn build_eth_coin(
     };
     crate::request_fee_scope::per_coin_fee_estimate_cache_secs(&[conf, &platform_conf])
         .map_to_mm(EthCoinBuildError::InvalidConfig)?;
+    // CRD ch.35, status note of 2026-12-27 after T35.69, item 3: the coin's own `balance_cache_secs`, else (for a
+    // token) its platform's, at the same point and under the same inheritance.
+    // The settle time after a broadcast follows the platform coin's `avg_blocktime`; both are kept on the coin.
+    let platform_entry = matches!(protocol, CoinProtocol::ERC20 { .. }).then_some(&platform_conf);
+    let read_cache_times =
+        super::ReadCacheTimes::from_confs(conf, platform_entry).map_to_mm(EthCoinBuildError::InvalidConfig)?;
     // The gas-estimate multiplier (CRD R57.5.3b) is read at the same point and under the same inheritance.
     let estimate_gas_mult = coin_estimate_gas_mult(ctx, conf, &protocol)?;
     // Plan `legacy-claim-finality-and-fee-raise`, part 3: a token's own `claim_fee_raise_cap`, read from the token's
@@ -964,6 +970,7 @@ pub(crate) async fn build_eth_coin(
         custom_token: false,
         kept_send_looks: Default::default(),
         claim_fee_raise_cap,
+        read_cache_times,
     };
     // Every EVM platform activation route (legacy `enable`, v2, task, hardware wallet) ends here.
     if matches!(coin.coin_type, EthCoinType::Eth) {

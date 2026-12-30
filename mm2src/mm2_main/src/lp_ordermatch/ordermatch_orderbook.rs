@@ -944,6 +944,24 @@ pub async fn process_msg(ctx: MmArc, topics: Vec<String>, from_peer: String, msg
         .0
 }
 
+/// The full key of the signer of a connect message: the counterparty's message key of a version-two swap that the
+/// message starts (CRD ch.52 the status note after R5, item 2). `None`, logged, when it does not parse; the message is
+/// then dropped.
+fn connect_signer(pubkey: &mm2_p2p::PublicKey, message: &str) -> Option<secp256k1::PublicKey> {
+    match secp256k1::PublicKey::from_slice(&pubkey.to_bytes()) {
+        Ok(key) => Some(key),
+        Err(e) => {
+            log::warn!(
+                "{} dropped: its signer key {} does not parse: {}",
+                message,
+                pubkey.to_hex(),
+                e
+            );
+            None
+        },
+    }
+}
+
 /// Like [`process_msg`]; the second value tells whether a relay propagates the message with priority (CRD ch.32
 /// §32.9B R-MP1 item 2): a cancellation or a swap-negotiation message.
 pub async fn process_msg_with_priority(
@@ -982,11 +1000,18 @@ pub async fn process_msg_with_priority(
                     true
                 },
                 new_protocol::OrdermatchMessage::TakerConnect(taker_connect) => {
-                    process_taker_connect(ctx, pubkey.unprefixed().into(), taker_connect.into()).await;
+                    let Some(counterparty) = connect_signer(&pubkey, "TakerConnect") else {
+                        return (false, priority);
+                    };
+                    process_taker_connect(ctx, pubkey.unprefixed().into(), counterparty, taker_connect.into()).await;
                     true
                 },
                 new_protocol::OrdermatchMessage::MakerConnected(maker_connected) => {
-                    process_maker_connected(ctx, pubkey.unprefixed().into(), maker_connected.into()).await;
+                    let Some(counterparty) = connect_signer(&pubkey, "MakerConnected") else {
+                        return (false, priority);
+                    };
+                    process_maker_connected(ctx, pubkey.unprefixed().into(), counterparty, maker_connected.into())
+                        .await;
                     true
                 },
                 new_protocol::OrdermatchMessage::MakerOrderCancelled(cancelled_msg) => {

@@ -82,7 +82,7 @@ impl From<SlurpError> for GasStationReqErr {
     }
 }
 
-#[derive(Debug, Display)]
+#[derive(Clone, Debug, Display)]
 pub enum Web3RpcError {
     #[display(fmt = "Transport: {}", _0)]
     Transport(String),
@@ -515,6 +515,9 @@ pub struct EthCoinImpl {
     /// token without the setting, whose cap is the default one, and for every coin that is not a token; 0 for a token
     /// whose pending claim is never replaced.
     pub(crate) claim_fee_raise_cap: Option<U256>,
+    /// The lifetime of this coin's cached balance and allowance reads and its settle time after a broadcast (CRD
+    /// ch.35, status note of 2026-12-27 after T35.69, item 3), read once at the activation.
+    pub(crate) read_cache_times: super::ReadCacheTimes,
 }
 
 // ─── V2 swap types ──────────────────────────────────────────────────────────

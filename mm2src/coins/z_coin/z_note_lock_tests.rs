@@ -613,6 +613,46 @@ fn t39_6_4f_the_coin_methods_send_decline_and_accept() {
     assert!(coin.is_coin_protocol_supported(&Some(sent)));
 }
 
+/// CRD ch.59 R59.4A.1 on the coin method: a shielded coin with a non-zero sighash suffix sends its
+/// address format followed by one word; once an Ironwood upgrade is known that word holds both
+/// `sighash_suffix` and `tx_v6`, and the reader finds both. The transparent fields are a test coin's
+/// with the suffix set (the method reads only their address format and configuration); the shielded
+/// fields are the fixture's. Skipped without the Sapling parameter files, like the tests above.
+#[test]
+fn a_coin_with_a_suffix_sends_one_word_with_every_key() {
+    use crate::coin_protocol_capability::{declared_capabilities, CAPABILITY_SIGHASH_SUFFIX};
+    use crate::utxo::rpc_clients::{NativeClient, NativeClientImpl};
+
+    let Some(fixture) = LightCoinFixture::with_notes(0, 2) else {
+        return;
+    };
+    let client = NativeClient(Arc::new(NativeClientImpl::default()));
+    let mut utxo = utxo_coin_fields_for_test(UtxoRpcClientEnum::Native(client), None, false);
+    utxo.conf.ticker = "ARRR".to_owned();
+    utxo.conf.sighash_suffix = 0x0132_4342;
+    let coin = ZCoin {
+        utxo_arc: UtxoArc::new(utxo),
+        z_fields: fixture.coin.z_fields.clone(),
+    };
+    let first = rmp_serde::to_vec(coin.addr_format()).unwrap();
+
+    // No Ironwood upgrade known: the suffix word alone, the bytes a UTXO-family coin sends.
+    let suffix_only = append_capability_word(first.clone(), &[CAPABILITY_SIGHASH_SUFFIX]);
+    assert_eq!(coin.coin_protocol_info(), suffix_only);
+    assert_eq!(utxo_common::coin_protocol_info(&coin), suffix_only);
+
+    // A discovered height: one word with both keys, not a second word after the first.
+    coin.z_fields.consensus_params.record_discovered_ironwood_height(100);
+    let sent = coin.coin_protocol_info();
+    assert_eq!(
+        sent,
+        append_capability_word(first, &[CAPABILITY_SIGHASH_SUFFIX, CAPABILITY_TX_V6])
+    );
+    let declared = declared_capabilities(Some(&sent));
+    assert!(declared.declares(CAPABILITY_SIGHASH_SUFFIX), "{sent:?}");
+    assert!(declared.declares(CAPABILITY_TX_V6), "{sent:?}");
+}
+
 /// CRD ch.59 T16 (a), (c) on a real coin: without an Ironwood upgrade the coin requires nothing; once a
 /// height is discovered it requires `tx_v6`, and its acceptance check declines exactly the values that
 /// lack a required key. Skipped without the Sapling parameter files, like the test above.

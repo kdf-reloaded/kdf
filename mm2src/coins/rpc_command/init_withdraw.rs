@@ -1,6 +1,7 @@
 use crate::{lp_coinfind_or_err, CoinsContext, MmCoinEnum, WithdrawError};
 use crate::{MmCoin, TransactionDetails, WithdrawRequest};
 use async_trait::async_trait;
+use common::request_caller::{with_caller, RequestCaller};
 use common::SuccessResponse;
 use crypto::hw_rpc_task::{HwRpcTaskAwaitingStatus, HwRpcTaskUserAction, HwRpcTaskUserActionRequest};
 use futures::compat::Future01CompatExt;
@@ -191,7 +192,12 @@ impl RpcTask for WithdrawTask {
             },
             MmCoinEnum::QtumCoin(ref qtum) => qtum.init_withdraw(self.ctx, self.request, task_handle).await,
             MmCoinEnum::Qrc20Coin(ref qrc20) => init_legacy_withdraw(qrc20, self.request, task_handle).await,
-            MmCoinEnum::EthCoin(ref eth) => eth.init_withdraw(self.ctx, self.request, task_handle).await,
+            // The node requests of an EVM coin count under `withdraw` (CRD ch.35, status note of 2026-12-26 after
+            // T35.67, item 2); only the EVM transport reads the caller.
+            MmCoinEnum::EthCoin(ref eth) => {
+                let withdraw = eth.init_withdraw(self.ctx, self.request, task_handle);
+                with_caller(RequestCaller::Withdraw, withdraw).await
+            },
             MmCoinEnum::Bch(ref bch) => init_legacy_withdraw(bch, self.request, task_handle).await,
             MmCoinEnum::SlpToken(ref slp) => init_legacy_withdraw(slp, self.request, task_handle).await,
             #[cfg(not(target_arch = "wasm32"))]

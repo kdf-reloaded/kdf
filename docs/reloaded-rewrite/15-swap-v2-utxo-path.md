@@ -424,6 +424,13 @@ and the pay-to-script-hash output; (4) reuse the chapter-bound
 version-one output-generation and broadcast helpers; (5) return
 the funding transaction.
 
+> **Pointer (2026-12-30, Reloaded-original, clean side).** For a swap
+> state, the taker funding of R16 and the maker payment of R11 are signed
+> once and saved before their broadcast, and a saved transaction is
+> broadcast again as it is. See
+> [Chapter 52](52-swap-v2-state-machine.md), the status note of 2026-12-30
+> after R44. R11 and R16 are unchanged.
+
 **R17.** `validate_taker_funding` MUST: (1) parse the funding
 transaction; (2) reconstruct the expected script via the R8
 builder; (3) verify the output at the bound default index equals
@@ -848,6 +855,18 @@ MUST NOT introduce a new swap-type discriminant; the existing
 maker/taker version-two discriminants are coin-agnostic, as is
 the stored database representation.
 
+> **Status note (2026-12-28, Reloaded-original, clean side).** *The
+> capability key of a UTXO coin.* A standard UTXO coin opts in to the
+> capability word of [chapter 59](59-legacy-ordermatch-negotiation.md)
+> §59.4A with the key `swap_v2_1`, under R59.4A.4 and its UTXO answer
+> R59.4.7 item 2. The key is added when the setting
+> `use_trading_proto_v2` is the JSON value `true` and the build is
+> native, merged with any key the coin declares itself (R59.4A.1). The
+> coin's first value and its acceptance check are unchanged. QTUM, BCH
+> and shielded coins do not declare it. See
+> [chapter 13](13-swap-version-negotiation.md), status note of
+> 2026-12-28, *Version two only between nodes of this project*.
+
 ## 15.12 Bound Preview and Confirmation-Gate Policy
 
 **R43.** Every optional version-two confirmation gate controlled
@@ -1254,3 +1273,13 @@ non-participation noted in chapter 16 R23.
   context that never read the forbidden corpus, from this repository's own
   code and the cleared notes it names. It takes no forbidden-class input
   and needs no Dirty Gate pass. No cleared sentence was edited.
+- *Reloaded-original addition (2026-12-28): the status note at the end of
+  §15.11 on the key `swap_v2_1`.* Written from this repository's own code
+  and the cleared facts of chapter 59 R59.4.7. The forbidden corpus was not
+  consulted, and it needs no Dirty Gate pass. No cleared sentence was
+  edited.
+- *Reloaded-original addition (2026-12-30): the pointer after R16 on the
+  funding and the maker payment saved before their broadcast.* Written
+  from this repository's own code and chapter 52. The forbidden corpus was
+  not consulted, and it needs no Dirty Gate pass. No cleared sentence was
+  edited.

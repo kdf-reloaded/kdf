@@ -179,7 +179,11 @@ impl EthCoin {
                 token_addr,
             } => {
                 let data = try_tx_s!(self.prepare_taker_erc20_funding_data(&funding_args, *token_addr).await);
-                self.handle_allowance(taker_swap_v2_contract, payment_amount, args.funding_time_lock)
+                // The contract pulls the payment and the dex fee (CRD ch.17 §17.5.3).
+                let allowance_needed = payment_amount.checked_add(dex_fee).ok_or_else(|| {
+                    TransactionErr::Plain(ERRL!("Overflow occurred while calculating the required allowance"))
+                })?;
+                self.handle_allowance(taker_swap_v2_contract, allowance_needed, args.funding_time_lock)
                     .await?;
                 self.sign_and_send_transaction(
                     U256::from(ZERO_VALUE),
@@ -270,7 +274,7 @@ impl EthCoin {
         args: &GenTakerFundingSpendArgs<'_, Self>,
     ) -> Result<SignedEthTx, TransactionErr> {
         let gas_limit = match self.coin_type {
-            EthCoinType::Eth | EthCoinType::Erc20 { .. } => U256::from(self.gas_limit_v2.taker.approve_payment),
+            EthCoinType::Eth | EthCoinType::Erc20 { .. } => self.gas_limit_v2.taker.approve_payment,
             // TRON approve flow lives in the TRON pipeline. Gated. P10.2.5.
             EthCoinType::Tron | EthCoinType::Trc20 { .. } => {
                 return Err(TransactionErr::Plain(ERRL!(
@@ -289,14 +293,7 @@ impl EthCoin {
                 .await
         );
 
-        self.sign_and_send_transaction(
-            U256::from(ZERO_VALUE),
-            Action::Call(taker_swap_v2_contract),
-            data,
-            gas_limit,
-        )
-        .compat()
-        .await
+        self.send_v2_swap_spend(taker_swap_v2_contract, data, gas_limit).await
     }
 }
 
@@ -398,14 +395,7 @@ impl EthCoin {
         };
         let data = try_tx_s!(self.prepare_taker_refund_payment_timelock_data(inputs).await);
 
-        self.sign_and_send_transaction(
-            U256::from(ZERO_VALUE),
-            Action::Call(taker_swap_v2_contract),
-            data,
-            U256::from(gas_limit),
-        )
-        .compat()
-        .await
+        self.send_v2_swap_spend(taker_swap_v2_contract, data, gas_limit).await
     }
 
     pub(crate) async fn refund_taker_funding_secret_impl(
@@ -436,14 +426,7 @@ impl EthCoin {
         };
         let data = try_tx_s!(self.prepare_taker_refund_payment_secret_data(&inputs).await);
 
-        self.sign_and_send_transaction(
-            U256::from(ZERO_VALUE),
-            Action::Call(taker_swap_v2_contract),
-            data,
-            U256::from(gas_limit),
-        )
-        .compat()
-        .await
+        self.send_v2_swap_spend(taker_swap_v2_contract, data, gas_limit).await
     }
 }
 
@@ -514,14 +497,7 @@ impl EthCoin {
                 .await
         );
 
-        self.sign_and_send_transaction(
-            U256::from(ZERO_VALUE),
-            Action::Call(taker_swap_v2_contract),
-            data,
-            U256::from(gas_limit),
-        )
-        .compat()
-        .await
+        self.send_v2_swap_spend(taker_swap_v2_contract, data, gas_limit).await
     }
 
     /// Polls the chain until the `TakerPaymentSpent` event matching the

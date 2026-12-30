@@ -205,6 +205,136 @@ finished in storage and then perform the exact inverse: unsubscribe,
 destroy the inbox, deregister from the active-swap index, and remove
 every reserved-amount entry the swap holds (R59).
 
+> **Status note (2026-12-26, KDF Spec Reader; passed the KDF Dirty Gate
+> on 2026-12-26, measure 0.03; attestation in §52.16).** *The fresh start
+> at the reference rows.* This note records how
+> the rows `v2.6.0-beta` and `v3.0.0-beta` of
+> [chapter 02](02-baseline-state.md) §2.15A start a new version-two swap
+> after a match. The two rows behave alike. Which tags and which coins
+> select the version-two machines is recorded in
+> [chapter 13](13-swap-version-negotiation.md) §13.7B. The reading was of
+> source only. No existing sentence is changed; item 6 corrects R20 and
+> R30 by addition.
+>
+> 1. *When each role starts.* The maker starts its machine when it
+>    accepts the taker's `TakerConnect` for a reserved match; it records
+>    the match as connected, starts the swap and then broadcasts
+>    `MakerConnected`. The taker starts its machine when it accepts that
+>    `MakerConnected`. The swap identifier is the identifier of the taker
+>    request on both sides.
+> 2. *Inputs of each role, and where they come from.*
+>
+>    | Input | Maker | Taker |
+>    | --- | --- | --- |
+>    | Start time | the node's clock when the machine is created; not taken from the order or the match | same |
+>    | Lock duration | one value for the pair, by [chapter 51](51-legacy-v1-swap-state-machine.md) §51.6K, from the orderbook tickers of its order's coins and both sides' confirmation settings; the maker-locktime multiplier is not applied to it | the same rule, from its own order's coins and both sides' settings |
+>    | Confirmation and notarization settings (the four values of §52.10A item 2) | chosen from its order's settings, the settings the request carries and the two coins' own requirements | chosen from its request's settings, the settings the reservation carries and the two coins' own requirements |
+>    | Maker volume, taker volume | the base and rel amounts of the reservation | same |
+>    | Premium | zero | zero |
+>    | Dex fee | not an input; computed inside the machine from the taker coin, the maker coin's ticker and the taker volume, first without the taker's key (R12) and again with the taker's key from the negotiation (R17) | not an input; computed inside the machine from the same three values and the taker coin's own public key |
+>    | Own secret | 32 fresh random bytes (the maker secret) | 32 fresh random bytes (the funding's immediate-refund secret) |
+>    | Secret-hash algorithm | from the two coins' families (the status note after R70) | same |
+>    | Own message key | the order's per-order key when it has one, otherwise the node's persistent peer-to-peer key (R47); only an order of a privacy coin gets a per-order key, so for the families of this chapter it is the persistent key | same |
+>    | Counterparty's message key | the signer of the `TakerConnect` it accepted | the signer of the `MakerConnected` it accepted |
+>    | Confirmation-order policy | fixed (item 6) | fixed (item 6) |
+>    | `swap_version` | its own order's tag | its own request's tag |
+>
+> 3. *Checks before the first state, in order.*
+>    1. Both coins must be found active on the node. If either is not, the
+>       start ends with a log line: no record, no event, no message.
+>    2. The start sequence of R5: the exclusion lock of R6 (one wait of a
+>       full time-to-live, then the lock-contention failure), the record
+>       (written with every column of §52.10A item 2 and `events_json`
+>       `[]`, only when no record exists for the identifier), the lock
+>       renewal, then the topic subscription, the inbox and the
+>       active-swap index. A failure of the lock or of the record write
+>       ends the run with an error, before any event, message or
+>       reservation.
+>    3. No balance check, no reservation and no coin-family test runs
+>       before the first state. The balance check is the first state's
+>       (R12; the taker's check counts the taker volume plus the premium
+>       plus the whole dex-fee spend, with the two fee estimates), and the
+>       reservation is made when the first state's event is applied (R58).
+>       A failure of the first state (block heights, fee estimates,
+>       balance) ends in `Aborted` with its reason of R22 or R36; the
+>       record then holds that one event and the swap is finished.
+>
+>    A record whose event list stayed empty (the node stopped between the
+>    record write and the first event) is refused on resume (R9, first
+>    case) and is neither resumed nor marked finished.
+> 4. *What happens to the order.* The match is consumed whatever the
+>    start's outcome. The maker's match stays in its order as connected
+>    and keeps its volume reserved (chapter 59 R59.4.4); the order
+>    announces its reduced volume and is never matched again with that
+>    request. The taker's order is removed as filled as soon as the start
+>    is handed off. Neither side matches again for that swap, and neither
+>    side runs the swap as a legacy swap after a version-two start failed
+>    or aborted.
+> 5. *Messages.* The topic is per swap: the prefix `swapv2`, a slash, and
+>    the swap identifier in hyphenated lowercase text. A role subscribes
+>    to it in item 3.2, before its first state, and leaves it when the run
+>    finishes: after it marks the swap finished, together with the inbox,
+>    the active-swap index entry and the reservations (R5, R59). The
+>    taker waits for nothing from the maker before its first state: the
+>    `MakerConnected` that started it is the last message it waits for.
+>    Its first state reads the block heights, the fees and the balance;
+>    only `Initialized` waits for the maker's negotiation message (R25).
+>    The maker sends its first negotiation message in `Initialized`. Since
+>    the maker starts before it broadcasts `MakerConnected`, that first
+>    message can go out before the taker has subscribed; it is then not
+>    received, and the taker takes the next repeat thirty seconds later
+>    (R52), within the budget of R51.
+> 6. *The confirmation-order policy is fixed.* At these rows no
+>    configuration key and no RPC member selects the policy of R20 and
+>    R30. A fresh start and a resume both use the defaults: the maker
+>    proceeds on the visibility of the taker funding, the taker waits for
+>    the maker payment's confirmations before the funding spend, and both
+>    wait for the confirmation of their own claim before `Completed`. The
+>    "operator-selectable stricter policy" of R20 and the "non-default
+>    policy" of R30 exist at these rows only as unused alternatives inside
+>    the machines; no operator can reach them.
+>
+> **Code-quality finding (informative; trigger: plainly visible while
+> reading the start and finish sequence).** At these rows the release of
+> item 5 runs only when the run finishes through a final state. A run that
+> ends with a runtime error after the subscription (for example a failed
+> event write) leaves the topic subscribed, the inbox, the active-swap
+> index entry and the reservations in place until the node stops. R59
+> already binds this project to release them on every exit; no change to
+> R59 is proposed.
+
+> **Status note (2026-12-28, Reloaded-original, clean side).** *The fresh
+> start in this project, first step.* For a pair of two standard UTXO
+> coins that chapter 13 §13.7B and its note of this date send to the
+> version-two machines, each role starts its machine with the inputs of
+> item 2 of the note above and the start sequence of its item 3.2. These
+> points are this project's own:
+>
+> 1. *The taker's room check.* Before the start sequence the taker runs
+>    the check of free chain places that a legacy taker runs at its fee
+>    step, and reserves the places. When there is no room it starts no
+>    swap, writes no record and logs the refusal. This differs from item
+>    3.3 of the note above.
+> 2. *The lock.* The lock of R6 is taken with its time-to-live of forty
+>    seconds, one wait of a full time-to-live and one retry, and is
+>    refreshed every thirty seconds. The refresh stops when the run ends.
+>    This holds for a resumed swap too.
+> 3. *Release on every exit.* After a start sequence that succeeded, the
+>    topic, the inbox, the active-swap entry, every reserved amount and the
+>    chain places are released however the run ends: through a final
+>    state, after a runtime error, or after a failed write of the finished
+>    mark (R59). This holds for a resumed swap too, and answers the
+>    code-quality finding above. A start whose lock or record write fails
+>    releases the chain places, and the lock if it took one.
+> 4. *The dex-fee columns of a new record* are written as §52.10A item
+>    2.2 states: the maker writes the estimate made without the taker's
+>    key, the taker the fee its funding is built with. The known limit on
+>    these columns in item 8 of the note of §52.10A no longer holds for a
+>    record written from now on.
+> 5. *The confirmation-order policy* of item 6 of the note above is one
+>    fixed value in the code, read by a fresh start and by a resume; a
+>    test pins it.
+
 **R6.** *Single runner per swap.* Before any state runs, the runner MUST
 acquire a per-swap-identifier exclusion lock with a forty-second
 time-to-live. If the lock is held, the runner MUST wait one full
@@ -327,6 +457,49 @@ Failure of any of these five steps MUST transition to `Aborted` with the
 corresponding reason of R22. On success it MUST transition to
 `Initialized`, whose event carries both start-block heights and both
 trade-fee estimates.
+
+> **Status note (2026-12-28, Reloaded-original, clean side).** *The
+> balance check at the first state, in this project.* The check of this
+> rule, and the taker's check at its own first state, did not hold three
+> points of this rule. The amounts that other swaps had reserved were not
+> left out. The maker did not count the receiver-side estimate. And the
+> send fee of a token, which its platform coin pays, was added to the
+> token amount and compared with the token balance, so the platform
+> coin's balance was not checked. A swap could therefore start and send,
+> and then fail to pay a later fee; its funds came back by refund after
+> the lock time. This note states the check as this project now runs it,
+> for both roles. No existing sentence is changed.
+>
+> 1. *Per coin.* The check sums what the swap needs in each coin. The
+>    own coin needs its amount: for the maker, the maker volume; for the
+>    taker, the taker volume plus the total dex-fee spend plus the premium
+>    (the note of 2026-12-22 after R58, item 5). Each of the two estimates
+>    is added to the coin that pays it, so two amounts in one coin are
+>    counted together. An estimate that is paid out of the trading volume
+>    counts nothing, the predicate of R62.
+> 2. *Other swaps.* For each coin, the spendable balance less the amounts
+>    reserved by other swaps (R61), the swap itself excluded, must cover
+>    the sum. A fee coin that is neither swap coin is read as the paying
+>    coin's platform balance.
+> 3. *The reason.* A shortfall, or a balance that cannot be read, ends
+>    the swap with the balance-check reason of R22 (for the taker, its own
+>    list). For a shortfall, its text names the coin, the amount
+>    available, the amount required and the amounts locked by other
+>    swaps; for a balance that cannot be read, it carries the error of
+>    the read.
+> 4. *The taker.* Item 6 of the note of 2026-12-22 after R58 still holds
+>    for the dex fee. The send fee is no longer part of the taker coin's
+>    amount; it is added to the coin that pays it, which for a UTXO taker
+>    coin is the same coin. The taker now also counts the receiver-side
+>    estimate, the fee to spend the maker payment.
+>    The last bullet of T33, which names the send fee as part of the
+>    amount the taker's check requires, is superseded for the send fee
+>    by this item: the send fee is checked in the coin that pays it.
+> 5. *Not changed.* The legacy check of chapter 51 is unchanged. A
+>    failure to read a start height or a fee estimate still ends the swap
+>    with an internal error instead of its own reason of R22.
+>
+> The reference was not checked for this note. Test row T34.
 
 **R13.** *Negotiate.* `Initialized` MUST begin repeatedly broadcasting
 the maker's negotiation message (R52) and then wait for the taker's
@@ -488,6 +661,17 @@ arrives as a message (chapter 51 R42).
 > lets a fresh version-two swap start is a later step. No sentence of
 > R18 is changed.
 
+> *Status note (2026-12-26, Reloaded-original; maintainer's decision of
+> 2026-12-26).* The abort at the bound of the search for the funding
+> spend (the note of 2026-11-24 above) is recovered by
+> `recover_funds_of_swap`: one attempt of the refund of the maker
+> payment ([chapter 51](51-legacy-v1-swap-state-machine.md), the second
+> status note of 2026-12-26 after the note of 2026-11-26 on the
+> recovery). Its text no longer names a node on a second host or
+> `swap_evidence_node`: it says that the call, run once the servers of
+> the swap's coins answer again, refunds the maker payment. No sentence
+> of R18 is changed.
+
 **R19.** *Spend the taker payment.* `TakerPaymentReceived` MUST wait for
 the taker payment to reach the order's configured taker-coin
 confirmation and notarisation settings, with the ⅔ deadline of R11 as
@@ -583,6 +767,25 @@ to `MakerPaymentRefundRequired`.
 > give it today, and §51.6L R136 binds it. No sentence of this chapter is
 > changed.
 
+> *Pointer (2026-12-26, KDF Spec Reader; passed the KDF Dirty Gate on
+> 2026-12-26, measure 0.01).* Which signatures make the reference maker accept the taker's
+> payment-spend preimage message in `TakerPaymentReceived`, and whether
+> the message is tied to the gossip peer that delivered it, is recorded
+> in the status note of this date after R51. No sentence of R19 is
+> changed.
+
+> *Status note (2026-12-26, Reloaded-original; maintainer's decision of
+> 2026-12-26).* The abort at the bound of the read of the taker
+> payment's confirmation (the note of 2026-11-24 above) is recovered by
+> `recover_funds_of_swap`: one attempt of the refund of the maker
+> payment, with the look at the taker payment that keeps two agreeing
+> hosts ([chapter 51](51-legacy-v1-swap-state-machine.md), the second
+> status note of 2026-12-26 after the note of 2026-11-26 on the
+> recovery). Its text no longer names a node on a second host or
+> `swap_evidence_node`: it says that the call, run once the servers of
+> the swap's coins answer again, refunds the maker payment. No sentence
+> of R19 is changed.
+
 **R20.** *The propagation gate.* Before committing its own payment, the
 maker MUST establish that the taker's funding transaction is actually on
 the network. The gate MUST be: poll the taker coin for the transaction
@@ -597,6 +800,14 @@ policy, failure MUST transition to `Aborted`. The default MUST remain
 the visibility-only policy: on chains whose first confirmation routinely
 exceeds the counterparty's receive budget, requiring a confirmation here
 converts a healthy swap into a timeout.
+
+> *Pointer (2026-12-26, KDF Spec Reader; passed the KDF Dirty Gate on
+> 2026-12-26, measure 0.03; attestation in §52.16).*
+> At the rows `v2.6.0-beta` and `v3.0.0-beta` the stricter policy of R20,
+> and the non-default policy of R30, cannot be selected by an operator: no
+> configuration key or RPC member reaches them, and every fresh start and
+> resume uses the defaults. Item 6 of the status note of 2026-12-26 after
+> R5 records this. R20 and R30 are not edited.
 
 **R21.** *Refund state.* `MakerPaymentRefundRequired` MUST branch on the
 reason it carries:
@@ -866,6 +1077,17 @@ that may still be replaced.
 > after the ⅓ deadline counts as not read in time. A determined failure
 > keeps R30's transition.
 
+> *Status note (2026-12-26, Reloaded-original; maintainer's decision of
+> 2026-12-26).* The abort at the bound of the read of the maker
+> payment's confirmation (the note of 2026-11-24 above) is recovered by
+> `recover_funds_of_swap`: one attempt of the refund of the taker
+> funding ([chapter 51](51-legacy-v1-swap-state-machine.md), the second
+> status note of 2026-12-26 after the note of 2026-11-26 on the
+> recovery). Its text no longer names a node on a second host or
+> `swap_evidence_node`: it says that the call, run once the servers of
+> the swap's coins answer again, refunds the taker funding. No sentence
+> of R30 is changed.
+
 **R31.** *Send the taker payment.* Both `MakerPaymentConfirmed` and the
 direct branch of R29 MUST co-sign and broadcast the funding spend that
 converts the funding output into the taker payment (chapter 15 R23).
@@ -902,6 +1124,61 @@ both transition to `TakerPaymentSpent`.
 > keeps R31's transition at any time. A search that asked the nodes,
 > found no spend and timed out after the locktime keeps R31's transition
 > to `TakerPaymentRefundRequired`.
+
+> **Status note (2026-12-26, KDF Spec Reader; passed the KDF Dirty Gate
+> on 2026-12-26, measure 0.03; attestation in §52.16).** *A chain read
+> that gives no answer, at the reference rows.*
+> For comparison with the notes of 2026-11-23, 2026-11-24 and 2026-11-27
+> after R18 and the note of 2026-11-24 above, which bind this project and
+> stay as they are. The rows `v2.6.0-beta` and `v3.0.0-beta` behave alike;
+> no sentence is changed.
+>
+> 1. *The taker after its payment.* In `TakerPaymentSent` and
+>    `TakerPaymentSentAndPreimageSendingSkipped` the coin's search for the
+>    spend of the taker payment takes a failed node read as "nothing found
+>    yet": it polls again every ten seconds until the taker payment
+>    locktime. After that time the search ends as timed out, whether the
+>    last reads failed or answered "not spent". The state then goes to
+>    `TakerPaymentRefundRequired` with `MakerDidNotSpendInTime`. That state
+>    waits until the coin reports the payment refundable (retrying a
+>    failed read every thirty seconds, without a bound) and broadcasts the
+>    timelock refund; it does not search for a spend again. There is no
+>    abort and no retry of the search beyond the locktime. The UTXO and
+>    EVM families behave alike here.
+> 2. *The maker after its payment.* In
+>    `MakerPaymentSentFundingSpendGenerated` the search for the spend of
+>    the taker funding differs by family. For a UTXO taker coin a failed
+>    node request is retried every thirty seconds; any other search error
+>    goes at once to `MakerPaymentRefundRequired` with
+>    `ErrorOnTakerFundingSpendSearch`. For an EVM taker coin every failed
+>    read, a failed node request included, goes at once to
+>    `MakerPaymentRefundRequired` with `ErrorOnTakerFundingSpendSearch`.
+>    In both families the ⅔ deadline is checked before each search; once
+>    it has passed, the state goes to `MakerPaymentRefundRequired` with
+>    `TakerFundingNotSpentInTime`, whatever the reads answered.
+>    `MakerPaymentRefundRequired` then waits for refundability (retrying a
+>    failed read every thirty seconds, without a bound) and broadcasts the
+>    timelock refund of the maker payment without looking at the taker
+>    payment.
+> 3. *In short.* At both rows a chain that cannot be read leads each role
+>    to its refund state, at the latest at its deadline; never to
+>    `Aborted`, and never to a search that continues past the deadline.
+>    This project's notes cited above diverge on purpose: an undetermined
+>    read builds no refund and is waited on up to the bound of chapter 51
+>    §51.6G R100 item 9.
+
+> *Status note (2026-12-26, Reloaded-original; maintainer's decision of
+> 2026-12-26).* The abort at the bound of the search for the spend of
+> the taker payment (the note of 2026-11-24 above) is recovered by
+> `recover_funds_of_swap`: one attempt of the refund of the taker
+> payment, after the look for the maker's spend of it
+> ([chapter 51](51-legacy-v1-swap-state-machine.md), the second status
+> note of 2026-12-26 after the note of 2026-11-26 on the recovery). Its
+> text no longer names a node on a second host or `swap_evidence_node`:
+> it says that the call, run once the servers of the swap's coins answer
+> again, looks for the maker's claim of the taker payment and otherwise
+> refunds it. The refund step's own text is unchanged. No sentence of
+> R31 is changed.
 
 **R32.** *Claim the maker payment.* `TakerPaymentSpent` MUST extract the
 maker's secret from the observed spend of the taker payment
@@ -1167,6 +1444,36 @@ is the whole purpose of the two-stage taker flow.
 > refunded payment. `recover_funds_of_swap` does not wait. No sentence
 > above is changed.
 
+> **Status note (2026-12-26, KDF Spec Reader; passed the KDF Dirty Gate
+> on 2026-12-26, measure 0.03; attestation in §52.16).**
+> *`recover_funds_of_swap` at the reference rows.* At the rows
+> `v2.6.0-beta` and `v3.0.0-beta` of [chapter 02](02-baseline-state.md)
+> §2.15A, `recover_funds_of_swap` is a legacy method only.
+>
+> 1. *Not on the mmrpc 2.0 surface.* The mmrpc 2.0 dispatcher has no
+>    route for it. An authenticated mmrpc 2.0 request with that method
+>    answers the standard error envelope with `error_type` `NoSuchMethod`
+>    and HTTP status 400, whatever `params` holds, as chapter 13 R15 to
+>    R17 state for `cancel_swap`. There are no versioned request members,
+>    no versioned success body and no versioned error table.
+> 2. *No version-two swaps in the legacy method.* The legacy method reads
+>    only the legacy saved-swap store. The uuid of a version-two swap
+>    therefore answers the not-found error of an unknown uuid
+>    ([chapter 51](51-legacy-v1-swap-state-machine.md) R112), for every
+>    ending of a version-two swap alike: `Completed`, a refund-terminal
+>    event, `Aborted` before or after a refund-required event, and a swap
+>    that is not finished.
+> 3. *Consequence.* The reference has no manual recovery of a version-two
+>    swap; its machines make their refunds themselves, also after a
+>    restart (R8). The status note of 2026-11-26 in chapter 51 §51.6D,
+>    which accepts version-two swaps in the legacy method, and the notes
+>    of 2026-12-22 and 2026-12-23 above that name the method are
+>    Reloaded-original. A client written against the reference does not
+>    call the method for a version-two swap, and no answer shape of this
+>    project's extension has a reference counterpart.
+>
+> No sentence above is changed.
+
 **R35.** *No refund state is reachable from a state whose funds are not
 yet committed.* `TakerFundingRefundRequired` MUST be reachable only from
 `TakerFundingSent`, `MakerPaymentAndFundingSpendPreimgReceived` and
@@ -1309,6 +1616,64 @@ discriminant alone. Implementations MUST NOT "fix" this by re-routing
 those transitions to a refund-terminal event, because the refund did not
 happen.
 
+> **Status note (2026-12-28, Reloaded-original, clean side).** *A send the
+> backend already has counts as sent.* Each transaction of a version-two
+> swap that spends a swap output is broadcast as chapter 51 R27a item 3
+> states for saved bytes. An answer that means the backend already has the
+> transaction, waiting or in a block, counts as sent. After any other error
+> the backend is asked once more for the transaction by its id, and one it
+> shows counts as sent too. Only when it does not is the error returned,
+> and the step goes on as its rule states for a failed send. These are the
+> claims of both roles (R19, R32), the move of the taker funding into the
+> taker payment (R31), the two maker refunds (R21) and the three taker
+> refunds (R34), on UTXO and EVM coins. Such a transaction spends a fixed
+> output, and on an EVM coin it is signed at a fixed nonce, so a backend
+> that has a transaction with its id has this one. On an EVM coin the
+> nonce of a send that counts as sent is recorded, and the look after the
+> send of chapter 35 R35.1.12 and its status notes is started for it. The
+> sends of the maker payment and of the taker funding are not changed, nor
+> are the sends of an NFT swap. The aborts of R44 stay for a send that the
+> backend neither takes nor shows.
+
+> **Status note (2026-12-30, Reloaded-original, clean side; maintainer's
+> decision of 2026-12-30).** *The taker funding and the maker payment are
+> saved before their broadcast.* On standard UTXO coins, the two states that
+> pay from the wallet, `Negotiated` (the taker funding) and
+> `TakerFundingReceived` (the maker payment), sign their transaction once
+> and save its bytes before they broadcast it. This meets R4 and T2 for the
+> two sends. For these coins it replaces the sentence of the note above that
+> says these sends are not changed. On other coins the two sends are
+> unchanged.
+>
+> 1. *Where.* In a file of the swap's own outside the swap database
+>    (chapter 44, the status update of 2026-12-30 in §44.9A.4). The row of
+>    the swap and its event list are not changed, so a record of the
+>    reference and a record of an earlier release load as before. The
+>    bytes are in no RPC answer, no event and no message until the
+>    broadcast. The maker saves its funding-spend preimage and signature
+>    with the payment in the same write, because the event of its next
+>    state carries them.
+> 2. *A step that runs again.* Each of the two states reads the file first.
+>    With saved bytes, it broadcasts them again as chapter 51 R27a item 3
+>    states for saved bytes, and signs nothing. A transaction the backend
+>    already has counts as sent, and the state goes on as after its first
+>    send. When the saved transaction is not taken, the state aborts with
+>    the reason of a failed send that it has today. A file that cannot be
+>    read ends the run, the state's event is not stored, and the swap
+>    resumes at that state at the next start.
+> 3. *The node is stopping.* A failed saved-first send while the node is
+>    stopping is not stored (item 1 of the status note of 2026-12-15 after
+>    R9). Item 2 of that note stays for the sends that are not saved
+>    first.
+> 4. *The taker's funding information.* The repeat of the taker's
+>    funding-information message runs in `TakerFundingSent`, as R28
+>    states, for that state's whole wait, also after a resume at that
+>    state.
+>
+> The events and the reason vocabularies of R22 and R36 are unchanged. The
+> reference was not checked for this note. Test rows T2 (its status note
+> of 2026-12-30), T21 and T24.
+
 **R45.** *No counterparty penalty.* The version-two machines MUST NOT
 record a counterparty penalty on any transition. The legacy penalty
 contract of chapter 51 R40 is legacy-only, and its interaction with
@@ -1391,6 +1756,51 @@ also has an absolute deadline — the ⅔ deadline of R11 for the maker, the
 ⅓ deadline of R24 for the taker — that deadline bounds the *chain*
 waits of that stage and is separate from the message budget.
 
+> *Status note (2026-12-26, KDF Spec Reader; passed the KDF Dirty
+> Gate on 2026-12-26, measure 0.01). The maker's acceptance of the taker's payment-spend preimage
+> message.* Read at the rows `v2.6.0-beta` and `v3.0.0-beta` of
+> [chapter 02](02-baseline-state.md) §2.15A, identical at both. It adds
+> facts to R19, R47 and R49 and changes no sentence of them.
+>
+> 1. *Envelope key.* The reference maker takes the message into the
+>    swap's inbox only when the signed envelope of chapter 33 §33.3.1
+>    carries the counterparty key pinned at swap start and its signature
+>    over the payload verifies against that key (R47). On the maker side
+>    the pinned key is the public key that signed the taker's connect
+>    message in order matching. The taker signs every version-two
+>    message of the swap with the same key: its per-swap key where the
+>    swap has one, its persistent peer-to-peer key otherwise (R47).
+> 2. *Inner signature.* After taking the message, the maker checks the
+>    taker's signature over the spend preimage against the taker's
+>    public key for the taker coin, the one the taker sent in the
+>    negotiation (R19's validation step). On a UTXO taker coin the
+>    signature hash type follows the dex-fee form: one mode for a
+>    standard fee, another for a fee with burn and for no fee
+>    ([chapter 15](15-swap-v2-utxo-path.md), chapter 16 §16.5). On an
+>    EVM taker coin the
+>    message is never awaited, because the maker runs
+>    `TakerPaymentReceivedAndPreimageValidationSkipped`
+>    ([chapter 17](17-swap-v2-evm-path.md) §17.5.1).
+> 3. *No tie to the gossip peer.* The receive path reads only the topic
+>    and the message bytes. It does not look at the gossip author, the
+>    gossip signature, or the peer that forwarded the message. Acceptance
+>    rests on the envelope key alone.
+> 4. *A copy from a third node.* An identical signed copy, published or
+>    forwarded by any node, is accepted like the original. This holds
+>    while the maker runs the swap, so that its inbox exists (R48). The
+>    copy fills the preimage slot, or overwrites an unread earlier copy
+>    with the same bytes (R49). A copy published anew by another node
+>    carries that node's own gossip sequence number, so its gossip
+>    message identifier differs from the original's (chapter 28 R13),
+>    and the duplicate cache does not drop it as already seen. The
+>    message carries no freshness value of its own. The checks of item
+>    1, the swap identifier check of R47 and the preimage validation of
+>    item 2 bind it to the swap and to the taker's keys.
+> 5. *Consequence for a version-two watcher (informative).* A third
+>    node can relay the taker's signed preimage message to the maker,
+>    and the maker accepts it. A third node cannot create one: that
+>    needs the taker's envelope key and the taker's coin key.
+
 **R52.** *Repeat-until-cancelled broadcast, and repeat-until-state-exit
 broadcast.* Outgoing messages other than the two refusals MUST be
 broadcast on a repeating interval. Two cancellation disciplines exist
@@ -1460,6 +1870,43 @@ no watcher-outcome events and its persisted log MUST NOT contain any.
 > maker and taker record shapes there (chapter 51 R50D item 2.1). A
 > version-two status report would therefore be a Reloaded-original
 > addition that no reference node reads.
+
+> *Status note (2026-12-26, KDF Spec Reader; passed the KDF Dirty
+> Gate on 2026-12-26, measure 0.01). R56 re-checked at the reference rows.* Read at the rows
+> `v2.6.0-beta` and `v3.0.0-beta` of
+> [chapter 02](02-baseline-state.md) §2.15A, identical at both, for the
+> 0.7.0 planning of watchers for version-two swaps. R56 holds as
+> written; no sentence of it is changed.
+>
+> 1. *The two switches.* No version-two code path reads `is_watcher` or
+>    `use_watchers` (chapter 09 R22). This covers the maker and taker
+>    machines, their shared runner, the version-two status RPCs, and the
+>    choice to start a version-two swap in order matching. In the
+>    reference, `use_watchers` is read by the legacy taker only.
+>    `is_watcher` is read at two points shared by every swap version:
+>    the gossip dispatcher decodes a message on the watcher topic only
+>    when it is set, and legacy coin activation subscribes to the
+>    watcher topic only when it is set (chapter 09 §9.10A item 12).
+> 2. *Watcher topic.* No version-two path publishes on the watcher
+>    topic or subscribes to it. A version-two swap publishes and
+>    subscribes only on its own per-swap version-two topic (R5, R47).
+>    The watcher message format has a single variant, the legacy taker
+>    payload of chapter 09, and nothing of version two is carried in
+>    it.
+> 3. *Reward flag.* The version-two refund calls pass the watcher-reward
+>    flag of chapter 09 R18 as a fixed off value.
+> 4. *Reloaded.* Reloaded's version-two machines, runner and status
+>    RPCs read neither switch and use no watcher topic either (this
+>    repository's code, checked 2026-12-26).
+> 5. *For the plan (informative).* A version-two watcher therefore has
+>    no reference counterpart to be compatible with. Any message it
+>    uses, and any topic it uses, would be a Reloaded-original
+>    addition. On the EVM leg, the version-two contracts accept a claim
+>    or a refund only from the party it pays
+>    ([chapter 17](17-swap-v2-evm-path.md), the status note of this
+>    date after §17.2.2). So a watcher cannot send one on a party's
+>    behalf there. What a third node can do with a version-two message
+>    is in the status note of this date after R51.
 
 ## 52.8 Bound Reserved-Funds Semantics
 
@@ -1780,6 +2227,22 @@ parser and MUST refuse and abort if it does not parse (R25 check 7).
 Neither role MUST attempt to interpret an address for a chain other than
 the one the field names.
 
+> **Pointer (2026-12-28, KDF Spec Reader; passed the KDF Dirty Gate on
+> 2026-12-28, measure 0.02).** What the reference rows put into the two
+> swap-contract fields for an EVM coin (the legacy contract address,
+> present per coin) and how peers with different version-two contract
+> addresses fail instead (at R17 step 1 or R29 step 1) is recorded in
+> [chapter 17](17-swap-v2-evm-path.md) R17.10.1. Its per-coin presence
+> does not match the first sentence of R72 above (with chapter 33 R6):
+> at the reference a standard UTXO coin's field is absent also when the
+> other coin is an EVM coin. Which presence rule this project follows is
+> an open decision of this project (the *Reloaded* line of R17.10.1).
+> The same section records, for EVM coins, the start estimate and balance
+> check of R12 and its taker counterpart (R17.10.2), the `approve` wait
+> inside the sends of R17 step 4 and R27, which the receive budgets of
+> R51 do not bound (R17.10.4), and the hardware-wallet case (R17.10.5).
+> No sentence of this chapter is changed.
+
 **R73.** *Swap identifier.* The swap identifier carried by every message
 MUST be the swap's 16-byte identifier and MUST equal the identifier the
 topic denotes; a mismatch or a wrong length MUST cause the payload to be
@@ -1839,6 +2302,29 @@ are the persisted log's vocabulary and the swap-status RPC's contract;
 the three-tier locktime ladder of R15 MUST NOT be re-proportioned; and
 the negotiation acknowledgement MUST NOT be widened beyond the boolean
 plus optional reason that chapter 33 binds.
+
+> **Status note (2026-12-26, KDF Spec Reader; passed the KDF Dirty Gate
+> on 2026-12-26, measure 0.03; attestation in §52.16).** *Re-check of the
+> state and event vocabularies at the current
+> release row.* The row `v3.0.0-beta` was compared with the row
+> `v2.6.0-beta` of [chapter 02](02-baseline-state.md) §2.15A for the two
+> version-two machines and the version-two swap-status answers. No
+> sentence of this chapter is changed.
+>
+> 1. *States, events and reasons.* No state, event or reason discriminant
+>    is added, renamed or dropped. R10, R22, R23 and R36 hold at both rows
+>    as written, and so do the event members and reason values of
+>    §52.10A item 4. The only difference in the two machines is the
+>    version-two dex-fee exemption that R76 already records.
+> 2. *Swap-status answers.* The version-two record in the swap-status
+>    answers (tag `MakerV2` or `TakerV2` under `swap_type`, the record
+>    under `swap_data`) has the same members at both rows: `my_coin`,
+>    `other_coin`, `uuid`, `started_at`, `is_finished`, `events`,
+>    `maker_volume`, `taker_volume`, `premium`, `dex_fee`,
+>    `lock_duration`, `maker_coin_confs`, `maker_coin_nota`,
+>    `taker_coin_confs`, `taker_coin_nota` and `swap_version`. The five
+>    amounts use the three-form answer shape of §52.10A item 3. No member
+>    is new at `v3.0.0-beta`.
 
 ## 52.10A Reference Persisted Record of a Version-Two Swap, and What a Resuming Node Reads (passed the KDF Dirty Gate 2026-12-22)
 
@@ -2269,6 +2755,23 @@ payment already broadcast, the funding already spent, the spend already
 on chain — completes without producing a second transaction and without
 failing on an elapsed deadline.
 
+> **Status note (2026-12-30, Reloaded-original, clean side).** *The two
+> sends saved first (the status note of 2026-12-30 after R44).* For a
+> taker at `Negotiated` and a maker at `TakerFundingReceived`, on standard
+> UTXO coins:
+>
+> 1. the signed bytes are saved before any broadcast, and a save that
+>    fails broadcasts nothing;
+> 2. a re-entry after the save and before the broadcast broadcasts the
+>    saved bytes and signs nothing;
+> 3. a re-entry after the broadcast and before the state's event counts
+>    the saved transaction as sent and signs nothing;
+> 4. a saved transaction the backend does not take aborts with the
+>    state's existing reason, and a file that cannot be read ends the run
+>    without an event;
+> 5. a record of the reference at either state resumes with nothing
+>    saved, and a save leaves the row and its events unchanged.
+
 **T3.** *Refusal on each of the seven maker conditions.* Seven
 maker-side tests, one per row of R38, drive the maker into that
 condition and assert that a negative acknowledgement is broadcast
@@ -2533,6 +3036,24 @@ items 5 and 6).* For the taker:
 - the amount the balance check at initialisation requires is the volume,
   the premium, the send fee and the dex fee; when the dex fee cannot be
   computed, the required amount is an error, not a smaller amount.
+
+**T34.** *The balance check at the first state (the status note of
+2026-12-28 after R12).* For each role:
+- another swap's reservation in the own coin, or in the coin of either
+  estimate, is subtracted; the swap's own reservation is not;
+- an estimate paid from the balance is checked, and one paid out of the
+  trading volume counts nothing;
+- a token's send fee is checked in its platform coin, and a platform
+  coin short of it refuses although the token balance would cover the
+  amount and the fee;
+- two amounts in one coin are summed: the maker volume and both
+  estimates for an ETH maker coin with an ERC20 taker coin on the same
+  chain, and the two fees for two tokens on one platform;
+- another swap's lock in a shared platform coin is subtracted once;
+- a shortfall ends the swap with the balance-check reason.
+For the taker funding of an ERC20 taker coin, an allowance below the
+payment plus the dex fee is raised, and one that covers both is not
+(chapter 17 §17.5.3).
 
 ## 52.13 Deferred Work
 
@@ -2937,3 +3458,93 @@ divergence rather than resolving it.
   before R35 (one host's "not yet" of the refund gate), which points at
   chapter 51. Reloaded-original; it records the maintainer's decisions of
   2026-12-22 and 2026-12-23. No forbidden-class input.
+- *KDF Spec Reader addition of 2026-12-26 (passed the KDF Dirty Gate on
+  2026-12-26, measure 0.03, no leak findings, reference-state check
+  clean):* the status note after R5 (the fresh start, with its
+  code-quality finding), the pointer after R20, the status note after the
+  notes of R31 (a chain read that gives no answer), the status note
+  before R35 (`recover_funds_of_swap` at the reference rows) and the
+  status note after R78 (re-check of the vocabularies and the
+  swap-status members). Forbidden-class input taken, under the chapter-01
+  two-team procedure, for the start of a version-two swap after a match,
+  the inputs and checks before the first state, the topic subscription
+  and release, the fixed confirmation-order policy, the spend searches
+  of the taker payment and of the taker funding on a failed read, the
+  dispatch surfaces of `recover_funds_of_swap`, and the event, reason and
+  status-answer vocabularies, at the rows `v2.6.0-beta` and
+  `v3.0.0-beta` (the second compared with the first by difference). No
+  source text, private helper structure, log or error string, or internal
+  decomposition was copied; the names given are persisted event and
+  discriminant names, public RPC, error-type and answer-member names, and
+  the dictated topic prefix. No sentence of the chapter is changed.
+  Scope attestation of the clearance (one gate pass covering these
+  additions, chapter 13 §13.7B, the chapter 51 status note after §51.10A
+  and pointer after §51.6D, and the chapter 59 pointer after R59.4.3, all
+  of 2026-12-26):
+  - *Extent:* the fresh start of a version-two swap; the version tag and
+    the setting that selects it; the choice between the legacy and the
+    version-two machines at swap start; the positional members of the
+    order and match messages; the version-two start and finish lifecycle,
+    the error exit included; the version-two spend searches after a
+    failed read; the dispatch of `recover_funds_of_swap`; the version-two
+    swap-status members; and the legacy event vocabulary and payload
+    forms. The rows `v3.0.0-beta` and `v2.6.0-beta` of chapter 02 §2.15A
+    were read in full for this subject, together with their difference.
+    The legacy events were also checked at the baseline anchor, `v1.1.0`,
+    `v1.0.0-beta`, `v1.0.4-beta`, `v2.0.0-beta`, `mm2-af57160`,
+    `v2.2.0-beta` and `v2.4.0-beta`. The other intermediate release rows
+    were not compared one by one by the gate. About twelve source files
+    across ten states.
+  - *Method:* reading, plus a per-token forced-versus-free check; the
+    clean-room gate tool was not run. The payload-form note of chapter 51
+    was judged forced (record and API wire shape).
+  - *Measure:* 0.03 on the R35 basis, PASS, no leak findings; the
+    reference-state check was clean.
+- *KDF Spec Reader addition of 2026-12-26 (passed the KDF Dirty Gate on
+  2026-12-26, measure 0.01, no leak findings, chapter 02 reference-state
+  check clean, in one pass with the chapter 17 and chapter 09 additions
+  and the chapter 02 row `etomic-swap dev (as of 2026-03-04)` of that
+  date):* the status note of that date after R56 (the switches and the
+  watcher topic re-checked), the status note of that date after R51 (the
+  maker's acceptance of the taker's payment-spend preimage message) and
+  the pointer of that date after R19. Forbidden-class input taken, under
+  the chapter-01 two-team procedure, at the rows `v2.6.0-beta` and
+  `v3.0.0-beta`. The inputs were: the version-two machines and runner,
+  the version-two message receive path, the gossip dispatcher's
+  watcher-topic branch, legacy coin activation's subscriptions, the
+  maker side of order matching as far as the pinned key goes, and the
+  UTXO payment-spend preimage check. This repository's own code was read
+  for item 4 of the R56 note. No source text, private helper structure,
+  log or error string, or internal decomposition was copied. No sentence
+  of the chapter is changed. Scope attestation of the clearance, run by
+  a context other than the one that authored the additions (chapter 01
+  R41):
+  - *Extent:* the version-two contract ABIs (maker, taker, NFT maker),
+    the version-two EVM and NFT coin operations, the version-two maker
+    and taker machines and their runner, the version-two status RPCs,
+    the version-two message receive path, the gossip dispatcher's
+    watcher-topic branch, the points where the watcher switches are
+    read, the topic subscriptions of legacy coin activation, and the
+    order-matching start of a version-two swap. Twelve source files
+    compared at each of the rows `v2.6.0-beta` and `v3.0.0-beta`, plus
+    a search across the whole record at both rows for the two
+    switches, the watcher topic and the reward flag.
+  - *Method:* reading, combined with a mechanical comparison of
+    six-word sequences between the added text and the compared files,
+    which found no shared sequence. `tools/clean_room_gate.py` was not
+    run.
+  - *Measure:* 0.01 on the chapter 01 R35 discretionary-expression
+    basis.
+- *Clean-side addition of 2026-12-28:* the status note of that date
+  after R12 (the balance check at the first state, per coin, for both
+  roles) and the test row T34. Reloaded-original; it rests on R12, R58,
+  R61, R62, chapter 17 §17.5.3 and this repository's code. No
+  forbidden-class input, so chapter 01 R38 is not engaged and no gate
+  pass is required. No cleared sentence was edited.
+- *Clean-side addition of 2026-12-30:* the status note of that date after
+  R44 (the taker funding and the maker payment saved before their
+  broadcast) and the status note of that date after T2. Reloaded-original;
+  it rests on R4, R8, R9 and its note of 2026-12-15, R28, T2, chapter 51
+  R27a, chapter 44 §44.9A and this repository's code. No forbidden-class
+  input, so chapter 01 R38 is not engaged and no gate pass is required.
+  No cleared sentence was edited.

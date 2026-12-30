@@ -1,6 +1,6 @@
 # Plan: fewer EVM node calls (grouping, caching and change signals)
 
-**Status:** planning — **Last reviewed:** 2026-12-23
+**Status:** in progress — **Last reviewed:** 2026-12-26
 
 **CRD:** none yet. The work will bind its behavior in ch.35 (EVM node capability), ch.57
 (EVM fee inputs) and ch.64 (node health) as dated status notes. The swap-critical reads it
@@ -136,6 +136,15 @@ recommended. The alternatives that replace or supplement the provider follow at 
   counters in `node_status`, or as a periodic INFO line (decision D7).
 - Turn the bot loop above into a repeatable test: a mock transport counting calls in
   process, plus the lab run on a real chain. Its result is the baseline for the 80 % target.
+
+> **Progress (2026-12-26).** Stage 0 is built in PR #727, bound in CRD ch.35 (status note of 2026-12-26 after
+> T35.67, test rows T35.68 and T35.69) and ch.64 (status note of 2026-12-26). Decision D7 was taken as both: the
+> counts are in `node_status`, and one INFO line per platform sums up each hour in which requests were sent. The
+> caller words are those of the ch.35 note, not the draft list above; work spawned as a task of its own counts as
+> `other` unless it is tagged. The bot-loop test is T35.69, a node on a local geth chain run in the CI job
+> `evm-geth-tests`, which prints the counts as the baseline. Per pass of that loop, `my_balance` sends one request
+> per coin (`eth_getBalance` for the platform, `eth_call` for the token), `trade_preimage` three, and `orderbook` and
+> a price-only `update_maker_order` none. Stage 1 is next.
 
 ### Stage 1 — caching and grouping, with changes noticed from signals
 
@@ -289,6 +298,22 @@ little.
   the maximum age ends.
 - Bound the order loop's reconciliation of missing own orders: once per coin per
   maximum-age window, inside a fee scope.
+
+> **Progress (2026-12-27).** Items 1 to 6 and the order loop's part of item 9 are built in PR #750, bound in CRD
+> ch.35 (status note of 2026-12-27 after T35.69, test rows T35.70 to T35.75) and ch.57 (status note of 2026-12-27
+> after R57.2.7, test rows T16 and T17). The two kinds of read are a read mode that the shared checks take; a swap
+> start reads fresh whatever mode it is given, and `buy`/`sell` read fresh (decision D9). The cache is one map per
+> platform, kept in memory by the node, keyed by the own address and the asset, and for an allowance also by the
+> spender. An entry lives up to `balance_cache_secs` seconds, 0 to 3600 in the coins file, 60 if absent (decision D1),
+> for balances and allowances alike. Every own broadcast of the platform drops all its entries, also one that fails,
+> and a read in flight across a drop does not store its answer; for a settle time after a broadcast nothing is
+> stored. `my_balance` takes `fresh` (decision D8);
+> `get_token_allowance` reads fresh by default and takes `cached: true`. Concurrent misses of one entry share one
+> request. `get_trade_fee` and `get_eth_estimated_fee_per_gas` take their fee readings through a request scope, the
+> EIP-1559 estimate only on the path of that request; each pass of the order loop's re-check reads its fees in one
+> scope and its balances through the cache, so twenty passes within one lifetime read each input once. The loop keeps
+> its pace; no time bound was added. The change signals (item 7), Multicall (item 8) and the balance watch of a whole
+> platform with one grouped call (the rest of item 9) are not built; the last moves to the Multicall step.
 
 ### Expected effect on the measured loop
 

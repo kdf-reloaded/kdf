@@ -259,14 +259,7 @@ impl EthCoin {
         };
         let data = try_tx_s!(self.prepare_refund_maker_payment_timelock_data(inputs).await);
 
-        self.sign_and_send_transaction(
-            U256::from(ZERO_VALUE),
-            Action::Call(maker_swap_v2_contract),
-            data,
-            U256::from(gas_limit),
-        )
-        .compat()
-        .await
+        self.send_v2_swap_spend(maker_swap_v2_contract, data, gas_limit).await
     }
 
     pub(crate) async fn refund_maker_payment_v2_secret_impl(
@@ -288,14 +281,7 @@ impl EthCoin {
         };
         let data = try_tx_s!(self.prepare_refund_maker_payment_secret_data(inputs).await);
 
-        self.sign_and_send_transaction(
-            U256::from(ZERO_VALUE),
-            Action::Call(maker_swap_v2_contract),
-            data,
-            U256::from(gas_limit),
-        )
-        .compat()
-        .await
+        self.send_v2_swap_spend(maker_swap_v2_contract, data, gas_limit).await
     }
 }
 
@@ -312,14 +298,7 @@ impl EthCoin {
 
         let data = try_tx_s!(self.prepare_spend_maker_payment_data(args, token_address).await);
 
-        self.sign_and_send_transaction(
-            U256::from(ZERO_VALUE),
-            Action::Call(maker_swap_v2_contract),
-            data,
-            U256::from(gas_limit),
-        )
-        .compat()
-        .await
+        self.send_v2_swap_spend(maker_swap_v2_contract, data, gas_limit).await
     }
 }
 

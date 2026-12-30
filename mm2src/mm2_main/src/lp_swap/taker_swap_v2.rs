@@ -38,6 +38,7 @@ use common::mm_number::MmNumber;
 use common::now_ms;
 use crypto::secret_hash_algo::{secret_matches_hash, SecretHashAlgo};
 use futures::compat::Future01CompatExt;
+use futures::future::AbortHandle;
 use keys::KeyPair;
 use mm2_core::mm_ctx::MmArc;
 use mm2_err_handle::prelude::*;
@@ -48,7 +49,7 @@ use serde::{Deserialize, Serialize};
 use std::marker::PhantomData;
 use uuid::Uuid;
 
-use super::display_amounts::{display_rounded_up, display_truncated};
+use super::check_balance::check_balance_for_v2_swap_start;
 use super::evidence_wait::{recovery_unanswered_text, Read};
 use super::one_host_followup::OneHostTry;
 use super::one_host_v2::{on_funding_branch, one_more_attempt_at_bound, refund_send_failed_on_one_host,
@@ -58,6 +59,7 @@ use super::swap_step_stop::{answer_for_transition, V2Transition, WalletSendFailu
 use super::swap_v2_common::*;
 use super::swap_v2_pb::*;
 use super::swap_v2_record::{StoredTxs, SwapLeg};
+use super::swap_v2_signed_store::{self, hash_text};
 use super::SwapConfirmationsSettings;
 
 // Events ---------------------------------------------------------------------
@@ -264,6 +266,13 @@ pub struct TakerSwapStateMachine<MakerCoin: MmCoin + MakerCoinSwapOpsV2, TakerCo
     /// What the failed taker funding send says about its error, from the send to the transition into `Aborted` that
     /// follows it. The hook before a transition reads it, and it is never persisted (it is not part of any event).
     wallet_send_failure: Option<WalletSendFailure>,
+    /// Stops the renewal of the swap lock; set when the run starts and used when it ends (CRD ch.52 R5, R6, R59).
+    lock_renewal: Option<AbortHandle>,
+    /// The dex-fee part of the record (§52.10A item 2): on a fresh start the amount the taker funding is built with,
+    /// from the same computation (`taker_dex_fee`); on a resume the stored value. Written once, with the record.
+    pub(super) dex_fee_amount: MmNumber,
+    /// The burn part of the dex fee, taken the same way as `dex_fee_amount`.
+    pub(super) dex_fee_burn: MmNumber,
 }
 
 impl TakerSwapEvent {
@@ -385,6 +394,50 @@ where
     MakerCoin: MmCoin + MakerCoinSwapOpsV2,
     TakerCoin: MmCoin + TakerCoinSwapOpsV2,
 {
+    /// Builds the machine of a new taker swap from the inputs of CRD ch.52 the status note after R5, item 2: no
+    /// premium, the node's persistent peer-to-peer key as the message key (R47), the fixed confirmation-order policy
+    /// (item 6), and nothing reserved yet (the reservation is made when `Initialized` is applied, R58). The record is
+    /// written by the start sequence of R5 when the run starts; its dex-fee columns hold the fee and burn the taker
+    /// funding is built with, computed here by the same function.
+    ///
+    /// # Errors
+    ///
+    /// When the dex fee cannot be computed (see `taker_dex_fee`). Nothing is written or reserved then.
+    pub(crate) fn new_fresh(start: FreshSwapV2<MakerCoin, TakerCoin>) -> Result<Self, String> {
+        let policy = &V2_CONFIRMATION_ORDER_POLICY;
+        let mut machine = TakerSwapStateMachine {
+            storage: TakerSwapStorage::new(start.ctx.clone()),
+            ctx: start.ctx,
+            started_at: start.started_at,
+            lock_duration: start.lock_duration,
+            maker_coin: start.maker_coin,
+            maker_volume: start.maker_volume,
+            taker_coin: start.taker_coin,
+            taker_volume: start.taker_volume,
+            taker_premium: MmNumber::default(),
+            secret_hash_algo: start.secret_hash_algo,
+            conf_settings: start.conf_settings,
+            uuid: start.uuid,
+            p2p_topic: super::swap_v2_topic(&start.uuid),
+            p2p_keypair: None,
+            taker_secret: start.secret.into(),
+            maker_p2p_pubkey: start.counterparty_p2p_pub.serialize().to_vec(),
+            require_maker_payment_confirm: policy.taker_requires_maker_payment_confirm,
+            require_maker_payment_spend_confirm: policy.taker_requires_maker_payment_spend_confirm,
+            swap_version: start.swap_version,
+            maker_payment_spend_headroom: MmNumber::default(),
+            taker_payment_fee_reservable: MmNumber::default(),
+            wallet_send_failure: None,
+            lock_renewal: None,
+            dex_fee_amount: MmNumber::default(),
+            dex_fee_burn: MmNumber::default(),
+        };
+        let dex_fee = machine.taker_dex_fee()?;
+        machine.dex_fee_amount = dex_fee.fee_amount();
+        machine.dex_fee_burn = dex_fee.burn_amount();
+        Ok(machine)
+    }
+
     pub fn maker_payment_conf_timeout(&self) -> u64 { self.started_at + self.lock_duration / 3 }
     pub fn taker_funding_locktime(&self) -> u64 { self.started_at + 3 * self.lock_duration }
     pub fn taker_payment_locktime(&self) -> u64 { self.started_at + self.lock_duration }
@@ -420,34 +473,43 @@ where
     ///
     /// # Errors
     ///
+    /// When the dex fee cannot be computed (see `taker_dex_fee`).
+    fn taker_dex_fee_total_spend(&self) -> Result<MmNumber, String> { Ok(self.taker_dex_fee()?.total_spend_amount()) }
+
+    /// The dex fee of the swap, from the same inputs and the same function as the dex fee the taker funding is built
+    /// with: the taker coin, the maker coin's ticker, the taker volume and the taker coin's own public key for the
+    /// swap.
+    ///
+    /// # Errors
+    ///
     /// When the node's netid has no network configuration, or the taker coin cannot derive its public key for the
     /// swap.
-    fn taker_dex_fee_total_spend(&self) -> Result<MmNumber, String> {
+    pub(super) fn taker_dex_fee(&self) -> Result<coins::DexFee, String> {
         let taker_coin_htlc_pub = self
             .taker_coin
             .try_derive_htlc_pubkey_v2_bytes(&self.unique_data())
             .map_err(|e| format!("Failed to derive taker-coin V2 HTLC pubkey: {}", e))?;
         let net_config = mm2_net_config::net_config_for(self.ctx.netid())
             .ok_or_else(|| format!("No net config for netid {}", self.ctx.netid()))?;
-        let dex_fee = super::compute_dex_fee_v2_with_taker_pubkey_from_coin(
+        Ok(super::compute_dex_fee_v2_with_taker_pubkey_from_coin(
             net_config,
             &self.taker_coin,
             self.maker_coin.ticker(),
             &self.taker_volume,
             &taker_coin_htlc_pub,
-        );
-        Ok(dex_fee.total_spend_amount())
+        ))
     }
 
-    /// The balance the taker needs at initialisation: the volume, the total dex-fee spend, the premium and the fee
-    /// to send the taker payment (ch.52, the status note after R58, item 6).
+    /// What the taker funding takes from the taker coin besides the fee to send it: the volume, the total dex-fee
+    /// spend and the premium (ch.52, the status note after R58, item 6). The balance check at initialisation adds
+    /// the send fee in the coin that pays it.
     ///
     /// # Errors
     ///
     /// When the dex fee cannot be computed (see `taker_dex_fee_total_spend`).
-    pub(super) fn taker_start_required_balance(&self, taker_payment_fee: &MmNumber) -> Result<MmNumber, String> {
+    pub(super) fn taker_start_required_amount(&self) -> Result<MmNumber, String> {
         let dex_fee = self.taker_dex_fee_total_spend()?;
-        Ok(&(&(&self.taker_volume + &dex_fee) + &self.taker_premium) + taker_payment_fee)
+        Ok(&(&self.taker_volume + &dex_fee) + &self.taker_premium)
     }
 
     /// Reserve both halves of the short-lived (R58) reservation: the taker's
@@ -1093,9 +1155,6 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> TransitionF
 
 // StorableStateMachine -------------------------------------------------------
 
-const TAKER_SWAP_LOCK_TTL: f64 = 120.0;
-const TAKER_SWAP_LOCK_RENEW_INTERVAL: f64 = 30.0;
-
 #[async_trait::async_trait]
 impl<MakerCoin, TakerCoin> StorableStateMachine for TakerSwapStateMachine<MakerCoin, TakerCoin>
 where
@@ -1121,8 +1180,8 @@ where
             taker_coin: self.taker_coin.ticker().into(),
             taker_volume: self.taker_volume.clone(),
             taker_premium: self.taker_premium.clone(),
-            dex_fee_amount: MmNumber::default(),
-            dex_fee_burn: MmNumber::default(),
+            dex_fee_amount: self.dex_fee_amount.clone(),
+            dex_fee_burn: self.dex_fee_burn.clone(),
             conf_settings: self.conf_settings,
             uuid: self.uuid,
             p2p_keypair: self
@@ -1352,31 +1411,40 @@ where
             p2p_keypair: super::swap_v2_common::p2p_keypair_from_repr(repr.p2p_keypair)?,
             taker_secret: repr.taker_secret.into(),
             maker_p2p_pubkey: repr.maker_p2p_pub.into(),
-            require_maker_payment_confirm: true,
-            require_maker_payment_spend_confirm: true,
+            require_maker_payment_confirm: V2_CONFIRMATION_ORDER_POLICY.taker_requires_maker_payment_confirm,
+            require_maker_payment_spend_confirm: V2_CONFIRMATION_ORDER_POLICY
+                .taker_requires_maker_payment_spend_confirm,
             swap_version: repr.swap_version,
             maker_payment_spend_headroom,
             taker_payment_fee_reservable,
             wallet_send_failure: None,
+            lock_renewal: None,
+            dex_fee_amount: repr.dex_fee_amount,
+            dex_fee_burn: repr.dex_fee_burn,
         };
 
         Ok((RestoredMachine::new(machine), current_state))
     }
 
+    /// The lock of CRD ch.52 R6, for a fresh start and a resume alike.
     async fn acquire_reentrancy_lock(&self) -> Result<Self::ReentrancyLock, Self::Error> {
-        acquire_reentrancy_lock_impl(&self.ctx, self.uuid, TAKER_SWAP_LOCK_TTL).await
+        acquire_v2_swap_lock(&self.ctx, self.uuid).await
     }
 
     fn spawn_reentrancy_lock_renew(&mut self, guard: Self::ReentrancyLock) {
-        spawn_reentrancy_lock_renew(guard, TAKER_SWAP_LOCK_RENEW_INTERVAL);
+        self.lock_renewal = Some(spawn_reentrancy_lock_renew(guard, V2_SWAP_LOCK_RENEW_INTERVAL));
     }
 
+    /// The rest of the start sequence of CRD ch.52 R5, after the lock, the record and the renewal: the places of the
+    /// taker funding and payment, the swap topic, the inbox pinned to the maker's key, and the active-swap index.
+    /// Every item is undone by `clean_up_context` (R59).
     fn init_additional_context(&mut self) {
         // The places of the taker funding and taker payment in the chain of unconfirmed transactions, without a
         // check of their own: the check at order matching covers the swap (`super::chain_places`). Released in
         // `clean_up_context`.
         super::chain_places::forget_unfinished_swap(&self.ctx, &self.uuid);
         self.taker_coin.reserve_chain_places(*self.uuid.as_bytes(), 2);
+        crate::mm2::lp_network::subscribe_to_topic_if_connected(&self.ctx, self.p2p_topic.clone());
         let swap_info = ActiveSwapV2Info {
             uuid: self.uuid,
             maker_coin: self.maker_coin.ticker().into(),
@@ -1393,24 +1461,28 @@ where
         // See docs/plans/v2-swap-engine-hardening.md (T10/P2.3) for the full
         // reachability analysis.
         let swap_ctx = super::SwapsContext::from_ctx(&self.ctx).expect("SwapsContext should exist");
-        swap_ctx.add_active_swap_v2(swap_info);
-        // Safe as well: this codebase has no fresh-swap-initiation path yet, so
-        // `TakerSwapStateMachine` is only ever built by `recreate_machine` from a
-        // record that `get_repr` read, and `get_repr` refuses a record whose
-        // `other_p2p_pub` (here `maker_p2p_pub`) is not a valid 33-byte point,
-        // with the parse failure of CRD ch.52 R9 (fifth case; §52.10A item 7.6),
-        // using the same parser as this line. A malformed stored key therefore
-        // never reaches this `.expect()`.
+        // Safe as well: the machine is built in two ways only. `new_fresh` stores the
+        // serialization of an already parsed `secp256k1::PublicKey`, the signer of the
+        // connect message. `recreate_machine` takes the key from a record that
+        // `get_repr` read, and `get_repr` refuses a record whose `other_p2p_pub`
+        // (here `maker_p2p_pub`) is not a valid 33-byte point, with the parse failure
+        // of CRD ch.52 R9 (fifth case; §52.10A item 7.6), using the same parser as
+        // this line. A malformed key therefore never reaches this `.expect()`.
         let accept_from = secp256k1::PublicKey::from_slice(&self.maker_p2p_pubkey)
             .expect("maker_p2p_pubkey must be a valid 33-byte compressed pubkey");
         swap_ctx.init_v2_msg_store(self.uuid, accept_from);
+        swap_ctx.add_active_swap_v2(swap_info);
     }
 
+    /// The inverse of the start sequence of CRD ch.52 R5, run on every end of a run that got past its start (R59):
+    /// the swap topic, the inbox, the active-swap index, every reserved amount, every place, and last the renewal of
+    /// the swap lock, whose stop releases the lock.
     fn clean_up_context(&mut self) {
+        crate::mm2::lp_network::unsubscribe_from_topic(&self.ctx, self.p2p_topic.clone());
         // See the `init_additional_context` comment above — same guarantee applies.
         let swap_ctx = super::SwapsContext::from_ctx(&self.ctx).expect("SwapsContext should exist");
-        swap_ctx.remove_active_swap_v2(&self.uuid);
         swap_ctx.remove_v2_msg_store(&self.uuid);
+        swap_ctx.remove_active_swap_v2(&self.uuid);
 
         // Every entry, not just the two the swap trades in: an ERC20 leg files
         // its spend headroom under the platform coin (ch.52 R59).
@@ -1418,6 +1490,9 @@ where
         // Every place of the swap in the chains of unconfirmed transactions.
         self.taker_coin.release_chain_places(self.uuid.as_bytes());
         super::chain_places::release_swap_places(&self.ctx, &self.uuid);
+        if let Some(renewal) = self.lock_renewal.take() {
+            renewal.abort();
+        }
     }
 
     fn before_store(&mut self, event: &TakerSwapEvent) -> TransitionAnswer<Self::Error> {
@@ -1755,29 +1830,26 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for I
             },
         };
 
-        // Inline balance check: taker needs to cover volume + total dex-fee spend + premium + payment fee
-        // (`taker_start_required_balance`). A dex fee that cannot be computed aborts before `Initialized`.
-        let spendable = match sm.taker_coin.my_spendable_balance().compat().await {
-            Ok(b) => b,
-            Err(e) => {
-                let reason = AbortReason::InternalError(format!("Failed to get spendable balance: {}", e));
-                return Self::change_state(Aborted::new(reason), sm).await;
-            },
-        };
-        let required = match sm.taker_start_required_balance(&taker_payment_trade_fee.amount) {
-            Ok(required) => required.to_decimal(),
+        // A dex fee that cannot be computed aborts before `Initialized`.
+        let required = match sm.taker_start_required_amount() {
+            Ok(required) => required,
             Err(e) => {
                 let reason = AbortReason::InternalError(format!("Failed to compute the dex fee: {}", e));
                 return Self::change_state(Aborted::new(reason), sm).await;
             },
         };
-        if spendable < required {
-            let reason = AbortReason::InternalError(format!(
-                "Insufficient balance: need {} but have {}",
-                // The need is a requirement (rounded up), the balance is truncated, at the coin's decimals.
-                display_rounded_up(&required, sm.taker_coin.decimals()),
-                display_truncated(&spendable, sm.taker_coin.decimals())
-            ));
+        if let Err(e) = check_balance_for_v2_swap_start(
+            &sm.ctx,
+            &sm.uuid,
+            &sm.taker_coin,
+            required,
+            taker_payment_trade_fee.clone(),
+            &sm.maker_coin,
+            maker_payment_spend_trade_fee.clone(),
+        )
+        .await
+        {
+            let reason = AbortReason::BalanceCheckFailure(e.into_inner().to_string());
             return Self::change_state(Aborted::new(reason), sm).await;
         }
 
@@ -1980,80 +2052,103 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for I
 impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for Negotiated<M, T> {
     type StateMachine = TakerSwapStateMachine<M, T>;
     async fn on_changed(self: Box<Self>, sm: &mut Self::StateMachine) -> StateResult<Self::StateMachine> {
-        let unique_data = sm.unique_data();
-        let taker_secret_hash = sm.taker_secret_hash();
-        let taker_coin_htlc_pub = match sm.taker_coin.try_derive_htlc_pubkey_v2_bytes(&unique_data) {
-            Ok(pubkey) => pubkey,
+        // CRD ch.52 R4 and R8: a coin that saves first (only standard UTXO coins; other coins keep the plain send)
+        // signs the funding once. The saved bytes are read before anything else of the state, and a funding saved by
+        // an earlier run is broadcast again as it is.
+        let saved = match swap_v2_signed_store::saved_taker_funding(&sm.ctx, &sm.uuid).await {
+            Ok(saved) => saved,
             Err(e) => {
-                let reason = AbortReason::InternalError(format!("Failed to derive taker-coin V2 HTLC pubkey: {}", e));
+                warn!("Taker swap {}: {}", id_for_log(&sm.uuid), e);
+                sm.wallet_send_failure = Some(WalletSendFailure::SavedSendsNotRead);
+                let reason = AbortReason::InternalError(e);
                 return Self::change_state(Aborted::new(reason), sm).await;
             },
         };
-        let net_config = match mm2_net_config::net_config_for(sm.ctx.netid()) {
-            Some(cfg) => cfg,
+        let sent = match saved {
+            Some(bytes) => {
+                let taker_coin = &sm.taker_coin;
+                let hash_of = |bytes: &[u8]| taker_coin.parse_tx(bytes).ok().map(|tx| hex::encode(tx.tx_hash().0));
+                info!(
+                    "Taker swap {}: the saved funding tx {} is sent again",
+                    id_for_log(&sm.uuid),
+                    hash_text(&bytes, &hash_of)
+                );
+                swap_v2_signed_store::send_saved_again(
+                    bytes,
+                    |bytes| async move { taker_coin.broadcast_saved_taker_funding(&bytes).await },
+                    hash_of,
+                )
+                .await
+            },
             None => {
-                let reason = AbortReason::InternalError(format!("No net config for netid {}", sm.ctx.netid()));
+                let unique_data = sm.unique_data();
+                let taker_secret_hash = sm.taker_secret_hash();
+                let taker_coin_htlc_pub = match sm.taker_coin.try_derive_htlc_pubkey_v2_bytes(&unique_data) {
+                    Ok(pubkey) => pubkey,
+                    Err(e) => {
+                        let reason =
+                            AbortReason::InternalError(format!("Failed to derive taker-coin V2 HTLC pubkey: {}", e));
+                        return Self::change_state(Aborted::new(reason), sm).await;
+                    },
+                };
+                let net_config = match mm2_net_config::net_config_for(sm.ctx.netid()) {
+                    Some(cfg) => cfg,
+                    None => {
+                        let reason = AbortReason::InternalError(format!("No net config for netid {}", sm.ctx.netid()));
+                        return Self::change_state(Aborted::new(reason), sm).await;
+                    },
+                };
+                let dex_fee = super::compute_dex_fee_v2_with_taker_pubkey_from_coin(
+                    net_config,
+                    &sm.taker_coin,
+                    sm.maker_coin.ticker(),
+                    &sm.taker_volume,
+                    &taker_coin_htlc_pub,
+                );
+
+                let funding_args = || SendTakerFundingArgs {
+                    funding_time_lock: sm.taker_funding_locktime(),
+                    payment_time_lock: sm.taker_payment_locktime(),
+                    taker_secret_hash: &taker_secret_hash,
+                    maker_secret_hash: &self.negotiation_data.maker_secret_hash,
+                    maker_pub: &self.negotiation_data.taker_coin_htlc_pub,
+                    dex_fee: &dex_fee,
+                    premium_amount: sm.taker_premium.to_decimal(),
+                    trading_amount: sm.taker_volume.to_decimal(),
+                    swap_unique_data: &unique_data,
+                };
+                let taker_coin = &sm.taker_coin;
+                let hash_of = |bytes: &[u8]| taker_coin.parse_tx(bytes).ok().map(|tx| hex::encode(tx.tx_hash().0));
+                swap_v2_signed_store::first_send(
+                    swap_v2_signed_store::taker_funding_save(&sm.ctx, sm.uuid),
+                    |save| taker_coin.send_taker_funding_saved_first(funding_args(), save),
+                    || taker_coin.send_taker_funding(funding_args()),
+                    hash_of,
+                )
+                .await
+            },
+        };
+        let funding_tx = match sent {
+            swap_v2_signed_store::SendEnd::Sent(tx) => tx,
+            swap_v2_signed_store::SendEnd::Failed { text, failure } => {
+                sm.wallet_send_failure = Some(failure);
+                let reason = AbortReason::FailedToSendPayment(format!("Failed to send taker funding: {text}"));
                 return Self::change_state(Aborted::new(reason), sm).await;
             },
         };
-        let dex_fee = super::compute_dex_fee_v2_with_taker_pubkey_from_coin(
-            net_config,
-            &sm.taker_coin,
-            sm.maker_coin.ticker(),
-            &sm.taker_volume,
-            &taker_coin_htlc_pub,
-        );
-
-        let funding_args = SendTakerFundingArgs {
-            funding_time_lock: sm.taker_funding_locktime(),
-            payment_time_lock: sm.taker_payment_locktime(),
-            taker_secret_hash: &taker_secret_hash,
-            maker_secret_hash: &self.negotiation_data.maker_secret_hash,
-            maker_pub: &self.negotiation_data.taker_coin_htlc_pub,
-            dex_fee: &dex_fee,
-            premium_amount: sm.taker_premium.to_decimal(),
-            trading_amount: sm.taker_volume.to_decimal(),
-            swap_unique_data: &unique_data,
-        };
-
-        let funding_tx = match sm.taker_coin.send_taker_funding(funding_args).await {
-            Ok(tx) => tx,
-            Err(e) => {
-                // The decision of the stop reads the error value of the send, before it is formatted below.
-                sm.wallet_send_failure = Some(WalletSendFailure::of_error_text(&e.get_plain_text_format()));
-                let reason = AbortReason::FailedToSendPayment(format!("Failed to send taker funding: {:?}", e));
-                return Self::change_state(Aborted::new(reason), sm).await;
-            },
-        };
-        let funding_tx_bytes = StoredTx::from_tx(&funding_tx);
         info!(
             "Taker swap {}: funding tx sent: {:?}",
             id_for_log(&sm.uuid),
             funding_tx.tx_hash()
         );
 
-        // Broadcast funding info to maker.
-        let funding_info_msg = SwapMessage {
-            inner: Some(swap_message::Inner::TakerFundingInfo(TakerFundingInfo {
-                tx_bytes: funding_tx_bytes.tx_hex.0.clone(),
-                next_step_instructions: None,
-            })),
-            swap_uuid: sm.uuid.as_bytes().to_vec(),
-        };
-        let _abort_handle = super::broadcast_swap_v2_msg_every(
-            sm.ctx.clone(),
-            sm.p2p_topic.clone(),
-            funding_info_msg,
-            super::TX_INFO_SEND_INTERVAL,
-            sm.p2p_keypair,
-        );
-
+        // The funding-info message is repeated by `TakerFundingSent` for its whole wait (CRD ch.52 R28, T21).
         Self::change_state(
             TakerFundingSent::new(
                 self.maker_coin_start_block,
                 self.taker_coin_start_block,
                 self.negotiation_data.clone(),
-                funding_tx_bytes,
+                StoredTx::from_tx(&funding_tx),
             ),
             sm,
         )
@@ -2069,6 +2164,23 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for N
 impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for TakerFundingSent<M, T> {
     type StateMachine = TakerSwapStateMachine<M, T>;
     async fn on_changed(self: Box<Self>, sm: &mut Self::StateMachine) -> StateResult<Self::StateMachine> {
+        // CRD ch.52 R28, T21: the funding-info message is repeated for the whole wait for the maker payment, also
+        // after a resume at this state. The repeat ends when the handle is dropped, at the end of the state.
+        let funding_info_msg = SwapMessage {
+            inner: Some(swap_message::Inner::TakerFundingInfo(TakerFundingInfo {
+                tx_bytes: self.taker_funding.tx_hex.0.clone(),
+                next_step_instructions: None,
+            })),
+            swap_uuid: sm.uuid.as_bytes().to_vec(),
+        };
+        let _funding_info_repeat = super::broadcast_swap_v2_msg_every(
+            sm.ctx.clone(),
+            sm.p2p_topic.clone(),
+            funding_info_msg,
+            super::TX_INFO_SEND_INTERVAL,
+            sm.p2p_keypair,
+        );
+
         let maker_payment_info = match super::recv_swap_v2_msg(
             sm.ctx.clone(),
             |store| store.maker_payment.take(),
@@ -3186,12 +3298,48 @@ pub(super) enum RecoverableTakerRefund<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin
 }
 
 /// The refund step of a taker swap whose last event is `Aborted` with the reason variant its refund step ends
-/// with at the bound of its reads, right after the refund-required event of that step. `None` for every other
-/// ending.
+/// with at the bound of its reads, right after the refund-required event of that step. Also the refund step that
+/// holds the funds of a swap whose read outside a refund step ended at its bound, judged the same way by the event
+/// before `Aborted` and the reason variant (docs/plans/v2-recovery-of-capped-endings.md): after `TakerPaymentSent`
+/// or `TakerPaymentSentAndPreimageSendingSkipped` with `MakerDidNotSpendInTime`, the refund of the taker payment;
+/// after `MakerPaymentAndFundingSpendPreimgReceived` with `MakerPaymentNotConfirmedInTime`, the refund of the taker
+/// funding. Each of these states reaches `Aborted` with that variant only at the bound of its read, with its payment
+/// or funding on chain; the step repeats every read it rests on. `None` for every other ending.
 pub(super) fn recoverable_taker_refund<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2>(
     events: &[TakerSwapEvent],
 ) -> Option<RecoverableTakerRefund<M, T>> {
     match events {
+        [.., TakerSwapEvent::TakerPaymentSent {
+            taker_payment,
+            negotiation_data,
+            ..
+        }
+        | TakerSwapEvent::TakerPaymentSentPreimageSendingSkipped {
+            taker_payment,
+            negotiation_data,
+            ..
+        }, TakerSwapEvent::Aborted {
+            reason: reason @ AbortReason::MakerDidNotSpendInTime(_),
+        }] => Some(RecoverableTakerRefund::Payment(TakerPaymentRefundRequired::new(
+            taker_payment.clone(),
+            negotiation_data.clone(),
+            reason.clone(),
+        ))),
+        [.., TakerSwapEvent::MakerPaymentAndFundingSpendPreimgReceived {
+            maker_coin_start_block,
+            taker_coin_start_block,
+            negotiation_data,
+            taker_funding,
+            ..
+        }, TakerSwapEvent::Aborted {
+            reason: reason @ AbortReason::MakerPaymentNotConfirmedInTime(_),
+        }] => Some(RecoverableTakerRefund::Funding(TakerFundingRefundRequired::new(
+            *maker_coin_start_block,
+            *taker_coin_start_block,
+            negotiation_data.clone(),
+            taker_funding.clone(),
+            reason.clone(),
+        ))),
         [.., TakerSwapEvent::TakerPaymentRefundRequired {
             taker_payment,
             negotiation_data,
@@ -3222,11 +3370,11 @@ pub(super) fn recoverable_taker_refund<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin
     }
 }
 
-/// `recover_funds_of_swap` for a taker swap of version two. A swap that ended at the bound of its refund step
-/// runs one attempt of that step with fresh reads; it refunds only when every read gave an answer the refund may
-/// rest on. A funding found spent into the taker payment goes on with one attempt of the refund of that payment.
-/// The answer is the RPC's existing one; a swap with any other ending gets the RPC's existing "not recoverable"
-/// answer.
+/// `recover_funds_of_swap` for a taker swap of version two. A swap that ended at the bound of its refund step, or
+/// at the bound of a read outside a refund step ([`recoverable_taker_refund`]), runs one attempt of the refund step
+/// that holds its funds with fresh reads; it refunds only when every read gave an answer the refund may rest on. A
+/// funding found spent into the taker payment goes on with one attempt of the refund of that payment. The answer is
+/// the RPC's existing one; a swap with any other ending gets the RPC's existing "not recoverable" answer.
 pub(super) async fn recover_taker_swap_v2<M, T>(
     uuid: Uuid,
     repr: TakerSwapDbRepr,

@@ -22,14 +22,19 @@
 //! exactly the cap when that is enough for the nodes, and otherwise nothing that time ([`ClaimReplacement::AtCap`]);
 //! each later raise computes everything again, and the cap is warned about once per run.
 //!
+//! A replacement the nodes refuse for its signatures ([`ClaimReplacement::RefusedForSignatures`]) writes one line at
+//! the error level with the step "claim fee raise", once per run, and the raise goes on as after any other answer that
+//! did not take the replacement (CRD ch.51 §51.6M, status note of 2026-12-30, items 2 and 3).
+//!
 //! A replacement writes no swap event. It is written to the swap's recovery record as an entry of origin `swap`
 //! ([`record_claim_variant`]), so a restart starts from the newest variant.
 
 use super::legacy_claim_wait::{identifier, ClaimWaitPacing, OwnClaim};
 use super::recovery_record::{newest_claim_entry_after, record_claim_variant};
+use super::signature_refusal::{say_signature_refusal, CLAIM_FEE_RAISE_STEP};
 use super::TransactionIdentifier;
 use coins::utxo::claim_fee_raise::named_minimum_rate;
-use coins::ClaimReplacement;
+use coins::{ClaimReplacement, TransactionEnum};
 use common::log::id_for_log;
 use common::log::log_crate::Level;
 use futures::compat::Future01CompatExt;
@@ -56,6 +61,9 @@ pub(super) struct ClaimRaise {
     stopped: Option<RaiseStop>,
     /// Whether the warning of the cap was written in this run.
     cap_warned: bool,
+    /// Whether the line of a replacement refused for its signatures was written in this run (CRD ch.51 §51.6M, status
+    /// note of 2026-12-30, item 3).
+    signature_refusal_said: bool,
 }
 
 /// Why the scheduled raises of a run ended.
@@ -115,6 +123,7 @@ impl ClaimRaise {
             named_min_rate: None,
             stopped: None,
             cap_warned: false,
+            signature_refusal_said: false,
         }
     }
 
@@ -399,18 +408,30 @@ pub(super) async fn raise_pending_claim<C: OwnClaim + ?Sized>(
             tx: refused,
             named_min_rate,
         } => {
-            report(
-                Level::Debug,
-                format!(
-                    "Swap {}: the nodes refused the replacement {:02x} of the {} claim for its fee; the next one is \
-                     raised from it",
-                    uuid,
-                    refused.tx_hash(),
-                    ticker
-                ),
-            );
-            raise.fee_floor = Some(refused.tx_hex());
-            raise.named_min_rate = named_min_rate.or(raise.named_min_rate);
+            refused_for_fee(raise, &refused, named_min_rate, &uuid, ticker, report);
+            RaiseEnd::Unchanged
+        },
+        // CRD ch.51 §51.6M, status note of 2026-12-30, items 2 and 3: the line once in the run, and otherwise as an
+        // answer that did not take the replacement; a refusal for the fee of the first replacement of the attempt is
+        // the floor of the next one, as without the refusal for the signatures.
+        ClaimReplacement::RefusedForSignatures {
+            refusal,
+            fee_floor,
+            named_min_rate,
+        } => {
+            if !std::mem::replace(&mut raise.signature_refusal_said, true) {
+                say_signature_refusal(
+                    party.claim_uuid(),
+                    party.claim_role(),
+                    ticker,
+                    CLAIM_FEE_RAISE_STEP,
+                    refusal,
+                );
+            }
+            match fee_floor {
+                Some(refused) => refused_for_fee(raise, &refused, named_min_rate, &uuid, ticker, report),
+                None => report(Level::Debug, not_replaced_line(&uuid, ticker, claim, NOT_TAKEN)),
+            }
             RaiseEnd::Unchanged
         },
         ClaimReplacement::NotSent(reason) => {
@@ -431,6 +452,34 @@ fn nothing_broadcast_unless(node_answered: bool) -> RaiseEnd {
         true => RaiseEnd::Unchanged,
         false => RaiseEnd::NothingBroadcast,
     }
+}
+
+/// The reason of the debug line of a replacement the nodes refused for its signatures, as the coin gives it for a
+/// replacement that no server took.
+const NOT_TAKEN: &str = "no server took the replacement";
+
+/// A replacement `refused` that the nodes refused for its fee, naming `named_min_rate`: its debug line, and it is the
+/// floor of the next attempt with that minimum.
+fn refused_for_fee(
+    raise: &mut ClaimRaise,
+    refused: &TransactionEnum,
+    named_min_rate: Option<u64>,
+    uuid: &str,
+    ticker: &str,
+    report: fn(Level, String),
+) {
+    report(
+        Level::Debug,
+        format!(
+            "Swap {}: the nodes refused the replacement {:02x} of the {} claim for its fee; the next one is raised from \
+             it",
+            uuid,
+            refused.tx_hash(),
+            ticker
+        ),
+    );
+    raise.fee_floor = Some(refused.tx_hex());
+    raise.named_min_rate = named_min_rate.or(raise.named_min_rate);
 }
 
 /// The debug line of a claim that was not replaced for `reason`, which names no node.

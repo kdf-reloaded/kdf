@@ -1,6 +1,6 @@
 # Plan: ZEC transactions in the version-5 format (Zcash NU7)
 
-**Status:** in progress (0.5.0; route (A) decided 2026-11-17; P1 format and digests PR #397 and P2 ZEC wiring PR #404 merged; P2b history report PR #415 merged; Z10 ZIP 317 fee PR #431; P3 coins file open) — **Last reviewed:** 2026-11-19
+**Status:** done (PRs #397, #404, #415, #422 and #431 in 0.5.0; version 7 reading and the NU8 fee rule in 0.6.1, PR #729; the ZEC entry of the shared coins file since 2026-11-15; the move of the Zcash libraries continues in plan [`zcash-library-nu8-move`](zcash-library-nu8-move.md)) — **Last reviewed:** 2026-12-27
 
 > **Context.** The Zcash network upgrade NU7 activated on mainnet at height 3,543,405 (ZIP 259,
 > consensus branch id `0x77190AD9`). From NU7 on, a transaction's version must be 5 or 6, also for a
@@ -63,7 +63,7 @@ adapter at each site. `zcash_protocol` 0.11 and `zcash_primitives` 0.31 have NU7
 of the ARRR path and of the three vendored Zcash crates. Route (A) extends the shared transaction type and signature hash
 with the ZIP-225 layout and the ZIP-244 digests, pinned by the public ZIP-244 test vectors; the branch id stays a configured
 value. A later upgrade of the Zcash library family is a separate item; once it is in, the library can serve as an independent
-cross-check of the v5 serializer in tests.
+cross-check of the v5 serializer in tests. *2026-12-27:* that upgrade is plan [`zcash-library-nu8-move`](zcash-library-nu8-move.md).
 
 ## Work packages
 
@@ -78,7 +78,7 @@ cross-check of the v5 serializer in tests.
 | Z7 | **Reference position:** a Spec Reader pass that records in the CRD how the reference implementation handles ZEC after NU7, before the implementation starts. | Done (CRD ch.39 §39.11.4V) |
 | Z8 | **Lab:** a small mainnet withdrawal, then a ZEC/RIN swap between two KDF Reloaded nodes. | Done (lab rows of PR #404: withdrawal, swap, refund, all version 5 on mainnet) |
 | Z9 | **Coins file:** `txversion` 5, the version group id and the branch id for ZEC in komodo-coins-rin, once the code ships. | Done in the shared coins file, outside this project: `txversion` 5 since 2026-11-15, the NU8 branch id `0x42E13092` since 2026-12-17 |
-| Z10 | **Fees under ZIP 317:** an entry that is `overwintered`, has `txversion` 5 and names a Zcash branch id from NU7 on pays ZIP 317's conventional fee for withdrawals, the DEX fee and the payment, claim and refund of a version-1 swap; previews report 0.0001 ZEC; a `fee` given in a withdraw request is used as given; ZEC's minimum trading volume is 0.001 ZEC; a resumed version-2 swap keeps the size-based spend fee (CRD ch.39 §39.11.4W). | In progress (PR #431). *2026-12-26:* the NU8 branch id `0x42E13092` selects the rule as NU7's does (0.6.1, PR #729) |
+| Z10 | **Fees under ZIP 317:** an entry that is `overwintered`, has `txversion` 5 and names a Zcash branch id from NU7 on pays ZIP 317's conventional fee for withdrawals, the DEX fee and the payment, claim and refund of a version-1 swap; previews report 0.0001 ZEC; a `fee` given in a withdraw request is used as given; ZEC's minimum trading volume is 0.001 ZEC; a resumed version-2 swap keeps the size-based spend fee (CRD ch.39 §39.11.4W). | Done (PR #431). *2026-12-26:* the NU8 branch id `0x42E13092` selects the rule as NU7's does (0.6.1, PR #729) |
 
 ## Decisions (2026-11-17)
 
@@ -105,3 +105,5 @@ cross-check of the v5 serializer in tests.
 ## Open points
 
 - None. *(Fees under ZIP 317: resolved 2026-11-18 by Z10.)*
+- The move of the whole Zcash library family to the NU8 line, with the second copy of the version-7 reader going away,
+  is plan [`zcash-library-nu8-move`](zcash-library-nu8-move.md).

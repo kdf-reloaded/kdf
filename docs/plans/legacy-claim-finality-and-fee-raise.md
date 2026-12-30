@@ -1,6 +1,6 @@
 # Plan: a legacy swap's claim is final, survives a reorganization and is mined in time
 
-**Status:** in progress (all four parts built: PRs #665, #676, #683 and #688) — **Last reviewed:** 2026-12-23
+**Status:** in progress (all four parts built: PRs #665, #676, #683 and #688, with the replacement at the cap in PR #707; open: no coin enables `claim_replaceable` yet, and no lab row of "Tests and lab" is recorded here) — **Last reviewed:** 2026-12-26
 
 **CRD:** ch.51, new Reloaded-original status notes at the end of §51.6M, one per part, with their test rows. They
 change R75 item 1, R82 item 1, R130 (item 1, the trigger of a resend, and item 5, no event), R133, R135 item 3 and

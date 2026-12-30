@@ -1,6 +1,6 @@
 # Plan: swap protocol v2 follows the agreement of chain reads
 
-**Status:** planning — **Last reviewed:** 2026-11-23
+**Status:** in progress (step 1 built in PR #532, step 3 in PRs #533 and #548, step 2 in PR #549; open: step 4, the family switch that lets a fresh v2 swap start) — **Last reviewed:** 2026-12-26
 
 **CRD:** ch.51 §51.6G R100 (with its status notes) and ch.52 (dated status notes). Reloaded-original, clean side.
 
