@@ -33,7 +33,7 @@
 //! - Only a claim of the shape this node builds is replaced; another spend of the payment output is left alone.
 //! - No text this module answers names a server, a host or a text of a server.
 
-use super::rpc_clients::{is_not_in_mempool_error, UtxoRpcError};
+use super::rpc_clients::{is_not_in_mempool_rpc_error, UtxoRpcError};
 use super::utxo_common::{address_from_pubkey, htlc_spend_fee_for_shape_at, p2sh_spend_to_p2pkh_bytes,
                          p2sh_spending_tx_at_lock_time, payment_script, read_utxo_tx, signature_refusal,
                          SignatureRefusal, DEFAULT_SWAP_VOUT};
@@ -82,7 +82,7 @@ const REPLACEMENT_WORD: &str = "replacement";
 const NOT_REPLACEABLE_PHRASE: &str = "non-bip125-replaceable";
 
 /// The phrase of an Electrum server whose node does not know a transaction asked for by its id (a native daemon
-/// answers with the code [`is_not_in_mempool_error`] reads).
+/// answers with the code [`is_not_in_mempool_rpc_error`] reads).
 pub(crate) const UNKNOWN_TRANSACTION_PHRASE: &str = "no such mempool or blockchain transaction";
 
 /// Reads [`CLAIM_REPLACEABLE_KEY`] of a coin entry: `false` when the key is absent (or JSON `null`).
@@ -416,12 +416,16 @@ fn not_sent(reason: &str) -> ClaimReplacement { ClaimReplacement::NotSent(reason
 /// The answer of a call whose broadcast the servers answered without taking it, for `reason`.
 fn not_taken(reason: &str) -> ClaimReplacement { ClaimReplacement::NotTaken(reason.to_owned()) }
 
-/// Whether `error`, the answer of the backend to a transaction asked for by its id, says that it does not know it.
+/// Whether `error`, the answer of the backend to a transaction asked for by its id, says that it does not know it: the
+/// daemon's error code -5, as a JSON-RPC error answer or named in the text of an HTTP error status, or the phrase of
+/// an Electrum server. Any other error, a transport error without that code among them, does not.
 fn answer_says_unknown(error: &MmError<UtxoRpcError>) -> bool {
-    match error.get_inner() {
-        UtxoRpcError::ResponseParseError(e) => {
-            is_not_in_mempool_error(e) || e.to_string().to_ascii_lowercase().contains(UNKNOWN_TRANSACTION_PHRASE)
-        },
+    let error = error.get_inner();
+    if is_not_in_mempool_rpc_error(error) {
+        return true;
+    }
+    match error {
+        UtxoRpcError::ResponseParseError(e) => e.to_string().to_ascii_lowercase().contains(UNKNOWN_TRANSACTION_PHRASE),
         UtxoRpcError::Transport(_) | UtxoRpcError::InvalidResponse(_) | UtxoRpcError::Internal(_) => false,
     }
 }
