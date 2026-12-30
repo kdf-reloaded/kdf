@@ -12,6 +12,14 @@ closes step 4 of [`swap-v2-chain-read-agreement`](swap-v2-chain-read-agreement.m
 > a new order carries, the choice between the legacy and the version-two machines when a swap starts, and the
 > fresh start of the version-two machines for the UTXO and EVM families.
 
+> **Status note (2026-12-30).** Maintainer's decisions of 2026-12-30, recorded in plan
+> [`v2-swap-watchers`](v2-swap-watchers.md), change the scope of this plan for 0.7.0. No version-two swap starts
+> with an EVM coin on either side until new version-two contracts exist, which are planned after 0.7.0
+> (decision 23): step 2, "The EVM start", and the EVM family of section 3 items 1 and 2 are deferred until then,
+> and the families of a version-two start in 0.7.0 are the standard UTXO coins, coins with segwit addresses
+> included. The setting stays opt-in (decision 24). No version-two swap starts in the browser build
+> (decision 25). The text below is not rewritten yet.
+
 ## 1. Starting point (dev at 0.7.0-alpha.1)
 
 - **Tags.** Every new maker order, taker order and taker request carries the legacy tag `1`

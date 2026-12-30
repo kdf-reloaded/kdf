@@ -252,9 +252,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   [`docs/WATCHER_ARCHITECTURE.md`](docs/WATCHER_ARCHITECTURE.md) now describes the looks in every round of every
   wait, also while a refund is due and the chain does not accept it yet, the end of every wait at the job's end,
   and the growing pauses of a long wait, which are planned. No code changed. Detail: PR #764.
+- **The watcher architecture document lists the named exceptions of 0.7.0.** Section 11.1 of
+  [`docs/WATCHER_ARCHITECTURE.md`](docs/WATCHER_ARCHITECTURE.md) is one table of what release 0.7.0 does not cover
+  for v1 and v2 swaps and their watchers, each with the place it was decided and the reason. Section 4.4 follows
+  the scope of the v2 swap in 0.7.0: standard UTXO coins, experimental and opt-in. No code changed. Detail: PR
+  #771.
 
 ### Plans touched
 
+- [`claim-care-by-chain-time`](docs/plans/claim-care-by-chain-time.md) — new, planning, in PR #762. The care of a
+  swap's own claim (sending it again and raising its fee) ends only when the claim or the counterparty's refund is
+  confirmed, for legacy and version-two swaps. A party's long waits end 30 days after the swap's last lock time and
+  stay recoverable. The version-two searches for a claim read on instead of ending after an hour. One back-off rule
+  covers party waits; their pauses do not grow while a claim races a refund. Tendermint gets a refund gate by the
+  HTLC's state and expiry height, and its taker's search for the secret ends only on a final refund. A claim fee is
+  raised only after a new block. The stale-tip warning is added to every wait that depends on a chain's time. No
+  order is announced, matched or started on a coin whose chain shows no new block for too long, with a measured
+  block time per family.
 - [`evm-call-grouping-and-caching`](docs/plans/evm-call-grouping-and-caching.md) — in progress: Stage 0 (request
   counters and the bot-loop test) in PR #727; Stage 1 items 1 to 6 (cached balance and allowance reads, the wider fee
   reuse) and the order loop's part of item 9 in PR #750. The balance watch of a whole platform with one grouped call
@@ -264,7 +278,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   S11f, in PR #723.
 - [`v2-swap-start`](docs/plans/v2-swap-start.md) — new, planning: the order of work toward starting new
   version-two swaps, the questions for the maintainer and for the Spec Reader, and a check of three older swap
-  plans against what 0.5 and 0.6 built; in PR #720.
+  plans against what 0.5 and 0.6 built; in PR #720. Status note: in 0.7.0 step 6 covers the standard UTXO coins, the
+  EVM family waits for new contracts, and question 3 is answered as opt-in; in PR #771.
 - [`v1-watchers-more-families`](docs/plans/v1-watchers-more-families.md) — new, planning: v1 watchers for ARRR, SLP,
   Siacoin, QRC20, EVM, ERC-20 and TRON, maker-side jobs, watcher follow-ups (first the resend of the maker's claim)
   and B-7; the proposed order and the questions for the reference come first, in PR #724. The time limits take the
@@ -318,9 +333,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   between the legacy and the version-two machines at swap start, the fresh start for UTXO and EVM pairs, with the
   maintainer's decisions; in PR #737. Step 1 progress (the UTXO start and the taker's room check before it); in PR
   #748. The balance check at the first state corrected before step 2; in PR #755. Version two only between nodes
-  of this project (section 3 item 10, the key `swap_v2_1`); in PR #758. Two steps added before step 2, which is
-  held: the funding and the payment saved before their broadcast, in PR #773, and the check that they are on the
-  chain.
+  of this project (section 3 item 10, the key `swap_v2_1`); in PR #758. Status note: step 2, the EVM start, and
+  the EVM family are deferred until new version-two contracts exist, after 0.7.0; no start in the browser build; in
+  PR #771. Two steps added before step 2: the funding and the payment saved before their broadcast, in PR #773,
+  and the check that they are on the chain.
 - [`tendermint-activation-features`](docs/plans/tendermint-activation-features.md) — status note: item 6, the task
   form of `enable_tendermint_token`, is to be built in 0.7.0, mirroring `task::enable_erc20`; item 7, hardware
   signing, is parked until the Trezor firmware supports Cosmos; new section *Tendermint swaps on* (0.7.0), built on
@@ -347,8 +363,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   deadline on, an unclear look at the taker payment no longer holds the refund of the taker payment. Decisions
   15 to 18; in PR #764.
 - [`v1-watchers-more-families`](docs/plans/v1-watchers-more-families.md) — Step 1 names its planned
-  follow-ups: the end of the shorter pause, the back-off, and the unclear look from the refund deadline on. In
-  PR #764.
+  follow-ups: the end of the shorter pause, the back-off, and the unclear look from the refund deadline on. In PR
+  #764. Step 5 names what a watcher checks on the chain before it sends a maker's claim again, and when the maker may
+  publish that claim; Step 7 names the limits on a watcher's own contract call. In PR #769.
+- [`v2-swap-watchers`](docs/plans/v2-swap-watchers.md) — admission of a v2 job gets bounds: a length bound on
+  every field of the message, a bounded waiting room for a message whose output is not on the chain yet, the node's
+  swap minimum as the least value of the output, and the kind of job as part of the job's key. A checked message notes
+  its coin for the node's round of fee readings, and the looks of the waiting room get a total rate. Decisions 19 to
+  22. In PR #769. The scope of v2 watcher jobs in 0.7.0: swaps between two standard UTXO coins, coins
+  with segwit addresses included; no v2 swap with an EVM coin until new contracts, planned after 0.7.0; no v2 swap in
+  the browser build or with a hardware wallet; a v2 swap without a trading fee is watched like any other. Decisions
+  23 to 28. In PR #771.
 
 ## [0.6.1-beta.1] — 2026-12-28
 
