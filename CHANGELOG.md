@@ -200,6 +200,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   transparent side of the shielded coin, in the taker's wait for the claim, in every spend search including
   `recover_funds_of_swap`, in the agreement of chain reads, and for swap watchers. No transaction this node sends
   changes. Detail: PR #768; CRD ch.51, status note of 2026-12-30 at the end of §51.6E.
+- **A version-two swap reads a spend of its funding and of the taker payment as the script does.** Which branch
+  spent the taker's funding, and whether a spend of the taker payment is the taker's refund, was decided by fixed
+  places in the spending input, and a secret was looked for only in the first input and only in one push form. Now
+  the branch is read from the items that the script's branch tests read, by their value and in any push form, and
+  the secret is the push whose hash matches, in any input. A spend that reads as the refund with the secret but
+  carries no matching push is still read as that refund, without a secret. No transaction this node sends changes.
+  Detail: PR #X5N; CRD ch.15, status note of 2026-12-30 at the end of §15.5.
 
 #### ARRR and other shielded coins
 

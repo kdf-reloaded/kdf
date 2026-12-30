@@ -2032,10 +2032,12 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State
                 Ok(Some(FundingTxSpend::RefundedSecret { secret, .. })) => {
                     // Taker revealed their secret while reclaiming — maker can use it
                     // for a secret-based refund in MakerPaymentRefundRequired.
-                    let reason = AbortReason::FundingSpendError(format!(
-                        "Taker funding reclaimed via secret: {}",
-                        hex::encode(secret)
-                    ));
+                    let reason = AbortReason::FundingSpendError(match secret {
+                        Some(secret) => format!("Taker funding reclaimed via secret: {}", hex::encode(secret)),
+                        None => "Taker funding reclaimed via secret; no push of the spend matches the taker's secret \
+                                 hash"
+                            .to_owned(),
+                    });
                     break self.abort_to_maker_payment_refund_required(reason, sm).await;
                 },
                 Ok(None) => {
