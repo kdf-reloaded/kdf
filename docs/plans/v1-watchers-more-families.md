@@ -284,6 +284,11 @@ plan [v2-swap-watchers](v2-swap-watchers.md), decisions 16 to 18, which hold for
   it in a CRD status note. Between two attempts the watcher changes the pair of hosts it asks, and leaves out a
   host that disagreed or was silent in the attempt before.
 
+Progress note of 2026-12-30: PR #772 builds the first two follow-ups (CRD ch.09 §9.10B, status note of
+2026-12-30). Before the maker payment's lock time, the read of the secret of the maker's claim and the wait for a
+claim of the maker payment to be final now keep the shorter pause and a look at each deadline too. The third
+follow-up is not built yet.
+
 Later follow-ups go into this step as separate PRs when they are decided, for example an indication in
 `watcher::jobs` of whether the job store is open. Resending the taker's payment is not decided and not part of
 this plan.

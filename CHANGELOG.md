@@ -130,6 +130,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   payment's lock time, instead of the taker payment's. A job whose claim carries a lock time outside the expected
   range ends at once with an error. Settings and details: [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers).
   Detail: PR #757; CRD ch.09 §9.10B, status note of 2026-12-27 ("each watcher job keeps two deadlines").
+- **From the maker payment's lock time on, a watcher job that only waits backs off.** Until now the waits that
+  follow the taker payment kept their short pause from the refund deadline until the job's end, 30 days later. The
+  short pause now ends at the maker payment's lock time. From then on each round that changes nothing doubles the
+  pause, from the search interval up to one hour, both with the job's delay, and a round that sees a change goes
+  back to the search interval. A job does not back off while it sees a spend of either payment that is not final
+  yet. This holds for every wait of the job, also while its refund of the taker payment waits for the taker coin. The
+  read of the secret of the maker's claim no longer doubles its pause before that lock time; it keeps the short
+  pauses and a look at each deadline, and so does the wait for a claim of the maker payment to become final.
+  Settings and details: [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PR #772; CRD ch.09 §9.10B,
+  status note of 2026-12-30.
 - **When a node refuses a swap transaction for its signature type, the swap now says so and points to the coins
   file.** A node can refuse a payment, the taker fee, a claim or a refund because the transaction is signed for the
   wrong type, for example when a coin's entry lacks its signature settings. The stored error of the step, the answer
@@ -358,11 +368,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   wait ends at the job's end. Once no deadline is ahead, the shorter pause near the deadlines ends and a long
   wait backs off up to one hour, but only while no spend is seen that is not yet final. From the refund
   deadline on, an unclear look at the taker payment no longer holds the refund of the taker payment. Decisions
-  15 to 18; in PR #764.
+  15 to 18; in PR #764. The v1 part of decisions 16 and 17 is built; in PR #772.
 - [`v1-watchers-more-families`](docs/plans/v1-watchers-more-families.md) — Step 1 names its planned
   follow-ups: the end of the shorter pause, the back-off, and the unclear look from the refund deadline on. In PR
   #764. Step 5 names what a watcher checks on the chain before it sends a maker's claim again, and when the maker may
-  publish that claim; Step 7 names the limits on a watcher's own contract call. In PR #769.
+  publish that claim; Step 7 names the limits on a watcher's own contract call. In PR #769. A progress note: the
+  end of the shorter pause and the back-off are built; in PR #772.
 - [`v2-swap-watchers`](docs/plans/v2-swap-watchers.md) — admission of a v2 job gets bounds: a length bound on
   every field of the message, a bounded waiting room for a message whose output is not on the chain yet, the node's
   swap minimum as the least value of the output, and the kind of job as part of the job's key. A checked message notes
