@@ -422,6 +422,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   with segwit addresses included; no v2 swap with an EVM coin until new contracts, planned after 0.7.0; no v2 swap in
   the browser build or with a hardware wallet; a v2 swap without a trading fee is watched like any other. Decisions
   23 to 28. In PR #771.
+- [`taproot-withdraw`](docs/plans/taproot-withdraw.md) — new, planning: a withdraw to a Taproot address (send only),
+  with the address decoding of BIP-350, the coins-file key `taproot_send` by which a coin opts in, BTC first, the
+  tests, the lab row and the hardware wallet row.
 
 ## [0.6.2-beta.1] — unreleased
 
