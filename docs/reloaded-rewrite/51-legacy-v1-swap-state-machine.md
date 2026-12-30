@@ -692,6 +692,14 @@ backend refused for its fee (item 4).
 > another form than hex, is quoted as it answered, and so is an answer of
 > the light-wallet server of a shielded coin.
 
+> **Pointer (2026-12-30, Reloaded-original, clean side).** The same
+> save-first order holds for the taker funding and the maker payment of a
+> version-two swap on standard UTXO coins. Their bytes are saved in a file
+> of the swap's own, not in a field of a saved record. A step that runs
+> again broadcasts them as item 3 states. See
+> [Chapter 52](52-swap-v2-state-machine.md), the status note of 2026-12-30
+> after R44. R27a is unchanged.
+
 **R28.** *Await and validate maker payment.* `STAGE-AWAIT-MAKER-PAYMENT`
 MUST repeatedly broadcast the taker fee message (R45) and wait for the
 maker payment message within the maker-payment budget (R46). Failure to
@@ -10986,3 +10994,8 @@ reference rows alike.
   2026-12-30, rests only on this repository's own script and swap code and the
   cleared text of R30, R72A, R90 and R100, takes no reference input and no
   forbidden-class input, and changes no sentence of the chapter.
+- *Reloaded-original addition (2026-12-30): the pointer at the end of the
+  notes to R27a on the version-two sends saved first.* Written from this
+  repository's own code and chapter 52. The forbidden corpus was not
+  consulted, and it needs no Dirty Gate pass. No cleared sentence was
+  edited.

@@ -17596,6 +17596,10 @@ mod claim_fee_limit_tests;
 #[path = "saved_payment_tests.rs"]
 mod saved_payment_tests;
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "v2_saved_send_tests.rs"]
+mod v2_saved_send_tests;
+
 // ------------------------------------------------------------------------------------------------------------
 // Confirmed outputs are spent first (CRD ch.38 R38.5B.4 step 3).
 // ------------------------------------------------------------------------------------------------------------

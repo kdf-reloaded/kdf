@@ -1204,6 +1204,36 @@ pub trait CommonSwapOpsV2: ParseCoinAssocTypes + Send + Sync + 'static {
 pub trait MakerCoinSwapOpsV2: ParseCoinAssocTypes + CommonSwapOpsV2 + Send + Sync + 'static {
     async fn send_maker_payment_v2(&self, args: SendMakerPaymentArgs<'_, Self>) -> Result<Self::Tx, TransactionErr>;
 
+    /// The maker payment of [`MakerCoinSwapOpsV2::send_maker_payment_v2`], with its bytes saved before they are
+    /// broadcast (CRD ch.52 R4 and R8, on the model of ch.51 R27a). The coin builds and signs the payment as
+    /// `send_maker_payment_v2` does, calls `save` with the signed bytes, and broadcasts only once `save` has answered
+    /// `Ok`; when it answers an error, nothing is broadcast and the send ends with an error that keeps no
+    /// transaction. A coin that signs again within the same send (the UTXO repeat at a raised fee rate) calls `save`
+    /// again before that broadcast. A broadcast that a node answers as already known, or after which the coin's nodes
+    /// show the transaction, counts as sent.
+    ///
+    /// `None` says that the coin has no such send, which is the default: the swap then sends through
+    /// `send_maker_payment_v2`, as before. Only the standard UTXO coin saves first; other coins keep the plain send.
+    async fn send_maker_payment_v2_saved_first(
+        &self,
+        _args: SendMakerPaymentArgs<'_, Self>,
+        _save: crate::saved_fee::SaveSignedFee,
+    ) -> Option<Result<Self::Tx, TransactionErr>> {
+        None
+    }
+
+    /// Broadcasts again the maker payment whose bytes `tx_bytes` the payment step saved through
+    /// [`MakerCoinSwapOpsV2::send_maker_payment_v2_saved_first`]. Nothing is signed. A transaction the coin's nodes
+    /// show, waiting or mined, counts as sent without a broadcast; otherwise the bytes are broadcast as they are, an
+    /// "already known" answer counts as sent, and after any other error the nodes are asked once more. An error says
+    /// that the saved transaction was not sent again.
+    ///
+    /// `None` says that the coin cannot broadcast a saved payment, which is the default. Only the standard UTXO coin
+    /// can.
+    async fn broadcast_saved_maker_payment_v2(&self, _tx_bytes: &[u8]) -> Option<Result<Self::Tx, TransactionErr>> {
+        None
+    }
+
     async fn validate_maker_payment_v2(&self, args: ValidateMakerPaymentArgs<'_, Self>) -> ValidateSwapV2TxResult;
 
     async fn refund_maker_payment_v2_timelock(
@@ -1222,6 +1252,34 @@ pub trait MakerCoinSwapOpsV2: ParseCoinAssocTypes + CommonSwapOpsV2 + Send + Syn
 #[async_trait]
 pub trait TakerCoinSwapOpsV2: ParseCoinAssocTypes + CommonSwapOpsV2 + Send + Sync + 'static {
     async fn send_taker_funding(&self, args: SendTakerFundingArgs<'_>) -> Result<Self::Tx, TransactionErr>;
+
+    /// The funding of [`TakerCoinSwapOpsV2::send_taker_funding`], with its bytes saved before they are broadcast
+    /// (CRD ch.52 R4 and R8, on the model of ch.51 R27a). The coin builds and signs the funding as
+    /// `send_taker_funding` does, calls `save` with the signed bytes, and broadcasts only once `save` has answered
+    /// `Ok`; when it answers an error, nothing is broadcast and the send ends with an error that keeps no
+    /// transaction. A coin that signs again within the same send (the UTXO repeat at a raised fee rate) calls `save`
+    /// again before that broadcast. A broadcast that a node answers as already known, or after which the coin's nodes
+    /// show the transaction, counts as sent.
+    ///
+    /// `None` says that the coin has no such send, which is the default: the swap then sends through
+    /// `send_taker_funding`, as before. Only the standard UTXO coin saves first; other coins keep the plain send.
+    async fn send_taker_funding_saved_first(
+        &self,
+        _args: SendTakerFundingArgs<'_>,
+        _save: crate::saved_fee::SaveSignedFee,
+    ) -> Option<Result<Self::Tx, TransactionErr>> {
+        None
+    }
+
+    /// Broadcasts again the funding whose bytes `tx_bytes` the funding step saved through
+    /// [`TakerCoinSwapOpsV2::send_taker_funding_saved_first`]. Nothing is signed. A transaction the coin's nodes
+    /// show, waiting or mined, counts as sent without a broadcast; otherwise the bytes are broadcast as they are, an
+    /// "already known" answer counts as sent, and after any other error the nodes are asked once more. An error says
+    /// that the saved transaction was not sent again.
+    ///
+    /// `None` says that the coin cannot broadcast a saved funding, which is the default. Only the standard UTXO coin
+    /// can.
+    async fn broadcast_saved_taker_funding(&self, _tx_bytes: &[u8]) -> Option<Result<Self::Tx, TransactionErr>> { None }
 
     async fn validate_taker_funding(&self, args: ValidateTakerFundingArgs<'_, Self>) -> ValidateSwapV2TxResult;
 

@@ -196,6 +196,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   coin, the fees included, leave out what other swaps reserved, and end with the balance-check reason when a coin
   falls short. The ERC20 allowance of the taker funding now covers the payment and the dex fee. The legacy swap's
   check is not changed. Detail: PR #755; CRD ch.52, status note of 2026-12-28 after R12.
+- **A version-two swap saves its funding and its payment before it broadcasts them.** On standard UTXO coins, the
+  taker funding and the maker payment are signed once and saved in a file of the swap's own,
+  `SWAPS/V2_SIGNED/<uuid>.json` in the database directory, before their broadcast. A step that runs again, for
+  example after a restart, broadcasts the saved transaction and signs nothing. *Do not delete or edit the file of a
+  swap that has not finished;* a file that cannot be read keeps the swap at its step on every start. The swap's
+  database row and its events are not changed. The taker now repeats its funding information for the whole wait for
+  the maker's payment, also after a restart. EVM coins are not changed. Detail: PR #773; plan `v2-swap-start-path`
+  step 1, *Added 2026-12-30*; CRD ch.52, status note of 2026-12-30 after R44.
 - **A watcher that waits to refund still claims the maker payment when the maker's claim appears.** A watcher job
   that had decided to refund the taker payment waited for the taker coin to let the refund go and did not search the
   taker payment meanwhile. When the taker coin's chain stalled, the watcher did not see a maker's claim of the taker
@@ -343,7 +351,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   #748. The balance check at the first state corrected before step 2; in PR #755. Version two only between nodes
   of this project (section 3 item 10, the key `swap_v2_1`); in PR #758. Status note: step 2, the EVM start, and
   the EVM family are deferred until new version-two contracts exist, after 0.7.0; no start in the browser build; in
-  PR #771.
+  PR #771. Two steps added before step 2: the funding and the payment saved before their broadcast, in PR #773,
+  and the check that they are on the chain.
 - [`tendermint-activation-features`](docs/plans/tendermint-activation-features.md) — status note: item 6, the task
   form of `enable_tendermint_token`, is to be built in 0.7.0, mirroring `task::enable_erc20`; item 7, hardware
   signing, is parked until the Trezor firmware supports Cosmos; new section *Tendermint swaps on* (0.7.0), built on

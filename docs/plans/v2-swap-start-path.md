@@ -120,6 +120,12 @@ In short, from ch.13 §13.7B and the ch.52 note after R5 (the rows `v2.6.0-beta`
    and a token's send fee was not checked in its platform coin. Until PR #755 is merged, a version-two swap can
    start against balance that other swaps hold. PR #755 corrects it, before the tag `2` of step 2 (CRD ch.52,
    status note of 2026-12-28 after R12).
+   *Added 2026-12-30:* two steps follow this one, each its own PR, before step 2:
+   - **Saved before broadcast.** The taker funding and the maker payment are signed once and saved before their
+     broadcast, and a step that runs again broadcasts the saved transaction (CRD ch.52 R4 and T2; status note of
+     2026-12-30 after R44). Standard UTXO coins only; the EVM part waits for step 2. In PR #773.
+   - **On the chain.** The maker checks that the taker funding is on the chain before it pays, and the taker
+     checks the maker payment the same way (CRD ch.52 R20 and R29).
 2. **The EVM start.** The tag `2` and the fresh start for EVM pairs and mixed UTXO and EVM pairs, when every EVM
    coin of the pair has its version-two contracts.
    With it, at the latest: a failure to read a start height or a fee estimate at the first state ends the swap
@@ -127,6 +133,9 @@ In short, from ch.13 §13.7B and the ch.52 note after R5 (the rows `v2.6.0-beta`
    send-fee estimate is asked for the whole amount the funding moves (the volume, the premium and the dex
    fee), which for an ERC20 taker coin decides whether the estimate includes an approve.
    The EVM coins declare the key `swap_v2_1` of section 3 item 10 with it.
+   *Held 2026-12-30:* not in 0.7.0 (see Decisions). Until new version-two contracts are planned and built, no
+   version-two swap starts with an EVM coin on either side. The design work of this step goes into that plan. The
+   two items "at the latest" above also concern UTXO pairs; where they go is open.
 3. **The faster repeats** of section 3 item 8.
 4. **Lab rows** of step 7 of the umbrella plan: a version-two swap started by the other implementation and taken
    by this project, as maker and as taker, for UTXO and EVM pairs; and the reverse, recorded as a divergence if
@@ -171,3 +180,15 @@ put no mark on the wire.
     order-update message nor the synchronization answers.
   - A request carries `2` only when every order it can match declares the key for both coins; a reservation with
     `2` that lacks the key is not connected (by this project's reading, only when the request sent `2`).
+- 2026-12-30, maintainer:
+  - The taker funding and the maker payment are saved before their broadcast, in a PR of its own before step 2.
+  - The maker checks that the taker funding is on the chain before it pays, in a PR of its own after that one.
+  - New version-two EVM contracts, so that a watcher can act on an EVM leg, are to be planned, not for 0.7.0.
+    Until then no version-two swap starts with an EVM coin on either side, and step 2 is held.
+  - Version two is not the default in 0.7.0. It stays opt-in and experimental.
+  - Scope of version two in 0.7.0: standard UTXO coins, segwit included, experimental and opt-in. BCH and QTUM
+    come after 0.7.0 unless time is left. QRC20, SLP, ARRR, Sia, Solana and TRON are named exceptions; Lightning
+    and Tendermint are not applicable; EVM waits for the new contracts. Before any lab row of version two, five
+    items are done: the two sends saved before their broadcast, the check that the funding is on the chain, the
+    start reads ending with their own reasons, the refusal of a coin whose swap transactions the node cannot sign
+    by itself, and the readers of version-two spends.

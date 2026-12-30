@@ -2334,7 +2334,40 @@ pub async fn send_maker_payment_v2<T>(
 where
     T: UtxoCommonOps + GetUtxoListOps,
 {
-    let htlc_pub = try_tx_s!(get_htlc_pubkey_v2(&coin, args.swap_unique_data));
+    let outputs = maker_payment_v2_send_outputs(&coin, &args)?;
+    send_outputs_from_my_address_impl(coin, outputs).await
+}
+
+/// The maker payment of [`send_maker_payment_v2`], signed and saved before it is broadcast (CRD ch.52 R4, on the
+/// model of ch.51 R27a): every signed version is handed to `save`, and broadcast only once the swap has saved it. A
+/// save that fails broadcasts nothing.
+pub async fn send_maker_payment_v2_saved_first<T>(
+    coin: T,
+    args: SendMakerPaymentArgs<'_, crate::utxo::utxo_standard::UtxoStandardCoin>,
+    save: SaveSignedFee,
+) -> Result<UtxoTx, TransactionErr>
+where
+    T: UtxoCommonOps + GetUtxoListOps,
+{
+    let outputs = maker_payment_v2_send_outputs(&coin, &args)?;
+    crate::utxo::send_outputs_from_my_address_saved_first(coin, outputs, Some(SaveFirst::payment(save))).await
+}
+
+/// Broadcasts again the version-two payment (the taker funding or the maker payment) a swap saved, and signs
+/// nothing; see [`crate::utxo::broadcast_saved_utxo_tx`].
+pub async fn broadcast_saved_v2_payment<T>(coin: &T, tx_bytes: &[u8]) -> Result<UtxoTx, TransactionErr>
+where
+    T: UtxoCommonOps + GetUtxoListOps,
+{
+    crate::utxo::broadcast_saved_utxo_tx(coin, tx_bytes, SavedTx::Payment).await
+}
+
+/// The outputs of the version-two maker payment of `args`.
+fn maker_payment_v2_send_outputs<T: UtxoCommonOps>(
+    coin: &T,
+    args: &SendMakerPaymentArgs<'_, crate::utxo::utxo_standard::UtxoStandardCoin>,
+) -> Result<Vec<TransactionOutput>, TransactionErr> {
+    let htlc_pub = try_tx_s!(get_htlc_pubkey_v2(coin, args.swap_unique_data));
     let redeem = try_tx_s!(maker_payment_script(
         args.time_lock as u32,
         args.maker_secret_hash,
@@ -2343,8 +2376,12 @@ where
         args.taker_pub,
     ));
     let amount_sat = try_tx_s!(sat_from_big_decimal(&args.amount, coin.as_ref().decimals));
-    let outputs = maker_payment_v2_outputs(&redeem, amount_sat, args.maker_secret_hash, args.taker_secret_hash);
-    send_outputs_from_my_address_impl(coin, outputs).await
+    Ok(maker_payment_v2_outputs(
+        &redeem,
+        amount_sat,
+        args.maker_secret_hash,
+        args.taker_secret_hash,
+    ))
 }
 
 /// The outputs of the version-two maker payment, in order: the P2SH output of `redeem` carrying `amount_sat`, then
@@ -2628,7 +2665,32 @@ pub async fn send_taker_funding<T>(coin: T, args: SendTakerFundingArgs<'_>) -> R
 where
     T: UtxoCommonOps + GetUtxoListOps,
 {
-    let htlc_pub = try_tx_s!(get_htlc_pubkey_v2(&coin, args.swap_unique_data));
+    let outputs = taker_funding_outputs(&coin, &args)?;
+    send_outputs_from_my_address_impl(coin, outputs).await
+}
+
+/// The funding of [`send_taker_funding`], signed and saved before it is broadcast (CRD ch.52 R4, on the model of
+/// ch.51 R27a): every signed version is handed to `save`, and broadcast only once the swap has saved it. A save that
+/// fails broadcasts nothing.
+pub async fn send_taker_funding_saved_first<T>(
+    coin: T,
+    args: SendTakerFundingArgs<'_>,
+    save: SaveSignedFee,
+) -> Result<UtxoTx, TransactionErr>
+where
+    T: UtxoCommonOps + GetUtxoListOps,
+{
+    let outputs = taker_funding_outputs(&coin, &args)?;
+    crate::utxo::send_outputs_from_my_address_saved_first(coin, outputs, Some(SaveFirst::payment(save))).await
+}
+
+/// The outputs of the version-two taker funding of `args`: the P2SH output of the funding script, then a zero-value
+/// `OP_RETURN` output with the taker's secret hash.
+fn taker_funding_outputs<T: UtxoCommonOps>(
+    coin: &T,
+    args: &SendTakerFundingArgs<'_>,
+) -> Result<Vec<TransactionOutput>, TransactionErr> {
+    let htlc_pub = try_tx_s!(get_htlc_pubkey_v2(coin, args.swap_unique_data));
     let maker_pub = try_tx_s!(Public::from_slice(args.maker_pub));
     let redeem = try_tx_s!(taker_funding_script(
         args.funding_time_lock as u32,
@@ -2654,7 +2716,7 @@ where
             .push_bytes(args.taker_secret_hash)
             .into_bytes(),
     };
-    send_outputs_from_my_address_impl(coin, vec![htlc_out, op_return]).await
+    Ok(vec![htlc_out, op_return])
 }
 
 /// §15.5.2 — Validate a received taker funding V2 transaction.
