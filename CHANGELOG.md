@@ -242,8 +242,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   the first host's answers: a hold per swap before either party pays, the outputs recomputed by the host from the
   swap parameters, three reservation states, three modes of a stop and a recovery document; the relay of the node's
   chain connection is dropped in favor of the node-wide proxy plan; in PR #620.
-- [`v2-swap-engine-hardening`](docs/plans/v2-swap-engine-hardening.md) — a condition for switching version 2
-  on is recorded: the funding and the maker payment are signed once, saved, then broadcast.
 - [`v1-taker-watchers`](docs/plans/v1-taker-watchers.md) — a note pointing to the follow-up plan.
 - [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — a note that B-7 moves to the follow-up plan.
 - [`electrum-tls-server-authentication`](docs/plans/electrum-tls-server-authentication.md) — the two
