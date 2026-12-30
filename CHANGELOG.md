@@ -210,15 +210,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Plans touched
 
-- [`claim-care-by-chain-time`](docs/plans/claim-care-by-chain-time.md) — new, planning: the care of a swap's own
-  claim (sending it again and raising its fee) ends only when the claim or the counterparty's refund is confirmed,
-  for legacy and version-two swaps; a party's long waits end 30 days after the swap's last lock time and stay
-  recoverable; the version-two searches for a claim read on instead of ending after an hour; one back-off rule for
-  party waits, whose pauses do not grow while a claim races a refund; a Tendermint refund gate by the HTLC's state
-  and expiry height, and the Tendermint taker's search for the secret ending only on a final refund; a fee raise
-  only after a new block; the stale-tip warning in every wait that depends on a chain's time; and no order is
-  announced, matched or started on a coin whose chain shows no new block for too long, with a measured block time
-  per family; in PR #762.
+- [`claim-care-by-chain-time`](docs/plans/claim-care-by-chain-time.md) — new, planning, in PR #762. The care of a
+  swap's own claim (sending it again and raising its fee) ends only when the claim or the counterparty's refund is
+  confirmed, for legacy and version-two swaps. A party's long waits end 30 days after the swap's last lock time and
+  stay recoverable. The version-two searches for a claim read on instead of ending after an hour. One back-off rule
+  covers party waits; their pauses do not grow while a claim races a refund. Tendermint gets a refund gate by the
+  HTLC's state and expiry height, and its taker's search for the secret ends only on a final refund. A claim fee is
+  raised only after a new block. The stale-tip warning is added to every wait that depends on a chain's time. No
+  order is announced, matched or started on a coin whose chain shows no new block for too long, with a measured
+  block time per family.
 - [`evm-call-grouping-and-caching`](docs/plans/evm-call-grouping-and-caching.md) — in progress: Stage 0 (request
   counters and the bot-loop test) in PR #727; Stage 1 items 1 to 6 (cached balance and allowance reads, the wider fee
   reuse) and the order loop's part of item 9 in PR #750. The balance watch of a whole platform with one grouped call
