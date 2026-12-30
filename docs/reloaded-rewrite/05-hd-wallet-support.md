@@ -1126,8 +1126,10 @@ compatibility note and D7.c.
 > trade.* The claims and refunds of a swap are due at times nobody chooses,
 > so the node must sign them by itself. Reloaded therefore refuses a coin
 > whose swap transactions it cannot sign with a key it holds, before
-> anything moves, instead of failing at the swap's signing as this rule
-> states for the reference.
+> anything moves. For a coin under the `Trezor` policy, this rule states
+> that the reference fails at the swap's signing; its order placement was
+> not checked. A MetaMask coin and a Tendermint coin without a local key
+> were already refused at order placement.
 >
 > 1. *Which coins.* A coin answers so when it holds no local key for its
 >    swap signing: a UTXO, BCH, QTUM, QRC20, ZHTLC or Siacoin coin under

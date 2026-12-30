@@ -16,15 +16,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   as a watcher (`is_watcher`) or whose swaps use watchers (`use_watchers`) is updated to this version before watcher
   functionality is enabled.* Nothing else is needed for the update. Detail: PR #768; CRD ch.51, status note of
   2026-12-30 at the end of §51.6E.
-- **A coin whose swap transactions the node cannot sign by itself can no longer be traded.** This is a coin
-  activated with a hardware wallet such as a Trezor, or with an external signer such as MetaMask or a wallet
-  connection. A swap's claims and refunds are due at times nobody chooses, so the node must sign them alone.
-  `setprice`, `buy`, `sell` and `update_maker_order` refuse such a coin, on either side of the pair, with the
-  existing "… is wallet only" answer (error type `CoinIsWalletOnly`). A new swap with it is not started, legacy or
-  version two. *A wallet application that offers trading for such coins must hide it.* Swaps already running and
-  swaps resumed from storage go on as before; withdraws and the other wallet functions of these coins are not
-  changed. A Tendermint coin without a local key was already refused at order placement and is now also refused at
-  swap start. Detail: PR #775; CRD ch.05, status note of 2026-12-30 after R56.
+- **A coin whose swap transactions the node cannot sign by itself can no longer be traded.** A swap's claims and
+  refunds are due at times nobody chooses, so the node must sign them alone. New in this version: a UTXO-family
+  coin (UTXO, BCH, QTUM, QRC20) or an EVM or TRON coin activated with a hardware wallet such as a Trezor is refused.
+  A MetaMask coin and a Tendermint coin without a local key were already refused when an order was placed. Such a
+  coin has no `wallet_only` in the coins file; a wallet knows it from how it activated the coin: with a Trezor,
+  with MetaMask, through a wallet connection, or with a public key only. `setprice`, `buy`, `sell` and
+  `update_maker_order` refuse it, on either side of the pair, with the existing "… is wallet only" answer (error
+  type `CoinIsWalletOnly`), and a new swap with it is not started, legacy or version two. *A wallet application
+  that offers trading for such coins must hide it.* A maker order of such a coin saved before the update stays in
+  `my_orders` and can be removed with `cancel_order`; it is neither announced nor matched. Swaps already running
+  and swaps resumed from storage go on as before; withdraws and the other wallet functions of these coins are not
+  changed. Detail: PR #775; CRD ch.05, status note of 2026-12-30 after R56.
 - **A watcher node's stored jobs get a new file layout.** The file `RELOADED_WATCHER_JOBS.db` gets one more value
   per job, and its layout version rises by one. An older version refuses the whole file, so *after a downgrade a
   watcher does not resume the jobs it had in progress*; it starts new jobs as before. After an upgrade, a job stored
