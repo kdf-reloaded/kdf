@@ -11,6 +11,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Breaking changes and upgrade notes
 
+- **Update every node before you enable swap watchers.** This version changes how a node reads the claims and
+  refunds of UTXO swap payments, which swap watchers rely on. *It is strongly recommended that every node that runs
+  as a watcher (`is_watcher`) or whose swaps use watchers (`use_watchers`) is updated to this version before watcher
+  functionality is enabled.* Nothing else is needed for the update. Detail: PR #W01; CRD ch.51, status note of
+  2026-12-30 at the end of §51.6E.
 - **A watcher node's stored jobs get a new file layout.** The file `RELOADED_WATCHER_JOBS.db` gets one more value
   per job, and its layout version rises by one. An older version refuses the whole file, so *after a downgrade a
   watcher does not resume the jobs it had in progress*; it starts new jobs as before. After an upgrade, a job stored
@@ -167,6 +172,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   coin, the fees included, leave out what other swaps reserved, and end with the balance-check reason when a coin
   falls short. The ERC20 allowance of the taker funding now covers the payment and the dex fee. The legacy swap's
   check is not changed. Detail: PR #755; CRD ch.52, status note of 2026-12-28 after R12.
+- **A node reads a spend of a UTXO swap payment as the script does.** Whether a found spend of a swap payment is a
+  claim or a refund was decided by the item at one fixed place of the spending input, and a spend in another valid
+  form was not recognized: a search reported an error for it, and a secret pushed in another form or at another
+  place was not found. Now the branch is read from the item that the payment script's branch test reads, by its
+  value, in any push form, and every spend found is a claim or a refund. The secret is the item whose hash matches
+  the swap's secret hash, at any place of the input. This holds for the standard UTXO coins, BCH, QTUM, SLP and the
+  transparent side of the shielded coin, in the taker's wait for the claim, in every spend search including
+  `recover_funds_of_swap`, in the agreement of chain reads, and for swap watchers. No transaction this node sends
+  changes. Detail: PR #W01; CRD ch.51, status note of 2026-12-30 at the end of §51.6E.
 
 #### ARRR and other shielded coins
 
@@ -226,7 +240,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   zero floor of the refund margin, the warning for an early refund deadline, a look at the refund deadline and at
   the claim deadline, the taker job's end after the maker lock time and the common rule for a seen claim that is not
   final; in PR #752. A progress note for PR 1d, in PR #757.
-- [`v1-taker-watchers`](docs/plans/v1-taker-watchers.md) — a note pointing to the follow-up plan.
+- [`v1-taker-watchers`](docs/plans/v1-taker-watchers.md) — a note pointing to the follow-up plan. The spend search's
+  claim-or-refund rule now points at the ch.51 status note of 2026-12-30, in PR #W01.
 - [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — a note that B-7 moves to the follow-up plan.
 - [`electrum-tls-server-authentication`](docs/plans/electrum-tls-server-authentication.md) — the two
   review follow-ups are built. A pin's colons are ignored wherever they stand, as before, and the
