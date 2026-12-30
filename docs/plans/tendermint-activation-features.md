@@ -320,6 +320,9 @@ One pull request each. Every change before S6 stays behind the switch, so nothin
 
 #### S2. Refund by the chain, restart and recovery
 
+*Built in PR #761, behind the swap switch (CRD ch.18, status note of 2026-12-29 after D18.11.3, and its as-built
+note).*
+
 - The family is auto-refundable in the sense of ch.51 R18: the swap waits by height for the chain's refund (R18.11.17)
   and finishes with the refund event and the marker of D18.11.3. A claim found during the wait ends it as a spend.
 - The broadcast honors the deadline it is given (ch.18 §18.11.10 names that it does not).
@@ -379,9 +382,9 @@ own. Records written by Reloaded need not load elsewhere.
 - A dated status note after the *Our side* note after R18.11.72 and one after T18.11.21: the Reloaded behavior
   they describe is reached once Tendermint swaps are switched on; while the switch is off, orders of the family are
   refused before any balance check.
-- Rows 1 to 12 of *Still owed* below have passed, on the build of this change or on a lab build of an earlier change
-  of this section with the switch set. Rows 6, 7, 8 and 12 run on the lab build of this change. Row 13 belongs to
-  S7.
+- Rows 1 to 12 and 14 of *Still owed* below have passed, on the build of this change or on a lab build of an earlier
+  change of this section with the switch set. Rows 6, 7, 8 and 12 run on the lab build of this change. Row 13 belongs
+  to S7.
 
 #### S7. Swaps of a WalletConnect coin
 
@@ -466,6 +469,10 @@ ch.18 T18.11.3 names them (rows 2, 3, 5 and 9 to 12).
 13. A WalletConnect coin in a swap, with a real wallet (S7): a complete swap in each role, every step approved in the
     wallet; a refusal in the wallet and a lost session, each ending with that step's failure event; the HTLC key
     equal to the account public key (T18.11.11).
+14. The secret kept by a claimed HTLC: on IRISTEST, and on NUCLEUSTEST, the module's record of an HTLC claimed in a
+    swap still holds the claim's secret, and a taker whose transaction search finds no claim claims the maker
+    payment with it (ch.18, status note of 2026-12-29 after D18.11.3, item 2). Required for S6 by the maintainer's
+    decision of 2026-12-29.
 
 Row 13 does not cover lab row L3 of item 1a: L3 checks the WalletConnect activation and a signed withdraw on ATOM,
 which cannot swap. One session with the same wallet can run L3 first and then row 13.

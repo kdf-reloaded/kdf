@@ -2068,6 +2068,55 @@ where
     })
 }
 
+/// Where a maker's claim of the taker payment found by a search leads, in the wait for a spend of the taker payment and
+/// in the wait for the refund to become possible (status notes of 2026-12-27 and 2026-12-29): before the taker lock
+/// time to the wait for the taker's own claim (item 2.4, B8); from the taker lock time on, a final claim to the claim
+/// of the maker payment (one look) and a claim that is not final to the wait that follows the taker payment after a
+/// claim, because a refund can still replace it.
+async fn claim_found<S>(
+    ctx: &WatcherStateMachineCtx,
+    payment: Vec<u8>,
+    taker_spend: Vec<u8>,
+) -> StateResult<WatcherStateMachineCtx, WatcherResult>
+where
+    WaitForTakerClaim: TransitionFrom<S>,
+    SpendMakerPayment: TransitionFrom<S>,
+    FollowTakerPayment: TransitionFrom<S>,
+    S: State<Ctx = WatcherStateMachineCtx, Result = WatcherResult>,
+{
+    if ctx.env.now() < ctx.taker_locktime() {
+        info!(
+            "Watcher {}: the taker payment was claimed before the taker lock time; waiting for the taker's own claim",
+            ctx.log_id()
+        );
+        return S::change_state(WaitForTakerClaim { payment, taker_spend });
+    }
+    if ctx.taker_tx_final(&taker_spend).await {
+        info!(
+            "Watcher {}: the taker payment was claimed; claiming for the taker",
+            ctx.log_id()
+        );
+        return S::change_state(SpendMakerPayment {
+            payment,
+            taker_spend,
+            maker_payment: None,
+            taker_spend_final: true,
+        });
+    }
+    info!(
+        "Watcher {}: the taker payment was claimed and the claim is not final yet; following the taker payment",
+        ctx.log_id()
+    );
+    S::change_state(FollowTakerPayment {
+        payment,
+        entry: FollowEntry::AfterClaim {
+            taker_spend,
+            maker_refunded: false,
+        },
+        refused: false,
+    })
+}
+
 /// The end of a job whose node is stopping. Its stored row stays not ended, so the job resumes at the next start (CRD
 /// ch.09 §9.10B B12).
 fn stopping<S>() -> StateResult<WatcherStateMachineCtx, WatcherResult>
@@ -2145,8 +2194,16 @@ pub(crate) struct ConfirmMakerPaymentSpend {
 }
 
 /// Waits for the refundability of the taker payment and broadcasts the refund template (CRD ch.09 §9.10A item 5).
+/// Each round searches the taker payment first, and only a determined "not spent" goes on to the refundability check
+/// (status note of 2026-12-29): a maker's claim found leads where the wait for the spend would lead, and a refund found
+/// to the wait after a refund that the watcher did not send. The pauses are cut like those of the waits that follow
+/// the taker payment.
 pub(crate) struct RefundTakerPayment {
     payment: Vec<u8>,
+    /// The job came here because the maker payment was refunded (status note of 2026-12-29): nothing is left to claim,
+    /// so a maker's claim of the taker payment that is not final does not hold the refund and is not sent again, and a
+    /// final one stops the job with the error outcome.
+    maker_refunded: bool,
 }
 
 /// How the wait that follows the taker payment's output was entered.
@@ -2219,6 +2276,8 @@ impl TransitionFrom<SpendMakerPayment> for ConfirmMakerPaymentSpend {}
 impl TransitionFrom<SpendMakerPayment> for Stopped {}
 impl TransitionFrom<ConfirmMakerPaymentSpend> for FollowTakerPayment {}
 impl TransitionFrom<ConfirmMakerPaymentSpend> for Stopped {}
+impl TransitionFrom<RefundTakerPayment> for WaitForTakerClaim {}
+impl TransitionFrom<RefundTakerPayment> for SpendMakerPayment {}
 impl TransitionFrom<RefundTakerPayment> for FollowTakerPayment {}
 impl TransitionFrom<RefundTakerPayment> for Stopped {}
 impl TransitionFrom<FollowTakerPayment> for SpendMakerPayment {}
@@ -2420,48 +2479,7 @@ impl State for WaitForTakerPaymentSpend {
         let mut error_log = WaitLog::new();
         loop {
             match ctx.search_taker_payment(&self.payment).await {
-                Ok(Spend::Claimed(taker_spend)) => {
-                    // Item 2.4 and B8: before the taker lock time the taker may still claim for itself.
-                    if ctx.env.now() < ctx.taker_locktime() {
-                        info!(
-                            "Watcher {}: the taker payment was claimed before the taker lock time; waiting for the \
-                             taker's own claim",
-                            ctx.log_id()
-                        );
-                        return Self::change_state(WaitForTakerClaim {
-                            payment: self.payment,
-                            taker_spend,
-                        });
-                    }
-                    // The status note of 2026-12-27: from the taker lock time on a refund can still replace a claim
-                    // that is not final, so only a final claim leads to the claim of the maker payment at once (one
-                    // look).
-                    if ctx.taker_tx_final(&taker_spend).await {
-                        info!(
-                            "Watcher {}: the taker payment was claimed; claiming for the taker",
-                            ctx.log_id()
-                        );
-                        return Self::change_state(SpendMakerPayment {
-                            payment: self.payment,
-                            taker_spend,
-                            maker_payment: None,
-                            taker_spend_final: true,
-                        });
-                    }
-                    info!(
-                        "Watcher {}: the taker payment was claimed and the claim is not final yet; following the taker \
-                         payment",
-                        ctx.log_id()
-                    );
-                    return Self::change_state(FollowTakerPayment {
-                        payment: self.payment,
-                        entry: FollowEntry::AfterClaim {
-                            taker_spend,
-                            maker_refunded: false,
-                        },
-                        refused: false,
-                    });
-                },
+                Ok(Spend::Claimed(taker_spend)) => return claim_found::<Self>(ctx, self.payment, taker_spend).await,
                 Ok(Spend::Refunded(_)) => {
                     info!("Watcher {}: the taker payment is refunded; following it", ctx.log_id());
                     return Self::change_state(FollowTakerPayment {
@@ -2477,7 +2495,10 @@ impl State for WaitForTakerPaymentSpend {
                             "Watcher {}: refund start reached, refunding taker payment",
                             ctx.log_id()
                         );
-                        return Self::change_state(RefundTakerPayment { payment: self.payment });
+                        return Self::change_state(RefundTakerPayment {
+                            payment: self.payment,
+                            maker_refunded: false,
+                        });
                     }
                 },
                 Ok(Spend::Refused(e)) => return stop::<Self>(format!("the search of the taker payment refused: {e}")),
@@ -2796,37 +2817,106 @@ impl State for RefundTakerPayment {
         // The watcher's refund has no deadline of its own: an undetermined chain time is read again until it is
         // determined, with one WARN (CRD ch.51 §51.6G R100 item 3).
         let mut gate_log = WaitLog::new();
+        // The status note of 2026-12-29: each round searches the taker payment first, with one WARN for a search that
+        // could not be determined, as in the wait for the spend.
+        let mut search_log = WaitLog::new();
+        let mut error_log = WaitLog::new();
+        // Every wait that leads here does so on a round whose search found a determined "not spent" (or, with the
+        // maker payment refunded, a claim that is not final), so the first round goes on to the refundability check
+        // with that answer. A claim that two backends see differently thus moves the job between this wait and the
+        // wait after a claim at most once per round, never without a pause (status note of 2026-12-29).
+        let mut first_round = true;
         loop {
-            let pause = match ctx.taker_coin.can_refund(locktime).await {
-                Ok(CanRefundHtlc::CanRefundNow) => break,
-                // A length the coin's answer gives is not delayed (status note of 2026-12-27 on the two deadlines).
-                Ok(CanRefundHtlc::HaveToWait(secs)) => {
-                    debug!("Watcher {}: waiting {}s before refund is possible", ctx.log_id(), secs);
-                    secs as f64
+            // Only a determined "not spent", or with the maker payment refunded a maker's claim that is not final, goes
+            // on to the refundability check in this round. Any other answer sends no refund in this round, also when
+            // the coin would let it go (maintainer decision of 2026-12-29).
+            // The first round goes on with the answer that led here, without a search of its own.
+            let searched = match std::mem::take(&mut first_round) {
+                true => None,
+                false => Some(ctx.search_taker_payment(&self.payment).await),
+            };
+            let to_gate = match searched {
+                None => true,
+                // Where the wait for the spend leads with the same answer at this time.
+                Some(Ok(Spend::Claimed(taker_spend))) if !self.maker_refunded => {
+                    return claim_found::<Self>(ctx, self.payment, taker_spend).await;
                 },
-                Err(e) => {
-                    if is_undetermined(&e) {
-                        gate_log.note(&ctx.data.uuid, ctx.taker_coin.coin_ticker(), Read::Gate, &e);
-                    } else {
-                        error!("Watcher {}: can_refund_htlc error: {}", ctx.log_id(), e);
+                // The maker payment is gone: a final claim leaves nothing to do, and a claim that is not final does not
+                // hold the refund and is not sent again.
+                Some(Ok(Spend::Claimed(taker_spend))) => {
+                    if ctx.taker_tx_final(&taker_spend).await {
+                        return stop::<Self>(
+                            "the maker payment was refunded and the maker's claim of the taker payment is final; \
+                             nothing is left to claim"
+                                .to_owned(),
+                        );
                     }
-                    ctx.delayed_secs(REFUND_GATE_RETRY_SECS)
+                    true
+                },
+                Some(Ok(Spend::Refunded(_))) => {
+                    info!(
+                        "Watcher {}: the taker payment is refunded while the refund waits; following it",
+                        ctx.log_id()
+                    );
+                    return Self::change_state(FollowTakerPayment {
+                        payment: self.payment,
+                        entry: FollowEntry::SeenRefund,
+                        refused: false,
+                    });
+                },
+                Some(Ok(Spend::NotSpent)) => true,
+                Some(Ok(Spend::Refused(e))) => {
+                    return stop::<Self>(format!("the search of the taker payment refused: {e}"))
+                },
+                Some(Ok(Spend::Undetermined(e))) => {
+                    search_log.note(&ctx.data.uuid, ctx.taker_coin.coin_ticker(), Read::Look, &e);
+                    false
+                },
+                Some(Ok(Spend::NotYet(e))) => {
+                    debug!("Watcher {}: the spend is not readable yet: {}", ctx.log_id(), e);
+                    false
+                },
+                Some(Err(e)) => {
+                    error_log.note(&ctx.data.uuid, ctx.taker_coin.coin_ticker(), Read::Look, &e);
+                    false
                 },
             };
-            if !ctx.pause(pause).await {
+            // The pause of the waits that follow the taker payment (status note of 2026-12-29): the search interval,
+            // shorter from the refund deadline on, and a round at each deadline; further cut by the coin's answer.
+            let mut pause = None;
+            if to_gate {
+                match ctx.taker_coin.can_refund(locktime).await {
+                    Ok(CanRefundHtlc::CanRefundNow) => {
+                        let refund = ctx.data.taker_payment_refund_preimage.clone();
+                        let refused = ctx
+                            .send_and_publish(false, &refund, "refund of the taker payment")
+                            .await;
+                        return Self::change_state(FollowTakerPayment {
+                            payment: self.payment,
+                            entry: FollowEntry::OwnRefund(refund),
+                            refused,
+                        });
+                    },
+                    // A length the coin's answer gives is not delayed (status note of 2026-12-27 on the two deadlines).
+                    Ok(CanRefundHtlc::HaveToWait(secs)) => {
+                        debug!("Watcher {}: waiting {}s before refund is possible", ctx.log_id(), secs);
+                        pause = Some(secs as f64);
+                    },
+                    Err(e) => {
+                        if is_undetermined(&e) {
+                            gate_log.note(&ctx.data.uuid, ctx.taker_coin.coin_ticker(), Read::Gate, &e);
+                        } else {
+                            error!("Watcher {}: can_refund_htlc error: {}", ctx.log_id(), e);
+                        }
+                        pause = Some(ctx.delayed_secs(REFUND_GATE_RETRY_SECS));
+                    },
+                }
+            }
+            let follow = ctx.follow_pause(ctx.env.now());
+            if !ctx.pause(pause.map_or(follow, |pause| pause.min(follow))).await {
                 return stopping::<Self>();
             }
         }
-
-        let refund = ctx.data.taker_payment_refund_preimage.clone();
-        let refused = ctx
-            .send_and_publish(false, &refund, "refund of the taker payment")
-            .await;
-        Self::change_state(FollowTakerPayment {
-            payment: self.payment,
-            entry: FollowEntry::OwnRefund(refund),
-            refused,
-        })
     }
 }
 
@@ -2977,7 +3067,10 @@ impl State for FollowTakerPayment {
                                 "Watcher {}: the maker payment is refunded; refunding the taker payment",
                                 ctx.log_id()
                             );
-                            return Self::change_state(RefundTakerPayment { payment: self.payment });
+                            return Self::change_state(RefundTakerPayment {
+                                payment: self.payment,
+                                maker_refunded: true,
+                            });
                         }
                     } else if claim_phase {
                         // No gate on a look: if the taker already claimed, the send fails and the next state finds
@@ -3034,7 +3127,12 @@ impl State for FollowTakerPayment {
                                 "Watcher {}: the maker payment is not claimed; refunding the taker payment",
                                 ctx.log_id()
                             );
-                            return Self::change_state(RefundTakerPayment { payment: self.payment });
+                            // The refund wait knows whether the maker payment is refunded (status note of
+                            // 2026-12-29); after the look "not spent" it looks for the maker's claim again.
+                            return Self::change_state(RefundTakerPayment {
+                                payment: self.payment,
+                                maker_refunded,
+                            });
                         }
                     },
                 },
@@ -3090,7 +3188,10 @@ impl State for FollowTakerPayment {
                 }
             }
             if start_refund {
-                return Self::change_state(RefundTakerPayment { payment: self.payment });
+                return Self::change_state(RefundTakerPayment {
+                    payment: self.payment,
+                    maker_refunded: false,
+                });
             }
             if let (true, Some(claim)) = (send_claim, last_claim.as_deref()) {
                 ctx.send_makers_claim(claim).await;
@@ -8782,7 +8883,7 @@ mod tests {
     /// (e7) With share 1000 every pause the job takes from its configuration or a constant is a tenth longer: the
     /// one wait before the payment check 66, the poll of the payment check 16.5, the pause between two checks of the
     /// taker fee 11, the search interval 330 (also every send again of a refused refund), the pause after a failed
-    /// refundability check 33; a pause the coin's answer gives (600) is not.
+    /// refundability check 33; a pause the coin's answer gives (300, shorter than the delayed search interval) is not.
     #[test]
     fn e7_the_pauses_are_delayed_by_the_share() {
         let node = node_with(
@@ -8803,7 +8904,7 @@ mod tests {
         let taker = node.taker.clone();
         *node.taker.can_refund.lock().unwrap() = Box::new(move |now, _| match now {
             _ if now < START + 12_150 => Err("the chain time cannot be read".into()),
-            _ if now < START + 12_700 => Ok(CanRefundHtlc::HaveToWait(600)),
+            _ if now < START + 12_700 => Ok(CanRefundHtlc::HaveToWait(300)),
             _ => Ok(CanRefundHtlc::CanRefundNow),
         });
         *node.taker.taker_search.lock().unwrap() = Box::new(move |now, _| {
@@ -8821,10 +8922,7 @@ mod tests {
         assert_eq!(searches[0], start_of_spend_wait);
         assert!(pauses[3..].iter().take(35).all(|pause| *pause == 330.), "{pauses:?}");
         assert!(pauses.contains(&33.), "the refundability retry");
-        assert!(
-            pauses.contains(&600.) && !pauses.contains(&660.),
-            "the coin's wait is not delayed"
-        );
+        assert!(pauses.contains(&300.), "the coin's wait is not delayed: {pauses:?}");
         let refunds = refunds_sent(&node);
         assert!(refunds.len() >= 3);
         assert!(refunds.windows(2).all(|pair| pair[1] - pair[0] == 330), "{refunds:?}");
@@ -9569,5 +9667,401 @@ mod tests {
             "{sends:?}"
         );
         assert!(node.env.published().is_empty() && node.maker.sent().is_empty());
+    }
+
+    // ── A refund gate that stalls while the maker's claim appears ──
+
+    /// The taker coin's chain time stalls before the taker lock time: its refundability check answers "wait 600
+    /// seconds" until an hour past the maker payment's lock time, then "can refund now".
+    const STALLED_GATE_OPENS: u64 = MAKER_LOCK + 3_600;
+    /// The maker's claim of the taker payment reads from this moment on, after the job entered the refund gate at the
+    /// refund start (start + 1.5 × lock = start + 11,700).
+    const STALLED_CLAIM_FROM: u64 = START + 12_000;
+    /// The maker's claim of the taker payment answers final only after the claim deadline, so that the claim rule
+    /// from the claim deadline on decides, and a job that claims the maker payment can still end with its outcome.
+    const STALLED_CLAIM_FINAL_FROM: u64 = CLAIM_DEADLINE + 600;
+
+    /// A node whose taker coin's refund gate stalls (it notes the moment of each call) and whose maker coin is healthy:
+    /// the maker payment reads not spent until the watcher claims it, then claimed by that claim, final. The search of
+    /// the taker payment answers `before(now)` before [`STALLED_CLAIM_FROM`] and the maker's claim from then on.
+    fn stalled_gate_node(before: impl Fn(u64) -> Result<SpendSearch, String> + Send + 'static) -> (Node, Moments) {
+        let gate_calls = Arc::new(Mutex::new(Vec::new()));
+        let calls = gate_calls.clone();
+        let node = node_with(
+            move |taker| {
+                taker.can_refund = script(move |now, _| {
+                    calls.lock().unwrap().push(now);
+                    match now < STALLED_GATE_OPENS {
+                        true => Ok(CanRefundHtlc::HaveToWait(600)),
+                        false => Ok(CanRefundHtlc::CanRefundNow),
+                    }
+                });
+                taker.finality = script(|now, _| now >= STALLED_CLAIM_FINAL_FROM);
+                taker.taker_search = script(move |now, _| match now < STALLED_CLAIM_FROM {
+                    true => before(now),
+                    false => claimed(MAKERS_CLAIM),
+                });
+            },
+            |_| (),
+        );
+        maker_spend_until_watchers_claim(&node, |_| spend(Spend::NotSpent));
+        (node, gate_calls)
+    }
+
+    /// What a run of [`stalled_gate_node`] did, in seconds from [`START`], for the messages of the assertions.
+    fn stalled_gate_record(node: &Node, gate_calls: &[u64], result: &Option<WatcherResult>) -> String {
+        let rel = |at: u64| at - START;
+        let sends = |coin: &TestCoin| -> Vec<(u64, String)> {
+            coin.sent
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(at, tx)| (rel(*at), String::from_utf8_lossy(tx).into_owned()))
+                .collect()
+        };
+        let searches = searches(node);
+        let first_claim_read = searches.iter().copied().find(|at| *at >= STALLED_CLAIM_FROM).map(rel);
+        let last_search_before = searches.iter().copied().rfind(|at| *at < STALLED_CLAIM_FROM).map(rel);
+        format!(
+            "outcome {result:?}; maker-coin sends {:?}; taker-coin sends {:?}; refund-gate calls {} from {:?} to {:?}; \
+             last search before the claim reads at {:?}, first search that reads the claim at {:?}; deadlines: refund \
+             {}, claim {}, maker lock {}",
+            sends(&node.maker),
+            sends(&node.taker),
+            gate_calls.len(),
+            gate_calls.first().copied().map(rel),
+            gate_calls.last().copied().map(rel),
+            last_search_before,
+            first_claim_read,
+            rel(REFUND_DEADLINE),
+            rel(CLAIM_DEADLINE),
+            rel(MAKER_LOCK),
+        )
+    }
+
+    /// The outcome the rules want when the maker's claim appears while the job waits in a stalled refund gate: the
+    /// watcher claims the maker payment by the claim deadline (from the claim deadline on, a maker's claim that is
+    /// seen and not final leads to the claim of the maker payment), sends no refund of the taker payment before the
+    /// maker payment's lock time, and the job ends claimed by the watcher.
+    fn assert_stalled_gate_claims_by_the_claim_deadline(
+        node: &Node,
+        gate_calls: &[u64],
+        result: &Option<WatcherResult>,
+    ) {
+        let record = stalled_gate_record(node, gate_calls, result);
+        let claims = node.maker.sent.lock().unwrap().clone();
+        assert!(
+            claims
+                .first()
+                .is_some_and(|(at, tx)| *at <= CLAIM_DEADLINE && *tx == claim_with_secret()),
+            "the watcher's claim of the maker payment is sent by the claim deadline: {record}"
+        );
+        assert!(
+            refunds_sent(node).iter().all(|at| *at >= MAKER_LOCK),
+            "no refund of the taker payment before the maker payment's lock time: {record}"
+        );
+        assert_eq!(*result, Some(WatcherResult::ClaimedByWatcher), "{record}");
+        // Exactly: the refund wait finds the claim in its second round and hands over to the wait after a claim, which
+        // claims the maker payment exactly at the claim deadline; no refund is sent at all.
+        assert_eq!(claims, [(CLAIM_DEADLINE, claim_with_secret())], "{record}");
+        assert!(refunds_sent(node).is_empty(), "{record}");
+    }
+
+    /// (1e, scenario A) Entered from the wait for a spend of the taker payment: the taker payment reads not spent until
+    /// the refund start, the job enters the refund gate there, the gate answers "wait" past the maker payment's lock
+    /// time, and the maker's claim of the taker payment reads from start + 12,000 on, not final until after the claim
+    /// deadline.
+    #[test]
+    fn stalled_gate_a_makers_claim_seen_from_the_wait_for_a_spend_is_claimed_for_by_the_claim_deadline() {
+        let (node, gate_calls) = stalled_gate_node(|_| spend(Spend::NotSpent));
+        let result = node.run();
+        let gate_calls = gate_calls.lock().unwrap().clone();
+        // The scenario: the job is in the refund gate from the refund start, before the claim reads.
+        assert_eq!(
+            gate_calls.first().copied(),
+            Some(REFUND_AT),
+            "{}",
+            stalled_gate_record(&node, &gate_calls, &result)
+        );
+        assert_stalled_gate_claims_by_the_claim_deadline(&node, &gate_calls, &result);
+        // The gate is asked once, in the first round; the round one search interval later finds the claim.
+        assert_eq!(gate_calls, [REFUND_AT]);
+    }
+
+    /// (1e, scenario B) Entered from the wait that follows the taker payment after a refund that the watcher did not
+    /// send: the taker's refund reads from start + 8,000 to start + 9,000 (never final), then the output reads not
+    /// spent, the refund may start, and the job enters the refund gate; the rest as in scenario A.
+    #[test]
+    fn stalled_gate_a_makers_claim_seen_after_a_seen_refund_is_claimed_for_by_the_claim_deadline() {
+        let (node, gate_calls) = stalled_gate_node(|now| {
+            if (START + 8_000..START + 9_000).contains(&now) {
+                refunded(TAKERS_REFUND)
+            } else {
+                spend(Spend::NotSpent)
+            }
+        });
+        node.taker.never_final.lock().unwrap().push(TAKERS_REFUND.to_vec());
+        let result = node.run();
+        let gate_calls = gate_calls.lock().unwrap().clone();
+        let record = stalled_gate_record(&node, &gate_calls, &result);
+        // The scenario: the taker's refund was seen, and the job is in the refund gate from the refund start on, before
+        // the claim reads.
+        let searches = searches(&node);
+        assert!(
+            searches.iter().any(|at| (START + 8_000..START + 9_000).contains(at)),
+            "{record}"
+        );
+        assert!(
+            gate_calls
+                .first()
+                .is_some_and(|at| (REFUND_AT..STALLED_CLAIM_FROM).contains(at)),
+            "{record}"
+        );
+        assert_stalled_gate_claims_by_the_claim_deadline(&node, &gate_calls, &result);
+        // The wait after the seen refund comes to the refund wait in its round at start + 11,770; the gate is asked
+        // there once, and the round one search interval later finds the claim.
+        assert_eq!(gate_calls, [START + 11_770]);
+    }
+
+    // ── The refund wait keeps searching the taker payment (status note of 2026-12-29) ──
+
+    /// The moments of a scripted coin's calls, as a test notes them.
+    type Moments = Arc<Mutex<Vec<u64>>>;
+
+    /// Scripts the taker coin's refundability check with `answer(now)` and notes the moment of each call.
+    fn record_gate(node: &Node, answer: impl Fn(u64) -> Result<CanRefundHtlc, String> + Send + 'static) -> Moments {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let noted = calls.clone();
+        *node.taker.can_refund.lock().unwrap() = Box::new(move |now, _| {
+            noted.lock().unwrap().push(now);
+            answer(now)
+        });
+        calls
+    }
+
+    /// The gate of [`stalled_gate_node`]: "wait 600 seconds" until [`STALLED_GATE_OPENS`], then "can refund now".
+    fn stalled_gate(now: u64) -> Result<CanRefundHtlc, String> {
+        match now < STALLED_GATE_OPENS {
+            true => Ok(CanRefundHtlc::HaveToWait(600)),
+            false => Ok(CanRefundHtlc::CanRefundNow),
+        }
+    }
+
+    /// (t1) A final maker's claim found while the gate answers "wait": the round that finds it claims the maker
+    /// payment, and the job ends claimed by the watcher without a refund.
+    #[test]
+    fn t1_a_final_makers_claim_found_in_the_refund_wait_leads_to_the_claim_in_that_round() {
+        let node = node_with(
+            |taker| {
+                taker.taker_search = script(|now, _| match now < STALLED_CLAIM_FROM {
+                    true => spend(Spend::NotSpent),
+                    false => claimed(MAKERS_CLAIM),
+                })
+            },
+            |_| (),
+        );
+        maker_spend_until_watchers_claim(&node, |_| spend(Spend::NotSpent));
+        let gate_calls = record_gate(&node, stalled_gate);
+        assert_eq!(node.run(), Some(WatcherResult::ClaimedByWatcher));
+        assert_eq!(*node.maker.sent.lock().unwrap(), [(
+            STALLED_CLAIM_FROM,
+            claim_with_secret()
+        )]);
+        assert_eq!(*gate_calls.lock().unwrap(), [REFUND_AT]);
+        assert!(refunds_sent(&node).is_empty());
+    }
+
+    /// (t2) The gate lets the refund go from just after the refund start, while the search of the taker payment has no
+    /// determined answer in three rounds (undetermined, failed, not readable yet): those rounds send no refund and do
+    /// not ask the gate; the refund goes in the first round with a determined "not spent".
+    #[test]
+    fn t2_a_round_without_a_determined_search_sends_no_refund_and_does_not_ask_the_gate() {
+        let node = node();
+        let taker = node.taker.clone();
+        *node.taker.taker_search.lock().unwrap() = Box::new(move |now, _| {
+            if taker.sent().contains(&REFUND_TEMPLATE.to_vec()) {
+                return refunded(REFUND_TEMPLATE);
+            }
+            match now.saturating_sub(REFUND_AT) {
+                300 => spend(Spend::Undetermined(undetermined_read())),
+                600 => Err("the node did not answer".to_owned()),
+                900 => spend(Spend::NotYet("the spend is not indexed yet".to_owned())),
+                _ => spend(Spend::NotSpent),
+            }
+        });
+        let gate_calls = record_gate(&node, |now| match now <= REFUND_AT {
+            true => Ok(CanRefundHtlc::HaveToWait(600)),
+            false => Ok(CanRefundHtlc::CanRefundNow),
+        });
+        assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
+        assert_eq!(*gate_calls.lock().unwrap(), [REFUND_AT, REFUND_AT + 1_200]);
+        assert_eq!(refunds_sent(&node), [REFUND_AT + 1_200]);
+        let searches = searches(&node);
+        for round in [300, 600, 900, 1_200] {
+            assert!(searches.contains(&(REFUND_AT + round)), "{searches:?}");
+        }
+    }
+
+    /// The wait after a claim entered at [`CLAIM_AT`] finds the maker payment refunded (the maker's refund, final) from
+    /// the refund deadline on, with the refund start cut to the refund deadline, so it comes to the refund wait there
+    /// with the maker payment refunded; the looks at the maker payment are noted.
+    fn maker_refunded_entry_node(gate: fn(u64) -> Result<CanRefundHtlc, String>) -> (Node, Moments, Moments) {
+        let looks = Arc::new(Mutex::new(Vec::new()));
+        let at = looks.clone();
+        let node = node_with(
+            |_| (),
+            move |maker| {
+                maker.maker_search = script(move |now, _| {
+                    at.lock().unwrap().push(now);
+                    match now >= REFUND_DEADLINE {
+                        true => refunded(MAKERS_REFUND),
+                        false => spend(Spend::NotSpent),
+                    }
+                })
+            },
+        );
+        late_refund_start(&node);
+        seen_from_taker_lock(&node, |_| claimed(MAKERS_CLAIM));
+        let gate_calls = record_gate(&node, gate);
+        (node, gate_calls, looks)
+    }
+
+    /// (t3) The refund wait entered with the maker payment refunded, the maker's claim of the taker payment seen and
+    /// not final: the claim does not hold the refund, is never sent again in the refund wait and does not lead back to
+    /// the wait after a claim (no further look at the maker payment); the refund is sent once the gate opens. A second
+    /// case: the claim becomes final while the job waits, and the job stops with the error outcome.
+    #[test]
+    fn t3_with_the_maker_payment_refunded_a_claim_not_final_does_not_hold_the_refund_and_a_final_one_stops() {
+        let opens = REFUND_DEADLINE + 1_000;
+        let gate = |now: u64| match now < REFUND_DEADLINE + 1_000 {
+            true => Ok(CanRefundHtlc::HaveToWait(600)),
+            false => Ok(CanRefundHtlc::CanRefundNow),
+        };
+        let (node, gate_calls, looks) = maker_refunded_entry_node(gate);
+        node.taker.never_final.lock().unwrap().push(MAKERS_CLAIM.to_vec());
+        assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
+        // The rounds from the refund deadline come 60 seconds apart; the first at or after the gate's opening sends.
+        let refund_at = REFUND_DEADLINE + 1_020;
+        assert!(refund_at >= opens && refund_at - 60 < opens);
+        assert_eq!(refunds_sent(&node), [refund_at]);
+        let gate_calls = gate_calls.lock().unwrap().clone();
+        assert_eq!(gate_calls.first(), Some(&REFUND_DEADLINE));
+        assert_eq!(gate_calls.len(), 18, "{gate_calls:?}");
+        assert!(node.maker.sent().is_empty(), "nothing is claimed");
+        assert!(
+            makers_claim_sends(&node).iter().all(|at| *at < REFUND_DEADLINE),
+            "the maker's claim is not sent again in the refund wait"
+        );
+        let looks = looks.lock().unwrap().clone();
+        assert_eq!(
+            looks.iter().filter(|at| **at >= REFUND_DEADLINE).collect::<Vec<_>>(),
+            [&REFUND_DEADLINE],
+            "the refund wait does not go back to the wait after a claim"
+        );
+
+        let (node, gate_calls, _) = maker_refunded_entry_node(gate);
+        *node.taker.finality.lock().unwrap() = Box::new(|now, _| now >= REFUND_DEADLINE + 300);
+        let result = node.run();
+        assert!(
+            matches!(&result, Some(WatcherResult::StoppedOnError(text)) if text.contains("nothing is left to claim")),
+            "{result:?}"
+        );
+        assert_eq!(node.clock.now(), REFUND_DEADLINE + 300);
+        assert_eq!(
+            gate_calls.lock().unwrap().len(),
+            5,
+            "the rounds at +0, +60, +120, +180, +240"
+        );
+        assert!(refunds_sent(&node).is_empty() && node.maker.sent().is_empty());
+    }
+
+    /// (t4) A taker's refund found while the gate answers "wait": the job follows it and, with that refund final, ends
+    /// refunded by the taker; the watcher sends and publishes nothing.
+    #[test]
+    fn t4_a_takers_refund_found_in_the_refund_wait_is_followed_and_ends_refunded_by_the_taker() {
+        let node = node_with(
+            |taker| {
+                taker.taker_search = script(|now, _| match now < STALLED_CLAIM_FROM {
+                    true => spend(Spend::NotSpent),
+                    false => refunded(TAKERS_REFUND),
+                })
+            },
+            |_| (),
+        );
+        let gate_calls = record_gate(&node, stalled_gate);
+        assert_eq!(node.run(), Some(WatcherResult::RefundedByTaker));
+        assert_eq!(*gate_calls.lock().unwrap(), [REFUND_AT]);
+        assert_eq!(node.clock.now(), STALLED_CLAIM_FROM);
+        assert!(node.taker.sent().is_empty() && node.maker.sent().is_empty());
+        assert!(node.env.published().is_empty());
+    }
+
+    /// (t5) With share 1000 the gate answers "wait 3600 seconds" across both deadlines: the rounds of the refund wait
+    /// come one delayed search interval (330) apart before the refund deadline, a round runs exactly at the refund
+    /// deadline and exactly at the claim deadline, and from the refund deadline on they come 60 seconds apart. While
+    /// the gate answers "wait 200 seconds", shorter than the delayed search interval, the pause is exactly 200, not
+    /// delayed.
+    #[test]
+    fn t5_the_pauses_of_the_refund_wait() {
+        let node = node();
+        node.env.share.store(1000, Ordering::SeqCst);
+        let opens = CLAIM_DEADLINE + 120;
+        let taker = node.taker.clone();
+        *node.taker.taker_search.lock().unwrap() =
+            Box::new(move |_, _| match taker.sent().contains(&REFUND_TEMPLATE.to_vec()) {
+                true => refunded(REFUND_TEMPLATE),
+                false => spend(Spend::NotSpent),
+            });
+        let gate_calls = record_gate(&node, move |now| match now {
+            _ if (START + 13_000..START + 13_400).contains(&now) => Ok(CanRefundHtlc::HaveToWait(200)),
+            _ if now < opens => Ok(CanRefundHtlc::HaveToWait(3_600)),
+            _ => Ok(CanRefundHtlc::CanRefundNow),
+        });
+        assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
+        // The delayed refund start is start + 12,090 (e7).
+        let rounds: Vec<u64> = [
+            12_090, 12_420, 12_750, 13_080, 13_280, 13_480, 13_810, 14_140, 14_470, 14_800, 15_130,
+        ]
+        .into_iter()
+        .map(|secs| START + secs)
+        .chain([
+            REFUND_DEADLINE,
+            REFUND_DEADLINE + 60,
+            REFUND_DEADLINE + 120,
+            CLAIM_DEADLINE,
+        ])
+        .chain([CLAIM_DEADLINE + 60, CLAIM_DEADLINE + 120])
+        .collect();
+        assert_eq!(*gate_calls.lock().unwrap(), rounds);
+        assert_eq!(refunds_sent(&node), [opens]);
+        let pauses = pauses(&node);
+        assert!(pauses.contains(&200.) && !pauses.contains(&220.), "{pauses:?}");
+        assert!(!pauses.contains(&3_600.), "{pauses:?}");
+        let searches = searches(&node);
+        assert!(rounds[1..].iter().all(|at| searches.contains(at)), "{searches:?}");
+    }
+
+    /// (t6) The wait after a claim comes to the refund wait at the refund deadline on a look "not spent" and a taker
+    /// payment that reads not spent; the maker's claim reads again from the next round on while the gate answers
+    /// "wait": the job goes back to the wait after a claim, which claims the maker payment at the claim deadline.
+    #[test]
+    fn t6_a_claim_seen_again_in_the_refund_wait_leads_back_to_the_wait_after_a_claim() {
+        let node = node();
+        *node.taker.finality.lock().unwrap() = Box::new(|now, _| now >= STALLED_CLAIM_FINAL_FROM);
+        seen_from_taker_lock(&node, |now| match !(START + 9_000..=REFUND_DEADLINE).contains(&now) {
+            true => claimed(MAKERS_CLAIM),
+            false => spend(Spend::NotSpent),
+        });
+        maker_spend_until_watchers_claim(&node, |_| spend(Spend::NotSpent));
+        let gate_calls = record_gate(&node, stalled_gate);
+        assert_eq!(node.run(), Some(WatcherResult::ClaimedByWatcher));
+        assert_eq!(*gate_calls.lock().unwrap(), [REFUND_DEADLINE]);
+        assert_eq!(*node.maker.sent.lock().unwrap(), [(
+            CLAIM_DEADLINE,
+            claim_with_secret()
+        )]);
+        assert!(refunds_sent(&node).is_empty());
+        // Back in the wait after a claim: its second round (60 seconds after it found the claim again) sends it again.
+        assert!(makers_claim_sends(&node).contains(&(REFUND_DEADLINE + 120)));
     }
 }
