@@ -161,8 +161,16 @@ fn t35_68_a_batch_of_two_methods_counts_each_method_once() {
 /// the request itself counts under `my_balance`.
 #[test]
 fn t35_68_a_check_before_a_request_counts_under_node_check() {
-    // One node that has not passed its check yet: the request waits for the check, then goes to the node.
-    let nodes = stub_nodes_of_a_set("TEST", &[A], SILENCE_S, result_of);
+    // One node that has not passed its check yet: the request waits for the check, then goes to the node. The check
+    // passes with the first answer, here that to `eth_chainId`, and sends `web3_clientVersion` after that in the
+    // background: the request can be answered before it is sent. The node sees it once it has been counted.
+    let (version_sent, version_seen) = std::sync::mpsc::channel();
+    let nodes = stub_nodes_of_a_set("TEST", &[A], SILENCE_S, move |call| {
+        if call.method == "web3_clientVersion" {
+            let _ = version_sent.send(());
+        }
+        result_of(call)
+    });
     let provider = provider_from_transport(nodes.failover.clone());
     let balance = with_caller(RequestCaller::MyBalance, async move {
         provider
@@ -174,6 +182,9 @@ fn t35_68_a_check_before_a_request_counts_under_node_check() {
             .await
     });
     block_on(balance).expect("the node answers after its check");
+    version_seen
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the check did not send `web3_clientVersion`");
     assert_eq!(
         by_caller(&nodes),
         BTreeMap::from([

@@ -4,6 +4,7 @@
 //! The nodes are the scripted nodes of the swap-evidence tests.
 
 use super::*;
+use crate::eth::alloy_compat::provider::alloy_transport_of;
 use crate::node_health::{FailureReason, LeftOutCause, NodeFailure};
 
 const CHECK: [&str; 2] = ["eth_chainId", "web3_clientVersion"];
@@ -186,6 +187,10 @@ fn the_check_in_place_of_a_probe_is_bounded() {
         assert!(seconds(started) < 8., "the check is not cut at the bound of the probe");
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
+    // The record is told just before the check ends. A check cut at once joins that check while it still runs, and
+    // is one of its own that ends at once when it does not: no check runs after it.
+    let cut = alloy_transport_of(&node.web3).unwrap().with_cutoff(0.001);
+    assert!(block_on(cut.check(common::now_float())).is_err());
 
     // A check with a bound of its own, which a probe joins.
     fx.forget_requests();

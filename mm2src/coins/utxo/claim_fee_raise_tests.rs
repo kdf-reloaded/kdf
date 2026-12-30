@@ -1127,3 +1127,238 @@ fn t92_a_refusal_for_the_fee_beside_one_for_the_signatures_gets_the_second_repla
         "the second replacement does not pay the named minimum"
     );
 }
+
+// A coin read through its own daemon that keeps no transaction index: the daemon answers a transaction it does not
+// hold in its memory pool with the error code -5 and an HTTP error status, which reaches the coin as a transport
+// error whose text names the code.
+
+const GET_RAW: &str = "getrawtransaction";
+const SEND_RAW: &str = "sendrawtransaction";
+const LIST_UNSPENT: &str = "listunspent";
+/// The daemon's answer to a transaction it does not hold, which comes with the HTTP status 500.
+const NOT_HELD_BODY: &str = r#"{"result":null,"error":{"code":-5,"message":"No such mempool or blockchain transaction. Use gettransaction for wallet transactions."},"id":"0"}"#;
+const READ_FAILED: &str = "the state of a variant of the claim could not be read";
+
+/// What the scripted daemon shows and what it was asked.
+#[derive(Default)]
+struct Daemon {
+    /// The transactions it holds or shows mined, by their id, with their confirmations; any other one is answered with
+    /// [`NOT_HELD_BODY`].
+    shown: std::collections::HashMap<String, (UtxoTx, u32)>,
+    /// The body of the HTTP error answer to every `getrawtransaction`, in place of the answers above.
+    read_error: Option<&'static str>,
+    /// The transactions whose outputs 0 it lists as unspent.
+    listed: Vec<UtxoTx>,
+    /// The error object of its answer to a broadcast; without one every broadcast is taken.
+    refusal: Option<Json>,
+    /// The methods it was asked, in order.
+    methods: Vec<String>,
+    /// The transactions it was asked to broadcast, in order.
+    sent: Vec<UtxoTx>,
+}
+
+type SharedDaemon = Arc<std::sync::Mutex<Daemon>>;
+
+/// The daemon's HTTP answer to `request`, the head and the body of a JSON-RPC request.
+fn daemon_answer(daemon: &SharedDaemon, request: &str) -> Vec<u8> {
+    use crate::answer_stub::http_response;
+    let body = request.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+    let request: Json = serde_json::from_str(body).unwrap();
+    let id = request["id"].clone();
+    let method = request["method"].as_str().unwrap().to_owned();
+    let param = request["params"][0].as_str().unwrap_or_default().to_owned();
+    let mut daemon = daemon.lock().unwrap();
+    daemon.methods.push(method.clone());
+    let ok = |result: Json| {
+        let body = json!({"result": result, "error": null, "id": id}).to_string();
+        http_response("200 OK", "application/json", body.as_bytes())
+    };
+    let failed = |body: &str| http_response("500 Internal Server Error", "application/json", body.as_bytes());
+    match method.as_str() {
+        GET_RAW => match (daemon.read_error, daemon.shown.get(&param)) {
+            (Some(body), _) => failed(body),
+            (None, Some((tx, confirmations))) => ok(json!({
+                "hex": hex::encode(serialize(tx).take()),
+                "txid": txid_hex(tx),
+                "version": 1,
+                "locktime": 0,
+                "vin": [],
+                "vout": [],
+                "confirmations": confirmations,
+            })),
+            (None, None) => failed(NOT_HELD_BODY),
+        },
+        LIST_UNSPENT => {
+            let listed: Vec<Json> = daemon
+                .listed
+                .iter()
+                .map(|tx| {
+                    json!({
+                        "txid": txid_hex(tx),
+                        "vout": 0,
+                        "address": "",
+                        "scriptPubKey": hex::encode(&tx.outputs[0].script_pubkey),
+                        "amount": big_decimal_from_sat_unsigned(tx.outputs[0].value, 8).to_string(),
+                        "confirmations": 0,
+                        "spendable": true,
+                    })
+                })
+                .collect();
+            ok(json!(listed))
+        },
+        SEND_RAW => {
+            let tx = read_utxo_tx(&hex::decode(&param).unwrap()).unwrap();
+            let txid = txid_hex(&tx);
+            daemon.sent.push(tx);
+            match &daemon.refusal {
+                Some(error) => failed(&json!({"result": null, "error": error, "id": id}).to_string()),
+                None => ok(json!(txid)),
+            }
+        },
+        _ => failed(r#"{"result":null,"error":{"code":-32601,"message":"Method not found"},"id":"0"}"#),
+    }
+}
+
+/// A gated coin at 1000 base units per kilobyte read through the daemon on the loopback `port`.
+fn native_coin_at(port: u16) -> UtxoStandardCoin {
+    let client = NativeClient(Arc::new(NativeClientImpl {
+        coin_ticker: "RIC".to_owned(),
+        uri: format!("http://127.0.0.1:{port}"),
+        auth: "Basic dXNlcjpwYXNz".to_owned(),
+        ..Default::default()
+    }));
+    let mut fields = utxo_coin_fields_for_test(UtxoRpcClientEnum::Native(client), None, false);
+    fields.tx_fee = TxFee::FixedPerKb(1000);
+    fields.conf.min_fee_retry = MinFeeRetry::new(true);
+    fields.conf.claim_replaceable = true;
+    fields.dust_amount = 1000;
+    utxo_coin_from_fields(fields)
+}
+
+/// A gated coin read through `daemon`.
+fn native_coin(daemon: &SharedDaemon) -> UtxoStandardCoin {
+    let answering = daemon.clone();
+    native_coin_at(crate::answer_stub::serve(move |request| {
+        daemon_answer(&answering, request)
+    }))
+}
+
+/// The error of the read of `tx` by its id through the backend of `coin`.
+fn read_error_of(coin: &UtxoStandardCoin, tx: &UtxoTx) -> UtxoRpcError {
+    let txid: H256Json = tx.hash().reversed().into();
+    block_on(coin.as_ref().rpc_client.get_verbose_transaction(&txid).compat())
+        .unwrap_err()
+        .into_inner()
+}
+
+/// Two variants of the claim: the first one, and a replacement of it at a higher fee.
+fn first_and_raised() -> (UtxoTx, UtxoTx) {
+    let (cheap, _server) = gated_coin();
+    let first = claim(&cheap);
+    let (dear, _server) = coin_with(2_000, true, 1000);
+    (first, claim(&dear))
+}
+
+/// The regtest finding: after the first raise the daemon no longer holds the first variant and answers it with the
+/// code -5 in the transport form. That variant is not held, so the newest one, which the daemon holds and whose output
+/// it lists, is replaced: the second raise goes out.
+#[test]
+fn a_replaced_variant_a_native_daemon_answers_with_code_minus_5_lets_the_second_raise_go_out() {
+    let (first, raised) = first_and_raised();
+    let daemon = SharedDaemon::default();
+    {
+        let mut daemon = daemon.lock().unwrap();
+        daemon.shown.insert(txid_hex(&raised), (raised.clone(), 0));
+        daemon.listed = vec![raised.clone()];
+    }
+    let coin = native_coin(&daemon);
+    // The answer reaches the coin in the transport form, naming the code.
+    match read_error_of(&coin, &first) {
+        UtxoRpcError::Transport(e) => assert!(e.to_string().contains("daemon error code -5"), "{e}"),
+        other => panic!("expected a transport error, got {other:?}"),
+    }
+    daemon.lock().unwrap().methods.clear();
+
+    let replacement = sent_tx(replace(&coin, HTLC_VALUE, &[&first, &raised], None));
+
+    let daemon = daemon.lock().unwrap();
+    assert_eq!(daemon.methods, [GET_RAW, GET_RAW, LIST_UNSPENT, SEND_RAW]);
+    assert_eq!(daemon.sent, [replacement.clone()]);
+    assert_eq!(replacement.inputs[0].previous_output, raised.inputs[0].previous_output);
+    assert!(fee_of(&replacement, HTLC_VALUE) > fee_of(&raised, HTLC_VALUE));
+}
+
+/// A transport error without a daemon code (a refused connection), or with another code, says nothing of the variant:
+/// nothing is sent.
+#[test]
+fn a_native_transport_error_without_the_code_minus_5_sends_nothing() {
+    let (first, raised) = first_and_raised();
+    for body in [
+        r#"{"result":null,"error":{"code":-32601,"message":"Method not found"},"id":"0"}"#,
+        r#"{"result":null,"error":{"code":-50,"message":"Invalid parameter"},"id":"0"}"#,
+    ] {
+        let daemon = SharedDaemon::default();
+        daemon.lock().unwrap().read_error = Some(body);
+        let coin = native_coin(&daemon);
+        assert!(matches!(read_error_of(&coin, &first), UtxoRpcError::Transport(_)));
+        match replace(&coin, HTLC_VALUE, &[&first, &raised], None) {
+            ClaimReplacement::NotSent(reason) => assert_eq!(reason, READ_FAILED, "{body}"),
+            other => panic!("expected nothing sent for {body}, got {other:?}"),
+        }
+        assert!(daemon.lock().unwrap().sent.is_empty(), "{body}");
+    }
+
+    // A port nobody listens on any more.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let coin = native_coin_at(port);
+    assert!(matches!(read_error_of(&coin, &first), UtxoRpcError::Transport(_)));
+    match replace(&coin, HTLC_VALUE, &[&first, &raised], None) {
+        ClaimReplacement::NotSent(reason) => assert_eq!(reason, READ_FAILED),
+        other => panic!("expected nothing sent, got {other:?}"),
+    }
+}
+
+/// Item 2 of the fix: a daemon without a transaction index answers a mined variant with the code -5 as well, so every
+/// variant reads as not held. The replacement goes out without a look at the unspent list (no variant is held), the
+/// daemon refuses it because its input is spent, and that is answered as such: nothing was taken. A variant the daemon
+/// shows with a confirmation is still answered as mined, and nothing is sent.
+#[test]
+fn a_claim_mined_on_a_daemon_without_a_transaction_index_is_refused_as_input_spent() {
+    let (first, raised) = first_and_raised();
+    for message in ["bad-txns-inputs-missingorspent", "Missing inputs"] {
+        let daemon = SharedDaemon::default();
+        daemon.lock().unwrap().refusal = Some(json!({"code": -25, "message": message}));
+        let coin = native_coin(&daemon);
+
+        let answer = replace(&coin, HTLC_VALUE, &[&first, &raised], None);
+
+        match answer {
+            ClaimReplacement::NotTaken(reason) => assert_eq!(
+                reason, "the servers answer that the claimed output is missing or spent",
+                "{message}"
+            ),
+            other => panic!("expected the refusal as input spent for {message}, got {other:?}"),
+        }
+        let daemon = daemon.lock().unwrap();
+        assert_eq!(daemon.methods, [GET_RAW, GET_RAW, SEND_RAW], "{message}");
+        assert_eq!(daemon.sent.len(), 1, "{message}");
+    }
+
+    // The mined variant shown with a confirmation.
+    let daemon = SharedDaemon::default();
+    daemon
+        .lock()
+        .unwrap()
+        .shown
+        .insert(txid_hex(&raised), (raised.clone(), 1));
+    let coin = native_coin(&daemon);
+    match replace(&coin, HTLC_VALUE, &[&first, &raised], None) {
+        ClaimReplacement::Mined(tx) => assert_eq!(utxo_tx(tx), raised),
+        other => panic!("expected the mined variant, got {other:?}"),
+    }
+    assert!(daemon.lock().unwrap().sent.is_empty());
+}

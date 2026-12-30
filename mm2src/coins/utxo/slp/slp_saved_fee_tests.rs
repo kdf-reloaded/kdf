@@ -3,10 +3,10 @@
 //! bytes and signs nothing. No wait and no public network.
 
 use super::*;
-use crate::answer_stub::{http_response, serve};
+use crate::answer_stub::{http_response, serve_bytes};
 use crate::saved_fee::SaveSignedFee;
 use crate::utxo::bch::{bch_coin_over_fields_and_bchd_for_test, bch_coin_without_network_for_test};
-use crate::utxo::bchd_pb::CheckSlpTransactionResponse;
+use crate::utxo::bchd_pb::{CheckSlpTransactionRequest, CheckSlpTransactionResponse};
 use crate::utxo::rpc_clients::electrum_rpc_client::electrum_client_over_stub;
 use crate::utxo::rpc_clients::electrum_script_hash;
 use crate::utxo::rpc_clients::electrum_stub_server::StubServer;
@@ -144,7 +144,22 @@ fn fixture_with_check(check_refuses: bool) -> Fixture {
 }
 
 /// [`fixture_with_check`] whose check refuses every transaction with the reason `refusal`, if there is one.
-fn fixture_with_refusal(refusal: Option<String>) -> Fixture {
+fn fixture_with_refusal(refusal: Option<String>) -> Fixture { fixture_with_refusal_of(move |_| refusal.clone()) }
+
+/// The transaction of a `CheckSlpTransaction` request: the gRPC-web frame after the head is a flag byte, the length
+/// of the message and the message.
+fn checked_transaction(request: &[u8]) -> Vec<u8> {
+    let end = request.windows(4).position(|window| window == b"\r\n\r\n").unwrap();
+    let frame = &request[end + 4..];
+    let length = u32::from_be_bytes(frame[1..5].try_into().unwrap()) as usize;
+    CheckSlpTransactionRequest::decode(&frame[5..5 + length])
+        .unwrap()
+        .transaction
+}
+
+/// [`fixture_with_refusal`] whose check refuses a transaction with the reason that `refusal` gives for its bytes, if
+/// it gives one.
+fn fixture_with_refusal_of(refusal: impl Fn(&[u8]) -> Option<String> + Send + 'static) -> Fixture {
     let funding_tx = token_funding();
     let (client, server) = electrum_client_over_stub(|server| {
         server.set_result(LIST_UNSPENT, json!([]));
@@ -174,14 +189,15 @@ fn fixture_with_refusal(refusal: Option<String>) -> Fixture {
         server: server.clone(),
     });
     let noted = steps.clone();
-    let port = serve(move |request| {
+    let port = serve_bytes(move |request| {
         // The check of the spent token outputs is answered without a result, which refuses nothing.
         let mut message = Vec::new();
-        if request.contains("/pb.bchrpc/CheckSlpTransaction") {
+        if String::from_utf8_lossy(request).contains("/pb.bchrpc/CheckSlpTransaction") {
             noted.note("check");
+            let refusal = refusal(&checked_transaction(request));
             message = CheckSlpTransactionResponse {
                 is_valid: refusal.is_none(),
-                invalid_reason: refusal.clone().unwrap_or_default(),
+                invalid_reason: refusal.unwrap_or_default(),
                 best_height: 0,
             }
             .encode_to_vec();
@@ -265,6 +281,26 @@ fn change_of(fee_tx: &UtxoTx) -> Vec<OutPoint> {
 /// A fee signed and accepted by the servers of another node over the same wallet: the bytes a swap saved before a
 /// restart.
 fn fee_signed_elsewhere() -> Vec<u8> { fixture().send_fee(false).unwrap().tx_hex() }
+
+/// A fixture whose check refuses every transaction with the reason that `reason` makes of its hex, and the bytes of
+/// the one transaction it checked. A transaction carries the second it was signed in as its lock time, so only the
+/// fixture that signed it knows its bytes.
+fn fixture_quoting_the_checked_bytes(
+    reason: impl Fn(&str) -> String + Send + 'static,
+) -> (Fixture, impl Fn() -> Vec<u8>) {
+    let checked: Arc<StdMutex<Vec<Vec<u8>>>> = Arc::default();
+    let seen = checked.clone();
+    let f = fixture_with_refusal_of(move |tx| {
+        seen.lock().unwrap().push(tx.to_vec());
+        Some(reason(&hex::encode(tx)))
+    });
+    let checked = move || {
+        let checked = checked.lock().unwrap();
+        assert_eq!(checked.len(), 1, "not one transaction was checked");
+        checked[0].clone()
+    };
+    (f, checked)
+}
 
 /// The text of a refusal by the SLP check of the scripted bchd node.
 fn refusal_text() -> String { format!("The transaction is not valid with reason {REFUSAL_REASON}") }
@@ -387,15 +423,14 @@ fn a_refused_broadcast_of_the_token_does_not_quote_its_hex() {
 /// A new fee that the SLP check refuses with a reason that quotes its hex: the error does not quote it.
 #[test]
 fn a_new_fee_the_slp_check_refuses_with_its_hex_is_not_quoted() {
-    // The same key, outputs and fee sign the same bytes.
-    let bytes = fee_signed_elsewhere();
+    // The check quotes the bytes it is asked about, those of the fee this fixture signed.
     let reason = |quoted: &str| format!("the transaction {quoted} is refused");
-    let f = fixture_with_refusal(Some(reason(&hex::encode(&bytes))));
+    let (f, checked) = fixture_quoting_the_checked_bytes(reason);
 
     let text = plain_text(f.send_fee(false).unwrap_err());
 
     assert!(text.contains(&reason(PLACEHOLDER)), "the reason is gone");
-    assert_no_bytes(&text, &bytes);
+    assert_no_bytes(&text, &checked());
     assert_eq!(f.steps.checks(), 1);
     assert_eq!(f.server.requests(BROADCAST), 0, "nothing was broadcast");
 }
@@ -621,21 +656,34 @@ mod payment {
         let f = fixture();
         f.server.set_error(BROADCAST, &refused(&hex::encode(&saved)));
         let text = plain_text(block_on(f.token.broadcast_saved_payment(&saved)).unwrap().unwrap_err());
-        assert!(text.contains(&refused(PLACEHOLDER)), "{text}");
+        assert!(
+            text.contains(&refused(PLACEHOLDER)),
+            "the refusal with the placeholder is gone"
+        );
         assert_no_bytes(&text, &saved);
 
-        // The same key, outputs and payment sign the same bytes.
-        let f = fixture_with_refusal(Some(refused(&hex::encode(&saved))));
+        // The check quotes the bytes it is asked about, those this fixture signed: their lock time is the second of
+        // the signing, so they are not the bytes above.
+        let (f, checked) = fixture_quoting_the_checked_bytes(refused);
         let text = plain_text(f.pay(&payment(1), false).unwrap_err());
-        assert!(text.contains(SIGNED_PAYMENT_NOT_SAVED), "{text}");
-        assert!(text.contains(&refused(PLACEHOLDER)), "{text}");
-        assert_no_bytes(&text, &saved);
+        assert!(
+            text.contains(SIGNED_PAYMENT_NOT_SAVED),
+            "the text does not tell the payment is not saved"
+        );
+        assert!(
+            text.contains(&refused(PLACEHOLDER)),
+            "the refusal with the placeholder is gone"
+        );
+        assert_no_bytes(&text, &checked());
         assert_eq!(f.server.requests(BROADCAST), 0, "nothing was broadcast");
 
         let f = fixture_with_check(true);
         let text = plain_text(f.pay(&payment(1), false).unwrap_err());
-        assert!(text.contains(SIGNED_PAYMENT_NOT_SAVED), "{text}");
-        assert!(text.contains(&refusal_text()), "{text}");
+        assert!(
+            text.contains(SIGNED_PAYMENT_NOT_SAVED),
+            "the text does not tell the payment is not saved"
+        );
+        assert!(text.contains(&refusal_text()), "the refusal of the check is gone");
     }
 
     /// The first input of a token payment is the token output. Another transaction in a block that spends it makes the

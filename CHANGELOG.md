@@ -278,6 +278,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   transparent side of the shielded coin, in the taker's wait for the claim, in every spend search including
   `recover_funds_of_swap`, in the agreement of chain reads, and for swap watchers. No transaction this node sends
   changes. Detail: PR #768; CRD ch.51, status note of 2026-12-30 at the end of §51.6E.
+- **A version-two swap reads a spend of its funding and of the taker payment as the script does.** Which branch
+  spent the taker's funding, and whether a spend of the taker payment is the taker's refund, was decided by fixed
+  places in the spending input, and a secret was looked for only in the first input and only in one push form. Now
+  the branch is read from the items that the script's branch tests read, by their value and in any push form, and
+  the secret is the push whose hash matches, in any input. A spend that reads as the refund with the secret but
+  carries no matching push is still read as that refund, without a secret. No transaction this node sends changes.
+  Detail: PR #783; CRD ch.15, status note of 2026-12-30 at the end of §15.5.
+- **The fee of a pending claim is raised more than once on a UTXO coin read through its own daemon.** On a coin with
+  `claim_replaceable`, a daemon answers the read of an earlier variant of the claim, which a replacement took out of
+  its memory pool, with its code for an unknown transaction and an HTTP error status. The node read that answer as
+  unreadable, so after the first raise no further replacement was sent and the claim was only broadcast again. The
+  answer now counts as "not held" in both forms, as the watcher already read it; any other error still sends nothing.
+  Electrum servers are not affected. No coin of the coins file sets `claim_replaceable` yet. Detail: PR #788; plan
+  `legacy-claim-finality-and-fee-raise` part 4.
 
 #### ARRR and other shielded coins
 
@@ -304,6 +318,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   Lightning crates under `mm2src/coins/`; the formatting checks now skip them too. The script fails when a package
   under a `*-patched/` directory is not listed or a listed package does not exist. Only CI and developer tooling
   changed. Detail: PR #722.
+- **Eleven EVM, TRON and SLP tests no longer depend on how fast a loaded host runs them.** A node check passes on
+  its first answer and sends its other question after that, so the test of the request counts now waits until the
+  node has received that question, and so do the tests of the question for the nonce kind. The two tests over a
+  local HTTP node that bring a node back after its hold now check it again when one check runs past its bound or
+  ends while the test looks. Stub nodes that answer late now answer when the test lets them, instead of after a
+  delay, and two TRON wait tests report the claim after the wait has read the payment instead of after a sleep. Two
+  SLP tests that check that a refusal does not quote a transaction now take the bytes the check received: a
+  transaction carries the second it was signed in as its lock time, so two signings can differ. What the tests
+  assert is unchanged; only test code changed. Detail: PR #787.
 
 ### Documentation
 
@@ -327,6 +350,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   for v1 and v2 swaps and their watchers, each with the place it was decided and the reason. Section 4.4 follows
   the scope of the v2 swap in 0.7.0: standard UTXO coins, experimental and opt-in. No code changed. Detail: PR
   #771.
+- **The network configuration says what a UTXO coin read through its own daemon needs.** The new section [A UTXO coin
+  read through its own daemon](docs/NETWORK_CONFIG.md#a-utxo-coin-read-through-its-own-daemon) names the daemon's
+  wallet with the node's address in it, the import of each swap payment's address with `importaddress`, and the legacy
+  wallet that this needs. Bitcoin Core 30.0 can no longer create or load a legacy wallet, so until descriptor wallets
+  are supported a native BTC node needs Bitcoin Core 29 or earlier. Detail: PR #788.
 
 ### Plans touched
 
@@ -456,6 +484,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   with the address decoding of BIP-350, the coins-file key `taproot_send` by which a coin opts in, BTC first, the
   tests, the lab row and the hardware wallet row. In PR #786. Step 2, the rule and the code of the send with its
   tests, in PR #NNN; the "Out" list names the balance stream, QRC20 tokens and Qtum delegation.
+- [`native-daemon-descriptor-wallets`](docs/plans/native-daemon-descriptor-wallets.md) — new, planning, in PR #789: a
+  UTXO coin read through its own daemon works with a descriptor wallet, as Bitcoin Core 30.0 and later have no other,
+  and keeps the legacy wallet where a daemon has one. The node uses a watch-only wallet of its own, named from its id,
+  and an activation whose own address is not in the wallet fails with the import command (decisions 1 to 5, the
+  maintainer's decisions of 2026-12-30).
 
 ## [0.6.2-beta.1] — unreleased
 
