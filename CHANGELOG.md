@@ -247,7 +247,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **The watcher architecture document lists the named exceptions of 0.7.0.** Section 11.1 of
   [`docs/WATCHER_ARCHITECTURE.md`](docs/WATCHER_ARCHITECTURE.md) is one table of what release 0.7.0 does not cover
   for v1 and v2 swaps and their watchers, each with the place it was decided and the reason. Section 4.4 follows
-  the scope of the v2 swap in 0.7.0: standard UTXO coins, experimental and opt-in. No code changed.
+  the scope of the v2 swap in 0.7.0: standard UTXO coins, experimental and opt-in. No code changed. Detail: PR
+  #771.
 
 ### Plans touched
 
@@ -351,7 +352,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   22. In PR #769. The scope of v2 watcher jobs in 0.7.0: swaps between two standard UTXO coins, coins
   with segwit addresses included; no v2 swap with an EVM coin until new contracts, planned after 0.7.0; no v2 swap in
   the browser build or with a hardware wallet; a v2 swap without a trading fee is watched like any other. Decisions
-  23 to 27.
+  23 to 27. In PR #771.
 
 ## [0.6.1-beta.1] — 2026-12-28
 
