@@ -1776,6 +1776,121 @@ parser shall be able to **recognise** Taproot output address types returned by
 `blockchain.transaction.get`. Acceptance: withdraw to a bech32m address is
 refused; a verbose tx with a Taproot output parses without error.
 
+R38.6.2a *Withdraw to a Taproot address, send only (Reloaded-original;
+maintainer decisions of 2026-12-30; written on 2026-12-30 on the clean side,
+with no forbidden-class input. Sources: the published BIP-141, BIP-173,
+BIP-341 and BIP-350.)* For a coin that opts in (item 1), this rule replaces
+the first sentence of R38.6.2: a withdraw whose destination is a Taproot
+address is built and not refused. For every other coin the refusal of
+R38.6.2 holds, with the error of item 6. The recognition asked by the second
+sentence of R38.6.2 is not changed. Spending a Taproot output, receiving on
+a Taproot address and Taproot in swaps are not part of this rule.
+1. *A coin opts in.* A UTXO coin sends to Taproot addresses only when its
+   coins-file entry has `segwit` `true`, a `bech32_hrp`, and the key
+   `taproot_send` `true`. `taproot_send` is a boolean; an entry without it,
+   or with a value that is not a boolean, reads as `false`. The key states
+   that witness version 1 is active on the
+   coin's chain. On a chain where it is not active, an output to such an
+   address is not protected by a key, so the program holds no list of coins
+   and no default of `true`.
+2. *Decoding.* The decoding of a segwit address follows BIP-350, for every
+   coin. Witness version 0 is accepted only with the Bech32 checksum.
+   Witness version 1 is accepted only with the Bech32m checksum and only
+   with a program of 32 bytes. Each of these is refused with an error that
+   names what was found: version 0 with the Bech32m checksum; version 1 with
+   the Bech32 checksum; version 1 with a program of another length; a
+   version from 2 to 16; a version above 16. BIP-350 advises a sender to
+   accept versions 2 to 16 as recipients; this project does not send to
+   them. A version-0 address written with the Bech32m checksum was accepted
+   before this rule and is refused from this rule on.
+3. *A kind of its own.* The address value of a version-1 program is a kind
+   distinct from the 20-byte hash and from the 32-byte script hash of
+   version 0. No code path writes it as a version-0 script or as a version-0
+   address. Every path that reads the kind of an address either handles the
+   new kind or refuses it by name (items 5 and 7).
+4. *Script and address.* The output script is `OP_1`, a push of 32 bytes and
+   the program: the bytes `51 20` and the 32 bytes of the program, 34 bytes.
+   The address is written with the Bech32m checksum and the coin's
+   `bech32_hrp`.
+5. *Where it is accepted.* (a) As the destination of `withdraw` and of
+   `task::withdraw` of a UTXO coin that opts in, paid from the coin's usual
+   inputs. (b) In `validateaddress` of such a coin, which answers that the
+   address is valid. In both, the prefix of the address must be the coin's
+   `bech32_hrp`, as for a version-0 address.
+6. *A coin that does not opt in.* A withdraw to a Taproot address is refused
+   with the invalid-address error, and its text says that Taproot addresses
+   are not enabled for this coin. `validateaddress` answers that the address
+   is not valid, with the same reason in place of a bare "Invalid address".
+   This check comes before the check of the prefix. The reasons of item 2
+   reach the caller the same way. The texts for every other string that is
+   not an address stay as they were.
+7. *Refused by name.* Each of these refuses a Taproot address with an error
+   that names Taproot, also on a coin that opts in:
+   - `convertaddress` from a Taproot address, in the UTXO form and in the
+     Qtum form;
+   - message verification against a Taproot address;
+   - the watched address of the balance stream;
+   - a withdraw of a QRC20 token, a Qtum delegation, and every other path
+     that turns an address into a 20-byte hash for a contract call;
+   - `validateaddress` and message verification of a QRC20 token, whatever
+     the token's entry carries: a token never opts in;
+   - a withdraw from a hardware wallet, and the signing of any output to a
+     Taproot address by a hardware wallet (item 8).
+   No setting selects Taproot as the node's own address or address format,
+   and no swap takes an address of this kind.
+8. *Hardware wallets.* A withdraw from a hardware wallet to a Taproot
+   address is refused with its own error until a lab row with a device
+   emulator passes. A dated note here then lifts the refusal.
+9. *Size, fee and least value.* The output is 43 bytes (8 bytes of value,
+   1 byte of length, 34 bytes of script), as a version-0 script-hash output
+   is. The size and the fee of the transaction come from the built
+   transaction, as for every other output. The least value of the output is
+   the coin's dust setting.
+10. *History.* On a coin with a `bech32_hrp`, an output script of the form
+    of item 4 yields the address of item 4 in the transaction history and
+    in transaction details, whether or not the coin opts in. On a coin
+    without a `bech32_hrp` such an output has no address, as before.
+
+*Acceptance.* The valid and the invalid address vectors of BIP-350 decode or
+are refused as items 2 and 5 say, for the prefixes `bc`, `tb` and `bcrt`.
+The address `bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0`
+gives the script
+`512079be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798`,
+byte for byte, and the script gives the address back. A version-0 address
+with a 32-byte program still gives a version-0 script. A withdraw to a
+Taproot address has the size and the fee of item 9, with a legacy sender and
+with a segwit sender. A coin without the key refuses the withdraw and
+reports the address as not valid, with the reason of item 6. Each path of
+item 7 refuses a Taproot address.
+
+> **Status note (2026-12-31, as built).** Items 1 to 7, 9 and 10 are built,
+> with the tests of the acceptance paragraph. The refusal of item 8 is built;
+> the lab row that lifts it has not run. No coins entry carries
+> `taproot_send` yet: the key enters the BTC entries after the lab row of the
+> plan ([`taproot-withdraw`](../plans/taproot-withdraw.md), step 3).
+> - *The kind (item 3).* The kind of an address hash has a third value for a
+>   version-1 program. The builder of a witness script and the writer of a
+>   segwit address take the witness version from that kind, so neither can
+>   write version 0 for it.
+> - *Texts.* A coin that does not opt in answers "Taproot addresses are not
+>   enabled for" and the ticker. A reason of item 2 arrives as "Invalid
+>   address:", the address and the reason. The refusals of item 7 say: "A
+>   Taproot address cannot be converted", "Message verification against a
+>   Taproot address is not supported", "A Taproot address cannot be watched
+>   by the balance stream", "A QRC20 token withdraw cannot pay to a Taproot
+>   address", "A QRC20 token does not take a Taproot address", "A delegation
+>   cannot be made to a Taproot address" and "A withdraw from a hardware
+>   wallet to a Taproot address is not supported yet". A QRC20 token whose
+>   entry lacks the key answers with the text of a coin that does not opt in.
+> - *Size and fee (item 9), as the tests pin them* at a fee of 1,000 per
+>   kilobyte, one input, a payment and a change output: 235 bytes and a fee
+>   of 235 with a legacy sender; 153 virtual bytes and a fee of 156 with a
+>   segwit sender. Both equal the same withdraw to a version-0 script-hash
+>   address. The 3 above the size come from the allowance for the change
+>   output (R38.6.6b), which is the same for every destination.
+> - *Not changed.* A segwit address typed in upper case is refused by the
+>   check of the prefix, for a Taproot address as for a version-0 one.
+
 ### 38.6.3 P2PK show & spend
 R38.6.3 The project shall display a P2PK balance as part of the legacy
 (P2PKH) address balance and shall be able to spend P2PK inputs in withdraws and

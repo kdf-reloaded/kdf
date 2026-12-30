@@ -186,6 +186,7 @@ pub(crate) fn utxo_coin_fields_for_test(
             requires_notarization: false.into(),
             overwintered: true,
             segwit: true,
+            taproot_send: false,
             tx_version: 4,
             default_address_format: UtxoAddressFormat::Standard,
             asset_chain: true,
@@ -17645,6 +17646,10 @@ mod saved_payment_tests;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "v2_saved_send_tests.rs"]
 mod v2_saved_send_tests;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "taproot_send_tests.rs"]
+mod taproot_send_tests;
 
 // ------------------------------------------------------------------------------------------------------------
 // Confirmed outputs are spent first (CRD ch.38 R38.5B.4 step 3).
