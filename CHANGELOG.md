@@ -404,6 +404,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   the browser build or with a hardware wallet; a v2 swap without a trading fee is watched like any other. Decisions
   23 to 28. In PR #771.
 
+## [0.6.2-beta.1] — unreleased
+
+### Fixed
+
+#### Start-up and configuration
+
+- **A new node no longer logs an error about its empty swap database at its first start.** A node that starts with
+  a new, empty database cleans it before it creates its tables. Until now that cleanup wrote "Error no such table:
+  migration on SQLite database cleanup" at the error level on every new node, although nothing was wrong. The
+  cleanup now leaves a database without the migration table as it is, and removes the swap table only when it
+  exists, so a new database starts without this line. What the cleanup removes is unchanged, and a cleanup that
+  really fails is still logged at the error level. Detail: PR #776.
+
 ## [0.6.1-beta.1] — 2026-12-28
 
 ### Fixed
