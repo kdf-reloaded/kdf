@@ -242,7 +242,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   the branch is read from the items that the script's branch tests read, by their value and in any push form, and
   the secret is the push whose hash matches, in any input. A spend that reads as the refund with the secret but
   carries no matching push is still read as that refund, without a secret. No transaction this node sends changes.
-  Detail: PR #X5N; CRD ch.15, status note of 2026-12-30 at the end of §15.5.
+  Detail: PR #783; CRD ch.15, status note of 2026-12-30 at the end of §15.5.
 
 #### ARRR and other shielded coins
 
