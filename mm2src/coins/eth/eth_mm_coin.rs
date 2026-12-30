@@ -2,6 +2,8 @@
 
 use super::*;
 use crate::rpc_command::init_withdraw::{InitWithdrawCoin, WithdrawInProgressStatus, WithdrawTaskHandle};
+#[cfg(not(target_arch = "wasm32"))]
+use common::request_caller::{with_caller, RequestCaller};
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct EthTxFeeDetails {
@@ -205,7 +207,8 @@ impl MmCoin for EthCoin {
         }
         cfg_native! {
             let coin = self.clone();
-            let fut = async move {
+            // Its node requests count under `history` (CRD ch.35, status note of 2026-12-26 after T35.67, item 2).
+            let fut = with_caller(RequestCaller::History, async move {
                 match coin.coin_type {
                     EthCoinType::Eth => coin.process_eth_history(&ctx).await,
                     EthCoinType::Erc20 { ref token_addr, .. } => coin.process_erc20_history(*token_addr, &ctx).await,
@@ -213,7 +216,7 @@ impl MmCoin for EthCoin {
                     EthCoinType::Tron | EthCoinType::Trc20 { .. } => {},
                 }
                 Ok(())
-            };
+            });
             Box::new(fut.boxed().compat())
         }
     }
@@ -258,70 +261,16 @@ impl MmCoin for EthCoin {
         value: TradePreimageValue,
         stage: FeeApproxStage,
     ) -> TradePreimageResult<TradeFee> {
-        // A TRX or TRC20 coin prices its payment in TRX from the payment's dry run (CRD ch.21 §21.11C).
-        if self.is_tron_family() {
-            let (TradePreimageValue::Exact(amount) | TradePreimageValue::UpperBound(amount)) = value;
-            return crate::eth::tron::swap::send::sender_trade_fee(self, &amount).await;
-        }
+        self.sender_trade_fee_by_mode(value, stage, ReadMode::Fresh).await
+    }
 
-        let gas_price = self.get_gas_price().compat().await.mm_err(Into::into)?;
-        let gas_price = increase_gas_price_by_stage(gas_price, &stage);
-        // The sender-side gas is the payment call plus the refund call: `eth_payment` + `eth_sender_refund`
-        // for the platform coin, `erc20_payment` + `erc20_sender_refund` for a token (CRD R57.5.2, R57.3.4).
-        // This consolidates the baseline's single 300000 constant. The upper-bound stages of R57.3.4 that
-        // would split "payment only" from "payment plus refund" do not exist here yet (CRD D1), so every
-        // stage reserves the refund leg, as the old constant did.
-        let gas_limit = match self.coin_type {
-            EthCoinType::Eth => self.gas_limit.sender_preimage_gas(false),
-            EthCoinType::Erc20 { token_addr, .. } => {
-                let value = match value {
-                    TradePreimageValue::Exact(value) | TradePreimageValue::UpperBound(value) => {
-                        wei_from_big_decimal(&value, self.decimals).mm_err(Into::into)?
-                    },
-                };
-                let allowed = self
-                    .allowance(self.swap_contract_address)
-                    .compat()
-                    .await
-                    .mm_err(Into::into)?;
-                if allowed < value {
-                    // estimate gas for the `approve` contract call
-
-                    // The RAW estimate: the gas-estimate multiplier is not applied on the fee-quote path
-                    // (CRD R57.5.3b item 6).
-                    // Pass a dummy spender. Let's use `my_address`.
-                    let spender = self.my_address;
-                    let approve_function = ERC20_CONTRACT.function("approve")?;
-                    let approve_data = approve_function.encode_input(&[Token::Address(spender), Token::Uint(value)])?;
-                    let approve_gas_limit = self
-                        .approve_gas_estimate(token_addr, Bytes::from(approve_data))
-                        .compat()
-                        .await
-                        .mm_err(Into::into)?;
-
-                    // this gas_limit includes gas for `approve`, `erc20Payment` and `senderRefund` contract calls
-                    self.gas_limit.sender_preimage_gas(true) + approve_gas_limit
-                } else {
-                    // this gas_limit includes gas for `erc20Payment` and `senderRefund` contract calls
-                    self.gas_limit.sender_preimage_gas(true)
-                }
-            },
-            EthCoinType::Tron | EthCoinType::Trc20 { .. } => unreachable!("a TRON coin is served above"),
-        };
-
-        let total_fee = gas_limit * gas_price;
-        let amount = u256_to_big_decimal(total_fee, 18).mm_err(Into::into)?;
-        let fee_coin = match &self.coin_type {
-            EthCoinType::Eth => &self.ticker,
-            EthCoinType::Erc20 { platform, .. } => platform,
-            EthCoinType::Tron => &self.ticker,
-            EthCoinType::Trc20 { platform, .. } => platform,
-        };
-        Ok(TradeFee {
-            coin: fee_coin.into(),
-            amount: amount.into(),
-            paid_from_trading_vol: false,
-        })
+    async fn get_sender_trade_fee_by_mode(
+        &self,
+        value: TradePreimageValue,
+        stage: FeeApproxStage,
+        mode: ReadMode,
+    ) -> TradePreimageResult<TradeFee> {
+        self.sender_trade_fee_by_mode(value, stage, mode).await
     }
 
     fn get_receiver_trade_fee(&self, stage: FeeApproxStage) -> TradePreimageFut<TradeFee> {
@@ -516,6 +465,83 @@ impl MmCoin for EthCoin {
     /// matched.
     fn is_coin_protocol_supported(&self, _info: &Option<Vec<u8>>) -> bool {
         self.protocol_supported_with_switch(crate::TRON_SWAPS_AVAILABLE)
+    }
+}
+
+impl EthCoin {
+    /// The sender-side trade fee of [`MmCoin::get_sender_trade_fee`], with the token's allowance for the swap contract
+    /// read in `mode` (CRD ch.35, status note of 2026-12-27 after T35.69, item 4).
+    pub(crate) async fn sender_trade_fee_by_mode(
+        &self,
+        value: TradePreimageValue,
+        stage: FeeApproxStage,
+        mode: ReadMode,
+    ) -> TradePreimageResult<TradeFee> {
+        // A TRX or TRC20 coin prices its payment in TRX from the payment's dry run (CRD ch.21 §21.11C).
+        if self.is_tron_family() {
+            let (TradePreimageValue::Exact(amount) | TradePreimageValue::UpperBound(amount)) = value;
+            return crate::eth::tron::swap::send::sender_trade_fee(self, &amount).await;
+        }
+
+        let gas_price = self.get_gas_price().compat().await.mm_err(Into::into)?;
+        let gas_price = increase_gas_price_by_stage(gas_price, &stage);
+        // The sender-side gas is the payment call plus the refund call: `eth_payment` + `eth_sender_refund`
+        // for the platform coin, `erc20_payment` + `erc20_sender_refund` for a token (CRD R57.5.2, R57.3.4).
+        // This consolidates the baseline's single 300000 constant. The upper-bound stages of R57.3.4 that
+        // would split "payment only" from "payment plus refund" do not exist here yet (CRD D1), so every
+        // stage reserves the refund leg, as the old constant did.
+        let gas_limit = match self.coin_type {
+            EthCoinType::Eth => self.gas_limit.sender_preimage_gas(false),
+            EthCoinType::Erc20 { token_addr, .. } => {
+                let value = match value {
+                    TradePreimageValue::Exact(value) | TradePreimageValue::UpperBound(value) => {
+                        wei_from_big_decimal(&value, self.decimals).mm_err(Into::into)?
+                    },
+                };
+                // CRD ch.35, status note of 2026-12-27 after T35.69, item 4: in an order-time check the allowance comes
+                // through the cache; a swap start reads it fresh.
+                let allowed = self
+                    .allowance_by_mode(self.swap_contract_address, mode)
+                    .await
+                    .mm_err(Into::into)?;
+                if allowed < value {
+                    // estimate gas for the `approve` contract call
+
+                    // The RAW estimate: the gas-estimate multiplier is not applied on the fee-quote path
+                    // (CRD R57.5.3b item 6).
+                    // Pass a dummy spender. Let's use `my_address`.
+                    let spender = self.my_address;
+                    let approve_function = ERC20_CONTRACT.function("approve")?;
+                    let approve_data = approve_function.encode_input(&[Token::Address(spender), Token::Uint(value)])?;
+                    let approve_gas_limit = self
+                        .approve_gas_estimate(token_addr, Bytes::from(approve_data))
+                        .compat()
+                        .await
+                        .mm_err(Into::into)?;
+
+                    // this gas_limit includes gas for `approve`, `erc20Payment` and `senderRefund` contract calls
+                    self.gas_limit.sender_preimage_gas(true) + approve_gas_limit
+                } else {
+                    // this gas_limit includes gas for `erc20Payment` and `senderRefund` contract calls
+                    self.gas_limit.sender_preimage_gas(true)
+                }
+            },
+            EthCoinType::Tron | EthCoinType::Trc20 { .. } => unreachable!("a TRON coin is served above"),
+        };
+
+        let total_fee = gas_limit * gas_price;
+        let amount = u256_to_big_decimal(total_fee, 18).mm_err(Into::into)?;
+        let fee_coin = match &self.coin_type {
+            EthCoinType::Eth => &self.ticker,
+            EthCoinType::Erc20 { platform, .. } => platform,
+            EthCoinType::Tron => &self.ticker,
+            EthCoinType::Trc20 { platform, .. } => platform,
+        };
+        Ok(TradeFee {
+            coin: fee_coin.into(),
+            amount: amount.into(),
+            paid_from_trading_vol: false,
+        })
     }
 }
 

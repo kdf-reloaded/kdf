@@ -1,6 +1,6 @@
 # Plan: legacy swaps read the chain correctly
 
-**Status:** planning — **Last reviewed:** 2026-11-22
+**Status:** done (steps 1 to 4 merged 2026-11-22 in PRs #481, #488, #490 and #496) — **Last reviewed:** 2026-12-26
 
 **CRD:** ch.51 (dated status notes; the reference record of the coin families is §51.6E). Reloaded-original,
 clean side.

@@ -1,6 +1,6 @@
 # Plan: v1 taker watchers that work, and watcher jobs that survive a restart
 
-**Status:** planning (step plan agreed, decisions D1–D9 answered on 2026-12-22) — **Last reviewed:** 2026-12-22
+**Status:** in progress (PR 0 to PR 6 merged: PRs #691, #698, #703, #706, #712, #713 and #715; left: step 0 item 4, the operator step for the watcher seed nodes after the release) — **Last reviewed:** 2026-12-26
 
 > **Context:** a watcher is a node that finishes a legacy (v1) swap for a taker that went offline. It claims the
 > maker payment with the taker's pre-signed claim once the secret is on chain, or it refunds the taker payment with
@@ -12,6 +12,9 @@
 > it. Then it keeps watcher jobs over a restart. Neither step changes a swap transaction or a swap message.
 > The reference behavior is CRD ch.09 §9.10A (items 1–21) with ch.09 R6a, R6b, R10b, R22–R24. This plan names
 > items of §9.10A as "item N".
+>
+> **Note (2026-12-26).** The other coin families and the maker-side job, left out here, are taken up in plan
+> [`v1-watchers-more-families`](v1-watchers-more-families.md), together with the watcher follow-ups.
 
 ## Scope
 
@@ -123,8 +126,8 @@ In `WatcherOps`, implemented once in `utxo_common` and wired into the three fami
   output answers "not spent", and only it does; otherwise it reads the blocks from the taker-coin start block on,
   decoded by the node (`getblock` at verbosity 2, or the block's transaction identifiers and `getrawtransaction` with
   the block hash), on later searches only the new blocks, and the mempool when the blocks hold no spend. The same search serves the wait for a spend of
-  the maker payment (D3). A failed lookup is an error or undetermined, never "not spent". A spend whose scriptSig
-  selects `OP_0` is the claim, `OP_1` the refund.
+  the maker payment (D3). A failed lookup is an error or undetermined, never "not spent". A spend is the claim or
+  the refund by the branch its script takes (CRD ch.51, status note of 2026-12-30 at the end of §51.6E).
 
 Tests: template bytes pinned (lock time, sequence, scriptSig shape, the single output) for each family and both
 fee kinds; the fee rule at the edges; secret insertion against a pinned transaction; the fee check and the payment

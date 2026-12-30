@@ -296,6 +296,9 @@ pub struct CoinsContext {
     pub(crate) account_balance_task_manager: AccountBalanceTaskManagerShared,
     /// The fee estimates that order-posting requests obtained (CRD ch.38 R38.6.6j item 2).
     pub(crate) fee_estimate_cache: Arc<FeeEstimateCache>,
+    /// The cached balance and allowance reads of the order-time checks, one map per EVM platform (CRD ch.35, status
+    /// note of 2026-12-27 after T35.69, item 2).
+    pub(crate) evm_read_cache: Arc<crate::eth::EvmReadCache>,
     /// The nonces of the last accepted EVM broadcasts, by chain and sending address (CRD ch.35 R35.1.12A item 1).
     pub(crate) evm_accepted_nonces: crate::eth::AcceptedNonces,
     /// The locks that order the EVM sites which read a nonce and sign with it, by chain and sending address (CRD
@@ -427,6 +430,7 @@ impl CoinsContext {
                 scan_addresses_manager: ScanAddressesTaskManager::new_shared(),
                 account_balance_task_manager: AccountBalanceTaskManager::new_shared(),
                 fee_estimate_cache: Arc::new(FeeEstimateCache::for_node(ctx)),
+                evm_read_cache: Default::default(),
                 evm_accepted_nonces: Default::default(),
                 evm_nonce_locks: Default::default(),
                 single_host_relaxed: parking_lot::Mutex::new(BTreeSet::new()),
@@ -484,6 +488,7 @@ impl CoinsContext {
         }
 
         self.fee_estimate_cache.forget_coin(coin.ticker());
+        self.forget_cached_reads(&coin);
         coins.insert_with_work(coin.ticker().into(), coin, work.into_work());
         Ok(())
     }
@@ -515,6 +520,7 @@ impl CoinsContext {
         }
 
         self.fee_estimate_cache.forget_coin(coin.ticker());
+        self.forget_cached_reads(&coin);
         coins.insert_dependent_with_work(platform_ticker, coin.ticker().into(), coin, work.into_work());
         Ok(())
     }
@@ -538,8 +544,31 @@ impl CoinsContext {
     pub async fn is_passive(&self, ticker: &str) -> bool { self.coins.lock().await.registered().is_passive(ticker) }
 
     /// Makes the registered platform coin `ticker` passive (CRD ch.43 R43.1E.5 item 3). Returns `false`, and
-    /// changes nothing, when the ticker is not registered or has no dependent token.
-    pub async fn make_passive(&self, ticker: &str) -> bool { self.coins.lock().await.make_passive(ticker) }
+    /// changes nothing, when the ticker is not registered or has no dependent token. A platform made passive was
+    /// disabled by its request, so the cached reads of an EVM platform are dropped (CRD ch.35, status note of
+    /// 2026-12-27 after T35.69, item 3).
+    pub async fn make_passive(&self, ticker: &str) -> bool {
+        let made = self.coins.lock().await.make_passive(ticker);
+        if made {
+            self.evm_read_cache.drop_platform(ticker);
+        }
+        made
+    }
+
+    /// Drops the cached reads that belong to `coin` (CRD ch.35, status note of 2026-12-27 after T35.69, item 3): all
+    /// of its platform's for an EVM platform coin, the token's own for an ERC-20 token. Other coins keep none.
+    pub(crate) fn forget_cached_reads(&self, coin: &MmCoinEnum) {
+        if let MmCoinEnum::EthCoin(eth) = coin {
+            match &eth.coin_type {
+                crate::eth::EthCoinType::Eth => self.evm_read_cache.drop_platform(eth.ticker()),
+                crate::eth::EthCoinType::Erc20 { platform, token_addr } => {
+                    self.evm_read_cache.drop_token(platform, *token_addr)
+                },
+                // The TRON family keeps no cached read.
+                crate::eth::EthCoinType::Tron | crate::eth::EthCoinType::Trc20 { .. } => (),
+            }
+        }
+    }
 
     /// Refuses the first requested ticker that is registered and that `policy` does not keep, before anything
     /// is built (CRD ch.43 R43.1F.4). Under [`RegisteredTokenPolicy::Refuse`] a ticker is kept when it is already a
@@ -580,6 +609,7 @@ impl CoinsContext {
                 coins.add_dependent_ticker(platform_ticker, token.ticker().to_owned());
             } else {
                 self.fee_estimate_cache.forget_coin(token.ticker());
+                self.forget_cached_reads(&token);
                 coins.insert_dependent(platform_ticker, token.ticker().into(), token);
             }
         }
@@ -613,6 +643,7 @@ impl CoinsContext {
 
         let platform_ticker = platform.ticker().to_owned();
         self.fee_estimate_cache.forget_coin(&platform_ticker);
+        self.forget_cached_reads(&platform);
         coins.insert_with_work(platform_ticker.clone(), platform, work.into_work());
         self.add_requested_tokens(&mut coins, &platform_ticker, tokens);
         Ok(())

@@ -143,7 +143,7 @@ fn the_step_announces_the_order_once_its_match_timed_out() {
 #[test]
 fn the_step_cancels_the_order_once_its_match_connected() {
     let (mut lab, request) = the_step_leaves_the_order_while_its_match_runs();
-    lp_connect_start_bob.mock_safe(|_, _, _| MockResult::Return(()));
+    lp_connect_start_bob.mock_safe(|_, _, _, _| MockResult::Return(()));
     let connect = TakerConnect {
         sender_pubkey: request.sender_pubkey,
         dest_pub_key: H256Json::default(),
@@ -153,6 +153,7 @@ fn the_step_cancels_the_order_once_its_match_connected() {
     block_on(process_taker_connect(
         lab.node.ctx.clone(),
         request.sender_pubkey,
+        test_connect_signer(),
         connect,
     ));
     let state = lab.state();

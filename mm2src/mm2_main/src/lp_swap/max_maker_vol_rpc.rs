@@ -1,6 +1,7 @@
 use coins::request_fee_scope::with_request_fee_scope;
-use coins::{is_tron_ticker_without_swaps, lp_coinfind_or_err, CoinFindError, FeeCapBelowBaseFee};
+use coins::{is_tron_ticker_without_swaps, lp_coinfind_or_err, CoinFindError, FeeCapBelowBaseFee, ReadMode};
 use common::mm_number::{MmNumber, MmNumberMultiRepr};
+use common::request_caller::{with_caller, RequestCaller};
 use common::HttpStatusCode;
 use derive_more::Display;
 use http::StatusCode;
@@ -151,7 +152,11 @@ pub async fn max_maker_vol(
     req: MaxMakerVolRequest,
 ) -> Result<MaxMakerVolResponse, MmError<MaxMakerVolRpcError>> {
     let scope_ctx = ctx.clone();
-    with_request_fee_scope(&scope_ctx, max_maker_vol_impl(ctx, req)).await
+    with_caller(
+        RequestCaller::MaxVolume,
+        with_request_fee_scope(&scope_ctx, max_maker_vol_impl(ctx, req)),
+    )
+    .await
 }
 
 async fn max_maker_vol_impl(
@@ -167,7 +172,9 @@ async fn max_maker_vol_impl(
         volume,
         balance,
         locked_by_swaps,
-    } = get_max_maker_vol(&ctx, &coin).await.mm_err(Into::into)?;
+    } = get_max_maker_vol(&ctx, &coin, ReadMode::Cached)
+        .await
+        .mm_err(Into::into)?;
 
     // The answer shows the amounts at the coin's decimals; `rational` and `fraction` stay exact.
     let decimals = coin.decimals();

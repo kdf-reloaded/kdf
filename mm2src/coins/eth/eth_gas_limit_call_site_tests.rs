@@ -99,6 +99,7 @@ fn coin_over_entries_and_conf(
         custom_token: false,
         kept_send_looks: Default::default(),
         claim_fee_raise_cap: None,
+        read_cache_times: Default::default(),
         chain_id: None,
         logs_block_range: DEFAULT_LOGS_BLOCK_RANGE,
         logs_window: Default::default(),

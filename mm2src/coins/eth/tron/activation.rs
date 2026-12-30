@@ -441,6 +441,7 @@ async fn build_tron_coin(
         custom_token: false,
         kept_send_looks: Default::default(),
         claim_fee_raise_cap: None,
+        read_cache_times: Default::default(),
     };
     let coin = EthCoin(Arc::new(coin));
     // CRD ch.21 R21.B2: read the code of the bound swap contracts. Each read is bounded by the per-node cutoff, so
@@ -561,6 +562,7 @@ impl EthCoin {
             custom_token: false,
             kept_send_looks: Default::default(),
             claim_fee_raise_cap: None,
+            read_cache_times: Default::default(),
         };
         Ok(EthCoin(Arc::new(token_impl)))
     }

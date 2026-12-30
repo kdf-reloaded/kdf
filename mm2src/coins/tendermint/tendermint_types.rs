@@ -1,5 +1,6 @@
 use super::htlc::HtlcType;
 use super::rpc::*;
+use crate::coin_protocol_capability::{append_capability_word, CAPABILITY_MAKER_LOCK_MULTIPLIED};
 use crate::eth::SwapGasFeePolicy;
 use crate::node_url::host_only;
 use crate::{HistorySyncState, PrivKeyNotAllowed, PrivKeyPolicy, TransactionEnum, WithdrawFee};
@@ -480,6 +481,45 @@ impl Deref for TendermintCoin {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CosmosTransaction {
     pub data: TxRaw,
+    /// Set on the placeholder that stands for a refund the chain made by itself (CRD ch.18 D18.11.3 option (b)):
+    /// the HTLC id and the closing height. `None` for every transaction that was signed and sent.
+    pub chain_refund: Option<crate::ChainRefund>,
+    /// Set on the stand-in for a claim of an HTLC that the node could not find: the transaction carries the secret that
+    /// the module's record of the claimed HTLC holds (CRD ch.18, status note of 2026-12-29 after D18.11.3, item 2).
+    /// The bytes are a claim message with that secret and were never sent; its identifier is the empty placeholder.
+    pub claim_from_record: bool,
+}
+
+impl CosmosTransaction {
+    /// The placeholder transaction that stands for a refund the chain made by itself (CRD ch.18 D18.11.3 option (b)):
+    /// no transaction bytes, and the HTLC id and the closing height of the refund.
+    pub fn refund_by_chain(refund: crate::ChainRefund) -> Self {
+        CosmosTransaction {
+            data: TxRaw::default(),
+            chain_refund: Some(refund),
+            claim_from_record: false,
+        }
+    }
+}
+
+impl CosmosTransaction {
+    /// The stand-in for the claim of an HTLC that the node could not find (CRD ch.18, status note of 2026-12-29 after
+    /// D18.11.3, item 2): an unsigned transaction with the given body and authorization bytes, which was never sent.
+    pub fn claim_from_record(body_bytes: Vec<u8>, auth_info_bytes: Vec<u8>) -> Self {
+        CosmosTransaction {
+            data: TxRaw {
+                body_bytes,
+                auth_info_bytes,
+                signatures: vec![],
+            },
+            chain_refund: None,
+            claim_from_record: true,
+        }
+    }
+
+    /// The hash of the empty placeholder: the SHA-256 of the empty byte string (CRD ch.18, correction note after
+    /// R18.11.69).
+    pub fn placeholder_hash(&self) -> BytesJson { sha256(&[]).to_vec().into() }
 }
 
 impl crate::Transaction for CosmosTransaction {
@@ -493,7 +533,13 @@ impl crate::Transaction for CosmosTransaction {
 }
 
 impl From<cosmrs::tx::Raw> for CosmosTransaction {
-    fn from(raw: cosmrs::tx::Raw) -> Self { CosmosTransaction { data: raw.into() } }
+    fn from(raw: cosmrs::tx::Raw) -> Self {
+        CosmosTransaction {
+            data: raw.into(),
+            chain_refund: None,
+            claim_from_record: false,
+        }
+    }
 }
 
 // ————————————————————————————————————————————————————————————————
@@ -697,13 +743,19 @@ pub(super) fn tendermint_wallet_only(
         || custom_token
 }
 
-/// Whether a Tendermint coin accepts the protocol information of a counterparty's order (CRD ch.18 R18.11.25).
+/// Whether a Tendermint coin accepts the protocol information of a counterparty's order (CRD ch.18 R18.11.80).
 ///
-/// Reloaded advertises no protocol information for the family and accepts no IBC-routed swap, so any
-/// non-empty information (where a routing channel would travel) is declined, as is every match while swaps are
-/// switched off in this build.
-pub(super) fn tendermint_protocol_info_supported(swaps_available: bool, info: &Option<Vec<u8>>) -> bool {
-    swaps_available && info.as_ref().is_none_or(|info| info.is_empty())
+/// While swaps are switched on in this build, every value is accepted, absent, empty or of any content, as the
+/// reference does (R18.11.30); the capability word is read only for the choice of the maker lock (R18.11.81). While
+/// swaps are switched off, every match is declined, whatever the value is.
+pub(super) fn tendermint_protocol_info_supported(swaps_available: bool) -> bool { swaps_available }
+
+/// The protocol information of a Tendermint coin and of a token through its platform coin (CRD ch.18 R18.11.79): one
+/// MessagePack nil as the empty first value (D18.11.4 option (a)), then the capability word that declares
+/// `maker_lock_multiplied`. The same bytes go into every message and both roles.
+pub(super) fn tendermint_protocol_info() -> Vec<u8> {
+    const MSGPACK_NIL: u8 = 0xc0;
+    append_capability_word(vec![MSGPACK_NIL], &[CAPABILITY_MAKER_LOCK_MULTIPLIED])
 }
 
 pub(crate) fn account_id_from_privkey(priv_key: &[u8], prefix: &str) -> MmResult<AccountId, TendermintInitErrorKind> {

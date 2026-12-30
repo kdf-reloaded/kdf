@@ -182,13 +182,7 @@ impl P2PContext {
 }
 
 fn relay_queue_signal_of(ctx: &MmArc) -> Option<Arc<RelayQueueSignal>> {
-    match ctx.p2p_ctx.lock() {
-        Ok(guard) => guard
-            .as_ref()
-            .and_then(|p2p_ctx| p2p_ctx.clone().downcast::<P2PContext>().ok())
-            .map(|p2p_ctx| p2p_ctx.relay_queue_signal.clone()),
-        Err(_) => None,
-    }
+    p2p_ctx_if_installed(ctx).map(|p2p_ctx| p2p_ctx.relay_queue_signal.clone())
 }
 
 /// Whether the queue signal is raised toward any connection to a relay (CRD ch.32 §32.9B R-MP2 item 2). `false`
@@ -578,6 +572,51 @@ pub fn subscribe_to_topic(ctx: &MmArc, topic: String) {
     if let Err(e) = p2p_ctx.cmd_tx.lock().try_send(cmd) {
         log::error!("subscribe_to_topic cmd_tx.send error {:?}", e);
     };
+}
+
+/// The P2P context of `ctx`, if one is installed. A node without one has no network and no subscription.
+fn p2p_ctx_if_installed(ctx: &MmArc) -> Option<Arc<P2PContext>> {
+    match ctx.p2p_ctx.lock() {
+        Ok(guard) => guard
+            .as_ref()
+            .and_then(|p2p_ctx| p2p_ctx.clone().downcast::<P2PContext>().ok()),
+        Err(_) => None,
+    }
+}
+
+/// Sends `cmd` to the swarm, or logs why it could not. Never panics: a node without a P2P context logs it.
+fn send_topic_cmd(ctx: &MmArc, cmd: AdexBehaviourCmd, what: &str) {
+    let Some(p2p_ctx) = p2p_ctx_if_installed(ctx) else {
+        log::warn!("{}: no P2P context, nothing to send", what);
+        return;
+    };
+    if let Err(e) = p2p_ctx.cmd_tx.lock().try_send(cmd) {
+        log::error!("{} cmd_tx.send error {:?}", what, e);
+    };
+}
+
+/// Subscribe to the given `topic`, as [`subscribe_to_topic`] does, but without a panic when no P2P context is
+/// installed. A version-two swap joins its per-swap topic this way when its run starts (CRD ch.52 R5).
+///
+/// # Safety
+///
+/// The function locks the [`MmCtx::p2p_ctx`] mutex.
+pub fn subscribe_to_topic_if_connected(ctx: &MmArc, topic: String) {
+    send_topic_cmd(
+        ctx,
+        AdexBehaviourCmd::Subscribe { topic },
+        "subscribe_to_topic_if_connected",
+    )
+}
+
+/// Unsubscribe from the given `topic`. A version-two swap leaves its per-swap topic this way when its run ends
+/// (CRD ch.52 R5, R59). It does not panic when no P2P context is installed.
+///
+/// # Safety
+///
+/// The function locks the [`MmCtx::p2p_ctx`] mutex.
+pub fn unsubscribe_from_topic(ctx: &MmArc, topic: String) {
+    send_topic_cmd(ctx, AdexBehaviourCmd::Unsubscribe { topic }, "unsubscribe_from_topic")
 }
 
 pub async fn request_any_relay<T: de::DeserializeOwned>(

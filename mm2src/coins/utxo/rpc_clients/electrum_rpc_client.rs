@@ -121,7 +121,8 @@ const SSL_NEEDS_HOST_NAME: &str = "an SSL server must be given by its host name,
 const NOT_A_DNS_NAME: &str = "the host is not a valid DNS name";
 
 /// Reads the value of `spki_sha256`: a string, or an array of 1 to 4 strings, each 64 hexadecimal digits in either case
-/// with colons between byte pairs accepted and ignored (CRD ch.38 R38.6.4n items 1 and 5).
+/// once every colon is removed (CRD ch.38 R38.6.4n items 1 and 5; status note of 2026-12-26). The usual form puts a
+/// colon between byte pairs, but a colon is ignored wherever it stands.
 #[cfg(not(target_arch = "wasm32"))]
 fn parse_spki_pins(value: &Json) -> Result<Vec<[u8; 32]>, String> {
     let entries: Vec<&Json> = match value {
@@ -2986,12 +2987,15 @@ impl CertRefusal {
     }
 }
 
-/// Why a session could not be opened: the text of the failure and, when the TLS library refused the server's
-/// certificate, the kind of the refusal.
+/// Why a session could not be opened: the text of the failure, when the TLS library refused the server's
+/// certificate, the kind of the refusal, and whether the server's key matched none of the pins.
 #[derive(Debug)]
 pub(crate) struct OpenFailure {
     pub(crate) text: String,
     pub(crate) cert_refusal: Option<CertRefusal>,
+    /// The server's key matched none of the `spki_sha256` pins (CRD ch.38 R38.6.4n item 5). Read from the marker the
+    /// failed handshake carries, never from `text`, so that it stays when a layer wraps or prefixes the text.
+    pub(crate) key_mismatch: bool,
 }
 
 impl From<String> for OpenFailure {
@@ -2999,6 +3003,7 @@ impl From<String> for OpenFailure {
         OpenFailure {
             text,
             cert_refusal: None,
+            key_mismatch: false,
         }
     }
 }
@@ -3020,6 +3025,41 @@ fn cert_refusal_of(error: &io::Error) -> Option<CertRefusal> {
         CertificateError::UnknownIssuer => CertRefusal::UnknownIssuer,
         _ => CertRefusal::Other,
     })
+}
+
+/// The marker of a server key that matched none of the `spki_sha256` pins (CRD ch.38 R38.6.4n item 5): the error that
+/// the I/O error of the failed handshake carries. Its text is the text of the rule, so a user or a log reader sees
+/// exactly that text; the pool tells a mismatch by the marker (see [`key_mismatch_of`]), never by the text.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+struct KeyMismatch;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl fmt::Display for KeyMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(SPKI_MISMATCH) }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::error::Error for KeyMismatch {}
+
+/// Whether a failed connection attempt carries the marker [`KeyMismatch`], as its own error or anywhere in the chain of
+/// errors that one wraps, so that a layer that wraps the error keeps the marker.
+#[cfg(not(target_arch = "wasm32"))]
+fn key_mismatch_of(error: &io::Error) -> bool {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(current) = cause {
+        if current.is::<KeyMismatch>() {
+            return true;
+        }
+        // The error an I/O error wraps is its `get_ref`; its `source` would skip that error.
+        cause = match current.downcast_ref::<io::Error>() {
+            Some(io_error) => io_error
+                .get_ref()
+                .map(|inner| inner as &(dyn std::error::Error + 'static)),
+            None => current.source(),
+        };
+    }
+    false
 }
 
 /// Connects the server and starts the tasks that move the bytes of the session. Resolving the
@@ -3088,9 +3128,9 @@ async fn open_session_with_tls(
                         .map_ok(ElectrumStream::Tls)
                         .map_err(move |e| match &mismatch {
                             // A key that matches no pin is reported in the words of R38.6.4n item 5, not in the TLS
-                            // library's.
+                            // library's, and carries the marker the pool tells a mismatch by.
                             Some(mismatch) if mismatch.load(AtomicOrdering::SeqCst) => {
-                                io::Error::new(io::ErrorKind::InvalidData, SPKI_MISMATCH)
+                                io::Error::new(io::ErrorKind::InvalidData, KeyMismatch)
                             },
                             _ => e,
                         })
@@ -3102,6 +3142,7 @@ async fn open_session_with_tls(
     let stream = connect_f.await.map_err(|e| OpenFailure {
         text: e.to_string(),
         cert_refusal: cert_refusal_of(&e),
+        key_mismatch: key_mismatch_of(&e),
     })?;
     stream.as_ref().set_nodelay(true).map_err(|e| e.to_string())?;
     let started_at = now_float();
@@ -4388,6 +4429,153 @@ mod tls_tests {
         }
     }
 
+    /// R38.6.4n items 1 and 5 as built: every colon is removed, wherever it stands, before the check for 64 hexadecimal
+    /// digits. The usual form is 32 byte pairs separated by colons.
+    #[test]
+    fn t38_6_4n_every_colon_is_removed_before_the_64_digit_check() {
+        let pin = "0123456789abcdef".repeat(4);
+        let expected = Ok(vec![<[u8; 32]>::try_from(hex::decode(&pin).unwrap()).unwrap()]);
+        let pairs: Vec<String> = pin
+            .as_bytes()
+            .chunks(2)
+            .map(|pair| String::from_utf8(pair.to_vec()).unwrap())
+            .collect();
+        let every_digit: String = pin.chars().map(|digit| format!("{}:", digit)).collect();
+        for accepted in [
+            // 64 digits, in either case.
+            pin.clone(),
+            pin.to_uppercase(),
+            // 32 pairs joined by colons, in either case and in mixed case.
+            pairs.join(":"),
+            pairs.join(":").to_uppercase(),
+            format!("{}:{}", pairs[..16].join(":").to_uppercase(), pairs[16..].join(":")),
+            // Colons in other positions are removed too.
+            format!(":{}", pin),
+            format!("{}:", pin),
+            format!("::{}::", pairs.join("::")),
+            format!("{}:{}", &pin[..1], &pin[1..]),
+            every_digit,
+        ] {
+            assert_eq!(parse_spki_pins(&json::json!(accepted)), expected, "{}", accepted);
+        }
+
+        // Not 64 hexadecimal digits once the colons are removed: malformed, with the text of the rule, and the value is
+        // not echoed.
+        let malformed = Err("spki_sha256 is not a 64-digit hexadecimal SHA-256 digest".to_owned());
+        let marker = "feedfacecafe";
+        for bad in [
+            pairs[..31].join(":"),
+            format!("{}:00", pairs.join(":")),
+            format!("{}:{}", pairs[..31].join(":"), "0g"),
+            format!("{}:{}", pairs[..30].join(":"), marker),
+            format!("{} {}", &pin[..32], &pin[32..]),
+            format!("{}-{}", &pin[..32], &pin[32..]),
+            format!("{};{}", &pin[..32], &pin[32..]),
+            ":".to_owned(),
+        ] {
+            let outcome = parse_spki_pins(&json::json!(bad));
+            assert_eq!(outcome, malformed, "{}", bad);
+            assert_eq!(parse_spki_pins(&json::json!([pin, bad])), malformed, "{}", bad);
+        }
+        let echoed = parse_spki_pins(&json::json!(format!("{}:{}", pairs[..30].join(":"), marker)));
+        assert!(!format!("{:?}", echoed).contains(marker));
+    }
+
+    /// The marker of a key mismatch is found through layers that wrap the error and prefix its text; the text alone is no
+    /// marker (R38.6.4n item 5).
+    #[test]
+    fn t38_6_4n_the_mismatch_marker_survives_wrapping_and_the_text_alone_is_none() {
+        #[derive(Debug)]
+        struct Prefixed(Box<dyn std::error::Error + Send + Sync>);
+        impl fmt::Display for Prefixed {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "while connecting: {}", self.0) }
+        }
+        impl std::error::Error for Prefixed {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> { Some(self.0.as_ref()) }
+        }
+
+        let bare = io::Error::new(io::ErrorKind::InvalidData, KeyMismatch);
+        assert_eq!(bare.to_string(), SPKI_MISMATCH);
+        assert!(key_mismatch_of(&bare));
+
+        let prefixed = io::Error::other(Prefixed(Box::new(KeyMismatch)));
+        assert_eq!(prefixed.to_string(), format!("while connecting: {}", SPKI_MISMATCH));
+        assert!(key_mismatch_of(&prefixed));
+
+        let inside_io = io::Error::other(Prefixed(Box::new(io::Error::new(
+            io::ErrorKind::InvalidData,
+            KeyMismatch,
+        ))));
+        assert!(key_mismatch_of(&inside_io));
+        let io_in_io = io::Error::other(bare);
+        assert!(key_mismatch_of(&io_in_io));
+
+        for other in [
+            io::Error::new(io::ErrorKind::InvalidData, SPKI_MISMATCH),
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                rustls::Error::General(SPKI_MISMATCH.to_owned()),
+            ),
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer),
+            ),
+            io::Error::other(Prefixed(Box::new(io::Error::from(io::ErrorKind::UnexpectedEof)))),
+            io::Error::from(io::ErrorKind::ConnectionRefused),
+        ] {
+            assert!(!key_mismatch_of(&other), "{}", other);
+        }
+    }
+
+    /// A failure whose text a layer wrapped on the way still logs the WARN of R38.6.4n item 5, once per refusal and in
+    /// the words of the rule, and the server is suspended, not removed. A failure without the marker logs no such line,
+    /// whatever its text says.
+    #[test]
+    fn t38_6_4n_a_mismatch_with_a_wrapped_text_is_still_warned_about_once_per_refusal() {
+        let capturing = install_log_capture();
+        let ticker = "PINWRAPPED";
+        let addr = "wrapped.test:50002";
+        let client = pool_of(ticker, &[ElectrumRpcRequest {
+            spki_sha256: Some(json::json!(pin_of(&KeyPair::generate().unwrap()))),
+            ..request_of(addr.to_owned(), ElectrumProtocol::SSL)
+        }]);
+        let fail = |text: &str, key_mismatch: bool| {
+            client
+                .pool
+                .open_failed_for_test(addr, OpenFailure {
+                    text: text.to_owned(),
+                    cert_refusal: None,
+                    key_mismatch,
+                })
+                .expect("a listed server")
+        };
+
+        let wrapped = format!("while connecting: [{}]", SPKI_MISMATCH);
+        let prefixed = format!("TLS handshake: {}", SPKI_MISMATCH);
+        // The text goes on as it came; only the WARN line is in the words of the rule.
+        assert_eq!(fail(&wrapped, true), wrapped);
+        assert_eq!(fail(&prefixed, true), prefixed);
+        let snapshot = client.pool_snapshot();
+        let server = snapshot
+            .iter()
+            .find(|server| server.addr == addr)
+            .expect("a listed server");
+        assert!(!server.removed);
+        assert!(server.suspended_until.is_some());
+
+        // The same text without the marker is no mismatch.
+        assert_eq!(fail(SPKI_MISMATCH, false), SPKI_MISMATCH);
+
+        if capturing {
+            assert_eq!(warns_about(ticker), vec![
+                format!(
+                    "WARN {ticker}: Electrum server {addr}: {SPKI_MISMATCH}"
+                );
+                2
+            ]);
+        }
+    }
+
     #[test]
     fn t38_6_4n_a_server_entry_with_a_pin_is_classified_when_it_is_read() {
         let pin = pin_of(&KeyPair::generate().unwrap());
@@ -4775,6 +4963,10 @@ mod tls_tests {
             None
         );
         assert_eq!(
+            cert_refusal_of(&io::Error::new(io::ErrorKind::InvalidData, KeyMismatch)),
+            None
+        );
+        assert_eq!(
             cert_refusal_of(&io::Error::from(io::ErrorKind::ConnectionRefused)),
             None
         );
@@ -4825,6 +5017,7 @@ mod tls_tests {
                 .err()
                 .expect("the certificate is not for this name");
                 assert_eq!(failure.cert_refusal, Some(CertRefusal::WrongName));
+                assert!(!failure.key_mismatch);
 
                 // A key that matches no pin is not a refusal of the certificate.
                 let cert = certificate_for(key, &[PIN_HOST], |_| {});
@@ -4834,6 +5027,7 @@ mod tls_tests {
                     .expect_err("the key is not the pinned one");
                 assert_eq!(failure.text, SPKI_MISMATCH);
                 assert_eq!(failure.cert_refusal, None);
+                assert!(failure.key_mismatch);
             }
 
             // Nothing listens: the connection is refused, not the certificate.
@@ -4845,6 +5039,7 @@ mod tls_tests {
                 .err()
                 .expect("nothing listens");
             assert_eq!(failure.cert_refusal, None);
+            assert!(!failure.key_mismatch);
         });
     }
 

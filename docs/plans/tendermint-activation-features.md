@@ -1,6 +1,11 @@
 # Plan: Tendermint activation features
 
-**Status:** in progress (items 2, 3 and 5's refusal are done; item 4, transaction history, is built in PR #363 (0.5.0); the public-key form (item 1b) is built (0.5.0); open: the WalletConnect form (item 1a), item 6 (not in 0.5.0), the hardware signing package (item 7), the per-swap lock choice and the chain-refund path (CRD ch.18 D18.11.1–D18.11.3), and turning Tendermint swaps on again; deferred by maintainer decision 2026-10-11, custom tokens and the HD `path_to_address` shipped in PR #319, the swap-path fixes and the priority fees in PRs #299 and #323) — **Last reviewed:** 2026-11-16
+**Status:** in progress (items 2, 3 and 5's refusal are done; item 4, transaction history, is built in PR #363 (0.5.0); the public-key form (item 1b) and the WalletConnect form (item 1a, PR #393; its lab row L3 is owed) are built (0.5.0); open: item 6 (not in 0.5.0), the hardware signing package (item 7), the per-swap lock choice and the chain-refund path (CRD ch.18 D18.11.1–D18.11.3), and turning Tendermint swaps on again; deferred by maintainer decision 2026-10-11, custom tokens and the HD `path_to_address` shipped in PR #319, the swap-path fixes and the priority fees in PRs #299 and #323) — **Last reviewed:** 2026-12-26
+
+> **Status note (2026-12-26).** The Status line above is the maintainer's to update. Since it was written: item 6,
+> the task form of `enable_tendermint_token`, is to be built in 0.7.0; item 7 is parked until the Trezor firmware
+> supports Cosmos; the per-swap lock choice, the chain-refund path and turning Tendermint swaps on are planned in the
+> section *Tendermint swaps on* (0.7.0) below.
 
 > **Context:** created 2026-10-11 on
 > `fix/activation-api-parity`. That branch brings Tendermint activation to wire
@@ -23,6 +28,9 @@
 > Until a dedicated Tendermint swap plan exists, turning swaps back on (setting
 > the constant to `true` and retiring its refusal tests) is recorded here; its
 > place in the order below is the maintainer's call.
+>
+> *2026-12-26:* by the maintainer's decision of this date the swap work stays in
+> this plan; it is planned in the section *Tendermint swaps on* below.
 
 > **Saved orders are kept (2026-11-22).** An order with a Tendermint coin saved
 > by an earlier version is no longer cancelled at startup. It is kept, so
@@ -171,9 +179,22 @@ References are to CRD ch. 36 (Dirty-Gate-passed).
    Trezor signing for Cosmos coins is a future package, item 7.
 6. **Task-managed single token family** `task::enable_tendermint_token::*`
    (D36.2). *Not in 0.5.0 (decision 2026-11-15).*
+   *Build in 0.7.0 (maintainer's decision of 2026-12-26)*, in one PR of its
+   own, apart from the swap steps of *Tendermint swaps on*. The family mirrors
+   `task::enable_erc20::*` on `dev`: `init`, `status`, `user_action` and
+   `cancel` over an active Tendermint platform coin, served by the same generic
+   token-task handlers. The request takes the fields of `enable_tendermint_token`
+   and the finished task returns its result; task states, errors and the
+   already-active check follow `task::enable_erc20`. The reference routes no such
+   family (D36.2), so the change also adds a row to
+   `docs/API_REFERENCE_DEVIATIONS.md` and a dated status note under D36.2 in
+   ch. 36; a node or wallet that never calls the family sees no change.
 7. **Trezor signing for Cosmos coins** (future package, not scheduled). A
    device-backed signer for Tendermint activations; it would replace the
    refusal of item 5 for the policies it serves.
+   *Parked (maintainer's decision of 2026-12-26)* until the Trezor firmware
+   supports Cosmos; public Trezor sources show no native Cosmos signing. A
+   Ledger account already signs through a WalletConnect wallet (item 1a).
 
 ## Order
 
@@ -181,6 +202,228 @@ Items 2 and 3 are done, item 4 is built (PR #363) and item 1b, the public-key
 form, is built (0.5.0). Item 1a, the WalletConnect form, is built (0.5.0, note
 under item 1; its lab row L3 is owed). The remaining order: item 5's future
 package (item 7). Item 6 is not in 0.5.0.
+
+*2026-12-26:* item 6 is built in 0.7.0, independent of the swap steps; the swap work is ordered in *Tendermint swaps
+on* below.
+
+## Tendermint swaps on (0.7.0)
+
+> **Context (2026-12-26).** This section plans the return of Tendermint swaps for 0.7.0. While
+> `TENDERMINT_SWAPS_AVAILABLE` is `false`, `setprice`, `buy`, `sell` and `start_swap` refuse the coins, they decline
+> every match, and a saved order is kept but never announced. Work on the swaps was started on 2026-11-10 and parked
+> the same day by the maintainer's decision, before any code was committed; it starts again from `dev` at
+> 0.7.0-alpha.1. Governing CRD: ch.18 §18.11 (the swap behavior of the reference and the decisions D18.11.1 --
+> D18.11.4, D18.11.10 -- D18.11.13; §18.11.21 merged with PR #732), ch.13 (the pointer after R13), ch.36,
+> ch.51 (R18, R100, R137, §51.6M), ch.59 §59.4A and ch.60.
+
+### What exists on `dev`
+
+- The legacy (v1) swap operations of the coin and the token: the taker fee in the standard and the burn form, the
+  HTLC creation and claim, payment and fee validation, the spend search by the HTLC state, secret extraction and the
+  confirmation wait (CRD ch.18 §18.11).
+- The fixes of PR #299: the fee validation of the burn form, the own-payment check by HTLC id, the trade-fee labels of
+  tokens, `avg_blocktime` 0 refused, and the decline of non-empty protocol information (R18.11.34).
+- The claim lookup shared by the spend search and the claim wait (PR #493, status note after R18.11.19).
+- Trade-fee estimates under each swap fee policy level (PR #323). Lab row PASSED on 2026-11-10 on a local chain with
+  the HTLC module.
+- The order-time refusal of a coin without a local key, also for its tokens (R18.11.23a, PR #319). It covers the
+  watch-only and the WalletConnect coins of 0.5.0.
+- A coin whose account prefix selects no HTLC dialect (ATOM, OSMO) is wallet-only (as-built note under R18.11.23).
+- Saved orders of a Tendermint coin are kept, not cancelled (ch.60 R60.6.5, status note of 2026-11-22).
+- The R100 table lists the family as `SwapsOff` (`coins/swap_evidence.rs`). A test ties that entry to the switch, so
+  switching swaps on without adopting R100 fails CI.
+
+### Decided
+
+1. **The maker lock, per swap (D18.11.1 and D18.11.2, maintainer's decision of 2026-11-09, option (c), asymmetric).**
+   Two Reloaded nodes that both declare a Tendermint lock capability use the multiplied maker lock, and the receiver
+   requires at least the expected lock. Toward a counterparty without the capability, in either role, the reference
+   derivation (R18.11.1) and the equality check (R18.11.5) apply, with no decline and no switch. The choice is made
+   at the match and kept in the saved swap.
+2. **The refund by the chain (D18.11.3, maintainer's decision of 2026-11-09, option (b)).** The swap waits for the
+   chain's own refund by height (R18.11.17) and records the refund event with a marker that names the HTLC id and the
+   closing block. How a coin history shows the refund is decided separately (ch.36 D36.14; the future package at
+   the end of this plan).
+3. **No watchers for the family** (R18.11.26), as at the reference.
+4. **No IBC-routed swaps** (R18.11.25).
+5. **The claim fee raise of 0.6.0 does not apply.** It covers EVM and UTXO claims only
+   ([legacy-claim-finality-and-fee-raise.md](legacy-claim-finality-and-fee-raise.md), non-goals).
+6. **Fee descriptors of a reference record (D18.11.13, maintainer's decision of 2026-12-26, option (b)).** When a
+   reference record of a paying Tendermint token is loaded or resumed, a payment fee labeled with the token counts
+   toward the platform coin in the amounts a resumed swap reserves; the fee to send the taker fee counts as recorded.
+   The record is shown as stored, and `docs/GLEEC_COMPATIBILITY.md` documents the reading.
+7. **The platform-coin check for a paying token's gas stays (maintainer's decision of 2026-12-26).** Order
+   placement, `trade_preimage` and swap start refuse with `NotSufficientBaseCoinBalance` when the platform coin
+   cannot pay the gas of a paying token (the *Our side* note after R18.11.72), where the reference starts the swap
+   and fails at its first send (R18.11.70 -- R18.11.72). It is documented as a difference from the reference.
+8. **The capability word after an empty first value (D18.11.4, maintainer's decision of 2026-12-26, option (a)).**
+   When the coin's first value of the protocol information is empty, one MessagePack nil takes its place and the word
+   follows. Ch.59 gets one sentence for the empty-first-value case.
+9. **Swaps of a WalletConnect coin (D18.11.10, maintainer's decision of 2026-12-26, option (b); it was (a) for 0.5.0
+   on 2026-11-15).** A coin activated through WalletConnect without the Ledger flag, and its tokens, may swap as at
+   the reference: the account public key is the HTLC key, and every swap transaction waits for the person's approval
+   in the wallet. A Ledger-backed session and the public-key form stay refused (R18.11.23a). Planned in S7.
+10. **A non-zero HTLC query answer (D18.11.11, maintainer's decision of 2026-12-26, option (b)).** Only code 0 without
+    a record, or the module's not-found code, means "not sent". Any other code is retried within the step's time and
+    then answers an error. The same reading serves the spend search and the payment validation.
+11. **The result code of the fee transaction (D18.11.12, maintainer's decision of 2026-12-26, option (b)).** The maker
+    requires result code 0 of the taker's fee transaction.
+
+### Spec Reader answers (2026-12-26)
+
+The six questions sent on 2026-12-26 are answered in CRD ch.18 §18.11.21 (R18.11.59 -- R18.11.73, T18.11.17 --
+T18.11.21), which passed the Dirty Gate on 2026-12-26 and was merged with PR #732.
+
+1. *Version two* (R18.11.59 -- R18.11.61, pointer after ch.13 R13): the family has no version-two swap at the
+   reference. A pair with a Tendermint coin or token runs the legacy protocol even when both sides announce version
+   two, silently and without a decline. Reloaded must do the same (R18.11.61); S1 carries it.
+2. *Restart and manual recovery* (R18.11.62 -- R18.11.64): a restart reads no chain state for the family; the resumed
+   stage reads only the own-payment check and the claim search, and neither treats `Refunded` as an end. Manual
+   recovery answers by the HTLC state. S2 carries it.
+3. *Claims near or after expiry* (R18.11.65, R18.11.66): a claim of an HTLC that is no longer `Open` fails at the fee
+   simulation and is not retried in the run; a claim that lands in the expiry block fails on chain and its fee is
+   charged. The block order at expiry is owed a check (T18.11.19); the public irismod reading in S2 is the expected
+   result. S2 carries it.
+4. *Saved records* (R18.11.67 -- R18.11.69, correction note after R18.11.69): the transaction identifier is the
+   `TxRaw` hex and the lower-case SHA-256 of those bytes; the refund-failed event carries only the swap-error text; a
+   paying token's fee descriptors in `Started` name the token although the amounts are platform-coin gas. How Reloaded
+   reads those descriptors is D18.11.13 (*Decided*, item 6). The correction note also says that the placeholder of a
+   chain refund hashes to the SHA-256 of the empty byte string. S5 carries it.
+5. *Platform-coin balance for a token's gas* (R18.11.70 -- R18.11.72): the reference never reads the platform coin of
+   a paying token before the swap, so a token swap with too little platform coin starts and fails at its first send.
+   A receiving token's claim fee is checked against the platform coin. Reloaded already checks the platform coin for
+   a paying token as well (the *Our side* note after R18.11.72); this is a local refusal that no peer sees, and it
+   stays (*Decided*, item 7).
+6. *Newer rows* (R18.11.73): no tabled row newer than `v3.0.0-beta` changes the family's swap behavior.
+
+### Work packages
+
+One pull request each. Every change before S6 stays behind the switch, so nothing becomes reachable from the RPC.
+
+#### S1. Lock choice per swap
+
+*Built in PR #756, behind the swap switch (CRD ch.18 §18.11.22, as-built note).*
+
+- The capability word in the protocol information of the coin and its tokens, in the layout of D18.11.4 (*Decided*,
+  item 8: one MessagePack nil, then the word; the sentence for ch.59 lands with this change). The decline
+  of non-empty protocol information (R18.11.34) is replaced by the reading of ch.59 R59.4A.2: the word is read,
+  unknown keys are ignored, and a malformed word declares nothing. The R59.4A.4 table gets its Tendermint row.
+- The choice is made at the match from both words and carried into the swap's start, and the saved swap keeps it.
+  A record without the choice is the reference lock, so older records and resumed swaps stay as they are.
+- The lock derivation (R18.11.1) and the validation (R18.11.5) read the choice: the multiplied maker lock and the
+  minimum-lock check between capable nodes, the base lock and the equality check otherwise.
+- The rest of R18.11.5 toward every counterparty: `time_lock`, `timestamp` 0, the node's copy equal to the supplied
+  bytes, and the state `Open` (ch.18 §18.11.10, the open differences).
+- A pair with a Tendermint coin or token starts the legacy machines whatever the peers announce (R18.11.61), with a
+  test for both announcements (T18.11.17).
+- CRD: Reloaded-original rules in ch.18 with this change. Lab: rows 1 to 3, 5 and 9 of *Still owed* below.
+
+#### S2. Refund by the chain, restart and recovery
+
+*Built in PR #761, behind the swap switch (CRD ch.18, status note of 2026-12-29 after D18.11.3, and its as-built
+note).*
+
+- The family is auto-refundable in the sense of ch.51 R18: the swap waits by height for the chain's refund (R18.11.17)
+  and finishes with the refund event and the marker of D18.11.3. A claim found during the wait ends it as a spend.
+- The broadcast honors the deadline it is given (ch.18 §18.11.10 names that it does not).
+- Restart and manual recovery of a swap whose HTLC was claimed or refunded while the node was off: the reference
+  records what R18.11.63 and R18.11.64 state; Reloaded records the refund of R18.11.17 instead (T18.11.18). A refused
+  claim (R18.11.65, R18.11.66) follows the 0.6.0 claim rules below, with the HTLC state as the proof of a refund.
+- Where a chain refund is found, the marker of D18.11.3 takes the place of the empty placeholder of R18.11.16 in
+  every text that would name it: the look of ch.51 R137 item 1, which names the refund's hash, and the answer of
+  manual recovery. Otherwise those texts name the SHA-256 of the empty byte string (correction note after
+  R18.11.69).
+- The public irismod source (`modules/htlc` as of commit `6b0685e98`, the last change to the module on `master` as of
+  2026-12-26) refunds an expired HTLC at the start of the block whose height is the expiration height, before that
+  block's transactions, and a claim requires the state `Open`. So a claim counts only when it is included in an
+  earlier block; one in the expiry block or later fails with the module's "htlc not open" error (code 13). The claim
+  deadline of a swap is therefore the block before the expiration height. This covers the Iris dialect
+  (`irismod.htlc`) only; the Nucleus dialect (`nucleus.htlc`) needs its own check. Both are to be confirmed on a lab
+  chain, since the module version a chain runs may differ (T18.11.19).
+- The rules of 0.6.0 for a legacy taker's claim (claiming until the claim or the maker's refund is in; ch.51 §51.6M)
+  and the Tendermint item of [swap-recovery-made-complete.md](swap-recovery-made-complete.md) (item 7, what a refused
+  broadcast is), with the HTLC state as the proof of a refund.
+- Lab: rows 4 and 10 of *Still owed* below; they need a lab build with short lock times.
+
+#### S3. Query and fee result codes
+
+- D18.11.11 (*Decided*, item 10) changes the own-payment check (R18.11.22, R18.11.54), the spend search (R18.11.16)
+  and the payment validation (R18.11.5), which read the same query answer: code 0 without a record or the module's
+  not-found code is "not sent", any other code is retried within the step's time and then an error (T18.11.12
+  item iii under (b)).
+- D18.11.12 (*Decided*, item 11) changes the maker's fee validation (R18.11.21) only: result code 0 is required.
+- CRD: Reloaded-original status notes under D18.11.11 and D18.11.12 with this change.
+- Small; it may ride with S1 or S2.
+
+#### S4. Two-node agreement (R100)
+
+The family adopts CRD ch.51 R100 for its swap reads: the HTLC query, the transaction search and the transaction
+lookup by hash. The R100 table entry changes from `SwapsOff` to `Adopted` in S6, together with the switch.
+
+#### S5. Saved records from other nodes
+
+A Tendermint swap saved by a GLEEC or Komodo node loads in Reloaded and is shown and recovered as Reloaded shows its
+own. Records written by Reloaded need not load elsewhere.
+
+- The identifiers of R18.11.67: a hash given in upper case matches the same transaction.
+- The refund-failed event of R18.11.68 loads; such a record is recoverable by R18.11.64.
+- The fee descriptors of a paying token (R18.11.69) are read as D18.11.13 decides (*Decided*, item 6): a payment
+  fee labeled with the token counts toward the platform coin in what a resumed swap reserves until its own payment
+  is sent; `my_swap_status` shows the record as stored. A row in `docs/GLEEC_COMPATIBILITY.md` documents it.
+- Lab: row 11 of *Still owed* below (T18.11.20).
+
+#### S6. Switching swaps on
+
+- `TENDERMINT_SWAPS_AVAILABLE` becomes `true`; the refusal tests retire; the R100 entry becomes `Adopted`.
+- The coins file decides per coin through `wallet_only`; a chain without an HTLC dialect stays wallet-only.
+- Documentation: CHANGELOG (highlight and upgrade note), `RELOADED_VS_GLEEC.md`, `docs/GLEEC_COMPATIBILITY.md`,
+  `README.md`, and dated status notes under the availability notes of ch.18 and ch.36. The difference of *Decided*
+  item 7 goes into `RELOADED_VS_GLEEC.md` and `docs/GLEEC_COMPATIBILITY.md`.
+- A dated status note after the *Our side* note after R18.11.72 and one after T18.11.21: the Reloaded behavior
+  they describe is reached once Tendermint swaps are switched on; while the switch is off, orders of the family are
+  refused before any balance check.
+- Rows 1 to 12 and 14 of *Still owed* below have passed, on the build of this change or on a lab build of an earlier
+  change of this section with the switch set. Rows 6, 7, 8 and 12 run on the lab build of this change. Row 13 belongs
+  to S7.
+
+#### S7. Swaps of a WalletConnect coin
+
+Comes after S6, so that switching swaps on does not wait for a lab row that needs a person at a wallet.
+
+- The order-time refusal of R18.11.23a is lifted for a coin activated through WalletConnect without the Ledger flag,
+  and for its tokens. A Ledger-backed session and the public-key form stay refused, so T18.11.10 keeps those cases.
+- The coin announces the account public key it was activated with as its HTLC key; no key of the node takes part
+  (R18.11.50, T18.11.11).
+- Every swap transaction (the fee send, the HTLC creation, the claim) is signed by one `cosmos_signDirect` request
+  to the wallet and broadcast by the node, within the step's deadline less five seconds; a sequence mismatch is
+  signed again; a refusal, a missing answer or a lost session fails the send, and the machine records that step's
+  failure event (R18.11.51). The echoed-body comparison that D18.11.10 (b) names as a precondition is built (ch.36,
+  as-built note of 0.5.0 on direct mode).
+- The person must stay at the wallet for the whole swap. The documentation says so, and that a maker order of such a
+  coin can be taken at any time.
+- CRD: a Reloaded-original status note under D18.11.10 with this change.
+- Lab: row 13 of *Still owed* below, with a real wallet.
+
+### Not in this section
+
+- Watchers, IBC-routed swaps and the claim fee raise (see *Decided* above).
+- Swap protocol version two: the reference has none for the family (R18.11.59), and Reloaded keeps every Tendermint
+  pair on the legacy protocol (R18.11.61).
+- Hardware signing (item 7 above).
+- The task form of `enable_tendermint_token` (item 6 above): built in 0.7.0 in its own PR; no swap step waits for
+  it.
+
+### Order and size
+
+| Step | Needs | Size |
+|---|---|---|
+| S1 | none | medium to large |
+| S2 | none | medium |
+| S3 | none | small |
+| S4 | none | small to medium |
+| S5 | none | small |
+| S6 | S1 to S5, the lab rows | small |
+| S7 | S6; the real-wallet lab row | medium |
 
 ## Lab rows owed before swaps are switched on
 
@@ -203,11 +446,48 @@ becomes `true`, in the change that switches swaps on:
   *2026-11-10: PASSED on a local single-validator chain: all four policy values gave
   fees in the ratio of the gas prices.*
 
+### Still owed (2026-12-26)
+
+Run on the local chain with the HTLC module and on the public test chains IRISTEST and NUCLEUSTEST. Reference
+builds are release binaries run as black boxes: `v2.6.0-beta` on netid 8762 and `v3.0.0-beta` on netid 6133, as
+ch.18 T18.11.3 names them (rows 2, 3, 5 and 9 to 12).
+
+1. Reloaded with Reloaded: a swap with the multiplied maker lock on the chain.
+2. A Reloaded maker with a reference taker: the base lock, and the reference's equality check passes.
+3. A reference maker with a Reloaded taker: the base lock, and the swap completes.
+4. A refund by the chain: the height-based wait ends with the refund event and the marker; a restart during the wait.
+5. The protocol information toward a reference node (ch.18 T18.11.3).
+6. The standard fee form validated by a reference maker (T18.11.14).
+7. The public-network observations of T18.11.16.
+8. A token swap (an IBC denomination) against a UTXO coin and against an EVM coin.
+9. Legacy on a Tendermint pair when both sides announce version two, Reloaded with Reloaded and with a reference
+   node (T18.11.17).
+10. A restart after the chain's refund, and a claim at the expiry height with the module's code and codespace
+    recorded, on the Iris and the Nucleus dialect (T18.11.18, T18.11.19).
+11. Reference records of a token swap loaded in Reloaded (T18.11.20).
+12. A token with the platform coin's balance at zero (T18.11.21).
+13. A WalletConnect coin in a swap, with a real wallet (S7): a complete swap in each role, every step approved in the
+    wallet; a refusal in the wallet and a lost session, each ending with that step's failure event; the HTLC key
+    equal to the account public key (T18.11.11).
+14. The secret kept by a claimed HTLC: on IRISTEST, and on NUCLEUSTEST, the module's record of an HTLC claimed in a
+    swap still holds the claim's secret, and a taker whose transaction search finds no claim claims the maker
+    payment with it (ch.18, status note of 2026-12-29 after D18.11.3, item 2). Required for S6 by the maintainer's
+    decision of 2026-12-29.
+
+Row 13 does not cover lab row L3 of item 1a: L3 checks the WalletConnect activation and a signed withdraw on ATOM,
+which cannot swap. One session with the same wallet can run L3 first and then row 13.
+
 ### What the WalletConnect lab row needs on the maintainer's side
 
 A WalletConnect-capable Cosmos wallet (mobile or extension) holding a small ATOM
 balance, the pairing performed against a lab node, and about two hours of
 availability for the row.
+
+*2026-12-26:* row 13 of *Still owed* needs more. ATOM is wallet-only (no HTLC
+dialect), so the swap row needs a wallet that holds a coin with an HTLC dialect,
+on a public chain or on a test chain that the wallet can add, a funded
+counterparty node, and the person at the wallet for the whole swap, about two
+hours per role.
 
 ## Latent hazard: a key-less policy on the legacy HTLC path
 

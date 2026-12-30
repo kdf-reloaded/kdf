@@ -670,23 +670,53 @@ fn t33_taker_dex_fee_unavailable_on_resume_reserves_the_volume_and_the_premium()
 /// send fee but not the dex fee, and accepts one that covers all four. The status note after R58, item 6: a dex fee
 /// that cannot be computed is an error, which the check turns into an abort before the initialisation event.
 ///
-/// The check's comparison runs in `Initialize::on_changed` after the coins were asked for their block, fees and
-/// balance, which the test coins cannot answer; this test drives the amount that comparison uses.
+/// The check runs in `Initialize::on_changed` after the coins were asked for their block and fees, which the test
+/// coins cannot answer; this test drives the amount the machine gives the check, and the check itself over a
+/// `TestCoin` taker coin whose balance is mocked. The check adds the send fee in the coin that pays it, here the
+/// taker coin.
 #[test]
 fn t33_taker_balance_check_requires_the_dex_fee() {
+    use super::check_balance::check_balance_for_v2_swap_start;
+    use coins::{CoinBalance, TestCoin, TradeFee};
+    use mocktopus::mocking::{MockResult, Mockable};
+
     let ctx = node();
     let (maker_coin, taker_coin) = (utxo_coin(&ctx, "M"), utxo_coin(&ctx, "T"));
     let (sm, _) = taker_machine(&ctx, &maker_coin, &taker_coin, vec![taker_initialized(SEND_FEE)]);
-    let required = sm.taker_start_required_balance(&num(SEND_FEE)).unwrap().to_decimal();
+    let required = sm.taker_start_required_amount().unwrap();
+    assert_eq!(required, num(TAKER_VOLUME) + taker_dex_fee() + num(TAKER_PREMIUM));
 
-    let without_dex_fee = (num(TAKER_VOLUME) + num(TAKER_PREMIUM) + num(SEND_FEE)).to_decimal();
-    assert!(without_dex_fee < required, "a balance without the dex fee is refused");
-    let all_four = (num(TAKER_VOLUME) + taker_dex_fee() + num(TAKER_PREMIUM) + num(SEND_FEE)).to_decimal();
-    assert!(all_four >= required, "a balance with all four is accepted");
-    assert_eq!(all_four, required);
+    let send_fee = TradeFee {
+        coin: "T".to_owned(),
+        amount: num(SEND_FEE),
+        paid_from_trading_vol: false,
+    };
+    let spend_fee = TradeFee {
+        coin: "M".to_owned(),
+        amount: num(HEADROOM),
+        paid_from_trading_vol: true,
+    };
+    let without_dex_fee = num(TAKER_VOLUME) + num(TAKER_PREMIUM) + num(SEND_FEE);
+    let all_four = num(TAKER_VOLUME) + taker_dex_fee() + num(TAKER_PREMIUM) + num(SEND_FEE);
+    for (balance, accepted) in [(without_dex_fee, false), (all_four, true)] {
+        let spendable = balance.to_decimal();
+        <TestCoin as coins::MarketCoinOps>::my_balance.mock_safe(move |_| {
+            MockResult::Return(Box::new(futures01::future::ok(CoinBalance::new(spendable.clone()))))
+        });
+        let result = block_on(check_balance_for_v2_swap_start(
+            &ctx,
+            &sm.uuid,
+            &TestCoin::new("T"),
+            required.clone(),
+            send_fee.clone(),
+            &TestCoin::new("M"),
+            spend_fee.clone(),
+        ));
+        assert_eq!(result.is_ok(), accepted, "a balance of {balance:?}");
+    }
 
     let ctx = node_on(7777);
     let (maker_coin, taker_coin) = (utxo_coin(&ctx, "M"), utxo_coin(&ctx, "T"));
     let (sm, _) = taker_machine(&ctx, &maker_coin, &taker_coin, vec![taker_initialized(SEND_FEE)]);
-    assert!(sm.taker_start_required_balance(&num(SEND_FEE)).is_err());
+    assert!(sm.taker_start_required_amount().is_err());
 }

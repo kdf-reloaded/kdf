@@ -484,14 +484,15 @@ enum SpendKind {
 }
 
 /// One spend the record holds, kept so that the maps can be rebuilt without an expired withdraw entry (CRD ch.38
-/// R38.5B.10 items 8 and 9).
+/// R38.5B.10 items 8 and 9). The spends of a coin's swaps are kept as long as the coin, so the inputs and outputs are
+/// held as plain slices, each element once, without the buckets of a hash set.
 struct RecordedSpend {
     tx_hash: H256,
     kind: SpendKind,
-    /// The inputs the transaction consumed.
-    inputs: HashSet<CachedUnspentInfo>,
+    /// The inputs the transaction consumed, each once.
+    inputs: Box<[CachedUnspentInfo]>,
     /// The outputs of the transaction that pay to the record's script.
-    own_outputs: HashSet<CachedUnspentInfo>,
+    own_outputs: Box<[CachedUnspentInfo]>,
 }
 
 /// The cache of recently send transactions used to track the spent UTXOs and replace them with new outputs
@@ -627,7 +628,9 @@ impl RecentlySpentOutPoints {
     ) {
         self.note_own_send();
         let inputs: HashSet<CachedUnspentInfo> = inputs.into_iter().map(From::from).collect();
-        let own_outputs: HashSet<_> = outputs
+        let inputs: Box<[CachedUnspentInfo]> = inputs.into_iter().collect();
+        // Each output index occurs once, so the own outputs need no deduplication.
+        let own_outputs: Box<[CachedUnspentInfo]> = outputs
             .iter()
             .enumerate()
             .filter_map(|(index, output)| {
@@ -655,12 +658,8 @@ impl RecentlySpentOutPoints {
 
     /// The map update of recording a spend, without the count of own sends: the rebuild replays it (CRD ch.38
     /// R38.5B.10 item 9).
-    fn update_maps(
-        &mut self,
-        inputs: &HashSet<CachedUnspentInfo>,
-        spend_tx_hash: H256,
-        to_replace: &HashSet<CachedUnspentInfo>,
-    ) {
+    fn update_maps(&mut self, inputs: &[CachedUnspentInfo], spend_tx_hash: H256, own_outputs: &[CachedUnspentInfo]) {
+        let to_replace: HashSet<CachedUnspentInfo> = own_outputs.iter().cloned().collect();
         self.spenders
             .extend(inputs.iter().map(|input| (input.outpoint, spend_tx_hash)));
         let mut prev_inputs_spent = HashSet::new();
@@ -672,7 +671,7 @@ impl RecentlySpentOutPoints {
                     if let Some(outputs) = self.input_to_output_map.get_mut(prev_input) {
                         prev_inputs_spent.insert(prev_input.clone());
                         outputs.remove(input);
-                        for replace in to_replace {
+                        for replace in &to_replace {
                             outputs.insert(replace.clone());
                         }
                     }
@@ -681,7 +680,7 @@ impl RecentlySpentOutPoints {
         }
 
         prev_inputs_spent.extend(inputs.iter().cloned());
-        for output in to_replace {
+        for output in &to_replace {
             self.output_to_input_map
                 .insert(output.clone(), prev_inputs_spent.clone());
         }

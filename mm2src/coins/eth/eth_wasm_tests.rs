@@ -69,6 +69,7 @@ async fn test_send() {
         custom_token: false,
         kept_send_looks: Default::default(),
         claim_fee_raise_cap: None,
+        read_cache_times: Default::default(),
     }));
     let tx = coin
         .send_maker_payment(

@@ -5,7 +5,8 @@ Please note we have a code of conduct, please follow it in all your interactions
 
 See also: [docs/PR_REVIEW_CHECKLIST.md](./docs/PR_REVIEW_CHECKLIST.md),
 [docs/GIT_FLOW_AND_WORKING_PROCESS.md](./docs/GIT_FLOW_AND_WORKING_PROCESS.md),
-[docs/UNIT_TESTS.md](./docs/UNIT_TESTS.md).
+[docs/UNIT_TESTS.md](./docs/UNIT_TESTS.md),
+[docs/CI.md](./docs/CI.md) (when CI skips builds and tests, and how to force a full run).
 
 Live or intended work that carries a decision neither the code nor its CRD
 chapter records gets a plan, usually under [`docs/plans/`](./docs/plans/), and
@@ -34,9 +35,9 @@ and we use [rustfmt](https://github.com/rust-lang/rustfmt) to make our code clea
     # Format only the crates you modified (never run on the whole workspace):
     cargo +nightly-2026-05-08 fmt -p <crate_name>
 
-    # To format all non-patched KDF packages at once:
-    pkgs=$(cargo metadata --no-deps --format-version 1 \
-      | jq -r '.packages[] | select(.manifest_path | test("-patched/") | not) | .name')
+    # To format all first-party packages at once (every package not in the
+    # vendored list of Cargo.toml; the same selection CI uses):
+    pkgs=$(scripts/first-party-packages.sh)
     args=(); for p in $pkgs; do args+=(-p "$p"); done
     cargo +nightly-2026-05-08 fmt "${args[@]}"
     ```

@@ -20,6 +20,7 @@ fn claim() -> TransactionIdentifier {
     TransactionIdentifier {
         tx_hex: BytesJson::from(vec![0x51; 40]),
         tx_hash: BytesJson::from(vec![0x52; 32]),
+        chain_refund: None,
     }
 }
 

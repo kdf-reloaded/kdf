@@ -75,6 +75,50 @@ impl SwapVersion {
     }
 }
 
+/// The protocol a maker/taker pair runs, decided from the two tags at swap start (CRD ch.13 §13.7B, ch.13 R11;
+/// plan `v2-swap-start-path` section 3 item 2).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TagClass {
+    /// Either tag is missing or `1`: the legacy swap runs.
+    Legacy,
+    /// Both tags are `2`: the version-two machines run.
+    V2,
+}
+
+/// A tag value other than a missing tag, `1` or `2`. The swap is refused before anything moves, also against a
+/// peer whose tag is `1` (plan `v2-swap-start-path` section 3 item 3, a recorded divergence that no reference
+/// peer triggers).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UnknownTag {
+    /// The refused value.
+    pub tag: u8,
+    /// Whether the value is this node's own tag or the other side's.
+    pub own: bool,
+}
+
+/// Decides the protocol of a pair from this node's tag and the other side's tag. A missing tag reads as `1`
+/// ([`SwapVersion::default`]). Both tags are checked before the lower one is taken, so an unknown value on either
+/// side refuses the swap whatever the other side sent.
+pub fn negotiated_class(own: SwapVersion, other: SwapVersion) -> Result<TagClass, UnknownTag> {
+    let known = |tag: SwapVersion| tag.version == LEGACY_SWAP_VERSION || tag.version == TPU_SWAP_VERSION;
+    if !known(own) {
+        return Err(UnknownTag {
+            tag: own.version,
+            own: true,
+        });
+    }
+    if !known(other) {
+        return Err(UnknownTag {
+            tag: other.version,
+            own: false,
+        });
+    }
+    if own.is_legacy() || other.is_legacy() {
+        return Ok(TagClass::Legacy);
+    }
+    Ok(TagClass::V2)
+}
+
 impl Default for SwapVersion {
     /// Defaults to [`LEGACY_SWAP_VERSION`] so that messages from pre-versioning
     /// nodes deserialize without losing the swap.
@@ -156,6 +200,37 @@ mod tests {
         assert_eq!(
             SwapVersion::negotiate(version_tag(NFT_SWAP_V2_VERSION), version_tag(NFT_SWAP_V2_VERSION)).version,
             NFT_SWAP_V2_VERSION
+        );
+    }
+
+    /// Missing or `1` is legacy, `2` is version two, the pair runs the lower tag, and any other value on either side
+    /// is refused, also against a peer whose tag is `1`.
+    #[test]
+    fn negotiated_class_follows_the_tag_table() {
+        use TagClass::*;
+        let cases: [(u8, u8, Result<TagClass, UnknownTag>); 10] = [
+            (1, 1, Ok(Legacy)),
+            (1, 2, Ok(Legacy)),
+            (2, 1, Ok(Legacy)),
+            (2, 2, Ok(V2)),
+            (0, 1, Err(UnknownTag { tag: 0, own: true })),
+            (1, 0, Err(UnknownTag { tag: 0, own: false })),
+            (3, 2, Err(UnknownTag { tag: 3, own: true })),
+            (1, 3, Err(UnknownTag { tag: 3, own: false })),
+            (2, 255, Err(UnknownTag { tag: 255, own: false })),
+            (7, 9, Err(UnknownTag { tag: 7, own: true })),
+        ];
+        for (own, other, expected) in cases {
+            assert_eq!(
+                negotiated_class(version_tag(own), version_tag(other)),
+                expected,
+                "own tag {own}, other tag {other}"
+            );
+        }
+        assert_eq!(
+            negotiated_class(SwapVersion::default(), version_tag(2)),
+            Ok(Legacy),
+            "a missing tag is not legacy"
         );
     }
 }

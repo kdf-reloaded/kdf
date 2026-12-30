@@ -1275,6 +1275,7 @@ mod tests {
             base_orderbook_ticker: None,
             rel_orderbook_ticker: None,
             p2p_privkey: None,
+            request_offers_swap_v2: false,
         }
     }
 

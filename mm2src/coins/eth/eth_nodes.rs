@@ -10,6 +10,7 @@ use crate::node_health::LeftOutCause;
 use crate::swap_evidence::distinct_hosts;
 use common::executor::Timer;
 use common::now_float;
+use common::request_caller::{with_caller, RequestCaller};
 use futures::future::{pending, select, Either};
 use futures::stream::{FuturesUnordered, StreamExt};
 use std::future::Future;
@@ -165,7 +166,10 @@ impl Web3Instance {
                 // A provider not backed by the project's transport (none is built in production) has its own bound, and
                 // the check's bound around the probe.
                 let provider = provider_with_cutoff(&self.web3, bound).unwrap_or_else(|| self.web3.clone());
-                provider.get_block_number().await.is_ok()
+                // The probe counts under `readiness` (CRD ch.35, status note of 2026-12-26 after T35.67, item 2).
+                with_caller(RequestCaller::Readiness, provider.get_block_number())
+                    .await
+                    .is_ok()
             },
         }
     }

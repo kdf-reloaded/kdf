@@ -1543,3 +1543,7 @@ fn the_bytes_of_a_signed_legacy_and_of_a_signed_type_2_transaction_are_read_back
         assert_eq!(read.nonce, signed.nonce, "the transaction read back has another nonce");
     }
 }
+
+/// CRD ch.51 R27a item 3: the EVM sends of a version-two swap that spend or refund a swap payment, over the same stub
+/// nodes.
+mod v2_swap_send;

@@ -1,0 +1,473 @@
+//! The cached balance and allowance reads on the order-matching side (CRD ch.35, status note of 2026-12-27 after
+//! T35.69): the parts of rows T35.70 and T35.73 to T35.75 that the swap checks, `buy`, `sell` and `my_balance` hold.
+//! The parts the coin layer holds are tested in the coins crate.
+//!
+//! A loopback JSON-RPC node plays one chain for a platform coin `ETH` and two tokens `JST` and `JST2`. Every request
+//! it gets is recorded under a label, so a test counts the requests of one entry. The fixture is shared with the test
+//! of the order loop's re-check (CRD ch.57, status note of 2026-12-27 after R57.2.7, row T17).
+
+use super::{check_balance_for_maker_swap, check_balance_for_taker_swap};
+use crate::mm2::lp_ordermatch::{buy_core, sell_core, TakerOrderReq};
+use crate::mm2::rpc::lp_commands_legacy::{my_balance, my_balance_core, MyBalanceRequest};
+use coins::eth::{checksum_address, eth_coin_from_conf_and_request};
+use coins::{CoinProtocol, CoinsContext, FeeApproxStage, MmCoinEnum, ReadMode};
+use common::block_on;
+use common::mm_number::{BigDecimal, MmNumber};
+use mm2_core::mm_ctx::{MmArc, MmCtxBuilder};
+use serde_json::{self as json, json, Value as Json};
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+pub(crate) const JST: &str = "0x2b294f029fde858b2c62184e8390591755521d8e";
+pub(crate) const JST2: &str = "0x0000000000000000000000000000000000000a11";
+const SWAP_CONTRACT: &str = "0x24abe4c71fc658c91313b6552cd40cd808b3ea80";
+const KEY: [u8; 32] = [1u8; 32];
+/// One unit of an 18-decimal coin, in its smallest units.
+pub(crate) const UNIT: u128 = 1_000_000_000_000_000_000;
+
+/// The label of a read of the own platform coin balance.
+pub(crate) const ETH_BALANCE: &str = "eth_getBalance";
+
+pub(crate) fn balance_of(token: &str) -> String { format!("balanceOf {}", token.to_lowercase()) }
+
+pub(crate) fn allowance_of(token: &str) -> String { format!("allowance {} {}", token.to_lowercase(), SWAP_CONTRACT) }
+
+/// What the loopback node answers, and every request it got.
+#[derive(Default)]
+pub(crate) struct NodeState {
+    /// The platform coin balance of the own address, in wei.
+    pub(crate) eth_wei: Mutex<u128>,
+    /// The token balances of the own address, by lower-case contract.
+    pub(crate) tokens: Mutex<HashMap<String, u128>>,
+    /// The allowances for the swap contract, by lower-case contract.
+    pub(crate) allowances: Mutex<HashMap<String, u128>>,
+    seen: Mutex<Vec<String>>,
+}
+
+impl NodeState {
+    fn label(request: &Json) -> String {
+        let method = request["method"].as_str().unwrap_or_default().to_owned();
+        if method != "eth_call" {
+            return method;
+        }
+        let params = &request["params"][0];
+        let to = params["to"].as_str().unwrap_or_default().to_lowercase();
+        let data = params["data"]
+            .as_str()
+            .or_else(|| params["input"].as_str())
+            .unwrap_or_default()
+            .trim_start_matches("0x")
+            .to_lowercase();
+        match data.get(..8) {
+            Some("70a08231") => format!("balanceOf {to}"),
+            Some("dd62ed3e") => format!("allowance {to} 0x{}", &data[data.len() - 40..]),
+            _ => format!("eth_call {to}"),
+        }
+    }
+
+    /// The `result` text of `request`.
+    fn result(&self, request: &Json) -> String {
+        let label = NodeState::label(request);
+        self.seen.lock().unwrap().push(label.clone());
+        let word = |value: u128| format!(r#""0x{value:064x}""#);
+        if label == ETH_BALANCE {
+            return format!(r#""{:#x}""#, *self.eth_wei.lock().unwrap());
+        }
+        if let Some(token) = label.strip_prefix("balanceOf ") {
+            return word(*self.tokens.lock().unwrap().get(token).unwrap_or(&0));
+        }
+        if let Some(rest) = label.strip_prefix("allowance ") {
+            let token = rest.split(' ').next().unwrap();
+            return word(*self.allowances.lock().unwrap().get(token).unwrap_or(&0));
+        }
+        match label.as_str() {
+            "eth_gasPrice" | "eth_maxPriorityFeePerGas" => r#""0x3b9aca00""#.to_owned(),
+            "eth_feeHistory" => concat!(
+                r#"{"oldestBlock":"0x1","baseFeePerGas":["0x3b9aca00","0x3b9aca00"],"#,
+                r#""gasUsedRatio":[0.5],"reward":[["0x3b9aca00"]]}"#
+            )
+            .to_owned(),
+            "eth_estimateGas" => r#""0x5208""#.to_owned(),
+            "eth_getTransactionCount" => r#""0x7""#.to_owned(),
+            "eth_blockNumber" => r#""0x64""#.to_owned(),
+            "eth_decimals" => word(18),
+            other if other.starts_with("eth_call") => word(18),
+            // What the build of a coin asks (the client version) and anything else: a string, as other stub nodes of
+            // this crate answer.
+            _ => r#""stub""#.to_owned(),
+        }
+    }
+
+    fn answer(&self, body: &[u8]) -> String {
+        let reply = |request: &Json| {
+            format!(
+                r#"{{"jsonrpc":"2.0","id":{},"result":{}}}"#,
+                request["id"],
+                self.result(request)
+            )
+        };
+        match json::from_slice::<Json>(body).unwrap_or(Json::Null) {
+            Json::Array(requests) => format!("[{}]", requests.iter().map(reply).collect::<Vec<_>>().join(",")),
+            request => reply(&request),
+        }
+    }
+
+    /// How many requests of `label` came since the last [`NodeState::clear`].
+    pub(crate) fn count(&self, label: &str) -> usize {
+        self.seen.lock().unwrap().iter().filter(|seen| *seen == label).count()
+    }
+
+    pub(crate) fn clear(&self) { self.seen.lock().unwrap().clear(); }
+
+    pub(crate) fn set_eth(&self, units: u128) { *self.eth_wei.lock().unwrap() = units * UNIT; }
+
+    pub(crate) fn set_token(&self, token: &str, units: u128) {
+        self.tokens.lock().unwrap().insert(token.to_lowercase(), units * UNIT);
+    }
+
+    pub(crate) fn set_allowance(&self, token: &str, units: u128) {
+        self.allowances
+            .lock()
+            .unwrap()
+            .insert(token.to_lowercase(), units * UNIT);
+    }
+}
+
+fn serve(state: &NodeState, mut stream: TcpStream) {
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let body_start = loop {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+        }
+        let Some(head_end) = raw.windows(4).position(|window| window == b"\r\n\r\n") else {
+            continue;
+        };
+        let head = String::from_utf8_lossy(&raw[..head_end]).to_lowercase();
+        let content_length = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        if raw.len() >= head_end + 4 + content_length {
+            break head_end + 4;
+        }
+    };
+    let reply = state.answer(&raw[body_start..]);
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+        reply.len()
+    );
+    stream.write_all(response.as_bytes()).ok();
+    stream.flush().ok();
+}
+
+/// The loopback node; its thread stops when the value is dropped.
+pub(crate) struct EvmNode {
+    pub(crate) url: String,
+    pub(crate) state: Arc<NodeState>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for EvmNode {
+    fn drop(&mut self) { self.stop.store(true, Ordering::SeqCst); }
+}
+
+impl EvmNode {
+    pub(crate) fn start() -> EvmNode {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind the stub node");
+        let port = listener.local_addr().expect("local address").port();
+        listener.set_nonblocking(true).expect("non-blocking listener");
+        let stop = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(NodeState::default());
+        let (stop_thread, thread_state) = (stop.clone(), state.clone());
+        std::thread::spawn(move || {
+            while !stop_thread.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(false).ok();
+                        let state = thread_state.clone();
+                        std::thread::spawn(move || serve(&state, stream));
+                    },
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    },
+                    Err(_) => break,
+                }
+            }
+        });
+        EvmNode {
+            url: format!("http://127.0.0.1:{port}"),
+            state,
+            stop,
+        }
+    }
+}
+
+/// The coins-file entries of the chain; `eth_extra` and `jst_extra` are added to the entries of `ETH` and `JST`.
+pub(crate) fn evm_coins_conf(eth_extra: Json, jst_extra: Json) -> Json {
+    let with = |mut entry: Json, extra: &Json| {
+        if let Some(members) = extra.as_object() {
+            entry.as_object_mut().unwrap().extend(members.clone());
+        }
+        entry
+    };
+    json!([
+        with(
+            json!({"coin": "ETH", "mm2": 1, "protocol": {"type": "ETH"}}),
+            &eth_extra
+        ),
+        with(
+            json!({"coin": "JST", "mm2": 1, "decimals": 18, "protocol": {"type": "ERC20",
+                "protocol_data": {"platform": "ETH", "contract_address": checksum_address(JST)}}}),
+            &jst_extra
+        ),
+        json!({"coin": "JST2", "mm2": 1, "decimals": 18, "protocol": {"type": "ERC20",
+            "protocol_data": {"platform": "ETH", "contract_address": JST2}}}),
+    ])
+}
+
+/// The three coins of the chain, built over `node` and registered on `ctx`, whose coins file must hold
+/// [`evm_coins_conf`]. The node answers the balances 5 ETH, 7 JST and 9 JST2 and an allowance of 1000 for each token.
+pub(crate) fn register_evm_coins(ctx: &MmArc, node: &EvmNode) -> [MmCoinEnum; 3] {
+    let build = |ticker: &str| {
+        let conf = coins::coin_conf(ctx, ticker);
+        let protocol = CoinProtocol::from_conf_json(conf["protocol"].clone()).unwrap();
+        let request = json!({
+            "urls": [node.url],
+            "swap_contract_address": checksum_address(SWAP_CONTRACT),
+            // The one node is the trusted node of the swap evidence, so that orders of the coins can be placed.
+            "swap_evidence_node": node.url,
+        });
+        let coin = block_on(eth_coin_from_conf_and_request(
+            ctx, ticker, &conf, &request, &KEY, protocol,
+        ))
+        .unwrap_or_else(|e| panic!("cannot build {ticker}: {e}"));
+        MmCoinEnum::EthCoin(coin)
+    };
+    let coins = [build("ETH"), build("JST"), build("JST2")];
+    let coins_ctx = CoinsContext::from_ctx(ctx).unwrap();
+    let [eth, jst, jst2] = coins.clone();
+    block_on(coins_ctx.add_coin(eth)).unwrap();
+    block_on(coins_ctx.add_token("ETH", jst)).unwrap();
+    block_on(coins_ctx.add_token("ETH", jst2)).unwrap();
+    node.state.set_eth(5);
+    node.state.set_token(JST, 7);
+    node.state.set_token(JST2, 9);
+    node.state.set_allowance(JST, 1000);
+    node.state.set_allowance(JST2, 1000);
+    node.state.clear();
+    coins
+}
+
+struct Chain {
+    ctx: MmArc,
+    eth: MmCoinEnum,
+    jst: MmCoinEnum,
+    jst2: MmCoinEnum,
+    node: EvmNode,
+}
+
+fn chain() -> Chain {
+    let node = EvmNode::start();
+    let conf = json!({
+        "netid": mm2_net_config::SUPPORTED_NETIDS[0],
+        "coins": evm_coins_conf(json!({}), json!({})),
+    });
+    let ctx = MmCtxBuilder::new().with_conf(conf).into_mm_arc();
+    let [eth, jst, jst2] = register_evm_coins(&ctx, &node);
+    Chain {
+        ctx,
+        eth,
+        jst,
+        jst2,
+        node,
+    }
+}
+
+fn one() -> MmNumber { MmNumber::from(1) }
+
+fn units(amount: u32) -> BigDecimal { BigDecimal::from(amount) }
+
+impl Chain {
+    fn state(&self) -> &NodeState { &self.node.state }
+
+    /// The check of a maker order of 1 `my_coin` for `other_coin`.
+    fn maker_check(
+        &self,
+        my_coin: &MmCoinEnum,
+        other_coin: &MmCoinEnum,
+        stage: FeeApproxStage,
+        mode: ReadMode,
+    ) -> bool {
+        let check = check_balance_for_maker_swap(&self.ctx, my_coin, other_coin, one(), None, None, stage, mode);
+        match block_on(check) {
+            Ok(_) => true,
+            Err(e) if e.get_inner().not_sufficient_balance() => false,
+            Err(e) => panic!("the check failed otherwise: {e}"),
+        }
+    }
+
+    /// The check of a taker order of 1 `my_coin` for `other_coin`.
+    fn taker_check(
+        &self,
+        my_coin: &MmCoinEnum,
+        other_coin: &MmCoinEnum,
+        stage: FeeApproxStage,
+        mode: ReadMode,
+    ) -> bool {
+        let check = check_balance_for_taker_swap(&self.ctx, my_coin, other_coin, one(), None, None, stage, mode);
+        match block_on(check) {
+            Ok(()) => true,
+            Err(e) if e.get_inner().not_sufficient_balance() => false,
+            Err(e) => panic!("the check failed otherwise: {e}"),
+        }
+    }
+
+    /// Fills the entries of the platform with the node's amounts through the order-time checks, then sets every
+    /// balance on the node to 0: every entry holds a wrong amount.
+    fn wrong_entries(&self) {
+        for (my_coin, other_coin) in [(&self.eth, &self.jst), (&self.jst, &self.eth)] {
+            assert!(self.maker_check(my_coin, other_coin, FeeApproxStage::OrderIssue, ReadMode::Cached));
+            assert!(self.taker_check(my_coin, other_coin, FeeApproxStage::OrderIssue, ReadMode::Cached));
+        }
+        self.state().set_eth(0);
+        self.state().set_token(JST, 0);
+        self.state().set_allowance(JST, 0);
+        self.state().clear();
+    }
+
+    fn my_balance(&self, ticker: &str, fresh: bool) -> BigDecimal {
+        let request = MyBalanceRequest {
+            coin: ticker.to_owned(),
+            fresh,
+        };
+        block_on(my_balance_core(self.ctx.clone(), request)).unwrap().balance
+    }
+}
+
+// ---- T35.74 -------------------------------------------------------------------------------------------------------
+
+/// The checks of the v1 swap starts read fresh. The v1 maker start (`maker_swap.rs`, `MakerSwap::start`, the call of
+/// `check_balance_for_maker_swap`) and the v1 taker start (`taker_swap.rs`, `TakerSwap::start`, the call of
+/// `check_balance_for_taker_swap`) pass the start stage and the fresh mode; the checks read fresh with the start stage
+/// even when the cached mode is passed. The same checks of an order read the cached amounts.
+#[test]
+fn t35_74_the_balance_checks_of_the_v1_swap_starts_send_their_requests_and_use_the_answers() {
+    let chain = chain();
+    chain.wrong_entries();
+    for mode in [ReadMode::Fresh, ReadMode::Cached] {
+        // The maker of ETH: the ETH balance; the maker of JST: the JST balance, the ETH balance for the fee and the
+        // allowance for the fee of the payment.
+        assert!(!chain.maker_check(&chain.eth, &chain.jst, FeeApproxStage::StartSwap, mode));
+        assert_eq!(chain.state().count(ETH_BALANCE), 1, "{mode:?}");
+        chain.state().clear();
+        assert!(!chain.maker_check(&chain.jst, &chain.eth, FeeApproxStage::StartSwap, mode));
+        assert_eq!(chain.state().count(&balance_of(JST)), 1, "{mode:?}");
+        assert_eq!(chain.state().count(&allowance_of(JST)), 1, "{mode:?}");
+        chain.state().clear();
+        assert!(!chain.taker_check(&chain.eth, &chain.jst, FeeApproxStage::StartSwap, mode));
+        assert!(chain.state().count(ETH_BALANCE) >= 1, "{mode:?}");
+        chain.state().clear();
+        assert!(!chain.taker_check(&chain.jst, &chain.eth, FeeApproxStage::StartSwap, mode));
+        assert!(chain.state().count(&balance_of(JST)) >= 1, "{mode:?}");
+        chain.state().clear();
+    }
+    // An order's check still reads the wrong cached amounts, and sends nothing.
+    assert!(chain.maker_check(&chain.eth, &chain.jst, FeeApproxStage::OrderIssue, ReadMode::Cached));
+    assert!(chain.maker_check(&chain.jst, &chain.eth, FeeApproxStage::OrderIssue, ReadMode::Cached));
+    assert_eq!(chain.state().count(ETH_BALANCE), 0);
+    assert_eq!(chain.state().count(&balance_of(JST)), 0);
+}
+
+fn taker_request(base: &str, rel: &str) -> TakerOrderReq {
+    json::from_value(json!({"base": base, "rel": rel, "volume": "1", "price": "1"})).unwrap()
+}
+
+/// The check of `buy` and `sell` reads fresh (decision D9).
+#[test]
+fn t35_74_the_check_of_buy_and_sell_sends_its_requests_and_uses_the_answers() {
+    let chain = chain();
+    chain.wrong_entries();
+    // `buy` of JST for ETH pays ETH; `sell` of JST for ETH pays JST.
+    let error = match block_on(buy_core(chain.ctx.clone(), taker_request("JST", "ETH"))) {
+        Ok(_) => panic!("buy_core must be refused"),
+        Err(e) => e,
+    };
+    assert!(error.to_string().contains("balance"), "{error}");
+    assert!(chain.state().count(ETH_BALANCE) >= 1);
+    chain.state().clear();
+    let error = match block_on(sell_core(chain.ctx.clone(), taker_request("JST", "ETH"))) {
+        Ok(_) => panic!("sell_core must be refused"),
+        Err(e) => e,
+    };
+    assert!(error.to_string().contains("balance"), "{error}");
+    assert!(chain.state().count(&balance_of(JST)) >= 1);
+}
+
+// ---- T35.73 -------------------------------------------------------------------------------------------------------
+
+/// The `setprice` checks of two tokens (`check_balance_for_maker_swap` with the order stage and the cached mode, as
+/// `setprice` calls it) and the platform coin's `my_balance` send one `eth_getBalance` within one lifetime.
+#[test]
+fn t35_73_the_setprice_checks_of_two_tokens_and_my_balance_send_one_get_balance() {
+    let chain = chain();
+    assert!(chain.maker_check(&chain.jst, &chain.eth, FeeApproxStage::OrderIssue, ReadMode::Cached));
+    assert!(chain.maker_check(&chain.jst2, &chain.eth, FeeApproxStage::OrderIssue, ReadMode::Cached));
+    assert_eq!(chain.my_balance("ETH", false), units(5));
+    assert_eq!(chain.state().count(ETH_BALANCE), 1);
+}
+
+// ---- T35.70 and T35.75: `my_balance` ------------------------------------------------------------------------------
+
+#[test]
+fn t35_70_my_balance_reads_through_the_cache_unless_fresh_is_true() {
+    let chain = chain();
+    assert_eq!(chain.my_balance("JST", false), units(7));
+    chain.state().set_token(JST, 8);
+    assert_eq!(chain.my_balance("JST", false), units(7), "the cached answer");
+    assert_eq!(chain.state().count(&balance_of(JST)), 1);
+    assert_eq!(chain.my_balance("JST", true), units(8), "the fresh answer");
+    assert_eq!(chain.my_balance("JST", true), units(8));
+    assert_eq!(chain.state().count(&balance_of(JST)), 3);
+    // The fresh answer was stored.
+    chain.state().set_token(JST, 9);
+    assert_eq!(chain.my_balance("JST", false), units(8));
+    assert_eq!(chain.state().count(&balance_of(JST)), 3);
+}
+
+/// The legacy form of `my_balance` takes `fresh` too.
+#[test]
+fn t35_70_the_legacy_my_balance_takes_fresh() {
+    let chain = chain();
+    let legacy = |body: Json| {
+        let response = block_on(my_balance(chain.ctx.clone(), body)).unwrap();
+        let body: Json = json::from_slice(response.body()).unwrap();
+        BigDecimal::from_str(body["balance"].as_str().unwrap()).unwrap()
+    };
+    assert_eq!(legacy(json!({"coin": "ETH"})), units(5));
+    chain.state().set_eth(6);
+    assert_eq!(legacy(json!({"coin": "ETH"})), units(5));
+    assert_eq!(legacy(json!({"coin": "ETH", "fresh": false})), units(5));
+    assert_eq!(legacy(json!({"coin": "ETH", "fresh": true})), units(6));
+    assert_eq!(chain.state().count(ETH_BALANCE), 2);
+}
+
+#[test]
+fn t35_75_fresh_given_as_a_string_is_an_error_naming_the_key() {
+    let chain = chain();
+    let error = block_on(my_balance(chain.ctx.clone(), json!({"coin": "ETH", "fresh": "true"}))).unwrap_err();
+    assert!(error.contains("fresh"), "{error}");
+    let error = json::from_value::<MyBalanceRequest>(json!({"coin": "ETH", "fresh": "true"}))
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("fresh"), "{error}");
+    assert_eq!(chain.state().count(ETH_BALANCE), 0);
+}

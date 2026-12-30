@@ -124,6 +124,14 @@ pub(super) enum WalletSendFailure {
     WithoutMarker,
     /// The error of the send carries the marker: the send signed nothing because the node is stopping.
     WithMarker,
+    /// The send saved its transaction before the broadcast, or broadcast a saved one again
+    /// (`swap_v2_signed_store.rs`): the state, run again, signs nothing new, since it either finds no saved bytes,
+    /// and so nothing was broadcast, or broadcasts the saved ones again. While the node is stopping the abort is not
+    /// stored, whatever the error.
+    SavedFirst,
+    /// Not a send: the saved transactions of the swap could not be read, so the state did not send. The abort is
+    /// never stored, whether or not the node is stopping, and the swap resumes at this state at the next start.
+    SavedSendsNotRead,
 }
 
 impl WalletSendFailure {
@@ -157,18 +165,26 @@ pub(super) fn decide_v2_transition(
     wallet_send: Option<WalletSendFailure>,
     stopping: bool,
 ) -> V2Answer {
+    if wallet_send == Some(WalletSendFailure::SavedSendsNotRead) {
+        return V2Answer::EndWithoutStoring;
+    }
     if !stopping {
         return V2Answer::StoreAndGo;
     }
     match (transition, wallet_send) {
-        // The abort after a wallet send that has no marker is saved as without a stop: those states, run again,
-        // send without looking for an earlier send.
+        // The abort after a plain wallet send that has no marker is saved as without a stop: such a send, run
+        // again, sends without looking for an earlier send. A send that saves its transaction first is not.
         (V2Transition::Failure, Some(WalletSendFailure::WithoutMarker)) => V2Answer::StoreAndGo,
         (V2Transition::Failure, _) => V2Answer::EndWithoutStoring,
         (V2Transition::Success, _) => V2Answer::StoreAndEnd,
         (V2Transition::SuccessFinal, _) => V2Answer::StoreAndGo,
     }
 }
+
+/// The error of a run that ended because the saved transactions of its swap could not be read.
+pub(super) const SAVED_SENDS_NOT_READ: &str =
+    "the saved signed transactions of the swap could not be read, nothing was sent, and the swap resumes at this step \
+     at the next start";
 
 /// The answer of a v2 machine to a transition whose event is named `event` and counts as `transition`: the decision
 /// of [`decide_v2_transition`] with the error the run ends with.
@@ -180,6 +196,11 @@ pub(super) fn answer_for_transition(
     match decide_v2_transition(transition, wallet_send, stopping) {
         V2Answer::StoreAndGo => TransitionAnswer::StoreAndGo,
         V2Answer::StoreAndEnd => TransitionAnswer::StoreAndEnd(MmError::new(SwapStateMachineError::StopBeforeNextStep)),
+        V2Answer::EndWithoutStoring if wallet_send == Some(WalletSendFailure::SavedSendsNotRead) => {
+            TransitionAnswer::EndWithoutStoring(MmError::new(SwapStateMachineError::Storage(
+                SAVED_SENDS_NOT_READ.to_owned(),
+            )))
+        },
         V2Answer::EndWithoutStoring => {
             TransitionAnswer::EndWithoutStoring(MmError::new(SwapStateMachineError::StopEventNotSaved { event }))
         },
@@ -277,6 +298,7 @@ mod tests {
         TransactionIdentifier {
             tx_hex: BytesJson::default(),
             tx_hash: BytesJson::default(),
+            chain_refund: None,
         }
     }
 
@@ -780,6 +802,61 @@ mod tests {
         }
     }
 
+    /// CRD ch.52 T24 item 4 with the send that saves its transaction first (`swap_v2_signed_store.rs`): its failure
+    /// is not stored while the node is stopping, whatever its error, since the state run again signs nothing new;
+    /// without a stop the abort is stored. A failure of the plain send keeps the rule of its marker.
+    #[test]
+    fn a_failed_saved_first_send_is_not_stored_while_stopping() {
+        let cases = [
+            (maker_aborted().stop_class(), "maker"),
+            (taker_aborted().stop_class(), "taker"),
+        ];
+        for (class, role) in cases {
+            let send = Some(WalletSendFailure::SavedFirst);
+            let answer = answer_for_transition(class, send, true);
+            assert_eq!(
+                kind(&answer),
+                "end without storing",
+                "the {role} abort after a saved-first send is stored while stopping"
+            );
+            match answer {
+                TransitionAnswer::EndWithoutStoring(e) => assert!(e.get_inner().is_node_stop()),
+                _ => unreachable!(),
+            }
+            let answer = answer_for_transition(class, send, false);
+            assert_eq!(kind(&answer), "store and go", "the {role} abort changed without a stop");
+
+            let plain = Some(WalletSendFailure::of_error_text("connection refused"));
+            assert_eq!(kind(&answer_for_transition(class, plain, true)), "store and go");
+        }
+    }
+
+    /// The saved transactions of the swap could not be read: the abort that carries it is never stored, with or
+    /// without a stop, and the run ends with a storage error, not a stop.
+    #[test]
+    fn an_unread_store_of_saved_sends_ends_the_run_without_an_event() {
+        let cases = [
+            (maker_aborted().stop_class(), "maker"),
+            (taker_aborted().stop_class(), "taker"),
+        ];
+        for (class, role) in cases {
+            for stopping in [false, true] {
+                let answer = answer_for_transition(class, Some(WalletSendFailure::SavedSendsNotRead), stopping);
+                match answer {
+                    TransitionAnswer::EndWithoutStoring(e) => {
+                        assert!(!e.get_inner().is_node_stop(), "the {role} end is told as a stop");
+                        let told = matches!(
+                            e.into_inner(),
+                            SwapStateMachineError::Storage(text) if text == SAVED_SENDS_NOT_READ
+                        );
+                        assert!(told, "the {role} end does not say that the saved sends were not read");
+                    },
+                    _ => panic!("the {role} abort after an unread store is stored (stopping: {stopping})"),
+                }
+            }
+        }
+    }
+
     /// The texts of the v2 stop errors are the texts of the lines of the legacy runs.
     #[test]
     fn the_v2_stop_errors_read_as_the_lines_of_the_legacy_runs() {
@@ -878,10 +955,11 @@ mod tests {
         }
     }
 
-    /// The two v2 machines cannot be built in a unit test, so the hand-over of the marker is pinned at the source
-    /// level. In the state that sends the wallet payment, the member `wallet_send_failure` is set from the error
-    /// value of the send (`WalletSendFailure::of_error_text`) before the first transition that follows the call, and
-    /// the hook of the machine takes the member.
+    /// The two v2 machines cannot be built in a unit test, so the hand-over of the failure is pinned at the source
+    /// level. In the state that sends the wallet payment, the saved transactions are read before the send, the send
+    /// goes through the step of `swap_v2_signed_store.rs`, which reads the error value of a plain send
+    /// (`WalletSendFailure::of_error_text`), and the member `wallet_send_failure` is set from the answer of the step
+    /// before the first transition that follows the call; the hook of the machine takes the member.
     #[test]
     fn each_v2_wallet_send_hands_the_marker_to_its_machine_before_the_transition() {
         let machines = [
@@ -889,23 +967,32 @@ mod tests {
                 "maker",
                 include_str!("maker_swap_v2.rs"),
                 " State for TakerFundingReceived<M, T> {",
+                "saved_maker_payment(",
                 ".send_maker_payment_v2(",
             ),
             (
                 "taker",
                 include_str!("taker_swap_v2.rs"),
                 " State for Negotiated<M, T> {",
+                "saved_taker_funding(",
                 ".send_taker_funding(",
             ),
         ];
-        for (role, source, state, call) in machines {
+        for (role, source, state, read, call) in machines {
             // The state, not an import, a comment or a test: its impl header, then the first call after it.
             let state_at = source.find(state).expect("the state of the send is missing");
             let in_state = &source[state_at..];
+            let read_at = in_state
+                .find(read)
+                .expect("the saved transactions are not read in the state");
             let call_at = in_state.find(call).expect("the send is not called in its state");
+            assert!(
+                read_at < call_at,
+                "the {role} state sends before it reads the saved transactions"
+            );
             let after_call = &in_state[call_at..];
             let sets_at = after_call
-                .find("wallet_send_failure = Some(WalletSendFailure::of_error_text(")
+                .find("wallet_send_failure = Some(failure)")
                 .expect("the member is not set after the send");
             let transition_at = after_call
                 .find("change_state(")
@@ -922,6 +1009,12 @@ mod tests {
                 "the {role} hook does not take the member"
             );
         }
+        let step = include_str!("swap_v2_signed_store.rs");
+        let plain_at = step.find("match plain().await").expect("the plain send is missing");
+        assert!(
+            step[plain_at..].contains("WalletSendFailure::of_error_text(&e.get_plain_text_format())"),
+            "the step does not read the error value of the plain send"
+        );
     }
 
     #[test]
@@ -948,7 +1041,7 @@ mod tests {
         use WalletSendFailure::*;
         // Not stopping: every answer is store and go.
         for transition in [Success, SuccessFinal, Failure] {
-            for send in [None, Some(WithoutMarker), Some(WithMarker)] {
+            for send in [None, Some(WithoutMarker), Some(WithMarker), Some(SavedFirst)] {
                 assert_eq!(decide_v2_transition(transition, send, false), StoreAndGo);
             }
         }
@@ -958,6 +1051,16 @@ mod tests {
         // A failed wallet send: stored without the marker, not stored with it.
         assert_eq!(decide_v2_transition(Failure, Some(WithoutMarker), true), StoreAndGo);
         assert_eq!(decide_v2_transition(Failure, Some(WithMarker), true), EndWithoutStoring);
+        // A failed send that saved first is not stored while stopping; an unread store is never stored.
+        assert_eq!(decide_v2_transition(Failure, Some(SavedFirst), true), EndWithoutStoring);
+        assert_eq!(
+            decide_v2_transition(Failure, Some(SavedSendsNotRead), true),
+            EndWithoutStoring
+        );
+        assert_eq!(
+            decide_v2_transition(Failure, Some(SavedSendsNotRead), false),
+            EndWithoutStoring
+        );
     }
 
     #[test]

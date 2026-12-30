@@ -38,7 +38,7 @@ pub(crate) const FEE_PRIORITY_LEVEL_N: usize = 3;
 /// The `Display` impl yields the lower-case provider name and is part of the
 /// JSON response surface (`source` field of `FeePerGasEstimated`); see the
 /// module-level invariants.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub enum EstimationSource {
     /// No data has been gathered yet.
     #[default]
@@ -71,7 +71,7 @@ pub(crate) enum PriorityLevelId {
 }
 
 /// Estimated fee caps for a single priority tier (wei).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct FeePerGasLevel {
     /// Tip paid to the validator above the base fee, in wei.
     pub max_priority_fee_per_gas: U256,
@@ -88,7 +88,7 @@ pub struct FeePerGasLevel {
 /// `base_fee` is the next-block base fee in wei. Per-tier caps live in
 /// [`FeePerGasLevel`]. Trend strings are provider-supplied free-form labels
 /// (e.g. `"up"`, `"stable"`).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct FeePerGasEstimated {
     /// Predicted base fee for the next block, in wei.
     pub base_fee: U256,

@@ -1,6 +1,6 @@
 # Plan: a swap's confirmation wait and its spend look move past a bad Electrum server
 
-**Status:** planning — **Last reviewed:** 2026-11-21
+**Status:** in progress (steps 1 and 2 built in PR #461, step 4 in PR #634; no result of step 3, the optional lab row, is recorded here) — **Last reviewed:** 2026-12-26
 
 **CRD:** ch.38 R38.6.4o item 6 (dated status note), the known-limitations bullet of its as-built note
 (status note), D38.6.4o.3 (status note), T38.6.4o.23 and T38.6.4o.24 (new); ch.51 R31a (dated status

@@ -169,6 +169,66 @@ pub(crate) fn funding_refund_gate_cap_text(ticker: &str, reason: &str) -> String
     cap_text(Read::Gate, ticker, reason, "taker funding")
 }
 
+/// The text of the event that ends the refund step of `owner` (`maker` or `taker`) whose payment on `ticker` the chain
+/// did not refund by the time the wait for the chain's refund ends (CRD ch.18, status note of 2026-12-29 after
+/// D18.11.3, item 2): the chain is past the expiry height of the payment's HTLC by the blocks of the wait, and the
+/// machine's own refund deadline has passed.
+pub(crate) fn chain_refund_overdue_text(ticker: &str, owner: &str) -> String {
+    format!(
+        "The chain did not refund the {owner} payment on {ticker} within the blocks the wait for its refund allows; \
+         the payment is not refunded; run `recover_funds_of_swap` to look at it again"
+    )
+}
+
+/// The text of the event that ends the maker's refund step whose payment on `ticker` the other side has claimed: the
+/// payment is not refunded, and there is nothing to wait for.
+pub(crate) fn own_payment_claimed_text(ticker: &str) -> String {
+    format!("The maker payment on {ticker} was claimed by the other side; it is not refunded")
+}
+
+/// How a text names a refund `tx` that was found: a refund the chain made by itself by the HTLC id and the closing
+/// height, any other by `prefix` and the transaction hash (CRD ch.18, status note of 2026-12-29 after D18.11.3,
+/// item 4).
+pub(crate) fn refund_by_text(tx: &coins::TransactionEnum, prefix: &str) -> String {
+    match tx.chain_refund() {
+        Some(refund) => format!(
+            "the chain (HTLC {}, closing height {})",
+            refund.htlc_id, refund.closed_block
+        ),
+        None => format!("{prefix} {:02x}", tx.tx_hash()),
+    }
+}
+
+/// The name of a claim that was not found and is stood in for by the secret of the HTLC record: it has no hash.
+pub(crate) const CLAIM_FROM_RECORD_TEXT: &str = "the claim read from the HTLC record";
+
+/// The text of a found spend in a line of the form "by {spend}": the transaction hash, or for the stand-in of a claim
+/// that was not found a name without a hash (a hash of it exists on no chain).
+pub(crate) fn spend_in_text(tx: &coins::TransactionEnum) -> String {
+    if tx.is_claim_from_record() {
+        return CLAIM_FROM_RECORD_TEXT.to_owned();
+    }
+    format!("{:02x}", tx.tx_hash())
+}
+
+/// The same for a text of the form "in {refund}": the transaction hash, or for a refund by the chain the block of its
+/// closing height and the HTLC id.
+pub(crate) fn refund_in_text(tx: &coins::TransactionEnum) -> String {
+    match tx.chain_refund() {
+        Some(refund) => format!("the block {} (HTLC {})", refund.closed_block, refund.htlc_id),
+        None => format!("{:02x}", tx.tx_hash()),
+    }
+}
+
+/// The text of the event that ends the taker's search for the secret of a claim it cannot read, once the maker payment
+/// has reached its refund time. `ticker` is the taker coin's, `maker_ticker` the maker coin's.
+pub(crate) fn claimed_secret_unread_text(ticker: &str, maker_ticker: &str) -> String {
+    format!(
+        "{ticker} taker payment was claimed by the other side, but its secret could not be read; the {maker_ticker} \
+         maker payment has reached its refund time; manual recovery applies"
+    )
+}
+
 /// The text of the event that ends the taker's wait for the secret of the maker's spend of the taker payment
 /// (`ticker`) once the maker's refund `refund_hash` of its payment (`maker_ticker`) is final: the claim of the maker
 /// payment cannot succeed any more. `reason` is the last error of the read; it only decides the kind and is not part
@@ -272,9 +332,9 @@ impl WaitLog {
         let (level, text) = self.next_line(ticker, read, reason);
         let first = level == Level::Warn;
         if first {
-            warn!("Swap {}: {}", swap_uuid, text);
+            warn!("Swap {}: {}", id_for_log(swap_uuid), text);
         } else {
-            debug!("Swap {}: {}", swap_uuid, text);
+            debug!("Swap {}: {}", id_for_log(swap_uuid), text);
         }
         debug!(
             "Swap {}: {} on {}: {}",
@@ -571,6 +631,20 @@ mod tests {
         assert!(
             !text.contains("mandatory-script-verify"),
             "the node text must stay out of the line"
+        );
+    }
+}
+
+#[cfg(test)]
+mod chain_refund_text_tests {
+    use super::chain_refund_overdue_text;
+
+    #[test]
+    fn the_overdue_text_is_one_sentence_with_single_spaces() {
+        assert_eq!(
+            chain_refund_overdue_text("IRIS", "maker"),
+            "The chain did not refund the maker payment on IRIS within the blocks the wait for its refund allows; the \
+             payment is not refunded; run `recover_funds_of_swap` to look at it again"
         );
     }
 }

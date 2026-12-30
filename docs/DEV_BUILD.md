@@ -255,9 +255,9 @@ cargo +nightly-2026-05-08 fmt -p coins
 # Format multiple crates you modified:
 cargo +nightly-2026-05-08 fmt -p coins -p mm2_main
 
-# Format all non-patched KDF packages (CI equivalent):
-pkgs=$(cargo metadata --no-deps --format-version 1 \
-  | jq -r '.packages[] | select(.manifest_path | test("-patched/") | not) | .name')
+# Format all first-party packages (CI equivalent; every package not in the
+# vendored list of Cargo.toml):
+pkgs=$(scripts/first-party-packages.sh)
 args=(); for p in $pkgs; do args+=(-p "$p"); done
 cargo +nightly-2026-05-08 fmt "${args[@]}"
 

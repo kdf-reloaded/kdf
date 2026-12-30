@@ -264,7 +264,11 @@ pub(crate) async fn look_after_send(
             info!("{}", look_broadcast_text(ticker, hash, ask.hosts, hosts, secs));
         }
         broadcasts += 1;
-        if rebroadcast_signed_tx(&nodes_to_ask(&coin.web3_instances), &raw).await == PaymentRebroadcast::Refused {
+        let answer = rebroadcast_signed_tx(&nodes_to_ask(&coin.web3_instances), &raw).await;
+        // CRD ch.35, status note of 2026-12-27 after T35.69, item 3: a rebroadcast of a kept transaction drops the
+        // cached reads of the platform after the attempt, whatever its outcome.
+        coin.drop_cached_reads();
+        if answer == PaymentRebroadcast::Refused {
             return ended(LookEnd::EveryNodeRefused);
         }
         last_ask = Some((ask.hosts, hosts, secs));

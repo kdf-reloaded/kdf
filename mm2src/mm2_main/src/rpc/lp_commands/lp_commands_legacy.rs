@@ -20,11 +20,12 @@
 use coins::utxo::rpc_clients::with_call_budget;
 use coins::{disable_coin as disable_coin_impl, disable_coin_of_instance, disable_platform_with_dependents,
             lp_coinfind, lp_coinfind_registered, lp_coininit, CoinBalance, CoinsContext, DisableCoinError, MmCoinEnum,
-            MyBalanceRpcError};
+            MyBalanceRpcError, ReadMode};
 use common::custom_futures::FutureTimerExt;
 use common::executor::{spawn, Timer};
 use common::log::{error, warn};
 use common::mm_number::BigDecimal;
+use common::request_caller::{with_caller, RequestCaller};
 use common::{rpc_err_response, rpc_response, HyRes};
 use futures::compat::Future01CompatExt;
 use http::Response;
@@ -538,11 +539,28 @@ pub async fn metrics(ctx: MmArc) -> Result<Response<Vec<u8>>, String> {
     }
 }
 
-/// The request of `my_balance` (legacy members, unchanged).
+/// The request of `my_balance` (legacy members, unchanged, and `fresh`).
 #[derive(Deserialize)]
 pub struct MyBalanceRequest {
     pub coin: String,
+    /// `true` reads the balance with a request and stores the answer in the cache of the coin's platform; absent or
+    /// `false` reads it through that cache (CRD ch.35, status note of 2026-12-27 after T35.69, item 6). A coin without
+    /// a cache reads as before either way.
+    #[serde(default, deserialize_with = "deserialize_fresh")]
+    pub fresh: bool,
 }
+
+/// `fresh` is a boolean; a value of another type is an error naming the key (CRD ch.35, status note of 2026-12-27
+/// after T35.69, item 6).
+fn deserialize_fresh<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    let value = <Json as serde::Deserialize>::deserialize(deserializer)?;
+    value
+        .as_bool()
+        .ok_or_else(|| serde::de::Error::custom(fresh_key_error(&value)))
+}
+
+/// The error of a `fresh` that is not a boolean.
+fn fresh_key_error(value: &Json) -> String { format!("`fresh` must be a boolean, got {value}") }
 
 /// The success of `my_balance`: the whole legacy body, a bare object. The members keep the order of the legacy body.
 #[derive(Serialize)]
@@ -577,7 +595,18 @@ pub async fn my_balance_core(
             )))
         },
     };
-    let balance = coin.my_balance().compat().await.mm_err(MyBalanceRpcError::from)?;
+    // Item 6: `fresh: true` reads with a request and stores the answer; otherwise the cached read. Only the EVM family
+    // keeps a cache; every other coin reads as before.
+    let read = async {
+        match (&coin, req.fresh) {
+            (MmCoinEnum::EthCoin(eth_coin), true) => eth_coin.refreshed_balance().await,
+            (_, true) => coin.my_balance().compat().await,
+            (_, false) => coin.my_balance_by_mode(ReadMode::Cached).compat().await,
+        }
+    };
+    let balance = with_caller(RequestCaller::MyBalance, read)
+        .await
+        .mm_err(MyBalanceRpcError::from)?;
     let address = coin.my_address().map_to_mm(MyBalanceRpcError::InternalError)?;
     // The EVM family alone knows the field; its one report rule decides the value (CRD ch.63 §63.3.3, R18).
     let gasfree_address = match &coin {
@@ -596,7 +625,12 @@ pub async fn my_balance_core(
 /// Get my_balance of a coin
 pub async fn my_balance(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>, String> {
     let coin = try_s!(req["coin"].as_str().ok_or("No 'coin' field")).to_owned();
-    legacy_bare(my_balance_core(ctx, MyBalanceRequest { coin }).await)
+    // Item 6: an absent `fresh` is `false`; a value that is not a boolean is an error naming the key.
+    let fresh = match &req["fresh"] {
+        Json::Null if req.get("fresh").is_none() => false,
+        value => try_s!(value.as_bool().ok_or_else(|| fresh_key_error(value))),
+    };
+    legacy_bare(my_balance_core(ctx, MyBalanceRequest { coin, fresh }).await)
 }
 
 /// The typed core of `stop`: raises the stop event and schedules the shutdown, which starts shortly after the answer

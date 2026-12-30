@@ -1,8 +1,10 @@
 use super::check_balance::{check_base_coin_balance_for_swap, check_my_coin_balance_for_swap, CheckBalanceError,
                            CheckBalanceResult};
 use super::display_amounts::{display_decimals, display_rounded_up, display_truncated, DisplayDecimals};
-use super::evidence_wait::{clock_secs, maker_refund_cap_text, maker_refund_gate_cap_text, non_final_retry_text,
-                           retry_while_undetermined, undetermined_refund_deadline, with_fix_hint, Read, WaitLog};
+use super::evidence_wait::{chain_refund_overdue_text, clock_secs, maker_refund_cap_text, maker_refund_gate_cap_text,
+                           non_final_retry_text, own_payment_claimed_text, refund_by_text, refund_in_text,
+                           retry_while_undetermined, spend_in_text, undetermined_refund_deadline, with_fix_hint, Read,
+                           WaitLog};
 use super::kept_send_follow::{followed_send, kept_refund_is_held, tx_of_the_failure_event, wait_if_followed,
                               with_wait_end, FollowedStep, KeptSendEnd, KeptSendPacing, KEPT_SEND_PACING};
 use super::legacy_claim_wait::{broadcast_recorded_claim, classify_claim_look, maker_claim_ended_at_once_text,
@@ -10,6 +12,8 @@ use super::legacy_claim_wait::{broadcast_recorded_claim, classify_claim_look, ma
                                send_legacy_claim, wait_for_own_claim, ClaimLook, ClaimRecheck, ClaimWait,
                                ClaimWaitEnd, ClaimWaitPacing, OwnClaim, RecheckTexts, RecordedClaimSent,
                                CLAIM_WAIT_PACING};
+use super::lock_choice::{lock_choice_name, maker_payment_block_lock, taker_payment_block_lock,
+                         MAKER_PAYMENT_LOCKTIME_MULTIPLIER};
 use super::one_host_followup::{one_host_refund_text, OneHostTry};
 use super::payment_retry::{PaymentRole, SavedPayment};
 use super::pubkey_banning::ban_pubkey_on_failed_swap;
@@ -18,6 +22,7 @@ use super::resumed_payment::{ask_after_failed_send, ask_already_sent_resumed, fa
                              no_node_took_it_text, not_sent_after_bound_text, undetermined_at_cap_text,
                              FailedSendStep, FailedSendWait, PaymentQuestion, ResumedPaymentAnswer,
                              ResumedPaymentPacing, RESUMED_PAYMENT_PACING};
+use super::signature_refusal::{say_refused_signature, with_signature_phrase};
 use super::stale_tip_watch::{sleep_observing_tip, StaleTipWatch};
 use super::swap_lock::{hand_over_if_lost, run_while_lock_held, LockOutcome, SwapLock, SwapLockOps};
 use super::trade_preimage::{TradePreimageRequest, TradePreimageRpcError, TradePreimageRpcResult};
@@ -41,8 +46,8 @@ use coins::one_host_refund::{within, OneHostScope};
 use coins::saved_payment::SwapPaymentArgs;
 use coins::swap_evidence::{is_mined_and_failed, is_not_in_sent_state, is_undetermined};
 use coins::{CanRefundHtlc, ClaimGasStep, DexFee, FeeApproxStage, FoundSwapTxSpend, LegacyClaimant, MmCoinEnum,
-            PaymentInstructions, TradeFee, TradePreimageValue, TransactionEnum, TransactionErr, TransactionFut,
-            ValidateFeeArgs, ValidatePaymentInput};
+            OwnPaymentLook, PaymentBlockLock, PaymentInstructions, ReadMode, TradeFee, TradePreimageValue,
+            TransactionEnum, TransactionErr, TransactionFut, ValidateFeeArgs, ValidatePaymentInput};
 use common::custom_futures::FutureTimerExt;
 use common::log::{debug, error, id_for_log, info, warn};
 use common::mm_number::{BigDecimal, MmNumber};
@@ -213,6 +218,11 @@ pub struct MakerSwapData {
     pub taker_coin_htlc_pubkey: Option<H264Json>,
     /// Temporary privkey used to sign P2P messages when applicable
     pub p2p_privkey: Option<SerializableSecp256k1Keypair>,
+    /// Whether the block lock of the maker payment is the multiplied one (CRD ch.18 R18.11.82). Written as `true`
+    /// when the swap's lock choice is multiplied and omitted otherwise; an absent member reads as the base choice,
+    /// which also reads every record saved before it existed or by another node.
+    #[serde(default, skip_serializing_if = "coins::swap_evidence::is_false")]
+    pub maker_lock_multiplied: bool,
 }
 
 impl MakerSwapData {
@@ -339,6 +349,8 @@ impl OwnClaim for MakerSwap {
     fn claim_ctx(&self) -> &MmArc { &self.ctx }
 
     fn claim_uuid(&self) -> &Uuid { &self.uuid }
+
+    fn claim_role(&self) -> &'static str { "maker" }
 
     fn claim_coin(&self) -> &MmCoinEnum { &self.taker_coin }
 
@@ -476,6 +488,11 @@ async fn confirm_found_spend(
     confirmations: u64,
     bound_secs: u64,
 ) -> Result<(), String> {
+    // The claim read from the HTLC record was never sent: no transaction of it exists to confirm. The state of the
+    // HTLC, read from the chain, is the answer already.
+    if tx.is_claim_from_record() {
+        return Ok(());
+    }
     coin.wait_for_confirmations(
         &tx.tx_hex(),
         confirmations,
@@ -511,6 +528,9 @@ pub struct MakerSwap {
     mutable: RwLock<MakerSwapMut>,
     conf_settings: SwapConfirmationsSettings,
     payment_locktime: u64,
+    /// The lock choice a swap that starts now saves in its `Started` data (CRD ch.18 R18.11.81, R18.11.82). It is
+    /// read at the start only; a swap that is restored reads the choice from its saved data and never derives it.
+    lock_multiplied: bool,
     /// Temporary privkey used to sign P2P messages when applicable
     p2p_privkey: Option<KeyPair>,
     /// Whether this process started the swap (`RunMakerSwapInput::StartNew`) rather than restoring it from
@@ -537,6 +557,16 @@ const TAKER_WAIT_FOR_MAKER_PAYMENT_SECS: u64 = 600;
 /// The bound of one read of the maker's own payment before its refund (CRD ch.51, status note of 2026-12-19 after
 /// R118, item 4), the bound of one look of the taker's refund chain (R31a).
 pub(super) const OWN_REFUND_READ_SECS: f64 = 120.;
+
+/// How the wait for the chain's refund of the maker payment ended ([`MakerSwap::wait_for_chain_refund`]).
+enum ChainRefundEnd {
+    /// The step ends with these events: the refund by the chain, or the failure of the wait.
+    Done(Vec<MakerSwapEvent>),
+    /// The other side claimed the maker payment.
+    Claimed,
+    /// The record holds no maker payment; the step goes on as before.
+    NoPayment,
+}
 
 /// After a maker payment send that ended with an error, and after the bound of
 /// [`TAKER_WAIT_FOR_MAKER_PAYMENT_SECS`]: this many asks in a row that answer that no node returns the kept
@@ -782,6 +812,7 @@ impl MakerSwap {
             taker_payment_spend_attempted: AtomicBool::new(false),
             conf_settings,
             payment_locktime,
+            lock_multiplied: false,
             p2p_privkey,
             started_in_this_process: AtomicBool::new(false),
             resumed_at_payment_step: AtomicBool::new(false),
@@ -803,6 +834,25 @@ impl MakerSwap {
             }),
             ctx,
         }
+    }
+
+    /// The block lock figure of the maker payment, from the start data the swap holds, whether the swap started in
+    /// this run or was restored: the choice is read from the data and never derived again (CRD ch.18 R18.11.82,
+    /// R18.11.83).
+    fn own_payment_block_lock(&self) -> PaymentBlockLock {
+        let r = self.r();
+        maker_payment_block_lock(
+            r.data.maker_lock_multiplied,
+            r.data.lock_duration,
+            r.data.maker_payment_lock,
+            r.data.started_at,
+        )
+    }
+
+    /// Sets the lock choice that the swap saves when it starts (CRD ch.18 R18.11.81): `true` is multiplied.
+    pub(crate) fn with_lock_multiplied(mut self, multiplied: bool) -> Self {
+        self.lock_multiplied = multiplied;
+        self
     }
 
     /// Returns the network configuration for this swap's netid.
@@ -882,6 +932,7 @@ impl MakerSwap {
             maker_payment_trade_fee: maker_payment_trade_fee.clone(),
             taker_payment_spend_trade_fee: taker_payment_spend_trade_fee.clone(),
         };
+        // CRD ch.35, status note of 2026-12-27 after T35.69, item 1: a swap start reads fresh.
         match check_balance_for_maker_swap(
             &self.ctx,
             &self.maker_coin,
@@ -890,6 +941,7 @@ impl MakerSwap {
             Some(&self.uuid),
             Some(params),
             stage,
+            ReadMode::Fresh,
         )
         .await
         {
@@ -985,7 +1037,7 @@ impl MakerSwap {
             maker_payment_requires_nota: Some(self.conf_settings.maker_coin_nota),
             taker_payment_confirmations: self.conf_settings.taker_coin_confs,
             taker_payment_requires_nota: Some(self.conf_settings.taker_coin_nota),
-            maker_payment_lock: started_at + self.payment_locktime * 2,
+            maker_payment_lock: started_at + self.payment_locktime * MAKER_PAYMENT_LOCKTIME_MULTIPLIER,
             my_persistent_pub: self.my_persistent_pub.into(),
             uuid: self.uuid,
             maker_coin_start_block,
@@ -999,7 +1051,16 @@ impl MakerSwap {
             taker_coin_htlc_privkey,
             taker_coin_htlc_pubkey: Some(taker_coin_htlc_pubkey.into()),
             p2p_privkey: self.p2p_privkey.map(SerializableSecp256k1Keypair::from),
+            maker_lock_multiplied: self.lock_multiplied,
         };
+
+        // CRD ch.18 R18.11.85: one debug line at swap start.
+        debug!(
+            "Swap {} lock choice: maker coin {}, {}",
+            id_for_log(&self.uuid),
+            self.maker_coin.ticker(),
+            lock_choice_name(self.lock_multiplied)
+        );
 
         Ok((Some(MakerSwapCommand::Negotiate), vec![MakerSwapEvent::Started(data)]))
     }
@@ -1182,6 +1243,7 @@ impl MakerSwap {
                 MakerSwapEvent::TakerFeeValidated(TransactionIdentifier {
                     tx_hex: Vec::new().into(),
                     tx_hash: Vec::new().into(),
+                    chain_refund: None,
                 }),
             ]));
         }
@@ -1232,6 +1294,7 @@ impl MakerSwap {
         let fee_ident = TransactionIdentifier {
             tx_hex: taker_fee.tx_hex().into(),
             tx_hash: hash,
+            chain_refund: None,
         };
 
         Ok((Some(MakerSwapCommand::SendPayment), vec![
@@ -1500,7 +1563,8 @@ impl MakerSwap {
                         ]));
                     }
 
-                    let payment_fut = self.maker_coin.send_maker_payment(
+                    let payment_fut = self.maker_coin.send_maker_payment_with_block_lock(
+                        self.own_payment_block_lock(),
                         self.r().data.maker_payment_lock as u32,
                         &*self.r().my_maker_coin_htlc_pub,
                         &*self.r().other_maker_coin_htlc_pub,
@@ -1511,18 +1575,24 @@ impl MakerSwap {
 
                     match payment_fut.compat().await {
                         Ok(t) => t,
-                        Err(err) => match self.maker_payment_after_failed_send(&err, &secret_hash, pacing).await {
-                            Ok(found) => found,
-                            Err(text) => {
-                                // CRD ch.51, status note of 2026-12-14 after R50A: the event that ends the wait
-                                // after a failed send holds the transaction that the error of the send kept.
-                                return Ok((Some(MakerSwapCommand::Finish), vec![
-                                    MakerSwapEvent::MakerPaymentTransactionFailed(SwapError::of_failed_send(
-                                        ERRL!("{}", text),
-                                        err.get_tx().as_ref(),
-                                    )),
-                                ]));
-                            },
+                        Err(err) => {
+                            // CRD ch.51 §51.6M, status note of 2026-12-29, item 3: a refusal of the payment's
+                            // signatures is named.
+                            let ticker = self.maker_coin.ticker();
+                            say_refused_signature(&self.uuid, "maker", ticker, "payment", &err.get_plain_text_format());
+                            match self.maker_payment_after_failed_send(&err, &secret_hash, pacing).await {
+                                Ok(found) => found,
+                                Err(text) => {
+                                    // CRD ch.51, status note of 2026-12-14 after R50A: the event that ends the wait
+                                    // after a failed send holds the transaction that the error of the send kept.
+                                    return Ok((Some(MakerSwapCommand::Finish), vec![
+                                        MakerSwapEvent::MakerPaymentTransactionFailed(SwapError::of_failed_send(
+                                            with_signature_phrase(ERRL!("{}", text), ticker),
+                                            err.get_tx().as_ref(),
+                                        )),
+                                    ]));
+                                },
+                            }
                         },
                     }
                 },
@@ -1544,6 +1614,7 @@ impl MakerSwap {
         let tx_ident = TransactionIdentifier {
             tx_hex: transaction.tx_hex().into(),
             tx_hash,
+            chain_refund: None,
         };
 
         Ok((Some(MakerSwapCommand::WaitForTakerPayment), vec![
@@ -1620,6 +1691,7 @@ impl MakerSwap {
         let tx_ident = TransactionIdentifier {
             tx_hex: taker_payment.tx_hex().into(),
             tx_hash,
+            chain_refund: None,
         };
 
         Ok((Some(MakerSwapCommand::ValidateTakerPayment), vec![
@@ -1682,6 +1754,8 @@ impl MakerSwap {
             try_spv_proof_until: wait_taker_payment,
             confirmations,
         };
+        // CRD ch.18 R18.11.84: the taker payment carries the base block lock under either choice.
+        let taker_lock = taker_payment_block_lock(self.r().data.lock_duration);
         // CRD ch.51 §51.6G R100 item 3: a payment check that rests on an undetermined read is repeated until the
         // step's own deadline.
         let validated = retry_while_undetermined(
@@ -1690,7 +1764,11 @@ impl MakerSwap {
             Read::TakerPaymentCheck,
             recheck_secs,
             wait_taker_payment,
-            || self.taker_coin.validate_taker_payment(validate_input.clone()).compat(),
+            || {
+                self.taker_coin
+                    .validate_taker_payment_with_block_lock(validate_input.clone(), taker_lock)
+                    .compat()
+            },
         )
         .await;
 
@@ -1789,6 +1867,9 @@ impl MakerSwap {
                 Ok(t) => break (t, true),
                 Err(err) => err,
             };
+            // CRD ch.51 §51.6M, status note of 2026-12-29, item 3: a refusal of the claim's signatures is named.
+            let ticker = self.taker_coin.ticker();
+            say_refused_signature(&self.uuid, "maker", ticker, "claim", &err.get_plain_text_format());
             // CRD ch.51 §51.6M R140, R142, R144: a send that kept its transaction is followed on a coin with the
             // read. Its transaction-helper message is sent at the send's error, before the wait.
             let followed = followed_send(&self.taker_coin, &err);
@@ -1855,6 +1936,7 @@ impl MakerSwap {
             // send that ended without one leaves the transaction of the first send, whose entry is written, unless
             // the node is stopping.
             let kept = tx_of_the_failure_event(&err, sent_again_for, self.ctx.is_stopping());
+            let text = with_signature_phrase(text, ticker);
             return Ok((Some(MakerSwapCommand::RefundMakerPayment), vec![
                 MakerSwapEvent::TakerPaymentSpendFailed(SwapError::of_failed_send(text, kept.as_ref())),
                 MakerSwapEvent::MakerPaymentWaitRefundStarted {
@@ -1878,6 +1960,7 @@ impl MakerSwap {
         let tx_ident = TransactionIdentifier {
             tx_hex: transaction.tx_hex().into(),
             tx_hash,
+            chain_refund: None,
         };
 
         Ok((Some(MakerSwapCommand::ConfirmTakerPaymentSpend), vec![
@@ -2244,12 +2327,8 @@ impl MakerSwap {
             .await;
         let refund = match read {
             Ok(Ok(Some(FoundSwapTxSpend::Refunded(tx)))) => {
-                let tx_hash = tx.tx_hash();
-                log!({"Swap {}: the maker payment is already refunded in {:02x}", id_for_log(&self.uuid), tx_hash});
-                TransactionIdentifier {
-                    tx_hex: tx.tx_hex().into(),
-                    tx_hash,
-                }
+                log!({"Swap {}: the maker payment is already refunded in {}", id_for_log(&self.uuid), refund_in_text(&tx)});
+                TransactionIdentifier::of_transaction(&tx)
             },
             Ok(Ok(Some(FoundSwapTxSpend::RefundedWithoutTx))) => {
                 log!({"Swap {}: the swap contract shows the maker payment refunded; no node returned the refund's transaction", id_for_log(&self.uuid)});
@@ -2274,6 +2353,85 @@ impl MakerSwap {
             },
         };
         Some(vec![MakerSwapEvent::MakerPaymentRefunded(Some(refund))])
+    }
+
+    /// The wait for the chain's refund of the maker payment, for a coin whose payments the chain refunds by itself
+    /// (CRD ch.18, status note of 2026-12-29 after D18.11.3, item 2): in place of the gate and the send of the refund,
+    /// the state of the maker's own HTLC is polled at the coin's interval. It is read at once, so a payment the chain
+    /// refunded while the node was off ends the step without a wait for the wall-clock lock time (item 5).
+    ///
+    /// A refunded payment ends the step with `MakerPaymentRefunded` carrying the refund by the chain. A payment the
+    /// other side claimed ends the wait with [`ChainRefundEnd::Claimed`]. A payment still open when the chain is past
+    /// the expiry height and the grace blocks, and not before the step's own refund deadline, ends the step with
+    /// `MakerPaymentRefundFailed`. A read that fails is read again until the cap of an undetermined read (CRD ch.51
+    /// §51.6G R100 item 3).
+    async fn wait_for_chain_refund(
+        &self,
+        secret_hash: &[u8],
+        now_secs: fn() -> u64,
+        read_timeout_secs: f64,
+    ) -> ChainRefundEnd {
+        let Some(payment) = self.r().maker_payment.as_ref().map(|tx| tx.tx_hex.0.clone()) else {
+            return ChainRefundEnd::NoPayment;
+        };
+        let ticker = self.maker_coin.ticker();
+        let locktime = self.r().data.maker_payment_lock;
+        let poll_secs = self.maker_coin.chain_refund_poll_secs();
+        let mut first_could_act: Option<u64> = None;
+        let mut read_log = WaitLog::new();
+        loop {
+            let look = self
+                .maker_coin
+                .look_at_own_payment_for_chain_refund(&payment, secret_hash)
+                .timeout_secs(read_timeout_secs)
+                .await;
+            let reason = match look {
+                Ok(Ok(OwnPaymentLook::Settled(FoundSwapTxSpend::Refunded(tx)))) => {
+                    log!({"Swap {}: the chain refunded the maker payment", id_for_log(&self.uuid)});
+                    return ChainRefundEnd::Done(vec![MakerSwapEvent::MakerPaymentRefunded(Some(
+                        TransactionIdentifier::of_transaction(&tx),
+                    ))]);
+                },
+                // The maker needs no claim transaction to know that its payment was claimed: the state is enough.
+                Ok(Ok(OwnPaymentLook::Settled(FoundSwapTxSpend::Spent(_)) | OwnPaymentLook::Completed)) => {
+                    info!(
+                        "Swap {}: the maker payment on {} is claimed by the other side",
+                        id_for_log(&self.uuid),
+                        ticker
+                    );
+                    return ChainRefundEnd::Claimed;
+                },
+                Ok(Ok(OwnPaymentLook::Settled(FoundSwapTxSpend::RefundedWithoutTx))) => {
+                    "the look showed a refund without a transaction".to_owned()
+                },
+                Ok(Ok(OwnPaymentLook::Open { overdue })) => {
+                    if overdue && now_secs() >= self.wait_refund_until() {
+                        return ChainRefundEnd::Done(vec![MakerSwapEvent::MakerPaymentRefundFailed(
+                            ERRL!("{}", chain_refund_overdue_text(ticker, "maker")).into(),
+                        )]);
+                    }
+                    Timer::sleep(poll_secs).await;
+                    continue;
+                },
+                Ok(Err(e)) => e,
+                Err(timeout) => format!("the look did not finish: {timeout}"),
+            };
+            // A read that gave no answer: the step waits and reads again, up to the cap counted from the first
+            // moment the refund could act.
+            let now = now_secs();
+            if now >= locktime {
+                first_could_act.get_or_insert(now);
+            }
+            if undetermined_refund_deadline(self.wait_refund_until(), first_could_act)
+                .is_some_and(|deadline| now >= deadline)
+            {
+                return ChainRefundEnd::Done(vec![MakerSwapEvent::MakerPaymentRefundFailed(
+                    ERRL!("{}", maker_refund_gate_cap_text(ticker, &reason)).into(),
+                )]);
+            }
+            read_log.note(&self.uuid, ticker, Read::Gate, &reason);
+            Timer::sleep(poll_secs).await;
+        }
     }
 
     async fn refund_maker_payment(&self) -> Result<(Option<MakerSwapCommand>, Vec<MakerSwapEvent>), String> {
@@ -2344,9 +2502,16 @@ impl MakerSwap {
         // Whether the read of the maker's own payment before the first send was made (CRD ch.51, status note of
         // 2026-12-19 after R118, item 4). In memory for this run of the step.
         let mut own_refund_read = false;
+        // CRD ch.18, status note of 2026-12-29 after D18.11.3, item 2: for a coin whose payments the chain refunds by
+        // itself the wall-clock gate and the send are replaced by the wait for the chain's refund below; the look at the
+        // taker payment of a swap that reached the claim step stays before it.
+        let refunded_by_chain = self.maker_coin.refunds_own_payment_by_chain();
         // The refund, and whether its transaction-helper message is still to be sent.
         let (transaction, announce) = loop {
             loop {
+                if refunded_by_chain {
+                    break;
+                }
                 let gate = within(
                     one_host.scope_for_read(),
                     self.maker_coin.can_refund_htlc(locktime).compat(),
@@ -2420,10 +2585,9 @@ impl MakerSwap {
                         );
                         let mut events = Vec::with_capacity(2);
                         if self.r().taker_payment_spend.is_none() {
-                            events.push(MakerSwapEvent::TakerPaymentSpent(TransactionIdentifier {
-                                tx_hex: tx.tx_hex().into(),
-                                tx_hash: tx.tx_hash(),
-                            }));
+                            events.push(MakerSwapEvent::TakerPaymentSpent(
+                                TransactionIdentifier::of_transaction(&tx),
+                            ));
                         }
                         events.push(MakerSwapEvent::TakerPaymentSpendConfirmed);
                         return Ok((Some(MakerSwapCommand::Finish), events));
@@ -2496,6 +2660,35 @@ impl MakerSwap {
                 .clone()
                 .map(|h| h.0)
                 .unwrap_or_else(|| dhash160(&self.r().data.secret.0).take().to_vec());
+            if refunded_by_chain {
+                match self
+                    .wait_for_chain_refund(&secret_hash, now_secs, OWN_REFUND_READ_SECS)
+                    .await
+                {
+                    ChainRefundEnd::Done(events) => return Ok((Some(MakerSwapCommand::Finish), events)),
+                    // The other side claimed the maker payment: it is not refunded.
+                    ChainRefundEnd::Claimed => {
+                        // The look above found no claim of the taker payment of this side. With the taker payment known
+                        // the claim path is taken first; the refund step ends only when that claim is impossible.
+                        let failed = MakerSwapEvent::MakerPaymentRefundFailed(
+                            ERRL!("{}", own_payment_claimed_text(self.maker_coin.ticker())).into(),
+                        );
+                        if self.r().taker_payment.is_none() {
+                            return Ok((Some(MakerSwapCommand::Finish), vec![failed]));
+                        }
+                        let (command, mut events) =
+                            self.spend_taker_payment_following(CLAIM_WAIT_PACING, follow).await?;
+                        if matches!(command, Some(MakerSwapCommand::RefundMakerPayment)) {
+                            // The claim failed: its events stay, the wait for a refund that cannot come is dropped.
+                            events.retain(|e| !matches!(e, MakerSwapEvent::MakerPaymentWaitRefundStarted { .. }));
+                            events.push(failed);
+                            return Ok((Some(MakerSwapCommand::Finish), events));
+                        }
+                        return Ok((command, events));
+                    },
+                    ChainRefundEnd::NoPayment => (),
+                }
+            }
             // CRD ch.51, status note of 2026-12-19 after R118, item 4: once in the step, before the first send, the
             // maker's own payment is read; a refund it shows ends the step and nothing is sent.
             if !own_refund_read {
@@ -2518,6 +2711,9 @@ impl MakerSwap {
                 Ok(t) => break (t, true),
                 Err(err) => {
                     let rejection = err.get_plain_text_format();
+                    // CRD ch.51 §51.6M, status note of 2026-12-29, item 3: a refusal of the refund's signatures is
+                    // named.
+                    say_refused_signature(&self.uuid, "maker", self.maker_coin.ticker(), "refund", &rejection);
                     // R39.5.13: a refund the node rejected as non-final goes back to the gate until the
                     // refund deadline; nothing is published, the next attempt builds a fresh refund.
                     if let Some(node_text) =
@@ -2597,6 +2793,7 @@ impl MakerSwap {
                     // A new send that ended without one leaves the transaction of the first send, whose entry is
                     // written, unless the node is stopping.
                     let kept = tx_of_the_failure_event(&err, sent_again_for, self.ctx.is_stopping());
+                    let text = with_signature_phrase(text, self.maker_coin.ticker());
                     return Ok((Some(MakerSwapCommand::Finish), vec![
                         MakerSwapEvent::MakerPaymentRefundFailed(SwapError::of_failed_send(text, kept.as_ref())),
                     ]));
@@ -2628,6 +2825,7 @@ impl MakerSwap {
         let tx_ident = TransactionIdentifier {
             tx_hex: transaction.tx_hex().into(),
             tx_hash,
+            chain_refund: None,
         };
 
         Ok((Some(MakerSwapCommand::Finish), vec![
@@ -2885,9 +3083,9 @@ impl MakerSwap {
                             return answer;
                         }
                         return ERR!(
-                            "Taker payment was already spent by {} tx {:02x} (matched the {})",
+                            "Taker payment was already spent by {} tx {} (matched the {})",
                             selfi.taker_coin.ticker(),
-                            tx.tx_hash(),
+                            spend_in_text(&tx),
                             taker_key.kind.label()
                         );
                     },
@@ -2896,9 +3094,8 @@ impl MakerSwap {
                             return answer;
                         }
                         return ERR!(
-                            "Taker payment was already refunded by {} tx {:02x} (matched the {})",
-                            selfi.taker_coin.ticker(),
-                            tx.tx_hash(),
+                            "Taker payment was already refunded by {} (matched the {})",
+                            refund_by_text(&tx, &format!("{} tx", selfi.taker_coin.ticker())),
                             taker_key.kind.label()
                         );
                     },
@@ -2938,7 +3135,7 @@ impl MakerSwap {
             // A claim sent again on a coin whose claim is a UTXO-based transaction broadcasts the recorded bytes first.
             if let Some(recorded) = again.as_ref().and_then(|again| again.recorded_bytes.as_ref()) {
                 let ticker = selfi.taker_coin.ticker();
-                match broadcast_recorded_claim(&selfi.taker_coin, recorded).await {
+                match broadcast_recorded_claim(&selfi.taker_coin, recorded, &selfi.uuid, "maker").await {
                     RecordedClaimSent::Taken(transaction) => {
                         return Ok(RecoveredSwap {
                             action: RecoveredSwapAction::SpentOtherPayment,
@@ -3138,9 +3335,8 @@ impl MakerSwap {
                     return answer;
                 }
                 ERR!(
-                    "Maker payment was already refunded by {} tx {:02x} (matched the {})",
-                    self.maker_coin.ticker(),
-                    tx.tx_hash(),
+                    "Maker payment was already refunded by {} (matched the {})",
+                    refund_by_text(&tx, &format!("{} tx", self.maker_coin.ticker())),
                     maker_key.kind.label()
                 )
             },
@@ -3992,6 +4188,7 @@ impl MakerSavedSwap {
                     taker_coin_htlc_privkey: None,
                     taker_coin_htlc_pubkey: None,
                     p2p_privkey: None,
+                    maker_lock_multiplied: false,
                 }),
             },
             MakerSavedEvent {
@@ -4358,6 +4555,10 @@ pub struct MakerSwapPreparedParams {
 }
 
 /// Returns the spendable balance of `my_coin` that the check read.
+///
+/// `mode` says how the balances and the allowance are read (CRD ch.35, status note of 2026-12-27 after T35.69, item 4).
+/// A [`FeeApproxStage::StartSwap`] stage always reads fresh, whatever `mode` says.
+#[allow(clippy::too_many_arguments)]
 pub async fn check_balance_for_maker_swap(
     ctx: &MmArc,
     my_coin: &MmCoinEnum,
@@ -4366,7 +4567,14 @@ pub async fn check_balance_for_maker_swap(
     swap_uuid: Option<&Uuid>,
     prepared_params: Option<MakerSwapPreparedParams>,
     stage: FeeApproxStage,
+    mode: ReadMode,
 ) -> CheckBalanceResult<BigDecimal> {
+    // Item 1: a swap start never reads from the cache, even when a caller passes the cached mode by mistake.
+    let mode = if matches!(stage, FeeApproxStage::StartSwap) {
+        ReadMode::Fresh
+    } else {
+        mode
+    };
     let (maker_payment_trade_fee, taker_payment_spend_trade_fee) = match prepared_params {
         Some(MakerSwapPreparedParams {
             maker_payment_trade_fee,
@@ -4375,7 +4583,7 @@ pub async fn check_balance_for_maker_swap(
         None => {
             let preimage_value = TradePreimageValue::Exact(volume.to_decimal());
             let maker_payment_trade_fee = my_coin
-                .get_sender_trade_fee(preimage_value, stage.clone())
+                .get_sender_trade_fee_by_mode(preimage_value, stage.clone(), mode)
                 .await
                 .mm_err(|e| CheckBalanceError::from_trade_preimage_error(e, my_coin.ticker()))?;
             let taker_payment_spend_trade_fee = other_coin
@@ -4388,8 +4596,8 @@ pub async fn check_balance_for_maker_swap(
     };
 
     let my_coin_balance =
-        check_my_coin_balance_for_swap(ctx, my_coin, swap_uuid, volume, maker_payment_trade_fee, None).await?;
-    check_other_coin_balance_for_swap(ctx, other_coin, swap_uuid, taker_payment_spend_trade_fee).await?;
+        check_my_coin_balance_for_swap(ctx, my_coin, swap_uuid, volume, maker_payment_trade_fee, None, mode).await?;
+    check_other_coin_balance_for_swap(ctx, other_coin, swap_uuid, taker_payment_spend_trade_fee, mode).await?;
     Ok(my_coin_balance)
 }
 
@@ -4453,12 +4661,23 @@ pub async fn maker_swap_trade_preimage(
         .map_to_mm(TradePreimageRpcError::from)?;
     let base_coin_ticker = base_coin.ticker();
     let rel_coin_ticker = rel_coin.ticker();
+    // CRD ch.35, status note of 2026-12-27 after T35.69, item 4: `trade_preimage` reads through the cache.
     let volume = if req.max {
-        let balance = base_coin.my_spendable_balance().compat().await.mm_err(Into::into)?;
-        calc_max_maker_vol(ctx, &base_coin, &balance, FeeApproxStage::TradePreimage)
+        let balance = base_coin
+            .my_spendable_balance_by_mode(ReadMode::Cached)
+            .compat()
             .await
-            .mm_err(Into::into)?
-            .volume
+            .mm_err(Into::into)?;
+        calc_max_maker_vol(
+            ctx,
+            &base_coin,
+            &balance,
+            FeeApproxStage::TradePreimage,
+            ReadMode::Cached,
+        )
+        .await
+        .mm_err(Into::into)?
+        .volume
     } else {
         // The minimum is a requirement: rounded up at the base coin's decimals; the volume is truncated.
         let decimals = base_coin.decimals();
@@ -4485,7 +4704,7 @@ pub async fn maker_swap_trade_preimage(
 
     let preimage_value = TradePreimageValue::Exact(volume.to_decimal());
     let base_coin_fee = base_coin
-        .get_sender_trade_fee(preimage_value, FeeApproxStage::TradePreimage)
+        .get_sender_trade_fee_by_mode(preimage_value, FeeApproxStage::TradePreimage, ReadMode::Cached)
         .await
         .mm_err(|e| TradePreimageRpcError::from_trade_preimage_error(e, base_coin_ticker))?;
     let rel_coin_fee = rel_coin
@@ -4497,7 +4716,7 @@ pub async fn maker_swap_trade_preimage(
     if req.max {
         // Note the `calc_max_maker_vol` returns [`CheckBalanceError::NotSufficientBalance`] error if the balance of `base_coin` is not sufficient.
         // So we have to check the balance of the other coin only.
-        check_other_coin_balance_for_swap(ctx, &rel_coin, None, rel_coin_fee.clone())
+        check_other_coin_balance_for_swap(ctx, &rel_coin, None, rel_coin_fee.clone(), ReadMode::Cached)
             .await
             .mm_err(Into::into)?
     } else {
@@ -4513,6 +4732,7 @@ pub async fn maker_swap_trade_preimage(
             None,
             Some(prepared_params),
             FeeApproxStage::TradePreimage,
+            ReadMode::Cached,
         )
         .await
         .mm_err(Into::into)?;
@@ -4553,20 +4773,32 @@ pub struct CoinVolumeInfo {
     pub locked_by_swaps: MmNumber,
 }
 
-/// Get max maker volume by fetching spendable balance first.
-pub async fn get_max_maker_vol(ctx: &MmArc, my_coin: &MmCoinEnum) -> CheckBalanceResult<CoinVolumeInfo> {
-    let my_balance = my_coin.my_spendable_balance().compat().await.mm_err(Into::into)?;
-    calc_max_maker_vol(ctx, my_coin, &my_balance, FeeApproxStage::OrderIssue).await
+/// Get max maker volume by fetching spendable balance first. `mode` says how the balances and the allowance are read
+/// (CRD ch.35, status note of 2026-12-27 after T35.69, item 4).
+pub async fn get_max_maker_vol(
+    ctx: &MmArc,
+    my_coin: &MmCoinEnum,
+    mode: ReadMode,
+) -> CheckBalanceResult<CoinVolumeInfo> {
+    let my_balance = my_coin
+        .my_spendable_balance_by_mode(mode)
+        .compat()
+        .await
+        .mm_err(Into::into)?;
+    calc_max_maker_vol(ctx, my_coin, &my_balance, FeeApproxStage::OrderIssue, mode).await
 }
 
 /// Calculate max Maker volume.
 /// Returns [`CheckBalanceError::NotSufficientBalance`] if the balance is not sufficient.
 /// Note the function checks base coin balance if the trade fee should be paid in base coin.
+/// `mode` says how the platform balance and the allowance are read (CRD ch.35, status note of 2026-12-27 after T35.69,
+/// item 4).
 pub async fn calc_max_maker_vol(
     ctx: &MmArc,
     coin: &MmCoinEnum,
     balance: &BigDecimal,
     stage: FeeApproxStage,
+    mode: ReadMode,
 ) -> CheckBalanceResult<CoinVolumeInfo> {
     let ticker = coin.ticker();
     let locked = get_locked_amount(ctx, ticker);
@@ -4575,7 +4807,7 @@ pub async fn calc_max_maker_vol(
 
     let preimage_value = TradePreimageValue::UpperBound(vol.to_decimal());
     let trade_fee = coin
-        .get_sender_trade_fee(preimage_value, stage)
+        .get_sender_trade_fee_by_mode(preimage_value, stage, mode)
         .await
         .mm_err(|e| CheckBalanceError::from_trade_preimage_error(e, ticker))?;
 
@@ -4590,7 +4822,7 @@ pub async fn calc_max_maker_vol(
         vol = &vol - &trade_fee.amount;
         required_to_pay_fee = trade_fee.amount;
     } else {
-        let base_coin_balance = coin.base_coin_balance().compat().await.mm_err(Into::into)?;
+        let base_coin_balance = coin.base_coin_balance_by_mode(mode).compat().await.mm_err(Into::into)?;
         check_base_coin_balance_for_swap(ctx, &MmNumber::from(base_coin_balance), trade_fee.clone(), None).await?;
     }
     let min_tx_amount = MmNumber::from(coin.min_tx_amount());
@@ -4872,6 +5104,7 @@ mod maker_swap_tests {
             maker_swap.w().maker_payment = Some(TransactionIdentifier {
                 tx_hex: tx.tx_hex().into(),
                 tx_hash: tx.tx_hash(),
+                chain_refund: None,
             });
         }
         TestCoin::htlc_key_is_random_per_swap.mock_safe(move |_| MockResult::Return(shielded));
@@ -5354,6 +5587,62 @@ mod maker_swap_tests {
         assert_maker_payment_adopted(&result);
     }
 
+    /// CRD ch.51 T91 (§51.6M, status note of 2026-12-29, item 3), maker payment: a payment send that a server refused
+    /// for its signatures ends the step with a payment-failed event whose text starts with the phrase, and writes one
+    /// line at the error level, for an error that kept the transaction and for one that did not.
+    #[test]
+    fn t91_a_maker_payment_refused_for_its_signatures_is_named() {
+        use crate::mm2::lp_swap::kept_send_follow::scripted::{assert_no_server_text, refused_by_server,
+                                                              refused_signature_reasons};
+        use crate::mm2::lp_swap::signature_refusal::take_refused_signature_lines;
+
+        thread_local! {
+            static REFUSAL: std::cell::RefCell<Option<TransactionErr>> = const { std::cell::RefCell::new(None) };
+        }
+        for (reason, group) in refused_signature_reasons() {
+            let text = refused_by_server(reason);
+            for err in [
+                TransactionErr::TxRecoverable(eth_tx_for_test().into(), text.clone()),
+                TransactionErr::Plain(text.clone()),
+            ] {
+                let case = FailedSend {
+                    coin_has_read: false,
+                    ..FAILED_SEND
+                };
+                let swap = maker_swap_with_failed_send(case, &[]);
+                REFUSAL.with(|refusal| *refusal.borrow_mut() = Some(err));
+                TestCoin::send_maker_payment.mock_safe(|_, _, _, _, _, _, _| {
+                    let err = REFUSAL
+                        .with(|refusal| refusal.borrow().clone())
+                        .expect("the refusal is set");
+                    MockResult::Return(Box::new(futures01::future::err(err)))
+                });
+                take_refused_signature_lines();
+                let result = block_on(swap.maker_payment_paced(TEST_RESUMED_PACING)).unwrap();
+                let ticker = swap.maker_coin.ticker();
+                let phrase = group.phrase(ticker);
+                let stored = maker_payment_failed_text(&result);
+                let error = stored.strip_prefix(&format!("{phrase}; ")).unwrap_or_default();
+                assert!(
+                    error.contains(reason),
+                    "the stored text does not start with the phrase, followed by the send's error"
+                );
+                assert!(!error.contains(&phrase), "the stored text holds the phrase twice");
+                let line = format!(
+                    "Swap {} (maker payment, {}): {}",
+                    id_for_log(&swap.uuid),
+                    ticker,
+                    phrase
+                );
+                assert!(
+                    take_refused_signature_lines() == [line.clone()],
+                    "not one line at the error level per refused broadcast"
+                );
+                assert_no_server_text(&line);
+            }
+        }
+    }
+
     /// The same, maker: the read answers an error, in the fast phase and after it, and is asked again; the payment
     /// it then finds is adopted, and nothing is sent again.
     #[test]
@@ -5491,6 +5780,7 @@ mod maker_swap_tests {
         let kept = TransactionIdentifier {
             tx_hex: kept.tx_hex().into(),
             tx_hash: kept.tx_hash(),
+            chain_refund: None,
         };
         assert!(
             !kept.tx_hex.0.is_empty() && !kept.tx_hash.0.is_empty(),
@@ -5718,6 +6008,7 @@ mod maker_swap_tests {
         running.apply_event(MakerSwapEvent::TakerFeeValidated(TransactionIdentifier {
             tx_hex: Vec::new().into(),
             tx_hash: Vec::new().into(),
+            chain_refund: None,
         }));
         let validated_at = running.taker_fee_validated_at().expect("the event was applied");
         assert!(
@@ -5941,6 +6232,7 @@ mod maker_swap_tests {
             event: MakerSwapEvent::TakerFeeValidated(TransactionIdentifier {
                 tx_hex: Vec::new().into(),
                 tx_hash: Vec::new().into(),
+                chain_refund: None,
             }),
         };
         let command = event.get_command().unwrap();
@@ -6338,6 +6630,7 @@ mod maker_swap_tests {
             w.maker_payment = Some(TransactionIdentifier {
                 tx_hex: hex::decode(SEPTEMBER_PAYMENT_HEX.trim()).unwrap().into(),
                 tx_hash: vec![0u8; 32].into(),
+                chain_refund: None,
             });
         }
         TestCoin::check_payment_pays_htlc.mock_safe(|_, time_lock, first, second, secret_hash, _| {
@@ -6691,6 +6984,7 @@ mod maker_swap_tests {
         maker_swap.w().taker_payment = Some(TransactionIdentifier {
             tx_hex: BytesJson::from(taker_payment.tx_hex()),
             tx_hash: taker_payment.tx_hash(),
+            chain_refund: None,
         });
         TestCoin::search_for_swap_tx_spend_my.mock_safe(|_, _, _, _, _, _, _, _| {
             MockResult::Return(Box::pin(futures::future::ready(Ok(Some(FoundSwapTxSpend::Spent(
@@ -7545,6 +7839,29 @@ mod maker_swap_tests {
         assert_record_unchanged_by_refusal(&maker_swap);
     }
 
+    /// The claim is read from the HTLC record: the recovery counts it as the confirmed claim without a confirmation
+    /// read, so the refusal is that of a claim that was sent, not the one of a claim found and not confirmed.
+    #[test]
+    fn test_recover_funds_lost_claim_read_from_the_htlc_record_is_final_without_a_confirmation() {
+        static REFUND_BUILT: AtomicBool = AtomicBool::new(false);
+        let maker_swap = maker_swap_with_sent_taker_payment_spend();
+        let err = recover_after_lost_claim(
+            &maker_swap,
+            || {
+                Ok(Some(FoundSwapTxSpend::Spent(
+                    coins::tendermint::CosmosTransaction::claim_from_record(vec![1, 2, 3], vec![4]).into(),
+                )))
+            },
+            || Err("not confirmed".to_owned()),
+            &REFUND_BUILT,
+        )
+        .expect_err("Expected an error");
+        assert!(err.contains(SENT_SPEND_REFUSAL), "{err}");
+        assert!(!err.contains("found but not confirmed"), "{err}");
+        assert!(!REFUND_BUILT.load(Ordering::SeqCst));
+        assert_record_unchanged_by_refusal(&maker_swap);
+    }
+
     /// R83 item 4: nothing spent the taker payment; the refusal says to repeat the call.
     #[test]
     fn test_recover_funds_lost_claim_unspent_taker_payment_is_refused_with_a_repeat_note() {
@@ -8047,6 +8364,50 @@ mod maker_swap_tests {
         }
     }
 
+    /// CRD ch.18 R18.11.82 (T18.11.25), maker role: the `Started` data names the choice only when it is multiplied,
+    /// and a record without the member reads as base.
+    #[test]
+    fn the_started_data_names_the_lock_choice_only_when_multiplied() {
+        let base = serde_json::to_value(MakerSwapData::default()).unwrap();
+        assert!(base.get("maker_lock_multiplied").is_none(), "{base}");
+        let multiplied = serde_json::to_value(MakerSwapData {
+            maker_lock_multiplied: true,
+            ..MakerSwapData::default()
+        })
+        .unwrap();
+        assert_eq!(multiplied["maker_lock_multiplied"], json!(true));
+
+        // A record that holds no member, as every older or reference record, reads as base; one that holds it,
+        // reads as multiplied.
+        let without: MakerSwapData = serde_json::from_value(base).unwrap();
+        assert!(!without.maker_lock_multiplied);
+        let with: MakerSwapData = serde_json::from_value(multiplied).unwrap();
+        assert!(with.maker_lock_multiplied);
+    }
+
+    /// CRD ch.18 R18.11.82, R18.11.83 (T18.11.25), maker role: the figure of the maker payment is read from the
+    /// saved start data and never derived again, whatever the choice the constructor was given.
+    #[test]
+    fn the_maker_payment_figure_follows_the_saved_choice() {
+        let key_pair =
+            key_pair_from_seed("spice describe gravity federal blast come thank unfair canal monkey style afraid")
+                .unwrap();
+        let (lock_duration, started_at) = (7_800, 1_700_000_000);
+        let data = |multiplied: bool| MakerSwapData {
+            lock_duration,
+            started_at,
+            maker_payment_lock: started_at + lock_duration * 2,
+            maker_lock_multiplied: multiplied,
+            ..MakerSwapData::default()
+        };
+        for (saved, constructor, seconds) in [(true, false, 15_600), (false, true, 7_800), (false, false, 7_800)] {
+            let swap = maker_swap_for_negotiation(test_ctx_with_netid(key_pair)).with_lock_multiplied(constructor);
+            swap.apply_event(MakerSwapEvent::Started(data(saved)));
+            let lock = swap.own_payment_block_lock();
+            assert_eq!((lock.seconds, lock.at_least), (seconds, false));
+        }
+    }
+
     /// A stored record of the other role under the swap's uuid is refused when an event is saved, and the text of
     /// the refusal is the place, the two roles and the uuid, nothing else of the record (CRD ch.51 §51.6I (status
     /// note of 2026-12-07)). The stored record is not changed.
@@ -8123,6 +8484,7 @@ mod maker_swap_tests {
             w.maker_payment = Some(TransactionIdentifier {
                 tx_hex: vec![1u8].into(),
                 tx_hash: vec![2u8].into(),
+                chain_refund: None,
             });
             w.data.maker_payment_lock = now_ms() / 1000 - lock_age_secs;
         }
@@ -8170,6 +8532,364 @@ mod maker_swap_tests {
 
     fn is_refund_failed(events: &[MakerSwapEvent]) -> bool {
         matches!(events, [MakerSwapEvent::MakerPaymentRefundFailed(_)])
+    }
+
+    // CRD ch.18, status note of 2026-12-29 after D18.11.3: the wait for the chain's refund of the maker payment
+    // (items 2, 3 and 5; tests 2, 3 and 5 of the note).
+
+    /// The refund by the chain that the tests of the wait find.
+    fn chain_refund_of_the_test() -> coins::ChainRefund {
+        coins::ChainRefund {
+            htlc_id: "AB12CD34".to_owned(),
+            closed_block: 321,
+        }
+    }
+
+    fn chain_refund_placeholder() -> TransactionEnum {
+        coins::tendermint::CosmosTransaction::refund_by_chain(chain_refund_of_the_test()).into()
+    }
+
+    /// The identifier a refund by the chain is recorded with: the empty placeholder and the member `chain_refund`.
+    fn chain_refund_identifier() -> TransactionIdentifier {
+        let placeholder = chain_refund_placeholder();
+        assert!(placeholder.tx_hex().is_empty());
+        TransactionIdentifier {
+            tx_hex: Vec::new().into(),
+            tx_hash: placeholder.tx_hash(),
+            chain_refund: Some(chain_refund_of_the_test()),
+        }
+    }
+
+    type OwnLook = fn() -> Result<coins::OwnPaymentLook, String>;
+
+    fn look_open() -> Result<coins::OwnPaymentLook, String> { Ok(coins::OwnPaymentLook::Open { overdue: false }) }
+
+    fn look_open_overdue() -> Result<coins::OwnPaymentLook, String> {
+        Ok(coins::OwnPaymentLook::Open { overdue: true })
+    }
+
+    fn look_refunded_by_the_chain() -> Result<coins::OwnPaymentLook, String> {
+        Ok(coins::OwnPaymentLook::Settled(FoundSwapTxSpend::Refunded(
+            chain_refund_placeholder(),
+        )))
+    }
+
+    fn look_claimed_by_the_other_side() -> Result<coins::OwnPaymentLook, String> {
+        Ok(coins::OwnPaymentLook::Settled(FoundSwapTxSpend::Spent(
+            eth_tx_for_test().into(),
+        )))
+    }
+
+    fn look_completed_without_the_claim() -> Result<coins::OwnPaymentLook, String> {
+        Ok(coins::OwnPaymentLook::Completed)
+    }
+
+    fn look_failed() -> Result<coins::OwnPaymentLook, String> { Err("the node does not answer".to_owned()) }
+
+    /// A maker coin that refunds its payments by the chain: its look answers `answers[n]` at the n-th look and the
+    /// last entry after that; every look is counted. The polling interval is short.
+    fn mock_chain_refunding_coin(answers: &'static [OwnLook], looks: &'static std::sync::atomic::AtomicUsize) {
+        TestCoin::refunds_own_payment_by_chain.mock_safe(|_| MockResult::Return(true));
+        TestCoin::chain_refund_poll_secs.mock_safe(|_| MockResult::Return(0.01));
+        TestCoin::look_at_own_payment_for_chain_refund.mock_safe(move |_, _, _| {
+            let look = looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let answer = answers[look.min(answers.len() - 1)]();
+            MockResult::Return(Box::pin(futures::future::ready(answer)))
+        });
+    }
+
+    /// Test 2 of the note, `Refunded`: the chain's refund ends the step with the event of item 3, at once, whether
+    /// the lock time is still ahead (the base and the multiplied lock both), and sends nothing and does not ask the
+    /// wall-clock gate.
+    #[test]
+    fn the_maker_records_the_refund_of_the_chain_at_once_under_both_lock_choices() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static LOOKS: AtomicUsize = AtomicUsize::new(0);
+        static GATES: AtomicUsize = AtomicUsize::new(0);
+        static SENDS: AtomicUsize = AtomicUsize::new(0);
+        static ANSWERS: [OwnLook; 1] = [look_refunded_by_the_chain];
+        // The lock time ahead by the base figure and by the multiplied one.
+        for lock_ahead_secs in [600, 2_400] {
+            LOOKS.store(0, Ordering::SeqCst);
+            let (maker_swap, mut published) = maker_swap_ready_to_refund(0);
+            maker_swap.w().data.maker_payment_lock = now_ms() / 1000 + lock_ahead_secs;
+            mock_chain_refunding_coin(&ANSWERS, &LOOKS);
+            mock_gate_open_counting(&GATES);
+            mock_refund_rejected_then_accepted(0, NOT_IN_SENT_STATE_TEXT, &SENDS);
+
+            let (next, events) = block_on(maker_swap.refund_maker_payment_retrying(0.01)).unwrap();
+
+            assert!(matches!(next, Some(MakerSwapCommand::Finish)), "{next:?}");
+            match events.as_slice() {
+                [MakerSwapEvent::MakerPaymentRefunded(refund)] => {
+                    assert_eq!(*refund, Some(chain_refund_identifier()))
+                },
+                other => panic!("expected the refund event of the chain, got {other:?}"),
+            }
+            assert_eq!(LOOKS.load(Ordering::SeqCst), 1, "the state is read at once");
+            assert_eq!(GATES.load(Ordering::SeqCst), 0, "the wall-clock gate is not asked");
+            assert_eq!(SENDS.load(Ordering::SeqCst), 0, "no refund is sent");
+            assert_eq!(published_count(&mut published), 0);
+            // The recorded refund is the identifier with the member; the swap keeps it.
+            maker_swap.apply_event(events[0].clone());
+            assert_eq!(maker_swap.r().maker_payment_refund, Some(chain_refund_identifier()));
+        }
+    }
+
+    /// Test 2 of the note, `Open`: the wait goes on while the HTLC is open, with the chain not past the expiry height
+    /// and the grace blocks, and ends when the chain refunds it.
+    #[test]
+    fn the_maker_keeps_polling_an_open_htlc_until_the_chain_refunds_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static LOOKS: AtomicUsize = AtomicUsize::new(0);
+        static ANSWERS: [OwnLook; 3] = [look_open, look_open, look_refunded_by_the_chain];
+        let (maker_swap, _published) = maker_swap_ready_to_refund(0);
+        mock_chain_refunding_coin(&ANSWERS, &LOOKS);
+
+        let (_, events) = block_on(maker_swap.refund_maker_payment_retrying(0.01)).unwrap();
+
+        assert!(
+            matches!(events.as_slice(), [MakerSwapEvent::MakerPaymentRefunded(Some(_))]),
+            "{events:?}"
+        );
+        assert_eq!(LOOKS.load(Ordering::SeqCst), 3);
+    }
+
+    /// Test 2 of the note, `Open` past the expiry height plus the grace blocks: the step gives up only when its own
+    /// refund deadline has passed as well, and not before. Before the deadline the wait goes on.
+    #[test]
+    fn the_maker_gives_up_only_when_the_chain_is_past_the_grace_and_the_deadline_has_passed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static LOOKS: AtomicUsize = AtomicUsize::new(0);
+        static ANSWERS: [OwnLook; 3] = [look_open_overdue, look_open_overdue, look_refunded_by_the_chain];
+        // The deadline (lock time + 3700 s) is 1000 s away: the chain is overdue and the step still waits.
+        let (maker_swap, _published) = maker_swap_ready_to_refund(2_700);
+        mock_chain_refunding_coin(&ANSWERS, &LOOKS);
+        let (_, events) = block_on(maker_swap.refund_maker_payment_retrying(0.01)).unwrap();
+        assert!(
+            matches!(events.as_slice(), [MakerSwapEvent::MakerPaymentRefunded(Some(_))]),
+            "{events:?}"
+        );
+        assert_eq!(
+            LOOKS.load(Ordering::SeqCst),
+            3,
+            "the overdue chain alone does not end the wait"
+        );
+
+        // Past the deadline and overdue: the refund-failed event, with a text that names no node.
+        static LOOKS_PAST: AtomicUsize = AtomicUsize::new(0);
+        static ANSWERS_PAST: [OwnLook; 1] = [look_open_overdue];
+        let (maker_swap, _published) = maker_swap_ready_to_refund(3_701);
+        mock_chain_refunding_coin(&ANSWERS_PAST, &LOOKS_PAST);
+        let (next, events) = block_on(maker_swap.refund_maker_payment_retrying(0.01)).unwrap();
+        assert!(matches!(next, Some(MakerSwapCommand::Finish)), "{next:?}");
+        assert!(is_refund_failed(&events), "{events:?}");
+        assert_eq!(LOOKS_PAST.load(Ordering::SeqCst), 1);
+        match events.as_slice() {
+            [MakerSwapEvent::MakerPaymentRefundFailed(failure)] => {
+                assert!(failure.error.contains("The chain did not refund"), "{}", failure.error)
+            },
+            other => panic!("expected the failure, got {other:?}"),
+        }
+
+        // Past the deadline and not overdue: the wait goes on.
+        static LOOKS_NOT_OVERDUE: AtomicUsize = AtomicUsize::new(0);
+        static ANSWERS_NOT_OVERDUE: [OwnLook; 3] = [look_open, look_open, look_refunded_by_the_chain];
+        let (maker_swap, _published) = maker_swap_ready_to_refund(3_701);
+        mock_chain_refunding_coin(&ANSWERS_NOT_OVERDUE, &LOOKS_NOT_OVERDUE);
+        let (_, events) = block_on(maker_swap.refund_maker_payment_retrying(0.01)).unwrap();
+        assert!(
+            matches!(events.as_slice(), [MakerSwapEvent::MakerPaymentRefunded(Some(_))]),
+            "{events:?}"
+        );
+        assert_eq!(LOOKS_NOT_OVERDUE.load(Ordering::SeqCst), 3);
+    }
+
+    /// Test 2 of the note, `Completed`: the other side claimed the maker payment. Nothing is sent and the step ends
+    /// with the refund-failed event that says so.
+    #[test]
+    fn the_maker_finds_its_payment_claimed_and_sends_nothing() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static LOOKS: AtomicUsize = AtomicUsize::new(0);
+        static SENDS: AtomicUsize = AtomicUsize::new(0);
+        static ANSWERS: [OwnLook; 1] = [look_claimed_by_the_other_side];
+        let (maker_swap, _published) = maker_swap_ready_to_refund(0);
+        mock_chain_refunding_coin(&ANSWERS, &LOOKS);
+        mock_refund_rejected_then_accepted(0, NOT_IN_SENT_STATE_TEXT, &SENDS);
+
+        let (_, events) = block_on(maker_swap.refund_maker_payment_retrying(0.01)).unwrap();
+
+        match events.as_slice() {
+            [MakerSwapEvent::MakerPaymentRefundFailed(failure)] => {
+                assert!(
+                    failure.error.contains("was claimed by the other side"),
+                    "{}",
+                    failure.error
+                )
+            },
+            other => panic!("expected the failure, got {other:?}"),
+        }
+        assert_eq!(SENDS.load(Ordering::SeqCst), 0);
+    }
+
+    /// The other side claimed the maker payment and this side has not claimed the taker payment: the claim path is
+    /// taken first, and the step ends with the failure only when that claim fails.
+    #[test]
+    fn the_maker_claims_the_taker_payment_first_when_its_own_payment_was_claimed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static LOOKS: AtomicUsize = AtomicUsize::new(0);
+        static CLAIMS: AtomicUsize = AtomicUsize::new(0);
+        static ANSWERS: [OwnLook; 1] = [look_claimed_by_the_other_side];
+        let (maker_swap, _published) = maker_swap_ready_to_refund(0);
+        {
+            let mut w = maker_swap.w();
+            w.taker_payment = Some(TransactionIdentifier {
+                tx_hex: vec![3u8].into(),
+                tx_hash: vec![4u8].into(),
+                chain_refund: None,
+            });
+            // The time of the claim step has not run out.
+            w.data.started_at = now_ms() / 1000;
+            w.data.lock_duration = 100_000;
+        }
+        mock_chain_refunding_coin(&ANSWERS, &LOOKS);
+        TestCoin::send_maker_spends_taker_payment.mock_safe(|_, _, _, _, _, _, _| {
+            CLAIMS.fetch_add(1, Ordering::SeqCst);
+            MockResult::Return(Box::new(futures01::future::err(TransactionErr::Plain(
+                "the claim is refused".into(),
+            ))))
+        });
+
+        let (command, events) = block_on(maker_swap.refund_maker_payment_retrying(0.01)).unwrap();
+
+        assert!(matches!(command, Some(MakerSwapCommand::Finish)));
+        assert!(CLAIMS.load(Ordering::SeqCst) >= 1);
+        assert!(
+            matches!(events.first(), Some(MakerSwapEvent::TakerPaymentSpendFailed(_))),
+            "{events:?}"
+        );
+        assert!(
+            matches!(events.last(), Some(MakerSwapEvent::MakerPaymentRefundFailed(_))),
+            "{events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, MakerSwapEvent::MakerPaymentWaitRefundStarted { .. })),
+            "{events:?}"
+        );
+    }
+
+    /// A completed HTLC whose claim the transaction search does not find: the state alone leads the maker on, and
+    /// with a recorded taker payment it claims that payment.
+    #[test]
+    fn the_maker_claims_the_taker_payment_when_the_claim_of_its_own_is_not_found() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static LOOKS: AtomicUsize = AtomicUsize::new(0);
+        static CLAIMS: AtomicUsize = AtomicUsize::new(0);
+        static ANSWERS: [OwnLook; 1] = [look_completed_without_the_claim];
+        let (maker_swap, _published) = maker_swap_ready_to_refund(0);
+        {
+            let mut w = maker_swap.w();
+            w.taker_payment = Some(TransactionIdentifier {
+                tx_hex: vec![3u8].into(),
+                tx_hash: vec![4u8].into(),
+                chain_refund: None,
+            });
+            w.data.started_at = now_ms() / 1000;
+            w.data.lock_duration = 100_000;
+        }
+        mock_chain_refunding_coin(&ANSWERS, &LOOKS);
+        TestCoin::send_maker_spends_taker_payment.mock_safe(|_, _, _, _, _, _, _| {
+            CLAIMS.fetch_add(1, Ordering::SeqCst);
+            MockResult::Return(Box::new(futures01::future::err(TransactionErr::Plain(
+                "the claim is refused".into(),
+            ))))
+        });
+
+        let (command, events) = block_on(maker_swap.refund_maker_payment_retrying(0.01)).unwrap();
+
+        assert!(matches!(command, Some(MakerSwapCommand::Finish)));
+        assert!(CLAIMS.load(Ordering::SeqCst) >= 1);
+        assert!(
+            matches!(events.last(), Some(MakerSwapEvent::MakerPaymentRefundFailed(_))),
+            "{events:?}"
+        );
+    }
+
+    /// The same state without a recorded taker payment ends the step at once.
+    #[test]
+    fn the_maker_ends_at_once_on_a_completed_state_without_a_taker_payment() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static LOOKS: AtomicUsize = AtomicUsize::new(0);
+        static ANSWERS: [OwnLook; 1] = [look_completed_without_the_claim];
+        let (maker_swap, _published) = maker_swap_ready_to_refund(0);
+        mock_chain_refunding_coin(&ANSWERS, &LOOKS);
+
+        let (_, events) = block_on(maker_swap.refund_maker_payment_retrying(0.01)).unwrap();
+
+        assert!(
+            matches!(events.as_slice(), [MakerSwapEvent::MakerPaymentRefundFailed(_)]),
+            "{events:?}"
+        );
+        assert_eq!(LOOKS.load(Ordering::SeqCst), 1);
+    }
+
+    /// A look that fails is read again; the wait does not end on it before the cap of an undetermined read.
+    #[test]
+    fn the_maker_reads_again_after_a_look_that_failed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static LOOKS: AtomicUsize = AtomicUsize::new(0);
+        static ANSWERS: [OwnLook; 3] = [look_failed, look_failed, look_refunded_by_the_chain];
+        let (maker_swap, _published) = maker_swap_ready_to_refund(0);
+        mock_chain_refunding_coin(&ANSWERS, &LOOKS);
+
+        let (_, events) = block_on(maker_swap.refund_maker_payment_retrying(0.01)).unwrap();
+
+        assert!(
+            matches!(events.as_slice(), [MakerSwapEvent::MakerPaymentRefunded(Some(_))]),
+            "{events:?}"
+        );
+        assert_eq!(LOOKS.load(Ordering::SeqCst), 3);
+    }
+
+    /// Test 3 of the note: the refund event round-trips with and without `chain_refund`, writes the member only for a
+    /// refund by the chain, and a record with a null payload or without the member loads as before.
+    #[test]
+    fn the_refund_event_round_trips_with_and_without_the_chain_refund() {
+        let with = MakerSwapEvent::MakerPaymentRefunded(Some(chain_refund_identifier()));
+        let json = serde_json::to_value(&with).unwrap();
+        assert_eq!(json["type"], "MakerPaymentRefunded");
+        assert_eq!(
+            json["data"]["chain_refund"],
+            serde_json::json!({ "htlc_id": "AB12CD34", "closed_block": 321 })
+        );
+        assert_eq!(json["data"]["tx_hex"], "");
+        // The hash of the empty byte string.
+        assert_eq!(
+            json["data"]["tx_hash"],
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(serde_json::from_value::<MakerSwapEvent>(json).unwrap(), with);
+
+        // The refund of a transaction carries no member.
+        let plain = MakerSwapEvent::MakerPaymentRefunded(Some(TransactionIdentifier::empty()));
+        let json = serde_json::to_value(&plain).unwrap();
+        assert!(json["data"].get("chain_refund").is_none(), "{json}");
+        assert_eq!(serde_json::from_value::<MakerSwapEvent>(json).unwrap(), plain);
+
+        // A record of a reference node: a null payload, and an identifier without the member.
+        let null_payload: MakerSwapEvent =
+            serde_json::from_value(serde_json::json!({ "type": "MakerPaymentRefunded", "data": null })).unwrap();
+        assert_eq!(null_payload, MakerSwapEvent::MakerPaymentRefunded(None));
+        let without_member: MakerSwapEvent = serde_json::from_value(
+            serde_json::json!({ "type": "MakerPaymentRefunded", "data": { "tx_hex": "0102", "tx_hash": "0a0b" } }),
+        )
+        .unwrap();
+        match without_member {
+            MakerSwapEvent::MakerPaymentRefunded(Some(identifier)) => assert_eq!(identifier.chain_refund, None),
+            other => panic!("unexpected event {other:?}"),
+        }
     }
 
     #[test]
@@ -8480,6 +9200,7 @@ mod maker_swap_tests {
         let expected = TransactionIdentifier {
             tx_hex: refund.tx_hex().into(),
             tx_hash: refund.tx_hash(),
+            chain_refund: None,
         };
         match events.as_slice() {
             [MakerSwapEvent::MakerPaymentRefunded(found)] => assert_eq!(*found, Some(expected)),
@@ -8786,6 +9507,7 @@ mod maker_swap_tests {
         maker_swap.w().taker_payment = Some(TransactionIdentifier {
             tx_hex: vec![3u8].into(),
             tx_hash: vec![4u8].into(),
+            chain_refund: None,
         });
         for event in claim_events {
             maker_swap.apply_event(event);
@@ -8803,6 +9525,7 @@ mod maker_swap_tests {
         MakerSwapEvent::TakerPaymentSpent(TransactionIdentifier {
             tx_hex: vec![5u8].into(),
             tx_hash: vec![6u8].into(),
+            chain_refund: None,
         })
     }
 
@@ -9513,6 +10236,7 @@ mod maker_swap_tests {
             w.taker_payment = Some(TransactionIdentifier {
                 tx_hex: vec![3u8].into(),
                 tx_hash: vec![4u8].into(),
+                chain_refund: None,
             });
             w.data.lock_duration = 0;
             w.data.started_at = (now_ms() / 1000).saturating_add_signed(deadline_in_secs);
@@ -9700,6 +10424,7 @@ mod maker_swap_tests {
         let tx = |b: u8| TransactionIdentifier {
             tx_hex: vec![b].into(),
             tx_hash: vec![b + 1].into(),
+            chain_refund: None,
         };
         for event in [
             MakerSwapEvent::TakerFeeValidated(tx(1)),
@@ -9784,6 +10509,7 @@ mod maker_swap_tests {
         let tx = |b: u8| TransactionIdentifier {
             tx_hex: vec![b].into(),
             tx_hash: vec![b + 1].into(),
+            chain_refund: None,
         };
         for event in [
             MakerSwapEvent::TakerFeeValidated(tx(1)),
@@ -10054,6 +10780,46 @@ mod maker_swap_tests {
     }
 
     fn checks_asked() -> Vec<u64> { CHECKS_ASKED.with(|asked| asked.borrow().clone()) }
+
+    fn claim_from_the_record_found() -> Result<Option<FoundSwapTxSpend>, String> {
+        Ok(Some(FoundSwapTxSpend::Spent(
+            coins::tendermint::CosmosTransaction::claim_from_record(vec![1, 2, 3], vec![4]).into(),
+        )))
+    }
+
+    /// The claim of the taker payment is read from the HTLC record (the module shows it claimed, no claim is found):
+    /// the refund step ends with `TakerPaymentSpendConfirmed` without a confirmation read, and the claim is recorded
+    /// as the empty placeholder, not with its bytes.
+    #[test]
+    fn a_claim_read_from_the_htlc_record_is_final_without_a_confirmation_and_is_recorded_as_the_placeholder() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SENDS: AtomicUsize = AtomicUsize::new(0);
+        static SEARCHES: AtomicUsize = AtomicUsize::new(0);
+        static CHECKS: AtomicUsize = AtomicUsize::new(0);
+        let (maker_swap, mut published) = maker_swap_after_the_claim_step(100, vec![spend_failed_event()]);
+        mock_gate_open_counting(Box::leak(Box::new(AtomicUsize::new(0))));
+        mock_taker_payment_search(claim_from_the_record_found, &SEARCHES);
+        mock_spend_confirmation(|| Err("not confirmed".to_owned()), &CHECKS);
+        mock_refund_counting(&SENDS);
+
+        let (next, events) = block_on(maker_swap.refund_maker_payment_retrying(0.01)).unwrap();
+
+        assert!(matches!(next, Some(MakerSwapCommand::Finish)));
+        match events.as_slice() {
+            [MakerSwapEvent::TakerPaymentSpent(ident), MakerSwapEvent::TakerPaymentSpendConfirmed] => {
+                assert!(ident.tx_hex.0.is_empty(), "no bytes of the stand-in are recorded");
+                assert_eq!(
+                    ident.tx_hash.0,
+                    hex::decode("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855").unwrap()
+                );
+                assert!(ident.chain_refund.is_none());
+            },
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(CHECKS.load(Ordering::SeqCst), 0, "no confirmation is read");
+        assert_eq!(SENDS.load(Ordering::SeqCst), 0, "no refund is built");
+        assert_eq!(published_count(&mut published), 0);
+    }
 
     /// Maintainer decision of 2026-12-18: the refund step's look counts the maker's claim as confirmed only with the
     /// swap's own taker-coin count. A claim with one confirmation of three holds the refund, is looked at again, writes
@@ -10473,6 +11239,7 @@ mod maker_swap_tests {
             let claim = TransactionIdentifier {
                 tx_hex: BytesJson::from(eth_tx().tx_hex()),
                 tx_hash: eth_tx().tx_hash(),
+                chain_refund: None,
             };
             swap.w().taker_payment = Some(claim.clone());
             swap.w().taker_payment_spend = Some(claim);
@@ -11167,6 +11934,18 @@ mod maker_swap_tests {
             scripted::check_a_send_that_is_not_followed(&REFUND);
         }
 
+        /// T91, maker's claim: a claim refused for its signatures is named in the failure event and in one line.
+        #[test]
+        fn t91_a_maker_claim_refused_for_its_signatures_is_named() {
+            scripted::check_a_refused_signature_is_named(&CLAIM, scripted::StoredText::Event);
+        }
+
+        /// T91, maker's refund: a refund refused for its signatures is named in the failure event and in one line.
+        #[test]
+        fn t91_a_maker_refund_refused_for_its_signatures_is_named() {
+            scripted::check_a_refused_signature_is_named(&REFUND, scripted::StoredText::Event);
+        }
+
         // ---- CRD ch.51 T68 item 3: the transaction of the failed send in the failure event ----
 
         /// The id and the bytes of the transaction the scripted sends keep.
@@ -11175,6 +11954,7 @@ mod maker_swap_tests {
             TransactionIdentifier {
                 tx_hex: tx.tx_hex().into(),
                 tx_hash: tx.tx_hash(),
+                chain_refund: None,
             }
         }
 
@@ -11355,6 +12135,7 @@ mod maker_swap_tests {
             swap.w().taker_payment = Some(TransactionIdentifier {
                 tx_hex: vec![3u8].into(),
                 tx_hash: vec![4u8].into(),
+                chain_refund: None,
             });
             swap.taker_payment_spend_attempted.store(true, Ordering::Relaxed);
             resend_cases::install(case, &swap.ctx, swap.uuid);
@@ -11859,6 +12640,7 @@ mod maker_swap_tests {
             let ident = TransactionIdentifier {
                 tx_hex: vec![1, 2, 3].into(),
                 tx_hash: vec![4, 5, 6].into(),
+                chain_refund: None,
             };
             swap.release_chain_place_of(&MakerSwapEvent::TakerPaymentReceived(ident.clone()));
             assert_eq!(released.load(std::sync::atomic::Ordering::SeqCst), 0);

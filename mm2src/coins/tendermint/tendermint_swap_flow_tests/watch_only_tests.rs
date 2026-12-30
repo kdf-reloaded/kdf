@@ -433,16 +433,38 @@ fn a_watch_only_coin_refuses_every_signing_path() {
             );
             assert_refused(
                 common::block_on(
-                    swap.send_maker_payment(2_000_000_000, &[], &fee_addr, &hash, amount.clone(), &None)
-                        .compat(),
+                    swap.send_maker_payment_with_block_lock(
+                        PaymentBlockLock {
+                            seconds: 7_800,
+                            at_least: false,
+                        },
+                        2_000_000_000,
+                        &[],
+                        &fee_addr,
+                        &hash,
+                        amount.clone(),
+                        &None,
+                    )
+                    .compat(),
                 )
                 .map_err(|e| format!("{e:?}")),
                 "send_maker_payment",
             );
             assert_refused(
                 common::block_on(
-                    swap.send_taker_payment(2_000_000_000, &[], &fee_addr, &hash, amount.clone(), &None)
-                        .compat(),
+                    swap.send_taker_payment_with_block_lock(
+                        PaymentBlockLock {
+                            seconds: 7_800,
+                            at_least: false,
+                        },
+                        2_000_000_000,
+                        &[],
+                        &fee_addr,
+                        &hash,
+                        amount.clone(),
+                        &None,
+                    )
+                    .compat(),
                 )
                 .map_err(|e| format!("{e:?}")),
                 "send_taker_payment",

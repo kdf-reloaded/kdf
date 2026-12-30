@@ -508,6 +508,7 @@ fn test_taker_match_reserved() {
         base_orderbook_ticker: None,
         rel_orderbook_ticker: None,
         p2p_privkey: None,
+        request_offers_swap_v2: false,
     };
 
     let reserved = MakerReserved {
@@ -554,6 +555,7 @@ fn test_taker_match_reserved() {
         base_orderbook_ticker: None,
         rel_orderbook_ticker: None,
         p2p_privkey: None,
+        request_offers_swap_v2: false,
     };
 
     let reserved = MakerReserved {
@@ -600,6 +602,7 @@ fn test_taker_match_reserved() {
         base_orderbook_ticker: None,
         rel_orderbook_ticker: None,
         p2p_privkey: None,
+        request_offers_swap_v2: false,
     };
 
     let reserved = MakerReserved {
@@ -646,6 +649,7 @@ fn test_taker_match_reserved() {
         base_orderbook_ticker: None,
         rel_orderbook_ticker: None,
         p2p_privkey: None,
+        request_offers_swap_v2: false,
     };
 
     let reserved = MakerReserved {
@@ -692,6 +696,7 @@ fn test_taker_match_reserved() {
         base_orderbook_ticker: None,
         rel_orderbook_ticker: None,
         p2p_privkey: None,
+        request_offers_swap_v2: false,
     };
 
     let reserved = MakerReserved {
@@ -738,6 +743,7 @@ fn test_taker_match_reserved() {
         base_orderbook_ticker: None,
         rel_orderbook_ticker: None,
         p2p_privkey: None,
+        request_offers_swap_v2: false,
     };
 
     let reserved = MakerReserved {
@@ -784,6 +790,7 @@ fn test_taker_match_reserved() {
         base_orderbook_ticker: None,
         rel_orderbook_ticker: None,
         p2p_privkey: None,
+        request_offers_swap_v2: false,
     };
 
     let reserved = MakerReserved {
@@ -830,6 +837,7 @@ fn test_taker_match_reserved() {
         base_orderbook_ticker: None,
         rel_orderbook_ticker: None,
         p2p_privkey: None,
+        request_offers_swap_v2: false,
     };
 
     let reserved = MakerReserved {
@@ -876,6 +884,7 @@ fn test_taker_match_reserved() {
         base_orderbook_ticker: None,
         rel_orderbook_ticker: None,
         p2p_privkey: None,
+        request_offers_swap_v2: false,
     };
 
     let reserved = MakerReserved {
@@ -925,6 +934,7 @@ fn test_taker_order_cancellable() {
         base_orderbook_ticker: None,
         rel_orderbook_ticker: None,
         p2p_privkey: None,
+        request_offers_swap_v2: false,
     };
 
     assert!(order.is_cancellable());
@@ -956,6 +966,7 @@ fn test_taker_order_cancellable() {
         base_orderbook_ticker: None,
         rel_orderbook_ticker: None,
         p2p_privkey: None,
+        request_offers_swap_v2: false,
     };
 
     order.matches.insert(Uuid::new_v4(), TakerMatch {
@@ -1095,6 +1106,7 @@ fn prepare_for_cancel_by(ctx: &MmArc) -> mpsc::Receiver<AdexBehaviourCmd> {
         base_orderbook_ticker: None,
         rel_orderbook_ticker: None,
         p2p_privkey: None,
+        request_offers_swap_v2: false,
     });
     rx
 }
@@ -1200,6 +1212,7 @@ fn test_taker_order_match_by() {
         base_orderbook_ticker: None,
         rel_orderbook_ticker: None,
         p2p_privkey: None,
+        request_offers_swap_v2: false,
     };
 
     let reserved = MakerReserved {
@@ -1286,13 +1299,18 @@ fn lp_connect_start_bob_should_not_be_invoked_if_order_match_already_connected()
     }
 
     static mut CONNECT_START_CALLED: bool = false;
-    lp_connect_start_bob.mock_safe(|_, _, _| {
+    lp_connect_start_bob.mock_safe(|_, _, _, _| {
         let _: () = unsafe { CONNECT_START_CALLED = true };
         MockResult::Return(())
     });
 
     let connect: TakerConnect = json::from_str(r#"{"taker_order_uuid":"2f9afe84-7a89-4194-8947-45fba563118f","maker_order_uuid":"5f6516ea-ccaa-453a-9e37-e1c2c0d527e3","method":"connect","sender_pubkey":"031d4256c4bc9f99ac88bf3dba21773132281f65f9bf23a59928bce08961e2f3","dest_pub_key":"c6a78589e18b482aea046975e6d0acbdea7bf7dbf04d9d5bd67fda917815e3ed"}"#).unwrap();
-    block_on(process_taker_connect(ctx, connect.sender_pubkey, connect));
+    block_on(process_taker_connect(
+        ctx,
+        connect.sender_pubkey,
+        test_connect_signer(),
+        connect,
+    ));
     assert!(unsafe { !CONNECT_START_CALLED });
 }
 
@@ -3981,6 +3999,7 @@ mod t12_7c_restore_guard_tests {
             base_orderbook_ticker: None,
             rel_orderbook_ticker: None,
             p2p_privkey: None,
+            request_offers_swap_v2: false,
         }
     }
 
@@ -7922,6 +7941,7 @@ mod tendermint_saved_orders {
             base_orderbook_ticker: None,
             rel_orderbook_ticker: None,
             p2p_privkey: None,
+            request_offers_swap_v2: false,
         }
     }
 
@@ -8582,7 +8602,7 @@ mod tendermint_saved_orders {
             let mut node = Restart::new(conf_with_a_wallet_only_test_coin());
             node.activate(&TEST_COINS);
             let _unready = mock_readiness(&["REL"]);
-            lp_connect_start_bob.mock_safe(|_, _, _| panic!("no swap starts from a request alone"));
+            lp_connect_start_bob.mock_safe(|_, _, _, _| panic!("no swap starts from a request alone"));
             let unready = announceable("BASE", "REL");
             let healthy = announceable("BASE", "OTHER");
             add_maker(&node, &unready);
@@ -8628,7 +8648,7 @@ mod tendermint_saved_orders {
                 };
                 MockResult::Return(Box::pin(async move { result }))
             });
-            lp_connect_start_bob.mock_safe(|_, _, _| panic!("no swap starts from a request alone"));
+            lp_connect_start_bob.mock_safe(|_, _, _, _| panic!("no swap starts from a request alone"));
             let order = announceable("BASE", "REL");
             add_maker(&node, &order);
             maker_order_created_p2p_notify(node.ctx.clone(), &order, vec![], vec![]);
@@ -9227,7 +9247,7 @@ mod tendermint_saved_orders {
             let mut node = Restart::new(conf_with_a_wallet_only_test_coin());
             node.activate(&TEST_COINS);
             let asks = mock_full_chains(&["BASE"]);
-            lp_connect_start_bob.mock_safe(|_, _, _| panic!("no swap starts from a request alone"));
+            lp_connect_start_bob.mock_safe(|_, _, _, _| panic!("no swap starts from a request alone"));
             let full = announceable("BASE", "REL");
             let roomy = announceable("OTHER", "REL");
             add_maker(&node, &full);
@@ -9387,7 +9407,7 @@ mod tendermint_saved_orders {
             octx.wait_trie_ops_flushed();
             node.published();
             let unready = mock_readiness_of(&["REL"], NotReadyKind::ChainTimeUnreadable);
-            lp_connect_start_bob.mock_safe(|_, _, _| panic!("no swap starts from a request alone"));
+            lp_connect_start_bob.mock_safe(|_, _, _, _| panic!("no swap starts from a request alone"));
 
             block_on(check_round_then_keep_alives(&node.ctx, &octx, &pubkey));
             assert_eq!(keep_alive_pairs(&node.published()), vec!["BASE:OTHER"]);
@@ -9529,7 +9549,7 @@ mod tendermint_saved_orders {
             fn a_wallet_scan_behind_its_tip_pauses_the_orders_until_the_scan_is_done() {
                 let (mut node, scanning) = node_with_two_orders();
                 let scan = mock_wallet_scan(scan_at(100, 100));
-                lp_connect_start_bob.mock_safe(|_, _, _| panic!("no swap starts from a request alone"));
+                lp_connect_start_bob.mock_safe(|_, _, _, _| panic!("no swap starts from a request alone"));
                 let octx = node.octx();
                 let pubkey = pubkey(&node);
 
@@ -11008,7 +11028,7 @@ mod tendermint_saved_orders {
     fn a_taker_request_for_an_order_of_an_untradable_pair_gets_no_reservation() {
         let mut node = Restart::new(conf_with_a_wallet_only_test_coin());
         node.activate(&TEST_COINS);
-        lp_connect_start_bob.mock_safe(|_, _, _| panic!("no swap starts from a request alone"));
+        lp_connect_start_bob.mock_safe(|_, _, _, _| panic!("no swap starts from a request alone"));
         let wallet_only_rel = announceable("BASE", "WONLY");
         let wallet_only_base = announceable("WONLY", "REL");
         let plain = announceable("BASE", "REL");
@@ -11052,7 +11072,7 @@ mod tendermint_saved_orders {
     #[test]
     fn a_maker_order_kept_at_startup_is_not_matched() {
         let mut node = Restart::new(conf_with_a_wallet_only_test_coin());
-        lp_connect_start_bob.mock_safe(|_, _, _| panic!("no swap starts from a kept order"));
+        lp_connect_start_bob.mock_safe(|_, _, _, _| panic!("no swap starts from a kept order"));
         let mut kept = announceable("BASE", "WONLY");
         let request = request_for(&kept);
         let reserved = MakerReserved {
@@ -11078,7 +11098,12 @@ mod tendermint_saved_orders {
             taker_order_uuid: request.uuid,
             maker_order_uuid: kept.uuid,
         };
-        block_on(process_taker_connect(node.ctx.clone(), request.sender_pubkey, connect));
+        block_on(process_taker_connect(
+            node.ctx.clone(),
+            request.sender_pubkey,
+            test_connect_signer(),
+            connect,
+        ));
         block_on(process_taker_request(
             node.ctx.clone(),
             H256Json::default(),
@@ -11157,7 +11182,7 @@ mod tendermint_saved_orders {
             let places = mock_ledger(&[]);
             let started: Arc<Mutex<Vec<Uuid>>> = Default::default();
             let log = started.clone();
-            lp_connect_start_bob.mock_safe(move |_, _, order| {
+            lp_connect_start_bob.mock_safe(move |_, _, order, _| {
                 log.lock().unwrap().push(order.uuid);
                 MockResult::Return(())
             });
@@ -11180,7 +11205,12 @@ mod tendermint_saved_orders {
             };
             let order_mutex = node.octx().maker_orders_ctx.lock().get_order(&order.uuid).unwrap();
             let locked_order = order_mutex.try_lock().unwrap();
-            let mut handling = Box::pin(process_taker_connect(node.ctx.clone(), sender, connect));
+            let mut handling = Box::pin(process_taker_connect(
+                node.ctx.clone(),
+                sender,
+                test_connect_signer(),
+                connect,
+            ));
             assert!((&mut handling).now_or_never().is_none(), "waits for the order");
             drop(locked_order);
             if replaced {
@@ -11219,7 +11249,7 @@ mod tendermint_saved_orders {
 
         for with_second in [false, true] {
             let places = mock_ledger(&[]);
-            lp_connect_start_bob.mock_safe(|_, _, _| panic!("no swap starts from a request alone"));
+            lp_connect_start_bob.mock_safe(|_, _, _, _| panic!("no swap starts from a request alone"));
             let mut node = Restart::new(conf_with_a_wallet_only_test_coin());
             node.activate(&TEST_COINS);
             let mut orders = vec![announceable("BASE", "REL")];
@@ -15876,6 +15906,7 @@ mod t60_7_maker_balance_watch_tests {
             base_orderbook_ticker: None,
             rel_orderbook_ticker: None,
             p2p_privkey: None,
+            request_offers_swap_v2: false,
         };
         let uuid = taker.request.uuid;
         block_on(ordermatch_ctx.my_taker_orders.lock()).insert(uuid, taker);
@@ -20259,6 +20290,7 @@ mod my_orders_speed_tests {
             base_orderbook_ticker: None,
             rel_orderbook_ticker: None,
             p2p_privkey: None,
+            request_offers_swap_v2: false,
         }
     }
 
@@ -21550,7 +21582,8 @@ mod negotiation_failure_penalty {
 mod t14_capability_word_tests {
     use super::*;
     use crate::mm2::lp_swap::{active_swaps, list_banned_pubkeys_rpc};
-    use coins::coin_protocol_capability::{append_capability_word, declares_capability, CAPABILITY_SIGHASH_SUFFIX,
+    use coins::coin_protocol_capability::{append_capability_word, declares_capability,
+                                          CAPABILITY_MAKER_LOCK_MULTIPLIED, CAPABILITY_SIGHASH_SUFFIX,
                                           CAPABILITY_TX_V6};
     use coins::{CoinsContext, MarketCoinOps, MmCoinEnum};
     use common::mm_number::BigRational;
@@ -21591,6 +21624,18 @@ mod t14_capability_word_tests {
         assert_eq!(formats[0], AddressFormat::Standard);
         assert_eq!(formats[1], AddressFormat::Segwit);
         assert!(matches!(formats[2], AddressFormat::CashAddress { .. }));
+    }
+
+    /// CRD ch.18 R18.11.32, T18.11.2: the word of a Tendermint coin begins with one MessagePack nil, which is not an
+    /// address format, so the order book falls back to the standard format whether the value holds the word, is
+    /// empty or holds other bytes; the entry is shown under the account of the order's public key.
+    #[test]
+    fn t18_11_2_the_tendermint_word_leaves_the_reported_address_format_standard() {
+        let word = append_capability_word(vec![0xc0], &[CAPABILITY_MAKER_LOCK_MULTIPLIED]);
+        assert_eq!(word.len(), 25);
+        assert_eq!(addr_format_from_protocol_info(&word), AddressFormat::Standard);
+        assert_eq!(addr_format_from_protocol_info(&[]), AddressFormat::Standard);
+        assert_eq!(addr_format_from_protocol_info(b"channel-0"), AddressFormat::Standard);
     }
 
     // --- (e) carriage ---
@@ -21648,6 +21693,37 @@ mod t14_capability_word_tests {
         let (_, secret) = pubkey_and_secret_for_test("t14-carriage");
         let encoded = encode_and_sign(&msg, &secret).unwrap();
         decode_signed::<new_protocol::OrdermatchMessage>(&encoded).unwrap().0
+    }
+
+    /// CRD ch.18 R18.11.77, R18.11.81 (T18.11.23 (a)): the lock choice reads the maker coin's member of the request and
+    /// of the reservation. The maker coin is the base of a buy request and the rel of a sell request; in the
+    /// reservation it is always the base of the maker's order.
+    #[test]
+    fn t18_11_23_a_buy_and_a_sell_request_locate_the_maker_coin_member() {
+        let maker_member = vec![0xc0, 0x01];
+        let taker_member = vec![0xc0, 0x02];
+        let reserved_maker = vec![0xc0, 0x03];
+        let reserved_taker = vec![0xc0, 0x04];
+        let reserved = MakerReserved::from_new_proto_and_pubkey(
+            wire_maker_reserved(Some(reserved_maker.clone()), Some(reserved_taker)),
+            H256Json::default(),
+        );
+
+        // Buy: the taker buys the base from the maker, so the maker coin is the request's base.
+        let mut buy = wire_taker_request(Some(maker_member.clone()), Some(taker_member.clone()));
+        buy.action = TakerAction::Buy;
+        let buy = TakerRequest::from_new_proto_and_pubkey(buy, H256Json::default());
+        let (request_info, reserved_info) = lock_choice_members(&buy, &reserved);
+        assert_eq!(request_info.as_ref(), Some(&maker_member));
+        assert_eq!(reserved_info.as_ref(), Some(&reserved_maker));
+
+        // Sell: the taker sells the base, so the maker coin is the request's rel.
+        let mut sell = wire_taker_request(Some(taker_member.clone()), Some(maker_member.clone()));
+        sell.action = TakerAction::Sell;
+        let sell = TakerRequest::from_new_proto_and_pubkey(sell, H256Json::default());
+        let (request_info, reserved_info) = lock_choice_members(&sell, &reserved);
+        assert_eq!(request_info.as_ref(), Some(&maker_member));
+        assert_eq!(reserved_info.as_ref(), Some(&reserved_maker));
     }
 
     #[test]
@@ -21899,6 +21975,7 @@ mod t14_capability_word_tests {
             base_orderbook_ticker: None,
             rel_orderbook_ticker: None,
             p2p_privkey: None,
+            request_offers_swap_v2: false,
         };
         let octx = OrdermatchContext::from_ctx(&node.ctx).unwrap();
         block_on(octx.my_taker_orders.lock()).insert(taker.request.uuid, taker.clone());
@@ -21935,6 +22012,106 @@ mod t14_capability_word_tests {
         assert_eq!(connects(&node.published()), 0);
         assert_eq!(matches_of_taker_order(&node, &taker.request.uuid), 0);
         node.assert_no_swap_and_no_penalty();
+    }
+
+    /// The maintainer's decisions of 2026-12-28: when this taker's request sent the tag `2`, a reservation with the tag
+    /// `2` whose protocol information does not declare the key `swap_v2_1` for both coins is declined and not
+    /// connected, as an acceptance check declines (R59.4A.5); the key for one coin only counts as absent. A
+    /// reservation with the tag `1` is handled as before, and a declined reservation does not keep the next one of the
+    /// pass from being connected. When the request sent `1`, a reservation with the tag `2` is handled as before
+    /// whatever it declares, and its swap starts as the legacy swap.
+    #[test]
+    fn a_reservation_with_tag_2_without_the_key_for_both_coins_is_not_connected() {
+        use coins::coin_protocol_capability::{add_capability, CAPABILITY_SWAP_V2_1};
+
+        let key = || Some(add_capability(first_values()[1].clone(), CAPABILITY_SWAP_V2_1));
+        let tagged = |reserved: MakerReserved, version: u8| MakerReserved {
+            swap_version: SwapVersion { version },
+            ..reserved
+        };
+        // A taker order whose request sent `sent`.
+        let add_order_that_sent = |node: &Node, sent: u8| {
+            let mut taker = add_taker_order(node);
+            if sent == 2 {
+                taker.request.swap_version = SwapVersion { version: 2 };
+                taker.request.base_protocol_info = Some(Vec::new());
+                taker.request.rel_protocol_info = Some(Vec::new());
+                taker.request_offers_swap_v2 = true;
+                let octx = OrdermatchContext::from_ctx(&node.ctx).unwrap();
+                block_on(octx.my_taker_orders.lock()).insert(taker.request.uuid, taker.clone());
+            }
+            assert_eq!(taker.sent_swap_version(), SwapVersion { version: sent });
+            taker
+        };
+        let cases = [
+            (2, 2, without_cap(), without_cap(), false),
+            (2, 2, key(), without_cap(), false),
+            (2, 2, without_cap(), key(), false),
+            (2, 2, None, None, false),
+            (2, 2, key(), key(), true),
+            (2, 1, without_cap(), without_cap(), true),
+            (2, 1, None, None, true),
+            (1, 2, without_cap(), without_cap(), true),
+            (1, 2, key(), without_cap(), true),
+            (1, 2, None, None, true),
+            (1, 1, without_cap(), without_cap(), true),
+        ];
+        let nodes: Vec<(Node, TakerOrder, MakerReserved, bool)> = cases
+            .into_iter()
+            .map(|(sent, version, base_info, rel_info, connected)| {
+                let node = Node::new();
+                let taker = add_order_that_sent(&node, sent);
+                let reserved = tagged(reservation_for(&taker, 10, base_info, rel_info), version);
+                (node, taker, reserved, connected)
+            })
+            .collect();
+        let handlers = nodes.iter().map(|(node, _, reserved, _)| {
+            process_maker_reserved(node.ctx.clone(), H256Json::default(), reserved.clone())
+        });
+        block_on(futures::future::join_all(handlers));
+        let (maker_coin, taker_coin) = (
+            MmCoinEnum::Test(TestCoin::new("BASE")),
+            MmCoinEnum::Test(TestCoin::new("REL")),
+        );
+        for (mut node, taker, reserved, connected) in nodes {
+            let case = format!(
+                "sent {}, tag {}, {:?}, {:?}",
+                taker.sent_swap_version().version,
+                reserved.swap_version.version,
+                reserved.base_protocol_info,
+                reserved.rel_protocol_info
+            );
+            assert_eq!(connects(&node.published()), usize::from(connected), "{case}");
+            assert_eq!(
+                matches_of_taker_order(&node, &taker.request.uuid),
+                usize::from(connected),
+                "{case}"
+            );
+            if taker.sent_swap_version().version == 1 {
+                let octx = OrdermatchContext::from_ctx(&node.ctx).unwrap();
+                let orders = block_on(octx.my_taker_orders.lock());
+                let order = orders.get(&taker.request.uuid).unwrap();
+                let taker_match = order.matches.get(&reserved.maker_order_uuid).unwrap();
+                let (own_tag, choice) = taker_start_choice(order, taker_match, &maker_coin, &taker_coin);
+                assert_eq!(own_tag, SwapVersion::default(), "{case}");
+                assert!(
+                    matches!(choice, Ok(crate::mm2::lp_swap::swap_v2_start::SwapStart::Legacy)),
+                    "{case}"
+                );
+            }
+            node.assert_no_swap_and_no_penalty();
+        }
+
+        let mut node = Node::new();
+        let taker = add_order_that_sent(&node, 2);
+        let declined = tagged(reservation_for(&taker, 9, without_cap(), key()), 2);
+        let accepted = tagged(reservation_for(&taker, 10, key(), key()), 2);
+        process_reservations(&node, vec![declined, accepted.clone()]);
+        assert_eq!(connects(&node.published()), 1);
+        let octx = OrdermatchContext::from_ctx(&node.ctx).unwrap();
+        let orders = block_on(octx.my_taker_orders.lock());
+        let matches = &orders.get(&taker.request.uuid).unwrap().matches;
+        assert_eq!(matches.keys().collect::<Vec<_>>(), vec![&accepted.maker_order_uuid]);
     }
 
     #[test]
@@ -22006,6 +22183,12 @@ mod t14_capability_word_tests {
         assert!(one.contains("1 reservation(s) declined"), "{one}");
         let three = declined_reservations_summary(&uuid, 3).unwrap();
         assert!(three.contains("3 reservation(s) declined"), "{three}");
+        assert_eq!(
+            three,
+            format!(
+                "Taker order {uuid}: 3 reservation(s) declined by a coin acceptance check or for a missing swap_v2_1 key"
+            )
+        );
     }
 
     #[test]
@@ -24285,7 +24468,12 @@ mod t05_12b_swap_key_check_tests {
         let ctx = ctx_with(json!({}), false, &["ETH", "JST"]);
         let maker_order: MakerOrder = json::from_str(MATCHED_ORDER_JSON).unwrap();
         let maker_match = maker_order.matches.values().next().cloned().unwrap();
-        block_on(maker_swap_start(ctx.clone(), maker_match, maker_order));
+        block_on(maker_swap_start(
+            ctx.clone(),
+            maker_match,
+            maker_order,
+            test_connect_signer(),
+        ));
         assert!(
             ASKED.load(Ordering::SeqCst),
             "the start did not ask whether the servers agree"
@@ -24395,7 +24583,12 @@ mod t05_12b_swap_key_check_tests {
         let ctx = ctx_with(json!({}), false, &["ETH", "JST"]);
         let maker_order: MakerOrder = json::from_str(MATCHED_ORDER_JSON).unwrap();
         let maker_match = maker_order.matches.values().next().cloned().unwrap();
-        block_on(maker_swap_start(ctx.clone(), maker_match, maker_order));
+        block_on(maker_swap_start(
+            ctx.clone(),
+            maker_match,
+            maker_order,
+            test_connect_signer(),
+        ));
         assert!(
             ASKED.load(Ordering::SeqCst),
             "the start did not ask for the swap-evidence policy"
@@ -24493,7 +24686,12 @@ mod t05_12b_swap_key_check_tests {
         let ctx = ctx_with(json!({}), false, &["ETH", "JST"]);
         let maker_order: MakerOrder = json::from_str(MATCHED_ORDER_JSON).unwrap();
         let maker_match = maker_order.matches.values().next().cloned().unwrap();
-        block_on(maker_swap_start(ctx.clone(), maker_match, maker_order));
+        block_on(maker_swap_start(
+            ctx.clone(),
+            maker_match,
+            maker_order,
+            test_connect_signer(),
+        ));
         assert!(ASKED.load(Ordering::SeqCst), "the start did not ask the clock gate");
         assert_eq!(crate::mm2::lp_swap::running_swaps_num(&ctx), 0);
     }
@@ -24525,7 +24723,12 @@ mod t05_12b_swap_key_check_tests {
             connected: None,
             last_updated: now_ms(),
         };
-        block_on(taker_swap_start(ctx.clone(), taker_order, taker_match));
+        block_on(taker_swap_start(
+            ctx.clone(),
+            taker_order,
+            taker_match,
+            test_connect_signer(),
+        ));
         assert!(ASKED.load(Ordering::SeqCst), "the start did not ask the clock gate");
         assert_eq!(crate::mm2::lp_swap::running_swaps_num(&ctx), 0);
     }
@@ -24582,7 +24785,7 @@ mod t05_12b_swap_key_check_tests {
             deleted_log.lock().unwrap().push(format!("{} {}", order.uuid, reason));
             MockResult::Return(Box::new(futures01::future::ok(())))
         });
-        lp_connect_start_bob.mock_safe(|_, _, _| panic!("no swap starts for a pair that fails the rule"));
+        lp_connect_start_bob.mock_safe(|_, _, _, _| panic!("no swap starts for a pair that fails the rule"));
 
         let (base, rel) = pair("ETH", "KMD");
         let order = MakerOrderBuilder::new(&base, &rel)
@@ -24919,6 +25122,7 @@ mod t51_lock_duration_orderbook_ticker_tests {
             base_orderbook_ticker: base.1.map(String::from),
             rel_orderbook_ticker: rel.1.map(String::from),
             p2p_privkey: None,
+            request_offers_swap_v2: false,
         }
     }
 
@@ -25067,3 +25271,783 @@ mod claim_fee_minimum_tests;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "lp_ordermatch/failed_read_keep_tests.rs"]
 mod failed_read_keep_tests;
+
+// The test listens on a loopback socket.
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "lp_ordermatch/order_loop_read_reuse_tests.rs"]
+mod order_loop_read_reuse_tests;
+
+/// The order-matching side of the start of version-two swaps (CRD ch.13 §13.7B; plan `v2-swap-start-path` section 3
+/// items 2, 3 and 7), with the key `swap_v2_1` in the protocol information (the maintainer's decision of 2026-12-28;
+/// CRD ch.59 §59.4A).
+mod v2_swap_start_tests {
+    use super::*;
+    use crate::mm2::lp_swap::chain_places::chain_places_tests::utxo_coin;
+    use crate::mm2::lp_swap::swap_v2_start::{own_protocol_info, StartRefusal, SwapStart};
+    use crate::mm2::lp_swap::swap_versioning::UnknownTag;
+    use coins::coin_protocol_capability::{add_capability, append_capability_word, declares_capability,
+                                          CAPABILITY_SIGHASH_SUFFIX, CAPABILITY_SWAP_V2_1, CAPABILITY_TX_V6};
+
+    fn tag(version: u8) -> SwapVersion { SwapVersion { version } }
+
+    /// The encoded standard address format, the first value of a UTXO coin.
+    fn descriptor() -> Vec<u8> { rmp_serde::to_vec(&UtxoAddressFormat::Standard).unwrap() }
+
+    /// The protocol information of a coin that declares the key.
+    fn declaring() -> Vec<u8> { add_capability(descriptor(), CAPABILITY_SWAP_V2_1) }
+
+    fn request(swap_version: u8, protocol_info: bool) -> TakerRequest {
+        request_with(swap_version, protocol_info.then(Vec::new), protocol_info.then(Vec::new))
+    }
+
+    fn request_with(swap_version: u8, base_info: Option<Vec<u8>>, rel_info: Option<Vec<u8>>) -> TakerRequest {
+        TakerRequest {
+            base: "ETH".into(),
+            rel: "JST".into(),
+            uuid: Uuid::new_v4(),
+            dest_pub_key: H256Json::default(),
+            sender_pubkey: H256Json::default(),
+            base_amount: MmNumber::from(1),
+            rel_amount: MmNumber::from(1),
+            action: TakerAction::Buy,
+            match_by: MatchBy::Any,
+            conf_settings: None,
+            base_protocol_info: base_info,
+            rel_protocol_info: rel_info,
+            swap_version: tag(swap_version),
+        }
+    }
+
+    fn reserved(swap_version: u8, protocol_info: bool) -> MakerReserved {
+        MakerReserved {
+            base_protocol_info: protocol_info.then(Vec::new),
+            rel_protocol_info: protocol_info.then(Vec::new),
+            swap_version: tag(swap_version),
+            conf_settings: Some(OrderConfirmationsSettings::default()),
+            ..MakerReserved::default()
+        }
+    }
+
+    fn maker_match(own: (u8, bool), other: u8) -> MakerMatch {
+        MakerMatch {
+            request: request(other, true),
+            reserved: reserved(own.0, own.1),
+            connect: None,
+            connected: None,
+            last_updated: 0,
+        }
+    }
+
+    fn taker_side(own: (u8, bool), other: u8) -> (TakerOrder, TakerMatch) {
+        let (base, rel) = (
+            MmCoinEnum::Test(TestCoin::new("ETH")),
+            MmCoinEnum::Test(TestCoin::new("JST")),
+        );
+        let mut order = TakerOrderBuilder::new(&base, &rel)
+            .with_conf_settings(OrderConfirmationsSettings::default())
+            .build_unchecked();
+        order.request.swap_version = tag(own.0);
+        order.request_offers_swap_v2 = true;
+        if !own.1 {
+            order.request.base_protocol_info = None;
+        }
+        let taker_match = TakerMatch {
+            reserved: reserved(other, true),
+            connect: TakerConnect {
+                sender_pubkey: H256Json::default(),
+                dest_pub_key: H256Json::default(),
+                maker_order_uuid: Uuid::new_v4(),
+                taker_order_uuid: Uuid::new_v4(),
+            },
+            connected: None,
+            last_updated: 0,
+        };
+        (order, taker_match)
+    }
+
+    fn kind(choice: &Result<SwapStart, StartRefusal>) -> String {
+        match choice {
+            Ok(SwapStart::Legacy) => "legacy".into(),
+            Ok(SwapStart::V2Utxo { .. }) => "v2".into(),
+            Err(refusal) => format!("{refusal:?}"),
+        }
+    }
+
+    /// CRD ch.13 §13.7B item 3.1: the maker's own tag is the one its reservation sent, the other tag is the
+    /// request's; the taker's own tag is the one its request sent, the other tag is the reservation's. A tag `2` sent
+    /// without both protocol-information members went out as `1`, so it counts as `1`. An unknown tag on either side
+    /// refuses the start (plan `v2-swap-start-path` section 3 item 3). Two test coins are not of a version-two family,
+    /// so two tags `2` run the legacy swap.
+    #[test]
+    fn each_role_chooses_from_its_sent_tag_and_the_other_sides_tag() {
+        let (eth, jst) = (
+            MmCoinEnum::Test(TestCoin::new("ETH")),
+            MmCoinEnum::Test(TestCoin::new("JST")),
+        );
+        let refused_other = |t: u8| format!("{:?}", StartRefusal::UnknownTag(UnknownTag { tag: t, own: false }));
+        let refused_own = |t: u8| format!("{:?}", StartRefusal::UnknownTag(UnknownTag { tag: t, own: true }));
+        let cases: Vec<((u8, bool), u8, u8, String)> = vec![
+            ((1, true), 1, 1, "legacy".into()),
+            ((2, true), 2, 2, "legacy".into()),
+            ((2, false), 2, 1, "legacy".into()),
+            ((1, true), 7, 1, refused_other(7)),
+            ((2, true), 0, 2, refused_other(0)),
+            ((5, true), 1, 5, refused_own(5)),
+        ];
+        for (own, other, sent, expected) in cases {
+            let (own_tag, choice) = maker_start_choice(&maker_match(own, other), &eth, &jst);
+            assert_eq!(own_tag, tag(sent), "maker {own:?} {other}");
+            assert_eq!(kind(&choice), expected, "maker {own:?} {other}");
+
+            let (order, taker_match) = taker_side(own, other);
+            let (own_tag, choice) = taker_start_choice(&order, &taker_match, &eth, &jst);
+            assert_eq!(own_tag, tag(sent), "taker {own:?} {other}");
+            assert_eq!(kind(&choice), expected, "taker {own:?} {other}");
+        }
+        // A request that does not offer version two sent `1`, whatever its order's tag.
+        let (mut order, taker_match) = taker_side((2, true), 2);
+        order.request_offers_swap_v2 = false;
+        assert_eq!(taker_start_choice(&order, &taker_match, &eth, &jst).0, tag(1));
+    }
+
+    fn wire_tag(message: new_protocol::OrdermatchMessage) -> (SwapVersion, bool) {
+        match message {
+            new_protocol::OrdermatchMessage::TakerRequest(request) => (
+                request.swap_version,
+                request.base_protocol_info.is_some() && request.rel_protocol_info.is_some(),
+            ),
+            new_protocol::OrdermatchMessage::MakerReserved(reserved) => (
+                reserved.swap_version,
+                reserved.base_protocol_info.is_some() && reserved.rel_protocol_info.is_some(),
+            ),
+            _ => panic!("not a request or a reservation"),
+        }
+    }
+
+    /// CRD ch.13 §13.7B item 2 with plan `v2-swap-start-path` section 3 item 7: a request or a reservation whose tag is
+    /// not `1` goes out with both protocol-information members, and the guard sends `1` when a member is missing. A
+    /// request that does not offer version two sends `1`.
+    #[test]
+    fn a_tag_other_than_1_goes_out_only_with_both_protocol_members() {
+        assert_eq!(wire_tag(reserved(2, true).into()), (tag(2), true));
+        assert_eq!(wire_tag(reserved(2, false).into()), (tag(1), false));
+        assert_eq!(wire_tag(reserved(1, false).into()), (tag(1), false));
+
+        let (order, _) = taker_side((2, true), 1);
+        assert_eq!(
+            wire_tag(order.into()),
+            (tag(2), true),
+            "a built request carries both members"
+        );
+        let (order, _) = taker_side((2, false), 1);
+        assert_eq!(wire_tag(order.into()).0, tag(1));
+        let (mut order, _) = taker_side((2, true), 1);
+        order.request_offers_swap_v2 = false;
+        assert_eq!(
+            wire_tag(order.into()),
+            (tag(1), true),
+            "a request that does not offer version two"
+        );
+    }
+
+    fn test_ctx() -> MmArc { MmCtxBuilder::new().into_mm_arc() }
+
+    /// The reservation of an accepted request always carries both protocol-information members (CRD ch.13 §13.7B
+    /// items 1.3 and 2). It carries the order's own tag for a request with the tag `2` that declares the key for both
+    /// coins, while this node declares the key for both of its own coins, and `1` otherwise; a key declared for one
+    /// coin only counts as absent. A saved order with the tag `2` on a node that no longer runs version two with its
+    /// coins (the setting off, or coins that do not run it) answers with `1` and without the key, and the maker's own
+    /// tag at swap start is that `1`, so its swap runs as the legacy swap.
+    #[test]
+    fn a_reservation_offers_the_orders_tag_only_to_a_request_with_tag_2_that_declares_the_key() {
+        let on = node_running_v2();
+        let (m, t) = (utxo_coin(&on, "M"), utxo_coin(&on, "T"));
+        let (with, plain) = (Some(declaring()), Some(descriptor()));
+        let cases = [
+            (2, with.clone(), with.clone(), true),
+            (2, with.clone(), plain.clone(), false),
+            (2, plain.clone(), with.clone(), false),
+            (2, plain.clone(), plain.clone(), false),
+            (2, Some(Vec::new()), Some(Vec::new()), false),
+            (1, with.clone(), with.clone(), false),
+            (7, with.clone(), with.clone(), false),
+        ];
+        let order_of = |base: &MmCoinEnum, rel: &MmCoinEnum, version: u8| {
+            MakerOrderBuilder::new(base, rel)
+                .with_max_base_vol(1.into())
+                .with_price(1.into())
+                .with_swap_version(tag(version))
+                .build_unchecked()
+        };
+        let reserve = |ctx: &MmArc, order: &MakerOrder, request: &TakerRequest, coins: (&MmCoinEnum, &MmCoinEnum)| {
+            reservation_for(
+                ctx,
+                order,
+                request,
+                coins,
+                (MmNumber::from(1), MmNumber::from(1)),
+                H256Json::default(),
+            )
+        };
+        for version in [1, 2] {
+            let order = order_of(&m, &t, version);
+            for (request_tag, base_info, rel_info, offers) in cases.clone() {
+                let request = request_with(request_tag, base_info.clone(), rel_info.clone());
+                let reserved = reserve(&on, &order, &request, (&m, &t));
+                let expected = if offers { version } else { 1 };
+                assert_eq!(
+                    reserved.swap_version,
+                    tag(expected),
+                    "order {version}, request {request_tag} {base_info:?} {rel_info:?}"
+                );
+                assert!(declares_capability(&reserved.base_protocol_info, CAPABILITY_SWAP_V2_1));
+                assert!(declares_capability(&reserved.rel_protocol_info, CAPABILITY_SWAP_V2_1));
+                assert_eq!(reserved.maker_order_uuid, order.uuid);
+                assert_eq!(reserved.taker_order_uuid, request.uuid);
+            }
+        }
+
+        // This node does not declare the key for its own coins: the setting off, or coins that do not run version two.
+        let off = test_ctx();
+        let (eth, jst) = (
+            MmCoinEnum::Test(TestCoin::new("ETH")),
+            MmCoinEnum::Test(TestCoin::new("JST")),
+        );
+        for (name, ctx, base, rel) in [
+            ("setting off", &off, &m, &t),
+            ("coins that do not run version two", &on, &eth, &jst),
+        ] {
+            let order = order_of(base, rel, 2);
+            let request = request_with(2, with.clone(), with.clone());
+            let reserved = reserve(ctx, &order, &request, (base, rel));
+            assert_eq!(reserved.swap_version, tag(1), "{name}");
+            assert_eq!(reserved.base_protocol_info, Some(base.coin_protocol_info()), "{name}");
+            assert_eq!(reserved.rel_protocol_info, Some(rel.coin_protocol_info()), "{name}");
+            assert!(
+                !declares_capability(&reserved.base_protocol_info, CAPABILITY_SWAP_V2_1),
+                "{name}"
+            );
+            assert!(
+                !declares_capability(&reserved.rel_protocol_info, CAPABILITY_SWAP_V2_1),
+                "{name}"
+            );
+            let maker_match = MakerMatch {
+                request,
+                reserved,
+                connect: None,
+                connected: None,
+                last_updated: 0,
+            };
+            let (own_tag, choice) = maker_start_choice(&maker_match, base, rel);
+            assert_eq!((own_tag, kind(&choice)), (tag(1), "legacy".to_owned()), "{name}");
+        }
+    }
+
+    fn through_the_wire(message: new_protocol::OrdermatchMessage) -> new_protocol::OrdermatchMessage {
+        let bytes = mm2_p2p::encode_message(&message).unwrap();
+        mm2_p2p::decode_message(&bytes).unwrap()
+    }
+
+    fn received_request(message: new_protocol::OrdermatchMessage) -> TakerRequest {
+        match through_the_wire(message) {
+            new_protocol::OrdermatchMessage::TakerRequest(request) => {
+                TakerRequest::from_new_proto_and_pubkey(request, H256Json::default())
+            },
+            _ => panic!("not a request"),
+        }
+    }
+
+    fn received_reservation(message: new_protocol::OrdermatchMessage) -> MakerReserved {
+        match through_the_wire(message) {
+            new_protocol::OrdermatchMessage::MakerReserved(reserved) => {
+                MakerReserved::from_new_proto_and_pubkey(reserved, H256Json::default())
+            },
+            _ => panic!("not a reservation"),
+        }
+    }
+
+    fn taker_match_for(reserved: MakerReserved) -> TakerMatch {
+        TakerMatch {
+            connect: TakerConnect {
+                sender_pubkey: H256Json::default(),
+                dest_pub_key: H256Json::default(),
+                maker_order_uuid: reserved.maker_order_uuid,
+                taker_order_uuid: reserved.taker_order_uuid,
+            },
+            reserved,
+            connected: None,
+            last_updated: 0,
+        }
+    }
+
+    /// A node with the setting `use_trading_proto_v2` set to `true`.
+    fn node_running_v2() -> MmArc {
+        let dbdir = std::env::temp_dir().join(format!("kdf-v2-swap-key-{}", Uuid::new_v4()));
+        MmCtxBuilder::default()
+            .with_conf(json::json!({ "netid": 8762, "dbdir": dbdir.to_str().unwrap(), "use_trading_proto_v2": true }))
+            .with_secp256k1_key_pair(keys::KeyPair::random_compressed())
+            .into_mm_arc()
+    }
+
+    /// The choices of both roles of this project for a pair of two standard UTXO coins with the order tags `2`, after
+    /// the request and the reservation crossed the wire (the maintainer's decision of 2026-12-28):
+    /// - this project on both sides, the tag `2` and the key for both coins both ways: version two on both roles;
+    /// - a request of another implementation or of 0.6.x (the tag `2`, the coins' first values without the key): the
+    ///   maker answers `1` and runs the legacy swap; such a reservation makes the taker choose the legacy swap;
+    /// - the key for one coin only: legacy;
+    /// - the key with the tag `1`: legacy;
+    /// - an unknown tag with the key: still refused.
+    #[test]
+    fn both_roles_run_version_two_only_with_a_peer_that_declares_the_key() {
+        let ctx = node_running_v2();
+        let (m, t) = (utxo_coin(&ctx, "M"), utxo_coin(&ctx, "T"));
+        let maker_order = MakerOrderBuilder::new(&m, &t)
+            .with_max_base_vol(1.into())
+            .with_price(1.into())
+            .with_swap_version(tag(2))
+            .build_unchecked();
+        let mut taker_order = TakerOrderBuilder::new(&m, &t)
+            .with_conf_settings(OrderConfirmationsSettings::default())
+            .with_swap_version(tag(2))
+            .build_unchecked();
+        taker_order.request.base_protocol_info = Some(own_protocol_info(&ctx, &m));
+        taker_order.request.rel_protocol_info = Some(own_protocol_info(&ctx, &t));
+        taker_order.request_offers_swap_v2 = true;
+        assert!(declares_capability(
+            &taker_order.request.base_protocol_info,
+            CAPABILITY_SWAP_V2_1
+        ));
+
+        let maker_choice = |request: TakerRequest| {
+            let reserved = reservation_for(
+                &ctx,
+                &maker_order,
+                &request,
+                (&m, &t),
+                (MmNumber::from(1), MmNumber::from(1)),
+                H256Json::default(),
+            );
+            let maker_match = MakerMatch {
+                request,
+                reserved,
+                connect: None,
+                connected: None,
+                last_updated: 0,
+            };
+            let (_, choice) = maker_start_choice(&maker_match, &m, &t);
+            (maker_match.reserved, kind(&choice))
+        };
+        let taker_choice = |reserved: MakerReserved| {
+            let (_, choice) = taker_start_choice(&taker_order, &taker_match_for(reserved), &m, &t);
+            kind(&choice)
+        };
+
+        // This project on both sides.
+        let (reserved, maker) = maker_choice(received_request(taker_order.clone().into()));
+        assert_eq!(maker, "v2");
+        assert_eq!(reserved.swap_version, tag(2));
+        assert!(declares_capability(&reserved.rel_protocol_info, CAPABILITY_SWAP_V2_1));
+        assert_eq!(taker_choice(received_reservation(reserved.into())), "v2");
+
+        // The other side is another implementation or 0.6.x: the coins' first values alone.
+        let mut peer = received_request(taker_order.clone().into());
+        peer.base_protocol_info = Some(m.coin_protocol_info());
+        peer.rel_protocol_info = Some(t.coin_protocol_info());
+        let (reserved, maker) = maker_choice(peer);
+        assert_eq!(maker, "legacy");
+        assert_eq!(wire_tag(reserved.into()), (tag(1), true), "the reservation offers 1");
+        let (mut peer, _) = maker_choice(received_request(taker_order.clone().into()));
+        peer.base_protocol_info = Some(m.coin_protocol_info());
+        peer.rel_protocol_info = Some(t.coin_protocol_info());
+        assert_eq!(taker_choice(received_reservation(peer.into())), "legacy");
+
+        // The key for one coin only.
+        let mut one = received_request(taker_order.clone().into());
+        one.rel_protocol_info = Some(t.coin_protocol_info());
+        assert_eq!(maker_choice(one).1, "legacy");
+        let (mut one, _) = maker_choice(received_request(taker_order.clone().into()));
+        one.base_protocol_info = Some(m.coin_protocol_info());
+        assert_eq!(taker_choice(received_reservation(one.into())), "legacy");
+
+        // The key with the tag `1`.
+        let mut request = received_request(taker_order.clone().into());
+        request.swap_version = tag(1);
+        assert_eq!(maker_choice(request).1, "legacy");
+        let mut reserved = received_reservation(maker_choice(received_request(taker_order.clone().into())).0.into());
+        reserved.swap_version = tag(1);
+        assert_eq!(taker_choice(reserved), "legacy");
+        let mut not_offering = taker_order.clone();
+        not_offering.request_offers_swap_v2 = false;
+        let reserved = received_reservation(maker_choice(received_request(taker_order.clone().into())).0.into());
+        let (_, choice) = taker_start_choice(&not_offering, &taker_match_for(reserved), &m, &t);
+        assert_eq!(kind(&choice), "legacy", "a request that sent 1");
+        let (mut reserved, _) = maker_choice(received_request(taker_order.clone().into()));
+        reserved.base_protocol_info = Some(m.coin_protocol_info());
+        reserved.rel_protocol_info = Some(t.coin_protocol_info());
+        let reserved = received_reservation(reserved.into());
+        assert_eq!(reserved.swap_version, tag(2));
+        let (own_tag, choice) = taker_start_choice(&not_offering, &taker_match_for(reserved), &m, &t);
+        assert_eq!(
+            (own_tag, kind(&choice)),
+            (tag(1), "legacy".to_owned()),
+            "sent 1, a tag 2 without the key"
+        );
+
+        // An unknown tag with the key.
+        let refused_other = format!("{:?}", StartRefusal::UnknownTag(UnknownTag { tag: 7, own: false }));
+        let mut request = received_request(taker_order.clone().into());
+        request.swap_version = tag(7);
+        assert_eq!(maker_choice(request).1, refused_other);
+        let mut reserved = received_reservation(maker_choice(received_request(taker_order.clone().into())).0.into());
+        reserved.swap_version = tag(7);
+        assert_eq!(taker_choice(reserved), refused_other);
+    }
+
+    fn book_order(pubkey: &str, base: &str, rel: &str, declared: (bool, bool)) -> OrderbookItem {
+        let info = |declares: bool| if declares { declaring() } else { descriptor() };
+        OrderbookItem {
+            pubkey: pubkey.to_owned(),
+            base: base.to_owned(),
+            rel: rel.to_owned(),
+            price: BigRational::from_integer(1.into()),
+            max_volume: BigRational::from_integer(1.into()),
+            min_volume: BigRational::from_integer(0.into()),
+            uuid: Uuid::new_v4(),
+            created_at: 0,
+            base_protocol_info: info(declared.0),
+            rel_protocol_info: info(declared.1),
+            conf_settings: None,
+        }
+    }
+
+    /// A taker request is one broadcast, so it offers version two only when every order of another node in the book
+    /// that it can match declares the key for both coins, and there is at least one (the maintainer's decision of
+    /// 2026-12-28). Own orders do not count, an order named in `match_by` that the book does not hold counts as one
+    /// without the key, and so does an order that declares it for one coin only.
+    #[test]
+    fn a_request_offers_version_two_only_when_every_order_it_can_match_declares_the_key() {
+        let (ctx, my_pubkey, _) = make_ctx_for_tests();
+        let (peer_a, _) = pubkey_and_secret_for_test("peer-a");
+        let (peer_b, _) = pubkey_and_secret_for_test("peer-b");
+        let (peer_c, _) = pubkey_and_secret_for_test("peer-c");
+        let (base, rel) = (
+            MmCoinEnum::Test(TestCoin::new("RICK")),
+            MmCoinEnum::Test(TestCoin::new("MORTY")),
+        );
+        let order_with = |action: TakerAction, match_by: MatchBy, version: u8| {
+            TakerOrderBuilder::new(&base, &rel)
+                .with_conf_settings(OrderConfirmationsSettings::default())
+                .with_action(action)
+                .with_match_by(match_by)
+                .with_swap_version(tag(version))
+                .build_unchecked()
+        };
+        let insert = |order: OrderbookItem| {
+            let ordermatch_ctx = OrdermatchContext::from_ctx(&ctx).unwrap();
+            ordermatch_ctx.orderbook.lock().index_insert_or_update_inner(order);
+        };
+
+        assert!(
+            !request_offers_v2(&ctx, &order_with(TakerAction::Buy, MatchBy::Any, 2)),
+            "an empty book"
+        );
+        let declaring_a = book_order(&peer_a, "RICK", "MORTY", (true, true));
+        insert(declaring_a.clone());
+        insert(book_order(&my_pubkey, "RICK", "MORTY", (false, false)));
+        OrdermatchContext::from_ctx(&ctx)
+            .unwrap()
+            .orderbook
+            .lock()
+            .my_p2p_pubkeys
+            .insert(my_pubkey.clone());
+        insert(book_order(&peer_b, "MORTY", "RICK", (false, false)));
+        assert!(request_offers_v2(&ctx, &order_with(TakerAction::Buy, MatchBy::Any, 2)));
+        assert!(
+            !request_offers_v2(&ctx, &order_with(TakerAction::Buy, MatchBy::Any, 1)),
+            "an order tag 1"
+        );
+        assert!(
+            !request_offers_v2(&ctx, &order_with(TakerAction::Sell, MatchBy::Any, 2)),
+            "the other side holds only an order without the key"
+        );
+
+        let one_coin_c = book_order(&peer_c, "RICK", "MORTY", (true, false));
+        insert(one_coin_c.clone());
+        assert!(
+            !request_offers_v2(&ctx, &order_with(TakerAction::Buy, MatchBy::Any, 2)),
+            "the key for one coin only"
+        );
+        let named = |uuids: &[Uuid]| MatchBy::Orders(uuids.iter().copied().collect());
+        assert!(request_offers_v2(
+            &ctx,
+            &order_with(TakerAction::Buy, named(&[declaring_a.uuid]), 2)
+        ));
+        assert!(!request_offers_v2(
+            &ctx,
+            &order_with(TakerAction::Buy, named(&[declaring_a.uuid, one_coin_c.uuid]), 2)
+        ));
+        assert!(
+            !request_offers_v2(
+                &ctx,
+                &order_with(TakerAction::Buy, named(&[declaring_a.uuid, Uuid::new_v4()]), 2)
+            ),
+            "a named order the book does not hold"
+        );
+        let pubkey_of = |hex_pubkey: &str| {
+            let bytes = hex::decode(hex_pubkey).unwrap();
+            let mut unprefixed = [0; 32];
+            unprefixed.copy_from_slice(&bytes[1..]);
+            H256Json::from(unprefixed)
+        };
+        let by_pubkeys = |pubkeys: &[&str]| MatchBy::Pubkeys(pubkeys.iter().map(|p| pubkey_of(p)).collect());
+        assert!(request_offers_v2(
+            &ctx,
+            &order_with(TakerAction::Buy, by_pubkeys(&[&peer_a]), 2)
+        ));
+        assert!(!request_offers_v2(
+            &ctx,
+            &order_with(TakerAction::Buy, by_pubkeys(&[&peer_a, &peer_c]), 2)
+        ));
+    }
+
+    // --- Proofs: the word with the key changes nothing a 0.6.x node or a reference node reads ---------------------
+    //
+    // The decoders below are this release's, and the structs they decode, the encoding library release (rmp-serde
+    // 0.14.4), the acceptance check `utxo_common::is_coin_protocol_supported`, the address-format reader
+    // `addr_format_from_protocol_info` and the bounds check they share are identical at the tags v0.6.0-beta.1 and
+    // v0.6.1-beta.1, so each assertion below is the 0.6.x reading as well.
+
+    /// The protocol-information values a node of this project may send for a UTXO coin with the key, next to the
+    /// keys already in use, and for an EVM coin once it declares the key (a nil and the word).
+    fn values_with_the_key() -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
+        let first = descriptor();
+        vec![
+            ("UTXO", first.clone(), declaring()),
+            (
+                "UTXO with tx_v6 and sighash_suffix",
+                first.clone(),
+                add_capability(
+                    append_capability_word(first.clone(), &[CAPABILITY_TX_V6, CAPABILITY_SIGHASH_SUFFIX]),
+                    CAPABILITY_SWAP_V2_1,
+                ),
+            ),
+            ("EVM", Vec::new(), add_capability(Vec::new(), CAPABILITY_SWAP_V2_1)),
+        ]
+    }
+
+    /// The first value as the UTXO acceptance check and the order book read it, for the comparison with the value
+    /// without the word: `None` for a first value that is not a descriptor.
+    fn first_value_reading(info: &[u8]) -> (UtxoAddressFormat, Option<UtxoAddressFormat>) {
+        let format = addr_format_from_protocol_info(info);
+        let end = common::msgpack_bounds::check_peer_value(info, "test").ok();
+        let decoded = end.and_then(|end| rmp_serde::from_read_ref::<_, UtxoAddressFormat>(&info[..end]).ok());
+        (format, decoded)
+    }
+
+    #[test]
+    fn the_three_messages_carry_the_word_and_their_first_values_read_unchanged() {
+        for (name, first, info) in values_with_the_key() {
+            let messages = vec![
+                new_protocol::OrdermatchMessage::MakerOrderCreated(new_protocol::MakerOrderCreated {
+                    uuid: Uuid::new_v4().into(),
+                    base: "M".into(),
+                    rel: "T".into(),
+                    price: BigRational::from_integer(1.into()),
+                    max_volume: BigRational::from_integer(1.into()),
+                    min_volume: BigRational::from_integer(0.into()),
+                    conf_settings: OrderConfirmationsSettings::default(),
+                    created_at: 1,
+                    timestamp: 1,
+                    pair_trie_root: H64::default(),
+                    base_protocol_info: info.clone(),
+                    rel_protocol_info: info.clone(),
+                }),
+                new_protocol::OrdermatchMessage::TakerRequest(new_protocol::TakerRequest {
+                    base: "M".into(),
+                    rel: "T".into(),
+                    base_amount: BigRational::from_integer(1.into()),
+                    rel_amount: BigRational::from_integer(1.into()),
+                    action: TakerAction::Buy,
+                    uuid: Uuid::new_v4().into(),
+                    match_by: new_protocol::MatchBy::Any,
+                    conf_settings: OrderConfirmationsSettings::default(),
+                    base_protocol_info: Some(info.clone()),
+                    rel_protocol_info: Some(info.clone()),
+                    swap_version: tag(2),
+                }),
+                new_protocol::OrdermatchMessage::MakerReserved(new_protocol::MakerReserved {
+                    base: "M".into(),
+                    rel: "T".into(),
+                    base_amount: BigRational::from_integer(1.into()),
+                    rel_amount: BigRational::from_integer(1.into()),
+                    taker_order_uuid: Uuid::new_v4().into(),
+                    maker_order_uuid: Uuid::new_v4().into(),
+                    conf_settings: OrderConfirmationsSettings::default(),
+                    base_protocol_info: Some(info.clone()),
+                    rel_protocol_info: Some(info.clone()),
+                    swap_version: tag(2),
+                }),
+            ];
+            for message in messages {
+                let sent = mm2_p2p::encode_message(&message).unwrap();
+                let decoded = through_the_wire(message);
+                assert_eq!(mm2_p2p::encode_message(&decoded).unwrap(), sent, "{name}");
+                let (base, rel, swap_version) = match decoded {
+                    new_protocol::OrdermatchMessage::MakerOrderCreated(m) => {
+                        (m.base_protocol_info, m.rel_protocol_info, None)
+                    },
+                    new_protocol::OrdermatchMessage::TakerRequest(m) => (
+                        m.base_protocol_info.unwrap(),
+                        m.rel_protocol_info.unwrap(),
+                        Some(m.swap_version),
+                    ),
+                    new_protocol::OrdermatchMessage::MakerReserved(m) => (
+                        m.base_protocol_info.unwrap(),
+                        m.rel_protocol_info.unwrap(),
+                        Some(m.swap_version),
+                    ),
+                    _ => unreachable!(),
+                };
+                assert_eq!(
+                    (base.as_slice(), rel.as_slice()),
+                    (info.as_slice(), info.as_slice()),
+                    "{name}"
+                );
+                assert!(swap_version.is_none_or(|version| version == tag(2)), "{name}");
+                assert!(declares_capability(&Some(base.clone()), CAPABILITY_SWAP_V2_1), "{name}");
+                if !first.is_empty() {
+                    assert_eq!(first_value_reading(&base), first_value_reading(&first), "{name}");
+                    assert!(first_value_reading(&base).1.is_some(), "{name}");
+                }
+            }
+        }
+    }
+
+    /// CRD ch.59 R59.4.7 item 2 at the 0.6.x code: the UTXO acceptance check accepts each value with the word, for a
+    /// coin of either own format, as it accepts the first value alone.
+    #[test]
+    fn the_0_6_acceptance_check_accepts_the_values_with_the_key() {
+        let ctx = node_running_v2();
+        let coin = utxo_coin(&ctx, "M");
+        for (name, first, info) in values_with_the_key() {
+            if first.is_empty() {
+                continue;
+            }
+            assert!(coin.is_coin_protocol_supported(&Some(first.clone())), "{name}");
+            assert!(coin.is_coin_protocol_supported(&Some(info.clone())), "{name}");
+        }
+        assert!(coin.is_coin_protocol_supported(&Some(own_protocol_info(&ctx, &coin))));
+    }
+
+    /// The address the order book shows for a UTXO order is derived from the same format with the word (R59.4A.3),
+    /// and the word changes nothing in the trie leaf (R59.4A.7).
+    #[test]
+    fn the_orderbook_address_and_the_trie_leaf_are_unchanged_by_the_key() {
+        for (name, first, info) in values_with_the_key() {
+            assert_eq!(
+                addr_format_from_protocol_info(&info),
+                addr_format_from_protocol_info(&first),
+                "{name}"
+            );
+            let (pubkey, _) = pubkey_and_secret_for_test("peer-a");
+            let mut order = book_order(&pubkey, "M", "T", (false, false));
+            order.base_protocol_info = first.clone();
+            let without = order.trie_state_bytes();
+            order.base_protocol_info = info.clone();
+            assert_eq!(order.trie_state_bytes(), without, "{name}");
+        }
+    }
+
+    /// An order learned from the orderbook answer between peers or from the side channel of a synchronization answer
+    /// (full and delta) keeps the protocol information with the word as the answer carried it, after the answer
+    /// crossed the wire, so a later request can count its key.
+    #[test]
+    fn the_orderbook_answer_and_the_trie_sync_carry_the_word() {
+        for (name, _, info) in values_with_the_key() {
+            let (pubkey, secret) = pubkey_and_secret_for_test("peer-a");
+            let orders = make_random_orders(pubkey.clone(), &secret, "M".into(), "T".into(), 2);
+            let protocol_infos: HashMap<Uuid, BaseRelProtocolInfo> = orders
+                .iter()
+                .map(|order| {
+                    (order.uuid, BaseRelProtocolInfo {
+                        base: info.clone(),
+                        rel: info.clone(),
+                    })
+                })
+                .collect();
+            let wire_orders: Vec<(Uuid, OrderbookP2PItem)> = orders
+                .iter()
+                .map(|order| (order.uuid, OrderbookP2PItem::from(order.clone())))
+                .collect();
+            let alb_pair = alb_ordered_pair("M", "T");
+            let assert_carried = |orderbook: &Orderbook, path: &str| {
+                for order in &orders {
+                    let held = &orderbook.order_set[&order.uuid];
+                    assert_eq!(held.base_protocol_info, info, "{name} {path}");
+                    assert_eq!(held.rel_protocol_info, info, "{name} {path}");
+                    assert_eq!(held.trie_state_bytes(), order.trie_state_bytes(), "{name} {path}");
+                }
+            };
+
+            // The orderbook answer between peers.
+            let answer = GetOrderbookRes {
+                pubkey_orders: HashMap::from([(pubkey.clone(), GetOrderbookPubkeyItem {
+                    last_keep_alive: 1,
+                    last_signed_pubkey_payload: vec![],
+                    orders: wire_orders.clone(),
+                })]),
+                protocol_infos: protocol_infos.clone(),
+                conf_infos: HashMap::new(),
+            };
+            let answer: GetOrderbookRes = decode_message(&mm2_p2p::encode_message(&answer).unwrap()).unwrap();
+            let mut orderbook = Orderbook::default();
+            for (pubkey, item) in answer.pubkey_orders {
+                let params = ProcessTrieParams {
+                    pubkey: &pubkey,
+                    alb_pair: &alb_pair,
+                    protocol_infos: &answer.protocol_infos,
+                    conf_infos: &answer.conf_infos,
+                };
+                process_pubkey_full_trie(&mut orderbook, item.orders, params);
+            }
+            assert_carried(&orderbook, "orderbook answer");
+
+            // The synchronization answer, full and delta.
+            let delta: HashMap<Uuid, Option<OrderbookP2PItem>> = wire_orders
+                .iter()
+                .map(|(uuid, order)| (*uuid, Some(order.clone())))
+                .collect();
+            for diff in [
+                DeltaOrFullTrie::FullTrie(wire_orders.clone()),
+                DeltaOrFullTrie::Delta(delta),
+            ] {
+                let path = match diff {
+                    DeltaOrFullTrie::FullTrie(_) => "sync full",
+                    DeltaOrFullTrie::Delta(_) => "sync delta",
+                };
+                let answer = SyncPubkeyOrderbookStateRes {
+                    last_signed_pubkey_payload: vec![],
+                    pair_orders_diff: HashMap::from([(alb_pair.clone(), diff)]),
+                    protocol_infos: protocol_infos.clone(),
+                    conf_infos: HashMap::new(),
+                };
+                let answer: SyncPubkeyOrderbookStateRes =
+                    decode_message(&mm2_p2p::encode_message(&answer).unwrap()).unwrap();
+                let mut orderbook = Orderbook::default();
+                for (pair, diff) in answer.pair_orders_diff {
+                    let params = ProcessTrieParams {
+                        pubkey: &pubkey,
+                        alb_pair: &pair,
+                        protocol_infos: &answer.protocol_infos,
+                        conf_infos: &answer.conf_infos,
+                    };
+                    match diff {
+                        DeltaOrFullTrie::Delta(delta) => process_trie_delta(&mut orderbook, delta, params),
+                        DeltaOrFullTrie::FullTrie(values) => process_pubkey_full_trie(&mut orderbook, values, params),
+                    };
+                }
+                assert_carried(&orderbook, path);
+            }
+        }
+    }
+}

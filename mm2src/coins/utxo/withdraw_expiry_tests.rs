@@ -2,16 +2,21 @@
 //! T38.5B.19). The clocks are given to the functions, so no test sleeps.
 
 use super::*;
-use crate::utxo::rpc_clients::{NativeClientImpl, UnspentConfirmation, UnspentInfo, VerboseBlock};
+use crate::utxo::rpc_clients::{NativeClientImpl, UnspentConfirmation, UnspentInfo, UtxoRpcError, VerboseBlock,
+                               VerboseBlockHeaderTime};
 use crate::utxo::utxo_tests::native_client_for_test;
 use crate::utxo::RecentlySpentOutPoints;
 use chain::{OutPoint, TransactionOutput};
 use futures01::Future;
 use keys::bytes::Bytes;
+use mm2_err_handle::prelude::MmError;
 use mocktopus::mocking::*;
 use primitives::hash::H256;
+use rpc::v1::types::H256 as H256Json;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// The wall clock of the tests, in seconds.
 const WALL: u64 = 1_800_000_000;
@@ -420,34 +425,60 @@ fn verbose_block(height: u64, time: u32, mediantime: Option<u32>) -> VerboseBloc
     serde_json::from_value(answer).unwrap()
 }
 
-/// T38.5B.19 (R38.5B.10 item 5): on a native node the window is the block times of the eleven heights up to the tip,
-/// read block by block even when the node gives a `mediantime`.
-#[test]
-fn t38_5b_19_native_window_is_read_from_the_block_times() {
-    const TIP: u64 = 500_010;
+/// The eleven blocks of a native window that ends at `tip`, keyed by hash, the hash of each height, and the block times
+/// in the order of the heights.
+fn native_window_blocks(tip: u64) -> (HashMap<H256Json, VerboseBlock>, HashMap<u64, H256Json>, Vec<u32>) {
     const BASE: u32 = 1_760_000_000;
     let offsets: [u32; 11] = [0, 120, 60, 240, 180, 300, 420, 360, 480, 600, 540];
-    let mut blocks: HashMap<_, VerboseBlock> = (0..11u64)
+    let blocks: HashMap<_, VerboseBlock> = (0..11u64)
         .map(|i| {
-            let height = TIP - 10 + i;
+            let height = tip - 10 + i;
             let block = verbose_block(height, BASE + offsets[i as usize], Some(BASE + 1));
             (block.hash.clone(), block)
         })
         .collect();
-    let hashes: HashMap<u64, _> = blocks
+    let hashes = blocks
         .values()
         .map(|block| (block.height.unwrap() as u64, block.hash.clone()))
         .collect();
-    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let times = offsets.iter().map(|offset| BASE + offset).collect();
+    (blocks, hashes, times)
+}
+
+/// Answers `getblockhash` from `hashes` and notes each height asked in the returned list.
+fn mock_block_hashes(hashes: HashMap<u64, H256Json>) -> Arc<Mutex<Vec<u64>>> {
+    let asked = Arc::new(Mutex::new(Vec::new()));
     let asked_in_mock = asked.clone();
     NativeClientImpl::get_block_hash.mock_safe(move |_, height| {
         asked_in_mock.lock().unwrap().push(height);
         let hash = hashes.get(&height).cloned().expect("a height of the window");
         MockResult::Return(Box::new(futures01::future::ok(hash)))
     });
-    NativeClientImpl::get_block.mock_safe(move |_, hash| {
-        let block = blocks.remove(&hash).expect("a block of the window");
-        MockResult::Return(Box::new(futures01::future::ok(block)))
+    asked
+}
+
+/// T38.5B.19 (R38.5B.10 item 5): on a native node the window is the block times of the eleven heights up to the tip,
+/// read block by block even when the node gives a `mediantime`. Only the block headers are asked, never a full block
+/// with its transaction list.
+#[test]
+fn t38_5b_19_native_window_is_read_from_the_block_times() {
+    const TIP: u64 = 500_010;
+    let (blocks, hashes, expected) = native_window_blocks(TIP);
+    let asked = mock_block_hashes(hashes);
+    let headers_asked = Arc::new(Mutex::new(Vec::new()));
+    let headers_in_mock = headers_asked.clone();
+    NativeClientImpl::get_block_header_time.mock_safe(move |_, hash| {
+        headers_in_mock.lock().unwrap().push(hash.clone());
+        let time = blocks.get(&hash).expect("a block of the window").time;
+        MockResult::Return(Box::new(futures01::future::ok(VerboseBlockHeaderTime { time })))
+    });
+    let full_blocks_asked = Arc::new(AtomicUsize::new(0));
+    let full_blocks_in_mock = full_blocks_asked.clone();
+    NativeClientImpl::get_block.mock_safe(move |_, _| {
+        full_blocks_in_mock.fetch_add(1, Ordering::SeqCst);
+        MockResult::Return(Box::new(futures01::future::err(MmError::new(UtxoRpcError::Internal(
+            "no full block on the window read".to_owned(),
+        )))))
     });
 
     let client = crate::utxo::rpc_clients::UtxoRpcClientEnum::Native(native_client_for_test());
@@ -461,11 +492,77 @@ fn t38_5b_19_native_window_is_read_from_the_block_times() {
         (TIP - 10..=TIP).collect::<Vec<_>>(),
         "the eleven heights up to the tip"
     );
-    let expected: Vec<u32> = offsets.iter().map(|offset| BASE + offset).collect();
+    assert_eq!(headers_asked.lock().unwrap().len(), 11, "one header per height");
+    assert_eq!(full_blocks_asked.load(Ordering::SeqCst), 0, "no full block is asked");
     assert_eq!(times, expected);
     let window = BlockWindow::from_times(TIP, &times).unwrap();
-    assert_eq!(window.newest, u64::from(BASE + 600));
+    assert_eq!(window.newest, u64::from(expected[9]));
     assert_eq!(window.mean_gap, Some(60));
+}
+
+/// T38.5B.19, a node that fails the header read (R38.5B.10 item 5): the window is read from the full blocks, as the
+/// median time past reads them, and the times are the same.
+#[test]
+fn t38_5b_19_native_window_falls_back_to_the_full_blocks() {
+    const TIP: u64 = 500_010;
+    let (mut blocks, hashes, expected) = native_window_blocks(TIP);
+    let asked = mock_block_hashes(hashes);
+    NativeClientImpl::get_block_header_time.mock_safe(|_, _| {
+        MockResult::Return(Box::new(futures01::future::err(MmError::new(UtxoRpcError::Internal(
+            "Method not found".to_owned(),
+        )))))
+    });
+    NativeClientImpl::get_block.mock_safe(move |_, hash| {
+        let block = blocks.remove(&hash).expect("a block of the window, asked once");
+        MockResult::Return(Box::new(futures01::future::ok(block)))
+    });
+
+    let client = crate::utxo::rpc_clients::UtxoRpcClientEnum::Native(native_client_for_test());
+    let times = client
+        .window_block_times(TIP, WINDOW_BLOCKS, HeaderReadPolicy::standard())
+        .wait()
+        .unwrap();
+    assert_eq!(times, expected);
+    let mut heights = vec![TIP - 10];
+    heights.extend(TIP - 10..=TIP);
+    assert_eq!(
+        *asked.lock().unwrap(),
+        heights,
+        "the first header read fails, then the eleven blocks"
+    );
+}
+
+/// The record's spends hold everything its maps are made of (CRD ch.38 R38.5B.10 item 9): replaying the kept spends
+/// gives the maps the recording made, for swap and withdraw entries, a chain, an input given twice and an input that a
+/// later send spends again. The listing and the spender of each input answer as before the replay.
+#[test]
+fn replaying_the_spends_gives_the_maps_the_recording_made() {
+    let (a, b, c) = (listed(1, 900_000), listed(2, 900_000), listed(3, 500_000));
+    let mut record = RecentlySpentOutPoints::new(own_script());
+    record.add_spent(vec![a.clone(), a.clone()], txid(20), outputs(800_000));
+    promote(&mut record, 0, 0, 21, supplied(20, 1, 800_000), 700_000);
+    record.add_spent(vec![b.clone(), c.clone()], txid(22), outputs(1_300_000));
+    // A later send of the same input, as a raised fee replaces a send.
+    record.add_spent(vec![b.clone(), c.clone()], txid(23), outputs(1_200_000));
+    promote(&mut record, 0, 0, 24, supplied(23, 1, 1_200_000), 1_100_000);
+
+    let all = [a.clone(), b.clone(), c.clone()];
+    let listing_before = listing(&record, &all);
+    assert_eq!(listing_before, set_of(&[outpoint(21, 1), outpoint(24, 1)]));
+    let (i2o, o2i, spenders) = (
+        record.input_to_output_map.clone(),
+        record.output_to_input_map.clone(),
+        record.spenders.clone(),
+    );
+    assert_eq!(record.spends[0].inputs.len(), 1, "an input given twice is kept once");
+
+    record.rebuild_maps();
+    assert_eq!(record.input_to_output_map, i2o);
+    assert_eq!(record.output_to_input_map, o2i);
+    assert_eq!(record.spenders, spenders);
+    assert_eq!(listing(&record, &all), listing_before);
+    assert_eq!(record.spender_of(&b.outpoint), Some(txid(23)));
+    assert_eq!(record.spender_of(&outpoint(20, 1)), Some(txid(21)));
 }
 
 /// A refresh whose request never answers ends at the cutoff like a failed read: the held window is kept, `running` is

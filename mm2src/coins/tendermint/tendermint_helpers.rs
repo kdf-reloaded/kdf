@@ -1,6 +1,7 @@
 use super::ethermint_account::EthermintAccount;
 use super::htlc::{ClaimHtlcMsg, CreateHtlcMsg, HtlcType, QueryHtlcRequestProto, QueryHtlcResponse, TendermintHtlc};
 use super::rpc::*;
+use super::tendermint_market_ops::broadcast_error_is_already_known;
 use super::tendermint_types::*;
 use super::IRIS_PREFIX;
 use crate::eth::SwapGasFeePolicy;
@@ -33,6 +34,15 @@ use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::str::FromStr;
 use std::time::Duration;
+
+/// The length of the secret of an HTLC, in bytes (CRD ch.18 R18.11.14).
+const RECORD_SECRET_LEN: usize = 32;
+/// The blocks past the expiry height recorded by the module during which the wait for the chain's refund of an own
+/// payment goes on (CRD ch.18, status note of 2026-12-29 after D18.11.3, item 2).
+const CHAIN_REFUND_GRACE_BLOCKS: u64 = 10;
+/// The shortest interval at which the chain is polled while an own payment's refund or a sent transaction's inclusion
+/// is awaited (the same note, item 2).
+const CHAIN_REFUND_MIN_POLL_SECS: f64 = 5.;
 
 /// Results per page and the page cap of the claim search (CRD ch.18 R18.11.16).
 const CLAIM_SEARCH_PER_PAGE: u8 = 100;
@@ -672,6 +682,62 @@ impl TendermintCoin {
     // Send raw TX (with sequence number retry)
     // ————————————————————————————————————————————————————————————
 
+    /// Broadcasts the signed transaction `tx` and says how it failed, when it did (CRD ch.36 R36.14.15, ch.18 status
+    /// note of 2026-12-29 after D18.11.3, item 7). It serves every broadcast of this coin; the text of a failure is
+    /// the one the broadcast always gave.
+    pub(super) async fn broadcast_tx_bytes(&self, tx: &[u8]) -> Result<String, BroadcastFailure> {
+        if let Err(e) = Raw::from_bytes(tx) {
+            return Err(BroadcastFailure::NotSent(e.to_string()));
+        }
+        let client = self
+            .rpc_client()
+            .await
+            .map_err(|e| BroadcastFailure::NotSent(e.to_string()))?;
+        let outcome = client.broadcast_tx_commit(tx.to_owned()).await;
+        // The node already holds this exact transaction (broadcast before, possibly already included): the broadcast
+        // succeeded earlier, so the answer is the transaction's hash, unless the chain shows it failed (CRD ch.36
+        // R36.14.15, as-built note of 2026-11-17).
+        if let Err(e) = &outcome {
+            if broadcast_error_is_already_known(&e.to_string()) {
+                let hash = hex::encode_upper(sha256(tx).as_slice());
+                if let Ok(Some(cosmrs::tendermint::abci::Code::Err(code))) =
+                    self.get_tx_status_code_or_none(hash.clone()).await
+                {
+                    return Err(BroadcastFailure::Refused(format!(
+                        "Tx deliver failed with code {}",
+                        code
+                    )));
+                }
+                return Ok(hash);
+            }
+        }
+        let broadcast_res = outcome.map_err(|e| BroadcastFailure::Unknown(e.to_string()))?;
+
+        if broadcast_res.check_tx.log.contains(ACCOUNT_SEQUENCE_ERR)
+            || broadcast_res.tx_result.log.contains(ACCOUNT_SEQUENCE_ERR)
+        {
+            return Err(BroadcastFailure::SequenceMismatch(format!(
+                "{}. check_tx log: {}, deliver_tx log: {}",
+                ACCOUNT_SEQUENCE_ERR, broadcast_res.check_tx.log, broadcast_res.tx_result.log
+            )));
+        }
+        if !broadcast_res.check_tx.code.is_ok() {
+            return Err(BroadcastFailure::Refused(format!(
+                "Tx check failed {:?}",
+                broadcast_res.check_tx
+            )));
+        }
+        if !broadcast_res.tx_result.code.is_ok() {
+            return Err(BroadcastFailure::Refused(format!(
+                "Tx deliver failed {:?}",
+                broadcast_res.tx_result
+            )));
+        }
+        Ok(broadcast_res.hash.to_string())
+    }
+
+    /// Signs and broadcasts `tx_payload` as every transaction of the family but a swap's is broadcast: a failure is
+    /// reported as it arises and nothing is waited for. `_timeout` is not used.
     pub(super) async fn common_send_raw_tx_bytes(
         &self,
         tx_payload: Any,
@@ -680,8 +746,33 @@ impl TendermintCoin {
         memo: &str,
         _timeout: Duration,
     ) -> Result<(String, Raw), TransactionErr> {
-        self.seq_safe_send_raw_tx_bytes(tx_payload, fee, timeout_height, memo)
+        self.seq_safe_send_raw_tx_bytes(tx_payload, fee, timeout_height, memo, SendPolicy::Plain)
             .await
+    }
+
+    /// Signs and broadcasts `tx_payload` of a swap (CRD ch.18, status note of 2026-12-29 after D18.11.3, item 7).
+    ///
+    /// Nothing is sent once `timeout`, counted from this call, has passed: that is checked before every signing and
+    /// every send, a send repeated after a sequence-number mismatch included. A transaction that was sent and whose
+    /// outcome the broadcast did not tell is waited for until it is included, its delivery fails, or the chain passes
+    /// `timeout_height`; `timeout` does not cut that wait short, because the transaction can be included until the
+    /// chain passes its `timeout_height`. A failure that leaves no doubt that no node took the transaction is not
+    /// waited for.
+    pub(super) async fn swap_send_raw_tx_bytes(
+        &self,
+        tx_payload: Any,
+        fee: Fee,
+        timeout_height: u64,
+        memo: &str,
+        timeout: Duration,
+        kind: SwapSendKind,
+    ) -> Result<(String, Raw), TransactionErr> {
+        let deadline_ms = now_ms().saturating_add(timeout.as_millis() as u64);
+        self.seq_safe_send_raw_tx_bytes(tx_payload, fee, timeout_height, memo, SendPolicy::Swap {
+            deadline_ms,
+            kind,
+        })
+        .await
     }
 
     async fn seq_safe_send_raw_tx_bytes(
@@ -690,6 +781,7 @@ impl TendermintCoin {
         fee: Fee,
         timeout_height: u64,
         memo: &str,
+        policy: SendPolicy,
     ) -> Result<(String, Raw), TransactionErr> {
         // A coin without a signing key (a watch-only coin, a hardware policy) refuses before any node is asked
         // (CRD ch.36 R36.14.17).
@@ -699,6 +791,13 @@ impl TendermintCoin {
         let mut account_info = try_tx_s!(self.account_info(&self.account_id).await);
 
         loop {
+            if let SendPolicy::Swap { deadline_ms, .. } = policy {
+                if now_ms() >= deadline_ms {
+                    return Err(TransactionErr::Plain(ERRL!(
+                        "The deadline of the broadcast has passed; nothing was sent"
+                    )));
+                }
+            }
             let tx_raw = try_tx_s!(self.any_to_signed_raw_tx(
                 try_tx_s!(self.activation_policy.activated_key_or_err()),
                 &account_info,
@@ -707,18 +806,126 @@ impl TendermintCoin {
                 timeout_height,
                 memo,
             ));
+            let tx_bytes = try_tx_s!(tx_raw.to_bytes());
 
-            match self.send_raw_tx_bytes(try_tx_s!(&tx_raw.to_bytes())).compat().await {
+            match self.broadcast_tx_bytes(&tx_bytes).await {
                 Ok(tx_id) => return Ok((tx_id, tx_raw)),
-                Err(e) => {
-                    if e.contains(ACCOUNT_SEQUENCE_ERR) {
+                Err(failure) => {
+                    let e = failure.to_string();
+                    let next = after_broadcast_failure(policy, &failure);
+                    if next == AfterFailure::Retry {
                         account_info.sequence = try_tx_s!(parse_expected_sequence_number(&e));
                         debug!("Account sequence mismatch, retrying...");
                         continue;
                     }
+                    if next == AfterFailure::WaitForOutcome {
+                        // The transaction may have reached a node: it is waited for.
+                        debug!("The broadcast gave no outcome: {}", e);
+                        let hash = hex::encode_upper(sha256(&tx_bytes).as_slice());
+                        let give_up_at_ms = now_ms().saturating_add(self.timeout_height_expected_in_ms());
+                        // A claim also ends when the chain height stays where it is for the time the timeout
+                        // height is expected in; a creation keeps waiting while the height is read.
+                        let stall_ms = match policy {
+                            SendPolicy::Swap {
+                                kind: SwapSendKind::Claim,
+                                ..
+                            } => Some(self.timeout_height_expected_in_ms()),
+                            _ => None,
+                        };
+                        return match self
+                            .wait_for_sent_tx(
+                                &hash,
+                                timeout_height,
+                                give_up_at_ms,
+                                stall_ms,
+                                now_ms,
+                                self.block_poll_secs(),
+                            )
+                            .await
+                        {
+                            SentTxEnd::Included => Ok((hash, tx_raw)),
+                            SentTxEnd::DeliveryFailed(code) => Err(TransactionErr::Plain(ERRL!(
+                                "Transaction failed: delivery failed with code {}",
+                                code
+                            ))),
+                            SentTxEnd::TimeoutHeightPassed => Err(TransactionErr::Plain(ERRL!(
+                                "Transaction failed: the chain passed its timeout height {} without including it",
+                                timeout_height
+                            ))),
+                            SentTxEnd::OutcomeUnknown => Err(TransactionErr::Plain(ERRL!(
+                                "Transaction failed: the outcome is unknown; the chain height could not be read, or did \
+                                 not move, until the time its timeout height {} was expected",
+                                timeout_height
+                            ))),
+                        };
+                    }
                     return Err(TransactionErr::Plain(ERRL!("Transaction failed: {}", e)));
                 },
             }
+        }
+    }
+
+    /// How long after a send the chain is expected to reach the timeout height of a swap transaction: the delta of
+    /// blocks at the coin's `avg_blocktime`.
+    fn timeout_height_expected_in_ms(&self) -> u64 {
+        (TIMEOUT_HEIGHT_DELTA as f64 * f64::from(self.avg_blocktime) * 1000.) as u64
+    }
+
+    /// Waits for the transaction with the hash `hash` (upper-case hex) after a send that did not tell its outcome:
+    /// until the chain shows it included, until its delivery is shown failed, or until the chain height is past
+    /// `timeout_height`, after which the chain no longer includes it. A read that fails is repeated. When the height
+    /// cannot be read, the wait ends at `give_up_at_ms` on `clock` (milliseconds) with an unknown outcome. `poll_secs`
+    /// is the pause between the looks.
+    ///
+    /// With `stall_after_ms` the wait also ends with an unknown outcome when the height that is read has not risen
+    /// for that long, counted from the last rise (from the start of the wait while it has not risen yet). A wait
+    /// without it keeps waiting while the height is read, however slowly it moves.
+    pub(super) async fn wait_for_sent_tx(
+        &self,
+        hash: &str,
+        timeout_height: u64,
+        give_up_at_ms: u64,
+        stall_after_ms: Option<u64>,
+        clock: fn() -> u64,
+        poll_secs: f64,
+    ) -> SentTxEnd {
+        let mut highest_read: Option<u64> = None;
+        let mut last_rise_ms = clock();
+        loop {
+            match self.get_tx_status_code_or_none(hash.to_owned()).await {
+                Ok(Some(cosmrs::tendermint::abci::Code::Ok)) => return SentTxEnd::Included,
+                Ok(Some(cosmrs::tendermint::abci::Code::Err(code))) => return SentTxEnd::DeliveryFailed(code.get()),
+                Ok(None) => (),
+                Err(e) => debug!("The look for the sent transaction failed: {}", e.get_inner()),
+            }
+            match self.current_block().compat().await {
+                // The last block that can include the transaction is `timeout_height`; a transaction included in
+                // it is read by the look above before the height is.
+                Ok(height) if height > timeout_height => {
+                    return match self.get_tx_status_code_or_none(hash.to_owned()).await {
+                        Ok(Some(cosmrs::tendermint::abci::Code::Ok)) => SentTxEnd::Included,
+                        Ok(Some(cosmrs::tendermint::abci::Code::Err(code))) => SentTxEnd::DeliveryFailed(code.get()),
+                        _ => SentTxEnd::TimeoutHeightPassed,
+                    };
+                },
+                Ok(height) => {
+                    if highest_read.is_none_or(|read| height > read) {
+                        if highest_read.is_some() {
+                            last_rise_ms = clock();
+                        }
+                        highest_read = Some(height);
+                    } else if stall_after_ms.is_some_and(|stall| clock().saturating_sub(last_rise_ms) >= stall) {
+                        return SentTxEnd::OutcomeUnknown;
+                    }
+                },
+                Err(e) => {
+                    debug!("The read of the chain height failed: {}", e);
+                    if clock() >= give_up_at_ms {
+                        return SentTxEnd::OutcomeUnknown;
+                    }
+                },
+            }
+            Timer::sleep(poll_secs).await;
         }
     }
 
@@ -899,12 +1106,14 @@ impl TendermintCoin {
     // Search for swap tx spend (used by SwapOps)
     // ————————————————————————————————————————————————————————————
 
-    pub(super) async fn search_for_swap_tx_spend(
+    /// The id of the HTLC that the payment transaction `tx_bytes` created, for the swap secret hash `secret_hash`
+    /// (CRD ch.18 R18.11.12), and the dialect of this chain's HTLC module.
+    fn htlc_id_of_payment(
         &self,
         tx_bytes: &[u8],
         secret_hash: &[u8],
-    ) -> MmResult<Option<crate::FoundSwapTxSpend>, SearchForSwapTxSpendErr> {
-        use super::htlc::{CreateHtlcProto, HTLC_STATE_COMPLETED, HTLC_STATE_OPEN, HTLC_STATE_REFUNDED};
+    ) -> MmResult<(String, HtlcType), SearchForSwapTxSpendErr> {
+        use super::htlc::CreateHtlcProto;
 
         let tx = cosmrs::Tx::from_bytes(tx_bytes)?;
         let first_message = tx
@@ -921,9 +1130,37 @@ impl TendermintCoin {
 
         let htlc_proto = CreateHtlcProto::decode(htlc_type, first_message.value.as_slice())?;
         let htlc = CreateHtlcMsg::try_from(htlc_proto)?;
-        let htlc_id = self.calculate_htlc_id(htlc.sender(), htlc.to(), htlc.amount(), secret_hash);
+        Ok((
+            self.calculate_htlc_id(htlc.sender(), htlc.to(), htlc.amount(), secret_hash),
+            htlc_type,
+        ))
+    }
 
+    pub(super) async fn search_for_swap_tx_spend(
+        &self,
+        tx_bytes: &[u8],
+        secret_hash: &[u8],
+    ) -> MmResult<Option<crate::FoundSwapTxSpend>, SearchForSwapTxSpendErr> {
+        let (htlc_id, _) = self.htlc_id_of_payment(tx_bytes, secret_hash)?;
         let htlc_response = self.query_htlc(htlc_id.clone()).await.map_mm_err()?;
+        self.settled_spend_of_htlc(&htlc_id, &htlc_response, secret_hash).await
+    }
+
+    /// What the HTLC record `htlc_response` of the HTLC `htlc_id` shows of its spend: `None` while it is open, the
+    /// claim (found by the transaction search of R18.11.16) when it is completed, and, when the chain refunded it, the
+    /// placeholder transaction of D18.11.3 option (b) that carries the HTLC id and the closing height.
+    ///
+    /// A completed HTLC whose claim the search does not find is answered from the record: the module keeps the secret
+    /// of a claimed HTLC in it (CRD ch.18, status note of 2026-12-29 after D18.11.3, item 2). When that secret is
+    /// 32 bytes of hex and proves itself against `secret_hash`, the spend is a stand-in claim with it
+    /// ([`Self::claim_from_record`]); otherwise the claim is not found.
+    async fn settled_spend_of_htlc(
+        &self,
+        htlc_id: &str,
+        htlc_response: &QueryHtlcResponse,
+        secret_hash: &[u8],
+    ) -> MmResult<Option<crate::FoundSwapTxSpend>, SearchForSwapTxSpendErr> {
+        use super::htlc::{HTLC_STATE_COMPLETED, HTLC_STATE_OPEN, HTLC_STATE_REFUNDED};
 
         let htlc_state = match htlc_response.htlc_state() {
             Some(state) => state,
@@ -935,7 +1172,7 @@ impl TendermintCoin {
             HTLC_STATE_COMPLETED => {
                 // CRD ch.18 R18.11.16 / ch.51 R91: the spend is the successful claim of this HTLC, not any
                 // transaction the search returns.
-                match self.find_claim_of_htlc(&htlc_id).await.map_mm_err()? {
+                match self.find_claim_of_htlc(htlc_id).await.map_mm_err()? {
                     Some(tx) => {
                         let tx = TransactionEnum::CosmosTransaction(CosmosTransaction {
                             data: TxRaw {
@@ -943,16 +1180,263 @@ impl TendermintCoin {
                                 auth_info_bytes: tx.auth_info.into_bytes()?,
                                 signatures: tx.signatures,
                             },
+                            chain_refund: None,
+                            claim_from_record: false,
                         });
                         Ok(Some(crate::FoundSwapTxSpend::Spent(tx)))
                     },
-                    None => MmError::err(SearchForSwapTxSpendErr::ClaimHtlcTxNotFound),
+                    None => match self.claim_from_record(htlc_id, htlc_response, secret_hash) {
+                        Some(tx) => Ok(Some(crate::FoundSwapTxSpend::Spent(tx))),
+                        None => MmError::err(SearchForSwapTxSpendErr::ClaimHtlcTxNotFound),
+                    },
                 }
             },
-            HTLC_STATE_REFUNDED => Ok(Some(crate::FoundSwapTxSpend::Refunded(
-                TransactionEnum::CosmosTransaction(CosmosTransaction { data: TxRaw::default() }),
-            ))),
+            HTLC_STATE_REFUNDED => {
+                // The module records the closing height of every closed HTLC; a record without it is not a record
+                // the refund can be named from.
+                let closed_block = htlc_response
+                    .closed_block()
+                    .or_mm_err(|| SearchForSwapTxSpendErr::UnexpectedHtlcState(HTLC_STATE_REFUNDED))?;
+                Ok(Some(crate::FoundSwapTxSpend::Refunded(
+                    TransactionEnum::CosmosTransaction(CosmosTransaction::refund_by_chain(crate::ChainRefund {
+                        htlc_id: htlc_id.to_owned(),
+                        closed_block,
+                    })),
+                )))
+            },
             unexpected_state => MmError::err(SearchForSwapTxSpendErr::UnexpectedHtlcState(unexpected_state)),
+        }
+    }
+
+    /// The stand-in for the claim of the HTLC `htlc_id` that the transaction search does not find, built from the secret
+    /// the module's record `htlc_response` holds (CRD ch.18, status note of 2026-12-29 after D18.11.3, item 2). The
+    /// secret is accepted only as 32 bytes of hex that prove themselves against `secret_hash`, as the secret of a found
+    /// claim is. The stand-in is a claim message with that secret in a transaction that was never sent, so the secret
+    /// is read from it as from a found claim; its identifier in a record is the empty placeholder.
+    pub(super) fn claim_from_record(
+        &self,
+        htlc_id: &str,
+        htlc_response: &QueryHtlcResponse,
+        secret_hash: &[u8],
+    ) -> Option<TransactionEnum> {
+        if htlc_response.htlc_state() != Some(super::htlc::HTLC_STATE_COMPLETED) {
+            return None;
+        }
+        let secret = hex::decode(htlc_response.secret()?).ok()?;
+        if secret.len() != RECORD_SECRET_LEN {
+            return None;
+        }
+        if !crypto::secret_hash_algo::secret_matches_hash(&secret, secret_hash).ok()? {
+            return None;
+        }
+        let message = self.gen_claim_htlc_tx(htlc_id.to_owned(), &secret).ok()?.msg_payload;
+        let body_bytes = tx::Body::new(vec![message], "", 0u32).into_bytes().ok()?;
+        let fee = Fee::from_amount_and_gas(
+            Coin {
+                denom: self.protocol_info.denom.clone(),
+                amount: 0,
+            },
+            0u64,
+        );
+        let auth_info_bytes = tx::AuthInfo {
+            signer_infos: vec![],
+            fee,
+        }
+        .into_bytes()
+        .ok()?;
+        Some(TransactionEnum::CosmosTransaction(
+            CosmosTransaction::claim_from_record(body_bytes, auth_info_bytes),
+        ))
+    }
+
+    /// The look at the node's own payment while the chain's refund is awaited (CRD ch.18, status note of 2026-12-29
+    /// after D18.11.3, item 2). A closed HTLC is [`crate::OwnPaymentLook::Settled`]; an open one is
+    /// [`crate::OwnPaymentLook::Open`], overdue when the chain height is past the expiry height recorded by the module
+    /// plus [`CHAIN_REFUND_GRACE_BLOCKS`] blocks.
+    pub(super) async fn look_at_own_payment(
+        &self,
+        tx_bytes: &[u8],
+        secret_hash: &[u8],
+    ) -> Result<crate::OwnPaymentLook, String> {
+        let (htlc_id, _) = try_s!(self.htlc_id_of_payment(tx_bytes, secret_hash));
+        let htlc_response = try_s!(self.query_htlc(htlc_id.clone()).await);
+        let expiration_height = match htlc_response.expiration_height() {
+            Some(height) => height,
+            None => return ERR!("The module holds no HTLC {}", htlc_id),
+        };
+        match self.settled_spend_of_htlc(&htlc_id, &htlc_response, secret_hash).await {
+            Ok(Some(spend)) => return Ok(crate::OwnPaymentLook::Settled(spend)),
+            Ok(None) => (),
+            // A completed HTLC whose claim the transaction search does not find (the node keeps no index, or the
+            // claim is past the pages the search reads): the state alone says that the payment was claimed.
+            Err(e) if matches!(e.get_inner(), SearchForSwapTxSpendErr::ClaimHtlcTxNotFound) => {
+                return Ok(crate::OwnPaymentLook::Completed);
+            },
+            Err(e) => return ERR!("{}", e),
+        }
+        let height = try_s!(self.current_block().compat().await);
+        Ok(crate::OwnPaymentLook::Open {
+            overdue: height > expiration_height.saturating_add(CHAIN_REFUND_GRACE_BLOCKS),
+        })
+    }
+
+    /// The interval at which the chain's refund of an own payment is polled: the coin's `avg_blocktime`, and never
+    /// more often than every [`CHAIN_REFUND_MIN_POLL_SECS`] seconds (CRD ch.18, status note of 2026-12-29 after
+    /// D18.11.3, item 2).
+    pub(super) fn block_poll_secs(&self) -> f64 { f64::from(self.avg_blocktime).max(CHAIN_REFUND_MIN_POLL_SECS) }
+}
+
+/// The end of the wait for a transaction that was sent without an outcome.
+pub(super) enum SentTxEnd {
+    Included,
+    DeliveryFailed(u32),
+    TimeoutHeightPassed,
+    /// The chain height could not be read until the time the timeout height was expected.
+    OutcomeUnknown,
+}
+
+/// What follows a failed broadcast.
+#[derive(Debug, PartialEq)]
+pub(super) enum AfterFailure {
+    /// Sign again with the sequence the chain expects and send again.
+    Retry,
+    /// The transaction may be on a node: wait for its outcome.
+    WaitForOutcome,
+    /// The failure is the answer.
+    Fail,
+}
+
+/// The step after `failure` under `policy`. The decision rests on the kind of the failure; only a sequence mismatch
+/// that a node reported inside another text is still found by that text.
+pub(super) fn after_broadcast_failure(policy: SendPolicy, failure: &BroadcastFailure) -> AfterFailure {
+    if matches!(failure, BroadcastFailure::SequenceMismatch(_)) || failure.to_string().contains(ACCOUNT_SEQUENCE_ERR) {
+        return AfterFailure::Retry;
+    }
+    match policy {
+        SendPolicy::Swap { .. } if failure.outcome_is_unknown() => AfterFailure::WaitForOutcome,
+        _ => AfterFailure::Fail,
+    }
+}
+
+/// What a broadcast does besides sending the bytes.
+#[derive(Clone, Copy)]
+pub(super) enum SendPolicy {
+    /// As every transaction of the family but a swap's: nothing is checked before a send and nothing is waited for.
+    Plain,
+    /// A swap's transaction: nothing is sent past `deadline_ms`, and an unknown outcome is waited for.
+    Swap { deadline_ms: u64, kind: SwapSendKind },
+}
+
+/// What a swap's transaction is, for the end of the wait for an unknown outcome.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum SwapSendKind {
+    /// The claim of an HTLC: its wait also ends when the chain height does not move.
+    Claim,
+    /// The creation of an HTLC or the payment of a fee: its wait keeps going while the height is read.
+    Other,
+}
+
+/// How a broadcast failed, as far as the node can tell (CRD ch.18, status note of 2026-12-29 after D18.11.3, item 7).
+/// The kind is decided where the failure arises, never from its text. The text is what the failure always said.
+#[derive(Debug)]
+pub(super) enum BroadcastFailure {
+    /// No node could have received the bytes: no client could be made, or the bytes do not encode a transaction.
+    NotSent(String),
+    /// A node took the transaction and refused it: its check or its delivery failed.
+    Refused(String),
+    /// The account sequence of the transaction did not match the chain's.
+    SequenceMismatch(String),
+    /// The send was tried and no answer tells whether any node holds the transaction.
+    Unknown(String),
+}
+
+impl BroadcastFailure {
+    /// Whether the transaction may be on a node, so that its outcome has to be waited for.
+    pub(super) fn outcome_is_unknown(&self) -> bool { matches!(self, BroadcastFailure::Unknown(_)) }
+}
+
+impl std::fmt::Display for BroadcastFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BroadcastFailure::NotSent(text)
+            | BroadcastFailure::Refused(text)
+            | BroadcastFailure::SequenceMismatch(text)
+            | BroadcastFailure::Unknown(text) => f.write_str(text),
+        }
+    }
+}
+
+#[cfg(test)]
+mod broadcast_failure_tests {
+    use super::{after_broadcast_failure, AfterFailure, BroadcastFailure, SendPolicy, SwapSendKind,
+                ACCOUNT_SEQUENCE_ERR};
+
+    #[test]
+    fn only_a_failure_after_a_send_without_an_answer_has_an_unknown_outcome() {
+        assert!(BroadcastFailure::Unknown("timed out".into()).outcome_is_unknown());
+        assert!(!BroadcastFailure::NotSent("no node".into()).outcome_is_unknown());
+        assert!(!BroadcastFailure::Refused("Tx check failed".into()).outcome_is_unknown());
+        assert!(!BroadcastFailure::SequenceMismatch("account sequence mismatch".into()).outcome_is_unknown());
+    }
+
+    #[test]
+    fn a_failure_with_no_send_is_not_waited_for_under_either_policy() {
+        let not_sent = BroadcastFailure::NotSent("All RPC nodes are unavailable.".into());
+        for policy in [SendPolicy::Plain, SendPolicy::Swap {
+            deadline_ms: 0,
+            kind: SwapSendKind::Other,
+        }] {
+            assert_eq!(after_broadcast_failure(policy, &not_sent), AfterFailure::Fail);
+        }
+    }
+
+    #[test]
+    fn a_refusal_is_final_under_either_policy() {
+        let refused = BroadcastFailure::Refused("Tx check failed".into());
+        for policy in [SendPolicy::Plain, SendPolicy::Swap {
+            deadline_ms: 0,
+            kind: SwapSendKind::Other,
+        }] {
+            assert_eq!(after_broadcast_failure(policy, &refused), AfterFailure::Fail);
+        }
+    }
+
+    #[test]
+    fn an_unknown_outcome_is_waited_for_only_by_a_swap_send() {
+        let unknown = BroadcastFailure::Unknown("error sending request".into());
+        assert_eq!(
+            after_broadcast_failure(
+                SendPolicy::Swap {
+                    deadline_ms: 0,
+                    kind: SwapSendKind::Other
+                },
+                &unknown
+            ),
+            AfterFailure::WaitForOutcome
+        );
+        assert_eq!(after_broadcast_failure(SendPolicy::Plain, &unknown), AfterFailure::Fail);
+    }
+
+    #[test]
+    fn a_sequence_mismatch_is_retried_under_either_policy() {
+        let mismatch = BroadcastFailure::SequenceMismatch(format!("{}. expected 5", ACCOUNT_SEQUENCE_ERR));
+        for policy in [SendPolicy::Plain, SendPolicy::Swap {
+            deadline_ms: 0,
+            kind: SwapSendKind::Other,
+        }] {
+            assert_eq!(after_broadcast_failure(policy, &mismatch), AfterFailure::Retry);
+        }
+    }
+
+    #[test]
+    fn the_text_of_every_kind_is_the_text_it_was_made_with() {
+        for failure in [
+            BroadcastFailure::NotSent("a".into()),
+            BroadcastFailure::Refused("a".into()),
+            BroadcastFailure::SequenceMismatch("a".into()),
+            BroadcastFailure::Unknown("a".into()),
+        ] {
+            assert_eq!(failure.to_string(), "a");
         }
     }
 }

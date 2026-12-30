@@ -651,6 +651,7 @@ impl FollowUp {
                 let identifier = TransactionIdentifier {
                     tx_hex: claim.tx_hex.clone(),
                     tx_hash: claim.tx_hash.clone(),
+                    chain_refund: None,
                 };
                 record_confirmed_claim(ctx, &uuid, ticker, &identifier, now_ms()).await;
                 log_info(format!(
@@ -791,6 +792,7 @@ async fn confirm_refund(ctx: &MmArc, uuid: Uuid, ticker: &str, refund: &Recorded
     let identifier = TransactionIdentifier {
         tx_hex: refund.tx_hex.clone(),
         tx_hash: refund.tx_hash.clone(),
+        chain_refund: None,
     };
     record_confirmed_refund(ctx, &uuid, ticker, &identifier, now_ms()).await;
     log_info(format!(

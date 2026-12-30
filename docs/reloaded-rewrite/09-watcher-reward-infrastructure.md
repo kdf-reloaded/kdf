@@ -304,6 +304,14 @@ R10a. **No watcher assists a no-fee swap.** A taker whose
         length-checked field rather than an accident.
         Recorded as D5.
 
+      > **Status note (2026-12-26, KDF Spec Reader, watcher-families
+      > round; passed the KDF Dirty Gate on 2026-12-26, measure 0.02;
+      > attestation in §9.15).** Re-read at the rows
+      > `v2.6.0-beta` and `v3.0.0-beta`: R10a holds at both. §9.10C
+      > item N adds that the no-fee taker still publishes its payload
+      > and records `WatcherMessageSent`, and that a relay propagates
+      > the payload although every watcher refuses it.
+
 R10b. **What the watcher's fee validation checks (reference contract).**
       *(Passed the KDF Dirty Gate on 2026-11-04, measure 0.05; Spec Reader 2026-11-04, rows
       `v2.6.0-beta` and `v3.0.0-beta` of chapter 02 §2.15A, identical
@@ -453,6 +461,16 @@ R18. **`watcher_reward` field placeholder.** The codebase
      policy in the future is an additive change at known
      construction sites; activating the field is deferred
      work (D1).
+
+     > *Pointer (2026-12-26, KDF Spec Reader; passed the KDF Dirty
+     > Gate on 2026-12-26, measure 0.01).* Version-two swaps and watchers are re-checked at the
+     > reference rows in [chapter 52](52-swap-v2-state-machine.md):
+     > the status notes of that date after R56 (no switch, no watcher
+     > topic) and after R51 (what a third node can do with the taker's
+     > signed preimage message). The version-two EVM contracts accept a
+     > claim or a refund only from the party it pays
+     > ([chapter 17](17-swap-v2-evm-path.md), the status note of that
+     > date after §17.2.2). No sentence of this chapter is changed.
 
 ## 9.10 Entry-Point Wiring
 
@@ -893,6 +911,12 @@ lock time, the field is not used.
    interface bundled with the build no longer has any of the reward-form
    methods. So even a build that has the feature cannot encode either watcher
    action. At `v2.6.0-beta` the bundled interface has them.
+
+> **Status note (2026-12-26, KDF Spec Reader, watcher-families round;
+> passed the KDF Dirty Gate on 2026-12-26, measure 0.02; attestation in
+> §9.15).** The reward question that item 10.3 and
+> item 15 hold back is answered in §9.10C, items E1 to E9. This item's text
+> stays as written.
 
 **Item 11 — Tokens.** QRC20 opts out at both rows: it keeps the trait default
 and implements no watcher method. An ERC-20 token is the same coin
@@ -1377,6 +1401,876 @@ B13. **Tests this section adds** (beside those of the plan). A job received
 >   errors. A row this build cannot show is skipped with one warning per
 >   call, and the count of the list still includes it.
 
+> **Status note (2026-12-26, Reloaded-original, clean side; maintainer
+> decision of 2026-12-26): the maker's claim is sent again.** This note adds
+> to B8 and B9; their text stays as written.
+>
+> - *What.* Once the watcher has found the maker's claim of the taker
+>   payment, it keeps that transaction's bytes. While that claim is not final
+>   at the swap's confirmation count, the watcher broadcasts the same bytes
+>   again at each search interval: during the wait for the taker's own claim
+>   (item 2.4, B8) and during the wait for the claim of the maker payment to
+>   become final, whether that claim is the watcher's own or the taker's.
+>   The first send comes one search interval after each of these waits
+>   starts.
+> - *Why.* A watcher that uses the secret for the taker also helps the
+>   maker's claim confirm, so the job acts in the interest of both parties.
+>   The transaction is the maker's own and can pay nobody but the maker.
+> - *What it is not.* It is not the watcher's own transaction: it is not
+>   recorded as such, does not change the job's outcome, and is not published
+>   on the transaction-helper topic. A refusal, for example because the
+>   transaction is already known, is the normal answer and not an error; it
+>   neither stops the job nor delays the next step.
+> - *When it stops.* Once the claim is final at the swap's confirmation
+>   count, the watcher stops sending it and does not check its finality
+>   again; the end checks of B9 use the same kept answer. It also stops
+>   when the job leaves those waits or ends (B9).
+> - A watcher that holds a secret from the maker's claim still never sends
+>   its refund of the taker payment.
+
+> **Status note (2026-12-26, Reloaded-original, clean side; maintainer
+> decision of 2026-12-26): after a refund, the watcher helps the maker's claim
+> until a time bound.** This note adds to B8 and to the status note of the
+> same date above ("the maker's claim is sent again"); their text stays as
+> written.
+>
+> - *When it applies.* The watcher follows the taker payment's output (B8)
+>   after one of two things: it has sent its own refund of the taker payment,
+>   or it has seen a refund of the taker payment that it did not send.
+> - *What.* In a round in which the watcher sees the maker's claim of the
+>   taker payment, and that claim is not yet final, it does not send its own
+>   refund again. Instead it sends that claim again, the claim seen in that
+>   round, as the same bytes and in the same way as the status note above
+>   describes: it is not the watcher's own transaction, it is not published on
+>   the transaction-helper topic, and a refusal because the transaction is
+>   already known is the normal answer. The first send comes one search
+>   interval after the claim was first seen in this wait. A resumed job comes
+>   back to this wait through the search of the taker payment and starts it
+>   afresh, so its first send comes one search interval after it sees the
+>   claim again. Once the claim is final, the watcher claims the maker payment
+>   for the taker, as B8 says.
+> - *A claim that disappears.* If the output reads as not spent in a later
+>   round, the watcher sends the last claim it saw again, at each search
+>   interval, because the claim has no time limit and stays valid. It neither
+>   sends its own refund again nor starts a refund of its own. A round that
+>   sees a refund that is not yet final sends nothing and keeps the last claim
+>   seen.
+> - *The time bound.* All of this holds only before the *help end*: the swap
+>   start plus 1.75 times the lock duration. That is a quarter of the lock
+>   duration before the maker payment's lock time (the swap start plus twice
+>   the lock duration, chapter 51 R24). The help end is fixed and not
+>   configurable. After the watcher's own refund, which starts at the refund
+>   start (the swap start plus `refund_start_factor` times the lock duration,
+>   1.5 by default), the help lasts at most 1.75 minus that factor lock
+>   durations, a quarter at the default, and with a factor of 1.75 or more it
+>   never applies. After a refund sent by the taker, which can be seen from
+>   the taker lock time on, the help can start from then and last up to three
+>   quarters of the lock duration. From the help end on, the watcher acts as
+>   B8 says without this note: it sends its refund again as B8 says, or starts
+>   its refund when it has not sent one, the output reads as not spent and the
+>   refund may start. It does not send the maker's claim. If the maker's claim
+>   becomes final after the help end, the watcher still claims the maker
+>   payment for the taker.
+> - *Why the bound.* If the maker's claim became final close to the maker
+>   payment's lock time, the taker could lose its payment without getting the
+>   maker's, because the maker can refund its own payment from that lock time
+>   on. The quarter of the lock duration is left for the watcher's claim of
+>   the maker payment to get into a block before the maker payment's lock
+>   time. The maker's start may lie up to 60 seconds before the taker's
+>   (chapter 51 R24), so the real margin can be that much shorter; with the
+>   release lock durations (at least 7800 seconds) it is still at least about
+>   31 minutes.
+> - *What it is not.* The watcher never sends the maker's claim and its own
+>   refund in the same round. It does not build or sign anything new.
+
+> **Status note (2026-12-27, Reloaded-original, clean side; maintainer
+> decision of 2026-12-27): a claim that is not final does not lead to the
+> claim of the maker payment at once.** This note adds to B8 and to the two
+> status notes of 2026-12-26 above; their text stays as written. No reference
+> input was used. It needs no Dirty Gate pass.
+>
+> - *Where.* Two places led to the claim of the maker payment on a maker's
+>   claim of the taker payment that was not yet final:
+>   - the end of the wait for the taker's own claim (item 2.4, B8), when the
+>     claim found before the taker lock time has not answered final by then;
+>   - the search of the taker payment, when it finds the maker's claim at or
+>     after the taker lock time. This also covers a resumed job, which comes
+>     back through that search, for example after the watcher's own refund.
+> - *What.* In both places a claim that answers final leads to the claim of
+>   the maker payment, as before. A claim that does not leads to the wait that
+>   follows the taker payment's output (B8), in a form of its own: *after a
+>   claim*.
+> - *Before the help end* (the swap start plus 1.75 times the lock duration,
+>   status note above), that wait acts as after a refund that the watcher did
+>   not send: it sends the maker's claim again, and the last claim seen if it
+>   disappears; it never sends or starts a refund. The first send comes one
+>   search interval after the wait's first round, as after a resume.
+> - *From the help end on*, each round of that wait:
+>   1. looks at the maker payment first. If the maker payment is claimed (in
+>      practice by the taker's own claim), the watcher follows that claim as
+>      in the wait for the claim of the maker payment to become final (B8,
+>      B9), with the latest maker's claim seen, and never starts a refund of
+>      the taker payment. If the maker payment is refunded (a refund that is
+>      final at the swap's confirmation count), the watcher does not claim it
+>      and starts its refund of the taker payment, also while the maker's
+>      claim is still seen and not final, because that refund is the taker's
+>      only way back. A watcher that has acted in this job (below) starts it
+>      at once; any other watcher starts it once the refund may start. If the
+>      maker's claim of the taker payment is final by then, nothing is left to
+>      do and the job ends with the error outcome. A refund of the maker
+>      payment that is not yet final holds any refund for that round, as an
+>      undetermined answer does (item 3);
+>   2. otherwise, if the round sees the maker's claim of the taker payment,
+>      not yet final, the watcher claims the maker payment for the taker at
+>      once, without waiting for that claim to become final;
+>   3. otherwise, if the output reads as not spent, the watcher starts its
+>      refund once the refund may start, but only in a round in which the look
+>      at the maker payment gave a determined answer that it is not spent (a
+>      determined answer that it is not found counts as not claimed). An
+>      undetermined answer or an error holds the refund for that round only;
+>      a refusal of the fetch or the search of the maker payment stops the
+>      job, as in the other waits.
+>   Once a refund has started, B8 and the status note above hold as after the
+>   watcher's own refund. At any time, a final refund of the taker payment
+>   ends the job, and a final maker's claim leads to the claim of the maker
+>   payment, unless the maker payment is refunded (then the job ends with the
+>   error outcome, as in item 1).
+> - *A watcher that has acted.* A watcher has acted in a job when the job has
+>   noted a transaction of its own: its claim of the maker payment or its
+>   refund of the taker payment, as the job noted it after an accepted send,
+>   and as its stored record keeps it across a restart. Sending the maker's
+>   claim again is not a transaction of its own and does not count. A send
+>   that the backend refused does not count until a later send of the same
+>   transaction is accepted, even though it was already published on the
+>   transaction-helper topic. A resumed job whose own refund was sent but
+>   whose record of it could not be written counts as not acted, although it
+>   still recognizes that refund as its own.
+> - *A claim of the maker payment that loses to the maker's refund.* In the
+>   wait for the claim of the maker payment to become final (B8, B9), a final
+>   refund of the maker payment ended the job. It now leads to the wait after
+>   a claim, marked as entered with the maker payment refunded, for every job:
+>   whether the claim that lost was the watcher's own or the taker's. That
+>   wait starts the refund of the taker payment at once for a job that has
+>   acted and once the refund may start for any other, or ends the job with
+>   the error outcome when the maker's claim of the taker payment is final.
+>   In that marked wait, a look that finds the maker payment claimed leads
+>   to the wait for that claim to become final only when the look one
+>   search interval later finds it claimed again; any other answer keeps
+>   the marked wait. So two backends that disagree cannot make the job
+>   switch between the two waits without a pause.
+> - *A wait that starts after the help end.* With a factor for the end of the
+>   wait for the taker's own claim of 1.75 or more, the wait after a claim
+>   starts at or after the help end, so only the rules from the help end on
+>   apply. The help end bounds only this wait and the wait after a refund; the
+>   resend of the maker's claim during the wait for the taker's own claim
+>   (status note "the maker's claim is sent again") is not bounded by it.
+> - *Why, and the trade-off.* From the taker lock time on, a refund of the
+>   taker payment can replace a maker's claim that is not final. A claim of
+>   the maker payment made before then could give the taker both payments, so
+>   before the help end the watcher waits for finality. Waiting without a
+>   bound would harm an offline taker instead: a maker's claim that stays
+>   unconfirmed lets the maker refund its own payment from the maker payment's
+>   lock time on, and the taker would lose its payment without getting the
+>   maker's. So from the help end on the watcher claims the maker payment
+>   while the maker's claim is still seen, which leaves a quarter of the lock
+>   duration before the maker payment's lock time. The taker can still end
+>   with both payments if a refund replaces the maker's claim after that; the
+>   maker can prevent it by getting its claim confirmed. A refund is started
+>   only when the maker payment is known not to be claimed, so the watcher
+>   never starts a refund for a taker that already claimed the maker payment.
+> - *What it is not.* It does not change the wait for the taker's own claim
+>   before its end or the wait after a refund, and in the wait for the claim
+>   of the maker payment to become final only a final refund of the maker
+>   payment changes, as above. After the watcher's own refund, B8 and the
+>   status note above hold unchanged, without the look at the maker payment.
+
+> **Status note (2026-12-27, Reloaded-original, clean side; maintainer
+> decisions of 2026-12-27 and 2026-12-28): each watcher job keeps two
+> deadlines taken from the maker payment's lock time, and delays its own waits
+> by a random share of up to a tenth.** This note adds to B3, B7, B8, B9 and
+> to the status notes of 2026-12-26 and 2026-12-27 above; their text stays as
+> written. Where they name the help end (the swap start plus 1.75 times the
+> lock duration), this note replaces it as described below. No reference input
+> was used. It needs no Dirty Gate pass.
+>
+> - *Deadlines and waits.* A *deadline* comes from the protocol. It is the
+>   earliest moment the other party can take the funds that an action
+>   protects, less a margin. A *wait* is the watcher's own choice: how long a
+>   party is left to act alone, the search interval and the other pauses, and
+>   the job's end.
+> - *The maker payment's lock time* is read from the claim template: it is the
+>   lock time in the script of the maker payment that the template spends. It
+>   is not computed from the swap start and the lock duration. The job reads
+>   it when it starts, before its first time limit. A template whose lock time
+>   cannot be read stops the job at once with the error outcome, as a claim
+>   template that cannot be used already does. A lock time that lies outside
+>   the window from the taker lock time up to the swap start plus twice the
+>   lock duration plus the admission's allowance for a swap start ahead of the
+>   clock stops the job at once in the same way.
+> - *The margin of a coin* is 3 times the average block time of the coin's
+>   entry, at least 60 seconds; 600 seconds when the entry gives no average
+>   block time.
+> - *The two deadlines.*
+>   - The *claim deadline*: the maker payment's lock time less the margin of
+>     the maker coin. From that lock time on, the maker can refund its
+>     payment, so the claim of the maker payment for the taker must be sent
+>     before then.
+>   - The *refund deadline*: the claim deadline less the margin of the taker
+>     coin. The refund of the taker payment can be raced by the maker's claim
+>     of it. When the maker's claim wins, the claim of the maker payment must
+>     still be sent by the claim deadline, so the refund's deadline is one
+>     more margin earlier.
+>   - A deadline only says by when an action starts at the latest. It never
+>     stops an action that is still possible after it, such as a refund of the
+>     taker payment after the maker payment was refunded, or a send again of a
+>     transaction already sent.
+> - *The waits get the delay.* When a job starts, the watcher draws one share,
+>   uniformly from 0 to 10 percent in steps of one hundredth of a percent. The
+>   job keeps it in its stored record and uses the same share again after a
+>   restart. A job stored before this change has no share recorded and runs
+>   with no delay. The share makes longer, and never shorter:
+>   - each wait the watcher chooses, from where that wait begins: the end of
+>     the taker-payment check (B3, B7) is the swap start plus 0.8 times the
+>     lock duration, made longer by the share; the end of the wait for the
+>     taker's own claim (B8) is the swap start plus
+>     `wait_maker_payment_spend_factor` times the lock duration, made longer
+>     by the share; and the refund start is the taker lock time plus
+>     (`refund_start_factor` − 1) times the lock duration, made longer by the
+>     share (by default 1.5 to 1.55 times the lock duration after the swap
+>     start). A factor below 1 gives no wait after the taker lock time; the
+>     coin's refundability check holds the refund until then anyway;
+>   - each pause and interval of the job: the search interval and every send
+>     again at it, the poll of the taker-payment check, the wait for the taker
+>     payment to appear, the pause between two checks of the taker fee, the
+>     pause after a failed refundability check, and each pause between two
+>     reads of the secret, its cap included. A pause still never runs past the
+>     bound it waits for.
+> - *The deadlines win.* They win over the delay and over the configuration:
+>   - the end of the wait for the taker's own claim is never later than the
+>     claim deadline;
+>   - the refund start is never later than the refund deadline, and the wait
+>     for a spend of the taker payment runs a round at the refund start, so
+>     the refund starts at that second, not up to one search interval later.
+>   A configured factor that puts its bound, without the delay, at or after
+>   its deadline is logged as a warning when the job starts, and the deadline
+>   applies. A refund deadline at or before the taker lock time is also logged
+>   as a warning when the job starts: the coin's refundability check holds the
+>   refund until the taker lock time, so it cannot start by that deadline.
+>   Release lock durations do not reach this; short lock durations with large
+>   margins can.
+> - *Not delayed.* The deadlines themselves. The job's end (B9, as moved
+>   below) and the limit of the secret read, which is the same time. The lock
+>   times of the payments and the coin's refundability check,
+>   including a wait whose length the coin's answer gives. The node's own
+>   timers, which belong to no job (the sweep of the stored jobs, how long an
+>   ended job is kept, the rate limits of log lines, the admission's limit on
+>   a swap start ahead of the clock). The time limits of the coin calls
+>   themselves. The taker's repeat of its watcher payload.
+> - *The job's end follows the last lock time* (maintainer decision of
+>   2026-12-28). B9's limit becomes the maker payment's lock time plus 30
+>   days, 30 days after the last lock time of the swap, as for the jobs on the
+>   maker side. The limit of the secret read moves with it. A resumed job,
+>   also one stored before this change, ends at the new limit, and its stored
+>   record is updated to that end when it resumes.
+> - *The help end is replaced by the two deadlines.* The status notes of
+>   2026-12-26 and 2026-12-27 above use one help end for two kinds of limit.
+>   Each now takes the deadline of the action it holds back. In every form of
+>   the wait that follows the taker payment after a refund or after a claim
+>   (B8; after the watcher's own refund, after a refund that it did not send,
+>   and after a claim), each round now works by these phases:
+>   1. before the refund deadline, as before the help end: once the maker's
+>      claim of the taker payment has been seen in this run of the wait, that
+>      claim is sent again, and the watcher's own refund is not sent again and
+>      no refund is started. Before such a claim is seen, the rules of the
+>      earlier notes apply unchanged (a refused refund of the watcher's own is
+>      sent again, and after a refund that it did not send, once that refund
+>      is gone, a refund starts at the refund start). The form entered with
+>      the maker payment refunded keeps its own rule: it looks at the maker
+>      payment and may refund from its first round;
+>   2. from the refund deadline on, the refund rules that applied from the
+>      help end apply: the watcher sends its own refund again, or starts its
+>      refund on the conditions of those notes (in the wait after a claim,
+>      items 1 and 3 of the status note "a claim that is not final does not
+>      lead to the claim of the maker payment at once"). A round of this phase
+>      that sends no refund (it neither starts one nor sends the watcher's own
+>      again) and sees the maker's claim of the taker payment, not yet final,
+>      still sends that claim again; a round never sends both;
+>   3. from the claim deadline on, also the claim rule: a round that sees the
+>      maker's claim of the taker payment, not yet final, claims the maker
+>      payment for the taker at once (item 2 of that status note), unless the
+>      maker payment is refunded, and does not send the maker's claim again.
+>      This now applies to the waits after a refund as well: while a refund of
+>      the taker payment competes with the maker's claim, the claim of the
+>      maker payment waits for that claim to become final only up to the claim
+>      deadline, and at the deadline it is sent in any case. The job then
+>      follows that claim as in the wait for the claim of the maker payment to
+>      become final (B8, B9), also after the watcher's own refund, which it
+>      then no longer sends again.
+>   A round runs at each deadline: a pause of these waits ends at the next of
+>   the two deadlines still ahead, so the first round of a phase comes at its
+>   deadline, not up to one search interval after it. From the refund deadline
+>   on, the waits that follow the taker payment, before and after a claim or
+>   refund, also look more often: a pause is at most a third of the smaller of
+>   the two coins' margins (at least 1 second, and not delayed), so a round
+>   whose answer is undetermined is tried again well before the next deadline.
+>   The end of the wait for the taker's own claim is never later than the
+>   claim deadline, so the wait after a claim starts at the claim deadline at
+>   the latest; a wait that starts in a later phase applies that phase from
+>   its first round.
+> - *A refund after a seen claim looks at the maker payment first* (maintainer
+>   decision of 2026-12-28, the same for v1 and v2 watchers). From the refund
+>   deadline on, in every form of these waits, once the maker's claim of the
+>   taker payment has been seen in the current run of the wait, a round sends
+>   the watcher's own refund again, or starts a refund, only after a look at
+>   the maker payment in that round found it not claimed: not spent, or
+>   refunded. A look that finds it claimed hands over to the wait for that
+>   claim to become final, as in the wait after a claim. A look with no
+>   determined answer holds the refund for that round, which then sends the
+>   maker's claim again if that round's search sees it. A look that the maker
+>   coin refuses stops the job with the error outcome, as it does in the wait
+>   after a claim. This extends the look of the wait after a claim to the
+>   waits after a refund: the watcher's own, and one that it did not send.
+> - *A wait for the taker's own claim that ends before the taker lock time*
+>   (maintainer decision of 2026-12-28). When the end of that wait, with its
+>   delay, comes before the taker payment's lock time (the swap start plus the
+>   lock duration), which can happen with `wait_maker_payment_spend_factor`
+>   below 1 or when the claim deadline cuts that wait, a maker's claim of the
+>   taker payment that is not yet final at that end leads to the claim of the
+>   maker payment at once, as a final one does, because no refund of the taker
+>   payment can replace that claim before the taker lock time. The test is the
+>   time, not the factor: a factor below 1 whose delayed end comes at or after
+>   the taker lock time follows the rule below. From the taker lock time on, a
+>   claim that is not final leads to the wait after a claim, as above.
+> - *Effect with release values.* At a lock duration of 7800 seconds and a
+>   block time of 60 seconds on both coins (margin 180 seconds), the claim
+>   deadline is 180 seconds and the refund deadline 360 seconds before the
+>   maker payment's lock time, and the default waits (the end of the wait for
+>   the taker's own claim at 1.0 to 1.1 times the lock duration, the refund
+>   start at 1.5 to 1.55 times) are never cut. With a maker coin of 600
+>   seconds' block time (margin 1800 seconds), the claim deadline is about
+>   1.77 times the lock duration after the swap start; with such a taker coin
+>   as well, the refund deadline is about 1.54 times, and a delayed refund
+>   start later than that is cut to it.
+> - *Why.* A watcher is a safety net that acts when a party does not act
+>   although it should. Its own waits are spread between the watchers of a job
+>   by the share, so that they do not all act at the same moment. Where an
+>   action protects funds against a lock time, the protocol sets the limit,
+>   and neither the spread nor the configuration may move the action past it.
+> - *The stored record.* The file of the stored jobs gets the share as a new
+>   value of each row, and its layout version rises by one. An older build
+>   refuses the whole file after this change, as it refuses every newer
+>   layout, so jobs in progress are not resumed after a downgrade. The
+>   deadlines are not stored: a resumed job reads them again from its template
+>   and the coins' entries.
+
+> **Status note (2026-12-29, Reloaded-original, clean side; maintainer
+> decisions of 2026-12-29): the wait for the refund to become possible keeps
+> searching the taker payment.** This note adds to item 5 of §9.10A, to B8 and
+> to the status notes of 2026-12-26 to 2026-12-28 above; their text stays as
+> written. No reference input was used. It needs no Dirty Gate pass.
+>
+> - *The gap.* A job that decided to refund the taker payment waited for the
+>   taker coin to let the refund go (the coin's refundability check, item 5)
+>   and did nothing else meanwhile. It did not search the taker payment, and
+>   it slept a pause that the coin's answer gave in full. When the taker
+>   coin's chain stalls, its chain time can stay before the taker payment's
+>   lock time for a long time. A maker's claim of the taker payment can then
+>   wait in that chain's mempool, with the secret public in it, while the
+>   maker coin goes on. The job did not see that claim, so it did not claim
+>   the maker payment before the maker payment's lock time; the claim came
+>   only after the job's own refund, if at all.
+> - *Each round searches.* Each round of that wait searches the taker payment
+>   first. Only a determined "not spent" goes on to the refundability check,
+>   and the refund is sent when the coin lets it go in that round. The first
+>   round of the wait is the exception: it goes to the refundability check
+>   with the answer that led to the wait, which is always one that would let
+>   it go there (a determined "not spent", or, after a refund of the maker
+>   payment, a claim that is not final). So the move into the wait is never
+>   followed by a second search at the same moment. A round whose search is
+>   not determined, not readable yet or failed sends no refund and waits for
+>   the next round, also when the coin would let the refund go (maintainer
+>   decision of 2026-12-29): a refund follows only a determined answer, as a
+>   refund from the refund deadline on follows only a look that found the
+>   maker payment not claimed. A search that the taker coin refuses stops the
+>   job with the error outcome, as it does in the wait for the spend.
+> - *A claim found.* A maker's claim of the taker payment found in such a
+>   round leads where the wait for the spend would lead with the same answer
+>   at that time: before the taker lock time to the wait for the taker's own
+>   claim; from the taker lock time on, a final claim to the claim of the
+>   maker payment and a claim that is not final to the wait after a claim. The
+>   wait after a claim then applies the rule of 2026-12-28: it holds the
+>   refund and sends the maker's claim again before the refund deadline,
+>   refunds from the refund deadline on only after a look found the maker
+>   payment not claimed, and claims the maker payment from the claim deadline
+>   on. In a v1 swap the secret is public only in that claim, so the search
+>   for the claim is the search for the secret.
+> - *A refund found.* A refund of the taker payment found in such a round
+>   leads to the wait after a refund that the watcher did not send.
+> - *After a refund of the maker payment.* A job that came to the refund wait
+>   because the maker payment was refunded has nothing left to claim. There, a
+>   maker's claim that is not final does not hold the refund and is not sent
+>   again: the round goes on to the refundability check as on "not spent". A
+>   final claim stops the job with the error outcome, as in the wait after a
+>   claim. A refund found leads as above.
+> - *The pauses.* A pause of that wait is the shorter of the coin's answer
+>   (not delayed) and the search interval (delayed), and after a failed
+>   refundability check the shorter of its retry pause (delayed) and the
+>   search interval. It ends at the next of the two deadlines still ahead, so
+>   a round runs at each deadline. From the refund deadline on it is also at
+>   most the short pause of the waits that follow the taker payment.
+> - *Moves between the waits.* The wait after a claim comes to the refund wait
+>   only on a determined "not spent" or, with the maker payment refunded, on a
+>   claim that is not final, which the refund wait does not hand back; the
+>   refund wait goes back only on a claim it found without that mark. A claim
+>   that two backends see differently therefore moves the job between the two
+>   waits at most once per round, never without a pause, because the first
+>   round of the refund wait does not search again.
+> - *Why.* A refund that the taker coin does not let go yet protects nothing,
+>   while the secret may already be public. The watcher keeps looking for the
+>   one thing that lets it act for the taker on the other coin.
+
+> **Status note (2026-12-30, Reloaded-original, clean side; maintainer
+> decisions of 2026-12-29 and 2026-12-30): from the maker payment's lock time
+> on, the waits of a job back off.** This note adds to B9 and to the status
+> notes of 2026-12-27 on the two deadlines and of 2026-12-29 above; their text
+> stays as written. No reference input was used. It needs no Dirty Gate pass.
+>
+> - *The gap.* From the refund deadline on, the waits that follow the taker
+>   payment paused at most a third of the smaller margin, and they kept that
+>   short pause until the job's end, 30 days after the maker payment's lock
+>   time. The short pause serves the two deadlines, and both lie before that
+>   lock time. After it, a job that only waits (for a chain that does not let
+>   its refund go yet, or for a backend that gives no clear answer) read the
+>   chains every few seconds or minutes for up to 30 days. The read of the
+>   secret had the opposite gap: it doubled its pause from the first unclear
+>   read on, up to an hour, also before the claim deadline, so a pause could
+>   run past that deadline.
+> - *One rule for every wait.* A deadline ahead: a round runs at the deadline,
+>   and the pauses before it are short. Nothing ahead and nothing changes: the
+>   pause doubles from the wait's own interval up to one hour. A change sets the
+>   pause back. No pause stops the looks, and the coin's own answer ("wait so
+>   many seconds") never replaces a look and never makes a pause longer than one
+>   hour. The one hour and the interval are made longer by the job's delay
+>   share; the deadlines are not.
+> - *Before the maker payment's lock time.* The pauses stay as the earlier notes
+>   say: the delayed search interval, a round at each deadline still ahead, and
+>   from the refund deadline on at most the short pause. The read of the secret
+>   of a found claim now paces the same way as the waits that follow the taker
+>   payment, so a round of it runs at each deadline still ahead; it no longer
+>   doubles before the maker payment's lock time. The wait for the claim of the
+>   maker payment to become final paces the same way: it pauses the delayed
+>   search interval, at most the short pause from the refund deadline on, and a
+>   round of it runs at each deadline still ahead.
+> - *From the maker payment's lock time on.* The short pause ends there, in
+>   every wait. A wait then pauses the delayed search interval after a round
+>   that saw a change, and each further round that changes nothing doubles the
+>   pause, up to one hour with the delay. A pause is never shorter than the
+>   delayed search interval because of the one hour. This holds in every wait
+>   of the job that can last past that lock time: the fetch of the taker payment
+>   on a resume, the wait for a spend of the taker payment, the read of the
+>   secret, the wait for the claim of the maker payment to become final, the
+>   wait for the refund to become possible, and the waits after a claim or a
+>   refund.
+> - *Only while no spend is open.* A wait backs off only while no spend of
+>   either payment is seen that is not yet final. A round that sees such a spend
+>   (the maker's claim of the taker payment, a refund of the taker payment, or a
+>   claim or refund of the maker payment, not final yet) pauses the delayed
+>   search interval, and the doubling starts again after it. While such a spend
+>   is seen, a look can still win or lose something. In the read of the secret,
+>   a claim that is not known final is asked for its finality once per round
+>   from the maker payment's lock time on; once it answers final, the read backs
+>   off.
+> - *What a change is.* A change is a clear answer of a look that differs from
+>   the last clear answer of the same look in that wait: for example a "not
+>   spent" after a refund was seen, or a look at the maker payment that finds it
+>   refunded. An unclear look, a look that cannot be read yet and a failed look
+>   are no change and no clear answer. Entering another wait is a change: each
+>   wait starts with the delayed search interval.
+> - *A held refund.* In the wait for the refund to become possible, from the
+>   maker payment's lock time on, a round that does not send the refund
+>   (because the coin does not let it go yet, its check failed, or the look at
+>   the taker payment was unclear) backs off by the same rule. The coin's answer
+>   shortens a pause when it is shorter. The retry pause after a failed check
+>   applies only before that lock time.
+> - *A long pause and a stop.* A pause longer than the delayed search interval
+>   is slept in steps of at most that interval, with a check for a stop of the
+>   node before each step. The job's end ends a pause as before.
+> - *Why.* After the maker payment's lock time no deadline of the job is left:
+>   the maker may refund the maker payment, and the taker's refund of the taker
+>   payment is late but still useful. A watcher that reads every few seconds for
+>   30 days costs its backends and the hosts it asks much and gains little; a
+>   wait that doubles to one hour still finds a change within the hour, and
+>   gets back to the short interval as soon as something moves.
+
+## 9.10C Reference Answers of the 2026-12-26 Watcher-Families Round
+
+> **Status (2026-12-26; KDF Spec Reader, watcher-families round).** This is
+> a reference record, read at the rows
+> `v2.6.0-beta` and `v3.0.0-beta` of chapter 02 §2.15A. The two rows behave
+> alike in every item below except where an item names a difference. The
+> candidate is this section, the status notes of 2026-12-26 under R10a and
+> after §9.10A item 10, the addition of the same date to §9.13, the footer
+> item of the same date in §9.15, and the status note of the same date under
+> chapter 51 R68. **Gate status: passed the KDF Dirty Gate on 2026-12-26,
+> measure 0.02, no findings (chapter 01 R40).** The clearance is complete and
+> not pending. The scope attestation is in the footer item of that date in
+> §9.15.
+>
+> The items record what the reference does. On their own they bind nothing in
+> Reloaded. Where an item disagrees with earlier text of this chapter, the
+> earlier text stays as written and item R names the difference. Each item is
+> named after the question it answers in the project's watcher-families
+> question batch (G1 to G3, E1 to E9), plus item N for the queued question on
+> the no-fee taker. This was a source reading only; nothing was run on a
+> reference node. The record answers the reward question that §9.10A held
+> back; it does not cover the second swap-protocol version.
+
+**Terms used below.** *The variable* is the process environment variable
+`USE_WATCHER_REWARD` of §9.10A item 10.4; it counts as set when it is present
+with any value. *The reward form* is the set of swap-contract methods with
+the three extra arguments: `ethPaymentReward`, `erc20PaymentReward`,
+`receiverSpendReward` and `senderRefundReward`. *The plain form* is
+`ethPayment`, `erc20Payment`, `receiverSpend` and `senderRefund`. The three
+extra arguments are, in order: a reward-target code (`uint8`), a
+contract-reward flag (`bool`) and a reward amount (`uint256`). The
+reward-target codes are: 0, no target; 1, the contract; 2, the payment's
+sender; 3, the payment's spender; 4, the payment's receiver. On an EVM chain
+the reference writes only the codes 0 to 3.
+
+**Item G1 — A payload whose coins do not opt in.**
+
+1. *Where it is dropped.* A node with `is_watcher` set decodes the payload
+   (§9.10A item 20) and applies the admission conditions of §9.10A item 16,
+   the opt-in test (R16) among them. The opt-in test and the test that both
+   coins are enabled use only the node's own coin registry, not a chain or
+   network request. A payload whose taker coin or maker coin does not opt in
+   is dropped at admission, with a log line, before any request to a chain
+   backend, and it leaves no de-duplication entry behind (R14). The same holds for every family the
+   question lists: an SLP token, ARRR, Siacoin, QRC20, and an EVM coin or
+   ERC-20 token without the variable. A TRON coin is a variant of the EVM
+   coin implementation at both rows and follows the same variable; with the
+   variable unset it opts out. What a watcher does with a TRON payload when
+   the variable is set was not followed in this round. A TRON coin cannot be
+   activated through the legacy `enable` route at the reference
+   ([chapter 21](21-tron-integration.md)), so it never subscribes the watcher
+   topic there (§9.10A item 12).
+2. *Propagation.* A payload that decodes is propagated exactly as an
+   accepted one, whatever the admission steps decide: a relay propagates it,
+   and a non-relay propagates nothing. Only a payload that fails to decode is
+   held back by the consumer of a node with `is_watcher` set (§9.10A item
+   20.3). A node without `is_watcher` does not decode it, and a relay
+   forwards it as R23 says.
+
+**Item G2 — Variant indices of the watcher message.** At both rows the
+message of the watcher topic has exactly one variant, index 0, the taker
+payload. No index above 0 is defined, reserved or read anywhere in the node:
+the watcher topic has a single consumer, the decoder of §9.10A item 20, and
+no other code decodes watcher-topic messages. The maker side has no watcher
+message at either row (§9.10A item 15). A Reloaded-only variant with index 1
+or higher collides with nothing at the reference. A reference watcher fails
+to decode it and drops it, as §9.10A item 20 records.
+
+**Item G3 — The transaction-helper topic for coins that are not native-mode
+UTXO coins.**
+
+1. *Receiving.* The receiver behaves the same for every family. It looks up
+   the coin by the topic's ticker. For a coin it has not enabled it does
+   nothing more, and a relay propagates the message. For an enabled coin it
+   decodes the whole message with that coin's own transaction decoder. If
+   that fails, it logs an error and drops the message without propagating
+   it. If the decode succeeds, the message is broadcast only when the coin
+   reads its chain through a native daemon, and a relay propagates it. The
+   native-daemon test covers the UTXO-standard, QTUM, QRC20, BCH and SLP
+   families and, on native builds, ARRR. It never covers an EVM coin, an
+   ERC-20 token, Siacoin, Tendermint or Lightning. For those families the
+   receiver never broadcasts, and a message that decodes produces no log.
+2. *What this means for real messages.* Every publisher wraps the
+   transaction in the signed envelope (R24 item 5), and the receiver does not
+   unwrap it (chapter 51 R50B, reference note). So the finding of that note
+   applies to every family here as well: the envelope is not a transaction
+   of the coin's family, the decode fails, and the message is logged,
+   dropped and not propagated by that node's consumer. A relay's forwarding
+   on receipt (chapter 28 R11a) is not affected.
+3. *Subscription.* Only the legacy `enable` route subscribes the topic, and
+   only for a coin that passes the native-daemon test of item 1. So an SLP,
+   QRC20 or ARRR coin on a native daemon subscribes; an EVM coin and Siacoin
+   never do.
+
+**Item E1 — When a reference node pays with the reward form.**
+
+1. *Who decides.* Each side decides for itself, from its own process
+   environment. A maker or taker swap whose node has the variable set at
+   the swap's start step treats the whole swap as a reward swap; otherwise
+   it is a plain swap. No negotiation message carries the choice, and
+   neither side asks the other. An EVM or ERC-20 payment of a reward swap is
+   made with the reward form; a payment of a plain swap with the plain form.
+   The choice is held in memory only and is not saved with the swap; item E3
+   says what this does after a restart.
+2. *The one message that carries reward data.* A taker whose swap is a
+   reward swap, and whose taker coin is an EVM coin or ERC-20 token, adds the
+   maker-payment reward it expects to its `TakerFee` message when the maker
+   coin is also an EVM coin or ERC-20 token. The `TakerFee` payload then has
+   its second form: instead of the bare transaction bytes it is a
+   two-element array of the transaction bytes and the instruction bytes. The
+   instruction bytes are the reward amount as a UTF-8 decimal string, in
+   whole units of the EVM platform coin. The maker records the parsed amount
+   in `MakerPaymentInstructionsReceived` (chapter 51 R16). A maker coin that
+   is not EVM never yields instructions. The maker's `MakerPayment` message
+   never carries reward instructions for an EVM taker coin, and an EVM taker
+   that receives instructions there refuses them and ends the swap.
+3. *How the amount is set.* The base value is the platform coin's gas price
+   for swap transactions at that moment (chapters 56 and 57), multiplied by a
+   fixed gas amount: 70,000 at `v2.6.0-beta` and 150,000 at `v3.0.0-beta`.
+   The gas-price read is retried every 10 seconds until a deadline. At
+   `v3.0.0-beta` the payer multiplies the amount by 1.5 when it builds the
+   payment; at `v2.6.0-beta` it writes the amount unchanged.
+4. *Taker payment, EVM taker coin.* Target code 1 when the maker coin is an
+   EVM coin or token, otherwise 2. The contract-reward flag is false. The
+   amount is the base value in the platform coin's units. For the coin the
+   payment's value is the trade amount plus the reward. For an ERC-20 token
+   the token amount is the trade amount and the reward is the call's whole
+   value in the platform coin.
+5. *Maker payment, EVM maker coin.* Target code 0 when the taker coin is an
+   EVM coin or token, otherwise 3. The contract-reward flag is true exactly
+   when the taker coin is an EVM coin or token. The amount is the taker's
+   announced amount of item 2 when there is one. Otherwise the maker computes
+   it. For the coin it is the base value. For an ERC-20 token it is the base
+   value when the taker coin is EVM. When the taker coin is not EVM, it is
+   the base value converted into the token through the node's price source
+   (the same endpoints as chapter 62). The value of the call:
+   - for the coin, the trade amount, plus the reward unless the target is 0
+     and the flag is false;
+   - for a token with target 3, the reward is added to the token amount and
+     the value is zero;
+   - for a token with target 0 and the flag set, the reward is the call's
+     value in the platform coin.
+6. *UTXO-family side of a reward swap.* With the variable set, a taker whose
+   taker coin is UTXO-standard or BCH adds a reward to its taker payment's
+   HTLC output value, with target code 4 in its own accounting, and only
+   when the maker coin is an EVM coin or token. Otherwise the reward cannot
+   be computed and the taker payment is not sent. The amount is the base
+   value converted into the taker coin: by the trade's own price when the
+   maker coin is the EVM platform coin itself, otherwise through the price
+   source. A UTXO maker coin adds no reward to the maker payment. Every
+   other taker coin has no reward computation, so with the variable set a
+   reference taker cannot send a taker payment in it: QRC20, SLP, ARRR,
+   Tendermint, Siacoin and the rest. For QTUM the computation is an
+   unimplemented placeholder; see the finding below.
+
+**Item E2 — Accepting a counterparty payment made with the reward form.**
+
+1. *The form must match.* Both the maker's check of the taker payment and
+   the taker's check of the maker payment decode the payment's call input
+   as one method only: the reward form in a reward swap, the plain form in a
+   plain swap. A call whose selector is not that method's is refused. So a
+   validator without the variable refuses a reward-form payment, and a
+   validator with the variable refuses a plain-form one. A maker that
+   refuses the taker payment goes to its refund of the maker payment; a
+   taker that refuses the maker payment ends the swap without paying.
+2. *What a reward-form check covers, beyond the plain checks.* The target
+   code and the contract-reward flag must equal what the validator computes
+   for that payment by the rules of item E1. The reward amount is compared
+   with the validator's own estimate at validation time, or with the
+   announced amount where the validator has one. A maker that received an
+   announced amount of item E1.2 uses it as its expected value for the taker
+   payment too. The value of the call, and for a token the token amount,
+   must equal the trade amount plus the reward wherever item E1 adds it.
+   - *Amount band at `v2.6.0-beta`:* within 10 % of the expected value,
+     above and below.
+   - *Amount band at `v3.0.0-beta`:* at least 90 % of it, with no upper
+     bound.
+   - Every check of a counterparty's payment uses the band, also where the
+     expected value is an announced amount. A maker that has an announced
+     amount builds its own maker payment with it (multiplied by 1.5 at
+     `v3.0.0-beta`).
+3. *At `v3.0.0-beta`.* The bundled contract interface there has no
+   reward-form method (§9.10A item 10.5). A validator without the variable
+   refuses a reward-form payment by item 1. A validator with the variable
+   fails because it cannot load the method it needs, and refuses as well. A
+   payer with the variable cannot encode a reward-form payment and does not
+   send one: its payment step fails and the swap ends. So at
+   `v3.0.0-beta` no reward-form payment is made or accepted.
+4. *Against Reloaded (this repository, checked 2026-12-26; not
+   corpus-sourced).* Reloaded's EVM payment check recognizes only the plain
+   form, and its legacy `TakerFee` message is only the bare byte-string
+   form. So a reference node with the variable set cannot complete a legacy
+   EVM swap with a Reloaded node. A reference node without the variable
+   (the released default) pays and expects the plain form, as Reloaded does.
+
+> **Code-quality finding (informative; trigger: apparent while reading).**
+> At both rows, the check of an ERC-20 payment made with the plain form
+> does not compare the payment's token amount with the trade amount. It
+> compares the amount only inside the reward-form branch. The value of the
+> call is checked to be zero, and the contract state only to be "sent". So
+> a reference maker would accept a plain ERC-20 taker payment carrying less
+> than the agreed amount, and a reference taker would do the same for a
+> maker payment. The fix is to compare the token amount argument with the
+> trade amount in the plain form as well. *This repository (checked
+> 2026-12-26; not corpus-sourced):* Reloaded's ERC-20 check already compares
+> the amount argument, so no change is needed on the Reloaded side.
+
+> **Code-quality finding (informative; trigger: an unimplemented placeholder
+> apparent while reading).** At both rows, the QTUM coin's reward
+> computations for the taker and the maker are placeholders that stop the
+> running task when reached. With the variable set, a reference swap whose
+> taker coin or maker coin is QTUM reaches one of them at its payment or
+> validation step. The fix is to answer with a reward error, as every other
+> family without a reward computation does.
+
+**Item E3 — A party's own claim or refund of a reward-form payment.** In a
+reward swap a node claims the counterparty's EVM payment with
+`receiverSpendReward` and refunds its own with `senderRefundReward`. It
+copies the payment call's three extra arguments unchanged, and names itself
+as the receiver of the claim or the sender of the refund. In a plain swap it
+uses the plain form. Before either call it reads the payment's state through
+the `payments` view and goes on only while the state is "sent". The
+reference node itself sends nothing to anyone as a reward. The contract's
+code is not part of the historical record, only its interface. So which
+account the contract pays the reward to is a property of the deployed
+contract. The reference expects the caller of a reward-form claim or refund
+to receive it, so a party that acts for itself gets the reward back.
+
+Because the reward choice is held in memory only (item E1.1), a reward swap
+that is resumed from its saved record runs as a plain swap. Its claim and
+refund then decode the reward-form payment as the plain form, and that
+fails.
+
+> **Code-quality finding (informative; trigger: apparent while reading).**
+> The reward choice of item E1.1 is set at the swap's start step and is not
+> part of the saved record. A reward swap resumed after a restart cannot
+> claim or refund its EVM payments, because it uses the plain form for a
+> payment made with the reward form. The fix is to save the choice with the
+> swap, for example in its start event, and read it back on resume.
+
+**Item E4 — Contract address.** The reward form lives at the same contract
+address as the plain form. No separate address and no separate coin setting
+exist for it. A party's own payment, claim and refund go to the swap's
+negotiated contract address, as in a plain swap. The watcher accepts a taker
+payment that called either the coin's configured `swap_contract_address` or
+its `fallback_swap_contract`, and sends its own call to the contract that
+the payment called (§9.10A item 10.1). The activation parameter
+`contract_supports_watchers` is read and stored at both rows, but it decides
+nothing ([chapter 35](35-evm-v2-activation-rpcs.md)).
+
+**Item E5 — The template positions for an EVM coin.** In the claim template
+position the taker puts the maker payment's own signed transaction,
+RLP-encoded, when the maker coin is EVM. In the refund template position it
+puts its own taker payment's signed transaction when the taker coin is EVM.
+Where the other coin is UTXO, its position holds the template of §9.10A item
+3. The taker builds the templates and publishes only when `use_watchers` is
+on and both coins opt in (§9.10A item 7.1). An EVM coin without the variable
+opts out, so nothing is published for that swap. At `v3.0.0-beta`, a build
+without the non-default build feature of §9.10A item 10.4 cannot produce the
+EVM position. If the variable is set there, the taker logs the failure and
+publishes nothing. It records no `WatcherMessageSent`. In practice a
+`v3.0.0-beta` swap with an EVM payment and the variable set does not get
+this far (item E2.3).
+
+**Item E6 — How the EVM watcher finds spends, and when its own call counts
+as done.**
+
+1. *The taker payment.* The watcher checks the taker payment once, after the
+   wait and the confirmation rule of §9.10A item 1 (that wait is common to
+   every family). The payment must be in the reward form: the watcher
+   decodes it as the reward-form payment only, so it refuses a plain-form
+   taker payment. Beyond the sender (the address of the payload signer's
+   key), the contract (item E4), the swap id, the receiver (the address of
+   the payload's maker key), the secret hash and the lock time, it checks:
+   - the payment's state through `payments`: "sent" or "spent";
+   - the target code and the contract-reward flag against its own taker
+     rule of item E1.4;
+   - the reward amount against its own estimate at that moment, with the
+     band of item E2.2;
+   - for a token, that the call's value equals the reward amount.
+   It does not check the value of a coin payment.
+2. *A spend of the taker payment.* The watcher searches the event logs of
+   the contract that the taker payment called, from the payload's taker-coin
+   start block, as chapter 51 R87 item 2 describes. A `ReceiverSpent` log
+   with the payment's id is a claim; a `SenderRefunded` log is a refund. The
+   claim's secret is read from its call input (chapter 51 R86). At
+   `v2.6.0-beta` the watcher accepts only a `receiverSpendReward` claim
+   there; any other call is an error that stops it without claiming. At
+   `v3.0.0-beta` either claim method is accepted.
+3. *A spend of the maker payment.* The wait of §9.10A item 2.4 uses chapter
+   51 R87 item 1 on the maker payment: `ReceiverSpent` logs only, of the
+   contract the maker payment called, from the payload's maker-coin start
+   block, until the deadline.
+4. *Its own call.* The watcher's claim or refund counts as done once the
+   node accepts the transaction and reports the watcher account's nonce
+   above the call's nonce. The node is polled every second without a bound.
+   No receipt is read, no execution status is checked and no confirmation is
+   counted. The watcher then stops with the claimed or refunded outcome.
+
+**Item E7 — QRC20 and the reward form.** No. At both rows a QRC20 swap
+never pays with the reward form. Its payment, claim and refund calls are
+always the plain form, whatever the variable says, and it recognizes only
+plain-form calls. A QRC20 payment carrying a reward-form call is not
+recognized as a swap payment and is refused. A QRC20 coin has no reward
+computation. So with the variable set, a reference swap whose taker coin or
+maker coin is QRC20 fails at its payment step, or at the check of the QRC20
+payment (item E1.6).
+
+**Item E8 — Storage and events of a reward-form payment.** The reference
+reads a reward-form payment through the same surface as a plain one:
+- the `payments` view, keyed by the 32-byte payment id; of its three
+  outputs (a 20-byte hash, a 64-bit lock time and an 8-bit state) the
+  reference reads only the state, for both forms, and never the stored hash
+  or lock time;
+- the same three events, `PaymentSent`, `ReceiverSpent` and
+  `SenderRefunded`. In the bundled interface of `v2.6.0-beta` they are
+  declared once for both forms, and the id is their first argument, not
+  indexed.
+
+A party finds its own earlier payment by the `PaymentSent` log whose data
+begins with the id. Claims and refunds are found by the logs of
+item E6, whatever form the payment used. The interface declares no
+reward-specific event or view. Whether the deployed contract really keeps a
+reward-form payment in the same storage is a property of that contract, not
+of the historical record. The reference relies on it in every read above.
+
+**Item E9 — Reward amount and gas price at the time of the watcher's call.**
+The reward is fixed in the payment when the payer builds it (item E1.3); it
+cannot change afterwards. The watcher compares it with its own estimate only
+once, when it checks the taker payment (item E6.1). A reward below the band
+stops the watcher there with an error, and so does one above the band at
+`v2.6.0-beta`. When it later claims or refunds, the watcher does not compare
+the reward with the gas cost of its call and skips nothing. It sends the
+call at the coin's current swap gas price, with the coin's configured gas
+limit for that operation (§9.10A item 10.1). The watcher does not check the
+maker payment's reward at all.
+
+**Item N — A taker that pays no DEX fee (network burn or waiver key).** This
+confirms R10a at both rows and adds three points.
+1. *The hand-off is not skipped.* The no-fee taker records an empty fee
+   identifier (chapter 51 R14). It still builds both templates when
+   `use_watchers` is on and both coins opt in. It publishes the payload with
+   an empty fee field, records `WatcherMessageSent`, and repeats the payload
+   on the cadence of §9.10A item 18. No other value and no sentinel is sent
+   in the fee field.
+2. *The watcher refuses it at admission.* A reference watcher decodes the
+   payload and refuses it on the 32-byte step of §9.10A item 16 (R6a). That
+   happens before any chain lookup and before the fee validation of R10b,
+   which it never reaches. The refusal is logged and leaves no
+   de-duplication entry behind. Every later copy is refused the same way.
+3. *Propagation.* The payload decodes, so a relay propagates it as item G1.2
+   says.
+
+**Item R — Where this record differs from earlier text of this chapter.** The
+earlier text stays as written (chapter 01).
+- *§9.10A item 10.3 and item 15:* the reward question they held back is
+  answered by items E1 to E9.
+- *§9.10A item 10.1:* "the watcher always uses the reward form" holds for
+  its EVM calls, and also for its check of the taker payment (item E6.1),
+  so a reference EVM watcher helps only a taker whose EVM payment is in the
+  reward form.
+- *R16 and R17's reference-position note:* the EVM opt-in also governs the
+  reward form of the swap itself (item E1.1); the two cannot be set apart at
+  the reference.
+- *R10a:* confirmed at both rows; item N adds that the taker still
+  publishes.
+- *R18 and D1:* the field there is the second protocol version's refund
+  argument and is unrelated to the legacy reward form of these items.
+
 ## 9.11 Tests
 
 T1. **Topic-shape test.** The substrate shall include a
@@ -1526,6 +2420,15 @@ D6. **Per-node de-duplication keyed on a variable-length field.**
   - BIP 113 (median-time-past lock-time rule), through chapter 51 R88
     (item 5).
   - the public gossipsub specification, through chapter 28 R11a (item 12).
+- *Added 2026-12-26 with §9.10C (passed the KDF Dirty Gate on 2026-12-26,
+  measure 0.02, as part of that candidate):*
+  - the public interface of the legacy EVM swap contract as bundled at each
+    reference row: its method names, argument order and types, the
+    `payments` view and its three outputs, and the three events with their
+    non-indexed arguments (items E1 to E8). The contract's code is not part
+    of the historical record and was not read.
+  - the Ethereum contract ABI encoding (four-byte selector, then the
+    arguments), and the RLP encoding of a signed transaction (item E5).
 
 ## 9.14 Baseline Verifications
 
@@ -1863,3 +2766,134 @@ V3. The publish-subscribe overlay the substrate rides on is
   (§9.10B B12).* A second status note of this date, at the end of §9.10B,
   records the method `watcher::jobs`. *Inputs:* this repository's own code
   and plan. No reference input was used. It needs no Dirty Gate pass.
+- *Reloaded-original addition (2026-12-26): the maker's claim is sent again
+  (§9.10B B8, B9).* A status note of this date, at the end of §9.10B,
+  records that the watcher broadcasts the maker's unconfirmed claim of the
+  taker payment again. *Inputs:* the maintainer's decision of 2026-12-26 and
+  this repository's own code. No reference input was used. It needs no Dirty
+  Gate pass.
+- *Reloaded-original addition (2026-12-26): after a refund, the watcher
+  helps the maker's claim until a time bound (§9.10B B8).* A status note of
+  this date, at the end of §9.10B, records that the watcher sends the
+  maker's claim of the taker payment again instead of its own refund until
+  the swap start plus 1.75 times the lock duration. *Inputs:* the
+  maintainer's decision of 2026-12-26 and this repository's own code. No
+  reference input was used. It needs no Dirty Gate pass.
+- *Scoped addition (2026-12-26, KDF Spec Reader, watcher-families round) --
+  §9.10C with its three code-quality findings, the status notes of that date
+  under R10a and after §9.10A item 10, the addition of that date to §9.13,
+  and the status note of that date under chapter 51 R68.* **KDF Dirty Gate:
+  PASS on 2026-12-26, measure 0.02, no leak findings (chapter 01 R40).** The
+  reference-state check found every row name used to be tabled and to be the
+  state compared.
+
+  *Dirty Gate clearance (chapter 01 T1, R40).* The clearance covers the
+  candidate this item names. It is complete and not pending. The gate
+  classified the contract method, view and event names and the argument
+  codes as public, forced interface, and the gas amounts, the 1.5 factor,
+  the validation band and the retry interval as interop behavior constants.
+  The three elements of the R39 scope attestation, in corpus-free terms:
+  - *Extent.* The legacy (v1) watcher-reward and EVM swap-contract surface:
+    reward computation and validation, the message shape that carries
+    payment instructions, the selection of a reward swap in the maker and
+    taker machines, and the bundled legacy contract interface. The
+    comparison was at `v2.6.0-beta` and at `v3.0.0-beta`, with about seven
+    files at each row. Watcher admission, propagation and the
+    transaction-helper receiver were read only as far as needed to classify
+    the lines; they had no full accuracy review.
+  - *Method.* Reading, with a token search of every code token and numeric
+    constant of the candidate at both tagged commits. This repository's gate
+    script was not run.
+  - *Measure.* 0.02, on the basis of chapter 01 R35.
+
+  *Inputs.* The forbidden corpus at the rows `v2.6.0-beta` and
+  `v3.0.0-beta` of chapter 02 §2.15A, both read from their tagged commits.
+  It was consulted only to establish:
+  - how a watcher admits, drops and propagates a payload whose coins do not
+    opt in, and which variants the watcher message has;
+  - what a receiver of the transaction-helper topic does for each coin
+    family, and which activation route subscribes it;
+  - when a legacy maker or taker uses the reward form of the EVM swap
+    contract, how the reward arguments and amount are set, and which message
+    carries reward data;
+  - how a counterparty payment in either form is validated, and what a party
+    calls when it claims or refunds for itself;
+  - the contract address the reward form uses, and the EVM template
+    positions of the payload;
+  - how the EVM watcher validates the taker payment, finds spends, and
+    treats its own call;
+  - QRC20's use of the reward form, the storage and events read for a
+    reward-form payment, and how the reward relates to gas at the watcher's
+    call;
+  - what the taker and the watcher do in a swap that pays no DEX fee.
+
+  *What crosses.* Behavior; the operator-facing environment variable
+  `USE_WATCHER_REWARD`; dictated configuration and activation keys
+  (`is_watcher`, `use_watchers`, `swap_contract_address`,
+  `fallback_swap_contract`, `contract_supports_watchers`); public contract
+  method, view and event names with their argument order, types and on-chain
+  codes; public event and wire message names; and wire-observable encoding
+  facts. No private identifier, function body, helper decomposition, error,
+  log or comment text was reproduced.
+
+  *Other inputs.* This repository's own code, for two cross-checks: the
+  form of Reloaded's legacy `TakerFee` message, and which form and which
+  arguments Reloaded's EVM payment check accepts. None of these is
+  corpus-sourced.
+
+  *Not covered.* The second swap-protocol version. What a watcher does with
+  a TRON payload when the variable is set. Nothing was run.
+- *KDF Spec Reader addition (2026-12-26): pointer after R18.* A
+  cross-reference to the chapter 52 and chapter 17 notes of that date on
+  version-two swaps and watchers. It states no reference fact beyond
+  those notes, and is gated together with them. *Dirty Gate clearance:*
+  **passed the KDF Dirty Gate** on 2026-12-26 (PASS, 0.01, no leaks), in
+  one pass with those notes, run by a context other than the one that
+  authored them (chapter 01 R41). *Extent:* the version-two contract
+  ABIs, the version-two EVM and NFT coin operations, the version-two
+  machines, runner, status RPCs and message receive path, the gossip
+  dispatcher's watcher-topic branch, where the watcher switches are
+  read, the topic subscriptions of legacy coin activation and the
+  order-matching start of a version-two swap; twelve source files at
+  each of the rows `v2.6.0-beta` and `v3.0.0-beta`, plus a search across
+  the whole record for the switches, the topic and the reward flag.
+  *Method:* reading plus a mechanical six-word-sequence comparison,
+  which found no shared sequence; `tools/clean_room_gate.py` was not
+  run. *Measure:* 0.01 on the chapter 01 R35 basis. No sentence of this
+  chapter is changed.
+- *Reloaded-original addition (2026-12-27): a claim that is not final does
+  not lead to the claim of the maker payment at once (§9.10B B8).* A status
+  note of this date, at the end of §9.10B, records that a maker's claim of
+  the taker payment that is not yet final leads to the wait that follows the
+  taker payment, which claims the maker payment from the help end on while
+  that claim is still seen, and refunds the taker payment only when the maker
+  payment is known not to be claimed or is refunded. *Inputs:* the
+  maintainer's decisions of 2026-12-27 and this repository's own code. No
+  reference input was used. It needs no Dirty Gate pass.
+- *Reloaded-original addition (2026-12-27): each watcher job keeps two
+  deadlines taken from the maker payment's lock time and delays its own waits
+  by a random share of up to a tenth (§9.10B B3, B7, B8, B9).* A status note
+  of this date, at the end of §9.10B, records the claim deadline and the
+  refund deadline of a job, the margin they keep from the lock times, the
+  random share that stretches each wait from where it begins, and how the
+  deadlines replace the help end. *Inputs:* the maintainer's decisions of
+  2026-12-27 and 2026-12-28 and this repository's own code. No reference input
+  was used. It needs no Dirty Gate pass.
+- *Reloaded-original addition (2026-12-29): the wait for the refund to become
+  possible keeps searching the taker payment (§9.10A item 5, §9.10B B8).* A
+  status note of this date, at the end of §9.10B, records that each round of
+  that wait searches the taker payment, that a refund goes only after a
+  determined "not spent", that a maker's claim found there leads to the claim
+  of the maker payment or to the wait after a claim, and how the pauses of
+  that wait are cut at the deadlines. *Inputs:* the maintainer's decisions of
+  2026-12-29 and this repository's own code. No reference input was used. It
+  needs no Dirty Gate pass.
+- *Reloaded-original addition (2026-12-30): from the maker payment's lock
+  time on, the waits of a job back off (§9.10B B9).* A status note of this
+  date, at the end of §9.10B, records one rule for the pauses of every wait:
+  short pauses and a round at each deadline ahead, and from the maker
+  payment's lock time on a pause that doubles up to one hour while nothing
+  changes and no spend is open, set back by a change. The read of the secret
+  follows the same rule. *Inputs:* the maintainer's decisions of 2026-12-29
+  and 2026-12-30 and this repository's own code. No reference input was
+  used. It needs no Dirty Gate pass.

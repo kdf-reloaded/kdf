@@ -177,6 +177,19 @@ R13. **Single dispatch predicate.** The dispatch decision
 > specified. The single-byte values bound by R4 are 1 (legacy),
 > 2 (V2), and 3 (non-fungible-token-extended).
 
+> **Pointer (2026-12-26, KDF Spec Reader; passed the KDF Dirty Gate
+> on 2026-12-26, measure 0.03, attestation in chapter 18 §18.10).** At
+> the rows `v2.6.0-beta` and `v3.0.0-beta` of chapter 02
+> §2.15A, a negotiated V2 value of R11 is necessary for the V2
+> machines but not sufficient: at swap start each side also requires
+> that both coins of the pair belong to a family with V2 coin
+> operations (a standard UTXO coin or an EVM-family coin, in any
+> combination), and for every other pair it runs the legacy machines
+> without a message, a decline or a change of the announced values.
+> The Tendermint case and the rule that binds Reloaded for it are
+> [Chapter 18](18-tendermint-ibc-htlc.md) R18.11.59 -- R18.11.61. No
+> sentence of R11 or R13 is changed.
+
 ## 13.6 Tests
 
 The version-negotiation substrate shall be covered by
@@ -342,6 +355,278 @@ R22. **Legacy and swap-version scope.** The legacy flat dispatcher
 > non-method behaviour above until a future chapter explicitly
 > specifies cancellable swap states and a public cancellation method.
 
+## 13.7B Reference Behavior at Swap Start: Tags on Orders, Mixed Pairs, Restarts, Order-Message Members (KDF Spec Reader 2026-12-26; passed the KDF Dirty Gate 2026-12-26)
+
+> **Status note (2026-12-26, KDF Spec Reader; passed the KDF Dirty Gate
+> on 2026-12-26, measure 0.03; attestation in §13.12).** This note records what the rows `v2.6.0-beta` and
+> `v3.0.0-beta` of [chapter 02](02-baseline-state.md) §2.15A do with the
+> version tag of this chapter when an order is made and when a swap
+> starts. The two rows behave alike in every item below. The baseline
+> anchor has no tag at all (V1). The reading was of source only; nothing
+> here was observed on a running node. No existing sentence of this
+> chapter is changed. The paragraph after item 3.3 corrects R11, and
+> items 6.1 and 6.2 correct R1, R3 and R14, by addition.
+>
+> **1. Which tag a node puts on its order messages.**
+>
+> 1. *The node setting, read when the order is made.* A new order gets
+>    the tag `2` when the node's startup configuration has
+>    `use_trading_proto_v2` set to the JSON value `true`. It gets `1`
+>    otherwise: when the key is missing, when it is `false`, and when it
+>    is not a boolean. This holds for taker orders (`buy`, `sell`) and
+>    for maker orders (`setprice` and every other path that makes a maker
+>    order). The default, with the key absent, is therefore legacy.
+> 2. *No per-coin test.* The tag does not depend on the coins of the
+>    order. It does not look at whether a coin's family has a version-two
+>    swap, whether an EVM coin was activated with version-two contracts,
+>    or whether a coin is an NFT.
+> 3. *Request and reservation.* The taker's `TakerRequest` carries the
+>    taker order's tag. The maker's `MakerReserved` carries the maker
+>    order's own tag. It is not computed from the request, and the maker
+>    sends it whatever tag the request has. A taker order that is turned
+>    into a maker order when it is not filled keeps its tag.
+> 4. *The value `3` is never put.* No order, request or reservation at
+>    these rows carries `3`.
+> 5. *A published maker order says nothing about versions.*
+>    `MakerOrderCreated`, the order-update message, the
+>    order-cancellation message and the keep-alive message carry no tag.
+>    A taker learns the maker's tag only
+>    from the reservation, after it has sent its request.
+> 6. *The setting's other effect.* With the setting `true`, activation of
+>    an EVM platform coin that can trade through the mmrpc 2.0 platform
+>    route requires `swap_v2_contracts`
+>    ([chapter 35](35-evm-v2-activation-rpcs.md)). The legacy `enable`
+>    route binds no version-two contracts, whatever the setting says. An
+>    EVM coin activated that way is not kept from version-two swaps (item
+>    3.2); item 4.3 says what happens to such a swap.
+>
+> **2. Wire form of the tag.** On the gossip wire the order and match
+> messages are positional MessagePack arrays
+> ([chapter 32](32-orderbook-p2p-and-trie.md) R-W2a). The tag is the last
+> member of `TakerRequest` and of `MakerReserved`, right after the two
+> protocol-information members (base coin, then rel coin), and it travels
+> as a one-element array that holds the integer. It is left out when it
+> is `1`, and a receiver that finds no member there reads `1`. The two
+> protocol-information members are optional too and are left out when
+> unset. A node at these rows always sets both, so the tag sits at a fixed
+> position. A sender that put a tag other than `1` but left out a
+> protocol-information member would place the tag where the receiver
+> reads protocol information. Requirement: a node of this project that
+> sends a tag other than `1` MUST send both protocol-information members
+> before it. In a persisted order the tag is the JSON object
+> `{"version": N}` of R1, left out when it is `1`; a missing member reads
+> as `1` (R9).
+>
+> **3. What decides the protocol of a swap.** Nothing is decided at match
+> time. Neither side looks at the tags, or at whether the coins have a
+> version-two swap, when it answers a request or a reservation. The
+> protocol-information checks of
+> [chapter 59](59-legacy-ordermatch-negotiation.md) R59.3.2 and R59.4.3
+> do not look at the tag. Each side decides when it starts the swap, on
+> its own: the maker when it accepts `TakerConnect`, the taker when it
+> accepts `MakerConnected`.
+>
+> 1. If either of the two tags is exactly `1`, the side runs a legacy
+>    swap ([chapter 51](51-legacy-v1-swap-state-machine.md)). On the maker
+>    side the two tags are its order's own tag and the request's tag; on
+>    the taker side they are the reservation's tag and its own request's
+>    tag.
+> 2. Otherwise, if each of the two coins is either a coin of the standard
+>    UTXO family or an EVM coin (a platform coin or a token), the side
+>    runs the version-two machines
+>    ([chapter 52](52-swap-v2-state-machine.md)).
+> 3. Otherwise the side runs a legacy swap. This covers every other
+>    family, among them QTUM and QRC20 coins, BCH and SLP tokens, shielded
+>    coins, Tendermint coins and tokens, Lightning, Sia and Solana.
+>
+> A pair therefore falls back to the legacy protocol and is never refused
+> for its tags or for missing version-two support. The rule is not a
+> numeric minimum, which corrects R11 by addition: a tag counts as legacy
+> only when it is exactly `1`, and any other value, `0` or a value above
+> `3` included, counts as "not legacy". For the values `1` and `2` that
+> the reference sends, the result is the one R11 gives.
+>
+> 4. *Each side decides alone.* Both sides normally decide alike, because
+>    they see the same two tags and their coin configurations give the two
+>    coins the same families. When they do not (for example, the two coin
+>    configurations give a coin different protocols), one side runs the
+>    legacy protocol and the other the version-two one, on different
+>    topics. Neither hears the other, and each ends at its negotiation
+>    receive budget with nothing committed (chapter 51 R11, chapter 52 R13
+>    and R25).
+> 5. *What the swap stores.* A version-two record stores in
+>    `swap_version` the side's own tag (chapter 52 §52.10A item 2), not a
+>    computed pair value. The swap-status answers return that member.
+>
+> **4. Refusals and restarts.**
+>
+> 1. *No refusal of a fresh version-two start.* The setting is read only
+>    when an order is made (item 1.1). It is not read again at match time
+>    or at swap start. When the setting changed after an order was made,
+>    the order keeps its tag, and item 3 decides from the tags as they
+>    are: the reference starts a version-two swap where both tags are not
+>    legacy and the coins qualify, even if the node's current setting is
+>    `false`, and never refuses such a start for that reason.
+> 2. *Orders keep their tag across a restart.* Saved maker and taker
+>    orders are loaded at startup with the tag they were saved with; the
+>    tag is not recomputed from the setting. A node restarted with a
+>    changed setting keeps matching its earlier orders with their earlier
+>    tags and gives the new tag only to new orders. An order update keeps
+>    the tag.
+> 3. *No switch to legacy after the choice.* Once item 3.2 selected the
+>    version-two machines, a failure of a later step ends that swap in its
+>    own abort or refund path (chapter 52, the status note of 2026-12-26
+>    after R5). The swap is not started again as a legacy swap. An EVM
+>    coin without version-two contracts (item 1.6) fails at the first step
+>    that needs the contract: the send of its own payment (abort, nothing
+>    of its own committed) or the validation of the counterparty's
+>    payment.
+> 4. *Unfinished version-two swaps resume whatever the setting says.* The
+>    resume of a saved version-two swap does not read the setting.
+>
+> **5. Members of the order messages other than protocol information.**
+>
+> 1. *Members.* `TakerRequest` carries, in this order: base ticker, rel
+>    ticker, base amount, rel amount, action, request identifier, the
+>    match-by constraint and the confirmation settings, then the two
+>    protocol-information members and the tag. `MakerReserved` carries
+>    base ticker, rel ticker, base amount, rel amount, the taker request's
+>    identifier, the maker order's identifier and the confirmation
+>    settings, then the two protocol-information members and the tag.
+>    `MakerOrderCreated` carries the order identifier, base and rel
+>    tickers, price, maximum and minimum volume, creation time,
+>    confirmation settings, message time and pair trie root, then the two
+>    protocol-information members. The order-update message carries the
+>    order identifier, optional new price, maximum and minimum volume,
+>    message time and pair trie root, and in its newer form the optional
+>    confirmation settings as a seventh member. The keep-alive message
+>    carries no per-order member besides the trie roots. The confirmation
+>    settings are the four values base confirmations, base notarization,
+>    rel confirmations and rel notarization.
+> 2. *Unknown members.* A member appended at the end of
+>    `MakerOrderCreated`, the order-cancellation message, the keep-alive
+>    message, `TakerRequest`, `MakerReserved`, `TakerConnect` or
+>    `MakerConnected` is ignored (chapter 32 R-W2a). The order-update
+>    message is the exception:
+>    a reader tells its two forms apart by their member count (six, or
+>    seven with the confirmation settings), so a message with one further
+>    member matches neither form and is not decoded. A member inserted
+>    before the end, or a member of another type, makes any of these
+>    messages undecodable. A message that does not decode is dropped: it
+>    is not processed, not relayed to other peers, and only logged.
+> 3. *Options that change how a swap reads the chain.* The one per-order
+>    input of this kind is the confirmation settings. They set how many
+>    confirmations each side waits for on each coin and whether it waits
+>    for notarization, and their notarization flags also feed the lock
+>    duration (chapter 51 §51.6K R122, R123). No order or swap member
+>    chooses nodes, an evidence policy, the confirmation-order policy of
+>    chapter 52 R20 and R30 (fixed at these rows, chapter 52 note after
+>    R20), or anything else about the chain reads. Price, volumes, action
+>    and the match-by constraint do not change how a swap reads the chain.
+>
+> **6. R1, R3 and R14 at the reference.**
+>
+> 1. *R1.* The JSON object `{"version": N}` is the persisted form. On
+>    the gossip wire the tag is the one-element positional array of item
+>    2.
+> 2. *R3 and R14.* The reference has one test on the tag: exactly `1` or
+>    not. It has no NFT test and no NFT outcome of the kind R14 describes
+>    on the order path; it never dispatches the value `3`. An EVM NFT
+>    coin that reaches the fungible version-two machines through item 3.2
+>    is refused by the coin as unsupported when a payment of that coin is
+>    sent or validated. R3's NFT predicate and R14's outcome type are
+>    Reloaded-original (chapter 17 §17.9).
+
+> **Status note (2026-12-28, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-26).** *The tag and the choice at start in this
+> project, first step: pairs of two standard UTXO coins.* This note
+> records sections 3 items 1 to 3 and 7, and section 4 step 1, of plan
+> [`v2-swap-start-path`](../plans/v2-swap-start-path.md). No sentence of
+> the note above is changed.
+>
+> 1. *The tag of a new order.* A new maker order and a new taker request
+>    get the tag `2` only when the startup configuration has
+>    `use_trading_proto_v2` set to the JSON value `true` and this node can
+>    run a version-two swap for the pair. In this step that means both
+>    coins are standard UTXO coins and the node is not a WebAssembly
+>    build. Every other order gets `1`. This differs from item 1.2 and is
+>    compatible: a reference peer runs a legacy swap when either tag is
+>    `1` (item 3.1). The reservation and a taker order turned into a
+>    maker order carry their tags as item 1.3 states.
+> 2. *The choice at start.* Each side decides as item 3 states, with two
+>    refusals, both before anything moves; a refused start writes no
+>    record, sends no swap message and is logged.
+>    1. A tag other than `1` or `2`, on either side, is refused, also
+>       against an order whose tag is `1`. No reference peer sends such a
+>       tag, so no reference peer meets this refusal.
+>    2. A pair with two tags `2` that item 3.2 sends to the version-two
+>       machines is refused when this node cannot run that swap. In this
+>       step that is every pair with an EVM coin of the ETH platform or
+>       its tokens.
+>
+>    Every other family runs a legacy swap, as item 3.3 states; TRON
+>    coins are among them. A changed setting does not change the choice,
+>    and a version-two swap that failed is never run again as a legacy
+>    one.
+> 3. *The protocol-information members.* A request or a reservation whose
+>    tag is not `1` and that lacks a protocol-information member is sent
+>    with the tag `1` and a warning in the log, which meets the
+>    requirement of item 2. This node always sets both members.
+
+> **Pointer (2026-12-28, KDF Spec Reader; passed the KDF Dirty Gate on
+> 2026-12-28, measure 0.02).** Item 3.2 of the note of 2026-12-26 tests
+> the coin family only. At the reference rows a version-two start with an
+> EVM coin is also not refused for a hardware-wallet signer, whose run
+> then stops abruptly before any transaction, nor for a configured
+> version-two contract address that holds no code, which is never
+> checked. See [chapter 17](17-swap-v2-evm-path.md) R17.10.5 and
+> R17.10.6. No sentence of this chapter is changed.
+
+> **Status note (2026-12-28, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-28).** *Version two only between nodes of this
+> project.* A version-two swap starts only when both sides are nodes of
+> this project that can run it. With any other peer -- the reference, or
+> an older release of this project -- the match runs the legacy swap.
+> The reference's version-two swap is not a compatibility target. No
+> sentence of the notes above is changed; the status note of 2026-12-28
+> above gains the conditions below.
+>
+> 1. *The signal.* Each coin's protocol information carries the
+>    capability key `swap_v2_1` exactly when this node can run a
+>    version-two swap with the coin, by the conditions of item 1 of the
+>    status note above ([chapter 59](59-legacy-ordermatch-negotiation.md),
+>    status note of 2026-12-28 at the end of §59.4A). No order message
+>    gains a member, so item 5 is untouched.
+> 2. *The request.* A taker request goes out with the order's tag `2`
+>    only when every order of another node in this node's order book that
+>    the request can match, by its coins and its `match_by`, declares the
+>    key for both coins, and there is at least one. An order named in
+>    `match_by` that the book does not hold counts as one without the
+>    key. Otherwise the request carries `1`. The order keeps its own tag,
+>    so a taker order turned into a maker order carries `2`.
+> 3. *The reservation.* A maker answers with its order's tag only when
+>    the request carries `2` and declares the key for both coins and the
+>    maker declares the key for both coins itself. Otherwise it answers
+>    with `1`, so a saved order with the tag `2` on a node that no longer
+>    runs version two is answered with `1`.
+> 4. *The taker's selection.* A taker whose request carried `2` does not
+>    connect a reservation with the tag `2` that lacks the key for either
+>    coin, as after a declined acceptance check (chapter 59 R59.4A.5 and
+>    R59.4A.6). A taker whose request carried `1` handles every
+>    reservation as before, and its swap is legacy.
+> 5. *The choice at start.* Item 3 of §13.7B and item 2 of the status
+>    note above hold with one more condition: version two also needs the
+>    other side's message to declare the key for both coins (the request
+>    for the maker, the reservation for the taker). Otherwise the swap is
+>    legacy. A tag other than `1` or `2` is still refused first.
+> 6. *Not a security boundary.* The key only keeps a peer of another
+>    implementation, or of an older release, on the legacy swap. A peer
+>    can declare it without running version two; nothing in the
+>    version-two machines relies on it.
+>
+> A taker order saved before this change loads as one whose request did
+> not offer version two.
+
 ## 13.8 Invariants
 
 | Invariant                                                | Bound by  |
@@ -448,3 +733,24 @@ V3. The five-stage HTLC swap dance is present at the
 - *Forbidden corpus:* consulted for upstream parity of the
   `cancel_swap` surface only; no source text, private helper
   structure, log strings, or internal decomposition copied.
+- *KDF Spec Reader addition of 2026-12-26 (passed the KDF Dirty Gate on
+  2026-12-26, measure 0.03, no leak findings, reference-state check
+  clean, in one pass with the chapter 51, 52 and 59 additions of that
+  date; scope attestation in chapter 52 §52.16):* §13.7B. Forbidden-class input taken, under the chapter-01
+  two-team procedure, for the version tag on orders, requests and
+  reservations, the setting that selects it, the choice between the
+  legacy and the version-two machines at swap start, the persistence of
+  the tag in saved orders, and the members and decoding of the order
+  messages, at the rows `v2.6.0-beta` and `v3.0.0-beta` of chapter 02
+  §2.15A (compared by difference; no change for this subject). Also
+  used: the public JSON-serialisation library's documented decoding of
+  untagged enumerations (member-count matching), confirmed in that
+  library's published source. No source text, private helper structure,
+  log or error string, or internal decomposition was copied; the names
+  given are public RPC, configuration, activation-member and wire
+  message names. No sentence of the chapter is changed.
+- *Reloaded-original addition (2026-12-28): the status note *Version two
+  only between nodes of this project* at the end of §13.7B.* It records the
+  maintainer's decisions of 2026-12-28. Written from this repository's own
+  order-match and swap-start code. The forbidden corpus was not consulted,
+  and it needs no Dirty Gate pass. No cleared sentence was edited.
