@@ -284,7 +284,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   answer and sends its other question after that, so the test of the request counts now waits until the node has
   received that question, and so does the test of the question for the nonce kind. The two tests over a local HTTP
   node that bring a node back after its hold now check it again when one check runs past its bound or ends while
-  the test looks. What the tests assert is unchanged; only test code changed. Detail: PR #NNN.
+  the test looks. What the tests assert is unchanged; only test code changed. Detail: PR #787.
 
 ### Documentation
 
