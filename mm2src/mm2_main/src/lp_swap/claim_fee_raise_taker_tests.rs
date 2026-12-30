@@ -167,6 +167,14 @@ fn a_taken_nonce_gets_a_fresh_taker_claim() {
         raises_fee: true,
         reads_last: true,
         raises: [replaced_by(tx(2001)), ClaimReplacement::NonceTaken].into(),
+        // A new block with every read of the height.
+        then_height: Some(Box::new({
+            let mut blocks = 0;
+            move |_| {
+                blocks += 1;
+                Ok(blocks)
+            }
+        })),
         sends: [Ok(tx(4001))].into(),
         then_read: Some(Box::new(move |now, _| match now >= entered + 700 {
             true => Ok(()),

@@ -15,14 +15,14 @@ use crate::mm2::lp_swap::kept_send_follow::scripted as followed;
 use crate::mm2::lp_swap::kept_send_follow::{ask_again, NONCE_TAKEN, NO_NODE_HELD_IT, STATE_NOT_READ};
 use crate::mm2::lp_swap::legacy_claim_wait::scripted::{advance, clock, failed, hash_of, ident, kept, lines_at, ops,
                                                        pacing, pending, script, start_clock, times_of, tx, with_chain,
-                                                       Chain, Look, ThenRead, SECRET};
+                                                       Chain, Look, ThenGate, ThenRead, SECRET};
 use crate::mm2::lp_swap::legacy_claim_wait::ClaimWaitPacing;
 use crate::mm2::lp_swap::recovery_record::{load_attempts, record_run_send_failure, record_taker_claim_failure,
                                            RecoveryEntry, RecoveryOrigin};
 use crate::mm2::lp_swap::{my_swap_file_path, my_swaps_dir};
 use coins::swap_evidence::{send_stopped_before_signing_text, undetermined, FAILED_SEND_NONCE_UNUSED};
-use coins::{FoundSwapTxSpend, MarketCoinOps, MmCoin, PaymentRebroadcast, SwapOps, TestCoin, TransactionEnum,
-            TransactionErr};
+use coins::{CanRefundHtlc, FoundSwapTxSpend, MarketCoinOps, MmCoin, PaymentRebroadcast, SwapOps, TestCoin,
+            TransactionEnum, TransactionErr};
 use common::block_on;
 use crypto::privkey::key_pair_from_seed;
 use mm2_core::mm_ctx::MmCtxBuilder;
@@ -2701,4 +2701,284 @@ fn the_recovery_of_a_record_whose_refund_failed_after_the_maker_refund() {
             ops()
         );
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Plan `claim-care-by-chain-time`, step A1: the taker's care of its claim
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// The 30 days after the swap's last lock time (here 5 hours after the maker lock) end the confirm stage with the failed
+/// event of the stage and the finish: nothing is claimed, broadcast or refunded after it.
+#[test]
+fn the_confirm_stage_ends_30_days_after_the_last_lock_time_and_sends_nothing_after_it() {
+    let entered = start_clock();
+    let node = node_with_claim(entered + HOUR);
+    let refunds = refunds_of_the_taker_payment();
+    script(Chain {
+        reads_last: true,
+        ..Default::default()
+    });
+    let pace = ClaimWaitPacing {
+        care_limit_secs: 5 * HOUR,
+        ..scripted_pace()
+    };
+    let (swap, command) = node.load();
+    let events = block_on(drive_at(&swap, command, followed::QUICK, pace));
+    match events.as_slice() {
+        [TakerSwapEvent::MakerPaymentSpendConfirmFailed(err), TakerSwapEvent::Finished] => {
+            assert!(
+                err.error
+                    .starts_with(crate::mm2::lp_swap::swap_v2_common::OWN_CLAIM_NOT_CONFIRMED_PHRASE),
+                "{}",
+                err.error
+            );
+            assert!(err.error.contains("30 days after the last lock time"), "{}", err.error);
+            assert!(err.error.contains("recover_funds_of_swap applies"), "{}", err.error);
+        },
+        other => panic!("{other:?}"),
+    }
+    assert!(times_of(SEND).is_empty() && times_of("broadcast").is_empty());
+    assert_eq!(refunds.get(), 0, "no refund follows");
+    let ended = clock();
+    assert!(
+        ended >= entered + 6 * HOUR && ended <= entered + 6 * HOUR + 11 * MINUTE,
+        "ended {} s after the start",
+        ended - entered
+    );
+}
+
+/// Urgency: the maker coin's refund gate is asked about the maker payment, with its lock time, in each round until it
+/// answers "can refund now"; an answer that cannot be read counts as "not yet"; the open race is said once with the swap
+/// id, and the stage reads and looks every 10 minutes at most, past one hour and past 24 hours after the lock time,
+/// until the claim is confirmed.
+#[test]
+fn the_race_is_said_once_and_the_confirm_stage_keeps_its_interval_past_24_hours() {
+    let entered = start_clock();
+    let lock = entered - 30 * HOUR;
+    let node = node_with_claim(lock);
+    script(Chain {
+        reads_last: true,
+        gates: [Err("no node answers".to_owned()), Ok(CanRefundHtlc::HaveToWait(30))].into(),
+        then_gate: Some(Box::new(|_| Ok(CanRefundHtlc::CanRefundNow))),
+        then_read: Some(Box::new(move |now, _| match now >= entered + 3 * HOUR {
+            true => Ok(()),
+            false => pending(),
+        })),
+        ..Default::default()
+    });
+    assert_eq!(node.run(followed::QUICK), CONFIRMED);
+    let locks = with_chain(|c| c.gate_locks.clone());
+    assert_eq!(locks.len(), 3, "asked until it opens: {locks:?}");
+    assert!(locks.iter().all(|asked| *asked == lock));
+    let opened: Vec<String> = lines_at(Level::Info)
+        .into_iter()
+        .filter(|line| line.contains("can now refund"))
+        .collect();
+    assert_eq!(opened.len(), 1, "{opened:?}");
+    assert!(
+        opened[0].starts_with(&format!("Swap {}:", id_for_log(&node.uuid))),
+        "{opened:?}"
+    );
+    let pauses = pauses(&times_of("look"));
+    assert!(pauses.iter().all(|pause| *pause <= 10 * MINUTE + 15), "{pauses:?}");
+    assert!(times_of(SEND).is_empty());
+}
+
+/// The pauses between the tries to send the claim, 30 hours after the lock time: with the race open they stay at five
+/// minutes at most and the hourly step is not taken; without it they are an hour apart. The quick tries are the same.
+#[test]
+fn with_the_race_open_the_tries_are_not_an_hour_apart_past_24_hours() {
+    let run = |race: bool| -> Vec<u64> {
+        let entered = start_clock();
+        let node = Node::new(entered - 30 * HOUR);
+        script(Chain {
+            then_send: Some(Box::new(move |now, _| match now >= entered + 3 * HOUR {
+                true => Ok(tx(7)),
+                false => Err(no_tx_error()),
+            })),
+            then_read: confirms(&[7]),
+            then_gate: race.then(|| -> Box<dyn FnMut(u64) -> Result<CanRefundHtlc, String>> {
+                Box::new(|_| Ok(CanRefundHtlc::CanRefundNow))
+            }),
+            ..Default::default()
+        });
+        assert_eq!(node.run(followed::QUICK), claimed_by(7));
+        pauses(&times_of(SEND))
+    };
+    let open = run(true);
+    assert_eq!(open[..5], [15, 15, MINUTE, 2 * MINUTE, 5 * MINUTE]);
+    assert!(open.iter().all(|pause| *pause <= 5 * MINUTE), "{open:?}");
+    assert!(open.len() > 30, "the tries go on every five minutes: {}", open.len());
+    let closed = run(false);
+    assert_eq!(closed[..4], [15, 15, HOUR, HOUR]);
+}
+
+/// `recover_funds_of_swap` on a taker swap in the state that the 30-day end leaves, `MakerPaymentSpendConfirmFailed` and
+/// `Finished` after the recorded claim: a claim that reads mined and failed is sent once, a claim that cannot be read
+/// sends nothing, and a second call sends nothing more than the first did. The taker payment is never refunded.
+#[test]
+fn recovery_after_the_30_day_end_sends_what_the_state_needs_once() {
+    let entered = start_clock();
+    let node = node_with_claim(entered + HOUR);
+    let refunds = refunds_of_the_taker_payment();
+    script(Chain {
+        reads_last: true,
+        ..Default::default()
+    });
+    let pace = ClaimWaitPacing {
+        care_limit_secs: 5 * HOUR,
+        ..scripted_pace()
+    };
+    let (swap, command) = node.load();
+    let events = block_on(drive_at(&swap, command, followed::QUICK, pace));
+    assert!(matches!(events.as_slice(), [
+        TakerSwapEvent::MakerPaymentSpendConfirmFailed(_),
+        TakerSwapEvent::Finished
+    ]));
+    let (swap, _) = node.load_finished();
+
+    // A claim that cannot be read: nothing is sent.
+    script(Chain {
+        reads: [pending()].into(),
+        ..Default::default()
+    });
+    let first = block_on(swap.recover_funds());
+    assert!(times_of(SEND).is_empty(), "{first:?} {:?}", ops());
+    assert_eq!(refunds.get(), 0);
+
+    // A claim that was mined and failed: sent again once; the second call sends nothing more.
+    script(Chain {
+        reads: [failed(&tx(1))].into(),
+        ..Default::default()
+    });
+    let again = block_on(swap.recover_funds());
+    let sent = times_of(SEND).len();
+    assert!(sent <= 1, "{again:?} {:?}", ops());
+    script(Chain {
+        reads: [pending()].into(),
+        ..Default::default()
+    });
+    let _ = block_on(swap.recover_funds());
+    assert!(times_of(SEND).is_empty(), "no second send: {:?}", ops());
+    assert_eq!(refunds.get(), 0, "the taker payment is not refunded");
+}
+
+/// Decision 9, the crash window: a record whose last event is a failed event of the claim care resumes at the refund
+/// step, and 30 days after the swap's last lock time or later it finishes instead, without a refund attempt; before
+/// that time the resume keeps its way.
+#[test]
+fn a_resume_after_the_failed_event_of_the_care_finishes_only_past_the_30_days() {
+    let now = common::now_ms() / 1000;
+    let failed = |confirm: bool| match confirm {
+        true => TakerSwapEvent::MakerPaymentSpendConfirmFailed("the care ended".to_owned().into()),
+        false => TakerSwapEvent::MakerPaymentSpendFailed("the care ended".to_owned().into()),
+    };
+    for confirm in [true, false] {
+        let (swap, command) = Node::new(now - 31 * 86_400).after(failed(confirm)).load();
+        drop(swap);
+        assert!(matches!(command, TakerSwapCommand::Finish), "{command:?}");
+        let (swap, command) = Node::new(now - 5 * 86_400).after(failed(confirm)).load();
+        drop(swap);
+        assert!(matches!(command, TakerSwapCommand::RefundTakerPayment), "{command:?}");
+    }
+}
+
+/// The 30 days after the swap's last lock time end the tries to send the claim with the failed event of the stage:
+/// nothing is looked at, sent or refunded after it.
+#[test]
+fn the_tries_to_send_the_claim_end_30_days_after_the_last_lock_time() {
+    let entered = start_clock();
+    let node = Node::new(entered - 6 * HOUR);
+    let refunds = refunds_of_the_taker_payment();
+    script(Chain::default());
+    let pace = ClaimWaitPacing {
+        care_limit_secs: 5 * HOUR,
+        ..scripted_pace()
+    };
+    let (swap, command) = node.load();
+    let events = block_on(drive_at(&swap, command, followed::QUICK, pace));
+    match events.as_slice() {
+        [TakerSwapEvent::MakerPaymentSpendFailed(err), TakerSwapEvent::Finished] => {
+            assert!(err.error.contains("30 days after the last lock time"), "{}", err.error);
+            assert!(err.error.contains("recover_funds_of_swap applies"), "{}", err.error);
+        },
+        other => panic!("{other:?}"),
+    }
+    assert!(ops().is_empty(), "{:?}", ops());
+    assert_eq!(refunds.get(), 0);
+}
+
+/// A restart in the middle of the claim care: the stage is stopped after two hours, the record is loaded by a new
+/// start of the node, and the care reaches the same 30-day end.
+#[test]
+fn a_restart_in_the_middle_of_the_care_reaches_the_same_end() {
+    let entered = start_clock();
+    let mut node = node_with_claim(entered + HOUR);
+    let refunds = refunds_of_the_taker_payment();
+    let ctx = node.ctx.clone();
+    script(Chain {
+        reads_last: true,
+        then_read: Some(Box::new(move |now, _| {
+            if now >= entered + 2 * HOUR {
+                ctx.stop().unwrap();
+            }
+            pending()
+        })),
+        ..Default::default()
+    });
+    let pace = || ClaimWaitPacing {
+        care_limit_secs: 5 * HOUR,
+        ..scripted_pace()
+    };
+    let (swap, command) = node.load();
+    assert!(block_on(drive_at(&swap, command, followed::QUICK, pace())).is_empty());
+    assert!(clock() < entered + 4 * HOUR, "the first run ended in the middle");
+
+    node.ctx = context(&node.dir);
+    script(Chain {
+        reads_last: true,
+        ..Default::default()
+    });
+    let (swap, command) = node.load();
+    let events = block_on(drive_at(&swap, command, followed::QUICK, pace()));
+    match events.as_slice() {
+        [TakerSwapEvent::MakerPaymentSpendConfirmFailed(err), TakerSwapEvent::Finished] => {
+            assert!(err.error.contains("30 days after the last lock time"), "{}", err.error)
+        },
+        other => panic!("{other:?}"),
+    }
+    assert!(clock() >= entered + 6 * HOUR);
+    assert!(times_of(SEND).is_empty() && times_of("broadcast").is_empty());
+    assert_eq!(refunds.get(), 0);
+}
+
+/// The resends of a claim that was mined and failed, 24 hours past the lock time: with the race open they are 600 s
+/// apart at most (as the broadcasts of R138 are); without it they are an hour apart, as before.
+#[test]
+fn with_the_race_open_the_resends_of_a_failed_claim_are_10_minutes_apart() {
+    let run = |race: bool| -> Vec<u64> {
+        let entered = start_clock();
+        let lock = entered - 26 * HOUR;
+        let node = node_with_claim(lock);
+        script(Chain {
+            then_read: Some(Box::new(move |now, _| match now >= entered + 5 * HOUR {
+                true => Ok(()),
+                false => failed(&tx(1)),
+            })),
+            then_send: Some(Box::new(|_, _| Err(no_tx_error()))),
+            then_gate: race.then(|| -> ThenGate { Box::new(|_| Ok(CanRefundHtlc::CanRefundNow)) }),
+            ..Default::default()
+        });
+        assert_eq!(node.run(followed::QUICK), CONFIRMED);
+        let mut resends = times_of("send Some(OneAndAHalf)");
+        resends.extend(times_of("send Some(Double)"));
+        resends.extend(times_of("send Some(Triple)"));
+        resends.sort_unstable();
+        pauses(&resends)
+    };
+    let open = run(true);
+    assert!(open.len() > 10, "{open:?}");
+    assert!(open[2..].iter().all(|pause| *pause <= 10 * MINUTE + 15), "{open:?}");
+    let closed = run(false);
+    assert!(closed[2..].iter().all(|pause| *pause >= HOUR), "{closed:?}");
 }

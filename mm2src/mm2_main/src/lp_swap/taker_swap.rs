@@ -179,7 +179,7 @@ pub const TAKER_ERROR_EVENTS: [&str; 14] = [
 #[path = "taker_claim.rs"] mod taker_claim;
 pub(crate) use reopen_finished::{reopen_candidate, spawn_reopen_checks, ReopenCandidate, REOPEN_LOOKBACK_SECS};
 pub use reopen_finished::{MakerPaymentSettled, MakerPaymentSettlement};
-pub(crate) use taker_claim::spend_is_final;
+pub(crate) use taker_claim::{refund_is_final, spend_is_final};
 
 pub fn stats_taker_swap_dir(ctx: &MmArc) -> PathBuf { ctx.dbdir().join("SWAPS").join("STATS").join("TAKER") }
 
@@ -4359,23 +4359,16 @@ impl TakerSwap {
     }
 
     /// Whether the maker payment can be refunded by the maker: the look at it finds its refund final, or the maker
-    /// coin's refund gate at the maker payment's lock time answers that the refund can be made now. A look or a gate
-    /// that cannot be read, or a gate that says to wait, is no.
+    /// coin's refund gate about the maker payment answers that the refund can be made now (the gate by the payment's
+    /// record for a Tendermint coin, by the lock time for every other: plan `claim-care-by-chain-time`, decision 7). A
+    /// look or a gate that cannot be read, or a gate that says to wait, is no.
     async fn maker_payment_can_be_refunded(&self, bound_secs: f64) -> bool {
         if let ClaimLook::Refunded(refund) = self.look_at_claimed_payment(bound_secs).await {
             if self.spend_of_maker_payment_is_final(&refund, clock_secs()).await {
                 return true;
             }
         }
-        let lock = self.maker_payment_lock.load(Ordering::Relaxed);
-        matches!(
-            self.maker_coin
-                .can_refund_htlc(lock)
-                .compat()
-                .timeout_secs(bound_secs)
-                .await,
-            Ok(Ok(CanRefundHtlc::CanRefundNow))
-        )
+        self.claimed_payment_can_be_refunded(bound_secs).await
     }
 
     /// The outcome of a spend of the taker payment whose secret is proven by the swap's hash: the swap goes on to
@@ -4636,10 +4629,37 @@ impl TakerSwap {
         swap.maker_payment_refunded
             .store(maker_payment_refunded, Ordering::Relaxed);
         let command = saved.events.last().unwrap().get_command();
+        let care_ended = matches!(
+            saved.events.last().unwrap().event,
+            TakerSwapEvent::MakerPaymentSpendConfirmFailed(_) | TakerSwapEvent::MakerPaymentSpendFailed(_)
+        );
         for saved_event in saved.events {
             swap.apply_event(saved_event.event);
         }
+        // Plan `claim-care-by-chain-time`, decision 9: a record whose last event is a failed event of the claim care
+        // and that is resumed 30 days after the swap's last lock time or later finishes: no refund follows the 30-day
+        // end by itself, and `recover_funds_of_swap` stays available. A swap whose maker payment refund is confirmed
+        // keeps its way to the refund of the taker payment.
+        let command = match command {
+            Some(TakerSwapCommand::RefundTakerPayment)
+                if care_ended
+                    && !maker_payment_refunded
+                    && clock_secs() >= swap.claim_care_end(CLAIM_WAIT_PACING.care_limit_secs) =>
+            {
+                Some(TakerSwapCommand::Finish)
+            },
+            other => other,
+        };
         Ok((swap, command))
+    }
+
+    /// The end of the care of the claim by the wall clock: `limit_secs` after the swap's last lock time.
+    pub(super) fn claim_care_end(&self, limit_secs: u64) -> u64 {
+        let last_lock = self
+            .maker_payment_lock
+            .load(Ordering::Relaxed)
+            .max(self.r().data.taker_payment_lock);
+        last_lock.saturating_add(limit_secs)
     }
 
     /// The public key the already-sent check of the taker payment is made with (CRD ch.39 R39.5.11(c)).
@@ -6033,6 +6053,31 @@ impl OwnClaim for TakerSwap {
             .timeout_secs(bound_secs)
             .await;
         classify_claim_look(&self.maker_coin, &secret_hash, searched).await
+    }
+
+    /// The maker coin's refund gate about the maker payment, with `maker_payment_lock` (plan
+    /// `claim-care-by-chain-time`, Part A, urgency, and decision 7 for the gate of a Tendermint coin).
+    async fn claimed_payment_can_be_refunded(&self, bound_secs: f64) -> bool {
+        let (maker_payment, secret_hash) = {
+            let r = self.r();
+            let Some(maker_payment) = r.maker_payment.as_ref().map(|tx| tx.tx_hex.0.clone()) else {
+                return false;
+            };
+            (maker_payment, r.secret_hash.0.clone())
+        };
+        let lock = self.maker_payment_lock.load(Ordering::Relaxed);
+        matches!(
+            self.maker_coin
+                .can_refund_htlc_of_payment(&maker_payment, &secret_hash, lock)
+                .timeout_secs(bound_secs)
+                .await,
+            Ok(Ok(CanRefundHtlc::CanRefundNow))
+        )
+    }
+
+    /// The maker's refund counts as final by the rule of the taker's claim stage.
+    async fn claimed_refund_is_final(&self, refund: &coins::TransactionEnum, now: u64) -> bool {
+        self.spend_of_maker_payment_is_final(refund, now).await
     }
 
     /// The entry of a taker's claim, whose tries have no end by number: see [`record_taker_claim_failure`]. Its text
@@ -13612,7 +13657,14 @@ mod taker_swap_tests {
             });
             let mut swap = taker_swap_before_its_claim();
             let dbdir = with_a_record_of_its_own(&mut swap);
-            let (_, events) = block_on(swap.spend_maker_payment_following(chain::pacing(), KEPT_SEND_PACING)).unwrap();
+            let (_, events) = block_on(swap.spend_maker_payment_following(
+                crate::mm2::lp_swap::legacy_claim_wait::ClaimWaitPacing {
+                    care_limit_secs: u64::MAX / 2,
+                    ..chain::pacing()
+                },
+                KEPT_SEND_PACING,
+            ))
+            .unwrap();
             assert!(
                 matches!(events.as_slice(), [TakerSwapEvent::MakerPaymentSpent(_)]),
                 "the second send of the run did not end the stage with the claim"

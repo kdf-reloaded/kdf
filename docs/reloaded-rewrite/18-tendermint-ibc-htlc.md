@@ -1485,6 +1485,38 @@ The module refunds an expired HTLC itself; there is no refund message
 > takes the maker's own secret where the identifier is that placeholder.
 > The lab rows of T18.11.19 are not part of this change.
 
+> **Status note (2026-12-30, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-29 and 2026-12-30; plan `claim-care-by-chain-time`,
+> decision 7, step A1).** *The refund gate of a Tendermint HTLC reads the
+> HTLC.* No sentence above is changed.
+>
+> 1. *The method.* The swap trait gets a provided method,
+>    `can_refund_htlc_of_payment`, that is given the payment's bytes, the
+>    secret hash and the lock time. Its default answers as `can_refund_htlc`
+>    with that lock time, so every other family is unchanged.
+> 2. *The Tendermint answer.* The coin reads the HTLC from the module and
+>    answers by its state:
+>    - `Refunded`: can refund now; the chain has made the refund;
+>    - `Completed`: never can refund now; it waits the cap of 3,600 s;
+>    - `Open`: can refund now when the current height plus one is at least
+>      the expiry height, the threshold of the claim guard of item 6 of the
+>      note of 2026-12-29. Below it, it waits the blocks left times the
+>      coin's `avg_blocktime` (at least 1 s), rounded up, from 1 s to
+>      3,600 s;
+>    - an HTLC, a height or a state that cannot be read: not yet, with the
+>      poll interval of the auto-refund wait.
+>
+>    A token asks its platform coin.
+> 3. *Who asks it.* The legacy claim care of both roles asks it about the
+>    counterparty's payment (ch.51, status note of 2026-12-30 at the end of
+>    §51.6M, item 4). So does the end of the taker's search in the As-built
+>    note above ("once the maker coin's refund gate answers that the maker
+>    payment has reached its refund time"), which is otherwise unchanged
+>    here. The refund steps of both legacy roles, the version-two swaps and
+>    the watcher keep `can_refund_htlc`.
+>
+> The reference was not checked for this note. Built in PR #781.
+
 ### 18.11.5 Confirmations, reorgs and claim polling
 
 - **R18.11.18.** *Confirmation rule.* A Tendermint coin and token report

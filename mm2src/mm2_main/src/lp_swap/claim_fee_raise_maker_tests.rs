@@ -11,7 +11,7 @@ use crate::mm2::lp_swap::legacy_claim_wait::scripted::{advance, failed, ident, l
 use crate::mm2::lp_swap::my_swaps_dir;
 use crate::mm2::lp_swap::recovery_record::{load_attempts, record_claim_variant, RecoveryBroadcast, RecoveryEntry,
                                            RecoveryOrigin};
-use coins::{ClaimReplacement, MarketCoinOps, MmCoin, SwapOps, TestCoin};
+use coins::{CanRefundHtlc, ClaimReplacement, MarketCoinOps, MmCoin, SwapOps, TestCoin};
 use common::block_on;
 use common::log::log_crate::Level;
 use crypto::privkey::key_pair_from_seed;
@@ -27,6 +27,8 @@ const CLAIM: u32 = 1;
 struct Maker {
     swap: MakerSwap,
     dir: std::path::PathBuf,
+    /// How long after the swap's last lock time the care of the claim ends by the wall clock.
+    limit: u64,
 }
 
 impl Drop for Maker {
@@ -35,8 +37,9 @@ impl Drop for Maker {
 
 impl Maker {
     /// The maker's record holds its claim `tx(CLAIM)`, recorded at `sent_at`, and nothing confirmed. The taker payment
-    /// can be refunded from `taker_lock` on; the stage's deadline is `deadline`.
-    fn new(sent_at: u64, taker_lock: u64, deadline: u64) -> Maker {
+    /// can be refunded from `taker_lock` on, which is also the swap's last lock time here; the care of the claim ends by
+    /// the wall clock `limit` seconds after it (plan `claim-care-by-chain-time`, decision 9).
+    fn new(sent_at: u64, taker_lock: u64, limit: u64) -> Maker {
         let dir = std::env::temp_dir().join(format!("kdf-claim-fee-raise-{}", Uuid::new_v4()));
         let ctx = MmCtxBuilder::default()
             .with_conf(json!({ "netid": 8762, "dbdir": dir.to_string_lossy() }))
@@ -65,7 +68,7 @@ impl Maker {
                     data.uuid = saved.uuid;
                     data.secret = H256Json::from(SECRET.as_slice());
                     data.secret_hash = None;
-                    data.maker_payment_lock = deadline - 3700;
+                    data.maker_payment_lock = taker_lock;
                 },
                 MakerSwapEvent::Negotiated(data) => data.taker_payment_locktime = taker_lock,
                 MakerSwapEvent::TakerPaymentSpent(claim) => {
@@ -86,13 +89,17 @@ impl Maker {
             saved,
         )
         .unwrap();
-        assert_eq!(swap.wait_refund_until(), deadline);
+        assert_eq!(swap.claim_care_end(limit), taker_lock + limit);
         assert_eq!(swap.taker_payment_lock.load(Ordering::Relaxed), taker_lock);
-        Maker { swap, dir }
+        Maker { swap, dir, limit }
     }
 
     fn confirm(&self) -> (Option<MakerSwapCommand>, Vec<MakerSwapEvent>) {
-        block_on(self.swap.confirm_taker_payment_spend(pacing())).unwrap()
+        let pace = ClaimWaitPacing {
+            care_limit_secs: self.limit,
+            ..pacing()
+        };
+        block_on(self.swap.confirm_taker_payment_spend(pace)).unwrap()
     }
 
     fn entries(&self) -> Vec<RecoveryEntry> { block_on(load_attempts(&self.swap.ctx, &self.swap.uuid)).unwrap() }
@@ -109,6 +116,21 @@ impl Maker {
     }
 
     fn uuid(&self) -> String { id_for_log(&self.swap.uuid) }
+
+    /// The command a node that restarts finds after the events `events` were saved behind the record.
+    fn command_after(&self, events: Vec<MakerSwapEvent>) -> Option<MakerSwapCommand> {
+        let mut saved = match block_on(SavedSwap::load_my_swap_from_db(&self.swap.ctx, self.swap.uuid)) {
+            Ok(Some(SavedSwap::Maker(saved))) => saved,
+            _ => panic!("the node has no maker record"),
+        };
+        for event in events {
+            saved.events.push(MakerSavedEvent { timestamp: 0, event });
+        }
+        let coin = || MmCoinEnum::Test(TestCoin::default());
+        MakerSwap::load_from_saved(self.swap.ctx.clone(), coin(), coin(), saved)
+            .unwrap()
+            .1
+    }
 }
 
 /// The variants given to each ask to replace the claim.
@@ -129,7 +151,8 @@ fn every_raise_follows_a_look() {
     }
 }
 
-fn ended_at_the_deadline(answer: &(Option<MakerSwapCommand>, Vec<MakerSwapEvent>)) {
+/// The care was lost: the taker's refund of the taker payment was found, and the refund chain follows.
+fn ended_lost(answer: &(Option<MakerSwapCommand>, Vec<MakerSwapEvent>)) {
     assert!(
         matches!(answer.0, Some(MakerSwapCommand::RefundMakerPayment)),
         "{:?}",
@@ -137,25 +160,34 @@ fn ended_at_the_deadline(answer: &(Option<MakerSwapCommand>, Vec<MakerSwapEvent>
     );
     match answer.1.as_slice() {
         [MakerSwapEvent::TakerPaymentSpendConfirmFailed(err), MakerSwapEvent::MakerPaymentWaitRefundStarted { .. }] => {
-            assert!(
-                err.error.contains("!wait for taker payment spend confirmations"),
-                "{}",
-                err.error
-            )
+            assert!(err.error.contains("refunded the taker payment"), "{}", err.error)
+        },
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The care ended 30 days after the last lock time (scaled by the test): the failed event of the stage and the finish,
+/// with no wait for a refund and no refund step after it.
+fn ended_at_the_deadline(answer: &(Option<MakerSwapCommand>, Vec<MakerSwapEvent>)) {
+    assert!(matches!(answer.0, Some(MakerSwapCommand::Finish)), "{:?}", answer.0);
+    match answer.1.as_slice() {
+        [MakerSwapEvent::TakerPaymentSpendConfirmFailed(err)] => {
+            assert!(err.error.contains("30 days after the last lock time"), "{}", err.error);
+            assert!(err.error.contains("recover_funds_of_swap applies"), "{}", err.error);
         },
         other => panic!("{other:?}"),
     }
 }
 
 /// Brief items 1, 3 (the stage side), 7 and 9: no raise before 600 s; one every 600 s while before the half point
-/// between the send and the taker's refund time; one every 180 s from the half point on; none at or after the
-/// deadline. Each read waits at most until the next raise, each raise follows a look, each replacement is read from
-/// then on, is given with every variant before it, gets one entry of origin `swap` in the record and one info line
-/// with the swap id; no event is written for it.
+/// between the send and the taker's refund time; one every 180 s from the half point on, until the care ends 30 days
+/// (here 3,700 s) after the last lock time. Each read waits at most until the next raise, each raise follows a look,
+/// each replacement is read from then on, is given with every variant before it, gets one entry of origin `swap` in
+/// the record and one info line with the swap id; no event is written for it.
 #[test]
 fn the_maker_raises_on_the_schedule_until_its_deadline() {
     let entered = start_clock();
-    let maker = Maker::new(entered, entered + 20_000, entered + 13_700);
+    let maker = Maker::new(entered, entered + 20_000, 3_700);
     script(Chain {
         raises_fee: true,
         reads_last: true,
@@ -165,7 +197,8 @@ fn the_maker_raises_on_the_schedule_until_its_deadline() {
     ended_at_the_deadline(&answer);
 
     let early = (1..=16).map(|n| entered + 600 * n);
-    let late = (0..=20).map(|n| entered + 10_000 + 180 * n);
+    // The raises of the late pace go on until the end of the care, at 23,700 s: the last one is at 23,680 s.
+    let late = (0..=76).map(|n| entered + 10_000 + 180 * n);
     let expected: Vec<u64> = early.chain(late).collect();
     assert_eq!(times_of("raise"), expected);
     every_raise_follows_a_look();
@@ -175,7 +208,7 @@ fn the_maker_raises_on_the_schedule_until_its_deadline() {
     // Each read waits until the next raise, or the deadline after the last one.
     let limits: Vec<u64> = with_chain(|c| c.read_args.iter().map(|args| args.3).collect());
     let mut bounds = expected.clone();
-    bounds.push(entered + 13_700);
+    bounds.push(entered + 23_700);
     assert_eq!(limits, bounds);
 
     // The replacement of each raise is read from then on and given with the variants before it.
@@ -195,7 +228,10 @@ fn the_maker_raises_on_the_schedule_until_its_deadline() {
         assert_eq!(*bytes, hex_of(2001 + n as u32));
     }
 
-    assert_eq!(maker.variants_of_the_record(), held[1..].to_vec());
+    // The record keeps the newest of the variants only, in the order they were sent.
+    let kept = maker.variants_of_the_record();
+    assert!(!kept.is_empty() && kept.len() < held.len());
+    assert_eq!(kept, held[held.len() - kept.len()..].to_vec());
     let replaced: Vec<String> = lines_at(Level::Info)
         .into_iter()
         .filter(|line| line.contains("it is replaced by"))
@@ -211,14 +247,18 @@ fn the_maker_raises_on_the_schedule_until_its_deadline() {
 #[test]
 fn a_claim_sent_after_the_half_point_is_first_raised_after_180_s() {
     let entered = start_clock();
-    let maker = Maker::new(entered, entered + 100, entered + 1_000);
+    let maker = Maker::new(entered, entered + 100, 1_000);
     script(Chain {
         raises_fee: true,
         reads_last: true,
         ..Default::default()
     });
     ended_at_the_deadline(&maker.confirm());
-    assert_eq!(times_of("raise"), [180, 360, 540, 720, 900].map(|secs| entered + secs));
+    // The care ends at 1,100 s: the last raise is at 1,080 s.
+    assert_eq!(
+        times_of("raise"),
+        [180, 360, 540, 720, 900, 1080].map(|secs| entered + secs)
+    );
 }
 
 /// Brief items 2 and 6: an unanswered look sends nothing and keeps the schedule; a look that finds the current claim
@@ -228,7 +268,7 @@ fn a_claim_sent_after_the_half_point_is_first_raised_after_180_s() {
 #[test]
 fn a_look_before_each_raise_decides_whether_a_replacement_is_asked_for() {
     let entered = start_clock();
-    let maker = Maker::new(entered, entered + 100_000, entered + 10_000);
+    let maker = Maker::new(entered, entered + 100_000, 10_000);
     script(Chain {
         raises_fee: true,
         reads_last: true,
@@ -289,7 +329,7 @@ fn a_look_before_each_raise_decides_whether_a_replacement_is_asked_for() {
 #[test]
 fn a_refund_found_before_a_raise_ends_the_stage() {
     let entered = start_clock();
-    let maker = Maker::new(entered, entered + 100_000, entered + 10_000);
+    let maker = Maker::new(entered, entered + 100_000, 10_000);
     script(Chain {
         raises_fee: true,
         reads_last: true,
@@ -314,7 +354,7 @@ fn a_refund_found_before_a_raise_ends_the_stage() {
 #[test]
 fn at_the_cap_the_next_raise_is_asked_and_the_looks_go_on() {
     let entered = start_clock();
-    let maker = Maker::new(entered, entered + 100_000, entered + 10_000);
+    let maker = Maker::new(entered, entered + 100_000, 10_000);
     let at_cap = || ClaimReplacement::AtCap { node_answered: false };
     script(Chain {
         raises_fee: true,
@@ -357,7 +397,7 @@ fn at_the_cap_the_next_raise_is_asked_and_the_looks_go_on() {
 #[test]
 fn a_maker_coin_that_stays_at_the_cap_is_asked_on_every_raise_and_warned_about_once() {
     let entered = start_clock();
-    let maker = Maker::new(entered, entered + 100_000, entered + 10_000);
+    let maker = Maker::new(entered, entered + 100_000, 10_000);
     script(Chain {
         raises_fee: true,
         reads_last: true,
@@ -391,7 +431,7 @@ fn a_maker_coin_that_stays_at_the_cap_is_asked_on_every_raise_and_warned_about_o
 #[test]
 fn at_the_cap_the_floor_is_cleared_and_a_refused_version_is_asked_for_every_second_raise() {
     let entered = start_clock();
-    let maker = Maker::new(entered, entered + 100_000, entered + 10_000);
+    let maker = Maker::new(entered, entered + 100_000, 10_000);
     let at_cap = || ClaimReplacement::AtCap { node_answered: false };
     script(Chain {
         raises_fee: true,
@@ -428,7 +468,7 @@ fn at_the_cap_the_floor_is_cleared_and_a_refused_version_is_asked_for_every_seco
 #[test]
 fn a_refused_replacement_is_the_floor_of_the_next_ask() {
     let entered = start_clock();
-    let maker = Maker::new(entered, entered + 100_000, entered + 10_000);
+    let maker = Maker::new(entered, entered + 100_000, 10_000);
     script(Chain {
         raises_fee: true,
         reads_last: true,
@@ -475,7 +515,7 @@ fn a_refused_replacement_is_the_floor_of_the_next_ask() {
 #[test]
 fn a_taken_nonce_gets_a_fresh_claim_through_the_ordinary_send() {
     let entered = start_clock();
-    let maker = Maker::new(entered, entered + 100_000, entered + 10_000);
+    let maker = Maker::new(entered, entered + 100_000, 10_000);
     script(Chain {
         raises_fee: true,
         reads_last: true,
@@ -504,7 +544,7 @@ fn a_taken_nonce_gets_a_fresh_claim_through_the_ordinary_send() {
 #[test]
 fn a_restart_starts_from_the_newest_variant_of_the_record() {
     let entered = start_clock();
-    let maker = Maker::new(entered - 1_000, entered + 100_000, entered + 10_000);
+    let maker = Maker::new(entered - 1_000, entered + 100_000, 10_000);
     for n in [2001, 2002] {
         block_on(record_claim_variant(
             &maker.swap.ctx,
@@ -549,16 +589,19 @@ fn a_restart_starts_from_the_newest_variant_of_the_record() {
 #[test]
 fn a_restart_starts_from_a_claim_resent_after_a_failed_one() {
     let entered = start_clock();
-    let maker = Maker::new(entered - 1, entered + 100_000, entered + 300);
+    let maker = Maker::new(entered - 1, entered + 100_000, 300);
     script(Chain {
         raises_fee: true,
         reads_last: true,
         reads: [failed(&tx(CLAIM))].into(),
         read_advances: [10].into(),
         sends: [Ok(tx(4001))].into(),
+        // The look before the resend finds nothing; the first look after it finds the taker's refund, which ends the
+        // run before a raise is asked.
+        looks: [Look::Nothing, Look::Refunded(tx(9))].into(),
         ..Default::default()
     });
-    ended_at_the_deadline(&maker.confirm());
+    ended_lost(&maker.confirm());
     let ops = ops();
     assert_eq!(ops[..2].to_vec(), ["read", "look"]);
     assert!(ops[2].starts_with("send "), "{ops:?}");
@@ -582,7 +625,7 @@ fn a_restart_starts_from_a_claim_resent_after_a_failed_one() {
 #[test]
 fn the_record_keeps_the_newest_variants() {
     let entered = start_clock();
-    let maker = Maker::new(entered, entered + 100_000, entered + 10_000);
+    let maker = Maker::new(entered, entered + 100_000, 10_000);
     for n in 0..45 {
         block_on(record_claim_variant(
             &maker.swap.ctx,
@@ -602,38 +645,55 @@ fn the_record_keeps_the_newest_variants() {
     assert_eq!(maker.variants_of_the_record(), kept);
 }
 
-/// Brief item 9: on a coin that does not raise the fee of a pending claim, nothing is asked, a read waits until the
-/// deadline, and nothing is looked at, as before.
+/// Brief item 9, with the care of plan `claim-care-by-chain-time`: on a coin that does not raise the fee of a pending
+/// claim, nothing is asked and nothing is sent; each read waits one interval and a look follows it, because the
+/// counterparty's refund of the payment is a chain fact that ends the care; the care ends 30 days (here 2,000 s) after
+/// the last lock time with the failed event and no refund.
 #[test]
-fn a_coin_that_does_not_raise_behaves_as_before() {
+fn a_coin_that_does_not_raise_reads_and_looks_each_interval_until_the_limit() {
     let entered = start_clock();
-    let maker = Maker::new(entered, entered + 100_000, entered + 10_000);
+    let maker = Maker::new(entered, entered + 1_000, 2_000);
     script(Chain {
         reads_last: true,
         ..Default::default()
     });
     ended_at_the_deadline(&maker.confirm());
-    assert_eq!(ops(), ["read"]);
-    assert_eq!(with_chain(|c| c.read_args[0].3), entered + 10_000);
+    assert_eq!(ops(), [
+        "read", "look", "read", "look", "read", "look", "read", "look", "read"
+    ]);
+    let limits: Vec<u64> = with_chain(|c| c.read_args.iter().map(|args| args.3).collect());
+    assert_eq!(limits, [600, 1200, 1800, 2400, 3000].map(|s| entered + s));
+    assert_eq!(times_of("look"), [600, 1200, 1800, 2400].map(|s| entered + s));
     assert!(maker.entries().is_empty());
 }
 
-/// A stage entered late, past its first raise time, raises at once and then on the schedule; a stage whose deadline
-/// has passed raises nothing.
+/// A stage entered late, past its first raise time, raises at once and then on the schedule; a stage whose care has
+/// passed its end raises nothing.
 #[test]
-fn a_late_stage_raises_at_once_and_none_after_the_deadline() {
+fn a_late_stage_raises_at_once_and_none_after_the_end_of_the_care() {
     let entered = start_clock();
-    let maker = Maker::new(entered - 5_000, entered + 100_000, entered + 1_000);
+    let maker = Maker::new(entered - 5_000, entered + 100_000, 1_000);
+    let mut blocks = 0;
     script(Chain {
         raises_fee: true,
         reads_last: true,
+        // A new block with every read of the height: the baseline at the start of the care is the first.
+        then_height: Some(Box::new(move |_| {
+            blocks += 1;
+            Ok(blocks)
+        })),
+        then_read: Some(Box::new(move |now, _| match now >= entered + 1_300 {
+            true => Ok(()),
+            false => pending(),
+        })),
         ..Default::default()
     });
-    ended_at_the_deadline(&maker.confirm());
-    assert_eq!(times_of("raise"), [entered, entered + 600]);
+    let (next, _) = maker.confirm();
+    assert!(matches!(next, Some(MakerSwapCommand::Finish)), "{next:?}");
+    assert_eq!(times_of("raise"), [entered, entered + 600, entered + 1_200]);
 
     start_clock();
-    advance(2_000);
+    advance(101_001);
     script(Chain {
         raises_fee: true,
         reads_last: true,
@@ -656,7 +716,7 @@ fn broadcast_bytes() -> Vec<Vec<u8>> { with_chain(|c| c.broadcasts.clone()) }
 fn on_a_utxo_coin_a_due_raise_runs_in_the_place_of_the_broadcast() {
     utxo_coin();
     let entered = start_clock();
-    let maker = Maker::new(entered, entered + 100_000, entered + 10_000);
+    let maker = Maker::new(entered, entered + 100_000, 10_000);
     script(Chain {
         raises_fee: true,
         reads_last: true,
@@ -682,7 +742,7 @@ fn on_a_utxo_coin_reads_end_at_the_earlier_of_the_raise_and_the_broadcast() {
     let entered = start_clock();
     // The claim was sent 300 s before the stage was entered: the raises come at 300 s, 900 s, ..., the broadcasts at
     // 600 s, 1200 s, ...
-    let maker = Maker::new(entered - 300, entered + 100_000, entered + 10_000);
+    let maker = Maker::new(entered - 300, entered + 100_000, 10_000);
     script(Chain {
         raises_fee: true,
         reads_last: true,
@@ -710,7 +770,7 @@ fn on_a_utxo_coin_reads_end_at_the_earlier_of_the_raise_and_the_broadcast() {
 fn on_a_utxo_coin_a_look_that_sees_a_pending_variant_goes_on_to_the_raise() {
     utxo_coin();
     let entered = start_clock();
-    let maker = Maker::new(entered, entered + 100_000, entered + 10_000);
+    let maker = Maker::new(entered, entered + 100_000, 10_000);
     script(Chain {
         raises_fee: true,
         reads_last: true,
@@ -753,7 +813,7 @@ fn on_a_utxo_coin_a_raise_that_stops_leaves_the_broadcasts_to_r138() {
     ] {
         utxo_coin();
         let entered = start_clock();
-        let maker = Maker::new(entered, entered + 100_000, entered + 10_000);
+        let maker = Maker::new(entered, entered + 100_000, 10_000);
         script(Chain {
             raises_fee: true,
             reads_last: true,
@@ -797,7 +857,7 @@ fn on_a_utxo_coin_a_raise_that_stops_leaves_the_broadcasts_to_r138() {
 fn on_a_utxo_coin_a_restart_starts_from_the_newest_variant() {
     utxo_coin();
     let entered = start_clock();
-    let maker = Maker::new(entered - 1_000, entered + 100_000, entered + 10_000);
+    let maker = Maker::new(entered - 1_000, entered + 100_000, 10_000);
     for n in [2001, 2002] {
         block_on(record_claim_variant(
             &maker.swap.ctx,
@@ -833,7 +893,7 @@ fn on_a_utxo_coin_the_named_minimum_reaches_the_next_raise_of_the_maker() {
     utxo_coin();
     let entered = start_clock();
     // The raises come at 300 s, 900 s, ..., the broadcasts at 600 s, 1200 s, ...
-    let maker = Maker::new(entered - 300, entered + 100_000, entered + 10_000);
+    let maker = Maker::new(entered - 300, entered + 100_000, 10_000);
     script(Chain {
         raises_fee: true,
         reads_last: true,
@@ -872,7 +932,7 @@ fn on_a_utxo_coin_the_named_minimum_reaches_the_next_raise_of_the_maker() {
 fn on_a_utxo_coin_the_cap_leaves_the_raises_and_the_broadcasts_of_the_maker() {
     utxo_coin();
     let entered = start_clock();
-    let maker = Maker::new(entered, entered + 100_000, entered + 10_000);
+    let maker = Maker::new(entered, entered + 100_000, 10_000);
     let at_cap = || ClaimReplacement::AtCap { node_answered: false };
     script(Chain {
         raises_fee: true,
@@ -894,4 +954,288 @@ fn on_a_utxo_coin_the_cap_leaves_the_raises_and_the_broadcasts_of_the_maker() {
     let warnings = lines_at(Level::Warn);
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(warnings[0].starts_with(&format!("Swap {}:", maker.uuid())));
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Plan `claim-care-by-chain-time`, step A1: the care of the maker's claim ends on a chain fact
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// The care goes on past the old end by the wall clock, the lock time plus 3,700 s, and past 24 hours after the lock
+/// time, with the race open all along: each read still waits one interval (600 s), no pause grows, and the gate is asked
+/// about the taker payment with its lock time until it opens, once. The care ends with the confirmed claim.
+#[test]
+fn the_care_goes_on_past_the_old_end_and_the_race_keeps_the_interval() {
+    let entered = start_clock();
+    let lock = entered + 1_000;
+    let maker = Maker::new(entered, lock, 200_000);
+    let confirmed_at = lock + 25 * 3_600;
+    script(Chain {
+        reads_last: true,
+        gates: [Ok(CanRefundHtlc::HaveToWait(5)), Ok(CanRefundHtlc::CanRefundNow)].into(),
+        then_gate: Some(Box::new(|_| Ok(CanRefundHtlc::CanRefundNow))),
+        then_read: Some(Box::new(move |now, _| match now >= confirmed_at {
+            true => Ok(()),
+            false => pending(),
+        })),
+        ..Default::default()
+    });
+    let (next, events) = maker.confirm();
+    assert!(matches!(next, Some(MakerSwapCommand::Finish)), "{next:?}");
+    assert!(matches!(events.as_slice(), [
+        MakerSwapEvent::TakerPaymentSpendConfirmed
+    ]));
+    // The old end was the lock time plus 3,700 s.
+    let reads = times_of("read");
+    assert!(reads.iter().any(|at| *at > lock + 3_700), "no read after the old end");
+    // Every read ends within one interval, past one hour and past 24 hours after the lock time as before them.
+    let limits: Vec<u64> = with_chain(|c| c.read_args.iter().map(|args| args.3).collect());
+    for (at, limit) in reads.iter().zip(&limits) {
+        assert!(*limit <= at + 600, "a read at {at} waits until {limit}");
+    }
+    assert!(reads.iter().any(|at| *at > lock + 24 * 3_600));
+    assert!(times_of("send None").is_empty() && times_of("broadcast").is_empty() && times_of("raise").is_empty());
+    // The gate is asked until it opens (the third answer) and not after it; each ask carries the taker payment's lock.
+    let locks = with_chain(|c| c.gate_locks.clone());
+    assert_eq!(locks, [lock, lock]);
+    let opened: Vec<String> = lines_at(Level::Info)
+        .into_iter()
+        .filter(|line| line.contains("can now refund"))
+        .collect();
+    assert_eq!(opened.len(), 1, "{opened:?}");
+    assert!(opened[0].starts_with(&format!("Swap {}:", maker.uuid())), "{opened:?}");
+}
+
+/// A gate that cannot be read counts as "not yet", opens no race, and ends nothing: the care goes on and ends with the
+/// confirmed claim.
+#[test]
+fn a_gate_that_cannot_be_read_ends_nothing() {
+    let entered = start_clock();
+    let maker = Maker::new(entered, entered + 1_000, 200_000);
+    script(Chain {
+        reads_last: true,
+        then_gate: Some(Box::new(|_| Err("the nodes do not answer".to_owned()))),
+        then_read: Some(Box::new(move |now, _| match now >= entered + 3_000 {
+            true => Ok(()),
+            false => pending(),
+        })),
+        ..Default::default()
+    });
+    let (next, events) = maker.confirm();
+    assert!(matches!(next, Some(MakerSwapCommand::Finish)), "{next:?}");
+    assert!(matches!(events.as_slice(), [
+        MakerSwapEvent::TakerPaymentSpendConfirmed
+    ]));
+    assert!(lines_at(Level::Info)
+        .iter()
+        .all(|line| !line.contains("can now refund")));
+    assert!(
+        with_chain(|c| c.gate_locks.len()) >= 4,
+        "the gate is asked in each round"
+    );
+}
+
+/// The 30 days after the swap's last lock time (here 2,000 s) end the care with the failed event of the stage and the
+/// finish: no refund step, no claim, no refund, no broadcast, no raise. A restart reaches the same end at once.
+#[test]
+fn the_end_after_30_days_sends_nothing_and_a_restart_reaches_it_again() {
+    let entered = start_clock();
+    let maker = Maker::new(entered, entered + 1_000, 2_000);
+    script(Chain {
+        reads_last: true,
+        looks: [Look::Unanswered].into(),
+        ..Default::default()
+    });
+    ended_at_the_deadline(&maker.confirm());
+    let sent: Vec<String> = ops()
+        .into_iter()
+        .filter(|op| op.starts_with("send") || op == "broadcast")
+        .collect();
+    assert!(sent.is_empty(), "{sent:?}");
+    assert!(maker.entries().is_empty(), "nothing is recorded as sent");
+    // The failed event is not followed by the wait for a refund.
+    let end = maker.swap.claim_care_end(2_000);
+    assert_eq!(end, entered + 3_000);
+
+    // A restart: the claim is the recorded one, the clock is past the end, and the care ends with the same event after
+    // one read.
+    start_clock();
+    advance(3_001);
+    script(Chain {
+        reads_last: true,
+        ..Default::default()
+    });
+    ended_at_the_deadline(&maker.confirm());
+    assert_eq!(ops(), ["read"]);
+    assert_eq!(read_bytes(), [hex_of(CLAIM)]);
+}
+
+/// The taker's refund of the taker payment ends the care only when it has the required confirmations: a refund that a
+/// look finds without them sends nothing, and the care looks again; the refund chain follows the confirmed one.
+#[test]
+fn a_refund_without_its_confirmations_does_not_end_the_care() {
+    utxo_coin();
+    let entered = start_clock();
+    let maker = Maker::new(entered, entered + 100_000, 10_000);
+    let refund = tx(9);
+    let refund_hex = refund.tx_hex();
+    script(Chain {
+        reads_last: true,
+        looks: [Look::Refunded(refund.clone()), Look::Refunded(refund)].into(),
+        then_read: Some(Box::new(move |now, bytes| {
+            match bytes == refund_hex.as_slice() && now >= entered + 1_100 {
+                true => Ok(()),
+                false => pending(),
+            }
+        })),
+        ..Default::default()
+    });
+    ended_lost(&maker.confirm());
+    assert_eq!(times_of("look"), [600, 1200].map(|s| entered + s));
+    assert!(times_of("broadcast").is_empty(), "nothing is broadcast: {:?}", ops());
+    assert!(times_of("send None").is_empty());
+}
+
+/// Plan decision 5: no fee raise without a new block. The look before a raise is made, a replacement is asked for only
+/// when the height is above the one at the previous raise, a due raise at an unmoved height sends nothing and the next
+/// one follows the schedule, and a height that cannot be read sends nothing either.
+#[test]
+fn a_raise_needs_a_new_block() {
+    let entered = start_clock();
+    let maker = Maker::new(entered, entered + 100_000, 10_000);
+    script(Chain {
+        raises_fee: true,
+        reads_last: true,
+        // The chain stands at 500 until 3,000 s, cannot be read at 3,600 s, and moves from 4,200 s on.
+        then_height: Some(Box::new(move |now| match now - entered {
+            0..=2_999 => Ok(500),
+            3_600 => Err("no node answers".to_owned()),
+            _ => Ok(now),
+        })),
+        then_read: Some(Box::new(move |now, _| match now >= entered + 4_300 {
+            true => Ok(()),
+            false => pending(),
+        })),
+        ..Default::default()
+    });
+    let (next, _) = maker.confirm();
+    assert!(matches!(next, Some(MakerSwapCommand::Finish)), "{next:?}");
+    // Every due raise makes its look, and only the raises at a new block ask the coin: the baseline is the height at
+    // the start (500), so the raises at 600 s to 2,400 s find no new block; the one at 3,000 s (the height moved from
+    // 500 to the clock) asks, the one at 3,600 s cannot read the height, and the one at 4,200 s asks.
+    assert_eq!(
+        times_of("look"),
+        [600, 1200, 1800, 2400, 3000, 3600, 4200].map(|s| entered + s)
+    );
+    assert_eq!(times_of("raise"), [3000, 4200].map(|s| entered + s));
+    // The schedule is kept: no catching up after the skipped raises.
+    assert_eq!(asked_variants().len(), 2);
+}
+
+/// Decision 9, the crash window: a record whose last event is the failed event of the care resumes at the refund step,
+/// and 30 days after the swap's last lock time or later it finishes instead, without a refund attempt. Before that time
+/// the resume keeps its way; so does a record with the wait-refund event after the failed one (the Lost end).
+#[test]
+fn a_resume_after_the_failed_event_of_the_care_finishes_only_past_the_30_days() {
+    let failed = || MakerSwapEvent::TakerPaymentSpendConfirmFailed("the care ended".to_owned().into());
+    let wait_started = |until| MakerSwapEvent::MakerPaymentWaitRefundStarted { wait_until: until };
+    let now = common::now_ms() / 1000;
+
+    let past = Maker::new(now - 40 * 86_400, now - 31 * 86_400, 30 * 86_400);
+    assert!(matches!(
+        past.command_after(vec![failed()]),
+        Some(MakerSwapCommand::Finish)
+    ));
+    // The Lost end wrote the wait-refund event: its way is the refund step, as today.
+    assert!(matches!(
+        past.command_after(vec![failed(), wait_started(now)]),
+        Some(MakerSwapCommand::RefundMakerPayment)
+    ));
+
+    let before = Maker::new(now - 10 * 86_400, now - 5 * 86_400, 30 * 86_400);
+    assert!(matches!(
+        before.command_after(vec![failed()]),
+        Some(MakerSwapCommand::RefundMakerPayment)
+    ));
+}
+
+/// The first raise needs a new block since the start of the care, whose height is the baseline: at an unmoved height
+/// no raise is sent, however often one is due.
+#[test]
+fn no_first_raise_at_an_unmoved_height() {
+    let entered = start_clock();
+    let maker = Maker::new(entered, entered + 20_000, 5_000);
+    script(Chain {
+        raises_fee: true,
+        reads_last: true,
+        then_height: Some(Box::new(|_| Ok(1_000))),
+        ..Default::default()
+    });
+    ended_at_the_deadline(&maker.confirm());
+    assert!(times_of("raise").is_empty(), "{:?}", times_of("raise"));
+}
+
+/// The first raise after a new block: the raises due at 600 s and before the block find the baseline height and send
+/// nothing; the first due one after it sends.
+#[test]
+fn the_first_raise_comes_with_the_first_new_block() {
+    let entered = start_clock();
+    let maker = Maker::new(entered, entered + 20_000, 5_000);
+    script(Chain {
+        raises_fee: true,
+        reads_last: true,
+        then_height: Some(Box::new(move |now| {
+            Ok(if now >= entered + 700 { 1_001 } else { 1_000 })
+        })),
+        ..Default::default()
+    });
+    ended_at_the_deadline(&maker.confirm());
+    let raises = times_of("raise");
+    assert_eq!(raises.first(), Some(&(entered + 1_200)), "{raises:?}");
+}
+
+/// After a restart that could not read the height, the height read at the first round is the baseline: that round
+/// sends nothing, a later one at the same height sends nothing, and the first one at a new height sends.
+#[test]
+fn without_a_baseline_the_first_height_read_is_it() {
+    let entered = start_clock();
+    let maker = Maker::new(entered, entered + 20_000, 5_000);
+    script(Chain {
+        raises_fee: true,
+        reads_last: true,
+        then_height: Some(Box::new(move |now| match now {
+            now if now < entered + 300 => Err("no node answers".to_owned()),
+            now if now < entered + 1_500 => Ok(100),
+            _ => Ok(101),
+        })),
+        ..Default::default()
+    });
+    ended_at_the_deadline(&maker.confirm());
+    let raises = times_of("raise");
+    assert_eq!(raises.first(), Some(&(entered + 1_800)), "{raises:?}");
+}
+
+/// A variant of the claim that the record no longer holds (the record keeps the newest 40) and that is mined later is
+/// found by the look at the claimed payment's spend, adopted, and read: the care ends as confirmed.
+#[test]
+fn a_variant_missing_from_the_record_that_is_mined_later_ends_the_care_as_done() {
+    let entered = start_clock();
+    let maker = Maker::new(entered, entered + 20_000, 200_000);
+    script(Chain {
+        raises_fee: true,
+        reads_last: true,
+        then_read: Some(Box::new(|_, bytes| match bytes == hex_of(2050).as_slice() {
+            true => Ok(()),
+            false => pending(),
+        })),
+        then_look: Some(Box::new(move |now| match now >= entered + 3_000 {
+            true => Look::Spent(tx(2050)),
+            false => Look::Nothing,
+        })),
+        ..Default::default()
+    });
+    let (next, events) = maker.confirm();
+    assert!(matches!(next, Some(MakerSwapCommand::Finish)), "{next:?}");
+    assert!(matches!(events.as_slice(), [
+        MakerSwapEvent::TakerPaymentSpendConfirmed
+    ]));
 }

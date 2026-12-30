@@ -5,8 +5,10 @@
 //! gas limit after a look at the payment (R130); a claim on a UTXO-based coin that is not confirmed is broadcast again
 //! with the same bytes (R138). The version-two machines keep their own wait (`swap_v2_common.rs`).
 //!
-//! The maker reads within its cut-off with [`wait_for_own_claim`]. The taker has no deadline: its stage is in
-//! `taker_claim.rs` and shares the look, the claim and the resend of a failed claim with the maker's.
+//! The maker reads with [`wait_for_own_claim`]. Its care of the claim has no end by the wall clock (plan
+//! `claim-care-by-chain-time`, Part A): it ends when the claim is confirmed (done), when the taker's refund of the taker
+//! payment is confirmed (lost), or 30 days after the swap's last lock time. The taker's stage is in `taker_claim.rs` and
+//! shares the look, the claim and the resend of a failed claim with the maker's.
 
 use super::claim_fee_raise::{raise_pending_claim, send_fresh_claim, start_raise, ClaimRaise, RaiseAsk, RaiseEnd};
 use super::evidence_wait::{clock_secs, refund_in_text};
@@ -14,6 +16,7 @@ use super::payment_retry::without_signed_bytes;
 use super::recovery_record::{record_claim_variant, record_run_send_failure};
 use super::swap_v2_common::log_own_claim_line;
 use super::taker_swap::spend_secret;
+use super::taker_swap::REOPEN_LOOKBACK_SECS;
 use super::{RecoveredSwapAction, TransactionIdentifier, WAIT_CONFIRM_INTERVAL};
 use async_trait::async_trait;
 use coins::broadcast_watch::{hand_over_built, hand_over_outcome, BroadcastOutcome};
@@ -57,6 +60,9 @@ pub(super) struct ClaimWaitPacing {
     pub(super) raise_every_secs: u64,
     /// The interval of the looks and raises at and after the half point.
     pub(super) raise_late_secs: u64,
+    /// How long after the swap's last lock time the care of an own claim ends for good, in seconds (plan
+    /// `claim-care-by-chain-time`, decision 9); a test shortens it.
+    pub(super) care_limit_secs: u64,
     /// The clock of the deadline and of the broadcast pacing, in seconds since the epoch.
     pub(super) now_secs: fn() -> u64,
     /// One step of a pause of the taker's claim stages, which check between two steps whether the node is stopping;
@@ -74,6 +80,7 @@ pub(super) const CLAIM_WAIT_PACING: ClaimWaitPacing = ClaimWaitPacing {
     raise_first_secs: 600,
     raise_every_secs: 600,
     raise_late_secs: 180,
+    care_limit_secs: REOPEN_LOOKBACK_SECS,
     now_secs: clock_secs,
     pause_step: |secs| Timer::sleep(secs).boxed(),
     report: log_own_claim_line,
@@ -168,6 +175,14 @@ pub(super) trait OwnClaim: Sync {
     fn claim_coin(&self) -> &MmCoinEnum;
     /// Searches the counterparty's payment for a spend or a refund, within `bound_secs`.
     async fn look_at_claimed_payment(&self, bound_secs: f64) -> ClaimLook;
+    /// Whether the claimed coin's refund gate answers "can refund now" about the counterparty's payment, with that
+    /// payment's lock time (plan `claim-care-by-chain-time`, Part A, urgency). A gate that cannot be read, or does not
+    /// answer within `bound_secs`, counts as "not yet".
+    async fn claimed_payment_can_be_refunded(&self, bound_secs: f64) -> bool;
+    /// Whether `refund`, the counterparty's refund of the claimed payment that a look found, has the swap's required
+    /// confirmations of the claimed coin (at least one), read at `now` in seconds since the epoch. A read that gives no
+    /// answer counts as "no".
+    async fn claimed_refund_is_final(&self, refund: &TransactionEnum, now: u64) -> bool;
     /// Builds and sends the claim (see [`send_legacy_claim`]).
     fn send_claim(&self, step: Option<ClaimGasStep>) -> TransactionFut;
     /// The amount the claim takes, in units of the claim coin (plan `legacy-claim-finality-and-fee-raise`, part 3).
@@ -208,7 +223,8 @@ pub(super) struct ClaimWait {
     pub(super) claim: TransactionIdentifier,
     /// The confirmations one read asks for (R128 item 1, R133).
     pub(super) confirmations: u64,
-    /// The cut-off of the stage (R133).
+    /// The end of the care by the wall clock: 30 days after the swap's last lock time (plan `claim-care-by-chain-time`,
+    /// decision 9).
     pub(super) deadline: u64,
     /// The moment the stage was entered in this run.
     pub(super) entered_at: u64,
@@ -217,7 +233,8 @@ pub(super) struct ClaimWait {
 /// How a wait of a claim stage ended.
 pub(super) enum ClaimWaitEnd {
     Confirmed,
-    /// The deadline passed and the current claim is not confirmed; `last_error` is the error of the last read.
+    /// The 30 days after the swap's last lock time passed and the current claim is not confirmed; `last_error` is the
+    /// error of the last read.
     AtDeadline {
         claim: TransactionIdentifier,
         last_error: String,
@@ -227,7 +244,7 @@ pub(super) enum ClaimWaitEnd {
         claim: TransactionIdentifier,
         attempts: u32,
     },
-    /// A look found the counterparty's payment refunded (R131 item 2, R133 item 2).
+    /// A look found the counterparty's refund of the payment, and it has the required confirmations (the care is lost).
     Refunded {
         claim: TransactionIdentifier,
         /// How the refund is named in a text: its transaction hash, or for a refund by the chain the closing height and
@@ -330,8 +347,63 @@ pub(super) async fn send_failed_claim_again<C: OwnClaim + ?Sized>(
     }
 }
 
-/// Reads the confirmation of the current claim until it is confirmed, the deadline passes, the resends of this run
-/// are used up, or a look finds the payment refunded (R128 to R134, R138).
+/// The INFO line of the race between the claim and the counterparty's refund: the claimed coin's refund gate answers
+/// "can refund now" while the claim is not confirmed (plan `claim-care-by-chain-time`, Part A, urgency). `claim` is
+/// `None` while no claim was sent yet.
+pub(super) fn race_open_line(uuid: &Uuid, ticker: &str, claim: Option<&TransactionIdentifier>) -> String {
+    let claim = match claim {
+        Some(claim) => format!("the claim {:02x} is not confirmed yet", claim.tx_hash),
+        None => "the claim is not confirmed yet".to_owned(),
+    };
+    format!(
+        "Swap {}: the counterparty can now refund its {} payment, and {}",
+        id_for_log(uuid),
+        ticker,
+        claim
+    )
+}
+
+/// The text of the failed event that ends the care of a claim 30 days after the swap's last lock time (plan
+/// `claim-care-by-chain-time`, decision 9): the fixed opening phrase, the coin, the claim, and that
+/// `recover_funds_of_swap` applies. It names no node.
+pub(super) fn claim_care_limit_text(ticker: &str, claim: &TransactionIdentifier) -> String {
+    format!(
+        "{}the {} claim {:02x} is not confirmed 30 days after the last lock time of the swap; nothing more is sent; \
+         recover_funds_of_swap applies",
+        super::swap_v2_common::OWN_CLAIM_NOT_CONFIRMED_PHRASE,
+        ticker,
+        claim.tx_hash
+    )
+}
+
+/// The text of the failed event that ends the tries to send a claim 30 days after the swap's last lock time (plan
+/// `claim-care-by-chain-time`, Part C). It names no node.
+pub(super) fn claim_send_limit_text(ticker: &str) -> String {
+    format!(
+        "The claim of the {ticker} payment was not sent in the 30 days after the last lock time of the swap; nothing \
+         more is sent; recover_funds_of_swap applies"
+    )
+}
+
+/// The DEBUG line of a look that found the counterparty's refund of the payment without its required confirmations.
+pub(super) fn refund_not_final_line(uuid: &Uuid, ticker: &str, refund: &str) -> String {
+    format!(
+        "Swap {}: the counterparty's refund {} of the {} payment is not confirmed yet; nothing is sent, and the care of \
+         the claim goes on",
+        id_for_log(uuid),
+        refund,
+        ticker
+    )
+}
+
+/// Cares for the current claim until it is confirmed (done), the counterparty's refund of the claimed payment is
+/// confirmed (lost), the resends of this run are used up, or the 30 days of `wait.deadline` have passed (R128 to R134,
+/// R138; plan `claim-care-by-chain-time`, Part A).
+///
+/// Each round reads the claim for at most one rebroadcast interval, asks the claimed coin's refund gate once (the
+/// urgency: it opens the race and ends nothing), and looks at the claimed payment when a resend, a raise or a broadcast
+/// is due, or when no look was made for an interval. A refund that a look finds ends the care only when it has the
+/// required confirmations; a read or a look that gives no answer ends nothing.
 pub(super) async fn wait_for_own_claim<C: OwnClaim + ?Sized>(
     party: &C,
     wait: ClaimWait,
@@ -346,17 +418,10 @@ pub(super) async fn wait_for_own_claim<C: OwnClaim + ?Sized>(
     let report = pacing.report;
     let mut claim = wait.claim;
     // Plan `legacy-claim-finality-and-fee-raise`, part 3: on a coin that raises the fee of a pending claim, the stage
-    // starts from the newest variant of the recovery record, and looks and raises on its schedule until the deadline.
+    // starts from the newest variant of the recovery record, and looks and raises on its schedule until the care ends.
     let mut raise: Option<ClaimRaise> = None;
     if coin.raises_pending_claim_fee() {
-        let (current, started) = Box::pin(start_raise(
-            party,
-            &claim,
-            wait.entered_at,
-            Some(wait.deadline),
-            &pacing,
-        ))
-        .await;
+        let (current, started) = Box::pin(start_raise(party, &claim, wait.entered_at, &pacing)).await;
         claim = current;
         raise = Some(started);
     }
@@ -366,11 +431,17 @@ pub(super) async fn wait_for_own_claim<C: OwnClaim + ?Sized>(
     let mut next_broadcast = wait.entered_at + interval;
     // R138 item 1: a read that answered "mined and failed" stops the broadcasts of that claim.
     let mut broadcast_stopped = false;
+    // The care looks at the claimed payment at least once an interval, on every coin: that is how it sees the
+    // counterparty's refund (plan `claim-care-by-chain-time`, Part A).
+    let mut next_look = wait.entered_at + interval;
+    // Whether the race between the claim and the counterparty's refund is open; it stays open until the care ends.
+    let mut race_open = false;
     loop {
         let now = (pacing.now_secs)();
-        // A read may wait at most until the stage deadline; on a coin of R138 at most until the next broadcast, and on a
-        // coin that raises the fee of a pending claim at most until the next look and raise: the earlier of the two.
-        let mut read_until = wait.deadline;
+        // A read may wait at most until the end of the care and the next look; on a coin of R138 at most until the next
+        // broadcast, and on a coin that raises the fee of a pending claim at most until the next look and raise: the
+        // earliest of them.
+        let mut read_until = wait.deadline.min(next_look.max(now));
         if rebroadcasts && !broadcast_stopped {
             read_until = read_until.min(next_broadcast.max(now));
         }
@@ -398,6 +469,11 @@ pub(super) async fn wait_for_own_claim<C: OwnClaim + ?Sized>(
                 last_error: error,
             };
         }
+        // The urgency: the gate ends nothing, and a gate that cannot be read counts as "not yet".
+        if !race_open && party.claimed_payment_can_be_refunded(pacing.look_bound_secs).await {
+            race_open = true;
+            report(Level::Info, race_open_line(uuid, ticker, Some(&claim)));
+        }
 
         if is_mined_and_failed(&error) {
             broadcast_stopped = true;
@@ -406,7 +482,9 @@ pub(super) async fn wait_for_own_claim<C: OwnClaim + ?Sized>(
                 return ClaimWaitEnd::AttemptsUsedUp { claim, attempts };
             }
             // R130 item 2: a look at the counterparty's payment before each resend.
-            match party.look_at_claimed_payment(pacing.look_bound_secs).await {
+            let look = party.look_at_claimed_payment(pacing.look_bound_secs).await;
+            next_look = (pacing.now_secs)() + interval;
+            match look {
                 // The claim read from the HTLC record was never sent; the state of the HTLC says it is final.
                 ClaimLook::Spent(tx) if tx.is_claim_from_record() => return ClaimWaitEnd::Confirmed,
                 ClaimLook::Spent(tx) => {
@@ -416,10 +494,13 @@ pub(super) async fn wait_for_own_claim<C: OwnClaim + ?Sized>(
                     report(Level::Info, claim_adopted_line(uuid, ticker, &claim));
                 },
                 ClaimLook::Refunded(tx) => {
-                    return ClaimWaitEnd::Refunded {
-                        claim,
-                        refund: refund_in_text(&tx),
+                    if party.claimed_refund_is_final(&tx, (pacing.now_secs)()).await {
+                        return ClaimWaitEnd::Refunded {
+                            claim,
+                            refund: refund_in_text(&tx),
+                        };
                     }
+                    report(Level::Debug, refund_not_final_line(uuid, ticker, &refund_in_text(&tx)));
                 },
                 ClaimLook::Undetermined(reason) => report(
                     Level::Debug,
@@ -455,7 +536,9 @@ pub(super) async fn wait_for_own_claim<C: OwnClaim + ?Sized>(
             // Plan part 3: a look before each raise. Plan part 4: on a UTXO coin a due raise runs before a broadcast of
             // R138 due at the same time, and a replacement that was sent moves that broadcast an interval on.
             raise.attempted((pacing.now_secs)(), &pacing);
-            let raise_now = match party.look_at_claimed_payment(pacing.look_bound_secs).await {
+            let look = party.look_at_claimed_payment(pacing.look_bound_secs).await;
+            next_look = (pacing.now_secs)() + interval;
+            let raise_now = match look {
                 // The claim read from the HTLC record was never sent; the state of the HTLC says it is final.
                 ClaimLook::Spent(tx) if tx.is_claim_from_record() => return ClaimWaitEnd::Confirmed,
                 ClaimLook::Spent(tx) => {
@@ -471,10 +554,14 @@ pub(super) async fn wait_for_own_claim<C: OwnClaim + ?Sized>(
                     rebroadcasts
                 },
                 ClaimLook::Refunded(tx) => {
-                    return ClaimWaitEnd::Refunded {
-                        claim,
-                        refund: refund_in_text(&tx),
+                    if party.claimed_refund_is_final(&tx, (pacing.now_secs)()).await {
+                        return ClaimWaitEnd::Refunded {
+                            claim,
+                            refund: refund_in_text(&tx),
+                        };
                     }
+                    report(Level::Debug, refund_not_final_line(uuid, ticker, &refund_in_text(&tx)));
+                    false
                 },
                 // The reason may name nodes: this line leaves it out.
                 ClaimLook::Undetermined(_) => {
@@ -513,7 +600,9 @@ pub(super) async fn wait_for_own_claim<C: OwnClaim + ?Sized>(
             // Plan part 4: on a coin that raises the fee of a pending claim the newest variant is broadcast.
             let newest = raise.as_ref().and_then(ClaimRaise::newest).cloned();
             // R138 item 2: a look before each broadcast.
-            match party.look_at_claimed_payment(pacing.look_bound_secs).await {
+            let look = party.look_at_claimed_payment(pacing.look_bound_secs).await;
+            next_look = (pacing.now_secs)() + interval;
+            match look {
                 // The claim read from the HTLC record was never sent; the state of the HTLC says it is final.
                 ClaimLook::Spent(tx) if tx.is_claim_from_record() => return ClaimWaitEnd::Confirmed,
                 ClaimLook::Spent(tx) if tx.tx_hash() == claim.tx_hash => (),
@@ -525,10 +614,13 @@ pub(super) async fn wait_for_own_claim<C: OwnClaim + ?Sized>(
                     report(Level::Info, claim_adopted_line(uuid, ticker, &claim));
                 },
                 ClaimLook::Refunded(tx) => {
-                    return ClaimWaitEnd::Refunded {
-                        claim,
-                        refund: refund_in_text(&tx),
+                    if party.claimed_refund_is_final(&tx, (pacing.now_secs)()).await {
+                        return ClaimWaitEnd::Refunded {
+                            claim,
+                            refund: refund_in_text(&tx),
+                        };
                     }
+                    report(Level::Debug, refund_not_final_line(uuid, ticker, &refund_in_text(&tx)));
                 },
                 ClaimLook::Undetermined(reason) => report(
                     Level::Debug,
@@ -561,6 +653,44 @@ pub(super) async fn wait_for_own_claim<C: OwnClaim + ?Sized>(
                         },
                     }
                 },
+            }
+        } else if (pacing.now_secs)() >= next_look {
+            // A coin that has no resend, raise or broadcast due is looked at all the same: the counterparty's refund
+            // of the payment is a chain fact that ends the care (plan `claim-care-by-chain-time`, Part A).
+            let look = party.look_at_claimed_payment(pacing.look_bound_secs).await;
+            next_look = (pacing.now_secs)() + interval;
+            match look {
+                // The claim read from the HTLC record was never sent; the state of the HTLC says it is final.
+                ClaimLook::Spent(tx) if tx.is_claim_from_record() => return ClaimWaitEnd::Confirmed,
+                ClaimLook::Spent(tx) if tx.tx_hash() == claim.tx_hash => (),
+                ClaimLook::Spent(tx) => {
+                    claim = identifier(&tx);
+                    if let Some(raise) = raise.as_mut() {
+                        raise.hold(&claim);
+                    }
+                    broadcast_stopped = false;
+                    next_broadcast = (pacing.now_secs)() + interval;
+                    report(Level::Info, claim_adopted_line(uuid, ticker, &claim));
+                },
+                ClaimLook::Refunded(tx) => {
+                    if party.claimed_refund_is_final(&tx, (pacing.now_secs)()).await {
+                        return ClaimWaitEnd::Refunded {
+                            claim,
+                            refund: refund_in_text(&tx),
+                        };
+                    }
+                    report(Level::Debug, refund_not_final_line(uuid, ticker, &refund_in_text(&tx)));
+                },
+                // The reason may name nodes: this line leaves it out.
+                ClaimLook::Undetermined(_) => report(
+                    Level::Debug,
+                    format!(
+                        "Swap {}: the look at the {} payment gave no answer, the care goes on",
+                        id_for_log(uuid),
+                        ticker
+                    ),
+                ),
+                ClaimLook::Nothing => (),
             }
         }
         Timer::sleep(pacing.read_retry_secs).await;
@@ -778,7 +908,7 @@ pub(super) mod scripted {
     use super::*;
     use coins::swap_evidence::{mined_and_failed, undetermined};
     use coins::utxo::UtxoTx;
-    use coins::{MarketCoinOps, SwapOps, TestCoin, TransactionErr};
+    use coins::{CanRefundHtlc, MarketCoinOps, SwapOps, TestCoin, TransactionErr};
     use mocktopus::mocking::*;
     use std::cell::RefCell;
     use std::collections::VecDeque;
@@ -850,10 +980,26 @@ pub(super) mod scripted {
         pub(crate) raise_firsts: Vec<Vec<u8>>,
         /// The named minimum given to each ask to replace.
         pub(crate) raise_rates: Vec<Option<u64>>,
+        /// The answer of the claimed coin's height from the clock; the clock itself when unset, so that every ask
+        /// finds a new block.
+        pub(crate) then_height: Option<ThenHeight>,
+        /// The answers of the claimed coin's refund gate about the counterparty's payment, in order; "not yet" when
+        /// used up, and `then_gate` decides after that when it is set.
+        pub(crate) gates: VecDeque<Result<CanRefundHtlc, String>>,
+        /// The answer of the refund gate when `gates` is used up, from the clock.
+        pub(crate) then_gate: Option<ThenGate>,
+        /// The lock times each ask of the refund gate was given.
+        pub(crate) gate_locks: Vec<u64>,
     }
 
     /// The variants given to one ask to replace the claim, oldest first, and the refused replacement it was given.
     pub(crate) type RaiseArgs = (Vec<Vec<u8>>, Option<Vec<u8>>);
+
+    /// The answer of the claimed coin's height from the clock.
+    pub(crate) type ThenHeight = Box<dyn FnMut(u64) -> Result<u64, String>>;
+
+    /// The answer of the refund gate from the clock.
+    pub(crate) type ThenGate = Box<dyn FnMut(u64) -> Result<CanRefundHtlc, String>>;
 
     /// The answer of an ask to replace the pending claim from the clock and the variants it was given.
     pub(crate) type ThenRaise = Box<dyn FnMut(u64, &[Vec<u8>]) -> ClaimReplacement>;
@@ -941,6 +1087,7 @@ pub(super) mod scripted {
             raise_first_secs: CLAIM_WAIT_PACING.raise_first_secs,
             raise_every_secs: CLAIM_WAIT_PACING.raise_every_secs,
             raise_late_secs: CLAIM_WAIT_PACING.raise_late_secs,
+            care_limit_secs: CLAIM_WAIT_PACING.care_limit_secs,
             now_secs: clock,
             pause_step: |secs| {
                 advance(secs as u64);
@@ -1048,6 +1195,24 @@ pub(super) mod scripted {
                 c.raise_rates.push(claim.named_min_rate);
             });
             let answer = next_raise(claim.variants, claim.fee_floor);
+            MockResult::Return(Box::pin(futures::future::ready(answer)))
+        });
+        TestCoin::current_block.mock_safe(|_| {
+            let answer = with_chain(|c| match c.then_height.as_mut() {
+                Some(then) => then(clock()),
+                None => Ok(clock()),
+            });
+            MockResult::Return(Box::new(futures01::future::result(answer)))
+        });
+        TestCoin::can_refund_htlc_of_payment.mock_safe(|_, _, _, lock| {
+            let answer = with_chain(|c| {
+                c.gate_locks.push(lock);
+                match (c.gates.pop_front(), c.then_gate.as_mut()) {
+                    (Some(answer), _) => answer,
+                    (None, Some(then)) => then(clock()),
+                    (None, None) => Ok(CanRefundHtlc::HaveToWait(60)),
+                }
+            });
             MockResult::Return(Box::pin(futures::future::ready(answer)))
         });
         TestCoin::send_raw_tx_bytes.mock_safe(|_, bytes| {

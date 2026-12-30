@@ -64,15 +64,17 @@ pub(super) fn not_past_the_lead(now: u64, at: u64, lock: u64) -> u64 {
 }
 
 /// The pause after the failed try number `tries` (counted from 1) that ended at `now`, in seconds; `lock` is the lock
-/// time of the maker payment.
-pub(super) fn claim_pause_secs(tries: u32, now: u64, lock: u64) -> u64 {
+/// time of the maker payment. While the race is open (`race_open`: the maker coin's refund gate answers "can refund
+/// now" and the claim is not confirmed) no pause grows past [`SHORT_PAUSE_SECS`], and the hourly step of the tries
+/// long after the lock time is not taken (plan `claim-care-by-chain-time`, decision 13); the quick tries stay.
+pub(super) fn claim_pause_secs(tries: u32, now: u64, lock: u64, race_open: bool) -> u64 {
     let pause = match tries.checked_sub(QUICK_TRIES) {
         None => QUICK_PAUSE_SECS,
-        Some(_) if now >= lock.saturating_add(HOURLY_AFTER_LOCK_SECS) => HOURLY_SECS,
+        Some(_) if !race_open && now >= lock.saturating_add(HOURLY_AFTER_LOCK_SECS) => HOURLY_SECS,
         Some(later) => {
             let place = (later as usize).min(LATER_PAUSES_SECS.len() - 1);
             let pause = LATER_PAUSES_SECS[place];
-            if now >= lead_moment(lock) && now < lock.saturating_add(SHORT_PAUSES_AFTER_LOCK_SECS) {
+            if race_open || (now >= lead_moment(lock) && now < lock.saturating_add(SHORT_PAUSES_AFTER_LOCK_SECS)) {
                 pause.min(SHORT_PAUSE_SECS)
             } else {
                 pause
@@ -117,10 +119,11 @@ pub(super) struct UnansweredLooks {
 }
 
 impl UnansweredLooks {
-    /// Counts a look that ended at `now`, and answers the pause after it in seconds.
-    pub(super) fn pause_after(&mut self, now: u64, lock: u64) -> u64 {
+    /// Counts a look that ended at `now`, and answers the pause after it in seconds; `race_open` is as for
+    /// [`claim_pause_secs`].
+    pub(super) fn pause_after(&mut self, now: u64, lock: u64, race_open: bool) -> u64 {
         let since = *self.since.get_or_insert(now);
-        let pause = unanswered_look_pause_secs(since, self.later, now, lock);
+        let pause = unanswered_look_pause_secs(since, self.later, now, lock, race_open);
         if now >= since.saturating_add(QUICK_LOOKS_SECS) {
             self.later = self.later.saturating_add(1);
         }
@@ -133,31 +136,37 @@ impl UnansweredLooks {
 
 /// The pause after a look without an agreed answer that is not followed by a send. `since` is the moment of the first
 /// of these looks in a row, and `later_looks` the number of those made after [`QUICK_LOOKS_SECS`].
-fn unanswered_look_pause_secs(since: u64, later_looks: u32, now: u64, lock: u64) -> u64 {
+fn unanswered_look_pause_secs(since: u64, later_looks: u32, now: u64, lock: u64, race_open: bool) -> u64 {
     if now < since.saturating_add(QUICK_LOOKS_SECS) {
         not_past_the_lead(now, now + QUICK_LOOK_PAUSE_SECS, lock) - now
     } else {
-        claim_pause_secs(QUICK_TRIES.saturating_add(later_looks), now, lock)
+        claim_pause_secs(QUICK_TRIES.saturating_add(later_looks), now, lock, race_open)
     }
 }
 
 /// The pause after look number `looks` (counted from 1) in a row that found a refund of the maker payment without a
 /// confirmation.
 pub(super) fn unconfirmed_refund_pause_secs(looks: u32, now: u64, lock: u64) -> u64 {
-    claim_pause_secs((QUICK_TRIES - 1).saturating_add(looks), now, lock).min(SHORT_PAUSE_SECS)
+    claim_pause_secs((QUICK_TRIES - 1).saturating_add(looks), now, lock, false).min(SHORT_PAUSE_SECS)
 }
 
 /// When a claim that was mined and failed may be sent again after `resends` resends of the run, or a claim whose state
 /// cannot be read may be replaced again after `resends` such replacements of the run, the last one at `now`: the first
 /// [`QUICK_TRIES`] follow the reads, the later ones are [`HOURLY_SECS`] apart, and one is made at the moment
-/// [`LEAD_BEFORE_LOCK_SECS`] before the lock time.
-pub(super) fn next_resend_at(resends: u32, now: u64, lock: u64) -> u64 {
+/// [`LEAD_BEFORE_LOCK_SECS`] before the lock time. While the race with the counterparty's refund is open
+/// (`race_open`; plan `claim-care-by-chain-time`, Part C) the later ones are [`RACE_RESEND_SECS`] apart, as the
+/// broadcasts of R138 are.
+pub(super) fn next_resend_at(resends: u32, now: u64, lock: u64, race_open: bool) -> u64 {
     if resends < QUICK_TRIES {
         now
     } else {
-        not_past_the_lead(now, now + HOURLY_SECS, lock)
+        let pause = if race_open { RACE_RESEND_SECS } else { HOURLY_SECS };
+        not_past_the_lead(now, now + pause, lock)
     }
 }
+
+/// The pause between the resends of a claim that was mined and failed while the race is open.
+pub(super) const RACE_RESEND_SECS: u64 = 600;
 
 /// Whether a look at the maker payment may be followed by a send: of the claim in the send stage, of a new claim or of
 /// the bytes of a UTXO claim in the confirm stage.
@@ -324,30 +333,68 @@ mod tests {
         ];
         for (tries, now, pause) in cases {
             assert_eq!(
-                claim_pause_secs(tries, now, LOCK),
+                claim_pause_secs(tries, now, LOCK, false),
                 pause,
                 "try {tries} at {} s from the lock time",
                 now as i64 - LOCK as i64
             );
         }
         // A lock time that is not known (zero) leaves the hourly tries.
-        assert_eq!(claim_pause_secs(7, LOCK, 0), HOUR);
+        assert_eq!(claim_pause_secs(7, LOCK, 0, false), HOUR);
+    }
+
+    /// Plan `claim-care-by-chain-time`, decision 13: while the race is open the pauses of the tries stay at five minutes,
+    /// near the lock time, long after it and past 24 hours, and the quick tries stay.
+    #[test]
+    fn with_the_race_open_no_pause_of_the_tries_grows_past_5_minutes() {
+        for now in [LOCK - 10 * HOUR, LOCK, LOCK + HOUR, LOCK + 24 * HOUR, LOCK + 300 * HOUR] {
+            // The quick tries stay as they are.
+            for tries in 1..QUICK_TRIES {
+                assert_eq!(
+                    claim_pause_secs(tries, now, LOCK, true),
+                    claim_pause_secs(tries, now, LOCK, false)
+                );
+            }
+            for tries in QUICK_TRIES..60 {
+                let pause = claim_pause_secs(tries, now, LOCK, true);
+                // A pause is cut short at the moment 30 minutes before the lock time, as without the race.
+                assert!(
+                    pause <= 5 * MINUTE,
+                    "try {tries} at {} s from the lock: {pause} s",
+                    now as i64 - LOCK as i64
+                );
+            }
+        }
+        // From the lock time on, past 24 hours: five minutes where the hourly step was.
+        assert_eq!(claim_pause_secs(7, LOCK + 24 * HOUR, LOCK, true), 5 * MINUTE);
+        assert_eq!(claim_pause_secs(900, LOCK + 300 * HOUR, LOCK, true), 5 * MINUTE);
+        // A look without an agreed answer follows the same cap once its quick looks are over.
+        let start = LOCK + 30 * HOUR;
+        for later_looks in 0..30 {
+            let pause = unanswered_look_pause_secs(start, later_looks, start + 10 * MINUTE, LOCK, true);
+            assert!(pause <= 5 * MINUTE, "{later_looks}: {pause}");
+        }
+        // The hourly pause and the long ones come back without the race.
+        assert_eq!(claim_pause_secs(7, LOCK + 24 * HOUR, LOCK, false), HOUR);
     }
 
     #[test]
     fn a_look_without_an_answer_is_repeated_every_30_seconds_for_10_minutes_and_then_at_the_pauses() {
         let start = LOCK - 10 * HOUR;
-        assert_eq!(unanswered_look_pause_secs(start, 0, start, LOCK), 30);
-        assert_eq!(unanswered_look_pause_secs(start, 0, start + 10 * MINUTE - 1, LOCK), 30);
+        assert_eq!(unanswered_look_pause_secs(start, 0, start, LOCK, false), 30);
+        assert_eq!(
+            unanswered_look_pause_secs(start, 0, start + 10 * MINUTE - 1, LOCK, false),
+            30
+        );
         for (later_looks, pause) in [(0, 1), (1, 2), (2, 5), (3, 10), (4, 15), (5, 15)] {
             let now = start + 10 * MINUTE;
             assert_eq!(
-                unanswered_look_pause_secs(start, later_looks, now, LOCK),
+                unanswered_look_pause_secs(start, later_looks, now, LOCK, false),
                 pause * MINUTE
             );
         }
         let near = LOCK - 30 * MINUTE - 10;
-        assert_eq!(unanswered_look_pause_secs(near, 0, near, LOCK), 10);
+        assert_eq!(unanswered_look_pause_secs(near, 0, near, LOCK, false), 10);
     }
 
     #[test]
@@ -380,12 +427,16 @@ mod tests {
     fn a_failed_claim_is_sent_again_once_an_hour_after_three_resends() {
         let far = LOCK - 10 * HOUR;
         for resends in 0..3 {
-            assert_eq!(next_resend_at(resends, far, LOCK), far);
+            assert_eq!(next_resend_at(resends, far, LOCK, false), far);
         }
-        assert_eq!(next_resend_at(3, far, LOCK), far + HOUR);
-        assert_eq!(next_resend_at(9, far, LOCK), far + HOUR);
-        assert_eq!(next_resend_at(3, LOCK - HOUR, LOCK), LOCK - 30 * MINUTE);
-        assert_eq!(next_resend_at(3, LOCK - 30 * MINUTE, LOCK), LOCK + 30 * MINUTE);
+        assert_eq!(next_resend_at(3, far, LOCK, false), far + HOUR);
+        // With the race open the later resends are 600 s apart; the quick ones are as before.
+        assert_eq!(next_resend_at(3, far, LOCK, true), far + 10 * MINUTE);
+        assert_eq!(next_resend_at(9, far, LOCK, true), far + 10 * MINUTE);
+        assert_eq!(next_resend_at(1, far, LOCK, true), far);
+        assert_eq!(next_resend_at(9, far, LOCK, false), far + HOUR);
+        assert_eq!(next_resend_at(3, LOCK - HOUR, LOCK, false), LOCK - 30 * MINUTE);
+        assert_eq!(next_resend_at(3, LOCK - 30 * MINUTE, LOCK, false), LOCK + 30 * MINUTE);
     }
 
     #[test]

@@ -372,6 +372,7 @@ pub enum FoundSwapTxSpend {
     /// identifier of R14.
     RefundedWithoutTx,
 }
+#[derive(Debug, PartialEq)]
 pub enum CanRefundHtlc {
     CanRefundNow,
     // returns the number of seconds to sleep before HTLC becomes refundable

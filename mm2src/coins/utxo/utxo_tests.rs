@@ -17826,3 +17826,24 @@ fn confirmed_first_own_change_is_unconfirmed_until_listed_as_confirmed() {
         (native_outpoint(2), UnspentConfirmation::Confirmed),
     ]);
 }
+
+/// The default body of `SwapOps::can_refund_htlc_of_payment`, on a coin that does not override it: it answers as the
+/// gate of the lock time (plan `claim-care-by-chain-time`, decision 7). A lock time that is still ahead is answered
+/// without a node, so no network is needed.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_default_gate_of_a_payment_is_the_gate_of_the_lock_time_on_a_utxo_coin() {
+    use crate::CanRefundHtlc;
+    use futures::compat::Future01CompatExt;
+
+    let coin = trezor_policy_coin_for_test("TICKER");
+    let lock = now_ms() / 1000 + 10_000;
+    let by_lock = block_on(coin.can_refund_htlc(lock).compat()).unwrap();
+    let by_payment = block_on(coin.can_refund_htlc_of_payment(&[1, 2, 3], &[4, 5, 6], lock)).unwrap();
+    match (by_lock, by_payment) {
+        (CanRefundHtlc::HaveToWait(a), CanRefundHtlc::HaveToWait(b)) => {
+            assert!(a.abs_diff(b) <= 1 && a > 0, "{a} and {b}")
+        },
+        other => panic!("the answers differ: {other:?}"),
+    }
+}

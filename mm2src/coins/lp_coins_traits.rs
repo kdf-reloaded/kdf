@@ -752,6 +752,21 @@ pub trait SwapOps {
         )))
     }
 
+    /// [`SwapOps::can_refund_htlc`] for the payment `payment_tx` of the swap with `secret_hash`, which is locked until
+    /// `locktime` (plan `claim-care-by-chain-time`, decision 7). The caller that asks about a payment it can name uses
+    /// this form, so that a coin whose refund depends on more than the lock time can answer by the payment itself.
+    ///
+    /// The default answers as [`SwapOps::can_refund_htlc`] does for `locktime`, so no other coin and no other caller of
+    /// that method changes.
+    async fn can_refund_htlc_of_payment(
+        &self,
+        _payment_tx: &[u8],
+        _secret_hash: &[u8],
+        locktime: u64,
+    ) -> Result<CanRefundHtlc, String> {
+        self.can_refund_htlc(locktime).compat().await
+    }
+
     /// CRD ch.39 R39.5.13. When the refund broadcast of this coin was rejected with `rejection` (the plain
     /// text of the failure) and the rejection says that the transaction is not yet final, returns the part
     /// of the node's text worth logging; the refund stage then waits and goes back to the refund gate

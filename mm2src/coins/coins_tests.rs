@@ -514,3 +514,29 @@ fn test_update_coin_config_invalid_etomic() {
     let error = update_coins_config(conf).err().unwrap();
     assert!(error.contains("Expected etomic as string, found"));
 }
+
+// ── The refund gate of a payment (plan `claim-care-by-chain-time`, decision 7) ──────────────────────────────────
+
+mod refund_gate_of_a_payment {
+    use crate::{CanRefundHtlc, SwapOps, TestCoin};
+    use common::{block_on, now_ms};
+
+    /// The default of the new method asks the gate of the lock time and nothing else, so every coin that does not
+    /// override it answers as before.
+    #[test]
+    fn the_default_answers_as_the_gate_of_the_lock_time() {
+        let coin = TestCoin::new("TEST");
+        let now = now_ms() / 1000;
+        for lock in [1, now - 10, now + 1_000] {
+            let by_lock = block_on(futures::compat::Future01CompatExt::compat(coin.can_refund_htlc(lock)));
+            let by_payment = block_on(coin.can_refund_htlc_of_payment(&[1, 2, 3], &[4, 5, 6], lock));
+            match (by_lock, by_payment) {
+                (Ok(CanRefundHtlc::CanRefundNow), Ok(CanRefundHtlc::CanRefundNow)) => (),
+                (Ok(CanRefundHtlc::HaveToWait(a)), Ok(CanRefundHtlc::HaveToWait(b))) => {
+                    assert!(a.abs_diff(b) <= 1, "{a} and {b} for the lock {lock}")
+                },
+                other => panic!("the answers differ for the lock {lock}: {other:?}"),
+            }
+        }
+    }
+}
