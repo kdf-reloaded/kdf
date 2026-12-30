@@ -352,7 +352,12 @@ and the payment check looks for the payment later. The job counts once its fee c
 
 **v2 job message (planned).** A job counts against the watcher's limits only after its output is found on the
 chain. The limits of v1 apply to each verified job. Each job of a swap is admitted and counted on its own, so one
-swap takes up to three places. A job is keyed by the funding identifier and the signer's key.
+swap takes up to three places. A job is keyed by the funding identifier, the signer's key and the kind of job.
+The output, as read from the chain, must be worth at least what the watcher's own node asks of that coin to
+start a swap; it is the same rule, with the node's own settings. Every field of the message has a length
+bound, and so has the whole message; a message over a bound is dropped when it is decoded. A message whose
+output is not on the chain yet, or whose coin has no fee reading yet, waits in a waiting room with bounds: at
+most 256 messages, one per key, each for at most 10 minutes.
 
 Sources: [CRD ch.09][ch09], §9.10B B6 and B7 and the status notes of 2026-12-22 and 2026-12-23;
 [plan `v1-taker-watchers`][p-v1t], decision D6 and PR 2; [plan `v2-swap-watchers`][p-v2], section 4
