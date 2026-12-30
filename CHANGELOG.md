@@ -35,6 +35,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   exists, so a new database starts without this line. What the cleanup removes is unchanged, and a cleanup that
   really fails is still logged at the error level. Detail: PR #776.
 
+#### Orders
+
+- **Maker orders of a shielded coin (ARRR) are no longer cancelled or shrunk while the change of the node's own
+  transaction waits for a block.** Several sell orders can be backed by one shielded note. When one of them is
+  partly filled, its payment spends the whole note, and the change comes back as a new note that is not spendable
+  until a block mines it. Until then the spendable balance was 0, and the node cancelled the other orders or cut
+  their volume for good.
+  - *Volume:* where the node sizes its maker orders after a balance change, and where it announces a missing order
+    again, it now counts its own unconfirmed change of the coin as still owned. In light mode this is the wallet's
+    own unmined notes; with a native daemon it is the notes without a confirmation that the daemon marks as change.
+    Funds that arrive from another sender are not counted. Swaps and their payments still use only the spendable
+    balance.
+  - *Pause:* while the spendable notes cannot pay an order's minimum volume and its fee, and own change is
+    unconfirmed, the orders of the pair are paused, as the orders of a UTXO coin are when too many of the wallet's
+    transactions wait for a block. They are not announced, a taker's request is not answered, and they stay saved.
+    `my_orders`, `order_status` and `setprice` show `"paused": true` and a `paused_reason` such as
+    `"ARRR: the change of an own transaction is not confirmed yet"`. Once the change is mined, the orders are
+    announced again with their full volume, without any action by the user.
+  - *Taker:* a `buy` or `sell` that spends a shielded coin still gets the balance error while its own change waits
+    for a block, because its balance check comes first. A taker swap that reaches its start while the coin's own
+    change waits for a block, and that the change would cover, ends before the taker fee with the same text; nothing
+    is spent. When not even the change would cover it, the swap's balance checks answer as before.
+  - *Not changed:* funds that really left the wallet, such as a withdrawal, still cancel an order below its minimum
+    and shrink one above it. No new message or field goes to peers, and other coins behave as before.
+  - *Native daemon limits:* the node checks the pause again when the block height moves, so a pause can start up to
+    one block late; the volume rule above protects the orders in that time. Whether a note is change rests on the
+    daemon's `change` field of `z_listunspent`.
+  - Detail: PR #778.
+
 ## [0.6.1-beta.1] — 2026-12-28
 
 ### Fixed

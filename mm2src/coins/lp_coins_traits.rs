@@ -1276,6 +1276,13 @@ pub trait MmCoin: SwapOps + WatcherOps + MarketCoinOps + fmt::Debug + Send + Syn
     /// backend does not report new blocks by itself and a new block could change the judgement.
     async fn unconfirmed_chain_changed(&self, _last: crate::ChainRoomState) -> bool { false }
 
+    /// The value of the node's own unconfirmed change of this coin: what the coin's own transactions sent back to the
+    /// wallet and no block has mined yet (maintainer decision of 2026-12-30, Reloaded-original). It is not spendable
+    /// and never funds a swap; the sizing of the maker orders counts it as still owned, so that an order is neither
+    /// cancelled nor shrunk while a partly filled neighbor's change is on its way. Receipts from other senders are not
+    /// counted. The default, for a coin whose spendable balance already holds its unconfirmed change, is zero.
+    async fn own_unconfirmed_change(&self) -> BigDecimal { BigDecimal::from(0) }
+
     /// Reserves `places` in this coin's chain for the swap `uuid` without a check: a swap taking its places back after
     /// a restart, or a version-two swap at its start. The default keeps no ledger.
     fn reserve_chain_places(&self, _uuid: crate::SwapKey, _places: u32) {}

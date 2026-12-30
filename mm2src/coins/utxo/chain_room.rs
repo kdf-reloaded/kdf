@@ -80,6 +80,17 @@ pub(crate) fn unconfirmed_chain_limit_from_conf(conf: &Json) -> Result<u32, Stri
         .ok_or_else(|| value.to_string())
 }
 
+/// Why a swap or a withdraw has no room.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ChainRoomCause {
+    /// The wallet's chain of unconfirmed transactions is too long; `count` and `limit` of the refusal tell by how much.
+    #[default]
+    ChainLength,
+    /// A shielded coin whose spendable notes cannot fund the send while the change of the node's own transaction is not
+    /// confirmed yet (maintainer decision of 2026-12-30, Reloaded-original); `count` and `limit` are `0`.
+    ChangeUnconfirmed,
+}
+
 /// The refusal of a swap or a withdraw whose coin's chain of unconfirmed transactions has no room for it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ChainRoomRefusal {
@@ -88,16 +99,36 @@ pub struct ChainRoomRefusal {
     pub count: u64,
     /// `L - M`.
     pub limit: u64,
+    pub cause: ChainRoomCause,
+}
+
+impl ChainRoomRefusal {
+    /// The refusal of a shielded coin whose own change is not confirmed yet.
+    pub fn change_unconfirmed(ticker: &str) -> ChainRoomRefusal {
+        ChainRoomRefusal {
+            ticker: ticker.to_owned(),
+            count: 0,
+            limit: 0,
+            cause: ChainRoomCause::ChangeUnconfirmed,
+        }
+    }
 }
 
 impl fmt::Display for ChainRoomRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{}: too many of this wallet's transactions are waiting for a block ({} of {}); wait for the next block \
-             and try again",
-            self.ticker, self.count, self.limit
-        )
+        match self.cause {
+            ChainRoomCause::ChainLength => write!(
+                f,
+                "{}: too many of this wallet's transactions are waiting for a block ({} of {}); wait for the next \
+                 block and try again",
+                self.ticker, self.count, self.limit
+            ),
+            ChainRoomCause::ChangeUnconfirmed => write!(
+                f,
+                "{}: the change of an own transaction is not confirmed yet",
+                self.ticker
+            ),
+        }
     }
 }
 
@@ -122,6 +153,7 @@ pub fn chain_room_verdict(
             ticker: ticker.to_owned(),
             count,
             limit,
+            cause: ChainRoomCause::ChainLength,
         })
     }
 }
