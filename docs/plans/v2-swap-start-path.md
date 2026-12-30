@@ -115,7 +115,7 @@ In short, from ch.13 §13.7B and the ch.52 note after R5 (the rows `v2.6.0-beta`
    *Added 2026-12-30:* two steps follow this one, each its own PR, before step 2:
    - **Saved before broadcast.** The taker funding and the maker payment are signed once and saved before their
      broadcast, and a step that runs again broadcasts the saved transaction (CRD ch.52 R4 and T2; status note of
-     2026-12-30 after R44). Standard UTXO coins only; the EVM part waits for step 2. In PR #PRNUM.
+     2026-12-30 after R44). Standard UTXO coins only; the EVM part waits for step 2. In PR #773.
    - **On the chain.** The maker checks that the taker funding is on the chain before it pays, and the taker
      checks the maker payment the same way (CRD ch.52 R20 and R29).
 2. **The EVM start.** The tag `2` and the fresh start for EVM pairs and mixed UTXO and EVM pairs, when every EVM

@@ -185,7 +185,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   <uuid>.json` in the database directory, before their broadcast. A step that runs again, for example after a
   restart, broadcasts the saved transaction and signs nothing. The swap's database row and its events are not
   changed. The taker now repeats its funding information for the whole wait for the maker's payment, also after a
-  restart. EVM coins are not changed. Detail: PR #PRNUM; plan `v2-swap-start-path` step 1, *Added 2026-12-30*; CRD
+  restart. EVM coins are not changed. Detail: PR #773; plan `v2-swap-start-path` step 1, *Added 2026-12-30*; CRD
   ch.52, status note of 2026-12-30 after R44.
 - **A watcher that waits to refund still claims the maker payment when the maker's claim appears.** A watcher job
   that had decided to refund the taker payment waited for the taker coin to let the refund go and did not search the
@@ -318,7 +318,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   maintainer's decisions; in PR #737. Step 1 progress (the UTXO start and the taker's room check before it); in PR
   #748. The balance check at the first state corrected before step 2; in PR #755. Version two only between nodes
   of this project (section 3 item 10, the key `swap_v2_1`); in PR #758. Two steps added before step 2, which is
-  held: the funding and the payment saved before their broadcast, in PR #PRNUM, and the check that they are on the
+  held: the funding and the payment saved before their broadcast, in PR #773, and the check that they are on the
   chain.
 - [`tendermint-activation-features`](docs/plans/tendermint-activation-features.md) — status note: item 6, the task
   form of `enable_tendermint_token`, is to be built in 0.7.0, mirroring `task::enable_erc20`; item 7, hardware
