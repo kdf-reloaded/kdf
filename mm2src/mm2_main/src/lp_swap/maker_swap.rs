@@ -18,6 +18,7 @@ use super::resumed_payment::{ask_after_failed_send, ask_already_sent_resumed, fa
                              no_node_took_it_text, not_sent_after_bound_text, undetermined_at_cap_text,
                              FailedSendStep, FailedSendWait, PaymentQuestion, ResumedPaymentAnswer,
                              ResumedPaymentPacing, RESUMED_PAYMENT_PACING};
+use super::signature_refusal::{say_refused_signature, with_signature_phrase};
 use super::stale_tip_watch::{sleep_observing_tip, StaleTipWatch};
 use super::swap_lock::{hand_over_if_lost, run_while_lock_held, LockOutcome, SwapLock, SwapLockOps};
 use super::trade_preimage::{TradePreimageRequest, TradePreimageRpcError, TradePreimageRpcResult};
@@ -1511,18 +1512,24 @@ impl MakerSwap {
 
                     match payment_fut.compat().await {
                         Ok(t) => t,
-                        Err(err) => match self.maker_payment_after_failed_send(&err, &secret_hash, pacing).await {
-                            Ok(found) => found,
-                            Err(text) => {
-                                // CRD ch.51, status note of 2026-12-14 after R50A: the event that ends the wait
-                                // after a failed send holds the transaction that the error of the send kept.
-                                return Ok((Some(MakerSwapCommand::Finish), vec![
-                                    MakerSwapEvent::MakerPaymentTransactionFailed(SwapError::of_failed_send(
-                                        ERRL!("{}", text),
-                                        err.get_tx().as_ref(),
-                                    )),
-                                ]));
-                            },
+                        Err(err) => {
+                            // CRD ch.51 §51.6M, status note of 2026-12-29, item 3: a refusal of the payment's
+                            // signatures is named.
+                            let ticker = self.maker_coin.ticker();
+                            say_refused_signature(&self.uuid, "maker", ticker, "payment", &err.get_plain_text_format());
+                            match self.maker_payment_after_failed_send(&err, &secret_hash, pacing).await {
+                                Ok(found) => found,
+                                Err(text) => {
+                                    // CRD ch.51, status note of 2026-12-14 after R50A: the event that ends the wait
+                                    // after a failed send holds the transaction that the error of the send kept.
+                                    return Ok((Some(MakerSwapCommand::Finish), vec![
+                                        MakerSwapEvent::MakerPaymentTransactionFailed(SwapError::of_failed_send(
+                                            with_signature_phrase(ERRL!("{}", text), ticker),
+                                            err.get_tx().as_ref(),
+                                        )),
+                                    ]));
+                                },
+                            }
                         },
                     }
                 },
@@ -1789,6 +1796,9 @@ impl MakerSwap {
                 Ok(t) => break (t, true),
                 Err(err) => err,
             };
+            // CRD ch.51 §51.6M, status note of 2026-12-29, item 3: a refusal of the claim's signatures is named.
+            let ticker = self.taker_coin.ticker();
+            say_refused_signature(&self.uuid, "maker", ticker, "claim", &err.get_plain_text_format());
             // CRD ch.51 §51.6M R140, R142, R144: a send that kept its transaction is followed on a coin with the
             // read. Its transaction-helper message is sent at the send's error, before the wait.
             let followed = followed_send(&self.taker_coin, &err);
@@ -1855,6 +1865,7 @@ impl MakerSwap {
             // send that ended without one leaves the transaction of the first send, whose entry is written, unless
             // the node is stopping.
             let kept = tx_of_the_failure_event(&err, sent_again_for, self.ctx.is_stopping());
+            let text = with_signature_phrase(text, ticker);
             return Ok((Some(MakerSwapCommand::RefundMakerPayment), vec![
                 MakerSwapEvent::TakerPaymentSpendFailed(SwapError::of_failed_send(text, kept.as_ref())),
                 MakerSwapEvent::MakerPaymentWaitRefundStarted {
@@ -2518,6 +2529,9 @@ impl MakerSwap {
                 Ok(t) => break (t, true),
                 Err(err) => {
                     let rejection = err.get_plain_text_format();
+                    // CRD ch.51 §51.6M, status note of 2026-12-29, item 3: a refusal of the refund's signatures is
+                    // named.
+                    say_refused_signature(&self.uuid, "maker", self.maker_coin.ticker(), "refund", &rejection);
                     // R39.5.13: a refund the node rejected as non-final goes back to the gate until the
                     // refund deadline; nothing is published, the next attempt builds a fresh refund.
                     if let Some(node_text) =
@@ -2597,6 +2611,7 @@ impl MakerSwap {
                     // A new send that ended without one leaves the transaction of the first send, whose entry is
                     // written, unless the node is stopping.
                     let kept = tx_of_the_failure_event(&err, sent_again_for, self.ctx.is_stopping());
+                    let text = with_signature_phrase(text, self.maker_coin.ticker());
                     return Ok((Some(MakerSwapCommand::Finish), vec![
                         MakerSwapEvent::MakerPaymentRefundFailed(SwapError::of_failed_send(text, kept.as_ref())),
                     ]));
@@ -5352,6 +5367,62 @@ mod maker_swap_tests {
         let (sends, reads, result) = run_maker_payment_step_with_failed_send(true, true, &[Some(true)], 100_000);
         assert_eq!((sends, reads), (1, 1));
         assert_maker_payment_adopted(&result);
+    }
+
+    /// CRD ch.51 T91 (§51.6M, status note of 2026-12-29, item 3), maker payment: a payment send that a server refused
+    /// for its signatures ends the step with a payment-failed event whose text starts with the phrase, and writes one
+    /// line at the error level, for an error that kept the transaction and for one that did not.
+    #[test]
+    fn t91_a_maker_payment_refused_for_its_signatures_is_named() {
+        use crate::mm2::lp_swap::kept_send_follow::scripted::{assert_no_server_text, refused_by_server,
+                                                              refused_signature_reasons};
+        use crate::mm2::lp_swap::signature_refusal::take_refused_signature_lines;
+
+        thread_local! {
+            static REFUSAL: std::cell::RefCell<Option<TransactionErr>> = const { std::cell::RefCell::new(None) };
+        }
+        for (reason, group) in refused_signature_reasons() {
+            let text = refused_by_server(reason);
+            for err in [
+                TransactionErr::TxRecoverable(eth_tx_for_test().into(), text.clone()),
+                TransactionErr::Plain(text.clone()),
+            ] {
+                let case = FailedSend {
+                    coin_has_read: false,
+                    ..FAILED_SEND
+                };
+                let swap = maker_swap_with_failed_send(case, &[]);
+                REFUSAL.with(|refusal| *refusal.borrow_mut() = Some(err));
+                TestCoin::send_maker_payment.mock_safe(|_, _, _, _, _, _, _| {
+                    let err = REFUSAL
+                        .with(|refusal| refusal.borrow().clone())
+                        .expect("the refusal is set");
+                    MockResult::Return(Box::new(futures01::future::err(err)))
+                });
+                take_refused_signature_lines();
+                let result = block_on(swap.maker_payment_paced(TEST_RESUMED_PACING)).unwrap();
+                let ticker = swap.maker_coin.ticker();
+                let phrase = group.phrase(ticker);
+                let stored = maker_payment_failed_text(&result);
+                let error = stored.strip_prefix(&format!("{phrase}; ")).unwrap_or_default();
+                assert!(
+                    error.contains(reason),
+                    "the stored text does not start with the phrase, followed by the send's error"
+                );
+                assert!(!error.contains(&phrase), "the stored text holds the phrase twice");
+                let line = format!(
+                    "Swap {} (maker payment, {}): {}",
+                    id_for_log(&swap.uuid),
+                    ticker,
+                    phrase
+                );
+                assert!(
+                    take_refused_signature_lines() == [line.clone()],
+                    "not one line at the error level per refused broadcast"
+                );
+                assert_no_server_text(&line);
+            }
+        }
     }
 
     /// The same, maker: the read answers an error, in the fast phase and after it, and is asked again; the payment
@@ -11165,6 +11236,18 @@ mod maker_swap_tests {
         #[test]
         fn a_maker_refund_send_that_is_not_followed_fails_at_once() {
             scripted::check_a_send_that_is_not_followed(&REFUND);
+        }
+
+        /// T91, maker's claim: a claim refused for its signatures is named in the failure event and in one line.
+        #[test]
+        fn t91_a_maker_claim_refused_for_its_signatures_is_named() {
+            scripted::check_a_refused_signature_is_named(&CLAIM, scripted::StoredText::Event);
+        }
+
+        /// T91, maker's refund: a refund refused for its signatures is named in the failure event and in one line.
+        #[test]
+        fn t91_a_maker_refund_refused_for_its_signatures_is_named() {
+            scripted::check_a_refused_signature_is_named(&REFUND, scripted::StoredText::Event);
         }
 
         // ---- CRD ch.51 T68 item 3: the transaction of the failed send in the failure event ----

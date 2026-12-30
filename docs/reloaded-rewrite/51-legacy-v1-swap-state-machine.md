@@ -6614,6 +6614,76 @@ without the read of R141, R145 excepted.
 > is added. The reference was not checked for this note. Test row T86,
 > addition of 2026-12-23.
 
+> **Status note (2026-12-29, Reloaded-original, clean side; maintainer's
+> decision of 2026-12-29).** *A refusal of the signature type is named,
+> with a hint to the coins file.* A UTXO node that refuses a transaction
+> for its signatures says so in its answer, and an Electrum server passes
+> that answer on inside its own error text, which can also hold the whole
+> transaction. Reloaded keeps no server text in what it shows, so the user
+> learned only that the send ended with an error. This note adds a fixed
+> phrase for these refusals. No existing sentence changes.
+>
+> 1. *Which answers.* The text of a node's or a server's refusal of a
+>    broadcast is matched, ignoring case, against two groups:
+>    - *the signature type:* `old-style-sig-fork-id` or
+>      `new-style-sig-fork-id`, which a node with a change of the
+>      signature hash at a height gives for a transaction signed for the
+>      other side of that height;
+>    - *a signature:* `mandatory-script-verify-flag-failed (` or
+>      `non-mandatory-script-verify-flag (` followed at once by one of
+>      the script errors of a failed signature check: "Script evaluated
+>      without error but finished with a false/empty top stack element",
+>      "Script failed an OP_CHECKSIGVERIFY operation", "Script failed an
+>      OP_CHECKMULTISIGVERIFY operation", "Signature must be zero for
+>      failed CHECK(MULTI)SIG operation", "Signature hash type missing or
+>      not understood", "Signature must use SIGHASH_FORKID" or "Illegal
+>      use of SIGHASH_FORKID".
+>
+>    The texts are those of the node software of the Bitcoin family as
+>    Rincoin 1.2.x has them; the last two are those of a node that
+>    requires a fork identifier in the signature hash. Any other refusal
+>    keeps the text it has now.
+> 2. *The phrases.* `<TICKER>` is the coin that sent the transaction.
+>    - the signature type: "the node refused the signature type of the
+>      transaction; check fork_id and signature_version of <TICKER> in
+>      the coins file";
+>    - a signature: "the node refused a signature of the transaction; if
+>      <TICKER> needs another signature type, check fork_id and
+>      signature_version of <TICKER> in the coins file".
+>
+>    A phrase holds no other part of the refusal: no text of a node or a
+>    server, no address and no transaction.
+> 3. *Where.* For every send of a legacy swap that broadcasts a
+>    transaction the swap signed: the two payments, the taker fee, both
+>    claims and both refunds, followed (R140) or not.
+>    - The stored text of the step's failure event gets the phrase, before
+>      the send's error that it holds now. The taker's claim writes no
+>      such event (R145); the text of its entry in the record file (R118)
+>      gets the phrase in the same way.
+>    - The answer of `recover_funds_of_swap` that names the last error of
+>      the claim's tries (ch.38 R38.6.6o, item 10) gives the phrase as
+>      that error, in the place of "the send ended with an error after
+>      the claim was signed" or "the send of the claim ended with an
+>      error". When the error also holds a refusal for the fee, for
+>      example a send whose retry at the node's minimum fee was then
+>      refused for its signatures, the phrase comes first and the kind
+>      for the fee follows it: the user learns first what to change
+>      before the next try (the maintainer's decision of 2026-12-29). Any
+>      other answer of it that gives the kind of a send's error gives the
+>      phrase in the same way.
+>    - One line at the error level for each refused broadcast, with the
+>      swap, the role, the coin, the step and the phrase.
+>
+>    A broadcast again of a transaction already sent once, and the fee
+>    raise of a claim that was already sent, are not covered by this
+>    note.
+> 4. *Kept as it was.* The refusal is still a refusal of every asked node
+>    where it is one, so R142 item 3 and the tries of R145 and ch.38 go on
+>    as before. The phrase changes no event type and no stage, and no
+>    message between the two nodes.
+>
+> The reference was not checked for this note. Test row T91.
+
 ## 51.7 Bound Message Contract
 
 **R41.** *Six message kinds, one envelope.* The legacy swap message

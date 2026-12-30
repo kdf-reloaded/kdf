@@ -32,6 +32,7 @@ use crate::mm2::lp_swap::legacy_claim_wait::{claim_adopted_line, identifier, rea
                                              CLAIM_WAIT_PACING};
 use crate::mm2::lp_swap::recovery_record::{newest_claim_after, newest_kept_claim, record_claim_variant,
                                            record_confirmed_claim, record_taker_claim_failure};
+use crate::mm2::lp_swap::signature_refusal::{say_refused_signature, with_signature_phrase};
 use crate::mm2::lp_swap::swap_v2_common::OWN_CLAIM_NOT_CONFIRMED_PHRASE;
 use crate::mm2::lp_swap::{broadcast_p2p_tx_msg, tx_helper_topic, SavedSwap, SavedSwapIo, TransactionIdentifier,
                           WAIT_CONFIRM_INTERVAL};
@@ -660,7 +661,11 @@ impl TakerSwap {
             self.announce_claim(tx);
         }
         pace.report(Level::Warn, line);
-        let text = self.without_node_names(&ERRL!("{}", err.get_plain_text_format()));
+        // CRD ch.51 §51.6M, status note of 2026-12-29, item 3: a refusal of the claim's signatures is named.
+        let ticker = self.maker_coin.ticker();
+        let rejection = err.get_plain_text_format();
+        say_refused_signature(&self.uuid, "taker", ticker, "claim", &rejection);
+        let text = self.without_node_names(&ERRL!("{}", rejection));
         pace.report(
             Level::Debug,
             format!("Swap {}: the claim send failed: {}", id_for_log(&self.uuid), text),
@@ -676,10 +681,11 @@ impl TakerSwap {
             KeptSendEnd::Held(held) => return Ok(*held),
             KeptSendEnd::NotHeld(wait_end) | KeptSendEnd::NonceUsed(wait_end) => wait_end,
         };
-        // R137 item 2: a failed send that kept its transaction gets the entry of R118.
-        let text = with_wait_end(text, wait_end);
-        record_taker_claim_failure(&self.ctx, &self.uuid, self.maker_coin.ticker(), kept_tx, &text).await;
-        Err(claim_failure_kind(err, wait_end))
+        // R137 item 2: a failed send that kept its transaction gets the entry of R118. Its text starts with the phrase
+        // of a refusal of the signatures (CRD ch.51 §51.6M, status note of 2026-12-29, item 3).
+        let text = with_signature_phrase(with_wait_end(text, wait_end), ticker);
+        record_taker_claim_failure(&self.ctx, &self.uuid, ticker, kept_tx, &text).await;
+        Err(claim_failure_kind(err, wait_end, ticker))
     }
 
     /// Keeps in `kept` what `end`, the coin's answer about that claim, says, and answers what follows. A claim whose

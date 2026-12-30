@@ -135,6 +135,7 @@ mod recovery_status_tests;
 #[path = "lp_swap/refund_retry.rs"] mod refund_retry;
 #[path = "lp_swap/resumed_payment.rs"] mod resumed_payment;
 #[path = "lp_swap/saved_swap.rs"] mod saved_swap;
+#[path = "lp_swap/signature_refusal.rs"] mod signature_refusal;
 #[path = "lp_swap/stale_tip_watch.rs"] mod stale_tip_watch;
 #[path = "lp_swap/swap_events.rs"] pub(crate) mod swap_events;
 #[path = "lp_swap/swap_lock.rs"] mod swap_lock;
