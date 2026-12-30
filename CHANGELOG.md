@@ -19,7 +19,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   a new, empty database cleans it before it creates its tables. Until now that cleanup wrote "Error no such table:
   migration on SQLite database cleanup" at the error level on every new node, although nothing was wrong. The
   cleanup now removes each of its tables only when it exists, so a new database starts without this line. A cleanup
-  that really fails is still logged at the error level. Detail: PR #EDB.
+  that really fails is still logged at the error level. Detail: PR #776.
 
 ## [0.6.1-beta.1] — 2026-12-28
 
