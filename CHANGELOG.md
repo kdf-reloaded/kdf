@@ -31,6 +31,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     `my_orders`, `order_status` and `setprice` show `"paused": true` and a `paused_reason` such as
     `"ARRR: the change of an own transaction is not confirmed yet"`. Once the change is mined, the orders are
     announced again with their full volume, without any action by the user.
+  - *Taker:* a `buy` or `sell` that spends a shielded coin still gets the balance error while its own change waits
+    for a block, because its balance check comes first. A taker swap that reaches its start while the coin's own
+    change waits for a block, and that the change would cover, ends before the taker fee with the same text; nothing
+    is spent. When not even the change would cover it, the swap's balance checks answer as before.
   - *Not changed:* funds that really left the wallet, such as a withdrawal, still cancel an order below its minimum
     and shrink one above it. No new message or field goes to peers, and other coins behave as before.
   - *Native daemon limits:* the node checks the pause again when the block height moves, so a pause can start up to

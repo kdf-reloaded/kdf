@@ -9957,8 +9957,12 @@ mod tendermint_saved_orders {
                 });
                 TestCoin::min_tx_amount.mock_safe(|_| MockResult::Return(0.into()));
                 fn refusal(wallet: &Wallet, ticker: &str, amount: &BigDecimal) -> Result<(), ChainRoomRefusal> {
-                    let funded = BigDecimal::from(wallet.spendable) >= amount + "0.1".parse::<BigDecimal>().unwrap();
-                    match ticker == "BASE" && wallet.change > 0 && !funded {
+                    // As `ZCoin` judges: wait only when the spendable notes cannot fund the send and the spendable
+                    // notes plus the change can.
+                    let needed = amount + "0.1".parse::<BigDecimal>().unwrap();
+                    let funded = BigDecimal::from(wallet.spendable) >= needed;
+                    let covered = BigDecimal::from(wallet.spendable + wallet.change) >= needed;
+                    match ticker == "BASE" && wallet.change > 0 && !funded && covered {
                         true => Err(ChainRoomRefusal::change_unconfirmed(ticker)),
                         false => Ok(()),
                     }
@@ -10065,6 +10069,132 @@ mod tendermint_saved_orders {
                     assert_not_paused(&shown(&node, &order.uuid));
                 }
                 assert!(cancelled.lock().unwrap().is_empty());
+            }
+
+            /// A shielded withdrawal leaves spendable 0 and change 5; the order has the minimum 1 and the maximum 10, every
+            /// fee is 0.1. The order is shrunk at once to 4.9, not cancelled, and paused for the unconfirmed change until
+            /// the block; then it is announced again at 4.9.
+            #[test]
+            fn a_withdrawal_with_change_back_shrinks_the_order_at_once_and_pauses_it_until_the_block() {
+                let mut node = Restart::new(conf_with_a_wallet_only_test_coin());
+                node.activate(&TEST_COINS);
+                let _ready = mock_readiness(&[]);
+                let wallet = mock_shielded_wallet(20, 0);
+                let cancelled = mock_cancellations();
+                let order = announceable("BASE", "REL");
+                own(&mut node, &[&order]);
+                assert_eq!(pass(&mut node).0, vec!["BASE:REL".to_owned()]);
+
+                *wallet.lock().unwrap() = Wallet {
+                    spendable: 0,
+                    change: 5,
+                    block: 1,
+                };
+                let coin = MmCoinEnum::Test(TestCoin::new("BASE"));
+                let handler = BalanceUpdateOrdermatchHandler::new(node.ctx.clone());
+                block_on(handler.balance_updated(&coin, &BigDecimal::from(0)));
+                assert!(cancelled.lock().unwrap().is_empty());
+                assert_eq!(max_of(&node, &order.uuid), MmNumber::from("4.9"), "5 less the fee");
+                assert_eq!(pass(&mut node), (Vec::new(), HashSet::new()));
+                assert_paused(&shown(&node, &order.uuid), CHANGE_TEXT);
+
+                *wallet.lock().unwrap() = Wallet {
+                    spendable: 5,
+                    change: 0,
+                    block: 2,
+                };
+                block_on(handler.balance_updated(&coin, &BigDecimal::from(5)));
+                assert_eq!(pass(&mut node).1, HashSet::from([order.uuid]));
+                assert_eq!(max_of(&node, &order.uuid), MmNumber::from("4.9"));
+                assert_not_paused(&shown(&node, &order.uuid));
+                assert!(cancelled.lock().unwrap().is_empty());
+            }
+
+            /// An order whose minimum not even the change would cover is not paused: the balance watch cancels it.
+            #[test]
+            fn an_order_that_the_change_cannot_cover_is_not_paused_and_is_cancelled() {
+                let mut node = Restart::new(conf_with_a_wallet_only_test_coin());
+                node.activate(&TEST_COINS);
+                let _ready = mock_readiness(&[]);
+                let _wallet = mock_shielded_wallet(0, 1);
+                let cancelled = mock_cancellations();
+                let order = announceable("BASE", "REL");
+                own(&mut node, &[&order]);
+                assert_eq!(pass(&mut node).0, vec!["BASE:REL".to_owned()], "not paused");
+                let coin = MmCoinEnum::Test(TestCoin::new("BASE"));
+                let handler = BalanceUpdateOrdermatchHandler::new(node.ctx.clone());
+                block_on(handler.balance_updated(&coin, &BigDecimal::from(0)));
+                assert_eq!(*cancelled.lock().unwrap(), vec![order.uuid]);
+            }
+
+            /// The room check of order placement (`place_taker_order`, reached through `lp_auto_buy`): an order that
+            /// spends the shielded coin is refused with the new text only when the change would cover it; otherwise
+            /// it is placed as before and the balance checks of the swap judge it.
+            #[test]
+            fn the_room_check_of_order_placement_waits_for_the_change_only_when_it_would_cover_the_order() {
+                let mut node = Restart::new(conf_with_a_wallet_only_test_coin());
+                node.activate(&TEST_COINS);
+                let wallet = mock_shielded_wallet(0, 5);
+                let base = MmCoinEnum::Test(TestCoin::new("BASE"));
+                let rel = MmCoinEnum::Test(TestCoin::new("REL"));
+                let sell = |volume: &str| -> AutoBuyInput {
+                    json::from_value(json::json!({
+                        "base": "BASE", "rel": "REL", "price": "2", "volume": volume, "method": "sell"
+                    }))
+                    .unwrap()
+                };
+                let error = block_on(lp_auto_buy(&node.ctx, &base, &rel, sell("3"))).expect_err("refused");
+                assert!(error.contains(CHANGE_TEXT), "{error}");
+                assert!(node.taker_uuids().is_empty());
+                assert_eq!(node.published().len(), 0, "no request is sent");
+
+                // 5 of change cannot cover 4.95 and the fee 0.1: the room check says nothing, and the order is placed
+                // as before; its balance is judged by the checks of the swap.
+                block_on(lp_auto_buy(&node.ctx, &base, &rel, sell("4.95"))).expect("placed as before");
+                assert_eq!(node.taker_uuids().len(), 1);
+                // No own change: the same.
+                wallet.lock().unwrap().change = 0;
+                block_on(lp_auto_buy(&node.ctx, &base, &rel, sell("3"))).expect("placed as before");
+                assert_eq!(node.taker_uuids().len(), 2);
+            }
+
+            /// The real path of a `sell`: `check_balance_for_taker_swap` judges the spendable balance first, so with
+            /// spendable 0 and own change 5 a sell of 3 gets the balance error, not the wait; no taker order is created.
+            #[test]
+            fn a_sell_through_the_real_path_gets_the_balance_error_not_the_wait() {
+                // The dex fee of the balance check needs a supported `netid`.
+                let mut node = Restart::with_conf(json::json!({
+                    "coins": conf_with_a_wallet_only_test_coin(),
+                    "netid": mm2_net_config::SUPPORTED_NETIDS[0],
+                }));
+                node.activate(&TEST_COINS);
+                let _wallet = mock_shielded_wallet(0, 5);
+                let fee_of = |coin: &str| coins::TradeFee {
+                    coin: coin.to_owned(),
+                    amount: MmNumber::from("0.1"),
+                    paid_from_trading_vol: false,
+                };
+                TestCoin::get_fee_to_send_taker_fee.mock_safe(move |coin, _, _| {
+                    let fee = fee_of(coins::MarketCoinOps::ticker(coin));
+                    MockResult::Return(Box::pin(async move { Ok(fee) }))
+                });
+                TestCoin::get_receiver_trade_fee.mock_safe(move |coin, _| {
+                    let fee = fee_of(coins::MarketCoinOps::ticker(coin));
+                    MockResult::Return(Box::new(futures01::future::ok(fee)))
+                });
+                let input: AutoBuyInput = json::from_value(json::json!({
+                    "base": "BASE", "rel": "REL", "price": "2", "volume": "3", "method": "sell"
+                }))
+                .unwrap();
+                let Err(error) = block_on(sell_core(node.ctx.clone(), input.into())) else {
+                    panic!("the sell is refused");
+                };
+                assert!(
+                    matches!(error.get_inner(), TakerOrderError::NotSufficientBalance { .. }),
+                    "{error:?}"
+                );
+                assert!(node.taker_uuids().is_empty());
+                assert_eq!(node.published().len(), 0, "no request is sent");
             }
 
             /// Spendable notes that fund the minimum of an order, while own change is unconfirmed, pause nothing.

@@ -3464,10 +3464,13 @@ fn native_spendable_and_own_change(unspents: &[ZUnspent], decimals: u8) -> Resul
     Ok((spendable, change))
 }
 
-/// Whether the spendable notes can fund a send of `amount` plus `fee` while the node's own change (`change_sat`) is not
-/// confirmed yet (maintainer decision of 2026-12-30, Reloaded-original). Without such change there is nothing to wait
-/// for and the answer is room: the send then fails or not on its own balance check, as before. `locked` is what the
-/// running swaps still have to pay from this coin.
+/// Whether a send of `amount` plus `fee` has to wait for the node's own change (`change_sat`) to be confirmed
+/// (maintainer decision of 2026-12-30, Reloaded-original). It has to wait only when all three hold: there is such
+/// change; the spendable notes, less what the running swaps still pay (`locked`), cannot fund the send; and the
+/// spendable notes plus the change, less `locked`, can. In every other case the answer is room, and the send then
+/// passes or fails on its own balance check, as before: with no change there is nothing to wait for, and when not even
+/// the change would cover the send, waiting would not help. The same rule serves the check of a single request (swap
+/// start, order placement, taker order) and the judgement of a maker's pause.
 ///
 /// # Errors
 ///
@@ -3485,7 +3488,8 @@ pub(crate) fn change_room_verdict(
         return Ok(());
     }
     let available = big_decimal_from_sat_unsigned(spendable_sat, decimals) - locked;
-    if available >= amount + fee {
+    let needed = amount + fee;
+    if available >= needed || available + big_decimal_from_sat_unsigned(change_sat, decimals) < needed {
         Ok(())
     } else {
         Err(crate::ChainRoomRefusal::change_unconfirmed(ticker))
@@ -5010,22 +5014,26 @@ mod shielded_change_room_tests {
         )
     }
 
-    /// The pause needs both: unconfirmed own change, and spendable notes that cannot fund the amount and the fee.
+    /// The wait needs all three: unconfirmed own change, spendable notes that cannot fund the send, and spendable
+    /// notes plus the change that can.
     #[test]
-    fn the_pause_needs_unconfirmed_change_and_too_little_spendable() {
+    fn the_wait_needs_change_that_would_cover_the_send() {
         // No own change: nothing to wait for, whatever the spendable value.
         assert_eq!(verdict((0, 0), "0", "1"), Ok(()));
-        // Own change, and nothing spendable.
+        // Nothing spendable, and change that covers the amount and the fee.
         let refusal = verdict((0, sat("5")), "0", "1").unwrap_err();
         assert_eq!(refusal, crate::ChainRoomRefusal::change_unconfirmed("ARRR"));
-        // Another note funds the amount and the fee.
+        // Change just enough, and one zatoshi short.
+        assert!(verdict((0, sat("1.0001")), "0", "1").is_err());
+        assert_eq!(verdict((0, sat("1.0001") - 1), "0", "1"), Ok(()));
+        // Another note funds the amount and the fee: no wait.
         assert_eq!(verdict((sat("1.0001"), sat("5")), "0", "1"), Ok(()));
-        assert!(
-            verdict((sat("1"), sat("5")), "0", "1").is_err(),
-            "the fee is not covered"
-        );
+        // The fee is not covered by the spendable notes, the change covers it.
+        assert!(verdict((sat("1"), sat("5")), "0", "1").is_err());
         // What the running swaps still pay is not available.
         assert!(verdict((sat("2"), sat("5")), "1.5", "1").is_err());
         assert_eq!(verdict((sat("2.6"), sat("5")), "1.5", "1"), Ok(()));
+        // Spendable and change together fall short of what is locked and asked: waiting would not help.
+        assert_eq!(verdict((sat("2"), sat("0.5")), "1.5", "1"), Ok(()));
     }
 }
