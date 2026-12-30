@@ -136,9 +136,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **A claim that is broadcast again, or replaced at a raised fee, now also says when a node refuses it for its
   signature type.** The same line at the error level is written when a node refuses for its signatures a claim that
   is broadcast again while the swap waits for it, the recorded claim that a recovery broadcasts again, or a
-  replacement of a pending claim at a higher fee. While a swap runs, the line is written once per step until the
-  swap restarts; a recovery writes it at each call. The line holds no text of the server. What the swap does next is
-  unchanged. Detail: PR #774; CRD ch.51 §51.6M, status note of 2026-12-30.
+  replacement of a pending claim at a higher fee whose refusal gives no other reason. While a swap runs, the line is
+  written once per step until the swap restarts; a recovery writes it at each call. The line holds no text of the
+  server. What the swap does next is unchanged. Detail: PR #774; CRD ch.51 §51.6M, status note of 2026-12-30.
 
 #### UTXO coins and Electrum
 

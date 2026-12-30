@@ -6762,7 +6762,13 @@ without the read of R141, R145 excepted.
 >    comes at its time. When the first replacement of an attempt was
 >    refused for its fee and the one at the minimum the refusal named is
 >    refused for its signatures, the line is written as well, and the
->    floor that the first refusal set stays for the next attempt.
+>    floor that the first refusal set stays for the next attempt. This
+>    holds for a refusal that gives no other reason. A text that also
+>    holds one of the other answers of a replacement (a refusal for the
+>    fee, a pending claim that cannot be replaced, an input that is
+>    missing or spent, or a node that holds the replacement already)
+>    keeps that answer as before and writes no line; after a refusal for
+>    the fee, the replacement at the minimum it named follows as before.
 > 3. *How often.* In one run of the claim stage the line of a step is
 >    written at the first such refusal only; the later ones of that step
 >    give the debug lines they give now. A restart starts a new run. The
