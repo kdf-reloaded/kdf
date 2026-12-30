@@ -231,6 +231,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`v2-swap-start`](docs/plans/v2-swap-start.md) — new, planning: the order of work toward starting new
   version-two swaps, the questions for the maintainer and for the Spec Reader, and a check of three older swap
   plans against what 0.5 and 0.6 built; in PR #720.
+- [`node-outbound-proxy`](docs/plans/node-outbound-proxy.md) — new, planning: an optional SOCKS5 proxy for every
+  outbound connection of the node, with names resolved by the proxy, no direct connection when the proxy is
+  unavailable, no destination filtering in the node, and the clock check off in that mode; six work packages.
 - [`v1-watchers-more-families`](docs/plans/v1-watchers-more-families.md) — new, planning: v1 watchers for ARRR, SLP,
   Siacoin, QRC20, EVM, ERC-20 and TRON, maker-side jobs, watcher follow-ups (first the resend of the maker's claim)
   and B-7; the proposed order and the questions for the reference come first, in PR #724. The time limits take the
