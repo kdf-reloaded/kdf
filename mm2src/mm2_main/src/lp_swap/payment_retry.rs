@@ -24,6 +24,7 @@
 
 use super::resumed_payment::say;
 use super::saved_swap::{SavedSwap, SavedSwapIo};
+use super::signature_refusal::{say_refused_signature, with_signature_phrase};
 use super::swap_rpc::SwapError;
 use coins::saved_fee::SaveSignedFee;
 use coins::saved_payment::{refused_for_unconfirmed_chain, SwapPaymentArgs};
@@ -328,7 +329,12 @@ impl SavedPayment<'_> {
             })
         });
         match self.coin.send_payment_saved_first(&self.payment, save).await {
-            Some(sent) => sent,
+            Some(sent) => {
+                if let Err(err) = &sent {
+                    self.say_if_signatures_refused(&err.get_plain_text_format());
+                }
+                sent
+            },
             None => Err(TransactionErr::Plain(format!(
                 "{} cannot save the payment of this swap before its broadcast; no payment is sent",
                 self.coin.ticker()
@@ -404,7 +410,11 @@ impl SavedPayment<'_> {
                     );
                     return Ok(tx);
                 },
-                Some(Err(e)) => answer_to_resend = Some(hidden(versions, e.get_plain_text_format())),
+                Some(Err(e)) => {
+                    let answer = e.get_plain_text_format();
+                    self.say_if_signatures_refused(&answer);
+                    answer_to_resend = Some(hidden(versions, answer));
+                },
                 None => {},
             }
             match ask_sent().await {
@@ -460,7 +470,10 @@ impl SavedPayment<'_> {
     /// While the node is stopping it keeps none, whatever `err` holds, so the event is not saved
     /// (`swap_step_stop.rs`): the record holds every payment that was broadcast, and the next start sends it again.
     fn failed_send(&self, versions: &PaMutex<Versions>, err: &TransactionErr) -> SwapError {
-        let text = ERRL!("{}", hidden(versions, err.get_plain_text_format()));
+        let text = with_signature_phrase(
+            ERRL!("{}", hidden(versions, err.get_plain_text_format())),
+            self.coin.ticker(),
+        );
         let kept = err
             .get_tx()
             .filter(|_| !self.ctx.is_stopping())
@@ -488,7 +501,14 @@ impl SavedPayment<'_> {
                 text
             },
         };
+        let text = with_signature_phrase(text, self.coin.ticker());
         SwapError::of_failed_send(text, self.saved_to_follow(versions).as_ref())
+    }
+
+    /// The line at the error level for a broadcast of the payment that was refused with `rejection`, when the refusal
+    /// is one of the signatures (CRD ch.51 §51.6M, status note of 2026-12-29, item 3).
+    fn say_if_signatures_refused(&self, rejection: &str) {
+        say_refused_signature(&self.uuid, self.role.name(), self.coin.ticker(), "payment", rejection);
     }
 
     /// The error of the event for a node that is stopping. It carries no transaction, so the event is not saved, and

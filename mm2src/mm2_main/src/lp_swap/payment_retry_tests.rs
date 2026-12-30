@@ -638,6 +638,89 @@ fn another_refusal_ends_the_step_at_once() {
     });
 }
 
+/// The node's refusal of a signature, for the tests of CRD ch.51 T91.
+const SIGNATURE_REFUSAL: &str = "16: mandatory-script-verify-flag-failed (Signature must use SIGHASH_FORKID)";
+
+impl Swap {
+    /// The phrase of [`SIGNATURE_REFUSAL`] and the line at the error level of its broadcast in this swap.
+    fn signature_phrase_and_line(&self) -> (String, String) {
+        let phrase = coins::utxo::utxo_common::SignatureRefusal::Signature.phrase("RIN");
+        let line = format!(
+            "Swap {} ({} payment, RIN): {}",
+            id_for_log(&self.uuid),
+            self.payment_role().name(),
+            phrase
+        );
+        (phrase, line)
+    }
+}
+
+/// CRD ch.51 T91 (§51.6M, status note of 2026-12-29, item 3): a payment refused for its signatures ends the step as
+/// before, its text starts with the phrase, and the refused broadcast writes one line at the error level.
+#[test]
+fn t91_a_payment_refused_for_its_signatures_is_named() {
+    use super::super::signature_refusal::take_refused_signature_lines;
+
+    each_role(|role| {
+        let swap = Swap::new(role, IN_TIME);
+        refuse(SIGNATURE_REFUSAL);
+        take_refused_signature_lines();
+        let end = swap.run();
+        let (error, kept) = end.failure();
+        let (phrase, line) = swap.signature_phrase_and_line();
+        assert!(
+            error.starts_with(&format!("{phrase}; ")) && error.contains(SIGNATURE_REFUSAL),
+            "the stored text does not start with the phrase, followed by the send's error"
+        );
+        assert!(
+            error.matches(phrase.as_str()).count() == 1,
+            "the stored text holds the phrase twice"
+        );
+        assert_eq!(kept, Some(1));
+        assert_eq!(asks(), [Ask::Question, Ask::Sign(1), Ask::Broadcast(1)]);
+        assert!(
+            take_refused_signature_lines() == [line],
+            "not one line at the error level per refused broadcast"
+        );
+    });
+}
+
+/// CRD ch.51 T91: a saved payment sent again after a restart and refused for its signatures until the deadline: the
+/// text, which holds the last answer, starts with the phrase, and each refused broadcast writes its line.
+#[test]
+fn t91_a_resend_refused_for_its_signatures_is_named() {
+    use super::super::signature_refusal::take_refused_signature_lines;
+
+    each_role(|role| {
+        let mut swap = Swap::new(role, IN_TIME);
+        refuse(CHAIN_REFUSAL);
+        swap.run_cut(waiting_with_no_block_left);
+        swap.restart();
+        swap.move_deadline(1);
+        refuse(SIGNATURE_REFUSAL);
+        take_refused_signature_lines();
+        let from = asks().len();
+        let end = swap.run();
+        let (error, kept) = end.failure();
+        let (phrase, line) = swap.signature_phrase_and_line();
+        assert!(
+            error.starts_with(&format!("{phrase}; ")) && error.contains("its deadline has passed"),
+            "the stored text does not start with the phrase, followed by the send's error"
+        );
+        assert!(
+            error.matches(phrase.as_str()).count() == 1,
+            "the stored text holds the phrase twice"
+        );
+        assert_eq!(kept, Some(1));
+        let resends = asked_since(from).iter().filter(|ask| **ask == Ask::Resend(1)).count();
+        let lines = take_refused_signature_lines();
+        assert!(
+            resends > 0 && lines.len() == resends && lines.iter().all(|written| *written == line),
+            "not one line at the error level per refused broadcast"
+        );
+    });
+}
+
 /// A step whose deadline has passed signs nothing, as before.
 #[test]
 fn nothing_is_signed_after_the_deadline() {
