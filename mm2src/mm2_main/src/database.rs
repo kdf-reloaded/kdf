@@ -148,12 +148,21 @@ fn init_db(ctx: &MmArc) -> SqlResult<()> {
     conn.execute_batch(init_batch)
 }
 
-/// Drops the `migration` and `my_swaps` tables, each only when it exists, so a new, empty database cleans up
-/// without an error.
+/// Cleans a database whose current migration could not be read. When there is no `migration` table, nothing is
+/// dropped, so a new, empty database cleans up without an error. Otherwise `migration` is dropped, and then
+/// `my_swaps` when it exists.
 fn clean_db(ctx: &MmArc) -> SqlResult<()> {
     let conn = ctx.sqlite_connection();
+    let has_migration: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'migration');",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_migration {
+        return Ok(());
+    }
     conn.execute_batch(
-        "DROP TABLE IF EXISTS migration;
+        "DROP TABLE migration;
                     DROP TABLE IF EXISTS my_swaps;",
     )
 }
@@ -760,7 +769,7 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_drops_my_swaps_when_migration_is_missing() {
+    fn cleanup_keeps_my_swaps_when_migration_is_missing() {
         let ctx = setup_test_ctx();
         ctx.sqlite_connection().execute_batch(CREATE_MY_SWAPS_TABLE!()).unwrap();
         assert!(table_exists(&ctx, "my_swaps"));
@@ -768,7 +777,32 @@ mod tests {
 
         clean_db(&ctx).unwrap();
 
+        assert!(table_exists(&ctx, "my_swaps"));
+    }
+
+    #[test]
+    fn cleanup_drops_both_tables_when_migration_exists() {
+        let ctx = setup_test_ctx();
+        seed_ledger(&ctx, 1..=1);
+        ctx.sqlite_connection().execute_batch(CREATE_MY_SWAPS_TABLE!()).unwrap();
+        assert!(table_exists(&ctx, "migration"));
+        assert!(table_exists(&ctx, "my_swaps"));
+
+        clean_db(&ctx).unwrap();
+
+        assert!(!table_exists(&ctx, "migration"));
         assert!(!table_exists(&ctx, "my_swaps"));
+    }
+
+    #[test]
+    fn cleanup_drops_migration_when_my_swaps_is_missing() {
+        let ctx = setup_test_ctx();
+        seed_ledger(&ctx, 1..=1);
+        assert!(!table_exists(&ctx, "my_swaps"));
+
+        clean_db(&ctx).unwrap();
+
+        assert!(!table_exists(&ctx, "migration"));
     }
 
     #[test]
