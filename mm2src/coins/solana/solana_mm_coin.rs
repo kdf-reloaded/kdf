@@ -85,6 +85,9 @@ async fn withdraw_impl(coin: SolanaCoin, req: WithdrawRequest) -> WithdrawResult
 impl MmCoin for SolanaCoin {
     fn is_asset_chain(&self) -> bool { false }
 
+    /// No hardware or external-signer policy exists for the family (and it cannot trade at all).
+    fn no_local_swap_key(&self) -> bool { false }
+
     fn swap_evidence_policy(&self) -> crate::SwapEvidencePolicy {
         crate::swap_evidence::effective_policy(
             crate::swap_evidence::SwapFamily::Solana,

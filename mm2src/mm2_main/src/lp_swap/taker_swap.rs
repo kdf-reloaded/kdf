@@ -5150,7 +5150,7 @@ impl TakerSwap {
             let recorded_bytes = recorded_claim.filter(|_| claim_again && self.maker_coin.claim_is_utxo_transaction());
             if let Some(recorded) = recorded_bytes {
                 let ticker = self.maker_coin.ticker();
-                match broadcast_recorded_claim(&self.maker_coin, &recorded).await {
+                match broadcast_recorded_claim(&self.maker_coin, &recorded, &self.uuid, "taker").await {
                     RecordedClaimSent::Taken(transaction) => {
                         return Ok(RecoveredSwap {
                             action: RecoveredSwapAction::SpentOtherPayment,
@@ -6000,6 +6000,8 @@ impl OwnClaim for TakerSwap {
     fn claim_ctx(&self) -> &MmArc { &self.ctx }
 
     fn claim_uuid(&self) -> &Uuid { &self.uuid }
+
+    fn claim_role(&self) -> &'static str { "taker" }
 
     fn claim_coin(&self) -> &MmCoinEnum { &self.maker_coin }
 

@@ -1121,6 +1121,44 @@ and a refusal keyed on "login type" has no referent, since every login is
 a software login. Reloaded diverges on the two mnemonic methods; see the
 compatibility note and D7.c.
 
+> **Status note (2026-12-30, Reloaded-original, clean side; maintainer's
+> decision of 2026-12-30).** *A coin without a local swap key does not
+> trade.* The claims and refunds of a swap are due at times nobody chooses,
+> so the node must sign them by itself. Reloaded therefore refuses a coin
+> whose swap transactions it cannot sign with a key it holds, before
+> anything moves. For a coin under the `Trezor` policy, this rule states
+> that the reference fails at the swap's signing; its order placement was
+> not checked. A MetaMask coin and a Tendermint coin without a local key
+> were already refused at order placement.
+>
+> 1. *Which coins.* A coin answers so when it holds no local key for its
+>    swap signing: a UTXO, BCH, QTUM, QRC20, ZHTLC or Siacoin coin under
+>    the `Trezor` policy; an SLP token whose platform coin answers so; an
+>    EVM or TRON coin without a local secret (a hardware wallet or
+>    MetaMask); a Tendermint coin or token without a local key (a hardware
+>    wallet, a watch-only form or a wallet connection). Solana and
+>    Lightning coins never answer so.
+> 2. *Wallet-only.* Such a coin counts as wallet-only, so every check of
+>    the order book that refuses a wallet-only coin refuses it: `setprice`,
+>    `buy` and `sell` on either side, and the market-maker bot. An order
+>    of such a coin that is restored or converted is neither announced
+>    nor matched.
+>    `update_maker_order` refuses an order of such a coin with the same
+>    texts as `setprice`. The texts are the existing "… is wallet only"
+>    ones.
+> 3. *Swap start.* A new swap with such a coin, legacy or version two, is
+>    refused before its record is written and before anything is
+>    reserved, signed or sent. The maker coin is named when both coins
+>    answer so.
+> 4. *Not changed.* A swap that already runs, or is resumed from storage,
+>    is not refused. Withdraws, addresses, balances and the watcher role
+>    are not changed. The refusal of a Tendermint coin without a local key
+>    at order placement (chapter 18 R18.11.23a) is the same rule; its
+>    refusal at swap start is new.
+>
+> No sentence of this rule is changed. The reference was not checked for
+> this note.
+
 **R57.** *The one presence-keyed surface: the own-address query.*
 `get_my_address` for an EVM-protocol coin that has not been activated
 (chapter 07 T7) MUST, in the reference, derive the reported address from
@@ -2624,3 +2662,8 @@ surface.
   computation of version-two swaps only, at the rows `v2.6.0-beta` and
   `v3.0.0-beta`. No source text or private structure was copied. No cleared
   sentence was edited.
+- *Reloaded-original addition (2026-12-30): the status note after R56 on
+  the refusal of a coin without a local swap key.* Written from this
+  repository's own code, the cleared text of this rule and chapter 18
+  R18.11.23a. The forbidden corpus was not consulted, and it needs no Dirty
+  Gate pass. No cleared sentence was edited.

@@ -1189,3 +1189,116 @@ fn t52_31_the_reclaimed_funding_secret_reads_and_is_not_printed() {
         json!(revealed)
     );
 }
+
+// T2: the saved sends beside the record ----------------------------------------------------
+
+/// A maker row in the reference form whose last event is `TakerFundingReceived`: the state that sends the maker
+/// payment.
+fn reference_maker_row_at_the_payment(algo: SecretHashAlgo) -> FixtureRow {
+    let (mb, tb) = blocks();
+    let received = event(
+        "TakerFundingReceived",
+        json!({ "maker_coin_start_block": mb, "taker_coin_start_block": tb,
+                "negotiation_data": maker_negotiation(), "taker_funding": tx(0xa1),
+                "maker_payment_trade_fee": trade_fee("M", "0.00000274", false) }),
+    );
+    let events = json!([maker_initialized(false), maker_waiting(false), received]);
+    reference_row(MAKER_SWAP_V2_TYPE, events, algo)
+}
+
+/// Every column of the row of the swap `uuid`, as stored.
+fn whole_row(ctx: &MmArc, uuid: &Uuid) -> Vec<db_common::sqlite::rusqlite::types::Value> {
+    let conn = ctx.sqlite_connection();
+    conn.query_row(
+        "SELECT * FROM my_swaps WHERE uuid = ?1",
+        params![uuid.to_string()],
+        |row| (0..row.as_ref().column_count()).map(|i| row.get(i)).collect(),
+    )
+    .unwrap()
+}
+
+/// T2 with a record of another node: a reference taker row whose last event is `Negotiated` and a reference maker
+/// row whose last event is `TakerFundingReceived` resume at the state that sends, and the file of the saved sends
+/// answers that nothing is saved, so the state sends a new transaction, saved first.
+#[test]
+fn t52_2_a_reference_row_at_a_send_state_resumes_with_no_saved_send() {
+    use super::swap_v2_signed_store::{saved_maker_payment, saved_taker_funding, signed_sends_dir};
+
+    let ctx = node();
+    let taker_uuid = Uuid::new_v4();
+    insert_row(&ctx, &taker_uuid, &reference_taker_row(SecretHashAlgo::DHASH160, false));
+    let storage = TakerSwapStorage::new(ctx.clone());
+    let repr = block_on(storage.get_repr(taker_uuid)).unwrap();
+    assert!(matches!(repr.events.last(), Some(TakerSwapEvent::Negotiated { .. })));
+    let recreate_ctx = SwapRecreateCtx {
+        maker_coin: utxo_coin(&ctx, "M"),
+        taker_coin: utxo_coin(&ctx, "T"),
+    };
+    block_on(TakerSwapStateMachine::recreate_machine(
+        taker_uuid,
+        storage,
+        repr,
+        recreate_ctx,
+    ))
+    .unwrap();
+    assert!(block_on(saved_taker_funding(&ctx, &taker_uuid)).unwrap().is_none());
+
+    let maker_uuid = Uuid::new_v4();
+    insert_row(
+        &ctx,
+        &maker_uuid,
+        &reference_maker_row_at_the_payment(SecretHashAlgo::DHASH160),
+    );
+    let storage = MakerSwapStorage::new(ctx.clone());
+    let repr = block_on(storage.get_repr(maker_uuid)).unwrap();
+    assert!(matches!(
+        repr.events.last(),
+        Some(MakerSwapEvent::TakerFundingReceived { .. })
+    ));
+    let recreate_ctx = SwapRecreateCtx {
+        maker_coin: utxo_coin(&ctx, "M"),
+        taker_coin: utxo_coin(&ctx, "T"),
+    };
+    block_on(MakerSwapStateMachine::recreate_machine(
+        maker_uuid,
+        storage,
+        repr,
+        recreate_ctx,
+    ))
+    .unwrap();
+    assert!(block_on(saved_maker_payment(&ctx, &maker_uuid)).unwrap().is_none());
+    assert!(!signed_sends_dir(&ctx).exists(), "a resume wrote a file of saved sends");
+}
+
+/// A save of the funding and of the maker payment leaves every column of both rows, `events_json` among them,
+/// byte-identical: an older node, and a reader in the reference form, see the record of today.
+#[test]
+fn t52_2_a_saved_send_leaves_the_row_and_its_events_unchanged() {
+    use super::swap_v2_common::StoredTxPreimage;
+    use super::swap_v2_signed_store::{maker_payment_save, signed_sends_path, taker_funding_save};
+
+    let ctx = node();
+    let (taker_uuid, maker_uuid) = (Uuid::new_v4(), Uuid::new_v4());
+    insert_row(&ctx, &taker_uuid, &reference_taker_row(SecretHashAlgo::DHASH160, false));
+    insert_row(
+        &ctx,
+        &maker_uuid,
+        &reference_maker_row_at_the_payment(SecretHashAlgo::SHA256),
+    );
+    let before = (whole_row(&ctx, &taker_uuid), whole_row(&ctx, &maker_uuid));
+
+    let taker_save = taker_funding_save(&ctx, taker_uuid).unwrap().save();
+    block_on(taker_save(hex::decode(UTXO_TX_HEX).unwrap())).unwrap();
+    let preimage = StoredTxPreimage {
+        preimage: vec![0xcc; 4].into(),
+        signature: vec![0xdd; 4].into(),
+    };
+    let maker_save = maker_payment_save(&ctx, maker_uuid, preimage).unwrap().save();
+    block_on(maker_save(hex::decode(UTXO_TX_HEX).unwrap())).unwrap();
+
+    assert!(signed_sends_path(&ctx, &taker_uuid).is_file() && signed_sends_path(&ctx, &maker_uuid).is_file());
+    let after = (whole_row(&ctx, &taker_uuid), whole_row(&ctx, &maker_uuid));
+    assert_eq!(after, before, "a save changed a row");
+    let file = std::fs::read_to_string(signed_sends_path(&ctx, &taker_uuid)).unwrap();
+    assert!(!stored_columns(&ctx, &taker_uuid).3.contains(UTXO_TX_HEX) && file.contains(UTXO_TX_HEX));
+}
