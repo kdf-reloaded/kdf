@@ -7,10 +7,12 @@
 - ch.51: §51.6M (legacy claim care, R133, R138 and the fee raise notes), the R18 and R31 notes (the 30-day
   limit), R79 to R81 (the stale-tip warning) and the R100 item 9 note;
 - ch.52: R18 and R31 (the searches that lead to a claim), R19 and R33 (own-claim care), R21 and R34 (refund waits);
-- ch.18: the Tendermint refund gate;
+- ch.18: the Tendermint refund gate and the end of the taker's search for a claim read from the HTLC record;
 - ch.60: the start refusal.
 
 No reference input is needed: no message, record or RPC answer that other implementations read changes.
+
+Line references are to dev b15da221a, everywhere in this plan, unless another commit is named.
 
 > **Context.** A swap node cares for the claim it sent: it reads the claim's confirmation, sends it again and,
 > where the coin allows, raises its fee. For a legacy maker and for both roles of a v2 swap this care ends at a
@@ -52,6 +54,10 @@ No reference input is needed: no message, record or RPC answer that other implem
 11. The stale-tip warning goes into every wait whose outcome depends on a chain's time, built with the tip-age read
     of step B1.
 12. One back-off rule for every party wait, the built ones included (Part C).
+13. While a race is open, the pause of a wait that cares for a sent claim does not grow (Part C).
+14. The Tendermint taker's search for a claim read from the HTLC record (CRD ch.18, status note of 2026-12-29,
+    item 2) ends only on a final refund of the maker payment, as the v1 taker's read of the secret does. The end by
+    the maker coin's refund gate goes. Built in step A4.
 
 ## Part A — own-claim care ends on a chain fact
 
@@ -75,16 +81,19 @@ time.
 **Urgency.** Each round also asks the claimed coin's refund gate about the counterparty's payment (`SwapOps::
 can_refund_htlc` with that payment's lock time, or the new form of the Tendermint gate). The gate counts the claimed
 coin's chain time against that lock, not the time since the claim. Its answer "can refund now" marks the race
-between the claim and the refund. From then on the pauses are those of a deadline that has passed (Part C), the
-fee raise runs at its late pace, and the log says once that the counterparty can now refund. A gate that cannot be
-read counts as "not yet".
+between the claim and the refund. From then on the race is open (Part C): the pauses do not grow, the fee raise
+keeps its own schedule, and the log says once that the counterparty can now refund. A gate that cannot be read
+counts as "not yet".
 
 **The fee raise schedule.** The schedule keeps its form (claim_fee_raise.rs:16-21): the first look and raise after
 `raise_first_secs`, then one every `raise_every_secs` until the half point, then one every `raise_late_secs`. The
 half point stays halfway between the send of the first variant and `refund_at`, the counterparty's lock time
 (claim_fee_raise.rs:102). There is no `end_at` any more: raising goes on at the late pace until the care ends.
 Every raise also needs a new block since the previous raise (decision 5). The cap of the coin still does not end
-the raise.
+the raise. The raise keeps its own timer, as built: the stage sleeps until the earlier of the next sending again
+(R138) and the next raise time (`read_until`, legacy_claim_wait.rs:377). A raise that is due runs at its own time,
+as a round with its look before it. A due raise at an unmoved height sends nothing, and the next raise time
+follows the schedule.
 
 **The path after a lost claim**, per role:
 
@@ -148,6 +157,34 @@ last lock time" is the latest lock time the swap recorded, which is the maker pa
 hour of undetermined reads (`Aborted`). An undetermined read is read again with the pauses of Part C. The deadline
 that leads to the refund state stays.
 
+**The v2 refund steps keep their end for undetermined reads.** The v2 reads before a refund
+(`UndeterminedWait`, its end at about 3,700 s after the first unanswered read) keep that end. It is the same end as
+the v1 refund steps of R82 and R31a: the end that leaves an untrusted read to the operator, with the funds
+recoverable. Decision 10 removes the end only from the two searches that lead to a claim.
+
+**The Tendermint taker's search for a claim read from the HTLC record (decision 14).** The search was added by
+PR #761 (dev 6f970678b, `taker_swap.rs`). It is aligned with the v1 taker's read of the secret (ch.51, note of
+2026-12-20):
+
+- *The end by the gate goes.* The search no longer ends when the maker coin's refund gate answers "can refund now".
+  It ends on the maker payment's refund only from the maker lock time on, and only when that refund is final. A
+  look that is undetermined keeps the wait (item 3 of that note, whole).
+- *A claim found ends it.* A claim of the maker payment that the look finds (`ClaimLook::Spent`) is no longer
+  ignored. The secret is read from that claim, and the claim is confirmed as the claim stage confirms one (item 2
+  of that note).
+- *The 30-day end* of decision 9 is built with it, because without the gate's end nothing else ends a search whose
+  maker never refunds. It ends with the event of an unread secret and the manual recovery text.
+- *Pacing.* The fixed pause between rounds (`NON_FINAL_REFUND_RETRY_SECS`, 30 s) gives way to the back-off of
+  Part C. Over 30 days a fixed 30 s would be about 86,000 rounds.
+- *Text.* After a final refund nothing is left to recover. The event of that end says the maker payment was
+  refunded, without the words "has reached its refund time; manual recovery applies" of `claimed_secret_unread_text`.
+  The 30-day end keeps the recovery text.
+- *CRD.* A dated status note under the ch.18 note of 2026-12-29: item 2, its "As built" and test 2 ("refunded or can
+  be").
+
+With a Tendermint maker coin the new end and the old one meet, because the chain refunds at the expiry height and
+the module's Refunded state is a final refund.
+
 ## Part B — no swap starts on a stalled coin, and a stalled chain is warned about
 
 **Rule.** Tip age is the current time minus the timestamp of the coin's newest block, read from the coin's hosts with
@@ -168,9 +205,12 @@ advice for the kind: `; try again when the coin's chain moves`.
 
 **Where it is checked (decision 8).** Eight families override both readiness answers, `swap_evidence_ready` and
 `swap_evidence_ready_for_pause`: eth, qrc20, sia, bch, qtum, slp, utxo_standard and z_coin. The others use the
-default (lp_coins_traits.rs:1324). Both answers of every family carry the stall kind, through one wrapper that
-asks the stall check and then the coin's answer. The wrapper is used by `pair_not_ready`,
-`new_maker_order_starts_paused` and `refresh_maker_pauses`. As a result:
+default (lp_coins_traits.rs:1324). Both answers of every family carry the stall kind, through one wrapper. The
+wrapper asks the coin's answer first and the stall check only when the coin is ready. That way a coin whose hosts are
+silent shows its own kind, not "no new block for too long". With an empty cache, the first ask waits for the tip
+read, bounded as the coin's own answer is (for the pause judge, `PAUSE_JUDGE_TIMEOUT_SECS`). A first read that fails
+or does not finish leaves the stall unjudged: the coin's answer stands, and the next ask reads again. The wrapper is
+used by `pair_not_ready`, `new_maker_order_starts_paused` and `refresh_maker_pauses`. As a result:
 
 - the maker's new order starts paused (ordermatch_trading.rs:4171) and is not announced;
 - the maker's orders on a coin that stalls later are paused by the round of the check loop: no keep-alive, and
@@ -236,8 +276,21 @@ The warning changes nothing in the wait.
   it back to the wait's own interval. A change is a new answer about the transactions the wait is about: a
   transaction seen, mined, confirmed or dropped, or a read whose answer differs from the last. A new block alone
   is not a change.
+- *A race is open (decision 13):* for a wait that cares for a sent claim, the claimed coin's gate answers "can
+  refund now" and the claim is not confirmed. The pause stays at the wait's own interval, with no doubling, until
+  Done, Lost or the 30-day limit. The fee raise keeps its own schedule. The race does not apply to the read of a
+  secret or to a search: no claim of the node has been sent yet, and those back off as above.
 - *Always:* no wait stops its rounds. A coin's answer "wait N seconds" never replaces a round and never makes a
   pause longer than one hour.
+
+**The interval each claim wait keeps while a race is open:**
+
+- v1 taker, claim tries (`claim_retry.rs`): 5 minutes (`SHORT_PAUSE_SECS`), the pause the tries have around the
+  maker lock today. The quick tries after a failed try stay.
+- v1 maker and taker, the sending again of the claim (R138): 600 s.
+- v1 taker, the look at an unconfirmed refund in the claim stage: 5 minutes, as today.
+- v2 claim care, both roles: the pacing of the v1 stage it adopts in A2 (`ClaimWaitPacing`).
+- The fee raise in every role: its own schedule, `raise_late_secs` after the half point.
 
 **The built party waits it rewrites.** The values below come from the analysis of the waits and the CRD. Each PR
 first checks them against the code and lists the old and the new pauses.
@@ -245,8 +298,8 @@ first checks them against the code and lists the old and the new pauses.
 | Wait | Today | Under the rule |
 |---|---|---|
 | v1 taker, read of the secret (ch.51 note of 2026-12-20) | doubles from 10 s to 600 s | doubles from 10 s to one hour; set back on a change |
-| v1 taker, claim tries (`claim_retry.rs`) | 15 s three times, then 1, 2, 5, 10 and 15 min; at most 5 min from 30 min before the maker lock to 1 h after it; 60 min from 24 h after it | short pauses before the maker lock, a round at it, then doubling to one hour, set back on a change |
-| v1 maker and taker, the sending again of a claim (R138) | every 600 s | the rule, with 600 s as the wait's own interval |
+| v1 taker, claim tries (`claim_retry.rs`) | 15 s three times, then 1, 2, 5, 10 and 15 min, the last repeating; at most 5 min from 30 min before the maker lock to 1 h after it; at most 15 min from then to 24 h after it; 60 min from 24 h after it | before the maker lock: as today, with a round at the lock; while the race is open: at most 5 min, without the 15-minute and the hourly steps, until Done, Lost or the 30-day limit |
+| v1 maker and taker, the sending again of a claim (R138) | every 600 s | every 600 s before and during the race; no doubling while the care lasts |
 | v1 refund waits with a clear "not yet" (R18, R31) | the coin's answer, at most 1 h at a time, in 5-minute slices | unchanged in form; the coin's answer is capped at one hour and does not replace a round |
 | v1 one-host "not yet" attempt | doubles to 1 h | already the rule; no change |
 | v1 refund steps with undetermined reads (R82, R31a) | short pauses, end at about an hour | no change: a deadline is ahead, and the end of about an hour stays (the operator's end of an untrusted read) |
@@ -259,13 +312,14 @@ first checks them against the code and lists the old and the new pauses.
    - the chain-fact ends with the look at the taker payment, and the urgency;
    - the fee raise without `end_at`, with the new-block condition for both v1 roles;
    - the 30-day limit of the claim care in both v1 roles;
+   - the race-open pacing of decision 13 in both v1 roles;
    - the Tendermint refund gate of decision 7 with its new method.
 2. A2: v2, both roles: the chain-fact ends, the paths after a lost claim, v1's resend of the recorded claim, the
    urgency and the 30-day limit.
 3. A3: the v2 fee raise: EVM in both roles and the UTXO v2 taker claim built replaceable, with the new-block
    condition.
-4. A4: the v2 searches of decision 10, and the 30-day limit of the v1 taker's secret read and of the refund waits
-   with a clear "not yet" (v1 and v2).
+4. A4: the v2 searches of decision 10; the 30-day limit of the v1 taker's secret read and of the refund waits
+   with a clear "not yet" (v1 and v2); and the Tendermint taker's search of decision 14, with its back-off.
 5. B1: the block-time measurement and the cached tip-age read per family, with the override, and the stale-tip
    warning in the waits of decision 11.
 6. B2: the stall kind in both readiness answers through the wrapper, with the user texts.
@@ -284,7 +338,15 @@ first checks them against the code and lists the old and the new pauses.
   - the UTXO v2 maker claim is sent again with its bytes unchanged;
   - the Tendermint gate answers by each module state and the height threshold, and an unreadable record counts as
     "not yet";
-  - a v2 search with undetermined reads goes on past an hour with growing pauses.
+  - a v2 search with undetermined reads goes on past an hour with growing pauses, and a v2 refund step with
+    undetermined reads still ends at about an hour;
+  - while a race is open, the pauses of claim care stay at their interval past one hour and past 24 h after the
+    lock;
+  - `recover_funds_of_swap`, v1 and v2, run on a swap in each 30-day end state, does what that state needs: it
+    claims, refunds or reports that nothing is left, and sends nothing twice;
+  - the Tendermint taker's search: it does not end at the gate's answer; it ends on a final refund only from the
+    maker lock time on, with the new text; an undetermined look keeps it; a claim found gives the secret and is
+    confirmed; the 30-day end keeps the recovery text; the pauses grow.
 - B:
   - a tip older than the threshold refuses the start on either node and for either coin, with the text;
   - a new maker order on a stalled coin starts paused; a maker order whose coin stalls later is paused, not
@@ -293,9 +355,11 @@ first checks them against the code and lists the old and the new pauses.
   - the override moves the threshold; a fresh tip starts the swap, and one host with a fresh tip is enough;
   - a failed or implausible measurement uses the family default, and a coin with neither uses the floor;
   - many requests within 60 s cause one tip read per coin;
+  - a coin with silent hosts shows its own kind, not the stall kind; a first ask with an empty cache waits for
+    the read, and a failed first read leaves the coin's answer standing;
   - the stale-tip warning appears in each wait of decision 11 and changes nothing in it.
 - C: each rewritten wait doubles to one hour with nothing ahead, is set back by a change, keeps a round at its
-  deadline, and caps a coin's answer at one hour.
+  deadline, and caps a coin's answer at one hour; a claim wait does not double while a race is open.
 - Lab:
   - after A1: a claim during a stall on a UTXO test chain with the fee raise on, one raise per new block;
   - after A2: a v2 swap whose claim is sent again;
