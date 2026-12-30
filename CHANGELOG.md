@@ -226,6 +226,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   describes the two deadlines, the delay of each job, the looks at the deadlines, the job end 30 days after the
   maker payment's lock time and the new layout of the stored jobs as built, and no longer describes the fixed
   bound they replaced. No code changed. Detail: PR #759.
+- **The watcher architecture document says that no wait stops a watcher's looks.** Section 7.6 of
+  [`docs/WATCHER_ARCHITECTURE.md`](docs/WATCHER_ARCHITECTURE.md) now describes the looks in every round of every
+  wait, also while a refund is due and the chain does not accept it yet, the end of every wait at the job's end,
+  and the growing pauses of a long wait, which are planned. No code changed. Detail: PR #764.
 
 ### Plans touched
 
@@ -310,6 +314,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`v2-swap-watchers`](docs/plans/v2-swap-watchers.md) — while the maker's claim of the taker payment is seen and
   not final, the watcher holds its refund of the taker payment back only until the refund deadline, as the v1
   jobs do, instead of never sending it. The end of a job gets no random delay. Decision 14; in PR #751.
+- [`v2-swap-watchers`](docs/plans/v2-swap-watchers.md) — no wait of a watcher job stops its looks: in every
+  round, also while a refund is due and the chain does not accept it yet, the watcher first looks at every output
+  the job follows, pauses no longer than its search interval, and sends a refund only after clear answers. Every
+  wait ends at the job's end. Once no deadline is ahead, the shorter pause near the deadlines ends and a long
+  wait backs off up to one hour, but only while no spend is seen that is not yet final. From the refund
+  deadline on, an unclear look at the taker payment no longer holds the refund of the taker payment. Decisions
+  15 to 18; in PR #764.
+- [`v1-watchers-more-families`](docs/plans/v1-watchers-more-families.md) — Step 1 names its planned
+  follow-ups: the end of the shorter pause, the back-off, and the unclear look from the refund deadline on. In
+  PR #764.
 
 ## [0.6.1-beta.1] — 2026-12-28
 
