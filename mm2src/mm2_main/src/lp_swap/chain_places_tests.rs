@@ -41,6 +41,7 @@ pub(crate) fn mock_ledger(full: &[&str]) -> Shared {
                 ticker,
                 count: 24,
                 limit: 23,
+                cause: Default::default(),
             })
         } else {
             if let Some(key) = request.reserve_for {

@@ -7,10 +7,10 @@ use super::evidence_wait::{chain_refund_overdue_text, clock_secs, maker_refund_c
                            WaitLog};
 use super::kept_send_follow::{followed_send, kept_refund_is_held, tx_of_the_failure_event, wait_if_followed,
                               with_wait_end, FollowedStep, KeptSendEnd, KeptSendPacing, KEPT_SEND_PACING};
-use super::legacy_claim_wait::{broadcast_recorded_claim, classify_claim_look, maker_claim_ended_at_once_text,
-                               own_payment_allows_claim, recheck_confirmed_claim, secret_of_claim_again,
-                               send_legacy_claim, wait_for_own_claim, ClaimLook, ClaimRecheck, ClaimWait,
-                               ClaimWaitEnd, ClaimWaitPacing, OwnClaim, RecheckTexts, RecordedClaimSent,
+use super::legacy_claim_wait::{broadcast_recorded_claim, claim_care_limit_text, classify_claim_look,
+                               maker_claim_ended_at_once_text, own_payment_allows_claim, recheck_confirmed_claim,
+                               secret_of_claim_again, send_legacy_claim, wait_for_own_claim, ClaimLook, ClaimRecheck,
+                               ClaimWait, ClaimWaitEnd, ClaimWaitPacing, OwnClaim, RecheckTexts, RecordedClaimSent,
                                CLAIM_WAIT_PACING};
 use super::lock_choice::{lock_choice_name, maker_payment_block_lock, taker_payment_block_lock,
                          MAKER_PAYMENT_LOCKTIME_MULTIPLIER};
@@ -25,6 +25,7 @@ use super::resumed_payment::{ask_after_failed_send, ask_already_sent_resumed, fa
 use super::signature_refusal::{say_refused_signature, with_signature_phrase};
 use super::stale_tip_watch::{sleep_observing_tip, StaleTipWatch};
 use super::swap_lock::{hand_over_if_lost, run_while_lock_held, LockOutcome, SwapLock, SwapLockOps};
+use super::taker_swap::refund_is_final;
 use super::trade_preimage::{TradePreimageRequest, TradePreimageRpcError, TradePreimageRpcResult};
 use super::{already_sent_check_pubkey, check_held_htlc_key, derive_htlc_pubkeys, recover_within, recovery_key_pairs,
             resolve_recovery_htlc_key, restored_htlc_key_pair, select_secret_hash_algo, start_htlc_key_pair,
@@ -392,6 +393,39 @@ impl OwnClaim for MakerSwap {
         classify_claim_look(&self.taker_coin, &secret_hash, searched).await
     }
 
+    /// The taker coin's refund gate about the taker payment, with `taker_payment_lock` (plan
+    /// `claim-care-by-chain-time`, Part A, urgency).
+    async fn claimed_payment_can_be_refunded(&self, bound_secs: f64) -> bool {
+        let (taker_payment, secret_hash) = {
+            let r = self.r();
+            let Some(taker_payment) = r.taker_payment.as_ref().map(|tx| tx.tx_hex.0.clone()) else {
+                return false;
+            };
+            let secret_hash = r
+                .data
+                .secret_hash
+                .clone()
+                .map(|h| h.0)
+                .unwrap_or_else(|| dhash160(&r.data.secret.0).take().to_vec());
+            (taker_payment, secret_hash)
+        };
+        let lock = self.taker_payment_lock.load(Ordering::Relaxed);
+        matches!(
+            self.taker_coin
+                .can_refund_htlc_of_payment(&taker_payment, &secret_hash, lock)
+                .timeout_secs(bound_secs)
+                .await,
+            Ok(Ok(CanRefundHtlc::CanRefundNow))
+        )
+    }
+
+    /// The taker's refund of the taker payment counts as final with the swap's own taker-coin confirmation count, at
+    /// least one (plan `claim-care-by-chain-time`, Part A: the claim is lost).
+    async fn claimed_refund_is_final(&self, refund: &TransactionEnum, now: u64) -> bool {
+        let confirmations = std::cmp::max(1, self.r().data.taker_payment_confirmations);
+        refund_is_final(&self.taker_coin, refund, confirmations, now).await
+    }
+
     /// The claim as the claim step builds it, without the four-fifths deadline of that step (R130 item 3).
     fn send_claim(&self, step: Option<ClaimGasStep>) -> TransactionFut {
         let r = self.r();
@@ -609,6 +643,17 @@ impl MakerSwap {
     }
 
     fn wait_refund_until(&self) -> u64 { self.r().data.maker_payment_lock + 3700 }
+
+    /// The end of the care of the maker's claim of the taker payment by the wall clock: `limit_secs` (30 days) after the
+    /// swap's last lock time, the later of the two lock times (plan `claim-care-by-chain-time`, decision 9).
+    fn claim_care_end(&self, limit_secs: u64) -> u64 {
+        let last_lock = self
+            .r()
+            .data
+            .maker_payment_lock
+            .max(self.taker_payment_lock.load(Ordering::Relaxed));
+        last_lock.saturating_add(limit_secs)
+    }
 
     /// The lock time of the maker payment, in seconds since the epoch.
     pub(super) fn own_payment_lock(&self) -> u64 { self.r().data.maker_payment_lock }
@@ -1969,9 +2014,14 @@ impl MakerSwap {
         ]))
     }
 
-    /// `STAGE-CONFIRM-SPEND` (CRD ch.51 R19, §51.6L R133): the confirmation of the current claim is read until the
-    /// cut-off; a claim that was mined and failed is sent again (R130), and on a UTXO-based taker coin a claim that
-    /// is not confirmed is broadcast again (R138).
+    /// `STAGE-CONFIRM-SPEND` (CRD ch.51 R19, §51.6L R133): the confirmation of the current claim is read until it is
+    /// confirmed, the taker's refund of the taker payment is confirmed, or the 30 days after the swap's last lock time
+    /// have passed (plan `claim-care-by-chain-time`, Part A); a claim that was mined and failed is sent again (R130), and
+    /// on a UTXO-based taker coin a claim that is not confirmed is broadcast again (R138).
+    ///
+    /// The refund step follows only a lost claim: a confirmed refund of the taker payment, or the resends of the run used
+    /// up. The 30 days end the swap with `TakerPaymentSpendConfirmFailed` and no refund attempt; `recover_funds_of_swap`
+    /// stays available.
     async fn confirm_taker_payment_spend(
         &self,
         pacing: ClaimWaitPacing,
@@ -1982,7 +2032,7 @@ impl MakerSwap {
         let wait = ClaimWait {
             claim: self.r().taker_payment_spend.clone().unwrap(),
             confirmations,
-            deadline: self.wait_refund_until(),
+            deadline: self.claim_care_end(pacing.care_limit_secs),
             entered_at: (pacing.now_secs)(),
         };
         let end = wait_for_own_claim(self, wait, pacing).await;
@@ -1992,11 +2042,15 @@ impl MakerSwap {
                     MakerSwapEvent::TakerPaymentSpendConfirmed,
                 ]))
             },
-            // R133 item 3: not confirmed at the cut-off, as before.
-            ClaimWaitEnd::AtDeadline { last_error, .. } => {
-                ERRL!("!wait for taker payment spend confirmations: {}", last_error)
+            // The 30 days after the last lock time: the swap ends with the failed event of the stage; no claim, refund or
+            // other send follows (plan `claim-care-by-chain-time`, decision 9).
+            ClaimWaitEnd::AtDeadline { claim, .. } => {
+                let text = claim_care_limit_text(self.taker_coin.ticker(), claim);
+                return Ok((Some(MakerSwapCommand::Finish), vec![
+                    MakerSwapEvent::TakerPaymentSpendConfirmFailed(ERRL!("{}", text).into()),
+                ]));
             },
-            // R133 item 2: the stage ends at once.
+            // R133 item 2: the stage ends at once; the claim is lost, and the refund chain follows.
             ClaimWaitEnd::AttemptsUsedUp { .. } | ClaimWaitEnd::Refunded { .. } => {
                 let text = maker_claim_ended_at_once_text(self.taker_coin.ticker(), &end).unwrap_or_default();
                 ERRL!("{}", text)
@@ -2903,6 +2957,10 @@ impl MakerSwap {
             data.p2p_privkey.map(SerializableSecp256k1Keypair::into_inner),
         );
         let command = saved.events.last().unwrap().get_command();
+        let care_ended = matches!(
+            saved.events.last().unwrap().event,
+            MakerSwapEvent::TakerPaymentSpendConfirmFailed(_)
+        );
         for saved_event in saved.events {
             // The saved time of the event, in milliseconds, is when the taker fee was validated.
             let fee_validated_at =
@@ -2913,6 +2971,17 @@ impl MakerSwap {
                     .store(validated_at_ms / 1000, Ordering::Relaxed);
             }
         }
+        // Plan `claim-care-by-chain-time`, decision 9: a record whose last event is the failed event of the care and
+        // that is resumed 30 days after the swap's last lock time or later finishes: no refund follows the 30-day end
+        // by itself, and `recover_funds_of_swap` stays available.
+        let command = match command {
+            Some(MakerSwapCommand::RefundMakerPayment)
+                if care_ended && clock_secs() >= swap.claim_care_end(CLAIM_WAIT_PACING.care_limit_secs) =>
+            {
+                Some(MakerSwapCommand::Finish)
+            },
+            other => other,
+        };
         Ok((swap, command))
     }
 
@@ -12321,6 +12390,27 @@ mod maker_swap_tests {
 
         fn sent_steps() -> Vec<Option<ClaimGasStep>> { with_chain(|c| c.sent_steps.clone()) }
 
+        /// The care limit of these tests: the span of the former cut-off after the maker payment lock time.
+        const LIMIT: u64 = 3_700;
+
+        /// The confirm stage with the end of the care at [`LIMIT`] after the last lock time.
+        fn confirm_to_the_limit(maker_swap: &MakerSwap) -> (Option<MakerSwapCommand>, Vec<MakerSwapEvent>) {
+            let pacing = ClaimWaitPacing {
+                care_limit_secs: LIMIT,
+                ..pacing()
+            };
+            block_on(maker_swap.confirm_taker_payment_spend(pacing)).unwrap()
+        }
+
+        /// The text of the one event that the end of the care writes; the swap finishes and no refund step follows.
+        fn ended_at_the_limit_text(result: &(Option<MakerSwapCommand>, Vec<MakerSwapEvent>)) -> String {
+            assert!(matches!(result.0, Some(MakerSwapCommand::Finish)), "{:?}", result.0);
+            match result.1.as_slice() {
+                [MakerSwapEvent::TakerPaymentSpendConfirmFailed(err)] => err.error.clone(),
+                other => panic!("{other:?}"),
+            }
+        }
+
         fn failed_at_once_text(result: &(Option<MakerSwapCommand>, Vec<MakerSwapEvent>), wait_until: u64) -> String {
             assert!(
                 matches!(result.0, Some(MakerSwapCommand::RefundMakerPayment)),
@@ -12421,15 +12511,15 @@ mod maker_swap_tests {
                 read_secs: 20_000,
                 ..Default::default()
             });
-            let text = failed_at_once_text(&confirm(&maker_swap), wait_until);
-            assert!(
-                text.contains("!wait for taker payment spend confirmations: Waited too long"),
-                "{text}"
-            );
+            let text = ended_at_the_limit_text(&confirm_to_the_limit(&maker_swap));
+            assert!(text.contains("30 days after the last lock time"), "{text}");
+            // The first read waits until the first look, 600 s after the stage began, not until the end of the care.
+            let first = with_chain(|c| c.read_args[0].clone());
             assert_eq!(
-                with_chain(|c| c.read_args[0].clone()),
-                (recorded_claim(&maker_swap), 2, false, wait_until, 15)
+                (first.0.clone(), first.1, first.2, first.4),
+                (recorded_claim(&maker_swap), 2, false, 15)
             );
+            assert!(first.3 <= wait_until, "{} {wait_until}", first.3);
 
             maker_swap.w().data.taker_payment_confirmations = 0;
             script(Chain {
@@ -12463,8 +12553,8 @@ mod maker_swap_tests {
         }
 
         /// A claim that stays below the swap's count, as one that a reorganization took confirmations from, is read
-        /// again until the cut-off and ends with `TakerPaymentSpendConfirmFailed` as an unconfirmed claim does: no look,
-        /// no resend and no attempt are made for it.
+        /// again until the end of the care and ends with `TakerPaymentSpendConfirmFailed` as an unconfirmed claim does: no
+        /// resend and no attempt are made for it, only the looks of each interval.
         #[test]
         fn a_claim_below_the_count_is_read_until_the_cut_off_without_a_resend() {
             use crate::mm2::lp_swap::legacy_claim_wait::scripted::advance;
@@ -12486,15 +12576,18 @@ mod maker_swap_tests {
                 };
                 MockResult::Return(Box::new(futures01::future::result(answer)))
             });
-            let text = failed_at_once_text(&confirm(&maker_swap), wait_until);
-            assert!(
-                text.contains("!wait for taker payment spend confirmations: Waited too long"),
-                "{text}"
-            );
+            let text = ended_at_the_limit_text(&confirm_to_the_limit(&maker_swap));
+            assert!(text.contains("30 days after the last lock time"), "{text}");
             let asked: Vec<u64> = with_chain(|c| c.read_args.iter().map(|args| args.1).collect());
             assert!(asked.len() > 1, "the claim is read again: {asked:?}");
             assert!(asked.iter().all(|count| *count == 3), "{asked:?}");
-            assert!(ops().is_empty(), "nothing is looked at, sent or broadcast: {:?}", ops());
+            // The care looks at the taker payment once an interval to see the taker's refund; it sends and broadcasts
+            // nothing.
+            assert!(
+                ops().iter().all(|op| op == "look" || op == "read"),
+                "nothing is sent or broadcast: {:?}",
+                ops()
+            );
             assert!(sent_steps().is_empty());
             assert!(clock() >= wait_until);
         }
@@ -12524,6 +12617,7 @@ mod maker_swap_tests {
             let maker_swap = maker_swap_in_its_confirm_stage();
             let wait_until = maker_swap.wait_refund_until();
             script(Chain {
+                reads: [pending(), Ok(())].into(),
                 read_secs: 600,
                 looks: [Look::Refunded(tx(8))].into(),
                 ..Default::default()
@@ -12610,6 +12704,46 @@ mod maker_swap_tests {
             assert!(err.contains("repeat the call"), "{err}");
             assert_eq!(ops(), ["look"], "nothing is read");
             assert!(sent_steps().is_empty());
+        }
+
+        /// The 30-day end of the care (plan `claim-care-by-chain-time`) leaves the record with the claim unconfirmed
+        /// and the swap finished: `recover_funds_of_swap` does what T62 says for that state, a claim that was mined
+        /// and failed is sent once, a claim that cannot be read sends nothing, a second call sends nothing more, and the
+        /// maker payment is never refunded.
+        #[test]
+        fn recovery_after_the_30_day_end_sends_what_the_state_needs_once() {
+            start_clock();
+            let maker_swap = maker_swap_for_the_exception(1);
+            script(Chain {
+                reads: [pending()].into(),
+                ..Default::default()
+            });
+            let text = ended_at_the_limit_text(&confirm_to_the_limit(&maker_swap));
+            assert!(text.contains("recover_funds_of_swap applies"), "{text}");
+            assert!(sent_steps().is_empty() && with_chain(|c| c.broadcasts.is_empty()));
+
+            script(Chain {
+                reads: [pending()].into(),
+                ..Default::default()
+            });
+            let err = block_on(maker_swap.recover_funds()).unwrap_err();
+            assert!(err.contains(SENT_SPEND_REFUSAL), "{err}");
+            assert!(sent_steps().is_empty());
+
+            script(Chain {
+                reads: [failed(&tx(1))].into(),
+                ..Default::default()
+            });
+            let recovered = block_on(maker_swap.recover_funds()).unwrap();
+            assert_eq!(recovered.action, RecoveredSwapAction::SpentOtherPayment);
+            assert_eq!(sent_steps(), [Some(ClaimGasStep::Triple)]);
+
+            script(Chain {
+                reads: [pending()].into(),
+                ..Default::default()
+            });
+            assert!(block_on(maker_swap.recover_funds()).is_err());
+            assert!(sent_steps().is_empty(), "a second call sends nothing more");
         }
 
         /// T62 items 4 and 5: the preview answers `would_send` in case 1 and `would_refuse` otherwise; the

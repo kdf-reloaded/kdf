@@ -764,6 +764,21 @@ pub trait SwapOps {
         )))
     }
 
+    /// [`SwapOps::can_refund_htlc`] for the payment `payment_tx` of the swap with `secret_hash`, which is locked until
+    /// `locktime` (plan `claim-care-by-chain-time`, decision 7). The caller that asks about a payment it can name uses
+    /// this form, so that a coin whose refund depends on more than the lock time can answer by the payment itself.
+    ///
+    /// The default answers as [`SwapOps::can_refund_htlc`] does for `locktime`, so no other coin and no other caller of
+    /// that method changes.
+    async fn can_refund_htlc_of_payment(
+        &self,
+        _payment_tx: &[u8],
+        _secret_hash: &[u8],
+        locktime: u64,
+    ) -> Result<CanRefundHtlc, String> {
+        self.can_refund_htlc(locktime).compat().await
+    }
+
     /// CRD ch.39 R39.5.13. When the refund broadcast of this coin was rejected with `rejection` (the plain
     /// text of the failure) and the rejection says that the transaction is not yet final, returns the part
     /// of the node's text worth logging; the refund stage then waits and goes back to the refund gate
@@ -1456,6 +1471,13 @@ pub trait MmCoin: SwapOps + WatcherOps + MarketCoinOps + fmt::Debug + Send + Syn
     /// is a new block, an own send, or a change of the coin's reserved places since. It sends a request only where the
     /// backend does not report new blocks by itself and a new block could change the judgement.
     async fn unconfirmed_chain_changed(&self, _last: crate::ChainRoomState) -> bool { false }
+
+    /// The value of the node's own unconfirmed change of this coin: what the coin's own transactions sent back to the
+    /// wallet and no block has mined yet (maintainer decision of 2026-12-30, Reloaded-original). It is not spendable
+    /// and never funds a swap; the sizing of the maker orders counts it as still owned, so that an order is neither
+    /// cancelled nor shrunk while a partly filled neighbor's change is on its way. Receipts from other senders are not
+    /// counted. The default, for a coin whose spendable balance already holds its unconfirmed change, is zero.
+    async fn own_unconfirmed_change(&self) -> BigDecimal { BigDecimal::from(0) }
 
     /// Reserves `places` in this coin's chain for the swap `uuid` without a check: a swap taking its places back after
     /// a restart, or a version-two swap at its start. The default keeps no ledger.

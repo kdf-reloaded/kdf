@@ -1349,13 +1349,29 @@ mod swap_v2_reads {
     use crate::{FindPaymentSpendError, FundingTxSpend, SearchForFundingSpendErr, TakerCoinSwapOpsV2};
 
     /// A spend of the output the swap's payment has at its HTLC position, in the shape of the funding's cooperative
-    /// branch (neither the timelock selector nor a 32-byte secret after the signature).
+    /// branch: `[maker sig, taker sig, OP_1, OP_0, redeem]`, the nested item true below the outer item false (CRD
+    /// ch.15, the status note of 2026-12-30 at the end of §15.5).
     fn cooperative_spend(swap: &Swap) -> UtxoTx {
         let mut spend = swap.spend(None);
         spend.inputs[0].script_sig = Builder::default()
             .push_bytes(&[1; 9])
             .push_bytes(&[2; 9])
-            .push_bytes(&[3; 9])
+            .push_opcode(Opcode::OP_1)
+            .push_opcode(Opcode::OP_0)
+            .push_data(&swap.redeem())
+            .into_bytes();
+        spend
+    }
+
+    /// A spend of the funding by its refund with the secret: `[sig, secret, OP_0, OP_0, redeem]`, both items false.
+    fn secret_refund_spend(swap: &Swap, secret: [u8; 32]) -> UtxoTx {
+        let mut spend = swap.spend(None);
+        spend.inputs[0].script_sig = Builder::default()
+            .push_bytes(&[1; 9])
+            .push_bytes(&secret)
+            .push_opcode(Opcode::OP_0)
+            .push_opcode(Opcode::OP_0)
+            .push_data(&swap.redeem())
             .into_bytes();
         spend
     }
@@ -1440,13 +1456,13 @@ mod swap_v2_reads {
                 Ok(Some(FundingTxSpend::RefundedTimelock(_)))
             ));
 
-            let secret_refund = swap.spend(Some(SECRET));
+            let secret_refund = secret_refund_spend(&swap, SECRET);
             for server in &servers {
                 show_history(server, &swap, Some(&secret_refund));
             }
             assert!(matches!(
                 search_funding(&coin, &swap).await,
-                Ok(Some(FundingTxSpend::RefundedSecret { secret, .. })) if secret == SECRET
+                Ok(Some(FundingTxSpend::RefundedSecret { secret, .. })) if secret == Some(SECRET)
             ));
         });
     }
@@ -1507,7 +1523,7 @@ mod swap_v2_reads {
         block_on(async {
             let servers = start_servers(2).await;
             let swap = Swap::new();
-            show_history(&servers[0], &swap, Some(&swap.spend(Some(SECRET))));
+            show_history(&servers[0], &swap, Some(&secret_refund_spend(&swap, SECRET)));
             show_history(&servers[1], &swap, None);
             let coin = utxo_coin(&[&servers[0], &servers[1]], None);
             assert!(matches!(
@@ -1515,7 +1531,7 @@ mod swap_v2_reads {
                 Ok(Some(FundingTxSpend::RefundedSecret { .. }))
             ));
 
-            show_history(&servers[0], &swap, Some(&swap.spend(Some([9; 32]))));
+            show_history(&servers[0], &swap, Some(&secret_refund_spend(&swap, [9; 32])));
             let error = search_funding(&coin, &swap).await.expect_err("no proof");
             assert!(is_undetermined(marker_of_rpc(&error)), "{error}");
         });

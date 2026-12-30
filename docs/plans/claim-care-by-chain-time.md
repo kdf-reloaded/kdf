@@ -58,6 +58,12 @@ Line references are to dev b15da221a, everywhere in this plan, unless another co
 14. The Tendermint taker's search for a claim read from the HTLC record (CRD ch.18, status note of 2026-12-29,
     item 2) ends only on a final refund of the maker payment, as the v1 taker's read of the secret does. The end by
     the maker coin's refund gate goes. Built in step A4.
+15. The v1 maker keeps today's end after a claim that was mined and failed with no resend attempt left in the run
+    (CRD ch.51 R133 item 2). The refund step of the maker payment follows as today, and no claim is sent after it.
+    It is a fourth end of the v1 maker's claim care, beside the three of decision 3 (maintainer's decision of
+    2026-12-30).
+16. While a race is open, the v1 taker's resend of a claim that was mined and failed comes at most 600 s apart, as
+    the sending again of R138. Before the race it stays hourly (maintainer's decision of 2026-12-30).
 
 ## Part A — own-claim care ends on a chain fact
 
@@ -72,6 +78,11 @@ claim, and the care ends in one of three ways.
   role's path after a lost claim follows (below).
 - **30 days** after the swap's last lock time (decision 9): the existing failed event of the stage. No claim, refund
   or other send follows automatically; `recover_funds_of_swap` stays available.
+
+For the v1 maker only, a fourth end (decision 15):
+
+- **Attempts used up.** The claim was mined and failed, and the run has no resend attempt left (R133 item 2). The
+  stage ends at once, the refund step of the maker payment follows as today, and no claim is sent after it.
 
 Until one of them, the recorded claim is sent again each round. Where the coin allows it, its fee is raised, at most
 once per new block of the claimed coin. A read that cannot be trusted ends nothing; the round is read again. A
@@ -292,6 +303,7 @@ The warning changes nothing in the wait.
 - v1 maker and taker, the sending again of the claim (R138): 600 s.
 - v1 taker, the look at an unconfirmed refund in the claim stage: 5 minutes, as today.
 - v2 claim care, both roles: the pacing of the v1 stage it adopts in A2 (`ClaimWaitPacing`).
+- v1 taker, the resend of a claim that was mined and failed: 600 s; hourly before the race (decision 16).
 - The fee raise in every role: its own schedule, `raise_late_secs` after the half point.
 
 **The built party waits it rewrites.** The values below come from the analysis of the waits and the CRD. Each PR

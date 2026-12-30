@@ -105,6 +105,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 #### Swaps
 
+- **A legacy maker keeps caring for its claim until the chain decides, not for an hour.** The maker's care of its
+  claim of the taker payment no longer ends about an hour after its own payment's lock time. It ends when the claim
+  is confirmed, when the taker's refund of the taker payment is confirmed (the refund of the maker payment follows,
+  as before), or when every resend of a claim that was mined and failed is used up (as before). A swap whose care
+  reaches neither end finishes 30 days after its last lock time with a failed event; nothing is sent after it, and
+  `recover_funds_of_swap` applies. The legacy taker's claim care and claim tries get the same 30-day end. In both
+  roles a claim's fee is raised only after a new block, and the raises go on at the late pace until the care ends.
+  Once the counterparty can refund by chain time, the log says so once, and the pauses between claim tries and
+  resends stop growing: claim tries at most 5 minutes apart, resends of the same claim every 600 s, and a new claim
+  after a mined failure at most 600 s apart instead of hourly. A Tendermint coin answers whether a refund is
+  possible by the HTLC's state and expiry height. Detail: PR #782; plan `claim-care-by-chain-time` step A1; CRD
+  ch.51 §51.6M and ch.18, status notes of 2026-12-30.
 - **A watcher helps the maker's claim confirm.** Once the maker has claimed the taker payment, a watcher sends that
   claim again, as the same bytes, at each search interval until it is confirmed at the swap's confirmation count or
   the job ends. The claim is the maker's own transaction and pays only the maker. A backend that answers that it
@@ -221,6 +233,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   database row and its events are not changed. The taker now repeats its funding information for the whole wait for
   the maker's payment, also after a restart. EVM coins are not changed. Detail: PR #773; plan `v2-swap-start-path`
   step 1, *Added 2026-12-30*; CRD ch.52, status note of 2026-12-30 after R44.
+- **A version-two swap checks that the other side's transaction is on the network before it goes on.** The maker
+  now checks that the taker funding is seen on the network before it sends its payment, and the taker checks the
+  maker payment the same way before it spends its funding. Each check reads the transaction every second for up to
+  30 seconds and broadcasts it once more after the first miss. A maker whose check fails ends the swap before it
+  sends anything; a taker whose check fails goes on to refund its funding. Detail: PR #781; plan
+  `v2-swap-start-path` step 1, *Added 2026-12-30*; CRD ch.52, status note of 2026-12-30 after R20.
 - **A watcher that waits to refund still claims the maker payment when the maker's claim appears.** A watcher job
   that had decided to refund the taker payment waited for the taker coin to let the refund go and did not search the
   taker payment meanwhile. When the taker coin's chain stalled, the watcher did not see a maker's claim of the taker
@@ -241,6 +259,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   transparent side of the shielded coin, in the taker's wait for the claim, in every spend search including
   `recover_funds_of_swap`, in the agreement of chain reads, and for swap watchers. No transaction this node sends
   changes. Detail: PR #768; CRD ch.51, status note of 2026-12-30 at the end of §51.6E.
+- **A version-two swap reads a spend of its funding and of the taker payment as the script does.** Which branch
+  spent the taker's funding, and whether a spend of the taker payment is the taker's refund, was decided by fixed
+  places in the spending input, and a secret was looked for only in the first input and only in one push form. Now
+  the branch is read from the items that the script's branch tests read, by their value and in any push form, and
+  the secret is the push whose hash matches, in any input. A spend that reads as the refund with the secret but
+  carries no matching push is still read as that refund, without a secret. No transaction this node sends changes.
+  Detail: PR #783; CRD ch.15, status note of 2026-12-30 at the end of §15.5.
 
 #### ARRR and other shielded coins
 
@@ -293,15 +318,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Plans touched
 
-- [`claim-care-by-chain-time`](docs/plans/claim-care-by-chain-time.md) — new, planning, in PR #762. The care of a
-  swap's own claim (sending it again and raising its fee) ends only when the claim or the counterparty's refund is
-  confirmed, for legacy and version-two swaps. A party's long waits end 30 days after the swap's last lock time and
-  stay recoverable. The version-two searches for a claim read on instead of ending after an hour. One back-off rule
-  covers party waits; their pauses do not grow while a claim races a refund. Tendermint gets a refund gate by the
-  HTLC's state and expiry height, and its taker's search for the secret ends only on a final refund. A claim fee is
-  raised only after a new block. The stale-tip warning is added to every wait that depends on a chain's time. No
-  order is announced, matched or started on a coin whose chain shows no new block for too long, with a measured
-  block time per family.
+- [`arrr-ironwood-compatibility`](docs/plans/arrr-ironwood-compatibility.md) — note of 2026-12-30: this project's
+  maintainer reports that the Sapling deprecation is expected sooner than the Pirate team's answer of 2026-09-28
+  said; in PR #785.
+- [`arrr-native-and-ironwood-pool`](docs/plans/arrr-native-and-ironwood-pool.md) — note of 2026-12-30: native mode and
+  the Ironwood pool are unparked with raised priority; the Ironwood wallet core comes first, then native mode, both
+  aimed at 0.7.0 but not at any cost; in PR #785.
+- [`claim-care-by-chain-time`](docs/plans/claim-care-by-chain-time.md) — new, planning, in PR #762; step A1 in PR #782,
+  which adds decisions 15 and 16 (the legacy maker's end after its resends are used up stays, and a legacy taker's new
+  claim after a mined failure comes at most 600 s apart once the counterparty can refund). The care of a swap's own
+  claim (sending it again and raising its fee) ends only when the claim or the counterparty's refund is confirmed, for
+  legacy and version-two swaps. A party's long waits end 30 days after the swap's last lock time and stay recoverable.
+  The version-two searches for a claim read on instead of ending after an hour. One back-off rule covers party waits;
+  their pauses do not grow while a claim races a refund. Tendermint gets a refund gate by the HTLC's state and expiry
+  height, and its taker's search for the secret ends only on a final refund. A claim fee is raised only after a new
+  block. The stale-tip warning is added to every wait that depends on a chain's time. No order is announced, matched or
+  started on a coin whose chain shows no new block for too long, with a measured block time per family.
 - [`evm-call-grouping-and-caching`](docs/plans/evm-call-grouping-and-caching.md) — in progress: Stage 0 (request
   counters and the bot-loop test) in PR #727; Stage 1 items 1 to 6 (cached balance and allowance reads, the wider fee
   reuse) and the order loop's part of item 9 in PR #750. The balance watch of a whole platform with one grouped call
@@ -369,7 +401,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   of this project (section 3 item 10, the key `swap_v2_1`); in PR #758. Status note: step 2, the EVM start, and
   the EVM family are deferred until new version-two contracts exist, after 0.7.0; no start in the browser build; in
   PR #771. Two steps added before step 2: the funding and the payment saved before their broadcast, in PR #773,
-  and the check that they are on the chain.
+  and the check that they are seen on the network, in PR #781.
 - [`tendermint-activation-features`](docs/plans/tendermint-activation-features.md) — status note: item 6, the task
   form of `enable_tendermint_token`, is to be built in 0.7.0, mirroring `task::enable_erc20`; item 7, hardware
   signing, is parked until the Trezor firmware supports Cosmos; new section *Tendermint swaps on* (0.7.0), built on
@@ -408,6 +440,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   with segwit addresses included; no v2 swap with an EVM coin until new contracts, planned after 0.7.0; no v2 swap in
   the browser build or with a hardware wallet; a v2 swap without a trading fee is watched like any other. Decisions
   23 to 28. In PR #771.
+- [`taproot-withdraw`](docs/plans/taproot-withdraw.md) — new, planning: a withdraw to a Taproot address (send only),
+  with the address decoding of BIP-350, the coins-file key `taproot_send` by which a coin opts in, BTC first, the
+  tests, the lab row and the hardware wallet row. In PR #786.
 
 ## [0.6.2-beta.1] — unreleased
 
@@ -421,6 +456,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   cleanup now leaves a database without the migration table as it is, and removes the swap table only when it
   exists, so a new database starts without this line. What the cleanup removes is unchanged, and a cleanup that
   really fails is still logged at the error level. Detail: PR #776.
+
+#### Orders
+
+- **Maker orders of a shielded coin (ARRR) are no longer cancelled or shrunk while the change of the node's own
+  transaction waits for a block.** Several sell orders can be backed by one shielded note. When one of them is
+  partly filled, its payment spends the whole note, and the change comes back as a new note that is not spendable
+  until a block mines it. Until then the spendable balance was 0, and the node cancelled the other orders or cut
+  their volume for good.
+  - *Volume:* where the node sizes its maker orders after a balance change, and where it announces a missing order
+    again, it now counts its own unconfirmed change of the coin as still owned. In light mode this is the wallet's
+    own unmined notes; with a native daemon it is the notes without a confirmation that the daemon marks as change.
+    Funds that arrive from another sender are not counted. Swaps and their payments still use only the spendable
+    balance.
+  - *Pause:* while the spendable notes cannot pay an order's minimum volume and its fee, and own change is
+    unconfirmed, the orders of the pair are paused, as the orders of a UTXO coin are when too many of the wallet's
+    transactions wait for a block. They are not announced, a taker's request is not answered, and they stay saved.
+    `my_orders`, `order_status` and `setprice` show `"paused": true` and a `paused_reason` such as
+    `"ARRR: the change of an own transaction is not confirmed yet"`. Once the change is mined, the orders are
+    announced again with their full volume, without any action by the user.
+  - *Taker:* a `buy` or `sell` that spends a shielded coin still gets the balance error while its own change waits
+    for a block, because its balance check comes first. A taker swap that reaches its start while the coin's own
+    change waits for a block, and that the change would cover, ends before the taker fee with the same text; nothing
+    is spent. When not even the change would cover it, the swap's balance checks answer as before.
+  - *Not changed:* funds that really left the wallet, such as a withdrawal, still cancel an order below its minimum
+    and shrink one above it. No new message or field goes to peers, and other coins behave as before.
+  - *Native daemon limits:* the node checks the pause again when the block height moves, so a pause can start up to
+    one block late; the volume rule above protects the orders in that time. Whether a note is change rests on the
+    daemon's `change` field of `z_listunspent`.
+  - Detail: PR #778.
 
 ## [0.6.1-beta.1] — 2026-12-28
 

@@ -605,17 +605,28 @@ impl BalanceUpdateOrdermatchHandler {
         }
         // Get the max maker available volume to check if the wallet balances are sufficient for the issued maker orders.
         // Note although the maker orders are issued already, but they are not matched yet, so pass the `OrderIssue` stage.
+        // The node's own unconfirmed change counts as owned here (maintainer decision of 2026-12-30, Reloaded-original):
+        // a partly filled order's payment spends a whole note, and until the change is mined the spendable balance
+        // misses it. Only a send that does not come back to the wallet cancels or shrinks the other orders.
         // CRD ch.35, status note of 2026-12-27 after T35.69, item 4: the recalculation after a balance change reads
         // through the cache.
-        let new_volume =
-            match calc_max_maker_vol(&ctx, coin, new_balance, FeeApproxStage::OrderIssue, ReadMode::Cached).await {
-                Ok(info) => info.volume,
-                Err(e) if e.get_inner().not_sufficient_balance() => MmNumber::from(0),
-                Err(e) => {
-                    log::warn!("Couldn't handle the 'balance_updated' event: {}", e);
-                    return;
-                },
-            };
+        let sizing_balance = new_balance + coin.own_unconfirmed_change().await;
+        let new_volume = match calc_max_maker_vol(
+            &ctx,
+            coin,
+            &sizing_balance,
+            FeeApproxStage::OrderIssue,
+            ReadMode::Cached,
+        )
+        .await
+        {
+            Ok(info) => info.volume,
+            Err(e) if e.get_inner().not_sufficient_balance() => MmNumber::from(0),
+            Err(e) => {
+                log::warn!("Couldn't handle the 'balance_updated' event: {}", e);
+                return;
+            },
+        };
 
         let ordermatch_ctx = OrdermatchContext::from_ctx(&ctx).unwrap();
         let my_maker_orders = ordermatch_ctx.maker_orders_ctx.lock().clone_orders();
@@ -1808,6 +1819,8 @@ async fn reconcile_missing_own_maker_orders_pass(ctx: &MmArc, ordermatch_ctx: &O
         if !max_vols.contains_key(&base_ticker) {
             let max_vol = match base.my_spendable_balance_by_mode(ReadMode::Cached).compat().await {
                 Ok(current_balance) => {
+                    // Counts the own unconfirmed change as owned, as the balance watch does.
+                    let current_balance = current_balance + base.own_unconfirmed_change().await;
                     match calc_max_maker_vol(
                         ctx,
                         &base,

@@ -34,11 +34,13 @@
 
 use coins::lp_coinfind;
 use coins::swap_evidence::{is_mined_and_failed, is_undetermined};
-use coins::{MakerCoinSwapOpsV2, MmCoin, MmCoinEnum, ParseCoinAssocTypes, TakerCoinSwapOpsV2};
+use coins::{MakerCoinSwapOpsV2, MmCoin, MmCoinEnum, ParseCoinAssocTypes, RawTransactionRequest, TakerCoinSwapOpsV2,
+            Transaction};
 use common::executor::{spawn, Timer};
 use common::log::log_crate::Level;
-use common::log::{error, id_for_log, info, warn};
+use common::log::{debug, error, id_for_log, info, warn};
 use derive_more::Display;
+use futures::compat::Future01CompatExt;
 use futures::future::{abortable, AbortHandle};
 use mm2_core::mm_ctx::MmArc;
 use mm2_err_handle::prelude::*;
@@ -78,6 +80,120 @@ pub const NEGOTIATION_TIMEOUT_SEC: u64 = 90;
 pub const SWAP_V2_PREFIX: &str = "swapv2";
 
 pub(super) fn confirmation_gate_confs(configured_confs: u64) -> u64 { configured_confs.min(1) }
+
+// The propagation gate ------------------------------------------------------
+
+/// How the propagation gate of a counterparty transaction ended (CRD ch.52 R20, R29 item 3).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum TxVisibility {
+    /// The backend showed the transaction, or answered the rebroadcast as one it already has.
+    Visible,
+    /// The window passed without the transaction being shown. `last_error` is the text of the last failed read, for
+    /// the debug log only: it may name a node, so it never goes into an event.
+    NotVisible { last_error: Option<String> },
+}
+
+/// The propagation gate (CRD ch.52 R20): reads the transaction with `read` every [`SWAP_TX_VISIBILITY_POLL_SECS`]
+/// until it is shown or [`SWAP_TX_VISIBILITY_GRACE_SECS`] have passed since the start on the clock `now_ms`, and on
+/// the first miss broadcasts it once more with `rebroadcast`, best effort.
+///
+/// `read` answers `Ok` when the backend shows the transaction; any error is a miss of that poll, never a failure of
+/// the gate. A rebroadcast answered as a transaction the backend already has, waiting or mined, counts as visible;
+/// any other answer of it changes nothing, and the next read decides.
+pub(super) async fn poll_tx_visibility<Read, ReadFut, Again, AgainFut, Sleep, SleepFut>(
+    mut read: Read,
+    rebroadcast: Again,
+    now_ms: impl Fn() -> u64,
+    mut sleep: Sleep,
+) -> TxVisibility
+where
+    Read: FnMut() -> ReadFut,
+    ReadFut: std::future::Future<Output = Result<(), String>>,
+    Again: FnOnce() -> AgainFut,
+    AgainFut: std::future::Future<Output = Result<(), String>>,
+    Sleep: FnMut(f64) -> SleepFut,
+    SleepFut: std::future::Future<Output = ()>,
+{
+    let window_ms = (SWAP_TX_VISIBILITY_GRACE_SECS * 1000.) as u64;
+    let start = now_ms();
+    let mut rebroadcast = Some(rebroadcast);
+    loop {
+        let last_error = match read().await {
+            Ok(()) => return TxVisibility::Visible,
+            Err(e) => e,
+        };
+        if let Some(rebroadcast) = rebroadcast.take() {
+            if let Err(e) = rebroadcast().await {
+                if coins::saved_fee::answer_means_already_known(&e) {
+                    return TxVisibility::Visible;
+                }
+            }
+        }
+        if now_ms().saturating_sub(start) >= window_ms {
+            return TxVisibility::NotVisible {
+                last_error: Some(last_error),
+            };
+        }
+        sleep(SWAP_TX_VISIBILITY_POLL_SECS).await;
+    }
+}
+
+/// [`poll_tx_visibility`] of `tx` on `coin`, for the swap `swap_uuid`: the read asks the coin's backend for the
+/// transaction by its id, and the rebroadcast sends the bytes this node holds. `now_ms` and `sleep` are the clock
+/// and the pause of the polls. The texts of failed reads and of a failed rebroadcast go to the debug log only.
+pub(super) async fn tx_visibility_gate<C, Tx, Sleep, SleepFut>(
+    coin: &C,
+    swap_uuid: &Uuid,
+    tx: &Tx,
+    now_ms: impl Fn() -> u64,
+    sleep: Sleep,
+) -> TxVisibility
+where
+    C: MmCoin,
+    Tx: Transaction + ?Sized,
+    Sleep: FnMut(f64) -> SleepFut,
+    SleepFut: std::future::Future<Output = ()>,
+{
+    let tx_hash = hex::encode(tx.tx_hash().0);
+    let tx_bytes = tx.tx_hex();
+    let read = || {
+        let request = RawTransactionRequest {
+            coin: coin.ticker().to_owned(),
+            tx_hash: tx_hash.clone(),
+        };
+        let shown = coin.get_raw_transaction(request).compat();
+        async move { shown.await.map(|_| ()).map_err(|e| e.to_string()) }
+    };
+    let rebroadcast = || {
+        info!(
+            "Swap {}: {} tx {} is not seen yet; it is broadcast once more",
+            id_for_log(swap_uuid),
+            coin.ticker(),
+            tx_hash
+        );
+        let sent = coin.send_raw_tx_bytes(&tx_bytes).compat();
+        async move {
+            let sent = sent.await.map(|_| ());
+            if let Err(e) = &sent {
+                debug!("Swap {}: the rebroadcast failed: {}", id_for_log(swap_uuid), e);
+            }
+            sent
+        }
+    };
+    let visibility = poll_tx_visibility(read, rebroadcast, now_ms, sleep).await;
+    if let TxVisibility::NotVisible {
+        last_error: Some(error),
+    } = &visibility
+    {
+        debug!(
+            "Swap {}: the last read of tx {} failed: {}",
+            id_for_log(swap_uuid),
+            tx_hash,
+            error
+        );
+    }
+    visibility
+}
 
 // Error / abort types --------------------------------------------------------
 

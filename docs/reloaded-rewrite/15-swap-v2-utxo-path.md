@@ -406,6 +406,60 @@ timelock-refund alternative for the maker.
 > for the same spends. A failed median query aborts these spends before
 > signing. R14 and R15 are unchanged.
 
+> **Status note (2026-12-30, Reloaded-original, clean side; maintainer
+> decision of 2026-12-30): a version-two node reads a spend of a swap output by
+> the branches its script takes.** This note adds to §15.4, §15.5.5 and
+> §15.5.15 and applies the rule of the ch.51 status note of 2026-12-30 (end of
+> §51.6E) to the version-two scripts; the earlier text stays as written. No
+> reference input was used. It needs no Dirty Gate pass.
+>
+> - *The gap.* Three version-two readers decided a spend by fixed positions in
+>   the spending input's script. The read of how the taker funding was spent
+>   took the instruction after the first push: `OP_1` meant the refund by lock
+>   time, a direct 32-byte push meant the refund with the secret, and anything
+>   else meant the move into the taker payment. The read of a secret took only
+>   the first input, and only direct 32-byte pushes. The read of the taker's
+>   refund of the taker payment knew only one exact script. A spend that the
+>   chain accepts in another push form was then read as the wrong branch, or
+>   gave no secret, so the party that needs the secret could not claim.
+> - *The branch items.* The redeem script is the last push of the input
+>   script. Each `OP_IF` of the redeem script reads one item: the outer one the
+>   push just below the redeem script, a nested one the push below that. An
+>   item is read as the script engine reads a condition: false when it is
+>   empty or all its bytes are zero, the last byte also allowed to be `0x80`;
+>   true otherwise. Any push form counts as a push: `OP_0`, the direct pushes,
+>   `OP_PUSHDATA1/2/4`, `OP_1NEGATE` and `OP_1` to `OP_16`.
+> - *The taker funding* (`IF` lock-time refund `ELSE IF` move into the taker
+>   payment `ELSE` refund with the secret): outer item true is the refund by
+>   lock time; outer false and inner true is the move into the taker payment;
+>   both false is the refund with the secret.
+> - *The taker payment* (`IF` lock-time refund `ELSE` claim with the secret):
+>   item true is the taker's refund by lock time, false the maker's claim.
+> - *The maker payment* (`IF` lock-time refund `ELSE IF` claim with the maker's
+>   secret `ELSE` refund with the taker's secret): outer true is the maker's
+>   refund by lock time; outer false and inner true is the taker's claim; both
+>   false is the maker's refund with the taker's secret.
+> - *The secret.* A secret is any 32-byte push, in any input of the spend and in
+>   any push form, whose hash matches the hash the reader looks for (the swap's
+>   20-byte or 32-byte form, as before). A spend that takes a branch with a
+>   secret but carries no push that matches gives no secret and is read as that
+>   branch; a reader that needs the secret reports it not found, as before.
+> - *A script that does not read as pushes.* An input script with an
+>   instruction that is not a push, a truncated push, or fewer pushes than the
+>   branch items it needs plus the redeem script: the reader falls back to the
+>   secret. A push that matches the secret hash gives the branch with that
+>   secret (for the funding, the refund with the secret); otherwise the spend
+>   is read as the branch without a secret that the earlier text gave for "any
+>   other shape" (for the funding, the move into the taker payment; for the
+>   taker payment, not the taker's refund). An agreed spend never gives an
+>   error.
+> - *The self-proving read* (ch.51 R100) of a funding spend proves itself only
+>   when the branches read as the refund with the secret and a push matches
+>   the funding's secret hash.
+> - *Why.* A spend's meaning is the branch its script takes, not the bytes the
+>   usual signer writes. The rule is the one the version-one readers follow, so
+>   both protocols read a spend the same way.
+
 ## 15.6 Bound `TakerCoinSwapOpsV2` Methods
 
 The fourteen asynchronous methods plus one synchronous-flag
@@ -1308,3 +1362,9 @@ non-participation noted in chapter 16 R23.
   from this repository's own code and chapter 52. The forbidden corpus was
   not consulted, and it needs no Dirty Gate pass. No cleared sentence was
   edited.
+- *Reloaded-original addition (2026-12-30): the status note at the end of
+  §15.5 on reading a version-two spend by the branches its script takes.*
+  Written from this repository's own code, the script engine's public rules
+  and the ch.51 status note of 2026-12-30 (end of §51.6E). The forbidden
+  corpus was not consulted, and it needs no Dirty Gate pass. No cleared
+  sentence was edited.

@@ -2663,29 +2663,38 @@ where
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum FundingSpendBranchTag {
     Timelock,
-    Secret([u8; 32]),
+    /// The refund with the secret, with the secret when a push of the spend matches the funding's secret hash.
+    Secret(Option<[u8; 32]>),
     Cooperative,
 }
 
-/// Inspect a funding-spend tx's input[0] script_sig at instruction index 1
-/// (immediately after the spender's signature push) and tell which branch
-/// of the V2 funding redeem script was taken.
-pub(crate) fn classify_funding_spend_script_sig(script_sig: &Bytes) -> FundingSpendBranchTag {
+/// Tells which branch of the version-two funding redeem script the input script `script_sig` of `spend_tx` takes
+/// (CRD ch.15, the status note of 2026-12-30 at the end of §15.5). The script read as pushes ends with the redeem
+/// script; the outer `OP_IF` reads the push just below it and the nested `OP_IF` the push below that, as the script
+/// engine reads a condition (see [`reads_true`]). Outer true is the refund by lock time, outer false and inner true
+/// the move into the taker payment, both false the refund with the secret. The secret is the push of
+/// [`extract_secret_v2`] for `secret_hash`, in any input of `spend_tx`; a refund with the secret without such a push
+/// is that branch without a secret. A script that does not read as pushes, or has fewer pushes than the branch
+/// items it needs plus the redeem script, is read by the secret: the refund with the secret when a push matches,
+/// otherwise the move into the taker payment.
+pub(crate) fn classify_funding_spend_script_sig(
+    script_sig: &Bytes,
+    spend_tx: &UtxoTx,
+    secret_hash: &[u8],
+) -> FundingSpendBranchTag {
+    let secret = extract_secret_v2(secret_hash, spend_tx).ok();
     let script: Script = script_sig.clone().into();
-    match script.get_instruction(1) {
-        Some(Ok(instr)) => match instr.opcode {
-            Opcode::OP_1 => FundingSpendBranchTag::Timelock,
-            Opcode::OP_PUSHBYTES_32 => match instr.data {
-                Some(d) if d.len() == 32 => {
-                    let mut secret = [0u8; 32];
-                    secret.copy_from_slice(d);
-                    FundingSpendBranchTag::Secret(secret)
-                },
-                _ => FundingSpendBranchTag::Cooperative,
-            },
-            _ => FundingSpendBranchTag::Cooperative,
-        },
-        _ => FundingSpendBranchTag::Cooperative,
+    if let Some(pushes) = script_pushes(&script) {
+        match pushes.as_slice() {
+            [.., outer, _redeem_script] if reads_true(outer) => return FundingSpendBranchTag::Timelock,
+            [.., inner, _outer, _redeem_script] if reads_true(inner) => return FundingSpendBranchTag::Cooperative,
+            [.., _inner, _outer, _redeem_script] => return FundingSpendBranchTag::Secret(secret),
+            _ => (),
+        }
+    }
+    match secret {
+        Some(secret) => FundingSpendBranchTag::Secret(Some(secret)),
+        None => FundingSpendBranchTag::Cooperative,
     }
 }
 
@@ -2881,24 +2890,20 @@ where
 /// The fixed reason of a search for the funding spend whose read failed.
 const FUNDING_SPEND_READ_FAILED: &str = "the read for the spend of the funding failed";
 
-/// Whether a spend of the taker funding output proves itself (CRD ch.51 R100): it takes the secret branch and the
-/// secret it carries hashes to the funding's secret hash.
+/// Whether a spend of the taker funding output proves itself (CRD ch.51 R100; CRD ch.15, the status note of
+/// 2026-12-30 at the end of §15.5): its branches read as the refund with the secret and a push of the spend hashes to
+/// the funding's secret hash.
 fn funding_spend_proves_itself(spend: &Option<SpentOutputInfo>, secret_hash: &[u8]) -> bool {
-    let Some(input) = spend
-        .as_ref()
-        .and_then(|info| info.spending_tx.inputs.get(info.input_index))
-    else {
+    let Some(info) = spend.as_ref() else {
         return false;
     };
-    match classify_funding_spend_script_sig(&input.script_sig) {
-        FundingSpendBranchTag::Secret(secret) => {
-            matches!(
-                crypto::secret_hash_algo::secret_matches_hash(&secret, secret_hash),
-                Ok(true)
-            )
-        },
-        FundingSpendBranchTag::Timelock | FundingSpendBranchTag::Cooperative => false,
-    }
+    let Some(input) = info.spending_tx.inputs.get(info.input_index) else {
+        return false;
+    };
+    matches!(
+        classify_funding_spend_script_sig(&input.script_sig, &info.spending_tx, secret_hash),
+        FundingSpendBranchTag::Secret(Some(_))
+    )
 }
 
 /// §15.5.5 — Locate and classify the spend of a taker funding output.
@@ -2970,7 +2975,7 @@ where
             spend_tx.inputs.len()
         ))
     })?;
-    let branch = classify_funding_spend_script_sig(&input.script_sig);
+    let branch = classify_funding_spend_script_sig(&input.script_sig, &spend_tx, secret_hash);
     let res = match branch {
         FundingSpendBranchTag::Timelock => FundingTxSpend::RefundedTimelock(spend_tx),
         FundingSpendBranchTag::Secret(secret) => FundingTxSpend::RefundedSecret { tx: spend_tx, secret },
@@ -2979,12 +2984,11 @@ where
     Ok(Some(res))
 }
 
-/// §15.5.15 — Recover the 32-byte protocol secret from a spend transaction
-/// by walking its input[0] script_sig instructions and matching the 32-byte
-/// push that is the secret of `secret_hash` (CRD ch.15, the status note after
-/// R6): `dhash160(push)` equals a 20-byte hash, or `sha256(push)` equals a
-/// 32-byte hash. A hash of any other width is refused with an error before
-/// the transaction is read (CRD ch.15, the status note after R30, item 1).
+/// §15.5.15 — Recover the 32-byte protocol secret from a spend transaction: the first 32-byte push, in any input's
+/// script_sig and in any push form (CRD ch.15, the status note of 2026-12-30 at the end of §15.5), that is the
+/// secret of `secret_hash` (CRD ch.15, the status note after R6): `dhash160(push)` equals a 20-byte hash, or
+/// `sha256(push)` equals a 32-byte hash. A hash of any other width is refused with an error before the transaction
+/// is read (CRD ch.15, the status note after R30, item 1).
 pub fn extract_secret_v2(secret_hash: &[u8], spend_tx: &UtxoTx) -> Result<[u8; 32], String> {
     if !matches!(secret_hash.len(), 20 | 32) {
         return Err(format!(
@@ -2992,50 +2996,37 @@ pub fn extract_secret_v2(secret_hash: &[u8], spend_tx: &UtxoTx) -> Result<[u8; 3
             secret_hash.len()
         ));
     }
-    let input = spend_tx
-        .inputs
-        .first()
-        .ok_or_else(|| "Spend tx has no inputs".to_string())?;
-    let script: Script = input.script_sig.clone().into();
-    for instr in script.iter().flatten() {
-        if instr.opcode != Opcode::OP_PUSHBYTES_32 {
-            continue;
-        }
-        let push = match instr.data {
-            Some(d) if d.len() == 32 => d,
-            _ => continue,
-        };
-        if crypto::secret_hash_algo::secret_matches_hash(push, secret_hash) == Ok(true) {
-            let mut out = [0u8; 32];
-            out.copy_from_slice(push);
-            return Ok(out);
-        }
+    if spend_tx.inputs.is_empty() {
+        return Err("Spend tx has no inputs".to_string());
     }
-    Err("Secret not found in spend transaction".to_string())
+    spend_tx
+        .inputs
+        .iter()
+        .find_map(|input| {
+            let script: Script = input.script_sig.clone().into();
+            readable_pushes(&script).into_iter().find_map(|push| {
+                let secret = <[u8; 32]>::try_from(push.as_slice()).ok()?;
+                (crypto::secret_hash_algo::secret_matches_hash(&secret, secret_hash) == Ok(true)).then_some(secret)
+            })
+        })
+        .ok_or_else(|| "Secret not found in spend transaction".to_string())
 }
 
-/// Whether a spend of the taker payment is, by its structure, the taker's timelock refund of it. The refund's
-/// input script is exactly `<signature> OP_1 <redeem script>`: the refund branch selector `OP_1` after the one
-/// signature push. A claim carries more pushes (both signatures, the secret) and selects its branch with `OP_0`,
-/// so no claim has this shape. Any other shape, or a script that does not parse, is not told to be a refund.
+/// Whether a spend of the taker payment is the taker's refund by lock time (CRD ch.15, the status note of 2026-12-30
+/// at the end of §15.5). The script read as pushes ends with the redeem script, and the push just below it is the
+/// item the redeem script's `OP_IF` reads: true (see [`reads_true`]) is the taker's refund by lock time, false the
+/// maker's claim, in any push form. A script that does not read as at least two pushes is not the refund, whether a
+/// push of it is the secret (the claim) or not.
 pub(crate) fn is_taker_payment_refund_script_sig(script_sig: &Bytes) -> bool {
     let script: Script = script_sig.clone().into();
-    let mut instructions = Vec::with_capacity(3);
-    for instruction in script.iter() {
-        match instruction {
-            Ok(instruction) => instructions.push(instruction),
-            Err(_) => return false,
-        }
-    }
-    match instructions.as_slice() {
-        [signature, selector, redeem] => {
-            signature.data.is_some() && selector.opcode == Opcode::OP_1 && redeem.data.is_some()
-        },
+    match script_pushes(&script).as_deref() {
+        Some([.., branch_item, _redeem_script]) => reads_true(branch_item),
         _ => false,
     }
 }
 
-/// Whether `spend_tx` is, by its structure, the taker's refund of the taker payment it spends (its input 0).
+/// Whether `spend_tx` is the taker's refund of the taker payment it spends (its input 0), read by the branch its
+/// input script takes (see [`is_taker_payment_refund_script_sig`]).
 pub fn is_taker_payment_refund_v2(spend_tx: &UtxoTx) -> bool {
     spend_tx
         .inputs
@@ -4395,6 +4386,157 @@ mod refund_wait_tests {
         assert!(!is_taker_payment_refund_v2(&spend_with(Bytes::new())));
         // A push that claims more bytes than the script holds.
         assert!(!is_taker_payment_refund_v2(&spend_with(vec![0x4b, 0x01].into())));
+    }
+
+    /// The input script of `items`, each an encoded instruction.
+    fn script_of(items: &[Vec<u8>]) -> Bytes { items.concat().into() }
+
+    fn direct_push(data: &[u8]) -> Vec<u8> { Builder::default().push_data(data).into_bytes().to_vec() }
+
+    /// CRD ch.15, the status note of 2026-12-30 at the end of §15.5 (t7): the item just below the redeem script
+    /// decides, in any push form: true is the taker's refund, false the maker's claim; a script that does not read
+    /// as pushes, or has fewer than two, is not the refund.
+    #[test]
+    fn x5_t7_the_taker_payment_refund_is_read_by_the_item_below_the_redeem_script() {
+        let signature = direct_push(&[0x42; 72]);
+        let redeem = direct_push(&[0xAA; 100]);
+        let trues = [
+            vec![Opcode::OP_1 as u8],
+            direct_push(&[1]),
+            direct_push(&[2]),
+            vec![Opcode::OP_2 as u8],
+            vec![Opcode::OP_1NEGATE as u8],
+            direct_push(&[0x80, 0]),
+        ];
+        let falses = [
+            vec![Opcode::OP_0 as u8],
+            vec![Opcode::OP_PUSHDATA1 as u8, 0],
+            direct_push(&[0]),
+            direct_push(&[0x80]),
+            direct_push(&[0, 0x80]),
+        ];
+        for (i, t) in trues.iter().enumerate() {
+            let refund = script_of(&[signature.clone(), t.clone(), redeem.clone()]);
+            assert!(
+                is_taker_payment_refund_v2(&spend_with(refund)),
+                "refund case: true form {i}"
+            );
+            // An item before the branch item does not count.
+            let refund = script_of(&[signature.clone(), falses[0].clone(), t.clone(), redeem.clone()]);
+            assert!(
+                is_taker_payment_refund_v2(&spend_with(refund)),
+                "refund case after a false item: true form {i}"
+            );
+        }
+        for (i, f) in falses.iter().enumerate() {
+            let claim = script_of(&[
+                signature.clone(),
+                direct_push(&[0x43; 72]),
+                direct_push(&[0x33; 32]),
+                f.clone(),
+                redeem.clone(),
+            ]);
+            assert!(
+                !is_taker_payment_refund_v2(&spend_with(claim)),
+                "claim case: false form {i}"
+            );
+            let claim = script_of(&[signature.clone(), trues[0].clone(), f.clone(), redeem.clone()]);
+            assert!(
+                !is_taker_payment_refund_v2(&spend_with(claim)),
+                "claim case below a true item: false form {i}"
+            );
+        }
+        assert!(!is_taker_payment_refund_v2(&spend_with(claim_script_sig())));
+
+        // The fallback: not a push, a truncated push, fewer than two pushes; with and without the secret.
+        let not_a_push = vec![Opcode::OP_DUP as u8];
+        for script in [
+            script_of(&[signature.clone(), trues[0].clone(), not_a_push.clone(), redeem.clone()]),
+            script_of(&[signature.clone(), direct_push(&[0x33; 32]), not_a_push, redeem.clone()]),
+            script_of(&[signature.clone(), trues[0].clone(), vec![
+                Opcode::OP_PUSHBYTES_75 as u8,
+                1,
+            ]]),
+            script_of(&[trues[0].clone()]),
+            script_of(&[direct_push(&[0x33; 32])]),
+        ] {
+            assert!(!is_taker_payment_refund_v2(&spend_with(script)));
+        }
+    }
+
+    /// The found spend of the funding at its input 0 with the input script of `items`.
+    fn found_funding_spend(items: &[Vec<u8>]) -> Option<SpentOutputInfo> {
+        Some(SpentOutputInfo {
+            spending_tx: spend_with(script_of(items)),
+            input_index: 0,
+            spent_in_block: BlockHashOrHeight::Height(1),
+        })
+    }
+
+    /// CRD ch.51 R100 and ch.15, the status note of 2026-12-30 at the end of §15.5 (t8): a funding spend proves
+    /// itself only when its branches read as the refund with the secret and a push matches the funding's secret
+    /// hash; a refund by lock time or a move into the taker payment that also pushes the secret proves nothing.
+    #[test]
+    fn x5_t8_a_funding_spend_proves_itself_only_by_the_secret_branch_and_a_matching_push() {
+        let secret = [0x5a; 32];
+        let signature = direct_push(&[0x42; 72]);
+        let redeem = direct_push(&[0xAA; 100]);
+        let op_0 = vec![Opcode::OP_0 as u8];
+        let op_1 = vec![Opcode::OP_1 as u8];
+        for hash in [dhash160(&secret).to_vec(), sha256(&secret).to_vec()] {
+            let secret_refund = [
+                signature.clone(),
+                direct_push(&secret),
+                op_0.clone(),
+                op_0.clone(),
+                redeem.clone(),
+            ];
+            assert!(funding_spend_proves_itself(&found_funding_spend(&secret_refund), &hash));
+
+            let other_secret = [
+                signature.clone(),
+                direct_push(&[0x99; 32]),
+                op_0.clone(),
+                op_0.clone(),
+                redeem.clone(),
+            ];
+            assert!(!funding_spend_proves_itself(&found_funding_spend(&other_secret), &hash));
+
+            let timelock_with_secret = [signature.clone(), direct_push(&secret), op_1.clone(), redeem.clone()];
+            assert!(!funding_spend_proves_itself(
+                &found_funding_spend(&timelock_with_secret),
+                &hash
+            ));
+
+            let cooperative_with_secret = [
+                direct_push(&secret),
+                signature.clone(),
+                op_1.clone(),
+                op_0.clone(),
+                redeem.clone(),
+            ];
+            assert!(!funding_spend_proves_itself(
+                &found_funding_spend(&cooperative_with_secret),
+                &hash
+            ));
+
+            // The fallback with a matching push reads as the refund with the secret.
+            let fallback = [
+                signature.clone(),
+                direct_push(&secret),
+                vec![Opcode::OP_DUP as u8],
+                redeem.clone(),
+            ];
+            assert!(funding_spend_proves_itself(&found_funding_spend(&fallback), &hash));
+
+            assert!(!funding_spend_proves_itself(&None, &hash));
+        }
+        // A spend that does not have the named input proves nothing.
+        let mut beyond = found_funding_spend(&[signature, direct_push(&secret), op_0.clone(), op_0, redeem]);
+        if let Some(info) = beyond.as_mut() {
+            info.input_index = 1;
+        }
+        assert!(!funding_spend_proves_itself(&beyond, dhash160(&secret).as_slice()));
     }
 }
 

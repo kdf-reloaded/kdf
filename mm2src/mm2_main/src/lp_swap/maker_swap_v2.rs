@@ -1842,7 +1842,9 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for T
             return Self::change_state(Aborted::new(reason), sm).await;
         }
 
-        // Step 3: Confirmation gate (0-conf by default, 1-conf when strict mode is on).
+        // Step 3: The propagation gate (CRD ch.52 R17 step 2, R20): by default the taker funding must be seen on
+        // the network, with one rebroadcast; the stricter policy waits for its confirmation instead. Nothing of the
+        // maker's is sent before it passes.
         if sm.require_taker_funding_confirm {
             if let Err(e) = sm
                 .taker_coin
@@ -1859,6 +1861,16 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for T
                 let reason = AbortReason::ConfirmationTimeout(format!("Taker funding not confirmed in time: {}", e));
                 return Self::change_state(Aborted::new(reason), sm).await;
             }
+        } else if let TxVisibility::NotVisible { .. } =
+            tx_visibility_gate(&sm.taker_coin, &sm.uuid, &taker_funding, now_ms, Timer::sleep).await
+        {
+            let (ticker, window) = (sm.taker_coin.ticker(), SWAP_TX_VISIBILITY_GRACE_SECS);
+            warn!(
+                "Maker swap {}: taker funding not seen on {ticker} in {window}s",
+                id_for_log(&sm.uuid)
+            );
+            let reason = AbortReason::ConfirmationTimeout(format!("Taker funding not seen on {ticker} in {window}s"));
+            return Self::change_state(Aborted::new(reason), sm).await;
         }
 
         // Step 4: Generate funding-spend preimage.
@@ -2088,10 +2100,12 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State
                 Ok(Some(FundingTxSpend::RefundedSecret { secret, .. })) => {
                     // Taker revealed their secret while reclaiming — maker can use it
                     // for a secret-based refund in MakerPaymentRefundRequired.
-                    let reason = AbortReason::FundingSpendError(format!(
-                        "Taker funding reclaimed via secret: {}",
-                        hex::encode(secret)
-                    ));
+                    let reason = AbortReason::FundingSpendError(match secret {
+                        Some(secret) => format!("Taker funding reclaimed via secret: {}", hex::encode(secret)),
+                        None => "Taker funding reclaimed via secret; no push of the spend matches the taker's secret \
+                                 hash"
+                            .to_owned(),
+                    });
                     break self.abort_to_maker_payment_refund_required(reason, sm).await;
                 },
                 Ok(None) => {

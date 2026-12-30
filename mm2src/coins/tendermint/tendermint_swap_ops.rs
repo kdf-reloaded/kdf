@@ -10,9 +10,9 @@ use super::rpc::*;
 use super::tendermint_helpers::{SwapSendKind, TendermintCommons};
 use super::tendermint_types::*;
 use crate::utxo::sat_from_big_decimal;
-use crate::{DexFee, DexFeeBurnDestination, FoundSwapTxSpend, MarketCoinOps, NegotiateSwapContractAddrErr,
-            OwnPaymentLook, PaymentBlockLock, SwapOps, TransactionEnum, TransactionErr, TransactionFut,
-            ValidateFeeArgs, ValidatePaymentInput};
+use crate::{CanRefundHtlc, DexFee, DexFeeBurnDestination, FoundSwapTxSpend, MarketCoinOps,
+            NegotiateSwapContractAddrErr, OwnPaymentLook, PaymentBlockLock, SwapOps, TransactionEnum, TransactionErr,
+            TransactionFut, ValidateFeeArgs, ValidatePaymentInput};
 use bigdecimal::BigDecimal;
 use common::log::debug;
 use common::{drop_mutability, now_ms};
@@ -1046,6 +1046,16 @@ impl SwapOps for TendermintCoin {
     }
 
     fn refunds_own_payment_by_chain(&self) -> bool { true }
+
+    /// The refund gate by the module's record of the HTLC (plan `claim-care-by-chain-time`, decision 7).
+    async fn can_refund_htlc_of_payment(
+        &self,
+        payment_tx: &[u8],
+        secret_hash: &[u8],
+        _locktime: u64,
+    ) -> Result<CanRefundHtlc, String> {
+        Ok(self.refund_gate_of_payment(payment_tx, secret_hash).await)
+    }
 
     fn chain_refund_poll_secs(&self) -> f64 { self.block_poll_secs() }
 

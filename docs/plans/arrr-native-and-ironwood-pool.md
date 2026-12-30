@@ -15,6 +15,16 @@
 > Pirate1 addresses (next section). Native mode, Ironwood scanning and spending, and Pirate1
 > receiving addresses move to a later release. Ironwood swaps are reconsidered only if the reference
 > gains that capability.
+>
+> **Note (maintainer, 2026-12-30):** native mode (§1 below; moved to a later release on 2026-11-04,
+> set aside by the maintainer on 2026-11-08) and the Ironwood pool and Pirate1 receiving addresses
+> (§2 and §3 below) are unparked with raised priority. The reason is the direction the Pirate Chain
+> project has told this project's maintainer: HTLC support in the Ironwood pool, and an earlier
+> deprecation of the Sapling pool. The Ironwood wallet core comes first: keys from the seed for
+> iguana and HD wallets, scanning, balance and history, and a Pirate1 receiving address, with the CRD
+> rules before the code. Native mode follows.
+> Both aim at 0.7.0, but not at any cost, and neither may wait for the planned move of the Zcash
+> libraries. The swap question of §2 is open again; the Status line above is unchanged.
 
 ## In v0.4.0
 

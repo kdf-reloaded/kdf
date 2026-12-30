@@ -372,6 +372,7 @@ pub enum FoundSwapTxSpend {
     /// identifier of R14.
     RefundedWithoutTx,
 }
+#[derive(Debug, PartialEq)]
 pub enum CanRefundHtlc {
     CanRefundNow,
     // returns the number of seconds to sleep before HTLC becomes refundable
@@ -1621,8 +1622,9 @@ pub type ValidateTakerPaymentSpendPreimageResult = MmResult<(), ValidateTakerPay
 pub enum FundingTxSpend<T: ParseCoinAssocTypes + ?Sized> {
     /// Funding was refunded via the timelock path.
     RefundedTimelock(T::Tx),
-    /// Funding was refunded via the taker secret path.
-    RefundedSecret { tx: T::Tx, secret: [u8; 32] },
+    /// Funding was refunded via the taker secret path. `secret` is the taker's secret when the spend carries a push
+    /// that matches the taker's secret hash, and `None` when it does not.
+    RefundedSecret { tx: T::Tx, secret: Option<[u8; 32]> },
     /// Funding was legitimately spent into the taker payment.
     TransferredToTakerPayment(T::Tx),
 }
