@@ -4338,6 +4338,15 @@ async fn update_maker_order_impl(
     if let Some(mismatch) = swap_key_mismatch(ctx, &base_coin, &rel_coin) {
         return MmError::err(UpdateMakerOrderError::from(mismatch));
     }
+    // An order whose coin this node cannot sign the swap transactions of by itself (a hardware wallet or an external
+    // signer) is not changed; `setprice` refuses such a coin as wallet-only. Other untradable orders keep the update
+    // without an announcement (CRD ch.60 R60.6.5).
+    if base_coin.no_local_swap_key() {
+        return MmError::err(UpdateMakerOrderError::BaseCoinIsWalletOnly { coin: base.to_owned() });
+    }
+    if rel_coin.no_local_swap_key() {
+        return MmError::err(UpdateMakerOrderError::RelCoinIsWalletOnly { coin: rel.to_owned() });
+    }
 
     let original_conf_settings = order_before_update.conf_settings.unwrap();
     let updated_conf_settings = OrderConfirmationsSettings {

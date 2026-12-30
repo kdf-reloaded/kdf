@@ -371,6 +371,20 @@ fn update_maker_order_error_wire_forms() {
             "ETH cannot be swapped under this login: a reason".into(),
         ),
         (
+            UpdateMakerOrderError::BaseCoinIsWalletOnly { coin: "DYN".into() },
+            "CoinIsWalletOnly",
+            Some("object"),
+            400,
+            "Base coin DYN is wallet only".into(),
+        ),
+        (
+            UpdateMakerOrderError::RelCoinIsWalletOnly { coin: "KMD".into() },
+            "CoinIsWalletOnly",
+            Some("object"),
+            400,
+            "Rel coin KMD is wallet only".into(),
+        ),
+        (
             UpdateMakerOrderError::PriceTooLow {
                 price: bd("1"),
                 threshold: bd("2"),

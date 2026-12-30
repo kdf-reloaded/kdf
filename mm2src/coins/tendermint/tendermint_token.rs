@@ -583,6 +583,9 @@ impl MarketCoinOps for TendermintToken {
 impl MmCoin for TendermintToken {
     fn is_asset_chain(&self) -> bool { false }
 
+    /// A token signs with its platform coin's policy (CRD ch.18 R18.11.23a).
+    fn no_local_swap_key(&self) -> bool { self.platform_coin.no_local_swap_key() }
+
     fn swap_evidence_policy(&self) -> crate::SwapEvidencePolicy {
         crate::swap_evidence::effective_policy(
             crate::swap_evidence::SwapFamily::Tendermint,

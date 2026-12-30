@@ -4,6 +4,9 @@ use super::*;
 impl MmCoin for SlpToken {
     fn is_asset_chain(&self) -> bool { false }
 
+    /// A token signs with its BCH platform coin's key.
+    fn no_local_swap_key(&self) -> bool { utxo_common::no_local_swap_key(&self.platform_coin) }
+
     /// An SLP token is served by its BCH platform coin's Electrum client (CRD ch.38 R38.6.4o item 12).
     fn chain_disagreement(&self) -> Option<String> {
         crate::utxo::electrum_chain_disagreement(self.platform_coin.as_ref())

@@ -690,6 +690,9 @@ impl WatcherOps for SplToken {}
 impl MmCoin for SplToken {
     fn is_asset_chain(&self) -> bool { false }
 
+    /// No hardware or external-signer policy exists for the family (and it cannot trade at all).
+    fn no_local_swap_key(&self) -> bool { false }
+
     fn swap_evidence_policy(&self) -> crate::SwapEvidencePolicy { self.platform_coin.swap_evidence_policy() }
 
     /// A custom token (a request-supplied `protocol`, no configuration entry) is always wallet-only; a configured

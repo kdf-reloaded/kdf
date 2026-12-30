@@ -353,6 +353,9 @@ impl SiaCoin {
 impl MmCoin for SiaCoin {
     fn is_asset_chain(&self) -> bool { false }
 
+    /// A policy without a key pair; the activation refuses the Trezor policy, so a Siacoin always has one today.
+    fn no_local_swap_key(&self) -> bool { self.priv_key_policy.key_pair().is_none() }
+
     fn swap_evidence_policy(&self) -> crate::SwapEvidencePolicy {
         crate::swap_evidence::effective_policy(crate::swap_evidence::SwapFamily::Sia, &self.swap_evidence)
     }
