@@ -138,7 +138,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   is broadcast again while the swap waits for it, the recorded claim that a recovery broadcasts again, or a
   replacement of a pending claim at a higher fee. While a swap runs, the line is written once per step until the
   swap restarts; a recovery writes it at each call. The line holds no text of the server. What the swap does next is
-  unchanged. Detail: PR #SRR; CRD ch.51 §51.6M, status note of 2026-12-30.
+  unchanged. Detail: PR #774; CRD ch.51 §51.6M, status note of 2026-12-30.
 
 #### UTXO coins and Electrum
 
