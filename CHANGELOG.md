@@ -11,6 +11,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Breaking changes and upgrade notes
 
+- **Update every node before you enable swap watchers.** This version changes how a node reads the claims and
+  refunds of UTXO swap payments, which swap watchers rely on. *It is strongly recommended that every node that runs
+  as a watcher (`is_watcher`) or whose swaps use watchers (`use_watchers`) is updated to this version before watcher
+  functionality is enabled.* Nothing else is needed for the update. Detail: PR #768; CRD ch.51, status note of
+  2026-12-30 at the end of §51.6E.
 - **A watcher node's stored jobs get a new file layout.** The file `RELOADED_WATCHER_JOBS.db` gets one more value
   per job, and its layout version rises by one. An older version refuses the whole file, so *after a downgrade a
   watcher does not resume the jobs it had in progress*; it starts new jobs as before. After an upgrade, a job stored
@@ -186,6 +191,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   are cut at the deadlines. See [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PR #763; CRD ch.09
   §9.10B, status note of 2026-12-29 ("the wait for the refund to become possible keeps searching the taker
   payment").
+- **A node reads a spend of a UTXO swap payment as the script does.** Whether a found spend of a swap payment is a
+  claim or a refund was decided by the item at one fixed place of the spending input, and a spend in another valid
+  form was not recognized: a search reported an error for it, and a secret pushed in another form or at another
+  place was not found. Now the branch is read from the item that the payment script's branch test reads, by its
+  value, in any push form, and every spend found is a claim or a refund. The secret is the item whose hash matches
+  the swap's secret hash, at any place of the input. This holds for the standard UTXO coins, BCH, QTUM, SLP and the
+  transparent side of the shielded coin, in the taker's wait for the claim, in every spend search including
+  `recover_funds_of_swap`, in the agreement of chain reads, and for swap watchers. No transaction this node sends
+  changes. Detail: PR #768; CRD ch.51, status note of 2026-12-30 at the end of §51.6E.
 
 #### ARRR and other shielded coins
 
@@ -226,6 +240,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   describes the two deadlines, the delay of each job, the looks at the deadlines, the job end 30 days after the
   maker payment's lock time and the new layout of the stored jobs as built, and no longer describes the fixed
   bound they replaced. No code changed. Detail: PR #759.
+- **The watcher architecture document says that no wait stops a watcher's looks.** Section 7.6 of
+  [`docs/WATCHER_ARCHITECTURE.md`](docs/WATCHER_ARCHITECTURE.md) now describes the looks in every round of every
+  wait, also while a refund is due and the chain does not accept it yet, the end of every wait at the job's end,
+  and the growing pauses of a long wait, which are planned. No code changed. Detail: PR #764.
 
 ### Plans touched
 
@@ -245,7 +263,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   zero floor of the refund margin, the warning for an early refund deadline, a look at the refund deadline and at
   the claim deadline, the taker job's end after the maker lock time and the common rule for a seen claim that is not
   final; in PR #752. A progress note for PR 1d, in PR #757. The step for PR 1e, in PR #763.
-- [`v1-taker-watchers`](docs/plans/v1-taker-watchers.md) — a note pointing to the follow-up plan.
+- [`v1-taker-watchers`](docs/plans/v1-taker-watchers.md) — a note pointing to the follow-up plan. The spend search's
+  claim-or-refund rule now points at the ch.51 status note of 2026-12-30, in PR #768.
 - [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — a note that B-7 moves to the follow-up plan.
 - [`electrum-tls-server-authentication`](docs/plans/electrum-tls-server-authentication.md) — the two
   review follow-ups are built. A pin's colons are ignored wherever they stand, as before, and the
@@ -310,6 +329,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`v2-swap-watchers`](docs/plans/v2-swap-watchers.md) — while the maker's claim of the taker payment is seen and
   not final, the watcher holds its refund of the taker payment back only until the refund deadline, as the v1
   jobs do, instead of never sending it. The end of a job gets no random delay. Decision 14; in PR #751.
+- [`v2-swap-watchers`](docs/plans/v2-swap-watchers.md) — no wait of a watcher job stops its looks: in every
+  round, also while a refund is due and the chain does not accept it yet, the watcher first looks at every output
+  the job follows, pauses no longer than its search interval, and sends a refund only after clear answers. Every
+  wait ends at the job's end. Once no deadline is ahead, the shorter pause near the deadlines ends and a long
+  wait backs off up to one hour, but only while no spend is seen that is not yet final. From the refund
+  deadline on, an unclear look at the taker payment no longer holds the refund of the taker payment. Decisions
+  15 to 18; in PR #764.
+- [`v1-watchers-more-families`](docs/plans/v1-watchers-more-families.md) — Step 1 names its planned
+  follow-ups: the end of the shorter pause, the back-off, and the unclear look from the refund deadline on. In
+  PR #764.
 
 ## [0.6.1-beta.1] — 2026-12-28
 

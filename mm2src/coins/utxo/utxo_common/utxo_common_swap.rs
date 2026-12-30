@@ -17,6 +17,7 @@ use crate::{SpendSafeAmountError, SwapKeyDisagreement};
 use chain::TxHashAlgo;
 use kdf_crypto::ripemd160;
 use primitives::hash::H160;
+use script::Instruction;
 
 /// CRD ch.38 R38.6.6c / ch.15 R40: the reference size of an HTLC spend or refund transaction, in bytes.
 pub const DEFAULT_SWAP_TX_SPEND_SIZE: u64 = 496;
@@ -1328,8 +1329,8 @@ pub async fn search_for_swap_tx_spend_my_on_every_server(
                 return None;
             },
         };
-        return found_swap_spend(spend, coin.tx_hash_algo)
-            .map_err(|e| debug!("{}: spend not classified: {}", coin.conf.ticker, e))
+        return found_swap_spend(spend, coin.tx_hash_algo, Some(secret_hash))
+            .map_err(|e| debug!("{}: spend not read: {}", coin.conf.ticker, e))
             .ok();
     }
     let tx_hash_algo = coin.tx_hash_algo;
@@ -1340,9 +1341,11 @@ pub async fn search_for_swap_tx_spend_my_on_every_server(
             &payment.spent_script_pubkey,
             output_index,
             move |spent_output_info| {
-                // The every-server look counts a spend that cannot be classified as "not found at this server".
-                found_swap_spend(spent_output_info, tx_hash_algo)
-                    .map_err(|e| debug!("{}: spend at one server not classified: {}", ticker, e))
+                // Every spend is a claim or a refund (CRD ch.51, status note of 2026-12-30 at the end of §51.6E).
+                // Only a spend whose input index lies outside its transaction's inputs counts as "not found at this
+                // server".
+                found_swap_spend(spent_output_info, tx_hash_algo, Some(secret_hash))
+                    .map_err(|e| debug!("{}: spend at one server not read: {}", ticker, e))
                     .ok()
             },
         )
@@ -1387,57 +1390,28 @@ pub fn extract_secret(secret_hash: &[u8], spend_tx: &[u8]) -> Result<Vec<u8>, St
 
 /// The secret-extraction rule of [`extract_secret`], over the input scripts alone, so a coin that reads
 /// its transactions with a different parser (ZHTLC, CRD ch.39 R39.11.16a) applies the identical rule.
+///
+/// CRD ch.51, status note of 2026-12-30 at the end of §51.6E: the secret is the first push, in any input, at any
+/// position and in any push form, that is 32 bytes long and whose hash160 is the value the HTLC compares against
+/// (ch.51 R72A, see [`htlc_hash160_comparator`]).
+///
+/// # Errors
+///
+/// A `secret_hash` of another width than 20 or 32 bytes, and input scripts without such a push.
 pub(crate) fn extract_secret_from_script_sigs(
     secret_hash: &[u8],
     script_sigs: impl IntoIterator<Item = Script>,
 ) -> Result<Vec<u8>, String> {
-    for (input_idx, script) in script_sigs.into_iter().enumerate() {
-        let instruction = match script.get_instruction(1) {
-            Some(Ok(instr)) => instr,
-            Some(Err(e)) => {
-                log!("Warning: "[e]);
-                continue;
-            },
-            None => {
-                log!("Warning: couldn't find secret in "[input_idx]" input");
-                continue;
-            },
-        };
-
-        if instruction.opcode != Opcode::OP_PUSHBYTES_32 {
-            log!("Warning: expected "[Opcode::OP_PUSHBYTES_32]" opcode, found "[instruction.opcode] " in "[input_idx]" input");
-            continue;
-        }
-
-        let secret = match instruction.data {
-            Some(data) => data.to_vec(),
-            None => {
-                log!("Warning: secret is empty in "[input_idx] " input");
-                continue;
-            },
-        };
-
-        // ch.51 R72A: `secret_hash` may be R71's 20-byte default or R72's
-        // 32-byte alternate; either way, the revealed value on-chain is
-        // always checked against `OP_HASH160(secret)`, so that's what this
-        // extraction must reproduce and compare against too -- see
-        // htlc_hash160_comparator's doc comment for why that isn't simply
-        // `dhash160(secret_hash)` in the 32-byte case.
-        let expected_secret_hash = match htlc_hash160_comparator(secret_hash) {
-            Ok(h) => h,
-            Err(e) => {
-                error!("extract_secret: {}", e);
-                continue;
-            },
-        };
-        let actual_secret_hash = dhash160(&secret);
-        if actual_secret_hash != expected_secret_hash {
-            log!("Warning: invalid 'dhash160(secret)' "[actual_secret_hash]", expected "[expected_secret_hash]);
-            continue;
-        }
-        return Ok(secret);
-    }
-    ERR!("Couldn't extract secret")
+    let expected_secret_hash =
+        htlc_hash160_comparator(secret_hash).map_err(|e| ERRL!("Couldn't extract secret: {}", e))?;
+    script_sigs
+        .into_iter()
+        .find_map(|script| {
+            readable_pushes(&script)
+                .into_iter()
+                .find(|push| is_secret_of(push, &expected_secret_hash))
+        })
+        .ok_or_else(|| ERRL!("Couldn't extract secret"))
 }
 
 /// Whether `bytes` are the serialization of `tx`, with or without witness data.
@@ -1611,21 +1585,96 @@ pub(crate) enum SwapSpendKind {
     Refunded,
 }
 
-/// Classifies a spend of the swap output by its input script: `OP_0` third means the secret path
-/// (spent), `OP_1` second means the timelock path (refunded). Shared so that a coin which reads its
-/// transactions differently makes the same decision.
-pub(crate) fn classify_swap_spend(script: &Script) -> Option<SwapSpendKind> {
-    if let Some(Ok(ref i)) = script.iter().nth(2) {
-        if i.opcode == Opcode::OP_0 {
-            return Some(SwapSpendKind::Spent);
+/// The value an instruction of an input script pushes, read by value whatever its form: `OP_0`, a direct push and
+/// `OP_PUSHDATA1/2/4` push their data, `OP_1NEGATE` pushes `0x81` and `OP_1`..`OP_16` push the number. `None` for
+/// an instruction that pushes no value.
+fn pushed_value(instruction: &Instruction<'_>) -> Option<Vec<u8>> {
+    match instruction.opcode {
+        op if op <= Opcode::OP_PUSHDATA4 => instruction.data.map(<[u8]>::to_vec),
+        Opcode::OP_1NEGATE => Some(vec![0x81]),
+        op if (Opcode::OP_1..=Opcode::OP_16).contains(&op) => Some(vec![op as u8 - Opcode::OP_1 as u8 + 1]),
+        _ => None,
+    }
+}
+
+/// The pushes of an input script, when the whole script reads as a sequence of pushes; `None` for a script with an
+/// instruction that pushes no value or that cannot be decoded.
+pub(crate) fn script_pushes(script: &Script) -> Option<Vec<Vec<u8>>> {
+    script
+        .iter()
+        .map(|instruction| instruction.ok().as_ref().and_then(pushed_value))
+        .collect()
+}
+
+/// The pushes of an input script that can be read: every push up to the first instruction that cannot be decoded,
+/// past any instruction that pushes no value.
+fn readable_pushes(script: &Script) -> Vec<Vec<u8>> {
+    script
+        .iter()
+        .map_while(Result::ok)
+        .filter_map(|instruction| pushed_value(&instruction))
+        .collect()
+}
+
+/// The script engine's reading of a stack item as a condition: false when it is empty or every byte is zero, the
+/// last byte also allowed to be the sign byte `0x80`; true otherwise.
+pub(crate) fn reads_true(item: &[u8]) -> bool {
+    let last = item.len().saturating_sub(1);
+    item.iter()
+        .enumerate()
+        .any(|(index, byte)| *byte != 0 && !(index == last && *byte == 0x80))
+}
+
+/// Whether `push` is the secret of a swap whose HTLC compares against `expected` (see [`htlc_hash160_comparator`]):
+/// 32 bytes, as the claim branch requires, whose hash160 is `expected`.
+pub(crate) fn is_secret_of(push: &[u8], expected: &H160) -> bool { push.len() == 32 && dhash160(push) == *expected }
+
+/// The hash a redeem script commits to: the 20-byte push between `OP_HASH160` and `OP_EQUALVERIFY`, as
+/// [`payment_script`] builds it. `None` for a script that cannot be read or holds no such sequence.
+pub(crate) fn redeem_script_committed_hash(redeem_script: &[u8]) -> Option<H160> {
+    let script = Script::from(redeem_script.to_vec());
+    let instructions = script.iter().collect::<Result<Vec<_>, _>>().ok()?;
+    instructions.windows(3).find_map(|window| match window {
+        [hash160, push, equal_verify]
+            if hash160.opcode == Opcode::OP_HASH160
+                && push.opcode == Opcode::OP_PUSHBYTES_20
+                && equal_verify.opcode == Opcode::OP_EQUALVERIFY =>
+        {
+            push.data.map(H160::from)
+        },
+        _ => None,
+    })
+}
+
+/// Classifies a spend of the swap output by the input script that spends it (CRD ch.51, status note of 2026-12-30
+/// at the end of §51.6E), with one answer for every input script. The script read as pushes ends with the redeem
+/// script, and the push just below it is the item the redeem script's first `OP_IF` reads: false (see
+/// [`reads_true`]) is the claim branch, true the refund branch, in any push form. Only a script that does not read
+/// as at least two pushes is classified by its content: a claim when one of its readable pushes is the secret of
+/// `secret_hash` (see [`is_secret_of`]), otherwise a refund. Without `secret_hash`, the hash that the last readable
+/// push commits to as a redeem script is taken (see [`redeem_script_committed_hash`]). Shared so that every family,
+/// whichever parser reads its transactions, makes the same decision.
+pub(crate) fn classify_swap_spend(script: &Script, secret_hash: Option<&[u8]>) -> SwapSpendKind {
+    if let Some(pushes) = script_pushes(script) {
+        if let [.., branch_item, _redeem_script] = pushes.as_slice() {
+            return if reads_true(branch_item) {
+                SwapSpendKind::Refunded
+            } else {
+                SwapSpendKind::Spent
+            };
         }
     }
-    if let Some(Ok(ref i)) = script.iter().nth(1) {
-        if i.opcode == Opcode::OP_1 {
-            return Some(SwapSpendKind::Refunded);
-        }
+    let pushes = readable_pushes(script);
+    let expected = match secret_hash {
+        Some(secret_hash) => htlc_hash160_comparator(secret_hash).ok(),
+        None => pushes
+            .last()
+            .and_then(|redeem_script| redeem_script_committed_hash(redeem_script)),
+    };
+    match expected {
+        Some(expected) if pushes.iter().any(|push| is_secret_of(push, &expected)) => SwapSpendKind::Spent,
+        _ => SwapSpendKind::Refunded,
     }
-    None
 }
 
 /// The check that the payment output the search looks at (`output_index`, whose script is
@@ -1669,10 +1718,13 @@ pub(crate) fn ensure_payment_pays_htlc(
 }
 
 /// Classifies a found spend of a swap payment output as a claim or a refund by the script of the input that
-/// spends that output (`input_index`). An index outside the inputs is an error.
+/// spends that output (`input_index`), with [`classify_swap_spend`] (CRD ch.51, status note of 2026-12-30 at the
+/// end of §51.6E): every input script is a claim or a refund. The only error is an index outside the inputs, which
+/// the server that named the spend answered.
 pub(crate) fn found_swap_spend(
     spent_output_info: SpentOutputInfo,
     tx_hash_algo: TxHashAlgo,
+    secret_hash: Option<&[u8]>,
 ) -> Result<FoundSwapTxSpend, String> {
     let input_index = spent_output_info.input_index;
     let mut tx = spent_output_info.spending_tx;
@@ -1686,15 +1738,10 @@ pub(crate) fn found_swap_spend(
         )
     })?;
     let script: Script = input.script_sig.clone().into();
-    match classify_swap_spend(&script) {
-        Some(SwapSpendKind::Spent) => Ok(FoundSwapTxSpend::Spent(tx.into())),
-        Some(SwapSpendKind::Refunded) => Ok(FoundSwapTxSpend::Refunded(tx.into())),
-        None => ERR!(
-            "Couldn't find required instruction in script_sig of input {} of tx {:?}",
-            input_index,
-            tx
-        ),
-    }
+    Ok(match classify_swap_spend(&script, secret_hash) {
+        SwapSpendKind::Spent => FoundSwapTxSpend::Spent(tx.into()),
+        SwapSpendKind::Refunded => FoundSwapTxSpend::Refunded(tx.into()),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1747,7 +1794,7 @@ pub(crate) async fn search_for_swap_output_spend_of(
         ),
     };
     match spend {
-        Some(spent_output_info) => found_swap_spend(spent_output_info, coin.tx_hash_algo).map(Some),
+        Some(spent_output_info) => found_swap_spend(spent_output_info, coin.tx_hash_algo, Some(secret_hash)).map(Some),
         None => Ok(None),
     }
 }
