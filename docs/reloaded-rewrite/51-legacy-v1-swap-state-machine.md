@@ -6710,19 +6710,26 @@ without the read of R141, R145 excepted.
 >    transaction the swap signed: the two payments, the taker fee, both
 >    claims and both refunds, followed (R140) or not.
 >    - The stored text of the step's failure event gets the phrase, before
->      the send's error that it holds now.
+>      the send's error that it holds now. The taker's claim writes no
+>      such event (R145); the text of its entry in the record file (R118)
+>      gets the phrase in the same way.
 >    - The answer of `recover_funds_of_swap` that names the last error of
 >      the claim's tries (ch.38 R38.6.6o, item 10) gives the phrase as
 >      that error, in the place of "the send ended with an error after
 >      the claim was signed" or "the send of the claim ended with an
->      error"; a refusal for the fee keeps its own phrase. Any other
->      answer of it that gives the kind of a send's error gives the
+>      error". When the error also holds a refusal for the fee, for
+>      example a send whose retry at the node's minimum fee was then
+>      refused for its signatures, the phrase comes first and the kind
+>      for the fee follows it: the user learns first what to change
+>      before the next try (the maintainer's decision of 2026-12-29). Any
+>      other answer of it that gives the kind of a send's error gives the
 >      phrase in the same way.
 >    - One line at the error level for each refused broadcast, with the
 >      swap, the role, the coin, the step and the phrase.
 >
->    A broadcast again of a transaction already sent once, and a claim
->    sent again at a raised fee, are not covered by this note.
+>    A broadcast again of a transaction already sent once, and the fee
+>    raise of a claim that was already sent, are not covered by this
+>    note.
 > 4. *Kept as it was.* The refusal is still a refusal of every asked node
 >    where it is one, so R142 item 3 and the tries of R145 and ch.38 go on
 >    as before. The phrase changes no event type and no stage, and no

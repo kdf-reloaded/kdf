@@ -6679,6 +6679,7 @@ mod taker_swap_tests {
                     error.contains(reason),
                     "the stored text does not start with the phrase, followed by the send's error"
                 );
+                assert!(!error.contains(&phrase), "the stored text holds the phrase twice");
                 let line = format!(
                     "Swap {} (taker payment, {}): {}",
                     id_for_log(&swap.uuid),
@@ -12431,7 +12432,7 @@ mod taker_swap_tests {
         /// T91, taker fee: a fee refused for its signatures is named in the failure event and in one line.
         #[test]
         fn t91_a_taker_fee_refused_for_its_signatures_is_named() {
-            scripted::check_a_refused_signature_is_named(&FEE, true);
+            scripted::check_a_refused_signature_is_named(&FEE, scripted::StoredText::Event);
         }
 
         /// The refund step of a taker swap past its lock time whose refund send ends with `err`. Every look at
@@ -12530,7 +12531,7 @@ mod taker_swap_tests {
         /// T91, taker's refund: a refund refused for its signatures is named in the failure event and in one line.
         #[test]
         fn t91_a_taker_refund_refused_for_its_signatures_is_named() {
-            scripted::check_a_refused_signature_is_named(&REFUND, true);
+            scripted::check_a_refused_signature_is_named(&REFUND, scripted::StoredText::Event);
         }
 
         // ---- one new send of the refund, when another transaction used the nonce of the kept one ----
@@ -14281,11 +14282,12 @@ mod taker_swap_tests {
             followed::check_a_send_that_is_not_followed(&CLAIM);
         }
 
-        /// T91, taker's claim: a claim refused for its signatures gives one line. A failed send of the claim writes
-        /// no event (R145); the kind of the failure is tested with `claim_failure_kind`.
+        /// T91, taker's claim: a claim refused for its signatures is named in the text of its entry in the record
+        /// file (R118), which a failed send of the claim writes in the place of an event (R145), and in one line. The
+        /// kind of the failure is tested with `claim_failure_kind` and through a request.
         #[test]
-        fn t91_a_taker_claim_refused_for_its_signatures_is_named_in_one_line() {
-            followed::check_a_refused_signature_is_named(&CLAIM, false);
+        fn t91_a_taker_claim_refused_for_its_signatures_is_named_in_its_entry_and_one_line() {
+            followed::check_a_refused_signature_is_named(&CLAIM, followed::StoredText::EntryOfAKeptSend);
         }
 
         /// R145: a later send of the run that kept its transaction is followed as the first one is; a transaction

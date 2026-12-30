@@ -672,6 +672,10 @@ fn t91_a_payment_refused_for_its_signatures_is_named() {
             error.starts_with(&format!("{phrase}; ")) && error.contains(SIGNATURE_REFUSAL),
             "the stored text does not start with the phrase, followed by the send's error"
         );
+        assert!(
+            error.matches(phrase.as_str()).count() == 1,
+            "the stored text holds the phrase twice"
+        );
         assert_eq!(kept, Some(1));
         assert_eq!(asks(), [Ask::Question, Ask::Sign(1), Ask::Broadcast(1)]);
         assert!(
@@ -702,6 +706,10 @@ fn t91_a_resend_refused_for_its_signatures_is_named() {
         assert!(
             error.starts_with(&format!("{phrase}; ")) && error.contains("its deadline has passed"),
             "the stored text does not start with the phrase, followed by the send's error"
+        );
+        assert!(
+            error.matches(phrase.as_str()).count() == 1,
+            "the stored text holds the phrase twice"
         );
         assert_eq!(kept, Some(1));
         let resends = asked_since(from).iter().filter(|ask| **ask == Ask::Resend(1)).count();

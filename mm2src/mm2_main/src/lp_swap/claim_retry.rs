@@ -221,23 +221,38 @@ pub(super) fn unread_claim_text(ticker: &str, hash: &BytesJson, lock: u64) -> St
 /// the kept claim ended. No other part of the error text is taken, because it can name a server or hold the
 /// transaction.
 ///
-/// A refusal of the claim's signatures gives the phrase of CRD ch.51 §51.6M, status note of 2026-12-29, for `ticker`,
-/// the coin of the claim. It comes after the checks for the fee, so that a refusal for the fee keeps its own phrase,
-/// and before the two phrases of any other error.
+/// A refusal of the claim's signatures gives the phrase of CRD ch.51 §51.6M, status note of 2026-12-29 (item 3), for
+/// `ticker`, the coin of the claim:
+/// - with a refusal for the fee in the same text, for example a claim sent again at a raised fee and then refused for
+///   its signatures, the phrase comes first and the kind for the fee follows it, after "; ";
+/// - without one, the phrase takes the place of the two phrases of any other error.
+///
+/// The kind of a failed broadcast and of a fee cap below the base fee come before it: the coin sets them in the type
+/// of the error, not in a node's text. The kind of an undetermined answer stays ahead of the phrase alone, as it is
+/// ahead of those two phrases. Every text without a refusal of the signatures keeps the kind it had before the note.
 pub(super) fn claim_failure_kind(err: &TransactionErr, wait_end: Option<&'static str>, ticker: &str) -> String {
     let text = err.get_plain_text_format();
+    let signature = signature_refusal(&text).map(|refusal| refusal.phrase(ticker));
+    let fee = if let Some(clause) = closing_clause(&text) {
+        Some(format!("the claim was refused for its fee {clause}"))
+    } else if parse_refusal(&text).is_some() {
+        Some("the claim was refused for its fee".to_owned())
+    } else {
+        None
+    };
     let kind = if let Some(kind) = err.failed_broadcast_kind() {
         kind.phrase().to_owned()
     } else if matches!(err, TransactionErr::FeeCapBelowBaseFee { .. }) {
         "the fee cap of the claim is below the base fee of the block".to_owned()
-    } else if let Some(clause) = closing_clause(&text) {
-        format!("the claim was refused for its fee {clause}")
-    } else if parse_refusal(&text).is_some() {
-        "the claim was refused for its fee".to_owned()
+    } else if let Some(fee) = fee {
+        match signature {
+            Some(phrase) => format!("{phrase}; {fee}"),
+            None => fee,
+        }
     } else if let Some(kind) = undetermined_reason_kind(&text) {
         kind.to_owned()
-    } else if let Some(refusal) = signature_refusal(&text) {
-        refusal.phrase(ticker)
+    } else if let Some(phrase) = signature {
+        phrase
     } else if err.get_tx().is_some() {
         "the send ended with an error after the claim was signed".to_owned()
     } else {
@@ -483,8 +498,9 @@ mod tests {
                                     type, check fork_id and signature_version of RIN in the coins file";
 
     /// CRD ch.51 T91 (§51.6M, status note of 2026-12-29, item 3): a refusal of the claim's signatures is the kind of
-    /// the failure, ahead of the two phrases of any other error. A refusal for the fee keeps its own phrase, also when
-    /// its text holds a refusal of a signature: the retry at a raised fee was refused again, and the clause says so.
+    /// the failure, ahead of the two phrases of any other error. When the text also holds a refusal for the fee, the
+    /// phrase comes first and the kind for the fee follows it (the maintainer's decision of 2026-12-29). A refusal for
+    /// the fee alone keeps its kind, and the end of the wait goes last.
     #[test]
     fn t91_the_kind_of_a_claim_refused_for_its_signatures_is_the_phrase() {
         const HOST: &str = "node-a.example:50002";
@@ -510,16 +526,50 @@ mod tests {
                 Some(NO_NODE_HELD_IT),
                 format!("{SIGNATURE_TYPE_PHRASE}; {NO_NODE_HELD_IT}"),
             ),
-            // The fee wins over a refusal of a signature in the same text.
+            // With a refusal for the fee in the same text, the phrase comes first and the kind for the fee follows.
             (
                 TransactionErr::TxRecoverable(tx(), format!("{signature} {clause}")),
                 None,
-                format!("the claim was refused for its fee {clause}"),
+                format!("{SIGNATURE_PHRASE}; the claim was refused for its fee {clause}"),
+            ),
+            (
+                TransactionErr::TxRecoverable(tx(), format!("{sig_type} {clause}")),
+                None,
+                format!("{SIGNATURE_TYPE_PHRASE}; the claim was refused for its fee {clause}"),
             ),
             (
                 TransactionErr::TxRecoverable(tx(), format!("{sig_type}; min relay fee not met, 200 < 1000")),
                 None,
+                format!("{SIGNATURE_TYPE_PHRASE}; the claim was refused for its fee"),
+            ),
+            // The end of the wait goes last.
+            (
+                TransactionErr::TxRecoverable(tx(), format!("{sig_type} {clause}")),
+                Some(NO_NODE_HELD_IT),
+                format!("{SIGNATURE_TYPE_PHRASE}; the claim was refused for its fee {clause}; {NO_NODE_HELD_IT}"),
+            ),
+            // A refusal for the fee alone keeps its kind.
+            (
+                TransactionErr::TxRecoverable(
+                    tx(),
+                    format!(
+                        "{} {clause}",
+                        refused_by_electrum(HOST, "min relay fee not met, 200 < 1000")
+                    ),
+                ),
+                None,
+                format!("the claim was refused for its fee {clause}"),
+            ),
+            (
+                TransactionErr::Plain(refused_by_electrum(HOST, "min relay fee not met, 200 < 1000")),
+                None,
                 "the claim was refused for its fee".to_owned(),
+            ),
+            // The kind of an undetermined answer stays ahead of the phrase alone.
+            (
+                TransactionErr::Plain(format!("{} {sig_type}", undetermined("the nodes disagree", &[HOST]))),
+                None,
+                "the nodes disagree".to_owned(),
             ),
             // Any other refusal keeps the phrase it had.
             (

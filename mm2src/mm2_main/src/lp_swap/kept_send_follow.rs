@@ -935,11 +935,21 @@ pub(crate) mod scripted {
         }
     }
 
+    /// Where a step stores the text of a failed send, for [`check_a_refused_signature_is_named`].
+    #[derive(Clone, Copy, PartialEq)]
+    pub(crate) enum StoredText {
+        /// The text of the step's failure event, for every failed send.
+        Event,
+        /// The text of the send's entry in the record file (R118), which only a send that kept its transaction adds:
+        /// the taker's claim (R145).
+        EntryOfAKeptSend,
+    }
+
     /// CRD ch.51 T91 (§51.6M, status note of 2026-12-29, item 3), for one send of a coin without the read: a send that
     /// a server refused for a signature writes one line at the error level with the swap, the role, the coin, the
-    /// step and the phrase; when the step stores the text of its failure event (`stored_is_event`), that text starts
-    /// with the phrase, before the send's error. For an error that kept the transaction and for one that did not.
-    pub(crate) fn check_a_refused_signature_is_named(step: &Step, stored_is_event: bool) {
+    /// step and the phrase; the stored text of the send (`stored`) starts with the phrase, once, before the send's
+    /// error. For an error that kept the transaction and for one that did not.
+    pub(crate) fn check_a_refused_signature_is_named(step: &Step, stored: StoredText) {
         use crate::mm2::lp_swap::signature_refusal::take_refused_signature_lines;
 
         let no_read = Coin {
@@ -948,21 +958,25 @@ pub(crate) mod scripted {
         };
         for (reason, group) in refused_signature_reasons() {
             let text = refused_by_server(reason);
-            for err in [
-                TransactionErr::TxRecoverable(kept_tx(), text.clone()),
-                TransactionErr::Plain(text.clone()),
+            for (err, kept) in [
+                (TransactionErr::TxRecoverable(kept_tx(), text.clone()), true),
+                (TransactionErr::Plain(text.clone()), false),
             ] {
                 take_refused_signature_lines();
                 let run = (step.run)(no_read, err, QUICK);
                 assert!(run.sent.is_none(), "a refused send was recorded as sent");
                 let phrase = group.phrase(&run.ticker);
-                if stored_is_event {
+                if stored == StoredText::Event || kept {
                     let stored = run.stored.as_deref().unwrap_or_default();
                     let error = stored.strip_prefix(&format!("{phrase}; ")).unwrap_or_default();
                     assert!(
                         error.contains(reason),
                         "the stored text does not start with the phrase, followed by the send's error"
                     );
+                    assert!(!error.contains(&phrase), "the stored text holds the phrase twice");
+                    assert_no_server_text(&stored[..stored.len() - error.len()]);
+                } else {
+                    assert!(run.stored.is_none(), "a send that kept no transaction added an entry");
                 }
                 let line = format!(
                     "Swap {} ({} {}, {}): {}",

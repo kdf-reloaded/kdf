@@ -5493,6 +5493,7 @@ mod maker_swap_tests {
                     error.contains(reason),
                     "the stored text does not start with the phrase, followed by the send's error"
                 );
+                assert!(!error.contains(&phrase), "the stored text holds the phrase twice");
                 let line = format!(
                     "Swap {} (maker payment, {}): {}",
                     id_for_log(&swap.uuid),
@@ -11368,13 +11369,13 @@ mod maker_swap_tests {
         /// T91, maker's claim: a claim refused for its signatures is named in the failure event and in one line.
         #[test]
         fn t91_a_maker_claim_refused_for_its_signatures_is_named() {
-            scripted::check_a_refused_signature_is_named(&CLAIM, true);
+            scripted::check_a_refused_signature_is_named(&CLAIM, scripted::StoredText::Event);
         }
 
         /// T91, maker's refund: a refund refused for its signatures is named in the failure event and in one line.
         #[test]
         fn t91_a_maker_refund_refused_for_its_signatures_is_named() {
-            scripted::check_a_refused_signature_is_named(&REFUND, true);
+            scripted::check_a_refused_signature_is_named(&REFUND, scripted::StoredText::Event);
         }
 
         // ---- CRD ch.51 T68 item 3: the transaction of the failed send in the failure event ----
