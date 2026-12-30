@@ -10,6 +10,7 @@ use super::kept_send_follow::{with_wait_end, KeptSendEnd, STATE_NOT_READ};
 use super::legacy_claim_wait::ClaimLook;
 use coins::swap_evidence::undetermined_reason_kind;
 use coins::utxo::min_fee_retry::{closing_clause, parse_refusal};
+use coins::utxo::utxo_common::signature_refusal;
 use coins::TransactionErr;
 use rpc::v1::types::Bytes as BytesJson;
 
@@ -219,18 +220,39 @@ pub(super) fn unread_claim_text(ticker: &str, hash: &BytesJson, lock: u64) -> St
 /// closing clause of a refused fee (CRD ch.38 R38.6.6o item 10), and `wait_end`, the fixed phrase of how the wait for
 /// the kept claim ended. No other part of the error text is taken, because it can name a server or hold the
 /// transaction.
-pub(super) fn claim_failure_kind(err: &TransactionErr, wait_end: Option<&'static str>) -> String {
+///
+/// A refusal of the claim's signatures gives the phrase of CRD ch.51 §51.6M, status note of 2026-12-29 (item 3), for
+/// `ticker`, the coin of the claim:
+/// - with a refusal for the fee in the same text, for example a claim sent again at a raised fee and then refused for
+///   its signatures, the phrase comes first and the kind for the fee follows it, after "; ";
+/// - without one, the phrase takes the place of the two phrases of any other error.
+///
+/// The kind of a failed broadcast and of a fee cap below the base fee come before it: the coin sets them in the type
+/// of the error, not in a node's text. The kind of an undetermined answer stays ahead of the phrase alone, as it is
+/// ahead of those two phrases. Every text without a refusal of the signatures keeps the kind it had before the note.
+pub(super) fn claim_failure_kind(err: &TransactionErr, wait_end: Option<&'static str>, ticker: &str) -> String {
     let text = err.get_plain_text_format();
+    let signature = signature_refusal(&text).map(|refusal| refusal.phrase(ticker));
+    let fee = if let Some(clause) = closing_clause(&text) {
+        Some(format!("the claim was refused for its fee {clause}"))
+    } else if parse_refusal(&text).is_some() {
+        Some("the claim was refused for its fee".to_owned())
+    } else {
+        None
+    };
     let kind = if let Some(kind) = err.failed_broadcast_kind() {
         kind.phrase().to_owned()
     } else if matches!(err, TransactionErr::FeeCapBelowBaseFee { .. }) {
         "the fee cap of the claim is below the base fee of the block".to_owned()
-    } else if let Some(clause) = closing_clause(&text) {
-        format!("the claim was refused for its fee {clause}")
-    } else if parse_refusal(&text).is_some() {
-        "the claim was refused for its fee".to_owned()
+    } else if let Some(fee) = fee {
+        match signature {
+            Some(phrase) => format!("{phrase}; {fee}"),
+            None => fee,
+        }
     } else if let Some(kind) = undetermined_reason_kind(&text) {
         kind.to_owned()
+    } else if let Some(phrase) = signature {
+        phrase
     } else if err.get_tx().is_some() {
         "the send ended with an error after the claim was signed".to_owned()
     } else {
@@ -453,9 +475,159 @@ mod tests {
             ),
         ];
         for (err, wait_end, expected) in cases {
-            let kind = claim_failure_kind(&err, wait_end);
+            let kind = claim_failure_kind(&err, wait_end, "RIN");
             assert_eq!(kind, expected);
             assert!(!kind.contains("example"));
+        }
+    }
+
+    /// The error of a claim broadcast that an Electrum server at `host` refused with the node's `reason`, followed by
+    /// the transaction in hex.
+    fn refused_by_electrum(host: &str, reason: &str) -> String {
+        format!(
+            "utxo_common_tx.rs:1] JsonRpcError {{ client_info: \"coin: RIN\", request: \
+             \"blockchain.transaction.broadcast\", error: Response(\"{host}\", Object({{\"code\": Number(1), \
+             \"message\": String(\"the transaction was rejected by network rules.\\n\\n{reason}\\n[{TX_HEX}]\")}})) }}"
+        )
+    }
+
+    const TX_HEX: &str = "0100000001e9a54be30d6481d6e4b9e943cfb8d7e7b908c6909d762c59f94b6b23533bbe3202000000";
+    const SIGNATURE_TYPE_PHRASE: &str = "the node refused the signature type of the transaction; check fork_id and \
+                                         signature_version of RIN in the coins file";
+    const SIGNATURE_PHRASE: &str = "the node refused a signature of the transaction; if RIN needs another signature \
+                                    type, check fork_id and signature_version of RIN in the coins file";
+
+    /// CRD ch.51 T91 (§51.6M, status note of 2026-12-29, item 3): a refusal of the claim's signatures is the kind of
+    /// the failure, ahead of the two phrases of any other error. When the text also holds a refusal for the fee, the
+    /// phrase comes first and the kind for the fee follows it (the maintainer's decision of 2026-12-29). A refusal for
+    /// the fee alone keeps its kind, and the end of the wait goes last.
+    #[test]
+    fn t91_the_kind_of_a_claim_refused_for_its_signatures_is_the_phrase() {
+        const HOST: &str = "node-a.example:50002";
+        let sig_type = refused_by_electrum(HOST, "old-style-sig-fork-id");
+        let signature = refused_by_electrum(
+            HOST,
+            "mandatory-script-verify-flag-failed (Signature must be zero for failed CHECK(MULTI)SIG operation)",
+        );
+        let clause = "(fee below the node's minimum: sent again at 3895 base units per kilobyte and refused again)";
+        let cases = [
+            (
+                TransactionErr::TxRecoverable(tx(), sig_type.clone()),
+                None,
+                SIGNATURE_TYPE_PHRASE.to_owned(),
+            ),
+            (
+                TransactionErr::Plain(signature.clone()),
+                None,
+                SIGNATURE_PHRASE.to_owned(),
+            ),
+            (
+                TransactionErr::TxRecoverable(tx(), sig_type.clone()),
+                Some(NO_NODE_HELD_IT),
+                format!("{SIGNATURE_TYPE_PHRASE}; {NO_NODE_HELD_IT}"),
+            ),
+            // With a refusal for the fee in the same text, the phrase comes first and the kind for the fee follows.
+            (
+                TransactionErr::TxRecoverable(tx(), format!("{signature} {clause}")),
+                None,
+                format!("{SIGNATURE_PHRASE}; the claim was refused for its fee {clause}"),
+            ),
+            (
+                TransactionErr::TxRecoverable(tx(), format!("{sig_type} {clause}")),
+                None,
+                format!("{SIGNATURE_TYPE_PHRASE}; the claim was refused for its fee {clause}"),
+            ),
+            (
+                TransactionErr::TxRecoverable(tx(), format!("{sig_type}; min relay fee not met, 200 < 1000")),
+                None,
+                format!("{SIGNATURE_TYPE_PHRASE}; the claim was refused for its fee"),
+            ),
+            // The end of the wait goes last.
+            (
+                TransactionErr::TxRecoverable(tx(), format!("{sig_type} {clause}")),
+                Some(NO_NODE_HELD_IT),
+                format!("{SIGNATURE_TYPE_PHRASE}; the claim was refused for its fee {clause}; {NO_NODE_HELD_IT}"),
+            ),
+            // A refusal for the fee alone keeps its kind.
+            (
+                TransactionErr::TxRecoverable(
+                    tx(),
+                    format!(
+                        "{} {clause}",
+                        refused_by_electrum(HOST, "min relay fee not met, 200 < 1000")
+                    ),
+                ),
+                None,
+                format!("the claim was refused for its fee {clause}"),
+            ),
+            (
+                TransactionErr::Plain(refused_by_electrum(HOST, "min relay fee not met, 200 < 1000")),
+                None,
+                "the claim was refused for its fee".to_owned(),
+            ),
+            // The kind of an undetermined answer stays ahead of the phrase alone.
+            (
+                TransactionErr::Plain(format!("{} {sig_type}", undetermined("the nodes disagree", &[HOST]))),
+                None,
+                "the nodes disagree".to_owned(),
+            ),
+            // Any other refusal keeps the phrase it had.
+            (
+                TransactionErr::TxRecoverable(
+                    tx(),
+                    refused_by_electrum(
+                        HOST,
+                        "mandatory-script-verify-flag-failed (Script failed an OP_EQUALVERIFY operation)",
+                    ),
+                ),
+                None,
+                "the send ended with an error after the claim was signed".to_owned(),
+            ),
+            (
+                TransactionErr::Plain(refused_by_electrum(HOST, "bad-txns-inputs-missingorspent")),
+                None,
+                "the send of the claim ended with an error".to_owned(),
+            ),
+        ];
+        for (place, (err, wait_end, expected)) in cases.into_iter().enumerate() {
+            assert_eq!(claim_failure_kind(&err, wait_end, "RIN"), expected, "case {place}");
+        }
+    }
+
+    /// CRD ch.51 T91, no leak: for a refusal whose server text holds a host name, a URL and a transaction in hex, the
+    /// kind of the failure and both answers of `recover_funds_of_swap` that name it hold none of them.
+    #[test]
+    fn t91_the_answers_about_a_refused_signature_hold_no_part_of_the_server_text() {
+        use crate::mm2::lp_swap::claim_request::NoClaim;
+
+        const HOST: &str = "leaky-host.example";
+        const URL: &str = "https://leaky-host.example:50002/electrum";
+        let text = format!("{} via {URL}", refused_by_electrum(HOST, "new-style-sig-fork-id"));
+        let kind = claim_failure_kind(&TransactionErr::TxRecoverable(tx(), text), None, "RIN");
+        assert!(
+            kind == SIGNATURE_TYPE_PHRASE,
+            "the kind does not name the refusal of the signature type"
+        );
+        let retry = ClaimRetry {
+            attempts: 3,
+            first_failed_at: 1,
+            last_tried_at: 2,
+            next_try_at: 3,
+            last_error: kind.clone(),
+        };
+        let answers = [
+            kind.clone(),
+            still_claiming_text("RIN", &retry),
+            NoClaim::SendFailed { kind, next_try_at: 3 }.text("RIN"),
+        ];
+        for answer in answers {
+            assert!(
+                answer.contains(SIGNATURE_TYPE_PHRASE),
+                "the answer does not name the refusal"
+            );
+            for part in [HOST, URL, TX_HEX, &TX_HEX[..16], "sig-fork-id"] {
+                assert!(!answer.contains(part), "the answer holds a part of the server text");
+            }
         }
     }
 }
