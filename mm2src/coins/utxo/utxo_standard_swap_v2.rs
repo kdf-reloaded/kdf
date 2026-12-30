@@ -297,6 +297,18 @@ impl MakerCoinSwapOpsV2 for UtxoStandardCoin {
         utxo_common::send_maker_payment_v2(self.clone(), args).await
     }
 
+    async fn send_maker_payment_v2_saved_first(
+        &self,
+        args: SendMakerPaymentArgs<'_, Self>,
+        save: crate::saved_fee::SaveSignedFee,
+    ) -> Option<Result<UtxoTx, TransactionErr>> {
+        Some(utxo_common::send_maker_payment_v2_saved_first(self.clone(), args, save).await)
+    }
+
+    async fn broadcast_saved_maker_payment_v2(&self, tx_bytes: &[u8]) -> Option<Result<UtxoTx, TransactionErr>> {
+        Some(utxo_common::broadcast_saved_v2_payment(self, tx_bytes).await)
+    }
+
     async fn validate_maker_payment_v2(&self, args: ValidateMakerPaymentArgs<'_, Self>) -> ValidateSwapV2TxResult {
         utxo_common::validate_maker_payment_v2(self, args).await
     }
@@ -324,6 +336,18 @@ impl MakerCoinSwapOpsV2 for UtxoStandardCoin {
 impl TakerCoinSwapOpsV2 for UtxoStandardCoin {
     async fn send_taker_funding(&self, args: SendTakerFundingArgs<'_>) -> Result<UtxoTx, TransactionErr> {
         utxo_common::send_taker_funding(self.clone(), args).await
+    }
+
+    async fn send_taker_funding_saved_first(
+        &self,
+        args: SendTakerFundingArgs<'_>,
+        save: crate::saved_fee::SaveSignedFee,
+    ) -> Option<Result<UtxoTx, TransactionErr>> {
+        Some(utxo_common::send_taker_funding_saved_first(self.clone(), args, save).await)
+    }
+
+    async fn broadcast_saved_taker_funding(&self, tx_bytes: &[u8]) -> Option<Result<UtxoTx, TransactionErr>> {
+        Some(utxo_common::broadcast_saved_v2_payment(self, tx_bytes).await)
     }
 
     async fn validate_taker_funding(&self, args: ValidateTakerFundingArgs<'_, Self>) -> ValidateSwapV2TxResult {

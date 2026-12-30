@@ -59,6 +59,7 @@ use super::swap_step_stop::{answer_for_transition, V2Transition, WalletSendFailu
 use super::swap_v2_common::*;
 use super::swap_v2_pb::*;
 use super::swap_v2_record::{StoredTxs, SwapLeg};
+use super::swap_v2_signed_store::{self, hash_text};
 use super::SwapConfirmationsSettings;
 
 /// Maximum allowed difference between maker and taker `started_at` timestamps (seconds).
@@ -1759,6 +1760,38 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for T
     type StateMachine = MakerSwapStateMachine<M, T>;
 
     async fn on_changed(self: Box<Self>, sm: &mut Self::StateMachine) -> StateResult<Self::StateMachine> {
+        // CRD ch.52 R4 and R8: a coin that saves first (only standard UTXO coins; other coins keep the plain send)
+        // signs the maker payment once. The saved bytes are read before anything else of the state. A payment saved
+        // by an earlier run is broadcast again as it is, with the preimage saved with it; the steps below ran before
+        // that save and are not run again.
+        let saved = match swap_v2_signed_store::saved_maker_payment(&sm.ctx, &sm.uuid).await {
+            Ok(saved) => saved,
+            Err(e) => {
+                warn!("Maker swap {}: {}", id_for_log(&sm.uuid), e);
+                sm.wallet_send_failure = Some(WalletSendFailure::SavedSendsNotRead);
+                let reason = AbortReason::InternalError(e);
+                return Self::change_state(Aborted::new(reason), sm).await;
+            },
+        };
+        if let Some(saved) = saved {
+            let maker_coin = &sm.maker_coin;
+            let hash_of = |bytes: &[u8]| maker_coin.parse_tx(bytes).ok().map(|tx| hex::encode(tx.tx_hash().0));
+            info!(
+                "Maker swap {}: the saved maker payment tx {} is sent again",
+                id_for_log(&sm.uuid),
+                hash_text(&saved.tx_bytes, &hash_of)
+            );
+            let sent = swap_v2_signed_store::send_saved_again(
+                saved.tx_bytes,
+                |bytes| async move { maker_coin.broadcast_saved_maker_payment_v2(&bytes).await },
+                hash_of,
+            )
+            .await;
+            return self
+                .after_maker_payment_send(sent, saved.funding_spend_preimage, sm)
+                .await;
+        }
+
         let unique_data = sm.unique_data();
 
         // Step 1: Parse the funding tx.
@@ -1866,20 +1899,48 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for T
                 return Self::change_state(Aborted::new(reason), sm).await;
             },
         };
-        let send_args = SendMakerPaymentArgs {
+        let maker_secret_hash = sm.secret_hash();
+        let send_args = || SendMakerPaymentArgs {
             time_lock: sm.maker_payment_locktime(),
-            maker_secret_hash: &sm.secret_hash(),
+            maker_secret_hash: &maker_secret_hash,
             taker_secret_hash: &self.negotiation_data.taker_secret_hash,
             taker_pub: &maker_coin_taker_pub,
             amount: sm.maker_volume.to_decimal(),
             swap_unique_data: &unique_data,
         };
-        let maker_payment = match sm.maker_coin.send_maker_payment_v2(send_args).await {
-            Ok(tx) => tx,
-            Err(e) => {
-                // The decision of the stop reads the error value of the send, before it is formatted below.
-                sm.wallet_send_failure = Some(WalletSendFailure::of_error_text(&e.get_plain_text_format()));
-                let reason = AbortReason::FailedToSendTx(format!("Maker payment send failed: {:?}", e));
+        let stored_preimage = StoredTxPreimage {
+            preimage: preimage_result.preimage.to_bytes().into(),
+            signature: preimage_result.signature.to_bytes().into(),
+        };
+        // The save writes the preimage with the payment, in one write before the broadcast.
+        let save = swap_v2_signed_store::maker_payment_save(&sm.ctx, sm.uuid, stored_preimage.clone());
+        let maker_coin = &sm.maker_coin;
+        let hash_of = |bytes: &[u8]| maker_coin.parse_tx(bytes).ok().map(|tx| hex::encode(tx.tx_hash().0));
+        let sent = swap_v2_signed_store::first_send(
+            save,
+            |save| maker_coin.send_maker_payment_v2_saved_first(send_args(), save),
+            || maker_coin.send_maker_payment_v2(send_args()),
+            hash_of,
+        )
+        .await;
+        self.after_maker_payment_send(sent, stored_preimage, sm).await
+    }
+}
+
+impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> TakerFundingReceived<M, T> {
+    /// The end of the state after the send of the maker payment, first or again: the next state with the payment and
+    /// `funding_spend_preimage`, or `Aborted` with the reason of today's failed send.
+    async fn after_maker_payment_send(
+        &self,
+        sent: swap_v2_signed_store::SendEnd<M::Tx>,
+        funding_spend_preimage: StoredTxPreimage,
+        sm: &mut MakerSwapStateMachine<M, T>,
+    ) -> StateResult<MakerSwapStateMachine<M, T>> {
+        let maker_payment = match sent {
+            swap_v2_signed_store::SendEnd::Sent(tx) => tx,
+            swap_v2_signed_store::SendEnd::Failed { text, failure } => {
+                sm.wallet_send_failure = Some(failure);
+                let reason = AbortReason::FailedToSendTx(format!("Maker payment send failed: {text}"));
                 return Self::change_state(Aborted::new(reason), sm).await;
             },
         };
@@ -1889,11 +1950,6 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for T
             maker_payment.tx_hash(),
             id_for_log(&sm.uuid)
         );
-
-        let stored_preimage = StoredTxPreimage {
-            preimage: preimage_result.preimage.to_bytes().into(),
-            signature: preimage_result.signature.to_bytes().into(),
-        };
         Self::change_state(
             MakerPaymentSentFundingSpendGenerated::new(
                 self.maker_coin_start_block,
@@ -1901,7 +1957,7 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for T
                 self.negotiation_data.clone(),
                 StoredTx::from_tx(&maker_payment),
                 self.taker_funding.clone(),
-                stored_preimage,
+                funding_spend_preimage,
             ),
             sm,
         )

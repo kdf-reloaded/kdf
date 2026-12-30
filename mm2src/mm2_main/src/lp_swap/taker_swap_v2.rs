@@ -59,6 +59,7 @@ use super::swap_step_stop::{answer_for_transition, V2Transition, WalletSendFailu
 use super::swap_v2_common::*;
 use super::swap_v2_pb::*;
 use super::swap_v2_record::{StoredTxs, SwapLeg};
+use super::swap_v2_signed_store::{self, hash_text};
 use super::SwapConfirmationsSettings;
 
 // Events ---------------------------------------------------------------------
@@ -2051,80 +2052,103 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for I
 impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for Negotiated<M, T> {
     type StateMachine = TakerSwapStateMachine<M, T>;
     async fn on_changed(self: Box<Self>, sm: &mut Self::StateMachine) -> StateResult<Self::StateMachine> {
-        let unique_data = sm.unique_data();
-        let taker_secret_hash = sm.taker_secret_hash();
-        let taker_coin_htlc_pub = match sm.taker_coin.try_derive_htlc_pubkey_v2_bytes(&unique_data) {
-            Ok(pubkey) => pubkey,
+        // CRD ch.52 R4 and R8: a coin that saves first (only standard UTXO coins; other coins keep the plain send)
+        // signs the funding once. The saved bytes are read before anything else of the state, and a funding saved by
+        // an earlier run is broadcast again as it is.
+        let saved = match swap_v2_signed_store::saved_taker_funding(&sm.ctx, &sm.uuid).await {
+            Ok(saved) => saved,
             Err(e) => {
-                let reason = AbortReason::InternalError(format!("Failed to derive taker-coin V2 HTLC pubkey: {}", e));
+                warn!("Taker swap {}: {}", id_for_log(&sm.uuid), e);
+                sm.wallet_send_failure = Some(WalletSendFailure::SavedSendsNotRead);
+                let reason = AbortReason::InternalError(e);
                 return Self::change_state(Aborted::new(reason), sm).await;
             },
         };
-        let net_config = match mm2_net_config::net_config_for(sm.ctx.netid()) {
-            Some(cfg) => cfg,
+        let sent = match saved {
+            Some(bytes) => {
+                let taker_coin = &sm.taker_coin;
+                let hash_of = |bytes: &[u8]| taker_coin.parse_tx(bytes).ok().map(|tx| hex::encode(tx.tx_hash().0));
+                info!(
+                    "Taker swap {}: the saved funding tx {} is sent again",
+                    id_for_log(&sm.uuid),
+                    hash_text(&bytes, &hash_of)
+                );
+                swap_v2_signed_store::send_saved_again(
+                    bytes,
+                    |bytes| async move { taker_coin.broadcast_saved_taker_funding(&bytes).await },
+                    hash_of,
+                )
+                .await
+            },
             None => {
-                let reason = AbortReason::InternalError(format!("No net config for netid {}", sm.ctx.netid()));
+                let unique_data = sm.unique_data();
+                let taker_secret_hash = sm.taker_secret_hash();
+                let taker_coin_htlc_pub = match sm.taker_coin.try_derive_htlc_pubkey_v2_bytes(&unique_data) {
+                    Ok(pubkey) => pubkey,
+                    Err(e) => {
+                        let reason =
+                            AbortReason::InternalError(format!("Failed to derive taker-coin V2 HTLC pubkey: {}", e));
+                        return Self::change_state(Aborted::new(reason), sm).await;
+                    },
+                };
+                let net_config = match mm2_net_config::net_config_for(sm.ctx.netid()) {
+                    Some(cfg) => cfg,
+                    None => {
+                        let reason = AbortReason::InternalError(format!("No net config for netid {}", sm.ctx.netid()));
+                        return Self::change_state(Aborted::new(reason), sm).await;
+                    },
+                };
+                let dex_fee = super::compute_dex_fee_v2_with_taker_pubkey_from_coin(
+                    net_config,
+                    &sm.taker_coin,
+                    sm.maker_coin.ticker(),
+                    &sm.taker_volume,
+                    &taker_coin_htlc_pub,
+                );
+
+                let funding_args = || SendTakerFundingArgs {
+                    funding_time_lock: sm.taker_funding_locktime(),
+                    payment_time_lock: sm.taker_payment_locktime(),
+                    taker_secret_hash: &taker_secret_hash,
+                    maker_secret_hash: &self.negotiation_data.maker_secret_hash,
+                    maker_pub: &self.negotiation_data.taker_coin_htlc_pub,
+                    dex_fee: &dex_fee,
+                    premium_amount: sm.taker_premium.to_decimal(),
+                    trading_amount: sm.taker_volume.to_decimal(),
+                    swap_unique_data: &unique_data,
+                };
+                let taker_coin = &sm.taker_coin;
+                let hash_of = |bytes: &[u8]| taker_coin.parse_tx(bytes).ok().map(|tx| hex::encode(tx.tx_hash().0));
+                swap_v2_signed_store::first_send(
+                    swap_v2_signed_store::taker_funding_save(&sm.ctx, sm.uuid),
+                    |save| taker_coin.send_taker_funding_saved_first(funding_args(), save),
+                    || taker_coin.send_taker_funding(funding_args()),
+                    hash_of,
+                )
+                .await
+            },
+        };
+        let funding_tx = match sent {
+            swap_v2_signed_store::SendEnd::Sent(tx) => tx,
+            swap_v2_signed_store::SendEnd::Failed { text, failure } => {
+                sm.wallet_send_failure = Some(failure);
+                let reason = AbortReason::FailedToSendPayment(format!("Failed to send taker funding: {text}"));
                 return Self::change_state(Aborted::new(reason), sm).await;
             },
         };
-        let dex_fee = super::compute_dex_fee_v2_with_taker_pubkey_from_coin(
-            net_config,
-            &sm.taker_coin,
-            sm.maker_coin.ticker(),
-            &sm.taker_volume,
-            &taker_coin_htlc_pub,
-        );
-
-        let funding_args = SendTakerFundingArgs {
-            funding_time_lock: sm.taker_funding_locktime(),
-            payment_time_lock: sm.taker_payment_locktime(),
-            taker_secret_hash: &taker_secret_hash,
-            maker_secret_hash: &self.negotiation_data.maker_secret_hash,
-            maker_pub: &self.negotiation_data.taker_coin_htlc_pub,
-            dex_fee: &dex_fee,
-            premium_amount: sm.taker_premium.to_decimal(),
-            trading_amount: sm.taker_volume.to_decimal(),
-            swap_unique_data: &unique_data,
-        };
-
-        let funding_tx = match sm.taker_coin.send_taker_funding(funding_args).await {
-            Ok(tx) => tx,
-            Err(e) => {
-                // The decision of the stop reads the error value of the send, before it is formatted below.
-                sm.wallet_send_failure = Some(WalletSendFailure::of_error_text(&e.get_plain_text_format()));
-                let reason = AbortReason::FailedToSendPayment(format!("Failed to send taker funding: {:?}", e));
-                return Self::change_state(Aborted::new(reason), sm).await;
-            },
-        };
-        let funding_tx_bytes = StoredTx::from_tx(&funding_tx);
         info!(
             "Taker swap {}: funding tx sent: {:?}",
             id_for_log(&sm.uuid),
             funding_tx.tx_hash()
         );
 
-        // Broadcast funding info to maker.
-        let funding_info_msg = SwapMessage {
-            inner: Some(swap_message::Inner::TakerFundingInfo(TakerFundingInfo {
-                tx_bytes: funding_tx_bytes.tx_hex.0.clone(),
-                next_step_instructions: None,
-            })),
-            swap_uuid: sm.uuid.as_bytes().to_vec(),
-        };
-        let _abort_handle = super::broadcast_swap_v2_msg_every(
-            sm.ctx.clone(),
-            sm.p2p_topic.clone(),
-            funding_info_msg,
-            super::TX_INFO_SEND_INTERVAL,
-            sm.p2p_keypair,
-        );
-
+        // The funding-info message is repeated by `TakerFundingSent` for its whole wait (CRD ch.52 R28, T21).
         Self::change_state(
             TakerFundingSent::new(
                 self.maker_coin_start_block,
                 self.taker_coin_start_block,
                 self.negotiation_data.clone(),
-                funding_tx_bytes,
+                StoredTx::from_tx(&funding_tx),
             ),
             sm,
         )
@@ -2140,6 +2164,23 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for N
 impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for TakerFundingSent<M, T> {
     type StateMachine = TakerSwapStateMachine<M, T>;
     async fn on_changed(self: Box<Self>, sm: &mut Self::StateMachine) -> StateResult<Self::StateMachine> {
+        // CRD ch.52 R28, T21: the funding-info message is repeated for the whole wait for the maker payment, also
+        // after a resume at this state. The repeat ends when the handle is dropped, at the end of the state.
+        let funding_info_msg = SwapMessage {
+            inner: Some(swap_message::Inner::TakerFundingInfo(TakerFundingInfo {
+                tx_bytes: self.taker_funding.tx_hex.0.clone(),
+                next_step_instructions: None,
+            })),
+            swap_uuid: sm.uuid.as_bytes().to_vec(),
+        };
+        let _funding_info_repeat = super::broadcast_swap_v2_msg_every(
+            sm.ctx.clone(),
+            sm.p2p_topic.clone(),
+            funding_info_msg,
+            super::TX_INFO_SEND_INTERVAL,
+            sm.p2p_keypair,
+        );
+
         let maker_payment_info = match super::recv_swap_v2_msg(
             sm.ctx.clone(),
             |store| store.maker_payment.take(),
