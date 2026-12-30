@@ -36,6 +36,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - *Native daemon limits:* the node checks the pause again when the block height moves, so a pause can start up to
     one block late; the volume rule above protects the orders in that time. Whether a note is change rests on the
     daemon's `change` field of `z_listunspent`.
+  - Detail: PR #778.
 
 ## [0.6.1-beta.1] — 2026-12-28
 
