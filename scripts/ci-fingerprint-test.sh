@@ -9,6 +9,17 @@
 set -euo pipefail
 export LC_ALL=C
 
+# The test runs inside a job of GitHub Actions, whose environment names the
+# real event, run, job outputs and job summary. None of it may reach the cases:
+# it is removed here, and again for every call of the script (`CLEAN` below),
+# so a case sees only what it sets itself.
+OUTER=(GITHUB_EVENT_NAME GITHUB_RUN_ID GITHUB_REPOSITORY GITHUB_SERVER_URL GITHUB_OUTPUT GITHUB_STEP_SUMMARY
+  CI_FETCH CI_FORCE_FULL CI_PR_NUMBER CI_TARGET_BRANCH GH_TOKEN GITHUB_TOKEN ImageOS ImageVersion
+  GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE)
+unset "${OUTER[@]}"
+CLEAN=(env)
+for name in "${OUTER[@]}"; do CLEAN+=(-u "$name"); done
+
 SCRIPT=$(cd "$(dirname "$0")" && pwd)/ci-fingerprint.sh
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
@@ -47,7 +58,7 @@ same() { [ "$1" = "$2" ]; }
 differ() { [ "$1" != "$2" ]; }
 
 commit() { git add -A && git commit -q -m "$1" && git rev-parse HEAD; }
-fp() { "$SCRIPT" fingerprint "${1:-HEAD}"; }
+fp() { "${CLEAN[@]}" "$SCRIPT" fingerprint "${1:-HEAD}"; }
 
 # ---------------------------------------------------------------- fingerprint
 
@@ -143,7 +154,7 @@ jobs() { # <run id> <conclusion of the job "build"> [<total_count>]
     {name: "tests-passed", status: "completed", conclusion: "success"}]}' > "$FIX/jobs-$1.json"
 }
 decide() { # [<VAR=value>...] : the decision for commit B, whose content is that of A
-  (cd "$WORK/repo" && env PATH="$STUB:$PATH" FIXTURES="$FIX" GITHUB_REPOSITORY=$REPO "$@" "$SCRIPT" decide "$B" 2>> "$WORK/log")
+  (cd "$WORK/repo" && "${CLEAN[@]}" PATH="$STUB:$PATH" FIXTURES="$FIX" GITHUB_REPOSITORY=$REPO "$@" "$SCRIPT" decide "$B" 2>> "$WORK/log")
 }
 expect() { # <full|reuse> <what> [<VAR=value>...]
   local want=$1 what=$2 got
@@ -163,6 +174,20 @@ check "the reused run is linked" grep -qx "reused_run_url=https://github.com/$RE
 decide GITHUB_OUTPUT="$WORK/out" GITHUB_STEP_SUMMARY="$WORK/summary" > /dev/null
 check "the job outputs are written" grep -qx 'mode=reuse' "$WORK/out"
 check "the job summary links the run" grep -q "actions/runs/1)" "$WORK/summary"
+
+
+# The environment of an outer job, here a scheduled run that would force every
+# decision to "full", must not reach a case, and its files must stay untouched.
+: > "$WORK/outer-output"
+: > "$WORK/outer-summary"
+export GITHUB_EVENT_NAME=schedule GITHUB_RUN_ID=1 CI_FORCE_FULL=true CI_TARGET_BRANCH=main CI_FETCH=1
+export GITHUB_OUTPUT="$WORK/outer-output" GITHUB_STEP_SUMMARY="$WORK/outer-summary"
+expect reuse "a case under an inherited scheduled run"
+check "the fingerprint under an inherited environment" same "$FP_A" "$(fp "$B")"
+empty() { [ ! -s "$1" ]; }
+check "the outer job outputs are not written" empty "$WORK/outer-output"
+check "the outer job summary is not written" empty "$WORK/outer-summary"
+unset "${OUTER[@]}"
 
 expect full "the run itself" GITHUB_RUN_ID=1
 run 1 push "$C" | runs
@@ -198,6 +223,43 @@ expect reuse "a failed run from a fork in front"
 jobs 3 failure
 { run 3 push "$A"; run 1 push "$A"; } | runs
 expect full "a run with a failed job in front of a clean one"
+
+# A run that cannot be checked may be the newest run of this content: a failed
+# one ends the walk, a successful one is passed over.
+GONE=0000000000000000000000000000000000000000
+{ run 3 push "$GONE" | failed; run 1 push "$A"; } | runs
+expect full "a failed run whose commit is not available, in front"
+check "the reason names the run that could not be checked" \
+  grep -q '^reason=run 3 could not be checked and did not succeed' <(decide)
+{ run 3 push "$GONE"; run 1 push "$A"; } | runs
+expect reuse "a successful run whose commit is not available, in front"
+{ run 3 pull_request "$C" "$M" | failed; run 1 push "$A"; } | runs
+expect full "a failed pull request run whose merge commit has another head, in front"
+{ run 3 pull_request "$C" "$M"; run 1 push "$A"; } | runs
+expect reuse "a successful pull request run whose merge commit has another head, in front"
+{ run 3 pull_request "$H" | failed; run 1 push "$A"; } | runs
+expect full "a failed pull request run without a recorded merge commit, in front"
+{ run 3 pull_request "$H"; run 1 push "$A"; } | runs
+expect reuse "a successful pull request run without a recorded merge commit, in front"
+{ run 3 push "$A" | failed | jq '.head_sha = null'; run 1 push "$A"; } | runs
+expect full "a failed run without a head commit, in front"
+{ run 3 issue_comment "$A" | failed; run 1 push "$A"; } | runs
+expect full "a failed run of another event, in front"
+{ run 3 push "$A" | jq '.conclusion = "Odd Value"'; run 1 push "$A"; } | runs
+expect full "a run with an unreadable conclusion, in front"
+git -C "$WORK/repo" tag not-a-commit "$(git -C "$WORK/repo" rev-parse "$A^{tree}")"
+TREE=$(git -C "$WORK/repo" rev-parse not-a-commit)
+{ run 3 push "$TREE" | failed; run 1 push "$A"; } | runs
+expect full "a failed run whose recorded id is no commit, in front"
+# A commit object whose tree is missing: it exists, but has no fingerprint.
+BROKEN=$(printf 'tree %s\nauthor t <t@example.invalid> 0 +0000\ncommitter t <t@example.invalid> 0 +0000\n\nx\n' \
+  1111111111111111111111111111111111111111 | git -C "$WORK/repo" hash-object -t commit -w --stdin)
+{ run 3 push "$BROKEN" | failed; run 1 push "$A"; } | runs
+expect full "a failed run whose commit has no fingerprint, in front"
+{ run 3 push "$BROKEN"; run 1 push "$A"; } | runs
+expect reuse "a successful run whose commit has no fingerprint, in front"
+{ run 1 push "$A"; run 3 push "$GONE" | failed; } | runs
+expect reuse "a failed run that cannot be checked, behind the proof"
 { run 2 push "$B"; run 1 push "$A"; } | runs
 expect reuse "a reuse run in front of the run that did the work"
 check "the link names the run that did the work" grep -qx 'reused_run_id=1' <(decide)
@@ -258,7 +320,7 @@ run 1 push "$A" | runs
 decide_in() { # <clone> [<VAR=value>...]
   local dir=$1
   shift
-  (cd "$dir" && env PATH="$STUB:$PATH" FIXTURES="$FIX" GITHUB_REPOSITORY=$REPO "$@" "$SCRIPT" decide 2>> "$WORK/log") | sed -n 's/^mode=//p'
+  (cd "$dir" && "${CLEAN[@]}" PATH="$STUB:$PATH" FIXTURES="$FIX" GITHUB_REPOSITORY=$REPO "$@" "$SCRIPT" decide 2>> "$WORK/log") | sed -n 's/^mode=//p'
 }
 check "a shallow clone lacks the earlier commit" bash -c "! git -C '$WORK/shallow' cat-file -e '$A^{commit}' 2> /dev/null"
 check "without CI_FETCH nothing is fetched -> full" same full "$(decide_in "$WORK/shallow")"

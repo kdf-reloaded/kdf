@@ -12,6 +12,8 @@
 # GitHub API and prints the decision. It writes the job outputs and the job
 # summary only where GitHub Actions provides the files for them.
 #
+# Written for Linux: bash 4.4 or newer, git, and GNU coreutils (sha256sum).
+#
 # The rule of this script: every doubt ends in "full". An earlier result is
 # reused only when all checks of `earlier_result` hold.
 
@@ -76,18 +78,18 @@ excluded_files() {
 # blob id and path of every CI-relevant file. It depends on the content only,
 # not on the commit id, its message, author, date or parents.
 fingerprint() {
-  local listing
-  listing=$(mktemp)
-  if ! relevant_files "$1" > "$listing"; then
-    rm -f "$listing"
-    return 1
+  local listing hash=''
+  listing=$(mktemp) || return 1
+  if relevant_files "$1" > "$listing"; then
+    hash=$({
+      printf 'kdf-ci-fingerprint\nepoch=%s\n' "$EPOCH"
+      printf 'exclude=%s\n' "${EXCLUDE[@]}"
+      cat "$listing"
+    } | sha256sum | cut -d' ' -f1) || hash=''
   fi
-  {
-    printf 'kdf-ci-fingerprint\nepoch=%s\n' "$EPOCH"
-    printf 'exclude=%s\n' "${EXCLUDE[@]}"
-    cat "$listing"
-  } | sha256sum | cut -d' ' -f1
   rm -f "$listing"
+  # No hash, for example without sha256sum, is a failure and never a fingerprint.
+  [[ $hash =~ ^[0-9a-f]{64}$ ]] && printf '%s\n' "$hash"
 }
 
 is_sha() { [[ $1 =~ ^[0-9a-f]{40}$ ]]; }
@@ -129,21 +131,25 @@ job_verdict() {
 # "reuse <run id>", or "full <reason>".
 #
 # It walks the latest completed runs of the workflow, newest first, and lets
-# the newest run with the same fingerprint decide. A run is looked at only when
-#   1. it is a run of the same workflow file in this repository, started from
-#      a branch of this repository (never a fork), not older than MAX_AGE_DAYS
-#      and not cancelled;
-#   2. GitHub's own run record names the commit it tested: the head commit for
-#      push, schedule and workflow_dispatch; for pull_request the merge commit
-#      from which the run loaded its reusable workflows;
-#   3. the fingerprint computed here, from that commit, equals <fp>. Nothing
-#      the earlier run stored or printed is used.
-# Such a run is the proof when it succeeded and every one of its jobs was
-# executed and succeeded. A run that reused a result itself proves nothing, and
-# the walk goes on to older runs. A run that failed ends the walk: the newest
-# real result for this content is a failure, so the run is full.
+# the newest run with the same fingerprint decide. Runs of another workflow
+# file, runs that did not start from a branch of this repository (forks), runs
+# older than MAX_AGE_DAYS, cancelled runs and the current run are left out.
+# Every other run is checked:
+#   1. GitHub's own run record must name the commit it tested: the head commit
+#      for push, schedule and workflow_dispatch; for pull_request the merge
+#      commit from which the run loaded its reusable workflows, which must have
+#      the run's head commit as its second parent;
+#   2. that commit must be here, or be fetched, and its fingerprint is computed
+#      here. Nothing the earlier run stored or printed is used.
+# A run that cannot be checked like this may be the newest run of this content.
+# If it did not succeed, it ends the walk with "full"; if it succeeded, it is
+# passed over, because it could at most have been one more proof.
+# A checked run with the fingerprint <fp> is the proof when it succeeded and
+# every one of its jobs was executed and succeeded. A run that reused a result
+# itself proves nothing, and the walk goes on to older runs. A run that failed
+# ends the walk: the newest result for this content is a failure.
 earlier_result() {
-  local fp=$1 runs candidates min_created id event conclusion head tested missing=() seen=0
+  local fp=$1 runs candidates min_created id event conclusion head tested other why missing=() seen=0
 
   runs=$(gh api "repos/$REPO/actions/workflows/$(basename "$WORKFLOW_PATH")/runs?status=completed&per_page=$MAX_CANDIDATES" 2> /dev/null) || {
     echo "full the list of earlier runs is not available"
@@ -158,14 +164,14 @@ earlier_result() {
     | select(.repository.full_name == $repo and .head_repository.full_name == $repo)
     | select((.id | tostring) != $self)
     | select(((.created_at // "1970-01-01T00:00:00Z") | fromdateiso8601) >= $min_created)
-    | ( if .event == "pull_request" then
+    | ( [ if .event == "pull_request" then
           [.referenced_workflows[]? | select((.path // "") | startswith($repo + "/.github/workflows/"))]
           | select(length > 0 and all(.[]; (.ref // "") | test("^refs/pull/[0-9]+/merge$")))
           | map(.sha) | unique | select(length == 1) | .[0]
         elif .event == "push" or .event == "schedule" or .event == "workflow_dispatch" then
           .head_sha
-        else empty end ) as $tested
-    | [.id, .event, .conclusion, .head_sha, $tested] | @tsv' <<< "$runs" 2> /dev/null) || {
+        else empty end ] | .[0] ) as $tested
+    | [.id, .event // "-", .conclusion, .head_sha // "-", $tested // "-"] | @tsv' <<< "$runs" 2> /dev/null) || {
     echo "full the list of earlier runs could not be read"
     return 0
   }
@@ -173,21 +179,32 @@ earlier_result() {
   while IFS=$'\t' read -r id event conclusion head tested; do
     if is_sha "$tested" && ! have_commit "$tested"; then missing+=("$tested"); fi
   done <<< "$candidates"
-  fetch_commits "${missing[@]}"
+  fetch_commits ${missing[@]+"${missing[@]}"}
 
   while IFS=$'\t' read -r id event conclusion head tested; do
     [ -n "$id" ] || continue
-    [[ $id =~ ^[0-9]+$ && $conclusion =~ ^[a-z_]+$ ]] && is_sha "$head" && is_sha "$tested" || {
-      log "run $id: unusable record"
-      continue
-    }
-    have_commit "$tested" || { log "run $id ($event): commit $tested is not available"; continue; }
-    if [ "$event" = pull_request ] && ! is_merge_of "$tested" "$head"; then
-      log "run $id ($event): $tested is not the merge commit of $head"
+    why='' other=''
+    if ! [[ $id =~ ^[0-9]+$ && $conclusion =~ ^[a-z_]+$ ]] || ! is_sha "$head" || ! is_sha "$tested"; then
+      why="its record does not name a tested commit"
+    elif ! have_commit "$tested"; then
+      why="its commit $tested is not available"
+    elif [ "$event" = pull_request ] && ! is_merge_of "$tested" "$head"; then
+      why="$tested is not the merge commit of its head"
+    elif ! other=$(fingerprint "$tested"); then
+      why="the fingerprint of its commit could not be computed"
+    fi
+    if [ -n "$why" ]; then
+      id=${id//[^0-9]/}
+      # A run that cannot be checked may be the newest run of this content.
+      if [ "$conclusion" != success ]; then
+        echo "full run ${id:-?} could not be checked and did not succeed: $why"
+        return 0
+      fi
+      log "run ${id:-?} ($event): passed over, $why"
       continue
     fi
     seen=$((seen + 1))
-    [ "$(fingerprint "$tested" || true)" = "$fp" ] || continue
+    [ "$other" = "$fp" ] || continue
     if [ "$conclusion" != success ]; then
       echo "full the newest run with this fingerprint, run $id, ended with '$conclusion'"
       return 0
@@ -277,7 +294,7 @@ case "${1:-}" in
   excluded) excluded_files "${2:-HEAD}" | tr '\0' '\n' ;;
   decide) decide "${2:-}" ;;
   *)
-    sed -n '2,13s/^# \{0,1\}//p' "$0" >&2
+    sed -n '2,15s/^# \{0,1\}//p' "$0" >&2
     exit 2
     ;;
 esac

@@ -84,25 +84,33 @@ The `fingerprint` job computes the fingerprint and then decides, in this order:
    - a run for the release lines: a push to `staging` or `main`, or a pull request into them;
    - a pull request with the label `ci-full`;
    - an event other than `push`, `pull_request` and `workflow_dispatch`.
-2. It reads the latest 100 completed runs of `Tests` and walks them from the newest. A run is
-   looked at only when
-   - it is a run of `test.yml` in this repository, started from a branch of this repository
-     (a run for a pull request from a fork never counts),
-   - it is not the current run, not cancelled and not older than 14 days, and
-   - GitHub's own run record names the commit it tested: the head commit for `push`, `schedule`
-     and `workflow_dispatch`; for `pull_request` the merge commit from which the run loaded its
-     reusable workflow, which must have the run's head commit as its second parent.
-3. For each such run it fetches the tested commit and **computes the fingerprint again, here,
-   from that commit**. Nothing an earlier run stored or printed is believed.
-4. The newest run with the same fingerprint decides:
+2. It reads the latest 100 completed runs of `Tests` and walks them from the newest. Left out
+   are: the current run, cancelled runs, runs older than 14 days, and runs that did not start
+   from a branch of this repository (a run for a pull request from a fork never counts, neither
+   as a proof nor as a failure).
+3. Every other run is checked. **Nothing an earlier run stored or printed is believed:**
+   - GitHub's own run record must name the commit the run tested: the head commit for `push`,
+     `schedule` and `workflow_dispatch`; for `pull_request` the merge commit from which the run
+     loaded its reusable workflow, which must have the run's head commit as its second parent;
+   - that commit is fetched, and its fingerprint is **computed again, here, from that commit**.
+4. A run that cannot be checked like this (no tested commit in its record, a commit that cannot
+   be fetched, a merge commit that does not fit its head, a fingerprint that cannot be computed)
+   may be the newest run of this content. If it did not succeed, the walk ends: **full**. If it
+   succeeded, it is passed over: it could at most have been one more proof.
+5. The newest checked run with the same fingerprint decides:
    - it succeeded and every one of its jobs was executed and succeeded: **reuse**, with a link
      to it;
    - it succeeded but skipped jobs, so it reused a result itself: it proves nothing, the walk
      goes on to older runs. A reuse is never the proof for another reuse, and the link always
      names the run that did the builds and tests;
    - it failed, or one of its jobs did not succeed: **full**.
-5. No such run, the API not available, a record that cannot be read, a commit that cannot be
-   fetched: **full**.
+6. The API not available, a run list that cannot be read, no run with this fingerprint:
+   **full**.
+
+"Every one of its jobs" includes the jobs that are not required: `docker-tests`,
+`trezor-emulator-tests`, `windows-io`, `aarch64-linux` and `external-network-tests`. A flaky
+failure of one of them in the newest run of a content therefore blocks the reuse for that
+content until a new full run of it passes.
 
 Because the workflow files are part of the fingerprint, a run with the same fingerprint ran the
 same jobs with the same commands.
@@ -117,7 +125,12 @@ same jobs with the same commands.
 
 `tests-passed` accepts skipped jobs only in this one case: the `fingerprint` job succeeded and
 reported a reuse with a run link, `fmt` succeeded, and every other job it waits for is exactly
-`skipped`. If the `fingerprint` job fails, `tests-passed` fails.
+`skipped`.
+
+If the `fingerprint` job itself fails (its checkout, the self-test of the script, or the script),
+nothing is built or tested in that run and `tests-passed` fails. This is on purpose: a broken
+decision must show as a red run, not as a full run that hides it. Fix the cause or re-run the
+job.
 
 No workflow-level path filter is used. A workflow that does not start leaves a required check
 waiting forever; here the workflow always starts and the required check always reports.
@@ -154,9 +167,10 @@ fingerprint is full again instead of reusing an older success.
   proof for the push that merges it, and the other way round. A job that behaves differently per
   event or branch would break this; raise `EPOCH` if such a job is ever added, and change the
   script to keep the events apart.
-- **Pull request runs count only while `Tests` calls a reusable workflow** (today the job
-  `aarch64-linux`). GitHub records the tested merge commit only for such a call. Without one,
-  only push, scheduled and manual runs can be the proof, and more runs are full.
+- **Pull request runs can be checked only while `Tests` calls a reusable workflow** (today the
+  job `aarch64-linux`). GitHub records the tested merge commit only for such a call. Without
+  one, no pull request run can be the proof, and every failed pull request run among the latest
+  runs ends the walk, so nearly every run is full.
 - **Fork pull requests** are decided by the same rules and can reuse a result from this
   repository's own runs; their runs are never the proof for anything.
 - **In-flight runs are not waited for.** If the run that would be the proof is still going, or
@@ -182,4 +196,6 @@ GITHUB_REPOSITORY=kdf-reloaded/kdf scripts/ci-fingerprint.sh decide [<commit>]
 
 `decide` prints what a run for that commit would do and why. It only reads: the GitHub API
 through `gh`, and commits that are already in the clone. It fetches nothing unless `CI_FETCH=1`
-is set, as the workflow does.
+is set, as the workflow does, so by hand it answers "full" more often than a runner would: a
+failed run whose commit is not in the clone cannot be checked. Both scripts are written for
+Linux (bash 4.4 or newer, git, jq, GNU coreutils).
