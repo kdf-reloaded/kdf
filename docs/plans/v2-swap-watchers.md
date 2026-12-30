@@ -179,9 +179,8 @@ The taker jobs and the maker job are built together in the first version (decisi
   hour with the spread, as the reads of the secret do in v1. A round that finds a change goes back to the
   interval. Two conditions keep a wait from backing off too early:
   - a wait backs off only while no spend of either payment, or of the funding, is seen that is not yet final.
-    While
-    such a spend is seen, something can still be won or lost by a look, and the pause stays the interval with
-    the spread;
+    While such a spend is seen, something can still be won or lost by a look, and the pause stays the interval
+    with the spread;
   - a held refund of the funding or of the maker payment backs off only once it has been held for as long as
     the refund margin, so that a chain which is only a little behind its lock time gets the refund as soon as
     it accepts it. A refund is held while it is due and the chain does not accept it yet, or while a look stays
@@ -407,8 +406,8 @@ Each phase is one PR or more, with its CRD text, tests and lab rows.
   (decision 16). The taker's refund of the taker payment is the exception: from the refund deadline on an
   unclear look at the taker payment does not hold it (decision 18), and each such refund still needs a clear
   look at the maker payment in the same round. A refund sent without a look could be sent next to a claim that
-  the watcher did not see. The party's own node and the other watchers of the job do not
-  depend on that watcher's backend.
+  the watcher did not see. The party's own node and the other watchers of the job do not depend on that
+  watcher's backend.
 - **An older watcher.** A reference watcher or a 0.6.0 Reloaded watcher starts nothing for the new variant; as a
   relay it still forwards it on receipt (section 4). A party cannot know whether any watcher holds its job, as
   in v1.
@@ -497,8 +496,9 @@ Maintainer, 2026-12-29:
     changes nothing doubles the pause, from the delayed interval up to one hour with the delay. In the taker
     payment job that is from the maker payment's lock time on; in the funding job and the maker refund job, once
     the refund has been held for as long as the refund margin. It backs off only while no spend of either
-    payment, or of the funding, is seen that is not yet final. A round that finds a change goes back to the delayed
-    interval. Before the maker payment's lock time the pauses of decisions 7, 12 and 15 hold (section 4).
+    payment, or of the funding, is seen that is not yet final. A round that finds a change goes back to the
+    delayed interval. Before the maker payment's lock time the pauses of decisions 7, 12 and 15 hold
+    (section 4).
 17. The shorter pause of decision 12 serves the two deadlines and ends at the maker payment's lock time, in
     every wait. From then on a wait pauses at the delayed interval and backs off as decision 16 says, under the
     same condition: only while no spend of either payment, or of the funding, is seen that is not yet final.
@@ -513,8 +513,8 @@ Maintainer, 2026-12-30:
     look that found the maker payment not claimed, or refunded. For that look one host's answer is taken when
     the other is silent, a deliberate exception to the agreement of two hosts (ch.51 R100) for this one look.
     Between two attempts the watcher changes the pair of hosts and leaves out a host that disagreed or was
-    silent in the attempt before. The rule is the same for
-    v1 and v2 watchers; the refunds of the funding and of the maker payment keep the hold (section 4).
+    silent in the attempt before. The rule is the same for v1 and v2 watchers; the refunds of the funding and
+    of the maker payment keep the hold (section 4).
 19. Every field of the v2 job message has a length bound, and so has the whole message. A message over a bound
     is dropped when it is decoded. The bounds are set in the CRD section of phase 1 (section 4).
 20. A message whose output is not on the chain yet waits in a waiting room with bounds: at most 256 messages,

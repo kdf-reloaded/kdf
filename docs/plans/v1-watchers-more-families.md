@@ -281,7 +281,8 @@ plan [v2-swap-watchers](v2-swap-watchers.md), decisions 16 to 18, which hold for
   payment no longer holds the refund of the taker payment. Each such refund needs, in the same round, a clear
   look that found the maker payment not claimed, or refunded. For that look one host's answer is taken when the
   other is silent; that is a deliberate exception to the agreement of two hosts (ch.51 R100), and the PR records
-  it in a CRD status note. Between two attempts the watcher changes the pair of hosts it asks.
+  it in a CRD status note. Between two attempts the watcher changes the pair of hosts it asks, and leaves out a
+  host that disagreed or was silent in the attempt before.
 
 Later follow-ups go into this step as separate PRs when they are decided, for example an indication in
 `watcher::jobs` of whether the job store is open. Resending the taker's payment is not decided and not part of
