@@ -505,7 +505,9 @@ interval. Two conditions keep a wait from backing off too early:
   the refund margin. A refund is held while it is due and the chain does not accept it yet, or while a look
   stays unclear.
 
-The second condition concerns only v2 jobs. Section 7.9 adds what is particular to the v1 taker job.
+The v1 taker job holds no such refund. The second condition concerns the v2 jobs; for the refund of the maker payment
+by a v1 maker-side job it is decided with step 5 of [plan `v1-watchers-more-families`][p-v1f]. Section 7.9 adds what
+is particular to the v1 taker job.
 
 **An unclear look from the refund deadline on.** This part is planned, for the v1 taker job as well
 (section 12). Before the refund deadline an unclear look holds a refund, as above. From the refund deadline on,
@@ -620,12 +622,12 @@ These changes are not in a release yet. Five details are particular to these job
   (section 7.7). A round sends the maker's claim again or a refund, never both. A wait that begins in a later
   phase applies that phase from its first round.
 - **The back-off** (section 7.6). A round that finds a change, or that sees a spend of either payment that is not
-  final yet, pauses `search_interval` with the spread and starts the doubling again; a round with no clear answer
-  is no change. A job that enters a new wait starts a new run. The coin's own answer that a refund can go in some
+  final yet, pauses `search_interval` with the spread and starts the doubling again; a round with no clear answer is
+  no change. A job that enters a new wait starts a new run. The coin's own answer that a refund can go in some
   seconds only shortens a pause. A long pause is slept in steps of at most `search_interval`, so that a stop takes
-  effect without delay. Before the maker payment's lock time, the read of the secret of the maker's claim and the
-  wait for a claim of the maker payment to be final keep the shorter pause from the refund deadline on and a look
-  at each deadline still ahead.
+  effect within one `search_interval`. Before the maker payment's lock time, the read of the secret of the maker's
+  claim and the wait for a claim of the maker payment to be final keep the shorter pause from the refund deadline on
+  and a look at each deadline still ahead.
 - **The look before a refund** (section 7.7) has four answers. The maker payment is not spent, or is refunded:
   the refund may go. It is claimed: the job goes on to wait for that claim to be final. No clear answer: the
   refund is held for that round. The maker coin refuses the look: the job ends with the error outcome.
@@ -682,8 +684,8 @@ Reading the table:
 - A refund that the chain does not accept yet (section 7.6): with a spread of 0 the refund of the taker payment
   is due at 11,700, and the chain answers "not yet". The watcher looks again every 300 s, from 14,970 every
   60 s, and exactly at 14,970 and at 15,150. A maker's claim that appears meanwhile is found in the next round.
-  From 15,600 on, rounds that change nothing double the pause while no spend is seen that is not final: 300, 600,
-  1,200, 2,400, then 3,600 s. A v1 taker job does so since PR #772.
+  From the first round at or after 15,600 on, rounds that change nothing double the pause while no spend is seen
+  that is not final: 300, 600, 1,200, 2,400, then 3,600 s. A v1 taker job does so since PR #772.
 - The job's end: 30 days are 2,592,000 s. A v1 taker job ends at the latest at 15,600 + 2,592,000 = 2,607,600.
   A v2 job ends at the latest at 23,400 + 2,592,000 = 2,615,400.
 

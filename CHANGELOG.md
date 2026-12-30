@@ -345,13 +345,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   wait ends at the job's end. Once no deadline is ahead, the shorter pause near the deadlines ends and a long
   wait backs off up to one hour, but only while no spend is seen that is not yet final. From the refund
   deadline on, an unclear look at the taker payment no longer holds the refund of the taker payment. Decisions
-  15 to 18; in PR #764.
+  15 to 18; in PR #764. The v1 part of decisions 16 and 17 is built; in PR #772.
 - [`v1-watchers-more-families`](docs/plans/v1-watchers-more-families.md) — Step 1 names its planned
   follow-ups: the end of the shorter pause, the back-off, and the unclear look from the refund deadline on. In
-  PR #764.
-- [`v1-watchers-more-families`](docs/plans/v1-watchers-more-families.md) — a progress note for PR 1f: the end of
-  the shorter pause and the back-off are built; in PR #772.
-- [`v2-swap-watchers`](docs/plans/v2-swap-watchers.md) — the v1 part of decisions 16 and 17 is built; in PR #772.
+  PR #764. A progress note: the end of the shorter pause and the back-off are built; in PR #772.
 
 ## [0.6.1-beta.1] — 2026-12-28
 
