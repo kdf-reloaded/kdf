@@ -21,7 +21,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   of `recover_funds_of_swap` about a claim that is still being tried, and one line at the error level now name the
   refusal and ask to check `fork_id` and `signature_version` of the coin in the coins file; when the fee of a claim
   was refused as well, this reason comes first. The phrase and the line hold no text of the server, no address and
-  no transaction. The tries and the events of the swap are unchanged. Detail: PR #SIG, the change of PR #765 for this
+  no transaction. The tries and the events of the swap are unchanged. Detail: PR #779, the change of PR #765 for this
   version; CRD ch.51 §51.6M, status note of 2026-12-29.
 
 ## [0.6.1-beta.1] — 2026-12-28
