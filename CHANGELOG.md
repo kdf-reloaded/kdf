@@ -438,6 +438,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`taproot-withdraw`](docs/plans/taproot-withdraw.md) — new, planning: a withdraw to a Taproot address (send only),
   with the address decoding of BIP-350, the coins-file key `taproot_send` by which a coin opts in, BTC first, the
   tests, the lab row and the hardware wallet row. In PR #786.
+- [`native-daemon-descriptor-wallets`](docs/plans/native-daemon-descriptor-wallets.md) — new, planning, in PR #789: a
+  UTXO coin read through its own daemon works with a descriptor wallet, as Bitcoin Core 30.0 and later have no other,
+  and keeps the legacy wallet where a daemon has one. The node uses a watch-only wallet of its own, named from its id,
+  and an activation whose own address is not in the wallet fails with the import command (decisions 1 to 5, the
+  maintainer's decisions of 2026-12-30).
 
 ## [0.6.2-beta.1] — unreleased
 
