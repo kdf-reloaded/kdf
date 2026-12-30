@@ -3513,6 +3513,22 @@ fn r58a_t36_evm_xpub_read_refuses_a_replaced_device() {
     assert!(matches!(error, HDExtractPubkeyError::CoinDoesntSupportTrezor));
 }
 
+/// An EVM or TRON coin under the Trezor signer holds no key on this node that signs its swap transactions, so it is
+/// wallet-only and `setprice`, `buy` and `sell` refuse it; a coin with a local signer is not.
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "ios")))]
+#[test]
+fn a_trezor_signed_coin_has_no_local_swap_key_and_is_wallet_only() {
+    for coin_type in [EthCoinType::Eth, EthCoinType::Tron] {
+        let (ctx, coin) = trezor_eth_coin_for_test(coin_type);
+        assert!(coin.no_local_swap_key(), "{}", coin.ticker());
+        assert!(coin.wallet_only_with_switch(&ctx, true), "{}", coin.ticker());
+        assert!(coin.wallet_only(&ctx), "{}", coin.ticker());
+    }
+    let (ctx, local) = eth_coin_for_test(EthCoinType::Eth, vec!["http://dummy.dummy".into()], None);
+    assert!(!local.no_local_swap_key());
+    assert!(!local.wallet_only(&ctx));
+}
+
 /// R50.24 / R49.6: the direct legacy `withdraw` method rejects a Trezor-policy
 /// coin, steering clients to the `task::withdraw` API. No device interaction.
 #[cfg(all(not(target_arch = "wasm32"), not(target_os = "ios")))]
