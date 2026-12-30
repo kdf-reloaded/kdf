@@ -28,6 +28,11 @@ to the start path of plan [`v2-swap-start`](v2-swap-start.md) (its step 6).
   payment from the refund deadline on (section 6, decision 14).
 - **UTXO legs only.** On EVM, every release method of the v2 contracts accepts only the party it serves as caller
   and pays only that caller (ch.17, the status note after §17.2.2). No third account can claim or refund there.
+  A v2 swap with an EVM coin on either side therefore does not start until new contracts change that
+  (decision 23).
+- **The swaps there are to watch in 0.7.0.** A v2 swap is experimental and opt-in, and it runs between two
+  standard UTXO coins, coins with segwit addresses included, on a native build. The watcher jobs of this plan
+  cover exactly these swaps (decisions 24, 25 and 27; section 10).
 
 ## 2. What goes wrong for an offline party
 
@@ -349,20 +354,20 @@ broadcast, again right after it, then on the repeat interval of v1, and at once 
 | 0 | this plan; the cleared reference facts (PR #734) | review |
 | 1 | coin methods and the watcher side for all four jobs, with the CRD section. Inert: nothing publishes a job yet | phase 0 |
 | 2 | the taker and maker side: build, store, publish, send the stored transaction. Switched on together with the start path | step 1 and step 6 of plan `v2-swap-start`; the change of section 7 |
-| 3 | lab: three nodes, UTXO to UTXO; L1, L2, L3, C1 and C2; a restart of the watcher, and of each party, in the middle of a job; a 0.6.0 watcher that is the only relay between the party and the watcher; the return of decision 4; a maker's claim that confirms under another identifier than the one first seen, after which no refund is sent; a maker's claim seen after the taker payment's lock time, with and without a competing refund of the taker payment (decision 13); a maker's claim that stays not final up to the refund deadline, with the refund sent after it (decision 14); a setting cut by a deadline (decision 8); a failed coin read at each deadline, with the next look before the lock time (decision 12); a maker's claim that appears while a refund is due and the chain does not accept it yet, in the taker payment job and in the maker refund job: the watcher finds it in its next round, sends no refund after it and keeps both deadlines (decision 15); a chain that accepts no refund for a long time: the pauses double up to one hour after the maker payment's lock time, stay at the interval while a spend is seen and not final, and the job ends at its time limit (decisions 15 to 17); a taker coin whose hosts give no clear answer at the refund deadline: the refund of the taker payment is sent after the look at the maker payment, and the next attempt asks another pair of hosts (decision 18); a message over a size bound, a second message for a held key, a message past a full waiting room, and an output below the node's minimum, each without a job; a swap at the minimum seen by a watcher with a higher fee reading (decisions 19 to 22) | phase 2 |
-| 4 | pairs with one EVM leg (section 10) | phase 3 |
+| 3 | lab: three nodes, UTXO to UTXO; L1, L2, L3, C1 and C2; a restart of the watcher, and of each party, in the middle of a job; a 0.6.0 watcher that is the only relay between the party and the watcher; the return of decision 4; a maker's claim that confirms under another identifier than the one first seen, after which no refund is sent; a maker's claim seen after the taker payment's lock time, with and without a competing refund of the taker payment (decision 13); a maker's claim that stays not final up to the refund deadline, with the refund sent after it (decision 14); a setting cut by a deadline (decision 8); a failed coin read at each deadline, with the next look before the lock time (decision 12); a maker's claim that appears while a refund is due and the chain does not accept it yet, in the taker payment job and in the maker refund job: the watcher finds it in its next round, sends no refund after it and keeps both deadlines (decision 15); a chain that accepts no refund for a long time: the pauses double up to one hour after the maker payment's lock time, stay at the interval while a spend is seen and not final, and the job ends at its time limit (decisions 15 to 17); a taker coin whose hosts give no clear answer at the refund deadline: the refund of the taker payment is sent after the look at the maker payment, and the next attempt asks another pair of hosts (decision 18); a message over a size bound, a second message for a held key, a message past a full waiting room, and an output below the node's minimum, each without a job; a swap at the minimum seen by a watcher with a higher fee reading (decisions 19 to 22); a swap of a coin with segwit addresses (decision 24); a swap that pays no trading fee, whose jobs are admitted like any other (decision 26) | phase 2 |
+
+Pairs with an EVM coin were phase 4 of this plan. They are not part of 0.7.0 (decision 23, section 10).
 
 Each phase is one PR or more, with its CRD text, tests and lab rows.
 
 ## 10. Later, and not in the first version
 
-- **Pairs with one EVM leg.** A watcher can still act on the UTXO leg. With an EVM taker coin it can read the
-  maker's secret from the maker's claim, which costs nothing (the call data and the `TakerPaymentSpent` event
-  carry it), and complete the taker's claim of a UTXO maker payment. With an EVM maker coin it can refund a UTXO
-  taker payment, but it cannot claim for the taker. Each half job needs its own rule for what the watcher may
-  still send, so it comes after the lab rows of phase 3.
-- **A watcher for a v2 EVM leg** needs contracts with a release path that accepts another caller and still pays
-  the named party, and so a redeployment (ch.17 §17.11 and the pointer after it). Not planned here.
+- **Pairs with an EVM coin.** No v2 swap starts with an EVM coin on either side until new v2 contracts exist
+  (decision 23). A watcher for a v2 EVM leg needs contracts with a release path that accepts another caller and
+  still pays the named party, and so a new deployment on every chain (ch.17 §17.11 and the pointer after it).
+  Those contracts are planned after 0.7.0. Until then there is no such swap to watch. The half jobs that this
+  section described before, where a watcher acts only on the UTXO leg of a mixed pair, are dropped: with the new
+  contracts a watcher can act on both legs.
 - **Carrying the taker's signature to the maker.** The reference maker accepts an identical signed copy of the
   taker's payment-spend preimage message from any node while it runs the swap (ch.52, the status note after R51).
   A watcher could repeat that message for a taker that went offline right after it sent its payment. The swap
@@ -377,7 +382,17 @@ Each phase is one PR or more, with its CRD text, tests and lab rows.
   output when a watcher is full, would make it dearer to keep honest jobs out. Both need numbers from the lab.
 - **Coordination between many watchers.** The spread of section 4 is enough for a handful of watchers per job.
   A way for more than about ten watchers to share out the work is a later item, after 0.7.0.
-- **Other coin families** follow the families that the start path enables, one at a time.
+- **Other coin families** (decision 24). BCH and QTUM follow after 0.7.0, or in it if time is left; their
+  locks are the UTXO scripts of this plan. QRC20, SLP, ARRR, Siacoin, Solana and TRON have no v2 swap in 0.7.0:
+  each needs a design of its own or contracts of its own. For Lightning and Tendermint a v2 swap does not apply.
+  A family gets its watcher jobs when it gets its v2 swap.
+- **The browser build** (decision 25). No v2 swap starts in the browser build in 0.7.0, so no party there
+  publishes a v2 job. Whether a watcher in the browser build takes v2 jobs is decided with phase 1.
+- **Hardware wallets** (decision 27). A swap with a coin signed by a hardware wallet is to be refused, so such a
+  party publishes no job. The refusal before anything moves is not built yet.
+
+The exceptions named for 0.7.0, for v1 and v2 swaps and their watchers, are listed in one place:
+[`docs/WATCHER_ARCHITECTURE.md`](../WATCHER_ARCHITECTURE.md), section 11.1.
 
 ## 11. Risks
 
@@ -539,3 +554,19 @@ Maintainer, 2026-12-30:
     a node without maker orders (section 4).
 22. A job is keyed by the funding identifier, the signer's key and the kind of job. A second message for a held
     key starts nothing, and the first message stays (section 4).
+
+Decisions 23 to 25 and 27 are about the swap itself. They are recorded here for what they mean for watcher jobs.
+
+23. No v2 swap starts with an EVM coin on either side until new v2 contracts let a watcher act on an EVM leg.
+    The new contracts are planned after 0.7.0. Phase 4 of this plan and the half jobs for a pair with one EVM
+    leg are dropped (sections 1, 9 and 10).
+24. In 0.7.0 a v2 swap is experimental, opt-in and not the default, and it runs for standard UTXO coins only,
+    coins with segwit addresses included. BCH and QTUM follow after 0.7.0, or in it if time is left. QRC20, SLP,
+    ARRR, Siacoin, Solana and TRON are named exceptions. For Lightning and Tendermint a v2 swap does not apply.
+    The v2 watcher jobs cover exactly the swaps that start (sections 1 and 10).
+25. No v2 swap starts in the browser build in 0.7.0; a named exception (section 10).
+26. A v2 swap that pays no trading fee gets watcher jobs like any other. The v2 checks read no fee transaction
+    (section 5); what a job costs its sender is the output on the chain. A test and a lab row pin it
+    (section 9).
+27. A swap with a coin signed by a hardware wallet is a named exception: it is to be refused before anything
+    moves, in v1 and in v2; that refusal is not built yet. Such a party publishes no watcher job (section 10).

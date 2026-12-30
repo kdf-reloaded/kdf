@@ -244,6 +244,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   [`docs/WATCHER_ARCHITECTURE.md`](docs/WATCHER_ARCHITECTURE.md) now describes the looks in every round of every
   wait, also while a refund is due and the chain does not accept it yet, the end of every wait at the job's end,
   and the growing pauses of a long wait, which are planned. No code changed. Detail: PR #764.
+- **The watcher architecture document lists the named exceptions of 0.7.0.** Section 11.1 of
+  [`docs/WATCHER_ARCHITECTURE.md`](docs/WATCHER_ARCHITECTURE.md) is one table of what release 0.7.0 does not cover
+  for v1 and v2 swaps and their watchers, each with the place it was decided and the reason. Section 4.4 follows
+  the scope of the v2 swap in 0.7.0: standard UTXO coins, experimental and opt-in. No code changed.
 
 ### Plans touched
 
@@ -344,7 +348,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   every field of the message, a bounded waiting room for a message whose output is not on the chain yet, the node's
   swap minimum as the least value of the output, and the kind of job as part of the job's key. A checked message notes
   its coin for the node's round of fee readings, and the looks of the waiting room get a total rate. Decisions 19 to
-  22. In PR #769.
+  22. In PR #769. The scope of v2 watcher jobs in 0.7.0: swaps between two standard UTXO coins, coins
+  with segwit addresses included; no v2 swap with an EVM coin until new contracts, planned after 0.7.0; no v2 swap in
+  the browser build or with a hardware wallet; a v2 swap without a trading fee is watched like any other. Decisions
+  23 to 27.
 
 ## [0.6.1-beta.1] — 2026-12-28
 
