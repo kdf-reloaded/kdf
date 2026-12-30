@@ -268,6 +268,21 @@ PR 1e, Reloaded-original, no reference input (maintainer decisions of 2026-12-29
   spend and after a refund the watcher did not send; a final claim; an undetermined search while the coin lets the
   refund go; the entry with the maker payment refunded; a refund found; the rounds at both deadlines.
 
+Planned follow-ups, Reloaded-original, no reference input (maintainer decisions of 2026-12-29 and 2026-12-30;
+plan [v2-swap-watchers](v2-swap-watchers.md), decisions 16 to 18, which hold for v1 and v2 jobs alike):
+
+- **The shorter pause ends at the maker payment's lock time.** Today a job keeps the shorter pause from the
+  refund deadline until its end. From the maker payment's lock time on it pauses at the search interval with the
+  spread.
+- **Long waits back off.** From then on each further round that changes nothing doubles the pause, up to one
+  hour with the spread, but only while no spend of either payment is seen that is not yet final. A round that
+  finds a change goes back to the interval.
+- **An unclear look from the refund deadline on.** From the refund deadline on, an unclear look at the taker
+  payment no longer holds the refund of the taker payment. Each such refund needs, in the same round, a clear
+  look that found the maker payment not claimed, or refunded. For that look one host's answer is taken when the
+  other is silent; that is a deliberate exception to the agreement of two hosts (ch.51 R100), and the PR records
+  it in a CRD status note. Between two attempts the watcher changes the pair of hosts it asks.
+
 Later follow-ups go into this step as separate PRs when they are decided, for example an indication in
 `watcher::jobs` of whether the job store is open. Resending the taker's payment is not decided and not part of
 this plan.
