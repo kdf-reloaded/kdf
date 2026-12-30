@@ -181,12 +181,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   falls short. The ERC20 allowance of the taker funding now covers the payment and the dex fee. The legacy swap's
   check is not changed. Detail: PR #755; CRD ch.52, status note of 2026-12-28 after R12.
 - **A version-two swap saves its funding and its payment before it broadcasts them.** On standard UTXO coins, the
-  taker funding and the maker payment are signed once and saved in a file of the swap's own, `SWAPS/V2_SIGNED/
-  <uuid>.json` in the database directory, before their broadcast. A step that runs again, for example after a
-  restart, broadcasts the saved transaction and signs nothing. The swap's database row and its events are not
-  changed. The taker now repeats its funding information for the whole wait for the maker's payment, also after a
-  restart. EVM coins are not changed. Detail: PR #773; plan `v2-swap-start-path` step 1, *Added 2026-12-30*; CRD
-  ch.52, status note of 2026-12-30 after R44.
+  taker funding and the maker payment are signed once and saved in a file of the swap's own,
+  `SWAPS/V2_SIGNED/<uuid>.json` in the database directory, before their broadcast. A step that runs again, for
+  example after a restart, broadcasts the saved transaction and signs nothing. *Do not delete or edit the file of a
+  swap that has not finished;* a file that cannot be read keeps the swap at its step on every start. The swap's
+  database row and its events are not changed. The taker now repeats its funding information for the whole wait for
+  the maker's payment, also after a restart. EVM coins are not changed. Detail: PR #773; plan `v2-swap-start-path`
+  step 1, *Added 2026-12-30*; CRD ch.52, status note of 2026-12-30 after R44.
 - **A watcher that waits to refund still claims the maker payment when the maker's claim appears.** A watcher job
   that had decided to refund the taker payment waited for the taker coin to let the refund go and did not search the
   taker payment meanwhile. When the taker coin's chain stalled, the watcher did not see a maker's claim of the taker

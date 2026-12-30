@@ -872,8 +872,10 @@ with a reference build, the following hold.
 > durable write as a saved swap. The directory is none of the three of
 > R44.9A.10, so no read of R44.9A.11 opens it. The `my_swaps` row of the
 > swap and its event list are not changed for it, and no migration state
-> is taken (R44.9.5). The file stays after the swap ends. A browser build
-> keeps no such file.
+> is taken (R44.9.5). The file stays after the swap ends. The file of a
+> swap that has not finished is not to be deleted or edited: one that
+> cannot be read keeps the swap at its state on every start. A browser
+> build keeps no such file.
 
 ### 44.9A.5 Tests
 
