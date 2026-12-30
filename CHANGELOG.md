@@ -167,6 +167,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   coin, the fees included, leave out what other swaps reserved, and end with the balance-check reason when a coin
   falls short. The ERC20 allowance of the taker funding now covers the payment and the dex fee. The legacy swap's
   check is not changed. Detail: PR #755; CRD ch.52, status note of 2026-12-28 after R12.
+- **A watcher that waits to refund still claims the maker payment when the maker's claim appears.** A watcher job
+  that had decided to refund the taker payment waited for the taker coin to let the refund go and did not search the
+  taker payment meanwhile. When the taker coin's chain stalled, the watcher did not see a maker's claim of the taker
+  payment, and could miss the claim of the maker payment. Now each round of that wait searches the taker payment
+  first. A maker's claim found there leads to the claim of the maker payment, at once when the claim is final and
+  otherwise by the claim deadline at the latest; a taker's refund found there is followed. The refund goes only
+  after a search answered that the taker payment is not spent; a round whose search has no clear answer sends no
+  refund, also when the coin would let it go. The pauses of that wait are never longer than the search interval and
+  are cut at the deadlines. See [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PR #763; CRD ch.09
+  §9.10B, status note of 2026-12-29 ("the wait for the refund to become possible keeps searching the taker
+  payment").
 
 #### ARRR and other shielded coins
 
@@ -229,7 +240,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   and B-7; the proposed order and the questions for the reference come first, in PR #724. The time limits take the
   zero floor of the refund margin, the warning for an early refund deadline, a look at the refund deadline and at
   the claim deadline, the taker job's end after the maker lock time and the common rule for a seen claim that is not
-  final; in PR #752. A progress note for PR 1d, in PR #757.
+  final; in PR #752. A progress note for PR 1d, in PR #757. The step for PR 1e, in PR #763.
 - [`v1-taker-watchers`](docs/plans/v1-taker-watchers.md) — a note pointing to the follow-up plan.
 - [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — a note that B-7 moves to the follow-up plan.
 - [`electrum-tls-server-authentication`](docs/plans/electrum-tls-server-authentication.md) — the two
@@ -282,7 +293,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   signing, is parked until the Trezor firmware supports Cosmos; new section *Tendermint swaps on* (0.7.0), built on
   CRD ch.18 §18.11.21 (PR #732): the per-swap lock choice, the refund by the chain, the query and fee result codes,
   two-node agreement, saved records from other nodes, switching the swaps on, and then swaps of a WalletConnect coin,
-  one PR each; in PR #746. Step S1, the lock choice per swap, built behind the swap switch; in PR #756.
+  one PR each; in PR #746. Step S1, the lock choice per swap, built behind the swap switch; in PR #756. Step S2,
+  the refund by the chain with restart and recovery, built behind the swap switch; in PR #761.
 - [`v2-swap-watchers`](docs/plans/v2-swap-watchers.md) — the watcher's time limits reworked. A deadline is the
   real lock time minus the coin's margin of three average blocks, and it wins over the random delay and over the
   settings. The wait before the taker's claim follows `wait_maker_payment_spend_factor`. From the taker payment's

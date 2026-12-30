@@ -481,6 +481,45 @@ impl Deref for TendermintCoin {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CosmosTransaction {
     pub data: TxRaw,
+    /// Set on the placeholder that stands for a refund the chain made by itself (CRD ch.18 D18.11.3 option (b)):
+    /// the HTLC id and the closing height. `None` for every transaction that was signed and sent.
+    pub chain_refund: Option<crate::ChainRefund>,
+    /// Set on the stand-in for a claim of an HTLC that the node could not find: the transaction carries the secret that
+    /// the module's record of the claimed HTLC holds (CRD ch.18, status note of 2026-12-29 after D18.11.3, item 2).
+    /// The bytes are a claim message with that secret and were never sent; its identifier is the empty placeholder.
+    pub claim_from_record: bool,
+}
+
+impl CosmosTransaction {
+    /// The placeholder transaction that stands for a refund the chain made by itself (CRD ch.18 D18.11.3 option (b)):
+    /// no transaction bytes, and the HTLC id and the closing height of the refund.
+    pub fn refund_by_chain(refund: crate::ChainRefund) -> Self {
+        CosmosTransaction {
+            data: TxRaw::default(),
+            chain_refund: Some(refund),
+            claim_from_record: false,
+        }
+    }
+}
+
+impl CosmosTransaction {
+    /// The stand-in for the claim of an HTLC that the node could not find (CRD ch.18, status note of 2026-12-29 after
+    /// D18.11.3, item 2): an unsigned transaction with the given body and authorization bytes, which was never sent.
+    pub fn claim_from_record(body_bytes: Vec<u8>, auth_info_bytes: Vec<u8>) -> Self {
+        CosmosTransaction {
+            data: TxRaw {
+                body_bytes,
+                auth_info_bytes,
+                signatures: vec![],
+            },
+            chain_refund: None,
+            claim_from_record: true,
+        }
+    }
+
+    /// The hash of the empty placeholder: the SHA-256 of the empty byte string (CRD ch.18, correction note after
+    /// R18.11.69).
+    pub fn placeholder_hash(&self) -> BytesJson { sha256(&[]).to_vec().into() }
 }
 
 impl crate::Transaction for CosmosTransaction {
@@ -494,7 +533,13 @@ impl crate::Transaction for CosmosTransaction {
 }
 
 impl From<cosmrs::tx::Raw> for CosmosTransaction {
-    fn from(raw: cosmrs::tx::Raw) -> Self { CosmosTransaction { data: raw.into() } }
+    fn from(raw: cosmrs::tx::Raw) -> Self {
+        CosmosTransaction {
+            data: raw.into(),
+            chain_refund: None,
+            claim_from_record: false,
+        }
+    }
 }
 
 // ————————————————————————————————————————————————————————————————

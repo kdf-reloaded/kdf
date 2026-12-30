@@ -399,6 +399,7 @@ async fn recreate_taker_swap(ctx: MmArc, maker_swap: MakerSavedSwap) -> Recreate
         event_it,
         maker_coin,
         secret_hash,
+        started_event.secret,
         wait_refund_until,
     ));
 
@@ -409,11 +410,13 @@ async fn recreate_taker_swap(ctx: MmArc, maker_swap: MakerSavedSwap) -> Recreate
 /// Please note that this method ignores the [`MakerSwapEvent::Started`] and [`MakerSwapEvent::Negotiated`] events
 /// since they are used outside of this function to generate `TakerSwap` and the initial [`TakerSwapEvent::Started`] and [`TakerSwapEvent::Negotiated`] events.
 ///
-/// The `maker_coin` and `secret_hash` function arguments are used to extract a secret from `TakerPaymentSpent`.
+/// The `maker_coin` and `secret_hash` function arguments are used to extract a secret from `TakerPaymentSpent`;
+/// `maker_secret` is the maker's own secret, used when that event holds the empty placeholder.
 fn convert_maker_to_taker_events(
     event_it: impl Iterator<Item = MakerSavedEvent>,
     maker_coin: MmCoinEnum,
     secret_hash: BytesJson,
+    maker_secret: H256Json,
     wait_refund_until: u64,
 ) -> Vec<TakerSavedEvent> {
     let mut events = Vec::new();
@@ -464,9 +467,15 @@ fn convert_maker_to_taker_events(
                 return events;
             },
             MakerSwapEvent::TakerPaymentSpent(tx_ident) => {
-                let extracted = maker_coin
-                    .extract_secret(&secret_hash.0, &tx_ident.tx_hex)
-                    .and_then(|secret| crypto::secret_hash_algo::ensure_secret_matches_hash(secret, &secret_hash.0));
+                // A claim that the coin did not send, recorded as the empty placeholder, has no bytes to read the
+                // secret from: the maker knows its own secret, which is checked against the secret hash.
+                let extracted = if tx_ident.tx_hex.0.is_empty() {
+                    crypto::secret_hash_algo::ensure_secret_matches_hash(maker_secret.0.to_vec(), &secret_hash.0)
+                } else {
+                    maker_coin
+                        .extract_secret(&secret_hash.0, &tx_ident.tx_hex)
+                        .and_then(|secret| crypto::secret_hash_algo::ensure_secret_matches_hash(secret, &secret_hash.0))
+                };
                 let secret = match extracted {
                     Ok(secret) => H256Json::from(secret.as_slice()),
                     Err(e) => {
@@ -507,6 +516,7 @@ fn convert_maker_to_taker_events(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mm2::lp_swap::TransactionIdentifier;
     use coins::{CoinsContext, SwapOps, TestCoin};
     use common::block_on;
     use mm2_core::mm_ctx::MmCtxBuilder;
@@ -566,6 +576,73 @@ mod tests {
         let taker_actual_swap = block_on(recreate_taker_swap(ctx, maker_saved_swap)).expect("!recreate_maker_swap");
         println!("{}", json::to_string(&taker_actual_swap).unwrap());
         assert_eq!(taker_actual_swap, taker_expected_swap);
+    }
+
+    fn maker_events_of_a_spent_taker_payment(
+        tx_hex: Vec<u8>,
+        maker_secret: [u8; 32],
+        secret_hash: Vec<u8>,
+    ) -> Vec<TakerSavedEvent> {
+        let spent = MakerSavedEvent {
+            timestamp: 1,
+            event: MakerSwapEvent::TakerPaymentSpent(TransactionIdentifier {
+                tx_hex: tx_hex.into(),
+                tx_hash: Vec::new().into(),
+                chain_refund: None,
+            }),
+        };
+        convert_maker_to_taker_events(
+            vec![spent].into_iter(),
+            MmCoinEnum::Test(TestCoin::new("DOC")),
+            secret_hash.into(),
+            H256Json::from(maker_secret.as_slice()),
+            100,
+        )
+    }
+
+    /// The maker record holds the empty placeholder for the spend: the secret is the maker's own, checked against
+    /// the hash. A secret that does not match, or a zero one, keeps the failure events; a recorded transaction keeps
+    /// the read from its bytes.
+    #[test]
+    fn the_empty_placeholder_spend_takes_the_secret_of_the_maker_record() {
+        use crypto::secret_hash_algo::SecretHashAlgo;
+        let secret = [7u8; 32];
+        let hash = SecretHashAlgo::DHASH160.hash_secret(&secret).to_vec();
+
+        let events = maker_events_of_a_spent_taker_payment(Vec::new(), secret, hash.clone());
+        assert!(
+            matches!(events.as_slice(), [TakerSavedEvent {
+                event: TakerSwapEvent::TakerPaymentSpent(data), ..
+            }] if data.secret.0 == secret && data.transaction.tx_hex.0.is_empty()),
+            "{events:?}"
+        );
+
+        for wrong in [[8u8; 32], [0u8; 32]] {
+            let events = maker_events_of_a_spent_taker_payment(Vec::new(), wrong, hash.clone());
+            assert!(
+                matches!(events.as_slice(), [
+                    TakerSavedEvent {
+                        event: TakerSwapEvent::TakerPaymentWaitForSpendFailed(_),
+                        ..
+                    },
+                    TakerSavedEvent {
+                        event: TakerSwapEvent::TakerPaymentWaitRefundStarted { .. },
+                        ..
+                    },
+                ]),
+                "{events:?}"
+            );
+        }
+
+        // A recorded transaction is read by the coin, whatever the maker record holds.
+        TestCoin::extract_secret.mock_safe(move |_, _, _| MockResult::Return(Ok(secret.to_vec())));
+        let events = maker_events_of_a_spent_taker_payment(vec![1, 2, 3], [0u8; 32], hash);
+        assert!(
+            matches!(events.as_slice(), [TakerSavedEvent {
+                event: TakerSwapEvent::TakerPaymentSpent(data), ..
+            }] if data.secret.0 == secret),
+            "{events:?}"
+        );
     }
 
     #[test]

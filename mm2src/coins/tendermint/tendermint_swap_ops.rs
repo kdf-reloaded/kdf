@@ -7,13 +7,14 @@
 use super::htlc::{ClaimHtlcMsg, ClaimHtlcProto, CreateHtlcMsg, CreateHtlcProto, HtlcType, HTLC_STATE_COMPLETED,
                   HTLC_STATE_OPEN, HTLC_STATE_REFUNDED};
 use super::rpc::*;
-use super::tendermint_helpers::TendermintCommons;
+use super::tendermint_helpers::{SwapSendKind, TendermintCommons};
 use super::tendermint_types::*;
 use crate::utxo::sat_from_big_decimal;
 use crate::{DexFee, DexFeeBurnDestination, FoundSwapTxSpend, MarketCoinOps, NegotiateSwapContractAddrErr,
-            PaymentBlockLock, SwapOps, TransactionEnum, TransactionErr, TransactionFut, ValidateFeeArgs,
-            ValidatePaymentInput};
+            OwnPaymentLook, PaymentBlockLock, SwapOps, TransactionEnum, TransactionErr, TransactionFut,
+            ValidateFeeArgs, ValidatePaymentInput};
 use bigdecimal::BigDecimal;
+use common::log::debug;
 use common::{drop_mutability, now_ms};
 use cosmrs::proto::cosmos::bank::v1beta1::{Input as InputProto, MsgMultiSend as MsgMultiSendProto,
                                            MsgSend as MsgSendProto, Output as OutputProto};
@@ -161,12 +162,21 @@ impl TendermintCoin {
             );
 
             let (_tx_id, tx_raw) = try_tx_s!(
-                coin.common_send_raw_tx_bytes(tx_payload, fee, timeout_height, &memo, Duration::from_secs(30),)
-                    .await
+                coin.swap_send_raw_tx_bytes(
+                    tx_payload,
+                    fee,
+                    timeout_height,
+                    &memo,
+                    Duration::from_secs(30),
+                    SwapSendKind::Other,
+                )
+                .await
             );
 
             Ok(TransactionEnum::CosmosTransaction(CosmosTransaction {
                 data: tx_raw.into(),
+                chain_refund: None,
+                claim_from_record: false,
             }))
         };
 
@@ -217,18 +227,21 @@ impl TendermintCoin {
             );
 
             let (_tx_id, tx_raw) = try_tx_s!(
-                coin.common_send_raw_tx_bytes(
+                coin.swap_send_raw_tx_bytes(
                     create_htlc_tx.msg_payload,
                     fee,
                     timeout_height,
                     TX_DEFAULT_MEMO,
                     Duration::from_secs(time_lock_duration),
+                    SwapSendKind::Other,
                 )
                 .await
             );
 
             Ok(TransactionEnum::CosmosTransaction(CosmosTransaction {
                 data: tx_raw.into(),
+                chain_refund: None,
+                claim_from_record: false,
             }))
         };
 
@@ -257,6 +270,9 @@ impl TendermintCoin {
         let coin = self.clone();
         let fut = async move {
             let current_block = try_tx_s!(coin.current_block().compat().await);
+            // CRD ch.18, status note of 2026-12-29 after D18.11.3, item 6: no claim goes into the expiry block, and
+            // no fee is spent on one.
+            try_tx_s!(coin.refuse_claim_at_expiry(&claim_htlc_tx.id, current_block).await);
             let timeout_height = current_block + TIMEOUT_HEIGHT_DELTA;
 
             let fee = try_tx_s!(
@@ -270,22 +286,59 @@ impl TendermintCoin {
             );
 
             let (_tx_id, tx_raw) = try_tx_s!(
-                coin.common_send_raw_tx_bytes(
+                coin.swap_send_raw_tx_bytes(
                     claim_htlc_tx.msg_payload,
                     fee,
                     timeout_height,
                     TX_DEFAULT_MEMO,
                     Duration::from_secs(120),
+                    SwapSendKind::Claim,
                 )
                 .await
             );
 
             Ok(TransactionEnum::CosmosTransaction(CosmosTransaction {
                 data: tx_raw.into(),
+                chain_refund: None,
+                claim_from_record: false,
             }))
         };
 
         Box::new(fut.boxed().compat())
+    }
+
+    /// Refuses a claim of the HTLC `htlc_id` when the chain height `current_block` plus one is at least the expiry
+    /// height the module recorded: the claim would be included in the expiry block or later, where the module has
+    /// refunded the HTLC (CRD ch.18, status note of 2026-12-29 after D18.11.3, item 6). A claim that cannot be checked
+    /// (the module's record cannot be read, or the module holds none) is refused as well.
+    async fn refuse_claim_at_expiry(&self, htlc_id: &str, current_block: u64) -> Result<(), String> {
+        let response = match self.query_htlc(htlc_id.to_owned()).await {
+            Ok(response) => response,
+            Err(e) => {
+                // The node's text can carry its address; it goes to the debug log only.
+                debug!(
+                    "The read of the HTLC {} before its claim failed: {}",
+                    htlc_id,
+                    e.get_inner()
+                );
+                return ERR!(
+                    "No claim is sent: the expiry height of the HTLC {} could not be read",
+                    htlc_id
+                );
+            },
+        };
+        let Some(expiration_height) = response.expiration_height() else {
+            return ERR!("No claim is sent: the module holds no HTLC {}", htlc_id);
+        };
+        if current_block.saturating_add(1) >= expiration_height {
+            return ERR!(
+                "No claim is sent: the HTLC {} expires at the block {} and the chain is at the block {}",
+                htlc_id,
+                expiration_height,
+                current_block
+            );
+        }
+        Ok(())
     }
 
     /// Validate a taker DEX-fee transaction for a given denom (CRD ch.18 R18.11.21).
@@ -598,6 +651,8 @@ impl TendermintCoin {
 
             Ok(Some(TransactionEnum::CosmosTransaction(CosmosTransaction {
                 data: try_s!(TxRaw::decode(raw_tx.tx.as_slice())),
+                chain_refund: None,
+                claim_from_record: false,
             })))
         };
 
@@ -962,9 +1017,13 @@ impl SwapOps for TendermintCoin {
         _search_from_block: u64,
         _swap_contract_address: &Option<BytesJson>,
     ) -> Result<Option<FoundSwapTxSpend>, String> {
-        self.search_for_swap_tx_spend(tx, secret_hash)
-            .await
-            .map_err(|e| e.to_string())
+        self.search_for_swap_tx_spend(tx, secret_hash).await.map_err(|e| {
+            if matches!(e.get_inner(), SearchForSwapTxSpendErr::ClaimHtlcTxNotFound) {
+                crate::swap_evidence::claim_unseen(&e.to_string())
+            } else {
+                e.to_string()
+            }
+        })
     }
 
     async fn search_for_swap_tx_spend_other(
@@ -977,9 +1036,25 @@ impl SwapOps for TendermintCoin {
         _search_from_block: u64,
         _swap_contract_address: &Option<BytesJson>,
     ) -> Result<Option<FoundSwapTxSpend>, String> {
-        self.search_for_swap_tx_spend(tx, secret_hash)
-            .await
-            .map_err(|e| e.to_string())
+        self.search_for_swap_tx_spend(tx, secret_hash).await.map_err(|e| {
+            if matches!(e.get_inner(), SearchForSwapTxSpendErr::ClaimHtlcTxNotFound) {
+                crate::swap_evidence::claim_unseen(&e.to_string())
+            } else {
+                e.to_string()
+            }
+        })
+    }
+
+    fn refunds_own_payment_by_chain(&self) -> bool { true }
+
+    fn chain_refund_poll_secs(&self) -> f64 { self.block_poll_secs() }
+
+    async fn look_at_own_payment_for_chain_refund(
+        &self,
+        payment_tx: &[u8],
+        secret_hash: &[u8],
+    ) -> Result<OwnPaymentLook, String> {
+        self.look_at_own_payment(payment_tx, secret_hash).await
     }
 
     /// CRD ch.51 §51.6E R91: every message of the transaction is examined; the first claim message whose

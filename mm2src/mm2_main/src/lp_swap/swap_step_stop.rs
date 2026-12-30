@@ -277,6 +277,7 @@ mod tests {
         TransactionIdentifier {
             tx_hex: BytesJson::default(),
             tx_hash: BytesJson::default(),
+            chain_refund: None,
         }
     }
 
