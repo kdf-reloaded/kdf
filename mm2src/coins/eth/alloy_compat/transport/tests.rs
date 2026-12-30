@@ -715,10 +715,15 @@ fn asked_once(sender: &StubSender, hosts: &[&str]) {
 
 #[test]
 fn t35_37_a_slow_first_node_wins_over_a_second_node_that_fails_at_once() {
-    // Node A answers 12 s into the request (past the cutoff), node B answers HTTP 429 at once.
-    let (transport, sender) = stub_transport(&[A, B], SLOW_CUTOFF, |call| match call.host.as_str() {
-        "a.test" => Reply::BodyAfter(scaled(12.), result_body(&call.request, r#""0xaaa""#)),
-        _ => Reply::Fail("HTTP 429 Too Many Requests".to_owned()),
+    // Node A answers 2 s after node B is asked at the cutoff, so 12 s into the request; node B answers HTTP 429 at
+    // once. A answers only once B has been asked, so a cutoff that comes late cannot let A answer before it.
+    let a = HeldReply::default();
+    let (transport, sender) = stub_transport(&[A, B], SLOW_CUTOFF, move |call| match call.host.as_str() {
+        "a.test" => a.hold(call),
+        _ => {
+            a.release(|request| Reply::BodyAfter(scaled(2.), result_body(request, r#""0xaaa""#)));
+            Reply::Fail("HTTP 429 Too Many Requests".to_owned())
+        },
     });
     let provider = provider_from_transport(transport.clone());
     let started = Instant::now();
@@ -728,9 +733,15 @@ fn t35_37_a_slow_first_node_wins_over_a_second_node_that_fails_at_once() {
     asked_once(&sender, &["a.test", "b.test"]);
     assert_eq!(transport.order_labels(), [A, B], "the answering node is first");
 
-    // The rotation follows the node that answered, not the node asked last: B is slow, A and C fail at once.
-    let (transport, sender) = stub_transport(&[A, B, C], SLOW_CUTOFF, |call| match call.host.as_str() {
-        "b.test" => Reply::BodyAfter(scaled(12.), result_body(&call.request, r#""0xbbb""#)),
+    // The rotation follows the node that answered, not the node asked last: B is slow and answers once C has been
+    // asked at the cutoff, A and C fail at once.
+    let b = HeldReply::default();
+    let (transport, sender) = stub_transport(&[A, B, C], SLOW_CUTOFF, move |call| match call.host.as_str() {
+        "b.test" => b.hold(call),
+        "c.test" => {
+            b.release(|request| Reply::Body(result_body(request, r#""0xbbb""#)));
+            Reply::Fail("HTTP 429 Too Many Requests".to_owned())
+        },
         _ => Reply::Fail("HTTP 429 Too Many Requests".to_owned()),
     });
     let provider = provider_from_transport(transport.clone());

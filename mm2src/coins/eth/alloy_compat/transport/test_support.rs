@@ -153,6 +153,31 @@ fn play(reply: Reply) -> futures::future::BoxFuture<'static, Result<NodeAnswer, 
     })
 }
 
+/// One request that a stub node holds without an answer until the test releases it, so that the test decides when
+/// the answer comes, without a clock.
+#[derive(Default)]
+pub(crate) struct HeldReply(Mutex<Option<(Json, futures::channel::oneshot::Sender<Reply>)>>);
+
+impl HeldReply {
+    /// Holds the request of `call`: the node answers it when [`HeldReply::release`] is called.
+    pub(crate) fn hold(&self, call: &Call) -> Reply {
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        *self.0.lock().unwrap() = Some((call.request.clone(), sender));
+        Reply::When(receiver)
+    }
+
+    /// Whether a request is held.
+    pub(crate) fn holds(&self) -> bool { self.0.lock().unwrap().is_some() }
+
+    /// Answers the held request with what `reply` makes of it; nothing happens when no request is held.
+    pub(crate) fn release(&self, reply: impl FnOnce(&Json) -> Reply) {
+        if let Some((request, sender)) = self.0.lock().unwrap().take() {
+            // The request may have ended at its bound meanwhile.
+            let _ = sender.send(reply(&request));
+        }
+    }
+}
+
 /// A JSON-RPC success body for `request` whose `result` text is exactly `result_text`.
 pub(crate) fn result_body(request: &Json, result_text: &str) -> String {
     format!(r#"{{"jsonrpc":"2.0","id":{},"result":{}}}"#, request["id"], result_text)
