@@ -101,16 +101,26 @@ The taker jobs and the maker job are built together in the first version (decisi
   applies the rule again, the same one and by the same coin functions as the start of a swap: the coin's
   minimum trading volume, the amount of the pre-trade check, and the limit of the plan
   [swap-minimum-for-claim-fee](swap-minimum-for-claim-fee.md), 40 times the claim fee where the fee is read
-  from the network, each under the node's own settings. No second rule is written for the watcher. The fee
-  reading is the one the node keeps per coin and reads again when it is 30 minutes old, so a message causes no
-  fee request of its own. While the node has no reading for the coin, the message waits as one whose output is
-  not on the chain yet.
-- **Before the output is on the chain (decision 20).** A party publishes a job before it broadcasts the
-  transaction that creates the output, so a message can arrive first. Such a message waits in a waiting room
-  with bounds: at most 256 messages in all, one per key, each for at most 10 minutes, which is one repeat of
-  the party's publication. A message is kept there only after its sizes and its signature are checked. It gets
-  no stored row. Its output is looked for no more often than every 15 seconds. After 10 minutes it is dropped,
-  and the next publication can bring it back. A full waiting room drops further messages.
+  from the network, each under the node's own settings. No second rule is written for the watcher. The fee reading is
+  the one the node keeps per coin and reads again when it is 30 minutes old. Today the node's check round reads it
+  only for the coins of the node's own maker orders, so a watcher without such orders would have none. A message that
+  passed the checks of its sizes and its signature therefore notes the coin of its output for that round, and the
+  round reads a noted coin as it reads the others: in its next turn, every 30 seconds, and again only when the reading
+  is 30 minutes old. The round runs on a node without maker orders too, and the phase that builds the watcher side
+  makes it read the noted coins there. A message sends no fee request itself; what the messages can cause is one
+  reading per coin in 30 minutes, for no more coins than are enabled on the node. While a coin with this limit has no
+  reading, the message waits in the waiting room of decision 20, and its 10 minutes cover the first reading. A coin
+  whose fee cannot be read for 30 minutes is judged by its other two minimums until it can be, as a maker order of
+  that coin is at the start of a swap.
+- **Before the output is on the chain (decision 20).** A party publishes a job before it broadcasts the transaction
+  that creates the output, so a message can arrive first. Such a message waits in a waiting room with bounds, and so
+  does a message whose coin has no fee reading yet (decision 21): at most 256 messages in all, one per key, each for
+  at most 10 minutes, which is one repeat of the party's publication. A message is kept there only after its sizes and
+  its signature are checked. It gets no stored row. Its output is looked for no more often than every 15 seconds. The
+  looks of the whole room have a total rate as well, set in the CRD section of phase 1, so a full room does not take
+  the coin requests that the admitted jobs need; a message whose look has to wait for that rate waits within its 10
+  minutes. After 10 minutes it is dropped, and the next publication can bring it back. A full waiting room drops
+  further messages.
 - **Settings.** `is_watcher`, `use_watchers` and `watcher_conf` as in v1, with the v1 members and defaults. No
   new key. A watcher sends a refund by lock time at that lock time plus the refund margin. The refund margin is
   (`refund_start_factor` − 1) × the lock duration and at least 0, half a lock duration by default. The watcher
@@ -517,11 +527,15 @@ Maintainer, 2026-12-30:
     of the maker payment keep the hold (section 4).
 19. Every field of the v2 job message has a length bound, and so has the whole message. A message over a bound
     is dropped when it is decoded. The bounds are set in the CRD section of phase 1 (section 4).
-20. A message whose output is not on the chain yet waits in a waiting room with bounds: at most 256 messages,
-    one per key, each for at most 10 minutes, with a look for its output no more often than every 15 seconds.
-    It is checked for its sizes and its signature before it is kept, and it gets no stored row (section 4).
-21. A job is admitted only when its output, as read from the chain, is worth at least what the watcher's own
-    node asks of that coin to start a swap: the same rule as at the start of a swap, by the same coin
-    functions and under the node's own settings, with the fee reading the node keeps per coin (section 4).
+20. A message whose output is not on the chain yet, or whose coin has no fee reading yet (decision 21), waits in a
+    waiting room with bounds: at most 256 messages, one per key, each for at most 10 minutes, with a look for its
+    output no more often than every 15 seconds and a total rate for the looks of the whole room, set in the CRD
+    section of phase 1. It is checked for its sizes and its signature before it is kept, and it gets no stored row
+    (section 4).
+21. A job is admitted only when its output, as read from the chain, is worth at least what the watcher's own node asks
+    of that coin to start a swap: the same rule as at the start of a swap, by the same coin functions and under the
+    node's own settings, with the fee reading the node keeps per coin. A checked message notes its coin for the node's
+    round of fee readings, which reads it in its next turn and again only when the reading is 30 minutes old, also on
+    a node without maker orders (section 4).
 22. A job is keyed by the funding identifier, the signer's key and the kind of job. A second message for a held
     key starts nothing, and the first message stays (section 4).
