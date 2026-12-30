@@ -169,6 +169,11 @@ const MIN_WAIT_SECS: f64 = 0.0;
 /// The longest step in which the job's end is waited for, in seconds; the clock is read after each step.
 const JOB_END_STEP_SECS: f64 = 3600.0;
 
+/// The longest pause of a wait that backs off from the maker payment's lock time on, in seconds, before the job's
+/// delay share makes it longer (CRD ch.09 §9.10B, status note of 2026-12-30): one hour, as between two reads of the
+/// secret.
+const BACK_OFF_CAP_SECS: f64 = SECRET_REREAD_CAP_SECS;
+
 // ── Wire Protocol ────────────────────────────────────────────────────
 
 /// Message envelope for watcher-relevant data, transmitted via gossipsub.
@@ -1305,12 +1310,6 @@ pub(crate) async fn admit(
 /// when that look-back ends (CRD ch.09 §9.10B B9, decision of 2026-12-28).
 fn secret_wait_limit(lock_time: u64) -> u64 { lock_time.saturating_add(REOPEN_LOOKBACK_SECS) }
 
-/// The pause after the undetermined read number `round` (counted from 1) of the secret: `first_secs`, doubled
-/// with each round, and at most `cap_secs` ([`SECRET_REREAD_CAP_SECS`] made longer by the job's delay share).
-fn secret_reread_pause_secs(first_secs: f64, cap_secs: f64, round: u32) -> f64 {
-    doubling_pause_secs(first_secs, round, cap_secs)
-}
-
 /// How the watcher's read of the secret of a found spend ended.
 #[derive(Debug, PartialEq)]
 enum SecretWait {
@@ -1324,36 +1323,40 @@ enum SecretWait {
     Stopping,
 }
 
-/// The clock and the pauses of [`wait_for_secret`].
+/// The clock and the sleep of [`wait_for_secret`].
 struct SecretWaitPace<'a> {
-    /// The pause after the first undetermined read, and the longest step in which a pause is slept.
-    first_pause_secs: f64,
-    /// The longest pause between two reads.
-    cap_secs: f64,
+    /// The longest step in which a pause is slept: the delayed search interval.
+    step_secs: f64,
     now_secs: &'a (dyn Fn() -> u64 + Sync),
     sleep: &'a (dyn Fn(f64) -> BoxFuture<'static, ()> + Sync),
 }
 
+/// The pause after an undetermined read of the secret in [`wait_for_secret`].
+trait SecretRereadPause {
+    /// The pause after the undetermined read at `now`; it ends the round.
+    fn pause_after(&mut self, now: u64) -> BoxFuture<'_, f64>;
+}
+
 /// Reads the secret of a found spend with `read` until it is read, the read fails otherwise, the node is stopping
 /// (`is_stopping`), or `limit_secs` (seconds since the epoch) has passed with the read still undetermined (CRD
-/// ch.51 §51.6G R100 items 3 and 9). The pause between two reads doubles with each round up to the pace's cap, and
-/// never runs past the limit; it is slept in steps of at most the first pause, with
-/// a check for a stop of the node before each step. The first undetermined read is logged at WARN, the later ones at
-/// DEBUG.
-async fn wait_for_secret<F, Fut>(
+/// ch.51 §51.6G R100 items 3 and 9). The pause between two reads is `reread`'s (CRD ch.09 §9.10B, status note of
+/// 2026-12-30), and never runs past the limit; it is slept in steps of at most the pace's step, with a check for a
+/// stop of the node before each step. The first undetermined read is logged at WARN, the later ones at DEBUG.
+async fn wait_for_secret<F, Fut, P>(
     swap_id: &Uuid,
     ticker: &str,
     limit_secs: u64,
     pace: &SecretWaitPace<'_>,
+    reread: &mut P,
     is_stopping: impl Fn() -> bool,
     mut read: F,
 ) -> SecretWait
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<Vec<u8>, String>>,
+    P: SecretRereadPause,
 {
     let mut log = WaitLog::new();
-    let mut round = 0u32;
     loop {
         let reason = match read().await {
             Ok(secret) => return SecretWait::Read(secret),
@@ -1367,7 +1370,6 @@ where
         if now >= limit_secs {
             return SecretWait::AtLimit(reason);
         }
-        round = round.saturating_add(1);
         let (level, line) = log.next_line(ticker, Read::SpendSecret, &reason);
         common::log::log_crate::log!(level, "Watcher {}: {}", id_for_log(swap_id), line);
         debug!(
@@ -1376,14 +1378,13 @@ where
             ticker,
             reason
         );
-        let mut left =
-            secret_reread_pause_secs(pace.first_pause_secs, pace.cap_secs, round).min((limit_secs - now) as f64);
+        let mut left = reread.pause_after(now).await.min((limit_secs - now) as f64);
         while left > 0. {
             if is_stopping() {
                 return SecretWait::Stopping;
             }
-            let step = if pace.first_pause_secs > 0. {
-                left.min(pace.first_pause_secs)
+            let step = if pace.step_secs > 0. {
+                left.min(pace.step_secs)
             } else {
                 left
             };
@@ -1714,12 +1715,17 @@ impl WatcherStateMachineCtx {
     /// The search interval, made longer by the job's delay share.
     fn search_pause(&self) -> f64 { self.delayed_secs(self.conf.search_interval) }
 
+    /// Whether the short pause [`JobTiming::deadline_poll_secs`] applies at `now`: from the refund deadline up to the
+    /// maker payment's lock time (CRD ch.09 §9.10B, status note of 2026-12-30). From that lock time on no deadline of
+    /// the job is left.
+    fn short_pause_at(&self, now: u64) -> bool { now >= self.refund_deadline() && now < self.timing.maker_lock_time }
+
     /// The pause at the end of a round of the waits that follow the taker payment at `now`: the delayed search interval,
-    /// from the refund deadline on at most [`JobTiming::deadline_poll_secs`], and ending at the next of the two
-    /// deadlines still ahead, so that a round runs at each deadline.
+    /// from the refund deadline up to the maker payment's lock time at most [`JobTiming::deadline_poll_secs`], and
+    /// ending at the next of the two deadlines still ahead, so that a round runs at each deadline.
     fn follow_pause(&self, now: u64) -> f64 {
         let mut pause = self.search_pause();
-        if now >= self.refund_deadline() {
+        if self.short_pause_at(now) {
             pause = pause.min(self.timing.deadline_poll_secs());
         }
         match [self.refund_deadline(), self.claim_deadline()]
@@ -1799,13 +1805,23 @@ impl WatcherStateMachineCtx {
         self.maker_coin.is_final(tx, confirmations, nota).await
     }
 
-    /// A pause of `secs`; `false`, without a pause, when the node is stopping.
+    /// A pause of `secs`, slept in steps of at most the delayed search interval with a check for a stop of the node
+    /// before each step (CRD ch.09 §9.10B, status note of 2026-12-30); a pause up to the interval is one step. `false`,
+    /// without the rest of the pause, when the node is stopping.
     async fn pause(&self, secs: f64) -> bool {
-        if self.env.is_stopping() {
-            return false;
+        let most = self.search_pause();
+        let mut left = secs;
+        loop {
+            if self.env.is_stopping() {
+                return false;
+            }
+            let step = if most > 0. && left > most { most } else { left };
+            self.env.sleep(step).await;
+            left -= step;
+            if left <= 0. {
+                return true;
+            }
         }
-        self.env.sleep(secs).await;
-        true
     }
 
     fn taker_search_input<'a>(&'a self, payment: &'a [u8]) -> WatcherSearchForSwapTxSpendInput<'a> {
@@ -1952,11 +1968,13 @@ impl WatcherStateMachineCtx {
     /// One look at the maker payment in the wait that follows the taker payment after a claim, from the refund deadline
     /// on (status notes of 2026-12-27): the payment is fetched into `maker_payment` when it is not fetched yet, then its
     /// spend is searched with the claim's redeem script. `Err` is a refusal of the fetch or of the search, which stops
-    /// the job.
+    /// the job. A refund of the maker payment found and not final answers [`MakerLook::Unknown`], which holds a refund
+    /// as any unknown answer does, and is an open spend for `back_off` (status note of 2026-12-30).
     async fn look_at_maker_payment(
         &mut self,
         maker_payment: &mut Option<Vec<u8>>,
         redeem_script: &[u8],
+        back_off: &mut BackOff,
     ) -> Result<MakerLook, String> {
         let payment = match maker_payment {
             Some(payment) => payment.clone(),
@@ -1992,7 +2010,10 @@ impl WatcherStateMachineCtx {
             Ok(Spend::Claimed(_)) => Ok(MakerLook::Claimed),
             Ok(Spend::Refunded(spend)) => match self.maker_tx_final(&spend).await {
                 true => Ok(MakerLook::Refunded),
-                false => Ok(MakerLook::Unknown),
+                false => {
+                    back_off.open();
+                    Ok(MakerLook::Unknown)
+                },
             },
             Ok(Spend::NotSpent) => Ok(MakerLook::NotSpent),
             Ok(Spend::Refused(e)) => Err(format!("the search of the maker payment refused: {e}")),
@@ -2019,7 +2040,8 @@ enum MakerLook {
     /// A determined answer that the maker payment is not spent, or that the fetch does not find it.
     NotSpent,
     /// No determined answer: a failed or undetermined fetch or search, a spend not readable yet, or a refund of the
-    /// maker payment that is not final. It holds a refund for the round.
+    /// maker payment that is not final. It holds a refund for the round. The refund that is not final is also an open
+    /// spend for the back-off, which the look notes itself.
     Unknown,
 }
 
@@ -2052,6 +2074,157 @@ impl ClaimFinality {
             self.known_final = ctx.taker_tx_final(taker_spend).await;
         }
         self.known_final
+    }
+}
+
+// ── The back-off from the maker payment's lock time on (CRD ch.09 §9.10B, status note of 2026-12-30) ──
+
+/// A look of a wait whose clear answers [`BackOff`] compares.
+#[derive(Clone, Copy)]
+enum Look {
+    /// The search of the taker payment.
+    TakerPayment,
+    /// The search of the maker payment, or the look at it.
+    MakerPayment,
+}
+
+/// A clear answer of a look.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Seen {
+    NotSpent,
+    Claimed,
+    Refunded,
+}
+
+impl Seen {
+    /// The clear answer of a search; `None` for an answer that is not clear (a spend not readable yet, an undetermined
+    /// search or a refusal).
+    fn of(spend: &Spend) -> Option<Seen> {
+        match spend {
+            Spend::NotSpent => Some(Seen::NotSpent),
+            Spend::Claimed(_) => Some(Seen::Claimed),
+            Spend::Refunded(_) => Some(Seen::Refunded),
+            Spend::NotYet(_) | Spend::Refused(_) | Spend::Undetermined(_) => None,
+        }
+    }
+}
+
+impl MakerLook {
+    /// The clear answer of the look; `None` for [`MakerLook::Unknown`].
+    fn seen(self) -> Option<Seen> {
+        match self {
+            MakerLook::Claimed => Some(Seen::Claimed),
+            MakerLook::Refunded => Some(Seen::Refunded),
+            MakerLook::NotSpent => Some(Seen::NotSpent),
+            MakerLook::Unknown => None,
+        }
+    }
+}
+
+/// The pauses of one run of a wait (status note of 2026-12-30); entering a state starts a new run. Before the maker
+/// payment's lock time it gives the pause the wait computes, and does not count. From that lock time on, a round that
+/// saw an open spend (a spend of either payment not known final) or a change pauses the delayed search interval and
+/// sets the count back to one; any other round counts one more and pauses the interval doubled with each count after
+/// the first, up to [`BACK_OFF_CAP_SECS`] made longer by the delay share, and never shorter than the interval. So the
+/// first round of a run from that lock time on pauses the interval, and each further round that changes nothing
+/// doubles the pause, also right after a round that set it back. A change is a clear answer of a look that differs
+/// from the last clear answer of the same look in the run; the first clear answer of a run is none.
+#[derive(Default)]
+struct BackOff {
+    /// The rounds counted from the maker payment's lock time on, one for a round that set the count back.
+    count: u32,
+    /// The last clear answer of each look in this run, by [`Look`].
+    last: [Option<Seen>; 2],
+    /// This round saw an open spend.
+    open: bool,
+    /// This round saw a change.
+    changed: bool,
+    /// The run has paused longer than the interval once.
+    paused_long: bool,
+}
+
+impl BackOff {
+    fn new() -> BackOff { BackOff::default() }
+
+    /// Notes the clear answer `seen` of `look` in this round.
+    fn seen(&mut self, look: Look, seen: Seen) {
+        let last = &mut self.last[look as usize];
+        if last.is_some_and(|last| last != seen) {
+            self.changed = true;
+        }
+        *last = Some(seen);
+    }
+
+    /// Notes the answer of a search of `look`, when it is clear.
+    fn searched(&mut self, look: Look, spend: &Spend) {
+        if let Some(seen) = Seen::of(spend) {
+            self.seen(look, seen);
+        }
+    }
+
+    /// Notes that this round saw an open spend.
+    fn open(&mut self) { self.open = true; }
+
+    /// Ends the round at `now` whose pause the wait keeps at the interval. From the maker payment's lock time on it
+    /// counts as a round that saw a change: the next round that changes nothing doubles the pause. Before that lock
+    /// time it does not count, like any round there, so the first round from that lock time on pauses the interval.
+    fn restart(&mut self, ctx: &WatcherStateMachineCtx, now: u64) {
+        self.count = u32::from(now >= ctx.timing.maker_lock_time);
+        self.open = false;
+        self.changed = false;
+    }
+
+    /// The pause at the end of the round at `now`, which ends the round. `own` is the pause the wait computes before the
+    /// maker payment's lock time; `coin_wait` is the coin's answer of how long the refund has to wait, which from that
+    /// lock time on shortens the pause when it is shorter and never lengthens it.
+    fn pause(&mut self, ctx: &WatcherStateMachineCtx, now: u64, own: f64, coin_wait: Option<f64>) -> f64 {
+        let set_back = std::mem::take(&mut self.open) | std::mem::take(&mut self.changed);
+        if now < ctx.timing.maker_lock_time {
+            return own;
+        }
+        let interval = ctx.search_pause();
+        let ladder = if set_back {
+            self.count = 1;
+            interval
+        } else {
+            self.count = self.count.saturating_add(1);
+            doubling_pause_secs(interval, self.count, ctx.delayed_secs(BACK_OFF_CAP_SECS)).max(interval)
+        };
+        let pause = coin_wait.map_or(ladder, |secs| ladder.min(secs));
+        if pause > interval && !std::mem::replace(&mut self.paused_long, true) {
+            debug!(
+                "Watcher {}: past the maker payment's lock time and nothing changes; the wait backs off to a pause of {} s",
+                ctx.log_id(),
+                pause
+            );
+        }
+        pause
+    }
+}
+
+/// The pause of the read of the secret (status note of 2026-12-30): before the maker payment's lock time the pause of
+/// the waits that follow the taker payment ([`WatcherStateMachineCtx::follow_pause`]); from that lock time on the
+/// back-off, in which the claim `taker_spend` is an open spend while it is not known final, its finality asked once
+/// per round.
+struct SecretReadPause<'a> {
+    ctx: &'a WatcherStateMachineCtx,
+    taker_spend: &'a [u8],
+    finality: ClaimFinality,
+    back_off: BackOff,
+}
+
+impl SecretRereadPause for SecretReadPause<'_> {
+    fn pause_after(&mut self, now: u64) -> BoxFuture<'_, f64> {
+        async move {
+            if now >= self.ctx.timing.maker_lock_time {
+                self.finality.next_round();
+                if !self.finality.is_final(self.ctx, self.taker_spend).await {
+                    self.back_off.open();
+                }
+            }
+            self.back_off.pause(self.ctx, now, self.ctx.follow_pause(now), None)
+        }
+        .boxed()
     }
 }
 
@@ -2154,7 +2327,8 @@ pub(crate) struct WaitForTakerPaymentSpend {
 }
 
 /// A stored job resumed after its payment check (CRD ch.09 §9.10B B12): fetches the taker payment by its identifier,
-/// trying again at the search interval until the job's end, then waits for its spend.
+/// trying again at the search interval until the job's end, backing off from the maker payment's lock time on (status
+/// note of 2026-12-30), then waits for its spend.
 pub(crate) struct ResumeTakerPaymentSpend;
 
 /// The claim of the taker payment was found before the taker lock time: waits for the taker's own claim of the maker
@@ -2174,14 +2348,16 @@ pub(crate) struct SpendMakerPayment {
     payment: Vec<u8>,
     taker_spend: Vec<u8>,
     maker_payment: Option<Vec<u8>>,
-    /// The claim of the taker payment answered final before (status note of 2026-12-26); passed on unchanged.
+    /// The claim of the taker payment answered final before (status note of 2026-12-26); passed on, also when the read
+    /// of the secret found it final (status note of 2026-12-30).
     taker_spend_final: bool,
 }
 
 /// Follows the maker payment until a claim of it and the claim of the taker payment are final (CRD ch.09 §9.10B B8,
 /// B9), sending a refused claim again (plan D7) and the maker's claim of the taker payment while it is not final
 /// (status note of 2026-12-26). A final refund of the maker payment leads to the wait that follows the taker payment
-/// after a claim, marked as entered with the maker payment refunded (status note of 2026-12-27).
+/// after a claim, marked as entered with the maker payment refunded (status note of 2026-12-27). It pauses as the waits
+/// that follow the taker payment, and backs off from the maker payment's lock time on (status note of 2026-12-30).
 pub(crate) struct ConfirmMakerPaymentSpend {
     /// The taker payment, for the wait that follows it after a claim (status note of 2026-12-27).
     payment: Vec<u8>,
@@ -2197,13 +2373,17 @@ pub(crate) struct ConfirmMakerPaymentSpend {
 /// Each round searches the taker payment first, and only a determined "not spent" goes on to the refundability check
 /// (status note of 2026-12-29): a maker's claim found leads where the wait for the spend would lead, and a refund found
 /// to the wait after a refund that the watcher did not send. The pauses are cut like those of the waits that follow
-/// the taker payment.
+/// the taker payment, and back off from the maker payment's lock time on (status note of 2026-12-30).
 pub(crate) struct RefundTakerPayment {
     payment: Vec<u8>,
     /// The job came here because the maker payment was refunded (status note of 2026-12-29): nothing is left to claim,
     /// so a maker's claim of the taker payment that is not final does not hold the refund and is not sent again, and a
     /// final one stops the job with the error outcome.
     maker_refunded: bool,
+    /// The round that led here found the maker's claim of the taker payment, not final (only with the maker payment
+    /// refunded); otherwise it found the taker payment not spent. The first round has that answer (status note of
+    /// 2026-12-30).
+    entered_on_claim: bool,
 }
 
 /// How the wait that follows the taker payment's output was entered.
@@ -2237,9 +2417,10 @@ impl FollowEntry {
 /// starts; entered after a claim, the round looks at the maker payment first and starts a refund only when the maker
 /// payment is known not to be claimed. A round that sends no refund sends a maker's claim that is not final again.
 /// From the claim deadline on, a maker's claim that is not final leads to the claim of the maker payment in every
-/// form, unless the maker payment is refunded. A round runs at each deadline, and from the refund deadline on the
-/// rounds come more often. Entered with the maker payment refunded, it looks at the maker payment and applies its
-/// refund rules from its first round.
+/// form, unless the maker payment is refunded. A round runs at each deadline, and from the refund deadline up to the
+/// maker payment's lock time the rounds come more often; from that lock time on the pauses back off (status note of
+/// 2026-12-30). Entered with the maker payment refunded, it looks at the maker payment and applies its refund rules
+/// from its first round.
 pub(crate) struct FollowTakerPayment {
     payment: Vec<u8>,
     entry: FollowEntry,
@@ -2438,8 +2619,11 @@ impl State for ResumeTakerPaymentSpend {
         let Ok(payment_tx_hash) = <[u8; 32]>::try_from(ctx.data.taker_payment_hash.as_slice()) else {
             return stop::<Self>("the taker payment identifier is not 32 bytes".to_owned());
         };
-        // A fetch that failed is tried again at the search interval; the job's end bounds the retries (B9, B12).
+        // A fetch that failed is tried again at the search interval; the job's end bounds the retries (B9, B12). From the
+        // maker payment's lock time on the pause backs off: a fetch gives no clear answer that keeps the state, and no
+        // open spend (status note of 2026-12-30).
         let mut fetch_log = WaitLog::new();
+        let mut back_off = BackOff::new();
         loop {
             match ctx.taker_coin.fetch_taker_payment(payment_tx_hash).await {
                 Ok(WatcherAnswer::Passed(payment)) => {
@@ -2460,7 +2644,8 @@ impl State for ResumeTakerPaymentSpend {
                     debug!("Watcher {}: the taker payment is not fetched yet: {}", ctx.log_id(), e);
                 },
             }
-            if !ctx.pause(ctx.search_pause()).await {
+            let pause = back_off.pause(ctx, ctx.env.now(), ctx.search_pause(), None);
+            if !ctx.pause(pause).await {
                 return stopping::<Self>();
             }
         }
@@ -2477,6 +2662,9 @@ impl State for WaitForTakerPaymentSpend {
         // CRD ch.51 §51.6G R100 items 3 and 9: one WARN for a search that could not be determined.
         let mut search_log = WaitLog::new();
         let mut error_log = WaitLog::new();
+        // From the maker payment's lock time on every clear answer leaves this wait, so the back-off counts the rounds
+        // without one (status note of 2026-12-30).
+        let mut back_off = BackOff::new();
         loop {
             match ctx.search_taker_payment(&self.payment).await {
                 Ok(Spend::Claimed(taker_spend)) => return claim_found::<Self>(ctx, self.payment, taker_spend).await,
@@ -2498,6 +2686,7 @@ impl State for WaitForTakerPaymentSpend {
                         return Self::change_state(RefundTakerPayment {
                             payment: self.payment,
                             maker_refunded: false,
+                            entered_on_claim: false,
                         });
                     }
                 },
@@ -2512,15 +2701,17 @@ impl State for WaitForTakerPaymentSpend {
             }
             // The status note of 2026-12-27 on the two deadlines: a round runs at the refund start, so the refund
             // starts at that second; from the refund deadline on the rounds come more often, so that an undetermined
-            // round at the refund start is tried again before the claim deadline.
+            // round at the refund start is tried again before the claim deadline. The short pause ends at the maker
+            // payment's lock time, where the back-off begins (status note of 2026-12-30).
             let now = ctx.env.now();
             let mut pause = ctx.search_pause();
-            if now >= ctx.refund_deadline() {
+            if ctx.short_pause_at(now) {
                 pause = pause.min(ctx.timing.deadline_poll_secs());
             }
             if now < refund_start {
                 pause = pause.min((refund_start - now) as f64);
             }
+            let pause = back_off.pause(ctx, now, pause, None);
             if !ctx.pause(pause).await {
                 return stopping::<Self>();
             }
@@ -2649,20 +2840,30 @@ impl State for SpendMakerPayment {
         let now = || env.now();
         let sleep = |secs: f64| env.sleep(secs);
         let pace = SecretWaitPace {
-            first_pause_secs: ctx.search_pause(),
-            cap_secs: ctx.delayed_secs(SECRET_REREAD_CAP_SECS),
+            step_secs: ctx.search_pause(),
             now_secs: &now,
             sleep: &sleep,
+        };
+        // The status note of 2026-12-30: the read paces as the waits that follow the taker payment, and backs off from
+        // the maker payment's lock time on once the claim is known final.
+        let mut reread = SecretReadPause {
+            ctx,
+            taker_spend: &self.taker_spend,
+            finality: ClaimFinality::carried(self.taker_spend_final),
+            back_off: BackOff::new(),
         };
         let ended = wait_for_secret(
             &ctx.data.uuid,
             ctx.taker_coin.coin_ticker(),
             ctx.job_end(),
             &pace,
+            &mut reread,
             || ctx.env.is_stopping(),
             || ctx.taker_coin.spend_secret(&ctx.data.secret_hash, &self.taker_spend),
         )
         .await;
+        // A finality the read asked for and found goes on with the claim.
+        let taker_spend_final = reread.finality.known_final;
         let secret = match ended {
             SecretWait::Read(secret) => secret,
             SecretWait::Failed(e) => return stop::<Self>(format!("failed to extract secret: {e}")),
@@ -2692,7 +2893,7 @@ impl State for SpendMakerPayment {
             maker_payment: self.maker_payment,
             our_claim: Some(claim),
             refused,
-            taker_spend_final: self.taker_spend_final,
+            taker_spend_final,
         })
     }
 }
@@ -2716,6 +2917,11 @@ impl State for ConfirmMakerPaymentSpend {
         // Before the claim of the taker payment answered final, a reorganization that replaces it with a refund leaves
         // this wait running to the job's end (rare, and bounded by B9); after that, the end checks use the kept answer
         // (status note of 2026-12-26, "When it stops").
+        // The status note of 2026-12-30: before the maker payment's lock time the pause is that of the waits that follow
+        // the taker payment, with a round at each deadline still ahead; from that lock time on it backs off. The clear
+        // answers are those of the search of the maker payment; a spend of it found and not final, or the claim of the
+        // taker payment not known final, is an open spend.
+        let mut back_off = BackOff::new();
         loop {
             claim_finality.next_round();
             if maker_payment.is_none() {
@@ -2729,6 +2935,13 @@ impl State for ConfirmMakerPaymentSpend {
                 None => None,
             };
             let mut resend = self.refused && found.is_none() && !first_round;
+            if let Some(Ok(spend)) = &found {
+                back_off.searched(Look::MakerPayment, spend);
+                // A spend that is final and settles the job leaves below; any other is not final yet.
+                if matches!(spend, Spend::Claimed(_) | Spend::Refunded(_)) {
+                    back_off.open();
+                }
+            }
             match found {
                 Some(Ok(Spend::Claimed(spend))) => {
                     if ctx.maker_tx_final(&spend).await && claim_finality.is_final(ctx, &self.taker_spend).await {
@@ -2799,7 +3012,12 @@ impl State for ConfirmMakerPaymentSpend {
                 ctx.resend_makers_claim(&mut claim_finality, &self.taker_spend).await;
             }
             first_round = false;
-            if !ctx.pause(ctx.search_pause()).await {
+            if !claim_finality.known_final {
+                back_off.open();
+            }
+            let now = ctx.env.now();
+            let pause = back_off.pause(ctx, now, ctx.follow_pause(now), None);
+            if !ctx.pause(pause).await {
                 return stopping::<Self>();
             }
         }
@@ -2812,6 +3030,10 @@ impl State for RefundTakerPayment {
     type Result = WatcherResult;
 
     async fn on_changed(self: Box<Self>, ctx: &mut Self::Ctx) -> StateResult<Self::Ctx, Self::Result> {
+        debug_assert!(
+            !self.entered_on_claim || self.maker_refunded,
+            "the refund wait is entered on a claim only with the maker payment refunded"
+        );
         // Wait until the timelock has actually expired (MTP for UTXO chains).
         let locktime = ctx.taker_locktime();
         // The watcher's refund has no deadline of its own: an undetermined chain time is read again until it is
@@ -2826,6 +3048,10 @@ impl State for RefundTakerPayment {
         // with that answer. A claim that two backends see differently thus moves the job between this wait and the
         // wait after a claim at most once per round, never without a pause (status note of 2026-12-29).
         let mut first_round = true;
+        // From the maker payment's lock time on a round that sends no refund backs off (status note of 2026-12-30): the
+        // clear answers are those of the search of the taker payment, the first round's the answer that led here; the
+        // maker's claim found not final with the maker payment refunded is an open spend.
+        let mut back_off = BackOff::new();
         loop {
             // Only a determined "not spent", or with the maker payment refunded a maker's claim that is not final, goes
             // on to the refundability check in this round. Any other answer sends no refund in this round, also when
@@ -2835,6 +3061,15 @@ impl State for RefundTakerPayment {
                 true => None,
                 false => Some(ctx.search_taker_payment(&self.payment).await),
             };
+            match &searched {
+                None if self.entered_on_claim => {
+                    back_off.seen(Look::TakerPayment, Seen::Claimed);
+                    back_off.open();
+                },
+                None => back_off.seen(Look::TakerPayment, Seen::NotSpent),
+                Some(Ok(spend)) => back_off.searched(Look::TakerPayment, spend),
+                Some(Err(_)) => (),
+            }
             let to_gate = match searched {
                 None => true,
                 // Where the wait for the spend leads with the same answer at this time.
@@ -2851,6 +3086,7 @@ impl State for RefundTakerPayment {
                                 .to_owned(),
                         );
                     }
+                    back_off.open();
                     true
                 },
                 Some(Ok(Spend::Refunded(_))) => {
@@ -2882,8 +3118,11 @@ impl State for RefundTakerPayment {
                 },
             };
             // The pause of the waits that follow the taker payment (status note of 2026-12-29): the search interval,
-            // shorter from the refund deadline on, and a round at each deadline; further cut by the coin's answer.
+            // shorter from the refund deadline on, and a round at each deadline; further cut by the coin's answer. From
+            // the maker payment's lock time on the back-off's pause, which the coin's answer only shortens; the retry
+            // pause after a failed check applies only before that lock time (status note of 2026-12-30).
             let mut pause = None;
+            let mut coin_wait = None;
             if to_gate {
                 match ctx.taker_coin.can_refund(locktime).await {
                     Ok(CanRefundHtlc::CanRefundNow) => {
@@ -2901,6 +3140,7 @@ impl State for RefundTakerPayment {
                     Ok(CanRefundHtlc::HaveToWait(secs)) => {
                         debug!("Watcher {}: waiting {}s before refund is possible", ctx.log_id(), secs);
                         pause = Some(secs as f64);
+                        coin_wait = Some(secs as f64);
                     },
                     Err(e) => {
                         if is_undetermined(&e) {
@@ -2912,8 +3152,10 @@ impl State for RefundTakerPayment {
                     },
                 }
             }
-            let follow = ctx.follow_pause(ctx.env.now());
-            if !ctx.pause(pause.map_or(follow, |pause| pause.min(follow))).await {
+            let now = ctx.env.now();
+            let follow = ctx.follow_pause(now);
+            let pause = back_off.pause(ctx, now, pause.map_or(follow, |pause| pause.min(follow)), coin_wait);
+            if !ctx.pause(pause).await {
                 return stopping::<Self>();
             }
         }
@@ -2956,6 +3198,11 @@ impl State for FollowTakerPayment {
         // interval later, so two backends that disagree cannot make the two waits hand over to each other without a
         // pause (status note of 2026-12-27).
         let mut claimed_last_round = false;
+        // From the maker payment's lock time on the pause backs off (status note of 2026-12-30): the clear answers are
+        // those of the search of the taker payment and of the looks at the maker payment; a claim or a refund of the
+        // taker payment found and not final, and a refund of the maker payment found and not final (which the look
+        // answers as unknown), are open spends.
+        let mut back_off = BackOff::new();
         loop {
             let now = ctx.env.now();
             let (refund_phase, claim_phase) = (now >= refund_deadline, now >= claim_deadline);
@@ -2975,7 +3222,10 @@ impl State for FollowTakerPayment {
                     Ok(script) => script,
                     Err(e) => return stop::<Self>(format!("the claim template cannot be used: {e}")),
                 };
-                match ctx.look_at_maker_payment(&mut maker_payment, &redeem_script).await {
+                match ctx
+                    .look_at_maker_payment(&mut maker_payment, &redeem_script, &mut back_off)
+                    .await
+                {
                     // The marked form waits one search interval before it hands over; the round sends nothing.
                     Ok(MakerLook::Claimed) if entered_refunded && !claimed_last_round => {
                         claimed_last_round = true;
@@ -2985,6 +3235,8 @@ impl State for FollowTakerPayment {
                             ctx.log_id()
                         );
                         first_round = false;
+                        back_off.seen(Look::MakerPayment, Seen::Claimed);
+                        back_off.restart(ctx, ctx.env.now());
                         if !ctx.pause(ctx.search_pause()).await {
                             return stopping::<Self>();
                         }
@@ -3007,6 +3259,9 @@ impl State for FollowTakerPayment {
                     },
                     Ok(look) => {
                         claimed_last_round = false;
+                        if let Some(seen) = look.seen() {
+                            back_off.seen(Look::MakerPayment, seen);
+                        }
                         maker_look = Some(look);
                     },
                     Err(e) => return stop::<Self>(e),
@@ -3014,7 +3269,15 @@ impl State for FollowTakerPayment {
             }
             // The maker payment is gone: nothing is left to claim, and the refund is the taker's only way back.
             let maker_refunded = entered_refunded || maker_look == Some(MakerLook::Refunded);
-            match ctx.search_taker_payment(&self.payment).await {
+            let searched = ctx.search_taker_payment(&self.payment).await;
+            if let Ok(spend) = &searched {
+                back_off.searched(Look::TakerPayment, spend);
+                // A claim or a refund that does not leave this wait below is not final.
+                if matches!(spend, Spend::Claimed(_) | Spend::Refunded(_)) {
+                    back_off.open();
+                }
+            }
+            match searched {
                 Ok(Spend::Refunded(spend)) => {
                     if ctx.taker_tx_final(&spend).await {
                         let result = if ctx.is_own_refund(self.entry.own_refund(), &spend) {
@@ -3070,6 +3333,7 @@ impl State for FollowTakerPayment {
                             return Self::change_state(RefundTakerPayment {
                                 payment: self.payment,
                                 maker_refunded: true,
+                                entered_on_claim: true,
                             });
                         }
                     } else if claim_phase {
@@ -3132,6 +3396,7 @@ impl State for FollowTakerPayment {
                             return Self::change_state(RefundTakerPayment {
                                 payment: self.payment,
                                 maker_refunded,
+                                entered_on_claim: false,
                             });
                         }
                     },
@@ -3163,8 +3428,15 @@ impl State for FollowTakerPayment {
                     Ok(script) => script,
                     Err(e) => return stop::<Self>(format!("the claim template cannot be used: {e}")),
                 };
-                match ctx.look_at_maker_payment(&mut maker_payment, &redeem_script).await {
-                    Ok(MakerLook::NotSpent | MakerLook::Refunded) => (),
+                match ctx
+                    .look_at_maker_payment(&mut maker_payment, &redeem_script, &mut back_off)
+                    .await
+                {
+                    Ok(look @ (MakerLook::NotSpent | MakerLook::Refunded)) => {
+                        if let Some(seen) = look.seen() {
+                            back_off.seen(Look::MakerPayment, seen);
+                        }
+                    },
                     Ok(MakerLook::Claimed) => {
                         info!(
                             "Watcher {}: the maker payment is claimed; following its claim instead of refunding",
@@ -3191,6 +3463,7 @@ impl State for FollowTakerPayment {
                 return Self::change_state(RefundTakerPayment {
                     payment: self.payment,
                     maker_refunded: false,
+                    entered_on_claim: false,
                 });
             }
             if let (true, Some(claim)) = (send_claim, last_claim.as_deref()) {
@@ -3201,7 +3474,9 @@ impl State for FollowTakerPayment {
                 ctx.resend(false, refund, "refund of the taker payment").await;
             }
             first_round = false;
-            if !ctx.pause(ctx.follow_pause(ctx.env.now())).await {
+            let now = ctx.env.now();
+            let pause = back_off.pause(ctx, now, ctx.follow_pause(now), None);
+            if !ctx.pause(pause).await {
                 return stopping::<Self>();
             }
         }
@@ -3782,11 +4057,21 @@ mod tests {
     }
 
     const TEST_PACE: SecretWaitPace<'static> = SecretWaitPace {
-        first_pause_secs: 300.,
-        cap_secs: SECRET_REREAD_CAP_SECS,
+        step_secs: 300.,
         now_secs: &test_now,
         sleep: &test_sleep,
     };
+
+    /// The pause of the reads of [`run_wait`]: 300 seconds doubled with each undetermined read up to an hour, as the
+    /// back-off gives it from the maker payment's lock time on with nothing open and nothing changing.
+    struct Doubling(u32);
+
+    impl SecretRereadPause for Doubling {
+        fn pause_after(&mut self, _now: u64) -> BoxFuture<'_, f64> {
+            self.0 += 1;
+            futures::future::ready(doubling_pause_secs(300., self.0, BACK_OFF_CAP_SECS)).boxed()
+        }
+    }
 
     fn undetermined_read() -> String {
         coins::swap_evidence::undetermined("the nodes differ", &["node-a.test", "node-b.test"])
@@ -3818,6 +4103,7 @@ mod tests {
             "BTC",
             start + limit_secs,
             &TEST_PACE,
+            &mut Doubling(0),
             || stopping(read_at.borrow().len(), test_now() - start),
             || {
                 let n = read_at.borrow().len();
@@ -3835,18 +4121,16 @@ mod tests {
 
     fn never(_: usize, _: u64) -> bool { false }
 
-    /// CRD ch.51 §51.6G R100 items 3 and 9: the pause between two reads of the secret doubles with each round and
-    /// holds at [`SECRET_REREAD_CAP_SECS`].
+    /// CRD ch.51 §51.6G R100 items 3 and 9, and the status note of 2026-12-30: the doubling pause of a wait that backs
+    /// off doubles with each round and holds at [`BACK_OFF_CAP_SECS`], one hour.
     #[test]
-    fn r100_the_secret_reread_pause_doubles_and_holds_at_the_cap() {
-        let cap = SECRET_REREAD_CAP_SECS;
-        let pauses: Vec<f64> = (1..=7)
-            .map(|round| secret_reread_pause_secs(300., cap, round))
-            .collect();
+    fn r100_the_doubling_pause_doubles_and_holds_at_the_cap() {
+        let cap = BACK_OFF_CAP_SECS;
+        let pauses: Vec<f64> = (1..=7).map(|round| doubling_pause_secs(300., round, cap)).collect();
         assert_eq!(pauses, [300., 600., 1200., 2400., 3600., 3600., 3600.]);
-        assert_eq!(SECRET_REREAD_CAP_SECS, 3600.);
-        assert_eq!(secret_reread_pause_secs(300., cap, u32::MAX), SECRET_REREAD_CAP_SECS);
-        assert_eq!(secret_reread_pause_secs(7200., cap, 1), SECRET_REREAD_CAP_SECS);
+        assert_eq!(BACK_OFF_CAP_SECS, 3600.);
+        assert_eq!(doubling_pause_secs(300., u32::MAX, cap), BACK_OFF_CAP_SECS);
+        assert_eq!(doubling_pause_secs(7200., 1, cap), BACK_OFF_CAP_SECS);
     }
 
     /// The watcher reads an undetermined secret again with doubling pauses, never past its limit, and stops at the
@@ -4109,6 +4393,8 @@ mod tests {
         coins: Mutex<HashMap<String, Arc<TestCoin>>>,
         published: Mutex<Vec<(String, Vec<u8>)>>,
         stopping: AtomicBool,
+        /// The node is stopping from this moment of the test clock on.
+        stopping_from: AtomicU64,
         /// The store of the jobs kept over a restart; none unless a test gives one.
         store: Mutex<Option<Arc<MemStore>>>,
         /// A store in a file, used instead of `store` when a test gives one.
@@ -4133,6 +4419,7 @@ mod tests {
                 coins: Mutex::default(),
                 published: Mutex::default(),
                 stopping: AtomicBool::new(false),
+                stopping_from: AtomicU64::new(u64::MAX),
                 store: Mutex::new(None),
                 file_store: Mutex::new(None),
                 share: AtomicU16::new(0),
@@ -4165,7 +4452,9 @@ mod tests {
             .boxed()
         }
 
-        fn is_stopping(&self) -> bool { self.stopping.load(Ordering::SeqCst) }
+        fn is_stopping(&self) -> bool {
+            self.stopping.load(Ordering::SeqCst) || self.clock.now() >= self.stopping_from.load(Ordering::SeqCst)
+        }
 
         fn any_lock_duration(&self) -> bool { self.any_lock_duration.load(Ordering::SeqCst) }
 
@@ -8085,9 +8374,11 @@ mod tests {
         assert!(refunds_sent(&node).is_empty(), "no refund");
         assert!(node.maker.sent().is_empty());
         assert!(node.env.published().is_empty());
+        // The wait for the claims to be final, from the refund deadline: 60 seconds apart up to the maker payment's lock
+        // time, then the search interval while the maker's claim is not final (status note of 2026-12-30).
         assert_eq!(
             node.clock.now(),
-            REFUND_DEADLINE + 600,
+            MAKER_LOCK + 300,
             "the wait for the claims to be final"
         );
     }
@@ -8192,8 +8483,10 @@ mod tests {
     /// payment is final by then, and the job ends with the error outcome, without a loop.
     #[test]
     fn c15_an_acted_watchers_claim_that_loses_to_the_makers_refund_leads_to_the_refund_at_once() {
-        // The first round at or after start + 16,000 of the wait that follows the claim of the maker payment.
-        let refund_seen_at = CLAIM_DEADLINE + 600;
+        // The first round at or after start + 16,000 of the wait that follows the claim of the maker payment: 60 seconds
+        // apart from the claim deadline up to the maker payment's lock time, then the search interval while the maker's
+        // claim is not final (status note of 2026-12-30).
+        let refund_seen_at = MAKER_LOCK + 600;
         assert!(refund_seen_at >= START + 16_000 && refund_seen_at - 300 < START + 16_000);
         for maker_claim_final in [false, true] {
             let node = node_with(
@@ -8315,8 +8608,10 @@ mod tests {
             false => spend(Spend::NotSpent),
         });
         assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
-        // The first round at or after start + 16,000 of the wait for the claims, which starts at the refund deadline.
-        let refund_seen_at = REFUND_DEADLINE + 900;
+        // The first round at or after start + 16,000 of the wait for the claims, which starts at the refund deadline: 60
+        // seconds apart up to the maker payment's lock time, then the search interval while the maker's claim is not
+        // final (status note of 2026-12-30).
+        let refund_seen_at = MAKER_LOCK + 600;
         assert!(refund_seen_at >= START + 16_000 && refund_seen_at - 300 < START + 16_000);
         assert_eq!(refunds_sent(&node), [refund_seen_at]);
         assert!(node.maker.sent().is_empty());
@@ -8929,8 +9224,9 @@ mod tests {
         assert!(*refunds.last().unwrap() < REFUND_DEADLINE);
     }
 
-    /// (e7) With share 1000 the pauses between two reads of the secret double from 330 seconds up to a cap of 3960; the
-    /// end of the wait for the taker's own claim, cut to reach it, is reached at its second.
+    /// (e7) With share 1000 the reads of the secret come one delayed search interval (330 seconds) apart before the
+    /// refund deadline, without doubling (status note of 2026-12-30); the end of the wait for the taker's own claim, cut
+    /// to reach it, is reached at its second.
     #[test]
     fn e7_the_secret_reads_and_the_wait_end_are_delayed_by_the_share() {
         let read_at = Arc::new(Mutex::new(Vec::new()));
@@ -8960,7 +9256,7 @@ mod tests {
             "the last pause of the wait, from start + 8326"
         );
         let offsets: Vec<u64> = reads.iter().map(|at| at - reads[0]).collect();
-        assert_eq!(offsets, [0, 330, 990, 2_310, 4_950, 8_910, 12_870, 16_830]);
+        assert_eq!(offsets, [0, 330, 660, 990, 1_320, 1_650, 1_980, 2_310]);
     }
 
     /// (e8) With share 1000 the job's end, the limit of the secret read and the stored job end do not move: a secret that
@@ -9065,8 +9361,14 @@ mod tests {
             sends_of(REFUND_TEMPLATE, [REFUND_AT]),
             sends_of(MAKERS_CLAIM, before),
             sends_of(REFUND_TEMPLATE, between),
-            // The wait for the claims to be final sends the maker's claim again one search interval later.
-            sends_of(MAKERS_CLAIM, [CLAIM_DEADLINE + 300]),
+            // The wait for the claims to be final sends the maker's claim again from its second round on: 60 seconds apart
+            // up to the maker payment's lock time, then one search interval later (status note of 2026-12-30).
+            sends_of(MAKERS_CLAIM, [
+                CLAIM_DEADLINE + 60,
+                CLAIM_DEADLINE + 120,
+                MAKER_LOCK,
+                MAKER_LOCK + 300,
+            ]),
         ]
         .concat();
         assert_eq!(taker_sends(&node), expected);
@@ -9121,9 +9423,10 @@ mod tests {
     }
 
     /// (e14) With share 1000 and margins of 180 seconds, the rounds that follow the watcher's refund are 330 seconds
-    /// apart before the refund deadline and 60 seconds apart from it, with a round at each deadline; a round that is
-    /// undetermined at the claim deadline is followed by the next one 60 seconds later. With margins of 1800 and 60
-    /// seconds, and of 60 seconds on both coins, the rounds from the refund deadline are 20 seconds apart.
+    /// apart before the refund deadline and 60 seconds apart from it up to the maker payment's lock time (at least 330
+    /// from there on), with a round at each deadline; a round that is undetermined at the claim deadline is followed by
+    /// the next one 60 seconds later. With margins of 1800 and 60 seconds, and of 60 seconds on both coins, the rounds
+    /// from the refund deadline are 20 seconds apart.
     #[test]
     fn e14_from_the_refund_deadline_the_follow_rounds_come_more_often() {
         for (maker, taker, claim_deadline, refund_deadline, poll) in [
@@ -9151,7 +9454,14 @@ mod tests {
             let mut before: Vec<u64> = follow.iter().copied().filter(|at| *at < refund_deadline).collect();
             before.dedup();
             assert!(before.windows(2).all(|pair| pair[1] - pair[0] == 330), "{before:?}");
-            let from: Vec<u64> = follow.iter().copied().filter(|at| *at >= refund_deadline).collect();
+            // The short pause ends at the maker payment's lock time (status note of 2026-12-30).
+            let from: Vec<u64> = follow
+                .iter()
+                .copied()
+                .filter(|at| *at >= refund_deadline && *at <= MAKER_LOCK)
+                .collect();
+            let after_lock = from_lock(follow.clone());
+            assert!(gaps(&after_lock).iter().all(|gap| *gap >= 330), "{after_lock:?}");
             assert_eq!(from[0], refund_deadline, "a round at the refund deadline");
             assert!(from.contains(&claim_deadline), "a round at the claim deadline");
             assert!(
@@ -9940,13 +10250,15 @@ mod tests {
         let (node, gate_calls, looks) = maker_refunded_entry_node(gate);
         node.taker.never_final.lock().unwrap().push(MAKERS_CLAIM.to_vec());
         assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
-        // The rounds from the refund deadline come 60 seconds apart; the first at or after the gate's opening sends.
-        let refund_at = REFUND_DEADLINE + 1_020;
-        assert!(refund_at >= opens && refund_at - 60 < opens);
+        // The rounds from the refund deadline come 60 seconds apart up to the maker payment's lock time, then one search
+        // interval apart while the maker's claim is open (status note of 2026-12-30); the first at or after the gate's
+        // opening sends.
+        let refund_at = MAKER_LOCK + 900;
+        assert!(refund_at >= opens && refund_at - 300 < opens);
         assert_eq!(refunds_sent(&node), [refund_at]);
         let gate_calls = gate_calls.lock().unwrap().clone();
         assert_eq!(gate_calls.first(), Some(&REFUND_DEADLINE));
-        assert_eq!(gate_calls.len(), 18, "{gate_calls:?}");
+        assert_eq!(gate_calls.len(), 10, "{gate_calls:?}");
         assert!(node.maker.sent().is_empty(), "nothing is claimed");
         assert!(
             makers_claim_sends(&node).iter().all(|at| *at < REFUND_DEADLINE),
@@ -10063,5 +10375,620 @@ mod tests {
         assert!(refunds_sent(&node).is_empty());
         // Back in the wait after a claim: its second round (60 seconds after it found the claim again) sends it again.
         assert!(makers_claim_sends(&node).contains(&(REFUND_DEADLINE + 120)));
+    }
+
+    // ── The back-off from the maker payment's lock time on (CRD ch.09 §9.10B, status note of 2026-12-30) ──
+
+    /// The gaps between consecutive moments.
+    fn gaps(moments: &[u64]) -> Vec<u64> { moments.windows(2).map(|pair| pair[1] - pair[0]).collect() }
+
+    /// The moments from the maker payment's lock time on.
+    fn from_lock(moments: Vec<u64>) -> Vec<u64> { moments.into_iter().filter(|at| *at >= MAKER_LOCK).collect() }
+
+    /// `n` pauses of the back-off from its first counted round on: `interval` doubled with each round, at most `cap`,
+    /// never shorter than `interval`.
+    fn doubling(interval: u64, cap: u64, n: usize) -> Vec<u64> {
+        (0..n).map(|k| (interval << k.min(32)).min(cap).max(interval)).collect()
+    }
+
+    /// Scripts the search of the taker payment: not spent before the maker payment's lock time, then `after(k)` in the
+    /// search number `k` (from 1) at or after that lock time.
+    fn after_lock(node: &Node, after: impl Fn(usize) -> Result<SpendSearch, String> + Send + 'static) {
+        let taker = node.taker.clone();
+        *node.taker.taker_search.lock().unwrap() = Box::new(move |now, _| {
+            if now < MAKER_LOCK {
+                return spend(Spend::NotSpent);
+            }
+            let k = taker
+                .search_at
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|at| **at >= MAKER_LOCK)
+                .count();
+            after(k)
+        });
+    }
+
+    /// The watcher's refund, refused at each send, and the search of the taker payment `after(k)` from the maker
+    /// payment's lock time on (as [`after_lock`]); the refund of the taker that a test shows is never final.
+    fn refused_refund_after_lock(after: impl Fn(usize) -> Result<SpendSearch, String> + Send + 'static) -> Node {
+        let node = help_node(true);
+        node.taker.never_final.lock().unwrap().push(TAKERS_REFUND.to_vec());
+        after_lock(&node, after);
+        node
+    }
+
+    /// (t1) The pause of the waits that follow the taker payment: the search interval before the refund deadline, cut
+    /// to reach each deadline; the short pause from the refund deadline up to the maker payment's lock time; the search
+    /// interval from that lock time on, also with the share.
+    #[test]
+    fn t1_the_short_pause_ends_at_the_maker_payments_lock_time() {
+        let node = node();
+        let ctx = ctx_of(&node, LOCK, serde_json::json!({}), timing(0, MAKER_LOCK, 180, 180));
+        for (now, pause) in [
+            (REFUND_DEADLINE - 1_000, 300.),
+            (REFUND_DEADLINE - 10, 10.),
+            (REFUND_DEADLINE, 60.),
+            (CLAIM_DEADLINE - 10, 10.),
+            (CLAIM_DEADLINE, 60.),
+            (MAKER_LOCK - 1, 60.),
+            (MAKER_LOCK, 300.),
+            (MAKER_LOCK + 100_000, 300.),
+        ] {
+            assert_eq!(ctx.follow_pause(now), pause, "at {now}");
+        }
+        assert!(!ctx.short_pause_at(REFUND_DEADLINE - 1) && ctx.short_pause_at(REFUND_DEADLINE));
+        assert!(ctx.short_pause_at(MAKER_LOCK - 1) && !ctx.short_pause_at(MAKER_LOCK));
+        drop(ctx);
+        let node = node_with(|_| (), |_| ());
+        let ctx = ctx_of(&node, LOCK, serde_json::json!({}), timing(1000, MAKER_LOCK, 180, 180));
+        assert_eq!(ctx.follow_pause(MAKER_LOCK - 1), 60.);
+        assert_eq!(ctx.follow_pause(MAKER_LOCK), 330.);
+    }
+
+    /// (t2) The wait after the watcher's own refund, refused, with the taker payment not spent in every round: from
+    /// the maker payment's lock time on the pauses double from the search interval up to one hour and stay there, the
+    /// interval and the hour made longer by the share; the refund is sent again in each round, and the job runs to its
+    /// end.
+    #[test]
+    fn t2_after_the_lock_time_a_wait_where_nothing_changes_doubles_its_pause_up_to_the_cap() {
+        for (share, interval, cap) in [(0u16, 300, 3_600), (1000, 330, 3_960)] {
+            let node = help_node(true);
+            node.env.share.store(share, Ordering::SeqCst);
+            let result = node.run();
+            assert!(
+                matches!(&result, Some(WatcherResult::StoppedOnError(text)) if text.contains("unsettled")),
+                "{result:?}"
+            );
+            let rounds = from_lock(searches(&node));
+            assert_eq!(rounds[0], MAKER_LOCK, "share {share}: a round at the lock time");
+            let gaps = gaps(&rounds);
+            assert_eq!(gaps[..8], doubling(interval, cap, 8)[..], "share {share}");
+            assert!(gaps[4..].iter().all(|gap| *gap == cap), "share {share}: {gaps:?}");
+            assert!(gaps.len() > 600, "share {share}: {}", gaps.len());
+            let refunds = refunds_sent(&node);
+            assert!(rounds.iter().all(|at| refunds.contains(at)), "share {share}");
+        }
+    }
+
+    /// (t3) A change sets the pause back: in that wait, the taker payment reads not spent, then once refunded by the
+    /// taker (not final: an open spend), then not spent again (a change). The pause is the interval after the open round
+    /// and after the change, and the doubling starts again from the interval: the next round that changes nothing
+    /// doubles it.
+    #[test]
+    fn t3_a_change_sets_the_pause_back_to_the_interval() {
+        let node = refused_refund_after_lock(|k| match k {
+            5 => refunded(TAKERS_REFUND),
+            14.. => refunded(REFUND_TEMPLATE),
+            _ => spend(Spend::NotSpent),
+        });
+        assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
+        let rounds = from_lock(searches(&node));
+        assert_eq!(rounds.len(), 14);
+        assert_eq!(gaps(&rounds), [
+            300, 600, 1_200, 2_400, // nothing changes
+            300,   // the taker's refund, not final
+            300,   // not spent again: a change
+            600, 1_200, 2_400, 3_600, 3_600, 3_600, 3_600,
+        ]);
+    }
+
+    /// (t4) Unclear answers are no change and do not replace the last clear answer: not spent, then an undetermined
+    /// search, a failed one and one not readable yet, then not spent again: the doubling goes on.
+    #[test]
+    fn t4_unclear_answers_do_not_set_the_pause_back() {
+        let node = refused_refund_after_lock(|k| match k {
+            3 => spend(Spend::Undetermined(undetermined_read())),
+            4 => Err("the node did not answer".to_owned()),
+            5 => spend(Spend::NotYet("the spend is not indexed yet".to_owned())),
+            12.. => refunded(REFUND_TEMPLATE),
+            _ => spend(Spend::NotSpent),
+        });
+        assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
+        let rounds = from_lock(searches(&node));
+        assert_eq!(gaps(&rounds), doubling(300, 3_600, 11));
+    }
+
+    /// (t5) An open spend: a refund of the taker payment seen and not final in ten rounds after the maker payment's
+    /// lock time keeps the pause at the interval; once the search reads not spent (a change, the interval), the doubling
+    /// starts from the interval.
+    #[test]
+    fn t5_an_open_spend_keeps_the_pause_at_the_interval() {
+        let node = refused_refund_after_lock(|k| match k {
+            1..=10 => refunded(TAKERS_REFUND),
+            16.. => refunded(REFUND_TEMPLATE),
+            _ => spend(Spend::NotSpent),
+        });
+        assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
+        let rounds = from_lock(searches(&node));
+        let expected = [vec![300; 10], vec![300], vec![600, 1_200, 2_400, 3_600]].concat();
+        assert_eq!(gaps(&rounds), expected);
+    }
+
+    /// The refund wait from the refund start on, the taker payment not spent, the refundability check answering
+    /// `gate(now)`; the watcher's refund is found, final, once it was sent.
+    fn held_refund_node(gate: impl Fn(u64) -> Result<CanRefundHtlc, String> + Send + 'static) -> (Node, Moments) {
+        let node = node();
+        refund_sent_once_found(&node);
+        let gate_calls = record_gate(&node, gate);
+        (node, gate_calls)
+    }
+
+    /// (t6) The held refund after the maker payment's lock time: the coin's answer "wait 7200 seconds" in every round
+    /// gives the doubling up to the cap and never more than the cap; "wait 60 seconds" gives pauses of 60 seconds; a
+    /// failing refundability check gives the doubling, not the retry pause of 30 seconds, which applies before that
+    /// lock time.
+    #[test]
+    fn t6_the_held_refund_backs_off_and_the_coins_answer_only_shortens_a_pause() {
+        let opens = MAKER_LOCK + 30_000;
+        let (node, gate_calls) = held_refund_node(move |now| match now < opens {
+            true => Ok(CanRefundHtlc::HaveToWait(7_200)),
+            false => Ok(CanRefundHtlc::CanRefundNow),
+        });
+        assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
+        let calls = from_lock(gate_calls.lock().unwrap().clone());
+        let gaps_7200 = gaps(&calls);
+        assert_eq!(gaps_7200, doubling(300, 3_600, gaps_7200.len()));
+        assert_eq!(refunds_sent(&node), [*calls.last().unwrap()]);
+        assert!(*calls.last().unwrap() >= opens);
+
+        let (node, gate_calls) = held_refund_node(|now| match now < MAKER_LOCK + 3_000 {
+            true => Ok(CanRefundHtlc::HaveToWait(60)),
+            false => Ok(CanRefundHtlc::CanRefundNow),
+        });
+        assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
+        let calls = from_lock(gate_calls.lock().unwrap().clone());
+        assert_eq!(calls.len(), 51);
+        assert!(gaps(&calls).iter().all(|gap| *gap == 60));
+
+        let (node, gate_calls) = held_refund_node(move |now| match now < opens {
+            true => Err("the chain time cannot be read".to_owned()),
+            false => Ok(CanRefundHtlc::CanRefundNow),
+        });
+        assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
+        let calls = gate_calls.lock().unwrap().clone();
+        let before: Vec<u64> = calls.iter().copied().filter(|at| *at <= MAKER_LOCK).collect();
+        assert_eq!(before[0], REFUND_AT);
+        assert_eq!(*before.last().unwrap(), MAKER_LOCK);
+        assert!(gaps(&before).iter().all(|gap| *gap == 30), "{before:?}");
+        let after = from_lock(calls);
+        assert_eq!(gaps(&after), doubling(300, 3_600, after.len() - 1));
+    }
+
+    /// (t7) The held refund entered with the maker payment refunded, the maker's claim of the taker payment seen and not
+    /// final in each search: an open spend, so the pause stays at the interval after the maker payment's lock time.
+    #[test]
+    fn t7_the_held_refund_with_the_makers_claim_not_final_keeps_the_interval() {
+        let opens = MAKER_LOCK + 5_000;
+        let (node, gate_calls, _) = maker_refunded_entry_node(|now| match now < MAKER_LOCK + 5_000 {
+            true => Ok(CanRefundHtlc::HaveToWait(600)),
+            false => Ok(CanRefundHtlc::CanRefundNow),
+        });
+        node.taker.never_final.lock().unwrap().push(MAKERS_CLAIM.to_vec());
+        assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
+        let calls = from_lock(gate_calls.lock().unwrap().clone());
+        assert_eq!(calls[0], MAKER_LOCK);
+        assert!(gaps(&calls).iter().all(|gap| *gap == 300), "{calls:?}");
+        assert_eq!(refunds_sent(&node), [MAKER_LOCK + 5_100]);
+        assert!(MAKER_LOCK + 5_100 >= opens);
+    }
+
+    /// The maker's claim of the taker payment reads from start + 14,000 on (the wait for a spend finds it at start +
+    /// 14,170), with the refund start cut to the refund deadline so that no refund starts first; the secret reads
+    /// undetermined until `readable_from`. The moments of the reads are noted.
+    fn secret_read_node(readable_from: u64) -> (Node, Moments) {
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let noted = reads.clone();
+        let node = node_with(
+            move |taker| {
+                taker.taker_search = script(|now, _| match now < START + 14_000 {
+                    true => spend(Spend::NotSpent),
+                    false => claimed(MAKERS_CLAIM),
+                });
+                taker.secret = script(move |now, _| {
+                    noted.lock().unwrap().push(now);
+                    match now < readable_from {
+                        true => Err(undetermined_read()),
+                        false => Ok(SECRET.to_vec()),
+                    }
+                });
+            },
+            |_| (),
+        );
+        late_refund_start(&node);
+        maker_spend_until_watchers_claim(&node, |_| spend(Spend::NotSpent));
+        (node, reads)
+    }
+
+    /// (t8) The read of the secret before the maker payment's lock time, undetermined from before the refund deadline:
+    /// a read runs at the refund deadline and at the claim deadline, the pauses are the search interval before the
+    /// refund deadline and at most the short pause from it, and none runs past the claim deadline; nothing doubles.
+    #[test]
+    fn t8_before_the_lock_time_the_secret_read_paces_as_the_waits_that_follow_the_taker_payment() {
+        let (node, reads) = secret_read_node(MAKER_LOCK + 1);
+        assert_eq!(node.run(), Some(WatcherResult::ClaimedByWatcher));
+        let reads = reads.lock().unwrap().clone();
+        let expected: Vec<u64> = [14_170, 14_470, 14_770, 15_070]
+            .into_iter()
+            .map(|secs| START + secs)
+            .chain([
+                REFUND_DEADLINE,
+                REFUND_DEADLINE + 60,
+                REFUND_DEADLINE + 120,
+                CLAIM_DEADLINE,
+                CLAIM_DEADLINE + 60,
+                CLAIM_DEADLINE + 120,
+                MAKER_LOCK,
+                MAKER_LOCK + 300,
+            ])
+            .collect();
+        assert_eq!(reads, expected);
+    }
+
+    /// (t9) The read of the secret from the maker payment's lock time on. With the maker's claim final, the pauses
+    /// double up to the cap, and its finality is not asked again. With the claim not final until the lock time plus
+    /// 3000 seconds (the read starts at the claim deadline), the pause stays at the interval and the finality is asked
+    /// once per read; once it answers final, the pause doubles from there and it is not asked again.
+    #[test]
+    fn t9_from_the_lock_time_the_secret_read_backs_off_once_the_claim_is_final() {
+        let readable_from = MAKER_LOCK + 20_000;
+        let (node, reads) = secret_read_node(readable_from);
+        assert_eq!(node.run(), Some(WatcherResult::ClaimedByWatcher));
+        let reads = from_lock(reads.lock().unwrap().clone());
+        assert_eq!(gaps(&reads), doubling(300, 3_600, reads.len() - 1));
+        assert!(*reads.last().unwrap() >= readable_from);
+        let looks_from_lock = node
+            .taker
+            .final_looks
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(at, tx)| *at >= MAKER_LOCK && tx == MAKERS_CLAIM)
+            .count();
+        assert_eq!(looks_from_lock, 0, "the claim answered final before");
+
+        let final_from = MAKER_LOCK + 3_000;
+        let (node, reads) = secret_read_node(readable_from);
+        *node.taker.finality.lock().unwrap() = Box::new(move |now, _| now >= final_from);
+        assert_eq!(node.run(), Some(WatcherResult::ClaimedByWatcher));
+        let reads = reads.lock().unwrap().clone();
+        assert_eq!(reads[..4], [
+            CLAIM_DEADLINE,
+            CLAIM_DEADLINE + 60,
+            CLAIM_DEADLINE + 120,
+            MAKER_LOCK
+        ]);
+        let reads = from_lock(reads);
+        let open: Vec<u64> = reads.iter().copied().take_while(|at| *at <= final_from).collect();
+        assert_eq!(*open.last().unwrap(), final_from);
+        assert!(gaps(&open).iter().all(|gap| *gap == 300), "{open:?}");
+        let looks: Vec<u64> = node
+            .taker
+            .final_looks
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(at, tx)| *at >= MAKER_LOCK && tx == MAKERS_CLAIM)
+            .map(|(at, _)| *at)
+            .collect();
+        assert_eq!(looks, open, "one look per read, none after the final answer");
+        // The round that finds the claim final changes nothing after the open rounds: the pause doubles from there.
+        let backed_off: Vec<u64> = reads.iter().copied().skip(open.len() - 1).collect();
+        assert_eq!(gaps(&backed_off), doubling(300, 3_600, backed_off.len())[1..]);
+    }
+
+    /// (t10) The wait for a spend of the taker payment with undetermined searches from start + 11,000 on, across the
+    /// maker payment's lock time: the short pause from the refund deadline up to that lock time, then the doubling.
+    #[test]
+    fn t10_the_wait_for_a_spend_backs_off_after_the_lock_time() {
+        let node = node_with(
+            |taker| {
+                taker.taker_search = script(|now, _| {
+                    if now < START + 11_000 {
+                        spend(Spend::NotSpent)
+                    } else if now < MAKER_LOCK + 20_000 {
+                        spend(Spend::Undetermined(undetermined_read()))
+                    } else {
+                        refunded(TAKERS_REFUND)
+                    }
+                })
+            },
+            |_| (),
+        );
+        assert_eq!(node.run(), Some(WatcherResult::RefundedByTaker));
+        assert!(refunds_sent(&node).is_empty());
+        let searches = searches(&node);
+        let short: Vec<u64> = searches
+            .iter()
+            .copied()
+            .filter(|at| (REFUND_DEADLINE..=MAKER_LOCK).contains(at))
+            .collect();
+        assert_eq!(short[0], START + 15_300, "the first round from the refund deadline");
+        assert_eq!(*short.last().unwrap(), MAKER_LOCK);
+        assert!(gaps(&short).iter().all(|gap| *gap == 60), "{short:?}");
+        let after: Vec<u64> = from_lock(searches)
+            .into_iter()
+            .filter(|at| *at < MAKER_LOCK + 20_000)
+            .collect();
+        assert_eq!(gaps(&after), doubling(300, 3_600, after.len() - 1));
+        assert!(after.len() > 6);
+    }
+
+    /// (t11) The wait for the claim of the maker payment to become final, entered after the maker payment's lock time
+    /// with the maker's claim of the taker payment final. With the search of the maker payment "not spent" (the
+    /// watcher's claim not mined) the pauses double and the claim is sent again in each round; with the taker's claim
+    /// of the maker payment found and not final the pause stays at the interval.
+    #[test]
+    fn t11_the_wait_for_the_claim_to_be_final_backs_off_only_without_an_open_spend() {
+        let mined_from = MAKER_LOCK + 20_000;
+        let (node, _) = secret_read_node(MAKER_LOCK + 100);
+        let maker = node.maker.clone();
+        *node.maker.maker_search.lock().unwrap() = Box::new(move |now, _| match now < mined_from {
+            true => spend(Spend::NotSpent),
+            false => claimed(&claim_with_secret()),
+        });
+        // The watcher's claim is final once it is mined.
+        *node.maker.finality.lock().unwrap() = Box::new(move |now, _| now >= mined_from);
+        assert_eq!(node.run(), Some(WatcherResult::ClaimedByWatcher));
+        let claims: Vec<u64> = maker.sent.lock().unwrap().iter().map(|(at, _)| *at).collect();
+        assert_eq!(
+            claims[0],
+            MAKER_LOCK + 300,
+            "the claim after the read at the lock time plus 300 seconds"
+        );
+        assert_eq!(gaps(&claims), doubling(300, 3_600, claims.len() - 1));
+        assert!(*claims.last().unwrap() + 3_600 >= mined_from);
+
+        let final_from = MAKER_LOCK + 5_000;
+        let (node, _) = secret_read_node(MAKER_LOCK + 100);
+        let looks = Arc::new(Mutex::new(Vec::new()));
+        let noted = looks.clone();
+        *node.maker.maker_search.lock().unwrap() = Box::new(move |now, _| {
+            noted.lock().unwrap().push(now);
+            claimed(TAKERS_CLAIM)
+        });
+        *node.maker.finality.lock().unwrap() = Box::new(move |now, _| now >= final_from);
+        assert_eq!(node.run(), Some(WatcherResult::ClaimedByTaker));
+        let looks = looks.lock().unwrap().clone();
+        assert_eq!(looks[0], MAKER_LOCK + 300);
+        assert!(gaps(&looks).iter().all(|gap| *gap == 300), "{looks:?}");
+        assert_eq!(*looks.last().unwrap(), final_from + 100);
+    }
+
+    /// (t12) The fetch of the taker payment by a job resumed before the maker payment's lock time, failing until long
+    /// after it: one search interval apart before that lock time, then the doubling.
+    #[test]
+    fn t12_the_fetch_of_the_taker_payment_on_a_resume_backs_off_after_the_lock_time() {
+        let fetched_from = MAKER_LOCK + 20_000;
+        let node = refund_scenario();
+        node.crash_when(passed_check(StoredCheck::Payment));
+        *node.taker.taker_fetch.lock().unwrap() = Box::new(move |now, _| match now < fetched_from {
+            true => Err("the server timed out".to_owned()),
+            false => Ok(WatcherAnswer::Passed(PAYMENT.to_vec())),
+        });
+        node.clock.set(MAKER_LOCK - 1_000);
+        let restarted = node.restarted();
+        assert_eq!(restarted.resume_one(), Some(WatcherResult::RefundedByWatcher));
+        let calls = node.taker.taker_fetch_calls.lock().unwrap().clone();
+        assert_eq!(calls[..4], [
+            MAKER_LOCK - 1_000,
+            MAKER_LOCK - 700,
+            MAKER_LOCK - 400,
+            MAKER_LOCK - 100
+        ]);
+        let after = from_lock(calls);
+        assert_eq!(after[0], MAKER_LOCK + 200);
+        assert_eq!(gaps(&after), doubling(300, 3_600, after.len() - 1));
+        assert!(*after.last().unwrap() >= fetched_from);
+    }
+
+    /// (t13) A stop of the node during a pause of one hour (the held refund after the maker payment's lock time, the
+    /// pause from the lock time plus 4500 seconds) ends the wait within one search interval; the row stays not ended.
+    #[test]
+    fn t13_a_stop_during_a_pause_of_an_hour_ends_the_wait_within_one_interval() {
+        let (node, gate_calls) = held_refund_node(|_| Ok(CanRefundHtlc::HaveToWait(7_200)));
+        let node = node.with_store();
+        let stop_at = MAKER_LOCK + 5_500;
+        node.env.stopping_from.store(stop_at, Ordering::SeqCst);
+        let result = node.run();
+        assert!(
+            matches!(&result, Some(WatcherResult::StoppedOnError(text)) if text.contains("stopping")),
+            "{result:?}"
+        );
+        assert_eq!(*gate_calls.lock().unwrap().last().unwrap(), MAKER_LOCK + 4_500);
+        let now = node.clock.now();
+        assert!(now >= stop_at && now - stop_at < 300, "stopped at {now}");
+        assert!(node.row().unwrap().ended.is_none());
+    }
+
+    /// (t14) A delayed search interval longer than the cap (`search_interval` 4000): every pause from the maker
+    /// payment's lock time on is the interval.
+    #[test]
+    fn t14_an_interval_longer_than_the_cap_is_the_pause() {
+        let node = refused_refund_after_lock(|k| match k {
+            10.. => refunded(REFUND_TEMPLATE),
+            _ => spend(Spend::NotSpent),
+        });
+        *node.env.conf.lock().unwrap() = serde_json::json!({"watcher_conf": {"search_interval": 4_000}});
+        assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
+        let rounds = from_lock(searches(&node));
+        assert_eq!(gaps(&rounds), [4_000; 9]);
+    }
+
+    /// (t15) The job's end ends a job that is in a pause of one hour (the held refund with the coin answering "wait"
+    /// to the end), within one search interval of the end.
+    #[test]
+    fn t15_the_jobs_end_ends_a_job_in_a_long_pause() {
+        let (node, gate_calls) = held_refund_node(|_| Ok(CanRefundHtlc::HaveToWait(7_200)));
+        let result = node.run();
+        assert!(
+            matches!(&result, Some(WatcherResult::StoppedOnError(text)) if text.contains("unsettled")),
+            "{result:?}"
+        );
+        let now = node.clock.now();
+        assert!(now >= JOB_END && now - JOB_END < 300, "ended at {now}");
+        let calls = from_lock(gate_calls.lock().unwrap().clone());
+        assert!(gaps(&calls)[4..].iter().all(|gap| *gap == 3_600));
+        assert!(refunds_sent(&node).is_empty());
+    }
+
+    /// (t16) The wait for the claim of the maker payment to become final, entered before the refund deadline (the
+    /// watcher's claim sent at start + 14,170 and not mined until the maker payment's lock time plus 1000 seconds): the
+    /// search interval before the refund deadline, a round at the refund deadline and at the claim deadline, at most
+    /// the short pause from the refund deadline up to that lock time, then the back-off.
+    #[test]
+    fn t16_the_wait_for_the_claim_to_be_final_runs_a_round_at_each_deadline() {
+        let mined_from = MAKER_LOCK + 1_000;
+        let (node, _) = secret_read_node(0);
+        let looks = Arc::new(Mutex::new(Vec::new()));
+        let noted = looks.clone();
+        *node.maker.maker_search.lock().unwrap() = Box::new(move |now, _| {
+            noted.lock().unwrap().push(now);
+            match now < mined_from {
+                true => spend(Spend::NotSpent),
+                false => claimed(&claim_with_secret()),
+            }
+        });
+        *node.maker.finality.lock().unwrap() = Box::new(move |now, _| now >= mined_from);
+        assert_eq!(node.run(), Some(WatcherResult::ClaimedByWatcher));
+        let expected: Vec<u64> = [14_170, 14_470, 14_770, 15_070]
+            .into_iter()
+            .map(|secs| START + secs)
+            .chain([
+                REFUND_DEADLINE,
+                REFUND_DEADLINE + 60,
+                REFUND_DEADLINE + 120,
+                CLAIM_DEADLINE,
+                CLAIM_DEADLINE + 60,
+                CLAIM_DEADLINE + 120,
+                MAKER_LOCK,
+                MAKER_LOCK + 300,
+                MAKER_LOCK + 900,
+                MAKER_LOCK + 2_100,
+            ])
+            .collect();
+        assert_eq!(*looks.lock().unwrap(), expected);
+        assert_eq!(node.maker.sent.lock().unwrap()[0].0, START + 14_170);
+    }
+
+    /// (t17) The wait after a claim, from the refund deadline on, with the maker's refund of the maker payment seen and
+    /// not final until the maker payment's lock time plus 10,000 seconds and the taker payment not spent: the refund
+    /// that is not final is an open spend, so from that lock time on the rounds stay one search interval apart and hold
+    /// the refund; the first round that reads the maker's refund final starts the refund.
+    #[test]
+    fn t17_a_makers_refund_not_final_keeps_the_wait_after_a_claim_at_the_interval() {
+        let node = node_with(
+            |_| (),
+            |maker| {
+                maker.maker_search = script(|now, _| match now >= START + 13_000 {
+                    true => refunded(MAKERS_REFUND),
+                    false => spend(Spend::NotSpent),
+                });
+                maker.finality = script(|now, _| now >= MAKER_LOCK + 10_000);
+            },
+        );
+        node.taker.never_final.lock().unwrap().push(MAKERS_CLAIM.to_vec());
+        seen_from_taker_lock(&node, |now| match now < START + 9_000 {
+            true => claimed(MAKERS_CLAIM),
+            false => spend(Spend::NotSpent),
+        });
+        assert_eq!(node.run(), Some(WatcherResult::RefundedByWatcher));
+        let refund_at = MAKER_LOCK + 10_200;
+        assert_eq!(refunds_sent(&node), [refund_at]);
+        // The wait after the refund searches at the moment of the refund too.
+        let mut rounds: Vec<u64> = from_lock(searches(&node))
+            .into_iter()
+            .filter(|at| *at <= refund_at)
+            .collect();
+        rounds.dedup();
+        assert_eq!(rounds[0], MAKER_LOCK, "{rounds:?}");
+        assert_eq!(*rounds.last().unwrap(), refund_at, "{rounds:?}");
+        assert!(gaps(&rounds).iter().all(|gap| *gap == 300), "{rounds:?}");
+    }
+
+    /// (t18) The wait after a claim entered with the maker payment refunded, whose first look, before the maker
+    /// payment's lock time, finds the maker payment claimed: that round pauses one search interval and does not count,
+    /// so the first round from the lock time on (whose looks give no answer) pauses the interval, and the doubling
+    /// starts after it.
+    #[test]
+    fn t18_a_hand_over_round_before_the_lock_time_does_not_count_for_the_back_off() {
+        // The taker claims the maker payment (seen from start + 3,000); the round of the wait for the claims at or after
+        // the lock time minus 200 seconds reads the maker payment refunded, the next look claimed, the later ones give
+        // no answer. The maker's claim of the taker payment is never final, and its search gives no answer from the
+        // lock time minus 300 seconds on.
+        let reads = Arc::new(AtomicUsize::new(0));
+        let looks = Arc::new(Mutex::new(Vec::new()));
+        let (read, noted) = (reads.clone(), looks.clone());
+        let node = node_with(
+            |taker| {
+                taker.taker_search = script(|now, _| match now < MAKER_LOCK - 300 {
+                    true => claimed(MAKERS_CLAIM),
+                    false => spend(Spend::Undetermined(undetermined_read())),
+                });
+                taker.finality = script(|_, _| false);
+            },
+            move |maker| {
+                maker.maker_search = script(move |now, _| {
+                    noted.lock().unwrap().push(now);
+                    if now < START + 3_000 {
+                        return spend(Spend::NotSpent);
+                    }
+                    match read.load(Ordering::SeqCst) {
+                        0 if now < MAKER_LOCK - 200 => claimed(TAKERS_CLAIM),
+                        0 => {
+                            read.store(1, Ordering::SeqCst);
+                            refunded(MAKERS_REFUND)
+                        },
+                        1 => {
+                            read.store(2, Ordering::SeqCst);
+                            claimed(TAKERS_CLAIM)
+                        },
+                        _ => spend(Spend::Undetermined(undetermined_read())),
+                    }
+                })
+            },
+        );
+        let _ = node.run();
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+        assert!(refunds_sent(&node).is_empty());
+        let looks: Vec<u64> = looks
+            .lock()
+            .unwrap()
+            .iter()
+            .copied()
+            .filter(|at| *at >= MAKER_LOCK - 200)
+            .take(6)
+            .collect();
+        // The refund is read at the claim deadline, where the marked wait's first look finds the maker payment claimed
+        // and pauses one search interval; from there the pauses are 300, 600 and 1,200 seconds.
+        assert_eq!(looks, [
+            CLAIM_DEADLINE,
+            CLAIM_DEADLINE,
+            CLAIM_DEADLINE + 300,
+            CLAIM_DEADLINE + 600,
+            CLAIM_DEADLINE + 1_200,
+            CLAIM_DEADLINE + 2_400,
+        ]);
     }
 }

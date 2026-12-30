@@ -125,6 +125,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   payment's lock time, instead of the taker payment's. A job whose claim carries a lock time outside the expected
   range ends at once with an error. Settings and details: [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers).
   Detail: PR #757; CRD ch.09 §9.10B, status note of 2026-12-27 ("each watcher job keeps two deadlines").
+- **From the maker payment's lock time on, a watcher job that only waits backs off.** Until now the waits that
+  follow the taker payment kept their short pause from the refund deadline until the job's end, 30 days later. The
+  short pause now ends at the maker payment's lock time. From then on each round that changes nothing doubles the
+  pause, from the search interval up to one hour, both with the job's delay, and a round that sees a change goes
+  back to the search interval. A job does not back off while it sees a spend of either payment that is not final
+  yet. This holds for every wait of the job, also while its refund of the taker payment waits for the taker coin. The
+  read of the secret of the maker's claim no longer doubles its pause before that lock time; it keeps the short
+  pauses and a look at each deadline, and so does the wait for a claim of the maker payment to become final.
+  Settings and details: [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PR #W1F; CRD ch.09 §9.10B,
+  status note of 2026-12-30.
 - **When a node refuses a swap transaction for its signature type, the swap now says so and points to the coins
   file.** A node can refuse a payment, the taker fee, a claim or a refund because the transaction is signed for the
   wrong type, for example when a coin's entry lacks its signature settings. The stored error of the step, the answer
