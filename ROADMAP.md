@@ -111,6 +111,14 @@ Read the breaking changes in the [`CHANGELOG`](CHANGELOG.md) before you upgrade.
   coinbase payment and a spend lookup that meet one no longer fail, and ZEC pays the ZIP 317 fee again with the
   current coins entry.
 
+### 0.6.2-beta.1 (2026-12-30)
+
+- A new node no longer logs a false error about its empty swap database at its first start.
+- Maker orders of a shielded coin (ARRR) are no longer cancelled or shrunk while the change of the node's own
+  transaction waits for a block.
+- When a node refuses a swap transaction because of its signature type, the swap now says so and points to the coin
+  file.
+
 ## Next
 
 These are the next larger pieces of work. No version or date is assigned to them here.

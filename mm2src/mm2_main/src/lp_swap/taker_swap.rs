@@ -20,6 +20,7 @@ use super::recovery_record::{record_run_refund_failure, record_run_refund_on_one
 use super::resumed_payment::{ask_after_failed_send, ask_already_sent_resumed, failed_send_undetermined_at_cap_text,
                              not_sent_after_bound_text, undetermined_at_cap_text, FailedSendStep, FailedSendWait,
                              PaymentQuestion, ResumedPaymentAnswer, ResumedPaymentPacing, RESUMED_PAYMENT_PACING};
+use super::signature_refusal::{say_refused_signature, with_signature_phrase};
 use super::stale_tip_watch::{sleep_observing_tip, StaleTipWatch};
 use super::swap_lock::{hand_over_if_lost, run_while_lock_held, LockOutcome, SwapLock, SwapLockOps};
 use super::swap_watcher::{use_watchers, SwapWatcherMsg, TakerSwapWatcherData, TAKER_WATCHER_REPEAT_SECS};
@@ -2665,6 +2666,9 @@ impl TakerSwap {
         let transaction = match fee_tx {
             Ok(t) => t,
             Err(err) => {
+                // CRD ch.51 §51.6M, status note of 2026-12-29, item 3: a refusal of the fee's signatures is named.
+                let ticker = self.taker_coin.ticker();
+                say_refused_signature(&self.uuid, "taker", ticker, "fee", &err.get_plain_text_format());
                 // CRD ch.51 §51.6M R140, R142: a send that kept its transaction is followed on a coin with the read.
                 let followed = followed_send(&self.taker_coin, &err);
                 let end = wait_if_followed(followed, &self.uuid, "taker", FollowedStep::Fee, Some(timeout), follow);
@@ -2696,7 +2700,7 @@ impl TakerSwap {
                             .fold(err.get_plain_text_format(), |text, bytes| {
                                 without_signed_fee(text, bytes)
                             });
-                        let text = with_wait_end(ERRL!("{}", text), wait_end);
+                        let text = with_signature_phrase(with_wait_end(ERRL!("{}", text), wait_end), ticker);
                         return Ok((Some(TakerSwapCommand::Finish), vec![
                             TakerSwapEvent::TakerFeeSendFailed(text.into()),
                         ]));
@@ -3076,18 +3080,24 @@ impl TakerSwap {
 
                     match payment_fut.compat().await {
                         Ok(t) => t,
-                        Err(err) => match self.taker_payment_after_failed_send(&err, pacing).await {
-                            Ok(found) => found,
-                            Err(text) => {
-                                // CRD ch.51, status note of 2026-12-14 after R50A: the event that ends the wait
-                                // after a failed send holds the transaction that the error of the send kept.
-                                return Ok((Some(TakerSwapCommand::Finish), vec![
-                                    TakerSwapEvent::TakerPaymentTransactionFailed(SwapError::of_failed_send(
-                                        ERRL!("{}", text),
-                                        err.get_tx().as_ref(),
-                                    )),
-                                ]));
-                            },
+                        Err(err) => {
+                            // CRD ch.51 §51.6M, status note of 2026-12-29, item 3: a refusal of the payment's
+                            // signatures is named.
+                            let ticker = self.taker_coin.ticker();
+                            say_refused_signature(&self.uuid, "taker", ticker, "payment", &err.get_plain_text_format());
+                            match self.taker_payment_after_failed_send(&err, pacing).await {
+                                Ok(found) => found,
+                                Err(text) => {
+                                    // CRD ch.51, status note of 2026-12-14 after R50A: the event that ends the wait
+                                    // after a failed send holds the transaction that the error of the send kept.
+                                    return Ok((Some(TakerSwapCommand::Finish), vec![
+                                        TakerSwapEvent::TakerPaymentTransactionFailed(SwapError::of_failed_send(
+                                            with_signature_phrase(ERRL!("{}", text), ticker),
+                                            err.get_tx().as_ref(),
+                                        )),
+                                    ]));
+                                },
+                            }
                         },
                     }
                 },
@@ -3966,6 +3976,9 @@ impl TakerSwap {
                 Ok(t) => break (t, true),
                 Err(err) => {
                     let rejection = err.get_plain_text_format();
+                    // CRD ch.51 §51.6M, status note of 2026-12-29, item 3: a refusal of the refund's signatures is
+                    // named.
+                    say_refused_signature(&self.uuid, "taker", self.taker_coin.ticker(), "refund", &rejection);
                     // R39.5.13: a refund the node rejected as non-final goes back to the gate until the
                     // refund deadline; nothing is published, the next attempt builds a fresh refund.
                     if let Some(node_text) = retried_refund_rejection(
@@ -4094,6 +4107,7 @@ impl TakerSwap {
                     // A new send that ended without one leaves the transaction of the first send, whose entry is
                     // written, unless the node is stopping.
                     let kept = tx_of_the_failure_event(&err, sent_again_for, self.ctx.is_stopping());
+                    let text = with_signature_phrase(text, self.taker_coin.ticker());
                     return Ok((Some(TakerSwapCommand::Finish), vec![
                         TakerSwapEvent::TakerPaymentRefundFailed(SwapError::of_failed_send(text, kept.as_ref())),
                     ]));
@@ -6540,6 +6554,67 @@ mod taker_swap_tests {
         assert_taker_payment_adopted(&result);
     }
 
+    /// CRD ch.51 T91 (§51.6M, status note of 2026-12-29, item 3), taker payment: a payment send that a server refused
+    /// for its signatures ends the step with a payment-failed event whose text starts with the phrase, and writes one
+    /// line at the error level, for an error that kept the transaction and for one that did not.
+    #[test]
+    fn t91_a_taker_payment_refused_for_its_signatures_is_named() {
+        use crate::mm2::lp_swap::kept_send_follow::scripted::{assert_no_server_text, refused_by_server,
+                                                              refused_signature_reasons};
+        use crate::mm2::lp_swap::signature_refusal::take_refused_signature_lines;
+
+        thread_local! {
+            static REFUSAL: std::cell::RefCell<Option<coins::TransactionErr>> = const { std::cell::RefCell::new(None) };
+        }
+        for (reason, group) in refused_signature_reasons() {
+            let text = refused_by_server(reason);
+            for err in [
+                coins::TransactionErr::TxRecoverable(eth_tx_for_test().into(), text.clone()),
+                coins::TransactionErr::Plain(text.clone()),
+            ] {
+                let swap = taker_swap_for_payment_stage();
+                let now = now_ms() / 1000;
+                swap.w().data.started_at = now;
+                swap.w().data.maker_payment_wait = now + 1000;
+                swap.w().data.taker_payment_lock = now + 100_000 - 3700;
+                TestCoin::htlc_key_is_random_per_swap.mock_safe(|_| MockResult::Return(false));
+                TestCoin::check_if_my_payment_sent
+                    .mock_safe(|_, _, _, _, _, _, _| MockResult::Return(Box::new(futures01::future::ok(None))));
+                TestCoin::check_if_my_payment_sent_after_failed_send
+                    .mock_safe(|_, _, _, _, _, _| MockResult::Return(None));
+                REFUSAL.with(|refusal| *refusal.borrow_mut() = Some(err));
+                TestCoin::send_taker_payment.mock_safe(|_, _, _, _, _, _, _| {
+                    let err = REFUSAL
+                        .with(|refusal| refusal.borrow().clone())
+                        .expect("the refusal is set");
+                    MockResult::Return(Box::new(futures01::future::err(err)))
+                });
+                take_refused_signature_lines();
+                let result = block_on(swap.send_taker_payment_paced(TEST_RESUMED_PACING)).unwrap();
+                let ticker = swap.taker_coin.ticker();
+                let phrase = group.phrase(ticker);
+                let stored = taker_payment_failed_text(&result);
+                let error = stored.strip_prefix(&format!("{phrase}; ")).unwrap_or_default();
+                assert!(
+                    error.contains(reason),
+                    "the stored text does not start with the phrase, followed by the send's error"
+                );
+                assert!(!error.contains(&phrase), "the stored text holds the phrase twice");
+                let line = format!(
+                    "Swap {} (taker payment, {}): {}",
+                    id_for_log(&swap.uuid),
+                    ticker,
+                    phrase
+                );
+                assert!(
+                    take_refused_signature_lines() == [line.clone()],
+                    "not one line at the error level per refused broadcast"
+                );
+                assert_no_server_text(&line);
+            }
+        }
+    }
+
     /// The same, taker: the read answers an error, in the fast phase and after it, and is asked again; the payment
     /// it then finds is adopted, and nothing is sent again.
     #[test]
@@ -8272,6 +8347,7 @@ mod taker_swap_tests {
                         ticker: "ticker".into(),
                         count: 24,
                         limit: 23,
+                        cause: Default::default(),
                     }),
                     false => Ok(()),
                 };
@@ -8305,6 +8381,29 @@ mod taker_swap_tests {
             assert_eq!(asked.len(), 1, "only the taker coin has places: {asked:?}");
             assert_eq!(asked[0].places, 2, "the fee and the payment");
             assert_eq!(asked[0].reserve_for, Some(*uuid.as_bytes()));
+        }
+
+        /// A shielded taker coin whose own change would cover the payment but is not confirmed yet stops the swap before
+        /// any fee is signed or sent, with the text of that cause (maintainer decision of 2026-12-30, Reloaded-original).
+        #[test]
+        fn unconfirmed_change_stops_the_swap_before_the_fee() {
+            let ctx = node_with_records();
+            let uuid = save_record_at_negotiated(&ctx);
+            script_fee_coin();
+            TestCoin::unconfirmed_chain_room.mock_safe(|_, _| {
+                let answer = Err(coins::ChainRoomRefusal::change_unconfirmed("ticker"));
+                MockResult::Return(Box::pin(async move { answer }))
+            });
+
+            let (command, events) = run_fee_step_from_record(&ctx, &uuid);
+
+            let error = fee_send_failed(&events);
+            assert!(
+                error.ends_with("ticker: the change of an own transaction is not confirmed yet"),
+                "{error}"
+            );
+            assert!(matches!(command, Some(TakerSwapCommand::Finish)));
+            assert_eq!((signed(), broadcast_asks()), (0, 0), "no fee was signed or sent");
         }
 
         /// A taker coin with room: the places are asked for in the step of the check, and the fee is sent.
@@ -12231,6 +12330,12 @@ mod taker_swap_tests {
         #[test]
         fn a_taker_fee_send_that_is_not_followed_fails_at_once() { scripted::check_a_send_that_is_not_followed(&FEE); }
 
+        /// T91, taker fee: a fee refused for its signatures is named in the failure event and in one line.
+        #[test]
+        fn t91_a_taker_fee_refused_for_its_signatures_is_named() {
+            scripted::check_a_refused_signature_is_named(&FEE, scripted::StoredText::Event);
+        }
+
         /// The refund step of a taker swap past its lock time whose refund send ends with `err`. Every look at
         /// the taker payment finds nothing and notes how many reads of the kept transaction came before it.
         fn refund_step_with(
@@ -12322,6 +12427,12 @@ mod taker_swap_tests {
         #[test]
         fn a_taker_refund_send_that_is_not_followed_fails_at_once() {
             scripted::check_a_send_that_is_not_followed(&REFUND);
+        }
+
+        /// T91, taker's refund: a refund refused for its signatures is named in the failure event and in one line.
+        #[test]
+        fn t91_a_taker_refund_refused_for_its_signatures_is_named() {
+            scripted::check_a_refused_signature_is_named(&REFUND, scripted::StoredText::Event);
         }
 
         // ---- one new send of the refund, when another transaction used the nonce of the kept one ----
@@ -14070,6 +14181,14 @@ mod taker_swap_tests {
         #[test]
         fn a_taker_claim_send_that_is_not_followed_goes_on_at_once() {
             followed::check_a_send_that_is_not_followed(&CLAIM);
+        }
+
+        /// T91, taker's claim: a claim refused for its signatures is named in the text of its entry in the record
+        /// file (R118), which a failed send of the claim writes in the place of an event (R145), and in one line. The
+        /// kind of the failure is tested with `claim_failure_kind` and through a request.
+        #[test]
+        fn t91_a_taker_claim_refused_for_its_signatures_is_named_in_its_entry_and_one_line() {
+            followed::check_a_refused_signature_is_named(&CLAIM, followed::StoredText::EntryOfAKeptSend);
         }
 
         /// R145: a later send of the run that kept its transaction is followed as the first one is; a transaction

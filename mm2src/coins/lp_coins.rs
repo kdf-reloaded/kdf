@@ -272,7 +272,7 @@ pub mod swap_evidence;
 pub use swap_evidence::{SwapEvidenceNodeNotInList, SwapEvidencePolicy};
 pub use utxo::chain_room::judge::{ChainRoomAsk, ChainRoomJudgement, ChainRoomState};
 pub use utxo::chain_room::{forget_unfinished_swap_places, note_unfinished_swap_places, unfinished_swap_places,
-                           ChainRoomRefusal, ChainRoomRequest, SwapKey};
+                           ChainRoomCause, ChainRoomRefusal, ChainRoomRequest, SwapKey};
 pub mod tendermint;
 #[cfg(target_arch = "wasm32")] pub mod tx_history_db;
 pub mod tx_history_streaming;

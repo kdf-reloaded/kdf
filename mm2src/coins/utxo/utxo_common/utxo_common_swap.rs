@@ -1941,6 +1941,99 @@ pub fn non_final_rejection(rejection: &str) -> Option<String> {
     Some(chars[from..to].iter().collect())
 }
 
+/// The reason a node gives when it refuses a transaction signed for the rules before its change of the signature hash
+/// at a height.
+const OLD_STYLE_SIG_FORK_ID: &str = "old-style-sig-fork-id";
+/// The reason a node gives when it refuses a transaction signed for the rules after its change of the signature hash at
+/// a height.
+const NEW_STYLE_SIG_FORK_ID: &str = "new-style-sig-fork-id";
+/// The reasons of [`SignatureRefusal::SignatureType`].
+const SIGNATURE_TYPE_REASONS: [&str; 2] = [OLD_STYLE_SIG_FORK_ID, NEW_STYLE_SIG_FORK_ID];
+
+/// The start of a node's refusal for a script check that every block applies, up to the opening parenthesis that the
+/// script error follows.
+const MANDATORY_SCRIPT_FLAG_PREFIX: &str = "mandatory-script-verify-flag-failed (";
+/// The start of a node's refusal for a script check of its own relay policy, up to the opening parenthesis that the
+/// script error follows.
+const NON_MANDATORY_SCRIPT_FLAG_PREFIX: &str = "non-mandatory-script-verify-flag (";
+/// The prefixes of [`SignatureRefusal::Signature`].
+const SCRIPT_FLAG_PREFIXES: [&str; 2] = [MANDATORY_SCRIPT_FLAG_PREFIX, NON_MANDATORY_SCRIPT_FLAG_PREFIX];
+
+/// The script error of a signature check whose result left the script false.
+const SCRIPT_EVAL_FALSE: &str = "Script evaluated without error but finished with a false/empty top stack element";
+/// The script error of a failed `OP_CHECKSIGVERIFY`.
+const SCRIPT_CHECKSIGVERIFY: &str = "Script failed an OP_CHECKSIGVERIFY operation";
+/// The script error of a failed `OP_CHECKMULTISIGVERIFY`.
+const SCRIPT_CHECKMULTISIGVERIFY: &str = "Script failed an OP_CHECKMULTISIGVERIFY operation";
+/// The script error of a failed signature check whose signature is not empty.
+const SCRIPT_SIG_NULLFAIL: &str = "Signature must be zero for failed CHECK(MULTI)SIG operation";
+/// The script error of a signature whose hash type the node does not accept.
+const SCRIPT_SIG_HASHTYPE: &str = "Signature hash type missing or not understood";
+/// The script error of a node that requires a fork identifier in the signature hash, for a signature without one.
+const SCRIPT_MUST_USE_FORKID: &str = "Signature must use SIGHASH_FORKID";
+/// The script error of a node that does not accept a fork identifier in the signature hash, for a signature with one.
+const SCRIPT_ILLEGAL_FORKID: &str = "Illegal use of SIGHASH_FORKID";
+/// The script errors of a failed signature check, one of which follows a prefix of [`SCRIPT_FLAG_PREFIXES`] at once.
+const SIGNATURE_SCRIPT_ERRORS: [&str; 7] = [
+    SCRIPT_EVAL_FALSE,
+    SCRIPT_CHECKSIGVERIFY,
+    SCRIPT_CHECKMULTISIGVERIFY,
+    SCRIPT_SIG_NULLFAIL,
+    SCRIPT_SIG_HASHTYPE,
+    SCRIPT_MUST_USE_FORKID,
+    SCRIPT_ILLEGAL_FORKID,
+];
+
+/// The group of a node's refusal of a transaction for its signatures (CRD ch.51 §51.6M, status note of 2026-12-29,
+/// item 1).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SignatureRefusal {
+    /// The node refused the signature type: the transaction is signed for the other side of the node's change of the
+    /// signature hash at a height.
+    SignatureType,
+    /// The node refused a signature: a script check of a signature failed.
+    Signature,
+}
+
+impl SignatureRefusal {
+    /// The phrase of the group for a transaction that `ticker` sent (item 2). It holds no other part of the refusal.
+    pub fn phrase(self, ticker: &str) -> String {
+        match self {
+            SignatureRefusal::SignatureType => format!(
+                "the node refused the signature type of the transaction; check fork_id and signature_version of \
+                 {ticker} in the coins file"
+            ),
+            SignatureRefusal::Signature => format!(
+                "the node refused a signature of the transaction; if {ticker} needs another signature type, check \
+                 fork_id and signature_version of {ticker} in the coins file"
+            ),
+        }
+    }
+}
+
+/// The group of item 1 that `rejection`, the text of a node's or a server's refusal of a broadcast, matches, case
+/// ignored; `None` for any other refusal. A server that relays a node's refusal keeps the node's text inside its own,
+/// so the reason is looked for anywhere in the text. A script error counts only right after one of the prefixes.
+pub fn signature_refusal(rejection: &str) -> Option<SignatureRefusal> {
+    // ASCII lowercasing keeps every byte offset.
+    let lowered = rejection.to_ascii_lowercase();
+    if SIGNATURE_TYPE_REASONS.iter().any(|reason| lowered.contains(reason)) {
+        return Some(SignatureRefusal::SignatureType);
+    }
+    let script_error_follows = |prefix: &str| {
+        lowered.match_indices(prefix).any(|(at, _)| {
+            let rest = &lowered[at + prefix.len()..];
+            SIGNATURE_SCRIPT_ERRORS
+                .iter()
+                .any(|error| rest.starts_with(&error.to_ascii_lowercase()))
+        })
+    };
+    SCRIPT_FLAG_PREFIXES
+        .iter()
+        .any(|prefix| script_error_follows(prefix))
+        .then_some(SignatureRefusal::Signature)
+}
+
 /// Decides refund eligibility from the wall clock `now` (seconds), the HTLC `locktime`, and a lazily
 /// obtained `(p2sh_locktime, mtp)` pair consulted only once the wall-clock lock-time has passed.
 fn refund_eligibility(now: u64, locktime: u64, p2sh_locktime_and_mtp: Option<(u32, u32)>) -> CanRefundHtlc {
@@ -4121,5 +4214,139 @@ mod refund_wait_tests {
         assert!(!is_taker_payment_refund_v2(&spend_with(Bytes::new())));
         // A push that claims more bytes than the script holds.
         assert!(!is_taker_payment_refund_v2(&spend_with(vec![0x4b, 0x01].into())));
+    }
+}
+
+/// CRD ch.51 T91: the refusals of a transaction for its signatures (§51.6M, status note of 2026-12-29).
+#[cfg(test)]
+mod signature_refusal_tests {
+    use super::*;
+
+    /// A signed transaction in hex, as a server quotes it after the node's text.
+    fn tx_hex() -> String { "0100000001e9a54be30d6481d6e4b9e943cfb8d7e7b908c6909d762c59f94b6b23533bbe32".repeat(4) }
+
+    /// The error of a broadcast that an Electrum server refused with the node's `reason`, followed by the transaction.
+    fn electrum_error(reason: &str) -> String {
+        format!(
+            "utxo_common_tx.rs:1] JsonRpcError {{ client_info: \"coin: RIN\", request: \
+             \"blockchain.transaction.broadcast\", error: Response(\"electrum1.example:50002\", \
+             Object({{\"code\": Number(1), \"message\": String(\"the transaction was rejected by network \
+             rules.\\n\\n{reason}\\n[{}]\")}})) }}",
+            tx_hex()
+        )
+    }
+
+    /// The error of a broadcast that a native node refused with `reason`.
+    fn native_error(reason: &str) -> String {
+        format!(
+            "utxo_common_tx.rs:1] JsonRpcError {{ client_info: \"coin: RIN\", request: \"sendrawtransaction\", \
+             error: Response(\"127.0.0.1:9332\", Object({{\"code\": Number(-26), \"message\": String(\"{reason}\")}})) }}"
+        )
+    }
+
+    /// The reasons of both groups, as a node gives them.
+    fn reasons() -> Vec<(String, SignatureRefusal)> {
+        let mut reasons: Vec<_> = SIGNATURE_TYPE_REASONS
+            .iter()
+            .map(|reason| (reason.to_string(), SignatureRefusal::SignatureType))
+            .collect();
+        for prefix in SCRIPT_FLAG_PREFIXES {
+            for error in SIGNATURE_SCRIPT_ERRORS {
+                reasons.push((format!("{prefix}{error})"), SignatureRefusal::Signature));
+            }
+        }
+        reasons
+    }
+
+    #[test]
+    fn t91_each_text_of_both_groups_is_matched_inside_a_server_error_and_a_node_error_in_any_case() {
+        let reasons = reasons();
+        assert_eq!(reasons.len(), 2 + 2 * 7);
+        for (reason, group) in reasons {
+            for text in [electrum_error(&reason), native_error(&reason)] {
+                for text in [text.clone(), text.to_uppercase(), text.to_lowercase()] {
+                    assert_eq!(signature_refusal(&text), Some(group), "{reason}");
+                }
+            }
+        }
+        // The texts as a node writes them.
+        assert_eq!(
+            signature_refusal(
+                "mandatory-script-verify-flag-failed (Signature must be zero for failed CHECK(MULTI)SIG operation)"
+            ),
+            Some(SignatureRefusal::Signature)
+        );
+        assert_eq!(
+            signature_refusal("non-mandatory-script-verify-flag (Signature must use SIGHASH_FORKID) (code 64)"),
+            Some(SignatureRefusal::Signature)
+        );
+        assert_eq!(
+            signature_refusal("Old-Style-Sig-Fork-Id (code 16)"),
+            Some(SignatureRefusal::SignatureType)
+        );
+    }
+
+    #[test]
+    fn t91_a_refusal_for_another_reason_is_not_matched() {
+        let not_after_the_prefix = format!(
+            "{MANDATORY_SCRIPT_FLAG_PREFIX}Operation not valid with the current stack size); {SCRIPT_CHECKSIGVERIFY}"
+        );
+        let after_a_space = format!("{NON_MANDATORY_SCRIPT_FLAG_PREFIX} {SCRIPT_SIG_NULLFAIL})");
+        let without_the_parenthesis = format!("mandatory-script-verify-flag-failed {SCRIPT_EVAL_FALSE}");
+        for reason in [
+            not_after_the_prefix,
+            after_a_space,
+            without_the_parenthesis,
+            MANDATORY_SCRIPT_FLAG_PREFIX.to_owned(),
+            NON_MANDATORY_SCRIPT_FLAG_PREFIX.to_owned(),
+            "mandatory-script-verify-flag-failed (Script failed an OP_EQUALVERIFY operation)".to_owned(),
+            "non-mandatory-script-verify-flag (Script failed an OP_EQUALVERIFY operation)".to_owned(),
+            "mandatory-script-verify-flag-failed (Locktime requirement not satisfied)".to_owned(),
+            "min relay fee not met, 200 < 1000".to_owned(),
+            "mempool min fee not met, 226 < 704".to_owned(),
+            "insufficient fee".to_owned(),
+            "non-final (code 64)".to_owned(),
+            "bad-txns-inputs-missingorspent".to_owned(),
+            "sig-fork-id".to_owned(),
+        ] {
+            for text in [electrum_error(&reason), native_error(&reason), reason.clone()] {
+                assert_eq!(signature_refusal(&text), None, "{reason}");
+            }
+        }
+    }
+
+    #[test]
+    fn t91_the_phrases_are_built_from_the_group_and_the_ticker() {
+        assert_eq!(
+            SignatureRefusal::SignatureType.phrase("RIN"),
+            "the node refused the signature type of the transaction; check fork_id and signature_version of RIN in \
+             the coins file"
+        );
+        assert_eq!(
+            SignatureRefusal::Signature.phrase("RIN"),
+            "the node refused a signature of the transaction; if RIN needs another signature type, check fork_id \
+             and signature_version of RIN in the coins file"
+        );
+    }
+
+    #[test]
+    fn t91_a_phrase_holds_no_part_of_the_server_text() {
+        const HOST: &str = "leaky-host.example";
+        const URL: &str = "https://leaky-host.example:50002/path";
+        let tx = tx_hex();
+        for (reason, group) in reasons() {
+            let text = format!("{} at {HOST} ({URL}) {tx}", electrum_error(&reason));
+            let refusal = signature_refusal(&text);
+            assert_eq!(refusal, Some(group), "the refusal is not matched");
+            let phrase = refusal.map(|refusal| refusal.phrase("RIN")).unwrap_or_default();
+            assert!(!phrase.contains(HOST), "the phrase holds a part of the server text");
+            assert!(!phrase.contains(URL), "the phrase holds a part of the server text");
+            assert!(!phrase.contains(&tx), "the phrase holds a part of the server text");
+            assert!(
+                !phrase.contains(&tx[..16]),
+                "the phrase holds a part of the server text"
+            );
+            assert!(!phrase.contains(&reason), "the phrase holds a part of the server text");
+        }
     }
 }
