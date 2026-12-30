@@ -181,6 +181,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 #### Swaps
 
+- **The taker's lock-time refund of its funding now uses the timelock branch.** In a version-two swap on UTXO coins,
+  the taker's refund of its funding by lock time now pushes the script data `[OP_1]`, which selects the timelock
+  branch of the funding script, as the lock-time refunds of the maker payment and of the taker payment already do.
+  Every version-two spend builder now takes its script data from one small function, and tests check the branch
+  each one selects in its script. Detail: PR #R18N; CRD ch.15, status note of 2026-12-30 after R18.
 - **`recover_funds_of_swap` recovers a version-two swap that ended at the deadline of a chain read outside its refund
   steps.** Four such endings were refused although funds were on chain, a known limitation of 0.6.0: the taker's
   search for the maker's claim of the taker payment, the taker's read of the maker payment's confirmation, the

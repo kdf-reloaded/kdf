@@ -449,6 +449,26 @@ taker-secret-hash, and script-data `[OP_1, OP_0]` (the funding
 script's outer timelock branch is the true arm of the outer
 `OP_IF`).
 
+> **Status note (2026-12-30, Reloaded-original, clean side; maintainer
+> decision of 2026-12-30): the taker's refund of its funding by lock time
+> uses the script data `[OP_1]`.** This note replaces the script data of
+> R18; the rest of R18 stays as written. No reference input was used. It
+> needs no Dirty Gate pass.
+>
+> - *The rule.* Each `OP_IF` of the redeem script reads the item on top of
+>   the stack. The last push of the script data, the one just below the
+>   redeem script, is read by the outer `OP_IF`, and the push below it by a
+>   nested `OP_IF`. The funding script's outer timelock branch is the true
+>   arm of its outer `OP_IF`, so the script data `[OP_1]` alone selects it,
+>   as for the refunds by lock time of R13 and R24.
+> - *The input script* of this refund is therefore `[taker_sig, OP_1,
+>   redeem_script]`. Every other version-two spend keeps its script data.
+> - *Compatibility.* The taker sends this refund alone, and no peer
+>   validates it, so nothing that a peer sends or validates changes. The
+>   maker's search for the funding spend reads the new form as the refund
+>   by lock time, in this version and in earlier ones, which read the flag
+>   right after the signature.
+
 **R19.** `refund_taker_funding_secret` is the bound immediate
 refund: taker reveals her own secret on the funding script's
 inner secret-reveal branch. The script-data byte sequence MUST be
@@ -1278,6 +1298,11 @@ non-participation noted in chapter 16 R23.
   and the cleared facts of chapter 59 R59.4.7. The forbidden corpus was not
   consulted, and it needs no Dirty Gate pass. No cleared sentence was
   edited.
+- *Reloaded-original addition (2026-12-30): the status note after R18 on
+  the script data of the taker's refund of its funding by lock time.*
+  Written from this repository's own code and the script engine's public
+  rules. The forbidden corpus was not consulted, and it needs no Dirty Gate
+  pass. No cleared sentence was edited.
 - *Reloaded-original addition (2026-12-30): the pointer after R16 on the
   funding and the maker payment saved before their broadcast.* Written
   from this repository's own code and chapter 52. The forbidden corpus was
