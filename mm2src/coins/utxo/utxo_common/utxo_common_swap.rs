@@ -4379,14 +4379,20 @@ mod refund_wait_tests {
             direct_push(&[0x80]),
             direct_push(&[0, 0x80]),
         ];
-        for t in &trues {
+        for (i, t) in trues.iter().enumerate() {
             let refund = script_of(&[signature.clone(), t.clone(), redeem.clone()]);
-            assert!(is_taker_payment_refund_v2(&spend_with(refund)), "{t:02x?}");
+            assert!(
+                is_taker_payment_refund_v2(&spend_with(refund)),
+                "refund case: true form {i}"
+            );
             // An item before the branch item does not count.
             let refund = script_of(&[signature.clone(), falses[0].clone(), t.clone(), redeem.clone()]);
-            assert!(is_taker_payment_refund_v2(&spend_with(refund)), "{t:02x?}");
+            assert!(
+                is_taker_payment_refund_v2(&spend_with(refund)),
+                "refund case after a false item: true form {i}"
+            );
         }
-        for f in &falses {
+        for (i, f) in falses.iter().enumerate() {
             let claim = script_of(&[
                 signature.clone(),
                 direct_push(&[0x43; 72]),
@@ -4394,9 +4400,15 @@ mod refund_wait_tests {
                 f.clone(),
                 redeem.clone(),
             ]);
-            assert!(!is_taker_payment_refund_v2(&spend_with(claim)), "{f:02x?}");
+            assert!(
+                !is_taker_payment_refund_v2(&spend_with(claim)),
+                "claim case: false form {i}"
+            );
             let claim = script_of(&[signature.clone(), trues[0].clone(), f.clone(), redeem.clone()]);
-            assert!(!is_taker_payment_refund_v2(&spend_with(claim)), "{f:02x?}");
+            assert!(
+                !is_taker_payment_refund_v2(&spend_with(claim)),
+                "claim case below a true item: false form {i}"
+            );
         }
         assert!(!is_taker_payment_refund_v2(&spend_with(claim_script_sig())));
 

@@ -6816,33 +6816,37 @@ mod x5_v2_spend_reader_tests {
     #[test]
     fn x5_t2_each_funding_branch_with_other_push_forms_of_its_items() {
         let hash = &hashes()[0];
-        for t in trues() {
+        for (i, t) in trues().into_iter().enumerate() {
             let timelock = spend(&[vec![sig(), t.clone(), redeem(hash)]]);
-            assert_eq!(branch(&timelock, hash), FundingSpendBranchTag::Timelock, "{t:02x?}");
-            for f in falses() {
+            assert_eq!(
+                branch(&timelock, hash),
+                FundingSpendBranchTag::Timelock,
+                "true form {i}"
+            );
+            for (j, f) in falses().into_iter().enumerate() {
                 // An outer true decides whatever lies below it.
                 let timelock = spend(&[vec![sig(), f.clone(), t.clone(), redeem(hash)]]);
                 assert_eq!(
                     branch(&timelock, hash),
                     FundingSpendBranchTag::Timelock,
-                    "{t:02x?} {f:02x?}"
+                    "timelock case: true form {i}, false form {j}"
                 );
 
                 let cooperative = spend(&[vec![other_sig(), sig(), t.clone(), f.clone(), redeem(hash)]]);
                 assert_eq!(
                     branch(&cooperative, hash),
                     FundingSpendBranchTag::Cooperative,
-                    "{t:02x?} {f:02x?}"
+                    "cooperative case: true form {i}, false form {j}"
                 );
             }
         }
-        for inner in falses() {
-            for outer in falses() {
+        for (i, inner) in falses().into_iter().enumerate() {
+            for (j, outer) in falses().into_iter().enumerate() {
                 let secret = spend(&[vec![sig(), push(&SECRET), inner.clone(), outer.clone(), redeem(hash)]]);
                 assert_eq!(
                     branch(&secret, hash),
                     FundingSpendBranchTag::Secret(Some(SECRET)),
-                    "{inner:02x?} {outer:02x?}"
+                    "secret case: inner false form {i}, outer false form {j}"
                 );
             }
         }
@@ -6959,11 +6963,11 @@ mod x5_v2_spend_reader_tests {
                 // Fewer pushes than the outer item and the redeem script.
                 vec![push(&SECRET)],
             ];
-            for items in with_secret {
+            for (i, items) in with_secret.into_iter().enumerate() {
                 assert_eq!(
-                    branch(&spend(&[items.clone()]), &hash),
+                    branch(&spend(&[items]), &hash),
                     FundingSpendBranchTag::Secret(Some(SECRET)),
-                    "{items:02x?}"
+                    "with_secret case {i}"
                 );
             }
             // An outer false with no inner item, and the secret in another input.
@@ -6978,11 +6982,11 @@ mod x5_v2_spend_reader_tests {
                 vec![redeem(&hash)],
                 vec![],
             ];
-            for items in without_secret {
+            for (i, items) in without_secret.into_iter().enumerate() {
                 assert_eq!(
-                    branch(&spend(&[items.clone()]), &hash),
+                    branch(&spend(&[items]), &hash),
                     FundingSpendBranchTag::Cooperative,
-                    "{items:02x?}"
+                    "without_secret case {i}"
                 );
             }
         }
