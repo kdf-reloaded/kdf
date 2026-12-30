@@ -542,6 +542,9 @@ impl MmCoin for TestCoin {
 
     async fn unconfirmed_chain_changed(&self, _last: crate::ChainRoomState) -> bool { false }
 
+    /// A test double has no unconfirmed change; a test that needs some mocks this.
+    async fn own_unconfirmed_change(&self) -> BigDecimal { BigDecimal::from(0) }
+
     fn reserve_chain_places(&self, _uuid: crate::SwapKey, _places: u32) {}
 
     fn release_chain_place(&self, _uuid: &crate::SwapKey) {}

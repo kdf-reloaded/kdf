@@ -114,6 +114,7 @@ fn the_rule_allows_up_to_the_limit_less_the_margin() {
         ticker: "RIN".into(),
         count: 24,
         limit: 23,
+        cause: Default::default(),
     });
     assert_eq!(
         refusal.to_string(),
@@ -1109,4 +1110,19 @@ fn a_token_withdraw_counts_the_start_up_entries_of_its_platform() {
     assert_eq!(fields.chain_places.reserved(), 0);
     pending.forget(&SWAP_A);
     withdraw().unwrap();
+}
+
+#[test]
+fn the_texts_of_both_causes_read_as_before_and_as_new() {
+    assert_eq!(
+        chain_room_verdict("RIN", 25, 21, 1, 2).unwrap_err().to_string(),
+        "RIN: too many of this wallet's transactions are waiting for a block (24 of 23); wait for the next block and \
+         try again"
+    );
+    let refusal = ChainRoomRefusal::change_unconfirmed("ARRR");
+    assert_eq!(refusal.cause, ChainRoomCause::ChangeUnconfirmed);
+    assert_eq!(
+        refusal.to_string(),
+        "ARRR: the change of an own transaction is not confirmed yet"
+    );
 }

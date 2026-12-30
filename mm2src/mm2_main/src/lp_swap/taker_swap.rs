@@ -8603,6 +8603,7 @@ mod taker_swap_tests {
                         ticker: "ticker".into(),
                         count: 24,
                         limit: 23,
+                        cause: Default::default(),
                     }),
                     false => Ok(()),
                 };
@@ -8636,6 +8637,29 @@ mod taker_swap_tests {
             assert_eq!(asked.len(), 1, "only the taker coin has places: {asked:?}");
             assert_eq!(asked[0].places, 2, "the fee and the payment");
             assert_eq!(asked[0].reserve_for, Some(*uuid.as_bytes()));
+        }
+
+        /// A shielded taker coin whose own change would cover the payment but is not confirmed yet stops the swap before
+        /// any fee is signed or sent, with the text of that cause (maintainer decision of 2026-12-30, Reloaded-original).
+        #[test]
+        fn unconfirmed_change_stops_the_swap_before_the_fee() {
+            let ctx = node_with_records();
+            let uuid = save_record_at_negotiated(&ctx);
+            script_fee_coin();
+            TestCoin::unconfirmed_chain_room.mock_safe(|_, _| {
+                let answer = Err(coins::ChainRoomRefusal::change_unconfirmed("ticker"));
+                MockResult::Return(Box::pin(async move { answer }))
+            });
+
+            let (command, events) = run_fee_step_from_record(&ctx, &uuid);
+
+            let error = fee_send_failed(&events);
+            assert!(
+                error.ends_with("ticker: the change of an own transaction is not confirmed yet"),
+                "{error}"
+            );
+            assert!(matches!(command, Some(TakerSwapCommand::Finish)));
+            assert_eq!((signed(), broadcast_asks()), (0, 0), "no fee was signed or sent");
         }
 
         /// A taker coin with room: the places are asked for in the step of the check, and the fee is sent.

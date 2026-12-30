@@ -3526,6 +3526,27 @@ impl ZCoin {
         *self.z_fields.pending_receipts.lock().unwrap() = rebuilt;
     }
 
+    /// The spendable value and the value of the node's own unconfirmed change, in zatoshi. Light mode reads the wallet
+    /// database (the wallet's own unmined notes, not the pending receipts); native mode reads the daemon's listing.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn spendable_and_own_change(&self) -> Result<(u64, u64), String> {
+        if self.is_light() {
+            let scanned = self
+                .shielded_history()
+                .scanned_balance(self.z_fields.consensus_params.clone())?;
+            return Ok((scanned.spendable, unmined_value(&scanned.unmined_notes)?));
+        }
+        let unspents = self.my_z_unspents_ordered().await.map_err(|e| e.to_string())?;
+        native_spendable_and_own_change(&unspents, self.decimals())
+    }
+
+    /// What the judgement of the room needs: the figures of [`Self::spendable_and_own_change`] and the coin's fee.
+    async fn change_room_inputs(&self) -> Result<((u64, u64), BigDecimal), String> {
+        let figures = self.spendable_and_own_change().await?;
+        let fee = self.get_one_kbyte_tx_fee().await.map_err(|e| e.to_string())?;
+        Ok((figures, fee))
+    }
+
     /// The non-spendable balance, in zatoshi: the pending wallet-owned mempool outputs
     /// (R39.8.0ag) plus the value of `unmined_notes`, the wallet's own unmined outputs the wallet
     /// database holds (R39.8.0ag1). A pending receipt for an output that is also one of
@@ -3556,6 +3577,76 @@ impl ZCoin {
         unmined_value(unmined_notes)?
             .checked_add(pending_only)
             .ok_or_else(|| "Shielded non-spendable balance overflow".to_owned())
+    }
+}
+
+/// The browser build keeps no shielded balance (0.6.1 reports zero there), so there are no figures: the own change is
+/// 0 and the room judgement answers room, quietly.
+#[cfg(target_arch = "wasm32")]
+impl ZCoin {
+    async fn change_room_inputs(&self) -> Result<((u64, u64), BigDecimal), String> { Ok(((0, 0), BigDecimal::from(0))) }
+
+    async fn spendable_and_own_change(&self) -> Result<(u64, u64), String> { Ok((0, 0)) }
+}
+
+/// The spendable value and the value of the node's own unconfirmed change, in zatoshi, from the unspent notes a
+/// native daemon lists with zero confirmations. A note with confirmations is spendable; one without is own change
+/// only when the daemon marks it as change of a transaction of this wallet, so pending receipts from other senders
+/// are not counted.
+///
+/// Limit: whether a zero-confirmation note is change rests on the meaning of the daemon's `change` field of
+/// `z_listunspent` (the note went back to an address of this wallet that sent the transaction); nothing else tells it
+/// apart. A native daemon reports no new block by itself, so the judgement of the pause is made again only when the
+/// block height moves (see `unconfirmed_chain_changed`), not at an own send between two blocks.
+#[cfg(not(target_arch = "wasm32"))]
+fn native_spendable_and_own_change(unspents: &[ZUnspent], decimals: u8) -> Result<(u64, u64), String> {
+    let mut spendable = 0u64;
+    let mut change = 0u64;
+    for unspent in unspents {
+        let sat = sat_from_big_decimal(&unspent.amount.to_decimal(), decimals).map_err(|e| e.to_string())?;
+        let total = if unspent.confirmations > 0 {
+            &mut spendable
+        } else if unspent.change {
+            &mut change
+        } else {
+            continue;
+        };
+        *total = total
+            .checked_add(sat)
+            .ok_or_else(|| "Shielded note value overflow".to_owned())?;
+    }
+    Ok((spendable, change))
+}
+
+/// Whether a send of `amount` plus `fee` has to wait for the node's own change (`change_sat`) to be confirmed
+/// (maintainer decision of 2026-12-30, Reloaded-original). It has to wait only when all three hold: there is such
+/// change; the spendable notes, less what the running swaps still pay (`locked`), cannot fund the send; and the
+/// spendable notes plus the change, less `locked`, can. In every other case the answer is room, and the send then
+/// passes or fails on its own balance check, as before: with no change there is nothing to wait for, and when not even
+/// the change would cover the send, waiting would not help. The same rule serves the check of a single request (swap
+/// start, order placement, taker order) and the judgement of a maker's pause.
+///
+/// # Errors
+///
+/// The refusal naming the unconfirmed change.
+pub(crate) fn change_room_verdict(
+    ticker: &str,
+    decimals: u8,
+    figures: (u64, u64),
+    locked: &BigDecimal,
+    amount: &BigDecimal,
+    fee: &BigDecimal,
+) -> Result<(), crate::ChainRoomRefusal> {
+    let (spendable_sat, change_sat) = figures;
+    if change_sat == 0 {
+        return Ok(());
+    }
+    let available = big_decimal_from_sat_unsigned(spendable_sat, decimals) - locked;
+    let needed = amount + fee;
+    if available >= needed || available + big_decimal_from_sat_unsigned(change_sat, decimals) < needed {
+        Ok(())
+    } else {
+        Err(crate::ChainRoomRefusal::change_unconfirmed(ticker))
     }
 }
 
@@ -4166,6 +4257,111 @@ impl MmCoin for ZCoin {
     async fn swap_evidence_ready_for_pause(&self) -> Result<(), String> {
         self.swap_evidence_ready_in(crate::swap_evidence::ReadyMode::Pause)
             .await
+    }
+
+    /// The value of the wallet's own unmined notes (light mode) or zero-confirmation change notes (native mode). A
+    /// failed read counts nothing, which is the sizing as it was before this value existed.
+    async fn own_unconfirmed_change(&self) -> BigDecimal {
+        match self.spendable_and_own_change().await {
+            Ok((_, change)) => big_decimal_from_sat_unsigned(change, self.decimals()),
+            Err(e) => {
+                log::warn!(
+                    "ZCoin own unconfirmed change of {} could not be read: {}",
+                    self.ticker(),
+                    e
+                );
+                BigDecimal::from(0)
+            },
+        }
+    }
+
+    /// A send that the spendable notes cannot fund while the node's own change is not confirmed yet has no room
+    /// (maintainer decision of 2026-12-30, Reloaded-original). No place is reserved: a shielded coin keeps no ledger.
+    /// When the figures cannot be read there is no refusal; the send fails on its own balance check.
+    async fn unconfirmed_chain_room(&self, request: crate::ChainRoomRequest) -> Result<(), crate::ChainRoomRefusal> {
+        match self.change_room_inputs().await {
+            Ok((figures, fee)) => change_room_verdict(
+                self.ticker(),
+                self.decimals(),
+                figures,
+                &request.locked,
+                &request.amount,
+                &fee,
+            ),
+            Err(e) => {
+                log::warn!("ZCoin {} change room could not be judged: {}", self.ticker(), e);
+                Ok(())
+            },
+        }
+    }
+
+    async fn unconfirmed_chain_rooms(
+        &self,
+        asks: Vec<crate::ChainRoomAsk>,
+        locked: BigDecimal,
+    ) -> crate::ChainRoomJudgement {
+        let ((spendable, change), fee) = match self.change_room_inputs().await {
+            Ok(inputs) => inputs,
+            Err(e) => {
+                log::warn!("ZCoin {} change room could not be judged: {}", self.ticker(), e);
+                // Room for all, to be judged again at the next pass.
+                return crate::ChainRoomJudgement {
+                    state: None,
+                    ..crate::ChainRoomJudgement::room_for_all(asks.len())
+                };
+            },
+        };
+        let answers = asks
+            .iter()
+            .map(|ask| {
+                change_room_verdict(
+                    self.ticker(),
+                    self.decimals(),
+                    (spendable, change),
+                    &locked,
+                    &ask.amount,
+                    &fee,
+                )
+            })
+            .collect();
+        // The browser build has nothing that changes: one fixed state, so the coin is judged once.
+        let state = if cfg!(target_arch = "wasm32") {
+            Some(crate::ChainRoomState::default())
+        } else if self.is_light() {
+            Some(crate::ChainRoomState {
+                shielded: Some((spendable, change)),
+                ..Default::default()
+            })
+        } else {
+            // A native daemon reports no change by itself: the block height tells that a block came.
+            self.current_block()
+                .compat()
+                .await
+                .ok()
+                .map(|height| crate::ChainRoomState {
+                    height: Some(height),
+                    ..Default::default()
+                })
+        };
+        crate::ChainRoomJudgement { answers, state }
+    }
+
+    /// Light mode compares the figures of the wallet database, which a scanned block or an own send moves and which
+    /// cost no request to the backend; a native daemon is asked for its height.
+    async fn unconfirmed_chain_changed(&self, last: crate::ChainRoomState) -> bool {
+        if cfg!(target_arch = "wasm32") {
+            return false;
+        }
+        if self.is_light() {
+            return match self.spendable_and_own_change().await {
+                Ok(figures) => last.shielded != Some(figures),
+                Err(_) => false,
+            };
+        }
+        match (last.height, self.current_block().compat().await) {
+            (Some(last), Ok(now)) => now != last,
+            _ => false,
+        }
     }
 
     /// Reports the coin as non-tradeable while the Ironwood swap freeze is in
@@ -4930,5 +5126,79 @@ mod swap_evidence_tests {
             );
             assert!(zcoin_swap_evidence_policy("ARRR", Some("a.example"), &ZcoinBackend::Native).is_err());
         }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod shielded_change_room_tests {
+    use super::*;
+
+    const DECIMALS: u8 = 8;
+
+    fn unspent(txid: u8, confirmations: u32, amount: &str, change: bool) -> ZUnspent {
+        ZUnspent {
+            txid: H256Json::from([txid; 32]),
+            out_index: 0,
+            confirmations,
+            raw_confirmations: None,
+            spendable: confirmations > 0,
+            address: "zs1test".to_owned(),
+            amount: MmNumber::from(amount.parse::<BigDecimal>().unwrap()),
+            memo: BytesJson::default(),
+            change,
+        }
+    }
+
+    fn sat(amount: &str) -> u64 { sat_from_big_decimal(&amount.parse().unwrap(), DECIMALS).unwrap() }
+
+    /// Only the zero-confirmation notes the daemon marks as change count as the node's own; a pending receipt from
+    /// another sender and a confirmed note do not.
+    #[test]
+    fn native_mode_counts_only_zero_confirmation_change() {
+        let unspents = [
+            unspent(1, 3, "2", false),
+            unspent(2, 1, "1", true),
+            unspent(3, 0, "4", true),
+            unspent(4, 0, "8", false),
+        ];
+        assert_eq!(
+            native_spendable_and_own_change(&unspents, DECIMALS),
+            Ok((sat("3"), sat("4")))
+        );
+        assert_eq!(native_spendable_and_own_change(&[], DECIMALS), Ok((0, 0)));
+    }
+
+    fn verdict(figures: (u64, u64), locked: &str, amount: &str) -> Result<(), crate::ChainRoomRefusal> {
+        change_room_verdict(
+            "ARRR",
+            DECIMALS,
+            figures,
+            &locked.parse().unwrap(),
+            &amount.parse().unwrap(),
+            &"0.0001".parse().unwrap(),
+        )
+    }
+
+    /// The wait needs all three: unconfirmed own change, spendable notes that cannot fund the send, and spendable
+    /// notes plus the change that can.
+    #[test]
+    fn the_wait_needs_change_that_would_cover_the_send() {
+        // No own change: nothing to wait for, whatever the spendable value.
+        assert_eq!(verdict((0, 0), "0", "1"), Ok(()));
+        // Nothing spendable, and change that covers the amount and the fee.
+        let refusal = verdict((0, sat("5")), "0", "1").unwrap_err();
+        assert_eq!(refusal, crate::ChainRoomRefusal::change_unconfirmed("ARRR"));
+        // Change just enough, and one zatoshi short.
+        assert!(verdict((0, sat("1.0001")), "0", "1").is_err());
+        assert_eq!(verdict((0, sat("1.0001") - 1), "0", "1"), Ok(()));
+        // Another note funds the amount and the fee: no wait.
+        assert_eq!(verdict((sat("1.0001"), sat("5")), "0", "1"), Ok(()));
+        // The fee is not covered by the spendable notes, the change covers it.
+        assert!(verdict((sat("1"), sat("5")), "0", "1").is_err());
+        // What the running swaps still pay is not available.
+        assert!(verdict((sat("2"), sat("5")), "1.5", "1").is_err());
+        assert_eq!(verdict((sat("2.6"), sat("5")), "1.5", "1"), Ok(()));
+        // Spendable and change together fall short of what is locked and asked: waiting would not help.
+        assert_eq!(verdict((sat("2"), sat("0.5")), "1.5", "1"), Ok(()));
     }
 }
