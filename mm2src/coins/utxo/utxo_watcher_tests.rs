@@ -867,8 +867,9 @@ fn show_history(server: &StubServer, payment: &UtxoTx, spend: Option<&UtxoTx>) {
     server.set_result("blockchain.scripthash.get_history", json!(history));
 }
 
-/// A spend of the payment of `swap` whose scriptSig selects neither branch.
-fn unclassified_spend(swap: &Swap) -> UtxoTx {
+/// A spend of the payment of `swap` whose branch item is a three-byte push of `0x02` bytes, which the script engine
+/// reads as true: the refund branch (CRD ch.51, status note of 2026-12-30 at the end of §51.6E).
+fn refund_with_a_three_byte_branch_item(swap: &Swap) -> UtxoTx {
     let mut spend = swap.spend(None);
     spend.inputs[0].script_sig = Builder::default()
         .push_bytes(&[1; 9])
@@ -894,8 +895,8 @@ fn taker_search_input<'a>(
     }
 }
 
-/// T: the taker-payment spend search over two agreeing Electrum servers: claim, refund, neither branch, not spent,
-/// undetermined, and a payment that does not pay the HTLC.
+/// T: the taker-payment spend search over two agreeing Electrum servers: claim, refund (also by another true branch
+/// item), not spent, undetermined, and a payment that does not pay the HTLC.
 #[test]
 fn the_taker_payment_spend_search_over_electrum() {
     block_on(async {
@@ -919,9 +920,12 @@ fn the_taker_payment_spend_search_over_electrum() {
         show(Some(&refund), Some(&refund));
         assert!(matches!(search().await.unwrap().spend, WatcherSpend::Refunded(_)));
 
-        let neither = unclassified_spend(&swap);
-        show(Some(&neither), Some(&neither));
-        assert!(search().await.is_err(), "neither branch is an error");
+        let other_true_item = refund_with_a_three_byte_branch_item(&swap);
+        show(Some(&other_true_item), Some(&other_true_item));
+        assert!(
+            matches!(search().await.unwrap().spend, WatcherSpend::Refunded(_)),
+            "another true branch item is a refund"
+        );
 
         show(None, None);
         assert!(
@@ -1457,14 +1461,56 @@ fn native_daemon_without_the_block_hash_argument_finds_the_spend() {
     assert!(matches!(found.spend, WatcherSpend::Claimed(_)), "the expected spend");
 }
 
-/// T: a spend whose scriptSig selects neither branch is an error on the daemon too.
+/// T: a spend whose branch item is another value that reads true is a refund on the daemon too (CRD ch.51, status
+/// note of 2026-12-30 at the end of §51.6E).
 #[test]
-fn native_spend_of_neither_branch_is_an_error() {
+fn native_spend_with_another_true_branch_item_is_a_refund() {
     let swap = Swap::new();
     let daemon = Daemon::new(START_BLOCK, START_BLOCK);
-    daemon.put(START_BLOCK, unclassified_spend(&swap));
+    daemon.put(START_BLOCK, refund_with_a_three_byte_branch_item(&swap));
     let coin = daemon.coin();
-    assert!(native_search(&coin, &swap, None).is_err());
+    let found = native_search(&coin, &swap, None).unwrap();
+    assert!(matches!(found.spend, WatcherSpend::Refunded(_)), "the expected spend");
+}
+
+/// (u8) T: a claim whose branch item is a one-byte zero push is a claim for the watcher: in the taker-payment search
+/// and in the maker-payment search (which has no secret hash) over two agreeing Electrum servers, and on the daemon
+/// (CRD ch.51, status note of 2026-12-30 at the end of §51.6E).
+#[test]
+fn a_claim_with_a_one_byte_zero_branch_item_is_a_claim_for_the_watcher() {
+    block_on(async {
+        let servers = start_servers(2).await;
+        let swap = Swap::new();
+        let coin = utxo_coin_from_fields(adopted_fields(&[&servers[0], &servers[1]], None));
+        let tx = serialize(&swap.payment).take();
+        let redeem = swap.redeem();
+        let claim = swap.claim_with_a_one_byte_zero_branch_item();
+        show_history(&servers[0], &swap.payment, Some(&claim));
+        show_history(&servers[1], &swap.payment, Some(&claim));
+        let taker = coin
+            .watcher_search_for_swap_tx_spend(taker_search_input(&swap, &tx, None))
+            .await
+            .unwrap();
+        assert!(
+            matches!(taker.spend, WatcherSpend::Claimed(_)),
+            "the taker payment search"
+        );
+        let maker = coin
+            .watcher_search_for_maker_payment_spend(maker_search_input(&tx, &redeem))
+            .await
+            .unwrap();
+        assert!(
+            matches!(maker.spend, WatcherSpend::Claimed(_)),
+            "the maker payment search"
+        );
+    });
+
+    let swap = Swap::new();
+    let daemon = Daemon::new(START_BLOCK, START_BLOCK);
+    daemon.put(START_BLOCK, swap.claim_with_a_one_byte_zero_branch_item());
+    let coin = daemon.coin();
+    let found = native_search(&coin, &swap, None).unwrap();
+    assert!(matches!(found.spend, WatcherSpend::Claimed(_)), "the daemon search");
 }
 
 /// T: a reorganization below the carried position is noticed by the carried block's hash, and the search reads

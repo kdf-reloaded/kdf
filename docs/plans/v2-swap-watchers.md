@@ -117,14 +117,57 @@ The taker jobs and the maker job are built together in the first version (decisi
 - **Looks around the deadlines (decision 12).** A coin's margin can be shorter than one `search_interval`, so a
   single failed read at a deadline could push the next try past the lock time. The watcher therefore looks
   exactly at the refund deadline and exactly at the claim deadline, whatever its interval. From the refund
-  deadline on it looks more often. Between two looks it pauses
+  deadline until the maker payment's lock time it looks more often (decision 17). Between two looks it pauses
   `min(interval with the spread, the smaller of the two coins' margins / 3)`, and at least 1 s. Where both
   coins' margins are 180 s and the interval is the default, that is 60 s. This holds for every wait that
   follows the taker payment, before and after a claim or refund is seen. The deadlines do not move. The watcher
   logs a warning when it admits a job whose refund deadline is at or before the taker payment's lock time; only
   the short lock durations of a lab reach that.
+- **Every wait looks (decision 15).** No wait of a job stops the looks. In each round of every wait the watcher
+  first looks at every output it follows in that wait, acts on what it finds as section 6 says, and only then
+  sends anything. This holds also while a refund is due and the chain does not accept it yet. The coin's own answer
+  never makes a pause longer: where it names a longer wait, the pause is still the interval with the spread,
+  and from the refund deadline until the maker payment's lock time the pause of decision 12. The only longer
+  pauses are those of a wait that backs off (decisions 16 and 17). A round runs at each deadline. A refund is
+  sent only in a round whose looks gave clear answers; the first round of a wait may use the clear answer of
+  the round that led to it. A look that fails or stays unclear holds the refund for that round, and is never
+  taken as "unspent" or as "no claim seen".
+- **An unclear look from the refund deadline on (decision 18).** Before the refund deadline an unclear look holds
+  a refund, as above. From the refund deadline on, an unclear look at the taker payment no longer holds the
+  watcher's refund of the taker payment. A refund that the chain cannot take is refused and costs nothing; a
+  refund that is never sent can cost the taker its payment, and a watcher has no operator who could repair its
+  backend in time. The condition on the maker payment stays, and here it does not depend on whether a maker's
+  claim was seen: each refund sent on an unclear look at the taker payment needs, in the same round, a clear
+  look that found the maker payment not claimed, or refunded. For that look the answer of one host is taken
+  when the other is silent. That is a deliberate exception to the agreement of two hosts (ch.51 R100), for this
+  one look, and the PR that builds it records it in a CRD status note. Between two attempts the watcher changes
+  the pair of hosts it asks, and leaves out a host that disagreed or was silent in the attempt before. The
+  refunds of the funding and of the maker payment have no deadline and keep the hold. The operator of a watcher
+  does best with the coin's own daemon or with `swap_evidence_node`, or at least with three hosts of different
+  operators in the coin's node list.
+- **Every wait has an end (decision 15).** No wait is open-ended: each ends at the job's end at the latest
+  (decision 11). A chain that stands still, or a backend that gives no clear answer, keeps a job waiting until
+  then and no longer.
+- **Long waits back off (decisions 16 and 17).** The shorter pause of decision 12 serves the two deadlines and
+  ends at the maker payment's lock time, in every wait. From then on no deadline is ahead, and a wait backs
+  off: each further round that changes nothing doubles the pause, from the interval with the spread up to one
+  hour with the spread, as the reads of the secret do in v1. A round that finds a change goes back to the
+  interval. Two conditions keep a wait from backing off too early:
+  - a wait backs off only while no spend of either payment, or of the funding, is seen that is not yet final.
+    While
+    such a spend is seen, something can still be won or lost by a look, and the pause stays the interval with
+    the spread;
+  - a held refund of the funding or of the maker payment backs off only once it has been held for as long as
+    the refund margin, so that a chain which is only a little behind its lock time gets the refund as soon as
+    it accepts it. A refund is held while it is due and the chain does not accept it yet, or while a look stays
+    unclear.
+
+  Before the maker payment's lock time a deadline is ahead, and the pauses stay as above.
 - **v1 jobs.** The same rules apply to v1 jobs; that part is built under plan `v1-watchers-more-families`
-  (PR #724).
+  (PR #724). Three parts are planned there, as the planned follow-ups of its Step 1: the end of the shorter
+  pause at the maker payment's lock time, the back-off (decisions 16 and 17), and decision 18. Until they are
+  built, a v1 job keeps the shorter pause until its end, and an unclear look at the taker payment holds its
+  refund at every time.
 
 ## 5. What a watcher checks
 
@@ -144,7 +187,8 @@ Every check is a read and costs nothing:
 - Converted into the taker payment: the taker payment job takes over. Its message may arrive before or after.
 - Refunded by the taker: the job ends.
 - Unspent at the funding lock time plus the refund margin of section 4: the watcher sends the funding refund and
-  follows it until it is final.
+  follows it until it is final. While the chain does not accept the refund yet, the watcher goes on looking for
+  a conversion and for the taker's own refund in every round (decision 15).
 
 **Taker payment job.** The watcher follows the taker payment's output.
 
@@ -163,7 +207,9 @@ Every check is a read and costs nothing:
 - Refunded by the taker: the job ends.
 - Unspent at the taker payment's lock time plus the refund margin of section 4, which the spread stretches from
   the lock time, and at the refund deadline at the latest: the watcher sends the refund and follows it. If the
-  maker's claim is mined instead, the watcher goes to the claim.
+  maker's claim is mined instead, the watcher goes to the claim. While the refund is due and the chain does not
+  accept it yet, the watcher goes on looking in every round (decision 15): a maker's claim found then is
+  answered as above, and a refund by the taker ends the job.
 - The maker's claim is seen and not final when the refund is due (decision 14): the watcher holds the refund back
   and sends the maker's claim again until the refund deadline. From the refund deadline on it may send the
   refund, each time only after a look that found the maker payment not claimed, or found it refunded. From the
@@ -179,7 +225,8 @@ taker payment.
   time. It resends the last claim it saw until that claim is final (the Resend job). It returns to the refund
   only as "The one return" below says.
 - Unspent at the maker payment's lock time plus the refund margin of section 4, and no claim of the maker seen:
-  the watcher sends the refund by lock time.
+  the watcher sends the refund by lock time. It looks at the taker payment in the same round as each send, also
+  while the chain does not accept the refund yet (decision 15). A look that stays unclear holds the refund.
 
 **The end of a job.** A job ends when every output it follows has a final spend, or 30 days after the last lock
 time in its message, whichever comes first (decision 11).
@@ -268,7 +315,7 @@ broadcast, again right after it, then on the repeat interval of v1, and at once 
 | 0 | this plan; the cleared reference facts (PR #734) | review |
 | 1 | coin methods and the watcher side for all four jobs, with the CRD section. Inert: nothing publishes a job yet | phase 0 |
 | 2 | the taker and maker side: build, store, publish, send the stored transaction. Switched on together with the start path | step 1 and step 6 of plan `v2-swap-start`; the change of section 7 |
-| 3 | lab: three nodes, UTXO to UTXO; L1, L2, L3, C1 and C2; a restart of the watcher, and of each party, in the middle of a job; a 0.6.0 watcher that is the only relay between the party and the watcher; the return of decision 4; a maker's claim that confirms under another identifier than the one first seen, after which no refund is sent; a maker's claim seen after the taker payment's lock time, with and without a competing refund of the taker payment (decision 13); a maker's claim that stays not final up to the refund deadline, with the refund sent after it (decision 14); a setting cut by a deadline (decision 8); a failed coin read at each deadline, with the next look before the lock time (decision 12) | phase 2 |
+| 3 | lab: three nodes, UTXO to UTXO; L1, L2, L3, C1 and C2; a restart of the watcher, and of each party, in the middle of a job; a 0.6.0 watcher that is the only relay between the party and the watcher; the return of decision 4; a maker's claim that confirms under another identifier than the one first seen, after which no refund is sent; a maker's claim seen after the taker payment's lock time, with and without a competing refund of the taker payment (decision 13); a maker's claim that stays not final up to the refund deadline, with the refund sent after it (decision 14); a setting cut by a deadline (decision 8); a failed coin read at each deadline, with the next look before the lock time (decision 12); a maker's claim that appears while a refund is due and the chain does not accept it yet, in the taker payment job and in the maker refund job: the watcher finds it in its next round, sends no refund after it and keeps both deadlines (decision 15); a chain that accepts no refund for a long time: the pauses double up to one hour after the maker payment's lock time, stay at the interval while a spend is seen and not final, and the job ends at its time limit (decisions 15 to 17); a taker coin whose hosts give no clear answer at the refund deadline: the refund of the taker payment is sent after the look at the maker payment, and the next attempt asks another pair of hosts (decision 18) | phase 2 |
 | 4 | pairs with one EVM leg (section 10) | phase 3 |
 
 Each phase is one PR or more, with its CRD text, tests and lab rows.
@@ -309,8 +356,22 @@ Each phase is one PR or more, with its CRD text, tests and lab rows.
   and then for the refund margin of section 4. The lab rows of phase 3 cover this path.
 - **The taker ends with both payments.** This can happen in one case: the maker's claim is still not final at the
   refund deadline, the watcher's refund is mined, and the claim of the maker payment sent at the claim deadline
-  is mined too. The maker has from its own broadcast until the refund deadline to get its claim mined. The other
-  choice, never to refund, could leave the taker with neither payment (decision 14).
+  is mined too. With watchers that follow this plan, the maker has from its own broadcast until the refund
+  deadline to get its claim mined. The other choice, never to refund, could leave the taker with neither payment
+  (decision 14).
+- **What a watcher holds back, another holder of the message can send.** The message is public, and a
+  transaction signed in advance is valid for whoever sends it once the chain accepts it. The rules of section 6
+  say what a watcher that follows this plan does; they do not bind anyone else. So the times a party can rely on
+  are the lock times, as without watchers: a maker's claim of the taker payment should be mined before the taker
+  payment's lock time, and a taker's claim of the maker payment before the maker payment's lock time. A refund
+  sent by a stranger is the refund its signer could have sent itself at that time, and it pays only the signer.
+- **A watcher that cannot read a chain holds its refunds.** A look that stays unclear holds a refund for as long
+  as it stays unclear, until the job's end at the longest (decision 15), with pauses that grow up to one hour
+  (decision 16). The taker's refund of the taker payment is the exception: from the refund deadline on an
+  unclear look at the taker payment does not hold it (decision 18), and each such refund still needs a clear
+  look at the maker payment in the same round. A refund sent without a look could be sent next to a claim that
+  the watcher did not see. The party's own node and the other watchers of the job do not
+  depend on that watcher's backend.
 - **An older watcher.** A reference watcher or a 0.6.0 Reloaded watcher starts nothing for the new variant; as a
   relay it still forwards it on receipt (section 4). A party cannot know whether any watcher holds its job, as
   in v1.
@@ -369,6 +430,7 @@ Maintainer, 2026-12-27:
     waits that follow the taker payment, before and after a claim or refund. The deadlines do not move. It warns
     when it admits a job whose refund deadline is at or before the taker payment's lock time.
     - *Note of 2026-12-28:* the two margins here are the two coins' margins of decision 8.
+    - *Amended on 2026-12-29 by decision 17:* the shorter pause ends at the maker payment's lock time.
 
 Maintainer, 2026-12-28:
 
@@ -382,3 +444,37 @@ Maintainer, 2026-12-28:
     the claim deadline on it claims the maker payment at once while the maker's claim is seen (decision 13). This is
     the rule of the v1 jobs. It concerns the taker's refund of the taker payment only; the maker's refund and its
     one return keep decision 4.
+
+Maintainer, 2026-12-29:
+
+15. No wait of a job stops the looks. In each round of every wait, also while a refund is due and the chain does
+    not accept it yet, the watcher first looks at every output it follows in that wait and acts on what it
+    finds. A wait that the coin's own answer names never makes a pause longer than the delayed interval, nor
+    than the pause of decision 12 from the refund deadline until the maker payment's lock time; the only longer
+    pauses are those of decisions 16 and 17. A round runs at each deadline. A refund is sent only after looks in
+    the same round that gave clear answers; an unclear look holds the refund for that round (changed in part by
+    decision 18). No wait is open-ended: each ends at the job's end at the latest (decision 11). The rule is the
+    same for v1 and v2 watchers (section 4).
+16. A held refund backs off, as the other long waits of a watcher do. While a refund is due and held, because
+    the chain does not accept it yet or a look stays unclear, and no deadline is ahead, each further round that
+    changes nothing doubles the pause, from the delayed interval up to one hour with the delay. In the taker
+    payment job that is from the maker payment's lock time on; in the funding job and the maker refund job, once
+    the refund has been held for as long as the refund margin. It backs off only while no spend of either
+    payment, or of the funding, is seen that is not yet final. A round that finds a change goes back to the delayed
+    interval. Before the maker payment's lock time the pauses of decisions 7, 12 and 15 hold (section 4).
+17. The shorter pause of decision 12 serves the two deadlines and ends at the maker payment's lock time, in
+    every wait. From then on a wait pauses at the delayed interval and backs off as decision 16 says, under the
+    same condition: only while no spend of either payment, or of the funding, is seen that is not yet final.
+    The rule is the same for v1 and v2 watchers.
+
+Maintainer, 2026-12-30:
+
+18. In part in place of decision 15's hold. Before the refund deadline an unclear look holds a refund, as
+    decision 15 says. From the refund deadline on, an unclear look at the taker payment no longer holds the
+    watcher's refund of the taker payment. The condition on the maker payment stays, whether a maker's claim
+    was seen or not: each refund sent on an unclear look at the taker payment needs, in the same round, a clear
+    look that found the maker payment not claimed, or refunded. For that look one host's answer is taken when
+    the other is silent, a deliberate exception to the agreement of two hosts (ch.51 R100) for this one look.
+    Between two attempts the watcher changes the pair of hosts and leaves out a host that disagreed or was
+    silent in the attempt before. The rule is the same for
+    v1 and v2 watchers; the refunds of the funding and of the maker payment keep the hold (section 4).

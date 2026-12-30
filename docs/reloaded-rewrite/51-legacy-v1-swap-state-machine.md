@@ -2335,6 +2335,44 @@ payment transaction. The two rows are identical.
 > unchanged. This is stricter than the reference record of R89, which §51.6E
 > permits; no message and no transaction a peer validates changes.
 
+> **Status note (2026-12-30, Reloaded-original, clean side; maintainer
+> decisions of 2026-12-29 and 2026-12-30): a spend of a UTXO swap payment is
+> classified by the branch its script takes, and the secret is read by its
+> hash.** This note adds to R90 and to R100; their text stays as written. It
+> applies to the UTXO families of R90 (the standard UTXO coins, BCH, QTUM and
+> SLP) and to the transparent side of the shielded coin (chapter 39). No
+> reference input was used. It needs no Dirty Gate pass.
+>
+> - *The branch.* The input that spends the payment output pushes the redeem
+>   script last. The item just below it is the one that the script's first
+>   `OP_IF` reads. The spend took the claim branch when that item reads false
+>   as the script engine reads it: empty, or every byte zero, the last byte
+>   also allowed to be the sign byte `0x80`. It took the refund branch when
+>   that item reads true. The form of the push does not matter: an opcode that
+>   pushes a small number, a direct push and the longer push opcodes are all
+>   read by the value they push.
+> - *Always an answer.* A spend that a search found, and under R100 one that
+>   the reads agree on, is therefore always a claim or a refund. There is no
+>   third answer and no error for it. Only an input script that cannot be read
+>   as a sequence of at least two pushes is classified by its content: a claim
+>   when one of the pushes that can be read is a 32-byte preimage of the
+>   swap's secret hash under the comparison of R72A, otherwise a refund. A
+>   reader that does not know the secret hash takes, in that case, the hash
+>   that the pushed redeem script commits to.
+> - *The secret.* The secret of a claim is the 32-byte push whose hash matches
+>   the swap's secret hash under the comparison of R72A, at any position of
+>   the input and in any push form. A push of another length or with another
+>   hash is not the secret.
+> - *Who uses it.* The rule is shared by every reader of these spends: the
+>   taker's wait for the maker's claim (R30), the searches for a spend or a
+>   refund on both sides and in `recover_funds_of_swap`, the agreement and the
+>   self-proving claim of R100, which also requires the claim branch, and the
+>   swap watcher. The every-server look of R100 no longer counts a spend as
+>   not found because its script could not be classified.
+> - *Why.* A spend means what the script did with it, not where an item
+>   stands. Reading it as the script engine does gives every reader the answer
+>   the chain gave.
+
 ## 51.6F Reference Behavior of an EVM Token Leg: Fee Descriptors, Volume Limits, Swap-Contract Negotiation
 
 > **Status (2026-11-22; KDF Spec Reader, round 0.5.0-27).** Reference record,
@@ -10890,3 +10928,10 @@ reference rows alike.
   copied; the names given are persisted event, member and payload-form
   names and public RPC and error-type names. No sentence of the chapter
   is changed.
+- *Clean-side addition of 2026-12-30 (PR #768):* the status note at the end of
+  §51.6E on the classification of a spend of a UTXO swap payment by the branch
+  its script takes, and on the secret read by its hash. It is
+  Reloaded-original, records the maintainer's decisions of 2026-12-29 and
+  2026-12-30, rests only on this repository's own script and swap code and the
+  cleared text of R30, R72A, R90 and R100, takes no reference input and no
+  forbidden-class input, and changes no sentence of the chapter.
