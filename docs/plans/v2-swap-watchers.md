@@ -101,22 +101,23 @@ The taker jobs and the maker job are built together in the first version (decisi
   field. Each job of a swap is admitted and counted on its own, so one swap takes up to three places of a
   watcher's limits. A second message for a key that the watcher already holds starts nothing; where its bytes
   differ from the first, the first stays.
-- **The least value (decision 21).** A node does not start a swap below its minimum for the coin, but that
-  rule binds only a node that follows it: a job message can come from any node, for any output. So the watcher
-  applies the rule again, the same one and by the same coin functions as the start of a swap: the coin's
-  minimum trading volume, the amount of the pre-trade check, and the limit of the plan
-  [swap-minimum-for-claim-fee](swap-minimum-for-claim-fee.md), 40 times the claim fee where the fee is read
-  from the network, each under the node's own settings. No second rule is written for the watcher. The fee reading is
-  the one the node keeps per coin and reads again when it is 30 minutes old. Today the node's check round reads it
-  only for the coins of the node's own maker orders, so a watcher without such orders would have none. A message that
-  passed the checks of its sizes and its signature therefore notes the coin of its output for that round, and the
-  round reads a noted coin as it reads the others: in its next turn, every 30 seconds, and again only when the reading
-  is 30 minutes old. The round runs on a node without maker orders too, and the phase that builds the watcher side
-  makes it read the noted coins there. A message sends no fee request itself; what the messages can cause is one
-  reading per coin in 30 minutes, for no more coins than are enabled on the node. While a coin with this limit has no
-  reading, the message waits in the waiting room of decision 20, and its 10 minutes cover the first reading. A coin
-  whose fee cannot be read for 30 minutes is judged by its other two minimums until it can be, as a maker order of
-  that coin is at the start of a swap.
+- **The least value (decision 21).** A node does not start a swap below its minimum for the coin, but that rule binds
+  only a node that follows it: a job message can come from any node, for any output. So the watcher applies the rule
+  again, the same one and by the same coin functions as the start of a swap: the coin's minimum trading volume, the
+  amount of the pre-trade check, and the limit of the plan
+  [swap-minimum-for-claim-fee](swap-minimum-for-claim-fee.md), 40 times the claim fee where the fee is read from the
+  network, each under the node's own settings. No second rule is written for the watcher. The fee reading is the one
+  the node keeps per coin and reads again when it is 30 minutes old. Today the node's check round reads it only for
+  the coins of the node's own maker orders, so a watcher without such orders would have none. A message that passed
+  the checks of its sizes and its signature therefore notes the coin of its output for that round, and the round reads
+  a noted coin as it reads the others: in its next turn, every 30 seconds, and again only when the reading is 30
+  minutes old. The round runs on a node without maker orders too, and the phase that builds the watcher side makes it
+  read the noted coins there. A message sends no fee request itself; what the messages can cause is one reading per
+  coin in 30 minutes, for no more coins than are enabled on the node. While a coin with this limit has no reading, the
+  message waits in the waiting room of decision 20, and its 10 minutes cover the first reading. A coin that has no
+  reading 30 minutes after it was first noted is judged by its other two minimums until its first reading, as the
+  node's own open maker orders of that coin are (plan [swap-minimum-for-claim-fee](swap-minimum-for-claim-fee.md),
+  part 2); a reading once known is kept when a later one fails.
 - **Before the output is on the chain (decision 20).** A party publishes a job before it broadcasts the transaction
   that creates the output, so a message can arrive first. Such a message waits in a waiting room with bounds, and so
   does a message whose coin has no fee reading yet (decision 21): at most 256 messages in all, one per key, each for
