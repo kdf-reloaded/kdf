@@ -77,15 +77,51 @@ The taker jobs and the maker job are built together in the first version (decisi
 - **Content.** A format version, the swap identifier, the stage, both tickers, the four HTLC keys, both secret
   hashes, the three lock times, the start time, the transaction identifiers, the amounts, the required
   confirmations, the start blocks, and each transaction signed in advance.
+- **Sizes (decision 19).** Every field of the message has a length bound, and so has the whole message. The
+  bounds come from the sizes of the transactions that the v2 builders produce, with a small allowance, and are
+  set in the CRD section of phase 1. A message over a bound is dropped when it is decoded, before any other
+  work, and nothing of it is kept. The network layer already refuses any message of about 1 MiB or more (the
+  transmit limit of the gossip protocol, 1 MiB less 100 bytes); that limit is one for all kinds of messages
+  and far above a job message, so the job message gets its own.
 - **Signer.** A taker job is signed with the taker's HTLC key on the taker coin. That key is part of the funding
   script, so the watcher rebuilds the script from the message and checks that the funding output pays it. A maker
   job is signed with the maker's HTLC key on the maker coin and is tied to the maker payment's script the same
   way. No check of who signed a transaction's inputs is needed, so the v1 limit for HD wallets (ch.09 §9.10A
   item 6) does not apply.
 - **Admission.** A job counts against the watcher's limits only after its output is found on the chain, so a job
-  costs its sender locked coins. Jobs are kept in the stored-job table of v1 (ch.09 §9.10B B12), keyed by the
-  funding identifier and the signer's key, with a protocol field. Each job of a swap is admitted and counted on
-  its own, so one swap takes up to three places of a watcher's limits.
+  costs its sender locked coins. The output must be worth at least what the watcher's own node asks of that
+  coin to start a swap (decision 21), so a place cannot be taken with dust; the watcher reads the value from
+  the chain, not from the message. Jobs are kept in the stored-job table of v1 (ch.09 §9.10B
+  B12), keyed by the funding identifier, the signer's key and the kind of job (decision 22), with a protocol
+  field. Each job of a swap is admitted and counted on its own, so one swap takes up to three places of a
+  watcher's limits. A second message for a key that the watcher already holds starts nothing; where its bytes
+  differ from the first, the first stays.
+- **The least value (decision 21).** A node does not start a swap below its minimum for the coin, but that rule binds
+  only a node that follows it: a job message can come from any node, for any output. So the watcher applies the rule
+  again, the same one and by the same coin functions as the start of a swap: the coin's minimum trading volume, the
+  amount of the pre-trade check, and the limit of the plan
+  [swap-minimum-for-claim-fee](swap-minimum-for-claim-fee.md), 40 times the claim fee where the fee is read from the
+  network, each under the node's own settings. No second rule is written for the watcher. The fee reading is the one
+  the node keeps per coin and reads again when it is 30 minutes old. Today the node's check round reads it only for
+  the coins of the node's own maker orders, so a watcher without such orders would have none. A message that passed
+  the checks of its sizes and its signature therefore notes the coin of its output for that round, and the round reads
+  a noted coin as it reads the others: in its next turn, every 30 seconds, and again only when the reading is 30
+  minutes old. The round runs on a node without maker orders too, and the phase that builds the watcher side makes it
+  read the noted coins there. A message sends no fee request itself; what the messages can cause is one reading per
+  coin in 30 minutes, for no more coins than are enabled on the node. While a coin with this limit has no reading, the
+  message waits in the waiting room of decision 20, and its 10 minutes cover the first reading. A coin that has no
+  reading 30 minutes after it was first noted is judged by its other two minimums until its first reading, as the
+  node's own open maker orders of that coin are (plan [swap-minimum-for-claim-fee](swap-minimum-for-claim-fee.md),
+  part 2); a reading once known is kept when a later one fails.
+- **Before the output is on the chain (decision 20).** A party publishes a job before it broadcasts the transaction
+  that creates the output, so a message can arrive first. Such a message waits in a waiting room with bounds, and so
+  does a message whose coin has no fee reading yet (decision 21): at most 256 messages in all, one per key, each for
+  at most 10 minutes, which is one repeat of the party's publication. A message is kept there only after its sizes and
+  its signature are checked. It gets no stored row. Its output is looked for no more often than every 15 seconds. The
+  looks of the whole room have a total rate as well, set in the CRD section of phase 1, so a full room does not take
+  the coin requests that the admitted jobs need; a message whose look has to wait for that rate waits within its 10
+  minutes. After 10 minutes it is dropped, and the next publication can bring it back. A full waiting room drops
+  further messages.
 - **Settings.** `is_watcher`, `use_watchers` and `watcher_conf` as in v1, with the v1 members and defaults. No
   new key. A watcher sends a refund by lock time at that lock time plus the refund margin. The refund margin is
   (`refund_start_factor` − 1) × the lock duration and at least 0, half a lock duration by default. The watcher
@@ -154,9 +190,8 @@ The taker jobs and the maker job are built together in the first version (decisi
   hour with the spread, as the reads of the secret do in v1. A round that finds a change goes back to the
   interval. Two conditions keep a wait from backing off too early:
   - a wait backs off only while no spend of either payment, or of the funding, is seen that is not yet final.
-    While
-    such a spend is seen, something can still be won or lost by a look, and the pause stays the interval with
-    the spread;
+    While such a spend is seen, something can still be won or lost by a look, and the pause stays the interval
+    with the spread;
   - a held refund of the funding or of the maker payment backs off only once it has been held for as long as
     the refund margin, so that a chain which is only a little behind its lock time gets the refund as soon as
     it accepts it. A refund is held while it is due and the chain does not accept it yet, or while a look stays
@@ -315,7 +350,7 @@ broadcast, again right after it, then on the repeat interval of v1, and at once 
 | 0 | this plan; the cleared reference facts (PR #734) | review |
 | 1 | coin methods and the watcher side for all four jobs, with the CRD section. Inert: nothing publishes a job yet | phase 0 |
 | 2 | the taker and maker side: build, store, publish, send the stored transaction. Switched on together with the start path | step 1 and step 6 of plan `v2-swap-start`; the change of section 7 |
-| 3 | lab: three nodes, UTXO to UTXO; L1, L2, L3, C1 and C2; a restart of the watcher, and of each party, in the middle of a job; a 0.6.0 watcher that is the only relay between the party and the watcher; the return of decision 4; a maker's claim that confirms under another identifier than the one first seen, after which no refund is sent; a maker's claim seen after the taker payment's lock time, with and without a competing refund of the taker payment (decision 13); a maker's claim that stays not final up to the refund deadline, with the refund sent after it (decision 14); a setting cut by a deadline (decision 8); a failed coin read at each deadline, with the next look before the lock time (decision 12); a maker's claim that appears while a refund is due and the chain does not accept it yet, in the taker payment job and in the maker refund job: the watcher finds it in its next round, sends no refund after it and keeps both deadlines (decision 15); a chain that accepts no refund for a long time: the pauses double up to one hour after the maker payment's lock time, stay at the interval while a spend is seen and not final, and the job ends at its time limit (decisions 15 to 17); a taker coin whose hosts give no clear answer at the refund deadline: the refund of the taker payment is sent after the look at the maker payment, and the next attempt asks another pair of hosts (decision 18) | phase 2 |
+| 3 | lab: three nodes, UTXO to UTXO; L1, L2, L3, C1 and C2; a restart of the watcher, and of each party, in the middle of a job; a 0.6.0 watcher that is the only relay between the party and the watcher; the return of decision 4; a maker's claim that confirms under another identifier than the one first seen, after which no refund is sent; a maker's claim seen after the taker payment's lock time, with and without a competing refund of the taker payment (decision 13); a maker's claim that stays not final up to the refund deadline, with the refund sent after it (decision 14); a setting cut by a deadline (decision 8); a failed coin read at each deadline, with the next look before the lock time (decision 12); a maker's claim that appears while a refund is due and the chain does not accept it yet, in the taker payment job and in the maker refund job: the watcher finds it in its next round, sends no refund after it and keeps both deadlines (decision 15); a chain that accepts no refund for a long time: the pauses double up to one hour after the maker payment's lock time, stay at the interval while a spend is seen and not final, and the job ends at its time limit (decisions 15 to 17); a taker coin whose hosts give no clear answer at the refund deadline: the refund of the taker payment is sent after the look at the maker payment, and the next attempt asks another pair of hosts (decision 18); a message over a size bound, a second message for a held key, a message past a full waiting room, and an output below the node's minimum, each without a job; a swap at the minimum seen by a watcher with a higher fee reading (decisions 19 to 22) | phase 2 |
 | 4 | pairs with one EVM leg (section 10) | phase 3 |
 
 Each phase is one PR or more, with its CRD text, tests and lab rows.
@@ -338,6 +373,9 @@ Each phase is one PR or more, with its CRD text, tests and lab rows.
   first does not confirm. Every level is a valid transaction that anyone who sees the message can send, so the
   highest level is what the party may end up paying. It is therefore a deliberate option: off by default,
   switched on in the node's configuration and per swap.
+- **Limits per coin pair, and a choice by value.** A watcher's places are one pool for all pairs, and the
+  first verified job takes a place. A share per coin pair, and a rule that prefers the job with the larger
+  output when a watcher is full, would make it dearer to keep honest jobs out. Both need numbers from the lab.
 - **Coordination between many watchers.** The spread of section 4 is enough for a handful of watchers per job.
   A way for more than about ten watchers to share out the work is a later item, after 0.7.0.
 - **Other coin families** follow the families that the start path enables, one at a time.
@@ -347,10 +385,19 @@ Each phase is one PR or more, with its CRD text, tests and lab rows.
 - **A watcher claims while the taker is on its way back.** The wait of decision 9 leaves the taker time to act
   alone. Because both send the same transaction, a race has no loser.
 - **A fee that is too low when the transaction is needed.** With one fee, a transaction signed at the start may
-  wait when fees rise. The party's own node can still build a new one when it returns; a watcher cannot. The fee
-  levels of section 10 are the answer if the lab or the field shows this.
+  wait when fees rise. The party's own node can still build a new one when it returns; a watcher cannot. This
+  weighs most on the claim of the maker payment: the maker chooses when its claim of the taker payment appears,
+  and so at which fee level of the maker coin the watcher's claim has to confirm before the maker payment's
+  lock time. The fee levels of section 10 are the answer if the lab or the field shows this.
 - **Load on a watcher.** A v2 swap gives a watcher up to three jobs and five transactions. The admission limits
-  of v1 apply to each verified job (section 4).
+  of v1 apply to each verified job (section 4). A place costs locked coins of at least the node's minimum for
+  a swap (decision 21), a message has bounded sizes (decision 19), and a message without its output waits in
+  a bounded room (decision 20). The minimum is low on a coin with low fees, so places are still cheap there;
+  limits per coin pair, and a choice by value when a watcher is full, are left for later (section 10).
+- **A swap near the minimum can be left without a watcher.** The watcher judges the output by its own fee
+  reading and its own settings. A swap that started close to the minimum, under a lower fee reading or a
+  lower multiple of its parties, can be below the watcher's minimum; that watcher then does not take the job,
+  and the swap runs without it. The lab rows of phase 3 include a swap at the minimum.
 - **A return to the maker's refund that rests on a spend that is later reorganized away.** The return of
   decision 4 counts only a spend on the refund branch, and waits for the confirmations that the swap requires
   and then for the refund margin of section 4. The lab rows of phase 3 cover this path.
@@ -370,8 +417,8 @@ Each phase is one PR or more, with its CRD text, tests and lab rows.
   (decision 16). The taker's refund of the taker payment is the exception: from the refund deadline on an
   unclear look at the taker payment does not hold it (decision 18), and each such refund still needs a clear
   look at the maker payment in the same round. A refund sent without a look could be sent next to a claim that
-  the watcher did not see. The party's own node and the other watchers of the job do not
-  depend on that watcher's backend.
+  the watcher did not see. The party's own node and the other watchers of the job do not depend on that
+  watcher's backend.
 - **An older watcher.** A reference watcher or a 0.6.0 Reloaded watcher starts nothing for the new variant; as a
   relay it still forwards it on receipt (section 4). A party cannot know whether any watcher holds its job, as
   in v1.
@@ -460,8 +507,9 @@ Maintainer, 2026-12-29:
     changes nothing doubles the pause, from the delayed interval up to one hour with the delay. In the taker
     payment job that is from the maker payment's lock time on; in the funding job and the maker refund job, once
     the refund has been held for as long as the refund margin. It backs off only while no spend of either
-    payment, or of the funding, is seen that is not yet final. A round that finds a change goes back to the delayed
-    interval. Before the maker payment's lock time the pauses of decisions 7, 12 and 15 hold (section 4).
+    payment, or of the funding, is seen that is not yet final. A round that finds a change goes back to the
+    delayed interval. Before the maker payment's lock time the pauses of decisions 7, 12 and 15 hold
+    (section 4).
 17. The shorter pause of decision 12 serves the two deadlines and ends at the maker payment's lock time, in
     every wait. From then on a wait pauses at the delayed interval and backs off as decision 16 says, under the
     same condition: only while no spend of either payment, or of the funding, is seen that is not yet final.
@@ -476,5 +524,19 @@ Maintainer, 2026-12-30:
     look that found the maker payment not claimed, or refunded. For that look one host's answer is taken when
     the other is silent, a deliberate exception to the agreement of two hosts (ch.51 R100) for this one look.
     Between two attempts the watcher changes the pair of hosts and leaves out a host that disagreed or was
-    silent in the attempt before. The rule is the same for
-    v1 and v2 watchers; the refunds of the funding and of the maker payment keep the hold (section 4).
+    silent in the attempt before. The rule is the same for v1 and v2 watchers; the refunds of the funding and
+    of the maker payment keep the hold (section 4).
+19. Every field of the v2 job message has a length bound, and so has the whole message. A message over a bound
+    is dropped when it is decoded. The bounds are set in the CRD section of phase 1 (section 4).
+20. A message whose output is not on the chain yet, or whose coin has no fee reading yet (decision 21), waits in a
+    waiting room with bounds: at most 256 messages, one per key, each for at most 10 minutes, with a look for its
+    output no more often than every 15 seconds and a total rate for the looks of the whole room, set in the CRD
+    section of phase 1. It is checked for its sizes and its signature before it is kept, and it gets no stored row
+    (section 4).
+21. A job is admitted only when its output, as read from the chain, is worth at least what the watcher's own node asks
+    of that coin to start a swap: the same rule as at the start of a swap, by the same coin functions and under the
+    node's own settings, with the fee reading the node keeps per coin. A checked message notes its coin for the node's
+    round of fee readings, which reads it in its next turn and again only when the reading is 30 minutes old, also on
+    a node without maker orders (section 4).
+22. A job is keyed by the funding identifier, the signer's key and the kind of job. A second message for a held
+    key starts nothing, and the first message stays (section 4).

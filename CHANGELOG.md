@@ -257,6 +257,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Plans touched
 
+- [`claim-care-by-chain-time`](docs/plans/claim-care-by-chain-time.md) — new, planning, in PR #762. The care of a
+  swap's own claim (sending it again and raising its fee) ends only when the claim or the counterparty's refund is
+  confirmed, for legacy and version-two swaps. A party's long waits end 30 days after the swap's last lock time and
+  stay recoverable. The version-two searches for a claim read on instead of ending after an hour. One back-off rule
+  covers party waits; their pauses do not grow while a claim races a refund. Tendermint gets a refund gate by the
+  HTLC's state and expiry height, and its taker's search for the secret ends only on a final refund. A claim fee is
+  raised only after a new block. The stale-tip warning is added to every wait that depends on a chain's time. No
+  order is announced, matched or started on a coin whose chain shows no new block for too long, with a measured
+  block time per family.
 - [`evm-call-grouping-and-caching`](docs/plans/evm-call-grouping-and-caching.md) — in progress: Stage 0 (request
   counters and the bot-loop test) in PR #727; Stage 1 items 1 to 6 (cached balance and allowance reads, the wider fee
   reuse) and the order loop's part of item 9 in PR #750. The balance watch of a whole platform with one grouped call
@@ -347,8 +356,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   deadline on, an unclear look at the taker payment no longer holds the refund of the taker payment. Decisions
   15 to 18; in PR #764. The v1 part of decisions 16 and 17 is built; in PR #772.
 - [`v1-watchers-more-families`](docs/plans/v1-watchers-more-families.md) — Step 1 names its planned
-  follow-ups: the end of the shorter pause, the back-off, and the unclear look from the refund deadline on. In
-  PR #764. A progress note: the end of the shorter pause and the back-off are built; in PR #772.
+  follow-ups: the end of the shorter pause, the back-off, and the unclear look from the refund deadline on. In PR
+  #764. Step 5 names what a watcher checks on the chain before it sends a maker's claim again, and when the maker may
+  publish that claim; Step 7 names the limits on a watcher's own contract call. In PR #769. A progress note: the
+  end of the shorter pause and the back-off are built; in PR #772.
+- [`v2-swap-watchers`](docs/plans/v2-swap-watchers.md) — admission of a v2 job gets bounds: a length bound on
+  every field of the message, a bounded waiting room for a message whose output is not on the chain yet, the node's
+  swap minimum as the least value of the output, and the kind of job as part of the job's key. A checked message notes
+  its coin for the node's round of fee readings, and the looks of the waiting room get a total rate. Decisions 19 to
+  22. In PR #769.
 
 ## [0.6.1-beta.1] — 2026-12-28
 
