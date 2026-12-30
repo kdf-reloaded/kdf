@@ -6924,7 +6924,7 @@ without the read of R141, R145 excepted.
 >
 > No message between the two nodes changes, no event type is added and the
 > record's layout does not change. The reference was not checked for this
-> note. Built in PR #781.
+> note. Built in PR #782.
 
 ## 51.7 Bound Message Contract
 

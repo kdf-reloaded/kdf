@@ -1515,7 +1515,7 @@ The module refunds an expired HTLC itself; there is no refund message
 >    here. The refund steps of both legacy roles, the version-two swaps and
 >    the watcher keep `can_refund_htlc`.
 >
-> The reference was not checked for this note. Built in PR #781.
+> The reference was not checked for this note. Built in PR #782.
 
 ### 18.11.5 Confirmations, reorgs and claim polling
 

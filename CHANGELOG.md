@@ -115,7 +115,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   Once the counterparty can refund by chain time, the log says so once, and the pauses between claim tries and
   resends stop growing: claim tries at most 5 minutes apart, resends of the same claim every 600 s, and a new claim
   after a mined failure at most 600 s apart instead of hourly. A Tendermint coin answers whether a refund is
-  possible by the HTLC's state and expiry height. Detail: PR #781; plan `claim-care-by-chain-time` step A1; CRD
+  possible by the HTLC's state and expiry height. Detail: PR #782; plan `claim-care-by-chain-time` step A1; CRD
   ch.51 §51.6M and ch.18, status notes of 2026-12-30.
 - **A watcher helps the maker's claim confirm.** Once the maker has claimed the taker payment, a watcher sends that
   claim again, as the same bytes, at each search interval until it is confirmed at the swap's confirmation count or
@@ -300,7 +300,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Plans touched
 
-- [`claim-care-by-chain-time`](docs/plans/claim-care-by-chain-time.md) — new, planning, in PR #762; step A1 in PR #781,
+- [`claim-care-by-chain-time`](docs/plans/claim-care-by-chain-time.md) — new, planning, in PR #762; step A1 in PR #782,
   which adds decisions 15 and 16 (the legacy maker's end after its resends are used up stays, and a legacy taker's new
   claim after a mined failure comes at most 600 s apart once the counterparty can refund). The care of a swap's own
   claim (sending it again and raising its fee) ends only when the claim or the counterparty's refund is confirmed, for
