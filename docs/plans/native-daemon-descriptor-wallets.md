@@ -1,0 +1,107 @@
+# Plan: a UTXO coin read through its own daemon works with a descriptor wallet
+
+**Status:** planning — **Last reviewed:** 2026-12-30
+
+**CRD:** Reloaded-original, clean side. One dated status note in ch.38 (the native daemon client, next to
+R38.6.9b); no cleared sentence is edited.
+
+> **Context.** A UTXO coin enabled with the `enable` method reads its balance, its unspent outputs and its history
+> through the wallet of the coin's own daemon. The node imports the address of each swap payment with
+> `importaddress`, and two of its reads pass the `include_watchonly` argument. Bitcoin Core 30.0 can no longer create
+> or load a legacy wallet, and it removed `importaddress` and the `include_watchonly` argument of every call that had
+> it (Bitcoin Core 30.0 release notes, "Wallet"). A native BTC node therefore needs Bitcoin Core 29 or earlier today.
+> This plan makes the native mode work with a descriptor wallet and keeps the legacy path for the daemons that still
+> use one.
+
+## Decided (maintainer's decisions of 2026-12-30)
+
+1. **Descriptor wallets are supported in 0.7.0.** A native coin works with Bitcoin Core 30 and later.
+2. **The wallet the node uses.** The node uses a wallet of its own, named from a fixed prefix and a short id of the
+   node, so that several nodes can use one daemon:
+   - the name is `kdf-` followed by the first 8 hex digits of the node's `rmd160` (the hash the node's databases are
+     named by; stable for one seed), for example `kdf-1a2b3c4d`;
+   - the node loads the wallet if the daemon has it and it is not loaded, and creates it if it is missing, as a
+     watch-only descriptor wallet with no keys (`disable_private_keys` and `blank` true): an `addr()` descriptor
+     cannot be imported into a wallet with private keys;
+   - every request of the coin goes to the wallet's address on the daemon (`/wallet/<name>`);
+   - the node logs the name once when the coin is activated.
+3. **The wallet's own address.** When the node's address of the coin is not in that wallet, the activation fails
+   with a text that names the import command for that exact wallet name. The node imports nothing for its own
+   address and starts no scan of the chain: on a main chain such a scan can take hours, and only the operator knows
+   from when the address was used. A wallet the node has just created is empty, so the first activation on a daemon
+   fails with that text, and the next one, after the import, succeeds. This is by design.
+4. **Which wallet, in order.** Some daemons cannot create a named wallet at all, or have no descriptor wallets (for
+   example daemons built on Bitcoin Core 0.14 code). At activation the node takes:
+   1. the wallet of decision 2, when the daemon has it loaded or can load it;
+   2. otherwise, when the daemon's default wallet is a legacy wallet (`getwalletinfo` without `descriptors`, or with
+      `descriptors` false), that wallet as today, with `importaddress` and `include_watchonly`;
+   3. otherwise (a descriptor default wallet, or no wallet loaded), the wallet of decision 2, which it creates.
+5. **Decision 3 applies on every path.** On the legacy path its text names `importaddress`. This changes the
+   behavior for a node that uses a legacy wallet today: a missing own address now fails the activation with the
+   import command, where the coin used to show an empty balance. The CHANGELOG names it as a breaking change.
+
+## Choices of this plan
+
+- **The id.** `rmd160` is chosen over the P2P peer id. The daemon's wallet holds the node's addresses anyway, and
+  on a node without HD derivation `rmd160` is the hash in its address, so the name tells the daemon nothing new. The
+  peer id is seen by the network, and a name made from it would tie the daemon's wallet to the node's P2P identity.
+- **No override.** The activation request names no wallet; decision 4 covers the daemons that cannot use the name.
+
+## Sites
+
+1. The imports of a swap payment's address (`utxo_common_swap.rs`): the send of a payment (three sites; an error fails
+   the send) and the validation of a v2 taker funding (one site; the error is logged).
+2. The two reads with `include_watchonly`: the history (`listtransactions`, through `list_transactions` and
+   `list_all_transactions`) and the check at a restart whether the node's payment was already sent
+   (`listreceivedbyaddress` in `check_if_my_payment_sent`).
+3. The check whether an address is in the wallet (`is_address_imported`: `validateaddress`, then `getaddressinfo`).
+4. The balance and the unspent outputs (`listunspent`, three sites): no argument changes; the lab confirms that the
+   outputs of an `addr()` descriptor are listed.
+5. The wait for a transaction's confirmations (`wait_for_confirmations` of the native client, `rpc_clients.rs`) reads
+   the transaction with `getrawtransaction`. Without a transaction index a daemon answers a mined transaction it does
+   not hold in its memory pool with its code for an unknown transaction, so a swap stage that waits for its own
+   transaction cannot see it confirmed. The lab row without a transaction index below shows what happens. Then
+   either NETWORK_CONFIG names `txindex=1` as required for a coin read through its own daemon, or the wait reads the
+   wallet's own transactions through the wallet (`gettransaction`). The choice is made from that row.
+6. The same wait counts the daemon's answer for an unknown transaction, sent with an HTTP error status, as a failed
+   read: its timeout text says that the read failed, and every round writes an error line. It is read as the answer
+   it is, as the claim fee raise reads it (PR #788).
+7. Not changed: the shielded coins' native calls (their daemons keep legacy wallets).
+
+## The change
+
+- The kind of the wallet is read once per coin from `getwalletinfo` (`descriptors`); an answer that cannot be read
+  fails the activation with a text that quotes no server text (R38.6.9b).
+- On a descriptor wallet an import is `importdescriptors` with one request: the descriptor `addr(<address>)` with its
+  BIP 380 checksum, computed by the node, the time stamp `now` (as `importaddress` without a scan today) and the
+  address as its label. An answer with `success` false is an error.
+- On a descriptor wallet the two reads of site 2 send no `include_watchonly` argument. On a legacy wallet nothing
+  changes.
+- The import command that the text of decision 3 names carries the full descriptor with its checksum and the wallet
+  name; the operator chooses the time stamp.
+
+## Steps
+
+1. This plan.
+2. The change of the sites above with its unit tests, one PR.
+3. The lab rows below, then the NETWORK_CONFIG section "A UTXO coin read through its own daemon" updated.
+
+## Tests and lab
+
+- Unit tests: the kind of the wallet (`descriptors` true, false, absent, an unreadable answer); the order of the
+  legacy path; the wallet name from a given `rmd160`; the load, the creation and the URL of the wallet; each import
+  site on each kind, with its exact parameters; the BIP 380 checksum against the vectors of the BIP; an answer with
+  `success` false; site 2 with and without `include_watchonly`; `is_address_imported` on a descriptor wallet's answer;
+  the text of decision 3 on both paths.
+- Lab, Bitcoin Core 30.x regtest, descriptor wallet: the first activation creates the wallet and fails with the text
+  of decision 3; after the import the activation, the balance and the history; one legacy (v1) swap as maker and one
+  as taker; one refund; a restart during a swap (site 2).
+- Lab, Bitcoin Core 30.x regtest, descriptor wallet, no transaction index: one legacy swap, for site 5.
+- Lab, a legacy wallet (Bitcoin Core 27): one legacy swap, to show the legacy path is unchanged apart from decision 3.
+- Unit test for site 6: the answer for an unknown transaction with an HTTP error status is not a failed read.
+
+## Non-goals
+
+- An automatic import of the node's own address, or a scan of the chain.
+- Wallets of the shielded coins' daemons.
+- A wallet name chosen by the operator.
