@@ -104,6 +104,16 @@ pub(crate) fn is_daemon_error_code(error: &JsonRpcError, code: i64) -> bool {
     }
 }
 
+/// Whether `error`, the failed read of a transaction by its id, is the daemon's error code -5 in either form it
+/// reaches the coin: a JSON-RPC error answer ([`UtxoRpcError::ResponseParseError`]), or the text of an HTTP error
+/// status that names the code ([`UtxoRpcError::Transport`]). Every other error is not.
+pub(crate) fn is_not_in_mempool_rpc_error(error: &UtxoRpcError) -> bool {
+    match error {
+        UtxoRpcError::Transport(e) | UtxoRpcError::ResponseParseError(e) => is_not_in_mempool_error(e),
+        UtxoRpcError::InvalidResponse(_) | UtxoRpcError::Internal(_) => false,
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct ReceivedByAddressItem {
     #[serde(default)]
