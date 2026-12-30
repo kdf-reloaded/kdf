@@ -1,14 +1,68 @@
 use crate::docker_tests::docker_tests_common::*;
+use crate::docker_tests::regtest_bchd::pb::{GetSlpTrustedValidationRequest, GetSlpTrustedValidationResponse, Query};
+use crate::docker_tests::regtest_bchd::RegtestBchd;
 use common::mm_number::BigDecimal;
+use mm2_net::grpc_web::post_grpc_web;
 use mm2_test_helpers::for_tests::{enable_bch_with_tokens, enable_slp, UtxoRpcMode};
+use primitives::hash::H256;
 use serde_json::{self as json};
 use std::time::Duration;
 
 #[test]
-fn trade_test_with_maker_slp() { trade_base_rel(("ADEXSLP", "FORSLP")); }
+fn trade_test_with_maker_slp() { trade_slp(("ADEXSLP", "FORSLP")); }
 
 #[test]
-fn trade_test_with_taker_slp() { trade_base_rel(("FORSLP", "ADEXSLP")); }
+fn trade_test_with_taker_slp() { trade_slp(("FORSLP", "ADEXSLP")); }
+
+/// Runs a swap of the SLP token with both sides validating over one bchd node, and checks that they did.
+fn trade_slp(pair: (&str, &str)) {
+    let bchd = RegtestBchd::start();
+    trade_base_rel_with_bchd(pair, &[bchd.url()]);
+    log!({
+        "bchd calls: readiness {}, validated outputs {}, of them swap payments {}, valid transactions {}",
+        bchd.readiness_checks(),
+        bchd.validated_outputs(),
+        bchd.validated_payments(),
+        bchd.valid_transactions()
+    });
+    assert!(bchd.validated_payments() >= 1, "the other side did not validate the SLP payment");
+    assert!(
+        bchd.valid_transactions() >= 2,
+        "the SLP payment and its spend are checked before they are broadcast"
+    );
+}
+
+/// The bchd node of the swap tests confirms an output of the token and refuses what is none.
+#[test]
+fn test_regtest_bchd_refuses_outputs_without_tokens() {
+    let bchd = RegtestBchd::start();
+    let validate = |hash: H256, vout: u32| {
+        let request = GetSlpTrustedValidationRequest {
+            queries: vec![Query {
+                prev_out_hash: hash.as_slice().to_vec(),
+                prev_out_vout: vout,
+            }],
+        };
+        let url = format!("{}/pb.bchrpc/GetSlpTrustedValidation", bchd.url());
+        block_on(post_grpc_web::<_, GetSlpTrustedValidationResponse>(&url, &request))
+    };
+
+    let token_id = *SLP_TOKEN_ID.lock().unwrap();
+    let genesis = token_id.reversed();
+    let minted = validate(genesis, 1).unwrap();
+    assert_eq!(minted.results.len(), 1);
+    assert_eq!(minted.results[0].token_id, token_id.as_slice());
+    assert_eq!(minted.results[0].v1_token_amount, Some(1000000_00000000));
+
+    // The SLP message itself, an output with coins only, an output the transaction does not have.
+    for vout in [0, 2, 1000] {
+        validate(genesis, vout).unwrap_err();
+    }
+    // A transaction the node does not know.
+    validate(H256::from([1; 32]), 1).unwrap_err();
+    assert_eq!(bchd.validated_outputs(), 1);
+    assert_eq!(bchd.validated_payments(), 0);
+}
 
 #[test]
 fn test_bch_and_slp_balance() {

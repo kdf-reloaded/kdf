@@ -4,18 +4,15 @@ use crate::standalone_coin::init_standalone_coin_error::{InitStandaloneCoinError
                                                          InitStandaloneCoinUserActionError};
 use async_trait::async_trait;
 use coins::coin_work::PendingCoinWork;
-use coins::{disable_coin, lp_coinfind_registered, lp_register_coin_with_work, MmCoinEnum, RegisterCoinError,
-            RegisterCoinParams};
+use coins::{lp_coinfind_registered, lp_register_coin_with_work, MmCoinEnum, RegisterCoinError, RegisterCoinParams};
 use common::{log, SuccessResponse};
 use crypto::trezor::trezor_rpc_task::RpcTaskHandle;
 use mm2_core::mm_ctx::MmArc;
 use mm2_err_handle::prelude::*;
 use rpc_task::rpc_common::{CancelRpcTaskError, InitRpcTaskResponse, RpcTaskStatusRequest, RpcTaskUserActionRequest};
-use rpc_task::{CancelCleanup, RpcTask, RpcTaskManager, RpcTaskManagerShared, RpcTaskStatus, RpcTaskTypes};
+use rpc_task::{RpcTask, RpcTaskManager, RpcTaskManagerShared, RpcTaskStatus, RpcTaskTypes};
 use serde_derive::Deserialize;
 use serde_json::Value as Json;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 
 pub type InitStandaloneCoinResponse = InitRpcTaskResponse;
 pub type InitStandaloneCoinStatusRequest = RpcTaskStatusRequest;
@@ -94,7 +91,6 @@ where
         request,
         coin_conf,
         protocol_info,
-        registered_by_task: Arc::new(AtomicBool::new(false)),
     };
     let task_manager = Standalone::rpc_task_manager(&coins_act_ctx);
 
@@ -144,8 +140,8 @@ pub async fn init_standalone_coin_user_action<Standalone: InitStandaloneCoinActi
     Ok(SuccessResponse::new())
 }
 
-/// Cancels an in-progress activation. A coin the task had already registered is deregistered by the
-/// task framework once the cancelled task has stopped (CRD ch. 55 R55.2.14).
+/// Cancels an in-progress activation, which then registers nothing. A task that is already registering its coin is
+/// refused with `TaskFinished` and completes (CRD ch. 55, status note of 2026-12-17 after R55.2.16).
 pub async fn cancel_init_standalone_coin<Standalone: InitStandaloneCoinActivationOps>(
     ctx: MmArc,
     req: InitStandaloneCoinStatusRequest,
@@ -163,8 +159,6 @@ pub struct InitStandaloneCoinTask<Standalone: InitStandaloneCoinActivationOps> {
     request: InitStandaloneCoinReq<Standalone::ActivationRequest>,
     coin_conf: Json,
     protocol_info: Standalone::StandaloneProtocol,
-    /// Set once this task has registered its coin, so a cancellation knows the coin is the task's to remove.
-    registered_by_task: Arc<AtomicBool>,
 }
 
 impl<Standalone: InitStandaloneCoinActivationOps> RpcTaskTypes for InitStandaloneCoinTask<Standalone> {
@@ -183,21 +177,6 @@ where
 {
     fn initial_status(&self) -> Self::InProgressStatus {
         <Standalone::InProgressStatus as InitStandaloneCoinInitialStatus>::initial_status()
-    }
-
-    fn cancel_cleanup(&self) -> Option<CancelCleanup> {
-        let ctx = self.ctx.clone();
-        let ticker = self.request.ticker.clone();
-        let registered_by_task = self.registered_by_task.clone();
-        Some(Box::new(move || {
-            Box::pin(async move {
-                if registered_by_task.load(Ordering::SeqCst) {
-                    if let Err(error) = disable_coin(&ctx, &ticker).await {
-                        log::warn!("Cannot deregister '{}' of the cancelled activation: {}", ticker, error);
-                    }
-                }
-            })
-        }))
     }
 
     async fn run(self, task_handle: &RpcTaskHandle<Self>) -> Result<Self::Item, MmError<Self::Error>> {
@@ -233,6 +212,11 @@ where
 
         let tx_history = self.request.activation_params.tx_history();
 
+        // The completion step: a cancel before it wins and nothing is registered, a cancel after it is refused (CRD
+        // ch. 55, status note of 2026-12-17 after R55.2.16).
+        task_handle
+            .begin_completion()
+            .mm_err(|e| RegisterCoinError::Internal(e.to_string()).into())?;
         // Registration stays the backstop for a coin that an activation outside the lock registered; the task
         // that loses ends with `CoinIsAlreadyActivated`; it must not report success for a coin instance it did
         // not register (CRD ch. 55 R55.5.5).
@@ -247,7 +231,6 @@ where
         )
         .await
         .mm_err(Into::into)?;
-        self.registered_by_task.store(true, Ordering::SeqCst);
 
         Ok(result)
     }

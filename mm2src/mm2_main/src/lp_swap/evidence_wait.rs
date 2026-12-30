@@ -7,7 +7,8 @@
 
 use coins::swap_evidence::is_undetermined;
 use common::executor::Timer;
-use common::log::{debug, warn};
+use common::log::log_crate::Level;
+use common::log::{debug, id_for_log, warn};
 use common::now_ms;
 use std::fmt::Display;
 use std::future::Future;
@@ -36,6 +37,8 @@ pub(crate) const FIX_HINT: &str = "add a server on a second host to the coin's n
 pub(crate) enum Read {
     /// The look at the taker payment for a spend or a refund.
     Look,
+    /// The look at the maker payment for a spend or a refund, which the claim of the taker rests on.
+    MakerPaymentLook,
     /// The refund gate's check of the chain time.
     Gate,
     /// The check of the taker's payment (the maker's payment check, the watcher's validation).
@@ -48,6 +51,10 @@ pub(crate) enum Read {
     TakerPaymentConfirmation,
     /// The read of the maker payment's confirmations (the taker of a version-two swap).
     MakerPaymentConfirmation,
+    /// The read of the secret from the spend of the taker payment that was found (the taker, the watcher).
+    SpendSecret,
+    /// The read of the secret from a watcher's claim of the maker payment (the taker).
+    ClaimSecret,
 }
 
 impl Read {
@@ -55,12 +62,15 @@ impl Read {
     fn waiting_on(self) -> &'static str {
         match self {
             Read::Look => "the state of the taker payment",
+            Read::MakerPaymentLook => "the state of the maker payment",
             Read::Gate => "the chain time of the refund gate",
             Read::TakerPaymentCheck => "the check of the taker payment",
             Read::MakerPaymentCheck => "the check of the maker payment",
             Read::TakerFundingSearch => "the search for the spend of the taker funding",
             Read::TakerPaymentConfirmation => "the confirmation of the taker payment",
             Read::MakerPaymentConfirmation => "the confirmation of the maker payment",
+            Read::SpendSecret => "the secret in the spend of the taker payment",
+            Read::ClaimSecret => "the secret in the watcher's claim of the maker payment",
         }
     }
 
@@ -68,20 +78,25 @@ impl Read {
     fn capped_on(self) -> &'static str {
         match self {
             Read::Look => "the look for a spend or refund of the taker payment",
+            Read::MakerPaymentLook => "the look for a spend or refund of the maker payment",
             Read::Gate => "the refundability check",
             Read::TakerPaymentCheck => "the check of the taker payment",
             Read::MakerPaymentCheck => "the check of the maker payment",
             Read::TakerFundingSearch => "the search for the spend of the taker funding",
             Read::TakerPaymentConfirmation => "the read of the confirmation of the taker payment",
             Read::MakerPaymentConfirmation => "the read of the confirmation of the maker payment",
+            Read::SpendSecret => "the read of the secret from the spend of the taker payment",
+            Read::ClaimSecret => "the read of the secret from the watcher's claim of the maker payment",
         }
     }
 
     fn plain_kind(self) -> &'static str {
         match self {
-            Read::Look | Read::TakerFundingSearch => "the search failed or did not finish",
+            Read::Look | Read::MakerPaymentLook | Read::TakerFundingSearch => "the search failed or did not finish",
             Read::Gate | Read::TakerPaymentCheck | Read::MakerPaymentCheck => "the check failed",
-            Read::TakerPaymentConfirmation | Read::MakerPaymentConfirmation => "the read failed or did not finish",
+            Read::TakerPaymentConfirmation | Read::MakerPaymentConfirmation | Read::SpendSecret | Read::ClaimSecret => {
+                "the read failed or did not finish"
+            },
         }
     }
 }
@@ -154,6 +169,108 @@ pub(crate) fn funding_refund_gate_cap_text(ticker: &str, reason: &str) -> String
     cap_text(Read::Gate, ticker, reason, "taker funding")
 }
 
+/// The text of the event that ends the refund step of `owner` (`maker` or `taker`) whose payment on `ticker` the chain
+/// did not refund by the time the wait for the chain's refund ends (CRD ch.18, status note of 2026-12-29 after
+/// D18.11.3, item 2): the chain is past the expiry height of the payment's HTLC by the blocks of the wait, and the
+/// machine's own refund deadline has passed.
+pub(crate) fn chain_refund_overdue_text(ticker: &str, owner: &str) -> String {
+    format!(
+        "The chain did not refund the {owner} payment on {ticker} within the blocks the wait for its refund allows; \
+         the payment is not refunded; run `recover_funds_of_swap` to look at it again"
+    )
+}
+
+/// The text of the event that ends the maker's refund step whose payment on `ticker` the other side has claimed: the
+/// payment is not refunded, and there is nothing to wait for.
+pub(crate) fn own_payment_claimed_text(ticker: &str) -> String {
+    format!("The maker payment on {ticker} was claimed by the other side; it is not refunded")
+}
+
+/// How a text names a refund `tx` that was found: a refund the chain made by itself by the HTLC id and the closing
+/// height, any other by `prefix` and the transaction hash (CRD ch.18, status note of 2026-12-29 after D18.11.3,
+/// item 4).
+pub(crate) fn refund_by_text(tx: &coins::TransactionEnum, prefix: &str) -> String {
+    match tx.chain_refund() {
+        Some(refund) => format!(
+            "the chain (HTLC {}, closing height {})",
+            refund.htlc_id, refund.closed_block
+        ),
+        None => format!("{prefix} {:02x}", tx.tx_hash()),
+    }
+}
+
+/// The name of a claim that was not found and is stood in for by the secret of the HTLC record: it has no hash.
+pub(crate) const CLAIM_FROM_RECORD_TEXT: &str = "the claim read from the HTLC record";
+
+/// The text of a found spend in a line of the form "by {spend}": the transaction hash, or for the stand-in of a claim
+/// that was not found a name without a hash (a hash of it exists on no chain).
+pub(crate) fn spend_in_text(tx: &coins::TransactionEnum) -> String {
+    if tx.is_claim_from_record() {
+        return CLAIM_FROM_RECORD_TEXT.to_owned();
+    }
+    format!("{:02x}", tx.tx_hash())
+}
+
+/// The same for a text of the form "in {refund}": the transaction hash, or for a refund by the chain the block of its
+/// closing height and the HTLC id.
+pub(crate) fn refund_in_text(tx: &coins::TransactionEnum) -> String {
+    match tx.chain_refund() {
+        Some(refund) => format!("the block {} (HTLC {})", refund.closed_block, refund.htlc_id),
+        None => format!("{:02x}", tx.tx_hash()),
+    }
+}
+
+/// The text of the event that ends the taker's search for the secret of a claim it cannot read, once the maker payment
+/// has reached its refund time. `ticker` is the taker coin's, `maker_ticker` the maker coin's.
+pub(crate) fn claimed_secret_unread_text(ticker: &str, maker_ticker: &str) -> String {
+    format!(
+        "{ticker} taker payment was claimed by the other side, but its secret could not be read; the {maker_ticker} \
+         maker payment has reached its refund time; manual recovery applies"
+    )
+}
+
+/// The text of the event that ends the taker's wait for the secret of the maker's spend of the taker payment
+/// (`ticker`) once the maker's refund `refund_hash` of its payment (`maker_ticker`) is final: the claim of the maker
+/// payment cannot succeed any more. `reason` is the last error of the read; it only decides the kind and is not part
+/// of the text.
+pub(crate) fn secret_unread_maker_refunded_text(
+    ticker: &str,
+    maker_ticker: &str,
+    refund_hash: &str,
+    reason: &str,
+) -> String {
+    let read = Read::SpendSecret;
+    let fix = if is_undetermined(reason) {
+        format!("; {FIX_HINT}")
+    } else {
+        String::new()
+    };
+    format!(
+        "{} on {ticker} did not give a determined answer {} before the maker's refund {refund_hash} of its \
+         {maker_ticker} payment was final; the maker payment cannot be claimed{fix}",
+        read.capped_on(),
+        kind(read, reason)
+    )
+}
+
+/// The text with which a watcher stops when its read of the secret from the spend of the taker payment (`ticker`)
+/// stayed undetermined until its limit. `reason` is the last error of the read; it only decides the kind and is not
+/// part of the text.
+pub(crate) fn watcher_secret_limit_text(ticker: &str, reason: &str) -> String {
+    let read = Read::SpendSecret;
+    let fix = if is_undetermined(reason) {
+        format!("; {FIX_HINT}")
+    } else {
+        String::new()
+    };
+    format!(
+        "{} on {ticker} did not give a determined answer {} before the watcher's limit; the watcher does not claim \
+         the maker payment{fix}",
+        read.capped_on(),
+        kind(read, reason)
+    )
+}
+
 /// The error a manual recovery answers when a read its refund rests on gave no answer it may act on: the read,
 /// the coin, the kind and, for a read undetermined under R100, the fix. `reason` only decides the kind; no part of
 /// it is in the text. `payment` names what is not refunded.
@@ -178,6 +295,18 @@ pub(crate) fn non_final_retry_text(uuid: &Uuid, ticker: &str, side: &str, retry_
     )
 }
 
+/// The pause after the undetermined read number `round` (counted from 1) of a wait that backs off: `first_secs`,
+/// doubled with each round, and at most `cap_secs`.
+pub(crate) fn doubling_pause_secs(first_secs: f64, round: u32, cap_secs: f64) -> f64 {
+    let doublings = round.saturating_sub(1).min(32) as i32;
+    (first_secs * 2f64.powi(doublings)).min(cap_secs)
+}
+
+/// The longest pause of a wait that backs off for up to 30 days after a lock time (seconds): between two reads of the
+/// secret of a found spend by the watcher while the read stays undetermined, and between two reads of a refund gate
+/// that one host answers with "not yet" in the one more attempt of a refund step.
+pub(crate) const SECRET_REREAD_CAP_SECS: f64 = 3600.0;
+
 /// Logs one situation of a step: the first line at WARN, its repeats at DEBUG.
 #[derive(Default)]
 pub(crate) struct WaitLog {
@@ -187,25 +316,47 @@ pub(crate) struct WaitLog {
 impl WaitLog {
     pub(crate) fn new() -> Self { Self::default() }
 
+    /// The next line of the situation, without the swap, and its level, for a step that writes its lines itself: WARN
+    /// the first time, DEBUG after it. The line names the ticker, the read and the kind, never the `reason`.
+    pub(crate) fn next_line(&mut self, ticker: &str, read: Read, reason: &str) -> (Level, String) {
+        let level = match std::mem::replace(&mut self.warned, true) {
+            false => Level::Warn,
+            true => Level::Debug,
+        };
+        (level, wait_text(ticker, read, reason))
+    }
+
     /// Returns whether the line went out at WARN (the first one) rather than at DEBUG. The warning names the
     /// ticker and the kind only; the full `reason` goes to DEBUG, every time.
     pub(crate) fn note(&mut self, swap_uuid: &Uuid, ticker: &str, read: Read, reason: &str) -> bool {
-        let text = wait_text(ticker, read, reason);
-        let first = !std::mem::replace(&mut self.warned, true);
+        let (level, text) = self.next_line(ticker, read, reason);
+        let first = level == Level::Warn;
         if first {
-            warn!("Swap {}: {}", swap_uuid, text);
+            warn!("Swap {}: {}", id_for_log(swap_uuid), text);
         } else {
-            debug!("Swap {}: {}", swap_uuid, text);
+            debug!("Swap {}: {}", id_for_log(swap_uuid), text);
         }
-        debug!("Swap {}: {} on {}: {}", swap_uuid, read.waiting_on(), ticker, reason);
+        debug!(
+            "Swap {}: {} on {}: {}",
+            id_for_log(swap_uuid),
+            read.waiting_on(),
+            ticker,
+            reason
+        );
         first
     }
 }
 
-/// `err` with the fix appended when it is an undetermined read, unchanged otherwise. It is for the error a
+/// The words by which the fix that a coin wrote into the text of its undetermined read is recognized. Every coin
+/// family that writes one names the `swap_evidence_node` field in it; a Sia coin whose trusted node did not
+/// answer names the check of its walletd node instead.
+const COIN_FIX_MARKS: [&str; 2] = ["swap_evidence_node", "check that walletd is reachable"];
+
+/// `err` with the fix appended when it is an undetermined read that names no fix yet, unchanged otherwise: an
+/// undetermined text in which the coin already says how to fix it carries that one fix. It is for the error a
 /// recovery returns to the RPC caller, not for a log line.
 pub(crate) fn with_fix_hint(err: String) -> String {
-    if is_undetermined(&err) {
+    if is_undetermined(&err) && !COIN_FIX_MARKS.iter().any(|mark| err.contains(mark)) {
         format!("{err}; to fix it, {FIX_HINT}")
     } else {
         err
@@ -328,6 +479,7 @@ mod tests {
                 maker_refund_gate_cap_text("KMD", &reason),
                 wait_text("BTC", Read::TakerPaymentCheck, &reason),
                 wait_text("BTC", Read::MakerPaymentCheck, &reason),
+                wait_text("BTC", Read::MakerPaymentLook, &reason),
             ] {
                 assert!(!text.contains("node.example") && !text.contains("http"), "{text}");
                 assert!(!text.contains("connection refused"), "{text}");
@@ -353,6 +505,48 @@ mod tests {
             "{text}"
         );
         assert_eq!(with_fix_hint("plain".to_owned()), "plain");
+    }
+
+    /// An undetermined text without a fix of the coin gets the fix of the swap layer, once.
+    #[test]
+    fn an_undetermined_error_without_a_fix_of_the_coin_gets_the_fix_once() {
+        let reason = undetermined_reason();
+        let with_fix = format!(
+            "{reason}; to fix it, add a server on a second host to the coin's node list or set `swap_evidence_node`"
+        );
+        assert_eq!(with_fix_hint(reason), with_fix);
+        assert_eq!(with_fix_hint(with_fix.clone()), with_fix);
+    }
+
+    /// An undetermined text in which the coin already says how to fix it is left as it is: the error carries one
+    /// fix. The texts are the endings the coin families write after the marker and the reason.
+    #[test]
+    fn an_undetermined_error_with_a_fix_of_the_coin_is_left_as_it_is() {
+        let fixes_of_coins = [
+            // An EVM coin.
+            ". To fix it, add a node on another host to the coin's node list or set swap_evidence_node",
+            // A TRON coin, its two endings.
+            ": the node named by swap_evidence_node did not answer; check that node, or remove swap_evidence_node to \
+             use two nodes on distinct hosts",
+            ": two TRON nodes on distinct hosts must agree; add a node on another host to the coin's node list or \
+             set swap_evidence_node to the node to trust",
+            // A QRC20 coin.
+            " [QRC: the spend state of the payment waits; to fix it, add an Electrum server on another host that \
+             serves the contract reads to the server list, or set swap_evidence_node]",
+            // A shielded coin.
+            "; add a lightwalletd server on another host to light_wallet_d_servers, or set swap_evidence_node to one \
+             of the listed servers",
+            // A Sia coin, its two endings.
+            "; SC has one walletd node (node.example); set swap_evidence_node to the walletd server_url to trust it",
+            "; the node is node.example; it must answer for the swap to go on, check that walletd is reachable",
+        ];
+        for fix in fixes_of_coins {
+            let wrapped = format!(
+                "maker_swap:1] Error {}{fix} when trying to find taker payment spend",
+                undetermined_reason()
+            );
+            assert_eq!(with_fix_hint(wrapped.clone()), wrapped);
+        }
     }
 
     #[test]
@@ -420,6 +614,10 @@ mod tests {
         assert!(log.note(&uuid, "BTC", Read::Look, "x"));
         assert!(!log.note(&uuid, "BTC", Read::Look, "x"));
         assert!(!log.note(&uuid, "BTC", Read::Gate, "y"));
+
+        let mut log = WaitLog::new();
+        let levels = [(); 3].map(|()| log.next_line("BTC", Read::MakerPaymentLook, "x").0);
+        assert_eq!(levels, [Level::Warn, Level::Debug, Level::Debug]);
     }
 
     #[test]
@@ -433,6 +631,20 @@ mod tests {
         assert!(
             !text.contains("mandatory-script-verify"),
             "the node text must stay out of the line"
+        );
+    }
+}
+
+#[cfg(test)]
+mod chain_refund_text_tests {
+    use super::chain_refund_overdue_text;
+
+    #[test]
+    fn the_overdue_text_is_one_sentence_with_single_spaces() {
+        assert_eq!(
+            chain_refund_overdue_text("IRIS", "maker"),
+            "The chain did not refund the maker payment on IRIS within the blocks the wait for its refund allows; the \
+             payment is not refunded; run `recover_funds_of_swap` to look at it again"
         );
     }
 }

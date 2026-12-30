@@ -57,6 +57,7 @@ use coins::rpc_command::init_get_new_address::{init_get_new_address, init_get_ne
                                                init_get_new_address_status, init_get_new_address_user_action};
 use coins::rpc_command::init_scan_for_new_addresses::{init_scan_for_new_addresses, init_scan_for_new_addresses_status};
 use coins::rpc_command::init_withdraw::{init_withdraw, withdraw_cancel, withdraw_status, withdraw_user_action};
+use coins::rpc_command::node_status::node_status_rpc;
 use coins::rpc_command::swap_gas_fee_policy::{get_swap_gas_fee_policy, set_swap_gas_fee_policy};
 use coins::rpc_command::token_allowance::{approve_token, get_token_allowance};
 use coins::siacoin::SiaCoin;
@@ -80,6 +81,7 @@ use coins_activation::{cancel_init_standalone_coin, cancel_l2_activation, enable
                        enable_tendermint_token, enable_token, init_l2, init_l2_status, init_l2_user_action,
                        init_standalone_coin, init_standalone_coin_status, init_standalone_coin_user_action};
 use common::log::{debug, warn};
+use common::request_caller::{with_caller, RequestCaller};
 use common::HttpStatusCode;
 use futures::Future as Future03;
 use http::Response;
@@ -100,6 +102,7 @@ cfg_native! {
     use coins::my_tx_history_v2::z_coin_tx_history_rpc;
     use crate::mm2::lp_wallet::{change_mnemonic_password_rpc, create_wallet_rpc, delete_wallet_rpc, get_mnemonic_rpc, get_wallet_names_rpc};
     use crate::mm2::rpc::trezor::trezor_connection_status_rpc;
+    use crate::mm2::lp_swap::watcher_jobs_rpc::watcher_jobs_rpc;
 }
 
 pub async fn process_single_request(
@@ -258,13 +261,16 @@ async fn dispatcher_v2(request: MmRpcRequest, ctx: MmArc) -> DispatcherResult<Re
         "disable_coin" => handle_mmrpc(ctx, request, disable_coin_core).await,
         "electrum_servers" => handle_mmrpc(ctx, request, electrum_servers_rpc).await,
         "enable_bch_with_tokens" => handle_mmrpc(ctx, request, enable_platform_coin_with_tokens::<BchCoin>).await,
-        // `enable_erc20` and its alias `enable_nft` share one single-token handler (CRD ch. 35 R35.2.4).
-        "enable_erc20" => handle_mmrpc(ctx, request, enable_evm_token).await,
+        // `enable_erc20` and its alias `enable_nft` share one single-token handler (CRD ch. 35 R35.2.4). The node
+        // requests of the EVM activations count under `activation` (CRD ch.35, status note of 2026-12-26 after T35.67,
+        // item 2).
+        "enable_erc20" => with_caller(RequestCaller::Activation, handle_mmrpc(ctx, request, enable_evm_token)).await,
         "enable_eth_with_tokens" => {
             evm_swap_contract_members_strict(&ctx, &request.params)?;
-            handle_mmrpc(ctx, request, enable_platform_coin_with_tokens::<EthCoin>).await
+            let activation = handle_mmrpc(ctx, request, enable_platform_coin_with_tokens::<EthCoin>);
+            with_caller(RequestCaller::Activation, activation).await
         },
-        "enable_nft" => handle_mmrpc(ctx, request, enable_evm_token).await,
+        "enable_nft" => with_caller(RequestCaller::Activation, handle_mmrpc(ctx, request, enable_evm_token)).await,
         "enable_sia" => handle_mmrpc(ctx, request, init_standalone_coin::<SiaCoin>).await,
         "enable_slp" => handle_mmrpc(ctx, request, enable_token::<SlpToken>).await,
         // Solana (CRD ch.40 R40.1.1): the primary pair and the compatibility pair, on every target.
@@ -333,6 +339,7 @@ async fn dispatcher_v2(request: MmRpcRequest, ctx: MmArc) -> DispatcherResult<Re
         "metrics" => handle_mmrpc(ctx, request, metrics_core).await,
         "min_trading_vol" => handle_mmrpc(ctx, request, min_trading_vol_v2).await,
         "my_tx_history" => handle_mmrpc(ctx, request, my_tx_history_v2_rpc).await,
+        "node_status" => handle_mmrpc(ctx, request, node_status_rpc).await,
         "order_status" => handle_mmrpc(ctx, request, order_status_core).await,
         "orderbook" => handle_mmrpc(ctx, request, orderbook_rpc_v2).await,
         "orderbook_depth" => handle_mmrpc(ctx, request, orderbook_depth_core).await,
@@ -350,7 +357,13 @@ async fn dispatcher_v2(request: MmRpcRequest, ctx: MmArc) -> DispatcherResult<Re
         "setprice" => handle_mmrpc(ctx, request, set_price_core).await,
         "sign_message" => handle_mmrpc(ctx, request, sign_message).await,
         "stop" => handle_mmrpc(ctx, request, stop_core).await,
-        SWAP_RECOVERY_STATUS_METHOD => handle_mmrpc(ctx, request, swap_recovery_status_core).await,
+        SWAP_RECOVERY_STATUS_METHOD => {
+            with_caller(
+                RequestCaller::Swap,
+                handle_mmrpc(ctx, request, swap_recovery_status_core),
+            )
+            .await
+        },
         "start_simple_market_maker_bot" => handle_mmrpc(ctx, request, start_simple_market_maker_bot).await,
         "start_version_stat_collection" => handle_mmrpc(ctx, request, start_version_stat_collection).await,
         "stop_simple_market_maker_bot" => handle_mmrpc(ctx, request, stop_simple_market_maker_bot).await,
@@ -403,6 +416,7 @@ async fn dispatcher_v2(request: MmRpcRequest, ctx: MmArc) -> DispatcherResult<Re
             "open_channel" => handle_mmrpc(ctx, request, open_channel).await,
             "send_payment" => handle_mmrpc(ctx, request, send_payment).await,
             "trezor_connection_status" => handle_mmrpc(ctx, request, trezor_connection_status_rpc).await,
+            "watcher::jobs" => handle_mmrpc(ctx, request, watcher_jobs_rpc).await,
             _ => {
                 warn!("No such v2 RPC method: '{}'", native_only_methods);
                 MmError::err(DispatcherError::NoSuchMethod)
@@ -1095,6 +1109,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `watcher::jobs` is routed on native builds and, like every v2 method that is not public, needs the RPC password.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn watcher_jobs_is_routed_on_native_and_needs_the_password() {
+        let root = crate::mm2::database::watcher_jobs::TestWalletDir::new("dispatcher-route");
+        let ctx = MmCtxBuilder::default()
+            .with_conf(json!({ "dbdir": root.path().to_str().unwrap() }))
+            .into_mm_arc();
+        let request = |userpass: Option<&str>| MmRpcRequest {
+            mmrpc: MmRpcVersion::V2,
+            userpass: userpass.map(str::to_owned),
+            method: "watcher::jobs".to_owned(),
+            params: json!({ "limit": 10 }),
+            id: Some(7),
+        };
+
+        // The method reads on a blocking thread of the node's runtime, which `common::block_on` provides.
+        let response = match common::block_on(dispatcher_v2(request(Some("unused-after-dispatch")), ctx.clone())) {
+            Ok(response) => response,
+            Err(_) => panic!("watcher::jobs returned a dispatcher error"),
+        };
+        assert!(response.status().is_success());
+        let body: serde_json::Value = serde_json::from_slice(response.body()).unwrap();
+        assert_eq!(
+            body["result"],
+            json!({ "total": 0, "limit": 10, "page_number": 1, "jobs": [] })
+        );
+        assert_eq!(body["id"], json!(7));
+
+        let err = block_on(auth(&request(None), &ctx, &test_client_addr())).unwrap_err();
+        assert!(matches!(err.into_inner(), DispatcherError::UserpassIsNotSet));
     }
 
     #[cfg(all(unix, not(target_arch = "wasm32")))]

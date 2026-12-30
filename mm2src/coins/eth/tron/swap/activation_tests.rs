@@ -226,32 +226,43 @@ fn a_wallet_only_coin_ignores_the_members() {
     }
 }
 
-/// With the switch off, which is the state of this build, nothing changes: every TRON coin is wallet-only, so a
-/// coin whose config lets it trade activates with or without the members and carries no binding.
+/// With the switch on, which is the state of this build, the route itself binds a coin whose config lets it trade
+/// and refuses it without a swap contract (CRD ch.21 R21.B2): the activation of a TRON coin that can trade requires
+/// `swap_contract_address`. A coin whose config says `wallet_only` carries no binding. With the switch off (the gate
+/// itself, through `activate`) every TRON coin is wallet-only: no member is required, and none is bound.
 #[test]
-fn with_the_switch_off_no_tron_coin_is_bound() {
-    const { assert!(!crate::TRON_SWAPS_AVAILABLE) };
+fn with_the_switch_on_the_route_binds_a_trading_coin_and_requires_its_contract() {
+    const { assert!(crate::TRON_SWAPS_AVAILABLE) };
     let ctx = MmCtxBuilder::new().into_mm_arc();
-    for members in [
-        json!({}),
-        json!({ "swap_contract_address": SWAP_CONTRACT, "fallback_swap_contract": fallback().to_base58() }),
-        json!({ "swap_contract_address": "nope" }),
-    ] {
+    let route = |conf: &Json, members: Json| {
         let mut req = json!({ "urls": [NODE] });
         for (key, value) in members.as_object().expect("an object") {
             req[key] = value.clone();
         }
         // The route itself, which reads the switch.
-        let coin = block_on(tron_coin_from_conf_and_request(
+        block_on(tron_coin_from_conf_and_request(
             &ctx,
             "TRX",
-            &trading(),
+            conf,
             &req,
             &priv_key(),
             CoinProtocol::TRX { network: Network::Nile },
         ))
-        .unwrap_or_else(|e| panic!("{members}: {e}"));
-        assert_unbound(&coin);
+    };
+
+    let coin = route(&trading(), json!({ "swap_contract_address": SWAP_CONTRACT })).unwrap();
+    assert_eq!(coin.swap_contract_address, swap_contract().to_evm_address());
+    let error = route(&trading(), json!({})).unwrap_err();
+    assert!(error.contains("swap_contract_address is required"), "{error}");
+    assert_unbound(&route(&wallet_only(), json!({})).unwrap());
+    assert_unbound(&route(&wallet_only(), json!({ "swap_contract_address": SWAP_CONTRACT })).unwrap());
+
+    // The switch off: the coin is wallet-only whatever its config says.
+    for members in [
+        json!({}),
+        json!({ "swap_contract_address": SWAP_CONTRACT, "fallback_swap_contract": fallback().to_base58() }),
+        json!({ "swap_contract_address": "nope" }),
+    ] {
         assert_unbound(&activate(&ctx, &trading(), members, false).unwrap());
     }
 }

@@ -66,7 +66,10 @@ pub struct UnspentOutputs {
     value: BigDecimal,
 }
 
-fn unspent_outputs(unspents: Vec<UnspentInfo>, decimals: u8) -> Vec<UnspentOutputs> {
+/// The answer lists the outputs by ascending value. The unspent listing puts confirmed outputs first, so it is sorted
+/// again here.
+fn unspent_outputs(mut unspents: Vec<UnspentInfo>, decimals: u8) -> Vec<UnspentOutputs> {
+    unspents.sort_by_key(|unspent| unspent.value);
     unspents
         .into_iter()
         .map(|u| UnspentOutputs {

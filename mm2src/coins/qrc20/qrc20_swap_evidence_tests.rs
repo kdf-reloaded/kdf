@@ -318,6 +318,14 @@ fn set_state(server: &StubServer, state: u8) {
     );
 }
 
+/// Makes the headers of the last eleven blocks of `server` readable: the second judgement of the readiness check.
+fn show_readable_chain(server: &StubServer) {
+    let mut header = vec![0u8; 80];
+    header[68..72].copy_from_slice(&TIME_LOCK.to_le_bytes());
+    let window = hex::encode(header).repeat(11);
+    server.set_result(HEADERS, json!({"count": 11, "hex": window, "max": 2016}));
+}
+
 fn set_tip(server: &StubServer, height: u64) { server.set_result(TIP, json!({"height": height, "hex": "00"})); }
 
 /// Makes `server` answer no swap read: every read starts with the tip.
@@ -404,11 +412,12 @@ fn enum_txid(tx: &TransactionEnum) -> String {
 /// transaction that did it.
 async fn search(coin: &Qrc20Coin, payment: &UtxoTx) -> Result<Option<(&'static str, String)>, String> {
     let found = coin
-        .search_for_swap_tx_spend(TIME_LOCK, secret_hash(), payment.clone(), 0)
+        .search_for_swap_tx_spend(TIME_LOCK, secret_hash(), payment.clone(), 0, true)
         .await?;
     Ok(found.map(|found| match found {
         FoundSwapTxSpend::Spent(tx) => ("claimed", enum_txid(&tx)),
         FoundSwapTxSpend::Refunded(tx) => ("refunded", enum_txid(&tx)),
+        FoundSwapTxSpend::RefundedWithoutTx => ("refunded", String::new()),
     }))
 }
 
@@ -857,6 +866,102 @@ fn refund_gate_stays_closed_while_the_capability_is_missing() {
     });
 }
 
+// ---- T83: a refund sent on one host's answer ----
+
+/// `read` in a relaxing scope, with the number of reads that took a single answer.
+async fn relaxed<T>(read: impl std::future::Future<Output = T>) -> (T, usize) {
+    let scope = crate::one_host_refund::OneHostScope::relaxing();
+    let outcome = crate::one_host_refund::within(scope.clone(), read).await;
+    (outcome, scope.single_answers())
+}
+
+#[test]
+fn t83_one_answering_host_opens_the_gate_and_reads_the_own_payment_in_a_relaxing_scope() {
+    block_on(async {
+        let (hosts, _ctx, coin) = two_host_token().await;
+        let locktime = now() - 7200;
+        serve_mtp(hosts.a(), (locktime + 10) as u32);
+        let payment = payment_tx(&coin, counterparty());
+        serve_payment(hosts.a(), &payment, me(&coin), SENT);
+        silence(hosts.b());
+
+        assert_undetermined(
+            &refund_gate_error(&coin, locktime).await,
+            "fewer than two nodes answered",
+        );
+        let (gate, singles) = relaxed(refund_gate(&coin, locktime)).await;
+        assert!(matches!(gate, Ok(CanRefundHtlc::CanRefundNow)));
+        assert_eq!(singles, 1);
+
+        assert_undetermined(
+            &search(&coin, &payment).await.unwrap_err(),
+            "fewer than two nodes answered",
+        );
+        let (found, singles) = relaxed(search(&coin, &payment)).await;
+        assert_eq!(found, Ok(None));
+        assert_eq!(singles, 1);
+
+        // The counterparty's side of a payment is never relaxed.
+        let other = coin.search_for_swap_tx_spend(TIME_LOCK, secret_hash(), payment.clone(), 0, false);
+        let (found, singles) = relaxed(other).await;
+        assert_undetermined(&found.unwrap_err(), "fewer than two nodes answered");
+        assert_eq!(singles, 0);
+    });
+}
+
+#[test]
+fn t83_a_single_answer_of_spent_or_refunded_is_not_taken() {
+    block_on(async {
+        let (hosts, _ctx, coin) = two_host_token().await;
+        let payment = payment_tx(&coin, counterparty());
+        serve_payment(hosts.a(), &payment, me(&coin), SENT);
+        silence(hosts.b());
+        serve_refund(hosts.a(), &refund_tx(&coin, me(&coin)));
+        let (found, singles) = relaxed(search(&coin, &payment)).await;
+        assert_undetermined(&found.unwrap_err(), "fewer than two nodes answered");
+        assert_eq!(singles, 0);
+
+        // A gate whose one answering host is not past the lock stays undetermined.
+        let locktime = now() - 7200;
+        serve_mtp(hosts.a(), (locktime - 10) as u32);
+        let (gate, singles) = relaxed(refund_gate(&coin, locktime)).await;
+        assert!(matches!(gate, Err(error) if is_undetermined(&error)));
+        assert_eq!(singles, 0);
+    });
+}
+
+/// A host whose contract state shows the own payment refunded or claimed, and whose event history then holds no
+/// such transaction, answered against the refund: the "not spent" of the other host is not taken in a relaxing
+/// scope. A host that is silent from the start leaves that "not spent" as the one answer.
+#[test]
+fn t83_a_host_that_shows_the_payment_spent_without_its_transaction_is_not_silent() {
+    block_on(async {
+        for state in [REFUNDED, SPENT] {
+            let (hosts, _ctx, coin) = two_host_token().await;
+            let payment = payment_tx(&coin, counterparty());
+            serve_payment(hosts.a(), &payment, me(&coin), state);
+            list_in_history(hosts.a(), &[]);
+            serve_payment(hosts.b(), &payment, me(&coin), SENT);
+            let (found, singles) = relaxed(search(&coin, &payment)).await;
+            assert_undetermined(&found.unwrap_err(), "the nodes disagree");
+            assert_eq!(singles, 0, "state {state}");
+            // Outside the scope the read ends as before: too few answers.
+            assert_undetermined(
+                &search(&coin, &payment).await.unwrap_err(),
+                "fewer than two nodes answered",
+            );
+        }
+
+        let (hosts, _ctx, coin) = two_host_token().await;
+        let payment = payment_tx(&coin, counterparty());
+        serve_payment(hosts.b(), &payment, me(&coin), SENT);
+        silence(hosts.a());
+        let (found, singles) = relaxed(search(&coin, &payment)).await;
+        assert_eq!(found, Ok(None));
+        assert_eq!(singles, 1);
+    });
+}
+
 // ---- The trusted host and the operator's own daemon ----
 
 #[test]
@@ -1100,9 +1205,25 @@ async fn probed_second_host(
     gap: f64,
     delay: std::time::Duration,
 ) -> (Hosts, MmArc, Qrc20Coin, SeriesGuard) {
+    probed_second_host_answering(attempts, timeout, gap, delay, None).await
+}
+
+/// As [`probed_second_host`], with the error answer of the event history (if any) set on the second host before
+/// the token is activated: the probe series starts with the activation, and an error set afterwards can come after
+/// its first try, which the server then serves, so that the series ends served and the host is never failed.
+async fn probed_second_host_answering(
+    attempts: u32,
+    timeout: f64,
+    gap: f64,
+    delay: std::time::Duration,
+    error: Option<&str>,
+) -> (Hosts, MmArc, Qrc20Coin, SeriesGuard) {
     let hosts = Hosts::start(2).await;
     let series = SeriesGuard::set(attempts, timeout, gap);
     hosts.b().set_reply_delay(GET_HISTORY, delay);
+    if let Some(message) = error {
+        hosts.b().set_error(GET_HISTORY, message);
+    }
     let ctx = new_ctx();
     let coin = token_on(&ctx, "QRC20", &hosts.urls(), None).await;
     (hosts, ctx, coin, series)
@@ -1154,8 +1275,8 @@ fn a_server_that_never_answers_is_failed_after_the_series_and_keeps_the_short_ga
 #[test]
 fn a_server_that_answers_every_try_with_an_error_keeps_the_long_gap() {
     block_on(async {
-        let (hosts, _ctx, coin, _series) = probed_second_host(3, 0.4, 0.05, std::time::Duration::ZERO).await;
-        hosts.b().set_error(GET_HISTORY, "unknown method");
+        let (hosts, _ctx, coin, _series) =
+            probed_second_host_answering(3, 0.4, 0.05, std::time::Duration::ZERO, Some("unknown method")).await;
         let client = client_of(&coin);
         wait_for("the failed list", || client.contract_history_servers().1.len() == 1).await;
         assert_eq!(hosts.b().requests(GET_HISTORY), 3);
@@ -1185,8 +1306,8 @@ fn a_server_that_answers_every_try_with_an_error_keeps_the_long_gap() {
 #[test]
 fn a_series_of_error_answers_and_timeouts_keeps_the_short_gap() {
     block_on(async {
-        let (hosts, _ctx, coin, _series) = probed_second_host(3, 0.2, 0.3, std::time::Duration::ZERO).await;
-        hosts.b().set_error(GET_HISTORY, "unknown method");
+        let (hosts, _ctx, coin, _series) =
+            probed_second_host_answering(3, 0.2, 0.3, std::time::Duration::ZERO, Some("unknown method")).await;
         let client = client_of(&coin);
         // The first try is answered with an error; the next two get no answer.
         wait_for("the first try", || hosts.b().requests(GET_HISTORY) >= 1).await;
@@ -1533,6 +1654,7 @@ fn the_qrc20_family_has_adopted_the_rule() {
 fn readiness_counts_only_the_hosts_that_serve_the_contract_history() {
     block_on(async {
         let hosts = Hosts::start(3).await;
+        hosts.servers.iter().for_each(show_readable_chain);
         hosts.servers[2].set_error(GET_HISTORY, "unknown method");
         let ctx = new_ctx();
         let coin = token_on(&ctx, "QRC20R", &hosts.urls(), None).await;
@@ -1553,11 +1675,42 @@ fn readiness_counts_only_the_hosts_that_serve_the_contract_history() {
     });
 }
 
+/// The chain time is read from every usable server, as the refund gate reads it: a server that never served the
+/// contract-event history stands in for a capable one whose headers cannot be read. With two such servers the token is
+/// not ready.
+#[test]
+fn readiness_takes_the_chain_time_from_a_server_without_the_contract_history() {
+    block_on(async {
+        for capable_readable in [true, false] {
+            let hosts = Hosts::start(3).await;
+            hosts.servers[2].set_error(GET_HISTORY, "unknown method");
+            show_readable_chain(&hosts.servers[2]);
+            if capable_readable {
+                show_readable_chain(hosts.a());
+            }
+            let ctx = new_ctx();
+            let coin = token_on(&ctx, "QRC20T", &hosts.urls(), None).await;
+            wait_for("two hosts that served the event history", || {
+                coin.swap_evidence_refusal().is_none()
+            })
+            .await;
+            let expected = if capable_readable {
+                Ok(())
+            } else {
+                Err("QRC20T: swap evidence not available (the chain time cannot be read)".to_owned())
+            };
+            assert_eq!(coin.swap_evidence_ready().await, expected);
+            assert_eq!(hosts.servers[2].requests(HEADERS), 1);
+        }
+    });
+}
+
 /// A trusted server: the token is ready while it answers, and not while it does not.
 #[test]
 fn readiness_of_a_trusting_token() {
     block_on(async {
         let (hosts, _ctx, coin) = trusting_token().await;
+        show_readable_chain(hosts.a());
         assert_eq!(coin.swap_evidence_ready().await, Ok(()));
         hosts.a().set_behavior(StubBehavior::Down).await;
         client_of(&coin).forget_readiness_answers();
@@ -1779,8 +1932,8 @@ fn a_host_that_is_down_shows_connection_failed() {
 #[test]
 fn the_kind_comes_from_the_last_try_and_the_gap_from_all_of_them() {
     block_on(async {
-        let (hosts, _ctx, coin, _series) = probed_second_host(3, 0.2, 0.3, std::time::Duration::ZERO).await;
-        hosts.b().set_error(GET_HISTORY, "unknown method");
+        let (hosts, _ctx, coin, _series) =
+            probed_second_host_answering(3, 0.2, 0.3, std::time::Duration::ZERO, Some("unknown method")).await;
         let client = client_of(&coin);
         wait_for("the first try", || hosts.b().requests(GET_HISTORY) >= 1).await;
         hosts.b().set_reply_delay(GET_HISTORY, NO_ANSWER);
@@ -1824,8 +1977,8 @@ fn a_timeout_and_then_an_error_answer_shows_the_error_kind_and_keeps_the_short_g
 #[test]
 fn three_error_answers_show_the_error_kind_and_keep_the_long_gap() {
     block_on(async {
-        let (hosts, _ctx, coin, _series) = probed_second_host(3, 0.4, 0.05, std::time::Duration::ZERO).await;
-        hosts.b().set_error(GET_HISTORY, "unknown method");
+        let (hosts, _ctx, coin, _series) =
+            probed_second_host_answering(3, 0.4, 0.05, std::time::Duration::ZERO, Some("unknown method")).await;
         let client = client_of(&coin);
         wait_for("the failed list", || client.contract_history_servers().1.len() == 1).await;
         assert_eq!(client.contract_history_servers().1, vec![(
@@ -1842,8 +1995,8 @@ fn three_error_answers_show_the_error_kind_and_keep_the_long_gap() {
 #[test]
 fn a_served_answer_clears_the_kind() {
     block_on(async {
-        let (hosts, _ctx, coin, _series) = probed_second_host(2, 0.4, 0.05, std::time::Duration::ZERO).await;
-        hosts.b().set_error(GET_HISTORY, "unknown method");
+        let (hosts, _ctx, coin, _series) =
+            probed_second_host_answering(2, 0.4, 0.05, std::time::Duration::ZERO, Some("unknown method")).await;
         let client = client_of(&coin);
         wait_for("the failed list", || client.contract_history_servers().1.len() == 1).await;
         hosts.b().clear_error(GET_HISTORY);

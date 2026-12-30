@@ -52,7 +52,7 @@ use sapling::zip32::{ExtendedFullViewingKey, ExtendedSpendingKey};
 use sapling::{CommitmentTree, IncrementalWitness, Node, Note, PaymentAddress};
 use script::{Builder as ScriptBuilder, Opcode, Script, TransactionInputSigner};
 use serde_json::{json, Value as Json};
-use serialization::{deserialize, CoinVariant};
+use serialization::deserialize;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering as AtomicOrdering};
@@ -102,11 +102,13 @@ pub use z_htlc_key::derive_swap_htlc_key_pair;
 mod z_key_switch;
 #[cfg(not(target_arch = "wasm32"))]
 use z_key_switch::check_activation_against_unfinished_swaps;
+#[cfg(not(target_arch = "wasm32"))]
+pub use z_key_switch::unfinished_swaps_with_coin;
 pub use z_key_switch::{UnfinishedSwapLeg, UnfinishedSwapsView};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod z_htlc_live_probe;
 #[cfg(not(target_arch = "wasm32"))]
-use z_htlc::{z_p2sh_spend, z_send_dex_fee, z_send_htlc};
+use z_htlc::{z_broadcast_saved_dex_fee, z_p2sh_spend, z_send_dex_fee, z_send_dex_fee_saved_first, z_send_htlc};
 
 #[cfg(not(target_arch = "wasm32"))] mod z_rpc;
 #[cfg(not(target_arch = "wasm32"))]
@@ -322,21 +324,28 @@ fn ironwood_build_refused_at(activation_time: Option<u32>, v6_supported: bool, n
     now_sec >= u64::from(activation_time)
 }
 
-/// The protocol information a shielded coin publishes (CRD ch.39 R39.6.4f(a)): its encoded address
-/// format unchanged, followed by the capability word {`tx_v6`: `true`} when the coin has an Ironwood
-/// upgrade (a time or a height known for it) and the build constructs version-6 transactions. The word
-/// is sent at all times, not only inside the window of [`v6_counterparty_required_at`].
+/// The protocol information a shielded coin publishes (CRD ch.59 R59.4A.1, CRD ch.39 R39.6.4f(a)): its
+/// encoded address format unchanged, followed by one capability word holding every key the coin declares,
+/// in ascending byte order:
+///
+/// - `utxo_keys`, the keys the coin declares as a UTXO-family coin (`sighash_suffix`, CRD ch.61 R61.5A.1);
+/// - `tx_v6` when the coin has an Ironwood upgrade (a time or a height known for it) and the build
+///   constructs version-6 transactions. It is sent at all times, not only inside the window of
+///   [`v6_counterparty_required_at`].
+///
+/// A coin that declares no key sends the address format alone.
 fn v6_protocol_info(
     address_format: Vec<u8>,
+    utxo_keys: &[&'static str],
     activation_time: Option<u32>,
     activation_height: Option<u32>,
     v6_supported: bool,
 ) -> Vec<u8> {
+    let mut keys = utxo_keys.to_vec();
     if v6_supported && (activation_time.is_some() || activation_height.is_some()) {
-        append_capability_word(address_format, &[CAPABILITY_TX_V6])
-    } else {
-        address_format
+        keys.push(CAPABILITY_TX_V6);
     }
+    append_capability_word(address_format, &keys)
 }
 
 /// Whether the acceptance check must require the `tx_v6` word of the counterparty as of `now_sec`
@@ -1055,6 +1064,10 @@ pub struct ZCoinFields {
     wallet_db_scan_complete: AtomicBool,
     #[cfg(not(target_arch = "wasm32"))]
     wallet_db_scanned_through: AtomicU64,
+    /// Whether the last readiness check of a Light-mode coin found its wallet scan not ready, so that the
+    /// check logs one line when that changes and none at every check.
+    #[cfg(not(target_arch = "wasm32"))]
+    wallet_scan_not_ready: AtomicBool,
     /// Wallet-owned mempool outputs not yet scanned into the wallet database,
     /// keyed by (txid, output index) so repeated observation across polls
     /// contributes a value at most once (CRD ch.39 R39.8.0af/ah). Replaced
@@ -1784,6 +1797,7 @@ mod ironwood_v6_counterparty_tests {
     fn sent_by(params: &ZcoinConsensusParams, ticker: &str, v6_supported: bool) -> Vec<u8> {
         v6_protocol_info(
             first_value(),
+            &[],
             configured_or_builtin_ironwood_time(params, ticker),
             params.effective_ironwood_activation_height(),
             v6_supported,
@@ -2217,6 +2231,101 @@ mod ironwood_v6_counterparty_tests {
         let requiring = coins.iter().filter(|coin| !coin.required.is_empty()).count();
         assert_eq!(requiring, 5);
     }
+
+    // --- CRD ch.59 R59.4A.1: a shielded coin with a sighash suffix sends one word, not two ---
+
+    /// The word {"sighash_suffix": true}: map(1), str(14) "sighash_suffix", true.
+    const SUFFIX_WORD: [u8; 17] = [
+        0x81, 0xae, b's', b'i', b'g', b'h', b'a', b's', b'h', b'_', b's', b'u', b'f', b'f', b'i', b'x', 0xc3,
+    ];
+    /// The word {"sighash_suffix": true, "tx_v6": true}: map(2), the two keys in ascending byte order.
+    const SUFFIX_AND_V6_WORD: [u8; 24] = [
+        0x82, 0xae, b's', b'i', b'g', b'h', b'a', b's', b'h', b'_', b's', b'u', b'f', b'f', b'i', b'x', 0xc3, 0xa5,
+        b't', b'x', b'_', b'v', b'6', 0xc3,
+    ];
+
+    /// The bytes a shielded coin sends for `params`, with the `utxo_keys` it declares as a UTXO-family coin.
+    fn sent_with_keys(params: &ZcoinConsensusParams, ticker: &str, utxo_keys: &[&'static str]) -> Vec<u8> {
+        v6_protocol_info(
+            first_value(),
+            utxo_keys,
+            configured_or_builtin_ironwood_time(params, ticker),
+            params.effective_ironwood_activation_height(),
+            true,
+        )
+    }
+
+    /// Asserts that `sent` is the first value followed by exactly one complete MessagePack value.
+    fn assert_one_value_after_the_first(sent: &[u8]) {
+        use crate::coin_protocol_capability::skip_value;
+        let first_end = skip_value(sent, 0).expect("the first value is complete");
+        assert_eq!(&sent[..first_end], first_value().as_slice());
+        assert_eq!(skip_value(sent, first_end), Some(sent.len()), "{sent:?}");
+    }
+
+    #[test]
+    fn a_shielded_coin_with_a_suffix_and_tx_v6_sends_one_word_with_both_keys() {
+        use crate::coin_protocol_capability::{declared_capabilities, CAPABILITY_SIGHASH_SUFFIX};
+
+        let arrr = arrr_params(json!({}));
+        let first = first_value();
+        let expected = [first.as_slice(), &SUFFIX_AND_V6_WORD].concat();
+        // The order the keys are handed in plays no part.
+        for keys in [&[CAPABILITY_SIGHASH_SUFFIX][..], &[
+            CAPABILITY_SIGHASH_SUFFIX,
+            CAPABILITY_TX_V6,
+        ]] {
+            let sent = sent_with_keys(&arrr, "ARRR", keys);
+            assert_eq!(sent, expected);
+            assert_one_value_after_the_first(&sent);
+            let declared = declared_capabilities(Some(&sent));
+            assert!(declared.declares(CAPABILITY_SIGHASH_SUFFIX));
+            assert!(declared.declares(CAPABILITY_TX_V6));
+        }
+        // A configured height is an upgrade too.
+        let height = arrr_params(json!({"ironwood_activation_height": 4_161_185u32}));
+        assert_eq!(sent_with_keys(&height, "OTHER", &[CAPABILITY_SIGHASH_SUFFIX]), expected);
+    }
+
+    #[test]
+    fn a_shielded_coin_declaring_one_key_sends_the_same_bytes_as_before() {
+        use crate::coin_protocol_capability::CAPABILITY_SIGHASH_SUFFIX;
+
+        let arrr = arrr_params(json!({}));
+        let first = first_value();
+
+        // `tx_v6` alone: the bytes of R39.6.4f(a).
+        let v6_only = sent_with_keys(&arrr, "ARRR", &[]);
+        assert_eq!(v6_only, [first.as_slice(), &WORD].concat());
+        assert_one_value_after_the_first(&v6_only);
+
+        // `sighash_suffix` alone (no Ironwood upgrade, or a build without version 6): the bytes the UTXO
+        // family sends for a non-zero suffix (CRD ch.61 R61.5A.1).
+        let suffix_only = [first.as_slice(), &SUFFIX_WORD].concat();
+        assert_eq!(
+            suffix_only,
+            append_capability_word(first.clone(), &[CAPABILITY_SIGHASH_SUFFIX])
+        );
+        assert_eq!(
+            sent_with_keys(&arrr, "OTHER", &[CAPABILITY_SIGHASH_SUFFIX]),
+            suffix_only
+        );
+        let without_v6 = v6_protocol_info(
+            first.clone(),
+            &[CAPABILITY_SIGHASH_SUFFIX],
+            configured_or_builtin_ironwood_time(&arrr, "ARRR"),
+            arrr.effective_ironwood_activation_height(),
+            BUILD_WITHOUT_V6,
+        );
+        assert_eq!(without_v6, suffix_only);
+        assert_one_value_after_the_first(&suffix_only);
+
+        // Neither key: the address format alone.
+        assert_eq!(sent_with_keys(&arrr, "OTHER", &[]), first);
+        // A single key never gives the address format alone.
+        assert_ne!(v6_only, first);
+        assert_ne!(suffix_only, first);
+    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -2550,6 +2659,53 @@ mod light_backend_tests {
         }
         .mode()
         .is_light());
+    }
+
+    /// CRD ch.59 R59.4A.1: a shielded entry with a non-zero `sighash_suffix` and without `overwintered: 1`
+    /// passes the transparent build of activation (the configuration check refuses the suffix only together
+    /// with `overwintered`), so the coin declares `sighash_suffix`, and with an Ironwood upgrade it sends one
+    /// word holding both keys.
+    #[test]
+    fn a_shielded_entry_with_a_suffix_is_built_and_sends_one_word() {
+        use crate::coin_protocol_capability::{declared_capabilities, CAPABILITY_SIGHASH_SUFFIX};
+
+        let ctx = MmCtxBuilder::default().into_mm_arc();
+        let params = UtxoActivationParams::from_legacy_req(&json!({ "method": "enable" })).unwrap();
+        let light = || ZcoinBackend::Light {
+            light_wallet_d_servers: vec!["https://lightd1.example:443".to_owned()],
+            electrum_servers: Vec::new(),
+        };
+
+        let conf = json!({ "coin": "ARRR", "txfee": 10000, "sighash_suffix": "0x01324342" });
+        let builder = builder_for(&ctx, &conf, &params, light());
+        let fields = block_on(builder.build_utxo_fields_with_iguana_priv_key(&[1; 32])).unwrap();
+        assert_eq!(fields.conf.sighash_suffix, 0x0132_4342);
+        let keys = utxo_common::declared_capability_keys(&fields.conf);
+        assert_eq!(keys, vec![CAPABILITY_SIGHASH_SUFFIX]);
+
+        let address_format = rmp_serde::to_vec(&crate::utxo::UtxoAddressFormat::Standard).unwrap();
+        let consensus_params = arrr_protocol_info().consensus_params;
+        let sent = v6_protocol_info(
+            address_format.clone(),
+            &keys,
+            configured_or_builtin_ironwood_time(&consensus_params, "ARRR"),
+            consensus_params.effective_ironwood_activation_height(),
+            true,
+        );
+        assert_eq!(
+            sent,
+            append_capability_word(address_format, &[CAPABILITY_SIGHASH_SUFFIX, CAPABILITY_TX_V6])
+        );
+        let declared = declared_capabilities(Some(&sent));
+        assert!(declared.declares(CAPABILITY_SIGHASH_SUFFIX) && declared.declares(CAPABILITY_TX_V6));
+
+        // With `overwintered: 1` the same suffix is refused by the configuration check.
+        let overwintered = json!({
+            "coin": "ARRR", "overwintered": 1, "txversion": 4, "txfee": 10000, "sighash_suffix": "0x01324342"
+        });
+        let builder = builder_for(&ctx, &overwintered, &params, light());
+        let err = block_on(builder.build_utxo_fields_with_iguana_priv_key(&[1; 32])).unwrap_err();
+        assert!(err.to_string().contains("'sighash_suffix'"), "{err}");
     }
 }
 
@@ -3107,7 +3263,7 @@ impl ShieldedSyncPassSteps for ZCoinShieldedSyncSteps<'_> {
     async fn download_blocks(&self, tip: u64) -> Result<(), String> {
         let no_progress = |_: u64, _: u64| {};
         self.0
-            .fetch_lightwalletd_compact_blocks_to_height(tip, None, true, &no_progress)
+            .fetch_lightwalletd_compact_blocks_to_height(tip, None, true, 0, &no_progress)
             .await
             .map(|_| ())
             .map_err(|e| e.to_string())
@@ -3122,9 +3278,80 @@ impl ShieldedSyncPassSteps for ZCoinShieldedSyncSteps<'_> {
     fn record_error(&self, message: &str) { self.0.set_shielded_sync_error(message) }
 }
 
+/// How many blocks the highest block a Light-mode wallet has scanned may lie below the chain tip its scan last
+/// committed while the coin still starts swaps and announces its orders (maintainer decision of 2026-12-17 under
+/// CRD ch.51 R100). The wallet is behind its tip at every new block until the scan pass has committed the block, so
+/// without a margin the orders would pause at every block. A constant of the coin family, not a setting.
+pub const WALLET_SCAN_READY_MARGIN: u64 = 3;
+
+/// The kind of a Light-mode coin whose last wallet sync failed, as [`wallet_scan_readiness`] names it.
+pub const WALLET_SYNC_FAILED_KIND: &str = "the last wallet sync failed";
+
+/// The kind of a Light-mode coin whose first scan pass has not finished, as [`wallet_scan_readiness`] names it.
+pub const WALLET_FIRST_PASS_KIND: &str = "the wallet scan has not finished its first pass";
+
+/// The fixed part before the number of blocks in the kind of a wallet scan behind its chain tip:
+/// `"{WALLET_SCAN_BEHIND_KIND_START}{blocks}{WALLET_SCAN_BEHIND_KIND_END}"`.
+pub const WALLET_SCAN_BEHIND_KIND_START: &str = "the wallet scan is ";
+
+/// The fixed part after the number of blocks in the kind of a wallet scan behind its chain tip.
+pub const WALLET_SCAN_BEHIND_KIND_END: &str = " blocks behind the chain tip";
+
+/// What the readiness check knows of a Light-mode wallet's scan, all of it read from memory.
+#[derive(Clone, Copy, Debug)]
+pub struct WalletScanState {
+    /// A sync error is recorded; the next pass that succeeds clears it.
+    pub sync_failed: bool,
+    /// The first scan pass of the activation has finished and no later pass has failed since.
+    pub first_pass_done: bool,
+    /// The chain tip the last scan committed to the wallet database.
+    pub known_tip: u64,
+    /// The highest block the wallet has scanned.
+    pub scanned_through: u64,
+}
+
+/// The wallet-scan part of the readiness check of a Light-mode shielded coin: not ready while a sync error is
+/// recorded, while the first scan pass has not finished, or while the scanned height is more than
+/// [`WALLET_SCAN_READY_MARGIN`] blocks below the known tip.
+///
+/// # Errors
+///
+/// The text of a coin that is not ready, `"{ticker}: swap evidence not available ({kind})"`, whose kind names the
+/// recorded sync error, the unfinished first pass, or the number of blocks the scan is behind.
+pub fn wallet_scan_readiness(ticker: &str, scan: WalletScanState) -> Result<(), String> {
+    let behind = scan.known_tip.saturating_sub(scan.scanned_through);
+    let kind = if scan.sync_failed {
+        WALLET_SYNC_FAILED_KIND.to_owned()
+    } else if !scan.first_pass_done {
+        WALLET_FIRST_PASS_KIND.to_owned()
+    } else if behind > WALLET_SCAN_READY_MARGIN {
+        format!("{WALLET_SCAN_BEHIND_KIND_START}{behind}{WALLET_SCAN_BEHIND_KIND_END}")
+    } else {
+        return Ok(());
+    };
+    Err(format!("{ticker}: {} ({kind})", crate::swap_evidence::NOT_READY_MARKER))
+}
+
+/// The one log line of a change of the wallet-scan readiness of `ticker`, from not ready (`was_not_ready`) to
+/// `readiness` or the other way; `None` when nothing changed.
+#[cfg(not(target_arch = "wasm32"))]
+fn wallet_scan_change_line(ticker: &str, was_not_ready: bool, readiness: &Result<(), String>) -> Option<String> {
+    match (was_not_ready, readiness) {
+        (false, Err(text)) => Some(format!(
+            "{text}; no new swap of the coin starts until the wallet scan is ready"
+        )),
+        (true, Ok(())) => Some(format!(
+            "{ticker}: the wallet scan is ready again; new swaps of the coin can start"
+        )),
+        _ => None,
+    }
+}
+
 impl ZCoin {
     /// The readiness check of [`MmCoin::swap_evidence_ready`] for `mode`: Light mode judges the lightwalletd
     /// endpoints, native mode the operator's own daemon (maintainer decision of 2026-11-25/26 under CRD ch.51 R100).
+    /// Light mode then also judges the wallet's scan ([`Self::wallet_scan_ready`], maintainer decision of
+    /// 2026-12-17); native mode builds from the full node's notes and has no such condition.
     async fn swap_evidence_ready_in(&self, mode: crate::swap_evidence::ReadyMode) -> Result<(), String> {
         let policy = self.swap_evidence_policy();
         if policy == crate::SwapEvidencePolicy::NotAdopted {
@@ -3132,9 +3359,34 @@ impl ZCoin {
         }
         match &self.utxo_arc.rpc_client {
             #[cfg(not(target_arch = "wasm32"))]
-            UtxoRpcClientEnum::LightWalletD(client) => client.0.swap_evidence_ready(self.ticker(), &policy, mode).await,
+            UtxoRpcClientEnum::LightWalletD(client) => {
+                client.0.swap_evidence_ready(self.ticker(), &policy, mode).await?;
+                self.wallet_scan_ready()
+            },
             _ => crate::utxo::utxo_common::swap_evidence_ready(&self.utxo_arc, &policy, mode).await,
         }
+    }
+
+    /// The wallet-scan part of the readiness check of a Light-mode coin (maintainer decision of 2026-12-17 under
+    /// CRD ch.51 R100), judged by [`wallet_scan_readiness`] from memory alone: the scan state is kept in atomics
+    /// and the sync error in its slot, so the check never waits for the wallet database. Logs one line when the
+    /// judgement changes between ready and not ready.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn wallet_scan_ready(&self) -> Result<(), String> {
+        let readiness = wallet_scan_readiness(self.ticker(), WalletScanState {
+            sync_failed: self.shielded_sync_error().is_some(),
+            first_pass_done: self.shielded_wallet_db_scan_complete(),
+            known_tip: self.z_fields.shielded_history.committed_chain_tip(),
+            scanned_through: self.z_fields.wallet_db_scanned_through.load(AtomicOrdering::Relaxed),
+        });
+        let was_not_ready = self
+            .z_fields
+            .wallet_scan_not_ready
+            .swap(readiness.is_err(), AtomicOrdering::Relaxed);
+        if let Some(line) = wallet_scan_change_line(self.ticker(), was_not_ready, &readiness) {
+            log::info!("{line}");
+        }
+        readiness
     }
 
     /// Whether this coin must refuse to enter new swaps right now, because its
@@ -3405,6 +3657,9 @@ impl<'a> UtxoCoinBuilderCommonOps for ZCoinBuilder<'a> {
                             &self.swap_evidence_policy()?,
                         ),
                         self.ticker,
+                        // Checked when the node was launched (CRD ch.64 R64.5), so it does not fail here.
+                        crate::node_health::NodeHoldSettings::from_conf(&self.ctx.conf)
+                            .map_to_mm(|e| UtxoCoinBuildError::Internal(e.to_string()))?,
                     )))
                 }
             },
@@ -3537,6 +3792,8 @@ impl<'a> UtxoCoinWithIguanaPrivKeyBuilder for ZCoinBuilder<'a> {
             wallet_db_scan_complete: AtomicBool::new(false),
             #[cfg(not(target_arch = "wasm32"))]
             wallet_db_scanned_through: AtomicU64::new(wallet_db_scanned_through),
+            #[cfg(not(target_arch = "wasm32"))]
+            wallet_scan_not_ready: AtomicBool::new(false),
             #[cfg(not(target_arch = "wasm32"))]
             pending_receipts: Mutex::new(HashMap::new()),
             consensus_params,
@@ -4260,7 +4517,8 @@ impl MmCoin for ZCoin {
     fn coin_protocol_info(&self) -> Vec<u8> {
         let (time, height) = self.v6_capability_inputs();
         v6_protocol_info(
-            utxo_common::coin_protocol_info(self),
+            utxo_common::encoded_address_format(self),
+            &utxo_common::declared_capability_keys(&self.utxo_arc.conf),
             time,
             height,
             IRONWOOD_V6_SUPPORTED,

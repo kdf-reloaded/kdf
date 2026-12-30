@@ -7,21 +7,30 @@ use super::*;
 use crate::utxo::min_fee_retry::{MinFeeRetry, KEPT_RATE_LIFETIME_MS};
 use crate::utxo::rpc_clients::electrum_rpc_client::electrum_client_over_stub;
 use crate::utxo::rpc_clients::electrum_stub_server::StubServer;
-use crate::utxo::rpc_clients::EstimateFeeMethod;
-use crate::utxo::utxo_common::{get_htlc_spend_fee_for_shape, read_utxo_tx, tx_size_in_v_bytes,
+use crate::utxo::rpc_clients::{EstimateFeeMethod, NativeUnspent};
+use crate::utxo::utxo_common::{get_htlc_spend_fee_for_shape, payment_script, read_utxo_tx, tx_size_in_v_bytes,
                                DEFAULT_SWAP_TX_SPEND_SIZE};
+use common::custom_futures::FutureTimerExt;
 use futures::compat::Future01CompatExt;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
+use std::time::Duration;
 
 const LISTED_VALUE: u64 = 900_000;
 const BROADCAST: &str = "blockchain.transaction.broadcast";
 const ESTIMATE: &str = "blockchain.estimatefee";
+const LIST: &str = "blockchain.scripthash.listunspent";
 const TIME_LOCK: u32 = 1_700_000_000;
 const HTLC_VALUE: u64 = 200_000;
 
 /// The refusal of a DASH server for a 226-byte transaction at 1,000 per kilobyte, with the raw transaction
 /// appended as the Electrum server does.
 const DASH_REFUSAL: &str = "the transaction was rejected by network rules.\n\nmempool min fee not met, 226 < 704\n[0100000001e9a54be30d6481d6e4b9e943cfb8d7e7b908c6909d762c59f94b6b23533bbe32020000006b48304502210090aee99e16f23fc319aeb9da598593c627cc1511175ba516096718a9d8bf2c0f02206ad8e1edc668d9c318fef16cc2f778d11f628034e9f70940d9cf4ee0ad1c8ea3012103bfea49a6f8e2a662db6bed70f9b93005190af8f261af005568788d30953d1e09ffffffff0246b20000000000001976a914ca1e04745e8ca0c60d8c5881531d51bec470743f88acc8970100000000001976a9149abd5c14afcfa823c3f883bc7b2af8ee100b912e88acad42126b]";
+
+/// The refusal of a Verus node: no number, and not what the fee is compared with.
+const BARE_REFUSAL: &str = "the transaction was rejected by network rules.\n\n66: insufficient fee\n[0400008085202f89]";
+
+/// A refusal that says the fee is below the node's minimum and names no number.
+const UNNAMED_REFUSAL: &str = "66: mempool min fee not met";
 
 const CLAUSE_PREFIX: &str = " (fee below the node's minimum: ";
 
@@ -88,6 +97,8 @@ fn change_of(coin: &UtxoStandardCoin, tx: &UtxoTx) -> UnspentInfo {
         },
         value: output.value,
         height: None,
+        // The recently-spent record supplies it: the change of a transaction this node broadcast.
+        confirmation: UnspentConfirmation::Unconfirmed,
     }
 }
 
@@ -161,12 +172,322 @@ fn t38_6_6o_3_a_second_refusal_ends_the_send_and_enters_nothing() {
     assert_eq!(listing(&coin), before);
 }
 
+/// `max(ceil(normal rate * started kilobytes * 1000 / size), normal rate)` for the refused transaction `tx`, worked
+/// out here again with plain integers: the rate of the first step after a refusal that names no minimum.
+fn first_step_after(tx: &UtxoTx, normal: u64) -> u64 {
+    let size = serialize(tx).len() as u64;
+    let started = (size + 999) / 1000;
+    ((normal * started * 1000 + size - 1) / size).min(normal * 10)
+}
+
+fn refused_again_clause(rate: u64) -> String {
+    clause_text(&format!(
+        "sent again at {rate} base units per kilobyte and refused again"
+    ))
+}
+
+/// A wallet send. It holds the guard of the recently spent outputs as every send does; a check that waited for
+/// that guard would never end, so the send gets a minute.
+fn wallet_send(coin: &UtxoStandardCoin) -> Result<UtxoTx, TransactionErr> {
+    let send = Box::pin(send_outputs_from_my_address_impl(coin.clone(), vec![to_other()]));
+    block_on(send.timeout(Duration::from_secs(60))).expect("the send ends")
+}
+
+/// Runs `change` on the server right before the second listing of the wallet's outputs, which is the check of the
+/// first refused transaction; the first listing is the one the send selects its inputs from. Returns the number of
+/// listings.
+fn before_the_check(server: &Arc<StubServer>, change: fn(&StubServer)) -> Arc<AtomicUsize> {
+    let listings = Arc::new(AtomicUsize::new(0));
+    let (server, seen) = (server.clone(), listings.clone());
+    ElectrumClient::list_unspent_with_p2pk.mock_safe(move |client, address, p2pk_script| {
+        if seen.fetch_add(1, Ordering::SeqCst) == 1 {
+            change(&server);
+        }
+        MockResult::Continue((client, address, p2pk_script))
+    });
+    listings
+}
+
+/// T38.6.6o.3: a refusal that names no minimum gets two steps. The first pays the normal rate for the whole
+/// kilobyte, the second is at the limit; the accepted one is returned, recorded and its rate kept.
+#[test]
+fn t38_6_6o_3_a_refusal_without_a_minimum_gets_two_steps() {
+    for refusal in [UNNAMED_REFUSAL, BARE_REFUSAL] {
+        for refusals in [1, 2] {
+            let (coin, server) = fixed_coin();
+            server.set_error_times(BROADCAST, refusal, refusals);
+
+            let sent = wallet_send(&coin).unwrap();
+
+            let txs = broadcast_txs(&server);
+            assert_eq!(txs.len(), refusals + 1, "{refusal}");
+            assert_eq!(&sent, txs.last().unwrap());
+            let first_step = first_step_after(&txs[0], 1000);
+            assert!(first_step > 1000 && first_step < 10_000, "{first_step}");
+            let rates = [1000, first_step, 10_000];
+            for (tx, rate) in txs.iter().zip(rates) {
+                assert_eq!(
+                    LISTED_VALUE - outputs_sum(tx),
+                    built_fee_at(&coin, rate, tx),
+                    "{refusal}"
+                );
+            }
+            assert!(LISTED_VALUE - outputs_sum(&txs[1]) >= 1000, "a whole kilobyte is paid");
+            assert_eq!(server.requests(ESTIMATE), 1, "the estimate is read once");
+            assert_eq!(coin.as_ref().conf.min_fee_retry.kept_rate(), Some(rates[refusals]));
+            assert_eq!(listing(&coin), vec![change_of(&coin, &sent)]);
+        }
+    }
+}
+
+/// T38.6.6o.3: refused at both steps, the send ends with the rate of the last one and enters nothing.
+#[test]
+fn t38_6_6o_3_a_refusal_at_both_steps_ends_the_send() {
+    for refusal in [UNNAMED_REFUSAL, BARE_REFUSAL] {
+        let (coin, server) = fixed_coin();
+        let before = listing(&coin);
+        server.set_error(BROADCAST, refusal);
+
+        let text = error_text(wallet_send(&coin).unwrap_err());
+
+        assert_eq!(server.requests(BROADCAST), 3);
+        assert!(text.ends_with(&refused_again_clause(10_000)), "{text}");
+        assert_eq!(text.matches(CLAUSE_PREFIX).count(), 1, "{text}");
+        assert_eq!(listing(&coin), before);
+        assert_eq!(coin.as_ref().conf.min_fee_retry.kept_rate(), None);
+    }
+}
+
+/// The second step follows only a first one that was refused without a number: a minimum named at either refusal,
+/// or another text, leaves one retry.
+#[test]
+fn the_second_step_follows_only_a_first_step_refused_without_a_minimum() {
+    for (first, then) in [
+        (UNNAMED_REFUSAL, DASH_REFUSAL),
+        (BARE_REFUSAL, DASH_REFUSAL),
+        (BARE_REFUSAL, "txn-mempool-conflict"),
+        (DASH_REFUSAL, UNNAMED_REFUSAL),
+        (DASH_REFUSAL, BARE_REFUSAL),
+    ] {
+        let (coin, server) = fixed_coin();
+        server.set_error_times(BROADCAST, first, 1);
+        server.set_error(BROADCAST, then);
+
+        let text = error_text(wallet_send(&coin).unwrap_err());
+
+        let txs = broadcast_txs(&server);
+        assert_eq!(txs.len(), 2, "{first} / {then}");
+        let rate = match first {
+            DASH_REFUSAL => retry_rate_after_dash_refusal(&txs[0], 1000),
+            _ => first_step_after(&txs[0], 1000),
+        };
+        assert!(text.ends_with(&refused_again_clause(rate)), "{first} / {then}: {text}");
+    }
+}
+
+/// A step that is not above the rate just used is skipped.
+#[test]
+fn a_step_that_is_not_above_the_rate_used_is_skipped() {
+    // An estimate at the limit: the first step is the limit, nothing is left for the second.
+    let (coin, server) = fixed_coin();
+    server.set_result(ESTIMATE, json!(0.00053202));
+    server.set_error(BROADCAST, UNNAMED_REFUSAL);
+    let text = error_text(wallet_send(&coin).unwrap_err());
+    let txs = broadcast_txs(&server);
+    assert_eq!(txs.len(), 2);
+    assert_eq!(
+        LISTED_VALUE - outputs_sum(&txs[1]),
+        built_fee_at(&coin, 10_000, &txs[1])
+    );
+    assert!(text.ends_with(&refused_again_clause(10_000)), "{text}");
+
+    // A kept rate above the first step: the limit is next.
+    let (coin, server) = fixed_coin();
+    coin.as_ref().conf.min_fee_retry.keep(9_000);
+    server.set_error_times(BROADCAST, UNNAMED_REFUSAL, 1);
+    wallet_send(&coin).unwrap();
+    let txs = broadcast_txs(&server);
+    assert_eq!(txs.len(), 2);
+    assert_eq!(
+        LISTED_VALUE - outputs_sum(&txs[1]),
+        built_fee_at(&coin, 10_000, &txs[1])
+    );
+
+    // A kept rate at the limit: no step is left, and no retry was made.
+    for refusal in [UNNAMED_REFUSAL, BARE_REFUSAL] {
+        let (coin, server) = fixed_coin();
+        coin.as_ref().conf.min_fee_retry.keep(10_000);
+        server.set_error(BROADCAST, refusal);
+        let text = error_text(wallet_send(&coin).unwrap_err());
+        assert_eq!(server.requests(BROADCAST), 1);
+        assert!(
+            text.ends_with(&clause_text(
+                "the node names no minimum and the server gave no usable fee estimate"
+            )),
+            "{text}"
+        );
+    }
+}
+
+/// A coin that pays its rate per started kilobyte paid full kilobytes already: the limit comes at once, whatever
+/// the estimate is.
+#[test]
+fn a_coin_with_a_rate_per_started_kilobyte_goes_to_the_limit_at_once() {
+    let (coin, server) = coin_with(TxFee::FixedPerStartedKb(1000), MinFeeRetry::new(true), None);
+    server.set_result(ESTIMATE, json!(0.00004));
+    server.set_error(BROADCAST, BARE_REFUSAL);
+
+    let text = error_text(wallet_send(&coin).unwrap_err());
+
+    let paid: Vec<u64> = broadcast_txs(&server)
+        .iter()
+        .map(|tx| LISTED_VALUE - outputs_sum(tx))
+        .collect();
+    assert_eq!(paid, vec![1_000, 10_000]);
+    assert!(text.ends_with(&refused_again_clause(10_000)), "{text}");
+}
+
+/// The guard of a wallet send after the text `insufficient fee` alone: an input the server no longer lists is spent
+/// in its mempool, and the send fails as it did before the rule.
+#[test]
+fn a_wallet_send_is_not_repeated_when_its_input_is_gone() {
+    let (coin, server) = fixed_coin();
+    let server = Arc::new(server);
+    let listings = before_the_check(&server, |server| {
+        let (p2pkh_hash, _) = script_hashes_of_test_coin(false);
+        server.set_scripthash_result(LIST, &p2pkh_hash, json!([]));
+    });
+    server.set_error(BROADCAST, BARE_REFUSAL);
+
+    let text = error_text(wallet_send(&coin).unwrap_err());
+
+    assert_eq!(server.requests(BROADCAST), 1);
+    assert_eq!(listings.load(Ordering::SeqCst), 2, "the check asked the server");
+    assert!(text.contains("66: insufficient fee"), "{text}");
+    assert!(!text.contains(CLAUSE_PREFIX), "{text}");
+
+    // The text that says the fee is below the minimum needs no check.
+    let (coin, server) = fixed_coin();
+    let server = Arc::new(server);
+    let listings = before_the_check(&server, |_| panic!("no check is due"));
+    server.set_error_times(BROADCAST, UNNAMED_REFUSAL, 2);
+    wallet_send(&coin).unwrap();
+    assert_eq!(server.requests(BROADCAST), 3);
+    assert_eq!(listings.load(Ordering::SeqCst), 1);
+}
+
+/// The guard of a wallet send: a server that gives no list says nothing about the input.
+#[test]
+fn a_wallet_send_is_not_repeated_when_the_list_fails() {
+    let (coin, server) = fixed_coin();
+    let server = Arc::new(server);
+    let listings = before_the_check(&server, |server| server.set_error(LIST, "internal error"));
+    server.set_error(BROADCAST, BARE_REFUSAL);
+
+    let text = error_text(wallet_send(&coin).unwrap_err());
+
+    assert_eq!(server.requests(BROADCAST), 1);
+    assert_eq!(listings.load(Ordering::SeqCst), 2, "the check asked the server");
+    assert!(!text.contains(CLAUSE_PREFIX), "{text}");
+}
+
+/// The guard is asked again before the second step; a retry was made, so its clause ends the error.
+#[test]
+fn a_wallet_send_is_not_repeated_again_when_its_input_is_gone_after_the_first_step() {
+    let (coin, server) = fixed_coin();
+    let server = Arc::new(server);
+    let listings = Arc::new(AtomicUsize::new(0));
+    let (changed, seen) = (server.clone(), listings.clone());
+    ElectrumClient::list_unspent_with_p2pk.mock_safe(move |client, address, p2pk_script| {
+        // The listing of the send, the check of the first attempt, the check of the first step.
+        if seen.fetch_add(1, Ordering::SeqCst) == 2 {
+            let (p2pkh_hash, _) = script_hashes_of_test_coin(false);
+            changed.set_scripthash_result(LIST, &p2pkh_hash, json!([]));
+        }
+        MockResult::Continue((client, address, p2pk_script))
+    });
+    server.set_error(BROADCAST, BARE_REFUSAL);
+
+    let text = error_text(wallet_send(&coin).unwrap_err());
+
+    let txs = broadcast_txs(&server);
+    assert_eq!(txs.len(), 2);
+    assert_eq!(listings.load(Ordering::SeqCst), 3);
+    assert!(
+        text.ends_with(&refused_again_clause(first_step_after(&txs[0], 1000))),
+        "{text}"
+    );
+}
+
+/// The guard of a wallet send: the change of this wallet's own recent transaction counts as unspent although the
+/// server does not list it yet.
+#[test]
+fn a_wallet_send_of_its_own_unlisted_change_is_repeated() {
+    let (coin, server) = fixed_coin();
+    let first = wallet_send(&coin).unwrap();
+    let change = change_of(&coin, &first);
+    server.set_error_times(BROADCAST, BARE_REFUSAL, 1);
+
+    wallet_send(&coin).unwrap();
+
+    let txs = broadcast_txs(&server);
+    assert_eq!(txs.len(), 3);
+    for tx in &txs[1..] {
+        assert_eq!(tx.inputs.len(), 1);
+        assert_eq!(tx.inputs[0].previous_output, change.outpoint);
+    }
+}
+
+/// The guard of a wallet send: an output locked by the wallet's public key is in the P2PK list only.
+#[test]
+fn a_wallet_send_of_a_p2pk_output_is_repeated() {
+    let (coin, server) = fixed_coin();
+    let (p2pkh_hash, p2pk_hash) = script_hashes_of_test_coin(false);
+    server.set_scripthash_result(LIST, &p2pkh_hash, json!([]));
+    server.set_scripthash_result(
+        LIST,
+        &p2pk_hash,
+        json!([{"tx_hash": "02".repeat(32), "tx_pos": 0, "height": 10, "value": LISTED_VALUE}]),
+    );
+    server.set_error_times(BROADCAST, BARE_REFUSAL, 1);
+
+    wallet_send(&coin).unwrap();
+
+    let txs = broadcast_txs(&server);
+    assert_eq!(txs.len(), 2);
+    assert_eq!(txs[1].inputs[0].previous_output.hash, H256::from([2; 32]));
+}
+
+/// The guard of a wallet send of an HD coin lists the address the send spends from.
+#[test]
+fn a_wallet_send_from_an_hd_address_is_repeated() {
+    use super::hd_coin_swap_key_tests::{address_of, at_address, hd_fields_at, key_at};
+    let (client, server) = electrum_client_over_stub(|server| server.set_result(BROADCAST, json!("ab".repeat(32))));
+    let mut fields = hd_fields_at(at_address(1));
+    fields.rpc_client = UtxoRpcClientEnum::Electrum(client);
+    let key = key_at(1);
+    let script_hash = |script: &Script| hex::encode(electrum_script_hash(script));
+    let p2pkh = Builder::build_p2pkh(&address_of(&fields, &key).hash);
+    server.set_scripthash_result(
+        LIST,
+        &script_hash(&p2pkh),
+        json!([{"tx_hash": "01".repeat(32), "tx_pos": 0, "height": 10, "value": LISTED_VALUE}]),
+    );
+    server.set_scripthash_result(LIST, &script_hash(&Builder::build_p2pk(key.public())), json!([]));
+    server.set_error_times(BROADCAST, BARE_REFUSAL, 1);
+
+    wallet_send(&utxo_coin_from_fields(fields)).unwrap();
+
+    assert_eq!(server.requests(BROADCAST), 2);
+}
+
 /// T38.6.6o.3: a refusal with another text leads to one broadcast, no estimate request and no clause.
 #[test]
 fn t38_6_6o_3_another_refusal_text_is_not_retried() {
     for text in [
         "txn-mempool-conflict",
-        "insufficient fee",
+        "insufficient priority",
+        "insufficient fee, rejecting replacement abab, less fees than conflicting txs; 1 < 2",
         "bad-txns-inputs-missingorspent",
     ] {
         let (coin, server) = fixed_coin();
@@ -204,21 +525,6 @@ fn t38_6_6o_3_the_estimate_is_read_in_coin_units_and_the_limit_applies() {
 /// T38.6.6o.3 (item 10): the clauses of a refusal that gets no retry.
 #[test]
 fn t38_6_6o_3_a_refusal_without_a_usable_rate_ends_with_its_clause() {
-    // No two numbers and no estimate.
-    let (coin, server) = fixed_coin();
-    server.set_error(BROADCAST, "66: mempool min fee not met");
-    let err = block_on(send_outputs_from_my_address_impl(coin.clone(), vec![to_other()])).unwrap_err();
-    assert_eq!(server.requests(BROADCAST), 1);
-    assert_eq!(server.requests(ESTIMATE), 1);
-    let text = error_text(err);
-    assert!(text.contains("66: mempool min fee not met"), "{text}");
-    assert!(
-        text.ends_with(&clause_text(
-            "the node names no minimum and the server gave no usable fee estimate"
-        )),
-        "{text}"
-    );
-
     // A named rate above ten times the rate.
     let (coin, server) = fixed_coin();
     server.set_error(BROADCAST, "min relay fee not met, 100 < 100000");
@@ -235,15 +541,18 @@ fn t38_6_6o_3_a_refusal_without_a_usable_rate_ends_with_its_clause() {
         "{text}"
     );
 
-    // An estimate that is not above the rate used and no named minimum: no retry, the second clause.
+    // No named minimum and an estimate that is not above the rate used: the two steps are made without it.
     let (coin, server) = fixed_coin();
     server.set_result(ESTIMATE, json!(0.000005));
     server.set_error(BROADCAST, "mempool min fee not met");
     let err = block_on(send_outputs_from_my_address_impl(coin.clone(), vec![to_other()])).unwrap_err();
-    assert_eq!(server.requests(BROADCAST), 1);
-    assert!(error_text(err).ends_with(&clause_text(
-        "the node names no minimum and the server gave no usable fee estimate"
-    )));
+    let txs = broadcast_txs(&server);
+    assert_eq!(txs.len(), 3);
+    assert_eq!(
+        LISTED_VALUE - outputs_sum(&txs[1]),
+        built_fee_at(&coin, first_step_after(&txs[0], 1000), &txs[1])
+    );
+    assert!(error_text(err).ends_with(&refused_again_clause(10_000)));
 
     // A named minimum within the limit whose raised rate is not above the rate used keeps today's text. The kept
     // rate is the limit, so nothing above it is left to ask for.
@@ -747,5 +1056,212 @@ fn t51_t47_a_spend_refused_for_its_fee_and_sent_again_hands_over_two_transaction
         );
         assert_eq!(events[2], format!("built {} (1 broadcasts)", broadcast[1]), "{what}");
         assert_eq!(events[3], "Accepted", "{what}");
+    }
+}
+
+/// The hash of the swap secret the refunds below are called with ([`the_four_spends`]).
+const SECRET_HASH: [u8; 20] = [8; 20];
+
+/// The redeem script of the payment both refunds spend: the test's key is on either side of it.
+fn refund_redeem_script(key: &Key) -> Script {
+    let public = Public::from_slice(&key.public).unwrap();
+    payment_script(TIME_LOCK, &SECRET_HASH, &public, &public)
+}
+
+/// A payment transaction whose output 0 is locked by the P2SH script of `redeem_script`.
+fn p2sh_payment(redeem_script: &Script) -> UtxoTx {
+    let mut tx = UtxoTx::default();
+    tx.outputs.push(TransactionOutput {
+        value: HTLC_VALUE,
+        script_pubkey: Builder::build_p2sh(&dhash160(redeem_script).into()).to_bytes(),
+    });
+    tx
+}
+
+/// The two refunds of [`the_four_spends`].
+fn the_two_refunds() -> [(&'static str, Spend); 2] {
+    let [_, _, taker, maker] = the_four_spends();
+    [taker, maker]
+}
+
+/// The two claims of [`the_four_spends`].
+fn the_two_claims() -> [(&'static str, Spend); 2] {
+    let [maker, taker, _, _] = the_four_spends();
+    [maker, taker]
+}
+
+/// The guard of each refund after the text `insufficient fee` alone: the refund is sent again while the server
+/// lists the payment, and only then.
+#[test]
+fn each_refund_is_repeated_only_while_its_payment_is_unspent() {
+    mock_locktime();
+    for (what, refund) in the_two_refunds() {
+        let run = |listed: Option<Json>| {
+            let (coin, server) = fixed_coin();
+            let key = coin_key(&coin);
+            let payment = p2sh_payment(&refund_redeem_script(&key));
+            let script: Script = payment.outputs[0].script_pubkey.clone().into();
+            let script_hash = hex::encode(electrum_script_hash(&script));
+            match listed {
+                Some(listed) => server.set_scripthash_result(LIST, &script_hash, listed),
+                None => server.set_error(LIST, "internal error"),
+            }
+            server.set_error_times(BROADCAST, BARE_REFUSAL, 2);
+            let sent = block_on(refund(&coin, &serialize(&payment).take(), &key).compat());
+            let asked = server.request_params(LIST).contains(&json!([script_hash]));
+            assert!(asked, "{what}: the list of the HTLC script is asked");
+            (sent, broadcast_txs(&server))
+        };
+        let payment_hash = {
+            let (coin, _server) = fixed_coin();
+            p2sh_payment(&refund_redeem_script(&coin_key(&coin))).hash()
+        };
+        let entry = |hash: H256, pos: u32| json!({"tx_hash": hash.reversed().to_string(), "tx_pos": pos, "height": 0, "value": HTLC_VALUE});
+
+        // Unspent: both steps are made.
+        let (sent, txs) = run(Some(json!([entry(payment_hash, 0)])));
+        assert!(sent.is_ok(), "{what}");
+        assert_eq!(txs.len(), 3, "{what}");
+        assert_eq!(txs[2].outputs[0].value, HTLC_VALUE - 4_960, "{what}");
+
+        // Spent in the mempool (the script may hold other outputs), or no answer: one broadcast, today's text.
+        for listed in [
+            Some(json!([])),
+            Some(json!([entry(payment_hash, 1), entry(H256::from([3; 32]), 0)])),
+            None,
+        ] {
+            let (sent, txs) = run(listed.clone());
+            let text = error_text(sent.unwrap_err());
+            assert_eq!(txs.len(), 1, "{what} {listed:?}");
+            assert!(text.contains("66: insufficient fee"), "{what}: {text}");
+            assert!(!text.contains(CLAUSE_PREFIX), "{what}: {text}");
+        }
+    }
+}
+
+/// The guard of each refund over a native node: the list of the payment's P2SH address from confirmation zero.
+#[test]
+fn each_refund_over_a_native_node_asks_for_the_payment_from_confirmation_zero() {
+    mock_locktime();
+    for (what, refund) in the_two_refunds() {
+        for listed in [true, false] {
+            let coin = utxo_coin_for_test(UtxoRpcClientEnum::Native(native_client_for_test()), None, false);
+            let key = coin_key(&coin);
+            let redeem_script = refund_redeem_script(&key);
+            let payment = p2sh_payment(&redeem_script);
+            let address = Address {
+                prefix: coin.as_ref().conf.p2sh_addr_prefix,
+                t_addr_prefix: coin.as_ref().conf.p2sh_t_addr_prefix,
+                hash: dhash160(&redeem_script).into(),
+                checksum_type: coin.as_ref().conf.checksum_type,
+                hrp: None,
+                addr_format: UtxoAddressFormat::Standard,
+            }
+            .to_string();
+            let unspents: Vec<_> = listed
+                .then(|| NativeUnspent {
+                    txid: payment.hash().reversed().into(),
+                    vout: 0,
+                    address: address.clone(),
+                    account: None,
+                    script_pub_key: BytesJson::default(),
+                    amount: "0.002".into(),
+                    confirmations: 1,
+                    spendable: false,
+                })
+                .into_iter()
+                .collect();
+            NativeClient::list_unspent_impl.mock_safe(move |_, min_conf, _, addresses| {
+                assert_eq!((min_conf, addresses), (0, vec![address.clone()]));
+                MockResult::Return(Box::new(futures01::future::ok(unspents.clone())))
+            });
+            let broadcasts = Arc::new(AtomicUsize::new(0));
+            let seen = broadcasts.clone();
+            NativeClient::send_transaction.mock_safe(move |_, _| {
+                seen.fetch_add(1, Ordering::SeqCst);
+                let refusal = UtxoRpcError::Internal("66: insufficient fee".to_owned());
+                MockResult::Return(Box::new(futures01::future::err(refusal.into())))
+            });
+
+            block_on(refund(&coin, &serialize(&payment).take(), &key).compat()).unwrap_err();
+
+            let expected = if listed { 3 } else { 1 };
+            assert_eq!(broadcasts.load(Ordering::SeqCst), expected, "{what} {listed}");
+        }
+    }
+}
+
+/// Each claim is sent again after the text `insufficient fee` alone without any check. At the first step it pays
+/// the normal rate of a whole kilobyte although it is priced at 496 bytes.
+#[test]
+fn each_claim_is_repeated_without_a_check() {
+    mock_locktime();
+    for (what, claim) in the_two_claims() {
+        let (coin, server) = coin_with(TxFee::FixedPerKb(10_000), MinFeeRetry::new(true), None);
+        let key = coin_key(&coin);
+        server.set_error(LIST, "internal error");
+        server.set_error_times(BROADCAST, BARE_REFUSAL, 2);
+
+        block_on(claim(&coin, &payment_tx_bytes(HTLC_VALUE), &key).compat()).expect(what);
+
+        let paid: Vec<u64> = broadcast_txs(&server)
+            .iter()
+            .map(|tx| HTLC_VALUE - tx.outputs[0].value)
+            .collect();
+        assert_eq!(paid.len(), 3, "{what}");
+        assert_eq!(paid[0], 4_960, "{what}");
+        assert!(paid[1] >= 10_000 && paid[1] < paid[2], "{what}: {paid:?}");
+        assert_eq!(paid[2], 49_600, "{what}");
+        assert_eq!(server.requests(LIST), 0, "{what}");
+    }
+}
+
+/// A step of a spend that would leave less than the dust amount ends it: the second step is not tried after the
+/// first, and the first refusal after it is the one of the error.
+#[test]
+fn a_step_that_would_leave_less_than_the_dust_amount_ends_a_spend() {
+    mock_locktime();
+    for (what, claim) in the_two_claims() {
+        // The fee at the normal rate is 496, at the limit 4,960, and at the first step between 1,000 and 2,000.
+        for (value, broadcasts) in [(2_000, 1), (5_000, 2)] {
+            let (coin, server) = fixed_coin();
+            let key = coin_key(&coin);
+            server.set_error(BROADCAST, BARE_REFUSAL);
+
+            let err = block_on(claim(&coin, &payment_tx_bytes(value), &key).compat()).unwrap_err();
+
+            assert_eq!(server.requests(BROADCAST), broadcasts, "{what} {value}");
+            let text = error_text(err);
+            assert!(
+                text.ends_with(&clause_text("the raised fee would leave less than the dust amount")),
+                "{what} {value}: {text}"
+            );
+        }
+    }
+}
+
+/// CRD ch.51 T47 with the two steps: each transaction is handed over before its broadcast, then its outcome.
+#[test]
+fn a_spend_refused_at_the_first_step_too_hands_over_three_transactions() {
+    mock_locktime();
+    let payment = payment_tx_bytes(HTLC_VALUE);
+    for (what, claim) in the_two_claims() {
+        let (coin, server) = fixed_coin();
+        server.set_error_code(1);
+        server.set_error_times(BROADCAST, BARE_REFUSAL, 2);
+        let (sent, broadcast, events) = watched_spend(claim, &coin, Arc::new(server), &payment);
+        assert_eq!(broadcast.len(), 3, "{what}");
+        assert_eq!(sent, Ok(broadcast[2].clone()), "{what}");
+        assert_eq!(events.len(), 6, "{what}: {events:?}");
+        for (index, tx) in broadcast.iter().enumerate() {
+            assert_eq!(events[2 * index], format!("built {tx} ({index} broadcasts)"), "{what}");
+        }
+        for outcome in [&events[1], &events[3]] {
+            assert!(
+                outcome.starts_with("Refused(") && outcome.contains("insufficient fee"),
+                "{what}: {outcome}"
+            );
+        }
+        assert_eq!(events[5], "Accepted", "{what}");
     }
 }

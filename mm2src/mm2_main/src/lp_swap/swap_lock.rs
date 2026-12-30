@@ -77,6 +77,8 @@ pub async fn run_while_lock_held<L: SwapLockOps, F: Future<Output = ()>>(
     uuid: Uuid,
     interval_sec: f64,
 ) -> LockOutcome {
+    // The select is kept here rather than delegated to `run_until_lock_lost`, so that the future of a run does not
+    // grow by one more async layer.
     let swap_fut = swap_fut.fuse();
     let touch_loop = touch_until_lost(lock, uuid, interval_sec).fuse();
     pin_mut!(swap_fut, touch_loop);
@@ -90,6 +92,24 @@ pub async fn run_while_lock_held<L: SwapLockOps, F: Future<Output = ()>>(
             );
             LockOutcome::Lost
         },
+    }
+}
+
+/// Drives `fut` while `lock` is refreshed every `interval_sec` seconds, and answers its output. When the lock is lost
+/// first, `fut` is dropped at whatever await it is suspended on, and the answer is the reason of the loss; nothing is
+/// logged here, so that each caller says what the loss means for it. The lock is dropped when this future ends.
+pub async fn run_until_lock_lost<L: SwapLockOps, F: Future>(
+    fut: F,
+    lock: L,
+    uuid: Uuid,
+    interval_sec: f64,
+) -> Result<F::Output, String> {
+    let fut = fut.fuse();
+    let touch_loop = touch_until_lost(lock, uuid, interval_sec).fuse();
+    pin_mut!(fut, touch_loop);
+    select! {
+        output = fut => Ok(output),
+        reason = touch_loop => Err(reason),
     }
 }
 

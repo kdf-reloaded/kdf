@@ -9,6 +9,7 @@ pub mod address;
 pub mod api;
 pub(crate) mod balance;
 pub(crate) mod broadcast;
+pub(crate) mod contract_check;
 pub mod fee;
 pub(crate) mod gasfree;
 pub(crate) mod hd;
@@ -20,6 +21,8 @@ pub mod swap;
 pub mod tx_builder;
 pub mod withdraw;
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod contract_check_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))] mod hd_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))] mod history_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]

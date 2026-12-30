@@ -1,5 +1,5 @@
 use crate::mm2::lp_swap::{MakerSavedSwap, MakerSwapEvent, SavedSwap, SavedSwapIo, TakerSavedSwap, TakerSwapEvent};
-use common::log::{debug, error};
+use common::log::{debug, error, id_for_log};
 use db_common::sqlite::rusqlite::{params_from_iter, Connection, OptionalExtension};
 use mm2_core::mm_ctx::MmArc;
 use rpc::v1::types::H264 as H264Json;
@@ -142,14 +142,14 @@ fn insert_stats_maker_swap_sql(
     let swap_data = match swap.swap_data() {
         Ok(d) => d,
         Err(e) => {
-            error!("Error {} on getting swap {} data", e, swap.uuid);
+            error!("Error {} on getting swap {} data", e, id_for_log(&swap.uuid));
             return None;
         },
     };
     let finished_at = match swap.finished_at() {
         Ok(t) => t.to_string(),
         Err(e) => {
-            error!("Error {} on getting swap {} finished_at", e, swap.uuid);
+            error!("Error {} on getting swap {} finished_at", e, id_for_log(&swap.uuid));
             return None;
         },
     };
@@ -196,14 +196,14 @@ fn insert_stats_maker_swap_sql_init(swap: &MakerSavedSwap) -> Option<(&'static s
     let swap_data = match swap.swap_data() {
         Ok(d) => d,
         Err(e) => {
-            error!("Error {} on getting swap {} data", e, swap.uuid);
+            error!("Error {} on getting swap {} data", e, id_for_log(&swap.uuid));
             return None;
         },
     };
     let finished_at = match swap.finished_at() {
         Ok(t) => t.to_string(),
         Err(e) => {
-            error!("Error {} on getting swap {} finished_at", e, swap.uuid);
+            error!("Error {} on getting swap {} finished_at", e, id_for_log(&swap.uuid));
             return None;
         },
     };
@@ -231,14 +231,14 @@ fn insert_stats_taker_swap_sql(
     let swap_data = match swap.swap_data() {
         Ok(d) => d,
         Err(e) => {
-            error!("Error {} on getting swap {} data", e, swap.uuid);
+            error!("Error {} on getting swap {} data", e, id_for_log(&swap.uuid));
             return None;
         },
     };
     let finished_at = match swap.finished_at() {
         Ok(t) => t.to_string(),
         Err(e) => {
-            error!("Error {} on getting swap {} finished_at", e, swap.uuid);
+            error!("Error {} on getting swap {} finished_at", e, id_for_log(&swap.uuid));
             return None;
         },
     };
@@ -285,14 +285,14 @@ fn insert_stats_taker_swap_sql_init(swap: &TakerSavedSwap) -> Option<(&'static s
     let swap_data = match swap.swap_data() {
         Ok(d) => d,
         Err(e) => {
-            error!("Error {} on getting swap {} data", e, swap.uuid);
+            error!("Error {} on getting swap {} data", e, id_for_log(&swap.uuid));
             return None;
         },
     };
     let finished_at = match swap.finished_at() {
         Ok(t) => t.to_string(),
         Err(e) => {
-            error!("Error {} on getting swap {} finished_at", e, swap.uuid);
+            error!("Error {} on getting swap {} finished_at", e, id_for_log(&swap.uuid));
             return None;
         },
     };

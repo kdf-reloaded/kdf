@@ -175,7 +175,7 @@ pub trait GetPlatformBalance {
 
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
-pub trait PlatformWithTokensActivationOps: Into<MmCoinEnum> + TryPlatformCoinFromMmCoinEnum {
+pub trait PlatformWithTokensActivationOps: Into<MmCoinEnum> + TryPlatformCoinFromMmCoinEnum + Clone {
     type ActivationRequest: Clone + Send + Sync + TxHistory;
     type PlatformProtocolInfo: TryFromCoinProtocol;
     type ActivationResult: GetPlatformBalance + CurrentBlock;
@@ -574,6 +574,8 @@ where
         work,
         &req.request,
         None,
+        // The one-shot call has no task, so nothing can cancel it.
+        || Ok(()),
     )
     .await
 }
@@ -615,9 +617,14 @@ impl HDXPubExtractor for NoXPubExtractor {
 /// item 4, §43.1E not-established item (1)).
 ///
 /// The token record of the platform instance is written once the tokens are built and before the answer is
-/// assembled, which reads it. Every token this call added to the record is removed again when the call fails, so
-/// a refused request leaves no token of its own on the record (D43.1F.2 (b)). The activation locks are held
-/// throughout.
+/// assembled, which reads it. Every token this call added to the record is removed again when the call fails or is
+/// dropped before the registration, so it leaves no token of its own on the record (D43.1F.2 (b), CRD ch.55 status
+/// note of 2026-12-17 after R55.2.16, item 6). The activation locks are held throughout.
+///
+/// `begin_completion` is the completion step of the task that runs the activation. It is taken right before the
+/// registration, after everything that can wait for a network; when it fails nothing is registered (the same note,
+/// items 1 and 2).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn finalize_platform_coin_activation<Platform, XPubExtractor>(
     ctx: MmArc,
     ticker: &str,
@@ -626,6 +633,7 @@ pub(crate) async fn finalize_platform_coin_activation<Platform, XPubExtractor>(
     work: Option<PendingCoinWork>,
     request: &Platform::ActivationRequest,
     xpub_extractor: Option<&XPubExtractor>,
+    begin_completion: impl FnOnce() -> Result<(), MmError<EnablePlatformCoinWithTokensError>>,
 ) -> Result<Platform::ActivationResult, MmError<EnablePlatformCoinWithTokensError>>
 where
     Platform: PlatformWithTokensActivationOps,
@@ -643,50 +651,38 @@ where
 
     // A token that is already a dependent keeps its instance and its record (CRD ch.43 R43.1F.4). A registered token
     // of this platform that is not a dependent keeps its instance too and is recorded from that instance; the others
-    // are recorded from the built tokens. What is recorded now is forgotten again if the call fails.
+    // are recorded from the built tokens. What is recorded now is forgotten again if the call ends before the
+    // registration.
     let dependents = CoinsContext::from_ctx(&ctx)
         .map_to_mm(EnablePlatformCoinWithTokensError::Internal)?
         .dependents_of(ticker)
         .await;
-    let mut recorded: Vec<String> = Vec::new();
+    let mut recorded = RecordedTokens::new(platform_coin.clone());
     for token in &mm_tokens {
         let token_ticker = token.ticker();
-        if dependents.contains(token_ticker) || recorded.iter().any(|t| t == token_ticker) {
+        if dependents.contains(token_ticker) || recorded.contains(token_ticker) {
             continue;
         }
         match lp_coinfind_registered(&ctx, token_ticker).await {
-            Ok(Some(registered)) => platform_coin.record_token(&registered),
-            _ => platform_coin.record_token(token),
+            Ok(Some(registered)) => recorded.record(&registered),
+            _ => recorded.record(token),
         }
-        recorded.push(token_ticker.to_owned());
     }
 
     // The answer lists every token on the record, so it is assembled after the record is written.
-    let answer = async {
-        let activation_result = platform_coin
-            .get_activation_result(&ctx, request, xpub_extractor)
-            .await
-            .mm_err(Into::into)?;
-        log::info!("{} current block {}", ticker, activation_result.current_block());
-
-        Ok::<_, MmError<EnablePlatformCoinWithTokensError>>(activation_result)
-    }
-    .await;
-    let activation_result = match answer {
-        Ok(activation_result) => activation_result,
-        Err(error) => {
-            forget_recorded_tokens(&platform_coin, &recorded);
-            return Err(error);
-        },
-    };
+    let activation_result = platform_coin
+        .get_activation_result(&ctx, request, xpub_extractor)
+        .await
+        .mm_err(Into::into)?;
+    log::info!("{} current block {}", ticker, activation_result.current_block());
 
     let nft_ticker = platform_coin.requested_nft_ticker(request);
     let coins_ctx = CoinsContext::from_ctx(&ctx).unwrap();
+    begin_completion()?;
     if reactivation {
         // The activation locks keep `disable_coin` from removing the passive entry meanwhile, so this refusal is
         // not reached; it changes nothing (CRD ch.43 R43.1F.3 item 5, D43.1F.2 (b)).
         if let Err(e) = coins_ctx.reactivate_platform_with_tokens(ticker, mm_tokens).await {
-            forget_recorded_tokens(&platform_coin, &recorded);
             return MmError::err(EnablePlatformCoinWithTokensError::Internal(format!(
                 "The passive platform {} is not registered any more",
                 e.get_inner().ticker
@@ -699,6 +695,8 @@ where
             .await
             .mm_err(|e| EnablePlatformCoinWithTokensError::PlatformIsAlreadyActivated(e.ticker))?;
     }
+    // Registered: the recorded tokens stay, whatever happens to this call from here on.
+    recorded.keep();
     // The NFT chain of an inline `nft_req` is a dependent of the platform, not a token on its record (CRD ch.43
     // R43.1F.8 item 1).
     if let Some(nft_ticker) = nft_ticker {
@@ -761,10 +759,37 @@ where
     work.add(abort_handler);
 }
 
-/// Removes the tokens a failed activation call added to the token record of the platform instance.
-fn forget_recorded_tokens<Platform: PlatformWithTokensActivationOps>(platform_coin: &Platform, recorded: &[String]) {
-    for token_ticker in recorded {
-        platform_coin.forget_token_record(token_ticker);
+/// The tokens an activation call added to the token record of the platform instance. Dropping it takes them off the
+/// record again, so a call that fails or is dropped before its registration leaves none; [`Self::keep`] leaves them
+/// there.
+struct RecordedTokens<Platform: PlatformWithTokensActivationOps> {
+    platform_coin: Platform,
+    tickers: Vec<String>,
+}
+
+impl<Platform: PlatformWithTokensActivationOps> RecordedTokens<Platform> {
+    fn new(platform_coin: Platform) -> Self {
+        RecordedTokens {
+            platform_coin,
+            tickers: Vec::new(),
+        }
+    }
+
+    fn contains(&self, ticker: &str) -> bool { self.tickers.iter().any(|t| t == ticker) }
+
+    fn record(&mut self, token: &MmCoinEnum) {
+        self.platform_coin.record_token(token);
+        self.tickers.push(token.ticker().to_owned());
+    }
+
+    fn keep(mut self) { self.tickers.clear(); }
+}
+
+impl<Platform: PlatformWithTokensActivationOps> Drop for RecordedTokens<Platform> {
+    fn drop(&mut self) {
+        for ticker in &self.tickers {
+            self.platform_coin.forget_token_record(ticker);
+        }
     }
 }
 
@@ -848,6 +873,7 @@ where
         work,
         &req.request,
         xpub_extractor,
+        || task_handle.begin_completion().mm_err(rpc_task_error),
     )
     .await
 }

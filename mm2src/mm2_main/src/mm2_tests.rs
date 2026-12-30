@@ -9,8 +9,9 @@ use mm2_metrics::{MetricType, MetricsJson};
 use mm2_test_helpers::for_tests::{check_my_swap_status, check_recent_swaps, check_stats_swap_status,
                                   enable_native as enable_native_impl, enable_qrc20, find_metrics_in_json,
                                   from_env_file, mm_spat, sign_message, verify_message, wait_till_history_has_records,
-                                  LocalStart, MarketMakerIt, RaiiDump, MAKER_ERROR_EVENTS, MAKER_SUCCESS_EVENTS,
-                                  TAKER_ERROR_EVENTS, TAKER_SUCCESS_EVENTS};
+                                  LocalStart, MarketMakerIt, RaiiDump, MAKER_COMPLETED_SWAP_EVENTS,
+                                  MAKER_ERROR_EVENTS, MAKER_SUCCESS_EVENTS, TAKER_COMPLETED_SWAP_EVENTS,
+                                  TAKER_COMPLETED_SWAP_EVENTS_WITH_WATCHERS, TAKER_ERROR_EVENTS, TAKER_SUCCESS_EVENTS};
 use serde_json::{self as json, Value as Json};
 use std::collections::HashMap;
 use std::convert::TryFrom;
@@ -837,6 +838,18 @@ fn test_rpc_password_from_json_no_userpass() {
     );
 }
 
+/// The events of a taker swap of `base`/`rel` in [`trade_base_rel_electrum`] that went through. Of the coins of that
+/// test, DOC and MARTY opt in to watchers (UTXO coins holding their private key, CRD ch.09 §9.10B B1); ETH, JST and
+/// ZOMBIE do not. With both coins opting in, the taker records `WatcherMessageSent` after its payment.
+fn taker_completed_events(base: &str, rel: &str) -> &'static [&'static str] {
+    let opts_in = |ticker: &str| matches!(ticker, "DOC" | "MARTY");
+    if opts_in(base) && opts_in(rel) {
+        &TAKER_COMPLETED_SWAP_EVENTS_WITH_WATCHERS
+    } else {
+        &TAKER_COMPLETED_SWAP_EVENTS
+    }
+}
+
 /// Trading test using coins with remote RPC (Electrum, ETH nodes), it needs only ENV variables to be set, coins daemons are not required.
 /// Trades few pairs concurrently to speed up the process and also act like "load" test
 async fn trade_base_rel_electrum(
@@ -1001,7 +1014,7 @@ async fn trade_base_rel_electrum(
             .unwrap()
     }
 
-    for uuid in uuids.iter() {
+    for ((base, rel), uuid) in pairs.iter().zip(uuids.iter()) {
         mm_bob
             .wait_for_log(900., |log| log.contains(&format!("[swap uuid={}] Finished", uuid)))
             .await
@@ -1021,6 +1034,7 @@ async fn trade_base_rel_electrum(
             uuid,
             &TAKER_SUCCESS_EVENTS,
             &TAKER_ERROR_EVENTS,
+            taker_completed_events(base, rel),
             BigDecimal::try_from(volume).unwrap(),
             BigDecimal::try_from(volume).unwrap(),
         )
@@ -1032,6 +1046,7 @@ async fn trade_base_rel_electrum(
             uuid,
             &MAKER_SUCCESS_EVENTS,
             &MAKER_ERROR_EVENTS,
+            &MAKER_COMPLETED_SWAP_EVENTS,
             BigDecimal::try_from(volume).unwrap(),
             BigDecimal::try_from(volume).unwrap(),
         )
@@ -1042,12 +1057,24 @@ async fn trade_base_rel_electrum(
     Timer::sleep(3.).await;
 
     #[cfg(all(not(target_arch = "wasm32"), not(feature = "zhtlc-native-tests")))]
-    for uuid in uuids.iter() {
+    for ((base, rel), uuid) in pairs.iter().zip(uuids.iter()) {
         log!("Checking alice status..");
-        check_stats_swap_status(&mm_alice, uuid, &MAKER_SUCCESS_EVENTS, &TAKER_SUCCESS_EVENTS).await;
+        check_stats_swap_status(
+            &mm_alice,
+            uuid,
+            &MAKER_COMPLETED_SWAP_EVENTS,
+            taker_completed_events(base, rel),
+        )
+        .await;
 
         log!("Checking bob status..");
-        check_stats_swap_status(&mm_bob, uuid, &MAKER_SUCCESS_EVENTS, &TAKER_SUCCESS_EVENTS).await;
+        check_stats_swap_status(
+            &mm_bob,
+            uuid,
+            &MAKER_COMPLETED_SWAP_EVENTS,
+            taker_completed_events(base, rel),
+        )
+        .await;
     }
 
     log!("Checking alice recent swaps..");
@@ -1400,6 +1427,304 @@ fn test_withdraw_and_send() {
     assert_eq!(error.error_data, Some(expected_error));
 
     block_on(mm_alice.stop()).unwrap();
+}
+
+/// One RPC of the T35.69 loop; asserts that it succeeded and returns its answer.
+#[cfg(not(target_arch = "wasm32"))]
+fn t35_69_rpc(mm: &MarketMakerIt, request: Json) -> Json {
+    let method = request["method"].clone();
+    let (status, body, _) = block_on(mm.rpc(&request)).unwrap();
+    assert!(status.is_success(), "!{method}: {body}");
+    json::from_str(&body).unwrap()
+}
+
+/// The counts part of `node_status` for `coin`: `calls_since`, `calls` per node and `calls_by_caller`.
+#[cfg(not(target_arch = "wasm32"))]
+fn t35_69_counts(mm: &MarketMakerIt, coin: &str) -> Json {
+    let status = t35_69_rpc(
+        mm,
+        json!({
+            "userpass": mm.userpass,
+            "mmrpc": "2.0",
+            "method": "node_status",
+            "params": { "coin": coin },
+            "id": 0,
+        }),
+    );
+    let result = &status["result"];
+    let nodes: Vec<Json> = result["nodes"]
+        .as_array()
+        .expect("node_status nodes")
+        .iter()
+        .map(|node| json!({ "name": node["name"], "calls": node["calls"] }))
+        .collect();
+    json!({
+        "calls_since": result["calls_since"],
+        "nodes": nodes,
+        "calls_by_caller": result["calls_by_caller"],
+    })
+}
+
+/// The totals of `nodes` and of `calls_by_caller` agree, each total is the sum of its methods (CRD ch.35, status
+/// note of 2026-12-26 after T35.67, item 4); returns the total.
+#[cfg(not(target_arch = "wasm32"))]
+fn t35_69_agreeing_total(counts: &Json) -> u64 {
+    let checked = |totals: &Json| -> u64 {
+        let total = totals["total"].as_u64().expect("a total");
+        let methods: u64 = totals["by_method"]
+            .as_object()
+            .expect("by_method")
+            .values()
+            .map(|count| count.as_u64().expect("a method count"))
+            .sum();
+        assert_eq!(total, methods, "a total is the sum of its methods: {totals}");
+        total
+    };
+    let of_nodes: u64 = counts["nodes"]
+        .as_array()
+        .expect("nodes")
+        .iter()
+        .map(|node| checked(&node["calls"]))
+        .sum();
+    let of_callers: u64 = counts["calls_by_caller"]
+        .as_object()
+        .expect("calls_by_caller")
+        .values()
+        .map(checked)
+        .sum();
+    assert_eq!(of_nodes, of_callers, "the totals of nodes and callers agree: {counts}");
+    of_nodes
+}
+
+/// `{method: n}` that `caller` added between two counts.
+#[cfg(not(target_arch = "wasm32"))]
+fn t35_69_added(before: &Json, after: &Json, caller: &str) -> std::collections::BTreeMap<String, u64> {
+    let methods = |counts: &Json| -> std::collections::BTreeMap<String, u64> {
+        counts["calls_by_caller"][caller]["by_method"]
+            .as_object()
+            .map(|methods| {
+                methods
+                    .iter()
+                    .map(|(method, count)| (method.clone(), count.as_u64().expect("a method count")))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let before = methods(before);
+    methods(after)
+        .into_iter()
+        .filter_map(|(method, count)| {
+            let added = count - before.get(&method).copied().unwrap_or(0);
+            (added > 0).then_some((method, added))
+        })
+        .collect()
+}
+
+/// CRD ch.35 T35.69, the bot-loop baseline: on a local `geth --dev` chain with ETH and one token (JST) enabled and two
+/// maker orders placed, three passes of `my_balance` for both coins, `orderbook`, a price-only `update_maker_order`
+/// and `trade_preimage`. The counts of `node_status` are printed as the baseline; `update_maker_order` and `orderbook`
+/// add none under their callers, and the totals agree. With the cache of the balances (status note of 2026-12-27 after
+/// T35.69, item 8), the first `my_balance` of a coin in a time of `balance_cache_secs` adds one request under
+/// `my_balance` and later ones in that time add none; a `my_balance` with `fresh: true` adds one request each.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn t35_69_the_bot_loop_baseline() {
+    const PASSES: usize = 3;
+    let geth = match GethDev::start() {
+        Some(geth) => geth,
+        None => {
+            log!("geth binary not available; skipping t35_69_the_bot_loop_baseline");
+            return;
+        },
+    };
+    let jst_addr = checksum_address(&geth.deploy(TEST_ERC20_BYTECODE, ""));
+    // The lifetime of the cached balances outlasts the test, so that an entry ends only by a drop or a fresh read.
+    let coins = json!([
+        {"coin":"ETH","name":"ethereum","chain_id":geth.chain_id,"balance_cache_secs":3600,"protocol":{"type":"ETH","protocol_data":{"chain_id":geth.chain_id}}},
+        {"coin":"JST","name":"jst","chain_id":geth.chain_id,"protocol":{"type":"ERC20","protocol_data":{"platform":"ETH","contract_address":jst_addr}}}
+    ]);
+    let mm = MarketMakerIt::start(
+        json!({
+            "gui": "nogui",
+            "netid": 9998,
+            "passphrase": "t35_69 bot loop baseline",
+            "coins": coins,
+            "rpc_password": "password",
+            "i_am_seed": true,
+        }),
+        "password".into(),
+        local_start!("bob"),
+    )
+    .unwrap();
+    let (_dump_log, _dump_dashboard) = mm.mm_dump();
+    log!({"Log path: {}", mm.log_path.display()});
+
+    // The token shares the platform's nodes, so its requests count on the platform (item 2).
+    let node = geth.rpc_url.as_str();
+    t35_69_rpc(
+        &mm,
+        json!({
+            "userpass": mm.userpass,
+            "mmrpc": "2.0",
+            "method": "enable_eth_with_tokens",
+            "params": {
+                "ticker": "ETH",
+                "nodes": [{ "url": node }],
+                "swap_contract_address": "0xa09aD3cD7e96586eBd05A2607EE56b56Fb2dB8FD",
+                "swap_evidence_node": node,
+                "erc20_tokens_requests": [{ "ticker": "JST" }],
+            },
+            "id": 0,
+        }),
+    );
+    let balance = |coin: &str| {
+        t35_69_rpc(
+            &mm,
+            json!({ "userpass": mm.userpass, "method": "my_balance", "coin": coin }),
+        )
+    };
+    let fresh_balance = |coin: &str| {
+        t35_69_rpc(
+            &mm,
+            json!({ "userpass": mm.userpass, "method": "my_balance", "coin": coin, "fresh": true }),
+        )
+    };
+    // The first `my_balance` of the coin sends its request and fills the entry; the next one is answered from it.
+    let before_first = t35_69_counts(&mm, "ETH");
+    let address = balance("ETH")["address"].as_str().expect("ETH address").to_owned();
+    let after_first = t35_69_counts(&mm, "ETH");
+    assert_eq!(
+        t35_69_added(&before_first, &after_first, "my_balance"),
+        [("eth_getBalance".to_owned(), 1)].into_iter().collect(),
+        "the first my_balance of ETH"
+    );
+    balance("ETH");
+    let after_second = t35_69_counts(&mm, "ETH");
+    assert_eq!(
+        t35_69_added(&after_first, &after_second, "my_balance"),
+        Default::default(),
+        "the second my_balance of ETH"
+    );
+    geth.fund_eth(&address, 10_000_000_000_000_000_000); // 10 ETH
+    geth.send_call(
+        &jst_addr,
+        &erc20_transfer_call(&address, 1000u128 * 1_000_000_000_000_000_000),
+    );
+    // The funding was sent by another node, so the cached entries do not know it: the balances are read fresh.
+    let funded = |coin: &str| BigDecimal::from_str(fresh_balance(coin)["balance"].as_str().expect("balance")).unwrap();
+    assert_eq!(funded("ETH"), BigDecimal::from(10), "the funded ETH balance");
+    assert_eq!(funded("JST"), BigDecimal::from(1000), "the funded JST balance");
+
+    let setprice = |base: &str, rel: &str, volume: &str| -> String {
+        let answer = t35_69_rpc(
+            &mm,
+            json!({
+                "userpass": mm.userpass,
+                "method": "setprice",
+                "base": base,
+                "rel": rel,
+                "price": "1",
+                "volume": volume,
+            }),
+        );
+        answer["result"]["uuid"].as_str().expect("order uuid").to_owned()
+    };
+    let eth_jst = setprice("ETH", "JST", "0.1");
+    setprice("JST", "ETH", "1");
+
+    let start = t35_69_counts(&mm, "ETH");
+    assert!(start["calls_since"].as_u64().is_some(), "calls_since: {start}");
+    t35_69_agreeing_total(&start);
+    log!({"T35.69 counts before the loop: {}", start});
+    for pass in 0..PASSES {
+        // A plain `my_balance` is answered from the entry that the fresh read before the loop (or of the pass
+        // before) stored; one with `fresh: true` adds one request.
+        let before = t35_69_counts(&mm, "ETH");
+        balance("ETH");
+        let after_plain_eth = t35_69_counts(&mm, "ETH");
+        assert_eq!(
+            t35_69_added(&before, &after_plain_eth, "my_balance"),
+            Default::default(),
+            "pass {pass}: my_balance of ETH"
+        );
+        fresh_balance("ETH");
+        let after_eth = t35_69_counts(&mm, "ETH");
+        assert_eq!(
+            t35_69_added(&after_plain_eth, &after_eth, "my_balance"),
+            [("eth_getBalance".to_owned(), 1)].into_iter().collect(),
+            "pass {pass}: my_balance of ETH with fresh: true"
+        );
+        balance("JST");
+        let after_plain_jst = t35_69_counts(&mm, "ETH");
+        assert_eq!(
+            t35_69_added(&after_eth, &after_plain_jst, "my_balance"),
+            Default::default(),
+            "pass {pass}: my_balance of JST"
+        );
+        fresh_balance("JST");
+        let after_jst = t35_69_counts(&mm, "ETH");
+        assert_eq!(
+            t35_69_added(&after_plain_jst, &after_jst, "my_balance"),
+            [("eth_call".to_owned(), 1)].into_iter().collect(),
+            "pass {pass}: my_balance of JST with fresh: true"
+        );
+        t35_69_rpc(
+            &mm,
+            json!({ "userpass": mm.userpass, "method": "orderbook", "base": "ETH", "rel": "JST" }),
+        );
+        let after_orderbook = t35_69_counts(&mm, "ETH");
+        // `orderbook` sets no caller, so a request it sent would count under `other`.
+        assert_eq!(
+            t35_69_added(&after_jst, &after_orderbook, "other"),
+            Default::default(),
+            "pass {pass}: orderbook"
+        );
+        let price = format!("1.0{}", pass + 1);
+        t35_69_rpc(
+            &mm,
+            json!({ "userpass": mm.userpass, "method": "update_maker_order", "uuid": eth_jst, "new_price": price }),
+        );
+        let after_update = t35_69_counts(&mm, "ETH");
+        assert_eq!(
+            t35_69_added(&after_orderbook, &after_update, "order_check"),
+            Default::default(),
+            "pass {pass}: a price-only update_maker_order"
+        );
+        t35_69_rpc(
+            &mm,
+            json!({
+                "userpass": mm.userpass,
+                "mmrpc": "2.0",
+                "method": "trade_preimage",
+                "params": { "base": "ETH", "rel": "JST", "swap_method": "setprice", "price": "1", "volume": "0.1" },
+                "id": 0,
+            }),
+        );
+        let after_preimage = t35_69_counts(&mm, "ETH");
+        t35_69_agreeing_total(&after_preimage);
+        println!(
+            "T35.69 pass {}: my_balance ETH {:?}, my_balance JST {:?}, trade_preimage {:?}",
+            pass,
+            t35_69_added(&before, &after_eth, "my_balance"),
+            t35_69_added(&after_eth, &after_jst, "my_balance"),
+            t35_69_added(&after_update, &after_preimage, "trade_preimage"),
+        );
+    }
+    let end = t35_69_counts(&mm, "ETH");
+    let total = t35_69_agreeing_total(&end);
+    // The token shows the counts of its platform: the same start, and totals that agree.
+    let token = t35_69_counts(&mm, "JST");
+    assert_eq!(
+        token["calls_since"], end["calls_since"],
+        "the token shows its platform's counts"
+    );
+    assert!(
+        t35_69_agreeing_total(&token) >= total,
+        "the token shows its platform's counts"
+    );
+    println!("T35.69 baseline after {PASSES} passes ({total} requests): {end:#}");
+
+    block_on(mm.stop()).unwrap();
 }
 
 #[test]

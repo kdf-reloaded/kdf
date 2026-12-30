@@ -167,6 +167,34 @@ R47.4.3 Cancelling shall reset any partially established MetaMask session in the
 crypto context so a subsequent `init` starts cleanly. Cancelling an unknown
 `task_id` shall fail with the no-such-task error of §47.6.
 
+> **Status note (2026-12-18, Reloaded-original, clean side).** *Each connection
+> attempt owns its session state.* It states how Reloaded keeps R47.1.4 and R47.4.3
+> when a connection fails or is cancelled. No sentence above is changed, and no wire
+> value is added. The same rules bind the hardware-wallet context of
+> `task::init_trezor` (chapter 55, status note of 2026-12-18 after R55.11.8).
+>
+> 1. *Attempt.* A connection task's handshake is one attempt, named by the task's
+>    id. It begins only while the task still exists, decided under the lock of the
+>    task registry; a task that is cancelled before its attempt begins never
+>    begins it.
+> 2. *Begin.* The attempt marks the session as initializing for itself. A ready
+>    session of an earlier connection is replaced from then on, as before. While
+>    another attempt is initializing, the task fails with
+>    `MetamaskInitializingAlready`.
+> 3. *Success.* The attempt makes its session ready only while the session is
+>    still marked as its own.
+> 4. *Failure or end.* An attempt that fails, or whose task ends in any other way
+>    before success, returns the session to not-initialized, but only while the
+>    session is still marked as its own. A failed connection therefore leaves no
+>    session behind, and a following `init` starts cleanly.
+> 5. *Cancel.* A successful `cancel` resets the session of the cancelled task's own
+>    attempt before it answers, under the same lock as item 1. A cancel of a task
+>    whose attempt has not begun changes nothing, so a ready session of an earlier
+>    connection stays. A session of another attempt is never reset by it. A cancel
+>    can still succeed after the attempt made its session ready and before the
+>    task's result is recorded; nobody then reads that result, so the cancel resets
+>    that session too.
+
 ---
 
 ## 47.5 EVM-coin activation and operation under a MetaMask signing policy
@@ -579,6 +607,14 @@ The Coder shall not re-implement provider detection, account request, the
 EIP-712 login challenge, signature recovery, or account verification -- all of
 that is `MetamaskCtx::init`. The task layer is a thin wrapper.
 
+> **Status note (2026-12-18, Reloaded-original, clean side).** The names
+> `init_metamask_ctx` and `reset_metamask_ctx` above describe the code as it was
+> then. A connection attempt now begins with `CryptoCtx::begin_metamask_ctx_init`,
+> runs the handshake with `init_metamask` and publishes the session through the
+> attempt; the cancel calls `CryptoCtx::abandon_metamask_ctx_init` for its own
+> task instead of resetting the session. The rules are in the status note of the
+> same date after R47.4.3.
+
 ---
 
 ## 47.9 Acceptance criteria
@@ -964,3 +1000,9 @@ must be revisited.
   R49.27a, which passed the KDF Dirty Gate on 2026-11-04, and on this
   repository's own code. It takes no forbidden-class input, so it does not
   engage chapter 01 R38.
+- *Reloaded-original addition (2026-12-18) -- the status notes of that date
+  after R47.4.3 and at the end of §47.8.* Each connection attempt owns its
+  session state. A session
+  that never read the corpus wrote it; it rests on this repository's own code
+  and records no reference content, so it does not engage chapter 01 R38 and
+  needs no Dirty Gate pass. No cleared sentence was edited.

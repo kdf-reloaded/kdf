@@ -407,12 +407,13 @@ fn poll_token_task(ctx: &MmArc, task_id: u64) -> Json {
 /// Every mmrpc 2.0 route activates TRON in a plain context, with no setting that opens anything: the one-shot
 /// and the task platform routes with a TRC20 token in the request, and `enable_erc20` and `task::enable_erc20`
 /// for a token added later. The platform is `TRXT`, whose config does not say `wallet_only`, and neither does the
-/// token's: both are registered and both report wallet-only, because Reloaded has no TRON swap
-/// (`coins::TRON_SWAPS_AVAILABLE`).
+/// token's: with TRON swaps on (`coins::TRON_SWAPS_AVAILABLE`) both are registered, can trade, accept a match, and
+/// carry the swap contract of the request, which the token takes from its platform.
 #[test]
-fn every_mmrpc_route_activates_tron_as_a_wallet_only_coin() {
-    const { assert!(coins::TRON_ACTIVATION_AVAILABLE && !coins::TRON_SWAPS_AVAILABLE) };
+fn every_mmrpc_route_activates_tron_as_a_coin_that_can_trade() {
+    const { assert!(coins::TRON_ACTIVATION_AVAILABLE && coins::TRON_SWAPS_AVAILABLE) };
     let node = TronStub::start(healthy);
+    let contract = TronAddress::parse(USDT_CONTRACT).expect("valid");
     let trading = |tokens_requests: Json| {
         request(
             "TRXT",
@@ -420,13 +421,18 @@ fn every_mmrpc_route_activates_tron_as_a_wallet_only_coin() {
             json!({ "swap_contract_address": USDT_CONTRACT, "erc20_tokens_requests": tokens_requests }),
         )
     };
-    let assert_wallet_only = |ctx: &MmArc, tickers: &[&str]| {
+    let assert_tradable = |ctx: &MmArc, tickers: &[&str]| {
         for ticker in tickers {
             let coin = registered(ctx, ticker);
             assert!(coin.is_tron_family(), "{ticker}");
             assert_eq!(coins::coin_conf(ctx, ticker)["wallet_only"], Json::Null, "{ticker}");
-            assert!(coin.wallet_only(ctx), "{ticker} must be wallet-only");
-            assert!(!coin.is_coin_protocol_supported(&None), "{ticker} must decline a match");
+            assert!(!coin.wallet_only(ctx), "{ticker} must be able to trade");
+            assert!(coin.is_coin_protocol_supported(&None), "{ticker} must accept a match");
+            assert_eq!(
+                coin.swap_contract_address().map(|bytes| bytes.0),
+                Some(contract.to_evm_address().as_bytes().to_vec()),
+                "{ticker} must carry the swap contract of the request"
+            );
         }
     };
     // `TRXT` is the platform of the token configs of this test.
@@ -444,13 +450,13 @@ fn every_mmrpc_route_activates_tron_as_a_wallet_only_coin() {
     let ctx = with_trxt_tokens();
     let result = activated(&ctx, trading(tokens(&["USDT-TRC20"])));
     assert_eq!(result["current_block"], 4242, "{result}");
-    assert_wallet_only(&ctx, &["TRXT", "USDT-TRC20"]);
+    assert_tradable(&ctx, &["TRXT", "USDT-TRC20"]);
 
     // `task::enable_eth::init` and `status`.
     let ctx = with_trxt_tokens();
     let status = run_task(&ctx, trading(tokens(&["USDT-TRC20"])));
     assert_eq!(status["status"], "Ok", "{status}");
-    assert_wallet_only(&ctx, &["TRXT", "USDT-TRC20"]);
+    assert_tradable(&ctx, &["TRXT", "USDT-TRC20"]);
 
     // `enable_erc20` and `task::enable_erc20::init` on an active platform.
     let ctx = with_trxt_tokens();
@@ -461,7 +467,7 @@ fn every_mmrpc_route_activates_tron_as_a_wallet_only_coin() {
     let response = block_on(init_token::<EthCoin>(ctx.clone(), init)).unwrap_or_else(|e| panic!("init failed: {e}"));
     let status = poll_token_task(&ctx, response.task_id);
     assert_eq!(status["status"], "Ok", "{status}");
-    assert_wallet_only(&ctx, &["TRXT", "USDT-TRC20", "NODEC-TRC20"]);
+    assert_tradable(&ctx, &["TRXT", "USDT-TRC20", "NODEC-TRC20"]);
 }
 
 /// A coins configuration whose TRON entries do not say `wallet_only`: a mainnet TRX entry with a TRC20 token whose
@@ -501,23 +507,21 @@ fn entries_without_the_wallet_only_flag() -> Json {
     ])
 }
 
-/// CRD ch.21 R21.B3, status note of 2026-11-29: while TRON swaps are off (`coins::TRON_SWAPS_AVAILABLE`), both
-/// mmrpc 2.0 platform routes activate a TRX platform whose config does not say `wallet_only`, with its TRC20
-/// token, when the request names no swap contract. A `swap_contract_address` and a `fallback_swap_contract` that
-/// the request does give are accepted in every form, the zero address included, and not bound. The activated
-/// coins report wallet-only.
+/// CRD ch.21 R21.B2, F21.B3: with TRON swaps on (`coins::TRON_SWAPS_AVAILABLE`), both mmrpc 2.0 platform routes
+/// require `swap_contract_address` for a TRX platform whose config does not say `wallet_only`: without it, or with
+/// the zero address, the activation is refused with `InvalidPayload` (HTTP 400) before any node is asked. With a
+/// swap contract in any accepted form, and an optional fallback, the platform and its TRC20 token are activated and
+/// bound to it: they can trade, accept a match and carry the contract. The task route reports the same refusal.
 #[test]
-fn both_platform_routes_activate_a_tron_entry_without_the_flag_and_without_a_swap_contract() {
-    use coins::SwapOps as _;
-    const { assert!(!coins::TRON_SWAPS_AVAILABLE) };
+fn both_platform_routes_require_a_swap_contract_for_a_tron_entry_without_the_flag() {
+    const { assert!(coins::TRON_SWAPS_AVAILABLE) };
 
     let node = TronStub::start(healthy);
+    let idle = untouched_stub();
     let contract = TronAddress::parse(USDT_CONTRACT).expect("valid");
     let fallback = TronAddress::from_evm_address(Address::from([0x7f; 20]));
     let zero = TronAddress::from_evm_address(Address::default());
-    let member_sets = [
-        // No swap-contract member at all.
-        json!({}),
+    let accepted = [
         // The base58check form.
         json!({ "swap_contract_address": contract.to_base58(), "fallback_swap_contract": fallback.to_base58() }),
         // The hex wire form, with and without `0x`.
@@ -530,10 +534,21 @@ fn both_platform_routes_activate_a_tron_entry_without_the_flag_and_without_a_swa
             "swap_contract_address": format!("0x{}", hex::encode(contract.to_evm_address())),
             "fallback_swap_contract": format!("0x{}", hex::encode(fallback.to_evm_address()))
         }),
-        // The zero address.
-        json!({ "swap_contract_address": zero.to_base58(), "fallback_swap_contract": zero.to_hex() }),
+        // No fallback.
+        json!({ "swap_contract_address": contract.to_base58() }),
     ];
-    let assert_wallet_only_and_unbound = |ctx: &MmArc, tickers: [&str; 2]| {
+    let refused = [
+        (json!({}), "swap_contract_address is required for a coin that can trade"),
+        (
+            json!({ "swap_contract_address": zero.to_base58(), "fallback_swap_contract": zero.to_hex() }),
+            "swap_contract_address can't be zero address",
+        ),
+        (
+            json!({ "swap_contract_address": contract.to_base58(), "fallback_swap_contract": zero.to_hex() }),
+            "fallback_swap_contract can't be zero address",
+        ),
+    ];
+    let assert_tradable_and_bound = |ctx: &MmArc, tickers: [&str; 2]| {
         for ticker in tickers {
             let coin = registered(ctx, ticker);
             assert!(coin.is_tron_family(), "the coin must be a TRON coin");
@@ -542,23 +557,18 @@ fn both_platform_routes_activate_a_tron_entry_without_the_flag_and_without_a_swa
                 Json::Null,
                 "the config must not carry the flag"
             );
-            assert!(coin.wallet_only(ctx), "the coin must report wallet-only");
-            assert!(!coin.is_coin_protocol_supported(&None), "the coin must decline a match");
+            assert!(!coin.wallet_only(ctx), "the coin must be able to trade");
+            assert!(coin.is_coin_protocol_supported(&None), "the coin must accept a match");
             assert_eq!(
                 coin.swap_contract_address().map(|bytes| bytes.0),
-                Some(vec![0u8; 20]),
-                "no swap contract may be bound"
-            );
-            assert_eq!(
-                coin.negotiate_swap_contract_addr(None).ok().flatten(),
-                None,
-                "no fallback swap contract may be bound"
+                Some(contract.to_evm_address().as_bytes().to_vec()),
+                "the swap contract must be bound"
             );
         }
     };
 
     for (platform, token) in [("TRX", "USDT-TRC20"), ("TRXNILE", "USDT-NILE")] {
-        for members in &member_sets {
+        for members in &accepted {
             let mut extra = members.clone();
             extra["erc20_tokens_requests"] = tokens(&[token]);
 
@@ -566,16 +576,37 @@ fn both_platform_routes_activate_a_tron_entry_without_the_flag_and_without_a_swa
             let ctx = tron_ctx_with(json!({ "coins": entries_without_the_wallet_only_flag() }));
             let result = activated(&ctx, request(platform, std::slice::from_ref(&node.url), extra.clone()));
             assert_eq!(result["current_block"], 4242, "the one-shot route must activate");
-            assert_wallet_only_and_unbound(&ctx, [platform, token]);
+            assert_tradable_and_bound(&ctx, [platform, token]);
 
             // `task::enable_eth::init` and `status`.
             let ctx = tron_ctx_with(json!({ "coins": entries_without_the_wallet_only_flag() }));
             let status = run_task(&ctx, request(platform, std::slice::from_ref(&node.url), extra));
             assert_eq!(status["status"], "Ok", "the task route must activate");
             assert_eq!(status["details"]["current_block"], 4242, "the task route must activate");
-            assert_wallet_only_and_unbound(&ctx, [platform, token]);
+            assert_tradable_and_bound(&ctx, [platform, token]);
+        }
+        for (members, text) in &refused {
+            let mut extra = members.clone();
+            extra["erc20_tokens_requests"] = tokens(&[token]);
+
+            let ctx = tron_ctx_with(json!({ "coins": entries_without_the_wallet_only_flag() }));
+            let (wire, status) = failure(&ctx, request(platform, std::slice::from_ref(&idle.url), extra.clone()));
+            assert_eq!(
+                wire,
+                json!({ "error_type": "InvalidPayload", "error_data": text }),
+                "{members}"
+            );
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(!is_registered(&ctx, platform), "a refused platform is not registered");
+
+            let ctx = tron_ctx_with(json!({ "coins": entries_without_the_wallet_only_flag() }));
+            let status = run_task(&ctx, request(platform, std::slice::from_ref(&idle.url), extra));
+            assert_eq!(status["status"], "Error", "the task route must refuse: {members}");
+            assert_eq!(status["details"]["error_type"], "InvalidPayload", "{status}");
+            assert!(!is_registered(&ctx, platform), "a refused platform is not registered");
         }
     }
+    assert_eq!(idle.count("/wallet/getnowblock"), 0, "a refusal asks no node");
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -989,6 +1020,37 @@ fn node_entries_take_headers_and_refuse_bad_ones_without_echoing_them() {
     let err = tron_nodes(&ctx, &req.request).expect_err("refused");
     assert!(matches!(err.get_inner(), ActivationErr::Internal(_)));
     assert!(!err.to_string().contains("SECRET"));
+}
+
+/// T35.64, T35.65: the node list of a TRON platform reads the `node_headers` of `MM2.json`; an invalid setting refuses
+/// the activation as an invalid `tron_api_key` does, naming `node_headers` only (CRD ch.35 R35.1.18 items 5 and 6).
+#[test]
+fn t35_65_the_tron_node_list_reads_node_headers_and_refuses_an_invalid_one() {
+    let urls = ["https://api.trongrid.io".to_owned(), "http://127.0.0.1:1".to_owned()];
+    let req: Req = serde_json::from_value(request_json("TRX", &urls, json!({}))).expect("a request");
+    let ctx = tron_ctx_with(json!({
+        "node_headers": { "api.trongrid.io": { "TRON-PRO-API-KEY": "T3565-HOST-KEY" } },
+        "tron_api_key": "T3565-API-KEY",
+    }));
+    let nodes = tron_nodes(&ctx, &req.request).expect("a valid setting");
+    assert_eq!(nodes.len(), 2, "a node is missing");
+    for setting in [
+        json!("T3565-HOST-SECRET"),
+        json!({ "https://api.trongrid.io": { "X-T3565": "T3565-HOST-SECRET" } }),
+        json!({ "api.trongrid.io": { "X-T3565": 5 } }),
+    ] {
+        let ctx = tron_ctx_with(json!({ "node_headers": setting }));
+        let err = tron_nodes(&ctx, &req.request).expect_err("an invalid setting was accepted");
+        assert!(
+            matches!(err.get_inner(), ActivationErr::Internal(_)),
+            "the refusal is not Internal"
+        );
+        let text = err.to_string();
+        assert!(text.contains("'node_headers'"), "the error does not name node_headers");
+        for secret in ["trongrid", "X-T3565", "T3565-HOST-SECRET"] {
+            assert!(!text.contains(secret), "the error repeats a configured string");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1704,7 +1766,7 @@ fn the_legacy_route_under_a_global_hd_login_keeps_the_internal_key() {
         &ctx,
         "TRX",
         &coins::coin_conf(&ctx, "TRX"),
-        &json!({ "urls": [node.url] }),
+        &json!({ "urls": [node.url], "swap_contract_address": "TTTzsLDg81qoUkiEbeHsKbXZ4rWi1uFpo3" }),
         crypto_ctx.mm2_internal_privkey_slice(),
         CoinProtocol::TRX {
             network: TronNetwork::Nile,
@@ -1778,6 +1840,7 @@ fn under_an_iguana_login_every_single_key_policy_activates() {
 
 #[test]
 fn swap_contracts_follow_the_wallet_only_rule_and_take_both_tron_forms() {
+    const { assert!(coins::TRON_SWAPS_AVAILABLE) };
     let node = TronStub::start(healthy);
     let zero = TronAddress::from_evm_address(Address::default());
     let contract = TronAddress::parse(USDT_CONTRACT).expect("valid");
@@ -1798,19 +1861,9 @@ fn swap_contracts_follow_the_wallet_only_rule_and_take_both_tron_forms() {
         activated(&ctx, request("TRX", std::slice::from_ref(&node.url), extra));
     }
 
-    // While TRON swaps are off a platform whose config can trade is wallet-only too (CRD ch.21 R21.B3, status note
-    // of 2026-11-29): it ignores the members in the same way. What a trading platform is refused for with the
-    // switch on is in `the_swap_contracts_are_bound_only_for_a_trading_platform_with_the_switch_on`.
-    for extra in [
-        json!({}),
-        json!({ "swap_contract_address": zero.to_base58() }),
-        json!({ "swap_contract_address": zero.to_hex() }),
-        json!({ "swap_contract_address": USDT_CONTRACT, "fallback_swap_contract": zero.to_base58() }),
-    ] {
-        let ctx = tron_ctx();
-        activated(&ctx, request("TRXT", std::slice::from_ref(&node.url), extra));
-        assert!(is_registered(&ctx, "TRXT"), "a platform without the flag must activate");
-    }
+    // A platform whose config can trade needs a usable swap contract (CRD ch.21 R21.B3, F21.B3): what it is refused
+    // for is in `the_swap_contracts_are_bound_only_for_a_trading_platform_with_the_switch_on`. It takes the contract
+    // in every form.
     for form in any_form {
         let ctx = tron_ctx();
         activated(
@@ -1827,13 +1880,18 @@ fn swap_contracts_follow_the_wallet_only_rule_and_take_both_tron_forms() {
         assert!(is_registered(&ctx, "TRXT"), "{form}");
     }
 
-    // While trading protocol v2 is on, the v2 contracts are not required for a platform without swaps either, and
-    // they take both forms when the request gives them.
-    for extra in [json!({}), json!({ "swap_contract_address": USDT_CONTRACT })] {
-        let ctx = tron_ctx_with(json!({ "use_trading_proto_v2": true }));
-        activated(&ctx, request("TRXT", std::slice::from_ref(&node.url), extra));
-        assert!(is_registered(&ctx, "TRXT"), "the v2 contracts must not be required");
-    }
+    // While trading protocol v2 is on, the v2 contracts are not required for a TRON platform that can trade: TRON has
+    // V1 swaps only. They take both forms when the request gives them, and are not bound.
+    let ctx = tron_ctx_with(json!({ "use_trading_proto_v2": true }));
+    activated(
+        &ctx,
+        request(
+            "TRXT",
+            std::slice::from_ref(&node.url),
+            json!({ "swap_contract_address": USDT_CONTRACT }),
+        ),
+    );
+    assert!(is_registered(&ctx, "TRXT"), "the v2 contracts must not be required");
     let ctx = tron_ctx_with(json!({ "use_trading_proto_v2": true }));
     activated(
         &ctx,
@@ -1859,14 +1917,15 @@ fn swap_contracts_follow_the_wallet_only_rule_and_take_both_tron_forms() {
     );
 }
 
-/// CRD ch.21 R21.B2: with the TRON swap switch on, a platform that can trade is bound to the swap contracts of the
-/// request, in every accepted form, and refused without a usable one; with the switch off (this build) and for a
-/// wallet-only platform the members are accepted and ignored: none is required and none is bound (the status note
-/// of 2026-11-29 at R21.B3).
+/// CRD ch.21 R21.B2: with the TRON swap switch on (this build), a platform that can trade is bound to the swap
+/// contracts of the request, in every accepted form, and refused without a usable one; with the switch off (the gate
+/// itself, through the `_with_switch` seam) and for a wallet-only platform the members are accepted and ignored:
+/// none is required and none is bound (the status note of 2026-11-29 at R21.B3). TRON has V1 swaps only, so a
+/// platform is never asked for version-2 contracts, `use_trading_proto_v2` or not.
 #[test]
 fn the_swap_contracts_are_bound_only_for_a_trading_platform_with_the_switch_on() {
     use coins::SwapOps as _;
-    const { assert!(!coins::TRON_SWAPS_AVAILABLE) };
+    const { assert!(coins::TRON_SWAPS_AVAILABLE) };
 
     let node = untouched_stub();
     let network = TronNetwork::Nile;
@@ -1958,22 +2017,21 @@ fn the_swap_contracts_are_bound_only_for_a_trading_platform_with_the_switch_on()
         assert_eq!(bound_contract(&coin), Some(vec![0u8; 20]));
         assert_eq!(bound_fallback(&coin), None);
     }
-    // The v2 contracts are required while trading protocol v2 is on and the platform can trade: with the switch on
-    // only.
+    // The v2 contracts are never required of a TRON platform, while trading protocol v2 is on or not, with the switch
+    // on or off: TRON has no version-2 swap, so none is asked for and none is bound.
     let v2_ctx = tron_ctx_with(json!({ "use_trading_proto_v2": true }));
     let members = json!({ "swap_contract_address": USDT_CONTRACT });
-    let refused = build(&v2_ctx, "TRXT", members.clone(), true).map_err(|e| e.into_inner());
-    assert!(
-        matches!(
-            &refused,
-            Err(ActivationErr::InvalidPayload(reason))
-                if reason == "swap_v2_contracts is required while trading protocol v2 is enabled"
-        ),
-        "the v2 contracts must be required while the switch is on"
-    );
-    let coin = build(&v2_ctx, "TRXT", members, false).expect("the platform activates while the switch is off");
-    assert_eq!(bound_contract(&coin), Some(vec![0u8; 20]));
-    // The route itself reads the switch of this build: nothing is bound.
+    for swaps_available in [true, false] {
+        let coin = build(&v2_ctx, "TRXT", members.clone(), swaps_available)
+            .unwrap_or_else(|e| panic!("switch {swaps_available}: no v2 contract may be required: {e}"));
+        let expected = if swaps_available {
+            payload(&contract)
+        } else {
+            vec![0u8; 20]
+        };
+        assert_eq!(bound_contract(&coin), Some(expected));
+    }
+    // The route itself reads the switch of this build: the contract is bound.
     let req = request(
         "TRXT",
         std::slice::from_ref(&node.url),
@@ -1981,7 +2039,7 @@ fn the_swap_contracts_are_bound_only_for_a_trading_platform_with_the_switch_on()
     );
     let conf = coins::coin_conf(&ctx, "TRXT");
     let coin = block_on(enable_tron_platform_coin(&ctx, "TRXT", &conf, &req.request, &network)).expect("a coin");
-    assert_eq!(bound_contract(&coin), Some(vec![0u8; 20]));
+    assert_eq!(bound_contract(&coin), Some(payload(&contract)));
     assert_eq!(node.count("/wallet/getnowblock"), 0);
 }
 

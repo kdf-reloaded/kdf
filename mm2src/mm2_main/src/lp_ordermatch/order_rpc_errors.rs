@@ -114,7 +114,17 @@ macro_rules! impl_common_order_error_conversions {
                         volume,
                         threshold,
                     },
+                    SpendSafetyError::BelowClaimFeeLimit {
+                        coin,
+                        volume,
+                        threshold,
+                    } => $error::ClaimFeeLimitVolume {
+                        coin,
+                        volume,
+                        threshold,
+                    },
                     error @ SpendSafetyError::EstimateUnavailable { .. } => $error::Transport(error.to_string()),
+                    SpendSafetyError::Internal(error) => $error::InternalError(error),
                 }
             }
         }
@@ -268,6 +278,22 @@ pub enum SetPriceError {
         volume: BigDecimal,
         threshold: BigDecimal,
     },
+    /// The volume of the order is below the least one for the claim fee of a coin (plan `swap-minimum-for-claim-fee`,
+    /// part 1). The token, the data and the status are those of [`SetPriceError::SpendUnsafeVolume`]; the text is its
+    /// own, since such a payment can be claimed. The variant also lets the market-making bot tell this refusal from the
+    /// others.
+    #[display(
+        fmt = "The volume {} of the {} coin is too low, required at least {}: below that, the network fee to claim the payment would take too large a part of it",
+        volume,
+        coin,
+        threshold
+    )]
+    #[serde(rename = "VolumeTooLow")]
+    ClaimFeeLimitVolume {
+        coin: String,
+        volume: BigDecimal,
+        threshold: BigDecimal,
+    },
     /// The maximum base volume is below the minimum trading volume of the base coin.
     #[display(fmt = "Max base vol {} is too low, required: {}", volume, threshold)]
     #[serde(rename = "VolumeTooLow")]
@@ -388,6 +414,7 @@ impl HttpStatusCode for SetPriceError {
             | SetPriceError::VolumeTooLow { .. }
             | SetPriceError::PreimageAmountTooSmall { .. }
             | SetPriceError::SpendUnsafeVolume { .. }
+            | SetPriceError::ClaimFeeLimitVolume { .. }
             | SetPriceError::MaxBaseVolTooLow { .. }
             | SetPriceError::RelVolTooLow { .. }
             | SetPriceError::MinBaseVolTooLow { .. }
@@ -442,6 +469,22 @@ pub enum UpdateMakerOrderError {
     )]
     #[serde(rename = "VolumeTooLow")]
     SpendUnsafeVolume {
+        coin: String,
+        volume: BigDecimal,
+        threshold: BigDecimal,
+    },
+    /// The volume of the order is below the least one for the claim fee of a coin (plan `swap-minimum-for-claim-fee`,
+    /// part 1). The token, the data and the status are those of [`UpdateMakerOrderError::SpendUnsafeVolume`]; the
+    /// text is its own, since such a payment can be claimed.
+    /// An update is never refused for the limit; the variant is there for the conversion the order errors share.
+    #[display(
+        fmt = "The volume {} of the {} coin is too low, required at least {}: below that, the network fee to claim the payment would take too large a part of it",
+        volume,
+        coin,
+        threshold
+    )]
+    #[serde(rename = "VolumeTooLow")]
+    ClaimFeeLimitVolume {
         coin: String,
         volume: BigDecimal,
         threshold: BigDecimal,
@@ -616,6 +659,7 @@ impl HttpStatusCode for UpdateMakerOrderError {
             | UpdateMakerOrderError::PriceTooLow { .. }
             | UpdateMakerOrderError::MinBaseVolTooLow { .. }
             | UpdateMakerOrderError::SpendUnsafeVolume { .. }
+            | UpdateMakerOrderError::ClaimFeeLimitVolume { .. }
             | UpdateMakerOrderError::NewVolumeNotPositive { .. }
             | UpdateMakerOrderError::NewVolumeBelowReserved { .. }
             | UpdateMakerOrderError::NotSufficientBalance { .. }
@@ -724,6 +768,11 @@ pub enum TakerOrderError {
     /// and the kind only.
     #[display(fmt = "{}", _0)]
     SwapEvidenceNotReady(String),
+    /// The wallet's chain of unconfirmed transactions on a coin of the pair has no room for the swap's sends
+    /// (maintainer decisions of 2026-12-14 and 2026-12-15, `coins::utxo::chain_room`). The payload is the text, which
+    /// names the coin, the count and the limit.
+    #[display(fmt = "{}", _0)]
+    UnconfirmedChainFull(String),
     /// The computer's clock is off by more than the limit (CRD ch.45 R45.6C.8). The payload is the refusal text as the
     /// clock check renders it.
     #[display(fmt = "{}", _0)]
@@ -799,6 +848,21 @@ pub enum TakerOrderError {
     )]
     #[serde(rename = "VolumeTooLow")]
     SpendUnsafeVolume {
+        coin: String,
+        volume: BigDecimal,
+        threshold: BigDecimal,
+    },
+    /// The volume of the order is below the least one for the claim fee of a coin (plan `swap-minimum-for-claim-fee`,
+    /// part 1). The token, the data and the status are those of [`TakerOrderError::SpendUnsafeVolume`]; the
+    /// text is its own, since such a payment can be claimed.
+    #[display(
+        fmt = "The volume {} of the {} coin is too low, required at least {}: below that, the network fee to claim the payment would take too large a part of it",
+        volume,
+        coin,
+        threshold
+    )]
+    #[serde(rename = "VolumeTooLow")]
+    ClaimFeeLimitVolume {
         coin: String,
         volume: BigDecimal,
         threshold: BigDecimal,
@@ -926,6 +990,7 @@ impl HttpStatusCode for TakerOrderError {
             | TakerOrderError::VolumeTooLow { .. }
             | TakerOrderError::OrderNotMatchableMissingCapability { .. }
             | TakerOrderError::SpendUnsafeVolume { .. }
+            | TakerOrderError::ClaimFeeLimitVolume { .. }
             | TakerOrderError::PriceTooLow { .. }
             | TakerOrderError::RelCoinSameAsBase
             | TakerOrderError::BaseAmountTooLow { .. }
@@ -936,6 +1001,8 @@ impl HttpStatusCode for TakerOrderError {
             TakerOrderError::ClockOutOfRange(_) => StatusCode::SERVICE_UNAVAILABLE,
             // The coin's nodes do not answer now: not a fault of the request, and it ends once they answer.
             TakerOrderError::SwapEvidenceNotReady(_) => StatusCode::SERVICE_UNAVAILABLE,
+            // The chain clears with the next block: not a fault of the request.
+            TakerOrderError::UnconfirmedChainFull(_) => StatusCode::SERVICE_UNAVAILABLE,
             // Like `Transport`: a node's verdict on a fee the daemon chose, not a fault of the request.
             TakerOrderError::Transport(_)
             | TakerOrderError::FeeCapBelowBaseFee(_)

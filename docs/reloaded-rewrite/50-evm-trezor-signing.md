@@ -471,6 +471,21 @@ a placement/seam note; the internal decomposition is not bound.
 > chapters describe the same class of device (Trezor) under two different
 > swap-signing shapes, not a disagreement about what Trezor can do.
 
+> **Pointer (2026-12-28, KDF Spec Reader; passed the KDF Dirty Gate on
+> 2026-12-28, measure 0.02).** The reference rows `v2.6.0-beta` and
+> `v3.0.0-beta` gate a hardware EVM signer neither early nor cleanly on
+> the version-two protocol. Their swap-transaction send refuses the
+> hardware policy with an ordinary error, but a version-two swap never
+> reaches it: the run stops abruptly earlier, the first time the swap
+> needs the coin's version-two swap key, before any transaction. R50.24
+> rejects the hardware policy at the swap send entry points only; on the
+> version-two protocol that is a refusal at the role's first send, which
+> for the maker comes after the taker's funding (chapter 52 R17 step 4).
+> Whether this project refuses a version-two start with a hardware EVM
+> coin before anything moves is its own open decision. See
+> [chapter 17](17-swap-v2-evm-path.md) R17.10.5. No sentence of this
+> chapter is changed.
+
 ---
 
 ## 50.8 Acceptance tests

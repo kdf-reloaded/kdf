@@ -9,11 +9,12 @@
 //!
 //! # Invariants
 //!
-//! - A TRON coin activates as a wallet-only coin: while `coins::TRON_SWAPS_AVAILABLE` is `false` it reports
-//!   `wallet_only` whatever its coins-config entry says (CRD ch.21 R-D1, R21.B3), and its swap-contract members are
-//!   accepted and ignored: none is required, and a given one is neither checked nor bound (the status note of
-//!   2026-11-29 at R21.B3). With the switch on, the rule of the coins-config entry applies: a coin that can trade
-//!   needs `swap_contract_address` and is bound to the members (CRD ch.21 F21.B3, R21.B2).
+//! - With `coins::TRON_SWAPS_AVAILABLE` on, the rule of the coins-config entry applies: a coin that can trade needs
+//!   `swap_contract_address` and is bound to the members (CRD ch.21 F21.B3, R21.B2), and a coin whose entry says
+//!   `wallet_only` accepts and ignores them. With the switch off, a TRON coin is wallet-only whatever its entry
+//!   says (CRD ch.21 R-D1, R21.B3), and its members are accepted and ignored: none is required, and a given one is
+//!   neither checked nor bound (the status note of 2026-11-29 at R21.B3).
+//! - TRON has V1 swaps only: a request is never asked for version-2 contracts, whatever `use_trading_proto_v2` says.
 //! - Every refusal of this module comes before any key is read and any node is contacted.
 //! - A node's headers and the API key are secrets: no error of this module renders one. Neither does it render a
 //!   value of the request's `tron_gasless_provider` (CRD ch.63 R9).
@@ -22,6 +23,7 @@ use super::*;
 use coins::eth::tron::nodes::{parse_nodes, TronApiKey, TronNode, TronNodeConfigError};
 use coins::eth::tron::{tron_coin_from_params, tron_coin_from_params_with_global_hd, tron_required_confirmations,
                        tron_swap_contracts, GasFreeBinding, TronCoinParams};
+use coins::node_headers::HostHeaders;
 
 /// What the request says about its signing policy, reduced to the facts the TRON rules read. A separate value so
 /// that the rules can be tested on a native build, where the browser-only MetaMask policy does not exist.
@@ -105,13 +107,14 @@ impl EthWithTokensActivationRequest {
 }
 
 /// The node list of the request as TRON nodes (CRD ch.21 R21.10B.2, R-N9): each entry's `url`, its optional
-/// `headers`, and the `tron_api_key` of `MM2.json` for the TronGrid hosts. `komodo_proxy` is parsed with the request
+/// `headers`, the `node_headers` of `MM2.json` for the `https` nodes of its hosts (CRD ch.35 R35.1.18), and the
+/// `tron_api_key` of `MM2.json` for the TronGrid hosts. `komodo_proxy` is parsed with the request
 /// and, as on the EVM route, does not sign requests (CRD ch.35). No node is contacted.
 ///
 /// # Errors
 ///
 /// `AtLeastOneNodeRequired` for an empty or absent list; `InvalidPayload` for an unparsable URL, a scheme other
-/// than `http` and `https`, or a header that is not valid; `Internal` for an invalid `tron_api_key`. No error
+/// than `http` and `https`, or a header that is not valid; `Internal` for an invalid `node_headers` or `tron_api_key`. No error
 /// renders a URL beyond its host, a header, or the key.
 pub(super) fn tron_nodes(
     ctx: &MmArc,
@@ -130,8 +133,11 @@ pub(super) fn tron_nodes(
             Json::Object(entry)
         })
         .collect();
+    // The `node_headers` of `MM2.json` (CRD ch.35 R35.1.18 items 5 and 6): refused as `tron_api_key` is, naming the
+    // key only.
+    let host_headers = HostHeaders::from_conf(&ctx.conf).map_to_mm(|e| ActivationErr::Internal(e.to_string()))?;
     let api_key = TronApiKey::from_conf(&ctx.conf).map_to_mm(|e| ActivationErr::Internal(e.to_string()))?;
-    parse_nodes(&Json::Array(entries), api_key.as_ref()).map_to_mm(|e| match &e {
+    parse_nodes(&Json::Array(entries), host_headers.as_ref(), api_key.as_ref()).map_to_mm(|e| match &e {
         TronNodeConfigError::NoNodes => ActivationErr::AtLeastOneNodeRequired(e.to_string()),
         TronNodeConfigError::BadEntry { position } => ActivationErr::InvalidPayload(format!(
             "TRON node {position} has a 'headers' value that is not an object of header names and values"
@@ -175,10 +181,11 @@ pub(super) fn tron_precheck(request: &EthWithTokensActivationRequest) -> Result<
 
 /// Builds the TRX platform coin of a `enable_eth_with_tokens` or `task::enable_eth` request (CRD ch.21 R-A1,
 /// R21.10B.2): the checks of [`tron_precheck`], the swap-contract rule of F21.B3 and the binding of R21.B2 (neither
-/// applies while `coins::TRON_SWAPS_AVAILABLE` is `false`: the swap-contract members are then accepted and
-/// ignored), the GasFree provider binding of [`tron_gasfree_binding`], the node list, and the coin. The
-/// coin is the HD wallet of the coin's `derivation_path` under a global-HD login (R-A2, R21.10B.4), and the
-/// single-key coin of the node's internal key under an iguana login or for the `IguanaPrivKey` policy. The tokens
+/// applies to a coin whose entry says `wallet_only`, nor while `coins::TRON_SWAPS_AVAILABLE` is `false`: the
+/// swap-contract members are then accepted and ignored), the GasFree provider binding of
+/// [`tron_gasfree_binding`], the node list, and the coin. The coin is the HD wallet of the coin's
+/// `derivation_path` under a global-HD login (R-A2, R21.10B.4), and the single-key coin of the node's internal key
+/// under an iguana login or for the `IguanaPrivKey` policy. The tokens
 /// of the request are enabled afterwards by the shared tail of the activation.
 ///
 /// # Errors

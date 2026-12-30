@@ -467,6 +467,12 @@ added.*
 > the result of `recover_funds_of_swap`; the result of
 > `my_swap_recovery_status` gains `recovery_preview` only when
 > `include_recovery_preview` is true.
+>
+> *Addition of 2026-12-14 (Reloaded-original):* `my_swap_recovery_status`
+> reads the optional boolean `include_claim_bytes` beside `uuid` in both
+> forms, bound by chapter 51 (status note of 2026-12-14 after R105, items 10
+> and 11). A member that is not a boolean is a request that cannot be read.
+> The member adds no member to the result.
 
 **D43.1A.2** *Implement the reference's legacy-to-versioned fallback
 (R43.1A.1)?* Options: (i) parity — a legacy request for an unknown legacy
@@ -3341,6 +3347,11 @@ shall be wound down as part of shutdown rather than abandoned.
   on `my_swap_recovery_status` and `recover_funds_of_swap` after the phases
   of the versioned-surface plan.* The two request members are bound by
   chapter 51 §51.6J. No forbidden-class input; it needs no Dirty Gate pass.
+- *Reloaded-original addition (2026-12-14, PR #627) -- the third paragraph
+  on `my_swap_recovery_status` after the phases of the versioned-surface
+  plan.* The request member is bound by chapter 51 (status note of
+  2026-12-14 after R105). No forbidden-class input; it needs no Dirty Gate
+  pass.
 - *Scoped addition (2026-12-12) -- §43.1G (R43.1G.1 -- R43.1G.5, the
   compatibility note, the code-quality finding, D43.1G.1, T43.1G.1 --
   T43.1G.6) and the follow-up sentences listed with it.* *Inputs:* the

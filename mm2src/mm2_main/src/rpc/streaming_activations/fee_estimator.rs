@@ -7,6 +7,7 @@
 use async_trait::async_trait;
 use common::executor::Timer;
 use common::log;
+use common::request_caller::{with_caller, RequestCaller};
 use derive_more::Display;
 use futures::future::{select, Either};
 use http::StatusCode;
@@ -139,7 +140,7 @@ impl EventStreamer for FeeEstimatorStreamer {
             let start = common::now_float();
 
             // Re-estimate and broadcast unconditionally (timer-paced, not emit-on-change).
-            match coin.get_eip1559_gas_fee(use_simple).await {
+            match with_caller(RequestCaller::Stream, coin.get_eip1559_gas_fee(use_simple)).await {
                 Ok(fee) => match FeePerGasEstimated::try_from(fee) {
                     Ok(estimate) => match serde_json::to_value(&estimate) {
                         Ok(payload) => broadcaster.broadcast(Event::new(sid.clone(), payload)),
@@ -346,11 +347,17 @@ mod tests {
         key[31] = 1;
 
         let protocols = [
-            ("TRX", json!({}), CoinProtocol::TRX { network: Network::Nile }),
-            ("USDT-TRC20", json!({ "decimals": 6 }), CoinProtocol::TRC20 {
-                platform: "TRX".to_owned(),
-                contract_address: "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t".to_owned(),
+            ("TRX", json!({ "wallet_only": true }), CoinProtocol::TRX {
+                network: Network::Nile,
             }),
+            (
+                "USDT-TRC20",
+                json!({ "decimals": 6, "wallet_only": true }),
+                CoinProtocol::TRC20 {
+                    platform: "TRX".to_owned(),
+                    contract_address: "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t".to_owned(),
+                },
+            ),
         ];
         for (ticker, conf, protocol) in protocols {
             let ctx = MmCtxBuilder::default().into_mm_arc();

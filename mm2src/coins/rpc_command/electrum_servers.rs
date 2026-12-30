@@ -210,6 +210,7 @@ mod tests {
                 "out_of_date",
                 "latency_ms",
                 "suspended",
+                "hold_reason",
                 "poor_demoted",
             ] {
                 assert!(server.get(key).is_some(), "{key} is missing: {server}");

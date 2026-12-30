@@ -127,6 +127,16 @@ pub enum TronSwapError {
     /// so that the swap engine's [`crate::swap_evidence::is_undetermined`] recognizes it and waits (ch.51 R100
     /// item 9, ch.21 R21.11D.1), followed by the fix for the reason. The text names nodes as `host[:port]` only.
     Undetermined(String),
+    /// A transaction whose receipt the nodes of the policy agree is mined and not a success, in a block their lower
+    /// solidified head has reached (CRD ch.51 R100, ch.21 R21.B5). Its text starts with the core's text,
+    /// [`crate::swap_evidence::mined_and_failed`], so that the swap engine's
+    /// [`crate::swap_evidence::is_mined_and_failed`] recognizes it as mined and failed (CRD ch.51 R100).
+    MinedAndFailed {
+        /// The transaction id, in hex.
+        txid: String,
+        /// The execution result, as the nodes name it.
+        result: String,
+    },
     /// A search for the transaction that consumed a payment reached its cap without finding it (CRD ch.21 D21.B8).
     SearchCapped {
         /// The source that was read up to its cap.
@@ -183,6 +193,11 @@ impl fmt::Display for TronSwapError {
             // The core text first and unchanged (so the engine's marker test passes), then the fix for the reason;
             // both are built in `watch::evidence`.
             TronSwapError::Undetermined(text) => f.write_str(text),
+            TronSwapError::MinedAndFailed { txid, result } => write!(
+                f,
+                "{} (the receipt result is {result})",
+                crate::swap_evidence::mined_and_failed(txid)
+            ),
             TronSwapError::SearchCapped { source } => {
                 write!(f, "the search through the {source} reached its cap without an answer")
             },

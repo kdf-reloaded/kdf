@@ -1,6 +1,6 @@
 use crate::hd_wallet::HDWalletCoinOps;
 use async_trait::async_trait;
-use common::log::warn;
+use common::log::{info, warn};
 use crypto::{ChildNumber, CryptoCtx, CryptoCtxError, CryptoInitError, DerivationPath, Secp256k1ExtendedPublicKey, XPub};
 use derive_more::Display;
 use mm2_core::mm_ctx::MmArc;
@@ -8,6 +8,7 @@ use mm2_err_handle::prelude::*;
 #[cfg(test)] use mocktopus::macros::*;
 use primitives::hash::H160;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::fmt::Formatter;
 use std::ops::Deref;
@@ -22,7 +23,7 @@ use std::str::FromStr;
 cfg_wasm32! {
     use wasm_storage::HDWalletIndexedDbStorage as HDWalletStorageInstance;
 
-    pub use wasm_storage::{HDWalletDb, HDWalletDbLocked};
+    pub use wasm_storage::{HDWalletDb, HDWalletDbLocked, HDWalletSetAsideDb, HDWalletSetAsideDbLocked};
 }
 
 cfg_native! {
@@ -133,6 +134,38 @@ pub trait HDWalletStorageInternalOps {
     async fn remove_account(&self, wallet_id: HDWalletId, account_id: u32) -> HDWalletStorageResult<()>;
 
     async fn clear_accounts(&self, wallet_id: HDWalletId) -> HDWalletStorageResult<()>;
+
+    /// The rows of the wallet in the set-aside store: stored accounts that the wallet's seed did not derive below the
+    /// derivation path configured when they were set aside.
+    async fn load_set_aside_accounts(&self, wallet_id: HDWalletId) -> HDWalletStorageResult<Vec<HDAccountStorageItem>>;
+
+    /// Moves `account` from the account table to the set-aside store: writes it to the set-aside store, replacing the
+    /// counters of a row with the same `account_id` and `account_xpub`, then deletes the row with that `account_id` and
+    /// `account_xpub` from the account table. The write comes before the delete.
+    async fn set_aside_account(
+        &self,
+        wallet_id: HDWalletId,
+        account: HDAccountStorageItem,
+    ) -> HDWalletStorageResult<()>;
+
+    /// Moves `account` from the set-aside store back to the account table: writes it to the account table with its
+    /// counters, then deletes it from the set-aside store. The write comes before the delete.
+    ///
+    /// Returns `false`, and leaves the set-aside row in place, when the account table already holds an account with
+    /// that `account_id`.
+    async fn bring_back_account(
+        &self,
+        wallet_id: HDWalletId,
+        account: HDAccountStorageItem,
+    ) -> HDWalletStorageResult<bool>;
+
+    /// Deletes the set-aside row of the wallet with the `account_id` and the `account_xpub` of `account`. A row the
+    /// store does not hold is not an error.
+    async fn remove_set_aside_account(
+        &self,
+        wallet_id: HDWalletId,
+        account: HDAccountStorageItem,
+    ) -> HDWalletStorageResult<()>;
 }
 
 #[async_trait]
@@ -336,18 +369,30 @@ impl HDWalletCoinStorage {
         })
     }
 
-    /// Loads the stored accounts of a coin of the software policy, and removes the rows that the wallet's seed
-    /// did not derive (CRD ch.05 R55 (1)): a row whose `account_xpub` differs from the extended public key the
-    /// seed derives for that `account_id` below `coin_path` (an older build stored the accounts of a Trezor-policy
-    /// coin under the seed's identity). Such a row is deleted, so that the account created for its index later is
-    /// not a second row, and is not loaded. One WARN per load names the ticker and the removed account ids; it
-    /// carries no key, address or host. A row whose `account_xpub` cannot be read is left to the loader.
+    /// Loads the stored accounts of a coin of the software policy (CRD ch.05 R55 (1)), in two steps.
+    ///
+    /// 1. Every stored row whose `account_xpub` differs from the extended public key the seed derives for that
+    ///    `account_id` below `coin_path` is set aside: it is written to the set-aside store of the same login, then
+    ///    deleted from the account table, and it is not loaded. Such a row belongs to another derivation path, or an
+    ///    older build stored it for a Trezor-policy coin under the seed's identity; no path of the seed derives the
+    ///    latter, so it never comes back.
+    /// 2. Then every set-aside row whose `account_id` has no row in the account table, and whose key the seed derives
+    ///    for that `account_id` below `coin_path`, is written back to the account table with its counters, deleted
+    ///    from the set-aside store, and loaded.
+    ///
+    /// Step 2 is skipped for this load when a row left in the account table cannot be read the way the loaders read
+    /// it: the loader then clears the account table, which must not take a row that step 2 brought back. The
+    /// set-aside rows stay where they are and come back at the next load.
+    ///
+    /// A WARN names the rows set aside and an INFO the rows brought back, each with the ticker, the count, the
+    /// account ids and the configured derivation path; neither carries a key, an address or a host. A row whose
+    /// `account_xpub` cannot be read is left to the loader.
     ///
     /// A coin of the Trezor policy does not come here: its keys need the device.
     ///
     /// # Errors
     ///
-    /// Any storage failure, a failed derivation or a failed removal fails the load; no unchecked row is returned.
+    /// Any storage failure, a failed derivation or a failed move fails the load; no unchecked row is returned.
     pub async fn load_accounts_derived_from_seed(
         &self,
         master: &crypto::Secp256k1ExtendedPrivateKey,
@@ -355,23 +400,66 @@ impl HDWalletCoinStorage {
     ) -> HDWalletStorageResult<Vec<HDAccountStorageItem>> {
         let stored = self.load_all_accounts().await?;
         let mut accounts = Vec::with_capacity(stored.len());
-        let mut foreign_account_ids = Vec::new();
+        let mut not_of_the_path = Vec::new();
         for item in stored {
             if is_account_of_the_seed(master, coin_path, &item)? {
                 accounts.push(item);
             } else {
-                foreign_account_ids.push(item.account_id);
+                not_of_the_path.push(item);
             }
         }
-        for account_id in &foreign_account_ids {
-            self.remove_account(*account_id).await?;
+        let mut set_aside_ids = Vec::with_capacity(not_of_the_path.len());
+        for item in not_of_the_path {
+            set_aside_ids.push(item.account_id);
+            self.set_aside_account(item).await?;
         }
-        if !foreign_account_ids.is_empty() {
+        if !set_aside_ids.is_empty() {
             warn!(
-                "{}: removed {} stored HD account(s) that the wallet's seed did not derive, account ids {:?}",
+                "{}: set aside {} stored HD account(s), account ids {:?}, that the wallet's seed does not derive at the configured derivation path {}; they are kept and are loaded again when a derivation path that derives them is configured",
                 self.coin,
-                foreign_account_ids.len(),
-                foreign_account_ids
+                set_aside_ids.len(),
+                set_aside_ids,
+                coin_path
+            );
+        }
+
+        // The loaders clear the account table when a row cannot be read; an account brought back now would go with it.
+        if !accounts.iter().all(is_readable_as_the_loaders_read_it) {
+            return Ok(accounts);
+        }
+        let mut held_ids: BTreeSet<u32> = accounts.iter().map(|item| item.account_id).collect();
+        let held_keys: BTreeSet<(u32, String)> = accounts
+            .iter()
+            .map(|item| (item.account_id, item.account_xpub.clone()))
+            .collect();
+        let mut brought_back_ids = Vec::new();
+        for item in self.load_set_aside_accounts().await? {
+            if held_keys.contains(&(item.account_id, item.account_xpub.clone())) {
+                // A stale copy of a stored account (a move back interrupted between its write and its delete). Kept, it
+                // could come back with older counters once the stored row is gone.
+                self.remove_set_aside_account(item).await?;
+                continue;
+            }
+            // An index held by another key stays set aside.
+            if held_ids.contains(&item.account_id) || !is_readable_as_the_loaders_read_it(&item) {
+                continue;
+            }
+            if !is_account_of_the_seed(master, coin_path, &item)? {
+                continue;
+            }
+            if self.bring_back_account(item.clone()).await? {
+                held_ids.insert(item.account_id);
+                brought_back_ids.push(item.account_id);
+                accounts.push(item);
+            }
+        }
+        if !brought_back_ids.is_empty() {
+            info!(
+                "{}: brought back {} stored HD account(s) of the configured derivation path {}, account ids {:?}",
+                self.coin,
+                brought_back_ids.len(),
+                coin_path,
+                brought_back_ids
             );
         }
         Ok(accounts)
@@ -427,6 +515,33 @@ impl HDWalletCoinStorage {
         let wallet_id = self.wallet_id();
         self.inner.clear_accounts(wallet_id).await
     }
+
+    async fn load_set_aside_accounts(&self) -> HDWalletStorageResult<Vec<HDAccountStorageItem>> {
+        let wallet_id = self.wallet_id();
+        self.inner.load_set_aside_accounts(wallet_id).await
+    }
+
+    async fn set_aside_account(&self, account: HDAccountStorageItem) -> HDWalletStorageResult<()> {
+        let wallet_id = self.wallet_id();
+        self.inner.set_aside_account(wallet_id, account).await
+    }
+
+    async fn bring_back_account(&self, account: HDAccountStorageItem) -> HDWalletStorageResult<bool> {
+        let wallet_id = self.wallet_id();
+        self.inner.bring_back_account(wallet_id, account).await
+    }
+
+    async fn remove_set_aside_account(&self, account: HDAccountStorageItem) -> HDWalletStorageResult<()> {
+        let wallet_id = self.wallet_id();
+        self.inner.remove_set_aside_account(wallet_id, account).await
+    }
+}
+
+/// Whether the loaders read the stored row without an error, so that they do not clear the account table for it. They
+/// take the hardened child `account_id` and parse `account_xpub`; the account path they build from it below the
+/// coin's typed derivation path cannot fail once the child is valid.
+fn is_readable_as_the_loaders_read_it(item: &HDAccountStorageItem) -> bool {
+    ChildNumber::new(item.account_id, true).is_ok() && Secp256k1ExtendedPublicKey::from_str(&item.account_xpub).is_ok()
 }
 
 /// Whether the stored row holds the extended public key the seed derives for its account index (CRD ch.05 R55).
@@ -985,6 +1100,12 @@ mod tests {
         rows
     }
 
+    async fn set_aside_rows(db: &HDWalletCoinStorage) -> Vec<HDAccountStorageItem> {
+        let mut rows = db.load_set_aside_accounts().await.expect("!load_set_aside_accounts");
+        rows.sort_by(|x, y| (x.account_id, &x.account_xpub).cmp(&(y.account_id, &y.account_xpub)));
+        rows
+    }
+
     async fn software_db(ctx: &MmArc) -> HDWalletCoinStorage {
         HDWalletCoinStorage::init_with_identities(
             ctx,
@@ -997,9 +1118,9 @@ mod tests {
         .expect("!init")
     }
 
-    /// CRD ch.05 R55 (1): a software activation does not load a row the seed did not derive. The row is removed,
+    /// CRD ch.05 R55 (1): a software activation does not load a row the seed did not derive. The row is set aside,
     /// the account created for its index later is the only row of that index, and a second load changes nothing.
-    async fn test_r55_a_foreign_row_is_removed_and_not_loaded_impl() {
+    async fn test_r55_a_foreign_row_is_set_aside_and_not_loaded_impl() {
         let master = master_of(SEED_MNEMONIC);
         let foreign_master = master_of(FOREIGN_MNEMONIC);
         let coin_path = DerivationPath::from_str("m/44'/141'").unwrap();
@@ -1008,16 +1129,17 @@ mod tests {
 
         let ctx = mm_ctx_with_custom_db();
         let db = software_db(&ctx).await;
-        db.upload_new_account(foreign_account_0).await.expect("!upload");
+        db.upload_new_account(foreign_account_0.clone()).await.expect("!upload");
         db.upload_new_account(own_account_1.clone()).await.expect("!upload");
 
-        // Only the seed's account is loaded; the foreign row is removed.
+        // Only the seed's account is loaded; the foreign row is set aside.
         let loaded = db
             .load_accounts_derived_from_seed(&master, &coin_path)
             .await
             .expect("!load_accounts_derived_from_seed");
         assert_eq!(loaded, vec![own_account_1.clone()]);
         assert_eq!(stored_rows(&db).await, vec![own_account_1.clone()]);
+        assert_eq!(set_aside_rows(&db).await, vec![foreign_account_0.clone()]);
 
         // The activation creates account 0 from the seed: exactly one row with account_id 0 remains.
         let seed_account_0 = row(0, xpub_at(&master, "m/44'/141'/0'"), 0);
@@ -1034,6 +1156,7 @@ mod tests {
         loaded.sort_by_key(|row| row.account_id);
         assert_eq!(loaded, vec![seed_account_0.clone(), own_account_1.clone()]);
         assert_eq!(stored_rows(&db).await, vec![seed_account_0, own_account_1]);
+        assert_eq!(set_aside_rows(&db).await, vec![foreign_account_0]);
     }
 
     /// CRD ch.05 R55 (1): where every stored row is the seed's, nothing is removed.
@@ -1084,7 +1207,7 @@ mod tests {
         assert_eq!(unchecked.keys().cloned().collect::<Vec<_>>(), vec![0, 1]);
         assert_eq!(stored_rows(&db).await.len(), 2);
 
-        // The software coin: the foreign account 0 is not loaded and is removed.
+        // The software coin: the foreign account 0 is not loaded and is set aside.
         let checked = load_hd_accounts_from_storage(&db, &coin_path, Some(&master))
             .await
             .expect("!load: software policy");
@@ -1101,14 +1224,14 @@ mod tests {
 
     #[cfg(target_arch = "wasm32")]
     #[wasm_bindgen_test]
-    async fn test_r55_a_foreign_row_is_removed_and_not_loaded() {
-        test_r55_a_foreign_row_is_removed_and_not_loaded_impl().await
+    async fn test_r55_a_foreign_row_is_set_aside_and_not_loaded() {
+        test_r55_a_foreign_row_is_set_aside_and_not_loaded_impl().await
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn test_r55_a_foreign_row_is_removed_and_not_loaded() {
-        block_on(test_r55_a_foreign_row_is_removed_and_not_loaded_impl())
+    fn test_r55_a_foreign_row_is_set_aside_and_not_loaded() {
+        block_on(test_r55_a_foreign_row_is_set_aside_and_not_loaded_impl())
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -1129,5 +1252,483 @@ mod tests {
     #[test]
     fn test_r55_the_utxo_loader_checks_software_coins_only() {
         block_on(test_r55_the_utxo_loader_checks_software_coins_only_impl())
+    }
+
+    /// The two derivation paths of the path-change tests: the one configured first, and the one configured next.
+    const PATH_X: &str = "m/44'/141'";
+    const PATH_Y: &str = "m/44'/1'";
+
+    fn row_with_counters(
+        master: &crypto::Secp256k1ExtendedPrivateKey,
+        coin_path: &str,
+        account_id: u32,
+        external_addresses_number: u32,
+        internal_addresses_number: u32,
+    ) -> HDAccountStorageItem {
+        HDAccountStorageItem {
+            account_id,
+            account_xpub: xpub_at(master, &format!("{}/{}'", coin_path, account_id)),
+            external_addresses_number,
+            internal_addresses_number,
+        }
+    }
+
+    async fn load_at(
+        db: &HDWalletCoinStorage,
+        master: &crypto::Secp256k1ExtendedPrivateKey,
+        coin_path: &str,
+    ) -> Vec<HDAccountStorageItem> {
+        let mut loaded = db
+            .load_accounts_derived_from_seed(master, &DerivationPath::from_str(coin_path).unwrap())
+            .await
+            .expect("!load_accounts_derived_from_seed");
+        loaded.sort_by_key(|row| row.account_id);
+        loaded
+    }
+
+    /// A change of the derivation path X -> Y -> X -> Y: each return to a path brings back that path's accounts, the
+    /// non-zero account index included, with their counters, and sets the other path's accounts aside in turn.
+    async fn test_path_change_x_y_x_y_brings_back_each_path_impl() {
+        let master = master_of(SEED_MNEMONIC);
+        let ctx = mm_ctx_with_custom_db();
+        let db = software_db(&ctx).await;
+
+        let x_0 = row_with_counters(&master, PATH_X, 0, 3, 1);
+        let x_2 = row_with_counters(&master, PATH_X, 2, 5, 4);
+        db.upload_new_account(x_0.clone()).await.expect("!upload");
+        db.upload_new_account(x_2.clone()).await.expect("!upload");
+        assert_eq!(load_at(&db, &master, PATH_X).await, vec![x_0.clone(), x_2.clone()]);
+        assert!(set_aside_rows(&db).await.is_empty());
+
+        // X -> Y: nothing of X is loaded, and both of X's accounts are kept aside.
+        assert!(load_at(&db, &master, PATH_Y).await.is_empty());
+        assert!(stored_rows(&db).await.is_empty());
+        assert_eq!(set_aside_rows(&db).await, vec![x_0.clone(), x_2.clone()]);
+        // The activation creates Y's account 0, and the wallet uses it.
+        let mut y_0 = row_with_counters(&master, PATH_Y, 0, 0, 0);
+        db.upload_new_account(y_0.clone()).await.expect("!upload");
+        db.update_external_addresses_number(0, 7).await.expect("!update");
+        db.update_internal_addresses_number(0, 2).await.expect("!update");
+        y_0.external_addresses_number = 7;
+        y_0.internal_addresses_number = 2;
+
+        // Y -> X: X's accounts come back with their counters; Y's account is set aside with its counters.
+        assert_eq!(load_at(&db, &master, PATH_X).await, vec![x_0.clone(), x_2.clone()]);
+        assert_eq!(stored_rows(&db).await, vec![x_0.clone(), x_2.clone()]);
+        assert_eq!(set_aside_rows(&db).await, vec![y_0.clone()]);
+        // X's account 2 is used further before the next change.
+        db.update_external_addresses_number(2, 9).await.expect("!update");
+        let mut x_2_used = x_2.clone();
+        x_2_used.external_addresses_number = 9;
+
+        // X -> Y: Y's account comes back; X's accounts are set aside with their newest counters.
+        assert_eq!(load_at(&db, &master, PATH_Y).await, vec![y_0.clone()]);
+        assert_eq!(stored_rows(&db).await, vec![y_0]);
+        assert_eq!(set_aside_rows(&db).await, vec![x_0, x_2_used]);
+    }
+
+    /// A new account at index 1 under Y works while X's account 1 is set aside. In one load under X, step (a) sets Y's
+    /// account 1 aside before step (b) brings X's account 1 back.
+    async fn test_path_change_a_new_account_at_a_set_aside_index_impl() {
+        let master = master_of(SEED_MNEMONIC);
+        let ctx = mm_ctx_with_custom_db();
+        let db = software_db(&ctx).await;
+
+        let x_1 = row_with_counters(&master, PATH_X, 1, 4, 2);
+        db.upload_new_account(x_1.clone()).await.expect("!upload");
+        assert!(load_at(&db, &master, PATH_Y).await.is_empty());
+        assert_eq!(set_aside_rows(&db).await, vec![x_1.clone()]);
+
+        let y_1 = row_with_counters(&master, PATH_Y, 1, 6, 0);
+        db.upload_new_account(y_1.clone())
+            .await
+            .expect("!upload: Y's account 1 beside X's set-aside account 1");
+        assert_eq!(load_at(&db, &master, PATH_Y).await, vec![y_1.clone()]);
+        assert_eq!(set_aside_rows(&db).await, vec![x_1.clone()]);
+
+        assert_eq!(load_at(&db, &master, PATH_X).await, vec![x_1.clone()]);
+        assert_eq!(stored_rows(&db).await, vec![x_1]);
+        assert_eq!(set_aside_rows(&db).await, vec![y_1]);
+    }
+
+    /// CRD ch.05 R55 (1): a row an earlier build stored for a Trezor-policy coin under the software digest is set aside
+    /// and never comes back, under any path, since the login's seed derives its key at none.
+    async fn test_r55_a_device_row_never_comes_back_impl() {
+        let master = master_of(SEED_MNEMONIC);
+        let device_master = master_of(FOREIGN_MNEMONIC);
+        let ctx = mm_ctx_with_custom_db();
+        let db = software_db(&ctx).await;
+
+        let device_0 = row_with_counters(&device_master, PATH_X, 0, 2, 1);
+        db.upload_new_account(device_0.clone()).await.expect("!upload");
+        for path in [PATH_X, PATH_Y, PATH_X, PATH_Y] {
+            assert!(
+                load_at(&db, &master, path).await.is_empty(),
+                "nothing is loaded at {}",
+                path
+            );
+            assert!(stored_rows(&db).await.is_empty());
+            assert_eq!(set_aside_rows(&db).await, vec![device_0.clone()]);
+        }
+    }
+
+    /// A load of a coin of the Trezor policy (no seed master) ignores the set-aside store: it loads the account table
+    /// as stored and moves nothing in either direction.
+    async fn test_a_hardware_policy_load_ignores_the_set_aside_store_impl() {
+        use crate::utxo::utxo_common::load_hd_accounts_from_storage;
+
+        let master = master_of(SEED_MNEMONIC);
+        let ctx = mm_ctx_with_custom_db();
+        let db = software_db(&ctx).await;
+
+        let x_0 = row_with_counters(&master, PATH_X, 0, 1, 0);
+        let y_1 = row_with_counters(&master, PATH_Y, 1, 2, 0);
+        db.upload_new_account(x_0.clone()).await.expect("!upload");
+        db.set_aside_account(y_1.clone()).await.expect("!set_aside_account");
+
+        let path_y = crypto::HDPathToCoin::from_str(PATH_Y).unwrap();
+        let loaded = load_hd_accounts_from_storage(&db, &path_y, None)
+            .await
+            .expect("!load: Trezor policy");
+        assert_eq!(loaded.keys().cloned().collect::<Vec<_>>(), vec![0]);
+        assert_eq!(stored_rows(&db).await, vec![x_0]);
+        assert_eq!(set_aside_rows(&db).await, vec![y_1]);
+    }
+
+    /// The set-aside store holds one row per wallet, index and key: setting the same row aside again keeps one row with
+    /// the newer counters; a row of the same index with another key is a row of its own.
+    async fn test_set_aside_keeps_one_row_with_the_newer_counters_impl() {
+        let master = master_of(SEED_MNEMONIC);
+        let ctx = mm_ctx_with_custom_db();
+        let db = software_db(&ctx).await;
+
+        let x_0_old = row_with_counters(&master, PATH_X, 0, 1, 1);
+        let x_0_new = row_with_counters(&master, PATH_X, 0, 8, 3);
+        let y_0 = row_with_counters(&master, PATH_Y, 0, 2, 0);
+        db.set_aside_account(x_0_old).await.expect("!set_aside_account");
+        // An interrupted move left the row in the account table too; setting it aside again replaces the counters.
+        db.upload_new_account(x_0_new.clone()).await.expect("!upload");
+        db.set_aside_account(x_0_new.clone()).await.expect("!set_aside_account");
+        db.set_aside_account(y_0.clone()).await.expect("!set_aside_account");
+
+        let mut expected = vec![x_0_new, y_0];
+        expected.sort_by(|x, y| x.account_xpub.cmp(&y.account_xpub));
+        assert_eq!(set_aside_rows(&db).await, expected);
+        assert!(stored_rows(&db).await.is_empty());
+    }
+
+    /// A move back refuses an index that the account table already holds: it is a skip, not an error, and changes
+    /// nothing in either store. On IndexedDB that is the refusal of the unique index `wallet_account_id`.
+    async fn test_bring_back_skips_an_index_the_account_table_holds_impl() {
+        let master = master_of(SEED_MNEMONIC);
+        let ctx = mm_ctx_with_custom_db();
+        let db = software_db(&ctx).await;
+
+        let x_0_stale = row_with_counters(&master, PATH_X, 0, 1, 0);
+        let x_0 = row_with_counters(&master, PATH_X, 0, 4, 2);
+        db.set_aside_account(x_0_stale.clone())
+            .await
+            .expect("!set_aside_account");
+        db.upload_new_account(x_0.clone()).await.expect("!upload");
+
+        let moved = db
+            .bring_back_account(x_0_stale.clone())
+            .await
+            .expect("a held index is a skip, not an error");
+        assert!(!moved);
+        assert_eq!(stored_rows(&db).await, vec![x_0]);
+        assert_eq!(set_aside_rows(&db).await, vec![x_0_stale]);
+    }
+
+    /// Step (b) deletes a set-aside row whose index and key the account table already holds: a stale copy, left by a
+    /// move back interrupted between its write and its delete. The account table keeps its own counters. A set-aside
+    /// row whose index is held by another key stays.
+    async fn test_a_stale_set_aside_copy_of_a_held_account_is_deleted_impl() {
+        let master = master_of(SEED_MNEMONIC);
+        let ctx = mm_ctx_with_custom_db();
+        let db = software_db(&ctx).await;
+
+        let x_0_stale = row_with_counters(&master, PATH_X, 0, 1, 0);
+        let x_0 = row_with_counters(&master, PATH_X, 0, 4, 2);
+        let y_0 = row_with_counters(&master, PATH_Y, 0, 3, 1);
+        db.set_aside_account(x_0_stale).await.expect("!set_aside_account");
+        db.set_aside_account(y_0.clone()).await.expect("!set_aside_account");
+        db.upload_new_account(x_0.clone()).await.expect("!upload");
+
+        assert_eq!(load_at(&db, &master, PATH_X).await, vec![x_0.clone()]);
+        assert_eq!(stored_rows(&db).await, vec![x_0]);
+        assert_eq!(set_aside_rows(&db).await, vec![y_0]);
+    }
+
+    /// The loaders clear the account table when a stored row cannot be read. A set-aside account that would come back
+    /// survives that clear, since step (b) waits, and comes back at the next load.
+    async fn test_an_unreadable_row_does_not_take_a_set_aside_account_impl() {
+        use crate::utxo::utxo_common::load_hd_accounts_from_storage;
+
+        let master = master_of(SEED_MNEMONIC);
+        let path_x = crypto::HDPathToCoin::from_str(PATH_X).unwrap();
+        let ctx = mm_ctx_with_custom_db();
+        let db = software_db(&ctx).await;
+
+        let x_1 = row_with_counters(&master, PATH_X, 1, 5, 3);
+        db.set_aside_account(x_1.clone()).await.expect("!set_aside_account");
+        db.upload_new_account(HDAccountStorageItem {
+            account_id: 0,
+            account_xpub: "an unreadable account key".to_owned(),
+            external_addresses_number: 1,
+            internal_addresses_number: 0,
+        })
+        .await
+        .expect("!upload");
+
+        let loaded = load_hd_accounts_from_storage(&db, &path_x, Some(&master))
+            .await
+            .expect("!load: the unreadable row is cleared");
+        assert!(loaded.is_empty());
+        assert!(stored_rows(&db).await.is_empty());
+        assert_eq!(set_aside_rows(&db).await, vec![x_1.clone()]);
+
+        let loaded = load_hd_accounts_from_storage(&db, &path_x, Some(&master))
+            .await
+            .expect("!load");
+        assert_eq!(loaded.keys().cloned().collect::<Vec<_>>(), vec![1]);
+        assert_eq!(stored_rows(&db).await, vec![x_1]);
+        assert!(set_aside_rows(&db).await.is_empty());
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen_test]
+    async fn test_path_change_x_y_x_y_brings_back_each_path() {
+        test_path_change_x_y_x_y_brings_back_each_path_impl().await
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn test_path_change_x_y_x_y_brings_back_each_path() {
+        block_on(test_path_change_x_y_x_y_brings_back_each_path_impl())
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen_test]
+    async fn test_path_change_a_new_account_at_a_set_aside_index() {
+        test_path_change_a_new_account_at_a_set_aside_index_impl().await
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn test_path_change_a_new_account_at_a_set_aside_index() {
+        block_on(test_path_change_a_new_account_at_a_set_aside_index_impl())
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen_test]
+    async fn test_r55_a_device_row_never_comes_back() { test_r55_a_device_row_never_comes_back_impl().await }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn test_r55_a_device_row_never_comes_back() { block_on(test_r55_a_device_row_never_comes_back_impl()) }
+
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen_test]
+    async fn test_a_hardware_policy_load_ignores_the_set_aside_store() {
+        test_a_hardware_policy_load_ignores_the_set_aside_store_impl().await
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn test_a_hardware_policy_load_ignores_the_set_aside_store() {
+        block_on(test_a_hardware_policy_load_ignores_the_set_aside_store_impl())
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen_test]
+    async fn test_set_aside_keeps_one_row_with_the_newer_counters() {
+        test_set_aside_keeps_one_row_with_the_newer_counters_impl().await
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn test_set_aside_keeps_one_row_with_the_newer_counters() {
+        block_on(test_set_aside_keeps_one_row_with_the_newer_counters_impl())
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen_test]
+    async fn test_bring_back_skips_an_index_the_account_table_holds() {
+        test_bring_back_skips_an_index_the_account_table_holds_impl().await
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn test_bring_back_skips_an_index_the_account_table_holds() {
+        block_on(test_bring_back_skips_an_index_the_account_table_holds_impl())
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen_test]
+    async fn test_a_stale_set_aside_copy_of_a_held_account_is_deleted() {
+        test_a_stale_set_aside_copy_of_a_held_account_is_deleted_impl().await
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn test_a_stale_set_aside_copy_of_a_held_account_is_deleted() {
+        block_on(test_a_stale_set_aside_copy_of_a_held_account_is_deleted_impl())
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen_test]
+    async fn test_an_unreadable_row_does_not_take_a_set_aside_account() {
+        test_an_unreadable_row_does_not_take_a_set_aside_account_impl().await
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn test_an_unreadable_row_does_not_take_a_set_aside_account() {
+        block_on(test_an_unreadable_row_does_not_take_a_set_aside_account_impl())
+    }
+
+    /// Two coins of one login each use the set-aside store, one after the other, while both are active.
+    async fn test_two_coins_of_one_login_use_the_set_aside_store_impl() {
+        let master = master_of(SEED_MNEMONIC);
+        let ctx = mm_ctx_with_custom_db();
+        let open = |coin: &str| {
+            HDWalletCoinStorage::init_with_identities(
+                &ctx,
+                coin.to_owned(),
+                HDWalletStorageKeyPolicy::Software,
+                Some(H160::from("0000000000000000000000000000000000000001")),
+                None,
+            )
+        };
+        let doc_db = open("DOC").await.expect("!init: DOC");
+        let marty_db = open("MARTY").await.expect("!init: MARTY");
+
+        let x_0 = row_with_counters(&master, PATH_X, 0, 1, 0);
+        for db in [&doc_db, &marty_db] {
+            db.upload_new_account(x_0.clone()).await.expect("!upload");
+            assert!(load_at(db, &master, PATH_Y).await.is_empty());
+            assert_eq!(set_aside_rows(db).await, vec![x_0.clone()]);
+        }
+        for db in [&doc_db, &marty_db] {
+            assert_eq!(load_at(db, &master, PATH_X).await, vec![x_0.clone()]);
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen_test]
+    async fn test_two_coins_of_one_login_use_the_set_aside_store() {
+        test_two_coins_of_one_login_use_the_set_aside_store_impl().await
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn test_two_coins_of_one_login_use_the_set_aside_store() {
+        block_on(test_two_coins_of_one_login_use_the_set_aside_store_impl())
+    }
+
+    /// The set-aside store is per login: it opens under the context's database namespace and the login's digest, never
+    /// under one name for every login. The two logins here share the namespace and differ only by the digest, and
+    /// both storages use the same wallet id, so only the database identity can keep their rows apart.
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen_test]
+    async fn test_set_aside_rows_are_per_login() {
+        use common::log::LogState;
+        use mm2_core::DbNamespaceId;
+
+        let namespace = DbNamespaceId::for_test();
+        let login = |rmd160: H160| {
+            let mut ctx = mm2_core::mm_ctx::MmCtx::with_log_state(LogState::in_memory());
+            ctx.rmd160.pin(rmd160).unwrap();
+            ctx.db_namespace = namespace;
+            MmArc::new(ctx)
+        };
+        let first_login = login(H160::from("00000000000000000000000000000000000000a1"));
+        let second_login = login(H160::from("00000000000000000000000000000000000000a2"));
+        assert_ne!(first_login.rmd160(), second_login.rmd160());
+        let wallet_digest = H160::from("0000000000000000000000000000000000000001");
+        let first_db =
+            HDWalletCoinStorage::init_with_rmd160(&first_login, "DOC".to_owned(), wallet_digest, wallet_digest)
+                .await
+                .expect("!init: first login");
+        let second_db =
+            HDWalletCoinStorage::init_with_rmd160(&second_login, "DOC".to_owned(), wallet_digest, wallet_digest)
+                .await
+                .expect("!init: second login");
+        assert_eq!(first_db.wallet_id().mm2_rmd160, second_db.wallet_id().mm2_rmd160);
+
+        let master = master_of(SEED_MNEMONIC);
+        let x_0 = row_with_counters(&master, PATH_X, 0, 1, 0);
+        let x_1 = row_with_counters(&master, PATH_X, 1, 2, 0);
+        first_db
+            .set_aside_account(x_0.clone())
+            .await
+            .expect("!set_aside_account");
+        second_db
+            .set_aside_account(x_1.clone())
+            .await
+            .expect("!set_aside_account");
+        assert_eq!(set_aside_rows(&first_db).await, vec![x_0]);
+        assert_eq!(set_aside_rows(&second_db).await, vec![x_1]);
+    }
+
+    /// An older build still opens the account table: its columns are unchanged and it has no index; the set-aside
+    /// store is a table of its own, keyed by a unique index on the wallet id, the index and the key.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn test_the_account_table_shape_is_unchanged() {
+        let ctx = mm_ctx_with_custom_db();
+        block_on(software_db(&ctx));
+        let conn = ctx.sqlite_connection();
+
+        let columns = |table: &str| -> Vec<(String, String, bool, i64)> {
+            let mut statement = conn.prepare(&format!("PRAGMA table_info({})", table)).unwrap();
+            statement
+                .query_map([], |row| Ok((row.get(1)?, row.get(2)?, row.get(3)?, row.get(5)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        let expected: Vec<_> = [
+            ("coin", "VARCHAR(255)"),
+            ("mm2_rmd160", "VARCHAR(255)"),
+            ("hd_wallet_rmd160", "VARCHAR(255)"),
+            ("account_id", "INTEGER"),
+            ("account_xpub", "VARCHAR(255)"),
+            ("external_addresses_number", "INTEGER"),
+            ("internal_addresses_number", "INTEGER"),
+        ]
+        .iter()
+        .map(|(name, kind)| (name.to_string(), kind.to_string(), true, 0))
+        .collect();
+        assert_eq!(columns("hd_account"), expected);
+        assert_eq!(columns("hd_account_set_aside"), expected);
+
+        let indexes = |table: &str| -> Vec<(String, bool)> {
+            let mut statement = conn.prepare(&format!("PRAGMA index_list({})", table)).unwrap();
+            statement
+                .query_map([], |row| Ok((row.get(1)?, row.get(2)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        assert!(indexes("hd_account").is_empty());
+        assert_eq!(indexes("hd_account_set_aside"), vec![(
+            "hd_account_set_aside_key".to_owned(),
+            true
+        )]);
+        let mut statement = conn.prepare("PRAGMA index_info(hd_account_set_aside_key)").unwrap();
+        let key_columns: Vec<String> = statement
+            .query_map([], |row| row.get(2))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(key_columns, vec![
+            "coin",
+            "mm2_rmd160",
+            "hd_wallet_rmd160",
+            "account_id",
+            "account_xpub"
+        ]);
     }
 }

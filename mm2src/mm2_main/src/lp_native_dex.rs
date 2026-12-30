@@ -22,6 +22,7 @@ use common::executor::{spawn, spawn_boxed, Timer};
 use common::log::{error, info, warn};
 use common::msgpack_bounds::dropped_peer_values;
 use common::now_ms;
+use common::request_caller::{with_caller, RequestCaller};
 use crypto::{CryptoCtx, CryptoInitError, EncryptedMnemonicData, HwError, HwProcessingError};
 use derive_more::Display;
 use kdf_crypto::sha256;
@@ -46,8 +47,9 @@ use crate::mm2::lp_message_service::{init_message_service, InitMessageServiceErr
 use crate::mm2::lp_network::{lp_network_ports, p2p_event_process_loop, subscribe_to_own_peer_healthcheck_topic,
                              NetIdError, P2PContext, RelayQueueSignal};
 use crate::mm2::lp_ordermatch::{broadcast_maker_orders_keep_alive_loop, clean_memory_loop, init_ordermatch_context,
-                                lp_ordermatch_loop, maker_outbox_loop, orders_kick_start,
+                                lp_ordermatch_loop, maker_outbox_loop, maker_pause_check_loop, orders_kick_start,
                                 BalanceUpdateOrdermatchHandler, OrdermatchInitError};
+use crate::mm2::lp_swap::swap_watcher::register_watcher_subscription;
 use crate::mm2::lp_swap::unfinished_swaps_view::register_for_node as register_unfinished_swaps_view_for_node;
 use crate::mm2::lp_swap::{clear_running_swaps, swap_kick_starts};
 use crate::mm2::rpc::spawn_rpc;
@@ -326,6 +328,17 @@ fn validate_wc_session_persistence(conf: &json::Value) -> MmInitResult<()> {
     })
 }
 
+/// Refuses the launch when `node_hold_start_s` or `node_hold_cap_s` holds a value the hold of a coin's node cannot use
+/// (CRD ch.64 R64.5, ch.45 R45.7.1).
+fn validate_node_hold_settings(conf: &json::Value) -> MmInitResult<()> {
+    coins::node_health::NodeHoldSettings::from_conf(conf)
+        .map(|_| ())
+        .map_to_mm(|e| MmInitError::ErrorDeserializingConfig {
+            field: e.key.to_owned(),
+            error: e.to_string(),
+        })
+}
+
 fn startup_net_config(netid: u16) -> MmInitResult<&'static dyn NetConfig> {
     match net_config_for(netid) {
         Some(cfg) => Ok(cfg),
@@ -540,6 +553,10 @@ pub async fn lp_init_continue(ctx: MmArc) -> MmInitResult<()> {
     init_ordermatch_context(&ctx).mm_err(Into::into)?;
     init_message_service(&ctx).await.mm_err(Into::into)?;
     init_p2p(ctx.clone()).await.mm_err(Into::into)?;
+    // Every activation route subscribes a watcher to the watcher topic of a coin that opts in (CRD ch.09 §9.10B B5).
+    register_watcher_subscription(&ctx)
+        .await
+        .map_to_mm(MmInitError::Internal)?;
 
     let balance_update_ordermatch_handler = BalanceUpdateOrdermatchHandler::new(ctx.clone());
     register_balance_update_handler(ctx.clone(), Box::new(balance_update_ordermatch_handler)).await;
@@ -553,9 +570,12 @@ pub async fn lp_init_continue(ctx: MmArc) -> MmInitResult<()> {
     // an order and start new swap that might get started 2 times because of kick-start
     kick_start(ctx.clone()).await?;
 
-    spawn(lp_ordermatch_loop(ctx.clone()));
+    // The order loop repeats the order checks; a swap or watch it spawns names its own caller (CRD ch.35).
+    spawn(with_caller(RequestCaller::OrderCheck, lp_ordermatch_loop(ctx.clone())));
 
     spawn(broadcast_maker_orders_keep_alive_loop(ctx.clone()));
+    // The pause checks of the own maker orders run in their own loop, so a slow check never holds up a keep-alive.
+    spawn(maker_pause_check_loop(ctx.clone()));
     spawn(maker_outbox_loop(ctx.clone()));
 
     spawn(clean_memory_loop(ctx.weak()));
@@ -580,6 +600,7 @@ pub async fn lp_init(ctx: MmArc) -> MmInitResult<()> {
 
     validate_netid_range(&ctx.conf)?;
     validate_wc_session_persistence(&ctx.conf)?;
+    validate_node_hold_settings(&ctx.conf)?;
     // The opt-in full key export is a deliberate security trade-off: say so in the log when it is on (CRD ch.07 R-K1).
     coins::rpc_command::get_private_keys::warn_if_insecure_key_export(&ctx);
     coins::utxo::utxo_builder::header_layout_fallback_families(&ctx).mm_err(|e| {
@@ -1099,8 +1120,8 @@ fn wss_certs(ctx: &MmArc) -> P2PResult<Option<WssCerts>> {
 #[cfg(test)]
 mod tests {
     use super::{default_seednodes, default_seednodes_from_strings, parse_passphrase_form, resolve_bootstrap_relays,
-                startup_net_config, validate_netid_range, validate_wc_session_persistence, MmInitError, P2PInitError,
-                PassphraseForm};
+                startup_net_config, validate_netid_range, validate_node_hold_settings,
+                validate_wc_session_persistence, MmInitError, P2PInitError, PassphraseForm};
     #[cfg(not(target_arch = "wasm32"))]
     use crate::mm2::lp_network::lp_network_ports;
     #[cfg(not(target_arch = "wasm32"))] use mm2_p2p::NetworkInfo;
@@ -1413,6 +1434,38 @@ mod tests {
             json!({ "wc_session_persistence": "none" }),
         ] {
             assert!(validate_wc_session_persistence(&conf).is_ok(), "{conf}");
+        }
+    }
+
+    /// CRD ch.64 T64.7 at the node's start-up: an invalid `node_hold_start_s` or `node_hold_cap_s` refuses the launch
+    /// with a configuration error that names the key; absent, `null` and valid values pass.
+    #[test]
+    fn t64_7_invalid_node_hold_settings_refuse_the_launch() {
+        for (conf, key) in [
+            (json!({ "node_hold_start_s": 0 }), "node_hold_start_s"),
+            (json!({ "node_hold_cap_s": -1 }), "node_hold_cap_s"),
+            (json!({ "node_hold_start_s": 1.5 }), "node_hold_start_s"),
+            (json!({ "node_hold_cap_s": "60" }), "node_hold_cap_s"),
+            (
+                json!({ "node_hold_start_s": 61, "node_hold_cap_s": 60 }),
+                "node_hold_start_s",
+            ),
+        ] {
+            let err = validate_node_hold_settings(&conf).unwrap_err();
+            assert!(
+                matches!(
+                    err.get_inner(),
+                    MmInitError::ErrorDeserializingConfig { field, error } if field == key && error.contains(key)
+                ),
+                "{conf}: {err:?}"
+            );
+        }
+        for conf in [
+            json!({}),
+            json!({ "node_hold_start_s": null, "node_hold_cap_s": null }),
+            json!({ "node_hold_start_s": 5, "node_hold_cap_s": 60 }),
+        ] {
+            assert!(validate_node_hold_settings(&conf).is_ok(), "{conf}");
         }
     }
 

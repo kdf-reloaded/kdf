@@ -58,15 +58,16 @@ jobs:
         # during module resolution ("failed to resolve mod `compact_formats`")
         # before formatting anything. rustfmt's `ignore` (set in rustfmt.toml)
         # cannot prevent this — it only suppresses output, not parsing — so we
-        # instead select every workspace package whose manifest is not under a
-        # `*-patched/` directory and format just those.
+        # instead format only the first-party packages: every workspace package
+        # not in the `vendored` list of `[workspace.metadata.provenance]` in
+        # Cargo.toml, selected by scripts/first-party-packages.sh. The script
+        # also fails when that list is out of date.
         #
         # The final `cargo fmt` is not piped, so its exit code (and full diff
         # on failure) is preserved for the runner log.
         shell: bash
         run: |
-          pkgs=$(cargo metadata --no-deps --format-version 1 \
-            | jq -r '.packages[] | select(.manifest_path | test("-patched/") | not) | .name')
+          pkgs=$(scripts/first-party-packages.sh)
           args=()
           for p in $pkgs; do args+=(-p "$p"); done
           cargo +nightly-2026-05-08 fmt "${args[@]}" -- --check
@@ -98,20 +99,15 @@ jobs:
     # docs/CODING_STANDARDS.md has been reconciled to this invocation in the
     # same change that introduced this job.
     #
-    # COVERAGE / honesty: package selection mirrors the `fmt` job (cargo
-    # metadata + jq, excluding the vendored `*-patched/` trees) with two
-    # ADDITIONAL exclusions — `lightning_persister` and
-    # `lightning_background_processor`. Those are LDK (rust-lightning) companion
-    # crates that live under mm2src/coins/ rather than under
-    # rust-lightning-patched/ like their three siblings (`lightning`,
-    # `lightning-invoice`, `lightning-net-tokio`), so the `-patched/` filter
-    # misses them by location alone. They are vendored/adapted upstream code and
-    # AGENTS.md §6 says not to turn clippy warnings in vendored trees into edits,
-    # so they are out of scope for this gate. Their current (unenforced)
-    # findings: lightning_persister — iter_overeager_cloned, unnecessary_sort_by,
-    # permissions_set_readonly_false (all in test code); lightning_background_processor
-    # — type_complexity. The location/filter inconsistency is tracked as a
-    # follow-up (see docs/plans/clippy-ci-gate.md).
+    # COVERAGE: package selection is the same as in the `fmt` job
+    # (scripts/first-party-packages.sh): every workspace package except the
+    # `vendored` list of `[workspace.metadata.provenance]` in Cargo.toml. The
+    # list holds the rust-lightning-patched/ crates and the two LDK companion
+    # crates under mm2src/coins/ (`lightning-persister`,
+    # `lightning-background-processor`). AGENTS.md §6 says not to turn clippy
+    # warnings in vendored trees into edits, so they are out of scope for this
+    # gate; their unenforced findings are recorded in
+    # docs/plans/clippy-ci-gate.md.
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -119,7 +115,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install protoc
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+        run: scripts/install-protoc.sh
 
       - name: Check Rust toolchain
         # First cargo/clippy call makes rustup install the pinned toolchain from
@@ -141,13 +137,9 @@ jobs:
       - name: cargo clippy (first-party, default features, -D warnings)
         shell: bash
         run: |
-          # First-party packages, excluding the vendored *-patched/ trees and
-          # the two LDK companion crates under coins/ (see job comment).
-          pkgs=$(cargo metadata --no-deps --format-version 1 \
-            | jq -r '.packages[]
-                | select(.manifest_path | test("-patched/") | not)
-                | select(.manifest_path | test("/lightning_persister/|/lightning_background_processor/") | not)
-                | .name')
+          # First-party packages: everything except the vendored list in
+          # Cargo.toml (see job comment).
+          pkgs=$(scripts/first-party-packages.sh)
           args=()
           for p in $pkgs; do args+=(-p "$p"); done
           cargo clippy "${args[@]}" --all-targets --no-deps -- -D warnings
@@ -265,9 +257,10 @@ jobs:
           # requests, swap status, public key, order book ticker rule, the bot start and stop, the database
           # migration); the others carry the `live-network-tests` `cfg_attr(... ignore)` pattern or a plain
           # `#[ignore]` with a reason and stay ignored here (docs/UNIT_TESTS.md). `test_mm_start` is the entry
-          # point of those child processes and does nothing when run as a test.
+          # point of those child processes and does nothing when run as a test. The `--skip` is the filter of
+          # the job `evm-geth-tests` (`mm2::mm2_tests::t35_69_`, which needs a geth node); keep the two the same.
           - name: node-tests
-            cmd: "cargo test -p mm2_main --lib --features regtest-netid -- mm2::mm2_tests::"
+            cmd: "cargo test -p mm2_main --lib --features regtest-netid -- mm2::mm2_tests:: --skip mm2::mm2_tests::t35_69_"
           # The catch-all of `mm2_main`: every lib test that the cells `ordermatch`, `maker-outbox` and
           # `node-tests` do not select by name. Those cells pick their tests with name filters, so a test in
           # any other module ran in no job (744 of 1,724 tests on 2026-12-12). Each `--skip` below is one
@@ -303,7 +296,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install protoc
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+        run: scripts/install-protoc.sh
 
       - name: Check Rust toolchain
         run: rustc --version && cargo --version
@@ -334,7 +327,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install protoc
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+        run: scripts/install-protoc.sh
 
       - name: Add wasm32 target
         shell: bash
@@ -375,7 +368,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install protoc
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+        run: scripts/install-protoc.sh
 
       - name: Add wasm32 target
         shell: bash
@@ -503,7 +496,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install protoc
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+        run: scripts/install-protoc.sh
 
       - name: Free disk space
         # The standard hosted runner has limited free disk; the docker_tests
@@ -587,7 +580,7 @@ jobs:
           done
           ls -lh "$dir"
 
-      - name: Run UTXO docker tests
+      - name: Run UTXO, QRC20 and SLP docker tests
         # Passphrases are generated fresh per run by the wrapper. The docker
         # harness funds the addresses derived from them dynamically on a
         # private regtest chain, so no fixed seed is needed and none is
@@ -597,9 +590,12 @@ jobs:
         # `live-network-tests` keeps this step running what it ran before the feature existed. Three tests
         # that the name filters below select reach public servers (`test_withdraw_segwit`,
         # `test_withdraw_cashaddresses`, `test_withdraw_to_different_cashaddress_network_should_fail`), and
-        # without the feature they would be ignored. The filters select the same tests as before, so the
-        # feature does not add a live test to this job. See docs/UNIT_TESTS.md.
-        run: scripts/with-test-passphrases.sh cargo test --bin docker_tests --features regtest-netid,live-network-tests -- --test-threads=1 test_search_for_swap_tx_spend test_one_hundred_maker_payments test_withdraw test_utxo_merge test_send_and_validate test_validate_maker_payment_wrong_amount test_list_unspent test_multiple_sequential
+        # without the feature they would be ignored. They are the only live tests of this job. See
+        # docs/UNIT_TESTS.md.
+        #
+        # The last two filters select every QRC20 and SLP docker test, so that none of them falls behind the
+        # node unnoticed. They need the Docker nodes only, no public server.
+        run: scripts/with-test-passphrases.sh cargo test --bin docker_tests --features regtest-netid,live-network-tests -- --test-threads=1 test_search_for_swap_tx_spend test_one_hundred_maker_payments test_withdraw test_utxo_merge test_send_and_validate test_validate_maker_payment_wrong_amount test_list_unspent test_multiple_sequential docker_tests::qrc20_tests docker_tests::slp_tests
         env:
           RUST_LOG: debug
           
@@ -635,7 +631,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install protoc
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+        run: scripts/install-protoc.sh
 
       - name: Install python websockets (emulator controller client)
         # emulator_control.py talks to the trezor-user-env controller over a
@@ -746,7 +742,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install protoc
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+        run: scripts/install-protoc.sh
 
       - name: Check Rust toolchain
         run: rustc --version && cargo --version
@@ -858,7 +854,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install protoc
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+        run: scripts/install-protoc.sh
 
       - name: Restore cached geth tarball
         # Closes the job's one third-party dependency: with a warm cache the
@@ -928,9 +924,29 @@ jobs:
           set -euo pipefail
           geth version
           cargo test -p coins --lib eth::eth_swap_dev_tests:: -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/evm-geth.log"
-          # A filter that matches nothing, or tests that skipped, must not pass.
-          grep -q "test result: ok. 5 passed; 0 failed" "$RUNNER_TEMP/evm-geth.log"
+          # A filter that matches nothing, a failed or ignored test, or a test that
+          # skipped must not pass. The floor is the number of tests the module has
+          # today, so a branch that adds a test does not have to change this line;
+          # raise the floor when tests are added.
+          result=$(grep -E "^test result: " "$RUNNER_TEMP/evm-geth.log" | tail -n 1 || true)
+          if ! [[ "$result" =~ ^test\ result:\ ok\.\ ([0-9]+)\ passed\;\ 0\ failed\;\ 0\ ignored\; ]] \
+            || (( BASH_REMATCH[1] < 6 )); then
+            echo "::error::unexpected geth test result: ${result:-none}"; exit 1
+          fi
           if grep -qi "skipping" "$RUNNER_TEMP/evm-geth.log"; then
+            echo "::error::a geth test reported skipping"; exit 1
+          fi
+
+      - name: Run the EVM request-count baseline against geth --dev
+        # CRD ch.35 T35.69: a node on the local chain runs a loop of client requests and prints the counts of
+        # `node_status` as the baseline. The cell `node-tests` skips this filter; keep the two the same.
+        shell: bash
+        run: |
+          set -euo pipefail
+          geth version
+          cargo test -p mm2_main --lib --features regtest-netid -- mm2::mm2_tests::t35_69_ --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/evm-geth-baseline.log"
+          grep -q "test result: ok. 1 passed; 0 failed; 0 ignored" "$RUNNER_TEMP/evm-geth-baseline.log"
+          if grep -qi "skipping" "$RUNNER_TEMP/evm-geth-baseline.log"; then
             echo "::error::a geth test reported skipping"; exit 1
           fi
 

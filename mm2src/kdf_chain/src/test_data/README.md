@@ -73,3 +73,68 @@ reversed) to its txid. They back CRD ch.38 T38.6.10.1 to T38.6.10.4.
 | `dash_2576220_v3_type0.hex` | DASH 2576220 | `0d9754c759a993b6ca598a2c6dae7935ffaeeceb77498da1e280437946b5ec8b` | 3 / 0 | 19 / 2 | none |
 | `krgn_191125_type10_sapling.hex` | Kerrigan 191125 | `6b99a0b216da1e96b2eacc0ed9db4993301342f45d21c3a3dfeafbfeadd2ad11` | 3 / 10 | 0 / 1 | 2356 bytes |
 | `dash_2576219_type6_qc.hex` | DASH 2576219 | `c28c2cf4b6aa304430b0c5ef53763fcd8398451307843e54f5618f4da87f6d07` | 3 / 6 | 0 / 0 | 341 bytes |
+
+## Flux proof-of-node fixtures (fetched 2026-12-17)
+
+Real Flux chain data, fetched on 2026-12-17 from public Flux Electrum servers of the coin registry with
+`blockchain.block.headers(start, 11)` and `blockchain.block.header(height)`. From height 2020000 the chain's
+headers have version 100 and the proof-of-node layout (CRD ch.37 R37.5.12): no nonce and no solution, a
+collateral outpoint and a length-prefixed block signature after the bits. Before that height they have the
+Equihash layout of version 4.
+
+| File | Chain heights | Header versions and sizes |
+|---|---|---|
+| `pon_3221263_x11_v100.hex` | 3221263..3221273 | 100; 11 headers, 2372 bytes, of 215 or 216 bytes each |
+| `pon_2019995_x11_v4_to_v100.hex` | 2019995..2020005 | 4 (5 headers of 193 bytes), then 100 (6 headers of 215 or 216 bytes); 2257 bytes |
+| `pon_2019999_lone_v4.hex` | 2019999 | 4, 193 bytes |
+| `pon_2020000_lone_v100.hex` | 2020000 | 100, 215 bytes |
+
+## Per-layout fixtures of the header survey (fetched 2026-12-17)
+
+Public chain headers from the Electrum survey of 2026-12-17: for each coin of the coins file, the latest 11
+headers (`blockchain.block.headers(tip - 10, 11)`, no checkpoint height), the tip
+(`blockchain.headers.subscribe`) and single headers spread over the chain's history
+(`blockchain.block.header(height)`), from the servers the coins file lists. In
+`survey_2026-12-17/`, the first word of a file name is the file of `header/layouts/` the fixture is for,
+then the coin, the first height and `x11` for a list or `lone` for a single header. The proof-of-node
+list of the same survey is `pon_3221263_x11_v100.hex` above.
+
+| File | Chain heights | Header versions and sizes |
+|---|---|---|
+| `bitcoin_btc_980566_x11.hex`, `bitcoin_btc_980576_lone.hex` | BTC 980566..980576 | 80 bytes each |
+| `auxpow_doge_6502665_x11.hex`, `auxpow_doge_6502675_lone.hex` | DOGE 6502665..6502675 | `0x00620104`, merged-mined with the proof, 645 to 893 bytes; 9139 bytes |
+| `equihash_kmd_5234056_x11.hex` | KMD 5234056..5234066 | 4, 1487 bytes each |
+| `equihash_vrsc_4368849_lone.hex` | VRSC 4368849 | served `0x00010004` (Verus), 1487 bytes |
+| `firo_firo_1431129_x11.hex` | FIRO 1431129..1431139 | `0x20001000`, ProgPoW, 120 bytes each |
+| `firo_firo_408896_lone.hex` | FIRO 408896 | `0x20001000`, MTP, 180 bytes |
+| `flux_flux_3221273_lone.hex` | FLUX 3221273 | 100, 215 bytes |
+| `kawpow_rvn_4672784_x11.hex`, `kawpow_rvn_4672794_lone.hex` | RVN 4672784..4672794 | `0x30000000`, 120 bytes each |
+| `kawpow_rvn_1168198_lone.hex` | RVN 1168198 | `0x30000000`, 80 bytes (before the chain's KawPoW switch) |
+| `kerrigan_krgn_207291_x11.hex`, `kerrigan_krgn_207301_lone.hex` | KRGN 207291..207301 | Equihash(200,9), Equihash(192,7) and KawPoW interleaved: 1487, 543 and 124 bytes; 9436 bytes |
+| `lbry_lbc_2247585_x11.hex`, `lbry_lbc_2247595_lone.hex` | LBC 2247585..2247595 | `0x20000000`, 112 bytes each |
+| `pivx_pivx_5716904_x11.hex`, `pivx_pivx_5716914_lone.hex` | PIVX 5716904..5716914 | 11, 112 bytes each |
+| `qtum_qtum_6400344_x11.hex`, `qtum_qtum_6400354_lone.hex` | QTUM 6400344..6400354 | `0x20000000`, 311 bytes (246 the last); 3356 bytes |
+| `riecoin_ric_2689846_x11.hex`, `riecoin_ric_2689856_lone.hex` | RIC 2689846..2689856 | `0x20000000`, 112 bytes each |
+| `kawpow_auxpow_mixed_mewc_2190139_x11.hex`, `kawpow_auxpow_mixed_mewc_2190149_lone.hex` | MEWC 2190139..2190149 | `0x30090000`, native, 120 bytes each |
+| `kawpow_auxpow_mixed_mewc_1955490_lone.hex` | MEWC 1955490 | `0x30090100`, merged-mined, served as 80 bytes without the proof |
+| `detect_nav_10970030_x11.hex`, `detect_nav_10970040_lone.hex` | NAV 10970030..10970040 | `0x7bf5ffff` (the merged-mining flag set), 80 bytes each |
+| `detect_bch_912006_lone.hex` | BCH 912006 | `0x30000000`, 80 bytes |
+| `kawpow_shc_88666_x11.hex` | SHC 88666..88676 | `0x20000000`, the 120-byte KawPoW form, 1320 bytes |
+| `kawpow_shc_0_lone.hex` | SHC 0 (genesis) | 1, the 120-byte KawPoW form |
+| `primecoin_xpm_7146503_x11.hex`, `primecoin_xpm_7146513_lone.hex` | XPM 7146503..7146513 | `0x20000000`, 88 to 90 bytes each (the length-prefixed multiplier); 978 bytes |
+| `primecoin_xpm_510465_lone.hex` | XPM 510465 | 2, 92 bytes |
+
+The SHC and XPM files were added on 2026-12-20 from the same survey data (the list and tip of each coin,
+and single headers sampled along the chain), for the `kawpow` and `primecoin` layouts (CRD ch.37 R37.5.14).
+
+## Bitcoin Atom fixture (fetched 2026-12-20)
+
+Fetched on 2026-12-20 with `blockchain.block.headers(505883, 11)`, without a checkpoint height, over the
+public Electrum protocol (protocol 1.4.2, TLS with certificate verification) from
+`bca-main.swaps.org:54002` (ElectrumX 1.16.0, tip 1038295), a server of the coins file's `BCA` entry;
+`electrumx.bitcoinatom.io:50002` returned the same bytes. The chain's headers gain a four-byte flags word
+from height 505888 (CRD ch.37 R37.5.10, R37.5.14).
+
+| File | Chain heights | Header versions and sizes |
+|---|---|---|
+| `bca_505883_x11_80_to_84.hex` | 505883..505893 | `0x20000000`; 5 headers of 80 bytes (505883..505887), then 6 of 84 bytes with the flags word `0x80000000`; 904 bytes |

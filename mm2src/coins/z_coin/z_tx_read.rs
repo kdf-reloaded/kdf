@@ -225,19 +225,26 @@ fn watched_output(tx: &ZTransaction, vout: usize) -> Result<OutputRef, String> {
 /// Looks for the spend of `output` over lightwalletd and returns it as the Zcash transaction it is.
 /// `None` is the index's own positive statement that the output is unspent; anything it could not
 /// determine is an error. `polling` is set by the wait loop, whose detections repeat every few seconds
-/// and so log at `debug` (R39.11.4h(d)).
+/// and so log at `debug` (R39.11.4h(d)). `own_payment` is set for the node's own payment, whose unspent output
+/// leads toward the send of its refund.
 async fn find_spend_over_lightwalletd(
     coin: &ZCoin,
     client: &LightwalletdClient,
     output: &OutputRef,
     from_block: u64,
     polling: bool,
+    own_payment: bool,
 ) -> Result<Option<(ZTransaction, usize)>, String> {
     let log = DetectionLog {
         coin: &coin.as_ref().conf.ticker,
         polling,
     };
-    match client.0.detect_output_spend(output, from_block, &log).await {
+    let detected = if own_payment {
+        client.0.detect_own_output_spend(output, from_block, &log).await
+    } else {
+        client.0.detect_output_spend(output, from_block, &log).await
+    };
+    match detected {
         Ok(SpendOutcome::NotSpent(_)) => Ok(None),
         Ok(SpendOutcome::Spent(spend)) => Ok(Some((read_tx(&spend.tx)?, spend.input_index))),
         // No admitted endpoint gave an answer: the activation's Electrum servers are asked (R39.11.25).
@@ -282,7 +289,7 @@ pub(crate) fn wait_for_tx_spend(coin: &ZCoin, tx_bytes: &[u8], from_block: u64, 
             let mut last_undetermined: Option<String> = None;
             let mut warned = false;
             loop {
-                match find_spend_over_lightwalletd(&coin, &client, &output, from_block, true).await {
+                match find_spend_over_lightwalletd(&coin, &client, &output, from_block, true, false).await {
                     Ok(Some((spend, _))) => return Ok(TransactionEnum::from(spend)),
                     Ok(None) => last_undetermined = None,
                     // Undetermined is not a spend and not an answer: keep waiting, say why.
@@ -411,7 +418,9 @@ pub(crate) fn extract_secret(secret_hash: &[u8], spend_tx: &[u8]) -> Result<Vec<
 ///
 /// The payment is read with the Zcash reader and checked against the HTLC script exactly as the shared
 /// search does. Over lightwalletd the search is the dual-encoding index probe (R39.11.4d) and the spend
-/// is classified by the shared rule; elsewhere the search itself is the shared one.
+/// is classified by the shared rule; elsewhere the search itself is the shared one. `own_payment` is set for
+/// `search_for_swap_tx_spend_my`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn search_for_swap_tx_spend(
     coin: &ZCoin,
     time_lock: u32,
@@ -420,6 +429,7 @@ pub(crate) async fn search_for_swap_tx_spend(
     secret_hash: &[u8],
     tx: &[u8],
     search_from_block: u64,
+    own_payment: bool,
 ) -> Result<Option<FoundSwapTxSpend>, String> {
     let tx = read_tx(tx)?;
     let spent_script_pubkey = script_pubkey_at(&tx, DEFAULT_SWAP_VOUT)?;
@@ -437,7 +447,7 @@ pub(crate) async fn search_for_swap_tx_spend(
             DEFAULT_SWAP_VOUT,
         )?;
         let output = watched_output(&tx, DEFAULT_SWAP_VOUT)?;
-        return match find_spend_over_lightwalletd(coin, client, &output, search_from_block, false).await? {
+        return match find_spend_over_lightwalletd(coin, client, &output, search_from_block, false, own_payment).await? {
             None => Ok(None),
             Some((spend, input_index)) => classify_spend(spend, input_index).map(Some),
         };
@@ -452,6 +462,7 @@ pub(crate) async fn search_for_swap_tx_spend(
         payment,
         DEFAULT_SWAP_VOUT,
         search_from_block,
+        own_payment,
     )
     .await
 }
@@ -480,8 +491,15 @@ fn classify_spend(spend: ZTransaction, input_index: usize) -> Result<FoundSwapTx
 /// (R39.11.10a, the tip `wait_for_confirmations` uses). An expiry height of zero never expires.
 /// The tip is read only when no mined record counts, so a mined record is answered with no request.
 ///
-/// `None` means "no counting record", never "not sent": a database that cannot be read, a tip that
-/// cannot be read and an expired record all leave the question to the servers.
+/// After the wallet database's record, and before the servers, the sends kept outside the wallet
+/// database are read (R39.11.26a): a reset, rebuild or rewind of the wallet database loses its record,
+/// and such a send is then found there. A kept send has no mined height, so it is judged as an unmined
+/// record, by the same expiry rule. The kept sends are read also when the wallet database's record
+/// cannot be read: a kept send that counts answers "sent" in that case too.
+///
+/// `None` means "no counting record", never "not sent": a database that cannot be read with no kept
+/// send that counts, kept sends that cannot be read, a tip that cannot be read and an expired record
+/// all leave the question to the servers.
 async fn recorded_own_send(coin: &ZCoin, client: &LightwalletdClient, script_pubkey: &[u8]) -> Option<ZTransaction> {
     let ticker = &coin.as_ref().conf.ticker;
     let records = match coin
@@ -490,25 +508,21 @@ async fn recorded_own_send(coin: &ZCoin, client: &LightwalletdClient, script_pub
         .recorded_transactions_containing_in_any_wallet(script_pubkey)
     {
         Ok(records) => records,
+        // The kept own sends are still read (R39.11.26a); without one that counts, the servers are asked.
         Err(e) => {
             log::warn!(
-                "ZCoin {}: the wallet database's send record could not be read ({}); asking the servers",
+                "ZCoin {}: the wallet database's send record could not be read ({}); reading the own sends \
+                 kept outside it, then asking the servers",
                 ticker,
                 e
             );
-            return None;
+            Vec::new()
         },
     };
     let mut unmined = Vec::new();
     for record in records {
         let Ok(tx) = read_tx(&record.raw) else { continue };
-        let pays_htlc = tx.transparent_bundle().is_some_and(|bundle| {
-            bundle
-                .vout
-                .iter()
-                .any(|out| out.script_pubkey().0 .0.as_slice() == script_pubkey)
-        });
-        if !pays_htlc {
+        if !pays_script(&tx, script_pubkey) {
             continue;
         }
         match record.mined_height {
@@ -525,19 +539,56 @@ async fn recorded_own_send(coin: &ZCoin, client: &LightwalletdClient, script_pub
             None => unmined.push(tx),
         }
     }
+    let mut kept_txids = Vec::new();
+    match coin
+        .z_fields
+        .shielded_history
+        .kept_own_sends_containing_in_any_store(script_pubkey)
+    {
+        Ok(kept) => {
+            for raw in kept {
+                let Ok(tx) = read_tx(&raw) else { continue };
+                if !pays_script(&tx, script_pubkey) || unmined.iter().any(|known| known.txid() == tx.txid()) {
+                    continue;
+                }
+                kept_txids.push(tx.txid());
+                unmined.push(tx);
+            }
+        },
+        Err(e) => log::warn!(
+            "ZCoin {}: the own sends kept outside the wallet database could not be read ({}); asking the servers",
+            ticker,
+            e
+        ),
+    }
     if unmined.is_empty() {
         return None;
     }
     let (tx, tip) = counting_unmined(client, ticker, unmined).await?;
     log::info!(
-        "ZCoin {}: the wallet's own send record answers the already-sent question: payment {} \
+        "ZCoin {}: the wallet's own send record{} answers the already-sent question: payment {} \
          (unmined, not past its expiry height {}{}); no address query made",
         ticker,
+        if kept_txids.contains(&tx.txid()) {
+            " kept outside the wallet database"
+        } else {
+            ""
+        },
         hex::encode(txid_display(&tx).0),
         u32::from(tx.expiry_height()),
         tip.map_or_else(String::new, |tip| format!(" at tip {}", tip))
     );
     Some(tx)
+}
+
+/// Whether `tx` has a transparent output of exactly `script_pubkey`.
+fn pays_script(tx: &ZTransaction, script_pubkey: &[u8]) -> bool {
+    tx.transparent_bundle().is_some_and(|bundle| {
+        bundle
+            .vout
+            .iter()
+            .any(|out| out.script_pubkey().0 .0.as_slice() == script_pubkey)
+    })
 }
 
 /// The first of the unmined recorded sends that still counts, and the tip that judged it when the routed tip did.
@@ -623,7 +674,8 @@ pub(crate) fn check_if_my_payment_sent(
             UtxoRpcClientEnum::LightWalletD(client) => {
                 let script_pubkey = Builder::build_p2sh(&hash.into()).to_bytes();
                 // The wallet's own record of what it sent answers "sent" before any server is asked
-                // (R39.11.26); it never answers "not sent".
+                // (R39.11.26), also when kept outside a rebuilt wallet database (R39.11.26a); it never
+                // answers "not sent".
                 if let Some(tx) = recorded_own_send(&coin, client, &script_pubkey).await {
                     return Ok(Some(TransactionEnum::from(tx)));
                 }
@@ -659,7 +711,7 @@ pub(crate) fn check_if_my_payment_sent(
                     },
                     SentOutcome::Sent(FundingFound::Listed { txid }) => {
                         let raw = if client.0.reads_agree() {
-                            client.0.payment_agreed(txid).await
+                            client.0.own_payment_agreed(txid).await
                         } else {
                             client.0.transaction(txid).await.map_err(|e| e.to_string())
                         }

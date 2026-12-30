@@ -3,10 +3,10 @@ use super::electrum_client_registry::ReleaseNote;
 use super::electrum_pool::{call_budget_of_caller, ContractHistoryLists, ElectrumPoolOptions, ElectrumServersView,
                            PoolShared, ProbeEnd};
 use super::*;
-use crate::swap_evidence::{evidence_ready, node_name, HostReadiness, ReadinessProbes, ReadyMode, ReadyScope,
-                           SwapEvidencePolicy};
+use crate::swap_evidence::{chain_time_ready_at, evidence_ready, node_name, shown_spent, HostReadiness, ProbePurpose,
+                           ReadinessProbes, ReadyMode, ReadyRun, ReadyScope, SwapEvidencePolicy};
 use crate::utxo::header_layout_fallback::HeaderReadPolicy;
-use crate::utxo::header_time_only::read_window_times;
+use crate::utxo::header_time_only::{read_window_times, window_times, WindowFailure, WindowRead};
 #[cfg(not(target_arch = "wasm32"))]
 use common::dns_resolver::connect_tcp;
 use common::jsonrpc_client::process_transport_single_result;
@@ -121,7 +121,8 @@ const SSL_NEEDS_HOST_NAME: &str = "an SSL server must be given by its host name,
 const NOT_A_DNS_NAME: &str = "the host is not a valid DNS name";
 
 /// Reads the value of `spki_sha256`: a string, or an array of 1 to 4 strings, each 64 hexadecimal digits in either case
-/// with colons between byte pairs accepted and ignored (CRD ch.38 R38.6.4n items 1 and 5).
+/// once every colon is removed (CRD ch.38 R38.6.4n items 1 and 5; status note of 2026-12-26). The usual form puts a
+/// colon between byte pairs, but a colon is ignored wherever it stands.
 #[cfg(not(target_arch = "wasm32"))]
 fn parse_spki_pins(value: &Json) -> Result<Vec<[u8; 32]>, String> {
     let entries: Vec<&Json> = match value {
@@ -587,6 +588,9 @@ pub struct ElectrumClientImpl {
     /// The readiness probes of the client's servers (maintainer decision of 2026-11-25/26 under CRD ch.51 R100),
     /// shared by every coin over the client.
     readiness_probes: ReadinessProbes,
+    /// The reads of the chain time of the client's servers for the readiness check (maintainer decision of 2026-12-17
+    /// under CRD ch.51 R100), shared by every coin over the client that reads the headers the same way.
+    chain_time_probes: ReadinessProbes,
 }
 
 /// A subscription a client remembers: the instances that remember it, and whether it is placed in the current session.
@@ -788,6 +792,15 @@ impl ElectrumClientImpl {
     /// R38.6.4o item 1). A swap read compares two servers' tips within the same gap (CRD ch.51 R100).
     pub(crate) fn tolerance_blocks(&self) -> u64 { self.pool.tolerance_blocks() }
 
+    /// How often a confirmation wait asks the agreed check of CRD ch.51 R100 while it runs (CRD ch.38 R38.6.4o item 6,
+    /// status note of 2026-12-14, case (iv)): 5 minutes in production.
+    pub(crate) fn wait_agreed_check_interval(&self) -> std::time::Duration { self.pool.wait_agreed_check_interval() }
+
+    /// Whether the agreed check during a confirmation wait is left out at this moment: two or more maintained
+    /// connections report a height and are up to date (CRD ch.38 R38.6.4o item 6, status note of 2026-12-14, case
+    /// (iv)). Never with the tip checks off.
+    pub(crate) fn agreed_check_vouched(&self) -> bool { self.pool.two_up_to_date_with_height() }
+
     /// Get available protocol versions.
     pub fn protocol_version(&self) -> &OrdRange<f32> { &self.protocol_version }
 
@@ -985,6 +998,62 @@ impl ElectrumClient {
         .await
     }
 
+    /// The second judgement of the readiness check (maintainer decision of 2026-12-17 under CRD ch.51 R100): whether
+    /// the median time past over `count` blocks has been read under `headers`, the coin's own header reading, from as
+    /// many of this client's usable servers as a refund needs. It is read as the refund gate reads it
+    /// ([`Self::median_time_past_from`]). What the pool knows of a server only orders the servers asked: a ping
+    /// answer is no read. `reader` names the header reading and the block count; the coins over this client with the
+    /// same `reader` share their reads. `run` says who asks and with which settings, `now` is the time of the check.
+    /// The other parameters are those of [`Self::swap_evidence_ready`].
+    ///
+    /// # Errors
+    ///
+    /// The text of [`crate::swap_evidence::not_ready_text`], which names the coin and the kind only.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn chain_time_ready_at(
+        &self,
+        ticker: &str,
+        platform: &str,
+        policy: &SwapEvidencePolicy,
+        reader: &str,
+        count: NonZeroU64,
+        headers: &HeaderReadPolicy,
+        run: ReadyRun,
+        now: f64,
+    ) -> Result<(), String> {
+        let servers = self.pool.readiness_view(now);
+        chain_time_ready_at(
+            ticker,
+            policy,
+            &servers,
+            |server| node_name(&server.addr),
+            |server| server.answering,
+            &self.chain_time_probes,
+            ReadyScope { key: reader, platform },
+            run,
+            |server| {
+                let (client, addr, headers) = (self.clone(), server.addr.clone(), headers.clone());
+                move |_bound| {
+                    let (client, addr, headers) = (client.clone(), addr.clone(), headers.clone());
+                    async move {
+                        let read = client.median_time_past_from(&addr, count, &headers).await;
+                        if let Err(e) = &read {
+                            debug!(
+                                "swap evidence: the chain time of {} cannot be read from {}: {}",
+                                client.coin_ticker,
+                                node_name(&addr),
+                                e
+                            );
+                        }
+                        read.is_ok()
+                    }
+                }
+            },
+            now,
+        )
+        .await
+    }
+
     /// Forgets every server's last answer (a test of the readiness probes).
     #[cfg(test)]
     pub(crate) fn forget_readiness_answers(&self) { self.pool.forget_answers() }
@@ -1007,9 +1076,134 @@ pub(crate) struct DirectedMtp {
     pub(crate) mtp: u32,
 }
 
+/// Why one server gave no median time past (CRD ch.37 R37.5.15a); the text is the error text of
+/// [`ElectrumClient::median_time_past_from`].
+#[derive(Debug)]
+pub(crate) enum DirectedWindowFailure {
+    /// The server served header bytes for the window and no step gave times that pass the range check.
+    Unreadable {
+        /// The headers and the bytes the server served for the window.
+        headers: usize,
+        bytes: usize,
+        /// Whether only the upper bound of the range check failed (CRD ch.37 R37.5.15c).
+        only_upper_bound: bool,
+        text: String,
+    },
+    /// Anything else: a failed request, an answer that is not a tip or a header list, an empty window, or a header
+    /// of the time-only step 3 that could not be fetched.
+    NoAnswer(String),
+}
+
+impl DirectedWindowFailure {
+    /// The error text of the failure.
+    pub(crate) fn into_text(self) -> String {
+        match self {
+            DirectedWindowFailure::Unreadable { text, .. } | DirectedWindowFailure::NoAnswer(text) => text,
+        }
+    }
+}
+
+/// The window of a server whose header bytes gave no chain time (CRD ch.37 R37.5.15a, *unreadable*).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UnreadableWindow {
+    /// The server, as `host:port` (CRD ch.38 R38.6.9a).
+    pub(crate) server: String,
+    /// The headers and the bytes it served for the window.
+    pub(crate) headers: usize,
+    pub(crate) bytes: usize,
+    /// Whether only the upper bound of the range check failed: the times lie later than the node's clock plus one
+    /// day, and none before 2009 (CRD ch.37 R37.5.15c).
+    pub(crate) only_upper_bound: bool,
+}
+
+/// The verdict of the activation check of the chain time (CRD ch.37 R37.5.15b).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ChainTimeVerdict {
+    /// A server read the chain time: the coin is activated.
+    Read,
+    /// No server read it, and this one served a window whose bytes give no time: the coin is refused.
+    Unreadable(UnreadableWindow),
+    /// Every server's outcome was *no answer*: no verdict, the activation goes on.
+    NoVerdict,
+}
+
 /// The error answers of one server to the transaction request, in a row, that a confirmation wait counts as a failure
 /// of that server (CRD ch.38 R38.6.4o item 6, status note of 2026-11-21).
 const WAIT_ERROR_ANSWERS_LIMIT: u32 = 3;
+
+/// The reason a confirmation wait names when it leaves a server that is not a maintained connection (CRD ch.38
+/// R38.6.4o item 6, status note of 2026-12-14, case (iii)).
+const WAIT_NOT_KEPT_CONNECTED: &str = "not kept connected";
+
+/// The server a confirmation wait polls at the moment, shared with the agreed check that runs beside the wait, which
+/// leaves that server out under the two-server policy (CRD ch.38 R38.6.4o item 6, status note of 2026-12-14, case
+/// (iv)). `None` while the wait has no server.
+#[derive(Clone, Default)]
+pub(crate) struct WaitPolledServer(Arc<StdMutex<Option<String>>>);
+
+impl WaitPolledServer {
+    fn set(&self, server: &Option<String>) {
+        *self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = server.clone();
+    }
+
+    /// The server polled at this moment.
+    pub(crate) fn get(&self) -> Option<String> {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+    }
+}
+
+impl ElectrumClient {
+    /// The block times of the window of `count` blocks that ends at `starting_block`, in the order served: one
+    /// `blockchain.block.headers` request read under `policy` (CRD ch.37 R37.5.10a). The median time past and the
+    /// expiry of a withdraw entry both read it (CRD ch.38 R38.5B.10 item 5). The result is never empty.
+    pub(crate) fn window_block_times(
+        &self,
+        starting_block: u64,
+        count: NonZeroU64,
+        policy: HeaderReadPolicy,
+    ) -> UtxoRpcFut<Vec<u32>> {
+        let from = if starting_block <= count.get() {
+            0
+        } else {
+            starting_block - count.get() + 1
+        };
+        let selfi = self.clone();
+        let fut = async move {
+            let res = selfi
+                .blockchain_block_headers(from, count)
+                .compat()
+                .await
+                .map_to_mm(UtxoRpcError::from)?;
+            if res.count == 0 {
+                return MmError::err(UtxoRpcError::InvalidResponse("Server returned zero count".to_owned()));
+            }
+            let count = usize::try_from(res.count).map_to_mm(|e| UtxoRpcError::InvalidResponse(e.to_string()))?;
+            // Step 1 is the layout-aware read of the policy; steps 2 to 4 (CRD ch.37 R37.5.10a) run only when
+            // it fails.
+            read_window_times(
+                &policy,
+                &selfi.coin_ticker,
+                &res.hex.0,
+                count,
+                from,
+                now_ms() / 1000,
+                |height| {
+                    let client = selfi.clone();
+                    async move {
+                        client
+                            .blockchain_block_header(height)
+                            .compat()
+                            .await
+                            .map(|bytes| bytes.0)
+                            .map_to_mm(UtxoRpcError::from)
+                    }
+                },
+            )
+            .await
+        };
+        Box::new(fut.boxed().compat())
+    }
+}
 
 /// Read-only requests addressed to one named server (CRD ch.38 R38.6.4g): the request opens the server's
 /// connection if it is closed and releases it afterwards when the server is not maintained, and it is
@@ -1073,10 +1267,16 @@ impl ElectrumClient {
         if history.len() < 2 {
             return Ok(None);
         }
+        // The history holds a second transaction, so the server shows a spend: an error from here on carries
+        // `SHOWN_SPENT`, as the server answered against the send of a refund and is not silent.
         for item in history.iter() {
-            let transaction = try_s!(self.transaction_get_from(server, &item.tx_hash).compat().await);
-            let maybe_spend_tx: UtxoTx =
-                try_s!(crate::utxo::utxo_common::read_utxo_tx(transaction.as_slice()).map_err(|e| ERRL!("{:?}", e)));
+            let transaction = self
+                .transaction_get_from(server, &item.tx_hash)
+                .compat()
+                .await
+                .map_err(|e| shown_spent(&ERRL!("{}", e)))?;
+            let maybe_spend_tx: UtxoTx = crate::utxo::utxo_common::read_utxo_tx(transaction.as_slice())
+                .map_err(|e| shown_spent(&ERRL!("{:?}", e)))?;
             for (index, input) in maybe_spend_tx.inputs.iter().enumerate() {
                 if input.previous_output.hash == tx_hash && input.previous_output.index == vout as u32 {
                     return Ok(Some(SpentOutputInfo {
@@ -1098,14 +1298,42 @@ impl ElectrumClient {
         count: NonZeroU64,
         policy: &HeaderReadPolicy,
     ) -> Result<DirectedMtp, String> {
-        let tip = try_s!(self.blockchain_headers_subscribe_from(server).compat().await).block_height();
+        self.directed_window_read(server, count, policy)
+            .await
+            .map(|(read, _)| read)
+            .map_err(DirectedWindowFailure::into_text)
+    }
+
+    /// [`Self::median_time_past_from`] with the outcome typed (CRD ch.37 R37.5.15a): the tip and the median time past
+    /// with how the window was read, or why there is none. A failure is *unreadable* only when the server served
+    /// header bytes for the window and no step gave times that pass the range check; a failed or unreadable answer to
+    /// the tip or the window request, an empty window and a header of the time-only step 3 that could not be fetched
+    /// are *no answer*.
+    pub(crate) async fn directed_window_read(
+        &self,
+        server: &str,
+        count: NonZeroU64,
+        policy: &HeaderReadPolicy,
+    ) -> Result<(DirectedMtp, WindowRead), DirectedWindowFailure> {
+        let no_answer = DirectedWindowFailure::NoAnswer;
+        let tip = self
+            .blockchain_headers_subscribe_from(server)
+            .compat()
+            .await
+            .map_err(|e| no_answer(ERRL!("{}", e)))?
+            .block_height();
         let from = if tip <= count.get() { 0 } else { tip - count.get() + 1 };
-        let res = try_s!(self.blockchain_block_headers_from(server, from, count).compat().await);
+        let res = self
+            .blockchain_block_headers_from(server, from, count)
+            .compat()
+            .await
+            .map_err(|e| no_answer(ERRL!("{}", e)))?;
         if res.count == 0 {
-            return ERR!("the server returned zero headers");
+            return Err(no_answer(ERRL!("the server returned zero headers")));
         }
-        let header_count = try_s!(usize::try_from(res.count));
-        let mut timestamps = read_window_times(
+        let header_count = usize::try_from(res.count).map_err(|e| no_answer(ERRL!("{}", e)))?;
+        let served_len = res.hex.0.len();
+        let (mut timestamps, by) = window_times(
             policy,
             &self.coin_ticker,
             &res.hex.0,
@@ -1121,10 +1349,77 @@ impl ElectrumClient {
             },
         )
         .await
-        .map_err(|e| ERRL!("{:?}", e))?;
+        .map_err(|failure| {
+            // The text of the query is the one of its typed transient error, as before the outcome was typed.
+            let text = |reason: String| ERRL!("{:?}", MmError::new(UtxoRpcError::InvalidResponse(reason)));
+            match failure {
+                WindowFailure::Unreadable {
+                    reason,
+                    only_upper_bound,
+                } => DirectedWindowFailure::Unreadable {
+                    headers: header_count,
+                    bytes: served_len,
+                    only_upper_bound,
+                    text: text(reason),
+                },
+                WindowFailure::Fetch(reason) => no_answer(text(reason)),
+            }
+        })?;
         // The window is not empty, so the median exists.
-        let mtp = median(timestamps.as_mut_slice()).ok_or_else(|| ERRL!("no header times"))?;
-        Ok(DirectedMtp { tip, mtp })
+        let mtp = median(timestamps.as_mut_slice()).ok_or_else(|| no_answer(ERRL!("no header times")))?;
+        Ok((DirectedMtp { tip, mtp }, by))
+    }
+
+    /// The activation check of the chain time (CRD ch.37 R37.5.15, R37.5.15a, R37.5.15b): asks every server that is
+    /// connected now, once and all at the same time, for the median time past over `count` blocks at its own tip,
+    /// read under `policy` as the swaps read it ([`Self::directed_window_read`]). Each read is bounded by the call
+    /// budget *B* of the pool (CRD ch.38 R38.6.4j), the bound of the activation probe; a read that does not end
+    /// within it is *no answer*. The verdict is [`ChainTimeVerdict::Read`] as soon as one server reads the time;
+    /// otherwise the first server in priority order whose window was unreadable, or no verdict when every outcome
+    /// was *no answer*. It neither uses nor fills the records of the readiness check.
+    pub(crate) async fn activation_chain_time(&self, count: NonZeroU64, policy: &HeaderReadPolicy) -> ChainTimeVerdict {
+        let bound = self.pool.timings.call_budget;
+        let mut reads: futures::stream::FuturesUnordered<_> = self
+            .pool
+            .connected_addrs()
+            .into_iter()
+            .enumerate()
+            .map(|(rank, addr)| async move {
+                let read = Box::pin(self.directed_window_read(&addr, count, policy));
+                let outcome = match read.timeout(bound).await {
+                    Ok(Ok(_)) => None,
+                    Ok(Err(DirectedWindowFailure::Unreadable {
+                        headers,
+                        bytes,
+                        only_upper_bound,
+                        ..
+                    })) => Some(Some(UnreadableWindow {
+                        server: self.pool.server_label(&addr),
+                        headers,
+                        bytes,
+                        only_upper_bound,
+                    })),
+                    Ok(Err(DirectedWindowFailure::NoAnswer(_))) | Err(_) => Some(None),
+                };
+                (rank, outcome)
+            })
+            .collect();
+        let mut unreadable: Option<(usize, UnreadableWindow)> = None;
+        while let Some((rank, outcome)) = reads.next().await {
+            match outcome {
+                None => return ChainTimeVerdict::Read,
+                Some(Some(window)) => {
+                    if unreadable.as_ref().map_or(true, |(first, _)| rank < *first) {
+                        unreadable = Some((rank, window));
+                    }
+                },
+                Some(None) => {},
+            }
+        }
+        match unreadable {
+            Some((_, window)) => ChainTimeVerdict::Unreadable(window),
+            None => ChainTimeVerdict::NoVerdict,
+        }
     }
 
     /// CRD ch.51 R100: the first transaction of the history of `script_hash` (hex) on ONE named server, with its
@@ -1198,8 +1493,10 @@ impl ElectrumClient {
     /// server, except that, with the tip checks on, [`WAIT_ERROR_ANSWERS_LIMIT`] of them in a row count as one (status
     /// note of 2026-11-21).
     /// After a poll that does not end the wait the wait also leaves a server that is out of date (item 4) for an
-    /// up-to-date one, without counting it as failed; with the tip checks off no server is out of date. No request is
-    /// added: the wait asks as often as it did. Every change of server logs one INFO line.
+    /// up-to-date one, without counting it as failed; with the tip checks off no server is out of date. It leaves a
+    /// server that is not a maintained connection for an up-to-date maintained one in the same way, also with the tip
+    /// checks off (status note of 2026-12-14, case (iii)). No request is added: the wait asks as often as it did.
+    /// Every change of server logs one INFO line.
     pub(crate) async fn wait_for_confirmations_on_one_server(
         &self,
         tx_hash: H256Json,
@@ -1209,8 +1506,34 @@ impl ElectrumClient {
         wait_until: u64,
         check_every: u64,
     ) -> Result<(), String> {
+        self.wait_for_confirmations_telling_the_server(
+            tx_hash,
+            expiry_height,
+            confirmations,
+            requires_notarization,
+            wait_until,
+            check_every,
+            &WaitPolledServer::default(),
+        )
+        .await
+    }
+
+    /// [`Self::wait_for_confirmations_on_one_server`] that keeps `polled` set to the server it polls at the moment,
+    /// for the agreed check that runs beside it (CRD ch.38 R38.6.4o item 6, status note of 2026-12-14, case (iv)).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn wait_for_confirmations_telling_the_server(
+        &self,
+        tx_hash: H256Json,
+        expiry_height: u32,
+        confirmations: u32,
+        requires_notarization: bool,
+        wait_until: u64,
+        check_every: u64,
+        polled_now: &WaitPolledServer,
+    ) -> Result<(), String> {
         let mut failed: Vec<String> = Vec::new();
         let mut server = self.pool.choose_wait_server(&failed);
+        polled_now.set(&server);
         // The error answers of the polled server to the transaction request, in a row.
         let mut error_answers = 0u32;
         let tx_text = format!("{:?}", tx_hash);
@@ -1232,6 +1555,7 @@ impl ElectrumClient {
                 error!("No Electrum server to poll for the transaction {:?}, retrying", tx_hash);
                 Timer::sleep(check_every as f64).await;
                 server = self.pool.choose_wait_server(&failed);
+                polled_now.set(&server);
                 if let Some(next) = &server {
                     self.pool
                         .log_wait_server_change(&tx_text, None, next, "no server before");
@@ -1274,6 +1598,7 @@ impl ElectrumClient {
                             failed.push(addr.clone());
                         }
                         server = self.pool.choose_wait_server(&failed);
+                        polled_now.set(&server);
                         if let Some(next) = server.as_ref().filter(|next| **next != addr) {
                             self.pool.log_wait_server_change(&tx_text, Some(&addr), next, reason);
                         }
@@ -1299,6 +1624,7 @@ impl ElectrumClient {
                                 if e.error.is_transport() {
                                     failed.push(addr.clone());
                                     server = self.pool.choose_wait_server(&failed);
+                                    polled_now.set(&server);
                                     error_answers = 0;
                                     if let Some(next) = server.as_ref().filter(|next| **next != addr) {
                                         self.pool
@@ -1317,15 +1643,25 @@ impl ElectrumClient {
                 },
             }
 
-            // The poll did not end the wait: leave the server when it is out of date and another is up to date.
+            // The poll did not end the wait: leave the server when it is out of date, or not a maintained connection,
+            // and a maintained connection is up to date.
             let polled = server.clone().unwrap_or(addr);
-            if let Some(next) = self.pool.wait_server_after_out_of_date(&polled, &failed) {
-                self.pool
-                    .log_wait_server_change(&tx_text, Some(&polled), &next, "out of date");
+            let moved = self
+                .pool
+                .wait_server_after_out_of_date(&polled, &failed)
+                .map(|next| (next, "out of date"))
+                .or_else(|| {
+                    self.pool
+                        .wait_server_after_not_maintained(&polled, &failed)
+                        .map(|next| (next, WAIT_NOT_KEPT_CONNECTED))
+                });
+            if let Some((next, reason)) = moved {
+                self.pool.log_wait_server_change(&tx_text, Some(&polled), &next, reason);
                 // A server that failed earlier and is up to date again is back in the choice.
                 let was_failed = failed.contains(&next);
                 failed.retain(|failed_addr| *failed_addr != next);
                 server = Some(next);
+                polled_now.set(&server);
                 error_answers = 0;
                 if was_failed {
                     // Back on a server that failed: keep the pace of the polls.
@@ -1927,8 +2263,13 @@ impl ElectrumClient {
     }
 
     /// https://electrumx.readthedocs.io/en/latest/protocol-methods.html#blockchain-transaction-broadcast
+    /// The error does not hold the hex of `tx`.
     pub fn blockchain_transaction_broadcast(&self, tx: BytesJson) -> RpcRes<H256Json> {
-        rpc_func!(self, "blockchain.transaction.broadcast", tx)
+        let tx_bytes = tx.0.clone();
+        Box::new(
+            rpc_func!(self, "blockchain.transaction.broadcast", tx)
+                .map_err(move |e| broadcast_error_without_tx(e, &tx_bytes)),
+        )
     }
 
     /// https://electrumx.readthedocs.io/en/latest/protocol-methods.html#blockchain-estimatefee
@@ -1968,7 +2309,7 @@ impl ElectrumClient {
                         }
                         let count = usize::try_from(headers.count)
                             .map_to_mm(|e| UtxoRpcError::InvalidResponse(e.to_string()))?;
-                        let block_headers = match policy.read_list(&headers.hex.0, count) {
+                        let block_headers = match policy.read_list(&headers.hex.0, count, from) {
                             Ok(headers) => headers,
                             Err(e) => {
                                 return MmError::err(UtxoRpcError::InvalidResponse(e.reason(|e| format!("{:?}", e))))
@@ -2012,6 +2353,7 @@ impl ElectrumClient {
                             },
                             value: unspent.value,
                             height: unspent.height,
+                            confirmation: UnspentConfirmation::from_electrum_height(unspent.height),
                         })
                         .collect()
                 }),
@@ -2058,6 +2400,34 @@ impl ElectrumClient {
     }
 }
 
+// The reads of the room check of the wallet's chain of unconfirmed transactions (`crate::utxo::chain_room`), in a
+// block of their own so that a test can mock them.
+#[cfg_attr(test, mockable)]
+impl ElectrumClient {
+    /// The distinct heights of the chain tip that the maintained connections have reported, ascending; empty when none
+    /// has reported one. The servers push them, so this sends no request.
+    pub(crate) fn reported_tips(&self) -> Vec<u64> { self.pool.reported_tips() }
+
+    /// https://electrumx.readthedocs.io/en/latest/protocol-methods.html#blockchain-scripthash-get-mempool
+    /// The waiting transactions of every given script hash, in one request message, in the order requested.
+    pub fn scripthash_get_mempool_batch(&self, hashes: Vec<String>) -> RpcRes<Vec<Vec<ElectrumMempoolEntry>>> {
+        let requests = hashes
+            .iter()
+            .map(|hash| rpc_req!(self, "blockchain.scripthash.get_mempool", hash));
+        self.batch_rpc(requests)
+    }
+
+    /// https://electrumx.readthedocs.io/en/latest/protocol-methods.html#blockchain-transaction-get
+    /// The serialized transactions of every given id, in one request message, in the order requested.
+    pub fn blockchain_transaction_get_batch(&self, txids: Vec<H256Json>) -> RpcRes<Vec<BytesJson>> {
+        let verbose = false;
+        let requests = txids
+            .iter()
+            .map(|txid| rpc_req!(self, "blockchain.transaction.get", txid, verbose));
+        self.batch_rpc(requests)
+    }
+}
+
 fn unspents_to_infos(unspents: &[ElectrumUnspent]) -> Vec<UnspentInfo> {
     unspents
         .iter()
@@ -2068,6 +2438,7 @@ fn unspents_to_infos(unspents: &[ElectrumUnspent]) -> Vec<UnspentInfo> {
             },
             value: unspent.value,
             height: unspent.height,
+            confirmation: UnspentConfirmation::from_electrum_height(unspent.height),
         })
         .collect()
 }
@@ -2092,6 +2463,7 @@ impl UtxoRpcClientOps for ElectrumClient {
                             },
                             value: unspent.value,
                             height: unspent.height,
+                            confirmation: UnspentConfirmation::from_electrum_height(unspent.height),
                         })
                         .collect()
                 }),
@@ -2267,9 +2639,9 @@ impl UtxoRpcClientOps for ElectrumClient {
         &self,
         starting_block: u64,
         count: NonZeroU64,
-        coin_variant: CoinVariant,
+        layout: &'static dyn HeaderLayout,
     ) -> UtxoRpcFut<u32> {
-        self.get_median_time_past_with_policy(starting_block, count, HeaderReadPolicy::with_layout(coin_variant))
+        self.get_median_time_past_with_policy(starting_block, count, HeaderReadPolicy::with_layout(layout))
     }
 
     fn get_median_time_past_with_policy(
@@ -2278,45 +2650,10 @@ impl UtxoRpcClientOps for ElectrumClient {
         count: NonZeroU64,
         policy: HeaderReadPolicy,
     ) -> UtxoRpcFut<u32> {
-        let from = if starting_block <= count.get() {
-            0
-        } else {
-            starting_block - count.get() + 1
-        };
-        let selfi = self.clone();
+        let window = self.window_block_times(starting_block, count, policy);
         let fut = async move {
-            let res = selfi
-                .blockchain_block_headers(from, count)
-                .compat()
-                .await
-                .map_to_mm(UtxoRpcError::from)?;
-            if res.count == 0 {
-                return MmError::err(UtxoRpcError::InvalidResponse("Server returned zero count".to_owned()));
-            }
-            let count = usize::try_from(res.count).map_to_mm(|e| UtxoRpcError::InvalidResponse(e.to_string()))?;
-            // Step 1 is the layout-aware read of the policy; steps 2 to 4 (CRD ch.37 R37.5.10a) run only when
-            // it fails.
-            let mut timestamps = read_window_times(
-                &policy,
-                &selfi.coin_ticker,
-                &res.hex.0,
-                count,
-                from,
-                now_ms() / 1000,
-                |height| {
-                    let client = selfi.clone();
-                    async move {
-                        client
-                            .blockchain_block_header(height)
-                            .compat()
-                            .await
-                            .map(|bytes| bytes.0)
-                            .map_to_mm(UtxoRpcError::from)
-                    }
-                },
-            )
-            .await?;
-            // can unwrap because count is non zero
+            let mut timestamps = window.compat().await?;
+            // can unwrap because the window read returns at least one time
             Ok(median(timestamps.as_mut_slice()).unwrap())
         };
         Box::new(fut.boxed().compat())
@@ -2334,7 +2671,7 @@ impl UtxoRpcClientOps for ElectrumClient {
     ) -> Result<u64, MmError<UtxoRpcError>> {
         let header_bytes = self.blockchain_block_header(height).compat().await?;
         let header = policy
-            .read_header(&header_bytes.0)
+            .read_header(&header_bytes.0, height)
             .map_to_mm(|e| UtxoRpcError::InvalidResponse(e.reason(|e| format!("{:?}", e))))?;
         Ok(header.time as u64)
     }
@@ -2363,6 +2700,7 @@ impl ElectrumClientImpl {
             retired_owners: StdMutex::new(HashSet::new()),
             release_note: std::sync::OnceLock::new(),
             readiness_probes: ReadinessProbes::default(),
+            chain_time_probes: ReadinessProbes::for_purpose(ProbePurpose::ChainTime),
         }
     }
 
@@ -2649,12 +2987,15 @@ impl CertRefusal {
     }
 }
 
-/// Why a session could not be opened: the text of the failure and, when the TLS library refused the server's
-/// certificate, the kind of the refusal.
+/// Why a session could not be opened: the text of the failure, when the TLS library refused the server's
+/// certificate, the kind of the refusal, and whether the server's key matched none of the pins.
 #[derive(Debug)]
 pub(crate) struct OpenFailure {
     pub(crate) text: String,
     pub(crate) cert_refusal: Option<CertRefusal>,
+    /// The server's key matched none of the `spki_sha256` pins (CRD ch.38 R38.6.4n item 5). Read from the marker the
+    /// failed handshake carries, never from `text`, so that it stays when a layer wraps or prefixes the text.
+    pub(crate) key_mismatch: bool,
 }
 
 impl From<String> for OpenFailure {
@@ -2662,6 +3003,7 @@ impl From<String> for OpenFailure {
         OpenFailure {
             text,
             cert_refusal: None,
+            key_mismatch: false,
         }
     }
 }
@@ -2683,6 +3025,41 @@ fn cert_refusal_of(error: &io::Error) -> Option<CertRefusal> {
         CertificateError::UnknownIssuer => CertRefusal::UnknownIssuer,
         _ => CertRefusal::Other,
     })
+}
+
+/// The marker of a server key that matched none of the `spki_sha256` pins (CRD ch.38 R38.6.4n item 5): the error that
+/// the I/O error of the failed handshake carries. Its text is the text of the rule, so a user or a log reader sees
+/// exactly that text; the pool tells a mismatch by the marker (see [`key_mismatch_of`]), never by the text.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+struct KeyMismatch;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl fmt::Display for KeyMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(SPKI_MISMATCH) }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::error::Error for KeyMismatch {}
+
+/// Whether a failed connection attempt carries the marker [`KeyMismatch`], as its own error or anywhere in the chain of
+/// errors that one wraps, so that a layer that wraps the error keeps the marker.
+#[cfg(not(target_arch = "wasm32"))]
+fn key_mismatch_of(error: &io::Error) -> bool {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(current) = cause {
+        if current.is::<KeyMismatch>() {
+            return true;
+        }
+        // The error an I/O error wraps is its `get_ref`; its `source` would skip that error.
+        cause = match current.downcast_ref::<io::Error>() {
+            Some(io_error) => io_error
+                .get_ref()
+                .map(|inner| inner as &(dyn std::error::Error + 'static)),
+            None => current.source(),
+        };
+    }
+    false
 }
 
 /// Connects the server and starts the tasks that move the bytes of the session. Resolving the
@@ -2751,9 +3128,9 @@ async fn open_session_with_tls(
                         .map_ok(ElectrumStream::Tls)
                         .map_err(move |e| match &mismatch {
                             // A key that matches no pin is reported in the words of R38.6.4n item 5, not in the TLS
-                            // library's.
+                            // library's, and carries the marker the pool tells a mismatch by.
                             Some(mismatch) if mismatch.load(AtomicOrdering::SeqCst) => {
-                                io::Error::new(io::ErrorKind::InvalidData, SPKI_MISMATCH)
+                                io::Error::new(io::ErrorKind::InvalidData, KeyMismatch)
                             },
                             _ => e,
                         })
@@ -2765,6 +3142,7 @@ async fn open_session_with_tls(
     let stream = connect_f.await.map_err(|e| OpenFailure {
         text: e.to_string(),
         cert_refusal: cert_refusal_of(&e),
+        key_mismatch: key_mismatch_of(&e),
     })?;
     stream.as_ref().set_nodelay(true).map_err(|e| e.to_string())?;
     let started_at = now_float();
@@ -4051,6 +4429,153 @@ mod tls_tests {
         }
     }
 
+    /// R38.6.4n items 1 and 5 as built: every colon is removed, wherever it stands, before the check for 64 hexadecimal
+    /// digits. The usual form is 32 byte pairs separated by colons.
+    #[test]
+    fn t38_6_4n_every_colon_is_removed_before_the_64_digit_check() {
+        let pin = "0123456789abcdef".repeat(4);
+        let expected = Ok(vec![<[u8; 32]>::try_from(hex::decode(&pin).unwrap()).unwrap()]);
+        let pairs: Vec<String> = pin
+            .as_bytes()
+            .chunks(2)
+            .map(|pair| String::from_utf8(pair.to_vec()).unwrap())
+            .collect();
+        let every_digit: String = pin.chars().map(|digit| format!("{}:", digit)).collect();
+        for accepted in [
+            // 64 digits, in either case.
+            pin.clone(),
+            pin.to_uppercase(),
+            // 32 pairs joined by colons, in either case and in mixed case.
+            pairs.join(":"),
+            pairs.join(":").to_uppercase(),
+            format!("{}:{}", pairs[..16].join(":").to_uppercase(), pairs[16..].join(":")),
+            // Colons in other positions are removed too.
+            format!(":{}", pin),
+            format!("{}:", pin),
+            format!("::{}::", pairs.join("::")),
+            format!("{}:{}", &pin[..1], &pin[1..]),
+            every_digit,
+        ] {
+            assert_eq!(parse_spki_pins(&json::json!(accepted)), expected, "{}", accepted);
+        }
+
+        // Not 64 hexadecimal digits once the colons are removed: malformed, with the text of the rule, and the value is
+        // not echoed.
+        let malformed = Err("spki_sha256 is not a 64-digit hexadecimal SHA-256 digest".to_owned());
+        let marker = "feedfacecafe";
+        for bad in [
+            pairs[..31].join(":"),
+            format!("{}:00", pairs.join(":")),
+            format!("{}:{}", pairs[..31].join(":"), "0g"),
+            format!("{}:{}", pairs[..30].join(":"), marker),
+            format!("{} {}", &pin[..32], &pin[32..]),
+            format!("{}-{}", &pin[..32], &pin[32..]),
+            format!("{};{}", &pin[..32], &pin[32..]),
+            ":".to_owned(),
+        ] {
+            let outcome = parse_spki_pins(&json::json!(bad));
+            assert_eq!(outcome, malformed, "{}", bad);
+            assert_eq!(parse_spki_pins(&json::json!([pin, bad])), malformed, "{}", bad);
+        }
+        let echoed = parse_spki_pins(&json::json!(format!("{}:{}", pairs[..30].join(":"), marker)));
+        assert!(!format!("{:?}", echoed).contains(marker));
+    }
+
+    /// The marker of a key mismatch is found through layers that wrap the error and prefix its text; the text alone is no
+    /// marker (R38.6.4n item 5).
+    #[test]
+    fn t38_6_4n_the_mismatch_marker_survives_wrapping_and_the_text_alone_is_none() {
+        #[derive(Debug)]
+        struct Prefixed(Box<dyn std::error::Error + Send + Sync>);
+        impl fmt::Display for Prefixed {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "while connecting: {}", self.0) }
+        }
+        impl std::error::Error for Prefixed {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> { Some(self.0.as_ref()) }
+        }
+
+        let bare = io::Error::new(io::ErrorKind::InvalidData, KeyMismatch);
+        assert_eq!(bare.to_string(), SPKI_MISMATCH);
+        assert!(key_mismatch_of(&bare));
+
+        let prefixed = io::Error::other(Prefixed(Box::new(KeyMismatch)));
+        assert_eq!(prefixed.to_string(), format!("while connecting: {}", SPKI_MISMATCH));
+        assert!(key_mismatch_of(&prefixed));
+
+        let inside_io = io::Error::other(Prefixed(Box::new(io::Error::new(
+            io::ErrorKind::InvalidData,
+            KeyMismatch,
+        ))));
+        assert!(key_mismatch_of(&inside_io));
+        let io_in_io = io::Error::other(bare);
+        assert!(key_mismatch_of(&io_in_io));
+
+        for other in [
+            io::Error::new(io::ErrorKind::InvalidData, SPKI_MISMATCH),
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                rustls::Error::General(SPKI_MISMATCH.to_owned()),
+            ),
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer),
+            ),
+            io::Error::other(Prefixed(Box::new(io::Error::from(io::ErrorKind::UnexpectedEof)))),
+            io::Error::from(io::ErrorKind::ConnectionRefused),
+        ] {
+            assert!(!key_mismatch_of(&other), "{}", other);
+        }
+    }
+
+    /// A failure whose text a layer wrapped on the way still logs the WARN of R38.6.4n item 5, once per refusal and in
+    /// the words of the rule, and the server is suspended, not removed. A failure without the marker logs no such line,
+    /// whatever its text says.
+    #[test]
+    fn t38_6_4n_a_mismatch_with_a_wrapped_text_is_still_warned_about_once_per_refusal() {
+        let capturing = install_log_capture();
+        let ticker = "PINWRAPPED";
+        let addr = "wrapped.test:50002";
+        let client = pool_of(ticker, &[ElectrumRpcRequest {
+            spki_sha256: Some(json::json!(pin_of(&KeyPair::generate().unwrap()))),
+            ..request_of(addr.to_owned(), ElectrumProtocol::SSL)
+        }]);
+        let fail = |text: &str, key_mismatch: bool| {
+            client
+                .pool
+                .open_failed_for_test(addr, OpenFailure {
+                    text: text.to_owned(),
+                    cert_refusal: None,
+                    key_mismatch,
+                })
+                .expect("a listed server")
+        };
+
+        let wrapped = format!("while connecting: [{}]", SPKI_MISMATCH);
+        let prefixed = format!("TLS handshake: {}", SPKI_MISMATCH);
+        // The text goes on as it came; only the WARN line is in the words of the rule.
+        assert_eq!(fail(&wrapped, true), wrapped);
+        assert_eq!(fail(&prefixed, true), prefixed);
+        let snapshot = client.pool_snapshot();
+        let server = snapshot
+            .iter()
+            .find(|server| server.addr == addr)
+            .expect("a listed server");
+        assert!(!server.removed);
+        assert!(server.suspended_until.is_some());
+
+        // The same text without the marker is no mismatch.
+        assert_eq!(fail(SPKI_MISMATCH, false), SPKI_MISMATCH);
+
+        if capturing {
+            assert_eq!(warns_about(ticker), vec![
+                format!(
+                    "WARN {ticker}: Electrum server {addr}: {SPKI_MISMATCH}"
+                );
+                2
+            ]);
+        }
+    }
+
     #[test]
     fn t38_6_4n_a_server_entry_with_a_pin_is_classified_when_it_is_read() {
         let pin = pin_of(&KeyPair::generate().unwrap());
@@ -4197,7 +4722,8 @@ mod tls_tests {
                     "WARN PINMISMATCH: Electrum server {}:{}: the server's key does not match spki_sha256",
                     PIN_HOST, server.port
                 );
-                assert_eq!(warns, vec![expected.clone(), expected]);
+                // One line for each attempt: both activations make three rounds (CRD ch.64 R64.8 item 2).
+                assert_eq!(warns, vec![expected; 6]);
             }
         });
     }
@@ -4437,6 +4963,10 @@ mod tls_tests {
             None
         );
         assert_eq!(
+            cert_refusal_of(&io::Error::new(io::ErrorKind::InvalidData, KeyMismatch)),
+            None
+        );
+        assert_eq!(
             cert_refusal_of(&io::Error::from(io::ErrorKind::ConnectionRefused)),
             None
         );
@@ -4487,6 +5017,7 @@ mod tls_tests {
                 .err()
                 .expect("the certificate is not for this name");
                 assert_eq!(failure.cert_refusal, Some(CertRefusal::WrongName));
+                assert!(!failure.key_mismatch);
 
                 // A key that matches no pin is not a refusal of the certificate.
                 let cert = certificate_for(key, &[PIN_HOST], |_| {});
@@ -4496,6 +5027,7 @@ mod tls_tests {
                     .expect_err("the key is not the pinned one");
                 assert_eq!(failure.text, SPKI_MISMATCH);
                 assert_eq!(failure.cert_refusal, None);
+                assert!(failure.key_mismatch);
             }
 
             // Nothing listens: the connection is refused, not the certificate.
@@ -4507,6 +5039,7 @@ mod tls_tests {
                 .err()
                 .expect("nothing listens");
             assert_eq!(failure.cert_refusal, None);
+            assert!(!failure.key_mismatch);
         });
     }
 
@@ -4713,12 +5246,16 @@ mod tls_tests {
                 assert_eq!(failures_of(&client, addr), 1);
             }
             if capturing {
-                // The mismatch keeps its own line and gets no second one; the two others have none.
-                assert_eq!(warns_about(ticker), vec![format!(
-                    "WARN {ticker}: Electrum server {mismatched_addr}: {SPKI_MISMATCH}"
-                )]);
+                // The mismatch keeps its own line in each of the three rounds (CRD ch.64 R64.8 item 2) and gets no other
+                // one; the two others have none.
+                assert_eq!(warns_about(ticker), vec![
+                    format!(
+                        "WARN {ticker}: Electrum server {mismatched_addr}: {SPKI_MISMATCH}"
+                    );
+                    3
+                ]);
                 for addr in [&down_addr, &closing_addr, &mismatched_addr] {
-                    assert_eq!(debug_failures(ticker, addr), 1);
+                    assert_eq!(debug_failures(ticker, addr), 3);
                 }
             }
         });

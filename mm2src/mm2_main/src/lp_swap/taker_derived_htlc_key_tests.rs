@@ -189,3 +189,105 @@ fn t27_a_taker_swap_resumes_with_the_key_it_recorded() {
     };
     assert!(err.contains(&uuid.to_string()) && err.contains("not resumed"), "{err}");
 }
+
+/// A kick-start that ends before the swap takes its places back releases those a coin's check entered before: the
+/// saved record cannot be loaded, the swap is finished already, or the swap's lock cannot be taken.
+#[test]
+fn a_taker_kick_start_that_ends_early_releases_the_places_a_check_entered() {
+    use crate::mm2::lp_swap::chain_places::chain_places_tests::{coins_with_entered_places, node_with_swaps_dir,
+                                                                node_without_swaps_dir, reserved};
+    let finished: TakerSavedSwap = json::from_str(SAVED).unwrap();
+    let uuid = finished.uuid;
+    let kick_start = |ctx: &MmArc, coins: &(MmCoinEnum, MmCoinEnum)| {
+        block_on(run_taker_swap(
+            RunTakerSwapInput::KickStart {
+                maker_coin: coins.0.clone(),
+                taker_coin: coins.1.clone(),
+                swap_uuid: uuid,
+            },
+            ctx.clone(),
+        ));
+        (reserved(&coins.0), reserved(&coins.1))
+    };
+
+    let ctx = node_with_swaps_dir();
+    let coins = coins_with_entered_places(&ctx, uuid, false);
+    assert_eq!(kick_start(&ctx, &coins), (0, 0), "no saved record");
+
+    let ctx = node_with_swaps_dir();
+    let coins = coins_with_entered_places(&ctx, uuid, false);
+    let finished = crate::mm2::lp_swap::recorded_by_taker(finished, &ctx);
+    block_on(SavedSwap::Taker(finished).save_to_db(&ctx)).unwrap();
+    let (_, command) = block_on(TakerSwap::load_from_db_by_uuid(
+        ctx.clone(),
+        coins.0.clone(),
+        coins.1.clone(),
+        &uuid,
+    ))
+    .unwrap();
+    assert!(command.is_none(), "the record is loaded and has no next step");
+    assert_eq!(kick_start(&ctx, &coins), (0, 0), "a finished swap");
+
+    let ctx = node_without_swaps_dir();
+    let coins = coins_with_entered_places(&ctx, uuid, false);
+    assert_eq!(kick_start(&ctx, &coins), (0, 0), "the lock cannot be taken");
+}
+
+/// The same for a swap that is not resumed because its HTLC key is not the one this wallet derives
+/// (CRD ch.39 R39.5.11).
+#[test]
+fn a_taker_kick_start_refused_for_its_htlc_key_releases_the_places_a_check_entered() {
+    use crate::mm2::lp_swap::chain_places::chain_places_tests::{coins_with_entered_places, node_with_swaps_dir,
+                                                                reserved};
+    BASE_SECRET.with(|b| b.set(vector_base_key("maker").private().secret.take()));
+    TestCoin::ticker.mock_safe(|_| MockResult::Return("ARRR"));
+    TestCoin::swap_contract_address.mock_safe(|_| MockResult::Return(None));
+    TestCoin::derives_swap_htlc_key.mock_safe(|_| MockResult::Return(true));
+    TestCoin::derive_swap_htlc_key_pair.mock_safe(|_, input| {
+        let base = key_pair_from_secret(&BASE_SECRET.with(Cell::get)).unwrap();
+        MockResult::Return(coins::z_coin::derive_swap_htlc_key_pair(&base, input))
+    });
+    let mut saved: TakerSavedSwap = json::from_str(SAVED).unwrap();
+    saved.events.truncate(1);
+    if let TakerSwapEvent::Started(ref mut data) = saved.events[0].event {
+        data.maker_coin_htlc_pubkey = Some(H264::from(vector_taker_arrr_pub().as_slice()).into());
+    }
+    let uuid = saved.uuid;
+    let ctx = node_with_swaps_dir();
+    // The maker coin derives its key and is the mocked coin; the taker coin has the ledger.
+    let arrr = MmCoinEnum::Test(TestCoin::default());
+    let (_, taker_coin) = coins_with_entered_places(&ctx, uuid, false);
+    let saved = crate::mm2::lp_swap::recorded_by_taker(saved, &ctx);
+    block_on(SavedSwap::Taker(saved).save_to_db(&ctx)).unwrap();
+    let (swap, command) = block_on(TakerSwap::load_from_db_by_uuid(
+        ctx.clone(),
+        arrr.clone(),
+        taker_coin.clone(),
+        &uuid,
+    ))
+    .unwrap();
+    assert!(command.is_some(), "the swap has a next step");
+    assert!(swap.check_rederived_htlc_keys().is_err());
+    drop(swap);
+
+    let released: std::sync::Arc<std::sync::Mutex<Vec<coins::SwapKey>>> = Default::default();
+    let seen = released.clone();
+    TestCoin::release_chain_places.mock_safe(move |_, key| {
+        seen.lock().unwrap().push(*key);
+        MockResult::Return(())
+    });
+    block_on(run_taker_swap(
+        RunTakerSwapInput::KickStart {
+            maker_coin: arrr,
+            taker_coin: taker_coin.clone(),
+            swap_uuid: uuid,
+        },
+        ctx,
+    ));
+    assert_eq!(reserved(&taker_coin), 0);
+    assert_eq!(
+        *released.lock().unwrap(),
+        vec![*uuid.as_bytes()],
+        "the maker coin's places"
+    );
+}

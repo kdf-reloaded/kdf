@@ -225,6 +225,12 @@ failure, never when a server answered that the name does not exist. No other res
 asked. With `"system"`, the default, the node keeps no earlier answers: a name your computer's
 resolver cannot resolve fails until it can.
 
+**Many lookups at once.** With `"system"`, the default, the node asks your computer's resolver
+for at most 32 names at a time, and further lookups wait their turn. Lookups of the same name at
+the same moment are made once. When the resolver reports a temporary failure, the node asks once
+more after a second. A wallet that enables many coins at start would otherwise send hundreds of
+lookups in one burst, which the resolver of a home or office network may leave partly unanswered.
+
 **When a name can't be resolved.** Only the connection that needed it fails, and it is retried
 as usual. The node keeps running. A warning, at most once per hour per name, says which resolver
 was asked and that `dns_resolver` chooses it.
@@ -406,6 +412,53 @@ count. The remedy is the same in both cases: remove the servers that follow the 
 the coin's list, or activate the coin with servers that agree. The checks are on by default and the
 top-level `MM2.json` boolean `electrum_tip_checks` set to `false` turns them off.
 
+### When a Coin's Server Fails
+
+This applies to Electrum servers, to the `lightwalletd` endpoints of a shielded coin and to the nodes of an EVM coin.
+It does not apply to the nodes of TRON, Solana, Tendermint and Sia coins.
+
+When a server does not answer, drops the connection or answers with a failure, the node sets it aside for a
+while and uses the coin's other servers first. The server comes back by itself. No failure removes it for good,
+so you need not enable the coin again.
+
+- *How long:* 20 seconds after the first failure, then 40, 80, 160 and so on with each further failure in a row, up
+  to one hour. The time doubles only while at least three servers of the coin are free; with one or two servers it
+  is always 20 seconds.
+- *A server that asks the node to slow down* is left alone for at least 5 minutes.
+- *When every server is set aside,* a request asks them all the same before it fails. The exceptions are an Electrum
+  server that asked the node to slow down and one that rejected the protocol version: these are asked again only
+  when their time is over.
+- *When you enable a coin* and no server answers, the node tries up to three times before it reports the error.
+- *An EVM node that was down when you enabled the coin* stays in the coin's list and is used once it answers. Before
+  an EVM node is used again, it has to pass a short check. The tokens of a coin use the same record of its nodes.
+
+Two optional top-level `MM2.json` keys change the lengths, for all coins:
+
+| Key | Meaning | Default |
+|---|---|---|
+| `node_hold_start_s` | the time after the first failure, in seconds | `20` |
+| `node_hold_cap_s` | the longest time, in seconds | `3600` |
+
+```json
+{
+  "node_hold_start_s": 20,
+  "node_hold_cap_s": 600,
+  ...
+}
+```
+
+Each is a whole number above 0, and the first is not above the second; an absent key or `null` gives the default.
+Any other value stops the node at start with an error naming the key. The longest time always wins: with
+`"node_hold_cap_s": 60` a server that asks the node to slow down is left alone for 60 seconds only.
+
+The request `electrum_servers` shows for each Electrum server of a coin whether it is set aside and why
+(`hold_reason`).
+
+> **Compatibility:** a KDF Reloaded addition. Nothing changes for other nodes. See
+> [GLEEC compatibility](GLEEC_COMPATIBILITY.md).
+
+Read more: CRD chapter 64, with chapter 35 (EVM), chapter 38 (Electrum) and chapter 39 (`lightwalletd`).
+
 ### Swap evidence from one host
 
 Before a swap refunds, or uses the swap's secret, the chain reads it rests on must agree between two
@@ -419,8 +472,23 @@ the two-host rule while one of them does not answer. The top-level `MM2.json` bo
 until a second host is listed or `swap_evidence_node` is set. The setting covers the bchd servers of
 an SLP token's platform as well: a BCH platform whose `bchd_urls` name exactly one host trusts it
 for the token's reads, its activation answer carries `"swap_evidence_single_bchd_host": true`, and
-one warning names the platform. This is a Reloaded addition; the row in
-[GLEEC_COMPATIBILITY](GLEEC_COMPATIBILITY.md) describes it.
+one warning names the platform. A refund of the node's own payment is sent on one host's answer
+when fewer than two hosts answer, with this setting `true` or `false`, in a swap of version two
+only from a refund step or from `recover_funds_of_swap`; it counts as done only once the refund is
+confirmed by agreed reads (see
+[CRD ch.51 §51.6G](reloaded-rewrite/51-legacy-v1-swap-state-machine.md), and for swaps of
+version two [CRD ch.52](reloaded-rewrite/52-swap-v2-state-machine.md) after R34). This is a Reloaded
+addition; the row in [GLEEC_COMPATIBILITY](GLEEC_COMPATIBILITY.md) describes it.
+
+> **Version-two swaps in 0.6.0:** version-two swaps are not ready in this release; leave
+> `use_trading_proto_v2` off. The release starts no new version-two swap, but it resumes unfinished
+> ones loaded from a GLEEC or Komodo node, whatever the switch says. A version-two swap whose chain
+> reads stay undetermined until its refund deadline ends as aborted, and in four such endings
+> `recover_funds_of_swap` refuses it although its message names that call: the CHANGELOG's known
+> limitations list them. Finish version-two swaps in the old node before moving, and for any
+> version-two swap list servers on three or more hosts for both coins and keep them reachable until
+> the swap has finished: with two hosts, one that stops answering before the swap has reached a
+> refund step ends it this way. From 0.7.0, `recover_funds_of_swap` recovers these four endings.
 
 ### Swap evidence readiness
 
@@ -438,6 +506,187 @@ answers again. Three top-level `MM2.json` keys tune this; absent or `null` means
 | `swap_evidence_host_log_interval_s` | whole number of seconds, at least 0: how often a silent host's line repeats while nothing changes | `3600` |
 
 An invalid value stops the start with an error naming the key. This is a Reloaded addition.
+
+### EVM nodes that can read the swap history
+
+A swap of an EVM coin or an ERC20 token reads the swap contract's event logs back to the swap's payment. After an
+EVM platform is enabled, the node checks in the background what each of its nodes can serve, and checks again once an
+hour. It asks for the newest block and an older one, the swap contract's state, the contract's logs at the tip and
+at the swap depth, and the fee methods. The swap depth is twice the longest default swap lock time, 2 × 31,200
+seconds, counted in the chain's own blocks, plus 12 blocks. Enabling does not wait for this check. The node's ordinary answers keep what it learned up to date.
+
+A node can read the swap history when it serves the swap contract's logs and does not answer that the blocks within the
+swap depth are pruned or too old. It serves the logs by `eth_getLogs` or, when it refuses that request, through a filter
+(`eth_newFilter`, then `eth_getFilterLogs`). A node not checked yet counts as able; a node that refuses `eth_getLogs`
+counts only once the filter has worked. A node whose log reads in the hourly check get HTTP 429 or another failure
+status, while it answers its other requests, does not count until a log read of it succeeds. For a new swap only the
+hosts with such a node count:
+
+- A coin listed with two or more hosts needs two such hosts, whatever `swap_evidence_allow_single_host` says. Until a
+  second one is back, its orders pause and a new swap is refused with "fewer than two hosts can read the swap history".
+- A coin with a trusted node (`swap_evidence_node`, or the one host of a coin listed with one host) needs that node to
+  be able. Otherwise the text is "the trusted node cannot read the swap history".
+
+A running swap is not affected; its reads still ask every node.
+
+The request `node_status` (mmrpc 2.0, param `coin`) shows this for an EVM coin, per configured node:
+- its host-only name and position;
+- its hold;
+- whether it serves `eth_getLogs`, and its log window;
+- how its logs are read now (`logs_via`: `get_logs`, `filter`, `none` or `unknown`), and the state of the filter route
+  (`filter_logs`). A filter route that did not work is tried again after an hour;
+- how deep it was seen to read (`lookback`), and whether its log reads in the hourly check failed at the HTTP level
+  (`log_probe_failed`: `null`, or the reason `slow_down` or `http_status` and the time);
+- whether the swap contract and fee calls work;
+- the time of its last check, and whether it is able;
+- how many requests were sent to it since the platform coin was activated (for a token too), in all and by method
+  (`calls`).
+
+The answer also gives the swap depth and the number of able hosts, the time the request counts started
+(`calls_since`) and the same counts by what started the requests (`calls_by_caller`, for example `my_balance`,
+`order_check`, `swap` or `node_check`; work not tagged counts as `other`). A token answers its platform's nodes.
+The request sends nothing to a node and changes nothing, and its answer holds no URL path, query, key or error text
+of a node. Another coin family answers `FamilyNotSupported`.
+
+Once an hour, when requests were sent in that hour, the node writes one INFO line per EVM platform with the hour's
+total, by method and by caller, for example
+`[ETH] EVM node requests in the last 3600 s: 412; by method: eth_call 230, ...`. The line names no node. Requests to
+TRON nodes are not counted.
+
+> **Compatibility:** a KDF Reloaded addition. GLEEC KDF has no such request. See
+> [GLEEC compatibility](GLEEC_COMPATIBILITY.md).
+
+Read more: CRD chapter 35 (status note of 2026-12-19 after T35.56), chapter 51 (status note of 2026-12-19 on hosts
+that can read the swap history) and chapter 64 (status note of 2026-12-19 after D64.3); for the filter route, chapter 17
+(status note of 2026-12-21 after R17.8.2); for the request counts, chapter 35 (status note of 2026-12-26 after
+T35.67).
+
+### EVM node API keys
+
+Some node providers want an API key. There are three ways to send one:
+
+- **In the URL.** Put the key in the URL's path or query, if the provider takes it there, for example
+  `https://rpc.example.org/v1/YOUR_KEY` or `https://rpc.example.org/?key=YOUR_KEY`. This works as before.
+- **In a node's own `headers`.** An entry of the `nodes` list may carry an object of request headers that go to that
+  node only, for example
+  `{"url": "https://rpc.example.org/ethereum", "headers": {"X-API-Key": "YOUR_KEY"}}`. The legacy `enable` method
+  takes plain URL strings, so there use the URL or `node_headers`. The headers of an `http` node travel unencrypted, so
+  use `https` for a node with a key.
+- **For every node of one host, with `node_headers`.** The optional top-level `MM2.json` key `node_headers` maps a host
+  name to request headers:
+
+  ```json
+  "node_headers": {
+    "rpc.example.org": {"X-API-Key": "YOUR_KEY"}
+  }
+  ```
+
+  The headers go to every node whose URL is `https` and whose host is exactly that name, in any letter case and on
+  any port. A longer or shorter name never matches, so `rpc.example.org` does not match `eu.rpc.example.org`. A node
+  whose URL is `http` gets nothing from `node_headers`. When a node's own `headers` has a header of the same name, the
+  node's own one wins. The other names of the host are still added.
+
+The host is a bare name or IP address, with no `https://`, port or path. A header name must be a valid HTTP header
+name and a value a valid HTTP header value given as a string. The names `Host`, `Content-Length`, `Transfer-Encoding`
+and `Connection` describe the request itself and are refused. Otherwise the coin does not activate, and the error
+names the node's position and host, or `node_headers`, without repeating the header.
+
+`node_headers` applies to EVM coins and to TRON coins. For a TRON node, the order is the node's own header, then
+`node_headers`, then `tron_api_key` (see [TRON node list and API key](#tron-node-list-and-api-key)).
+
+Header values are secrets. No log line, error text, RPC answer or debug output shows them, they go to no other node,
+and no peer sees them. A request that carries a header does not follow a redirect, so the header never reaches
+another URL. A node is shown by its host only.
+
+In the browser (WASM) build, the browser first asks the provider, in a CORS preflight, which request headers the page
+may send. The node works only when its provider allows that header from the page's origin. Otherwise the node fails
+like a node that does not answer.
+
+A key does not change how nodes count for the agreement between hosts (see "Swap evidence from one host"). Two host
+names of one provider are still one operator, so list nodes of two different providers.
+
+> **Compatibility:** Komodo DeFi Framework and GLEEC KDF ignore the `headers` member of an EVM `nodes` entry and
+> `node_headers`; a client written for them never sends either. See [GLEEC compatibility](GLEEC_COMPATIBILITY.md).
+
+Read more: CRD chapter 35, R35.1.18.
+
+### Unconfirmed chain limit
+
+Nodes derived from Bitcoin Core refuse a transaction that would have more than 25 unconfirmed transactions in its
+chain, itself included (`too-long-mempool-chain`). So that a swap does not stop halfway, a UTXO coin starts no swap,
+and sends no withdraw, when the wallet's chain of unconfirmed transactions has no room for it. Two places are kept free
+for other sends, and the places that running swaps will still need are counted. When no room is left, `buy`, `sell`
+and `withdraw` answer "<ticker>: too many of this wallet's transactions are waiting for a block (<n> of <limit>); wait
+for the next block and try again", and a maker declines a request without an answer. When none of the maker's orders of
+a pair can be served, all of them are hidden until one can be, and `my_orders` gives the reason in `paused_reason`.
+
+Two effects can show exactly at the limit:
+
+- For a swap of QTUM with a QRC20 token, or of two QRC20 tokens, an order can stay visible, or a `buy` or `sell` can be
+  accepted, although one place is missing. The swap then ends before the taker fee is sent.
+- A request that the maker has accepted holds its place until the swap starts or the request times out (30 seconds).
+  Until the next order refresh after that, the orders of the pair can be hidden.
+
+The limit is 25 for every UTXO coin. The coin's entry in the coins file can set another one:
+
+| Key (coin entry) | Value | Default |
+|---|---|---|
+| `unconfirmed_chain_limit` | whole number, at least 0; `0` turns the check off | `25` |
+
+A QRC20 token uses the value of QTUM's entry and an SLP token the value of its BCH platform's entry, since they
+share that chain. An invalid value stops the coin's activation with an error naming the key. This is a Reloaded
+addition. Some nodes have no such limit, for example the Komodo daemon and Bitcoin Cash Node; for their coins the
+default still applies until their entries set the key.
+
+After a restart, a swap that was not finished keeps its places until it resumes, and it resumes only when both of its
+coins are enabled. While one of them is not enabled, the other coin has less room for new swaps and withdraws, even when
+the swap has already sent its payment. To free the places, enable the missing coin, or set the limit to `0`.
+
+Read more: CRD ch.51, status note of 2026-12-15 before §51.7.
+
+### Claim fee raises
+
+While the claim of a legacy swap waits to be mined, the node can send it again with a higher fee, so that the claim
+gets into a block before the counterparty can refund. The raises follow one schedule: 10 minutes after the send, then
+every 10 minutes, and every 3 minutes in the second half of the time before the counterparty can refund. Each raise is
+at least 10 % above the pending fee and at least the current fee, and a claim already mined is adopted instead. The
+variants of a claim are listed by `my_swap_recovery_status`. The swap's events and the messages to the other node do
+not change. TRON coins raise nothing.
+
+**EVM coins and ERC20 tokens.** The raises are on by default. The claim is signed again under the same nonce. On the
+platform coin a claim's fee never exceeds 10 % of the claimed value; on an ERC20 token it never exceeds four times the
+fee of the claim's first variant. When a raise would cost more, one replacement at exactly the cap is sent if that is
+still a step of 10 %, and the raises go on. A token's entry in the coins file can set its own cap:
+
+| Key (coin entry of an ERC20 token) | Value | Default |
+|---|---|---|
+| `claim_fee_raise_cap` | an amount of the platform coin, as a JSON number or a decimal string, at least 0; `0` turns the raises off for the token | four times the fee of the claim's first variant |
+
+The setting is read from the token's own entry only; the platform coin has no such setting. A value that is not such
+an amount stops the token's activation with an error naming the key. When the current fee is more than four times the
+fee of the claim's first variant, only one replacement goes out, at the cap and below the current fee; a higher
+`claim_fee_raise_cap` lets the raises follow the fee for such a token.
+
+**UTXO coins.** The raises are off by default. A coin's entry in the coins file turns them on:
+
+| Key (coin entry) | Value | Default |
+|---|---|---|
+| `claim_replaceable` | `true` or `false` | `false` |
+
+With `true`, every claim of a legacy swap on the coin signals replaceability (BIP 125) and carries the lock time 0, and
+a replacement pays its higher fee out of the claimed amount. A replacement also pays at least the node's minimum for a
+replacement, and the minimum a server names when it refuses one, but never more than 10 % of the claimed value. Set it
+only for a coin whose nodes accept BIP 125 replacements; without that, every replacement is refused and the first claim
+stays the only one. Some daemons accept them only with an option that is off by default: Rincoin Community Core, for
+example, needs `-mempoolreplacement=1`. `true` is refused at activation for KMD, whose claim carries a lock time for its
+interest, and for a coin of the BCH protocol type; a value that is not a boolean is refused too. The setting changes the
+claims of the standard UTXO coins and of QTUM; shielded coins, SLP tokens and QRC20 tokens are not changed.
+
+GLEEC compatibility: both settings are Reloaded-original; the reference was not checked, so no GLEEC-compatible value is
+named. See [`GLEEC_COMPATIBILITY.md`](GLEEC_COMPATIBILITY.md).
+
+Read more: CRD ch.51, third status note of 2026-12-20, status note of 2026-12-21 and status note of 2026-12-23 at the end
+of §51.6M.
 
 ### Electrum Servers over TLS
 
@@ -466,9 +715,10 @@ such server, by host and port, once per activation of the coin.
 ```
 
 The value is the SHA-256 digest of the server's public key, as 64 hexadecimal digits in upper or
-lower case, with colons between byte pairs allowed. It can also be an array of 1 to 4 such values,
-so that you can pin the next key before a server changes it. It works for `SSL` servers only, and
-not in a browser build, which does its own TLS and cannot pin.
+lower case. Colons are ignored wherever they stand; the usual form is 32 byte pairs separated by
+colons, as in `9F:2C:...:E1`. It can also be an array of 1 to 4 such values, so that you can pin
+the next key before a server changes it. It works for `SSL` servers only, and not in a browser
+build, which does its own TLS and cannot pin.
 
 With a pin, the node checks the key and nothing else: the certificate may be self-signed, expired
 or issued for another name, as long as it carries a pinned key and the server proves it holds that
@@ -501,11 +751,12 @@ alongside the current one, so that the switch does not lock you out.
 other failed handshake, with the text `the server's key does not match spki_sha256`. The server is
 suspended and tried again later, never removed, and every refusal is logged as a warning with the
 server's host and port, because it means either that the key changed or that someone is in the
-way. A pin that is not 64 hexadecimal digits (or an array that is empty, longer than 4, or holds a
-non-string) removes that server from the coin's list at activation, with the text `spki_sha256 is
-not a 64-digit hexadecimal SHA-256 digest`; the configured value is not repeated. A pin on a `TCP`
-server removes it too, with `spki_sha256 needs protocol SSL`, so that a pin that is not enforced
-never looks enforced. The coin's other servers are used.
+way. A pin that is not 64 hexadecimal digits once its colons are removed (or an array that is
+empty, longer than 4, or holds a non-string) removes that server from the coin's list at
+activation, with the text `spki_sha256 is not a 64-digit hexadecimal SHA-256 digest`; the
+configured value is not repeated. A pin on a `TCP` server removes it too, with `spki_sha256 needs
+protocol SSL`, so that a pin that is not enforced never looks enforced. The coin's other servers
+are used.
 
 > **Compatibility:** Komodo DeFi Framework and GLEEC KDF ignore `spki_sha256`, so an entry that
 > carries it still works there, without the pin. See [GLEEC compatibility](GLEEC_COMPATIBILITY.md).
@@ -530,7 +781,7 @@ The two forms can be mixed in one `urls` list. On the mmrpc route an empty or ab
 refused with `AtLeastOneNodeRequired`, and a URL that does not parse or has a scheme other than
 `http` or `https` with `InvalidPayload`, before any node is contacted. `tron_api_key` and the
 `headers` rules below apply to the entries of both lists. A header name must be a valid HTTP header name and a value a
-valid HTTP header value; an invalid entry refuses the activation with an error that does not repeat
+valid HTTP header value, and `Host`, `Content-Length`, `Transfer-Encoding` and `Connection` are refused; an invalid entry refuses the activation with an error that does not repeat
 the header. A key in the object other than `url` and `headers` is refused too, so a misspelled
 `headers` is not silently dropped.
 
@@ -539,7 +790,9 @@ to TronGrid only: the hosts `api.trongrid.io`, `nile.trongrid.io` and `api.shast
 matched exactly (letter case ignored), and only over HTTPS. A TronGrid host given as `http://` gets
 no key; the headers of its own entry are still sent, as configured. The key is never sent to another
 host of the same list, so a list can mix TronGrid with other providers. A header of the same name on a node's own entry wins over
-`tron_api_key` for that node.
+`tron_api_key` for that node. The top-level `node_headers` setting of [EVM node API keys](#evm-node-api-keys) applies
+to TRON nodes too. It comes after a node's own header and before `tron_api_key`, and a TronGrid node that gets
+`TRON-PRO-API-KEY` from it counts as keyed for the history below.
 
 The key also decides whether a TRON coin has a transaction history. With `tx_history: true` in the
 activation request, the history runs only when the node list has a TronGrid host over HTTPS that
@@ -578,6 +831,157 @@ your own full node.
 > See [GLEEC compatibility](GLEEC_COMPATIBILITY.md).
 
 Read more: CRD chapter 21, §21.4 (status note of 2026-11-17) and §21.9 (R-N3 to R-N9), R21.10B.2.
+
+### Swap watchers
+
+A watcher is a node that finishes a legacy swap for a taker that went offline. The taker hands it two transactions
+it signed in advance: a claim of the maker payment and a refund of its own payment. When the maker claims, the
+watcher puts the swap's secret into the claim and sends it, so the taker gets its coins. When nobody claims, the
+watcher sends the refund after the lock time. A watcher never holds the taker's keys and is paid nothing.
+
+Watching works for UTXO coins, BCH and QTUM when the coin holds its own private key: a single key or a software HD
+wallet. A coin signed by a hardware wallet does not take part, and other coin families do not take part yet. Both
+coins of a swap must take part.
+
+All three settings are optional top-level members of `MM2.json`:
+
+| Setting | Default | What it does |
+|---|---|---|
+| `is_watcher` | `false` | `true` makes the node a watcher. It listens for the swap data of the coins it has activated and runs a job for each swap it receives. It needs both coins of a swap activated. |
+| `use_watchers` | `true` | As a taker, the node hands the data of each swap whose two coins take part to watchers. `false` sends nothing, builds no transactions for watchers and records no `WatcherMessageSent`. |
+| `watcher_conf` | see below | The watcher's timing, read when a job starts. |
+
+`watcher_conf` has four members:
+
+| Member | Default | Meaning |
+|---|---|---|
+| `wait_taker_payment` | `60` | Seconds the job waits before it first looks for the taker payment (at least 0). |
+| `wait_maker_payment_spend_factor` | `1.0` | How long the job waits for the taker's own claim, as a factor of the swap's lock duration. |
+| `refund_start_factor` | `1.5` | When the refund starts, as a factor of the lock duration. |
+| `search_interval` | `300` | Seconds between two looks for a claim or refund (at least 1). |
+
+A missing member takes its default, and unknown members are ignored. A member of the wrong type, for example a
+string instead of a number, makes the node use the defaults for the whole object.
+
+**What a taker does.** It hands its swap data once before it sends its payment, once right after, and then every
+600 seconds while it waits for the maker's claim. A swap that resumes after a restart hands it again at once. A
+taker cannot know whether any watcher took its swap, so keep your node running anyway where you can. When a
+watcher claimed or refunded for it, the swap shows that in `my_swap_status`, also while it is still running.
+
+**What a watcher needs.**
+
+- For a coin read through its own daemon, the daemon must keep a transaction index (`txindex=1`). Without it the
+  node takes no jobs for that coin and logs this once an hour. While the daemon is still building its index, the
+  coin counts as having none. No restart is needed: the node takes jobs within about 5 minutes after the index
+  is complete. A coin read through Electrum needs nothing.
+- The node takes at most 64 jobs from one taker key and 512 in total, counted after the swap's trading fee was
+  checked. A job ends when its swap is settled, or 30 days after the maker payment's lock time.
+- Once the maker has claimed the taker payment, the watcher sends that claim again at each search interval until
+  it is confirmed or the job ends, to help it confirm. The claim is the maker's own transaction and pays only the
+  maker. A backend that answers that it already knows the transaction is the normal case.
+- Each job keeps two deadlines, read from the lock time in the script of the maker payment that the taker's claim
+  spends. The *claim deadline* is that lock time less the margin of the maker coin: by then the watcher claims the
+  maker payment for the taker. The *refund deadline* is the claim deadline less the margin of the taker coin: by
+  then it starts its refund of the taker payment. A coin's margin is 3 times the `avg_blocktime` of its coins-file
+  entry, at least 60 seconds, and 600 seconds when the entry has none. The deadlines are not settings. A job whose
+  claim carries a lock time outside the range from the taker payment's lock time to the swap start plus twice the
+  lock duration plus 10 minutes ends at once with an error.
+- Each job draws a delay of 0 to 10 percent when it starts and keeps it over a restart. It makes the job's own waits
+  that much longer: the end of the check of the taker payment, the wait for the taker's own claim
+  (`wait_maker_payment_spend_factor`), the refund start (`refund_start_factor`, the part after the taker payment's
+  lock time) and every interval and pause, `search_interval` included. This way the watchers of one swap do not all
+  act at the same moment. The deadlines and the job's end are never delayed. The deadlines win over the delay and
+  over `watcher_conf`: a factor that puts its wait at or past its deadline is cut to the deadline, with a warning in
+  the log when the job starts. A refund deadline at or before the taker payment's lock time is also logged as a
+  warning; the refund still waits for that lock time. With the default settings, a lock duration of 7800 seconds and
+  coins with an average block time of at most 5 minutes, nothing is cut.
+- If a refund of the taker payment was sent by the watcher or sent by the taker, and the watcher then sees the
+  maker's claim instead, it sends the claim again instead of its own refund until the refund deadline. From then on
+  it sends its refund again or starts one only after it has found the maker payment not claimed, or refunded, and
+  from the claim deadline on it claims the maker payment for the taker while the maker's claim is still seen.
+- If the maker's claim of the taker payment is not yet final where the watcher would claim the maker payment for the
+  taker, it sends that claim again and starts no refund until the refund deadline. After that it refunds the taker
+  payment only when the maker payment is known not to be claimed, and from the claim deadline on it claims the maker
+  payment while the maker's claim is still seen. When the wait for the taker's own claim ends before the taker
+  payment's lock time (possible with a `wait_maker_payment_spend_factor` below 1), it claims the maker payment at
+  once, because no refund can replace the maker's claim before that lock time. If the maker payment is refunded
+  instead, the watcher refunds the taker payment: at once when it has already claimed or refunded for this swap,
+  otherwise once the refund may start.
+- While the watcher waits for the taker coin to let its refund of the taker payment go, it keeps searching the taker
+  payment at each search interval, and more often from the refund deadline on. A maker's claim found then leads to
+  the claim of the maker payment as above, also when the taker coin's chain stalls before the taker payment's lock
+  time; a taker's refund found then is followed. The refund goes only after a search answered that the taker payment
+  is not spent. When the maker payment was refunded, a maker's claim that is not final does not hold the refund.
+- Jobs are kept over a restart. A job is stored once the swap's trading fee was checked, in the file
+  `RELOADED_WATCHER_JOBS.db` next to `MM2.db` in the wallet's folder under `dbdir`. After a restart each stored job
+  continues once both of its coins are activated, with the same deadlines and the same delay (a job stored by an
+  earlier version runs with no delay), so a swap whose taker went offline is still claimed or refunded. The file
+  belongs to the wallet that took the jobs: a node started with another wallet does not continue them. Back the file
+  up with the rest of `dbdir`.
+- A job's record is kept for 7 days after the job ended. Until then the same swap data starts no new job, even when
+  the taker hands it again.
+- A watcher does not watch a coin it activated with a hardware wallet, although a watcher signs nothing.
+- A watcher also runs in the browser build. There it keeps its jobs in memory only, so they are not kept over a
+  restart.
+
+**Listing a watcher's jobs.** The method `watcher::jobs` (mmrpc 2.0, native builds only) lists the stored jobs
+of the wallet's folder, one page at a time. It reads the file without changing it, and never creates it. A node
+that never was a watcher has no file and gets an empty list. A node that was a watcher in an earlier run still
+lists its jobs while `is_watcher` is off. Every member of `params` is optional:
+
+| Member | Default | Meaning |
+|---|---|---|
+| `limit` | `50` | Jobs per page, at most 500. `0` gives only `total`. |
+| `page_number` | `1` | The page, counted from 1. |
+| `include_ended` | `true` | `false` lists only the jobs that have not ended. |
+
+```json
+{"userpass": "...", "mmrpc": "2.0", "method": "watcher::jobs", "params": {"limit": 10, "include_ended": true}}
+```
+
+```json
+{"mmrpc": "2.0", "result": {"total": 2, "limit": 10, "page_number": 1, "jobs": [
+  {"uuid": "5b0d3c84-9a43-4a6c-9f53-2d1e7c4b8a10", "taker_coin": "RIN", "maker_coin": "LTC",
+   "state": "payment_checked", "job_end": 1801234567, "ended_at": null, "outcome": null, "own_tx_hash": null},
+  {"uuid": "0f6e2a1b-7c3d-4e5f-8a9b-1c2d3e4f5a6b", "taker_coin": "LTC", "maker_coin": "RIN",
+   "state": "ended", "job_end": 1800000000, "ended_at": 1797500000, "outcome": "refunded_by_watcher",
+   "own_tx_hash": "<transaction id>"}]}}
+```
+
+- Jobs that have not ended come first, the latest `job_end` first, then the ended jobs, the latest `ended_at`
+  first.
+- `state` is how far a job got: `fee_checked`, `payment_checked` or `ended`.
+- `job_end` is the time limit of the job and `ended_at` the time it ended, both in seconds since the epoch.
+- `outcome` is one of `claimed_by_watcher`, `refunded_by_watcher`, `claimed_by_taker`, `refunded_by_taker` or
+  `stopped_on_error`, or `null` while the job runs.
+- `own_tx_hash` is the id of the watcher's own claim or refund, or `null` when it sent none.
+- The list shows no swap data, no signed transaction and no key.
+- `total` counts the stored jobs that pass `include_ended`, on every page alike. It also counts a job that this
+  build cannot show: such a job is left out of the page, so a page can be shorter than `limit`, and the node logs
+  one warning for each call whose page leaves such a job out.
+
+Errors:
+
+| `error_type` | HTTP status | When |
+|---|---|---|
+| `InvalidLimit` | 400 | `limit` is above 500. |
+| `NewerLayout` | 500 | The file was written by a newer version with a layout this build does not read. The file is left as it is. |
+| `StoreReadError` | 500 | The file exists but cannot be read, or a write of the watcher kept it locked for more than a second. |
+
+A `page_number` of 0, or a member of the wrong type, is refused like any malformed request, before the method
+runs. The method opens the file read-only. If a watcher run was cut off during a write, a node that is not a
+watcher can get `StoreReadError` until it runs as a watcher once, which finishes the cut-off write.
+
+**Mixed setups.** A KDF Reloaded taker works with GLEEC KDF watchers and the other way round. A GLEEC KDF watcher
+listens only for coins activated with the `enable` method. When the maker of a swap holds different keys on its two
+coins, which is the usual case under an HD wallet, only KDF Reloaded watchers can finish that swap.
+
+> **Compatibility:** the settings mean the same as in GLEEC KDF. KDF Reloaded adds the per-key and total job
+> limits, the transaction-index rule, the copies before the payment and on resume, jobs kept over a restart, the
+> method `watcher::jobs` and the extra key for HD makers. See [GLEEC compatibility](GLEEC_COMPATIBILITY.md).
+
+Read more: CRD chapter 09, §9.10A and §9.10B with its status notes; the plan
+[`v1-taker-watchers`](plans/v1-taker-watchers.md).
 
 ## Adding a New Network
 

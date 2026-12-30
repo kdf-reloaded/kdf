@@ -12,19 +12,17 @@
 //! and hardware-wallet derivations will be wired in alongside the rest
 //! of the EVM HD integration.
 
-use crate::eth::{checksum_address, get_addr_nonce, u256_to_big_decimal, wei_from_big_decimal, Action, Address,
-                 BytesJson, CallRequest, Contract, EthCoin, EthCoinType, EthTxFeeDetails, Token, TransactionDetails,
-                 UnSignedEthTx, NONCE_LOCK, U256};
+use crate::eth::{checksum_address, u256_to_big_decimal, wei_from_big_decimal, Action, Address, BytesJson, CallRequest,
+                 Contract, EthCoin, EthCoinType, EthTxFeeDetails, Token, TransactionDetails, UnSignedEthTx,
+                 BUILD_NONCE_STEP_LIMIT_S, U256};
 use crate::nft::errors::GetNftInfoError;
 use crate::nft::model::chain::ChainTicker;
 use crate::nft::model::{WithdrawErc1155, WithdrawErc721, WithdrawNftReq};
-use crate::{lp_coinfind, MarketCoinOps, MmCoinEnum, Transaction, WithdrawFee};
+use crate::{lp_coinfind, CoinsContext, MarketCoinOps, MmCoinEnum, Transaction, WithdrawFee};
 use bigdecimal::BigDecimal;
-use common::executor::Timer;
 use common::now_ms;
 use ethereum_types::H160;
 use futures::compat::Future01CompatExt;
-use futures::future::{select, Either};
 use mm2_core::mm_ctx::MmArc;
 use mm2_err_handle::prelude::*;
 use mm2_number::BigUint;
@@ -131,17 +129,34 @@ async fn resolve_eth_coin(ctx: &MmArc, chain_ticker: &str) -> Result<EthCoin, Ge
 
 /// Inputs shared by both ERC-721 and ERC-1155 transfer paths after the
 /// per-standard calldata has been encoded.
-struct EvmTxRequest {
-    coin: EthCoin,
-    contract_address: Address,
-    to_address: Address,
-    data: Vec<u8>,
-    fee: Option<WithdrawFee>,
+pub(crate) struct EvmTxRequest {
+    pub(crate) coin: EthCoin,
+    pub(crate) contract_address: Address,
+    pub(crate) to_address: Address,
+    pub(crate) data: Vec<u8>,
+    pub(crate) fee: Option<WithdrawFee>,
 }
 
 /// Build, sign and return (without broadcasting) the EVM transaction
 /// that performs the NFT transfer described by `req`.
+///
+/// The nonce is read as every transaction of the coin reads it (CRD ch.35,
+/// status note of 2026-12-14 after T35.41, items 2 and 3;
+/// `EthCoin::nonce_for_build`): the nonce the nodes agree on, with the wait
+/// on a stale round, for the coin's own address, under the nonce lock of the
+/// chain and that address. No record is written.
 async fn build_signed_tx(ctx: &MmArc, req: EvmTxRequest) -> Result<TransactionDetails, GetNftInfoError> {
+    build_signed_tx_within(ctx, req, BUILD_NONCE_STEP_LIMIT_S).await
+}
+
+/// [`build_signed_tx`] with the limit of one making of step 1 of the nonce
+/// read given, in seconds. Production passes [`BUILD_NONCE_STEP_LIMIT_S`]; a
+/// test passes a shorter one.
+pub(crate) async fn build_signed_tx_within(
+    ctx: &MmArc,
+    req: EvmTxRequest,
+    nonce_step_limit_s: f64,
+) -> Result<TransactionDetails, GetNftInfoError> {
     let EvmTxRequest {
         coin,
         contract_address,
@@ -188,22 +203,28 @@ async fn build_signed_tx(ctx: &MmArc, req: EvmTxRequest) -> Result<TransactionDe
     };
 
     // ── nonce ──────────────────────────────────────────────────────────
-    let _nonce_lock = NONCE_LOCK
-        .lock(|_start, _now| -> Result<f64, GetNftInfoError> {
-            if ctx.is_stopping() {
-                return Err(GetNftInfoError::Internal(
-                    "MM is stopping, aborting nft withdraw in NONCE_LOCK".to_owned(),
-                ));
-            }
-            Ok(0.5)
-        })
+    let coins_ctx = CoinsContext::from_ctx(ctx).map_err(GetNftInfoError::Internal)?;
+    let _nonce_lock = coins_ctx
+        .evm_nonce_locks
+        .lock(
+            &coin.nonce_chain(),
+            coin.my_address,
+            |_start, _now| -> Result<f64, GetNftInfoError> {
+                if ctx.is_stopping() {
+                    return Err(GetNftInfoError::Internal(
+                        "MM is stopping, aborting nft withdraw in NONCE_LOCK".to_owned(),
+                    ));
+                }
+                Ok(0.5)
+            },
+        )
         .await?;
 
-    let nonce_fut = get_addr_nonce(coin.my_address, coin.web3_instances.clone()).compat();
-    let nonce = match select(nonce_fut, Timer::sleep(30.)).await {
-        Either::Left((nonce_res, _)) => nonce_res.map_err(GetNftInfoError::Transport)?,
-        Either::Right(_) => return Err(GetNftInfoError::Transport("Get address nonce timed out".to_owned())),
-    };
+    let nonce = coin
+        .nonce_for_build(coins_ctx.clone(), coin.my_address, nonce_step_limit_s)
+        .compat()
+        .await
+        .map_err(GetNftInfoError::Transport)?;
 
     // ── sign ───────────────────────────────────────────────────────────
     let tx = UnSignedEthTx {

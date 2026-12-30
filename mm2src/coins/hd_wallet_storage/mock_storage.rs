@@ -58,4 +58,35 @@ impl HDWalletStorageInternalOps for HDWalletMockStorage {
     }
 
     async fn clear_accounts(&self, _wallet_id: HDWalletId) -> HDWalletStorageResult<()> { unimplemented!() }
+
+    async fn load_set_aside_accounts(
+        &self,
+        _wallet_id: HDWalletId,
+    ) -> HDWalletStorageResult<Vec<HDAccountStorageItem>> {
+        unimplemented!()
+    }
+
+    async fn set_aside_account(
+        &self,
+        _wallet_id: HDWalletId,
+        _account: HDAccountStorageItem,
+    ) -> HDWalletStorageResult<()> {
+        unimplemented!()
+    }
+
+    async fn bring_back_account(
+        &self,
+        _wallet_id: HDWalletId,
+        _account: HDAccountStorageItem,
+    ) -> HDWalletStorageResult<bool> {
+        unimplemented!()
+    }
+
+    async fn remove_set_aside_account(
+        &self,
+        _wallet_id: HDWalletId,
+        _account: HDAccountStorageItem,
+    ) -> HDWalletStorageResult<()> {
+        unimplemented!()
+    }
 }

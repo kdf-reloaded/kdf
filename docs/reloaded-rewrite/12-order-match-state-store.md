@@ -238,6 +238,62 @@ holding. For one order:
 > `t12_7_order_lock_io_tests`, together with a test of the side-map
 > sweep.
 
+*Status note (2026-12-16, clean side; Reloaded-original; maintainer decision of
+2026-12-16). Orders are announced before they are cancelled, and once.* It
+changes no sentence above.
+
+1. *A converted taker order.* A timed-out taker order that becomes a maker order
+   enters the container with its lock held. The lock is released once the order is
+   announced, or left unannounced because its pair cannot trade or is paused or
+   one of its coins is not active. The writes of its record and of its history
+   entry lie in between, so they are made under the lock. This path is not one of
+   the six of R7a; like the negotiation paths it is outside that rule. A
+   cancellation waits for the lock: it is announced after the order, and it
+   deletes a record that is already written, as R7b item 2 asks. No path waits for
+   the taker orders, which this step holds, while it holds the lock of a maker
+   order. (Since the status note after R7c the order's record is written before
+   the order enters the container; the history entry and the announcement stay
+   under the lock.)
+2. *The end of a pause.* The reconciliation of chapter 60 R60.4.6 item 5 treats an
+   own order that is absent from the own order book as missing. It looks in the
+   order book again under the order's lock, both before it applies its balance
+   read and before it cancels. An order that was announced in between is not
+   missing: the reconciliation neither announces it again nor cancels it, and the
+   balance checks of the announced orders stay responsible for it.
+
+*Second status note (2026-12-16, clean side; Reloaded-original; maintainer
+decision of 2026-12-16). Nothing acts on an own order that has been removed, and
+a cancellation finds an order that is being converted.* It changes no sentence
+above. A path that found an order in the container and then waited for its lock
+can get the lock of an order that is gone.
+
+1. *A cancellation during a conversion.* `cancel_all_orders` in its three forms
+   (the form by coin also serves `disable_coin`) locks the taker orders before it
+   copies the maker orders. `cancel_order` looks among the maker orders, then
+   among the taker orders, and after two misses releases the taker orders and
+   looks among the maker orders once more. The conversion holds the taker orders
+   until the order is among the maker orders, so no order escapes both looks. The
+   lock order stays: the taker orders first, then the lock of a maker order.
+2. *The negotiation paths.* A taker's request and a taker's connect message check
+   right after taking the order's lock that the order is still in the container.
+   A request goes on with the next own order that can match; nothing is reserved
+   and nothing is sent for the removed one. A connect ends there and starts no
+   swap. This matters for an order that `setprice` replaces (`cancel_previous`)
+   or the balance handler removes, since neither of them refuses an order with an
+   open match.
+3. *The balance handler* makes the same check before it resizes or cancels, so it
+   announces no volume for a removed order.
+4. *A pause during the reconciliation.* The reconciliation of chapter 60 R60.4.6
+   item 5 looks at the pauses of the pair and of its two coins again under the
+   order's lock, both before it applies its balance read and before it cancels. A
+   paused order is neither announced, resized nor cancelled.
+5. *An order that expires while it is being removed.* A removal takes out an
+   order that is still stored in the container also when its own timeout has
+   ended meanwhile. It then treats the order like any other it removes: the same
+   announcement, the deletion of the record, and its own reason in the history
+   instead of the expiry's. The expiry step does not see the order again. An order
+   that the expiry step has taken out first is left to that step.
+
 **R7c.** *Restore guard (Reloaded; clean-room original; Decision BK item 2,
 bound 2026-11-03 as Decision 29).* A stored active record that outlives its
 order's removal MUST NOT bring the order back at the next start
@@ -280,6 +336,63 @@ order's removal MUST NOT bring the order back at the next start
    not govern it. Other deletions of a taker record, such as the removal
    of a taker order, stay a single attempt;
 5. taker records are not affected by items 1 to 3.
+
+*Status note (2026-12-16, clean side; Reloaded-original; maintainer decisions of
+2026-12-16). A taker order that becomes a maker order survives a stop of the node
+and a storage that refuses.* A timed-out taker order without a match becomes a
+maker order. It becomes a live maker order only once its maker record is written
+and its taker record is gone.
+
+1. *The steps.* With the taker orders locked throughout: the maker record is
+   written, replacing one that is there; the taker record is deleted with the
+   retrying deletion of item 4; the order enters the container with its lock held;
+   the history gets the status `ToMaker` and the flag `was_taker`; the order is
+   announced or left unannounced, and its lock is released.
+2. *When storage refuses.* If the maker record cannot be written, or the taker
+   record cannot be deleted, the order stays a taker order with its taker record;
+   in the second case the maker record just written is deleted again with the same
+   retries. One warn line per attempt names the order and the reason, and the
+   conversion is tried again after 60 seconds. Until then the order waits: it is
+   not announced, it is listed by `my_orders`, it can be cancelled, and it takes
+   no reservation of a maker. The check of the minimum trading volume applies to
+   it in every pass.
+3. *Leftover records.* A record that could not be deleted and that no live order
+   owns is remembered in memory until it is gone: the maker record of a waiting
+   taker order, the taker record of a restored maker order (item 4), or the taker
+   record of a taker order that has ended (item 6). An order can have both kinds
+   at once. The deletion is tried every 60 seconds, one attempt; a record left by
+   an order that lives on in the other form is also tried with the three attempts
+   when that order ends. The entry of a maker record survives a failed write of a
+   later conversion, and ends when that conversion succeeds, because the record is
+   then the live one. The attempts at the end of an order do not take the lock of
+   the taker orders, which `cancel_all_orders` holds meanwhile.
+4. *At start.* For an order with both a maker and a taker record, the maker record
+   decides alone: it passes items 1 and 2 of R7c like any other. The taker record
+   is not restored and is deleted with the same retries. The history of a restored
+   order that is kept in the history is completed: the flag `was_taker`, and the
+   status `ToMaker` unless a later status than `Created` is there. Only a
+   conversion gives a maker order the identifier of a taker order, and the taker
+   record of such a pair holds no match.
+5. *When a deletion counts as done.* After a failed deletion of a taker record
+   that one record is read, as for a maker record. Only a missing record counts as
+   deleted, one that cannot be read does not.
+6. *What R7c item 4 no longer covers.* Its last sentence, by which other deletions
+   of a taker record stay a single attempt, does not hold for the conversion, for
+   the start (item 4 here), for leftover records, and for a taker order that ends:
+   cancelled, filled or timed out. The record of such an order is deleted with the
+   three attempts, and is a leftover record if they fail. The history is written
+   in both cases, and the order counts as ended. R7c item 5 is unchanged.
+7. *The calls that show an order.* `my_orders` copies the taker orders and the
+   list of the maker orders with the taker orders locked, and releases them before
+   it waits for a maker order. `order_status` looks among the maker orders once
+   more after a miss among the taker orders. An order is found during its
+   conversion, and listed once.
+8. *What stays open.* A leftover record whose order has ended brings the order
+   back if the node stops while storage still refuses the deletion; a maker
+   record kept in the history is then caught by item 1 of R7c. The maker record
+   of a maker order that ends is not remembered after its three attempts; items
+   1 and 2 of R7c apply to it as before. After a stop between the deletion of
+   the taker record and the history step, the history still says `Created`.
 
 ## 12.5 Bound TTL Semantics
 
@@ -571,3 +684,14 @@ auto-expiry reason (R13) is purely additive.
   at the next start) is chapter 32 R-GH11 item 1, which passed the KDF
   Dirty Gate; R7c itself is Reloaded-original and states no further
   reference behavior.
+- *Clean-side addition (2026-12-16), the status note after the as-built note
+  of R7b:* written by a context that never read the forbidden corpus, from the
+  maintainer's decision of 2026-12-16 and from this repository's own code. It is
+  Reloaded-original and states no reference behavior.
+- *Clean-side addition (2026-12-16), the second status note of that date after
+  the as-built note of R7b:* on the same terms as the entry above.
+- *Clean-side addition (2026-12-16), the status note after R7c, and the sentence
+  in parentheses in the first status note of that date after R7b:* written by a
+  context that never read the forbidden corpus, from the maintainer's decisions of
+  2026-12-16 and from this repository's own code. They are Reloaded-original and
+  state no reference behavior.

@@ -43,6 +43,8 @@ pub trait UnfinishedSwapsView: Send + Sync {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use native::check_activation_against_unfinished_swaps;
+#[cfg(not(target_arch = "wasm32"))]
+pub use native::unfinished_swaps_with_coin;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
@@ -117,6 +119,39 @@ mod native {
             unreadable_wallet_files,
         )
         .await
+    }
+
+    /// The number of saved swaps that are not finished and have `ticker` as their own or their other coin,
+    /// whatever they have already paid: while it is not zero, an activation does not reset the shielded
+    /// wallet for a changed start (CRD ch.39 R39.8.0be). A context that has no swap view registered has
+    /// none, as [`check_activation_against_unfinished_swaps`] checks none.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ZCoinBuildError::UnfinishedSwapsUnreadable`] when the saved swaps cannot be read.
+    pub async fn unfinished_swaps_with_coin(ctx: &MmArc, ticker: &str) -> Result<usize, MmError<ZCoinBuildError>> {
+        let coins_ctx = CoinsContext::from_ctx(ctx).map_to_mm(|e| ZCoinBuildError::UnfinishedSwapsUnreadable {
+            ticker: ticker.to_owned(),
+            reason: e,
+        })?;
+        match coins_ctx.unfinished_swaps_view() {
+            Some(view) => count_with_view(view.as_ref(), ticker).await,
+            None => Ok(0),
+        }
+    }
+
+    /// [`unfinished_swaps_with_coin`] with the swap view given.
+    pub(super) async fn count_with_view(
+        view: &dyn UnfinishedSwapsView,
+        ticker: &str,
+    ) -> Result<usize, MmError<ZCoinBuildError>> {
+        let legs = view.unfinished_v1_swaps_with_coin(ticker).await.map_to_mm(|reason| {
+            ZCoinBuildError::UnfinishedSwapsUnreadable {
+                ticker: ticker.to_owned(),
+                reason,
+            }
+        })?;
+        Ok(legs.len())
     }
 
     /// [`check_activation_against_unfinished_swaps`] with the swap view and the probe of the wallet files
@@ -327,6 +362,38 @@ mod native {
             assert!(run(Ok(vec![sent]), &KEY_A, unreadable).is_ok());
             // Every database readable.
             assert!(run(Ok(vec![unsent]), &KEY_A, no_unreadable).is_ok());
+        }
+
+        /// R39.8.0be: every unfinished swap of the coin counts, whatever it has paid and whichever side the
+        /// coin is on (a leg in the coin the swap receives reports its own payments as sent); saved swaps
+        /// that cannot be read are an error.
+        #[test]
+        fn every_unfinished_swap_of_the_coin_counts_on_either_side() {
+            let mut paying_unsent = leg_started_with(&KEY_A, b"input-one", 1);
+            paying_unsent.own_payments_sent = false;
+            let paying_sent = leg_started_with(&KEY_A, b"input-two", 2);
+            let other_coin = leg_started_with(&KEY_B, b"input-three", 3);
+            let legs = vec![paying_unsent, paying_sent, other_coin];
+
+            assert_eq!(block_on(count_with_view(&view(Ok(legs)), "ARRR")).unwrap(), 3);
+            assert_eq!(block_on(count_with_view(&view(Ok(Vec::new())), "ARRR")).unwrap(), 0);
+            let err = block_on(count_with_view(&view(Err("locked".to_owned())), "ARRR")).unwrap_err();
+            assert!(matches!(
+                err.get_inner(),
+                ZCoinBuildError::UnfinishedSwapsUnreadable { reason, .. } if reason == "locked"
+            ));
+        }
+
+        /// R39.8.0be: a context with no swap view registered has no unfinished swap; with the view registered
+        /// its legs are counted.
+        #[test]
+        fn the_count_reads_the_registered_view_and_is_zero_without_one() {
+            let ctx = mm2_core::mm_ctx::MmCtxBuilder::new().into_mm_arc();
+            assert_eq!(block_on(unfinished_swaps_with_coin(&ctx, "ARRR")).unwrap(), 0);
+
+            let leg = leg_started_with(&KEY_A, b"input-one", 1);
+            crate::register_unfinished_swaps_view(&ctx, std::sync::Arc::new(view(Ok(vec![leg])))).unwrap();
+            assert_eq!(block_on(unfinished_swaps_with_coin(&ctx, "ARRR")).unwrap(), 1);
         }
 
         /// The probe finds a real file that is not a database, and an empty file is readable.

@@ -5,14 +5,15 @@ use super::*;
 use crate::activation_serialization_tests::{case_a_second_waits_and_the_coin_is_built_once,
                                             case_b_second_proceeds_after_a_failure,
                                             case_c_two_paths_wait_for_each_other,
+                                            case_cancel_before_the_completion_step,
                                             case_d_different_tickers_do_not_wait, case_e_cancel_while_waiting,
-                                            outcome_of_status, scripted_build, Family, L2OneShot, PlatformOneShot,
-                                            Running, TokenOneShot, TokenTask};
+                                            outcome_of_status, outcome_of_status_error, reach, scripted_build, Family,
+                                            L2OneShot, PlatformOneShot, Point, Running, TokenOneShot, TokenTask};
 use crate::prelude::CurrentBlock;
-use coins::{lp_coinfind, lp_register_coin, CoinProtocol, RegisterCoinError, TestCoin};
+use coins::{lp_register_coin, CoinProtocol, MarketCoinOps, RegisterCoinError, TestCoin};
 use common::{block_on, HttpStatusCode, StatusCode};
 use crypto::hw_rpc_task::{HwRpcTaskAwaitingStatus, HwRpcTaskUserAction};
-use futures::future::pending;
+use futures::future::{pending, FutureExt};
 use mm2_core::mm_ctx::MmCtxBuilder;
 use rpc_task::rpc_common::RpcTaskStatusError;
 use serde::Serialize;
@@ -82,7 +83,7 @@ impl InitStandaloneCoinActivationOps for TestCoin {
         _task_handle: &InitStandaloneCoinTaskHandle<Self>,
     ) -> MmResult<Self, InitStandaloneCoinError> {
         scripted_build(&ticker, &activation_request.script).await;
-        Ok(TestCoin::default())
+        Ok(TestCoin::new(&ticker))
     }
 
     async fn get_activation_result(
@@ -106,6 +107,7 @@ impl InitStandaloneCoinActivationOps for TestCoin {
             },
             _ => pending::<()>().await,
         }
+        reach(self.ticker(), Point::BeforeCompletion);
         Ok(ScriptedResult {
             ticker: TICKER.to_owned(),
             current_block: 7,
@@ -355,34 +357,6 @@ fn a_lost_registration_race_ends_with_coin_is_already_activated() {
     assert_eq!(outcome["details"]["error_data"], json!({ "ticker": TICKER }));
 }
 
-fn task_for_cleanup(ctx: &MmArc) -> InitStandaloneCoinTask<TestCoin> {
-    InitStandaloneCoinTask::<TestCoin> {
-        ctx: ctx.clone(),
-        request: init_request("ok"),
-        coin_conf: json!({}),
-        protocol_info: ScriptedProtocol,
-        registered_by_task: Arc::new(AtomicBool::new(false)),
-    }
-}
-
-#[test]
-fn cancel_cleanup_deregisters_only_the_coin_the_task_registered() {
-    let ctx = test_ctx();
-    block_on(register_test_coin(&ctx));
-    let task = task_for_cleanup(&ctx);
-
-    // The coin belongs to another activation: the cleanup leaves it alone.
-    let cleanup = task.cancel_cleanup().expect("a standalone task has a cancel cleanup");
-    block_on(cleanup());
-    assert!(block_on(lp_coinfind(&ctx, TICKER)).unwrap().is_some());
-
-    // The task registered the coin itself: the cancelled activation leaves no trace (R55.2.14).
-    task.registered_by_task.store(true, Ordering::SeqCst);
-    let cleanup = task.cancel_cleanup().expect("a standalone task has a cancel cleanup");
-    block_on(cleanup());
-    assert!(block_on(lp_coinfind(&ctx, TICKER)).unwrap().is_none());
-}
-
 #[test]
 fn registration_conflict_maps_to_the_standalone_error_set() {
     let error = InitStandaloneCoinError::from(RegisterCoinError::CoinIsInitializedAlready {
@@ -471,9 +445,20 @@ impl Family for StandaloneTask {
             .task_id;
         let (status_ctx, cancel_ctx) = (ctx.clone(), ctx.clone());
         Running::new(
-            move || outcome_of_status(&status(&status_ctx, task_id, false), "CoinIsAlreadyActivated"),
+            move || match status_result(&status_ctx, task_id, false) {
+                Ok(status) => outcome_of_status(&status, "CoinIsAlreadyActivated"),
+                Err(error) => Some(outcome_of_status_error(&error)),
+            },
             move || {
-                cancel(&cancel_ctx, task_id).unwrap_or_else(|e| panic!("cancel failed: {}", e));
+                let req = InitStandaloneCoinStatusRequest {
+                    task_id,
+                    forget_if_finished: true,
+                };
+                cancel_init_standalone_coin::<TestCoin>(cancel_ctx.clone(), req)
+                    .now_or_never()
+                    .expect("cancel does not wait")
+                    .map(|_| ())
+                    .map_err(|error| serde_json::to_value(error.get_inner()).unwrap())
             },
         )
     }
@@ -502,6 +487,11 @@ fn t55_21_d_different_tickers_do_not_wait() { case_d_different_tickers_do_not_wa
 
 #[test]
 fn t55_21_e_cancel_while_waiting() { case_e_cancel_while_waiting::<StandaloneTask>(); }
+
+#[test]
+fn t55_22_d_a_cancel_before_the_completion_step_registers_no_coin() {
+    case_cancel_before_the_completion_step::<StandaloneTask>();
+}
 
 /// CRD ch.43 R43.1F.9 item 3 with D43.1F.4 (b): `init` refuses the ticker of a passive platform as it refuses an
 /// active one, with `CoinIsAlreadyActivated` and HTTP 400. Nothing is built and no task is created.

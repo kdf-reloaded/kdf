@@ -189,7 +189,7 @@ fn trx_coin_over(urls: &[String]) -> (MmArc, EthCoin) {
     let coin = block_on(tron_coin_from_conf_and_request(
         &ctx,
         "TRX",
-        &json!({}),
+        &json!({"wallet_only": true}),
         &request,
         &key,
         protocol,

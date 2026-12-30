@@ -446,6 +446,17 @@ below are unchanged, because they count the reference.
 Reloaded's legacy table and one to its V2 table. The counts of the paragraph
 above are those of 2026-11-10 and are not recounted here.
 
+## Reloaded V2-surface additions (clean-side record, 2026-12-24)
+
+KDF Reloaded's V2 dispatcher routes one further Reloaded-original string, checked against
+this repository's dispatcher (`mm2_main/src/rpc/dispatcher/dispatcher.rs`). Whether the
+reference routes it is not asserted here. The totals below count the reference and are
+unchanged.
+
+| Reloaded method string | platform gate | V2 surface | Note |
+| --- | --- | --- | --- |
+| `watcher::jobs` | NATIVE_ONLY | routed (PR #715) | Reloaded-original, chapter 09 §9.10B B12; lists the stored watcher jobs read-only |
+
 ## Distinct method-string totals per surface
 
 | surface | distinct method strings |

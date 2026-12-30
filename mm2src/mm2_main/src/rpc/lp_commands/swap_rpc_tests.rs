@@ -15,8 +15,10 @@
 
 use super::*;
 use crate::mm2::database::init_and_migrate_db;
-use crate::mm2::lp_swap::my_swaps_dir;
 use crate::mm2::lp_swap::terminal_report_tests::{record, Outcome, Role};
+use crate::mm2::lp_swap::{add_active_swap_v2_for_test, my_swap_file_path, my_swaps_dir,
+                          register_running_swap_for_test, remove_active_swap_v2_for_test, AtomicSwap, LockedAmount,
+                          SavedSwapIo};
 use common::block_on;
 use db_common::sqlite::rusqlite::Connection;
 use mm2_core::mm_ctx::MmCtxBuilder;
@@ -391,6 +393,87 @@ fn import_swaps_skips_a_redacted_copy_on_both_surfaces() {
     );
 }
 
+/// An entry of the registry of the running legacy swaps.
+struct RunningSwap {
+    uuid: Uuid,
+}
+
+impl AtomicSwap for RunningSwap {
+    fn locked_amount(&self) -> Vec<LockedAmount> { Vec::new() }
+
+    fn uuid(&self) -> &Uuid { &self.uuid }
+
+    fn maker_coin(&self) -> &str { "RIN" }
+
+    fn taker_coin(&self) -> &str { "KMD" }
+}
+
+/// The record of a swap that runs in this node is not replaced, on both surfaces, for a legacy swap and for a
+/// version-two swap: it is an entry of `skipped` with one fixed text, the stored record and the swap index stay as they
+/// are, and the other record of the call is imported. The same call imports it after the swap has left the registry.
+#[test]
+fn import_swaps_does_not_replace_the_record_of_a_running_swap_on_both_surfaces() {
+    let text = "the swap is running on this node; its record is not replaced";
+    for (on_versioned_surface, version_two) in [(false, false), (false, true), (true, false), (true, true)] {
+        let node = SwapNode::new();
+        let ctx = &node.ctx;
+        let (running, other) = (Uuid::new_v4(), Uuid::new_v4());
+        let import = || -> Json {
+            let replacement = record(running, Role::Maker, "RIN", "KMD", Outcome::NegotiationRefusal, false);
+            let params = json!({ "swaps": [replacement, record_json(other, Role::Maker)] });
+            if on_versioned_surface {
+                versioned_result(versioned(ctx, "import_swaps", Some(params), 216), 216)
+            } else {
+                let body: Json = json::from_str(&legacy_success(ctx, "import_swaps", params)).unwrap();
+                body["result"].clone()
+            }
+        };
+        let stored = || std::fs::read(my_swap_file_path(ctx, &running)).unwrap();
+        let listed = || {
+            let body: Json = json::from_str(&legacy_success(ctx, "all_swaps_uuids_by_filter", json!({}))).unwrap();
+            sorted_uuids(&body["result"])
+        };
+
+        // The record is stored without a row in the swap index, so that a written row would be seen.
+        let own_record = record(running, Role::Maker, "RIN", "KMD", Outcome::Success, false);
+        assert!(block_on(own_record.save_to_db(ctx)).is_ok(), "the record is stored");
+        let own_file = stored();
+        let guard = if version_two {
+            add_active_swap_v2_for_test(ctx, running, "RIN", "KMD");
+            None
+        } else {
+            Some(register_running_swap_for_test(
+                ctx,
+                Arc::new(RunningSwap { uuid: running }),
+            ))
+        };
+
+        let mut skipped = json::Map::new();
+        skipped.insert(running.to_string(), json!(text));
+        same(
+            &import(),
+            &json!({ "imported": [other], "skipped": skipped }),
+            "the result while the swap runs",
+        );
+        same(&stored(), &own_file, "the stored record of the running swap");
+        same(&listed(), &sorted(&[other]), "the listing while the swap runs");
+
+        drop(guard);
+        remove_active_swap_v2_for_test(ctx, &running);
+        same(
+            &import(),
+            &json!({ "imported": [running, other], "skipped": {} }),
+            "the result after the swap has left the registry",
+        );
+        assert!(stored() != own_file, "the record is replaced after the swap has ended");
+        same(
+            &listed(),
+            &sorted(&[running, other]),
+            "the listing after the swap has left the registry",
+        );
+    }
+}
+
 /// A request without a list of swaps is refused: the legacy handler reads the `swaps` member of the body with the
 /// text of the decoder, the versioned dispatcher answers `InvalidRequest` (string, 400) before the core runs.
 #[test]
@@ -623,7 +706,8 @@ fn legacy_shaped_body_with_an_mmrpc_key_answers_invalid_request_for_both_methods
 
 /// CRD ch.51 R105, T46: the method on both surfaces, under the one name it has. A saved legacy swap gives the result
 /// with every member; a uuid without a saved swap is the typed refusal `NoSwapWithUuid` (HTTP 400) on the versioned
-/// surface and, on the legacy surface, the text that `recover_funds_of_swap` answers for it.
+/// surface and, on the legacy surface, the text that `recover_funds_of_swap` answers for it. T68 item 7: the request
+/// member `include_claim_bytes` is read on both surfaces.
 #[test]
 fn my_swap_recovery_status_answers_on_both_surfaces() {
     use crate::mm2::lp_swap::{SavedSwapIo, SWAP_RECOVERY_STATUS_METHOD};
@@ -645,8 +729,10 @@ fn my_swap_recovery_status_answers_on_both_surfaces() {
         .map(String::as_str)
         .collect();
     members.sort();
+    // `failed_sends` is always present (CRD ch.51, status note of 2026-12-14 after R105).
     assert_eq!(members, vec![
         "attempts",
+        "failed_sends",
         "finished",
         "recorded_by_swap",
         "recoverable",
@@ -658,6 +744,7 @@ fn my_swap_recovery_status_answers_on_both_surfaces() {
     ]);
     assert_eq!(result["uuid"], json!(uuid));
     assert_eq!(result["attempts"], json!([]));
+    assert_eq!(result["failed_sends"], json!([]));
 
     let unknown = Uuid::new_v4();
     let answer = versioned(ctx, SWAP_RECOVERY_STATUS_METHOD, Some(json!({ "uuid": unknown })), 4);
@@ -677,4 +764,97 @@ fn my_swap_recovery_status_answers_on_both_surfaces() {
         "swap_rpc",
     );
     assert_eq!(recover_text, text);
+
+    // CRD ch.51 T68 item 7 (status note of 2026-12-14 after R105, item 10): the member `include_claim_bytes` is read
+    // on both surfaces. The record holds a failed claim and a failed refund, in this order.
+    let failed = Uuid::new_v4();
+    block_on(
+        record(
+            failed,
+            Role::Maker,
+            "RIN",
+            "KMD",
+            Outcome::ClaimAndRefundSendFailure,
+            false,
+        )
+        .save_to_db(ctx),
+    )
+    .unwrap();
+    // Item 11 of the same note: the recovery record of the swap holds one claim entry, written here as the file of
+    // the record.
+    let attempt_bytes = "c2".repeat(40);
+    let record_file = ctx
+        .dbdir()
+        .join("SWAPS")
+        .join("RECOVERY")
+        .join(format!("{failed}.json"));
+    let record_text = json!({
+        "uuid": failed,
+        "attempts": [{
+            "started_at": 10,
+            "ended_at": 11,
+            "broadcast": "unknown",
+            "action": "SpentOtherPayment",
+            "coin": "KMD",
+            "tx_hash": "c1".repeat(32),
+            "tx_hex": attempt_bytes.as_str(),
+            "error": "the send failed",
+            "repeats": 1,
+        }],
+    })
+    .to_string();
+    std::fs::create_dir_all(record_file.parent().expect("the record file has a directory")).unwrap();
+    std::fs::write(&record_file, &record_text).unwrap();
+
+    let claim_bytes = "f2".repeat(40);
+    let refund_bytes = "f3".repeat(40);
+    let cases = [
+        (None, "", ""),
+        (Some(false), "", ""),
+        (Some(true), claim_bytes.as_str(), attempt_bytes.as_str()),
+    ];
+    for (member, expected_claim_bytes, expected_attempt_bytes) in cases {
+        let mut params = json!({ "uuid": failed });
+        if let Some(member) = member {
+            params["include_claim_bytes"] = json!(member);
+        }
+        let versioned_status =
+            versioned_result(versioned(ctx, SWAP_RECOVERY_STATUS_METHOD, Some(params.clone()), 5), 5);
+        let legacy_body = legacy_success(ctx, SWAP_RECOVERY_STATUS_METHOD, json!({ "params": params }));
+        let legacy_body: Json = json::from_str(&legacy_body).unwrap_or_else(|_| panic!("the answer is JSON"));
+        for status in [&versioned_status, &legacy_body["result"]] {
+            let attempts = &status["attempts"];
+            assert!(
+                attempts.as_array().map(Vec::len) == Some(1)
+                    && attempts[0]["action"] == "SpentOtherPayment"
+                    && attempts[0]["tx_hash"] == "c1".repeat(32),
+                "the claim entry of the record keeps its action and its id"
+            );
+            assert!(
+                attempts[0]["tx_hex"] == expected_attempt_bytes,
+                "the bytes of the claim entry follow the member of the request"
+            );
+            let sends = &status["failed_sends"];
+            assert!(
+                sends.as_array().map(Vec::len) == Some(2),
+                "the list has the claim item and the refund item"
+            );
+            assert!(
+                sends[0]["event"] == "TakerPaymentSpendFailed" && sends[0]["tx_hash"] == "e2".repeat(32),
+                "the claim item keeps its event and its id"
+            );
+            assert!(
+                sends[0]["tx_hex"] == expected_claim_bytes,
+                "the bytes of the claim item follow the member of the request"
+            );
+            assert!(
+                sends[1]["event"] == "MakerPaymentRefundFailed" && sends[1]["tx_hex"] == refund_bytes,
+                "the refund item has its bytes in every case"
+            );
+        }
+    }
+    assert!(
+        std::fs::read_to_string(&record_file).unwrap_or_default() == record_text,
+        "the file of the recovery record is not the one written before the calls"
+    );
 }

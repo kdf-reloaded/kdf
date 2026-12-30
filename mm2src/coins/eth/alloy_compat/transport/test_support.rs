@@ -13,7 +13,7 @@ use std::thread::ThreadId;
 pub(crate) enum Reply {
     /// HTTP 200 with this body.
     Body(String),
-    /// The exchange fails (connection refused, HTTP 502, ...); the text is the lower layer's message.
+    /// The exchange fails (connection refused, ...); the text is the lower layer's message.
     Fail(String),
     /// The node never answers; only the bound of the exchange ends the attempt.
     Hang,
@@ -21,6 +21,11 @@ pub(crate) enum Reply {
     BodyAfter(f64, String),
     /// The exchange fails with this text, `seconds` after the request was sent.
     FailAfter(f64, String),
+    /// An answer with this HTTP status, this `Retry-After` and this body.
+    Http(u16, Option<&'static str>, String),
+    /// The reply the test sends on this channel, when it sends it; the node never answers when the sender is
+    /// dropped. A test that plays a node this way decides when the answer comes, without a clock.
+    When(futures::channel::oneshot::Receiver<Reply>),
 }
 
 /// One request as a stub node saw it.
@@ -41,6 +46,8 @@ pub(crate) struct StubSender {
     calls: Arc<Mutex<Vec<(String, String)>>>,
     /// The `bound_s` each request was sent with.
     bounds: Arc<Mutex<Vec<f64>>>,
+    /// The full URI, the method and the frame of each request, in arrival order.
+    frames: Arc<Mutex<Vec<(String, String, RequestFrame)>>>,
 }
 
 impl fmt::Debug for StubSender {
@@ -53,8 +60,13 @@ impl StubSender {
             handler: Arc::new(handler),
             calls: Arc::default(),
             bounds: Arc::default(),
+            frames: Arc::default(),
         }
     }
+
+    /// `(uri, method, frame)` of every request that reached a node, in arrival order: the headers and the redirect
+    /// rule each request went out with (CRD ch.35 R35.1.18).
+    pub(crate) fn frames(&self) -> Vec<(String, String, RequestFrame)> { self.frames.lock().unwrap().clone() }
 
     /// `(host, method)` of every request that reached a node, in arrival order.
     pub(crate) fn calls(&self) -> Vec<(String, String)> { self.calls.lock().unwrap().clone() }
@@ -76,11 +88,18 @@ impl StubSender {
     pub(crate) fn clear(&self) {
         self.calls.lock().unwrap().clear();
         self.bounds.lock().unwrap().clear();
+        self.frames.lock().unwrap().clear();
     }
 }
 
 impl NodeSender for StubSender {
-    fn send<'a>(&'a self, uri: &'a http::Uri, body: &'a [u8], bound_s: f64) -> NodeSendFuture<'a> {
+    fn send<'a>(
+        &'a self,
+        uri: &'a http::Uri,
+        frame: &'a RequestFrame,
+        body: &'a [u8],
+        bound_s: f64,
+    ) -> NodeSendFuture<'a> {
         let request: Json = serde_json::from_slice(body).unwrap();
         let method = match &request {
             Json::Array(_) => "batch".to_owned(),
@@ -97,23 +116,41 @@ impl NodeSender for StubSender {
             .unwrap()
             .push((call.host.clone(), call.method.clone()));
         self.bounds.lock().unwrap().push(bound_s);
-        let reply = (self.handler)(&call);
-        Box::pin(async move {
-            match reply {
-                Reply::Body(body) => Ok(body.into_bytes()),
-                Reply::Fail(text) => Err(text),
-                Reply::Hang => futures::future::pending().await,
-                Reply::BodyAfter(seconds, body) => {
-                    Timer::sleep(seconds).await;
-                    Ok(body.into_bytes())
-                },
-                Reply::FailAfter(seconds, text) => {
-                    Timer::sleep(seconds).await;
-                    Err(text)
-                },
-            }
-        })
+        self.frames
+            .lock()
+            .unwrap()
+            .push((call.uri.clone(), call.method.clone(), frame.clone()));
+        Box::pin(play((self.handler)(&call)))
     }
+}
+
+/// What a stub node does with `reply`.
+fn play(reply: Reply) -> futures::future::BoxFuture<'static, Result<NodeAnswer, String>> {
+    let ok = |body: String| Ok(NodeAnswer::new(http::StatusCode::OK, None, body.into_bytes()));
+    Box::pin(async move {
+        match reply {
+            Reply::Body(body) => ok(body),
+            Reply::Fail(text) => Err(text),
+            Reply::Hang => futures::future::pending().await,
+            Reply::BodyAfter(seconds, body) => {
+                Timer::sleep(seconds).await;
+                ok(body)
+            },
+            Reply::FailAfter(seconds, text) => {
+                Timer::sleep(seconds).await;
+                Err(text)
+            },
+            Reply::Http(status, retry_after, body) => Ok(NodeAnswer::new(
+                http::StatusCode::from_u16(status).unwrap(),
+                retry_after.map(str::to_owned),
+                body.into_bytes(),
+            )),
+            Reply::When(sent) => match sent.await {
+                Ok(reply) => play(reply).await,
+                Err(_) => futures::future::pending().await,
+            },
+        }
+    })
 }
 
 /// A JSON-RPC success body for `request` whose `result` text is exactly `result_text`.
@@ -168,6 +205,61 @@ pub(crate) fn stub_provider(
     (provider_from_transport(transport), sender)
 }
 
+/// Stub nodes that share a node set, as the nodes of a coin do.
+pub(crate) struct StubNodes {
+    pub(crate) failover: AlloyTransport,
+    /// The transport of each node on its own, in the order of the set.
+    pub(crate) direct: Vec<AlloyTransport>,
+    pub(crate) places: Vec<NodePlace>,
+    pub(crate) sender: StubSender,
+}
+
+impl StubNodes {
+    /// The nodes as the list of a coin holds them.
+    pub(crate) fn web3_instances(&self) -> Vec<crate::eth::Web3Instance> {
+        let instance = |(direct, place): (&AlloyTransport, &NodePlace)| crate::eth::Web3Instance {
+            url: direct.inner.nodes[0].configured.clone(),
+            web3: provider_from_transport(direct.clone()),
+            place: place.clone(),
+        };
+        self.direct.iter().zip(&self.places).map(instance).collect()
+    }
+}
+
+/// The nodes `urls` of the coin `ticker`, none of them checked. An exchange is silent after `silence_s` in place of the
+/// 10 s, and the other bounds have the same ratio to it as in production.
+pub(crate) fn stub_nodes_of_a_set(
+    ticker: &str,
+    urls: &[&str],
+    silence_s: f64,
+    handler: impl Fn(&Call) -> Reply + Send + Sync + 'static,
+) -> StubNodes {
+    let nodes = listed_nodes(ticker, urls.iter().map(|url| (*url).to_owned()).collect());
+    stub_set_of_nodes(nodes, silence_s, handler)
+}
+
+/// Like [`stub_nodes_of_a_set`] for nodes that already carry their list positions and headers.
+pub(crate) fn stub_set_of_nodes(
+    nodes: Vec<ListedNode>,
+    silence_s: f64,
+    handler: impl Fn(&Call) -> Reply + Send + Sync + 'static,
+) -> StubNodes {
+    let places = NodeSet::with_silence(&nodes, Default::default(), silence_s).places();
+    let (failover, sender) = stub_transport_of_nodes(nodes.clone(), silence_s, vec![], handler);
+    let direct_bound_s = silence_s * (DIRECT_NODE_TIMEOUT_S / NODE_CUTOFF_S);
+    let direct = nodes.into_iter().zip(&places).map(|(node, place)| {
+        AlloyTransport::with_sender(vec![node], vec![], Arc::new(sender.clone()), direct_bound_s)
+            .unwrap()
+            .in_places(vec![place.clone()])
+    });
+    StubNodes {
+        direct: direct.collect(),
+        failover: failover.in_places(places.clone()),
+        places,
+        sender,
+    }
+}
+
 /// Collects every log line emitted while it is installed, so a test can look for a leaked credential.
 struct CapturingLogger;
 
@@ -220,6 +312,12 @@ pub(crate) fn captured_log_lines() -> Vec<String> {
         .iter()
         .map(|(_, line)| line.clone())
         .collect()
+}
+
+/// Whether `line` says that a node goes on hold or comes back from one (CRD ch.35, status note of 2026-12-16 after
+/// T35.47, item (k)). Such a line is about the node; a test that counts the lines of a request leaves it out.
+pub(crate) fn is_hold_line(line: &str) -> bool {
+    line.contains("] EVM RPC ") && (line.contains(" is on hold for ") || line.ends_with(" answers again"))
 }
 
 /// The lines captured so far that the calling thread wrote itself, in the order it wrote them. A test that counts

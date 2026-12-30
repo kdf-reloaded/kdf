@@ -454,6 +454,14 @@ impl MakerOutboxes {
         (released, log)
     }
 
+    /// Drops the pending message of an order that is no longer to be announced, without a cancellation (plan
+    /// `swap-minimum-for-claim-fee`).
+    pub(crate) fn discard(&mut self, pubkey: &str, uuid: &Uuid) {
+        if let Some(outbox) = self.by_pubkey.get_mut(pubkey) {
+            outbox.release(uuid);
+        }
+    }
+
     /// A signal at `now_ms`: every outbox drops to the floor in degraded mode (R-MP2 item 3). The lines that enter
     /// degraded mode are returned to be logged at once (R-MP2 item 5).
     pub(crate) fn signal(&mut self, now_ms: u64, kind: SignalKind) -> Vec<RateLog> {

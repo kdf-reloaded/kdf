@@ -3,7 +3,7 @@
 //! Public surface is split into four modules:
 //!
 //! - [`varint`] — `CompactInteger` and `parse_compact_int`
-//! - [`reader`] — `Reader`, `Deserializable`, `Error`, `CoinVariant`,
+//! - [`reader`] — `Reader`, `Deserializable`, `Error`,
 //!   `ReadIterator`, and the `deserialize` helpers
 //! - [`stream`] — `Stream`, `Serializable`, the `serialize` helpers,
 //!   and the `SERIALIZE_TRANSACTION_WITNESS` flag
@@ -23,7 +23,7 @@ mod varint;
 pub use primitives::{bytes, compact, hash};
 
 pub use list::List;
-pub use reader::{deserialize, deserialize_iterator, CoinVariant, Deserializable, Error, ReadIterator, Reader};
+pub use reader::{deserialize, deserialize_iterator, Deserializable, Error, ReadIterator, Reader};
 pub use stream::{serialize, serialize_list, serialize_with_flags, serialized_list_size,
                  serialized_list_size_with_flags, Serializable, Stream, SERIALIZE_TRANSACTION_WITNESS};
 pub use varint::{parse_compact_int, CompactInteger};

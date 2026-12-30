@@ -341,10 +341,11 @@ pub fn validate_headers(
         if i != 0 && !validate_header_prev_hash(&raw_header.parent(), &previous_hash) {
             return Err(SPVError::InvalidChain);
         }
-        if difficulty_check && !validate_header_work(raw_header.digest(), &target) {
+        let digest = raw_header.digest(header.identity());
+        if difficulty_check && !validate_header_work(digest, &target) {
             return Err(SPVError::InsufficientWork);
         }
-        previous_hash = raw_header.digest();
+        previous_hash = digest;
     }
     Ok(())
 }
@@ -655,6 +656,38 @@ mod tests {
             validate_headers(vec![morty_header], true, true),
             Err(SPVError::InsufficientWork)
         );
+    }
+
+    /// Reads a list of public chain headers from the fixtures of `kdf_chain` with the default layout.
+    fn chain_list(hex: &str, count: usize, start: u64) -> Vec<BlockHeader> {
+        let bytes: Vec<u8> = rustc_hex::FromHex::from_hex(hex.trim()).unwrap();
+        chain::read_header_list(chain::header_layouts::DETECT, &bytes, count, start).unwrap()
+    }
+
+    #[test]
+    fn test_validate_headers_merged_mined_list_links() {
+        // DOGE 6502665..=6502675, public chain headers, Electrum survey 2026-12-17: every header carries
+        // its merged-mining proof, and links by the hash of its first 80 bytes.
+        let headers = chain_list(
+            include_str!("../../kdf_chain/src/test_data/survey_2026-12-17/auxpow_doge_6502665_x11.hex"),
+            11,
+            6_502_665,
+        );
+        assert!(headers.iter().all(|header| header.raw().len() > 80));
+        validate_headers(headers, false, false).unwrap();
+    }
+
+    #[test]
+    fn test_validate_headers_proof_of_node_list_links() {
+        // FLUX 3221263..=3221273, public chain headers: proof-of-node, linked by the hash of the first
+        // 144 bytes.
+        let headers = chain_list(
+            include_str!("../../kdf_chain/src/test_data/pon_3221263_x11_v100.hex"),
+            11,
+            3_221_263,
+        );
+        assert!(headers.iter().all(|header| header.version == 100));
+        validate_headers(headers, false, false).unwrap();
     }
 
     #[test]

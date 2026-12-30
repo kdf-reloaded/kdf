@@ -112,8 +112,9 @@ libc = { version = "0.2" }
 # first") for why this stays out of the WASM dependency graph.
 lightning = { path = "../../rust-lightning-patched/lightning" }
 log4rs = { version = "1.0", default-features = false, features = ["console_appender", "pattern_encoder"] }
-# `time` for the lookup bounds of the shared resolver (R45.6B.3).
-tokio = { version = "1.7", features = ["io-util", "rt-multi-thread", "net", "time"] }
+# `time` for the lookup bounds of the shared resolver (R45.6B.3), `sync` for the bound of the system lookups (the status
+# note of 2026-12-14 to R45.6B.2).
+tokio = { version = "1.7", features = ["io-util", "rt-multi-thread", "net", "time", "sync"] }
 tower-service = "0.3"
 
 [build-dependencies]

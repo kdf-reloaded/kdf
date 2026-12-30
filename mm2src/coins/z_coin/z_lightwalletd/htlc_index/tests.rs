@@ -623,7 +623,10 @@ impl LightwalletdTransport for Scripted {
                 block_height: TIP,
             })
         } else {
-            Err(EndpointError::Transport("unreachable".to_owned()))
+            Err(EndpointError::Transport(
+                FailureReason::Unreachable,
+                "unreachable".to_owned(),
+            ))
         }
     }
 
@@ -641,7 +644,10 @@ impl LightwalletdTransport for Scripted {
     async fn block_time(&self, _server: &str, height: u64) -> Result<u32, EndpointError> { Ok(height as u32) }
 
     async fn block_hash(&self, _server: &str, _height: u64) -> Result<[u8; 32], EndpointError> {
-        Err(EndpointError::Transport("not scripted".to_owned()))
+        Err(EndpointError::Transport(
+            FailureReason::Unreachable,
+            "not scripted".to_owned(),
+        ))
     }
 
     async fn transaction(&self, server: &str, _txid: [u8; 32]) -> Result<RawTx, EndpointError> {
@@ -653,11 +659,17 @@ impl LightwalletdTransport for Scripted {
     }
 
     async fn send_transaction(&self, _server: &str, _data: Vec<u8>) -> Result<Option<String>, EndpointError> {
-        Err(EndpointError::Transport("not scripted".to_owned()))
+        Err(EndpointError::Transport(
+            FailureReason::Unreachable,
+            "not scripted".to_owned(),
+        ))
     }
 
     async fn taddr_balance(&self, _server: &str, _addresses: Vec<String>) -> Result<i64, EndpointError> {
-        Err(EndpointError::Transport("not scripted".to_owned()))
+        Err(EndpointError::Transport(
+            FailureReason::Unreachable,
+            "not scripted".to_owned(),
+        ))
     }
 
     async fn taddr_txids(&self, server: &str, address: &str, start: u64, end: u64) -> WindowRead {
@@ -689,7 +701,7 @@ impl LightwalletdTransport for Scripted {
                 txs: Vec::new(),
                 error: Some(WindowError {
                     serve_failure: false,
-                    transport: false,
+                    transport: None,
                     message: "502 Bad Gateway".to_owned(),
                 }),
             };
@@ -699,7 +711,7 @@ impl LightwalletdTransport for Scripted {
                 txs: Vec::new(),
                 error: Some(WindowError {
                     serve_failure: true,
-                    transport: false,
+                    transport: None,
                     message: "no such mempool or blockchain transaction".to_owned(),
                 }),
             };
@@ -1625,6 +1637,38 @@ async fn r100_one_answering_endpoint_is_undetermined_never_not_spent() {
         .await
         .unwrap_err();
     assert!(evidence_text(&error).contains("fewer than two"), "{error:?}");
+}
+
+/// T83: an endpoint whose index shows the funding, lists no unspent output and delivers no spend shows a spend it
+/// does not deliver: it answered against the refund, and the "not spent" of the other endpoint is not taken in a
+/// relaxing scope. An endpoint that fails from the start leaves that "not spent" as the one answer.
+#[tokio::test]
+async fn t83_an_endpoint_that_shows_a_spend_it_does_not_deliver_is_not_silent() {
+    async fn relaxed<T>(read: impl std::future::Future<Output = T>) -> (T, usize) {
+        let scope = crate::one_host_refund::OneHostScope::relaxing();
+        let outcome = crate::one_host_refund::within(scope.clone(), read).await;
+        (outcome, scope.single_answers())
+    }
+    let transport = Arc::new(Scripted::default());
+    transport.serve("a", funded_endpoint());
+    transport.serve("b", unspent_endpoint());
+    let backend = agreeing_backend(&transport, &["a", "b"], two_nodes());
+
+    let (found, singles) = relaxed(backend.detect_own_output_spend(&output(), FUNDING_HEIGHT, &LOG)).await;
+    let error = found.expect_err("a single not spent beside a shown spend");
+    assert!(error.is_disagreement(), "{error:?}");
+    assert_eq!(singles, 0);
+    // Outside the scope the read ends as before: too few answers.
+    let error = backend
+        .detect_own_output_spend(&output(), FUNDING_HEIGHT, &LOG)
+        .await
+        .unwrap_err();
+    assert!(evidence_text(&error).contains("fewer than two"), "{error:?}");
+
+    transport.serve("a", Endpoint::default());
+    let (found, singles) = relaxed(backend.detect_own_output_spend(&output(), FUNDING_HEIGHT, &LOG)).await;
+    assert!(matches!(found, Ok(SpendOutcome::NotSpent(_))), "{found:?}");
+    assert_eq!(singles, 1);
 }
 
 /// R100 item 7: two entries on one host (two ports) are one node.

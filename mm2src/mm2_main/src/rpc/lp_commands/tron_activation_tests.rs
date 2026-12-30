@@ -135,10 +135,10 @@ fn tron_node() -> MmArc {
     let trc20 = json!({ "type": "TRC20", "protocol_data": { "platform": "TRXT", "contract_address": USDT_CONTRACT } });
     let ctx = MmCtxBuilder::new()
         .with_conf(json!({ "rpc_password": "pw", "coins": [
-            { "coin": "TRXT", "mm2": 1, "required_confirmations": 1,
+            { "coin": "TRXT", "mm2": 1, "required_confirmations": 1, "wallet_only": true,
               "protocol": { "type": "TRX", "protocol_data": { "network": "Nile" } } },
-            { "coin": "USDT-TRC20", "mm2": 1, "decimals": 6, "required_confirmations": 1, "protocol": trc20 },
-            { "coin": "USDT2-TRC20", "mm2": 1, "decimals": 6, "required_confirmations": 1, "protocol": trc20 },
+            { "coin": "USDT-TRC20", "mm2": 1, "decimals": 6, "required_confirmations": 1, "wallet_only": true, "protocol": trc20 },
+            { "coin": "USDT2-TRC20", "mm2": 1, "decimals": 6, "required_confirmations": 1, "wallet_only": true, "protocol": trc20 },
         ] }))
         .into_mm_arc();
     crypto::CryptoCtx::init_with_iguana_passphrase(ctx.clone(), "tron activation routes test passphrase")
@@ -196,9 +196,7 @@ fn assert_wallet_only_tron_coin(ctx: &MmArc, ticker: &str) {
         None => panic!("{ticker} is not registered"),
     };
     assert!(coin.is_tron_family(), "{ticker}");
-    assert!(coins::coin_conf(ctx, ticker)["wallet_only"].is_null(), "{ticker}");
     assert!(coin.wallet_only(ctx), "{ticker} must be wallet-only");
-    assert!(!coin.is_coin_protocol_supported(&None), "{ticker} must decline a match");
 }
 
 /// CRD ch.55 D55.5: the legacy `enable` and `electrum` activate a TRX coin and a TRC20 token, each from its own

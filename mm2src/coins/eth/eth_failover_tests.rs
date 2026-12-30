@@ -21,14 +21,12 @@ const TX_HASH: &str = "0x1111111111111111111111111111111111111111111111111111111
 
 fn instance(url: &str, handler: impl Fn(&Call) -> Reply + Send + Sync + 'static) -> (Web3Instance, StubSender) {
     let (provider, sender) = stub_provider(&[url], DIRECT_BOUND_S, handler);
-    (
-        Web3Instance {
-            url: String::new(),
-            web3: provider,
-            is_parity: false,
-        },
-        sender,
-    )
+    (Web3Instance::for_test("", provider), sender)
+}
+
+/// The providers of `nodes` as nodes of one coin.
+fn of_one_coin(nodes: Vec<Web3Instance>) -> Vec<Web3Instance> {
+    Web3Instance::list_for_test(nodes.into_iter().map(|node| (node.url, node.web3)).collect())
 }
 
 fn nonce_reply(call: &Call, nonce: u64) -> Reply {
@@ -60,7 +58,7 @@ fn three_nodes(send: [fn(&Call) -> Reply; 3]) -> (Vec<Web3Instance>, [StubSender
         senders.push(sender);
     }
     let [s1, s2, s3]: [StubSender; 3] = senders.try_into().ok().unwrap();
-    (instances, [s1, s2, s3])
+    (of_one_coin(instances), [s1, s2, s3])
 }
 
 fn accept(call: &Call) -> Reply { Reply::Body(result_body(&call.request, &format!(r#""{TX_HASH}""#))) }
@@ -68,7 +66,7 @@ fn accept(call: &Call) -> Reply { Reply::Body(result_body(&call.request, &format
 #[test]
 fn t35_31_the_highest_pending_nonce_wins_and_its_nodes_are_remembered() {
     let (nodes, [s1, s2, s3]) = three_nodes([accept, accept, accept]);
-    let pending = block_on(pending_nonce_from_nodes(my_address(), &nodes, 0.01)).unwrap();
+    let pending = block_on(pending_nonce_from_nodes(my_address(), &nodes, &[], 0.01)).unwrap();
     assert_eq!(pending.nonce, U256::from(7));
     assert_eq!(pending.nodes.len(), 2, "nodes two and three reported 7");
     for sender in [&s1, &s2, &s3] {
@@ -80,14 +78,14 @@ fn t35_31_the_highest_pending_nonce_wins_and_its_nodes_are_remembered() {
 fn t35_31_a_lagging_node_does_not_hold_the_send() {
     // Today's all-must-agree behavior would loop here; the highest nonce wins instead.
     let (nodes, _) = three_nodes([accept, accept, accept]);
-    let nonce = get_addr_nonce(my_address(), nodes).wait().unwrap();
+    let nonce = get_addr_nonce(my_address(), nodes, vec![]).wait().unwrap();
     assert_eq!(nonce, U256::from(7));
 }
 
 #[test]
 fn t35_31_the_transaction_goes_to_the_highest_nonce_nodes_only_and_one_acceptance_is_enough() {
     let (nodes, [s1, s2, s3]) = three_nodes([accept, |call| rejection(call, "already known"), accept]);
-    let pending = block_on(pending_nonce_from_nodes(my_address(), &nodes, 0.01)).unwrap();
+    let pending = block_on(pending_nonce_from_nodes(my_address(), &nodes, &[], 0.01)).unwrap();
     block_on(broadcast_signed_tx(&pending.nodes, &[1, 2, 3])).unwrap();
     assert!(s1.hosts_for("eth_sendRawTransaction").is_empty(), "node one is behind");
     assert_eq!(s2.hosts_for("eth_sendRawTransaction").len(), 1);
@@ -101,7 +99,7 @@ fn t35_31_when_both_reject_the_send_fails_with_the_last_rejection() {
         |call| rejection(call, "already known"),
         |call| rejection(call, "replacement transaction underpriced"),
     ]);
-    let pending = block_on(pending_nonce_from_nodes(my_address(), &nodes, 0.01)).unwrap();
+    let pending = block_on(pending_nonce_from_nodes(my_address(), &nodes, &[], 0.01)).unwrap();
     let failed = block_on(broadcast_signed_tx(&pending.nodes, &[1, 2, 3])).unwrap_err();
     let err = failed.text;
     assert!(err.contains("replacement transaction underpriced"), "{err}");
@@ -115,7 +113,7 @@ fn t35_31_the_broadcast_does_not_wait_for_a_node_that_never_answers() {
     // Node two hangs (only the 30 s bound would end it); node three accepts. The nodes are asked
     // concurrently and the first acceptance ends the broadcast.
     let (nodes, [_, s2, s3]) = three_nodes([accept, |_| Reply::Hang, accept]);
-    let pending = block_on(pending_nonce_from_nodes(my_address(), &nodes, 0.01)).unwrap();
+    let pending = block_on(pending_nonce_from_nodes(my_address(), &nodes, &[], 0.01)).unwrap();
     let started = std::time::Instant::now();
     block_on(broadcast_signed_tx(&pending.nodes, &[1, 2, 3])).unwrap();
     assert!(started.elapsed().as_secs_f64() < DIRECT_BOUND_S / 2.);
@@ -173,14 +171,10 @@ fn broadcast_nodes(ticker: &str, send: &[fn(&Call) -> Reply]) -> (Vec<Web3Instan
             assert_eq!(call.method, "eth_sendRawTransaction", "only the broadcast is served");
             send(call)
         });
-        instances.push(Web3Instance {
-            url: String::new(),
-            web3: provider_from_transport(transport),
-            is_parity: false,
-        });
+        instances.push((String::new(), provider_from_transport(transport)));
         senders.push(sender);
     }
-    (instances, senders)
+    (Web3Instance::list_for_test(instances), senders)
 }
 
 const RAW_TX: [u8; 3] = [1, 2, 3];
@@ -233,6 +227,7 @@ fn the_kind_of_a_failed_broadcast_is_decided_by_the_failures_of_its_nodes() {
     let error = |message: &str| NotedFailure::JsonRpc {
         code: -32000,
         message: message.to_owned(),
+        http_status: None,
     };
     let no_answer = NotedFailure::Other("no answer within 30 s".to_owned());
     let kind = |failures: &[NotedFailure]| failed_broadcast_kind(failures.iter());
@@ -507,6 +502,7 @@ fn an_error_that_says_nothing_about_the_transaction_counts_as_no_answer_in_the_k
     let error = |code: i64, message: &str| NotedFailure::JsonRpc {
         code,
         message: message.to_owned(),
+        http_status: None,
     };
     let kind = |failures: &[NotedFailure]| failed_broadcast_kind(failures.iter());
 
@@ -568,6 +564,7 @@ fn the_line_of_a_failed_broadcast_names_the_node_the_transaction_and_the_failure
     let refusal = NotedFailure::JsonRpc {
         code: -32000,
         message: "nonce too low".to_owned(),
+        http_status: None,
     };
     let no_answer = NotedFailure::Other("no answer within 30 s".to_owned());
 
@@ -619,7 +616,7 @@ fn a_failed_broadcast_warns_once_about_every_node_that_failed() {
     }
     let warned: Vec<String> = lines_of(ticker)
         .into_iter()
-        .filter(|l| l.starts_with("WARN "))
+        .filter(|l| l.starts_with("WARN ") && !is_hold_line(l))
         .collect();
     let line = |failure: &str, node: &str| {
         format!(
@@ -772,6 +769,7 @@ fn a_rebroadcast_answers_held_refused_or_open_and_logs_at_debug() {
     let above_debug = lines
         .iter()
         .filter(|l| l.starts_with("WARN ") || l.starts_with("ERROR ") || l.starts_with("INFO "))
+        .filter(|l| !is_hold_line(l))
         .count();
     assert_eq!(above_debug, 0, "a re-broadcast writes a line above DEBUG");
 }
@@ -880,13 +878,10 @@ fn t35_34_a_failing_node_of_the_nonce_gathering_is_named_with_ticker_and_list_po
                 nonce_reply(call, 7)
             }
         });
-        instances.push(Web3Instance {
-            url: String::new(),
-            web3: provider_from_transport(transport),
-            is_parity: false,
-        });
+        instances.push((String::new(), provider_from_transport(transport)));
     }
-    let pending = block_on(pending_nonce_from_nodes(my_address(), &instances, 0.01)).unwrap();
+    let instances = Web3Instance::list_for_test(instances);
+    let pending = block_on(pending_nonce_from_nodes(my_address(), &instances, &[], 0.01)).unwrap();
     assert_eq!(pending.nodes.len(), 2);
     if capturing {
         let lines: Vec<String> = captured_log_lines()
@@ -984,15 +979,12 @@ fn t35_31_no_node_answering_the_nonce_is_six_rounds_then_failure() {
         let (transport, sender) = stub_transport_of_nodes(vec![node], DIRECT_BOUND_S, vec![], |_| {
             Reply::Fail("connection refused".to_owned())
         });
-        nodes.push(Web3Instance {
-            url: String::new(),
-            web3: provider_from_transport(transport),
-            is_parity: false,
-        });
+        nodes.push((String::new(), provider_from_transport(transport)));
         senders.push(sender);
     }
+    let nodes = Web3Instance::list_for_test(nodes);
     let started = std::time::Instant::now();
-    let err = block_on(pending_nonce_from_nodes(my_address(), &nodes, 0.02))
+    let err = block_on(pending_nonce_from_nodes(my_address(), &nodes, &[], 0.02))
         .err()
         .unwrap();
     assert!(err.contains("Couldn't get nonce"), "{err}");
@@ -1072,7 +1064,7 @@ fn t35_31_a_signed_swap_send_uses_the_highest_nonce_and_only_its_nodes() {
     let (ctx, coin) = eth_coin_for_test_with_providers(
         EthCoinType::Eth,
         main,
-        instances,
+        of_one_coin(instances),
         None,
         mm2_net_config::SUPPORTED_NETIDS[0],
         18,
@@ -1154,6 +1146,7 @@ fn a_signed_send_whose_broadcast_failed_keeps_the_transaction_and_names_the_kind
 /// requests, and is held once the node accepts: the same bytes each time.
 #[test]
 fn a_signed_send_to_one_node_that_answers_an_internal_error_is_not_refused_and_is_broadcast_again() {
+    use crate::KeptTransactionKind::Payment;
     use crate::PaymentRebroadcast::{Held, Open};
 
     // What the node answers to a sent transaction: 0 an internal error, 1 a limit of its requests, 2 it accepts.
@@ -1163,6 +1156,8 @@ fn a_signed_send_to_one_node_that_answers_an_internal_error_is_not_refused_and_i
         let (answers, sent) = (answers.clone(), sent.clone());
         instance(NODE_1, move |call| match call.method.as_str() {
             "eth_getTransactionCount" => nonce_reply(call, 7),
+            // The look at the nonce before a second broadcast asks for the kept transaction.
+            "eth_getTransactionByHash" => Reply::Body(result_body(&call.request, "null")),
             "eth_sendRawTransaction" => {
                 sent.lock()
                     .unwrap()
@@ -1215,9 +1210,9 @@ fn a_signed_send_to_one_node_that_answers_an_internal_error_is_not_refused_and_i
     assert_eq!(sender.hosts_for("eth_sendRawTransaction").len(), 1);
 
     answers.store(1, AtomicOrd::SeqCst);
-    assert_eq!(block_on(coin.rebroadcast_kept_payment(&kept)), Open);
+    assert_eq!(block_on(coin.rebroadcast_kept_payment(&kept, Payment)), Open);
     answers.store(2, AtomicOrd::SeqCst);
-    assert_eq!(block_on(coin.rebroadcast_kept_payment(&kept)), Held);
+    assert_eq!(block_on(coin.rebroadcast_kept_payment(&kept, Payment)), Held);
 
     let sent = sent.lock().unwrap();
     assert_eq!(sent.len(), 3, "the send and two re-broadcasts");
@@ -1357,4 +1352,169 @@ fn t35_33_activating_a_token_reads_decimals_through_failover_and_the_token_share
     let token_provider = token.alloy_provider();
     block_on(get_token_symbol(&token_provider, Address::from_slice(&[0xab; 20]))).unwrap();
     assert_eq!(order_of(&platform_provider), ["http://b.test", "http://a.test"]);
+}
+
+/// CRD ch.35, status note of 2026-12-16 after T35.47, item (b), T35.51: a JSON-RPC error that came with HTTP 500 is no
+/// refusal of the broadcast, whatever its text, and the text is returned; "already known" in this form is "already has
+/// it". HTTP 429 is no answer about the transaction, whatever the body. Only `slow_down` gives a hold.
+#[test]
+fn t35_51_an_error_with_a_failure_status_is_no_refusal_of_a_broadcast() {
+    use crate::node_health::NodeState;
+    use crate::FailedBroadcastKind::{self, EveryNodeRefused, NodeAlreadyHasIt, NotEveryNodeAnswered};
+
+    type Send = fn(&Call) -> Reply;
+    fn with_status(call: &Call, status: u16, message: &str) -> Reply {
+        Reply::Http(status, None, error_body(&call.request, -32000, message))
+    }
+    let cases: [(Send, &str, FailedBroadcastKind, NodeState); 6] = [
+        (
+            |call| rejection(call, "nonce too low"),
+            "nonce too low",
+            EveryNodeRefused,
+            NodeState::Active,
+        ),
+        (
+            |call| with_status(call, 500, "nonce too low"),
+            "nonce too low",
+            NotEveryNodeAnswered,
+            NodeState::Active,
+        ),
+        (
+            |call| with_status(call, 500, "header not found"),
+            "header not found",
+            NotEveryNodeAnswered,
+            NodeState::Active,
+        ),
+        (
+            |call| with_status(call, 400, "insufficient funds"),
+            "insufficient funds",
+            NotEveryNodeAnswered,
+            NodeState::Active,
+        ),
+        (
+            |call| with_status(call, 500, "already known"),
+            "already known",
+            NodeAlreadyHasIt,
+            NodeState::Active,
+        ),
+        (
+            |call| with_status(call, 429, "nonce too low"),
+            "HTTP 429 Too Many Requests",
+            NotEveryNodeAnswered,
+            NodeState::OnHold,
+        ),
+    ];
+    for (case, (send, text, kind, state)) in cases.into_iter().enumerate() {
+        let (nodes, _senders) = broadcast_nodes("T3549CAST", &[send]);
+        let failed = block_on(broadcast_signed_tx(&nodes, &RAW_TX)).unwrap_err();
+        assert_eq!(failed.kind, kind, "case {case}");
+        assert!(
+            failed.text.contains(text),
+            "case {case}: the text of the node is missing"
+        );
+        assert_eq!(nodes[0].place.health().unwrap().state, state, "case {case}");
+    }
+}
+
+/// CRD ch.35, status note of 2026-12-16 after T35.47, item (c), T35.52: a coin whose only node never settles its kind
+/// signs with the transaction count of that node.
+#[test]
+fn t35_52_a_node_of_an_unknown_kind_gives_its_transaction_count() {
+    use crate::eth::alloy_compat::node_set::NonceKind;
+
+    let sent: Arc<Mutex<Vec<u64>>> = Arc::default();
+    let record = sent.clone();
+    let (node, sender) = instance(NODE_1, move |call| match call.method.as_str() {
+        "web3_clientVersion" => Reply::Http(503, None, String::new()),
+        "eth_getTransactionCount" => nonce_reply(call, 4 + record.lock().unwrap().len() as u64),
+        "eth_sendRawTransaction" => {
+            let raw = hex::decode(call.request["params"][0].as_str().unwrap().trim_start_matches("0x")).unwrap();
+            let tx = signed_eth_tx_from_bytes(&raw).unwrap();
+            record.lock().unwrap().push(tx.nonce.as_u64());
+            accept(call)
+        },
+        other => panic!("the stub node does not serve `{other}`"),
+    });
+    let node = node.of_kind_for_test(NonceKind::Unknown);
+    let (main, _main_sender) = stub_provider(&["http://main.test"], 10., |call| match call.method.as_str() {
+        "eth_gasPrice" => Reply::Body(result_body(&call.request, r#""0x3b9aca00""#)),
+        "eth_feeHistory" => Reply::Body(result_body(
+            &call.request,
+            r#"{"oldestBlock":"0x1","baseFeePerGas":["0x3b9aca00","0x3b9aca00"],"gasUsedRatio":[0.5],"reward":[[]]}"#,
+        )),
+        other => panic!("the main provider must not serve `{other}` here"),
+    });
+    let netid = mm2_net_config::SUPPORTED_NETIDS[0];
+    let (ctx, coin) = eth_coin_for_test_with_providers(EthCoinType::Eth, main, vec![node.clone()], None, netid, 18);
+    let to = Action::Call(coin.my_address);
+    block_on(sign_and_send_transaction_impl(
+        ctx,
+        coin,
+        1u64.into(),
+        to,
+        vec![],
+        21000.into(),
+    ))
+    .unwrap();
+    assert_eq!(*sent.lock().unwrap(), [4]);
+    assert!(
+        !sender.hosts_for("web3_clientVersion").is_empty(),
+        "the node is not asked for its kind"
+    );
+    assert_eq!(node.place.nonce_kind(), NonceKind::Unknown);
+}
+
+/// CRD ch.35, status note of 2026-12-16 after T35.47, items (d) and (g): the nodes a direct path asks now are those
+/// that are not left out, in the order of the record, and all of them when every one is left out. Asking for them
+/// starts the due check of a left-out node and no other.
+#[test]
+fn the_nodes_a_direct_path_asks() {
+    use crate::node_health::LeftOutCause;
+
+    let urls = [NODE_1, NODE_2, NODE_3].map(str::to_owned).to_vec();
+    let check = |call: &Call| match call.method.as_str() {
+        "eth_chainId" | "web3_clientVersion" => Reply::Body(result_body(&call.request, r#""0x1""#)),
+        other => panic!("the stub node does not serve `{other}`"),
+    };
+    let mut senders = Vec::new();
+    let listed = crate::node_url::listed_nodes("TDIRECT", urls).into_iter();
+    let providers = listed.map(|node| {
+        let (transport, sender) = stub_transport_of_nodes(vec![node.clone()], DIRECT_BOUND_S, vec![], check);
+        senders.push(sender);
+        (node.url, provider_from_transport(transport))
+    });
+    let nodes = Web3Instance::list_for_test(providers.collect());
+    let asked = || -> Vec<String> { nodes_to_ask(&nodes).into_iter().map(|node| node.url).collect() };
+    assert_eq!(asked(), [NODE_1, NODE_2, NODE_3]);
+    assert!(nodes_to_ask(&[]).is_empty());
+
+    let now = common::now_float();
+    let unreachable = || crate::node_health::NodeFailure::new(crate::node_health::FailureReason::Unreachable);
+    let book = nodes[0].place.set().book();
+    book.failed(0, now, now, unreachable());
+    assert_eq!(asked(), [NODE_2, NODE_3, NODE_1]);
+    nodes[0].place.lapse_hold_for_test();
+    assert_eq!(asked(), [NODE_2, NODE_3, NODE_1]);
+    assert!(
+        senders[0].calls().is_empty(),
+        "the answer of the node ends its hold, not a check"
+    );
+
+    book.leave_out(1, LeftOutCause::NotChecked);
+    assert_eq!(asked(), [NODE_3, NODE_1], "a left-out node is asked");
+    let started = std::time::Instant::now();
+    while nodes[1].place.health().unwrap().left_out.is_some() {
+        assert!(
+            started.elapsed().as_secs() < 20,
+            "the due check of the left-out node did not run"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(asked(), [NODE_2, NODE_3, NODE_1]);
+
+    for node in 0..3 {
+        book.failed(node, now, now, unreachable());
+        book.leave_out(node, LeftOutCause::WrongKind);
+    }
+    assert_eq!(asked(), [NODE_1, NODE_2, NODE_3]);
 }

@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use super::address::TronAddress;
 use super::nodes::TronNode;
 use super::proto::TaposBlockData;
+use super::swap::send::SentPaymentBounds;
 use super::TRON_API_TIMEOUT_SEC;
 use crate::node_url::{host_only, listed_nodes, scrub_node_url, NodeSlot};
 use common::log::debug;
@@ -211,6 +212,30 @@ where
 // ---------------------------------------------------------------------------
 // Request / Response types
 // ---------------------------------------------------------------------------
+
+/// `/wallet/getcontractinfo` response: the deployed runtime code of a contract and its energy settings. A node
+/// answers an address that holds no contract with an empty object, so every member may be absent.
+#[derive(Debug, Default, Deserialize)]
+pub struct ContractInfoResponse {
+    /// The runtime code, hex.
+    #[serde(default)]
+    pub runtimecode: Option<String>,
+    #[serde(default)]
+    pub smart_contract: Option<ContractEnergySettings>,
+    #[serde(default)]
+    pub consume_user_resource_percent: Option<i64>,
+    #[serde(default)]
+    pub origin_energy_limit: Option<i64>,
+}
+
+/// The energy settings of a contract, as the `smart_contract` member of a contract answer carries them.
+#[derive(Debug, Default, Deserialize)]
+pub struct ContractEnergySettings {
+    #[serde(default)]
+    pub consume_user_resource_percent: Option<i64>,
+    #[serde(default)]
+    pub origin_energy_limit: Option<i64>,
+}
 
 /// `/wallet/getnowblock` response. The node's keys are `blockID` and snake-case `block_header` (measured on the
 /// public Nile node); the unused keys (`transactions`, `witness_signature`, ...) are ignored.
@@ -593,6 +618,8 @@ struct Inner {
     order: Mutex<Vec<usize>>,
     /// The cutoff of one node attempt, in seconds (R-N3).
     cutoff_s: f64,
+    /// See [`TronApiClient::sent_payment_bounds`].
+    sent_payment_bounds: SentPaymentBounds,
 }
 
 struct Node {
@@ -669,7 +696,12 @@ impl TronApiClient {
         }
         let order = Mutex::new(order);
         TronApiClient {
-            inner: Arc::new(Inner { nodes, order, cutoff_s }),
+            inner: Arc::new(Inner {
+                nodes,
+                order,
+                cutoff_s,
+                sent_payment_bounds: SentPaymentBounds::default(),
+            }),
         }
     }
 
@@ -908,6 +940,24 @@ impl TronApiClient {
         Req: Serialize,
         Resp: serde::de::DeserializeOwned + Send + 'static,
     {
+        self.post_to_node_within(index, path, request, validate, self.inner.cutoff_s)
+            .await
+    }
+
+    /// [`Self::post_to_node`] with the whole exchange bounded by `cutoff_s` seconds in place of the client's cutoff:
+    /// the readiness probe passes its own bound (CRD ch.51 R100, the readiness check before a swap starts).
+    pub(crate) async fn post_to_node_within<Req, Resp>(
+        &self,
+        index: usize,
+        path: &str,
+        request: &Req,
+        validate: fn(&Resp) -> Result<(), TronApiError>,
+        cutoff_s: f64,
+    ) -> Result<Resp, TronApiError>
+    where
+        Req: Serialize,
+        Resp: serde::de::DeserializeOwned + Send + 'static,
+    {
         let node = self
             .inner
             .nodes
@@ -915,9 +965,39 @@ impl TronApiClient {
             .ok_or_else(|| TronApiError::AllNodesFailed("no such node".to_owned()))?;
         let json_body = serde_json::to_string(request).map_err(|e| TronApiError::InvalidResponse(e.to_string()))?;
         let url = endpoint_url(&node.url, path);
-        post_json_checked::<Resp>(&url, json_body, &node.headers, self.inner.cutoff_s, validate)
+        post_json_checked::<Resp>(&url, json_body, &node.headers, cutoff_s, validate)
             .await
             .map_err(|e| e.without_node_urls(&[&url, &node.url]))
+    }
+
+    /// What this process knows of the payment transactions of the coin's swaps, for the already-sent read (CRD
+    /// ch.51 R100, ch.21 §21.11D). Shared by the client and its clones, so a platform and its tokens keep one record.
+    pub(crate) fn sent_payment_bounds(&self) -> &SentPaymentBounds { &self.inner.sent_payment_bounds }
+
+    /// The deployed code and energy settings of `contract` (`/wallet/getcontractinfo`), as the node `index` alone
+    /// answers them: no failover, bounded in time by the node cutoff. A contract the node does not know is an
+    /// answer with no code, not an error.
+    pub(crate) async fn get_contract_info_from_node(
+        &self,
+        index: usize,
+        contract: &TronAddress,
+    ) -> Result<ContractInfoResponse, TronApiError> {
+        #[derive(Serialize)]
+        struct ContractInfoRequest {
+            value: String,
+            visible: bool,
+        }
+        let request = ContractInfoRequest {
+            value: contract.to_base58(),
+            visible: true,
+        };
+        self.post_to_node(
+            index,
+            "/wallet/getcontractinfo",
+            &request,
+            |_: &ContractInfoResponse| Ok(()),
+        )
+        .await
     }
 
     /// The transaction `tx_hash` as a node keeps it (`/wallet/gettransactionbyid`). An answer without a raw body (the

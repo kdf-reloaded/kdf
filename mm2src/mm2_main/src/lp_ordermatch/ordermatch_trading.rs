@@ -1,6 +1,28 @@
+use super::claim_fee_minimum::{admits_request, hide_order, hold_missing_order, is_held_back, judge_created,
+                               judge_updated, note_coin, note_coins, note_request_readings, published_min_base_vol,
+                               OrderFacts, UpdateVerdict};
+use super::failed_read_keep::{self, keeps_after_failed_read};
 use super::*;
+use crate::mm2::lp_swap::chain_places::{check_swap_room, maker_places, release_swap_places, taker_places, SwapLeg};
+use crate::mm2::lp_swap::swap_v2_common::FreshSwapV2;
+use crate::mm2::lp_swap::swap_v2_start::{choose_swap_start, coin_lacking_swap_v2, declares_swap_v2, fresh_secret,
+                                         new_order_swap_version, own_protocol_info, start_maker_swap_v2,
+                                         start_taker_swap_v2, v2_secret_hash_algo, StartRefusal, SwapStart};
 use crate::mm2::rpc::legacy_adapter::{legacy_bare, legacy_bare_body, legacy_error, legacy_error_body, legacy_result};
+use coins::coin_protocol_capability::maker_lock_is_multiplied;
 use coins::request_fee_scope::with_request_fee_scope;
+use common::log::id_for_log;
+use common::request_caller::{with_caller, RequestCaller};
+
+/// CRD ch.18 R18.11.77, R18.11.81: the two protocol-information members the lock choice reads, both of the maker
+/// coin. In a reservation the maker coin is the base of the maker's order, whichever way the request goes; in the
+/// request it is the base member of a buy and the rel member of a sell.
+pub(crate) fn lock_choice_members<'a>(
+    request: &'a TakerRequest,
+    reserved: &'a MakerReserved,
+) -> (&'a Option<Vec<u8>>, &'a Option<Vec<u8>>) {
+    (request.base_protocol_info_for_maker(), &reserved.base_protocol_info)
+}
 
 #[cfg(feature = "ibc-routing-for-swaps")]
 fn tendermint_chain_id_from_conf(conf: &Json, platform_conf: Option<&Json>) -> Option<String> {
@@ -105,12 +127,22 @@ pub(crate) fn reannounce_missing_own_order(
     maker_order_created_p2p_notify(ctx.clone(), order, base_protocol_info, rel_protocol_info);
 }
 
+/// Announces our own order: puts it into the own order book and sends the created message, with the effective minimum
+/// volume (`claim_fee_minimum`). An order that is hidden or waiting under the limits of its coins is taken out of the own
+/// order book instead, and nothing is sent. Either way the order is no longer kept after a failed read
+/// (`failed_read_keep`). Call it with the order's lock held, once the order's coins are noted ([`note_coins`]).
 pub(crate) fn maker_order_created_p2p_notify(
     ctx: MmArc,
     order: &MakerOrder,
     base_protocol_info: Vec<u8>,
     rel_protocol_info: Vec<u8>,
 ) {
+    let ordermatch_ctx = OrdermatchContext::from_ctx(&ctx).expect("from_ctx failed");
+    failed_read_keep::release(&ordermatch_ctx, &order.uuid);
+    let Some(min_volume) = judge_created(&ordermatch_ctx, order) else {
+        hide_order(&ctx, &ordermatch_ctx, order);
+        return;
+    };
     let topic = order.orderbook_topic();
     let message = new_protocol::MakerOrderCreated {
         uuid: order.uuid.into(),
@@ -118,7 +150,7 @@ pub(crate) fn maker_order_created_p2p_notify(
         rel: order.rel_orderbook_ticker().to_owned(),
         price: order.price.to_ratio(),
         max_volume: order.available_amount().to_ratio(),
-        min_volume: order.min_base_vol.to_ratio(),
+        min_volume: min_volume.to_ratio(),
         conf_settings: order.conf_settings.unwrap(),
         created_at: now_ms() / 1000,
         timestamp: now_ms() / 1000,
@@ -250,18 +282,34 @@ pub(crate) fn process_my_maker_order_updated(ctx: &MmArc, message: &new_protocol
     }
 }
 
+/// Announces a change of our own order. The minimum volume of `message` is always replaced by the effective one
+/// (`claim_fee_minimum`); a message without one gets it when peers know another. An order that is hidden or waiting
+/// under the limits of its coins is taken out of the own order book, and nothing is sent; one that was, and no longer is,
+/// is announced by the step for the missing own orders. So is an order kept after a failed read (`failed_read_keep`): its
+/// change is not sent, and its announcement carries it. Call it with the order's lock held and `order` the state the
+/// message was made for.
 pub(crate) fn maker_order_updated_p2p_notify(
     ctx: MmArc,
-    topic: String,
-    message: new_protocol::MakerOrderUpdated,
-    p2p_privkey: Option<&KeyPair>,
+    order: &MakerOrder,
+    mut message: new_protocol::MakerOrderUpdated,
 ) {
+    let ordermatch_ctx = OrdermatchContext::from_ctx(&ctx).expect("from_ctx failed");
+    match judge_updated(&ordermatch_ctx, order) {
+        UpdateVerdict::Send { .. } if failed_read_keep::is_kept(&ordermatch_ctx, &order.uuid) => return,
+        UpdateVerdict::Send { min, last_min } => {
+            if message.new_min_volume().is_some() || min != last_min {
+                message.with_new_min_volume(min.into());
+            }
+        },
+        UpdateVerdict::Hide => return hide_order(&ctx, &ordermatch_ctx, order),
+        UpdateVerdict::Skip => return,
+    }
     process_my_maker_order_updated(&ctx, &message);
     publish_maker_order_message(
         &ctx,
-        p2p_privkey,
-        message.uuid(),
-        topic,
+        order.p2p_keypair(),
+        order.uuid,
+        order.orderbook_topic(),
         OutboxMessage::Updated(message),
     );
 }
@@ -285,7 +333,7 @@ pub(crate) fn maker_order_cancelled_p2p_notify(ctx: MmArc, order: &MakerOrder) {
 
 /// The pubkey, as hex, a maker-order message signed with `key_pair` is published under: the per-order key, or
 /// the persistent key of the node.
-fn maker_pubkey_hex(ctx: &MmArc, key_pair: Option<&KeyPair>) -> String {
+pub(crate) fn maker_pubkey_hex(ctx: &MmArc, key_pair: Option<&KeyPair>) -> String {
     match key_pair {
         Some(key_pair) => hex::encode(key_pair.public_slice()),
         None => hex::encode(ctx.secp256k1_key_pair().public_slice()),
@@ -534,7 +582,11 @@ impl BalanceTradeFeeUpdatedHandler for BalanceUpdateOrdermatchHandler {
     async fn balance_updated(&self, coin: &MmCoinEnum, new_balance: &BigDecimal) {
         // The scope belongs to the node; a node that is gone has nothing to update (as in the implementation).
         let Some(ctx) = MmArc::from_weak(&self.ctx) else { return };
-        with_request_fee_scope(&ctx, self.balance_updated_impl(coin, new_balance)).await
+        with_caller(
+            RequestCaller::BalanceWatch,
+            with_request_fee_scope(&ctx, self.balance_updated_impl(coin, new_balance)),
+        )
+        .await
     }
 }
 
@@ -553,17 +605,23 @@ impl BalanceUpdateOrdermatchHandler {
         }
         // Get the max maker available volume to check if the wallet balances are sufficient for the issued maker orders.
         // Note although the maker orders are issued already, but they are not matched yet, so pass the `OrderIssue` stage.
-        let new_volume = match calc_max_maker_vol(&ctx, coin, new_balance, FeeApproxStage::OrderIssue).await {
-            Ok(info) => info.volume,
-            Err(e) if e.get_inner().not_sufficient_balance() => MmNumber::from(0),
-            Err(e) => {
-                log::warn!("Couldn't handle the 'balance_updated' event: {}", e);
-                return;
-            },
-        };
+        // CRD ch.35, status note of 2026-12-27 after T35.69, item 4: the recalculation after a balance change reads
+        // through the cache.
+        let new_volume =
+            match calc_max_maker_vol(&ctx, coin, new_balance, FeeApproxStage::OrderIssue, ReadMode::Cached).await {
+                Ok(info) => info.volume,
+                Err(e) if e.get_inner().not_sufficient_balance() => MmNumber::from(0),
+                Err(e) => {
+                    log::warn!("Couldn't handle the 'balance_updated' event: {}", e);
+                    return;
+                },
+            };
 
         let ordermatch_ctx = OrdermatchContext::from_ctx(&ctx).unwrap();
         let my_maker_orders = ordermatch_ctx.maker_orders_ctx.lock().clone_orders();
+        // The coin whose balance changed is noted here, before any order lock is taken: an update below may hide an
+        // order of it (`claim_fee_minimum`). The rel coin of such an order is known since the order was announced.
+        note_coin(&ctx, &ordermatch_ctx, coin);
 
         for (_, order_mutex) in my_maker_orders {
             // The order's lock is held for the in-memory work and the announcement only; the deletion from
@@ -571,6 +629,10 @@ impl BalanceUpdateOrdermatchHandler {
             let cancelled = {
                 let mut order = order_mutex.lock().await;
                 if order.base != coin.ticker() {
+                    continue;
+                }
+                // The order may have been removed while this waited for its lock: then nothing is said about it.
+                if !ordermatch_ctx.maker_orders_ctx.lock().contains_key(&order.uuid) {
                     continue;
                 }
                 // CRD ch.60 R60.6.5: an order whose pair cannot trade, by the startup's mark or by the check on its
@@ -594,12 +656,7 @@ impl BalanceUpdateOrdermatchHandler {
                     order.max_base_vol = &order.reserved_amount() + &new_volume;
                     let mut update_msg = new_protocol::MakerOrderUpdated::new(order.uuid);
                     update_msg.with_new_max_volume(order.available_amount().into());
-                    maker_order_updated_p2p_notify(
-                        ctx.clone(),
-                        order.orderbook_topic(),
-                        update_msg,
-                        order.p2p_keypair(),
-                    );
+                    maker_order_updated_p2p_notify(ctx.clone(), &order, update_msg);
                 }
                 cancelled
             };
@@ -729,9 +786,10 @@ pub(crate) async fn broadcast_keep_alive_for_pub(
 
     let timestamp = now_ms() / 1000;
     for (alb_pair, root) in trie_roots {
-        // A pair of an own order whose coin has no swap evidence now is paused: no keep-alive, so peers drop its
-        // orders (maintainer decision of 2026-11-25/26 under CRD ch.51 R100).
-        if ordermatch_ctx.evidence_pause.lock().is_pair_paused(&alb_pair) {
+        // A pair of an own order whose coin has no swap evidence now, and a pair none of whose own orders has room in
+        // the wallet's chains of unconfirmed transactions, is paused: no keep-alive, so peers drop its orders
+        // (maintainer decisions of 2026-11-25/26 under CRD ch.51 R100 and of 2026-12-15).
+        if pair_is_paused(ordermatch_ctx, &alb_pair) {
             continue;
         }
         let topic = orderbook_topic_from_ordered_pair(&alb_pair);
@@ -743,6 +801,48 @@ pub(crate) async fn broadcast_keep_alive_for_pub(
     }
 }
 
+/// When a round of a loop that runs every `interval` seconds starts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum RoundSchedule {
+    /// The round starts at `start`; the next one is due at `next_due`.
+    Start { start: f64, next_due: f64 },
+    /// The round is dropped; the next one is due at `next_due`.
+    Skip { next_due: f64 },
+}
+
+/// The keep-alive round due at `due`, when the loop can start it at `now` (maintainer decision of 2026-12-18): it is
+/// never skipped. A late round starts at once, the ticks missed meanwhile are not made up, and the next round is due
+/// one interval after this one's start. So two keep-alives are never closer than one interval: with a skip, one
+/// skipped round and one lost message would reach the three intervals after which peers drop an order.
+pub(crate) fn keep_alive_round(due: f64, now: f64, interval: f64) -> RoundSchedule {
+    let start = due.max(now);
+    RoundSchedule::Start {
+        start,
+        next_due: start + interval,
+    }
+}
+
+/// The check round due at `due`, when the loop can start it at `now`, that is after the previous round has ended
+/// (maintainer decision of 2026-12-18). A round at most half an interval late starts at once, and the next one is due
+/// one interval after its start; a round later than that is dropped, and the next one is due at the following tick.
+/// So the hosts of a slow coin are not asked again right after a long round, and a pause or a resume moves by at most
+/// one round.
+pub(crate) fn check_round(due: f64, now: f64, interval: f64) -> RoundSchedule {
+    if now - due > interval / 2. {
+        return RoundSchedule::Skip {
+            next_due: due + interval,
+        };
+    }
+    let start = due.max(now);
+    RoundSchedule::Start {
+        start,
+        next_due: start + interval,
+    }
+}
+
+/// Sends the keep-alives of the own maker orders every [`MIN_ORDER_KEEP_ALIVE_INTERVAL`] on its own clock, with the
+/// pause state the check loop ([`maker_pause_check_loop`]) last set; it never waits for a check. The first round is
+/// one interval after the start; should the first check round not have ended by then, it goes out on the empty state.
 pub async fn broadcast_maker_orders_keep_alive_loop(ctx: MmArc) {
     let crypto_ctx = match CryptoCtx::from_ctx(&ctx) {
         Ok(c) => c,
@@ -753,22 +853,55 @@ pub async fn broadcast_maker_orders_keep_alive_loop(ctx: MmArc) {
     };
     let persistent_pubsecp = crypto_ctx.mm2_internal_pubkey_hex();
 
+    let interval = MIN_ORDER_KEEP_ALIVE_INTERVAL as f64;
+    let mut due = common::now_float() + interval;
     while !ctx.is_stopping() {
-        Timer::sleep(MIN_ORDER_KEEP_ALIVE_INTERVAL as f64).await;
-        let ordermatch_ctx = OrdermatchContext::from_ctx(&ctx).expect("from_ctx failed");
-        broadcast_keep_alives_for_own_pubkeys(&ctx, &ordermatch_ctx, &persistent_pubsecp).await;
+        Timer::till(due).await;
+        match keep_alive_round(due, common::now_float(), interval) {
+            RoundSchedule::Start { next_due, .. } => {
+                let ordermatch_ctx = OrdermatchContext::from_ctx(&ctx).expect("from_ctx failed");
+                broadcast_keep_alives_for_own_pubkeys(&ctx, &ordermatch_ctx, &persistent_pubsecp).await;
+                due = next_due;
+            },
+            RoundSchedule::Skip { next_due } => due = next_due,
+        }
     }
 }
 
-/// The keep-alives of every pubkey of this node's maker orders: the per-order keys, then the persistent one.
-/// It serves the regular tick and the round after a relay joined the relay mesh (CRD ch.32 R-MP4).
+/// The check loop of the own maker orders (maintainer decision of 2026-12-18): every [`MIN_ORDER_KEEP_ALIVE_INTERVAL`]
+/// a round of [`refresh_maker_pauses`] judges the coins of the own maker orders and the room of the orders and sets
+/// the paused pairs the keep-alives read. The first round runs at once. The rounds run one after the other, never side
+/// by side, by the schedule of [`check_round`].
+pub async fn maker_pause_check_loop(ctx: MmArc) {
+    maker_pause_check_loop_every(ctx, MIN_ORDER_KEEP_ALIVE_INTERVAL as f64).await
+}
+
+/// [`maker_pause_check_loop`] with its interval in seconds.
+pub(crate) async fn maker_pause_check_loop_every(ctx: MmArc, interval: f64) {
+    let Ok(ordermatch_ctx) = OrdermatchContext::from_ctx(&ctx) else {
+        return;
+    };
+    let mut due = common::now_float();
+    while !ctx.is_stopping() {
+        Timer::till(due).await;
+        match check_round(due, common::now_float(), interval) {
+            RoundSchedule::Start { next_due, .. } => {
+                refresh_maker_pauses(&ctx, &ordermatch_ctx).await;
+                due = next_due;
+            },
+            RoundSchedule::Skip { next_due } => due = next_due,
+        }
+    }
+}
+
+/// The keep-alives of every pubkey of this node's maker orders: the per-order keys, then the persistent one, with the
+/// pause state the check loop last set. It runs no check and serves the regular tick and the round after a relay
+/// joined the relay mesh (CRD ch.32 R-MP4).
 pub(crate) async fn broadcast_keep_alives_for_own_pubkeys(
     ctx: &MmArc,
     ordermatch_ctx: &OrdermatchContext,
     persistent_pubsecp: &str,
 ) {
-    // The swap-evidence readiness of the coins of the own maker orders: paused pairs and re-announcements.
-    refresh_maker_evidence_pause(ctx, ordermatch_ctx).await;
     let my_orders = ordermatch_ctx.maker_orders_ctx.lock().clone_orders();
     for (_, order_mutex) in my_orders {
         let order = order_mutex.lock().await;
@@ -803,11 +936,39 @@ pub(crate) fn declining_coin_ticker(
     }
 }
 
+/// The coin, of the taker's maker coin `base_coin` and taker coin `rel_coin`, whose protocol information in a
+/// reservation with the tag `2` does not declare the key `swap_v2_1`, when this taker's request sent the tag `2`
+/// (`own_tag`). `None` when the request sent another tag, for a reservation with another tag, and for one that
+/// declares the key for both coins (the maintainer's decisions of 2026-12-28). A reservation with the tag `2` that
+/// answers a request with the tag `1` is not declined: a peer of an older release or of another implementation may
+/// answer so, and the swap then runs as the legacy swap, since the own tag is `1`.
+pub(crate) fn v2_reservation_lacking_key(
+    own_tag: SwapVersion,
+    base_coin: &MmCoinEnum,
+    rel_coin: &MmCoinEnum,
+    reserved: &MakerReserved,
+) -> Option<String> {
+    if own_tag.version != TPU_SWAP_VERSION || reserved.swap_version.version != TPU_SWAP_VERSION {
+        return None;
+    }
+    coin_lacking_swap_v2(
+        base_coin.ticker(),
+        &reserved.base_protocol_info,
+        rel_coin.ticker(),
+        &reserved.rel_protocol_info,
+    )
+    .map(str::to_owned)
+}
+
 /// The info line for a taker's selection pass that ended without a connect while at least one reservation
-/// was declined by a coin acceptance check (CRD ch.59 R59.4A.6). `None` when nothing was declined.
+/// was declined by a coin acceptance check or for a missing key `swap_v2_1` (CRD ch.59 R59.4A.6; see
+/// `v2_reservation_lacking_key`). `None` when nothing was declined.
 pub(crate) fn declined_reservations_summary(taker_order_uuid: &Uuid, declined: usize) -> Option<String> {
     (declined > 0).then(|| {
-        format!("Taker order {taker_order_uuid}: {declined} reservation(s) declined by a coin acceptance check")
+        format!(
+            "Taker order {taker_order_uuid}: {declined} reservation(s) declined by a coin acceptance check or for a \
+             missing swap_v2_1 key"
+        )
     })
 }
 
@@ -845,9 +1006,62 @@ pub(crate) fn chain_disagreement(first: &MmCoinEnum, second: &MmCoinEnum) -> Opt
     first.chain_disagreement().or_else(|| second.chain_disagreement())
 }
 
+/// The maker's choice at swap start (CRD ch.13 §13.7B item 3.1): its own tag is the one its reservation sent (see
+/// `sent_swap_version`), the other tag is the request's, and version two needs the key `swap_v2_1` for both coins in
+/// the request (the maintainer's decision of 2026-12-28). Answers the own tag too, which a version-two record stores.
+pub(crate) fn maker_start_choice(
+    maker_match: &MakerMatch,
+    maker_coin: &MmCoinEnum,
+    taker_coin: &MmCoinEnum,
+) -> (SwapVersion, Result<SwapStart, StartRefusal>) {
+    let reserved = &maker_match.reserved;
+    let own_tag = sent_swap_version(
+        reserved.swap_version,
+        &reserved.base_protocol_info,
+        &reserved.rel_protocol_info,
+    );
+    let request = &maker_match.request;
+    let declared = declares_swap_v2(&request.base_protocol_info, &request.rel_protocol_info);
+    let choice = choose_swap_start(own_tag, request.swap_version, declared, maker_coin, taker_coin);
+    (own_tag, choice)
+}
+
+/// The taker's choice at swap start (CRD ch.13 §13.7B item 3.1): its own tag is the one its request sent (see
+/// `TakerOrder::sent_swap_version`), the other tag is the reservation's, and version two needs the key `swap_v2_1`
+/// for both coins in the reservation (the maintainer's decision of 2026-12-28). Answers the own tag too, which a
+/// version-two record stores.
+pub(crate) fn taker_start_choice(
+    taker_order: &TakerOrder,
+    taker_match: &TakerMatch,
+    maker_coin: &MmCoinEnum,
+    taker_coin: &MmCoinEnum,
+) -> (SwapVersion, Result<SwapStart, StartRefusal>) {
+    let own_tag = taker_order.sent_swap_version();
+    let reserved = &taker_match.reserved;
+    let declared = declares_swap_v2(&reserved.base_protocol_info, &reserved.rel_protocol_info);
+    let choice = choose_swap_start(own_tag, reserved.swap_version, declared, maker_coin, taker_coin);
+    (own_tag, choice)
+}
+
+/// A valid full key that tests pass as the signer of a connect message.
+#[cfg(test)]
+pub(crate) fn test_connect_signer() -> secp256k1::PublicKey {
+    let secret = secp256k1::SecretKey::from_slice(&[1; 32]).expect("a valid secret key");
+    secp256k1::PublicKey::from_secret_key(&secp256k1::Secp256k1::new(), &secret)
+}
+
+/// Spawns the maker's swap start. `counterparty` is the full key of the signer of the accepted `TakerConnect`.
 #[cfg_attr(test, mockable)]
-pub(crate) fn lp_connect_start_bob(ctx: MmArc, maker_match: MakerMatch, maker_order: MakerOrder) {
-    spawn(maker_swap_start(ctx, maker_match, maker_order));
+pub(crate) fn lp_connect_start_bob(
+    ctx: MmArc,
+    maker_match: MakerMatch,
+    maker_order: MakerOrder,
+    counterparty: secp256k1::PublicKey,
+) {
+    spawn(with_caller(
+        RequestCaller::Swap,
+        maker_swap_start(ctx, maker_match, maker_order, counterparty),
+    ));
 }
 
 /// The names of the maker coin and the taker coin, in this order, that the maker gives the lock-duration rule
@@ -868,17 +1082,28 @@ pub(crate) fn taker_lock_duration_tickers(order: &TakerOrder) -> (&str, &str) {
     }
 }
 
-/// The maker side of a matched order: finds the coins and starts the swap, unless a rule refuses it.
-pub(crate) async fn maker_swap_start(ctx: MmArc, maker_match: MakerMatch, maker_order: MakerOrder) {
+/// The maker side of a matched order: finds the coins and starts the swap, unless a rule refuses it. The legacy or
+/// the version-two swap is chosen from the two tags and the coins (CRD ch.13 §13.7B item 3); `counterparty` is the
+/// full key of the signer of the accepted `TakerConnect`, the only sender a version-two swap accepts messages from.
+pub(crate) async fn maker_swap_start(
+    ctx: MmArc,
+    maker_match: MakerMatch,
+    maker_order: MakerOrder,
+    counterparty: secp256k1::PublicKey,
+) {
     // aka "maker_loop"
+    // A swap not started releases the places its match reserved in the chains of unconfirmed transactions; a
+    // started swap releases them when its run ends.
     let taker_coin = match lp_coinfind(&ctx, &maker_order.rel).await {
         Ok(Some(c)) => c,
         Ok(None) => {
             log::error!("Coin {} is not found/enabled", maker_order.rel);
+            release_swap_places(&ctx, &maker_match.request.uuid);
             return;
         },
         Err(e) => {
             log::error!("!lp_coinfind({}): {}", maker_order.rel, e);
+            release_swap_places(&ctx, &maker_match.request.uuid);
             return;
         },
     };
@@ -887,16 +1112,19 @@ pub(crate) async fn maker_swap_start(ctx: MmArc, maker_match: MakerMatch, maker_
         Ok(Some(c)) => c,
         Ok(None) => {
             log::error!("Coin {} is not found/enabled", maker_order.base);
+            release_swap_places(&ctx, &maker_match.request.uuid);
             return;
         },
         Err(e) => {
             log::error!("!lp_coinfind({}): {}", maker_order.base, e);
+            release_swap_places(&ctx, &maker_match.request.uuid);
             return;
         },
     };
     // CRD ch.05 R37: the swap is not started for a pair whose swap key is not the key it pays from.
     if let Some(mismatch) = swap_key_mismatch(&ctx, &maker_coin, &taker_coin) {
         log::warn!("Swap {} not started: {}", maker_match.request.uuid, mismatch);
+        release_swap_places(&ctx, &maker_match.request.uuid);
         return;
     }
     // CRD ch.38 R38.6.4o item 12: no new swap while a coin's Electrum servers disagree about the chain; and CRD ch.51
@@ -906,12 +1134,14 @@ pub(crate) async fn maker_swap_start(ctx: MmArc, maker_match: MakerMatch, maker_
         chain_disagreement(&maker_coin, &taker_coin).or_else(|| swap_evidence_admission(&maker_coin, &taker_coin))
     {
         log::error!("Swap {} not started: {}", maker_match.request.uuid, error);
+        release_swap_places(&ctx, &maker_match.request.uuid);
         return;
     }
     // CRD ch.45 R45.6C.8: no new swap while the computer's clock is off by more than the limit. Nothing has
     // moved yet.
     if let Some(error) = crate::mm2::lp_clock_check::clock_refusal(&ctx) {
         log::warn!("Swap {} not started: {}", maker_match.request.uuid, error);
+        release_swap_places(&ctx, &maker_match.request.uuid);
         return;
     }
     let alice = bits256::from(maker_match.request.sender_pubkey.0);
@@ -941,6 +1171,49 @@ pub(crate) async fn maker_swap_start(ctx: MmArc, maker_match: MakerMatch, maker_
     // CRD ch.51 §51.6K R124/R127: the rule takes the orderbook tickers of the order, not the coins' own tickers.
     let (maker_coin_name, taker_coin_name) = maker_lock_duration_tickers(&maker_order);
     let lock_time = lp_atomic_locktime(maker_coin_name, taker_coin_name, atomic_locktime_v);
+    // CRD ch.13 §13.7B item 3: the protocol, from this node's tag (as its reservation sent it) and the request's tag;
+    // plan `v2-swap-start-path` section 3 items 2 to 4. A refusal comes before anything moves.
+    let reserved = &maker_match.reserved;
+    let (own_tag, choice) = maker_start_choice(&maker_match, &maker_coin, &taker_coin);
+    match choice {
+        Ok(SwapStart::Legacy) => (),
+        Ok(SwapStart::V2Utxo {
+            maker_coin: v2_maker_coin,
+            taker_coin: v2_taker_coin,
+        }) => {
+            log_tag!(
+                ctx,
+                "";
+                fmt = "Entering the version-two maker swap {}/{} with uuid: {}",
+                maker_coin.ticker(),
+                taker_coin.ticker(),
+                id_for_log(&uuid)
+            );
+            let start = FreshSwapV2 {
+                ctx: ctx.clone(),
+                uuid,
+                maker_coin: v2_maker_coin,
+                taker_coin: v2_taker_coin,
+                maker_volume: reserved.get_base_amount().clone(),
+                taker_volume: reserved.get_rel_amount().clone(),
+                started_at: now_ms() / 1000,
+                lock_duration: lock_time,
+                conf_settings: my_conf_settings,
+                secret: fresh_secret(),
+                secret_hash_algo: v2_secret_hash_algo(&maker_coin, &taker_coin),
+                counterparty_p2p_pub: counterparty,
+                swap_version: own_tag.version,
+            };
+            // A failed version-two swap is never restarted as a legacy one.
+            start_maker_swap_v2(start).await;
+            return;
+        },
+        Err(refusal) => {
+            log::warn!("Swap {} not started: {}", id_for_log(&uuid), refusal);
+            release_swap_places(&ctx, &uuid);
+            return;
+        },
+    }
     log_tag!(
         ctx,
         "";
@@ -954,6 +1227,9 @@ pub(crate) async fn maker_swap_start(ctx: MmArc, maker_match: MakerMatch, maker_
     if let Err(e) = insert_new_swap_to_db(ctx.clone(), maker_coin.ticker(), taker_coin.ticker(), uuid, now).await {
         error!("Error {} on new swap insertion", e);
     }
+    // CRD ch.18 R18.11.81: the lock choice, from the maker coin's member of the request and of the reservation.
+    let (request_info, reserved_info) = lock_choice_members(&maker_match.request, &maker_match.reserved);
+    let lock_multiplied = maker_lock_is_multiplied(&maker_coin, request_info, reserved_info);
     let maker_swap = MakerSwap::new(
         ctx.clone(),
         alice,
@@ -967,16 +1243,33 @@ pub(crate) async fn maker_swap_start(ctx: MmArc, maker_match: MakerMatch, maker_
         taker_coin,
         lock_time,
         maker_order.p2p_privkey.map(SerializableSecp256k1Keypair::into_inner),
-    );
+    )
+    .with_lock_multiplied(lock_multiplied);
     run_maker_swap(RunMakerSwapInput::StartNew(maker_swap), ctx).await;
 }
 
-pub(crate) fn lp_connected_alice(ctx: MmArc, taker_order: TakerOrder, taker_match: TakerMatch) {
-    spawn(taker_swap_start(ctx, taker_order, taker_match));
+/// Spawns the taker's swap start. `counterparty` is the full key of the signer of the accepted `MakerConnected`.
+pub(crate) fn lp_connected_alice(
+    ctx: MmArc,
+    taker_order: TakerOrder,
+    taker_match: TakerMatch,
+    counterparty: secp256k1::PublicKey,
+) {
+    spawn(with_caller(
+        RequestCaller::Swap,
+        taker_swap_start(ctx, taker_order, taker_match, counterparty),
+    ));
 }
 
-/// The taker side of a matched order: checks the pair and starts the swap (aka "taker_loop").
-pub(crate) async fn taker_swap_start(ctx: MmArc, taker_order: TakerOrder, taker_match: TakerMatch) {
+/// The taker side of a matched order: checks the pair and starts the swap (aka "taker_loop"). The legacy or the
+/// version-two swap is chosen from the two tags and the coins (CRD ch.13 §13.7B item 3); `counterparty` is the full
+/// key of the signer of the accepted `MakerConnected`, the only sender a version-two swap accepts messages from.
+pub(crate) async fn taker_swap_start(
+    ctx: MmArc,
+    taker_order: TakerOrder,
+    taker_match: TakerMatch,
+    counterparty: secp256k1::PublicKey,
+) {
     let maker = bits256::from(taker_match.reserved.sender_pubkey.0);
     let taker_coin_ticker = taker_order.taker_coin_ticker();
     let taker_coin = match lp_coinfind(&ctx, taker_coin_ticker).await {
@@ -1055,6 +1348,47 @@ pub(crate) async fn taker_swap_start(ctx: MmArc, taker_order: TakerOrder, taker_
     // CRD ch.51 §51.6K R124/R127: the rule takes the orderbook tickers of the order, not the coins' own tickers.
     let (maker_coin_name, taker_coin_name) = taker_lock_duration_tickers(&taker_order);
     let locktime = lp_atomic_locktime(maker_coin_name, taker_coin_name, atomic_locktime_v);
+    // CRD ch.13 §13.7B item 3: the protocol, from this node's tag (as its request sent it) and the reservation's tag;
+    // plan `v2-swap-start-path` section 3 items 2 to 4. A refusal comes before anything moves.
+    let (own_tag, choice) = taker_start_choice(&taker_order, &taker_match, &maker_coin, &taker_coin);
+    match choice {
+        Ok(SwapStart::Legacy) => (),
+        Ok(SwapStart::V2Utxo {
+            maker_coin: v2_maker_coin,
+            taker_coin: v2_taker_coin,
+        }) => {
+            log_tag!(
+                ctx,
+                "";
+                fmt = "Entering the version-two taker swap {}/{} with uuid: {}",
+                maker_coin.ticker(),
+                taker_coin.ticker(),
+                id_for_log(&uuid)
+            );
+            let start = FreshSwapV2 {
+                ctx: ctx.clone(),
+                uuid,
+                maker_coin: v2_maker_coin,
+                taker_coin: v2_taker_coin,
+                maker_volume: maker_amount,
+                taker_volume: taker_amount,
+                started_at: now_ms() / 1000,
+                lock_duration: locktime,
+                conf_settings: my_conf_settings,
+                secret: fresh_secret(),
+                secret_hash_algo: v2_secret_hash_algo(&maker_coin, &taker_coin),
+                counterparty_p2p_pub: counterparty,
+                swap_version: own_tag.version,
+            };
+            // A failed version-two swap is never restarted as a legacy one.
+            start_taker_swap_v2(start, (&maker_coin, &taker_coin)).await;
+            return;
+        },
+        Err(refusal) => {
+            log::warn!("Swap {} not started: {}", id_for_log(&uuid), refusal);
+            return;
+        },
+    }
     log_tag!(
         ctx,
         "";
@@ -1067,6 +1401,9 @@ pub(crate) async fn taker_swap_start(ctx: MmArc, taker_order: TakerOrder, taker_
     if let Err(e) = insert_new_swap_to_db(ctx.clone(), taker_coin.ticker(), maker_coin.ticker(), uuid, now).await {
         error!("Error {} on new swap insertion", e);
     }
+    // CRD ch.18 R18.11.81: the lock choice, from the maker coin's member of the request and of the reservation.
+    let (request_info, reserved_info) = lock_choice_members(&taker_order.request, &taker_match.reserved);
+    let lock_multiplied = maker_lock_is_multiplied(&maker_coin, request_info, reserved_info);
     let taker_swap = TakerSwap::new(
         ctx.clone(),
         maker,
@@ -1080,7 +1417,8 @@ pub(crate) async fn taker_swap_start(ctx: MmArc, taker_order: TakerOrder, taker_
         taker_coin,
         locktime,
         taker_order.p2p_privkey.map(SerializableSecp256k1Keypair::into_inner),
-    );
+    )
+    .with_lock_multiplied(lock_multiplied);
     run_taker_swap(RunTakerSwapInput::StartNew(taker_swap), ctx).await
 }
 
@@ -1224,6 +1562,7 @@ pub(crate) async fn cancel_expired_maker_orders(ctx: &MmArc, ordermatch_ctx: &Or
     let expired = ordermatch_ctx.maker_orders_ctx.lock().drop_expired();
     for (uuid, order_mutex, gate) in expired {
         log::info!("Order '{}' is expired, cancelling", uuid);
+        failed_read_keep::release(ordermatch_ctx, &uuid);
         let expired = {
             let order = order_mutex.lock().await;
             maker_order_cancelled_p2p_notify(ctx.clone(), &order);
@@ -1370,14 +1709,36 @@ fn release_freed_heap() {
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 fn release_freed_heap() {}
 
+/// Whether an own order of the coins `base` and `rel` in the order-book pair `alb_pair` is paused, for either cause: its
+/// pair is paused, or one of its coins is, which the next check round turns into a pause of the pair. The locks of
+/// the two pauses are taken one after the other and released at once; call it without the lock of the own maker orders,
+/// which is taken after that of the chain pause elsewhere.
+pub(crate) fn own_order_is_paused(ordermatch_ctx: &OrdermatchContext, alb_pair: &str, base: &str, rel: &str) -> bool {
+    if pair_is_paused(ordermatch_ctx, alb_pair) {
+        return true;
+    }
+    let pause = ordermatch_ctx.evidence_pause.lock();
+    pause.is_paused(base) || pause.is_paused(rel)
+}
+
 /// The maintenance step for the own maker orders that are absent from the local orderbook (CRD ch.60 R60.4.6
-/// item 5, ch.59 R59.6.7): reconcile each with a fresh balance read, then re-announce it or cancel it.
+/// item 5, ch.59 R59.6.7): reconcile each with a fresh balance read, then re-announce it or cancel it. An order with
+/// a match that has not connected yet is neither, until the match connects or times out.
 ///
 /// The reads (the pair lookup, the base coin's spendable balance and the maximum maker volume, which reads a
 /// fee) take network round trips, so no order's lock is held across them: the lock is taken briefly to copy the
 /// tickers, and again to apply the result. The balance of a base coin is read once per pass, however many missing
 /// orders it has.
+///
+/// A pass takes its balance and allowance reads through the cache of the balances and allowances (CRD ch.35, status
+/// note of 2026-12-27 after T35.69, item 4) and its fee readings through one request scope (CRD ch.57, status note of
+/// 2026-12-27 after R57.2.7, items 1 and 3). It runs as often as before.
 pub(crate) async fn reconcile_missing_own_maker_orders(ctx: &MmArc, ordermatch_ctx: &OrdermatchContext) {
+    with_request_fee_scope(ctx, reconcile_missing_own_maker_orders_pass(ctx, ordermatch_ctx)).await
+}
+
+/// One pass of [`reconcile_missing_own_maker_orders`], inside its request scope.
+async fn reconcile_missing_own_maker_orders_pass(ctx: &MmArc, ordermatch_ctx: &OrdermatchContext) {
     let mut missing_uuids = Vec::new();
     let mut to_cancel = Vec::new();
     {
@@ -1396,18 +1757,28 @@ pub(crate) async fn reconcile_missing_own_maker_orders(ctx: &MmArc, ordermatch_c
             Some(o) => o.clone(),
             None => continue,
         };
-        let (base_ticker, rel_ticker) = {
+        let (base_ticker, rel_ticker, alb_pair, facts) = {
             let order = order_mutex.lock().await;
-            (order.base.clone(), order.rel.clone())
+            // `setprice` adds a new order to the own orders before it announces it, and holds its lock until then: the
+            // scan above can fall in between, so whether the order is missing is decided here.
+            if ordermatch_ctx.orderbook.lock().order_set.contains_key(&uuid) {
+                continue;
+            }
+            (
+                order.base.clone(),
+                order.rel.clone(),
+                order_pair(&order),
+                OrderFacts::from(&*order),
+            )
         };
-        missing_orders.push((uuid, order_mutex, base_ticker, rel_ticker));
+        missing_orders.push((uuid, order_mutex, base_ticker, rel_ticker, alb_pair, facts));
     }
 
-    // The maximum maker volume of each base coin, or why it could not be had: the balance and the fee are read
-    // once per base coin and pass, with no order lock held.
-    let mut max_vols: HashMap<String, Result<MmNumber, String>> = HashMap::new();
+    // The maximum maker volume of each base coin, or why it could not be had and whether that is a balance too small:
+    // the balance and the fee are read once per base coin and pass, with no order lock held.
+    let mut max_vols: HashMap<String, Result<MmNumber, (String, bool)>> = HashMap::new();
     let mut reads = Vec::new();
-    for (uuid, order_mutex, base_ticker, rel_ticker) in missing_orders {
+    for (uuid, order_mutex, base_ticker, rel_ticker, alb_pair, facts) in missing_orders {
         // CRD ch.60 R60.6.5: an order the startup found untradable costs no lookup and no read.
         if ordermatch_ctx.is_kept_untradable(&uuid) {
             continue;
@@ -1421,23 +1792,36 @@ pub(crate) async fn reconcile_missing_own_maker_orders(ctx: &MmArc, ordermatch_c
         if ordermatch_ctx.order_is_untradable(ctx, "Maker", &uuid, &base, &rel) {
             continue;
         }
-        // A paused order is announced by the keep-alive loop once its coins are ready (maintainer decision of
-        // 2026-11-25/26 under CRD ch.51 R100).
-        {
-            let pause = ordermatch_ctx.evidence_pause.lock();
-            if pause.is_paused(base.ticker()) || pause.is_paused(rel.ticker()) {
-                continue;
-            }
+        // A paused order is announced by the check loop once its coins are ready and an order of its pair has room
+        // (maintainer decisions of 2026-11-25/26 under CRD ch.51 R100 and of 2026-12-15).
+        if own_order_is_paused(ordermatch_ctx, &alb_pair, base.ticker(), rel.ticker()) {
+            continue;
+        }
+        // An order that is hidden or waiting for the claim fee of its coins costs no read: this step runs in every
+        // pass of the order loop. The claim fee explains why it is not announced, so it is no longer kept after a
+        // failed read.
+        note_coins(ctx, ordermatch_ctx, [&base, &rel]);
+        if hold_missing_order(ordermatch_ctx, uuid, &facts) {
+            failed_read_keep::release(ordermatch_ctx, &uuid);
+            continue;
         }
         if !max_vols.contains_key(&base_ticker) {
-            let max_vol = match base.my_spendable_balance().compat().await {
+            let max_vol = match base.my_spendable_balance_by_mode(ReadMode::Cached).compat().await {
                 Ok(current_balance) => {
-                    match calc_max_maker_vol(ctx, &base, &current_balance, FeeApproxStage::OrderIssue).await {
+                    match calc_max_maker_vol(
+                        ctx,
+                        &base,
+                        &current_balance,
+                        FeeApproxStage::OrderIssue,
+                        ReadMode::Cached,
+                    )
+                    .await
+                    {
                         Ok(info) => Ok(info.volume),
-                        Err(e) => Err(e.to_string()),
+                        Err(e) => Err((e.to_string(), e.get_inner().not_sufficient_balance())),
                     }
                 },
-                Err(e) => Err(e.to_string()),
+                Err(e) => Err((e.to_string(), false)),
             };
             max_vols.insert(base_ticker.clone(), max_vol);
         }
@@ -1446,9 +1830,37 @@ pub(crate) async fn reconcile_missing_own_maker_orders(ctx: &MmArc, ordermatch_c
 
     // Apply under the order's lock, to an order that is still there.
     for (uuid, order_mutex, base_ticker, base, rel) in reads {
+        let mut order = order_mutex.lock().await;
+        // The end of a pause may have announced the order during the reads: then it is not missing any more, and the
+        // balance watch is responsible for its volume.
+        if ordermatch_ctx.orderbook.lock().order_set.contains_key(&uuid) {
+            continue;
+        }
+        // A pause may have started during the reads, or the order may have changed or its limit moved so that it is
+        // hidden now: then the order is left as it is.
+        if own_order_is_paused(ordermatch_ctx, &order_pair(&order), &order.base, &order.rel) {
+            continue;
+        }
+        if hold_missing_order(ordermatch_ctx, uuid, &OrderFacts::from(&*order)) {
+            failed_read_keep::release(ordermatch_ctx, &uuid);
+            continue;
+        }
+        // A match that has not connected may still time out and give its volume back
+        // (`handle_timed_out_maker_matches`), so the order is left as it is, whatever the read gave: the first pass after
+        // the match connects or is dropped judges it. Checked here, on the locked order, as a match can arrive during
+        // the reads.
+        if order.has_ongoing_matches() {
+            continue;
+        }
         let max_vol = match max_vols.get(&base_ticker) {
             Some(Ok(max_vol)) => max_vol.clone(),
-            Some(Err(e)) => {
+            Some(Err((e, too_small))) => {
+                // An order whose volume could not be read for another cause than a balance too small is not cancelled
+                // (switch `keep_order_on_failed_read`, or an order the claim fee left to this step): it stays
+                // unannounced and the next pass reads again (`failed_read_keep`).
+                if !too_small && keeps_after_failed_read(ctx, ordermatch_ctx, uuid) {
+                    continue;
+                }
                 log::info!("Error {} on balance check to kickstart order {}, cancelling", e, uuid);
                 to_cancel.push(uuid);
                 continue;
@@ -1456,7 +1868,6 @@ pub(crate) async fn reconcile_missing_own_maker_orders(ctx: &MmArc, ordermatch_c
             None => continue,
         };
 
-        let mut order = order_mutex.lock().await;
         let maker_orders = ordermatch_ctx.maker_orders_ctx.lock();
         // The order may have been cancelled or filled since it was read: then it is left alone and not announced.
         if !maker_orders.contains_key(&uuid) {
@@ -1473,7 +1884,7 @@ pub(crate) async fn reconcile_missing_own_maker_orders(ctx: &MmArc, ordermatch_c
         }
 
         // notify other nodes only if maker order is still there keeping maker_orders locked during the operation
-        reannounce_missing_own_order(ctx, &order, base.coin_protocol_info(), rel.coin_protocol_info());
+        reannounce_missing_own_order(ctx, &order, own_protocol_info(ctx, &base), own_protocol_info(ctx, &rel));
     }
 
     for uuid in to_cancel {
@@ -1481,6 +1892,19 @@ pub(crate) async fn reconcile_missing_own_maker_orders(ctx: &MmArc, ordermatch_c
         if let Some(order_mutex) = maybe_order_mutex {
             let cancelled = {
                 let order = order_mutex.lock().await;
+                // An order that was announced since it was read is not missing any more: it stays, and the balance
+                // checks of the announced orders are responsible for it.
+                if ordermatch_ctx.orderbook.lock().order_set.contains_key(&uuid) {
+                    continue;
+                }
+                // A paused or hidden order is never cancelled here, also when its pause started, or it was hidden, after
+                // the decision above. Nor is an order with a match that has not connected, which may have arrived since.
+                if own_order_is_paused(ordermatch_ctx, &order_pair(&order), &order.base, &order.rel)
+                    || is_held_back(ordermatch_ctx, &uuid)
+                    || order.has_ongoing_matches()
+                {
+                    continue;
+                }
                 // This checks that the order hasn't been removed by another process
                 RemovedMakerOrder::take_out(ordermatch_ctx, &order)
             };
@@ -1515,29 +1939,37 @@ pub async fn clean_memory_loop(ctx_weak: MmWeak) {
     }
 }
 
-/// Transforms the timed out and unmatched GTC taker orders to maker.
+/// Transforms the timed out and unmatched GTC taker orders to maker. An order becomes a live maker order only once its
+/// maker record is written and its taker record is gone, so a stop at any point leaves at least one of the two records
+/// (see [`orders_kick_start`] for both). Where storage refuses one of the steps, the order stays a taker order and
+/// waits for another attempt ([`TakerConversions`]).
 ///
 /// # Safety
 ///
 /// The function locks the [`OrdermatchContext::maker_orders_ctx`] and [`OrdermatchContext::my_taker_orders`] mutexes.
 pub(crate) async fn handle_timed_out_taker_orders(ctx: MmArc, ordermatch_ctx: &OrdermatchContext) {
-    handle_timed_out_taker_orders_with(ctx, ordermatch_ctx, &shielded_coin_floor).await
+    handle_timed_out_taker_orders_with(ctx, ordermatch_ctx, &shielded_coin_floor, now_ms()).await
 }
 
-/// [`handle_timed_out_taker_orders`] with the scope of the coin floor given: `floor_of` names the minimum trading
-/// volume that applies to a coin of a saved order, or `None` where none applies.
+/// [`handle_timed_out_taker_orders`] with the scope of the coin floor and the time given: `floor_of` names the minimum
+/// trading volume that applies to a coin of a saved order, or `None` where none applies; `now` is the time of the step
+/// in milliseconds, by which the orders time out and the waiting ones are tried again.
 pub(crate) async fn handle_timed_out_taker_orders_with(
     ctx: MmArc,
     ordermatch_ctx: &OrdermatchContext,
     floor_of: &CoinFloorScope<'_>,
+    now: u64,
 ) {
     let mut my_taker_orders = ordermatch_ctx.my_taker_orders.lock().await;
+
+    // Before any conversion of this step, so a maker record written below is never taken for a leftover one.
+    retry_leftover_deletions(&ctx, ordermatch_ctx, now).await;
 
     let storage = MyOrdersStorage::new(ctx.clone());
     let mut my_actual_taker_orders = HashMap::with_capacity(my_taker_orders.len());
 
     for (uuid, order) in my_taker_orders.drain() {
-        if order.created_at + order.timeout * 1000 >= now_ms() {
+        if order.created_at + order.timeout * 1000 >= now {
             my_actual_taker_orders.insert(uuid, order);
             continue;
         }
@@ -1553,8 +1985,10 @@ pub(crate) async fn handle_timed_out_taker_orders_with(
         // transform the timed out taker order to maker
 
         let mut maker_order: MakerOrder = order.clone().into();
-        // The minimum trading volume of the coins applies to the order that is about to be created. Where a coin
-        // is not active the order is created and checked once both coins are.
+        // The minimum trading volume of the coins applies to the order that is about to be created, also while it waits
+        // for another attempt. Where a coin is not active the order is created and checked once both coins are.
+        let mut raised_from = None;
+        let mut floor_is_pending = false;
         match find_pair(&ctx, &maker_order.base, &maker_order.rel).await {
             Ok(Some((base, rel))) => {
                 match saved_order_floor_decision(&maker_order, floor_of(&base).as_ref(), floor_of(&rel).as_ref()) {
@@ -1574,46 +2008,64 @@ pub(crate) async fn handle_timed_out_taker_orders_with(
                         continue;
                     },
                     SavedOrderFloor::Raise(new_min) => {
-                        log::info!(
-                            "Taker order {} ({}/{}) becomes a maker order with its minimum volume raised from {} to {}, \
-                             the minimum trading volume of its coins",
-                            maker_order.uuid,
-                            maker_order.base,
-                            maker_order.rel,
-                            maker_order.min_base_vol.to_decimal(),
-                            new_min.to_decimal()
-                        );
-                        maker_order.min_base_vol = new_min;
+                        raised_from = Some(std::mem::replace(&mut maker_order.min_base_vol, new_min));
                     },
                 }
             },
-            _ => {
-                ordermatch_ctx.saved_floor_pending.lock().insert(maker_order.uuid);
-            },
+            _ => floor_is_pending = true,
         }
-        delete_my_taker_order(ctx.clone(), order, TakerOrderCancellationReason::ToMaker)
-            .compat()
-            .await
-            .ok();
+
+        if !ordermatch_ctx.taker_conversions.lock().may_convert(&uuid, now) {
+            my_actual_taker_orders.insert(uuid, order);
+            continue;
+        }
+        // The stored order first: it becomes a live maker order only once the maker record is written and the taker
+        // record is gone, so a stop in between loses nothing.
+        if let Err(reason) = replace_taker_record_by_maker_record(&ctx, ordermatch_ctx, &order, &maker_order, now).await
         {
-            let order_arc = Arc::new(AsyncMutex::new(maker_order.clone()));
-            ordermatch_ctx
-                .maker_orders_ctx
-                .lock()
-                .add_order(&maker_order, order_arc);
+            log::warn!(
+                "Taker order {} ({}/{}) stays a taker order and cannot be matched for now: {}. The next attempt to \
+                 make it a maker order follows in 60 seconds",
+                id_for_log(&uuid),
+                order.request.base,
+                order.request.rel,
+                reason
+            );
+            ordermatch_ctx.taker_conversions.lock().wait(uuid, now);
+            my_actual_taker_orders.insert(uuid, order);
+            continue;
         }
+
+        if let Some(old_min) = raised_from {
+            log::info!(
+                "Taker order {} ({}/{}) becomes a maker order with its minimum volume raised from {} to {}, \
+                 the minimum trading volume of its coins",
+                id_for_log(&maker_order.uuid),
+                maker_order.base,
+                maker_order.rel,
+                old_min.to_decimal(),
+                maker_order.min_base_vol.to_decimal()
+            );
+        }
+        if floor_is_pending {
+            ordermatch_ctx.saved_floor_pending.lock().insert(uuid);
+        }
+        // The lock of the order is held from before it is among the own orders until it is announced or left unannounced.
+        // Every cancellation takes it, so a cancellation on another thread deletes the record, which is written already,
+        // and writes its status to the history after the one written here, and is announced after the order. The lock is
+        // new, so taking it does not wait. No task waits for the taker orders, which are locked here, while it holds the
+        // lock of a maker order.
+        let order_arc = Arc::new(AsyncMutex::new(maker_order));
+        let maker_order = order_arc.lock().await;
+        ordermatch_ctx
+            .maker_orders_ctx
+            .lock()
+            .add_order(&maker_order, order_arc.clone());
         // CRD ch.60 R60.4.6 item 4: the watch of the base coin starts unseeded, no balance is read here.
         start_maker_balance_watch(&ctx, ordermatch_ctx, &maker_order.base, None);
 
-        storage
-            .save_new_active_maker_order(&maker_order)
-            .await
-            .error_log_with_msg("!save_new_active_maker_order");
         if maker_order.save_in_history {
-            storage
-                .update_was_taker_in_filtering_history(uuid)
-                .await
-                .error_log_with_msg("!update_was_taker_in_filtering_history");
+            save_conversion_in_history(&storage, uuid).await;
         }
 
         // notify other peers, unless the pair cannot trade (CRD ch.60 R60.6.5)
@@ -1623,15 +2075,19 @@ pub(crate) async fn handle_timed_out_taker_orders_with(
             }
             // A coin whose swap evidence is not available now: the order starts paused (maintainer decision of
             // 2026-11-25/26 under CRD ch.51 R100). Judged by the paused coins without a probe, since the taker orders
-            // stay locked here; the next keep-alive refresh judges the coins with one.
-            if converted_maker_order_starts_paused(ordermatch_ctx, &maker_order) {
+            // stay locked here; the next check round judges the coins with one. Likewise for a pair that is
+            // paused now, for either cause (maintainer decision of 2026-12-15): the next round judges the order.
+            if converted_maker_order_starts_paused(ordermatch_ctx, &maker_order)
+                || pair_is_paused(ordermatch_ctx, &order_pair(&maker_order))
+            {
                 continue;
             }
+            note_coins(&ctx, ordermatch_ctx, [&base, &rel]);
             maker_order_created_p2p_notify(
                 ctx.clone(),
                 &maker_order,
-                base.coin_protocol_info(),
-                rel.coin_protocol_info(),
+                own_protocol_info(&ctx, &base),
+                own_protocol_info(&ctx, &rel),
             );
         }
     }
@@ -1789,15 +2245,11 @@ pub(crate) async fn enforce_floor_on_saved_orders_with(
                             log::info!("{}", line);
                             lines.push(line);
                             if !ordermatch_ctx.order_is_untradable(ctx, "Maker", &order.uuid, &base, &rel) {
+                                note_coins(ctx, ordermatch_ctx, [&base, &rel]);
                                 let mut update_msg = new_protocol::MakerOrderUpdated::new(order.uuid);
                                 update_msg.with_new_min_volume(new_min.into());
                                 update_msg.with_new_max_volume(order.available_amount().into());
-                                maker_order_updated_p2p_notify(
-                                    ctx.clone(),
-                                    order.orderbook_topic(),
-                                    update_msg,
-                                    order.p2p_keypair(),
-                                );
+                                maker_order_updated_p2p_notify(ctx.clone(), &order, update_msg);
                             }
                             Some(Done::Raised(published))
                         },
@@ -1871,9 +2323,20 @@ pub(crate) async fn handle_timed_out_maker_matches(ctx: MmArc, ordermatch_ctx: &
         let published = {
             let mut order = order.lock().await;
             let old_len = order.matches.len();
-            order.matches.retain(|_, order_match| {
-                order_match.last_updated + ORDER_MATCH_TIMEOUT * 1000 > now || order_match.connected.is_some()
+            let mut dropped = Vec::new();
+            order.matches.retain(|match_uuid, order_match| {
+                let kept =
+                    order_match.last_updated + ORDER_MATCH_TIMEOUT * 1000 > now || order_match.connected.is_some();
+                if !kept {
+                    dropped.push(*match_uuid);
+                }
+                kept
             });
+            // A dropped match started no swap: the places its answer reserved in the chains of unconfirmed
+            // transactions are released.
+            for match_uuid in &dropped {
+                release_swap_places(&ctx, match_uuid);
+            }
             if old_len != order.matches.len() {
                 PublishedState::publish(ordermatch_ctx, &order, false)
             } else {
@@ -1895,6 +2358,15 @@ pub(crate) async fn process_maker_reserved(ctx: MmArc, from_pubkey: H256Json, re
     {
         let my_taker_orders = ordermatch_ctx.my_taker_orders.lock().await;
         if !my_taker_orders.contains_key(&reserved_msg.taker_order_uuid) {
+            return;
+        }
+        // An order that waits to become a maker order takes no reservation: the next pass would end a matched one as
+        // timed out, and only the maker would start the swap.
+        if ordermatch_ctx
+            .taker_conversions
+            .lock()
+            .is_waiting(&reserved_msg.taker_order_uuid)
+        {
             return;
         }
     }
@@ -1925,10 +2397,17 @@ pub(crate) async fn process_maker_reserved(ctx: MmArc, from_pubkey: H256Json, re
     Timer::sleep(3.).await;
 
     let mut my_taker_orders = ordermatch_ctx.my_taker_orders.lock().await;
+    // CRD ch.59, status note after R59.3.2: the pass takes the reservations collected for the order before any way out,
+    // so none is left behind and the next reservation starts a new pass. The lock of the orders is taken first.
+    let collected = ordermatch_ctx.pending_maker_reserved.lock().await.remove(&uuid);
     let my_order = match my_taker_orders.entry(uuid) {
         Entry::Vacant(_) => return,
         Entry::Occupied(entry) => entry.into_mut(),
     };
+    // The conversion may have been tried, and have failed, while this reservation waited: no connect message is sent.
+    if ordermatch_ctx.taker_conversions.lock().is_waiting(&uuid) {
+        return;
+    }
 
     // our base and rel coins should match maker's side tickers for a proper is_coin_protocol_supported check
     let (base_coin, rel_coin) = match find_pair(&ctx, my_order.maker_coin_ticker(), my_order.taker_coin_ticker()).await
@@ -1936,14 +2415,12 @@ pub(crate) async fn process_maker_reserved(ctx: MmArc, from_pubkey: H256Json, re
         Ok(Some(c)) => c,
         _ => return, // attempt to match with deactivated coin
     };
-    let mut pending_map = ordermatch_ctx.pending_maker_reserved.lock().await;
     // CRD ch.60 R60.6.5: the check of order creation, on the active coins: no connect message is sent for a pair
-    // that cannot trade, and the reservations collected for the order are dropped.
+    // that cannot trade.
     if ordermatch_ctx.order_is_untradable(&ctx, "Taker", &uuid, &base_coin, &rel_coin) {
-        pending_map.remove(&uuid);
         return;
     }
-    if let Some(mut reserved_messages) = pending_map.remove(&uuid) {
+    if let Some(mut reserved_messages) = collected {
         reserved_messages.sort_unstable_by_key(|r| r.price());
 
         let mut declined = 0usize;
@@ -1970,7 +2447,28 @@ pub(crate) async fn process_maker_reserved(ctx: MmArc, from_pubkey: H256Json, re
                         );
                         false
                     },
-                    None => true,
+                    // The maintainer's decisions of 2026-12-28: when the request sent the tag `2`, a reservation with
+                    // the tag `2` that does not declare the key `swap_v2_1` for both coins is declined, as an
+                    // acceptance check declines.
+                    None => match v2_reservation_lacking_key(
+                        my_order.sent_swap_version(),
+                        &base_coin,
+                        &rel_coin,
+                        &reserved_msg,
+                    ) {
+                        Some(ticker) => {
+                            declined += 1;
+                            log::debug!(
+                                "Declined reservation of maker order {} for taker order {}: it carries the swap \
+                                 version tag 2 and its protocol information of {} does not declare swap_v2_1",
+                                id_for_log(&reserved_msg.maker_order_uuid),
+                                id_for_log(&reserved_msg.taker_order_uuid),
+                                ticker
+                            );
+                            false
+                        },
+                        None => true,
+                    },
                 }
             } else {
                 false
@@ -2014,7 +2512,14 @@ pub(crate) async fn process_maker_reserved(ctx: MmArc, from_pubkey: H256Json, re
     }
 }
 
-pub(crate) async fn process_maker_connected(ctx: MmArc, from_pubkey: H256Json, connected: MakerConnected) {
+/// Handles a `MakerConnected`. `from_pubkey` is its signer's key without the prefix, `counterparty` the same key in
+/// full, which a version-two swap pins its inbox to (CRD ch.52 R5).
+pub(crate) async fn process_maker_connected(
+    ctx: MmArc,
+    from_pubkey: H256Json,
+    counterparty: secp256k1::PublicKey,
+    connected: MakerConnected,
+) {
     log::debug!("Processing MakerConnected {:?}", connected);
     let ordermatch_ctx = OrdermatchContext::from_ctx(&ctx).unwrap();
     let our_public_id = ctx.public_id().unwrap();
@@ -2054,7 +2559,7 @@ pub(crate) async fn process_maker_connected(ctx: MmArc, from_pubkey: H256Json, c
         None => {
             log::warn!(
                 "Our node doesn't have the match with uuid {}",
-                connected.maker_order_uuid
+                id_for_log(&connected.maker_order_uuid)
             );
             return;
         },
@@ -2068,7 +2573,12 @@ pub(crate) async fn process_maker_connected(ctx: MmArc, from_pubkey: H256Json, c
     let _ = ctx.event_stream_manager.send_fn(&StreamerId::OrderStatus, || {
         order_events::OrderStatusEvent::TakerConnected(order_match.clone())
     });
-    lp_connected_alice(ctx.clone(), my_order_entry.get().clone(), order_match.clone());
+    lp_connected_alice(
+        ctx.clone(),
+        my_order_entry.get().clone(),
+        order_match.clone(),
+        counterparty,
+    );
     // remove the matched order immediately
     let order = my_order_entry.remove();
     delete_my_taker_order(ctx, order, TakerOrderCancellationReason::Fulfilled)
@@ -2080,6 +2590,42 @@ pub(crate) async fn process_maker_connected(ctx: MmArc, from_pubkey: H256Json, c
 /// The WARN line of an own maker order cancelled because its pair fails the swap-key agreement rule (CRD ch.05 R39).
 pub(crate) fn swap_key_cancel_line(uuid: &Uuid, mismatch: &SwapKeyMismatch) -> String {
     format!("Maker order {uuid} cancelled: {mismatch}")
+}
+
+/// The maker's sends of a swap of `base_amount`: its payment from the maker coin `base_coin` and, for a QRC20 coin, one
+/// place on QTUM.
+pub(crate) fn maker_swap_legs<'a>(
+    base_coin: &'a MmCoinEnum,
+    rel_coin: &'a MmCoinEnum,
+    base_amount: &MmNumber,
+) -> [SwapLeg<'a>; 2] {
+    use crate::mm2::lp_swap::chain_places::is_qrc20;
+    let places = maker_places(is_qrc20(base_coin), is_qrc20(rel_coin));
+    [
+        SwapLeg {
+            coin: base_coin,
+            places: places.maker_coin,
+            amount: base_amount.to_decimal(),
+        },
+        SwapLeg {
+            coin: rel_coin,
+            places: places.taker_coin,
+            amount: 0.into(),
+        },
+    ]
+}
+
+/// The room of the maker's sends of a swap answering the request `uuid`, from the maker coin `base_coin` (its
+/// payment of `base_amount`) and, for a QRC20 coin, on QTUM; the places are reserved under the request's uuid, which
+/// is the swap's uuid.
+async fn maker_answer_room(
+    ctx: &MmArc,
+    uuid: &Uuid,
+    base_coin: &MmCoinEnum,
+    rel_coin: &MmCoinEnum,
+    base_amount: &MmNumber,
+) -> Result<(), coins::ChainRoomRefusal> {
+    check_swap_room(ctx, Some(*uuid), &maker_swap_legs(base_coin, rel_coin, base_amount)).await
 }
 
 pub(crate) async fn process_taker_request(ctx: MmArc, from_pubkey: H256Json, taker_request: TakerRequest) {
@@ -2102,11 +2648,40 @@ pub(crate) async fn process_taker_request(ctx: MmArc, from_pubkey: H256Json, tak
 
     for (uuid, order) in filtered {
         let mut order = order.lock().await;
+        // The order may have been removed while this waited for its lock: it is not answered for, and no place is
+        // reserved, which neither its deletion nor the match timeout would release any more.
+        if !ordermatch_ctx.maker_orders_ctx.lock().contains_key(uuid) {
+            continue;
+        }
         if let OrderMatchResult::Matched((base_amount, rel_amount)) = order.match_with_request(&taker_request) {
             let (base_coin, rel_coin) = match find_pair(&ctx, &order.base, &order.rel).await {
                 Ok(Some(c)) => c,
                 _ => return, // attempt to match with deactivated coin
             };
+
+            // An order kept after a failed read is not announced: a peer may still hold a copy of it from before, and
+            // its request gets no answer. Another order of ours may match.
+            if failed_read_keep::is_kept(&ordermatch_ctx, uuid) {
+                log::debug!(
+                    "Request {} does not match maker order {}: the order is not announced yet, its volume could not be \
+                     read",
+                    id_for_log(&taker_request.uuid),
+                    id_for_log(uuid)
+                );
+                continue;
+            }
+            // An order that is hidden or waiting for the claim fee of its coins, or whose effective minimum volume is
+            // above the amount, does not match: another order of ours may.
+            note_coins(&ctx, &ordermatch_ctx, [&base_coin, &rel_coin]);
+            if !admits_request(&ordermatch_ctx, &order, &base_amount) {
+                log::debug!(
+                    "Request {} does not match maker order {}: its amount or the order is below the least volume for \
+                     the claim fee",
+                    id_for_log(&taker_request.uuid),
+                    id_for_log(uuid)
+                );
+                continue;
+            }
 
             // CRD ch.60 R60.6.5: the check of order creation, on the active coins: an order of ours whose pair
             // cannot trade gets no reservation. It is kept, not cancelled.
@@ -2160,32 +2735,35 @@ pub(crate) async fn process_taker_request(ctx: MmArc, from_pubkey: H256Json, tak
                             );
                             false
                         },
-                        None => true,
+                        // A wallet whose chain of unconfirmed transactions has no room for the maker's sends starts
+                        // no swap: the request is declined without an answer. The places are reserved in the step
+                        // of the check (maintainer decisions of 2026-12-14 and 2026-12-15).
+                        None => match maker_answer_room(&ctx, &taker_request.uuid, &base_coin, &rel_coin, &base_amount)
+                            .await
+                        {
+                            Err(refusal) => {
+                                log::debug!(
+                                    "Declined request {} for maker order {}: {}",
+                                    id_for_log(&taker_request.uuid),
+                                    id_for_log(uuid),
+                                    refusal
+                                );
+                                false
+                            },
+                            Ok(()) => true,
+                        },
                     },
                 }
             };
             if accepted {
-                let reserved = MakerReserved {
-                    dest_pub_key: taker_request.sender_pubkey,
-                    sender_pubkey: our_public_id,
-                    base: order.base_orderbook_ticker().to_owned(),
-                    base_amount: base_amount.clone(),
-                    rel_amount: rel_amount.clone(),
-                    rel: order.rel_orderbook_ticker().to_owned(),
-                    taker_order_uuid: taker_request.uuid,
-                    maker_order_uuid: *uuid,
-                    conf_settings: order.conf_settings.or_else(|| {
-                        Some(OrderConfirmationsSettings {
-                            base_confs: base_coin.required_confirmations(),
-                            base_nota: base_coin.requires_notarization(),
-                            rel_confs: rel_coin.required_confirmations(),
-                            rel_nota: rel_coin.requires_notarization(),
-                        })
-                    }),
-                    base_protocol_info: Some(base_coin.coin_protocol_info()),
-                    rel_protocol_info: Some(rel_coin.coin_protocol_info()),
-                    swap_version: order.swap_version,
-                };
+                let reserved = reservation_for(
+                    &ctx,
+                    &order,
+                    &taker_request,
+                    (&base_coin, &rel_coin),
+                    (base_amount.clone(), rel_amount.clone()),
+                    our_public_id,
+                );
                 let topic = order.orderbook_topic();
                 log::debug!("Request matched sending reserved {:?}", reserved);
                 broadcast_ordermatch_message(&ctx, vec![topic], reserved.clone().into(), order.p2p_keypair());
@@ -2207,7 +2785,65 @@ pub(crate) async fn process_taker_request(ctx: MmArc, from_pubkey: H256Json, tak
     }
 }
 
-pub(crate) async fn process_taker_connect(ctx: MmArc, sender_pubkey: H256Json, connect_msg: TakerConnect) {
+/// The reservation the maker sends for an accepted request, always with both protocol-information members, so that a
+/// tag other than `1` sits where the receiver reads it (CRD ch.13 §13.7B items 1.3 and 2; plan `v2-swap-start-path`
+/// section 3 item 7). It carries the order's tag when the request carried the tag `2` and declared the key
+/// `swap_v2_1` for both coins, and this node declares the key for both of its own coins in the reservation (see
+/// `own_protocol_info`); otherwise the tag `1` (the maintainer's decisions of 2026-12-28). So a saved order with the
+/// tag `2` answers with `1` once this node no longer runs version two with its coins, for instance after a restart
+/// with `use_trading_proto_v2` off, and its swap runs as the legacy swap. `coins` are the order's base and rel coins,
+/// `amounts` the reserved base and rel amounts.
+pub(crate) fn reservation_for(
+    ctx: &MmArc,
+    order: &MakerOrder,
+    taker_request: &TakerRequest,
+    coins: (&MmCoinEnum, &MmCoinEnum),
+    amounts: (MmNumber, MmNumber),
+    our_public_id: H256Json,
+) -> MakerReserved {
+    let (base_coin, rel_coin) = coins;
+    let (base_amount, rel_amount) = amounts;
+    let base_protocol_info = Some(own_protocol_info(ctx, base_coin));
+    let rel_protocol_info = Some(own_protocol_info(ctx, rel_coin));
+    let offers_v2 = taker_request.swap_version.version == TPU_SWAP_VERSION
+        && declares_swap_v2(&taker_request.base_protocol_info, &taker_request.rel_protocol_info)
+        && declares_swap_v2(&base_protocol_info, &rel_protocol_info);
+    let swap_version = if offers_v2 {
+        order.swap_version
+    } else {
+        SwapVersion::default()
+    };
+    MakerReserved {
+        dest_pub_key: taker_request.sender_pubkey,
+        sender_pubkey: our_public_id,
+        base: order.base_orderbook_ticker().to_owned(),
+        base_amount,
+        rel_amount,
+        rel: order.rel_orderbook_ticker().to_owned(),
+        taker_order_uuid: taker_request.uuid,
+        maker_order_uuid: order.uuid,
+        conf_settings: order.conf_settings.or_else(|| {
+            Some(OrderConfirmationsSettings {
+                base_confs: base_coin.required_confirmations(),
+                base_nota: base_coin.requires_notarization(),
+                rel_confs: rel_coin.required_confirmations(),
+                rel_nota: rel_coin.requires_notarization(),
+            })
+        }),
+        base_protocol_info,
+        rel_protocol_info,
+        swap_version,
+    }
+}
+
+/// Handles a `TakerConnect`. `sender_pubkey` is its signer's key without the prefix, `counterparty` the same key in
+/// full, which a version-two swap pins its inbox to (CRD ch.52 R5).
+pub(crate) async fn process_taker_connect(
+    ctx: MmArc,
+    sender_pubkey: H256Json,
+    counterparty: secp256k1::PublicKey,
+    connect_msg: TakerConnect,
+) {
     log::debug!("Processing TakerConnect {:?}", connect_msg);
     let ordermatch_ctx = OrdermatchContext::from_ctx(&ctx).unwrap();
     let our_public_id = ctx.public_id().unwrap();
@@ -2227,6 +2863,15 @@ pub(crate) async fn process_taker_connect(ctx: MmArc, sender_pubkey: H256Json, c
         }
     };
     let mut my_order = order_mutex.lock().await;
+    // The order may have been removed, or replaced by `setprice`, while this waited for its lock: it starts no swap.
+    if !ordermatch_ctx.maker_orders_ctx.lock().contains_key(&my_order.uuid) {
+        log::debug!(
+            "Ignoring the connect of taker order {}: maker order {} has been removed",
+            id_for_log(&connect_msg.taker_order_uuid),
+            id_for_log(&my_order.uuid)
+        );
+        return;
+    }
     // CRD ch.60 R60.6.5: a maker order whose pair cannot trade, by the startup's mark or by the check on its active
     // coins, starts no swap, whatever match it holds.
     if ordermatch_ctx
@@ -2240,7 +2885,7 @@ pub(crate) async fn process_taker_connect(ctx: MmArc, sender_pubkey: H256Json, c
         None => {
             log::warn!(
                 "Our node doesn't have the match with uuid {}",
-                connect_msg.taker_order_uuid
+                id_for_log(&connect_msg.taker_order_uuid)
             );
             return;
         },
@@ -2265,15 +2910,17 @@ pub(crate) async fn process_taker_connect(ctx: MmArc, sender_pubkey: H256Json, c
             order_events::OrderStatusEvent::MakerConnected(order_match.clone())
         });
         my_order.started_swaps.push(order_match.request.uuid);
-        lp_connect_start_bob(ctx.clone(), order_match, my_order.clone());
+        lp_connect_start_bob(ctx.clone(), order_match, my_order.clone(), counterparty);
         let topic = my_order.orderbook_topic();
-        broadcast_ordermatch_message(&ctx, vec![topic.clone()], connected.into(), my_order.p2p_keypair());
+        broadcast_ordermatch_message(&ctx, vec![topic], connected.into(), my_order.p2p_keypair());
 
         // If volume is less order will be cancelled a bit later
         if my_order.available_amount() >= my_order.min_base_vol {
             let mut updated_msg = new_protocol::MakerOrderUpdated::new(my_order.uuid);
             updated_msg.with_new_max_volume(my_order.available_amount().into());
-            maker_order_updated_p2p_notify(ctx.clone(), topic, updated_msg, my_order.p2p_keypair());
+            // No coin is noted here, with the order's lock held: the coins of an order that was announced are known
+            // since then, and one the state does not know is noted by the next round (`claim_fee_minimum`).
+            maker_order_updated_p2p_notify(ctx.clone(), &my_order, updated_msg);
         }
         store_negotiated_maker_order(&ctx, &ordermatch_ctx, &my_order).await;
     }
@@ -2566,7 +3213,11 @@ impl serde::Serialize for TakerOrderResponse {
 ///
 /// A [`TakerOrderError`]: the first check the request fails, or a node or storage failure.
 pub async fn buy_core(ctx: MmArc, req: TakerOrderReq) -> Result<TakerOrderResponse, MmError<TakerOrderError>> {
-    with_request_fee_scope(&ctx, taker_order_impl(&ctx, req, TakerAction::Buy)).await
+    with_caller(
+        RequestCaller::OrderCheck,
+        with_request_fee_scope(&ctx, taker_order_impl(&ctx, req, TakerAction::Buy)),
+    )
+    .await
 }
 
 /// The typed core of `sell`: places a taker order that sells the base coin for the rel coin. The legacy surface
@@ -2576,7 +3227,11 @@ pub async fn buy_core(ctx: MmArc, req: TakerOrderReq) -> Result<TakerOrderRespon
 ///
 /// A [`TakerOrderError`]: the first check the request fails, or a node or storage failure.
 pub async fn sell_core(ctx: MmArc, req: TakerOrderReq) -> Result<TakerOrderResponse, MmError<TakerOrderError>> {
-    with_request_fee_scope(&ctx, taker_order_impl(&ctx, req, TakerAction::Sell)).await
+    with_caller(
+        RequestCaller::OrderCheck,
+        with_request_fee_scope(&ctx, taker_order_impl(&ctx, req, TakerAction::Sell)),
+    )
+    .await
 }
 
 /// The legacy `buy`: decodes the inline body, calls [`buy_core`] and answers `{"result": <order>}`.
@@ -2665,6 +3320,8 @@ async fn taker_order_impl(
         TakerAction::Buy => (&rel_coin, &base_coin, &req.volume * &req.price),
         TakerAction::Sell => (&base_coin, &rel_coin, req.volume.clone()),
     };
+    // CRD ch.35, status note of 2026-12-27 after T35.69, item 4 (decision D9): the check of `buy` and `sell` reads
+    // fresh.
     check_balance_for_taker_swap(
         ctx,
         my_coin,
@@ -2673,10 +3330,42 @@ async fn taker_order_impl(
         None,
         None,
         FeeApproxStage::OrderIssue,
+        ReadMode::Fresh,
     )
     .await
     .mm_err(TakerOrderError::from)?;
     place_taker_order(ctx, &base_coin, &rel_coin, req, action).await
+}
+
+/// The room of the taker's sends of a swap of the order `req`, without a reservation: the fee and the payment from
+/// the coin that pays (the rel coin for `buy`, the base coin for `sell`), and a QTUM place for a QRC20 coin. The
+/// order is judged as a swap with a fee, which a swap without one never exceeds.
+async fn taker_order_room(
+    ctx: &MmArc,
+    base_coin: &MmCoinEnum,
+    rel_coin: &MmCoinEnum,
+    req: &TakerOrderReq,
+    action: &TakerAction,
+) -> Result<(), coins::ChainRoomRefusal> {
+    use crate::mm2::lp_swap::chain_places::is_qrc20;
+    let (my_coin, other_coin, my_amount) = match action {
+        TakerAction::Buy => (rel_coin, base_coin, &req.volume * &req.price),
+        TakerAction::Sell => (base_coin, rel_coin, req.volume.clone()),
+    };
+    let places = taker_places(true, is_qrc20(other_coin), is_qrc20(my_coin));
+    let legs = [
+        SwapLeg {
+            coin: my_coin,
+            places: places.taker_coin,
+            amount: my_amount.to_decimal(),
+        },
+        SwapLeg {
+            coin: other_coin,
+            places: places.maker_coin,
+            amount: 0.into(),
+        },
+    ];
+    check_swap_room(ctx, None, &legs).await
 }
 
 /// The lowest price a taker order accepts, 0.00000001.
@@ -2712,6 +3401,12 @@ async fn place_taker_order(
     if let Some(not_ready) = pair_not_ready(base_coin, rel_coin).await {
         return MmError::err(TakerOrderError::SwapEvidenceNotReady(taker_refusal_text(&not_ready)));
     }
+    // A wallet whose chain of unconfirmed transactions has no room for the taker's sends starts no swap: the request
+    // is not sent. Nothing is reserved here; the swap reserves its places right before its fee (maintainer
+    // decisions of 2026-12-14 and 2026-12-15).
+    if let Err(refusal) = taker_order_room(ctx, base_coin, rel_coin, &req, &action).await {
+        return MmError::err(TakerOrderError::UnconfirmedChainFull(refusal.to_string()));
+    }
     // CRD ch.45 R45.6C.8: no new order while the computer's clock is off by more than the limit, before any
     // balance check.
     if let Some(error) = crate::mm2::lp_clock_check::clock_refusal(ctx) {
@@ -2727,8 +3422,21 @@ async fn place_taker_order(
             return MmError::err(TakerOrderError::from(refusal));
         }
     }
-    // CRD ch.60 R60.6.7 item 3: the smallest trade the order can produce must be spendable on both legs.
-    check_pre_trade_spend_safety(ctx, base_coin, rel_coin, req.min_volume.clone(), &req.price)
+    // Plan `swap-minimum-for-claim-fee`, part 1: a taker request is matched for its whole volume, so the whole volume
+    // is compared with the least one for the claim fee of the coins (the maintainer's decisions of 2026-12-21).
+    let claim_fee_limit = order_claim_fee_limit(ctx, base_coin, rel_coin, &req.price)
+        .await
+        .map_to_mm(TakerOrderError::from)?;
+    let min_volume_checked = match &claim_fee_limit {
+        Some(limit) => {
+            limit.check_volume(&req.volume).map_to_mm(TakerOrderError::from)?;
+            Some(req.volume.clone())
+        },
+        None => req.min_volume.clone(),
+    };
+    // CRD ch.60 R60.6.7 item 3: the smallest trade the order can produce must be spendable on both legs. Where a limit
+    // applies, that is the whole volume.
+    check_pre_trade_spend_safety(ctx, base_coin, rel_coin, min_volume_checked, &req.price)
         .await
         .map_to_mm(TakerOrderError::from)?;
     let ordermatch_ctx = OrdermatchContext::from_ctx(ctx).map_to_mm(TakerOrderError::InternalError)?;
@@ -2752,11 +3460,13 @@ async fn place_taker_order(
         .with_sender_pubkey(H256Json::from(our_public_id.bytes))
         .with_save_in_history(req.save_in_history)
         .with_base_orderbook_ticker(ordermatch_ctx.orderbook_ticker(base_coin.ticker()))
-        .with_rel_orderbook_ticker(ordermatch_ctx.orderbook_ticker(rel_coin.ticker()));
+        .with_rel_orderbook_ticker(ordermatch_ctx.orderbook_ticker(rel_coin.ticker()))
+        // CRD ch.13 §13.7B item 1; plan `v2-swap-start-path` section 3 item 1.
+        .with_swap_version(new_order_swap_version(ctx, base_coin, rel_coin));
     if let Some(timeout) = req.timeout {
         order_builder = order_builder.with_timeout(timeout);
     }
-    let order = order_builder.build().map_to_mm(|e| {
+    let mut order = order_builder.build().map_to_mm(|e| {
         TakerOrderError::from_taker_order_build_error(
             e,
             base_coin.ticker(),
@@ -2765,6 +3475,9 @@ async fn place_taker_order(
             rel_coin.decimals(),
         )
     })?;
+    order.request.base_protocol_info = Some(own_protocol_info(ctx, base_coin));
+    order.request.rel_protocol_info = Some(own_protocol_info(ctx, rel_coin));
+    order.request_offers_swap_v2 = request_offers_v2(ctx, &order);
 
     // The save comes first (CRD ch.32 R-GH8a): a failed save returns its error with nothing subscribed and no
     // request sent.
@@ -2791,6 +3504,71 @@ async fn place_taker_order(
     let response = TakerOrderResponse(order.clone());
     my_taker_orders.insert(order.request.uuid, order);
     Ok(response)
+}
+
+/// Whether a new taker request offers version two, that is goes out with the order's tag `2` rather than `1` (the
+/// maintainer's decision of 2026-12-28). The request is one broadcast that any maker holding a matching order may
+/// answer, so it offers version two only when the order's tag is `2` and every order of another node in this node's
+/// book that the request can match by its coins and its `match_by` declares the key `swap_v2_1` for both coins, and
+/// there is at least one. An order named in `match_by` that the book does not hold counts as one without the key.
+pub(crate) fn request_offers_v2(ctx: &MmArc, order: &TakerOrder) -> bool {
+    let request = &order.request;
+    if request.swap_version.version != TPU_SWAP_VERSION {
+        return false;
+    }
+    let (Ok(ordermatch_ctx), Ok(my_pub)) = (OrdermatchContext::from_ctx(ctx), mm2_internal_pubkey_hex(ctx)) else {
+        return false;
+    };
+    let (base, rel) = match request.action {
+        TakerAction::Buy => (order.base_orderbook_ticker(), order.rel_orderbook_ticker()),
+        TakerAction::Sell => (order.rel_orderbook_ticker(), order.base_orderbook_ticker()),
+    };
+    let orderbook = ordermatch_ctx.orderbook.lock();
+    let answerable = |order: &&OrderbookItem| {
+        order.base == base && order.rel == rel && !is_my_order(&order.pubkey, &my_pub, &orderbook.my_p2p_pubkeys)
+    };
+    let declares = |order: &OrderbookItem| {
+        declares_swap_v2(
+            &Some(order.base_protocol_info.clone()),
+            &Some(order.rel_protocol_info.clone()),
+        )
+    };
+    match &request.match_by {
+        MatchBy::Orders(named) => {
+            let mut candidates = 0;
+            for uuid in named {
+                match orderbook.order_set.get(uuid) {
+                    None => return false,
+                    Some(order) if answerable(&order) => {
+                        if !declares(order) {
+                            return false;
+                        }
+                        candidates += 1;
+                    },
+                    Some(_) => (),
+                }
+            }
+            candidates > 0
+        },
+        match_by => {
+            let named_pubkey = |order: &OrderbookItem| match match_by {
+                MatchBy::Pubkeys(pubkeys) => pubkeys
+                    .iter()
+                    .any(|pubkey| order.pubkey.get(2..) == Some(hex::encode(pubkey.0).as_str())),
+                _ => true,
+            };
+            let mut candidates = orderbook
+                .unordered
+                .get(&(base.to_owned(), rel.to_owned()))
+                .into_iter()
+                .flatten()
+                .filter_map(|uuid| orderbook.order_set.get(uuid))
+                .filter(answerable)
+                .filter(|order| named_pubkey(order))
+                .peekable();
+            candidates.peek().is_some() && candidates.all(declares)
+        },
+    }
 }
 
 /// Created when maker order is matched with taker request
@@ -3027,6 +3805,9 @@ pub(crate) struct MakerOrderForRpc<'a> {
     pub(crate) max_base_vol_rat: &'a MmNumber,
     pub(crate) min_base_vol: RenderedDecimal,
     pub(crate) min_base_vol_rat: &'a MmNumber,
+    /// The minimum volume the order is published with, only when it is not `min_base_vol` (`claim_fee_minimum`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) published_min_base_vol: Option<RenderedDecimal>,
     pub(crate) created_at: u64,
     pub(crate) updated_at: Option<u64>,
     pub(crate) matches: HashMap<Uuid, MakerMatchForRpc<'a>>,
@@ -3050,6 +3831,7 @@ impl<'a> From<&'a MakerOrder> for MakerOrderForRpc<'a> {
             max_base_vol_rat: &order.max_base_vol,
             min_base_vol: order.min_base_vol.to_rendered_decimal(),
             min_base_vol_rat: &order.min_base_vol,
+            published_min_base_vol: None,
             created_at: order.created_at,
             updated_at: order.updated_at,
             matches: order
@@ -3064,6 +3846,13 @@ impl<'a> From<&'a MakerOrder> for MakerOrderForRpc<'a> {
             base_orderbook_ticker: &order.base_orderbook_ticker,
             rel_orderbook_ticker: &order.rel_orderbook_ticker,
         }
+    }
+}
+
+impl MakerOrderForRpc<'_> {
+    fn with_published_min(mut self, published_min: Option<&MmNumber>) -> Self {
+        self.published_min_base_vol = published_min.map(MmNumber::to_rendered_decimal);
+        self
     }
 }
 
@@ -3087,12 +3876,15 @@ pub(crate) async fn cancel_orders_on_error<T, E>(ctx: &MmArc, req: &SetPriceReq,
     Err(error)
 }
 
+/// The maximum maker volume of `my_coin` for `other_coin`. `mode` says how the balances and the allowance are read (CRD
+/// ch.35, status note of 2026-12-27 after T35.69, item 4).
 pub(crate) async fn get_max_volume<E: MakerVolumeError>(
     ctx: &MmArc,
     my_coin: &MmCoinEnum,
     other_coin: &MmCoinEnum,
+    mode: ReadMode,
 ) -> Result<MmNumber, MmError<E>> {
-    get_max_volume_and_balance::<E>(ctx, my_coin, other_coin)
+    get_max_volume_and_balance::<E>(ctx, my_coin, other_coin, mode)
         .await
         .map(|(volume, _balance)| volume)
 }
@@ -3102,20 +3894,25 @@ async fn get_max_volume_and_balance<E: MakerVolumeError>(
     ctx: &MmArc,
     my_coin: &MmCoinEnum,
     other_coin: &MmCoinEnum,
+    mode: ReadMode,
 ) -> Result<(MmNumber, BigDecimal), MmError<E>> {
-    let my_balance = my_coin.my_spendable_balance().compat().await.mm_err(E::from)?;
+    let my_balance = my_coin
+        .my_spendable_balance_by_mode(mode)
+        .compat()
+        .await
+        .mm_err(E::from)?;
     // first check if `rel_coin` balance is sufficient
     let other_coin_trade_fee = other_coin
         .get_receiver_trade_fee(FeeApproxStage::OrderIssue)
         .compat()
         .await
         .mm_err(|e| E::from_receiver_fee_error(e, other_coin.ticker()))?;
-    check_other_coin_balance_for_swap(ctx, other_coin, None, other_coin_trade_fee)
+    check_other_coin_balance_for_swap(ctx, other_coin, None, other_coin_trade_fee, mode)
         .await
         .mm_err(E::from)?;
     // calculate max maker volume
     // note the `calc_max_maker_vol` returns [`CheckBalanceError::NotSufficientBalance`] error if the balance of `base_coin` is not sufficient
-    let info = calc_max_maker_vol(ctx, my_coin, &my_balance, FeeApproxStage::OrderIssue)
+    let info = calc_max_maker_vol(ctx, my_coin, &my_balance, FeeApproxStage::OrderIssue, mode)
         .await
         .mm_err(E::from)?;
     Ok((info.volume, my_balance))
@@ -3124,21 +3921,55 @@ async fn get_max_volume_and_balance<E: MakerVolumeError>(
 /// Places a maker order, failing with the legacy text of the failure. Callers that need the class of a failure use
 /// [`set_price_core`].
 pub async fn create_maker_order(ctx: &MmArc, req: SetPriceReq) -> Result<MakerOrder, String> {
-    with_request_fee_scope(ctx, create_maker_order_impl(ctx, req))
-        .await
-        .map(|(order, _paused_reason)| order)
-        .map_err(|e| legacy_error(e))
+    with_caller(
+        RequestCaller::OrderCheck,
+        with_request_fee_scope(ctx, create_maker_order_impl(ctx, req)),
+    )
+    .await
+    .map(|MakerOrderResponse(order, ..)| order)
+    .map_err(|e| legacy_error(e))
+}
+
+/// A failure of [`create_maker_order_for_bot`]: the legacy text, and whether the volume was below the least one for the
+/// claim fee.
+pub(crate) struct BotCreationRefusal {
+    pub(crate) text: String,
+    pub(crate) below_claim_fee_limit: bool,
+}
+
+/// [`create_maker_order`] for the market-making bot, which tells a refusal for the least volume for the claim fee from
+/// the other failures. The texts are those of [`create_maker_order`].
+pub(crate) async fn create_maker_order_for_bot(
+    ctx: &MmArc,
+    req: SetPriceReq,
+) -> Result<MakerOrder, BotCreationRefusal> {
+    with_caller(
+        RequestCaller::OrderCheck,
+        with_request_fee_scope(ctx, create_maker_order_impl(ctx, req)),
+    )
+    .await
+    .map(|MakerOrderResponse(order, ..)| order)
+    .map_err(|e| BotCreationRefusal {
+        below_claim_fee_limit: matches!(e.get_inner(), SetPriceError::ClaimFeeLimitVolume { .. }),
+        text: legacy_error(e),
+    })
 }
 
 /// The `result` of `setprice` and `update_maker_order`: the order as the RPC renders it.
 ///
-/// The second member is the `paused_reason` of an order that starts paused (`setprice` only): the not-ready texts of
-/// its coins joined by `"; "`, base first. It is not part of the order, which is saved as it is.
-pub struct MakerOrderResponse(pub(crate) MakerOrder, pub(crate) Option<String>);
+/// The second member is the `paused_reason` of an order that starts paused, or that is announced but has no room itself
+/// (`setprice` only), as `my_orders` gives it (`chain_pause::paused_reason`). The third is the minimum volume the order
+/// is published with when it is not the order's own (`claim_fee_minimum`). Neither is part of the order, which is saved
+/// as it is.
+pub struct MakerOrderResponse(
+    pub(crate) MakerOrder,
+    pub(crate) Option<String>,
+    pub(crate) Option<MmNumber>,
+);
 
 impl serde::Serialize for MakerOrderResponse {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        /// The members of the order, then `paused` and `paused_reason` when the new order starts paused.
+        /// The members of the order, then `paused` and `paused_reason` when the new order is paused.
         #[derive(Serialize)]
         struct WithPause<'a> {
             #[serde(flatten)]
@@ -3150,7 +3981,7 @@ impl serde::Serialize for MakerOrderResponse {
         }
         serde::Serialize::serialize(
             &WithPause {
-                order: MakerOrderForRpc::from(&self.0),
+                order: MakerOrderForRpc::from(&self.0).with_published_min(self.2.as_ref()),
                 paused: self.1.as_ref().map(|_| true),
                 paused_reason: self.1.as_deref(),
             },
@@ -3166,16 +3997,15 @@ impl serde::Serialize for MakerOrderResponse {
 ///
 /// A [`SetPriceError`]: the first check the request fails, or a node or storage failure.
 pub async fn set_price_core(ctx: MmArc, req: SetPriceReq) -> Result<MakerOrderResponse, MmError<SetPriceError>> {
-    with_request_fee_scope(&ctx, create_maker_order_impl(&ctx, req))
-        .await
-        .map(|(order, paused_reason)| MakerOrderResponse(order, paused_reason))
+    with_caller(
+        RequestCaller::OrderCheck,
+        with_request_fee_scope(&ctx, create_maker_order_impl(&ctx, req)),
+    )
+    .await
 }
 
-/// Places the order; the second member is the joined not-ready texts when the order starts paused.
-async fn create_maker_order_impl(
-    ctx: &MmArc,
-    req: SetPriceReq,
-) -> Result<(MakerOrder, Option<String>), MmError<SetPriceError>> {
+/// Places the order.
+async fn create_maker_order_impl(ctx: &MmArc, req: SetPriceReq) -> Result<MakerOrderResponse, MmError<SetPriceError>> {
     let base_coin: MmCoinEnum = match lp_coinfind(ctx, &req.base)
         .await
         .map_to_mm(SetPriceError::InternalError)?
@@ -3238,7 +4068,22 @@ async fn create_maker_order_impl(
             )
         })
     });
-    // CRD ch.60 R60.6.7 item 3: the smallest trade the order can produce must be spendable on both legs.
+    // Plan `swap-minimum-for-claim-fee`, part 1: an order whose volume is below the least one for the claim fee of its
+    // coins is refused; a `max` order once its volume is known. A minimum volume below it is not refused: it stays the
+    // order's own, and the effective minimum is published.
+    let claim_fee_limit = order_claim_fee_limit(ctx, &base_coin, &rel_coin, &req.price).await?;
+    if let (false, Some(limit)) = (req.max, &claim_fee_limit) {
+        limit.check_volume(&req.volume)?;
+    }
+    let min_volume_checked = maker_min_for_check(
+        &base_coin,
+        &rel_coin,
+        &req.price,
+        min_volume_checked,
+        claim_fee_limit.as_ref(),
+    );
+    // CRD ch.60 R60.6.7 item 3: the smallest trade the order can produce must be spendable on both legs. Where a limit
+    // applies, that is the effective minimum.
     check_pre_trade_spend_safety(ctx, &base_coin, &rel_coin, min_volume_checked, &req.price).await?;
 
     #[cfg(feature = "ibc-routing-for-swaps")]
@@ -3250,8 +4095,9 @@ async fn create_maker_order_impl(
 
     // The spendable balance of the base coin that the checks above read seeds the balance watch (CRD ch.60
     // R60.4.6 item 3); it is the quantity the watch polls.
+    // CRD ch.35, status note of 2026-12-27 after T35.69, item 4: the checks of `setprice` read through the cache.
     let (volume, base_balance_read) = if req.max {
-        get_max_volume_and_balance::<SetPriceError>(ctx, &base_coin, &rel_coin)
+        get_max_volume_and_balance::<SetPriceError>(ctx, &base_coin, &rel_coin, ReadMode::Cached)
             .or_else(|e| cancel_orders_on_error(ctx, &req, e))
             .await?
     } else {
@@ -3263,6 +4109,7 @@ async fn create_maker_order_impl(
             None,
             None,
             FeeApproxStage::OrderIssue,
+            ReadMode::Cached,
         )
         .or_else(|e| cancel_orders_on_error(ctx, &req, e))
         .await
@@ -3273,12 +4120,19 @@ async fn create_maker_order_impl(
     // CRD ch.60 R60.6.8 item 3 with R60.6.7: a `max` order's volume is known only now; the default it carries is
     // the raised one capped at that volume, and that is what must be spendable. Never stricter than the check
     // above for a plain default, which the capped default is not below.
+    if let (true, Some(limit)) = (req.max, &claim_fee_limit) {
+        limit.check_volume(&volume)?;
+    }
     if let (true, Some(term)) = (req.max, raised_default_term.as_ref()) {
         let capped = raised_default_for_check(&base_coin, &rel_coin, &req.price, term, Some(&volume));
+        let capped = maker_min_for_check(&base_coin, &rel_coin, &req.price, capped, claim_fee_limit.as_ref());
         check_pre_trade_spend_safety(ctx, &base_coin, &rel_coin, capped, &req.price).await?;
     }
 
     let ordermatch_ctx = OrdermatchContext::from_ctx(ctx).map_to_mm(SetPriceError::InternalError)?;
+    // The least volume for the claim fee, read from the fees this request has read already. A volume below it was refused
+    // above; one that a later reading leaves below it is hidden.
+    note_request_readings(ctx, &ordermatch_ctx, [&base_coin, &rel_coin]).await;
 
     // CRD ch.32 R-GH8a: with `setprice_replace_after_checks` on, every check above has passed and the order is
     // built and saved below before the previous orders are cancelled; off (the default), they are cancelled here
@@ -3303,7 +4157,9 @@ async fn create_maker_order_impl(
         .with_save_in_history(req.save_in_history)
         .with_base_orderbook_ticker(ordermatch_ctx.orderbook_ticker(base_coin.ticker()))
         .with_rel_orderbook_ticker(ordermatch_ctx.orderbook_ticker(rel_coin.ticker()))
-        .with_timeout(req.timeout_in_minutes);
+        .with_timeout(req.timeout_in_minutes)
+        // CRD ch.13 §13.7B item 1; plan `v2-swap-start-path` section 3 item 1.
+        .with_swap_version(new_order_swap_version(ctx, &base_coin, &rel_coin));
 
     let new_order = builder.build().map_to_mm(|e| {
         SetPriceError::from_maker_order_build_error(e, &req.base, &req.rel, base_coin.decimals(), rel_coin.decimals())
@@ -3313,14 +4169,16 @@ async fn create_maker_order_impl(
     // announced once the coin is ready (maintainer decision of 2026-11-25/26 under CRD ch.51 R100). Judged before the
     // previous orders may be cancelled below, so nothing but the local insert and the publication follows that.
     let not_ready = new_maker_order_starts_paused(&ordermatch_ctx, &new_order, &base_coin, &rel_coin).await;
-    let starts_paused = !not_ready.is_empty();
-    let paused_reason = starts_paused.then(|| not_ready.join("; "));
-    if let Some(reason) = &paused_reason {
-        ordermatch_ctx.evidence_pause.lock().log_new_order_paused(format!(
-            "{}/{}: new maker order {} is saved but paused, not announced until its coins are ready ({})",
-            new_order.base, new_order.rel, new_order.uuid, reason
-        ));
-    }
+    // The room of the order in the wallet's chains of unconfirmed transactions, judged here for the same reason
+    // (maintainer decision of 2026-12-15); whether its pair is paused is decided below, once the orders it replaces
+    // are gone.
+    let no_room = check_swap_room(
+        ctx,
+        None,
+        &maker_swap_legs(&base_coin, &rel_coin, &new_order.min_base_vol),
+    )
+    .await
+    .err();
 
     let request_orderbook = false;
     subscribe_to_orderbook_topic(
@@ -3340,21 +4198,37 @@ async fn create_maker_order_impl(
     if replace_after_checks {
         cancel_previous_maker_orders(ctx, &ordermatch_ctx, &req.base, &req.rel).await;
     }
+
+    // The lock of the order is held from before it is among the own orders until it is announced. Every cancellation
+    // takes it, so a cancellation on another thread is announced after the order and not before it. The lock is new,
+    // so taking it does not wait.
+    let order_arc = Arc::new(AsyncMutex::new(new_order.clone()));
+    let locked_order = order_arc.lock().await;
+    // From here on nothing waits and nothing fails. The order starts paused when its pair is paused, for either cause.
+    add_new_maker_order(&ordermatch_ctx, &locked_order, order_arc.clone(), no_room);
+    let starts_paused = !not_ready.is_empty() || pair_is_paused(&ordermatch_ctx, &order_pair(&locked_order));
+    let paused_reason =
+        paused_reason(&ordermatch_ctx, &locked_order).or_else(|| starts_paused.then(|| not_ready.join("; ")));
+    let published_min = published_min_base_vol(&ordermatch_ctx, &locked_order);
     if !starts_paused {
         maker_order_created_p2p_notify(
             ctx.clone(),
-            &new_order,
-            base_coin.coin_protocol_info(),
-            rel_coin.coin_protocol_info(),
+            &locked_order,
+            own_protocol_info(ctx, &base_coin),
+            own_protocol_info(ctx, &rel_coin),
         );
+    } else if let Some(reason) = &paused_reason {
+        ordermatch_ctx.evidence_pause.lock().log_new_order_paused(format!(
+            "{}/{}: new maker order {} is saved but paused, not announced until the cause is gone ({})",
+            locked_order.base,
+            locked_order.rel,
+            id_for_log(&locked_order.uuid),
+            reason
+        ));
     }
-
-    {
-        let order_arc = Arc::new(AsyncMutex::new(new_order.clone()));
-        ordermatch_ctx.maker_orders_ctx.lock().add_order(&new_order, order_arc);
-    }
+    drop(locked_order);
     start_maker_balance_watch(ctx, &ordermatch_ctx, &new_order.base, Some(base_balance_read));
-    Ok((new_order, paused_reason))
+    Ok(MakerOrderResponse(new_order, paused_reason, published_min))
 }
 
 /// The legacy `setprice`: decodes the inline body, calls [`set_price_core`] and answers `{"result": <order>}`.
@@ -3403,9 +4277,13 @@ pub(crate) async fn cancel_previous_maker_orders(
 /// Updates a maker order, failing with the legacy text of the failure. Callers that need the class of a failure use
 /// [`update_maker_order_core`].
 pub async fn update_maker_order(ctx: &MmArc, req: MakerOrderUpdateReq) -> Result<MakerOrder, String> {
-    with_request_fee_scope(ctx, update_maker_order_impl(ctx, req))
-        .await
-        .map_err(|e| legacy_error(e))
+    with_caller(
+        RequestCaller::OrderCheck,
+        with_request_fee_scope(ctx, update_maker_order_impl(ctx, req)),
+    )
+    .await
+    .map(|MakerOrderResponse(order, ..)| order)
+    .map_err(|e| legacy_error(e))
 }
 
 /// The typed core of `update_maker_order`: applies the update to the maker order and returns it as it is after the
@@ -3419,15 +4297,17 @@ pub async fn update_maker_order_core(
     ctx: MmArc,
     req: MakerOrderUpdateReq,
 ) -> Result<MakerOrderResponse, MmError<UpdateMakerOrderError>> {
-    with_request_fee_scope(&ctx, update_maker_order_impl(&ctx, req))
-        .await
-        .map(|order| MakerOrderResponse(order, None))
+    with_caller(
+        RequestCaller::OrderCheck,
+        with_request_fee_scope(&ctx, update_maker_order_impl(&ctx, req)),
+    )
+    .await
 }
 
 async fn update_maker_order_impl(
     ctx: &MmArc,
     req: MakerOrderUpdateReq,
-) -> Result<MakerOrder, MmError<UpdateMakerOrderError>> {
+) -> Result<MakerOrderResponse, MmError<UpdateMakerOrderError>> {
     let ordermatch_ctx = OrdermatchContext::from_ctx(ctx).map_to_mm(UpdateMakerOrderError::InternalError)?;
     let order_mutex = {
         match ordermatch_ctx.maker_orders_ctx.lock().get_order(&req.uuid) {
@@ -3513,16 +4393,29 @@ async fn update_maker_order_impl(
     // both legs, whatever the update changes. The fee-rate input may come from the short cache (ch.38 R38.6.6j
     // item 2, R38.6.6k), so within its lifetime the check makes no node request. The minimum volume checked is
     // the requested one, else the one the order already carries.
+    // Plan `swap-minimum-for-claim-fee`, part 1: an update is never refused for the least volume for the claim fee (the
+    // order is hidden while its volume is below it), but the check sees the effective minimum after the update. A limit
+    // that cannot be read refuses the update with the error of R60.6.7 item 6.
     let min_volume_after_update = req
         .min_volume
         .clone()
         .or_else(|| Some(order_before_update.min_base_vol.clone()));
+    let claim_fee_limit = order_claim_fee_limit(ctx, &base_coin, &rel_coin, &new_price).await?;
+    let min_volume_after_update = maker_min_for_check(
+        &base_coin,
+        &rel_coin,
+        &new_price,
+        min_volume_after_update,
+        claim_fee_limit.as_ref(),
+    );
     check_pre_trade_spend_safety(ctx, &base_coin, &rel_coin, min_volume_after_update, &new_price).await?;
 
     // Calculate order volume and add to update_msg if new_volume is found in the request
+    // CRD ch.35, status note of 2026-12-27 after T35.69, item 4: the checks of `update_maker_order` read through the
+    // cache.
     let new_volume = if req.max.unwrap_or(false) {
-        let max_volume =
-            get_max_volume::<UpdateMakerOrderError>(ctx, &base_coin, &rel_coin).await? + reserved_amount.clone();
+        let max_volume = get_max_volume::<UpdateMakerOrderError>(ctx, &base_coin, &rel_coin, ReadMode::Cached).await?
+            + reserved_amount.clone();
         update_msg.with_new_max_volume(max_volume.clone().into());
         max_volume
     } else if Option::is_some(&req.volume_delta) {
@@ -3540,6 +4433,7 @@ async fn update_maker_order_impl(
             None,
             None,
             FeeApproxStage::OrderIssue,
+            ReadMode::Cached,
         )
         .await
         .mm_err(UpdateMakerOrderError::from)?;
@@ -3567,6 +4461,9 @@ async fn update_maker_order_impl(
     .map_to_mm(|e| {
         UpdateMakerOrderError::from_maker_order_build_error(e, base, rel, base_coin.decimals(), rel_coin.decimals())
     })?;
+
+    // The least volume for the claim fee, as `setprice` reads it. An order the update leaves below it is hidden.
+    note_request_readings(ctx, &ordermatch_ctx, [&base_coin, &rel_coin]).await;
 
     let order_mutex = {
         match ordermatch_ctx.maker_orders_ctx.lock().get_order(&req.uuid) {
@@ -3627,9 +4524,10 @@ async fn update_maker_order_impl(
             update_msg.with_new_conf_settings(conf_settings);
         }
         update_msg.with_new_max_volume(order.available_amount().into());
-        maker_order_updated_p2p_notify(ctx.clone(), order.orderbook_topic(), update_msg, order.p2p_keypair());
+        maker_order_updated_p2p_notify(ctx.clone(), &order, update_msg);
     }
-    Ok(order.clone())
+    let published_min = published_min_base_vol(&ordermatch_ctx, &order);
+    Ok(MakerOrderResponse(order.clone(), None, published_min))
 }
 
 /// Whether an update turned `before` into an order that differs in anything the order-updated
@@ -3665,8 +4563,9 @@ pub(crate) struct OrderForRpcWithCancellationReason<'a> {
 /// bare object (`{"type": ..., "order": ...}`, and for a finished order also `"cancellation_reason"`).
 pub enum OrderStatusResponse {
     /// An active maker order of this node, in the shape of a `my_orders` entry.
-    /// The flag is whether the order is paused now (its coin's swap evidence is not available).
-    Maker(MakerOrder, bool),
+    /// The second member is why the order is paused now, `None` when it is not; the third the minimum volume it is
+    /// published with when that is not its own.
+    Maker(MakerOrder, Option<String>, Option<MmNumber>),
     /// An active taker order of this node.
     Taker(TakerOrder),
     /// An order that is not active any more, read from the order history, with the reason it left.
@@ -3684,10 +4583,12 @@ impl serde::Serialize for OrderStatusResponse {
         }
 
         match self {
-            OrderStatusResponse::Maker(order, paused) => serde::Serialize::serialize(
+            OrderStatusResponse::Maker(order, paused_reason, published_min) => serde::Serialize::serialize(
                 &ActiveOrder {
                     order_type: "Maker",
-                    order: MakerOrderForMyOrdersRpc::from(order).with_paused(*paused),
+                    order: MakerOrderForMyOrdersRpc::from(order)
+                        .with_paused(paused_reason.clone())
+                        .with_published_min(published_min.as_ref()),
                 },
                 serializer,
             ),
@@ -3712,12 +4613,13 @@ impl serde::Serialize for OrderStatusResponse {
     }
 }
 
-/// The typed core of `order_status`: looks the order up among the active maker orders, the active taker orders and
-/// the order history, in that order. The legacy surface renders its answer as the bare object ([`order_status`]).
+/// The typed core of `order_status`: looks the order up among the active maker orders, the active taker orders, the
+/// active maker orders once more and the order history, in that order. The legacy surface renders its answer as the bare
+/// object ([`order_status`]).
 ///
 /// # Errors
 ///
-/// An [`OrderStatusError`]: the UUID is unknown to all three, or the history cannot be read.
+/// An [`OrderStatusError`]: the UUID is unknown to all of them, or the history cannot be read.
 pub async fn order_status_core(
     ctx: MmArc,
     req: OrderStatusReq,
@@ -3725,16 +4627,19 @@ pub async fn order_status_core(
     let ordermatch_ctx = OrdermatchContext::from_ctx(&ctx).map_to_mm(OrderStatusError::InternalError)?;
     let storage = MyOrdersStorage::new(ctx.clone());
 
-    let maybe_order_mutex = ordermatch_ctx.maker_orders_ctx.lock().get_order(&req.uuid);
-    if let Some(order_mutex) = maybe_order_mutex {
-        let order = order_mutex.lock().await.clone();
-        let paused = order_is_paused(&ordermatch_ctx, &order);
-        return Ok(OrderStatusResponse::Maker(order, paused));
+    if let Some(status) = own_maker_order_status(&ordermatch_ctx, &req.uuid).await {
+        return Ok(status);
     }
 
-    let taker_orders = ordermatch_ctx.my_taker_orders.lock().await;
-    if let Some(order) = taker_orders.get(&req.uuid) {
-        return Ok(OrderStatusResponse::Taker(order.clone()));
+    let taker_order = ordermatch_ctx.my_taker_orders.lock().await.get(&req.uuid).cloned();
+    if let Some(order) = taker_order {
+        return Ok(OrderStatusResponse::Taker(order));
+    }
+
+    // The order may have been converted from taker to maker between the two looks above: the conversion holds the taker
+    // orders until the order is among the maker orders.
+    if let Some(status) = own_maker_order_status(&ordermatch_ctx, &req.uuid).await {
+        return Ok(status);
     }
 
     let order = storage
@@ -3749,6 +4654,15 @@ pub async fn order_status_core(
         order,
         cancellation_reason,
     })
+}
+
+/// The part of [`order_status_core`] for the active maker orders: the answer, or `None` if the order is not among them.
+async fn own_maker_order_status(ordermatch_ctx: &OrdermatchContext, uuid: &Uuid) -> Option<OrderStatusResponse> {
+    let order_mutex = ordermatch_ctx.maker_orders_ctx.lock().get_order(uuid)?;
+    let order = order_mutex.lock().await.clone();
+    let paused_reason = paused_reason(ordermatch_ctx, &order);
+    let published_min = published_min_base_vol(ordermatch_ctx, &order);
+    Some(OrderStatusResponse::Maker(order, paused_reason, published_min))
 }
 
 /// The legacy `order_status`: decodes the inline body, calls [`order_status_core`] and answers the bare object.
@@ -3997,26 +4911,8 @@ pub async fn cancel_order(ctx: MmArc, req: CancelOrderReq) -> Result<CancelOrder
         Ok(x) => x,
         Err(_) => return MmError::err(CancelOrderError::CannotRetrieveOrderMatchContext),
     };
-    let maybe_order_mutex = ordermatch_ctx.maker_orders_ctx.lock().get_order(&req.uuid);
-    if let Some(order_mutex) = maybe_order_mutex {
-        let cancelled = {
-            let order = order_mutex.lock().await;
-            if !order.is_cancellable() {
-                return MmError::err(CancelOrderError::OrderBeingMatched { uuid: req.uuid });
-            }
-            // This checks that the order hasn't been removed by another process
-            let cancelled = RemovedMakerOrder::take_out(&ordermatch_ctx, &order);
-            if cancelled.is_some() {
-                maker_order_cancelled_p2p_notify(ctx.clone(), &order);
-            }
-            cancelled
-        };
-        if let Some(cancelled) = cancelled {
-            cancelled.delete(&ctx, MakerOrderCancellationReason::Cancelled).await;
-        }
-        return Ok(CancelOrderResponse {
-            result: "success".to_string(),
-        });
+    if let Some(answer) = cancel_own_maker_order(&ctx, &ordermatch_ctx, req.uuid).await {
+        return answer;
     }
 
     let mut taker_orders = ordermatch_ctx.my_taker_orders.lock().await;
@@ -4034,10 +4930,44 @@ pub async fn cancel_order(ctx: MmArc, req: CancelOrderReq) -> Result<CancelOrder
                 result: "success".to_string(),
             });
         },
-        // error is returned
         Entry::Vacant(_) => (),
     }
-    MmError::err(CancelOrderError::UUIDNotFound { uuid: req.uuid })
+    drop(taker_orders);
+
+    // The order may have been converted from taker to maker between the two looks above: the conversion holds the taker
+    // orders until the order is among the maker orders.
+    match cancel_own_maker_order(&ctx, &ordermatch_ctx, req.uuid).await {
+        Some(answer) => answer,
+        None => MmError::err(CancelOrderError::UUIDNotFound { uuid: req.uuid }),
+    }
+}
+
+/// The part of [`cancel_order`] for the own maker orders: the answer of the request, or `None` if the order `uuid` is
+/// not among them.
+async fn cancel_own_maker_order(
+    ctx: &MmArc,
+    ordermatch_ctx: &OrdermatchContext,
+    uuid: Uuid,
+) -> Option<Result<CancelOrderResponse, MmError<CancelOrderError>>> {
+    let order_mutex = ordermatch_ctx.maker_orders_ctx.lock().get_order(&uuid)?;
+    let cancelled = {
+        let order = order_mutex.lock().await;
+        if !order.is_cancellable() {
+            return Some(MmError::err(CancelOrderError::OrderBeingMatched { uuid }));
+        }
+        // This checks that the order hasn't been removed by another process
+        let cancelled = RemovedMakerOrder::take_out(ordermatch_ctx, &order);
+        if cancelled.is_some() {
+            maker_order_cancelled_p2p_notify(ctx.clone(), &order);
+        }
+        cancelled
+    };
+    if let Some(cancelled) = cancelled {
+        cancelled.delete(ctx, MakerOrderCancellationReason::Cancelled).await;
+    }
+    Some(Ok(CancelOrderResponse {
+        result: "success".to_string(),
+    }))
 }
 
 /// The typed core of `cancel_order` for the versioned surface: [`cancel_order`] with the success reduced to its content,
@@ -4070,19 +5000,22 @@ pub(crate) struct MakerOrderForMyOrdersRpc<'a> {
     /// `true` for an own order that is paused now; absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) paused: Option<bool>,
+    /// Why the order is paused, by the last judgement; absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) paused_reason: Option<String>,
 }
 
 impl MakerOrderForMyOrdersRpc<'_> {
-    fn with_paused(mut self, paused: bool) -> Self {
-        self.paused = paused.then_some(true);
+    fn with_paused(mut self, reason: Option<String>) -> Self {
+        self.paused = reason.as_ref().map(|_| true);
+        self.paused_reason = reason;
         self
     }
-}
 
-/// Whether the own maker order is paused now: a read of the cached state, no probe.
-fn order_is_paused(ordermatch_ctx: &OrdermatchContext, order: &MakerOrder) -> bool {
-    let pair = alb_ordered_pair(order.base_orderbook_ticker(), order.rel_orderbook_ticker());
-    ordermatch_ctx.evidence_pause.lock().is_pair_paused(&pair)
+    fn with_published_min(mut self, published_min: Option<&MmNumber>) -> Self {
+        self.order = self.order.with_published_min(published_min);
+        self
+    }
 }
 
 impl<'a> From<&'a MakerOrder> for MakerOrderForMyOrdersRpc<'a> {
@@ -4092,6 +5025,7 @@ impl<'a> From<&'a MakerOrder> for MakerOrderForMyOrdersRpc<'a> {
             cancellable: order.is_cancellable(),
             available_amount: order.available_amount_rendered(),
             paused: None,
+            paused_reason: None,
         }
     }
 }
@@ -4158,8 +5092,10 @@ pub(crate) enum OrderForRpc<'a> {
 pub struct MyOrdersRpcResponse {
     pub(crate) maker_orders: HashMap<Uuid, MakerOrder>,
     pub(crate) taker_orders: HashMap<Uuid, TakerOrder>,
-    /// The UUIDs of the maker orders that are paused now.
-    pub(crate) paused: HashSet<Uuid>,
+    /// The maker orders that are paused now, each with the reason.
+    pub(crate) paused: HashMap<Uuid, String>,
+    /// The minimum volumes of the maker orders that are published with another one than their own.
+    pub(crate) published_mins: HashMap<Uuid, MmNumber>,
 }
 
 impl serde::Serialize for MyOrdersRpcResponse {
@@ -4179,7 +5115,9 @@ impl serde::Serialize for MyOrdersRpcResponse {
                     .map(|(uuid, order)| {
                         (
                             uuid,
-                            MakerOrderForMyOrdersRpc::from(order).with_paused(self.paused.contains(uuid)),
+                            MakerOrderForMyOrdersRpc::from(order)
+                                .with_paused(self.paused.get(uuid).cloned())
+                                .with_published_min(self.published_mins.get(uuid)),
                         )
                     })
                     .collect(),
@@ -4209,21 +5147,32 @@ pub async fn my_orders_core(
     _req: MyOrdersRequest,
 ) -> Result<MyOrdersRpcResponse, MmError<MyOrdersRpcError>> {
     let ordermatch_ctx = OrdermatchContext::from_ctx(&ctx).map_to_mm(MyOrdersRpcError::InternalError)?;
-    let my_maker_orders = ordermatch_ctx.maker_orders_ctx.lock().clone_orders();
+    // Both lists are copied with the taker orders locked: an order that is being converted from taker to maker, which is
+    // done under that lock, is in exactly one of them. The lock is released before the locks of the maker orders are
+    // waited for, so a slow negotiation does not hold up the taker orders.
+    let (taker_orders, my_maker_orders) = {
+        let taker_orders = ordermatch_ctx.my_taker_orders.lock().await;
+        let maker_orders = ordermatch_ctx.maker_orders_ctx.lock().clone_orders();
+        (taker_orders.clone(), maker_orders)
+    };
     let mut maker_orders = HashMap::with_capacity(my_maker_orders.len());
-    let mut paused = HashSet::new();
+    let mut paused = HashMap::new();
+    let mut published_mins = HashMap::new();
     for (uuid, order_mutex) in my_maker_orders.iter() {
         let order = order_mutex.lock().await.clone();
-        if order_is_paused(&ordermatch_ctx, &order) {
-            paused.insert(*uuid);
+        if let Some(reason) = paused_reason(&ordermatch_ctx, &order) {
+            paused.insert(*uuid, reason);
+        }
+        if let Some(published_min) = published_min_base_vol(&ordermatch_ctx, &order) {
+            published_mins.insert(*uuid, published_min);
         }
         maker_orders.insert(*uuid, order);
     }
-    let taker_orders = ordermatch_ctx.my_taker_orders.lock().await.clone();
     Ok(MyOrdersRpcResponse {
         maker_orders,
         taker_orders,
         paused,
+        published_mins,
     })
 }
 
@@ -4270,6 +5219,11 @@ pub struct HistoricalOrder {
 /// and one INFO line names it (CRD ch.60 R60.6.5). No coin is active here, so the coins configuration decides
 /// ([`untradable_pair_by_conf`]). The coins of such an order are among the coins the kick-start needs, as those of
 /// any other restored order.
+///
+/// An order with both a maker and a taker record was being converted from taker to maker when the node stopped. The
+/// maker record decides alone: it is restored or dropped like any other, the taker record is deleted, and the history
+/// of a restored order is completed. Only a conversion gives a maker order the UUID of a taker order, and it writes
+/// the maker record completely before it touches the taker record.
 pub async fn orders_kick_start(ctx: &MmArc) -> Result<HashSet<String>, String> {
     let mut coins = HashSet::new();
     let ordermatch_ctx = try_s!(OrdermatchContext::from_ctx(ctx));
@@ -4277,6 +5231,24 @@ pub async fn orders_kick_start(ctx: &MmArc) -> Result<HashSet<String>, String> {
     let storage = MyOrdersStorage::new(ctx.clone());
     let saved_maker_orders = try_s!(storage.load_active_maker_orders().await);
     let saved_taker_orders = try_s!(storage.load_active_taker_orders().await);
+
+    let maker_uuids: HashSet<Uuid> = saved_maker_orders.iter().map(|order| order.uuid).collect();
+    let (converted_orders, saved_taker_orders): (Vec<_>, Vec<_>) = saved_taker_orders
+        .into_iter()
+        .partition(|order| maker_uuids.contains(&order.request.uuid));
+    let converted_uuids: HashSet<Uuid> = converted_orders.iter().map(|order| order.request.uuid).collect();
+    for uuid in &converted_uuids {
+        log::info!(
+            "Order {} has a maker and a taker record: the taker record is deleted and not restored",
+            id_for_log(uuid)
+        );
+        if !delete_active_taker_order_with_retry(ctx, *uuid).await {
+            ordermatch_ctx
+                .taker_conversions
+                .lock()
+                .add_leftover(*uuid, ActiveRecord::Taker, now_ms());
+        }
+    }
 
     // CRD ch.12 R7c item 1: a stored active record whose removal the history already records is not restored.
     let skip_cancelled = maker_restore_skips_cancelled(ctx);
@@ -4292,7 +5264,7 @@ pub async fn orders_kick_start(ctx: &MmArc) -> Result<HashSet<String>, String> {
                 if let Err(e) = storage.delete_active_maker_order(order.uuid).await {
                     log::warn!(
                         "Deleting the stale active record of maker order {} failed: {}",
-                        order.uuid,
+                        id_for_log(&order.uuid),
                         e
                     );
                 }
@@ -4302,6 +5274,9 @@ pub async fn orders_kick_start(ctx: &MmArc) -> Result<HashSet<String>, String> {
         let untradable = ordermatch_ctx.keep_untradable_saved_order(ctx, "Maker", &order.uuid, &order.base, &order.rel);
         coins.insert(order.base.clone());
         coins.insert(order.rel.clone());
+        if order.save_in_history && converted_uuids.contains(&order.uuid) {
+            complete_conversion_in_history(&storage, order.uuid).await;
+        }
         let order_arc = Arc::new(AsyncMutex::new(order.clone()));
         ordermatch_ctx.maker_orders_ctx.lock().add_order(&order, order_arc);
         // The coins are not active yet: the minimum trading volume is applied to the order once they are.
@@ -4343,8 +5318,10 @@ pub async fn cancel_orders_by(ctx: &MmArc, cancel_by: CancelBy) -> Result<(Vec<U
     let mut currently_matching = vec![];
 
     let ordermatch_ctx = try_s!(OrdermatchContext::from_ctx(ctx));
-    let maker_orders = ordermatch_ctx.maker_orders_ctx.lock().clone_orders();
+    // The taker orders are locked before the maker orders are copied: an order that is being converted from taker to
+    // maker, which is done with the taker orders locked, is in one of the two.
     let mut taker_orders = ordermatch_ctx.my_taker_orders.lock().await;
+    let maker_orders = ordermatch_ctx.maker_orders_ctx.lock().clone_orders();
 
     // `$order` is the locked order. A cancelled order leaves the container, and its cancellation is announced,
     // while its lock is held; the deletion from storage runs after the loop with no order lock held (CRD ch.12

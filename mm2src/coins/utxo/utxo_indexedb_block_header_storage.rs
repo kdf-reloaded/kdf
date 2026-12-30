@@ -127,7 +127,10 @@ impl IndexedDBBlockHeadersStorage {
         let rows = table.get_items(TICKER_INDEX, for_coin).await.map_mm_err()?;
         let mut headers = Vec::with_capacity(rows.len());
         for (_item_id, row) in rows {
-            headers.push((row.block_height, decode_header(&self.policy, for_coin, &row.hex)?));
+            headers.push((
+                row.block_height,
+                decode_header(&self.policy, for_coin, row.block_height, &row.hex)?,
+            ));
         }
         Ok(headers)
     }
@@ -225,7 +228,7 @@ impl BlockHeaderStorageOps for IndexedDBBlockHeadersStorage {
         height: u64,
     ) -> Result<Option<BlockHeader>, MmError<BlockHeaderStorageError>> {
         match self.get_block_header_raw(for_coin, height).await? {
-            Some(hex) => Ok(Some(decode_header(&self.policy, for_coin, &hex)?)),
+            Some(hex) => Ok(Some(decode_header(&self.policy, for_coin, height, &hex)?)),
             None => Ok(None),
         }
     }
@@ -330,9 +333,11 @@ impl BlockHeaderStorageOps for IndexedDBBlockHeadersStorage {
     }
 }
 
+/// Reads the stored header of the block at `height`.
 fn decode_header(
     policy: &HeaderReadPolicy,
     for_coin: &str,
+    height: u64,
     hex: &str,
 ) -> Result<BlockHeader, MmError<BlockHeaderStorageError>> {
     let bytes = hex::decode(hex).map_to_mm(|e| BlockHeaderStorageError::DecodeError {
@@ -340,7 +345,7 @@ fn decode_header(
         reason: e.to_string(),
     })?;
     policy
-        .read_header(&bytes)
+        .read_header(&bytes, height)
         .map_to_mm(|e| BlockHeaderStorageError::DecodeError {
             ticker: for_coin.to_owned(),
             reason: e.reason(|e| e.to_string()),

@@ -7,6 +7,7 @@
 //!   * Zcash version 5 (ZIP 225): transparent, Sapling and Orchard bundles, with the
 //!     ZIP 244 transaction id (see [`crate::zip244`])
 //!   * PoS-style coins with `nTime` (PPC, BLK, …)
+//!   * PoSV coins (RDD, POT): the time after the lock time, for a version above 1
 //!   * NavCoin `str_d_zeel` trailer
 //!
 //! The exact byte layout produced by `Serializable` and accepted by
@@ -455,6 +456,11 @@ pub enum TxHashAlgo {
 pub struct Transaction {
     pub version: i32,
     pub n_time: Option<u32>,
+    /// The time field of the PoSV layout (CRD ch.38 R38.6.1, status note of 2026-12-09; `isPoSV` coins):
+    /// written right after the lock time, and only a transaction of a version above 1 carries it. It is part
+    /// of the serialization and of the transaction id, but not of the legacy signature-hash preimage. `None`
+    /// for every other layout. Not the same field as `n_time`, the PoS (`isPoS`) time after the version.
+    pub posv_time: Option<u32>,
     pub overwintered: bool,
     pub version_group_id: u32,
     pub inputs: Vec<TransactionInput>,
@@ -622,6 +628,9 @@ impl Serializable for Transaction {
                 stream.append_list(&input.script_witness);
             }
             stream.append(&self.lock_time);
+            if let Some(posv_time) = self.posv_time {
+                stream.append(&posv_time);
+            }
             return;
         }
 
@@ -644,6 +653,9 @@ impl Serializable for Transaction {
             .append_list(&self.inputs)
             .append_list(&self.outputs)
             .append(&self.lock_time);
+        if let Some(posv_time) = self.posv_time {
+            stream.append(&posv_time);
+        }
 
         if let Some(payload) = &self.extra_payload {
             stream
@@ -689,6 +701,9 @@ pub enum TxType {
     StandardWithWitness,
     Zcash,
     PosWithNTime,
+    /// The standard layout (SegWit included) with the PoSV time after the lock time, for a version above 1
+    /// (`Transaction::posv_time`). A version 1 transaction reads as in `StandardWithWitness`.
+    PosvTimeAfterLockTime,
 }
 
 /// A transaction qualifies as a Dash-layout special transaction (R38.6.10.5) when the top bit of its leading word is
@@ -726,11 +741,14 @@ pub fn deserialize_tx<T: io::Read>(reader: &mut Reader<T>, tx_type: TxType) -> R
         None
     };
 
+    // The PoSV layout is the standard one up to the lock time.
+    let standard_prefix = matches!(tx_type, TxType::StandardWithWitness | TxType::PosvTimeAfterLockTime);
+
     let mut inputs: Vec<TransactionInput> = reader.read_list_max(MAX_LIST_SIZE)?;
     // Detect SegWit: zero inputs followed by a non-zero witness flag indicates
-    // the BIP-141 envelope. Only legal in StandardWithWitness mode; older
+    // the BIP-141 envelope. Only legal in the standard and PoSV layouts; older
     // overwintered/PoS layouts would mis-parse here.
-    let read_witness = if inputs.is_empty() && !overwintered && !special && tx_type == TxType::StandardWithWitness {
+    let read_witness = if inputs.is_empty() && !overwintered && !special && standard_prefix {
         let witness_flag: u8 = reader.read()?;
         if witness_flag != WITNESS_FLAG {
             return Err(Error::MalformedData);
@@ -742,7 +760,7 @@ pub fn deserialize_tx<T: io::Read>(reader: &mut Reader<T>, tx_type: TxType) -> R
     };
 
     let outputs: Vec<TransactionOutput> = reader.read_list_max(MAX_LIST_SIZE)?;
-    if outputs.is_empty() && tx_type == TxType::StandardWithWitness {
+    if outputs.is_empty() && standard_prefix {
         return Err(Error::Custom("Transaction has no output".into()));
     }
     if read_witness {
@@ -752,6 +770,12 @@ pub fn deserialize_tx<T: io::Read>(reader: &mut Reader<T>, tx_type: TxType) -> R
     }
 
     let lock_time = reader.read()?;
+
+    let posv_time = if tx_type == TxType::PosvTimeAfterLockTime && !overwintered && !special && version > 1 {
+        Some(reader.read()?)
+    } else {
+        None
+    };
 
     let extra_payload = if special && !reader.is_finished() {
         let len: u64 = reader.read::<CompactInteger>()?.into();
@@ -816,6 +840,7 @@ pub fn deserialize_tx<T: io::Read>(reader: &mut Reader<T>, tx_type: TxType) -> R
     Ok(Transaction {
         version,
         n_time,
+        posv_time,
         overwintered,
         version_group_id,
         inputs,
@@ -854,6 +879,7 @@ fn deserialize_tx_v5<T: io::Read>(reader: &mut Reader<T>, version_group_id: u32)
     Ok(Transaction {
         version: ZIP225_VERSION,
         n_time: None,
+        posv_time: None,
         overwintered: true,
         version_group_id,
         inputs,
@@ -891,13 +917,35 @@ impl Deserializable for Transaction {
         let mut buf = Vec::new();
         reader.read_to_end(&mut buf)?;
 
-        if let Ok(t) = deserialize_tx(&mut Reader::from_read(buf.as_slice()), TxType::StandardWithWitness) {
-            return Ok(t);
+        let mut rest: &[u8] = buf.as_slice();
+        if let Ok(t) = deserialize_tx(&mut Reader::from_read(&mut rest), TxType::StandardWithWitness) {
+            // Nothing left over: a complete standard transaction, read once as before.
+            if rest.is_empty() {
+                return Ok(t);
+            }
+            return Ok(read_posv_time_if_present(&buf, t));
         }
         if let Ok(t) = deserialize_tx(&mut Reader::from_read(buf.as_slice()), TxType::PosWithNTime) {
             return Ok(t);
         }
         deserialize_tx(&mut Reader::from_read(buf.as_slice()), TxType::Zcash)
+    }
+}
+
+/// The PoSV layout (`TxType::PosvTimeAfterLockTime`) is the standard layout with four more bytes after the
+/// lock time, so the standard reading of a PoSV transaction succeeds and leaves exactly those four bytes
+/// unread. The multi-format reader has no coin flag, so this is how it tells the two apart: when a
+/// non-overwintered, non-special transaction of a version above 1 read in the standard layout leaves bytes
+/// over, and the PoSV reading consumes the whole buffer, the PoSV reading is returned. A complete transaction
+/// of any other layout leaves nothing over and keeps its standard reading; so does any other remainder.
+fn read_posv_time_if_present(buf: &[u8], standard: Transaction) -> Transaction {
+    if standard.overwintered || standard.version <= 1 || is_special_header(standard.version) {
+        return standard;
+    }
+    let mut reader = Reader::from_read(buf);
+    match deserialize_tx(&mut reader, TxType::PosvTimeAfterLockTime) {
+        Ok(posv) if posv.posv_time.is_some() && reader.is_finished() => posv,
+        _ => standard,
     }
 }
 
@@ -944,7 +992,7 @@ mod tests {
         assert_eq!(tx.version, 4);
     }
 
-    /// PoS / PoSV coins (selected by the `isPoS` coins-config flag) build
+    /// PoS coins (selected by the `isPoS` coins-config flag) build
     /// transactions carrying an `nTime` field. This locks the wire contract:
     /// `n_time` is serialized into the byte stream and decodes back under the
     /// PoS layout.
@@ -953,6 +1001,7 @@ mod tests {
         let tx = Transaction {
             version: 1,
             n_time: Some(0x6655_4433),
+            posv_time: None,
             overwintered: false,
             version_group_id: 0,
             inputs: vec![],
@@ -1192,5 +1241,171 @@ mod tests {
             check(deserialize_tx(&mut Reader::from_read(b.as_slice()), tx_type).unwrap());
         }
         check(deserialize::<_, Transaction>(b.as_slice()).unwrap());
+    }
+
+    // PoSV layout (CRD ch.38 R38.6.1, status note of 2026-12-09). Public chain transactions, fetched from the
+    // coins' public Electrum servers: a coinbase and a coinstake of one RDD block (version 2) and of one POT
+    // block (version 4). For each, the double SHA-256 of the full bytes, time field included, byte-reversed,
+    // is the chain's txid. (label, txid, hex)
+    const POSV_VECTORS: [(&str, &str, &str); 4] = [
+        (
+            "RDD 6735222 coinbase",
+            "8dab620750989bb249a6f3f33baf4b57d3b25763a43485b35cf0cf9209656606",
+            "02000000010000000000000000000000000000000000000000000000000000000000000000ffffffff060376c5660101ffffffff0100000000000000000000000000435b1d6b",
+        ),
+        (
+            "RDD 6735222 coinstake",
+            "7cdcda3ab29ee5c1b884b63ab0f7fa130a13e9b7d1eb335c0bf65c8be7a1e416",
+            "0200000001912686d5c931ebc65be40dcc650e7b1746882ce7b10dba690696cecb5b6127ea01000000484730440220785db5dbbfeda2f32cdcd085fca4a45ef2c5cfc6fa6ddebd4a77232a9ff75c400220179c2d0eaab66d1e320e51776c7163243f66eee47e9c30d041dd04af9e4a671101ffffffff0300000000000000000004de179b5dae0000232102bab2fae38803fc0774d9c679c069755fdd27869b3e52ef31ce22bbfe25ea794dacc82e2f0d02000000232103c8fc5c87f00bcc32b5ce5c036957f8befeff05bf4d88d2dcde720249f78d9313ac00000000435b1d6b",
+        ),
+        (
+            "POT 4068727 coinbase",
+            "92e63b8823405bbac33b3fa6e8c2678637815001db96d98bbe1cb0791a52bfa0",
+            "04000000010000000000000000000000000000000000000000000000000000000000000000ffffffff020000ffffffff0100000000000000000000000000f02bee6a",
+        ),
+        (
+            "POT 4068727 coinstake",
+            "e2220d2de8d8eb5e53270698380df69f00ea2d72f8cd886ca1efdf6852f18f50",
+            "0400000001c01667a0fcf5f1e30a330fbeac0f5a0ae345b30a1c0c43ec15859175dfacc61e0100000049483045022100bd382d3e9a7a3ed6cf06311bb87cd0d50977e6e2b628e826967a8eb374cf42a30220138ef3a75ceb20712e5d9866687503019c9eaa7af67911c7d4a559e8a128f94701ffffffff02000000000000000000487b02800c0000002321031f0b0b5e007e11493add8a59465c5b2690900de381de0048099e8e02814da5fdac00000000f02bee6a",
+        ),
+    ];
+
+    /// PoSV chain transactions are read with the time after the lock time, written back byte for byte, and hash
+    /// to the chain's txid; the PoSV layout reader gives the same result as the multi-format reader.
+    #[test]
+    fn posv_chain_transactions_read_write_back_and_hash_to_their_txid() {
+        for (what, txid, hex_text) in POSV_VECTORS {
+            let bytes = fixture(hex_text);
+            let time = u32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap());
+            let lock_time = u32::from_le_bytes(bytes[bytes.len() - 8..bytes.len() - 4].try_into().unwrap());
+
+            let tx: Transaction = deserialize(bytes.as_slice()).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            assert_eq!(tx.posv_time, Some(time), "{what}");
+            assert_eq!(tx.lock_time, lock_time, "{what}");
+            assert_eq!(tx.n_time, None, "{what}");
+            assert!(!tx.overwintered && !tx.zcash && !tx.has_witness(), "{what}");
+            assert_eq!(serialize(&tx).to_vec(), bytes, "{what}");
+            assert_eq!(
+                serialize_with_flags(&tx, SERIALIZE_TRANSACTION_WITNESS).to_vec(),
+                bytes,
+                "{what}"
+            );
+            assert_eq!(tx.hash().reversed().to_vec().to_hex::<String>(), txid, "{what}");
+
+            let mut reader = Reader::from_read(bytes.as_slice());
+            let direct = deserialize_tx(&mut reader, TxType::PosvTimeAfterLockTime).unwrap();
+            assert!(reader.is_finished(), "{what}");
+            assert_eq!(direct, tx, "{what}");
+
+            // The standard reading stops at the lock time: without the time the id is not the chain's.
+            let standard =
+                deserialize_tx(&mut Reader::from_read(bytes.as_slice()), TxType::StandardWithWitness).unwrap();
+            assert_eq!(standard.posv_time, None, "{what}");
+            assert_ne!(standard.hash().reversed().to_vec().to_hex::<String>(), txid, "{what}");
+        }
+        assert_eq!(fixture(POSV_VECTORS[1].2)[0], 2);
+        assert_eq!(fixture(POSV_VECTORS[3].2)[0], 4);
+    }
+
+    fn one_in_one_out(version: i32) -> Transaction {
+        Transaction {
+            version,
+            inputs: vec![TransactionInput {
+                previous_output: OutPoint {
+                    hash: H256::from([0x33; 32]),
+                    index: 1,
+                },
+                script_sig: Bytes::from(vec![0x51]),
+                sequence: SEQUENCE_FINAL,
+                script_witness: vec![],
+            }],
+            outputs: vec![TransactionOutput {
+                value: 7000,
+                script_pubkey: Bytes::from(vec![0x51]),
+            }],
+            lock_time: 0x0102_0304,
+            ..Default::default()
+        }
+    }
+
+    /// A PoSV time is written right after the lock time, also with a witness, and read back.
+    #[test]
+    fn posv_time_is_written_after_the_lock_time_and_read_back() {
+        let mut tx = one_in_one_out(2);
+        tx.posv_time = Some(0x6b1d_5b43);
+        let bytes = serialize(&tx).to_vec();
+        assert_eq!(&bytes[bytes.len() - 8..], &[
+            0x04, 0x03, 0x02, 0x01, 0x43, 0x5b, 0x1d, 0x6b
+        ]);
+        let mut without = tx.clone();
+        without.posv_time = None;
+        assert_eq!(bytes[..bytes.len() - 4], serialize(&without).to_vec()[..]);
+        assert_eq!(deserialize::<_, Transaction>(bytes.as_slice()).unwrap(), tx);
+        assert_eq!(tx.hash(), dhash256(&bytes));
+
+        tx.inputs[0].script_witness = vec![Bytes::from(vec![0xaa]), Bytes::from(vec![0xbb, 0xcc])];
+        let with_witness = serialize_with_flags(&tx, SERIALIZE_TRANSACTION_WITNESS).to_vec();
+        assert_eq!(&with_witness[4..6], &[WITNESS_MARKER, WITNESS_FLAG]);
+        assert_eq!(&with_witness[with_witness.len() - 8..], &bytes[bytes.len() - 8..]);
+        assert_eq!(deserialize::<_, Transaction>(with_witness.as_slice()).unwrap(), tx);
+        assert_eq!(
+            tx.hash(),
+            dhash256(&bytes),
+            "the id is over the witness-stripped bytes, time included"
+        );
+    }
+
+    /// Only a version above 1 carries the PoSV time: version 1 reads without it in the PoSV layout too.
+    #[test]
+    fn posv_layout_reads_no_time_for_version_one() {
+        let bytes = serialize(&one_in_one_out(1)).to_vec();
+        let mut reader = Reader::from_read(bytes.as_slice());
+        let tx = deserialize_tx(&mut reader, TxType::PosvTimeAfterLockTime).unwrap();
+        assert!(reader.is_finished());
+        assert_eq!(tx, one_in_one_out(1));
+    }
+
+    /// The PoSV reading is chosen only for a version above 1 whose standard reading leaves exactly the four
+    /// bytes of the time: complete standard transactions, version 1, other remainders and PoS transactions
+    /// keep the reading they had.
+    #[test]
+    fn posv_detection_leaves_other_transactions_as_they_were() {
+        let read = |bytes: &[u8]| deserialize::<_, Transaction>(bytes).unwrap();
+        let standard_reading =
+            |bytes: &[u8]| deserialize_tx(&mut Reader::from_read(bytes), TxType::StandardWithWitness).unwrap();
+
+        // Complete standard transactions of versions 1 and 2: unchanged, byte-exact, the usual id.
+        for version in [1, 2] {
+            let bytes = serialize(&one_in_one_out(version)).to_vec();
+            let tx = read(&bytes);
+            assert_eq!(tx, one_in_one_out(version));
+            assert_eq!(tx.posv_time, None);
+            assert_eq!(serialize(&tx).to_vec(), bytes);
+            assert_eq!(tx.hash(), dhash256(&bytes));
+        }
+
+        // Version 1 with four trailing bytes, and version 2 with three or five: the standard reading, as before.
+        for (version, extra) in [(1, 4usize), (2, 3), (2, 5)] {
+            let mut bytes = serialize(&one_in_one_out(version)).to_vec();
+            bytes.extend(std::iter::repeat_n(0x7f, extra));
+            let tx = read(&bytes);
+            assert_eq!(tx.posv_time, None, "version {version}, {extra} bytes");
+            assert_eq!(tx, standard_reading(&bytes), "version {version}, {extra} bytes");
+        }
+
+        // A PoS transaction (time after the version) keeps its PoS reading.
+        for version in [1, 2] {
+            let mut pos = one_in_one_out(version);
+            pos.n_time = Some(0x5fd6_2e04);
+            let bytes = serialize(&pos).to_vec();
+            let tx = read(&bytes);
+            assert_eq!(
+                (tx.n_time, tx.posv_time),
+                (Some(0x5fd6_2e04), None),
+                "version {version}"
+            );
+            assert_eq!(serialize(&tx).to_vec(), bytes, "version {version}");
+            assert_eq!(tx.hash(), dhash256(&bytes), "version {version}");
+        }
     }
 }

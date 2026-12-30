@@ -441,12 +441,12 @@ where
     Ok(())
 }
 
+/// The reason of a failed SLP check. Neither text form of it holds the bytes of the checked transaction.
 #[derive(Debug, Display)]
 pub enum CheckSlpTransactionErrKind {
     MultiReqErr(GrpcWebMultiUrlReqErr),
-    #[display(fmt = "Transaction {:?} is not valid with reason {}", transaction, reason)]
+    #[display(fmt = "The transaction is not valid with reason {}", reason)]
     InvalidTransaction {
-        transaction: Vec<u8>,
         reason: String,
     },
 }
@@ -489,7 +489,6 @@ pub async fn check_slp_transaction(
             return MmError::err(CheckSlpTransactionErr {
                 to_url: node_name(url),
                 kind: CheckSlpTransactionErrKind::InvalidTransaction {
-                    transaction: request.transaction,
                     reason: response.invalid_reason,
                 },
             });
@@ -501,7 +500,7 @@ pub async fn check_slp_transaction(
 #[cfg(test)]
 mod bchd_grpc_tests {
     use super::*;
-    use crate::utxo::rpc_clients::UnspentInfo;
+    use crate::utxo::rpc_clients::{UnspentConfirmation, UnspentInfo};
     use common::block_on;
 
     #[test]
@@ -518,6 +517,7 @@ mod bchd_grpc_tests {
                     },
                     value: 0,
                     height: None,
+                    confirmation: UnspentConfirmation::NotKnown,
                 },
                 slp_amount: 1000,
             },
@@ -529,6 +529,7 @@ mod bchd_grpc_tests {
                     },
                     value: 0,
                     height: None,
+                    confirmation: UnspentConfirmation::NotKnown,
                 },
                 slp_amount: 8999,
             },
@@ -553,6 +554,7 @@ mod bchd_grpc_tests {
                     },
                     value: 0,
                     height: None,
+                    confirmation: UnspentConfirmation::NotKnown,
                 },
                 slp_amount: 1000,
             },
@@ -564,6 +566,7 @@ mod bchd_grpc_tests {
                     },
                     value: 0,
                     height: None,
+                    confirmation: UnspentConfirmation::NotKnown,
                 },
                 slp_amount: 8999,
             },
@@ -575,6 +578,7 @@ mod bchd_grpc_tests {
                     },
                     value: 0,
                     height: None,
+                    confirmation: UnspentConfirmation::NotKnown,
                 },
                 slp_amount: 8999,
             },
@@ -601,6 +605,7 @@ mod bchd_grpc_tests {
                 },
                 value: 0,
                 height: None,
+                confirmation: UnspentConfirmation::NotKnown,
             },
             slp_amount: 999,
         };
@@ -613,6 +618,7 @@ mod bchd_grpc_tests {
                 },
                 value: 0,
                 height: None,
+                confirmation: UnspentConfirmation::NotKnown,
             },
             slp_amount: 8999,
         }];
@@ -647,6 +653,7 @@ mod bchd_grpc_tests {
                     },
                     value: 0,
                     height: None,
+                    confirmation: UnspentConfirmation::NotKnown,
                 },
                 slp_amount: 1000,
             },
@@ -658,6 +665,7 @@ mod bchd_grpc_tests {
                     },
                     value: 0,
                     height: None,
+                    confirmation: UnspentConfirmation::NotKnown,
                 },
                 slp_amount: 8999,
             },
@@ -693,7 +701,7 @@ mod bchd_grpc_tests {
         let tx = hex::decode("010000000190e35c09c83b5818b441c18a2d5ec54734851e5581fb21bde7936e77c6c3dca8030000006b483045022100e6b1415cbd81f2d04360597fba65965bc77ab5a972f5b8f8d5c0f1b1912923c402206a63f305f03e9c49ffba6c71c7a76ef60631f67dce7631f673a0e8485b86898d4121036879df230663db4cd083c8eeb0f293f46abc460ad3c299b0089b72e6d472202cffffffff020000000000000000376a04534c500001010453454e4420bb309e48930671582bea508f9a1d9b491e49b69be3d6f372dc08da2ac6e90eb70800000000000003e82500ae00000000001976a9148cfffc2409d063437d6aa8b75a009b9ba51b71fc88ac62715161").unwrap();
         let err = block_on(check_slp_transaction(&[url], tx)).unwrap_err();
         match err.into_inner().kind {
-            CheckSlpTransactionErrKind::InvalidTransaction { reason, .. } => {
+            CheckSlpTransactionErrKind::InvalidTransaction { reason } => {
                 println!("{}", reason);
             },
             err @ _ => panic!("Unexpected error {:?}", err),
@@ -720,7 +728,7 @@ mod wasm_tests {
 #[cfg(test)]
 mod r100_validity_tests {
     use super::*;
-    use crate::utxo::rpc_clients::UnspentInfo;
+    use crate::utxo::rpc_clients::{UnspentConfirmation, UnspentInfo};
     use common::block_on;
     use std::collections::HashMap;
 
@@ -737,6 +745,7 @@ mod r100_validity_tests {
                 },
                 value: 0,
                 height: None,
+                confirmation: UnspentConfirmation::NotKnown,
             },
             slp_amount: 1000,
         }

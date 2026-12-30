@@ -3,6 +3,7 @@ use primitives::hash::H256;
 use serialization::{serialize, Deserializable, Reader, Serializable, Stream};
 use std::io;
 
+use crate::header::layout::HeaderIdentity;
 use crate::header::BlockHeader;
 
 /// Minimum on-the-wire size for a Bitcoin-style block header (version, prev,
@@ -37,8 +38,10 @@ impl RawBlockHeader {
         Ok(RawBlockHeader(inner))
     }
 
-    /// Block hash = DSHA-256 of the entire raw header bytes.
-    pub fn digest(&self) -> H256 { crypto::dhash256(&self.0) }
+    /// Block hash of these bytes under `identity`, the identity the layout that read the header named
+    /// ([`BlockHeader::identity`]): the same rule as [`BlockHeader::hash`] ([`HeaderIdentity::hash`]).
+    /// The identity is never taken from the bytes themselves.
+    pub fn digest(&self, identity: HeaderIdentity) -> H256 { identity.hash(&self.0) }
 
     /// Bytes 36..68 of the standard Bitcoin header layout.
     pub fn extract_merkle_root(&self) -> H256 {

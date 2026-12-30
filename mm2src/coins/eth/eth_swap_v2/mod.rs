@@ -20,9 +20,11 @@
 
 use crate::eth::abi::{Contract, Token};
 use crate::eth::eth_logs_window::REORG_MARGIN_BLOCKS;
+use crate::eth::eth_stale_nonce::{recorded_tx_answers, RecordedTxAnswer};
 use crate::eth::legacy_tx::{Action, SignedTransaction as SignedEthTx};
 use crate::eth::{decode_contract_call, signed_tx_from_alloy_tx, EthCoin, EthCoinType, Log, Transaction, TransactionErr};
-use crate::{FindPaymentSpendError, MarketCoinOps};
+use crate::saved_fee::answer_means_already_known;
+use crate::{CoinsContext, FailedBroadcastKind, FindPaymentSpendError, MarketCoinOps, TransactionEnum};
 use bigdecimal::BigDecimal;
 use common::executor::Timer;
 use common::log::{debug, info, warn};
@@ -30,12 +32,15 @@ use common::now_ms;
 use derive_more::Display;
 use ethereum_types::{Address, H256, U256};
 use futures::compat::Future01CompatExt;
+use mm2_core::mm_ctx::MmArc;
 use mm2_err_handle::prelude::{MmError, MmResult};
 use num_traits::Signed;
+use std::future::Future;
 
 pub(crate) mod eth_maker_swap_v2;
 pub(crate) mod eth_taker_swap_v2;
 pub(crate) mod nft_swap_v2;
+#[cfg(test)] mod v2_swap_send_tests;
 
 // Protocol-side enums and constants ----------------------------------------
 
@@ -97,6 +102,124 @@ pub(crate) enum PrepareTxDataError {
 
 impl From<crate::eth::abi::AbiError> for PrepareTxDataError {
     fn from(err: crate::eth::abi::AbiError) -> Self { PrepareTxDataError::ABIError(err.to_string()) }
+}
+
+// Sends that spend or refund a swap payment --------------------------------
+
+/// The signed transaction that `err`, the error of a send whose broadcast no asked node took, keeps. An error raised
+/// before a transaction was signed keeps none.
+fn kept_broadcast_tx(err: &TransactionErr) -> Option<SignedEthTx> {
+    let kept = match err {
+        TransactionErr::BroadcastFailed { tx, .. } => tx,
+        TransactionErr::FeeCapBelowBaseFee {
+            tx: Some(tx),
+            broadcast: Some(_),
+            ..
+        } => tx,
+        TransactionErr::FeeCapBelowBaseFee { .. } | TransactionErr::TxRecoverable(..) | TransactionErr::Plain(_) => {
+            return None
+        },
+    };
+    match kept {
+        TransactionEnum::SignedEthTx(tx) => Some(tx.clone()),
+        _ => None,
+    }
+}
+
+/// The outcome of `sent`, the send of a version-two swap transaction that spends or refunds a swap payment (CRD ch.51
+/// R27a item 3). Such a transaction is signed once, at one nonce, so a node that has a transaction of the same hash
+/// has this one:
+///
+/// - an error that keeps the signed transaction and says that a node already has it (the kind
+///   [`FailedBroadcastKind::NodeAlreadyHasIt`], or a text that [`answer_means_already_known`] accepts) counts as sent;
+/// - after any other error that keeps the signed transaction, `look` is asked once for its hash, and a transaction it
+///   shows counts as sent;
+/// - every other error, and an error after which `look` does not show the transaction, is returned as it is.
+async fn v2_swap_send_outcome<Look, LookFut>(
+    sent: Result<SignedEthTx, TransactionErr>,
+    look: Look,
+) -> Result<SignedEthTx, TransactionErr>
+where
+    Look: FnOnce(H256) -> LookFut,
+    LookFut: Future<Output = bool>,
+{
+    let err = match sent {
+        Ok(tx) => return Ok(tx),
+        Err(err) => err,
+    };
+    let Some(kept) = kept_broadcast_tx(&err) else {
+        return Err(err);
+    };
+    let already_known = err.failed_broadcast_kind() == Some(FailedBroadcastKind::NodeAlreadyHasIt)
+        || answer_means_already_known(&err.get_plain_text_format());
+    if already_known || look(kept.tx_hash()).await {
+        return Ok(kept);
+    }
+    Err(err)
+}
+
+impl EthCoin {
+    /// Signs and sends the call `data` to the swap contract `contract` with the gas limit `gas_limit` and no value:
+    /// a version-two claim or refund of a swap payment, or the approve that moves the taker funding into the taker
+    /// payment ([`EthCoin::taker_payment_approve`]). The send is [`EthCoin::sign_and_send_transaction`]; its
+    /// outcome follows CRD ch.51 R27a item 3 ([`v2_swap_send_outcome`]), the look asking the nodes of the coin
+    /// ([`EthCoin::v2_swap_tx_shown`]). A failed send that counts as sent is then handled as a broadcast a node took
+    /// ([`EthCoin::handle_v2_swap_send_as_taken`]).
+    ///
+    /// # Errors
+    ///
+    /// The error of the send, unchanged, unless it counts as sent as stated above.
+    pub(crate) async fn send_v2_swap_spend(
+        &self,
+        contract: Address,
+        data: Vec<u8>,
+        gas_limit: u64,
+    ) -> Result<SignedEthTx, TransactionErr> {
+        let sent = self
+            .sign_and_send_transaction(
+                U256::from(ZERO_VALUE),
+                Action::Call(contract),
+                data,
+                U256::from(gas_limit),
+            )
+            .compat()
+            .await;
+        let taken = sent.is_ok();
+        let outcome = v2_swap_send_outcome(sent, |hash| self.v2_swap_tx_shown(hash)).await;
+        if let (false, Ok(counted)) = (taken, &outcome) {
+            self.handle_v2_swap_send_as_taken(counted);
+        }
+        outcome
+    }
+
+    /// Handles `counted`, the transaction of a failed send that counts as sent (CRD ch.51 R27a item 3), as the send
+    /// path handles a broadcast a node took (CRD ch.35 R35.1.12 and its status notes): where the coin guards a stale
+    /// nonce, its nonce and its hash are recorded as those of an accepted broadcast of the coin's address
+    /// ([`crate::eth::AcceptedNonces::record`]), and the look after the send is started for it, once per transaction
+    /// ([`EthCoin::start_look_for_kept_send`], which starts the look of an accepted send). Nothing is recorded when
+    /// the node is gone.
+    fn handle_v2_swap_send_as_taken(&self, counted: &SignedEthTx) {
+        if self.guards_stale_nonce() {
+            if let Some(coins_ctx) = MmArc::from_weak(&self.ctx).and_then(|ctx| CoinsContext::from_ctx(&ctx).ok()) {
+                let (chain, addr) = (self.nonce_chain(), self.my_address);
+                coins_ctx
+                    .evm_accepted_nonces
+                    .record(&chain, addr, counted.nonce, counted.tx_hash());
+            }
+        }
+        self.start_look_for_kept_send(counted);
+    }
+
+    /// Whether a node of the coin returns the transaction `hash`, waiting or mined (`eth_getTransactionByHash`). The
+    /// nodes asked are those a send of the coin is broadcast to ([`EthCoin::nonce_readers`]), each once, at the same
+    /// time ([`recorded_tx_answers`]). A node that gives no answer does not show it.
+    async fn v2_swap_tx_shown(&self, hash: H256) -> bool {
+        let readers = self.nonce_readers();
+        recorded_tx_answers(&readers.nodes, hash)
+            .await
+            .iter()
+            .any(|node| node.answer == RecordedTxAnswer::Returned)
+    }
 }
 
 // On-chain polling helpers -------------------------------------------------
@@ -280,8 +403,10 @@ impl EthCoin {
         }
     }
 
-    /// Approves the swap contract to spend up to `payment_amount` of
+    /// Approves the swap contract to spend up to `required_allowance` of
     /// the underlying ERC-20 if the existing allowance is insufficient.
+    /// The caller names everything the contract pulls: the maker payment
+    /// amount, or the taker payment amount plus the dex fee.
     ///
     /// Approves `U256::max_value()` to avoid having to re-approve on
     /// every swap; this matches established ERC-20 wallet patterns.
@@ -291,7 +416,7 @@ impl EthCoin {
     async fn handle_allowance(
         &self,
         swap_contract: Address,
-        payment_amount: U256,
+        required_allowance: U256,
         time_lock: u64,
     ) -> Result<(), TransactionErr> {
         let allowed = self
@@ -300,9 +425,9 @@ impl EthCoin {
             .await
             .map_err(|e| TransactionErr::Plain(ERRL!("{}", e)))?;
 
-        if allowed < payment_amount {
+        if allowed < required_allowance {
             let approved_tx = self.approve(swap_contract, U256::max_value()).compat().await?;
-            self.wait_for_required_allowance(swap_contract, payment_amount, time_lock)
+            self.wait_for_required_allowance(swap_contract, required_allowance, time_lock)
                 .compat()
                 .await
                 .map_err(|e| {

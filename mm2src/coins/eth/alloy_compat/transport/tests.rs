@@ -23,6 +23,12 @@ fn eth_call(provider: &KdfProvider) -> Result<String, TransportError> {
     block_on(provider.client().request::<_, String>("eth_call", ("0xdead",)))
 }
 
+/// The direct transport of `node`, the only one of its set.
+fn direct_to(node: ListedNode) -> AlloyTransport {
+    let set = NodeSet::new(std::slice::from_ref(&node), Default::default());
+    AlloyTransport::direct(node, set.places().remove(0), vec![]).unwrap()
+}
+
 fn host_of(url: &str) -> String { url.trim_start_matches("http://").to_owned() }
 
 /// Every node named in `failing` answers with `fail`, the others with the result `"0x01"`.
@@ -269,7 +275,7 @@ fn the_production_bounds_are_ten_seconds_for_failover_and_thirty_for_a_direct_no
     assert_eq!(failover.inner.cutoff_s, NODE_CUTOFF_S);
     // A cut-off exchange of the failover path is kept until the lower-layer bound (CRD ch.35 D35.11).
     assert_eq!(failover.inner.exchange_bound_s, DIRECT_NODE_TIMEOUT_S);
-    let direct = AlloyTransport::direct(listed_nodes("TEST", vec![A.to_owned()]).remove(0), vec![]).unwrap();
+    let direct = direct_to(listed_nodes("TEST", vec![A.to_owned()]).remove(0));
     assert_eq!(direct.inner.cutoff_s, DIRECT_NODE_TIMEOUT_S);
     assert_eq!(direct.inner.exchange_bound_s, DIRECT_NODE_TIMEOUT_S);
     // One node has no later node to move on to: no exchange outlives its cutoff.
@@ -581,7 +587,7 @@ fn t35_34_the_failover_path_logs_the_coins_ticker_and_the_configured_position() 
 #[test]
 fn t35_34_a_direct_single_node_transport_reports_the_nodes_place_in_the_coins_list() {
     let nodes = four_nodes_of("XPL");
-    let direct = AlloyTransport::direct(nodes[2].clone(), vec![]).unwrap();
+    let direct = direct_to(nodes[2].clone());
     assert_eq!(
         direct
             .first_node_line("Error x when getting nonce for addr y from node ", "")
@@ -675,7 +681,7 @@ fn t35_36_the_debug_form_of_the_transport_names_each_node_host_only() {
     let (transport, _) = stub_transport(&urls, CUTOFF, |call| {
         Reply::Body(result_body(&call.request, r#""0x01""#))
     });
-    let direct = AlloyTransport::direct(listed_nodes("TEST", vec![urls[0].to_owned()]).remove(0), vec![]).unwrap();
+    let direct = direct_to(listed_nodes("TEST", vec![urls[0].to_owned()]).remove(0));
     for rendered in [
         format!("{transport:?}"),
         format!("{direct:?}"),

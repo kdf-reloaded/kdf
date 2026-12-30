@@ -60,7 +60,7 @@ pub(crate) use rpc::v1::types::{Bytes as BytesJson, ToTxHash, Transaction as Rpc
 pub(crate) use script::{Builder as ScriptBuilder, Opcode, Script, TransactionInputSigner};
 pub(crate) use script_pubkey::generate_contract_call_script_pubkey;
 pub(crate) use serde_json::{self as json, Value as Json};
-pub(crate) use serialization::{deserialize, serialize, CoinVariant};
+pub(crate) use serialization::{deserialize, serialize};
 pub(crate) use std::collections::{HashMap, HashSet};
 pub(crate) use std::ops::{Deref, Neg};
 #[cfg(not(target_arch = "wasm32"))]

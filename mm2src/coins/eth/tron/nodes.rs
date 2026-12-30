@@ -6,7 +6,9 @@
 //! An entry of the legacy `urls` array is a plain URL string or an object `{"url": "...", "headers": {...}}`. The
 //! headers of an object entry go to that node only. The optional top-level `MM2.json` key `tron_api_key` is sent as
 //! the `TRON-PRO-API-KEY` header to the three TronGrid hosts over HTTPS only, and never to any other host in the same list. A
-//! header of the same name on the node entry wins over the key for that node.
+//! header of the same name on the node entry wins over the key for that node. The top-level `MM2.json` key
+//! `node_headers` gives headers to every `https` node of one host (CRD ch.35 R35.1.18; ch.21, status note of 2026-12-23
+//! after R-N9): for each header name the node's own entry comes first, then `node_headers`, then `tron_api_key`.
 //!
 //! # Invariants
 //!
@@ -17,6 +19,7 @@
 //! - Host matching is an exact, case-insensitive comparison of the URL's host with a fixed list: never a prefix, a
 //!   suffix or a substring match, and the userinfo of a URL is never taken for its host.
 
+use crate::node_headers::{https_host, node_request_headers, parse_header_entries, HeaderObjectError, HostHeaders};
 use crate::node_url::{host_only, SECRET_SET};
 use derive_more::Display;
 use http::header::{HeaderName, HeaderValue};
@@ -50,7 +53,8 @@ pub enum TronNodeConfigError {
     #[display(fmt = "TRON node {} has a URL with a scheme other than http or https", position)]
     BadScheme { position: usize },
     #[display(
-        fmt = "TRON node {} has a header name that is not a valid HTTP header name",
+        fmt = "TRON node {} has a header name that is not a valid HTTP header name, or a name that describes the \
+               request itself",
         position
     )]
     BadHeaderName { position: usize },
@@ -116,7 +120,19 @@ impl TronNode {
     /// TronGrid host, the `TRON-PRO-API-KEY` header. A header of the entry with that name (letter case ignored)
     /// wins over the key.
     pub fn new(url: String, entry_headers: HeaderMap, api_key: Option<&TronApiKey>) -> Self {
-        let mut headers = entry_headers;
+        TronNode::with_host_headers(url, entry_headers, None, api_key)
+    }
+
+    /// [`TronNode::new`] with the `node_headers` of `MM2.json` as well (CRD ch.35 R35.1.18 item 5): for each header
+    /// name (letter case ignored) the entry's own header comes first, then the header `host_headers` gives the node's
+    /// host, then the key, which goes only to a TronGrid host and only when neither of the two sets it.
+    pub fn with_host_headers(
+        url: String,
+        entry_headers: HeaderMap,
+        host_headers: Option<&HostHeaders>,
+        api_key: Option<&TronApiKey>,
+    ) -> Self {
+        let mut headers = node_request_headers(&url, entry_headers, host_headers);
         if let Some(TronApiKey(key)) = api_key {
             if is_trongrid_host(&url) && !headers.contains_key(&TRON_API_KEY_HEADER) {
                 headers.insert(TRON_API_KEY_HEADER, key.clone());
@@ -138,8 +154,9 @@ impl TronNode {
     pub(crate) fn is_trongrid(&self) -> bool { is_trongrid_host(&self.url) }
 
     /// Whether the node is a keyed TronGrid node: an `https` URL on a TronGrid host (an exact host match) whose
-    /// requests carry the `TRON-PRO-API-KEY` header, from the node's own entry or from `tron_api_key`. Only such
-    /// a node is asked for the account listings of the transaction history (CRD ch.21 §21.10C).
+    /// requests carry the `TRON-PRO-API-KEY` header, from the node's own entry, from `node_headers` or from
+    /// `tron_api_key`. Only such a node is asked for the account listings of the transaction history (CRD ch.21
+    /// §21.10C; ch.35 R35.1.18 item 5).
     pub(crate) fn is_keyed_trongrid(&self) -> bool {
         is_trongrid_host(&self.url) && self.headers.contains_key(&TRON_API_KEY_HEADER)
     }
@@ -148,25 +165,23 @@ impl TronNode {
 /// Whether `url` is an `https` URL whose host is one of the TronGrid hosts: an exact match, letter case ignored.
 /// A TronGrid host given as `http` is not one, so the key never travels in clear text.
 fn is_trongrid_host(url: &str) -> bool {
-    let Ok(uri) = http::Uri::from_str(url) else {
-        return false;
-    };
-    uri.scheme_str()
-        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https"))
-        && uri
-            .host()
-            .is_some_and(|host| TRONGRID_HOSTS.iter().any(|known| known.eq_ignore_ascii_case(host)))
+    https_host(url).is_some_and(|host| TRONGRID_HOSTS.iter().any(|known| known.eq_ignore_ascii_case(&host)))
 }
 
 /// The nodes of the `urls` array of an activation request, in the order given. Each entry is a URL string or an
-/// object `{"url": "...", "headers": {"Name": "value", ...}}`; `api_key` is applied per [`TronNode::new`].
+/// object `{"url": "...", "headers": {"Name": "value", ...}}`; `host_headers` and `api_key` are applied per
+/// [`TronNode::with_host_headers`].
 ///
 /// # Errors
 ///
 /// A [`TronNodeConfigError`] when `urls` is not an array or is empty, an entry has another form or an unknown key,
 /// a URL is not a valid URI, or a header name or value is invalid. No error names a configured string; a URL is
 /// named host-only and a header only by the node's position (counted from 1).
-pub fn parse_nodes(urls: &Json, api_key: Option<&TronApiKey>) -> Result<Vec<TronNode>, TronNodeConfigError> {
+pub fn parse_nodes(
+    urls: &Json,
+    host_headers: Option<&HostHeaders>,
+    api_key: Option<&TronApiKey>,
+) -> Result<Vec<TronNode>, TronNodeConfigError> {
     let entries = urls.as_array().ok_or(TronNodeConfigError::UrlsNotAnArray)?;
     if entries.is_empty() {
         return Err(TronNodeConfigError::NoNodes);
@@ -206,23 +221,20 @@ pub fn parse_nodes(urls: &Json, api_key: Option<&TronApiKey>) -> Result<Vec<Tron
             {
                 return Err(TronNodeConfigError::BadScheme { position });
             }
-            Ok(TronNode::new(url, headers, api_key))
+            Ok(TronNode::with_host_headers(url, headers, host_headers, api_key))
         })
         .collect()
 }
 
+/// The headers of the `headers` object of entry `position`, through the parse every node family shares (CRD ch.35
+/// R35.1.18 item 1). A second spelling of the same name (letter case) replaces the first.
 fn parse_headers(entries: &serde_json::Map<String, Json>, position: usize) -> Result<HeaderMap, TronNodeConfigError> {
-    let mut headers = HeaderMap::new();
-    for (name, value) in entries {
-        let name =
-            HeaderName::from_bytes(name.as_bytes()).map_err(|_| TronNodeConfigError::BadHeaderName { position })?;
-        let value = value.as_str().ok_or(TronNodeConfigError::BadHeaderValue { position })?;
-        let mut value = HeaderValue::from_str(value).map_err(|_| TronNodeConfigError::BadHeaderValue { position })?;
-        value.set_sensitive(true);
-        // A second spelling of the same name (letter case) replaces the first.
-        headers.insert(name, value);
-    }
-    Ok(headers)
+    parse_header_entries(entries).map_err(|e| match e {
+        HeaderObjectError::BadName => TronNodeConfigError::BadHeaderName { position },
+        HeaderObjectError::NotAnObject | HeaderObjectError::BadValue => {
+            TronNodeConfigError::BadHeaderValue { position }
+        },
+    })
 }
 
 #[cfg(test)]
@@ -350,6 +362,7 @@ mod tests {
                 {"url": "https://api.trongrid.io", "headers": {"Tron-Pro-Api-Key": "NODE-OWN"}},
                 {"url": "https://nile.trongrid.io", "headers": {"X-Other": "o"}},
             ]),
+            None,
             Some(&key()),
         )
         .unwrap();
@@ -368,6 +381,7 @@ mod tests {
                 {"url": "https://custom.example", "headers": {"X-Token": "t1"}},
                 {"url": "https://bare.example"},
             ]),
+            None,
             None,
         )
         .unwrap();
@@ -409,7 +423,7 @@ mod tests {
             (json!(["https://user:SECRETPW@bad host/APIKEY"]), "not a valid URI"),
         ];
         for (urls, expected) in cases {
-            let err = parse_nodes(&urls, None).expect_err("must be refused").to_string();
+            let err = parse_nodes(&urls, None, None).expect_err("must be refused").to_string();
             assert!(err.contains(expected), "{err}");
             for secret in [
                 "SECRETKEY",
@@ -433,7 +447,7 @@ mod tests {
             "HTTPS://a.example",
             "Http://a.example:8090/x",
         ] {
-            parse_nodes(&json!([url]), None).expect("accepted");
+            parse_nodes(&json!([url]), None, None).expect("accepted");
         }
         for url in [
             "ws://SECRETHOST.example",
@@ -441,7 +455,7 @@ mod tests {
             "ftp://a.example",
             "a.example:8090",
         ] {
-            let err = parse_nodes(&json!(["https://ok.example", url]), None).expect_err("refused");
+            let err = parse_nodes(&json!(["https://ok.example", url]), None, None).expect_err("refused");
             assert_eq!(err, TronNodeConfigError::BadScheme { position: 2 }, "{url}");
             assert!(!err.to_string().contains("example"), "{err}");
         }
@@ -464,6 +478,7 @@ mod tests {
     fn debug_forms_render_no_secret() {
         let nodes = parse_nodes(
             &json!([{"url": "https://user:URLSECRET@api.trongrid.io/KEYPATH", "headers": {"X-A": "HEADERSECRET"}}]),
+            None,
             Some(&key()),
         )
         .unwrap();
@@ -474,5 +489,129 @@ mod tests {
             assert!(!text.contains(secret), "{text} renders a secret");
         }
         assert!(format!("{:?}", TronNode::plain("https://x.example".to_owned())).contains("headers: <none>"));
+    }
+
+    /// T35.63: a request name such as `Content-Length`, in any letter case, refuses a TRON node entry with
+    /// `BadHeaderName` for the position of that entry; the text repeats no header name or value.
+    #[test]
+    fn t35_63_a_request_name_in_a_tron_node_entry_is_refused_as_a_bad_header_name() {
+        for name in [
+            "Content-Length",
+            "content-length",
+            "CONTENT-LENGTH",
+            "Host",
+            "transfer-encoding",
+            "Connection",
+        ] {
+            let err = parse_nodes(
+                &json!([
+                    "https://ok.example",
+                    {"url": "https://a.example", "headers": {"X-A": "fine"}},
+                    {"url": "https://b.example", "headers": {"X-B": "fine", name: "T3563-TRON-VALUE"}},
+                ]),
+                None,
+                None,
+            )
+            .expect_err("a request name was accepted");
+            assert_eq!(
+                err,
+                TronNodeConfigError::BadHeaderName { position: 3 },
+                "the refusal is not a bad header name of node 3"
+            );
+            let text = err.to_string().to_lowercase();
+            for secret in ["t3563-tron-value", "length", "encoding", "connection", "example"] {
+                assert!(!text.contains(secret), "the error repeats a configured string");
+            }
+        }
+    }
+
+    /// The `node_headers` of the T35.65 tests: a key and another header for a TronGrid host, a header for a TRON host
+    /// that is not TronGrid.
+    fn host_headers() -> HostHeaders {
+        HostHeaders::from_conf(&json!({ "node_headers": {
+            "api.trongrid.io": { "TRON-PRO-API-KEY": "T3565-HOST-KEY", "X-T3565-Host": "h" },
+            "tron.example.org": { "X-T3565-Host": "other" },
+        } }))
+        .expect("a valid setting")
+        .expect("a setting")
+    }
+
+    /// T35.65: for a TronGrid node over `https`, a node's own `TRON-PRO-API-KEY` wins over `node_headers`, which wins
+    /// over `tron_api_key`; the other headers of the host are added either way.
+    #[test]
+    fn t35_65_own_key_wins_over_node_headers_which_win_over_tron_api_key() {
+        let nodes = parse_nodes(
+            &json!([
+                {"url": "https://api.trongrid.io", "headers": {"tron-pro-api-key": "T3565-OWN-KEY"}},
+                "https://API.TronGrid.io:443/x",
+            ]),
+            Some(&host_headers()),
+            Some(&key()),
+        )
+        .expect("valid nodes");
+        assert_eq!(
+            header_text(&nodes[0], "TRON-PRO-API-KEY").as_deref(),
+            Some("T3565-OWN-KEY"),
+            "the own key did not win"
+        );
+        assert_eq!(
+            header_text(&nodes[1], "TRON-PRO-API-KEY").as_deref(),
+            Some("T3565-HOST-KEY"),
+            "node_headers did not win over tron_api_key"
+        );
+        for node in &nodes {
+            assert_eq!(
+                header_text(node, "x-t3565-host").as_deref(),
+                Some("h"),
+                "the other header of the host is missing"
+            );
+            assert_eq!(node.headers().len(), 2, "a header too many or too few");
+        }
+    }
+
+    /// T35.65: a TronGrid node keyed only through `node_headers` counts as keyed; a TronGrid host given as `http` gets
+    /// nothing from `node_headers` and is not keyed.
+    #[test]
+    fn t35_65_a_trongrid_node_keyed_through_node_headers_counts_as_keyed() {
+        let host_headers = host_headers();
+        let keyed = TronNode::with_host_headers(
+            "https://api.trongrid.io".to_owned(),
+            HeaderMap::new(),
+            Some(&host_headers),
+            None,
+        );
+        assert!(
+            keyed.is_keyed_trongrid(),
+            "the node keyed through node_headers is not keyed"
+        );
+        let plain = TronNode::with_host_headers(
+            "http://api.trongrid.io".to_owned(),
+            HeaderMap::new(),
+            Some(&host_headers),
+            None,
+        );
+        assert!(plain.headers().is_empty(), "an http node got headers of its host");
+        assert!(!plain.is_keyed_trongrid(), "an http TronGrid node is keyed");
+    }
+
+    /// T35.65: a TRON host that is not TronGrid and is listed in `node_headers` gets its headers, and no `tron_api_key`.
+    #[test]
+    fn t35_65_a_listed_host_that_is_not_trongrid_gets_its_headers_and_no_api_key() {
+        let node = TronNode::with_host_headers(
+            "https://tron.example.org/jsonrpc".to_owned(),
+            HeaderMap::new(),
+            Some(&host_headers()),
+            Some(&key()),
+        );
+        assert_eq!(
+            header_text(&node, "x-t3565-host").as_deref(),
+            Some("other"),
+            "the listed host lacks its header"
+        );
+        assert!(
+            header_text(&node, "TRON-PRO-API-KEY").is_none(),
+            "a host that is not TronGrid got the API key"
+        );
+        assert!(!node.is_keyed_trongrid(), "a host that is not TronGrid is keyed");
     }
 }

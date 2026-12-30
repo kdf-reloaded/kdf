@@ -144,6 +144,9 @@ impl MmCoinEnum {
 #[derive(Default)]
 pub(crate) struct CoinRegistry {
     entries: HashMap<String, MmCoinEnum>,
+    /// What the node does with each coin that joins the registry, on every activation route; the swap layer's watcher
+    /// subscription (CRD ch.09 §9.10B B5). `None` until the node registers it.
+    registered_hook: Option<CoinRegisteredHook>,
     /// The background work of each registered instance, by ticker; its id is the identity of the instance (CRD ch.43
     /// R43.1E.5 item 4, ch.55 R55.4.9). A ticker is a key here exactly when it is a key of `entries`.
     work: HashMap<String, Arc<CoinWork>>,
@@ -151,6 +154,9 @@ pub(crate) struct CoinRegistry {
     passive: HashSet<String>,
     dependents: HashMap<String, BTreeSet<String>>,
 }
+/// What the node does with a coin that joins the registry (CRD ch.09 §9.10B B5). It runs while the registry is held,
+/// so it must not wait and must not read the registry.
+pub type CoinRegisteredHook = Arc<dyn Fn(&MmCoinEnum) + Send + Sync>;
 /// The coins that are registered and not passive: what every method that needs an active coin sees (CRD ch.43
 /// R43.1E.6 item 1).
 pub(crate) struct ActiveCoins<'a>(&'a CoinRegistry);
@@ -201,6 +207,9 @@ impl CoinRegistry {
     ) -> Option<MmCoinEnum> {
         if let Some(replaced) = self.work.insert(ticker.clone(), work) {
             replaced.abort_all();
+        }
+        if let Some(hook) = &self.registered_hook {
+            hook(&coin);
         }
         self.entries.insert(ticker, coin)
     }
@@ -272,6 +281,10 @@ pub struct CoinsContext {
     /// The recently-spent records that QTUM and its QRC20 tokens share, by weak reference (CRD ch.38 D38.6.4Q.4
     /// status note).
     pub(crate) spent_records: SpentRecordRegistry,
+    /// The places in the chains of unconfirmed transactions that the swaps found unfinished at start-up keep until
+    /// they resume, by coin; every UTXO coin's ledger of places takes its entries at its next check
+    /// (`utxo::chain_room::PendingChainPlaces`).
+    pub(crate) pending_chain_places: Arc<crate::utxo::chain_room::PendingChainPlaces>,
     pub(crate) balance_update_handlers: AsyncMutex<Vec<Box<dyn BalanceTradeFeeUpdatedHandler + Send + Sync>>>,
     /// The swap layer's reader of the saved swaps that are not finished, registered at start; a shielded
     /// coin's activation checks the key against it (CRD ch.39 R39.8.0bd).
@@ -283,8 +296,14 @@ pub struct CoinsContext {
     pub(crate) account_balance_task_manager: AccountBalanceTaskManagerShared,
     /// The fee estimates that order-posting requests obtained (CRD ch.38 R38.6.6j item 2).
     pub(crate) fee_estimate_cache: Arc<FeeEstimateCache>,
+    /// The cached balance and allowance reads of the order-time checks, one map per EVM platform (CRD ch.35, status
+    /// note of 2026-12-27 after T35.69, item 2).
+    pub(crate) evm_read_cache: Arc<crate::eth::EvmReadCache>,
     /// The nonces of the last accepted EVM broadcasts, by chain and sending address (CRD ch.35 R35.1.12A item 1).
     pub(crate) evm_accepted_nonces: crate::eth::AcceptedNonces,
+    /// The locks that order the EVM sites which read a nonce and sign with it, by chain and sending address (CRD
+    /// ch.35, status note of 2026-12-14 after T35.41, item 3).
+    pub(crate) evm_nonce_locks: crate::eth::NonceLocks,
     /// The tickers whose last activation relaxed their swap evidence to a single host (`swap_evidence_allow_single_host`).
     single_host_relaxed: parking_lot::Mutex<BTreeSet<String>>,
     /// The BCH tickers whose last activation relaxed their SLP token reads to a single bchd host. A set apart from
@@ -294,6 +313,8 @@ pub struct CoinsContext {
     pub(crate) tx_history_db: SharedDb<TxHistoryDb>,
     #[cfg(target_arch = "wasm32")]
     pub(crate) hd_wallet_db: SharedDb<HDWalletDb>,
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) hd_wallet_set_aside_db: SharedDb<crate::hd_wallet_storage::HDWalletSetAsideDb>,
     #[cfg(target_arch = "wasm32")]
     pub(crate) block_headers_storage_db: SharedDb<BlockHeaderStorageDb>,
 }
@@ -378,6 +399,12 @@ impl CoinsContext {
         self.single_bchd_host_relaxed.lock().contains(ticker)
     }
 
+    /// Registers what the node does with each coin that joins the registry (CRD ch.09 §9.10B B5). A second
+    /// registration replaces the first.
+    pub(crate) async fn set_coin_registered_hook(&self, hook: CoinRegisteredHook) {
+        self.coins.lock().await.registered_hook = Some(hook);
+    }
+
     pub(crate) fn has_unfinished_swaps_view(&self) -> bool { self.unfinished_swaps_view.lock().is_some() }
 
     pub(crate) fn set_unfinished_swaps_view(&self, view: Arc<dyn crate::z_coin::UnfinishedSwapsView>) {
@@ -394,6 +421,7 @@ impl CoinsContext {
                 activation_locks: ActivationLocks::default(),
                 electrum_clients: ElectrumClientRegistry::default(),
                 spent_records: SpentRecordRegistry::default(),
+                pending_chain_places: Default::default(),
                 balance_update_handlers: AsyncMutex::new(vec![]),
                 unfinished_swaps_view: parking_lot::Mutex::new(None),
                 withdraw_task_manager: WithdrawTaskManager::new_shared(),
@@ -402,13 +430,17 @@ impl CoinsContext {
                 scan_addresses_manager: ScanAddressesTaskManager::new_shared(),
                 account_balance_task_manager: AccountBalanceTaskManager::new_shared(),
                 fee_estimate_cache: Arc::new(FeeEstimateCache::for_node(ctx)),
+                evm_read_cache: Default::default(),
                 evm_accepted_nonces: Default::default(),
+                evm_nonce_locks: Default::default(),
                 single_host_relaxed: parking_lot::Mutex::new(BTreeSet::new()),
                 single_bchd_host_relaxed: parking_lot::Mutex::new(BTreeSet::new()),
                 #[cfg(target_arch = "wasm32")]
                 tx_history_db: ConstructibleDb::new_shared(ctx),
                 #[cfg(target_arch = "wasm32")]
                 hd_wallet_db: ConstructibleDb::new_shared(ctx),
+                #[cfg(target_arch = "wasm32")]
+                hd_wallet_set_aside_db: ConstructibleDb::new_shared(ctx),
                 #[cfg(target_arch = "wasm32")]
                 block_headers_storage_db: ConstructibleDb::new_shared(ctx),
             })
@@ -456,6 +488,7 @@ impl CoinsContext {
         }
 
         self.fee_estimate_cache.forget_coin(coin.ticker());
+        self.forget_cached_reads(&coin);
         coins.insert_with_work(coin.ticker().into(), coin, work.into_work());
         Ok(())
     }
@@ -487,6 +520,7 @@ impl CoinsContext {
         }
 
         self.fee_estimate_cache.forget_coin(coin.ticker());
+        self.forget_cached_reads(&coin);
         coins.insert_dependent_with_work(platform_ticker, coin.ticker().into(), coin, work.into_work());
         Ok(())
     }
@@ -510,8 +544,31 @@ impl CoinsContext {
     pub async fn is_passive(&self, ticker: &str) -> bool { self.coins.lock().await.registered().is_passive(ticker) }
 
     /// Makes the registered platform coin `ticker` passive (CRD ch.43 R43.1E.5 item 3). Returns `false`, and
-    /// changes nothing, when the ticker is not registered or has no dependent token.
-    pub async fn make_passive(&self, ticker: &str) -> bool { self.coins.lock().await.make_passive(ticker) }
+    /// changes nothing, when the ticker is not registered or has no dependent token. A platform made passive was
+    /// disabled by its request, so the cached reads of an EVM platform are dropped (CRD ch.35, status note of
+    /// 2026-12-27 after T35.69, item 3).
+    pub async fn make_passive(&self, ticker: &str) -> bool {
+        let made = self.coins.lock().await.make_passive(ticker);
+        if made {
+            self.evm_read_cache.drop_platform(ticker);
+        }
+        made
+    }
+
+    /// Drops the cached reads that belong to `coin` (CRD ch.35, status note of 2026-12-27 after T35.69, item 3): all
+    /// of its platform's for an EVM platform coin, the token's own for an ERC-20 token. Other coins keep none.
+    pub(crate) fn forget_cached_reads(&self, coin: &MmCoinEnum) {
+        if let MmCoinEnum::EthCoin(eth) = coin {
+            match &eth.coin_type {
+                crate::eth::EthCoinType::Eth => self.evm_read_cache.drop_platform(eth.ticker()),
+                crate::eth::EthCoinType::Erc20 { platform, token_addr } => {
+                    self.evm_read_cache.drop_token(platform, *token_addr)
+                },
+                // The TRON family keeps no cached read.
+                crate::eth::EthCoinType::Tron | crate::eth::EthCoinType::Trc20 { .. } => (),
+            }
+        }
+    }
 
     /// Refuses the first requested ticker that is registered and that `policy` does not keep, before anything
     /// is built (CRD ch.43 R43.1F.4). Under [`RegisteredTokenPolicy::Refuse`] a ticker is kept when it is already a
@@ -552,6 +609,7 @@ impl CoinsContext {
                 coins.add_dependent_ticker(platform_ticker, token.ticker().to_owned());
             } else {
                 self.fee_estimate_cache.forget_coin(token.ticker());
+                self.forget_cached_reads(&token);
                 coins.insert_dependent(platform_ticker, token.ticker().into(), token);
             }
         }
@@ -585,6 +643,7 @@ impl CoinsContext {
 
         let platform_ticker = platform.ticker().to_owned();
         self.fee_estimate_cache.forget_coin(&platform_ticker);
+        self.forget_cached_reads(&platform);
         coins.insert_with_work(platform_ticker.clone(), platform, work.into_work());
         self.add_requested_tokens(&mut coins, &platform_ticker, tokens);
         Ok(())

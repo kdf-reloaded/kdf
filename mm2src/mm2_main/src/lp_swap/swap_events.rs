@@ -15,7 +15,12 @@
 //! - The start event of a legacy swap (`MakerV1`, `TakerV1`) reaches the
 //!   subscribers redacted: the streamer blanks the fields of CRD ch.51 R50A
 //!   item 3 in every message before it serializes it (CRD ch.51 §51.6I
-//!   (status note of 2026-12-07)). Every other event goes out as it was sent.
+//!   (status note of 2026-12-07)).
+//! - An event of a legacy swap that carries a swap error reaches the
+//!   subscribers with the id of its member `failed_tx` and without the bytes
+//!   (CRD ch.51 §51.6I, status note of 2026-12-14). The node sets the member
+//!   in the send-failure events only. Every other event goes out as it was
+//!   sent.
 
 use async_trait::async_trait;
 use mm2_event_stream::{mpsc, oneshot, Broadcaster, Event, EventStreamer, StreamerId};
@@ -46,26 +51,30 @@ pub enum SwapStatusEvent {
 impl SwapStatusEvent {
     /// The message as the subscribers get it (CRD ch.51 §51.6I (status note of 2026-12-07)): the start event of a
     /// legacy swap has the fields of the redaction set blanked (CRD ch.51 R50A item 3), by the same per-role
-    /// functions that `SavedSwap::hide_secrets` applies to a record. Every other event, and every event of a swap
-    /// of version two, is unchanged.
+    /// functions that `SavedSwap::hide_secrets` applies to a record. An event of a legacy swap that carries a swap
+    /// error keeps the id of its member `failed_tx` and holds no bytes (CRD ch.51 §51.6I, status note of
+    /// 2026-12-14, items 1 and 2), by the same per-role functions that name those events for a record; the node
+    /// sets the member in the send-failure events only. Every other event, and every event of a swap of version
+    /// two, is unchanged.
     ///
     /// The streamer calls this on every message that it takes from its queue, so no send site can pass it by. The
     /// message is the stream's own copy of the event: the event that the swap holds, applies and saves is another
     /// value and is not touched.
     fn redacted_for_subscribers(mut self) -> Self {
         match &mut self {
-            SwapStatusEvent::MakerV1 {
-                event: MakerLegacyEvent::Started(data),
-                ..
-            } => data.hide_secrets(),
-            SwapStatusEvent::TakerV1 {
-                event: TakerLegacyEvent::Started(data),
-                ..
-            } => data.hide_secrets(),
-            SwapStatusEvent::MakerV1 { .. }
-            | SwapStatusEvent::TakerV1 { .. }
-            | SwapStatusEvent::MakerV2 { .. }
-            | SwapStatusEvent::TakerV2 { .. } => {},
+            SwapStatusEvent::MakerV1 { event, .. } => {
+                if let MakerLegacyEvent::Started(data) = event {
+                    data.hide_secrets();
+                }
+                event.hide_failed_tx_bytes();
+            },
+            SwapStatusEvent::TakerV1 { event, .. } => {
+                if let TakerLegacyEvent::Started(data) = event {
+                    data.hide_secrets();
+                }
+                event.hide_failed_tx_bytes();
+            },
+            SwapStatusEvent::MakerV2 { .. } | SwapStatusEvent::TakerV2 { .. } => {},
         }
         self
     }

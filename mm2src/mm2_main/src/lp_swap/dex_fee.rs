@@ -191,12 +191,11 @@ pub(crate) fn compute_dex_fee_v2_with_taker_pubkey_from_coin(
 
 /// Version-two, pubkey-blind dex-fee estimate (CRD ch.16 R12A/R12B).
 ///
-/// The pre-negotiation counterpart of [`compute_dex_fee_v2_with_taker_pubkey`]
-/// for a future version-two call site that needs an estimate before the
-/// taker's pubkey is known (none currently exists: every V2 maker/taker
-/// dex-fee call site in `maker_swap_v2.rs`/`taker_swap_v2.rs` already knows
-/// the relevant pubkey). Provided for R12B completeness and symmetry with
-/// the V1 pubkey-blind/pubkey-aware pair.
+/// The pre-negotiation counterpart of [`compute_dex_fee_v2_with_taker_pubkey`],
+/// for a version-two call site that needs an estimate before the taker's
+/// pubkey is known: the dex-fee columns of a fresh maker record (CRD ch.52
+/// §52.10A item 2.2). Every step of a running swap that needs the fee uses the
+/// pubkey-aware function.
 pub fn compute_dex_fee_v2(
     net_cfg: &dyn NetConfig,
     taker_coin: &MmCoinEnum,

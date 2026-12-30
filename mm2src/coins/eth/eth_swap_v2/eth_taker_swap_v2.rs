@@ -179,7 +179,11 @@ impl EthCoin {
                 token_addr,
             } => {
                 let data = try_tx_s!(self.prepare_taker_erc20_funding_data(&funding_args, *token_addr).await);
-                self.handle_allowance(taker_swap_v2_contract, payment_amount, args.funding_time_lock)
+                // The contract pulls the payment and the dex fee (CRD ch.17 §17.5.3).
+                let allowance_needed = payment_amount.checked_add(dex_fee).ok_or_else(|| {
+                    TransactionErr::Plain(ERRL!("Overflow occurred while calculating the required allowance"))
+                })?;
+                self.handle_allowance(taker_swap_v2_contract, allowance_needed, args.funding_time_lock)
                     .await?;
                 self.sign_and_send_transaction(
                     U256::from(ZERO_VALUE),
@@ -191,8 +195,9 @@ impl EthCoin {
                 .await
             },
             // TRON HTLC payments use the dedicated TRON pipeline.
-            // TRON coins are wallet-only while
-            // `TRON_SWAPS_AVAILABLE` is `false` (CRD ch.21 R-D1, R21.B3), so a swap never reaches this branch.
+            // This is the version-2 swap, and TRON has no version-2 swap: a TRON coin is matched on the V1 path
+            // and a stored version-2 TRON swap is not resumed, so a swap does not reach this arm. It refuses
+            // instead of panicking.
             EthCoinType::Tron | EthCoinType::Trc20 { .. } => Err(TransactionErr::Plain(ERRL!(
                 "{}",
                 crate::eth::tron_swaps_unsupported("taker funding")
@@ -248,8 +253,9 @@ impl EthCoin {
                 verify_erc20_taker_calldata(&decoded, &inputs, function, token_addr)
             },
             // TRON validation uses the dedicated TRON pipeline.
-            // TRON coins are wallet-only while
-            // `TRON_SWAPS_AVAILABLE` is `false` (CRD ch.21 R-D1, R21.B3), so a swap never reaches this branch.
+            // This is the version-2 swap, and TRON has no version-2 swap: a TRON coin is matched on the V1 path
+            // and a stored version-2 TRON swap is not resumed, so a swap does not reach this arm. It refuses
+            // instead of panicking.
             EthCoinType::Tron | EthCoinType::Trc20 { .. } => MmError::err(ValidateSwapV2TxError::InternalError(
                 crate::eth::tron_swaps_unsupported("taker funding validation"),
             )),
@@ -268,7 +274,7 @@ impl EthCoin {
         args: &GenTakerFundingSpendArgs<'_, Self>,
     ) -> Result<SignedEthTx, TransactionErr> {
         let gas_limit = match self.coin_type {
-            EthCoinType::Eth | EthCoinType::Erc20 { .. } => U256::from(self.gas_limit_v2.taker.approve_payment),
+            EthCoinType::Eth | EthCoinType::Erc20 { .. } => self.gas_limit_v2.taker.approve_payment,
             // TRON approve flow lives in the TRON pipeline. Gated. P10.2.5.
             EthCoinType::Tron | EthCoinType::Trc20 { .. } => {
                 return Err(TransactionErr::Plain(ERRL!(
@@ -287,14 +293,7 @@ impl EthCoin {
                 .await
         );
 
-        self.sign_and_send_transaction(
-            U256::from(ZERO_VALUE),
-            Action::Call(taker_swap_v2_contract),
-            data,
-            gas_limit,
-        )
-        .compat()
-        .await
+        self.send_v2_swap_spend(taker_swap_v2_contract, data, gas_limit).await
     }
 }
 
@@ -396,14 +395,7 @@ impl EthCoin {
         };
         let data = try_tx_s!(self.prepare_taker_refund_payment_timelock_data(inputs).await);
 
-        self.sign_and_send_transaction(
-            U256::from(ZERO_VALUE),
-            Action::Call(taker_swap_v2_contract),
-            data,
-            U256::from(gas_limit),
-        )
-        .compat()
-        .await
+        self.send_v2_swap_spend(taker_swap_v2_contract, data, gas_limit).await
     }
 
     pub(crate) async fn refund_taker_funding_secret_impl(
@@ -434,14 +426,7 @@ impl EthCoin {
         };
         let data = try_tx_s!(self.prepare_taker_refund_payment_secret_data(&inputs).await);
 
-        self.sign_and_send_transaction(
-            U256::from(ZERO_VALUE),
-            Action::Call(taker_swap_v2_contract),
-            data,
-            U256::from(gas_limit),
-        )
-        .compat()
-        .await
+        self.send_v2_swap_spend(taker_swap_v2_contract, data, gas_limit).await
     }
 }
 
@@ -512,14 +497,7 @@ impl EthCoin {
                 .await
         );
 
-        self.sign_and_send_transaction(
-            U256::from(ZERO_VALUE),
-            Action::Call(taker_swap_v2_contract),
-            data,
-            U256::from(gas_limit),
-        )
-        .compat()
-        .await
+        self.send_v2_swap_spend(taker_swap_v2_contract, data, gas_limit).await
     }
 
     /// Polls the chain until the `TakerPaymentSpent` event matching the
@@ -571,6 +549,10 @@ impl EthCoin {
             getter: EthPaymentType::TakerPayments.as_str(),
             state_index: TAKER_PAYMENT_STATE_INDEX,
             spent_state: TakerPaymentStateV2::MakerSpent as u8,
+            locked_states: &[
+                TakerPaymentStateV2::PaymentSent as u8,
+                TakerPaymentStateV2::TakerApproved as u8,
+            ],
             spent_event: EVT_TAKER_PAYMENT_SPENT,
         }
     }

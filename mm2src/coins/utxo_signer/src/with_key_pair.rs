@@ -291,6 +291,7 @@ mod tests {
         TransactionInputSigner {
             version: 1,
             n_time: None,
+            posv_time: None,
             overwintered: false,
             version_group_id: 0,
             consensus_branch_id: 0,

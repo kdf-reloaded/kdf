@@ -1066,6 +1066,11 @@ impl SolanaCoin {
         loop {
             match self.search_spend(&program, &terms, &payment_signature, seen).await {
                 Ok((Some(FoundSwapTxSpend::Spent(tx) | FoundSwapTxSpend::Refunded(tx)), _)) => return Ok(tx),
+                // Only an EVM coin answers a refund without its transaction (CRD ch.51, status note of 2026-12-19
+                // after R118); a Solana search never does.
+                Ok((Some(FoundSwapTxSpend::RefundedWithoutTx), _)) => {
+                    return Err("The payment is refunded and the transaction of the refund is not known".to_owned())
+                },
                 Ok((None, seen_now)) => seen = seen_now.or(seen),
                 Err(_) => {},
             }

@@ -396,6 +396,16 @@ persistence shall set `is_finished` by `uuid`; unfinished-swap recovery shall
 select rows by `is_finished = 0` and `swap_type`. These paths require the
 state-10 schema and are not valid against a lower native migration state.
 
+> **Pointer (2026-12-22, KDF Spec Reader; passed the KDF Dirty Gate with
+> chapter 52 §52.10A on 2026-12-22, measure 0.03).** R44.5.2, R44.5.4, R44.8.3 and R44.8.4 name the version-two
+> columns and say that amounts are text; they do not say which text.
+> [Chapter 52](52-swap-v2-state-machine.md) §52.10A records, for the
+> reference rows, the encoding of every version-two column (the amounts
+> as rational text such as `1/777`, the secret-hash algorithm codes `1`
+> and `2`, the 32-byte key and secret widths), the JSON form of the
+> `events_json` array, and where this project's tree reads or writes
+> another form. No sentence of this chapter is changed.
+
 R44.8.5 Recent-swap filtering shall use `my_swaps.my_coin`,
 `my_swaps.other_coin`, and `my_swaps.started_at`; paging by UUID shall operate
 against `my_swaps.uuid`. The result for each row shall include both `uuid` and
@@ -427,6 +437,29 @@ shall preserve their existing JSON payload shape; transaction identifiers,
 payment instructions, swap errors, negotiation data, secret material, and
 refund deadlines are dictated by the legacy swap RPC/history surface and are
 not renamed by this chapter.
+
+> **Status note (2026-12-14, Reloaded-original, clean side; maintainer
+> decisions of 2026-12-12).** The swap error payload of six event types
+> (`MakerPaymentTransactionFailed`, `TakerPaymentTransactionFailed`,
+> `TakerPaymentSpendFailed`, `MakerPaymentSpendFailed`,
+> `MakerPaymentRefundFailed`, `TakerPaymentRefundFailed`) can hold one
+> optional member beside `error`: `failed_tx`, an object with `tx_hex` and
+> `tx_hash` in the form of a transaction identifier. The key is absent when
+> the member is not set. A record without the key reads as before, and no
+> existing member is renamed or removed. When the member is set, and what
+> the copies of a record that leave the node carry of it, is stated in
+> [chapter 51](51-legacy-v1-swap-state-machine.md), status note of
+> 2026-12-14 after R50A. No sentence above is changed.
+
+> **Status note (2026-12-17, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-15).** A saved taker swap can hold one optional
+> member beside its events: `claim_retry`, an object with `attempts`,
+> `first_failed_at`, `last_tried_at`, `next_try_at` and `last_error`. The
+> key is absent when the member is not set. A record without the key reads
+> as before, and a reader that does not know the key ignores it. When it is
+> set and who shows it is stated in
+> [chapter 51](51-legacy-v1-swap-state-machine.md), status note of
+> 2026-12-17 at the end of §51.6M, item 8. No sentence above is changed.
 
 R44.8A.3 The maker-side event parser shall accept these persisted event
 `type` values:
@@ -526,6 +559,17 @@ swap cannot be replayed by this binary.
 > maker refund-start form carrying a `wait_until` payload, preserving that
 > deadline as the wait-refund milestone.
 
+> **Pointer (2026-12-22, KDF Spec Reader; passed the KDF Dirty Gate with
+> chapter 51 §51.10A on 2026-12-22, measure 0.03).** [Chapter 51](51-legacy-v1-swap-state-machine.md) §51.10A
+> compares a reference legacy record with this section and with this
+> project's reader. Three parts of a reference record are not accepted or
+> not kept today: a refund event whose `data` is `null`, the payload of
+> `WatcherMessageSent` (dropped on rewrite), and the two fiat price
+> members of the record (dropped on rewrite). It also records that at the
+> reference rows a legacy record stays in its per-swap file and the
+> native row's `events_json` stays `[]`. No sentence of this chapter is
+> changed.
+
 ## 44.9 Creation/Migration Interaction
 
 R44.9.1 The version-1 creation SQL and the numbered migrations are a single
@@ -557,6 +601,13 @@ states after `15` are reserved for GLEEC-compatible upstream evolution. A
 RELOADED-only persistence need shall use the existing state-15 schema, a
 non-`MM2.db` storage location, or a deliberately documented incompatible
 lineage with a conversion rule.
+
+> **Reloaded status update (2026-12-24, Reloaded-original; informative).**
+> The watcher jobs kept over a restart (chapter 09 §9.10B B12) use a storage
+> location outside `MM2.db` under this rule: the file
+> `RELOADED_WATCHER_JOBS.db` in the same per-wallet directory, with its own
+> layout version in SQLite's `user_version`. `MM2.db` and its ledger are not
+> touched, and a file with a newer layout is refused and left as it is.
 
 R44.9.6 Future migrations shall not retroactively alter the state-1, state-3,
 state-6, or state-7 creation schemas, nor any state-15-era column-addition
@@ -701,6 +752,14 @@ R44.9A.10 *File names.* The reference keeps one JSON file per swap in three
 directories: `SWAPS/MY/<uuid>.json` for the node's own swaps,
 `SWAPS/STATS/MAKER/<uuid>.json` and `SWAPS/STATS/TAKER/<uuid>.json` for swap
 statistics. The content is the saved-swap JSON of §44.8A.
+
+> **Pointer (added 2026-12-22 with chapter 51 §51.7A; KDF Spec Reader;
+> passed the KDF Dirty Gate on 2026-12-22, measure 0.03).** A statistics file is written from a
+> received or self-published terminal status report. What it holds is the
+> writer's own re-encoding of the record it decoded, so a member the writer
+> does not know is not kept, and a later report of the same role and
+> identifier overwrites the file; see
+> [Chapter 51](51-legacy-v1-swap-state-machine.md) R50D item 4.
 
 R44.9A.11 *Which files the reference reads.* A single swap is read by its
 exact path; an absent file means "no such record", and a file that does not
@@ -1130,3 +1189,40 @@ T44.9B.5 *Unwritable file.* With a read-only `.migration` file holding the
   under R44.9B.9. It is Reloaded-original, rests only on this repository's own
   start-up code and the cleared text of §44.9B, and changes no sentence of the
   chapter.
+- *Clean-side addition of 2026-12-14 (PR #627):* the status note of 2026-12-14
+  after R44.8A.2 (the optional member `failed_tx` of the swap error payload of
+  six event types). It is Reloaded-original, rests only on this repository's own
+  code, takes no forbidden-class input, and changes no sentence of the
+  chapter.
+- *Clean-side addition of 2026-12-17:* the status note of that date after
+  R44.8A.2 (the optional member `claim_retry` of a saved taker swap). It is
+  Reloaded-original, rests only on this repository's own code, takes no
+  forbidden-class input, and changes no sentence of the chapter.
+- *KDF Spec Reader addition of 2026-12-22 (passed the KDF Dirty Gate on
+  2026-12-22, measure 0.03; no leak findings):* the pointers of that date after R44.8.4
+  and after the implementation note of §44.8A. They restate facts of
+  [Chapter 52](52-swap-v2-state-machine.md) §52.10A and
+  [Chapter 51](51-legacy-v1-swap-state-machine.md) §51.10A, whose
+  provenance items record the forbidden-class input taken; they change no
+  sentence of the chapter. Scope attestation of the clearance (the same
+  gate pass as chapters 52 and 51): *extent* — the version-two maker and
+  taker persisted record as written, read back and resumed, in native
+  database and browser storage; the legacy saved-swap record members and
+  payloads; the swap-version migration step; the number reader; the fee
+  columns; the rows `v2.6.0-beta` and `v3.0.0-beta` read in full for this
+  subject, the row `PR #2712 (merged 2026-03-04)` compared by difference,
+  about ten source files per state, plus the baseline anchor for the
+  number reader; *method* — reading, plus read-only checks of the
+  historical record's reference metadata for the state rows; *measure* —
+  0.03, against the standard that any verbatim body, transcribed control
+  flow, private name that is not stored, or discretionary message text
+  fails.
+- *KDF Spec Reader addition of 2026-12-22 (passed the KDF Dirty Gate on
+  2026-12-22, measure 0.03, no leak findings, in one pass with chapter 51
+  §51.7A; scope attestation in chapter 51 §51.16):*
+  the pointer after R44.9A.10, written with chapter 51 §51.7A.
+  Forbidden-class input taken, under the chapter-01 two-team procedure,
+  for how a statistics file is written from a terminal status report
+  only, at the rows `v2.6.0-beta` and `v3.0.0-beta`. No source text,
+  private helper structure, log or error string, or internal
+  decomposition was copied. No sentence of the chapter is changed.

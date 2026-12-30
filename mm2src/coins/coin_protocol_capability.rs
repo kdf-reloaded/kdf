@@ -7,8 +7,10 @@
 //!
 //! Public exports:
 //!
-//! - [`CAPABILITY_TX_V6`] and [`CAPABILITY_SIGHASH_SUFFIX`], the keys in use (R59.4A.4);
-//! - [`append_capability_word`], the writer (R59.4A.1);
+//! - [`CAPABILITY_TX_V6`], [`CAPABILITY_SIGHASH_SUFFIX`], [`CAPABILITY_MAKER_LOCK_MULTIPLIED`] and
+//!   [`CAPABILITY_SWAP_V2_1`], the keys in use (R59.4A.4);
+//! - [`append_capability_word`], the writer (R59.4A.1), and [`add_capability`], which merges one key
+//!   into the word a value already carries;
 //! - [`declared_capabilities`], [`DeclaredCapabilities`] and [`declares_capability`], the fail-closed
 //!   reader (R59.4A.2);
 //! - [`missing_capabilities`], the keys of a required set that a value does not declare (§59.4C,
@@ -43,6 +45,20 @@ pub const CAPABILITY_TX_V6: &str = "tx_v6";
 /// (CRD ch.59 R59.4A.4; the rule that requires it is bound in ch.61 R61.5A). BC2 swaps require a
 /// counterparty that signs with the suffix.
 pub const CAPABILITY_SIGHASH_SUFFIX: &str = "sighash_suffix";
+
+/// Capability key: this node builds the block lock of a Tendermint maker payment from the multiplied maker lock and
+/// requires at least that lock from a maker payment it validates, when both sides of the swap declare the key for the
+/// maker coin (CRD ch.18 R18.11.79 -- R18.11.84). The saved `Started` member of the swap has the same name.
+pub const CAPABILITY_MAKER_LOCK_MULTIPLIED: &str = "maker_lock_multiplied";
+
+/// Capability key: this node runs a version-two swap with the coin (the maintainer's decision of
+/// 2026-12-28 under CRD ch.13 §13.7B). It is declared by the order-match layer, not by the coin, and it
+/// makes no acceptance check decline anything: a peer that lacks it is matched for the legacy swap.
+pub const CAPABILITY_SWAP_V2_1: &str = "swap_v2_1";
+
+/// MessagePack marker of nil, the first value of a coin whose protocol information is otherwise empty
+/// when it carries a word (see [`add_capability`]).
+const MARKER_NIL: u8 = 0xc0;
 
 /// The shortest gap between two warnings about declined counterparties (CRD ch.61 R61.5A.5).
 pub(crate) const DECLINE_WARNING_INTERVAL_SECS: u64 = 3_600;
@@ -119,6 +135,27 @@ pub fn append_capability_word(first_value: Vec<u8>, keys: &[&str]) -> Vec<u8> {
     out
 }
 
+/// Adds `key` to the capability word of the protocol information `info` (R59.4A.1).
+///
+/// - A non-empty `info` keeps its first value byte for byte. The word that follows it, if any, is
+///   replaced by one word with the keys it declared and `key`, in ascending byte order, so a value
+///   always carries one word.
+/// - An empty `info` (a coin that publishes nothing, such as an EVM coin, R59.4.7 item 1) gets the
+///   MessagePack nil as its first value, because a reader skips one value before the word (R59.4A.2).
+/// - An `info` whose first value cannot be skipped is returned unchanged: it declares nothing.
+pub fn add_capability(info: Vec<u8>, key: &str) -> Vec<u8> {
+    if info.is_empty() {
+        return append_capability_word(vec![MARKER_NIL], &[key]);
+    }
+    let Some(end) = skip_value(&info, 0) else {
+        return info;
+    };
+    let declared = declared_capabilities(Some(&info));
+    let mut keys: Vec<&str> = declared.keys.iter().map(String::as_str).collect();
+    keys.push(key);
+    append_capability_word(info[..end].to_vec(), &keys)
+}
+
 fn push_map_header(out: &mut Vec<u8>, len: usize) {
     if let Ok(len) = u8::try_from(len) {
         if len <= 0x0f {
@@ -157,6 +194,23 @@ fn push_str(out: &mut Vec<u8>, s: &str) {
 /// that requires a capability can call it from its acceptance check (R59.4A.5). Fail-closed.
 pub fn declares_capability(info: &Option<Vec<u8>>, key: &str) -> bool {
     declared_capabilities(info.as_deref()).declares(key)
+}
+
+/// The lock choice of a swap at its start (CRD ch.18 R18.11.81): `true` (multiplied) exactly when the maker coin is a
+/// Tendermint platform coin or token and both `request_info` and `reserved_info` declare
+/// [`CAPABILITY_MAKER_LOCK_MULTIPLIED`]. They are the maker coin's member of the `TakerRequest` and of the
+/// `MakerReserved` of the match; no other value is read. In every other case, a maker coin of another family
+/// included, the choice is base (`false`).
+pub fn maker_lock_is_multiplied(
+    maker_coin: &MmCoinEnum,
+    request_info: &Option<Vec<u8>>,
+    reserved_info: &Option<Vec<u8>>,
+) -> bool {
+    matches!(
+        maker_coin,
+        MmCoinEnum::TendermintCoin(_) | MmCoinEnum::TendermintToken(_)
+    ) && declares_capability(request_info, CAPABILITY_MAKER_LOCK_MULTIPLIED)
+        && declares_capability(reserved_info, CAPABILITY_MAKER_LOCK_MULTIPLIED)
 }
 
 /// The keys of `required` that `info` does not declare, in the order of `required` (CRD ch.59 R59.4C.2).
@@ -819,6 +873,132 @@ mod tests {
         use crate::{MmCoin, TestCoin};
 
         assert_eq!(TestCoin::default().coin_protocol_info(), Vec::<u8>::new());
+    }
+
+    // --- the key `swap_v2_1` merged into the word (R59.4A.1, R59.4A.2) ---
+
+    fn swap_v2_word() -> Vec<u8> {
+        let mut word = vec![0x81, 0xa9];
+        word.extend_from_slice(b"swap_v2_1");
+        word.push(0xc3);
+        word
+    }
+
+    #[test]
+    fn swap_v2_1_after_a_first_value_alone_is_one_word() {
+        for first in address_formats() {
+            let info = add_capability(first.clone(), CAPABILITY_SWAP_V2_1);
+            assert_eq!(info, with_word(&first, &swap_v2_word()));
+            assert!(declares_capability(&Some(info.clone()), CAPABILITY_SWAP_V2_1));
+            assert_eq!(add_capability(info.clone(), CAPABILITY_SWAP_V2_1), info, "added twice");
+        }
+    }
+
+    #[test]
+    fn swap_v2_1_is_merged_into_the_word_already_there_in_ascending_order() {
+        let first = address_formats().remove(0);
+        let cases: [(&[&str], &[&str]); 3] = [
+            (&[CAPABILITY_SIGHASH_SUFFIX], &[
+                CAPABILITY_SIGHASH_SUFFIX,
+                CAPABILITY_SWAP_V2_1,
+            ]),
+            (&[CAPABILITY_TX_V6], &[CAPABILITY_SWAP_V2_1, CAPABILITY_TX_V6]),
+            (&[CAPABILITY_TX_V6, CAPABILITY_SIGHASH_SUFFIX], &[
+                CAPABILITY_SIGHASH_SUFFIX,
+                CAPABILITY_SWAP_V2_1,
+                CAPABILITY_TX_V6,
+            ]),
+        ];
+        for (before, after) in cases {
+            let info = add_capability(append_capability_word(first.clone(), before), CAPABILITY_SWAP_V2_1);
+            let expected: std::collections::BTreeMap<&str, bool> = after.iter().map(|key| (*key, true)).collect();
+            assert_eq!(
+                info,
+                with_word(&first, &rmp_serde::to_vec(&expected).unwrap()),
+                "{before:?}"
+            );
+            let read = declared_capabilities(Some(&info));
+            assert!(after.iter().all(|key| read.declares(key)), "{before:?}");
+        }
+    }
+
+    #[test]
+    fn swap_v2_1_of_a_coin_that_publishes_nothing_follows_a_nil() {
+        let info = add_capability(Vec::new(), CAPABILITY_SWAP_V2_1);
+        assert_eq!(info, [vec![0xc0], swap_v2_word()].concat());
+        let read = declared_capabilities(Some(&info));
+        assert!(read.declares(CAPABILITY_SWAP_V2_1));
+        assert!(!read.declares(CAPABILITY_TX_V6));
+        assert!(declared_capabilities(Some(&[0xc0])).is_empty(), "the nil alone");
+        let merged = add_capability(add_capability(Vec::new(), CAPABILITY_TX_V6), CAPABILITY_SWAP_V2_1);
+        assert_eq!(merged[0], 0xc0);
+        assert!(declares_capability(&Some(merged.clone()), CAPABILITY_TX_V6));
+        assert!(declares_capability(&Some(merged), CAPABILITY_SWAP_V2_1));
+    }
+
+    /// A Tendermint coin publishes a nil and the word {`maker_lock_multiplied`} (CRD ch.18 R18.11.79). The key
+    /// merges into that one word, after the nil, and both keys read back.
+    #[test]
+    fn swap_v2_1_merges_into_the_tendermint_word() {
+        let tendermint = append_capability_word(vec![0xc0], &[CAPABILITY_MAKER_LOCK_MULTIPLIED]);
+        let info = add_capability(tendermint, CAPABILITY_SWAP_V2_1);
+        let expected = append_capability_word(vec![0xc0], &[CAPABILITY_SWAP_V2_1, CAPABILITY_MAKER_LOCK_MULTIPLIED]);
+        assert_eq!(info, expected);
+        let read = declared_capabilities(Some(&info));
+        assert!(read.declares(CAPABILITY_MAKER_LOCK_MULTIPLIED));
+        assert!(read.declares(CAPABILITY_SWAP_V2_1));
+        assert!(declares_capability(
+            &Some(info.clone()),
+            CAPABILITY_MAKER_LOCK_MULTIPLIED
+        ));
+        // `maker_lock_multiplied` sorts before `swap_v2_1`.
+        assert_eq!(&info[..3], &[0xc0, 0x82, 0xb5]);
+        assert_eq!(&info[3..24], CAPABILITY_MAKER_LOCK_MULTIPLIED.as_bytes());
+    }
+
+    #[test]
+    fn swap_v2_1_is_read_fail_closed() {
+        let first = address_formats().remove(0);
+        let word = swap_v2_word();
+        for cut in 0..word.len() {
+            assert!(
+                !declares_capability(&Some(with_word(&first, &word[..cut])), CAPABILITY_SWAP_V2_1),
+                "cut {cut}"
+            );
+        }
+        let mut false_word = word.clone();
+        *false_word.last_mut().unwrap() = 0xc2;
+        assert!(!declares_capability(
+            &Some(with_word(&first, &false_word)),
+            CAPABILITY_SWAP_V2_1
+        ));
+        assert!(!declares_capability(&None, CAPABILITY_SWAP_V2_1));
+        assert!(!declares_capability(&Some(Vec::new()), CAPABILITY_SWAP_V2_1));
+        assert!(
+            !declares_capability(&Some(word.clone()), CAPABILITY_SWAP_V2_1),
+            "the word as the first value"
+        );
+        // An unreadable first value is left as it is and declares nothing.
+        assert_eq!(add_capability(vec![0xc1], CAPABILITY_SWAP_V2_1), vec![0xc1]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn swap_v2_1_leaves_the_utxo_acceptance_check_as_it_is() {
+        use crate::utxo::utxo_common;
+
+        for is_segwit in [false, true] {
+            let coin = utxo_coin(is_segwit);
+            for first in address_formats() {
+                for before in [&[][..], &[CAPABILITY_SIGHASH_SUFFIX][..], &[CAPABILITY_TX_V6][..]] {
+                    let info = add_capability(append_capability_word(first.clone(), before), CAPABILITY_SWAP_V2_1);
+                    assert!(
+                        utxo_common::is_coin_protocol_supported(&coin, &Some(info)),
+                        "{before:?}"
+                    );
+                }
+            }
+        }
     }
 
     // --- CRD ch.59 §59.4C, T16: orders that lack a required capability are not listed ---

@@ -214,9 +214,14 @@ fn fee_per_gas_estimation_of_a_tron_coin_does_not_ask_the_gas_api() {
             key[31] = 1;
             key
         };
-        let coin = tron_coin_from_conf_and_request(&ctx, "TRX", &json!({}), &req, &key, CoinProtocol::TRX {
-            network: Network::Nile,
-        })
+        let coin = tron_coin_from_conf_and_request(
+            &ctx,
+            "TRX",
+            &json!({"wallet_only": true}),
+            &req,
+            &key,
+            CoinProtocol::TRX { network: Network::Nile },
+        )
         .await
         .expect("a TRX coin activates against a stub node");
         register(&ctx, &coin).await;
@@ -282,11 +287,7 @@ fn evm_coin(
     let (ctx, coin) = eth_coin_for_test_with_providers(
         EthCoinType::Eth,
         web3,
-        vec![Web3Instance {
-            url: String::new(),
-            web3: single,
-            is_parity: false,
-        }],
+        vec![Web3Instance::for_test("", single)],
         None,
         mm2_net_config::SUPPORTED_NETIDS[0],
         18,

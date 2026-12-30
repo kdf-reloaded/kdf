@@ -9,6 +9,7 @@
 //!   (version `0x30090100`, flag set) stripped to 80 bytes, interleaved in the chain's own order.
 
 use super::*;
+use crypto::dhash256;
 use hex::FromHex;
 
 const RIC_LIST: &str = include_str!("../test_data/ric_2658945_x11_v20000000.hex");
@@ -24,8 +25,8 @@ const MEWC_ALL_AUXPOW: &str = include_str!("../test_data/mewc_2124789_x6_all_aux
 const MEWC_LONE_NATIVE: &str = include_str!("../test_data/mewc_2124580_lone_native.hex");
 const MEWC_LONE_AUXPOW: &str = include_str!("../test_data/mewc_2124789_lone_auxpow.hex");
 
-const RIECOIN: CoinVariant = CoinVariant::Riecoin;
-const MIXED: CoinVariant = CoinVariant::KawpowAuxpowMixed;
+const RIECOIN: &dyn layout::HeaderLayout = layouts::RIECOIN;
+const MIXED: &dyn layout::HeaderLayout = layouts::KAWPOW_AUXPOW_MIXED;
 
 fn fixture(hex: &str) -> Vec<u8> { hex.trim().from_hex().expect("fixture is valid hex") }
 
@@ -48,9 +49,12 @@ fn lens(headers: &[BlockHeader]) -> Vec<usize> { headers.iter().map(|h| h.raw().
 fn riecoin_list_of_eleven_parses_and_median_is_of_parsed_times() {
     let served = fixture(RIC_LIST);
     assert_eq!(served.len(), 11 * 112);
-    let headers = BlockHeader::list_from_served_bytes(&served, 11, RIECOIN).unwrap();
+    let headers = read_header_list(RIECOIN, &served, 11, 0).unwrap();
     assert_eq!(headers.len(), 11);
-    assert!(headers.iter().all(|h| h.version == 0x2000_0000 && h.wide_time));
+    // The time is 64 bits on the wire; its upper half is zero.
+    assert!(headers
+        .iter()
+        .all(|h| h.version == 0x2000_0000 && h.raw()[72..76] == [0; 4]));
     let times: Vec<u32> = headers.iter().map(|h| h.time).collect();
     let expected: Vec<u32> = (0..11).map(|i| time_at(&served, i * 112)).collect();
     assert_eq!(times, expected);
@@ -64,7 +68,7 @@ fn riecoin_list_of_eleven_parses_and_median_is_of_parsed_times() {
 fn riecoin_lone_header_round_trips_at_112_bytes() {
     let served = fixture(RIC_LONE);
     assert_eq!(served.len(), 112);
-    let header = BlockHeader::from_served_bytes(&served, RIECOIN).unwrap();
+    let header = read_header(RIECOIN, &served, 0).unwrap();
     assert!(matches!(header.nonce, BlockHeaderNonce::H256(_)));
     assert_eq!(&header.raw()[..], &served[..]);
     // The lone header is the last one of the list fixture.
@@ -77,16 +81,16 @@ fn riecoin_time_above_the_u32_range_is_a_parse_error_not_truncated() {
     let mut served = fixture(RIC_LONE);
     served[68..76].copy_from_slice(&(u64::from(u32::MAX) + 1).to_le_bytes());
     assert!(matches!(
-        BlockHeader::from_served_bytes(&served, RIECOIN),
+        read_header(RIECOIN, &served, 0),
         Err(serialization::Error::Custom(_))
     ));
     let mut list = fixture(RIC_LIST);
     list[112 + 68..112 + 76].copy_from_slice(&(1u64 << 40).to_le_bytes());
-    assert!(BlockHeader::list_from_served_bytes(&list, 11, RIECOIN).is_err());
+    assert!(read_header_list(RIECOIN, &list, 11, 0).is_err());
     // The largest in-range value is accepted and survives the round trip.
     let mut served = fixture(RIC_LONE);
     served[68..76].copy_from_slice(&u64::from(u32::MAX).to_le_bytes());
-    let header = BlockHeader::from_served_bytes(&served, RIECOIN).unwrap();
+    let header = read_header(RIECOIN, &served, 0).unwrap();
     assert_eq!(header.time, u32::MAX);
     assert_eq!(&header.raw()[..], &served[..]);
 }
@@ -95,12 +99,12 @@ fn riecoin_time_above_the_u32_range_is_a_parse_error_not_truncated() {
 fn riecoin_layout_is_fixed_length_with_no_80_byte_fallback() {
     let list = fixture(RIC_LIST);
     // Wrong count for the bytes, either way, rejects the list whole.
-    assert!(BlockHeader::list_from_served_bytes(&list, 10, RIECOIN).is_err());
-    assert!(BlockHeader::list_from_served_bytes(&list, 12, RIECOIN).is_err());
+    assert!(read_header_list(RIECOIN, &list, 10, 0).is_err());
+    assert!(read_header_list(RIECOIN, &list, 12, 0).is_err());
     // Exactly count x 80 bytes is not re-read as std-80 under this layout.
-    assert!(BlockHeader::list_from_served_bytes(&list[..2 * 80], 2, RIECOIN).is_err());
-    assert!(BlockHeader::from_served_bytes(&list[..80], RIECOIN).is_err());
-    assert!(BlockHeader::from_served_bytes(&list[..111], RIECOIN).is_err());
+    assert!(read_header_list(RIECOIN, &list[..2 * 80], 2, 0).is_err());
+    assert!(read_header(RIECOIN, &list[..80], 0).is_err());
+    assert!(read_header(RIECOIN, &list[..111], 0).is_err());
 }
 
 // ---- "kawpow_auxpow_mixed" -------------------------------------------------------------------
@@ -109,12 +113,13 @@ fn riecoin_layout_is_fixed_length_with_no_80_byte_fallback() {
 fn mixed_interleaved_list_parses_at_true_boundaries() {
     let served = fixture(MEWC_MIXED);
     assert_eq!(served.len(), 1_240);
-    let headers = BlockHeader::list_from_served_bytes(&served, 11, MIXED).unwrap();
+    let headers = read_header_list(MIXED, &served, 11, 0).unwrap();
     assert_eq!(lens(&headers), [120, 120, 120, 120, 120, 120, 120, 120, 80, 80, 120]);
     // The native/merged-mined split is the AuxPoW flag of each header's own version.
     for h in &headers {
-        assert_eq!(h.n_height.is_some(), h.version & 0x100 == 0, "{:#x}", h.version);
-        assert_eq!(h.aux_pow, None);
+        // Native: the 120-byte KawPoW form. Merged-mined: 80 bytes, no proof in a list.
+        let native = h.version & 0x100 == 0;
+        assert_eq!(h.raw().len(), if native { 120 } else { 80 }, "{:#x}", h.version);
     }
     assert_eq!(headers[0].version, 0x3009_0000);
     assert_eq!(headers[8].version, 0x3009_0100);
@@ -130,7 +135,7 @@ fn mixed_interleaved_list_parses_at_true_boundaries() {
 fn mixed_tail_shape_80_80_120_parses() {
     let served = fixture(MEWC_TAIL);
     assert_eq!(served.len(), 280);
-    let headers = BlockHeader::list_from_served_bytes(&served, 3, MIXED).unwrap();
+    let headers = read_header_list(MIXED, &served, 3, 0).unwrap();
     assert_eq!(lens(&headers), [80, 80, 120]);
     let times: Vec<u32> = headers.iter().map(|h| h.time).collect();
     assert_eq!(times, [1_792_882_513, 1_792_882_545, 1_792_882_604]);
@@ -141,14 +146,14 @@ fn mixed_tail_shape_80_80_120_parses() {
 #[test]
 fn mixed_uniform_lists_parse() {
     let native = fixture(MEWC_ALL_NATIVE);
-    let headers = BlockHeader::list_from_served_bytes(&native, 11, MIXED).unwrap();
+    let headers = read_header_list(MIXED, &native, 11, 0).unwrap();
     assert_eq!(lens(&headers), vec![120; 11]);
     assert_eq!(reencode(&headers), native);
 
     let auxpow = fixture(MEWC_ALL_AUXPOW);
-    let headers = BlockHeader::list_from_served_bytes(&auxpow, 6, MIXED).unwrap();
+    let headers = read_header_list(MIXED, &auxpow, 6, 0).unwrap();
     assert_eq!(lens(&headers), vec![80; 6]);
-    assert!(headers.iter().all(|h| h.version & 0x100 != 0 && h.aux_pow.is_none()));
+    assert!(headers.iter().all(|h| h.version & 0x100 != 0 && h.raw().len() == 80));
     assert_eq!(reencode(&headers), auxpow);
 }
 
@@ -156,10 +161,11 @@ fn mixed_uniform_lists_parse() {
 fn mixed_native_header_is_stored_as_120_bytes() {
     let served = fixture(MEWC_LONE_NATIVE);
     assert_eq!(served.len(), 120);
-    let header = BlockHeader::from_served_bytes(&served, MIXED).unwrap();
+    let header = read_header(MIXED, &served, 0).unwrap();
     assert_eq!(header.raw().len(), 120);
     assert_eq!(&header.raw()[..], &served[..]);
-    assert!(header.n_height.is_some() && header.n_nonce_u64.is_some() && header.mix_hash.is_some());
+    // The trailer carries the nonce; the header's nonce reads as zero.
+    assert_eq!(header.nonce, BlockHeaderNonce::U32(0));
     // Its identity hash is over the full served bytes (no chain hash is specified for this form).
     assert_eq!(header.hash(), H256::from(dhash256(&served).take()));
 }
@@ -168,8 +174,8 @@ fn mixed_native_header_is_stored_as_120_bytes() {
 fn mixed_stripped_auxpow_header_is_80_bytes() {
     let served = fixture(MEWC_LONE_AUXPOW);
     assert_eq!(served.len(), 80);
-    let header = BlockHeader::from_served_bytes(&served, MIXED).unwrap();
-    assert_eq!(header.aux_pow, None);
+    let header = read_header(MIXED, &served, 0).unwrap();
+    assert_eq!(header.raw().len(), 80);
     assert_eq!(&header.raw()[..], &served[..]);
     assert_eq!(header.hash(), H256::from(dhash256(&served).take()));
 }
@@ -196,11 +202,11 @@ fn mixed_lone_auxpow_header_with_its_proof_is_read_as_std80_plus_proof() {
     served.push(0); // blockchain branch: no hashes
     served.extend_from_slice(&0i32.to_le_bytes());
     served.extend_from_slice(&base); // parent header, std-80
-    let header = BlockHeader::from_served_bytes(&served, MIXED).unwrap();
-    assert!(header.aux_pow.is_some());
+    let header = read_header(MIXED, &served, 0).unwrap();
+    assert!(layouts::auxpow::carries_proof(&header.raw()));
     assert_eq!(&header.raw()[..], &served[..]);
     // In a list a flag-set header is exactly 80 bytes, so the same bytes are not a one-header list.
-    assert!(BlockHeader::list_from_served_bytes(&served, 1, MIXED).is_err());
+    assert!(read_header_list(MIXED, &served, 1, 0).is_err());
 }
 
 #[test]
@@ -211,15 +217,15 @@ fn mixed_list_with_a_header_that_does_not_match_its_own_version_is_rejected_whol
     short_native.extend_from_slice(&fixture(MEWC_LONE_AUXPOW));
     short_native.extend_from_slice(&[0u8; 10]);
     assert_eq!(short_native.len(), 170);
-    assert!(BlockHeader::list_from_served_bytes(&short_native, 2, MIXED).is_err());
+    assert!(read_header_list(MIXED, &short_native, 2, 0).is_err());
     // A flag-set header followed by a 120-byte body: bit 8 forced on a native header.
     let mut flagged = fixture(MEWC_LONE_NATIVE);
     flagged[1] |= 0x01;
     assert_eq!(flagged.len(), 120);
-    assert!(BlockHeader::list_from_served_bytes(&flagged, 1, MIXED).is_err());
+    assert!(read_header_list(MIXED, &flagged, 1, 0).is_err());
     // Trailing bytes after a complete list, and a list that runs out early, are both rejected.
-    assert!(BlockHeader::list_from_served_bytes(&mixed, 10, MIXED).is_err());
-    assert!(BlockHeader::list_from_served_bytes(&mixed, 12, MIXED).is_err());
+    assert!(read_header_list(MIXED, &mixed, 10, 0).is_err());
+    assert!(read_header_list(MIXED, &mixed, 12, 0).is_err());
 }
 
 #[test]
@@ -229,21 +235,15 @@ fn mixed_count_times_80_fallback_applies_only_to_a_list_of_exactly_that_length()
     let native = fixture(MEWC_LONE_NATIVE);
     let mut exact = native[..80].to_vec();
     exact.extend_from_slice(&native[..80]);
-    let headers = BlockHeader::list_from_served_bytes(&exact, 2, MIXED).unwrap();
+    let headers = read_header_list(MIXED, &exact, 2, 0).unwrap();
     assert_eq!(lens(&headers), [80, 80]);
     // Any other length does not get the fallback.
     let mut other = exact.clone();
     other.push(0);
-    assert!(BlockHeader::list_from_served_bytes(&other, 2, MIXED).is_err());
+    assert!(read_header_list(MIXED, &other, 2, 0).is_err());
     // A lone flag-clear header of exactly 80 bytes is std-80; one of 79 bytes is malformed.
-    assert_eq!(
-        BlockHeader::from_served_bytes(&native[..80], MIXED)
-            .unwrap()
-            .raw()
-            .len(),
-        80
-    );
-    assert!(BlockHeader::from_served_bytes(&mixed[..79], MIXED).is_err());
+    assert_eq!(read_header(MIXED, &native[..80], 0).unwrap().raw().len(), 80);
+    assert!(read_header(MIXED, &mixed[..79], 0).is_err());
 }
 
 // ---- key absent: existing behavior ----------------------------------------------------------
@@ -252,11 +252,11 @@ fn mixed_count_times_80_fallback_applies_only_to_a_list_of_exactly_that_length()
 fn without_the_layout_the_same_lists_are_still_rejected() {
     // R37.5.6 as before: Standard reads 80 bytes per header and the list does not end where the
     // bytes end.
-    assert!(BlockHeader::list_from_served_bytes(&fixture(RIC_LIST), 11, CoinVariant::Standard).is_err());
-    assert!(BlockHeader::list_from_served_bytes(&fixture(MEWC_MIXED), 11, CoinVariant::Standard).is_err());
-    assert!(BlockHeader::list_from_served_bytes(&fixture(MEWC_TAIL), 3, CoinVariant::Standard).is_err());
-    assert!(BlockHeader::from_served_bytes(&fixture(RIC_LONE), CoinVariant::Standard).is_err());
-    assert!(BlockHeader::from_served_bytes(&fixture(MEWC_LONE_NATIVE), CoinVariant::Standard).is_err());
+    assert!(read_header_list(layouts::DETECT, &fixture(RIC_LIST), 11, 0).is_err());
+    assert!(read_header_list(layouts::DETECT, &fixture(MEWC_MIXED), 11, 0).is_err());
+    assert!(read_header_list(layouts::DETECT, &fixture(MEWC_TAIL), 3, 0).is_err());
+    assert!(read_header(layouts::DETECT, &fixture(RIC_LONE), 0).is_err());
+    assert!(read_header(layouts::DETECT, &fixture(MEWC_LONE_NATIVE), 0).is_err());
     // The Qtum hint is likewise unchanged.
-    assert!(BlockHeader::list_from_served_bytes(&fixture(RIC_LIST), 11, CoinVariant::Qtum).is_err());
+    assert!(read_header_list(layouts::QTUM, &fixture(RIC_LIST), 11, 0).is_err());
 }

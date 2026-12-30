@@ -17,6 +17,15 @@ pub struct ElectrumUnspent {
     pub value: u64,
 }
 
+/// One entry of the `blockchain.scripthash.get_mempool` answer (protocol 1.1 and later): a transaction of the
+/// address that waits for a block. `height` is `0` when every input of the transaction is confirmed and `-1` when
+/// some input is not.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct ElectrumMempoolEntry {
+    pub tx_hash: H256Json,
+    pub height: i64,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(untagged)]
 pub enum ElectrumNonce {
@@ -56,31 +65,14 @@ pub struct ElectrumBlockHeaderV12 {
 
 impl ElectrumBlockHeaderV12 {
     fn as_block_header(&self) -> BlockHeader {
-        BlockHeader {
+        BlockHeader::from_fields(HeaderFields {
             version: self.version as u32,
             previous_header_hash: self.prev_block_hash.into(),
             merkle_root_hash: self.merkle_root.into(),
-            hash_final_sapling_root: None,
             time: self.timestamp as u32,
             bits: BlockHeaderBits::U32(self.bits as u32),
             nonce: self.nonce.clone().into(),
-            solution: None,
-            aux_pow: None,
-            prog_pow: None,
-            mtp_pow: None,
-            is_verus: false,
-            hash_state_root: None,
-            hash_utxo_root: None,
-            prevout_stake: None,
-            vch_block_sig_dlgt: None,
-            n_height: None,
-            n_nonce_u64: None,
-            mix_hash: None,
-            wide_time: false,
-            claim_trie_root: None,
-            pivx_trailer: None,
-            kerrigan_kawpow: None,
-        }
+        })
     }
 
     #[inline]

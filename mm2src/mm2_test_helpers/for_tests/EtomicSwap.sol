@@ -9,10 +9,12 @@ pragma solidity ^0.8.0;
 // payment/refund code paths end-to-end.
 //
 // The function signatures (and therefore the 4-byte selectors) match the ABI
-// exactly so KDF's `ethabi`-encoded calls are accepted. The payment commitment
-// hash is computed and verified entirely inside this contract, so it only has
-// to be internally self-consistent — KDF never computes it, it only passes the
-// arguments through.
+// exactly so KDF's `ethabi`-encoded calls are accepted. The contract computes
+// the stored payment hash as ripemd160 over receiver, sender, the 20-byte secret
+// hash, the token address (zero for the coin itself) and the amount as 32
+// big-endian bytes, packed. KDF computes the same value for its own payments
+// (`legacy_stored_payment_hash`, CRD ch.51, status note of 2026-12-19 after
+// R118); test T81 item 1 checks it.
 
 interface IERC20 {
     function transfer(address to, uint256 value) external returns (bool);

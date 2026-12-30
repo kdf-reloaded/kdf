@@ -119,8 +119,27 @@ impl TakerRequest {
     }
 }
 
+/// The tag a request or a reservation actually sends: a tag other than `1` needs both protocol-information members
+/// before it on the positional wire, so a message that lacks either sends the tag `1` instead (CRD ch.13 §13.7B item
+/// 2; plan `v2-swap-start-path` section 3 item 7). The same value is this node's own tag when its swap starts.
+pub(crate) fn sent_swap_version(
+    tag: SwapVersion,
+    base_protocol_info: &Option<Vec<u8>>,
+    rel_protocol_info: &Option<Vec<u8>>,
+) -> SwapVersion {
+    if tag.is_legacy() || (base_protocol_info.is_some() && rel_protocol_info.is_some()) {
+        return tag;
+    }
+    log::warn!(
+        "The swap version tag {} is sent as 1: a protocol-information member is missing",
+        tag.version
+    );
+    SwapVersion::default()
+}
+
 impl From<TakerOrder> for new_protocol::OrdermatchMessage {
     fn from(taker_order: TakerOrder) -> Self {
+        let swap_version = taker_order.sent_swap_version();
         new_protocol::OrdermatchMessage::TakerRequest(new_protocol::TakerRequest {
             base_amount: taker_order.request.get_base_amount().to_ratio(),
             rel_amount: taker_order.request.get_rel_amount().to_ratio(),
@@ -132,7 +151,7 @@ impl From<TakerOrder> for new_protocol::OrdermatchMessage {
             conf_settings: taker_order.request.conf_settings.unwrap(),
             base_protocol_info: taker_order.request.base_protocol_info,
             rel_protocol_info: taker_order.request.rel_protocol_info,
-            swap_version: taker_order.request.swap_version,
+            swap_version,
         })
     }
 }
@@ -187,8 +206,8 @@ fn is_untradable_coin(coin: &MmCoinEnum) -> bool { matches!(coin, MmCoinEnum::So
 /// Why a coin cannot trade, judged by the coins configuration alone, so the coin does not have to be active:
 /// the family for a Lightning coin, for Solana (the platform coin and both token forms), for Tendermint (platform
 /// coin or token) while [`coins::TENDERMINT_SWAPS_AVAILABLE`] is `false` and for TRON (TRX or TRC20) while
-/// [`coins::TRON_SWAPS_AVAILABLE`] is `false`; "wallet-only" for an entry with `wallet_only` set and for a coin
-/// without an entry. `None` for a coin that can trade (CRD ch.60 R60.6.5).
+/// [`coins::TRON_SWAPS_AVAILABLE`] is `false`; "wallet-only" for an entry with `wallet_only` set (a TRON entry with
+/// it among them) and for a coin without an entry. `None` for a coin that can trade (CRD ch.60 R60.6.5).
 pub(crate) fn untradable_reason_by_conf(ctx: &MmArc, ticker: &str) -> Option<&'static str> {
     let conf = coin_conf(ctx, ticker);
     if conf.is_null() {
@@ -476,9 +495,26 @@ pub(crate) enum SpendSafetyError {
         volume: BigDecimal,
         threshold: BigDecimal,
     },
+    /// The volume of a new order is below the least one for the claim fee of a coin (plan
+    /// `swap-minimum-for-claim-fee`, part 1). Such a payment can be claimed; the claim fee would take too large a part
+    /// of it.
+    #[display(
+        fmt = "The volume {} of the {} coin is too low, required at least {}: below that, the network fee to claim the payment would take too large a part of it",
+        volume,
+        coin,
+        threshold
+    )]
+    BelowClaimFeeLimit {
+        coin: String,
+        volume: BigDecimal,
+        threshold: BigDecimal,
+    },
     /// The dynamic-fee estimate of a covered coin could not be obtained.
     #[display(fmt = "Cannot check the {} coin spend safety: {}", coin, error)]
     EstimateUnavailable { coin: String, error: String },
+    /// The node's order state could not be had. The payload is the text.
+    #[display(fmt = "{}", _0)]
+    Internal(String),
 }
 
 /// CRD ch.60 R60.6.7 items 2 to 6: the pre-trade spend-safety check of an order of this node's own.
@@ -760,6 +796,12 @@ impl<'a> TakerOrderBuilder<'a> {
         self
     }
 
+    /// The swap version tag of the order (CRD ch.13 §13.7B item 1; see `new_order_swap_version`).
+    pub(crate) fn with_swap_version(mut self, swap_version: SwapVersion) -> Self {
+        self.swap_version = swap_version;
+        self
+    }
+
     pub fn with_base_orderbook_ticker(mut self, ticker: Option<String>) -> Self {
         self.base_orderbook_ticker = ticker;
         self
@@ -861,6 +903,7 @@ impl<'a> TakerOrderBuilder<'a> {
             base_orderbook_ticker: self.base_orderbook_ticker,
             rel_orderbook_ticker: self.rel_orderbook_ticker,
             p2p_privkey,
+            request_offers_swap_v2: false,
         })
     }
 
@@ -892,6 +935,7 @@ impl<'a> TakerOrderBuilder<'a> {
             base_orderbook_ticker: None,
             rel_orderbook_ticker: None,
             p2p_privkey: None,
+            request_offers_swap_v2: false,
         }
     }
 }
@@ -932,6 +976,11 @@ pub struct TakerOrder {
     /// A custom priv key for more privacy to prevent linking orders of the same node between each other
     /// Commonly used with privacy coins (ARRR, ZCash, etc.)
     pub(crate) p2p_privkey: Option<SerializableSecp256k1Keypair>,
+    /// Whether the request offers version two, that is goes out with the order's tag rather than `1` (the
+    /// maintainer's decision of 2026-12-28; see `request_offers_v2`). The order's own tag stays in the request, so
+    /// that a maker order made from this order keeps it.
+    #[serde(default)]
+    pub(crate) request_offers_swap_v2: bool,
 }
 
 /// Result of match_reserved function
@@ -944,6 +993,19 @@ pub(crate) enum MatchReservedResult {
 }
 
 impl TakerOrder {
+    /// The tag this order's request sends, which is also this node's own tag when its swap starts: `1` unless the
+    /// request offers version two, and otherwise the order's tag as `sent_swap_version` lets it go out.
+    pub(crate) fn sent_swap_version(&self) -> SwapVersion {
+        if !self.request_offers_swap_v2 {
+            return SwapVersion::default();
+        }
+        sent_swap_version(
+            self.request.swap_version,
+            &self.request.base_protocol_info,
+            &self.request.rel_protocol_info,
+        )
+    }
+
     pub(crate) fn is_cancellable(&self) -> bool { self.matches.is_empty() }
 
     pub(crate) fn match_reserved(&self, reserved: &MakerReserved) -> MatchReservedResult {
@@ -1380,7 +1442,7 @@ impl<'a> MakerOrderBuilder<'a> {
             rel_orderbook_ticker: None,
             p2p_privkey: None,
             timeout_in_minutes: None,
-            swap_version: SwapVersion::default(),
+            swap_version: self.swap_version,
         }
     }
 }
@@ -1643,6 +1705,11 @@ impl MakerReserved {
 
 impl From<MakerReserved> for new_protocol::OrdermatchMessage {
     fn from(maker_reserved: MakerReserved) -> Self {
+        let swap_version = sent_swap_version(
+            maker_reserved.swap_version,
+            &maker_reserved.base_protocol_info,
+            &maker_reserved.rel_protocol_info,
+        );
         new_protocol::OrdermatchMessage::MakerReserved(new_protocol::MakerReserved {
             base_amount: maker_reserved.get_base_amount().to_ratio(),
             rel_amount: maker_reserved.get_rel_amount().to_ratio(),
@@ -1653,7 +1720,7 @@ impl From<MakerReserved> for new_protocol::OrdermatchMessage {
             conf_settings: maker_reserved.conf_settings.unwrap(),
             base_protocol_info: maker_reserved.base_protocol_info,
             rel_protocol_info: maker_reserved.rel_protocol_info,
-            swap_version: maker_reserved.swap_version,
+            swap_version,
         })
     }
 }

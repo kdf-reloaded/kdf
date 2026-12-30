@@ -150,7 +150,7 @@ where
         None => {
             let bytes = client.blockchain_block_header(height).compat().await?;
             let policy = HeaderReadPolicy::for_conf(&coin.as_ref().conf);
-            let header = policy.read_header(&bytes.0).map_err(|e| match e {
+            let header = policy.read_header(&bytes.0, height).map_err(|e| match e {
                 FallbackReadError::Rejected(e) => GetBlockHeaderError::SerializationError(e),
                 FallbackReadError::Ambiguous(reason) => GetBlockHeaderError::InvalidResponse(reason),
             })?;
@@ -197,7 +197,7 @@ where
         None => {
             let bytes = client.blockchain_block_header(height).compat().await?;
             let policy = HeaderReadPolicy::for_conf(&coin.as_ref().conf);
-            policy.read_header(&bytes.0).map_to_mm(|e| match e {
+            policy.read_header(&bytes.0, height).map_to_mm(|e| match e {
                 FallbackReadError::Rejected(e) => GetBlockHeaderError::SerializationError(e),
                 FallbackReadError::Ambiguous(reason) => GetBlockHeaderError::InvalidResponse(reason),
             })
@@ -365,7 +365,7 @@ pub(crate) async fn verify_anchor_header(
         .await
         .map_err(|e| e.to_string())?;
     let header = policy
-        .read_header(&bytes.0)
+        .read_header(&bytes.0, anchor.height)
         .map_err(|e| e.reason(|e| format!("{:?}", e)))?;
     // The configured hash is in the displayed (big-endian) hex form; reverse it for comparison.
     let configured_hash = anchor
@@ -533,15 +533,13 @@ mod reorg_tests {
     // parent hash and nonce are mutated to chain and diverge headers.
     const TEMPLATE_HEADER_HEX: &str = "0000002076d41d3e4b0bfd4c0d3b30aa69fdff3ed35d85829efd04000000000000000000b386498b583390959d9bac72346986e3015e83ac0b54bc7747a11a494ac35c94bb3ce65a53fb45177f7e311c";
 
-    fn template_header() -> BlockHeader {
-        let bytes = hex::decode(TEMPLATE_HEADER_HEX).unwrap();
-        deserialize(bytes.as_slice()).unwrap()
-    }
-
+    /// The template's bytes with the parent hash (bytes 4 to 36) and the nonce (bytes 76 to 80) replaced.
     fn header_with(prev: H256, nonce: u32) -> BlockHeader {
-        let mut header = template_header();
-        header.previous_header_hash = prev;
-        header.nonce = BlockHeaderNonce::U32(nonce);
+        let mut bytes = hex::decode(TEMPLATE_HEADER_HEX).unwrap();
+        bytes[4..36].copy_from_slice(&prev[..]);
+        bytes[76..80].copy_from_slice(&nonce.to_le_bytes());
+        let header = chain::read_header(chain::header_layouts::DETECT, &bytes, 0).unwrap();
+        assert_eq!(header.nonce, BlockHeaderNonce::U32(nonce));
         header
     }
 

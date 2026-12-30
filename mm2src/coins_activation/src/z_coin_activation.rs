@@ -432,6 +432,17 @@ fn first_sync_block(requested: u64, sapling_activation_height: u64) -> FirstSync
     }
 }
 
+/// The [`FirstSyncBlock`] report of an activation that kept the wallet's start `kept` instead of the
+/// changed start `requested`, because swaps of the coin are unfinished (CRD ch.39 R39.8.0be): the request
+/// as requested, the start the wallet scans from as actual.
+fn deferred_first_sync_block(requested: u64, kept: u64, sapling_activation_height: u64) -> FirstSyncBlock {
+    FirstSyncBlock {
+        requested,
+        is_pre_sapling: requested < sapling_activation_height,
+        actual: kept,
+    }
+}
+
 #[derive(Clone, Display, Serialize, SerializeErrorType)]
 #[serde(tag = "error_type", content = "error_data")]
 pub enum ZcoinInitError {
@@ -794,7 +805,7 @@ impl InitStandaloneCoinActivationOps for ZCoin {
         // excluded set are different failures and neither reports a placeholder tip.
         #[cfg(not(target_arch = "wasm32"))]
         if coin.is_light() {
-            coin.admitted_lightwalletd_servers()
+            coin.admitted_lightwalletd_servers_at_activation()
                 .await
                 .map_to_mm(|e| ZcoinInitError::from_lightwalletd(&ticker, e))?;
         }
@@ -850,6 +861,16 @@ impl InitStandaloneCoinActivationOps for ZCoin {
         // commitment-tree sync above is the whole shielded sync.
         #[cfg(not(target_arch = "wasm32"))]
         if coin.is_light() {
+            // An explicit start that would reset the scanned wallet is not applied while a saved swap of the
+            // coin is unfinished (CRD ch.39 R39.8.0be). Saved swaps that cannot be read refuse the activation,
+            // as the key check before the build does.
+            let unfinished_swaps = if requested_start_height.is_some() && !skip_sync_params {
+                coins::z_coin::unfinished_swaps_with_coin(&ctx, &ticker)
+                    .await
+                    .mm_err(|e| ZcoinInitError::from_build_err(e, ticker.clone()))?
+            } else {
+                0
+            };
             run_shielded_sync_with_retry(
                 &ticker,
                 || async {
@@ -865,6 +886,7 @@ impl InitStandaloneCoinActivationOps for ZCoin {
                         activation_tip,
                         requested_start_height,
                         skip_sync_params,
+                        unfinished_swaps,
                         &cache_progress,
                     )
                     .await?;
@@ -929,7 +951,18 @@ impl InitStandaloneCoinActivationOps for ZCoin {
         let effective_start_height = requested_start_height
             .or_else(|| self.shielded_wallet_sync_start_height())
             .unwrap_or_else(|| self.sapling_activation_height());
-        let first_sync_block = first_sync_block(effective_start_height, self.sapling_activation_height());
+        // A changed start kept back for unfinished swaps (R39.8.0be) reports the start the wallet kept.
+        let kept_start = if self.shielded_start_change_deferred() {
+            self.shielded_wallet_sync_start_height()
+        } else {
+            None
+        };
+        let first_sync_block = match (requested_start_height, kept_start) {
+            (Some(requested), Some(kept)) => {
+                deferred_first_sync_block(requested, kept, self.sapling_activation_height())
+            },
+            _ => first_sync_block(effective_start_height, self.sapling_activation_height()),
+        };
 
         let balance = self.my_balance().compat().await.mm_err(Into::into)?;
         // Docs vs reference (CRD ch.39 R39.10.9): the public `get_balances` remark says the structure of the
@@ -1084,6 +1117,22 @@ mod tests {
         assert_eq!(block.requested, 500);
         assert!(block.is_pre_sapling);
         assert_eq!(block.actual, 1_000);
+    }
+
+    /// R39.8.0be: a changed start kept back for unfinished swaps reports the request as requested and the
+    /// start the wallet kept as actual, in the same fields.
+    #[test]
+    fn a_deferred_start_reports_the_request_as_requested_and_the_kept_start_as_actual() {
+        let later = deferred_first_sync_block(7_000, 3_001, 1_000);
+        assert_eq!(
+            (later.requested, later.actual, later.is_pre_sapling),
+            (7_000, 3_001, false)
+        );
+        let earlier = deferred_first_sync_block(500, 3_001, 1_000);
+        assert_eq!(
+            (earlier.requested, earlier.actual, earlier.is_pre_sapling),
+            (500, 3_001, true)
+        );
     }
 
     #[test]

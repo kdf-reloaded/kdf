@@ -25,6 +25,7 @@ mod utxo_common_spv;
 mod utxo_common_swap;
 mod utxo_common_tx;
 mod utxo_swap_agreement;
+mod utxo_watcher;
 
 pub use utxo_common_hd::*;
 pub use utxo_common_helpers::*;
@@ -33,6 +34,7 @@ pub use utxo_common_read::*;
 pub use utxo_common_spv::*;
 pub use utxo_common_swap::*;
 #[allow(unused_imports)] pub(crate) use utxo_swap_agreement::*;
+pub use utxo_watcher::*;
 // `UtxoMergeParams` (defined in `utxo_common_tx`) is also reachable through the
 // broad `pub(crate) use super::*;` shared-import re-export below, so rustc flags
 // an ambiguous glob re-export. Both paths resolve to the single definition, so
@@ -90,8 +92,8 @@ pub(crate) use script::{Builder, Opcode, Script, ScriptAddress, TransactionInput
 pub(crate) use secp256k1::ecdsa::Signature;
 pub(crate) use secp256k1::PublicKey;
 pub(crate) use serde_json::{self as json};
-pub(crate) use serialization::{deserialize, serialize, serialize_list, serialize_with_flags, CoinVariant,
-                               CompactInteger, Serializable, Stream, SERIALIZE_TRANSACTION_WITNESS};
+pub(crate) use serialization::{deserialize, serialize, serialize_list, serialize_with_flags, CompactInteger,
+                               Serializable, Stream, SERIALIZE_TRANSACTION_WITNESS};
 pub(crate) use spv_validation::helpers_validation::validate_headers;
 pub(crate) use spv_validation::helpers_validation::SPVError;
 pub(crate) use spv_validation::spv_proof::{SPVProof, TRY_SPV_PROOF_INTERVAL};

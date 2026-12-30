@@ -165,7 +165,7 @@ fn assert_tx_round_trip(name: &str, source: &str, bytes: &[u8]) {
 
 fn assert_header_round_trip(fx: &HeaderFixture) {
     let bytes = hex::decode(fx.hex).expect("header fixture hex is malformed");
-    let header: BlockHeader = deserialize(&bytes[..]).unwrap_or_else(|e| {
+    let header: BlockHeader = chain::read_header(chain::header_layouts::DETECT, &bytes, 0).unwrap_or_else(|e| {
         panic!(
             "[{}] header deserialize failed (source: {}): {:?}",
             fx.name, fx.source, e

@@ -988,8 +988,6 @@ impl InitTokenActivationOps for EthCoin {
     }
 
     fn register_token_info(platform_coin: &EthCoin, token: &EthCoin) { platform_coin.register_token_info(token); }
-
-    fn unregister_token_info(platform_coin: &EthCoin, ticker: &str) { platform_coin.remove_erc20_token_info(ticker); }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))] mod tests;
