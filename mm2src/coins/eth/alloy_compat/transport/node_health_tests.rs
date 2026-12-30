@@ -596,6 +596,7 @@ fn t35_52_a_kind_that_stays_unknown_is_asked_for_once_after_a_check() {
 
     // The next check asks, and so does the first read after it.
     assert_eq!(block_on(direct.check(now_float())), Ok(()));
+    wait_until("the question for the version of the check", || versions() == 3);
     assert!(read() >= SILENCE, "the first read after a check does not ask");
     assert_eq!(versions(), 4);
     assert_eq!(health(&nodes, 0).row, 0);
