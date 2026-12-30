@@ -133,6 +133,54 @@ fn the_answers_of_a_broadcast_are_told_apart() {
     assert_eq!(answer_kind(Some("66: insufficient fee")), AnswerKind::RefusedForFee);
 }
 
+/// CRD ch.51 T92 (§51.6M, status note of 2026-12-30, item 2; mutation s7): a refusal for the signatures alone is its
+/// own answer, with its group. It takes the place of the other answer only: in a text that also holds a refusal for
+/// the fee, a pending claim that cannot be replaced or an input that is missing or spent, that answer wins, and a node
+/// that holds the replacement already still means it was sent. A script error that is not one of a signature check
+/// stays an other answer.
+#[test]
+fn t92_a_refusal_for_the_signatures_is_told_apart_only_alone() {
+    const SIG_TYPE: &str = "16: old-style-sig-fork-id";
+    const SIGNATURE: &str = "16: mandatory-script-verify-flag-failed (Signature must use SIGHASH_FORKID)";
+    assert_eq!(
+        answer_kind(Some(SIG_TYPE)),
+        AnswerKind::RefusedForSignatures(SignatureRefusal::SignatureType)
+    );
+    assert_eq!(
+        answer_kind(Some(SIGNATURE)),
+        AnswerKind::RefusedForSignatures(SignatureRefusal::Signature)
+    );
+    for (other, kind) in [
+        ("66: min relay fee not met, 200 < 300", AnswerKind::RefusedForFee),
+        (
+            "66: insufficient fee, rejecting replacement 0a0b; new feerate 0.0001 <= old feerate 0.0001",
+            AnswerKind::RefusedForFee,
+        ),
+        ("64: non-BIP125-replaceable", AnswerKind::NotReplaceable),
+        ("bad-txns-inputs-missingorspent", AnswerKind::InputMissingOrSpent),
+        ("258: txn-already-known", AnswerKind::Sent),
+    ] {
+        for refusal in [SIG_TYPE, SIGNATURE] {
+            assert_eq!(
+                answer_kind(Some(&format!("{other}; {refusal}"))),
+                kind,
+                "the other answer does not win after the refusal for the signatures"
+            );
+            assert_eq!(
+                answer_kind(Some(&format!("{refusal}; {other}"))),
+                kind,
+                "the other answer does not win before the refusal for the signatures"
+            );
+        }
+    }
+    assert_eq!(
+        answer_kind(Some(
+            "16: mandatory-script-verify-flag-failed (Script failed an OP_EQUALVERIFY operation)"
+        )),
+        AnswerKind::Other
+    );
+}
+
 /// Without a backend: a variant the backend holds whose output is not listed is told apart, also an older one; the
 /// output of a variant the backend does not hold says nothing; a list that could not be read is no answer, unless
 /// nothing is held.

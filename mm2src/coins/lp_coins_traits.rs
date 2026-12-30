@@ -1,5 +1,6 @@
 use super::*;
 use crate::claim_fee_limit::ClaimFeeLimit;
+use crate::utxo::utxo_common::SignatureRefusal;
 use keys::Public;
 
 /// The answer of [`SwapOps::check_payment_pays_htlc`].
@@ -130,6 +131,17 @@ pub enum ClaimReplacement {
     /// The nodes answered the broadcast of a replacement and did not take it, for another reason than its fee; the
     /// next attempt comes at its time. The text names no node. Only a UTXO coin answers so (part 4).
     NotTaken(String),
+    /// The nodes refused the replacement for its signatures (CRD ch.51 §51.6M, status note of 2026-12-30, item 2):
+    /// nothing was sent, and the next attempt comes at its time. `refusal` is the group of the refusal; no text of a
+    /// node is kept. Only a UTXO coin answers so (part 4).
+    RefusedForSignatures {
+        refusal: SignatureRefusal,
+        /// The first replacement of the attempt when the nodes refused it for its fee: the fee floor of the next
+        /// attempt, as in [`ClaimReplacement::RefusedForFee`]; `None` otherwise.
+        fee_floor: Option<TransactionEnum>,
+        /// The minimum that refusal named, in base units per kilobyte; `None` without such a refusal.
+        named_min_rate: Option<u64>,
+    },
     /// Nothing was sent for another reason, such as a variant whose state could not be read or a node answer that
     /// the nonce is too low; the next attempt comes at its time. The text names no node.
     NotSent(String),

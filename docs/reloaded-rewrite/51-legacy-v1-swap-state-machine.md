@@ -6775,6 +6775,57 @@ without the read of R141, R145 excepted.
 >
 > The reference was not checked for this note. Test row T91.
 
+> **Status note (2026-12-30, Reloaded-original, clean side).** *The
+> signature refusal of a broadcast again and of a fee raise.* The note of
+> 2026-12-29 above left out two kinds of broadcast. This note adds them,
+> with the same two groups (its item 1) and the same two phrases (its
+> item 2). No existing sentence changes, except R138 item 3 as item 1
+> below says.
+>
+> 1. *A broadcast again of the same bytes.* The broadcasts of R138 in the
+>    claim stage of both roles, and the broadcast of the recorded claim in
+>    the recovery of a finished swap, that the servers refuse with a
+>    refusal of one of the two groups write one line at the error level
+>    with the swap, the role, the coin, the step "claim broadcast" and the
+>    phrase. Apart from that line the outcome still changes nothing: R138
+>    item 3 otherwise stays as it is, the debug line stays, and no event,
+>    no entry of the record file and no try changes.
+> 2. *A fee raise.* When the servers refuse a replacement of the claim at
+>    a raised fee (plan `legacy-claim-finality-and-fee-raise`, part 4)
+>    with a refusal of one of the two groups, the answer of the coin says
+>    so, with the group and with no text of a server, and the swap writes
+>    one line at the error level as in item 1, with the step "claim fee
+>    raise". The raise then goes on as after any other answer that did
+>    not take the replacement: nothing was sent, and the next attempt
+>    comes at its time. When the first replacement of an attempt was
+>    refused for its fee and the one at the minimum the refusal named is
+>    refused for its signatures, the line is written as well, and the
+>    floor that the first refusal set stays for the next attempt. This
+>    holds for a refusal that gives no other reason. A text that also
+>    holds one of the other answers of a replacement (a refusal for the
+>    fee, a pending claim that cannot be replaced, an input that is
+>    missing or spent, or a node that holds the replacement already)
+>    keeps that answer as before and writes no line; after a refusal for
+>    the fee, the replacement at the minimum it named follows as before.
+> 3. *How often.* In one run of the claim stage the line of a step is
+>    written at the first such refusal only; the later ones of that step
+>    give the debug lines they give now. A restart starts a new run. The
+>    broadcasts of these steps come every few minutes until the claim is
+>    in, so one line per refusal would repeat the same advice for hours.
+>    The broadcast of the recorded claim in a recovery writes its line at
+>    each call that is refused so (the maintainer's decision of
+>    2026-12-30).
+> 4. *The answer of `recover_funds_of_swap`.* When the text of a claim's
+>    failure holds a refusal for the fee, a refusal of one of the two
+>    groups and the marker of an undetermined answer, the kind for the
+>    fee wins over the kind of an undetermined answer, as it does without
+>    the refusal of the signatures, and the phrase comes first in it, as
+>    item 3 of the note above says. No order of that answer changes.
+>
+> A send of a claim after one was mined and failed (R130), and a new claim
+> at another nonce after a fee raise, are not covered by this note. The
+> reference was not checked for this note. Test row T92.
+
 ## 51.7 Bound Message Contract
 
 **R41.** *Six message kinds, one envelope.* The legacy swap message
