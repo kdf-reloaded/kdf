@@ -424,6 +424,13 @@ and the pay-to-script-hash output; (4) reuse the chapter-bound
 version-one output-generation and broadcast helpers; (5) return
 the funding transaction.
 
+> **Pointer (2026-12-30, Reloaded-original, clean side).** For a swap
+> state, the taker funding of R16 and the maker payment of R11 are signed
+> once and saved before their broadcast, and a saved transaction is
+> broadcast again as it is. See
+> [Chapter 52](52-swap-v2-state-machine.md), the status note of 2026-12-30
+> after R44. R11 and R16 are unchanged.
+
 **R17.** `validate_taker_funding` MUST: (1) parse the funding
 transaction; (2) reconstruct the expected script via the R8
 builder; (3) verify the output at the bound default index equals
@@ -1270,4 +1277,9 @@ non-participation noted in chapter 16 R23.
   §15.11 on the key `swap_v2_1`.* Written from this repository's own code
   and the cleared facts of chapter 59 R59.4.7. The forbidden corpus was not
   consulted, and it needs no Dirty Gate pass. No cleared sentence was
+  edited.
+- *Reloaded-original addition (2026-12-30): the pointer after R16 on the
+  funding and the maker payment saved before their broadcast.* Written
+  from this repository's own code and chapter 52. The forbidden corpus was
+  not consulted, and it needs no Dirty Gate pass. No cleared sentence was
   edited.

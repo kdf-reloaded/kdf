@@ -1635,6 +1635,45 @@ happen.
 > are the sends of an NFT swap. The aborts of R44 stay for a send that the
 > backend neither takes nor shows.
 
+> **Status note (2026-12-30, Reloaded-original, clean side; maintainer's
+> decision of 2026-12-30).** *The taker funding and the maker payment are
+> saved before their broadcast.* On standard UTXO coins, the two states that
+> pay from the wallet, `Negotiated` (the taker funding) and
+> `TakerFundingReceived` (the maker payment), sign their transaction once
+> and save its bytes before they broadcast it. This meets R4 and T2 for the
+> two sends. For these coins it replaces the sentence of the note above that
+> says these sends are not changed. On other coins the two sends are
+> unchanged.
+>
+> 1. *Where.* In a file of the swap's own outside the swap database
+>    (chapter 44, the status update of 2026-12-30 in §44.9A.4). The row of
+>    the swap and its event list are not changed, so a record of the
+>    reference and a record of an earlier release load as before. The
+>    bytes are in no RPC answer, no event and no message until the
+>    broadcast. The maker saves its funding-spend preimage and signature
+>    with the payment in the same write, because the event of its next
+>    state carries them.
+> 2. *A step that runs again.* Each of the two states reads the file first.
+>    With saved bytes, it broadcasts them again as chapter 51 R27a item 3
+>    states for saved bytes, and signs nothing. A transaction the backend
+>    already has counts as sent, and the state goes on as after its first
+>    send. When the saved transaction is not taken, the state aborts with
+>    the reason of a failed send that it has today. A file that cannot be
+>    read ends the run, the state's event is not stored, and the swap
+>    resumes at that state at the next start.
+> 3. *The node is stopping.* A failed saved-first send while the node is
+>    stopping is not stored (item 1 of the status note of 2026-12-15 after
+>    R9). Item 2 of that note stays for the sends that are not saved
+>    first.
+> 4. *The taker's funding information.* The repeat of the taker's
+>    funding-information message runs in `TakerFundingSent`, as R28
+>    states, for that state's whole wait, also after a resume at that
+>    state.
+>
+> The events and the reason vocabularies of R22 and R36 are unchanged. The
+> reference was not checked for this note. Test rows T2 (its status note
+> of 2026-12-30), T21 and T24.
+
 **R45.** *No counterparty penalty.* The version-two machines MUST NOT
 record a counterparty penalty on any transition. The legacy penalty
 contract of chapter 51 R40 is legacy-only, and its interaction with
@@ -2716,6 +2755,23 @@ payment already broadcast, the funding already spent, the spend already
 on chain — completes without producing a second transaction and without
 failing on an elapsed deadline.
 
+> **Status note (2026-12-30, Reloaded-original, clean side).** *The two
+> sends saved first (the status note of 2026-12-30 after R44).* For a
+> taker at `Negotiated` and a maker at `TakerFundingReceived`, on standard
+> UTXO coins:
+>
+> 1. the signed bytes are saved before any broadcast, and a save that
+>    fails broadcasts nothing;
+> 2. a re-entry after the save and before the broadcast broadcasts the
+>    saved bytes and signs nothing;
+> 3. a re-entry after the broadcast and before the state's event counts
+>    the saved transaction as sent and signs nothing;
+> 4. a saved transaction the backend does not take aborts with the
+>    state's existing reason, and a file that cannot be read ends the run
+>    without an event;
+> 5. a record of the reference at either state resumes with nothing
+>    saved, and a save leaves the row and its events unchanged.
+
 **T3.** *Refusal on each of the seven maker conditions.* Seven
 maker-side tests, one per row of R38, drive the maker into that
 condition and assert that a negative acknowledgement is broadcast
@@ -3485,3 +3541,10 @@ divergence rather than resolving it.
   R61, R62, chapter 17 §17.5.3 and this repository's code. No
   forbidden-class input, so chapter 01 R38 is not engaged and no gate
   pass is required. No cleared sentence was edited.
+- *Clean-side addition of 2026-12-30:* the status note of that date after
+  R44 (the taker funding and the maker payment saved before their
+  broadcast) and the status note of that date after T2. Reloaded-original;
+  it rests on R4, R8, R9 and its note of 2026-12-15, R28, T2, chapter 51
+  R27a, chapter 44 §44.9A and this repository's code. No forbidden-class
+  input, so chapter 01 R38 is not engaged and no gate pass is required.
+  No cleared sentence was edited.
