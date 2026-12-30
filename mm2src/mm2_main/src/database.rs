@@ -122,7 +122,9 @@ pub async fn init_and_migrate_db(ctx: &MmArc) -> Result<(), DbInitError> {
         },
         Err(e) => {
             debug!("Error '{}' on getting current migration. The database is either empty or corrupted, trying to clean it first", e);
-            clean_db(ctx);
+            if let Err(e) = clean_db(ctx) {
+                error!("Error {} on SQLite database cleanup", e);
+            }
         },
     };
 
@@ -146,14 +148,14 @@ fn init_db(ctx: &MmArc) -> SqlResult<()> {
     conn.execute_batch(init_batch)
 }
 
-fn clean_db(ctx: &MmArc) {
+/// Drops the `migration` and `my_swaps` tables, each only when it exists, so a new, empty database cleans up
+/// without an error.
+fn clean_db(ctx: &MmArc) -> SqlResult<()> {
     let conn = ctx.sqlite_connection();
-    if let Err(e) = conn.execute_batch(
-        "DROP TABLE migration;
-                    DROP TABLE my_swaps;",
-    ) {
-        error!("Error {} on SQLite database cleanup", e);
-    }
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS migration;
+                    DROP TABLE IF EXISTS my_swaps;",
+    )
 }
 
 async fn migration_1(ctx: &MmArc) -> Vec<(&'static str, Vec<String>)> { fill_my_swaps_from_json_statements(ctx).await }
@@ -737,6 +739,59 @@ mod tests {
         block_on(init_and_migrate_db(&ctx)).unwrap();
 
         assert_gleec_state_15_columns(&ctx);
+    }
+
+    fn table_exists(ctx: &MmArc, table: &str) -> bool {
+        let conn = ctx.sqlite_connection();
+        conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [table],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+            > 0
+    }
+
+    #[test]
+    fn cleanup_of_fresh_database_succeeds() {
+        let ctx = setup_test_ctx();
+
+        clean_db(&ctx).unwrap();
+    }
+
+    #[test]
+    fn cleanup_drops_my_swaps_when_migration_is_missing() {
+        let ctx = setup_test_ctx();
+        ctx.sqlite_connection().execute_batch(CREATE_MY_SWAPS_TABLE!()).unwrap();
+        assert!(table_exists(&ctx, "my_swaps"));
+        assert!(!table_exists(&ctx, "migration"));
+
+        clean_db(&ctx).unwrap();
+
+        assert!(!table_exists(&ctx, "my_swaps"));
+    }
+
+    #[test]
+    fn cleanup_failure_is_returned() {
+        let ctx = setup_test_ctx();
+        seed_ledger(&ctx, 1..=1);
+        ctx.sqlite_connection()
+            .execute_batch("PRAGMA query_only = ON;")
+            .unwrap();
+
+        assert!(clean_db(&ctx).is_err());
+        assert!(table_exists(&ctx, "migration"));
+    }
+
+    #[test]
+    fn fresh_database_init_cleans_up_and_migrates_to_latest_state() {
+        let ctx = setup_test_ctx();
+        // A new database has no migration ledger, so the start-up takes the cleanup path.
+        assert!(get_current_migration(&ctx).is_err());
+
+        block_on(init_and_migrate_db(&ctx)).unwrap();
+
+        assert_eq!(get_current_migration(&ctx).unwrap(), LATEST_MIGRATION_STATE);
     }
 
     #[test]
