@@ -290,7 +290,13 @@ fn t35_50_a_node_down_at_enable_is_used_after_its_hold() {
         }
     };
     // The coin is enabled by the other node and does not wait for the end of this check, whose failure starts a hold.
-    assert!(wait_for(60, &|health| health.row > 0).row > 0, "the check does not end");
+    // The hold's time can pass under load before this look, but its record stays until something ends the hold: the
+    // node is still down, so nothing does.
+    let held = |health: &NodeHealth| health.row > 0 && health.hold_until.is_some();
+    assert!(
+        held(&wait_for(60, &held)),
+        "the node is not held after its check at enable"
+    );
     second_down.store(false, AtomicOrdering::SeqCst);
     // One check over loopback HTTP, bounded by the 10 s of the coin, brings the node back. Under load the request can
     // still find the failed check of the enable ending and go by it, or the new check can run past its bound and put
@@ -604,6 +610,7 @@ fn a_coin_with_a_host_down_at_enable_is_judged_by_its_configured_hosts() {
             started.elapsed().as_secs() < 120,
             "the second host does not pass its check: {failure:?}"
         );
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
     assert_eq!(block_on(coin.swap_evidence_ready()), Ok(()));
 }

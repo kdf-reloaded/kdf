@@ -733,13 +733,13 @@ fn t35_37_a_slow_first_node_wins_over_a_second_node_that_fails_at_once() {
     asked_once(&sender, &["a.test", "b.test"]);
     assert_eq!(transport.order_labels(), [A, B], "the answering node is first");
 
-    // The rotation follows the node that answered, not the node asked last: B is slow and answers once C has been
+    // The rotation follows the node that answered, not the node asked last: B is slow and answers 2 s after C has been
     // asked at the cutoff, A and C fail at once.
     let b = HeldReply::default();
     let (transport, sender) = stub_transport(&[A, B, C], SLOW_CUTOFF, move |call| match call.host.as_str() {
         "b.test" => b.hold(call),
         "c.test" => {
-            b.release(|request| Reply::Body(result_body(request, r#""0xbbb""#)));
+            b.release(|request| Reply::BodyAfter(scaled(2.), result_body(request, r#""0xbbb""#)));
             Reply::Fail("HTTP 429 Too Many Requests".to_owned())
         },
         _ => Reply::Fail("HTTP 429 Too Many Requests".to_owned()),
