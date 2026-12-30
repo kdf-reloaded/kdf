@@ -142,6 +142,9 @@ waiting forever; here the workflow always starts and the required check always r
   nothing. Remove the label to return to the normal behavior.
 - **On any branch:** Actions → Tests → "Run workflow", with `force_full` checked (the default).
   With `force_full` unchecked, a manual run follows the same reuse rules as a push.
+  A manual run of a pull request's branch reports on the same head commit. If it is cancelled,
+  its failed `tests-passed` stays on that commit until a newer run reports; a manual run with
+  `force_full` unchecked then adds a passing one.
 - **For everything:** raise `EPOCH` in `scripts/ci-fingerprint.sh` by one. Every earlier result
   becomes unusable. Do this after a change of a build input that is not a tracked file, for
   example a repository secret or variable that a job reads.
