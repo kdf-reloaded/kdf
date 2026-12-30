@@ -349,6 +349,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`v1-watchers-more-families`](docs/plans/v1-watchers-more-families.md) — Step 1 names its planned
   follow-ups: the end of the shorter pause, the back-off, and the unclear look from the refund deadline on. In
   PR #764.
+- [`v1-watchers-more-families`](docs/plans/v1-watchers-more-families.md) — a progress note for PR 1f: the end of
+  the shorter pause and the back-off are built; in PR #W1F.
+- [`v2-swap-watchers`](docs/plans/v2-swap-watchers.md) — the v1 part of decisions 16 and 17 is built; in PR #W1F.
 
 ## [0.6.1-beta.1] — 2026-12-28
 
