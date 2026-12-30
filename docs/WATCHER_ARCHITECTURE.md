@@ -498,9 +498,9 @@ ahead, and each further round that changes nothing doubles the pause, from `sear
 to one hour with the spread, as the reads of the secret do. A round that finds a change goes back to the
 interval. Two conditions keep a wait from backing off too early:
 
-- a wait backs off only while no spend of either payment, or of the v2 funding, is seen and not final. While
-  such a spend is seen, a look can still win or lose something, and the pause stays `search_interval` with the
-  spread;
+- a wait backs off only while no spend of either payment, or of the v2 funding, is seen that is not yet final.
+  While such a spend is seen, a look can still win or lose something, and the pause stays `search_interval`
+  with the spread;
 - a held v2 refund of the funding or of the maker payment backs off only once it has been held for as long as
   the refund margin. A refund is held while it is due and the chain does not accept it yet, or while a look
   stays unclear.
@@ -513,8 +513,11 @@ an unclear look at the taker payment no longer holds the watcher's refund of the
 
 - a refund that the chain cannot take is refused and costs nothing, while a refund that is never sent can cost
   the taker its payment, and a watcher has no operator who could repair its backend in time;
-- the condition on the maker payment stays (section 7.7: not claimed, or refunded). For that look the answer of
-  one host is taken when the other is silent;
+- the condition on the maker payment stays, and here it does not depend on whether a maker's claim was seen:
+  each refund sent on an unclear look at the taker payment needs, in the same round, a clear look that found
+  the maker payment not claimed, or refunded (section 7.7);
+- for that look the answer of one host is taken when the other is silent. That is a deliberate exception to
+  the agreement of two hosts that the looks of a swap otherwise need, for this one look;
 - between two attempts the watcher changes the pair of hosts it asks, and leaves out a host that disagreed or
   was silent in the attempt before;
 - the v2 refunds of the funding and of the maker payment have no deadline and keep the hold.
@@ -865,8 +868,8 @@ Planned:
 
 | What | Plan |
 |---|---|
-| For the v1 taker jobs: the shorter pause ends at the maker payment's lock time, and long waits back off (section 7.6) | [`v1-watchers-more-families`][p-v1f], step 1 (a later part); [`v2-swap-watchers`][p-v2], decisions 16 and 17 |
-| For the v1 taker jobs: from the refund deadline on an unclear look at the taker payment does not hold the refund, and the pairs of hosts change between attempts (section 7.6) | [`v2-swap-watchers`][p-v2], decision 18 |
+| For the v1 taker jobs: the shorter pause ends at the maker payment's lock time, and long waits back off (section 7.6) | [`v1-watchers-more-families`][p-v1f], Step 1, planned follow-ups; [`v2-swap-watchers`][p-v2], decisions 16 and 17 |
+| For the v1 taker jobs: from the refund deadline on an unclear look at the taker payment does not hold the refund, and the pairs of hosts change between attempts (section 7.6) | [`v1-watchers-more-families`][p-v1f], Step 1, planned follow-ups; [`v2-swap-watchers`][p-v2], decision 18 |
 | v1 taker jobs for ARRR, SLP and Siacoin | [`v1-watchers-more-families`][p-v1f], steps 2 to 4 |
 | v1 maker-side jobs | the same plan, step 5 |
 | v1 refund-only jobs for QRC20 and TRON; EVM and ERC-20 through the reward form | the same plan, steps 6 and 7 |
