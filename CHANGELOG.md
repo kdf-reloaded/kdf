@@ -24,7 +24,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   version two. *A wallet application that offers trading for such coins must hide it.* Swaps already running and
   swaps resumed from storage go on as before; withdraws and the other wallet functions of these coins are not
   changed. A Tendermint coin without a local key was already refused at order placement and is now also refused at
-  swap start. Detail: PR #PRNUM; CRD ch.05, status note of 2026-12-30 after R56.
+  swap start. Detail: PR #775; CRD ch.05, status note of 2026-12-30 after R56.
 - **A watcher node's stored jobs get a new file layout.** The file `RELOADED_WATCHER_JOBS.db` gets one more value
   per job, and its layout version rises by one. An older version refuses the whole file, so *after a downgrade a
   watcher does not resume the jobs it had in progress*; it starts new jobs as before. After an upgrade, a job stored
