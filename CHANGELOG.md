@@ -424,7 +424,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   23 to 28. In PR #771.
 - [`taproot-withdraw`](docs/plans/taproot-withdraw.md) — new, planning: a withdraw to a Taproot address (send only),
   with the address decoding of BIP-350, the coins-file key `taproot_send` by which a coin opts in, BTC first, the
-  tests, the lab row and the hardware wallet row.
+  tests, the lab row and the hardware wallet row. In PR #786.
 
 ## [0.6.2-beta.1] — unreleased
 
