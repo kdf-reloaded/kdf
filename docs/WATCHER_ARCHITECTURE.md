@@ -612,7 +612,7 @@ limits (all steps)" and the progress note of 2026-12-28.
 
 ### 7.9 The v1 taker job as built
 
-The v1 taker jobs on `dev` follow sections 7.1 to 7.8 since PR #757, and the back-off of section 7.6 since PR #W1F.
+The v1 taker jobs on `dev` follow sections 7.1 to 7.8 since PR #757, and the back-off of section 7.6 since PR #772.
 These changes are not in a release yet. Five details are particular to these jobs:
 
 - **Rounds by phase.** In every wait that follows the taker payment after a claim or a refund, a round works by
@@ -683,7 +683,7 @@ Reading the table:
   is due at 11,700, and the chain answers "not yet". The watcher looks again every 300 s, from 14,970 every
   60 s, and exactly at 14,970 and at 15,150. A maker's claim that appears meanwhile is found in the next round.
   From 15,600 on, rounds that change nothing double the pause while no spend is seen that is not final: 300, 600,
-  1,200, 2,400, then 3,600 s. A v1 taker job does so since PR #W1F.
+  1,200, 2,400, then 3,600 s. A v1 taker job does so since PR #772.
 - The job's end: 30 days are 2,592,000 s. A v1 taker job ends at the latest at 15,600 + 2,592,000 = 2,607,600.
   A v2 job ends at the latest at 23,400 + 2,592,000 = 2,615,400.
 

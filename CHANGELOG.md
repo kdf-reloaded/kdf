@@ -138,7 +138,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   yet. This holds for every wait of the job, also while its refund of the taker payment waits for the taker coin. The
   read of the secret of the maker's claim no longer doubles its pause before that lock time; it keeps the short
   pauses and a look at each deadline, and so does the wait for a claim of the maker payment to become final.
-  Settings and details: [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PR #W1F; CRD ch.09 §9.10B,
+  Settings and details: [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PR #772; CRD ch.09 §9.10B,
   status note of 2026-12-30.
 - **When a node refuses a swap transaction for its signature type, the swap now says so and points to the coins
   file.** A node can refuse a payment, the taker fee, a claim or a refund because the transaction is signed for the
@@ -350,8 +350,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   follow-ups: the end of the shorter pause, the back-off, and the unclear look from the refund deadline on. In
   PR #764.
 - [`v1-watchers-more-families`](docs/plans/v1-watchers-more-families.md) — a progress note for PR 1f: the end of
-  the shorter pause and the back-off are built; in PR #W1F.
-- [`v2-swap-watchers`](docs/plans/v2-swap-watchers.md) — the v1 part of decisions 16 and 17 is built; in PR #W1F.
+  the shorter pause and the back-off are built; in PR #772.
+- [`v2-swap-watchers`](docs/plans/v2-swap-watchers.md) — the v1 part of decisions 16 and 17 is built; in PR #772.
 
 ## [0.6.1-beta.1] — 2026-12-28
 

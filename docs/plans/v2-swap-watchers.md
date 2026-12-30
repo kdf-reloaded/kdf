@@ -166,7 +166,7 @@ The taker jobs and the maker job are built together in the first version (decisi
 - **v1 jobs.** The same rules apply to v1 jobs; that part is built under plan `v1-watchers-more-families`
   (PR #724). Three parts are planned there, as the planned follow-ups of its Step 1: the end of the shorter
   pause at the maker payment's lock time, the back-off (decisions 16 and 17), and decision 18. The first two are
-  built in PR #W1F. Until decision 18 is built, an unclear look at the taker payment holds a v1 job's refund at
+  built in PR #772. Until decision 18 is built, an unclear look at the taker payment holds a v1 job's refund at
   every time.
 
 ## 5. What a watcher checks
