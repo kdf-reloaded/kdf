@@ -134,6 +134,9 @@ form; full record with quotations in §7.
 | Sapling deprecation? | **Not soon;** ≥1 yr notice, first step would be a one‑way pool. Currently open both ways. |
 | 19 Sep `requiredSigs` relevant? | **No.** |
 
+> **Note (2026-12-30):** the maintainer reports that the Sapling deprecation is now expected sooner
+> than the answer above says. No public announcement or date of it was found on 2026-12-30.
+
 **What this changes:** the swap freeze is vindicated by the chain's own maintainer and our
 cut‑off is the conservative one; runtime height derivation is promoted from fallback to
 required; the tree‑state validation is permanent rather than a stopgap; and there is a live

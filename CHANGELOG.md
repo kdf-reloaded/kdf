@@ -306,6 +306,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Plans touched
 
+- [`arrr-ironwood-compatibility`](docs/plans/arrr-ironwood-compatibility.md) — note of 2026-12-30: the maintainer
+  reports that the Sapling deprecation is expected sooner than the Pirate team's answer of 2026-09-28 said.
+- [`arrr-native-and-ironwood-pool`](docs/plans/arrr-native-and-ironwood-pool.md) — note of 2026-12-30: native mode and
+  the Ironwood pool are unparked with raised priority; the Ironwood wallet core comes first, then native mode, both
+  aimed at 0.7.0 but not at any cost.
 - [`claim-care-by-chain-time`](docs/plans/claim-care-by-chain-time.md) — new, planning, in PR #762; step A1 in PR #782,
   which adds decisions 15 and 16 (the legacy maker's end after its resends are used up stays, and a legacy taker's new
   claim after a mined failure comes at most 600 s apart once the counterparty can refund). The care of a swap's own
