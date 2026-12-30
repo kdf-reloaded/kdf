@@ -2191,6 +2191,15 @@ where
     }
 }
 
+/// [`crate::MmCoin::no_local_swap_key`] for a UTXO-family coin: `true` under the Trezor policy, whose key stays on
+/// the device; `false` under a single key and under an HD key policy.
+pub fn no_local_swap_key<T>(coin: &T) -> bool
+where
+    T: AsRef<UtxoCoinFields>,
+{
+    coin.as_ref().priv_key_policy.key_pair().is_none()
+}
+
 /// CRD ch.05 R36 and R44 for a UTXO-family coin: whether the key a legacy swap announces differs from the key
 /// of the address the coin funds its swap payments from.
 ///

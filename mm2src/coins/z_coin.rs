@@ -4148,6 +4148,10 @@ impl InitWithdrawCoin for ZCoin {
 
 #[async_trait]
 impl MmCoin for ZCoin {
+    /// The transparent key the shielded swap keys are derived from; the activation refuses the Trezor policy, so a
+    /// shielded coin always has one today.
+    fn no_local_swap_key(&self) -> bool { utxo_common::no_local_swap_key(self) }
+
     fn swap_evidence_policy(&self) -> crate::SwapEvidencePolicy {
         crate::swap_evidence::effective_policy(crate::swap_evidence::SwapFamily::Zcoin, &self.utxo_arc.swap_evidence)
     }
@@ -4178,7 +4182,7 @@ impl MmCoin for ZCoin {
         if cfg!(target_arch = "wasm32") {
             return true;
         }
-        if self.ironwood_swap_freeze_active() {
+        if self.ironwood_swap_freeze_active() || self.no_local_swap_key() {
             return true;
         }
         let coin_conf = crate::coin_conf(ctx, self.ticker());

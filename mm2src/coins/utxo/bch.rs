@@ -1140,6 +1140,8 @@ impl UtxoStandardOps for BchCoin {
 impl MmCoin for BchCoin {
     fn is_asset_chain(&self) -> bool { utxo_common::is_asset_chain(&self.utxo_arc) }
 
+    fn no_local_swap_key(&self) -> bool { utxo_common::no_local_swap_key(self) }
+
     fn chain_disagreement(&self) -> Option<String> { crate::utxo::electrum_chain_disagreement(&self.utxo_arc) }
 
     fn swap_evidence_policy(&self) -> crate::SwapEvidencePolicy {

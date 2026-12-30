@@ -1379,11 +1379,22 @@ pub trait MmCoin: SwapOps + WatcherOps + MarketCoinOps + fmt::Debug + Send + Syn
 
     fn is_asset_chain(&self) -> bool;
 
-    /// The coin can be initialized, but it cannot participate in the swaps.
+    /// The coin can be initialized, but it cannot participate in the swaps: its coins-file entry says so, or this
+    /// node holds no private key that signs its swap transactions ([`MmCoin::no_local_swap_key`]).
     fn wallet_only(&self, ctx: &MmArc) -> bool {
+        if self.no_local_swap_key() {
+            return true;
+        }
         let coin_conf = coin_conf(ctx, self.ticker());
         coin_conf["wallet_only"].as_bool().unwrap_or(false)
     }
+
+    /// Whether this node holds no private key that signs this coin's swap transactions: the coin was activated under
+    /// a hardware-wallet policy or with an external signer (a browser wallet, a WalletConnect session, a public key
+    /// only). The releases of a swap (claims and refunds) fall due at times nobody chooses, so the node must sign
+    /// them by itself: such a coin is wallet-only, and a new swap with it is refused at its start. A swap that runs
+    /// already, or is resumed, never asks. Every family answers it; a family without such a policy answers `false`.
+    fn no_local_swap_key(&self) -> bool;
 
     fn withdraw(&self, req: WithdrawRequest) -> WithdrawFut;
 
