@@ -3390,11 +3390,6 @@ impl ZCoin {
         native_spendable_and_own_change(&unspents, self.decimals())
     }
 
-    #[cfg(target_arch = "wasm32")]
-    async fn spendable_and_own_change(&self) -> Result<(u64, u64), String> {
-        Err("shielded balance reads are not supported here".to_owned())
-    }
-
     /// What the judgement of the room needs: the figures of [`Self::spendable_and_own_change`] and the coin's fee.
     async fn change_room_inputs(&self) -> Result<((u64, u64), BigDecimal), String> {
         let figures = self.spendable_and_own_change().await?;
@@ -3433,6 +3428,15 @@ impl ZCoin {
             .checked_add(pending_only)
             .ok_or_else(|| "Shielded non-spendable balance overflow".to_owned())
     }
+}
+
+/// The browser build keeps no shielded balance (0.6.1 reports zero there), so there are no figures: the own change is
+/// 0 and the room judgement answers room, quietly.
+#[cfg(target_arch = "wasm32")]
+impl ZCoin {
+    async fn change_room_inputs(&self) -> Result<((u64, u64), BigDecimal), String> { Ok(((0, 0), BigDecimal::from(0))) }
+
+    async fn spendable_and_own_change(&self) -> Result<(u64, u64), String> { Ok((0, 0)) }
 }
 
 /// The spendable value and the value of the node's own unconfirmed change, in zatoshi, from the unspent notes a
@@ -4166,7 +4170,10 @@ impl MmCoin for ZCoin {
                 )
             })
             .collect();
-        let state = if self.is_light() {
+        // The browser build has nothing that changes: one fixed state, so the coin is judged once.
+        let state = if cfg!(target_arch = "wasm32") {
+            Some(crate::ChainRoomState::default())
+        } else if self.is_light() {
             Some(crate::ChainRoomState {
                 shielded: Some((spendable, change)),
                 ..Default::default()
@@ -4188,6 +4195,9 @@ impl MmCoin for ZCoin {
     /// Light mode compares the figures of the wallet database, which a scanned block or an own send moves and which
     /// cost no request to the backend; a native daemon is asked for its height.
     async fn unconfirmed_chain_changed(&self, last: crate::ChainRoomState) -> bool {
+        if cfg!(target_arch = "wasm32") {
+            return false;
+        }
         if self.is_light() {
             return match self.spendable_and_own_change().await {
                 Ok(figures) => last.shielded != Some(figures),
