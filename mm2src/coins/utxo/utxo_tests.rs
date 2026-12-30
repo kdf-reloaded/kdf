@@ -333,6 +333,52 @@ fn test_slp_token_does_not_opt_in_to_watchers_on_a_platform_that_does() {
     assert!(!token.is_supported_by_watchers());
 }
 
+/// The UTXO families answer `MmCoin::no_local_swap_key` from their key policy: the Trezor policy holds no key on
+/// this node, a single key and a software HD key do. Such a coin is wallet-only, so `setprice`, `buy` and `sell`
+/// refuse it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn test_utxo_families_without_a_local_key_are_wallet_only() {
+    use crate::utxo::slp::SlpToken;
+
+    let ctx = MmCtxBuilder::new().into_mm_arc();
+    let fields = || utxo_coin_fields_for_test(UtxoRpcClientEnum::Native(native_client_for_test()), None, false);
+    let hd_fields = || hd_coin_swap_key_tests::hd_fields_at(hd_coin_swap_key_tests::at_address(0));
+    let trezor_fields = || {
+        let mut fields = fields();
+        fields.priv_key_policy = PrivKeyPolicy::Trezor;
+        fields
+    };
+
+    for (coin, keyless) in [
+        (utxo_coin_from_fields(fields()), false),
+        (utxo_coin_from_fields(hd_fields()), false),
+        (utxo_coin_from_fields(trezor_fields()), true),
+    ] {
+        assert_eq!(coin.no_local_swap_key(), keyless);
+        assert_eq!(coin.wallet_only(&ctx), keyless);
+    }
+    for (coin, keyless) in [
+        (QtumCoin::from(UtxoArc::new(fields())), false),
+        (QtumCoin::from(UtxoArc::new(hd_fields())), false),
+        (QtumCoin::from(UtxoArc::new(trezor_fields())), true),
+    ] {
+        assert_eq!(coin.no_local_swap_key(), keyless);
+        assert_eq!(coin.wallet_only(&ctx), keyless);
+    }
+    for (platform, keyless) in [
+        (crate::utxo::bch::bch_coin_without_network_for_test(), false),
+        (crate::utxo::bch::bch_coin_over_fields_for_test(trezor_fields()), true),
+    ] {
+        assert_eq!(platform.no_local_swap_key(), keyless);
+        assert_eq!(platform.wallet_only(&ctx), keyless);
+        // A token signs with its platform coin's key.
+        let token = SlpToken::new(4, "FUSD".into(), primitives::hash::H256::default(), platform, 0);
+        assert_eq!(token.no_local_swap_key(), keyless);
+        assert_eq!(token.wallet_only(&ctx), keyless);
+    }
+}
+
 /// CRD ch.39 R39.5.13 applied to the UTXO family of ch.51 R88 item 3: a standard UTXO coin (KMD among them),
 /// BCH, the QTUM base coin and an SLP token (whose refund is a transaction of its platform chain) retry a refund
 /// the node rejected as non-final and keep every other rejection terminal.
@@ -17595,6 +17641,10 @@ mod claim_fee_limit_tests;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "saved_payment_tests.rs"]
 mod saved_payment_tests;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "v2_saved_send_tests.rs"]
+mod v2_saved_send_tests;
 
 // ------------------------------------------------------------------------------------------------------------
 // Confirmed outputs are spent first (CRD ch.38 R38.5B.4 step 3).

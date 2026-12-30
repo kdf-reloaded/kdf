@@ -11,6 +11,8 @@ use crate::mm2::lp_swap::legacy_claim_wait::scripted::{advance, failed, ident, l
 use crate::mm2::lp_swap::my_swaps_dir;
 use crate::mm2::lp_swap::recovery_record::{load_attempts, record_claim_variant, RecoveryBroadcast, RecoveryEntry,
                                            RecoveryOrigin};
+use crate::mm2::lp_swap::signature_refusal::take_refused_signature_lines;
+use coins::utxo::utxo_common::SignatureRefusal;
 use coins::{CanRefundHtlc, ClaimReplacement, MarketCoinOps, MmCoin, SwapOps, TestCoin};
 use common::block_on;
 use common::log::log_crate::Level;
@@ -1238,4 +1240,112 @@ fn a_variant_missing_from_the_record_that_is_mined_later_ends_the_care_as_done()
     assert!(matches!(events.as_slice(), [
         MakerSwapEvent::TakerPaymentSpendConfirmed
     ]));
+}
+
+// ---- CRD ch.51 T92 (§51.6M, status note of 2026-12-30): the refusal for the signatures of a broadcast again and of a
+// fee raise ----
+
+/// A refusal of a broadcast for the signature type, inside the text of the server.
+const SIGNATURE_TYPE_REFUSAL: &str =
+    "node.example:50002: the transaction was rejected: old-style-sig-fork-id (code 16)";
+/// A refusal of a broadcast of no group of the note.
+const PLAIN_REFUSAL: &str = "node.example:50002: the transaction was rejected: bad-txns-in-belowout (code 16)";
+
+/// The line at the error level of the maker's step `step` for a refusal of the group `refusal`.
+fn maker_line(maker: &Maker, step: &str, refusal: SignatureRefusal) -> String {
+    format!(
+        "Swap {} (maker {step}, ticker): {}",
+        maker.uuid(),
+        refusal.phrase("ticker")
+    )
+}
+
+/// T92 items 1 to 3, maker (mutations s2, s3 and s4): in one run three broadcasts of R138 and three replacements refused
+/// for their signatures write one line of each step, the raise first; neither the broadcasts nor the raises stop.
+#[test]
+fn t92_the_maker_writes_one_line_per_step_in_a_run() {
+    utxo_coin();
+    let entered = start_clock();
+    // The raises come at 300 s, 900 s, ..., the broadcasts at 600 s, 1200 s, ...
+    let maker = Maker::new(entered - 300, entered + 100_000, entered + 10_000);
+    take_refused_signature_lines();
+    script(Chain {
+        raises_fee: true,
+        reads_last: true,
+        broadcast_refusal: Some(SIGNATURE_TYPE_REFUSAL.to_owned()),
+        then_raise: Some(Box::new(|_, _| ClaimReplacement::RefusedForSignatures {
+            refusal: SignatureRefusal::Signature,
+            fee_floor: None,
+            named_min_rate: None,
+        })),
+        then_read: Some(Box::new(move |now, _| match now >= entered + 2_000 {
+            true => Ok(()),
+            false => pending(),
+        })),
+        ..Default::default()
+    });
+    let (next, _) = maker.confirm();
+    assert!(matches!(next, Some(MakerSwapCommand::Finish)), "{next:?}");
+    assert_eq!(times_of("raise"), [300, 900, 1500].map(|s| entered + s));
+    assert_eq!(times_of("broadcast"), [600, 1200, 1800].map(|s| entered + s));
+    let lines = take_refused_signature_lines();
+    assert!(
+        lines
+            == [
+                maker_line(&maker, "claim fee raise", SignatureRefusal::Signature),
+                maker_line(&maker, "claim broadcast", SignatureRefusal::SignatureType),
+            ],
+        "the lines are not one of each step"
+    );
+    for line in &lines {
+        for part in ["node.example", "50002", "sig-fork-id", "code 16"] {
+            assert!(!line.contains(part), "a line holds a part of the server text");
+        }
+    }
+    assert!(maker.variants_of_the_record().is_empty());
+}
+
+/// What a run of the maker's stage on a UTXO coin without raises did when the servers refuse every broadcast of R138
+/// with `refusal`: the operations with their times from the entry, the end of the stage, the record's entries and the
+/// lines at the error level.
+fn r138_run_of_the_maker(refusal: &str) -> (Vec<String>, String, Vec<RecoveryEntry>, Vec<String>) {
+    utxo_coin();
+    let entered = start_clock();
+    let maker = Maker::new(entered, entered + 100_000, entered + 10_000);
+    take_refused_signature_lines();
+    script(Chain {
+        reads_last: true,
+        broadcast_refusal: Some(refusal.to_owned()),
+        then_read: Some(Box::new(move |now, _| match now >= entered + 1_900 {
+            true => Ok(()),
+            false => pending(),
+        })),
+        ..Default::default()
+    });
+    let end = format!("{:?}", maker.confirm());
+    let ops: Vec<String> = with_chain(|c| {
+        c.ops
+            .iter()
+            .zip(&c.op_times)
+            .map(|(op, at)| format!("{op} {}", at - entered))
+            .collect()
+    });
+    (ops, end, maker.entries(), take_refused_signature_lines())
+}
+
+/// T92 item 1, maker (mutation s2): the broadcasts of R138 refused for their signature type write one line in the run,
+/// and otherwise the run is the one of the same script with a refusal of no group: the same operations at the same
+/// times, the same end and events, and no entry of the record. That refusal writes no line.
+#[test]
+fn t92_a_maker_broadcast_refused_for_its_signatures_changes_nothing_but_the_line() {
+    let (ops, end, entries, lines) = r138_run_of_the_maker(SIGNATURE_TYPE_REFUSAL);
+    let (plain_ops, plain_end, plain_entries, plain_lines) = r138_run_of_the_maker(PLAIN_REFUSAL);
+    assert_eq!(lines.len(), 1, "the refused broadcasts are not named once");
+    assert!(lines[0].contains("(maker claim broadcast, ticker): "));
+    assert!(plain_lines.is_empty(), "a refusal of no group is named");
+    assert_eq!(ops.iter().filter(|op| op.starts_with("broadcast")).count(), 3);
+    assert_eq!(ops, plain_ops);
+    assert_eq!(end, plain_end);
+    assert!(end.contains("TakerPaymentSpendConfirmed"), "{end}");
+    assert!(entries.is_empty() && plain_entries.is_empty());
 }

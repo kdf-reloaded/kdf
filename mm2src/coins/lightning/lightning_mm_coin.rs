@@ -5,6 +5,9 @@ use super::*;
 impl MmCoin for LightningCoin {
     fn is_asset_chain(&self) -> bool { false }
 
+    /// No hardware or external-signer policy exists for the family (and it cannot trade at all).
+    fn no_local_swap_key(&self) -> bool { false }
+
     fn get_raw_transaction(&self, req: RawTransactionRequest) -> RawTransactionFut {
         Box::new(self.platform_coin().get_raw_transaction(req))
     }

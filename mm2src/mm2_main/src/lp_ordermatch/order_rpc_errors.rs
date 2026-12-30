@@ -450,6 +450,15 @@ pub enum UpdateMakerOrderError {
     /// The coin's swap key is not the key it pays from under a global-HD login (CRD ch.05 R36, R38).
     #[display(fmt = "{} cannot be swapped under this login: {}", coin, reason)]
     SwapKeyMismatch { coin: String, reason: String },
+    /// This node holds no private key that signs the swap transactions of the base coin (a hardware wallet or an
+    /// external signer). Token, status and text of [`SetPriceError::BaseCoinIsWalletOnly`].
+    #[display(fmt = "Base coin {} is wallet only", coin)]
+    #[serde(rename = "CoinIsWalletOnly")]
+    BaseCoinIsWalletOnly { coin: String },
+    /// The same for the rel coin.
+    #[display(fmt = "Rel coin {} is wallet only", coin)]
+    #[serde(rename = "CoinIsWalletOnly")]
+    RelCoinIsWalletOnly { coin: String },
     #[display(fmt = "Price {} is too low, required: {}", price, threshold)]
     PriceTooLow { price: BigDecimal, threshold: BigDecimal },
     /// The requested minimum volume is below the lowest the pair allows.
@@ -656,6 +665,8 @@ impl HttpStatusCode for UpdateMakerOrderError {
             | UpdateMakerOrderError::OrderBeingMatched { .. }
             | UpdateMakerOrderError::CoinsNotActivated { .. }
             | UpdateMakerOrderError::SwapKeyMismatch { .. }
+            | UpdateMakerOrderError::BaseCoinIsWalletOnly { .. }
+            | UpdateMakerOrderError::RelCoinIsWalletOnly { .. }
             | UpdateMakerOrderError::PriceTooLow { .. }
             | UpdateMakerOrderError::MinBaseVolTooLow { .. }
             | UpdateMakerOrderError::SpendUnsafeVolume { .. }

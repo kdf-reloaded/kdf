@@ -62,8 +62,8 @@ impl EthCoin {
 
     /// [`MmCoin::wallet_only`] with the TRON swap switch given, so a test can evaluate the answer with swaps on.
     pub(crate) fn wallet_only_with_switch(&self, ctx: &MmArc, tron_swaps_available: bool) -> bool {
-        #[cfg(target_arch = "wasm32")]
-        if matches!(self.signer, EthSigner::Metamask(_)) {
+        // A MetaMask or Trezor signer: this node holds no key that signs the coin's swap transactions.
+        if self.no_local_swap_key() {
             return true;
         }
         if self.tron_swaps_switched_off(tron_swaps_available) {
@@ -87,6 +87,9 @@ impl EthCoin {
 #[async_trait]
 impl MmCoin for EthCoin {
     fn is_asset_chain(&self) -> bool { false }
+
+    /// A signer without a local secret: a Trezor device (native) or a MetaMask session (WASM).
+    fn no_local_swap_key(&self) -> bool { self.signer.local_secret().is_none() }
 
     fn swap_evidence_policy(&self) -> crate::SwapEvidencePolicy {
         use crate::swap_evidence::{effective_policy, SwapFamily};
@@ -113,7 +116,8 @@ impl MmCoin for EthCoin {
     /// practical lifecycle point -- order placement (`buy` / `sell` / `setprice`
     /// all gate on `wallet_only`) -- with a clean structured error, instead of
     /// letting it reach and abort inside a later HTLC key-derivation / signing
-    /// path. WASM-only: the MetaMask policy exists only on the browser target.
+    /// path. WASM-only: the MetaMask policy exists only on the browser target. A coin under the Trezor signer
+    /// (native) is wallet-only for the same reason: its key stays on the device ([`MmCoin::no_local_swap_key`]).
     ///
     /// A TRX or TRC20 coin follows its coins-config entry like an EVM coin while [`crate::TRON_SWAPS_AVAILABLE`] is
     /// `true`, and is wallet-only whatever its entry says while it is `false` (CRD ch.21 R-D1, R21.10B.9, R21.B3).

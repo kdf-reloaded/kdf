@@ -33,7 +33,8 @@ use crate::mm2::lp_swap::legacy_claim_wait::{claim_adopted_line, claim_care_limi
                                              CLAIM_WAIT_PACING};
 use crate::mm2::lp_swap::recovery_record::{newest_claim_after, newest_kept_claim, record_claim_variant,
                                            record_confirmed_claim, record_taker_claim_failure};
-use crate::mm2::lp_swap::signature_refusal::{say_refused_signature, with_signature_phrase};
+use crate::mm2::lp_swap::signature_refusal::{say_refused_signature, say_refused_signature_once, with_signature_phrase,
+                                             CLAIM_BROADCAST_STEP};
 use crate::mm2::lp_swap::swap_v2_common::OWN_CLAIM_NOT_CONFIRMED_PHRASE;
 use crate::mm2::lp_swap::{broadcast_p2p_tx_msg, tx_helper_topic, SavedSwap, SavedSwapIo, TransactionIdentifier,
                           WAIT_CONFIRM_INTERVAL};
@@ -305,6 +306,9 @@ struct ConfirmRun<'a> {
     raise: Option<ClaimRaise>,
     /// Whether the race between the claim and the maker's refund is open (see [`SendRun::race_open`]).
     race_open: bool,
+    /// Whether the line of a broadcast of R138 refused for its signatures was written in this run (CRD ch.51 §51.6M,
+    /// status note of 2026-12-30, item 3).
+    broadcast_refusal_said: bool,
 }
 
 impl ConfirmRun<'_> {
@@ -1090,6 +1094,7 @@ impl TakerSwap {
             unread_claim_warned: false,
             raise,
             race_open: false,
+            broadcast_refusal_said: false,
         };
         // The recorded claim is the empty placeholder: the module shows the maker payment claimed, and no claim was
         // sent by this swap. The state of the HTLC is final; nothing is read, sent again or recorded as a claim.
@@ -1564,6 +1569,15 @@ impl TakerSwap {
                 ticker,
                 self.without_node_names(&refusal)
             ),
+        );
+        // CRD ch.51 §51.6M, status note of 2026-12-30, item 1: a refusal for the signatures gets its line as well.
+        say_refused_signature_once(
+            &mut run.broadcast_refusal_said,
+            &self.uuid,
+            "taker",
+            ticker,
+            CLAIM_BROADCAST_STEP,
+            &refusal,
         );
         parse_refusal(&refusal)?;
         if let Some(raise) = run.raise.as_mut() {

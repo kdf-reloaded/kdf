@@ -14,6 +14,7 @@ use super::claim_fee_raise::{raise_pending_claim, send_fresh_claim, start_raise,
 use super::evidence_wait::{clock_secs, refund_in_text};
 use super::payment_retry::without_signed_bytes;
 use super::recovery_record::{record_claim_variant, record_run_send_failure};
+use super::signature_refusal::{say_refused_signature, say_refused_signature_once, CLAIM_BROADCAST_STEP};
 use super::swap_v2_common::log_own_claim_line;
 use super::taker_swap::spend_secret;
 use super::taker_swap::REOPEN_LOOKBACK_SECS;
@@ -171,6 +172,8 @@ pub(super) fn send_legacy_claim(
 pub(super) trait OwnClaim: Sync {
     fn claim_ctx(&self) -> &MmArc;
     fn claim_uuid(&self) -> &Uuid;
+    /// The role the claim belongs to, as the lines name it: "maker" or "taker".
+    fn claim_role(&self) -> &'static str;
     /// The coin of the counterparty's payment, which the claim spends.
     fn claim_coin(&self) -> &MmCoinEnum;
     /// Searches the counterparty's payment for a spend or a refund, within `bound_secs`.
@@ -436,6 +439,9 @@ pub(super) async fn wait_for_own_claim<C: OwnClaim + ?Sized>(
     let mut next_look = wait.entered_at + interval;
     // Whether the race between the claim and the counterparty's refund is open; it stays open until the care ends.
     let mut race_open = false;
+    // CRD ch.51 §51.6M, status note of 2026-12-30, item 3: the line of a refusal for the signatures of a broadcast of
+    // R138 is written once in this run.
+    let mut signature_refusal_said = false;
     loop {
         let now = (pacing.now_secs)();
         // A read may wait at most until the end of the care and the next look; on a coin of R138 at most until the next
@@ -645,6 +651,15 @@ pub(super) async fn wait_for_own_claim<C: OwnClaim + ?Sized>(
                                     "Swap {}: the {} servers did not take the claim's bytes: {}",
                                     uuid, ticker, e
                                 ),
+                            );
+                            // Status note of 2026-12-30, item 1: a refusal for the signatures gets its line as well.
+                            say_refused_signature_once(
+                                &mut signature_refusal_said,
+                                uuid,
+                                party.claim_role(),
+                                ticker,
+                                CLAIM_BROADCAST_STEP,
+                                &e,
                             );
                             // Plan part 4: a minimum that the servers name is a floor of the next replacement.
                             if let Some(raise) = raise.as_mut() {
@@ -868,8 +883,15 @@ pub(super) enum RecordedClaimSent {
 
 /// Broadcasts the bytes of the recorded claim `claim` on `coin`, a coin whose claim is a UTXO-based transaction, for
 /// the recovery of a finished swap whose look found the claimed payment unspent. The bytes are handed over to the
-/// recovery record before the broadcast and the outcome after it, as a covered send path does (R114, R115).
-pub(super) async fn broadcast_recorded_claim(coin: &MmCoinEnum, claim: &TransactionIdentifier) -> RecordedClaimSent {
+/// recovery record before the broadcast and the outcome after it, as a covered send path does (R114, R115). A refusal
+/// for the signatures writes the line of the step "claim broadcast" for `role` in the swap `swap_uuid` at each call
+/// (CRD ch.51 §51.6M, status note of 2026-12-30, items 1 and 3); the answer stays as it is.
+pub(super) async fn broadcast_recorded_claim(
+    coin: &MmCoinEnum,
+    claim: &TransactionIdentifier,
+    swap_uuid: &Uuid,
+    role: &str,
+) -> RecordedClaimSent {
     let tx = match coin.tx_enum_from_bytes(&claim.tx_hex) {
         Ok(tx) => tx,
         Err(e) => return RecordedClaimSent::BuildAnew(format!("the recorded claim cannot be read: {e}")),
@@ -878,7 +900,10 @@ pub(super) async fn broadcast_recorded_claim(coin: &MmCoinEnum, claim: &Transact
     let error = match coin.send_raw_tx_bytes(&claim.tx_hex).compat().await {
         Ok(_) => None,
         Err(text) if answer_means_already_known(&text) => None,
-        Err(text) => Some(without_signed_bytes(text, &claim.tx_hex, "<recorded claim>")),
+        Err(text) => {
+            say_refused_signature(swap_uuid, role, coin.ticker(), CLAIM_BROADCAST_STEP, &text);
+            Some(without_signed_bytes(text, &claim.tx_hex, "<recorded claim>"))
+        },
     };
     match error {
         None => {

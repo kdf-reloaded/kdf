@@ -53,7 +53,7 @@ pub(super) const HEIGHT_POLL_SECS: f64 = 0.02;
 pub(super) const WATCHER_COPY_BOUND_SECS: f64 = 20.;
 
 /// What stands in an error text in place of a signed payment.
-const SIGNED_PAYMENT_PLACEHOLDER: &str = "<signed payment transaction>";
+pub(super) const SIGNED_PAYMENT_PLACEHOLDER: &str = "<signed payment transaction>";
 
 /// What the text of the payment-failed event says after the node's refusal when the deadline ended the wait.
 const SENT_AGAIN_UNTIL_DEADLINE: &str = " (sent again after each new block until the deadline)";

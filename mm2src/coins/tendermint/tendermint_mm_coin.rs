@@ -194,6 +194,10 @@ impl TendermintCoin {
 impl MmCoin for TendermintCoin {
     fn is_asset_chain(&self) -> bool { false }
 
+    /// A hardware, public-key or WalletConnect activation policy (CRD ch.18 R18.11.23a). [`Self::wallet_only`]
+    /// takes the same answer.
+    fn no_local_swap_key(&self) -> bool { !self.activation_policy.has_local_key() }
+
     fn swap_evidence_policy(&self) -> crate::SwapEvidencePolicy {
         crate::swap_evidence::effective_policy(
             crate::swap_evidence::SwapFamily::Tendermint,

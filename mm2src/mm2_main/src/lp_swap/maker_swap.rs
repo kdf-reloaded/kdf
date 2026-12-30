@@ -351,6 +351,8 @@ impl OwnClaim for MakerSwap {
 
     fn claim_uuid(&self) -> &Uuid { &self.uuid }
 
+    fn claim_role(&self) -> &'static str { "maker" }
+
     fn claim_coin(&self) -> &MmCoinEnum { &self.taker_coin }
 
     /// The coin's spend search of the taker payment, bounded (R130 item 2, R138 item 2).
@@ -3202,7 +3204,7 @@ impl MakerSwap {
             // A claim sent again on a coin whose claim is a UTXO-based transaction broadcasts the recorded bytes first.
             if let Some(recorded) = again.as_ref().and_then(|again| again.recorded_bytes.as_ref()) {
                 let ticker = selfi.taker_coin.ticker();
-                match broadcast_recorded_claim(&selfi.taker_coin, recorded).await {
+                match broadcast_recorded_claim(&selfi.taker_coin, recorded, &selfi.uuid, "maker").await {
                     RecordedClaimSent::Taken(transaction) => {
                         return Ok(RecoveredSwap {
                             action: RecoveredSwapAction::SpentOtherPayment,
@@ -6433,6 +6435,52 @@ mod maker_swap_tests {
         assert!(coin.wallet_only(ctx), "{ticker} must be wallet-only for this test");
         block_on(CoinsContext::from_ctx(ctx).unwrap().add_coin(coin.clone())).unwrap();
         coin
+    }
+
+    /// A swap resumed from its record is not refused because its coins hold no key on this node that signs their
+    /// swap transactions: its claims and refunds are how it finishes. The unfinished record loads with its next step,
+    /// and the recovery of a finished one sends the refund.
+    #[test]
+    fn a_saved_swap_of_coins_without_a_local_swap_key_resumes_and_recovers() {
+        TestCoin::no_local_swap_key.mock_safe(|_| MockResult::Return(true));
+        TestCoin::ticker.mock_safe(|_| MockResult::Return("ticker"));
+        TestCoin::swap_contract_address.mock_safe(|_| MockResult::Return(None));
+        TestCoin::check_if_my_payment_sent.mock_safe(|_, _, _, _, _, _, _| {
+            MockResult::Return(Box::new(futures01::future::ok(Some(eth_tx_for_test().into()))))
+        });
+        TestCoin::send_maker_refunds_payment.mock_safe(|_, _, _, _, _, _, _| {
+            MockResult::Return(Box::new(futures01::future::ok(eth_tx_for_test().into())))
+        });
+        TestCoin::search_for_swap_tx_spend_my
+            .mock_safe(|_, _, _, _, _, _, _, _| MockResult::Return(Box::pin(futures::future::ready(Ok(None)))));
+        let coin = MmCoinEnum::Test(TestCoin::default());
+        assert!(coin.no_local_swap_key());
+        let key_pair =
+            key_pair_from_seed("spice describe gravity federal blast come thank unfair canal monkey style afraid")
+                .unwrap();
+        let ctx = test_ctx_with_netid(key_pair);
+
+        let mut unfinished: MakerSavedSwap = json::from_str(MAKER_SAVED_PAYMENT_ERRORED_BUT_SENT).unwrap();
+        unfinished.events.truncate(2);
+        let (_, command) = MakerSwap::load_from_saved(
+            ctx.clone(),
+            coin.clone(),
+            coin.clone(),
+            crate::mm2::lp_swap::recorded_by_maker(unfinished, &ctx),
+        )
+        .unwrap();
+        assert!(command.is_some(), "the swap resumes at its next step");
+
+        let finished: MakerSavedSwap = json::from_str(MAKER_SAVED_PAYMENT_ERRORED_BUT_SENT).unwrap();
+        let (swap, _) = MakerSwap::load_from_saved(
+            ctx.clone(),
+            coin.clone(),
+            coin,
+            crate::mm2::lp_swap::recorded_by_maker(finished, &ctx),
+        )
+        .unwrap();
+        let recovered = block_on(swap.recover_funds()).unwrap();
+        assert_eq!(recovered.action, RecoveredSwapAction::RefundedMyPayment);
     }
 
     /// Funds-safety pin for the Tendermint beta switch: a coin forced wallet-only must not stand in the way of
