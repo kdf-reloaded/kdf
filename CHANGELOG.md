@@ -261,7 +261,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   S11f, in PR #723.
 - [`v2-swap-start`](docs/plans/v2-swap-start.md) — new, planning: the order of work toward starting new
   version-two swaps, the questions for the maintainer and for the Spec Reader, and a check of three older swap
-  plans against what 0.5 and 0.6 built; in PR #720.
+  plans against what 0.5 and 0.6 built; in PR #720. Status note: in 0.7.0 step 6 covers the standard UTXO coins, the
+  EVM family waits for new contracts, and question 3 is answered as opt-in; in PR #771.
 - [`v1-watchers-more-families`](docs/plans/v1-watchers-more-families.md) — new, planning: v1 watchers for ARRR, SLP,
   Siacoin, QRC20, EVM, ERC-20 and TRON, maker-side jobs, watcher follow-ups (first the resend of the maker's claim)
   and B-7; the proposed order and the questions for the reference come first, in PR #724. The time limits take the
@@ -315,7 +316,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   between the legacy and the version-two machines at swap start, the fresh start for UTXO and EVM pairs, with the
   maintainer's decisions; in PR #737. Step 1 progress (the UTXO start and the taker's room check before it); in PR
   #748. The balance check at the first state corrected before step 2; in PR #755. Version two only between nodes
-  of this project (section 3 item 10, the key `swap_v2_1`); in PR #758.
+  of this project (section 3 item 10, the key `swap_v2_1`); in PR #758. Status note: step 2, the EVM start, and
+  the EVM family are deferred until new version-two contracts exist, after 0.7.0; no start in the browser build; in
+  PR #771.
 - [`tendermint-activation-features`](docs/plans/tendermint-activation-features.md) — status note: item 6, the task
   form of `enable_tendermint_token`, is to be built in 0.7.0, mirroring `task::enable_erc20`; item 7, hardware
   signing, is parked until the Trezor firmware supports Cosmos; new section *Tendermint swaps on* (0.7.0), built on
@@ -352,7 +355,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   22. In PR #769. The scope of v2 watcher jobs in 0.7.0: swaps between two standard UTXO coins, coins
   with segwit addresses included; no v2 swap with an EVM coin until new contracts, planned after 0.7.0; no v2 swap in
   the browser build or with a hardware wallet; a v2 swap without a trading fee is watched like any other. Decisions
-  23 to 27. In PR #771.
+  23 to 28. In PR #771.
 
 ## [0.6.1-beta.1] — 2026-12-28
 

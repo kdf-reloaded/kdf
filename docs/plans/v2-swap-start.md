@@ -13,6 +13,13 @@ its own plan, PR and CRD text. Target: 0.7.0.
 > The 0.6.0 release lists version-two swaps as not ready, with four endings that `recover_funds_of_swap` cannot
 > recover yet. This plan is the way from there to a node that starts version-two swaps.
 
+> **Status note (2026-12-30).** Maintainer's decisions of 2026-12-30, recorded in plan
+> [`v2-swap-watchers`](v2-swap-watchers.md), change step 6 and answer question 3. Step 6 covers the standard UTXO
+> coins in 0.7.0; the EVM family is deferred until new version-two contracts exist, which are planned after 0.7.0
+> (decision 23). Question 3 is answered: version two stays opt-in, behind `use_trading_proto_v2`, and is not the
+> default (decision 24). No version-two swap starts in the browser build (decision 25). The text below is not
+> rewritten yet.
+
 ## 1. Starting point (dev at 0.7.0-alpha.1)
 
 - **Resumed swaps only.** Orders and taker requests are built with the legacy version, and a match starts a

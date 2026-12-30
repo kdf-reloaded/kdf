@@ -265,7 +265,8 @@ plan names no release for its steps.
 | EVM, ERC-20 | a pre-signed claim is not possible: the contract takes the receiver from the caller, and the call holds the secret. A pre-signed refund is not workable: it owns one account nonce. Planned (step 7) through the contract's reward form, between KDF Reloaded nodes only | no v2 swap with an EVM coin on either side: every release method of the present v2 contracts accepts only the party it serves as caller and pays only that caller, so no watcher can act. New contracts are planned after 0.7.0 (section 11) |
 | Tendermint | no watcher, as at the reference | a v2 swap does not apply |
 | Solana | no watcher in 0.7.0 (named exception) | no v2 swap in 0.7.0 (named exception) |
-| Lightning, NFT kinds | no swap in 0.7.0, so no watcher (named exceptions) | the same |
+| Lightning | no swap in 0.7.0, so no watcher (named exception) | the same |
+| NFT kinds | out of the watcher plans | no v2 swap in 0.7.0: an NFT swap runs on the v2 EVM contracts (named exception) |
 
 A v2 watcher job exists only for a v2 swap that starts, so the v2 column follows the scope of the v2 swap. A swap
 that pays no trading fee gets no v1 watcher: its message carries an empty fee field, and admission refuses it. The
@@ -274,7 +275,7 @@ checks read no fee transaction.
 
 Sources: [plan `v1-watchers-more-families`][p-v1f], Scope, "What every family needs" and decisions X2, X3 and X7;
 [plan `v1-taker-watchers`][p-v1t], PR 4 and decision D5; [plan `v2-swap-watchers`][p-v2], sections 1 and 10 and
-decisions 23 to 27; [CRD ch.09][ch09], R10a, §9.10B B1 and the third status note of 2026-12-23; [CRD ch.17][ch17],
+decisions 23 to 28; [CRD ch.09][ch09], R10a, §9.10B B1 and the third status note of 2026-12-23; [CRD ch.17][ch17],
 the status note of 2026-12-26 after §17.2.2; section 11.1 for the named exceptions.
 
 ## 5. The message
@@ -853,8 +854,8 @@ they watch. Which coins is a decision of its own.
 
 ### 11.1 Named exceptions for 0.7.0
 
-Release 0.7.0 is meant to cover v1 and v2 swaps and their watchers, except what this table names. "Decision of
-2026-12-30" is a maintainer's decision of that date.
+This table lists what is decided out of release 0.7.0 for v1 and v2 swaps and their watchers. It does not list
+what a plan names no release for: the steps of plan `v1-watchers-more-families` have none (section 4.4).
 
 | What is not done in 0.7.0 | Where it is decided | Why |
 |---|---|---|
@@ -867,8 +868,9 @@ Release 0.7.0 is meant to cover v1 and v2 swaps and their watchers, except what 
 | A v2 swap in the browser build | plan `v2-swap-watchers`, decision 25 | the browser build does not keep the state of a v2 swap yet (CRD ch.52, D7) |
 | A swap with a coin signed by a hardware wallet, v1 or v2 | plan `v2-swap-watchers`, decision 27 | a swap signs with a key the node holds; the hardware signer is refused at the swap sends (CRD ch.50, R50.24, for EVM) |
 | Hardware wallets and external signers in v1 watcher jobs | plan `v1-taker-watchers`, PR 4, decision of 2026-12-23 | a coin opts in only when it holds its private key, as at the reference |
-| Lightning swaps and NFT swaps, and so their watchers | decision of 2026-12-30 | these coins cannot trade in 0.7.0 |
-| Watchers for Solana | decision of 2026-12-30 | Solana swaps have no published program on mainnet yet |
+| Lightning swaps, and so their watchers | plan `v2-swap-watchers`, decision 28 | a Lightning coin cannot trade: an order with one is refused |
+| NFT swaps, and so their watchers | the same plan, decisions 28 and 23 | an NFT swap is a v2 swap on EVM contracts (CRD ch.17), and no v2 swap starts with an EVM coin |
+| Watchers for Solana | plan `v2-swap-watchers`, decision 28 | Solana swaps have no published program on mainnet yet |
 | Solana swaps on mainnet | plan `solana-support`, decision recorded on 2026-12-26 | no mainnet program is deployed, so no coins entry names one |
 | Watchers for Tendermint | plan `tendermint-activation-features`, "Tendermint swaps on", Decided item 3 | as at the reference |
 | Tendermint swaps of a Ledger-backed session or of the public-key form | CRD ch.18, D18.11.10 | a coin without a local key is refused at order time |
@@ -879,7 +881,7 @@ Release 0.7.0 is meant to cover v1 and v2 swaps and their watchers, except what 
 | A v1 watcher for a swap that pays no trading fee | CRD ch.09, R10a | the fee transaction is what shows a watcher that the sender is the taker of a swap that began; without one, admission refuses the message, as at the reference. v2 has no such exception |
 | A watcher announcement, choosing or paying a watcher, an acknowledgment to the party | both watcher plans, scope and section 1 | left to a later protocol version |
 
-Sources: [plan `v2-swap-watchers`][p-v2], sections 1 and 10 and decisions 23 to 27; [plan
+Sources: [plan `v2-swap-watchers`][p-v2], sections 1 and 10 and decisions 23 to 28; [plan
 `v1-watchers-more-families`][p-v1f], Scope, step 1 and decisions X2, X3 and X7; [plan `v1-taker-watchers`][p-v1t],
 the status line, Scope, step 0 and PR 4; [CRD ch.09][ch09], R10a, §9.10A item 11 and §9.12 D5; [CRD ch.17][ch17],
 the status note of 2026-12-26 after §17.2.2.

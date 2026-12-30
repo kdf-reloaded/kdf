@@ -388,6 +388,8 @@ Each phase is one PR or more, with its CRD text, tests and lab rows.
   A family gets its watcher jobs when it gets its v2 swap.
 - **The browser build** (decision 25). No v2 swap starts in the browser build in 0.7.0, so no party there
   publishes a v2 job. Whether a watcher in the browser build takes v2 jobs is decided with phase 1.
+- **Lightning, NFT and Solana** (decision 28). Lightning swaps and NFT swaps are not part of 0.7.0, and Solana
+  swaps get no watcher in it.
 - **Hardware wallets** (decision 27). A swap with a coin signed by a hardware wallet is to be refused, so such a
   party publishes no job. The refusal before anything moves is not built yet.
 
@@ -555,7 +557,8 @@ Maintainer, 2026-12-30:
 22. A job is keyed by the funding identifier, the signer's key and the kind of job. A second message for a held
     key starts nothing, and the first message stays (section 4).
 
-Decisions 23 to 25 and 27 are about the swap itself. They are recorded here for what they mean for watcher jobs.
+Decisions 23 to 25, 27 and 28 are about the swap itself. They are recorded here for what they mean for watcher
+jobs.
 
 23. No v2 swap starts with an EVM coin on either side until new v2 contracts let a watcher act on an EVM leg.
     The new contracts are planned after 0.7.0. Phase 4 of this plan and the half jobs for a pair with one EVM
@@ -570,3 +573,7 @@ Decisions 23 to 25 and 27 are about the swap itself. They are recorded here for 
     (section 9).
 27. A swap with a coin signed by a hardware wallet is a named exception: it is to be refused before anything
     moves, in v1 and in v2; that refusal is not built yet. Such a party publishes no watcher job (section 10).
+28. Lightning swaps and NFT swaps are named exceptions of 0.7.0, and so are watchers for Solana swaps. A
+    Lightning coin cannot trade. An NFT swap is a v2 swap on EVM contracts, so decision 23 holds it. Solana
+    swaps have no published program on mainnet yet (plan [`solana-support`](solana-support.md)). No watcher job
+    exists for any of them (section 10).
