@@ -1307,6 +1307,184 @@ The module refunds an expired HTLC itself; there is no refund message
 > this family, and what the refund-failed event carries, are in §18.11.21
 > (R18.11.62 -- R18.11.68). No sentence of D18.11.3 is changed.
 
+> **Status note (2026-12-29, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-29).** *The refund by the chain, as this project
+> builds it (step S2 of the plan `tendermint-activation-features`).* These
+> points rest on R18.11.12, R18.11.15 -- R18.11.17, D18.11.3, R18.11.62 --
+> R18.11.69, R18.11.83, the note on the refund deadline after R18.11.84,
+> and Chapter 51 R18, R31, R137 and §51.6M. They take no input from the
+> reference. Everything stays behind the Tendermint swap switch. No
+> sentence above is changed.
+>
+> 1. *The expiry height.* The node reads `expiration_height` and
+>    `closed_block` from the module's HTLC record, in both dialects, next
+>    to the state it reads already (R18.11.16). The expiry height is the
+>    one the module records; it is not estimated from `avg_blocktime`.
+> 2. *The wait for the chain's refund.* The family is auto-refundable in
+>    the sense of Chapter 51 R18 and R31. Where a machine would broadcast
+>    the refund of its own payment, it polls the state of its own HTLC
+>    instead, at an interval of the coin's `avg_blocktime` and never more
+>    often than every five seconds:
+>    - `Refunded`: the refund event of item 3, then the events the machine
+>      already writes after a successful refund;
+>    - `Completed`: the counterparty claimed. A taker finds the maker's
+>      claim by the transaction search of R18.11.16 and takes the path it
+>      already takes when it finds that claim. When the search finds no
+>      claim, the taker reads the secret from the module's HTLC record,
+>      which keeps it after a claim in both dialects (public module
+>      source; to be confirmed by a required lab row of step S6), and takes
+>      the same path with that secret, so it claims the maker payment; a
+>      record secret that does not match the swap's secret hash is not
+>      used, and the taker then keeps searching and does not write the
+>      refund-failed event while the HTLC is `Completed`. The search ends
+>      with the refund-failed event, with a text saying that the payment
+>      was claimed by the other side and its secret was not read, once
+>      the maker payment is refunded or the maker coin's refund gate
+>      answers that the maker payment has reached its refund time (by
+>      the wall clock for a coin with the default gate). A maker needs no
+>      claim transaction, because it knows its own secret: the state alone
+>      leads it on (maintainer's decision of 2026-12-29). A maker with a
+>      recorded taker payment claims that payment first, and writes the
+>      refund-failed event only when the claim fails or is past its
+>      deadline; a maker without one writes the refund-failed event at
+>      once;
+>    - `Open`: it keeps polling.
+>
+>    The machine gives up only when the chain height is past the expiry
+>    height plus ten blocks with the HTLC still `Open`, and never before
+>    the refund deadline the machine already has (the payment locktime
+>    plus 3,700 seconds). It then writes the refund-failed event, as
+>    before. The same
+>    rule holds under the base and the multiplied lock choice (R18.11.81),
+>    which settles the note on the refund deadline after R18.11.84.
+> 3. *The refund event (D18.11.3 option (b)).* `MakerPaymentRefunded` and
+>    `TakerPaymentRefunded` carry the identifier of the empty placeholder
+>    (an empty `tx_hex`, and as `tx_hash` the SHA-256 of the empty byte
+>    string, as the correction note after R18.11.69 gives it) with one
+>    more member, `chain_refund`, an object with `htlc_id` (the id of
+>    R18.11.12, upper-case hex) and `closed_block` (the module's closing
+>    height, a number). The member is written only for a refund by the
+>    chain and is optional when read: a record without it reads as
+>    before, and a record with a null payload still reads as a refund by
+>    the coin itself.
+> 4. *Where the refund is shown.* Wherever this node finds a refund by
+>    the chain, its text names the HTLC id and the closing height in place
+>    of the placeholder's hash: the answer of manual recovery (R18.11.64
+>    item 1) and the look of Chapter 51 R137 item 1. The claim until the
+>    claim or the refund is in (Chapter 51 §51.6M) treats a `Refunded`
+>    state as a final refund, as it already does.
+> 5. *Restart and recovery.* A resumed stage that reaches the wait of
+>    item 2 reads the state at once, so a swap whose HTLC the chain
+>    refunded while the node was off writes the refund event of item 3
+>    without waiting for the wall-clock locktime. A taker that waits for
+>    the maker's claim and finds its own HTLC `Refunded` goes to that
+>    wait at once as well (T18.11.18). Manual recovery of a swap whose
+>    record ends with a refund-failed event answers by item 4 and writes
+>    nothing to the record (Chapter 51 R108).
+> 6. *No claim into the expiry block.* Before it broadcasts a claim of a
+>    Tendermint HTLC, in a swap or in manual recovery, the node reads the
+>    HTLC's expiry height. When the current chain height plus one is at
+>    least the expiry height, it broadcasts nothing, spends no fee, and
+>    the claim step fails as a claim the chain refuses does (R18.11.65).
+>    For the Iris dialect this rests on the public module source (the
+>    module refunds an expired HTLC at the start of the block of its
+>    expiry height); the Nucleus dialect is treated the same until the lab
+>    row of T18.11.19 shows otherwise.
+> 7. *The broadcast and its deadline.* The broadcast of a swap
+>    transaction sends nothing once the deadline it is given has passed.
+>    A failure that leaves no doubt that no node received the
+>    transaction, such as no node to send to or a transaction that cannot
+>    be encoded, is a definite failure and is not waited for; this is
+>    decided by the kind of the error, not by its text. A transaction
+>    whose outcome is unknown after it was sent is waited for until it is
+>    included, its delivery fails, or the chain passes its
+>    `timeout_height`; the deadline does not cut that wait short, because
+>    the transaction can be included until then. When the chain height
+>    cannot be read, the wait ends at the time the timeout height is
+>    expected to be reached at the coin's `avg_blocktime`, with an error
+>    that the outcome is unknown. When the height can be read but does
+>    not move, a claim ends its wait with the same error once the height
+>    has stayed the same for the time of `TIMEOUT_HEIGHT_DELTA` (100)
+>    blocks at the coin's `avg_blocktime`, and the claim's retry sends the
+>    same transaction again; the creation of an HTLC keeps waiting through
+>    a chain that does not move (maintainer's decision of 2026-12-29).
+>    Other transactions of the family, such
+>    as staking, are broadcast as before this note (maintainer's decision
+>    of 2026-12-29).
+> 8. *Records read by other implementations.* A record with
+>    `chain_refund` is not guaranteed to load in other implementations;
+>    this project's policy requires loading in one direction only (their
+>    records in this project).
+>
+> Tests (Reloaded-original, without a chain unless named):
+>
+> 1. The HTLC record of each dialect yields its expiry and closing heights.
+> 2. Item 2 for each state, for the maker and the taker, under both lock
+>    choices: `Refunded` writes the event of item 3; `Completed` takes the
+>    claim path; for the taker, a `Completed` state whose claim the
+>    search does not find leads to the claim of the maker payment with
+>    the secret from the HTLC record, and a record secret that does not
+>    match leads to no refund-failed event; `Open` past the expiry height
+>    plus ten and past the machine's refund deadline writes the
+>    refund-failed event, and not before both; the taker's search for a
+>    secret it cannot read ends once the maker payment is refunded or
+>    can be; a maker whose taker-payment HTLC is `Completed` finishes
+>    with its claim counted as confirmed.
+> 3. Item 3: the event round-trips with and without `chain_refund`, and a
+>    reference record with a null payload loads as before.
+> 4. Item 4: the recovery answer and the look name the HTLC id and the
+>    closing height and not the placeholder's hash.
+> 5. Item 5: a resumed swap whose HTLC is `Refunded` writes the refund
+>    event without waiting for the locktime (T18.11.18).
+> 6. Item 6: no broadcast at the current height plus one equal to the
+>    expiry height, a broadcast one block earlier; the lab row of
+>    T18.11.19 for both dialects.
+> 7. Item 7: no send after the deadline; a sent transaction is waited for
+>    up to its timeout height; a failure with no node to send to is not
+>    waited for; the wait ends when the height cannot be read; with a
+>    height that does not move, a claim ends its wait after the time of
+>    100 blocks and its retry sends the same bytes, and an HTLC creation
+>    keeps waiting; a staking broadcast behaves as before.
+>
+> **As built (2026-12-29; PR #761).** The node carries the refund by the
+> chain inside the Tendermint transaction value: the placeholder is the
+> default raw transaction plus the optional `chain_refund` member, so every
+> consumer of a found refund keeps working and the text sites read the
+> member. The refund event identifier gained the optional `chain_refund`
+> member (`htlc_id`, `closed_block`), written only for a refund by the
+> chain. The wait of item 2 is a provided capability of the swap trait
+> (off by default, on for the Tendermint coin and its tokens), so other
+> families are unchanged. For the maker, a `Completed` state found while
+> waiting, with or without the claim transaction found, leads to the claim
+> of a recorded taker payment under the guard of item 6; the refund-failed
+> event, with a text saying that the payment was claimed by the other
+> side, follows only when there is no recorded taker payment or its claim
+> fails. A broadcast failure has a kind set where it arises: not sent (the
+> bytes do not encode, or no node client), refused (a failed check or
+> delivery), a sequence mismatch, or unknown (the node call failed after
+> the send was tried). Only the HTLC creation and claim sends of a swap
+> check their deadline and wait for an unknown outcome as item 7 says;
+> every other broadcast of the family, staking included, behaves as before.
+> The claim guard of item 6 refuses when the HTLC record cannot be read or
+> is missing. A swap send carries its kind, a claim or another send; only a
+> claim measures the time since the read height last rose, and its retry
+> signs again, which at an unmoved height and an unchanged account
+> sequence gives the same bytes. When the HTLC record is `Completed` and
+> the search finds no claim, the coin builds a stand-in claim that carries
+> only the record's secret, after checking it against the secret hash; it
+> is never broadcast, every reader of a found claim reads the secret from
+> it, and a record keeps for it the empty placeholder identifier of item 3
+> without the `chain_refund` member. The stand-in is final: a maker that
+> finds one for the taker payment counts its claim as confirmed without
+> a confirmation read, in the swap and in recovery, and logs name it as
+> read from the HTLC record, not by a hash. Until the stand-in or the
+> claim is found, the taker's refund look keeps waiting and its
+> undetermined-look cap does not end the step; that search ends once
+> the maker coin's refund gate answers that the maker payment has
+> reached its refund time, or the maker payment is refunded. Rebuilding a taker record from a maker record
+> takes the maker's own secret where the identifier is that placeholder.
+> The lab rows of T18.11.19 are not part of this change.
+
 ### 18.11.5 Confirmations, reorgs and claim polling
 
 - **R18.11.18.** *Confirmation rule.* A Tendermint coin and token report

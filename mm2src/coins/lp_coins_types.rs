@@ -124,6 +124,64 @@ pub enum TransactionEnum {
     /// A Solana wire transaction (CRD ch.40 R40.6D.9): the swap's payment, claim, refund and dex fee.
     SolanaTransaction(solana::SolanaSwapTx),
 }
+
+/// A refund the chain made by itself (CRD ch.18, status note of 2026-12-29 after D18.11.3, item 3): the id of the
+/// refunded HTLC and the block height at which the module closed it. A swap record holds it as the member
+/// `chain_refund` of the refund event's identifier.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ChainRefund {
+    /// The HTLC id (upper-case hex).
+    pub htlc_id: String,
+    /// The closing height the module recorded.
+    pub closed_block: u64,
+}
+
+impl TransactionEnum {
+    /// The refund by the chain this transaction stands for: the placeholder of a refunded Tendermint HTLC carries it
+    /// (CRD ch.18 D18.11.3 option (b)). `None` for every real transaction.
+    pub fn chain_refund(&self) -> Option<&ChainRefund> {
+        match self {
+            TransactionEnum::CosmosTransaction(tx) => tx.chain_refund.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Whether this is the stand-in for the claim of a Tendermint HTLC that the node could not find, built from the
+    /// secret the module's record holds (CRD ch.18, status note of 2026-12-29 after D18.11.3, item 2). Its bytes carry
+    /// the secret and were never sent, so a record names it by the empty placeholder and not by them.
+    pub fn is_claim_from_record(&self) -> bool {
+        match self {
+            TransactionEnum::CosmosTransaction(tx) => tx.claim_from_record,
+            _ => false,
+        }
+    }
+
+    /// The identifier a record holds for the stand-in claim of [`Self::is_claim_from_record`]: the bytes and the hash
+    /// of the empty placeholder of D18.11.3 option (b), with the transaction itself left out. `None` for any other
+    /// transaction.
+    pub fn record_claim_placeholder(&self) -> Option<(Vec<u8>, BytesJson)> {
+        match self {
+            TransactionEnum::CosmosTransaction(tx) if tx.claim_from_record => Some((Vec::new(), tx.placeholder_hash())),
+            _ => None,
+        }
+    }
+}
+
+/// What a coin that refunds its payments by the chain shows of its own payment (CRD ch.18, status note of 2026-12-29
+/// after D18.11.3, item 2): the payment is settled (spent by the other side or refunded by the chain), or it is still
+/// open, and then whether the chain is past the point where the wait for its refund ends.
+#[derive(Debug, PartialEq)]
+pub enum OwnPaymentLook {
+    /// The payment is claimed or refunded; the spend or the refund as the coin's search answers it.
+    Settled(FoundSwapTxSpend),
+    /// The payment is still open. `overdue` tells that the chain height is past the expiry height plus the grace of
+    /// blocks, so the chain's refund is no longer awaited.
+    Open { overdue: bool },
+    /// The payment is claimed by the other side, and the claim transaction was not found; the state of the payment
+    /// alone says it. The owner of the payment needs no more, because it knows its own secret.
+    Completed,
+}
+
 /// The debug form names the transaction by its id. An error that keeps a signed transaction, such as
 /// [`TransactionErr::TxRecoverable`], is printed with it, and the content of the transaction does not belong there.
 impl fmt::Debug for TransactionEnum {

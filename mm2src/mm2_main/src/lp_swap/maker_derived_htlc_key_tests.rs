@@ -92,6 +92,7 @@ fn saved_payment() -> TransactionIdentifier {
     TransactionIdentifier {
         tx_hex: eth_tx_for_test().tx_hex().into(),
         tx_hash: vec![0u8; 32].into(),
+        chain_refund: None,
     }
 }
 

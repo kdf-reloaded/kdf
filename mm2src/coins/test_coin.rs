@@ -442,6 +442,20 @@ impl SwapOps for TestCoin {
     /// ch.51, status note of 2026-12-19 after R118, item 4).
     fn reads_own_refund_before_refund_send(&self) -> bool { false }
 
+    /// No refund by the chain unless a test mocks it, so that a test can stand in for a Tendermint coin (CRD ch.18,
+    /// status note of 2026-12-29 after D18.11.3, item 2).
+    fn refunds_own_payment_by_chain(&self) -> bool { false }
+
+    fn chain_refund_poll_secs(&self) -> f64 { 5. }
+
+    async fn look_at_own_payment_for_chain_refund(
+        &self,
+        _payment_tx: &[u8],
+        _secret_hash: &[u8],
+    ) -> Result<crate::OwnPaymentLook, String> {
+        Err("the test coin does not refund by the chain unless mocked".into())
+    }
+
     async fn rebroadcast_recorded_spend(&self, tx_hex: &[u8]) -> crate::broadcast_watch::RecordedRebroadcast {
         crate::broadcast_watch::RecordedRebroadcast::Unknown("the test coin broadcasts nothing unless mocked".into())
     }
