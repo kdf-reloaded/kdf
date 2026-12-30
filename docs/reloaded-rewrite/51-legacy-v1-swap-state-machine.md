@@ -10928,7 +10928,7 @@ reference rows alike.
   copied; the names given are persisted event, member and payload-form
   names and public RPC and error-type names. No sentence of the chapter
   is changed.
-- *Clean-side addition of 2026-12-30 (PR #W01):* the status note at the end of
+- *Clean-side addition of 2026-12-30 (PR #768):* the status note at the end of
   §51.6E on the classification of a spend of a UTXO swap payment by the branch
   its script takes, and on the secret read by its hash. It is
   Reloaded-original, records the maintainer's decisions of 2026-12-29 and
