@@ -208,11 +208,11 @@ advice for the kind: `; try again when the coin's chain moves`.
 default (lp_coins_traits.rs:1324). Both answers of every family carry the stall kind, through one wrapper. The
 wrapper asks the coin's answer first and the stall check only when the coin is ready. That way a coin whose hosts are
 silent shows its own kind, not "no new block for too long". With an empty cache, the first ask waits for the tip
-read. The wrapper bounds that read itself, at 10 s on every path (the value of `PAUSE_JUDGE_TIMEOUT_SECS`). That
-covers `pair_not_ready` on the request and `buy`/`sell` paths too, which have no outer timeout today. A first read
-that fails or does not finish within the bound leaves the stall unjudged: the coin's answer stands, and the next ask
-reads again. The wrapper is
-used by `pair_not_ready`, `new_maker_order_starts_paused` and `refresh_maker_pauses`. As a result:
+read. The wrapper bounds that read itself on every path, by `PAUSE_JUDGE_TIMEOUT_SECS` (10 s). That covers
+`pair_not_ready` on the request and `buy`/`sell` paths too, which have no outer timeout today. A first read that
+fails or does not finish within the bound leaves the stall unjudged: the coin's answer stands, and the next ask
+reads again. The wrapper is used by `pair_not_ready`, `new_maker_order_starts_paused` and `refresh_maker_pauses`.
+As a result:
 
 - the maker's new order starts paused (ordermatch_trading.rs:4171) and is not announced;
 - the maker's orders on a coin that stalls later are paused by the round of the check loop: no keep-alive, and
