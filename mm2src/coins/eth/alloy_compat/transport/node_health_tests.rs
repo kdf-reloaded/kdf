@@ -509,14 +509,20 @@ fn t35_52_the_nonce_kind() {
 fn t35_52_a_late_version_sets_the_kind_and_a_failure_keeps_it() {
     let broken = Arc::new(AtomicBool::new(false));
     let is_broken = broken.clone();
+    // The version is answered when the test releases it, after the check has passed with the chain id.
+    let version = Arc::new(HeldReply::default());
+    let held = version.clone();
     let (outcome, nodes) = check_of("T3550C", move |call| match call.method.as_str() {
         CHAIN_ID => ok(call, r#""0x1""#),
         _ if is_broken.load(Ordering::SeqCst) => Reply::Http(503, None, String::new()),
-        _ => Reply::BodyAfter(0.5 * SILENCE, result_body(&call.request, r#""Parity/v1""#)),
+        _ => held.hold(call),
     });
     assert_eq!(outcome, Ok(()));
     assert_eq!(nodes.places[0].nonce_kind(), NonceKind::Unknown);
     assert_eq!(health(&nodes, 0).left_out, None, "the node waits for its version");
+    wait_until("the question for the version", || version.holds());
+    assert_eq!(nodes.places[0].nonce_kind(), NonceKind::Unknown);
+    version.release(|request| Reply::Body(result_body(request, r#""Parity/v1""#)));
     wait_until("the version", || {
         nodes.places[0].nonce_kind() == NonceKind::ParityNextNonce
     });
@@ -596,6 +602,7 @@ fn t35_52_a_kind_that_stays_unknown_is_asked_for_once_after_a_check() {
 
     // The next check asks, and so does the first read after it.
     assert_eq!(block_on(direct.check(now_float())), Ok(()));
+    wait_until("the question for the version of the check", || versions() == 3);
     assert!(read() >= SILENCE, "the first read after a check does not ask");
     assert_eq!(versions(), 4);
     assert_eq!(health(&nodes, 0).row, 0);
