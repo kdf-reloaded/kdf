@@ -92,7 +92,7 @@ Out, each refused with its own clear error where a Taproot address can reach it:
    - a coin without the key refuses the withdraw and reports the address as not valid;
    - each path of the "Out" list refuses a Taproot address.
 
-   Built in PR #NNN (rule R38.6.2a). No coins entry carries the key before step 3.
+   Built in PR #790 (rule R38.6.2a). No coins entry carries the key before step 3.
 3. **Lab row.** A send on a Bitcoin regtest node to a `bcrt1p…` address of that node: the node accepts the
    transaction, a block confirms it, and the node's wallet sees the output as its own. Then the key in the BTC
    entries of the shared coins file.
