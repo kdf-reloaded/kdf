@@ -461,8 +461,9 @@ Read more: CRD chapter 64, with chapter 35 (EVM), chapter 38 (Electrum) and chap
 
 ### A UTXO coin read through its own daemon
 
-A UTXO coin enabled with the `enable` method uses the coin's own daemon instead of Electrum servers. The node reads
-its balance and its unspent outputs through the daemon's wallet, so the daemon needs the following:
+A UTXO coin enabled in native mode (the `enable` method, or `"mode": {"rpc": "Native"}` of `task::enable_utxo::init`)
+uses the coin's own daemon instead of Electrum servers. The node reads its balance and its unspent outputs through the
+daemon's wallet, so the daemon needs the following:
 
 - *Its wallet, with the node's address in it.* The node signs with its own key, so the address can be watch-only.
   Import it once, for example with `importaddress <address> "" true`; the last argument makes the daemon scan the
@@ -698,6 +699,9 @@ stays the only one. Some daemons accept them only with an option that is off by 
 example, needs `-mempoolreplacement=1`. `true` is refused at activation for KMD, whose claim carries a lock time for its
 interest, and for a coin of the BCH protocol type; a value that is not a boolean is refused too. The setting changes the
 claims of the standard UTXO coins and of QTUM; shielded coins, SLP tokens and QRC20 tokens are not changed.
+On a coin read through its own daemon without a transaction index, each raise that comes due after the claim was
+mined sends one replacement, which the daemon refuses because its input is spent; nothing else follows from it. See
+[A UTXO coin read through its own daemon](#a-utxo-coin-read-through-its-own-daemon).
 
 GLEEC compatibility: both settings are Reloaded-original; the reference was not checked, so no GLEEC-compatible value is
 named. See [`GLEEC_COMPATIBILITY.md`](GLEEC_COMPATIBILITY.md).
