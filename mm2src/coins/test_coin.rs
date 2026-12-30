@@ -420,6 +420,16 @@ impl SwapOps for TestCoin {
         self.extract_secret(secret_hash, spend_tx)
     }
 
+    // As the default of the trait does, but on the stub coin so that a test can script the gate of a payment.
+    async fn can_refund_htlc_of_payment(
+        &self,
+        _payment_tx: &[u8],
+        _secret_hash: &[u8],
+        locktime: u64,
+    ) -> Result<crate::CanRefundHtlc, String> {
+        futures::compat::Future01CompatExt::compat(self.can_refund_htlc(locktime)).await
+    }
+
     fn can_refund_htlc(
         &self,
         locktime: u64,

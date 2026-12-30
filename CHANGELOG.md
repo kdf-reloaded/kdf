@@ -105,6 +105,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 #### Swaps
 
+- **A legacy maker keeps caring for its claim until the chain decides, not for an hour.** The maker's care of its
+  claim of the taker payment no longer ends about an hour after its own payment's lock time. It ends when the claim
+  is confirmed, when the taker's refund of the taker payment is confirmed (the refund of the maker payment follows,
+  as before), or when every resend of a claim that was mined and failed is used up (as before). A swap whose care
+  reaches neither end finishes 30 days after its last lock time with a failed event; nothing is sent after it, and
+  `recover_funds_of_swap` applies. The legacy taker's claim care and claim tries get the same 30-day end. In both
+  roles a claim's fee is raised only after a new block, and the raises go on at the late pace until the care ends.
+  Once the counterparty can refund by chain time, the log says so once, and the pauses between claim tries and
+  resends stop growing: claim tries at most 5 minutes apart, resends of the same claim every 600 s, and a new claim
+  after a mined failure at most 600 s apart instead of hourly. A Tendermint coin answers whether a refund is
+  possible by the HTLC's state and expiry height. Detail: PR #782; plan `claim-care-by-chain-time` step A1; CRD
+  ch.51 §51.6M and ch.18, status notes of 2026-12-30.
 - **A watcher helps the maker's claim confirm.** Once the maker has claimed the taker payment, a watcher sends that
   claim again, as the same bytes, at each search interval until it is confirmed at the swap's confirmation count or
   the job ends. The claim is the maker's own transaction and pays only the maker. A backend that answers that it
@@ -294,15 +306,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Plans touched
 
-- [`claim-care-by-chain-time`](docs/plans/claim-care-by-chain-time.md) — new, planning, in PR #762. The care of a
-  swap's own claim (sending it again and raising its fee) ends only when the claim or the counterparty's refund is
-  confirmed, for legacy and version-two swaps. A party's long waits end 30 days after the swap's last lock time and
-  stay recoverable. The version-two searches for a claim read on instead of ending after an hour. One back-off rule
-  covers party waits; their pauses do not grow while a claim races a refund. Tendermint gets a refund gate by the
-  HTLC's state and expiry height, and its taker's search for the secret ends only on a final refund. A claim fee is
-  raised only after a new block. The stale-tip warning is added to every wait that depends on a chain's time. No
-  order is announced, matched or started on a coin whose chain shows no new block for too long, with a measured
-  block time per family.
+- [`claim-care-by-chain-time`](docs/plans/claim-care-by-chain-time.md) — new, planning, in PR #762; step A1 in PR #782,
+  which adds decisions 15 and 16 (the legacy maker's end after its resends are used up stays, and a legacy taker's new
+  claim after a mined failure comes at most 600 s apart once the counterparty can refund). The care of a swap's own
+  claim (sending it again and raising its fee) ends only when the claim or the counterparty's refund is confirmed, for
+  legacy and version-two swaps. A party's long waits end 30 days after the swap's last lock time and stay recoverable.
+  The version-two searches for a claim read on instead of ending after an hour. One back-off rule covers party waits;
+  their pauses do not grow while a claim races a refund. Tendermint gets a refund gate by the HTLC's state and expiry
+  height, and its taker's search for the secret ends only on a final refund. A claim fee is raised only after a new
+  block. The stale-tip warning is added to every wait that depends on a chain's time. No order is announced, matched or
+  started on a coin whose chain shows no new block for too long, with a measured block time per family.
 - [`evm-call-grouping-and-caching`](docs/plans/evm-call-grouping-and-caching.md) — in progress: Stage 0 (request
   counters and the bot-loop test) in PR #727; Stage 1 items 1 to 6 (cached balance and allowance reads, the wider fee
   reuse) and the order loop's part of item 9 in PR #750. The balance watch of a whole platform with one grouped call

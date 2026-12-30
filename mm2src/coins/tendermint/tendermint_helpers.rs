@@ -1280,10 +1280,84 @@ impl TendermintCoin {
         })
     }
 
+    /// The refund gate of the HTLC of the payment `tx_bytes` (plan `claim-care-by-chain-time`, decision 7), read from
+    /// the module: the chain refunds an expired HTLC by itself, so the gate asks the module, not the clock. See
+    /// [`refund_gate_of_htlc_record`] for the answers. A record or a height that cannot be read answers "not yet".
+    pub(super) async fn refund_gate_of_payment(&self, tx_bytes: &[u8], secret_hash: &[u8]) -> crate::CanRefundHtlc {
+        let not_yet = crate::CanRefundHtlc::HaveToWait(self.block_poll_secs().ceil() as u64);
+        let Ok((htlc_id, _)) = self.htlc_id_of_payment(tx_bytes, secret_hash) else {
+            return not_yet;
+        };
+        let record = match self.query_htlc(htlc_id.clone()).await {
+            Ok(record) => record,
+            Err(e) => {
+                // The node's text can carry its address; it goes to the debug log only.
+                debug!(
+                    "The read of the HTLC {} for its refund gate failed: {}",
+                    htlc_id,
+                    e.get_inner()
+                );
+                return not_yet;
+            },
+        };
+        let state = record.htlc_state();
+        // The height matters only for an open HTLC.
+        let height = match state {
+            Some(super::htlc::HTLC_STATE_OPEN) => match self.current_block().compat().await {
+                Ok(height) => Some(height),
+                Err(e) => {
+                    debug!(
+                        "The read of the height for the refund gate of the HTLC {} failed: {}",
+                        htlc_id, e
+                    );
+                    None
+                },
+            },
+            _ => None,
+        };
+        refund_gate_of_htlc_record(state, record.expiration_height(), height, f64::from(self.avg_blocktime))
+    }
+
     /// The interval at which the chain's refund of an own payment is polled: the coin's `avg_blocktime`, and never
     /// more often than every [`CHAIN_REFUND_MIN_POLL_SECS`] seconds (CRD ch.18, status note of 2026-12-29 after
     /// D18.11.3, item 2).
     pub(super) fn block_poll_secs(&self) -> f64 { f64::from(self.avg_blocktime).max(CHAIN_REFUND_MIN_POLL_SECS) }
+}
+
+/// The longest wait the refund gate of an open HTLC answers, in seconds; the caller asks again after it.
+const REFUND_GATE_MAX_WAIT_SECS: u64 = 3600;
+
+/// The refund gate of an HTLC by what the module's record shows (plan `claim-care-by-chain-time`, decision 7; CRD ch.18):
+///
+/// - refunded: [`crate::CanRefundHtlc::CanRefundNow`]: the chain made the refund;
+/// - completed: never "can refund now": the HTLC is claimed;
+/// - open: "can refund now" when the chain height plus one is at least the expiry height, the threshold at which a claim
+///   is refused (`refuse_claim_at_expiry`); below it "not yet", with the wait for the blocks left at `avg_blocktime`;
+/// - a record without a state or an expiry height, or an open one whose height is not known: "not yet".
+///
+/// `height` is the chain height, read for an open HTLC only.
+pub(super) fn refund_gate_of_htlc_record(
+    state: Option<i32>,
+    expiration_height: Option<u64>,
+    height: Option<u64>,
+    avg_blocktime: f64,
+) -> crate::CanRefundHtlc {
+    use super::htlc::{HTLC_STATE_COMPLETED, HTLC_STATE_OPEN, HTLC_STATE_REFUNDED};
+    let poll = crate::CanRefundHtlc::HaveToWait(avg_blocktime.max(CHAIN_REFUND_MIN_POLL_SECS).ceil() as u64);
+    match state {
+        Some(HTLC_STATE_REFUNDED) => crate::CanRefundHtlc::CanRefundNow,
+        Some(HTLC_STATE_COMPLETED) => crate::CanRefundHtlc::HaveToWait(REFUND_GATE_MAX_WAIT_SECS),
+        Some(HTLC_STATE_OPEN) => match (expiration_height, height) {
+            (Some(expiry), Some(height)) if height.saturating_add(1) >= expiry => crate::CanRefundHtlc::CanRefundNow,
+            (Some(expiry), Some(height)) => {
+                let blocks_left = expiry - height.saturating_add(1);
+                let secs = (blocks_left as f64 * avg_blocktime.max(1.)).ceil() as u64;
+                crate::CanRefundHtlc::HaveToWait(secs.clamp(1, REFUND_GATE_MAX_WAIT_SECS))
+            },
+            _ => poll,
+        },
+        _ => poll,
+    }
 }
 
 /// The end of the wait for a transaction that was sent without an outcome.

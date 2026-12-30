@@ -6834,6 +6834,98 @@ without the read of R141, R145 excepted.
 > at another nonce after a fee raise, are not covered by this note. The
 > reference was not checked for this note. Test row T92.
 
+> **Status note (2026-12-30, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-29 and 2026-12-30; plan `claim-care-by-chain-time`,
+> step A1).** *A legacy swap's care of its own claim ends on a chain fact.*
+> No sentence above is changed. Where R19, R128 to R133, R137, R138 or the
+> fee raise notes above say otherwise for the points below, this note wins.
+>
+> 1. *The maker's ends.* `STAGE-CONFIRM-SPEND` (R133) has no cut-off by the
+>    wall clock any more: the maker refund deadline of R18 no longer ends
+>    it. It ends in one of four ways:
+>    - *Confirmed*: R133 item 1, unchanged.
+>    - *Lost*: a look at the taker payment finds the taker's refund of it
+>      with the swap's taker-coin confirmation count, at least one; a
+>      refund by the chain is final at once. The stage emits
+>      `TakerPaymentSpendConfirmFailed` and `MakerPaymentWaitRefundStarted`,
+>      and the refund chain follows with the look of R82, as R133 item 2
+>      states. A refund below that count ends nothing.
+>    - *Attempts used up*: the claim is mined and failed with no attempt
+>      left in this run, as R133 item 2 states, unchanged; no claim is sent
+>      after it.
+>    - *30 days* after the swap's last lock time (the later of the two
+>      payment lock times), by the wall clock:
+>      `TakerPaymentSpendConfirmFailed` alone, then `STAGE-FINISH`. No
+>      claim, refund or other send follows. The text opens with the fixed
+>      phrase of R131 item 3 and says that `recover_funds_of_swap`
+>      applies.
+>
+>    The look at the taker payment is made at the interval of R138 on every
+>    coin, not only where R138 broadcasts, so a refund is seen on every
+>    coin. A read that cannot be trusted ends nothing.
+> 2. *The taker's ends.* The confirm stage (R128 to R131) keeps its ends.
+>    It and the claim tries of R137 get the 30-day end of item 1:
+>    `MakerPaymentSpendConfirmFailed` or `MakerPaymentSpendFailed`, then
+>    `STAGE-FINISH`, with nothing looked at, sent or refunded, and a text
+>    that says that `recover_funds_of_swap` applies.
+> 3. *A resume after the 30-day end.* No resume sends anything after the
+>    30-day end. The rule is read from the record and the clock, with no
+>    new event:
+>    - a maker record whose last event is `TakerPaymentSpendConfirmFailed`,
+>      with no `MakerPaymentWaitRefundStarted` after it, resumed at or past
+>      the limit, finishes without a refund attempt;
+>    - a taker record whose last event is `MakerPaymentSpendConfirmFailed`
+>      or `MakerPaymentSpendFailed`, resumed at or past the limit, finishes
+>      and is not handed over to the claim stages of R132. A record whose
+>      maker payment refund is confirmed (`maker_payment_settled` with
+>      `refunded`) keeps the path of the second status note of 2026-12-18.
+>
+>    Before the limit both resume as before. A record of an earlier version
+>    in those states, resumed past the limit, also finishes;
+>    `recover_funds_of_swap` applies to it.
+> 4. *The counterparty can refund.* Each round asks the claimed coin's
+>    refund gate about the counterparty's payment, with that payment's lock
+>    time (the maker: the taker payment; the taker: the maker payment),
+>    through the new swap-trait method `can_refund_htlc_of_payment`. Its
+>    default is the gate of the lock time, so only a Tendermint coin
+>    answers differently (ch.18, status note of 2026-12-30). The answer
+>    "can refund now" opens the race: one info line says that the
+>    counterparty can now refund. A gate that cannot be read counts as "not
+>    yet". The answer ends nothing.
+> 5. *The pauses while the race is open.* While the race is open and the
+>    claim is not confirmed, the pauses do not grow:
+>    - the taker's claim tries (R137) come at most 5 minutes apart, without
+>      the 15-minute and hourly steps; the quick tries after a failed try
+>      stay;
+>    - the taker's new claim after a mined failure, and its replacement of a
+>      claim that is not read, come at most 600 s apart instead of hourly
+>      (maintainer's decision of 2026-12-30);
+>    - a look without an answer is followed by the same capped pause;
+>    - the sending again of R138 stays at 600 s.
+>
+>    Before the race every pause stays as it was.
+> 6. *The fee raise.* The raise of the note of 2026-12-23 above, and its
+>    UTXO form, no longer stop at the stage's end time; they go on at the
+>    pace of the second half until the care ends. The half point and the
+>    first pace are unchanged. A raise also needs a new block of the
+>    claimed coin (maintainer's decision of 2026-12-29):
+>    - the baseline is the claimed coin's height read when the care starts
+>      (the send of the first variant, or the resume after a restart), then
+>      the height at each replacement that was sent;
+>    - a raise that is due at a height that has not risen, or that cannot be
+>      read, sends nothing, and the next raise time follows the schedule;
+>    - when the baseline cannot be read at the start, the first due raise
+>      that reads a height takes it as the baseline and sends nothing;
+>    - a replacement after a refusal for its fee needs no new block.
+>
+>    The cap of the coin still ends no raise.
+> 7. *The 30 days* are the limit the watcher and the one-host follow-up
+>    already use, counted from the later of the two payment lock times.
+>
+> No message between the two nodes changes, no event type is added and the
+> record's layout does not change. The reference was not checked for this
+> note. Built in PR #782.
+
 ## 51.7 Bound Message Contract
 
 **R41.** *Six message kinds, one envelope.* The legacy swap message
