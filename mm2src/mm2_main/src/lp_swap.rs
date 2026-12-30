@@ -163,6 +163,9 @@ pub(crate) mod swap_v2_start;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "lp_swap/swap_v2_start_tests.rs"]
 mod swap_v2_start_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "lp_swap/swap_v2_visibility_tests.rs"]
+mod swap_v2_visibility_tests;
 #[path = "lp_swap/swap_versioning.rs"] pub mod swap_versioning;
 #[path = "lp_swap/swap_watcher.rs"] pub mod swap_watcher;
 #[path = "lp_swap/taker_swap.rs"] mod taker_swap;

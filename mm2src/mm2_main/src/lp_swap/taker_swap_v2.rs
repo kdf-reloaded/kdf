@@ -2354,6 +2354,21 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State
             return self.abort_to_funding_refund_required(reason, sm).await;
         }
 
+        // The propagation gate on the maker payment (CRD ch.52 R29 item 3, R20), under either confirmation policy:
+        // the funding is on chain, so a payment not seen in time leads to the funding refund.
+        if let TxVisibility::NotVisible { .. } =
+            tx_visibility_gate(&sm.maker_coin, &sm.uuid, &maker_payment_tx, now_ms, Timer::sleep).await
+        {
+            let (ticker, window) = (sm.maker_coin.ticker(), SWAP_TX_VISIBILITY_GRACE_SECS);
+            warn!(
+                "Taker swap {}: maker payment not seen on {ticker} in {window}s",
+                id_for_log(&sm.uuid)
+            );
+            let reason =
+                AbortReason::DidNotReceiveMakerPayment(format!("Maker payment not seen on {ticker} in {window}s"));
+            return self.abort_to_funding_refund_required(reason, sm).await;
+        }
+
         // Step 3: Optional confirmation gate for maker payment.
         if sm.require_maker_payment_confirm {
             // An undetermined read is repeated and never leads to a refund state; a confirmation that is read only
