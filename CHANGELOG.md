@@ -261,6 +261,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   the secret is the push whose hash matches, in any input. A spend that reads as the refund with the secret but
   carries no matching push is still read as that refund, without a secret. No transaction this node sends changes.
   Detail: PR #783; CRD ch.15, status note of 2026-12-30 at the end of §15.5.
+- **The fee of a pending claim is raised more than once on a UTXO coin read through its own daemon.** On a coin with
+  `claim_replaceable`, a daemon answers the read of an earlier variant of the claim, which a replacement took out of
+  its memory pool, with its code for an unknown transaction and an HTTP error status. The node read that answer as
+  unreadable, so after the first raise no further replacement was sent and the claim was only broadcast again. The
+  answer now counts as "not held" in both forms, as the watcher already read it; any other error still sends nothing.
+  Electrum servers are not affected. No coin of the coins file sets `claim_replaceable` yet. Detail: PR #788; plan
+  `legacy-claim-finality-and-fee-raise` part 4.
 
 #### ARRR and other shielded coins
 
@@ -310,6 +317,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   for v1 and v2 swaps and their watchers, each with the place it was decided and the reason. Section 4.4 follows
   the scope of the v2 swap in 0.7.0: standard UTXO coins, experimental and opt-in. No code changed. Detail: PR
   #771.
+- **The network configuration says what a UTXO coin read through its own daemon needs.** The new section [A UTXO coin
+  read through its own daemon](docs/NETWORK_CONFIG.md#a-utxo-coin-read-through-its-own-daemon) names the daemon's
+  wallet with the node's address in it, the import of each swap payment's address with `importaddress`, and the legacy
+  wallet that this needs. Bitcoin Core 30.0 can no longer create or load a legacy wallet, so until descriptor wallets
+  are supported a native BTC node needs Bitcoin Core 29 or earlier. Detail: PR #788.
 
 ### Plans touched
 
