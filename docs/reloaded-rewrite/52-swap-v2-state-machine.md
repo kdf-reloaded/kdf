@@ -809,6 +809,44 @@ converts a healthy swap into a timeout.
 > resume uses the defaults. Item 6 of the status note of 2026-12-26 after
 > R5 records this. R20 and R30 are not edited.
 
+> **Status note (2026-12-30, Reloaded-original, clean side; maintainer's
+> decision of 2026-12-30).** *The propagation gate is applied.* Both
+> roles now apply the gate of this rule to the counterparty's
+> transaction, through the coin of that transaction.
+>
+> 1. *The maker.* Under the default policy, `TakerFundingReceived`
+>    applies the gate to the taker funding at R17 step 2, after the
+>    validation and before the funding-spend preimage. When the funding
+>    is not seen within the window, the state transitions to `Aborted`
+>    with the discriminant that the stricter policy uses for its timeout,
+>    and nothing of the maker's is sent. The stricter policy is not
+>    changed. A re-entry that finds the maker payment saved (the status
+>    note of 2026-12-30 after R44) broadcasts it without a second gate,
+>    as the gate passed before the save.
+> 2. *The taker.* `MakerPaymentAndFundingSpendPreimgReceived` applies the
+>    gate to the maker payment at R29 step 3, after both validations and
+>    before the branch of R30, under either policy. When the payment is
+>    not seen within the window, the state transitions to
+>    `TakerFundingRefundRequired` with the discriminant of a maker
+>    payment not received (R36).
+> 3. *Seen.* The transaction is seen when the backend returns it by its
+>    identifier, or when the one re-broadcast is answered as a
+>    transaction the backend already has. A failed read is a miss of
+>    that second. The window is measured on the clock, so slow reads
+>    never lengthen it.
+> 4. *One backend.* The read asks one backend. Neither a refund step nor
+>    a step that uses the secret rests on it (chapter 51 §51.6G R100): a
+>    maker that is not shown the funding sends nothing, a taker that is
+>    not shown the payment goes to its refund state, whose own reads
+>    decide, and a taker that is shown the payment still waits for its
+>    confirmations under the default policy of R30.
+>
+> The gate uses the coin's existing read by identifier and its broadcast
+> of raw bytes, so it applies to every family; a version-two swap starts
+> fresh only on standard UTXO coins. The events and the reason
+> vocabularies of R22 and R36 are unchanged. The reference was not checked
+> for this note. Test row T11 (its status note of 2026-12-30).
+
 **R21.** *Refund state.* `MakerPaymentRefundRequired` MUST branch on the
 reason it carries:
 
@@ -1046,6 +1084,9 @@ success it MUST cancel the repeat and transition to
 
 Failures at steps 1, 2 and 3 MUST each transition to
 `TakerFundingRefundRequired`.
+
+> *Pointer (2026-12-30, Reloaded-original, clean side).* Step 3 is
+> applied as item 2 of the status note of 2026-12-30 after R20 states.
 
 **R30.** *The taker's confirmation policy is the opposite of the
 maker's.* The taker MUST by default require the maker payment to reach
@@ -1673,6 +1714,10 @@ happen.
 > The events and the reason vocabularies of R22 and R36 are unchanged. The
 > reference was not checked for this note. Test rows T2 (its status note
 > of 2026-12-30), T21 and T24.
+
+> *Pointer (2026-12-30, Reloaded-original, clean side).* The file of item
+> 1 of the note above is not removed when the swap ends, so a transaction
+> saved before its broadcast stays readable after an abort.
 
 **R45.** *No counterparty penalty.* The version-two machines MUST NOT
 record a counterparty penalty on any transition. The legacy penalty
@@ -2825,6 +2870,28 @@ transaction that becomes visible within the window proceeds; and under
 the maker's stricter policy a configured confirmation count of zero
 remains zero while any higher value is capped to one.
 
+> **Status note (2026-12-30, Reloaded-original, clean side).** *The gate
+> of both roles (the status note of 2026-12-30 after R20).* On a clock
+> that the test drives:
+>
+> 1. the window is thirty seconds at one-second resolution, and slow
+>    reads do not lengthen it;
+> 2. a transaction seen at once passes with no re-broadcast, and one seen
+>    after the re-broadcast passes;
+> 3. a transaction never seen fails after exactly one re-broadcast, and a
+>    failed read counts as a miss;
+> 4. a re-broadcast answered as a transaction the backend already has
+>    passes, and a failed re-broadcast does not end the gate;
+> 5. the gate reads the coin by the transaction's identifier and
+>    re-broadcasts the bytes the node holds;
+> 6. the maker applies it to the taker funding before its payment, and
+>    the taker to the maker payment before the funding spend, with the
+>    transitions of items 1 and 2 of that note.
+>
+> Item 6 is checked on the state source, as the two machines are not
+> built in a unit test. The capping of the stricter policy is covered as
+> before.
+
 **T12.** *Reservation released on pre-commitment failure.* A swap driven
 to the terminal abort state from any pre-commitment state, for both
 roles, contributes zero to the reserved total for both coins immediately
@@ -3548,3 +3615,10 @@ divergence rather than resolving it.
   R27a, chapter 44 §44.9A and this repository's code. No forbidden-class
   input, so chapter 01 R38 is not engaged and no gate pass is required.
   No cleared sentence was edited.
+- *Clean-side addition of 2026-12-30, the propagation gate:* the status
+  note of that date after R20, the pointer after R29, the pointer after
+  the status note of that date after R44, and the status note of that
+  date after T11. Reloaded-original; it rests on R17, R20, R29, R30, R36,
+  R44, T11, chapter 51 §51.6G R100 and this repository's code. No
+  forbidden-class input, so chapter 01 R38 is not engaged and no gate
+  pass is required. No cleared sentence was edited.
