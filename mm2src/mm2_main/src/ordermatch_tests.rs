@@ -9211,6 +9211,7 @@ mod tendermint_saved_orders {
                         ticker,
                         count: 24,
                         limit: 23,
+                        cause: Default::default(),
                     }),
                     false => Ok(()),
                 };
@@ -9723,6 +9724,7 @@ mod tendermint_saved_orders {
                             ticker: ticker.to_owned(),
                             count: *count,
                             limit: 23,
+                            cause: Default::default(),
                         }),
                         _ => Ok(()),
                     }
@@ -9793,6 +9795,7 @@ mod tendermint_saved_orders {
                     ticker: ticker.to_owned(),
                     count,
                     limit: 23,
+                    cause: Default::default(),
                 }
                 .to_string()
             }
@@ -9907,6 +9910,199 @@ mod tendermint_saved_orders {
                 ]);
                 assert_not_paused(&shown(&node, &plain.uuid));
                 assert!(pause_lines(&node).is_empty(), "the evidence pause has no part in it");
+            }
+
+            /// The wallet of a shielded coin: what it can spend, the value of its own unconfirmed change, and the block.
+            #[derive(Default)]
+            struct Wallet {
+                spendable: i64,
+                change: i64,
+                block: u64,
+            }
+
+            type SharedWallet = Arc<Mutex<Wallet>>;
+
+            const CHANGE_TEXT: &str = "BASE: the change of an own transaction is not confirmed yet";
+
+            /// BASE is a shielded coin with `wallet`: the spendable balance, the own change, the judgement of the
+            /// pause as `ZCoin` makes it (no room while own change is unconfirmed and the spendable value cannot fund
+            /// the ask), and the figures as the state of the judgement. Every fee is 0.1.
+            fn mock_shielded_wallet(spendable: i64, change: i64) -> SharedWallet {
+                use coins::{CoinBalance, TradeFee};
+                let wallet: SharedWallet = Arc::new(Mutex::new(Wallet {
+                    spendable,
+                    change,
+                    block: 1,
+                }));
+                let shared = wallet.clone();
+                TestCoin::my_balance.mock_safe(move |_| {
+                    let balance = CoinBalance::new(shared.lock().unwrap().spendable.into());
+                    MockResult::Return(Box::new(futures01::future::ok(balance)))
+                });
+                let shared = wallet.clone();
+                TestCoin::own_unconfirmed_change.mock_safe(move |coin| {
+                    let change = match coins::MarketCoinOps::ticker(coin) {
+                        "BASE" => shared.lock().unwrap().change,
+                        _ => 0,
+                    };
+                    MockResult::Return(Box::pin(async move { BigDecimal::from(change) }))
+                });
+                TestCoin::get_sender_trade_fee.mock_safe(|coin, _value, _stage| {
+                    let fee = TradeFee {
+                        coin: coin.ticker().to_owned(),
+                        amount: MmNumber::from("0.1"),
+                        paid_from_trading_vol: false,
+                    };
+                    MockResult::Return(Box::pin(async move { Ok(fee) }))
+                });
+                TestCoin::min_tx_amount.mock_safe(|_| MockResult::Return(0.into()));
+                fn refusal(wallet: &Wallet, ticker: &str, amount: &BigDecimal) -> Result<(), ChainRoomRefusal> {
+                    let funded = BigDecimal::from(wallet.spendable) >= amount + "0.1".parse::<BigDecimal>().unwrap();
+                    match ticker == "BASE" && wallet.change > 0 && !funded {
+                        true => Err(ChainRoomRefusal::change_unconfirmed(ticker)),
+                        false => Ok(()),
+                    }
+                }
+                let shared = wallet.clone();
+                TestCoin::unconfirmed_chain_rooms.mock_safe(move |coin, asks: Vec<ChainRoomAsk>, _| {
+                    let ticker = coins::MarketCoinOps::ticker(coin).to_owned();
+                    let wallet = shared.lock().unwrap();
+                    let judgement = ChainRoomJudgement {
+                        answers: asks.iter().map(|ask| refusal(&wallet, &ticker, &ask.amount)).collect(),
+                        state: Some(ChainRoomState {
+                            shielded: Some((wallet.spendable as u64, wallet.change as u64)),
+                            height: Some(wallet.block),
+                            ..Default::default()
+                        }),
+                    };
+                    MockResult::Return(Box::pin(async move { judgement }))
+                });
+                let shared = wallet.clone();
+                TestCoin::unconfirmed_chain_changed.mock_safe(move |_, last| {
+                    let wallet = shared.lock().unwrap();
+                    let changed = last.shielded != Some((wallet.spendable as u64, wallet.change as u64))
+                        || last.height != Some(wallet.block);
+                    MockResult::Return(Box::pin(async move { changed }))
+                });
+                let shared = wallet.clone();
+                TestCoin::unconfirmed_chain_room.mock_safe(move |coin, request| {
+                    let ticker = coins::MarketCoinOps::ticker(coin).to_owned();
+                    let answer = refusal(&shared.lock().unwrap(), &ticker, &request.amount);
+                    MockResult::Return(Box::pin(async move { answer }))
+                });
+                wallet
+            }
+
+            /// The cancellations of orders, by a mocked deletion.
+            fn mock_cancellations() -> Arc<Mutex<Vec<Uuid>>> {
+                let cancelled = Arc::new(Mutex::new(Vec::<Uuid>::new()));
+                let log = cancelled.clone();
+                delete_my_maker_order.mock_safe(move |_, order, _| {
+                    log.lock().unwrap().push(order.uuid);
+                    MockResult::Return(Box::new(futures01::future::ok(())))
+                });
+                cancelled
+            }
+
+            fn max_of(node: &Restart, uuid: &Uuid) -> MmNumber {
+                let order_mutex = node.octx().maker_orders_ctx.lock().get_order(uuid).unwrap();
+                let max = block_on(order_mutex.lock()).max_base_vol.clone();
+                max
+            }
+
+            /// One note backs two orders. A partial fill spends it and its change is unmined: the spendable balance
+            /// is 0, yet the other orders are neither cancelled nor shrunk, and they are paused with their own
+            /// reason, which the next block ends: they are announced again in full.
+            #[test]
+            fn unmined_own_change_keeps_the_orders_whole_and_pauses_them_until_it_is_mined() {
+                let mut node = Restart::new(conf_with_a_wallet_only_test_coin());
+                node.activate(&TEST_COINS);
+                let _ready = mock_readiness(&[]);
+                let wallet = mock_shielded_wallet(20, 0);
+                let cancelled = mock_cancellations();
+                let first = announceable("BASE", "REL");
+                let second = announceable("BASE", "OTHER");
+                own(&mut node, &[&first, &second]);
+                let pairs = vec!["BASE:OTHER".to_owned(), "BASE:REL".to_owned()];
+                assert_eq!(pass(&mut node).0, pairs);
+
+                // The payment of a third order spent the note; 15 of it came back as change.
+                *wallet.lock().unwrap() = Wallet {
+                    spendable: 0,
+                    change: 15,
+                    block: 1,
+                };
+                let coin = MmCoinEnum::Test(TestCoin::new("BASE"));
+                let handler = BalanceUpdateOrdermatchHandler::new(node.ctx.clone());
+                block_on(handler.balance_updated(&coin, &BigDecimal::from(0)));
+                assert!(cancelled.lock().unwrap().is_empty());
+                for order in [&first, &second] {
+                    assert_eq!(max_of(&node, &order.uuid), MmNumber::from(10), "not shrunk");
+                }
+                assert_eq!(
+                    pass(&mut node),
+                    (Vec::new(), HashSet::new()),
+                    "no keep-alive, nothing announced"
+                );
+                for order in [&first, &second] {
+                    assert_paused(&shown(&node, &order.uuid), CHANGE_TEXT);
+                }
+                assert_eq!(node.maker_uuids().len(), 2, "no order is cancelled");
+                assert_eq!(chain_lines(&node).len(), 2, "one line for each pair");
+                assert!(chain_lines(&node)[0].ends_with("; its orders are paused"));
+
+                // The block mines the change.
+                *wallet.lock().unwrap() = Wallet {
+                    spendable: 15,
+                    change: 0,
+                    block: 2,
+                };
+                block_on(handler.balance_updated(&coin, &BigDecimal::from(15)));
+                assert_eq!(pass(&mut node).1, HashSet::from([first.uuid, second.uuid]));
+                assert_eq!(pass(&mut node), (pairs, HashSet::new()));
+                for order in [&first, &second] {
+                    assert_eq!(max_of(&node, &order.uuid), MmNumber::from(10), "announced in full");
+                    assert_not_paused(&shown(&node, &order.uuid));
+                }
+                assert!(cancelled.lock().unwrap().is_empty());
+            }
+
+            /// Spendable notes that fund the minimum of an order, while own change is unconfirmed, pause nothing.
+            #[test]
+            fn another_spendable_note_means_no_pause() {
+                let mut node = Restart::new(conf_with_a_wallet_only_test_coin());
+                node.activate(&TEST_COINS);
+                let _ready = mock_readiness(&[]);
+                let _wallet = mock_shielded_wallet(5, 15);
+                let order = announceable("BASE", "REL");
+                own(&mut node, &[&order]);
+                assert_eq!(pass(&mut node).0, vec!["BASE:REL".to_owned()]);
+                assert_not_paused(&shown(&node, &order.uuid));
+                assert!(chain_lines(&node).is_empty());
+            }
+
+            /// Funds that really left, with no change back to the wallet, still cancel an order below its minimum
+            /// and shrink it above it, as before.
+            #[test]
+            fn funds_that_left_still_cancel_below_the_minimum_and_shrink_above_it() {
+                for (balance, cancelled_expected) in [(0, true), (3, false)] {
+                    let mut node = Restart::new(conf_with_a_wallet_only_test_coin());
+                    node.activate(&TEST_COINS);
+                    let _ready = mock_readiness(&[]);
+                    let _wallet = mock_shielded_wallet(balance, 0);
+                    let cancelled = mock_cancellations();
+                    let order = announceable("BASE", "REL");
+                    own(&mut node, &[&order]);
+                    let coin = MmCoinEnum::Test(TestCoin::new("BASE"));
+                    let handler = BalanceUpdateOrdermatchHandler::new(node.ctx.clone());
+                    block_on(handler.balance_updated(&coin, &BigDecimal::from(balance)));
+                    assert_eq!(*cancelled.lock().unwrap() == vec![order.uuid], cancelled_expected);
+                    assert_eq!(node.maker_uuids().contains(&order.uuid), !cancelled_expected);
+                    if !cancelled_expected {
+                        // 3 less the fee 0.1.
+                        assert_eq!(max_of(&node, &order.uuid), MmNumber::from("2.9"));
+                    }
+                }
             }
 
             /// A large order without room does not hide a small one that has room; only the large one is shown as

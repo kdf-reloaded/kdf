@@ -43,6 +43,10 @@ pub struct ChainRoomState {
     /// reports new blocks, and a swap was refused for its unconfirmed ancestors or they could not be read. Without
     /// either, a new block, which only confirms ancestors, changes no answer.
     pub height: Option<u64>,
+    /// For a shielded coin read from its own wallet database: the spendable value and the value of the node's own
+    /// unconfirmed change, in the coin's smallest unit (maintainer decision of 2026-12-30, Reloaded-original). A block
+    /// that mines the change and an own send both move them. `None` for every other coin.
+    pub shielded: Option<(u64, u64)>,
 }
 
 /// The answers of one judgement.
@@ -179,6 +183,7 @@ where
         reserved,
         height: None,
         tips,
+        shielded: None,
     };
     let state = match measured_at {
         Some(height) if state.tips.is_empty() && (refused_for_ancestors || unread) => {

@@ -372,6 +372,12 @@ order can therefore be shown as paused in `my_orders` while a smaller one of the
 order of the pair can be served again, usually after the next block, the orders are announced again without your
 help. See [Unconfirmed chain limit](NETWORK_CONFIG.md#unconfirmed-chain-limit).
 
+The orders of a shielded coin such as ARRR are paused in the same way while the change of one of your own
+transactions waits for a block and the notes you can spend now cannot pay an order's minimum volume. This happens
+when several orders are backed by one note and one of them is partly filled. The reason is then, for example,
+`"ARRR: the change of an own transaction is not confirmed yet"`. The orders keep their volume and are announced
+again once the change is mined.
+
 A taker's `buy` or `sell` on such a coin is refused with the `error_type` `SwapEvidenceNotReady` and a text that
 names the coin and the reason; try again when its servers answer. When a server does not answer, the log names it:
 `swap evidence: host <host:port> of <COIN> is not answering`. An Electrum server that is refused for its

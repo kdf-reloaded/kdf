@@ -8272,6 +8272,7 @@ mod taker_swap_tests {
                         ticker: "ticker".into(),
                         count: 24,
                         limit: 23,
+                        cause: Default::default(),
                     }),
                     false => Ok(()),
                 };
