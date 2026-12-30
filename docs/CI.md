@@ -141,6 +141,7 @@ waiting forever; here the workflow always starts and the required check always r
   on the latest `Tests` run. The label is read when the run starts, so adding it alone starts
   nothing. Remove the label to return to the normal behavior.
 - **On any branch:** Actions → Tests → "Run workflow", with `force_full` checked (the default).
+  With `force_full` unchecked, a manual run follows the same reuse rules as a push.
 - **For everything:** raise `EPOCH` in `scripts/ci-fingerprint.sh` by one. Every earlier result
   becomes unusable. Do this after a change of a build input that is not a tracked file, for
   example a repository secret or variable that a job reads.
