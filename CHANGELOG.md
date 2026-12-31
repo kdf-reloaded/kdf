@@ -11,9 +11,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Breaking changes and upgrade notes
 
-- **Every legacy claim on a standard UTXO coin or QTUM is now replaceable, and the setting `claim_replaceable` is
-  gone.** The claim signals replaceability (BIP 125) with the lock time 0, and while it is pending its fee is raised
-  out of the claimed amount on the existing schedule, at most 10 % of the claimed value. There is no opt-out: *a coin
+- **Every legacy-swap claim that the node sends itself on a standard UTXO coin or QTUM is now replaceable, and the
+  setting `claim_replaceable` is gone.** The claim signals replaceability (BIP 125) with the lock time 0, and while it
+  is pending its fee is raised out of the claimed amount on the existing schedule, at most 10 % of the claimed value.
+  The claim that a node prepares for a swap watcher to send stays final. There is no opt-out: *a coin
   entry that set `claim_replaceable` to `false` now gets replaceable claims too.* The key is ignored with any value,
   with one debug line, and no longer refuses an activation. KMD and a coin of the BCH protocol type keep a final
   claim and get no raise; shielded coins, SLP tokens and QRC20 tokens are not changed. A daemon that refuses
@@ -401,8 +402,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   reuse) and the order loop's part of item 9 in PR #750. The balance watch of a whole platform with one grouped call
   moves to the Multicall step.
 - [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — decisions of
-  2026-12-31: every legacy claim on a standard UTXO coin or QTUM is replaceable, with no setting; KMD and the BCH
-  protocol type stay final, and KMD follows later after a regtest check; in PR #797.
+  2026-12-31: every legacy-swap claim that the node sends itself on a standard UTXO coin or QTUM is replaceable, with
+  no setting; KMD and the BCH protocol type stay final, and KMD follows later after a regtest check; in PR #797.
 - [`solana-support`](docs/plans/solana-support.md) — SOL and SPL swaps planned for 0.7.0, built and tested on devnet;
   mainnet swaps stay off while no mainnet swap program is deployed; steps S6c, S6b (Token-2022), S11c, S11d and
   S11f, in PR #723.

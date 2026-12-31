@@ -6938,9 +6938,11 @@ without the read of R141, R145 excepted.
 >    coin of the common UTXO claim path (the standard UTXO coins and QTUM
 >    as a UTXO coin) without a setting, except two coins whose claims stay
 >    as they were without the setting, final and with no raise: KMD,
->    whose claim carries a lock time for its interest, and a coin of the
->    BCH protocol type. z-coins, SLP tokens and QRC20 tokens are not
->    changed.
+>    until a replaceable KMD claim has passed a regtest check, and a coin
+>    of the BCH protocol type. z-coins, SLP tokens and QRC20 tokens are
+>    not changed. The rule covers the claims the node sends itself; the
+>    claim that a node prepares for a swap watcher to send (ch.09
+>    §9.10A item 3) stays final.
 > 2. *The former key.* A coin entry that still carries
 >    `claim_replaceable`, with any value, activates as without it. The key
 >    is ignored, and the activation writes one debug line that names it

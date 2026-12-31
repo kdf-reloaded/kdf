@@ -145,8 +145,9 @@ The maintainer's decisions of 2026-12-19:
 
 The maintainer's decisions of 2026-12-31, which replace the last item above:
 
-- **UTXO claims are always replaceable.** Every legacy claim of a standard UTXO coin and of QTUM signals
-  replaceability, and its fee is raised by the schedule of part 4. The coin setting `claim_replaceable` is removed,
+- **UTXO claims are always replaceable.** Every legacy claim that the node sends itself on a standard UTXO coin and
+  on QTUM signals replaceability, and its fee is raised by the schedule of part 4. The claim that a node prepares for
+  a swap watcher to send stays final. The coin setting `claim_replaceable` is removed,
   with no opt-out, and no coins file entry is changed. A coin entry that still carries the key activates as before;
   the key is ignored, with one debug line. A daemon that refuses replacements, with or without an option that is
   off by default, ends the raises of that claim for the run with one info line. Nothing is persisted, so after a

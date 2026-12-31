@@ -125,8 +125,8 @@ The developer-facing rule (mandatory for AI assistants, strong recommendation fo
   2026-12-21 and 2026-12-23 at the end of §51.6M): while a claim waits to be mined, the node sends it again with a
   higher fee on a fixed schedule. On EVM coins this is on by default, under the same nonce; the new coin setting
   `claim_fee_raise_cap` of an ERC20 token replaces the token's cap, and `0` turns the raises off. On the standard
-  UTXO coins and QTUM it is always on: every claim of a legacy swap signals replaceability (BIP 125), and the former
-  coin setting `claim_replaceable` is ignored. KMD and a coin of the BCH protocol type keep a final claim. No message
+  UTXO coins and QTUM it is always on: every claim of a legacy swap that the node sends itself signals replaceability
+  (BIP 125), and the former coin setting `claim_replaceable` is ignored. KMD and a coin of the BCH protocol type keep a final claim. No message
   between the two nodes changes. Reloaded-original; the reference was not checked. See
   [`docs/NETWORK_CONFIG.md`](docs/NETWORK_CONFIG.md#claim-fee-raises), "Claim fee raises". Detail: PR #683, PR #688,
   PR #707, PR #797.
