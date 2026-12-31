@@ -111,6 +111,44 @@ fn mm_version(crate_version: &str) -> String {
     version
 }
 
+/// Emits `rerun-if-changed` for the git files that decide the commit hash and time in the version:
+/// HEAD, the ref HEAD points to, and packed-refs. Handles a linked worktree (".git" is a file naming the
+/// worktree git dir, whose "commondir" file names the shared one). Emits nothing without a git dir (tarball build).
+fn emit_git_rerun() {
+    let repo = root().join("../..");
+    let dot_git = repo.join(".git");
+    let git_dir = if dot_git.is_dir() {
+        dot_git
+    } else if let Ok(text) = fs::read_to_string(&dot_git) {
+        match text.trim().strip_prefix("gitdir:") {
+            Some(p) => repo.join(p.trim()),
+            None => return,
+        }
+    } else {
+        return;
+    };
+    let common_dir = match fs::read_to_string(git_dir.join("commondir")) {
+        Ok(c) => git_dir.join(c.trim()),
+        Err(_) => git_dir.clone(),
+    };
+    let head_p = git_dir.join("HEAD");
+    let head = match fs::read_to_string(&head_p) {
+        Ok(h) => h,
+        Err(_) => return,
+    };
+    let mut watch = vec![head_p, common_dir.join("packed-refs")];
+    if let Some(r) = head.trim().strip_prefix("ref:") {
+        let r = r.trim();
+        watch.push(git_dir.join(r));
+        watch.push(common_dir.join(r));
+    }
+    for p in watch {
+        if p.exists() {
+            println!("cargo:rerun-if-changed={}", p.display());
+        }
+    }
+}
+
 /// Returns the `version` of the `[package]` table in the given Cargo manifest text, if there is one.
 fn package_version(manifest: &str) -> Option<String> {
     let mut in_package = false;
@@ -152,12 +190,14 @@ fn main() {
     }
 
     println!("cargo:rerun-if-env-changed=MANUAL_MM_VERSION");
-    println!("cargo:rerun-if-changed=MM_VERSION");
-    println!("cargo:rerun-if-changed=MM_DATETIME");
-    if std::env::var("MANUAL_MM_VERSION").is_err() {
-        // This allows build script to run even if no source code files change as rerun-if-changed checks for a file that doesn't exist
-        println!("cargo:rerun-if-changed=NON_EXISTING_FILE");
+    // The version files live in the repository root. `rerun-if-changed` paths are relative to this package.
+    // A path that does not exist makes Cargo rerun the script on every build, so only existing files are named.
+    for name in ["MM_VERSION", "MM_DATETIME"] {
+        if root().join("../..").join(name).exists() {
+            println!("cargo:rerun-if-changed=../../{}", name);
+        }
     }
+    emit_git_rerun();
     let crate_version = mm_crate_version();
     mm_version(&crate_version);
 
