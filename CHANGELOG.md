@@ -297,6 +297,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   answer now counts as "not held" in both forms, as the watcher already read it; any other error still sends nothing.
   Electrum servers are not affected. No coin of the coins file sets `claim_replaceable` yet. Detail: PR #788; plan
   `legacy-claim-finality-and-fee-raise` part 4.
+- **A daemon that takes no replacements stops the fee raises of a pending claim with one line.** On a coin with
+  `claim_replaceable`, a daemon that does not replace transactions in its memory pool refuses each replacement for
+  its conflict with the pending claim. Litecoin Core does so unless `-mempoolreplacement=1` is set. The swap node read
+  that refusal as the claimed output being missing or spent, so it sent one refused replacement at every raise time.
+  While the backend holds the pending claim, the refusal now counts as a claim that cannot be replaced: one info
+  line, and no more raises for that claim until the swap node restarts. Without a held claim, and with a text that
+  names a missing or spent input, the reading does not change. Detail: PR #793.
 
 #### ARRR and other shielded coins
 

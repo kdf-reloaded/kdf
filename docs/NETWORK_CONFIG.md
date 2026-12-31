@@ -695,8 +695,10 @@ With `true`, every claim of a legacy swap on the coin signals replaceability (BI
 a replacement pays its higher fee out of the claimed amount. A replacement also pays at least the node's minimum for a
 replacement, and the minimum a server names when it refuses one, but never more than 10 % of the claimed value. Set it
 only for a coin whose nodes accept BIP 125 replacements; without that, every replacement is refused and the first claim
-stays the only one. Some daemons accept them only with an option that is off by default: Rincoin Community Core, for
-example, needs `-mempoolreplacement=1`. `true` is refused at activation for KMD, whose claim carries a lock time for its
+stays the only one. Some daemons accept them only with an option that is off by default: Rincoin Community Core and
+Litecoin Core, for example, need `-mempoolreplacement=1`. When a daemon that holds the pending claim refuses a
+replacement because it takes none, the swap node says once that the claim cannot be replaced and raises no fee for
+that claim until it restarts. `true` is refused at activation for KMD, whose claim carries a lock time for its
 interest, and for a coin of the BCH protocol type; a value that is not a boolean is refused too. The setting changes the
 claims of the standard UTXO coins and of QTUM; shielded coins, SLP tokens and QRC20 tokens are not changed.
 On a coin read through its own daemon without a transaction index, each raise that comes due after the claim was
