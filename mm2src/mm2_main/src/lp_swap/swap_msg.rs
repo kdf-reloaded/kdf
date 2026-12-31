@@ -241,6 +241,62 @@ pub fn broadcast_swap_v2_msg_every<T: prost::Message + 'static>(
     AbortOnDropHandle(abort_handle)
 }
 
+/// The delay between the fast broadcasts at the start of a two-phase repeat (seconds).
+pub(crate) const TWO_PHASE_FAST_INTERVAL: f64 = 30.0;
+
+/// How long after its first broadcast a two-phase repeat keeps the fast delay (seconds).
+pub(crate) const TWO_PHASE_FAST_WINDOW: f64 = 180.0;
+
+/// The delay before the next broadcast of a two-phase repeat, after the broadcast made `elapsed_sec` seconds after
+/// the first one: [`TWO_PHASE_FAST_INTERVAL`] while `elapsed_sec` is less than [`TWO_PHASE_FAST_WINDOW`], else
+/// [`TX_INFO_SEND_INTERVAL`]. The broadcasts are therefore at 0, 30, 60, 90, 120, 150 and 180 s, then every 600 s
+/// after the one at 180 s.
+pub(crate) fn two_phase_send_delay(elapsed_sec: f64) -> f64 {
+    if elapsed_sec < TWO_PHASE_FAST_WINDOW {
+        TWO_PHASE_FAST_INTERVAL
+    } else {
+        TX_INFO_SEND_INTERVAL
+    }
+}
+
+/// Spawns the loop that broadcasts a protobuf message at once and then on the two-phase schedule of
+/// [`two_phase_send_delay`], returning the AbortOnDropHandle to stop it. The fast window counts from this first
+/// broadcast, so a repeat started again, for example after a resume, starts with the fast delays again.
+pub(crate) fn broadcast_swap_v2_msg_two_phase<T: prost::Message + 'static>(
+    ctx: MmArc,
+    topic: String,
+    msg: T,
+    p2p_keypair: Option<KeyPair>,
+) -> AbortOnDropHandle {
+    repeat_on_two_phase_schedule(
+        move || broadcast_swap_v2_message(&ctx, topic.clone(), &msg, &p2p_keypair),
+        Timer::sleep,
+    )
+}
+
+/// Spawns the loop that calls `broadcast` at once and then after each delay of [`two_phase_send_delay`], waited
+/// through `sleep`, returning the AbortOnDropHandle to stop it. The time since the first broadcast is the sum of the
+/// delays waited so far. `sleep` is the clock: [`Timer::sleep`] in the node, an injected one in the tests.
+fn repeat_on_two_phase_schedule<B, S, F>(mut broadcast: B, mut sleep: S) -> AbortOnDropHandle
+where
+    B: FnMut() + Send + 'static,
+    S: FnMut(f64) -> F + Send + 'static,
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let fut = async move {
+        let mut elapsed_sec = 0.0;
+        loop {
+            broadcast();
+            let delay = two_phase_send_delay(elapsed_sec);
+            sleep(delay).await;
+            elapsed_sec += delay;
+        }
+    };
+    let (abortable, abort_handle) = abortable(fut);
+    spawn(abortable.unwrap_or_else(|_| ()));
+    AbortOnDropHandle(abort_handle)
+}
+
 /// Processes messages received during execution of the upgraded swap protocol.
 ///
 /// Decodes the protobuf `SignedMessage` envelope, verifies the secp256k1 signature
@@ -373,5 +429,132 @@ mod t4a_bounded_reading_tests {
             }
             decode_signed::<SwapMsg>(&envelope).unwrap();
         }
+    }
+}
+
+/// The two-phase schedule of the taker's funding-information and payment-spend-preimage repeats, and its loop on an
+/// injected clock: no test waits the real delays.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod two_phase_repeat_tests {
+    use super::super::swap_v2_common::NEGOTIATION_TIMEOUT_SEC;
+    use super::*;
+    use common::block_on;
+    use futures::channel::{mpsc, oneshot};
+    use futures::StreamExt;
+
+    /// The broadcast times of the schedule alone, from the first broadcast at 0 s.
+    fn schedule_times(count: usize) -> Vec<f64> {
+        let mut times = Vec::with_capacity(count);
+        let mut at = 0.0;
+        for _ in 0..count {
+            times.push(at);
+            at += two_phase_send_delay(at);
+        }
+        times
+    }
+
+    /// Runs the repeat with an injected clock for `sleeps` waits and then drops its handle while the repeat waits.
+    /// Returns the time on the injected clock of each broadcast, checked to come before each wait. Panics with a fixed
+    /// text if the repeat goes on after its handle is dropped.
+    fn broadcasts_on_injected_clock(sleeps: usize) -> Vec<f64> {
+        let clock = Arc::new(Mutex::new(0.0_f64));
+        let broadcasts = Arc::new(Mutex::new(Vec::new()));
+        let (requests_tx, mut requests) = mpsc::unbounded::<(f64, oneshot::Sender<()>)>();
+        let handle = {
+            let (clock, broadcasts) = (clock.clone(), broadcasts.clone());
+            repeat_on_two_phase_schedule(
+                move || {
+                    let now = *clock.lock().unwrap();
+                    broadcasts.lock().unwrap().push(now);
+                },
+                move |delay| {
+                    let (wake, woken) = oneshot::channel();
+                    let _ = requests_tx.unbounded_send((delay, wake));
+                    async move {
+                        let _ = woken.await;
+                    }
+                },
+            )
+        };
+        block_on(async {
+            let mut held_wake = None;
+            for waited in 0..sleeps {
+                let (delay, wake) = requests
+                    .next()
+                    .await
+                    .expect("the repeat stopped before its handle was dropped");
+                assert_eq!(
+                    broadcasts.lock().unwrap().len(),
+                    waited + 1,
+                    "a wait came without the broadcast before it"
+                );
+                if waited + 1 == sleeps {
+                    held_wake = Some(wake);
+                } else {
+                    *clock.lock().unwrap() += delay;
+                    wake.send(()).expect("the repeat dropped its wait");
+                }
+            }
+            drop(handle);
+            assert!(
+                requests.next().await.is_none(),
+                "the repeat runs on after the handle is dropped"
+            );
+            let wake = held_wake.expect("the test held no wait");
+            assert!(wake.send(()).is_err(), "the wait of the repeat outlived the handle");
+        });
+        let times = broadcasts.lock().unwrap().clone();
+        assert_eq!(times.len(), sleeps, "the repeat broadcast after the handle was dropped");
+        times
+    }
+
+    #[test]
+    fn two_phase_schedule_is_30_s_for_180_s_then_600_s() {
+        assert_eq!(TWO_PHASE_FAST_INTERVAL, 30.0, "the fast delay is not 30 s");
+        assert_eq!(TWO_PHASE_FAST_WINDOW, 180.0, "the fast window is not 180 s");
+        assert_eq!(TX_INFO_SEND_INTERVAL, 600.0, "the slow delay is not 600 s");
+        assert_eq!(
+            schedule_times(10),
+            [0.0, 30.0, 60.0, 90.0, 120.0, 150.0, 180.0, 780.0, 1380.0, 1980.0],
+            "the schedule is not 30 s up to 180 s, then 600 s"
+        );
+    }
+
+    /// The boundary rule: the delay after a broadcast made less than 180 s after the first one is 30 s, so there is a
+    /// broadcast exactly at 180 s; the delay after the broadcast at 180 s and every later one is 600 s.
+    #[test]
+    fn two_phase_schedule_boundary_is_a_broadcast_at_180_s_then_600_s() {
+        assert_eq!(two_phase_send_delay(150.0), 30.0, "the delay after 150 s is not 30 s");
+        assert_eq!(
+            two_phase_send_delay(179.9),
+            30.0,
+            "the delay just before 180 s is not 30 s"
+        );
+        assert_eq!(two_phase_send_delay(180.0), 600.0, "the delay after 180 s is not 600 s");
+        assert_eq!(two_phase_send_delay(780.0), 600.0, "the delay after 780 s is not 600 s");
+    }
+
+    #[test]
+    fn two_phase_repeat_broadcasts_in_order_and_stops_with_its_handle() {
+        assert_eq!(
+            broadcasts_on_injected_clock(9),
+            schedule_times(9),
+            "the loop does not broadcast on the two-phase schedule"
+        );
+    }
+
+    /// A receiver that misses the first broadcast still gets the message within the maker's receive budget of
+    /// 180 s (90 s plus the 90 s grace), which the flat 600 s interval did not give it.
+    #[test]
+    fn two_phase_repeat_reaches_a_receiver_that_missed_the_first_broadcast_in_budget() {
+        let budget = (BASIC_COMM_TIMEOUT + NEGOTIATION_TIMEOUT_SEC) as f64;
+        assert_eq!(budget, 180.0, "the maker's receive budget is not 180 s");
+        let times = broadcasts_on_injected_clock(3);
+        let received_at = times[1];
+        assert!(received_at <= budget, "the second broadcast comes after the budget");
+        assert!(
+            TX_INFO_SEND_INTERVAL > budget,
+            "the flat interval would already meet the budget"
+        );
     }
 }

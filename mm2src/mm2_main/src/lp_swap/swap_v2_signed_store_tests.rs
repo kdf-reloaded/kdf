@@ -450,12 +450,13 @@ fn t52_21_the_funding_info_repeat_runs_in_taker_funding_sent() {
     let source = include_str!("taker_swap_v2.rs");
     let negotiated = state_body(source, " State for Negotiated<M, T> {");
     assert!(
-        !negotiated.contains("broadcast_swap_v2_msg_every("),
+        !negotiated.contains("broadcast_swap_v2_msg_every(")
+            && !negotiated.contains("broadcast_swap_v2_msg_two_phase("),
         "Negotiated still starts the repeat"
     );
     let sent = state_body(source, " State for TakerFundingSent<M, T> {");
     let repeat_at = sent
-        .find("let _funding_info_repeat = super::broadcast_swap_v2_msg_every(")
+        .find("let _funding_info_repeat = super::broadcast_swap_v2_msg_two_phase(")
         .expect("TakerFundingSent does not start the repeat with a handle kept for the state");
     let message_at = sent
         .find("TakerFundingInfo(TakerFundingInfo {")
@@ -470,5 +471,57 @@ fn t52_21_the_funding_info_repeat_runs_in_taker_funding_sent() {
     assert!(
         message_at < repeat_at && repeat_at < wait_at,
         "the repeat starts after the wait"
+    );
+}
+
+/// The taker repeats its funding information and its payment-spend preimage on the two-phase schedule (30 s for the
+/// first 180 s, then 600 s); the maker's payment-information repeat keeps the flat 600 s interval.
+#[test]
+fn the_two_taker_repeats_use_the_two_phase_schedule_and_the_maker_keeps_600_s() {
+    let taker = include_str!("taker_swap_v2.rs");
+    let cases = [
+        (" State for TakerFundingSent<M, T> {", "funding_info_msg,"),
+        (" State for TakerPaymentSent<M, T> {", "preimage_msg,"),
+    ];
+    for (header, message) in cases {
+        let body = state_body(taker, header);
+        let at = body
+            .find("super::broadcast_swap_v2_msg_two_phase(")
+            .expect("a taker repeat is not on the two-phase schedule");
+        let call = &body[at..];
+        let call = &call[..call.find(");").expect("the repeat call does not end")];
+        assert!(
+            call.contains(message),
+            "the two-phase repeat does not carry its message"
+        );
+        assert!(
+            !body.contains("broadcast_swap_v2_msg_every("),
+            "a taker state still repeats on a flat interval"
+        );
+    }
+    assert!(
+        !taker.contains("TX_INFO_SEND_INTERVAL"),
+        "a taker repeat is back on the flat 600 s interval"
+    );
+
+    let maker = include_str!("maker_swap_v2.rs");
+    assert!(
+        !maker.contains("broadcast_swap_v2_msg_two_phase("),
+        "a maker repeat is on the two-phase schedule"
+    );
+    assert_eq!(
+        maker.matches("super::TX_INFO_SEND_INTERVAL").count(),
+        1,
+        "the maker no longer has its one 600 s repeat"
+    );
+    let payment_sent = state_body(maker, " State\n    for MakerPaymentSentFundingSpendGenerated<M, T>\n{");
+    let at = payment_sent
+        .find("super::broadcast_swap_v2_msg_every(")
+        .expect("the maker payment-information repeat is missing");
+    let call = &payment_sent[at..];
+    let call = &call[..call.find(");").expect("the repeat call does not end")];
+    assert!(
+        call.contains("payment_info_msg,") && call.contains("super::TX_INFO_SEND_INTERVAL"),
+        "the maker payment-information repeat is not on the flat 600 s interval"
     );
 }
