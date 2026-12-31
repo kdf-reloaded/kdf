@@ -3034,6 +3034,31 @@ pub fn is_taker_payment_refund_v2(spend_tx: &UtxoTx) -> bool {
         .is_some_and(|input| is_taker_payment_refund_script_sig(&input.script_sig))
 }
 
+/// Whether a spend of the version-two maker payment is the maker's own refund of it (claim care by chain time, step
+/// A2), read by the branch flags of the maker payment script ([`crate::utxo::swap_proto_v2_scripts::maker_payment_script`]).
+/// The script read as pushes ends with the redeem script; the outer `OP_IF` reads the push just below it and the
+/// inner `OP_IF` the push below that, as the script engine reads a condition (see [`reads_true`]). Outer true is the
+/// refund by lock time; outer false and inner false the refund with the taker's secret; outer false and inner true
+/// the taker's claim with the maker's secret. A script that does not read as pushes, or has too few of them for the
+/// branch it takes, is not the refund.
+pub(crate) fn is_maker_payment_refund_script_sig(script_sig: &Bytes) -> bool {
+    let script: Script = script_sig.clone().into();
+    match script_pushes(&script).as_deref() {
+        Some([.., outer, _redeem_script]) if reads_true(outer) => true,
+        Some([.., inner, _outer, _redeem_script]) => !reads_true(inner),
+        _ => false,
+    }
+}
+
+/// Whether `spend_tx` is the maker's refund of the version-two maker payment it spends (its input 0), read by the
+/// branch its input script takes (see [`is_maker_payment_refund_script_sig`]).
+pub fn is_maker_payment_refund_v2(spend_tx: &UtxoTx) -> bool {
+    spend_tx
+        .inputs
+        .first()
+        .is_some_and(|input| is_maker_payment_refund_script_sig(&input.script_sig))
+}
+
 // ─── V2 cooperative funding-spend helpers (chapter 15 §15.5.6 — §15.5.9) ───
 //
 // The funding-spend converts the taker-funding UTXO into a taker-payment
@@ -3964,12 +3989,44 @@ pub async fn find_taker_payment_spend_tx<T>(
 where
     T: UtxoCommonOps,
 {
-    let output = taker_payment.outputs.get(DEFAULT_SWAP_VOUT).ok_or_else(|| {
-        MmError::new(FindPaymentSpendError::InvalidInputTx(
-            "missing taker-payment output 0".to_string(),
-        ))
+    find_v2_payment_spend_tx(coin, taker_payment, "taker-payment", from_block, wait_until, policy).await
+}
+
+/// The search of [`find_taker_payment_spend_tx`] for the spend of the version-two maker payment, its output
+/// [`DEFAULT_SWAP_VOUT`], on the same agreed path (claim care by chain time, step A2). Its kind is told by
+/// [`is_maker_payment_refund_v2`] and the secret it carries.
+pub async fn find_maker_payment_spend_tx<T>(
+    coin: &T,
+    maker_payment: &UtxoTx,
+    from_block: u64,
+    wait_until: u64,
+    policy: &SwapEvidencePolicy,
+) -> MmResult<UtxoTx, FindPaymentSpendError>
+where
+    T: UtxoCommonOps,
+{
+    find_v2_payment_spend_tx(coin, maker_payment, "maker-payment", from_block, wait_until, policy).await
+}
+
+/// The search of [`find_taker_payment_spend_tx`] for any version-two payment whose swap output is
+/// [`DEFAULT_SWAP_VOUT`]; `payment_name` names the payment in the error of a payment without that output.
+async fn find_v2_payment_spend_tx<T>(
+    coin: &T,
+    payment_tx: &UtxoTx,
+    payment_name: &str,
+    from_block: u64,
+    wait_until: u64,
+    policy: &SwapEvidencePolicy,
+) -> MmResult<UtxoTx, FindPaymentSpendError>
+where
+    T: UtxoCommonOps,
+{
+    let output = payment_tx.outputs.get(DEFAULT_SWAP_VOUT).ok_or_else(|| {
+        MmError::new(FindPaymentSpendError::InvalidInputTx(format!(
+            "missing {payment_name} output 0"
+        )))
     })?;
-    let tx_hash = taker_payment.hash();
+    let tx_hash = payment_tx.hash();
     let script_pubkey = output.script_pubkey.clone();
     let from_block_i64 = from_block as i64;
     let tx_hash_algo = coin.as_ref().tx_hash_algo;
@@ -4462,6 +4519,74 @@ mod refund_wait_tests {
         ] {
             assert!(!is_taker_payment_refund_v2(&spend_with(script)));
         }
+    }
+
+    /// Claim care by chain time, step A2: a spend of the version-two maker payment is the maker's refund by its
+    /// branch flags, in the order the maker payment's spends push them (signature, branch data, redeem script):
+    /// outer true is the refund by lock time, outer false with inner false the refund with the taker's secret, outer
+    /// false with inner true the taker's claim. Any push form of the flags counts; an unreadable script, or one with
+    /// too few pushes for its branch, is not the refund.
+    #[test]
+    fn a2_the_maker_payment_refund_is_read_by_its_branch_flags() {
+        let signature = direct_push(&[0x42; 72]);
+        let redeem = direct_push(&[0xAA; 100]);
+        let secret = direct_push(&[0x33; 32]);
+        let trues = [vec![Opcode::OP_1 as u8], direct_push(&[1]), direct_push(&[0x80, 0])];
+        let falses = [vec![Opcode::OP_0 as u8], direct_push(&[0]), direct_push(&[0x80])];
+        for (i, t) in trues.iter().enumerate() {
+            let by_lock_time = script_of(&[signature.clone(), t.clone(), redeem.clone()]);
+            assert!(
+                is_maker_payment_refund_v2(&spend_with(by_lock_time)),
+                "lock time refund: form {i}"
+            );
+            for (j, f) in falses.iter().enumerate() {
+                let claim = script_of(&[signature.clone(), secret.clone(), t.clone(), f.clone(), redeem.clone()]);
+                assert!(!is_maker_payment_refund_v2(&spend_with(claim)), "claim: forms {i}, {j}");
+            }
+        }
+        for (i, f) in falses.iter().enumerate() {
+            for (j, g) in falses.iter().enumerate() {
+                let with_secret = script_of(&[signature.clone(), secret.clone(), f.clone(), g.clone(), redeem.clone()]);
+                assert!(
+                    is_maker_payment_refund_v2(&spend_with(with_secret)),
+                    "secret refund: forms {i}, {j}"
+                );
+            }
+        }
+
+        // The branch data the maker payment's spends build, with a signature in front and the redeem script after.
+        let built = |data: Script| script_of(&[signature.clone(), data.to_bytes().take(), redeem.clone()]);
+        let claim_data = Builder::default()
+            .push_data(&[0x33; 32])
+            .push_opcode(Opcode::OP_1)
+            .push_opcode(Opcode::OP_0)
+            .into_script();
+        let secret_refund_data = Builder::default()
+            .push_data(&[0x34; 32])
+            .push_opcode(Opcode::OP_0)
+            .push_opcode(Opcode::OP_0)
+            .into_script();
+        let lock_time_data = Builder::default().push_opcode(Opcode::OP_1).into_script();
+        assert!(!is_maker_payment_refund_v2(&spend_with(built(claim_data))));
+        assert!(is_maker_payment_refund_v2(&spend_with(built(secret_refund_data))));
+        assert!(is_maker_payment_refund_v2(&spend_with(built(lock_time_data))));
+
+        // Unreadable or too short: not the refund.
+        for script in [
+            Bytes::new(),
+            vec![0x4b, 0x01].into(),
+            script_of(&[falses[0].clone()]),
+            script_of(&[
+                signature.clone(),
+                falses[0].clone(),
+                vec![Opcode::OP_DUP as u8],
+                redeem.clone(),
+            ]),
+            script_of(&[falses[0].clone(), redeem.clone()]),
+        ] {
+            assert!(!is_maker_payment_refund_v2(&spend_with(script)));
+        }
+        assert!(!is_maker_payment_refund_v2(&UtxoTx::default()));
     }
 
     /// The found spend of the funding at its input 0 with the input script of `items`.

@@ -474,7 +474,7 @@ async fn fetch_swap_data(
             row.round_for_display(maker_decimals, taker_decimals);
             let failed = v2_swap_failed(row.is_finished(), maker_completed(row.events().last()));
             let recovered_later = match with_recovered_later {
-                true => recovered_later_for_v2_answer(ctx, &uuid, failed).await,
+                true => recovered_later_for_v2_answer(ctx, &uuid, MAKER_SWAP_V2_TYPE, failed).await,
                 false => None,
             };
             Ok(Some(SwapRpcData::MakerV2(SwapWithRecoveredLater {
@@ -490,7 +490,7 @@ async fn fetch_swap_data(
             row.round_for_display(maker_decimals, taker_decimals);
             let failed = v2_swap_failed(row.is_finished(), taker_completed(row.events().last()));
             let recovered_later = match with_recovered_later {
-                true => recovered_later_for_v2_answer(ctx, &uuid, failed).await,
+                true => recovered_later_for_v2_answer(ctx, &uuid, TAKER_SWAP_V2_TYPE, failed).await,
                 false => None,
             };
             Ok(Some(SwapRpcData::TakerV2(SwapWithRecoveredLater {

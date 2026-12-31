@@ -8,10 +8,10 @@ use super::evidence_wait::{chain_refund_overdue_text, clock_secs, maker_refund_c
 use super::kept_send_follow::{followed_send, kept_refund_is_held, tx_of_the_failure_event, wait_if_followed,
                               with_wait_end, FollowedStep, KeptSendEnd, KeptSendPacing, KEPT_SEND_PACING};
 use super::legacy_claim_wait::{broadcast_recorded_claim, claim_care_limit_text, classify_claim_look,
-                               maker_claim_ended_at_once_text, own_payment_allows_claim, recheck_confirmed_claim,
-                               secret_of_claim_again, send_legacy_claim, wait_for_own_claim, ClaimLook, ClaimRecheck,
-                               ClaimWait, ClaimWaitEnd, ClaimWaitPacing, OwnClaim, RecheckTexts, RecordedClaimSent,
-                               CLAIM_WAIT_PACING};
+                               maker_claim_ended_at_once, maker_claim_ended_at_once_text, own_payment_allows_claim,
+                               recheck_confirmed_claim, secret_of_claim_again, send_legacy_claim, wait_for_own_claim,
+                               ClaimLook, ClaimRecheck, ClaimWait, ClaimWaitEnd, ClaimWaitPacing, OwnClaim,
+                               RecheckTexts, RecordedClaimSent, CLAIM_WAIT_PACING};
 use super::lock_choice::{lock_choice_name, maker_payment_block_lock, taker_payment_block_lock,
                          MAKER_PAYMENT_LOCKTIME_MULTIPLIER};
 use super::one_host_followup::{one_host_refund_text, OneHostTry};
@@ -2957,9 +2957,11 @@ impl MakerSwap {
             data.p2p_privkey.map(SerializableSecp256k1Keypair::into_inner),
         );
         let command = saved.events.last().unwrap().get_command();
+        // The failed event of the care, unless it is one of the two endings at once of R133 item 2 (the claim is lost, or
+        // the resends of the run are used up), after which the refund chain follows.
         let care_ended = matches!(
-            saved.events.last().unwrap().event,
-            MakerSwapEvent::TakerPaymentSpendConfirmFailed(_)
+            &saved.events.last().unwrap().event,
+            MakerSwapEvent::TakerPaymentSpendConfirmFailed(err) if !maker_claim_ended_at_once(&err.error)
         );
         for saved_event in saved.events {
             // The saved time of the event, in milliseconds, is when the taker fee was validated.
@@ -2973,7 +2975,8 @@ impl MakerSwap {
         }
         // Plan `claim-care-by-chain-time`, decision 9: a record whose last event is the failed event of the care and
         // that is resumed 30 days after the swap's last lock time or later finishes: no refund follows the 30-day end
-        // by itself, and `recover_funds_of_swap` stays available.
+        // by itself, and `recover_funds_of_swap` stays available. A record whose last event is the failed event of an
+        // ending at once (the claim is lost, or the resends are used up) goes on to the refund, as before the limit.
         let command = match command {
             Some(MakerSwapCommand::RefundMakerPayment)
                 if care_ended && clock_secs() >= swap.claim_care_end(CLAIM_WAIT_PACING.care_limit_secs) =>

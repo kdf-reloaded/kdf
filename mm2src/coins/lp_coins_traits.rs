@@ -1262,7 +1262,36 @@ pub trait MakerCoinSwapOpsV2: ParseCoinAssocTypes + CommonSwapOpsV2 + Send + Syn
     ) -> Result<Self::Tx, TransactionErr>;
 
     async fn spend_maker_payment_v2(&self, args: SpendMakerPaymentArgs<'_, Self>) -> Result<Self::Tx, TransactionErr>;
+
+    /// Searches the chain from `from_block` until `wait_until` (unix seconds) for the transaction that spends
+    /// `maker_payment`, the version-two maker payment, as [`TakerCoinSwapOpsV2::find_taker_payment_spend_tx`] does for
+    /// the taker payment. The taker's claim care reads it to see the maker's refund of the maker payment (claim care
+    /// by chain time, step A2). "Timed out" is a determined "not spent"; any other error leaves the read undetermined.
+    ///
+    /// The default answers undetermined at once, with the marker of [`crate::swap_evidence::undetermined`]: a family
+    /// that cannot read the spend never tells the taker that the maker payment is unspent. Only the standard UTXO coin
+    /// reads it.
+    async fn find_maker_payment_spend_tx(
+        &self,
+        _maker_payment: &Self::Tx,
+        _from_block: u64,
+        _wait_until: u64,
+    ) -> MmResult<Self::Tx, FindPaymentSpendError> {
+        MmError::err(FindPaymentSpendError::Internal(crate::swap_evidence::undetermined(
+            MAKER_PAYMENT_SPEND_NOT_READ,
+            &[],
+        )))
+    }
+
+    /// Whether `spend_tx`, a found spend of the maker payment, is by its structure the maker's own refund of that
+    /// payment, by lock time or with the taker's secret. `true` only when the structure shows it; a family that cannot
+    /// tell the kind keeps the default `false`.
+    fn is_maker_payment_refund_v2(&self, _spend_tx: &Self::Tx) -> bool { false }
 }
+
+/// The fixed reason of the default [`MakerCoinSwapOpsV2::find_maker_payment_spend_tx`].
+pub const MAKER_PAYMENT_SPEND_NOT_READ: &str = "this coin does not read the spend of a version-two maker payment";
+
 /// V2 swap operations for the **taker coin** (funding + taker payment).
 #[async_trait]
 pub trait TakerCoinSwapOpsV2: ParseCoinAssocTypes + CommonSwapOpsV2 + Send + Sync + 'static {

@@ -81,6 +81,14 @@ const REPLACEMENT_WORD: &str = "replacement";
 /// The phrase by which a node refuses a replacement of a transaction that does not signal replaceability.
 const NOT_REPLACEABLE_PHRASE: &str = "non-bip125-replaceable";
 
+/// The reason by which a node refuses a transaction that spends an input a transaction in its memory pool spends,
+/// when it does not replace that one. A node that takes no replacements at all answers so whatever the sequence of the
+/// pending transaction.
+const MEMPOOL_CONFLICT_PHRASE: &str = "txn-mempool-conflict";
+
+/// The phrases of [`refused_as_input_spent`] that say an input is missing or spent, rather than in conflict.
+const INPUT_MISSING_PHRASES: [&str; 3] = ["missingorspent", "missing inputs", "already spent"];
+
 /// The phrase of an Electrum server whose node does not know a transaction asked for by its id (a native daemon
 /// answers with the code [`is_not_in_mempool_rpc_error`] reads).
 pub(crate) const UNKNOWN_TRANSACTION_PHRASE: &str = "no such mempool or blockchain transaction";
@@ -195,6 +203,9 @@ pub(crate) enum AnswerKind {
     RefusedForFee,
     /// The pending transaction does not signal replaceability.
     NotReplaceable,
+    /// The node takes no replacement: it refuses the replacement for its conflict with a variant of the claim the
+    /// backend holds, which signals replaceability.
+    TakesNoReplacement,
     /// An input is missing or spent on the node.
     InputMissingOrSpent,
     /// Anything else.
@@ -202,12 +213,15 @@ pub(crate) enum AnswerKind {
 }
 
 /// The kind of the answer of a broadcast: `None` when it was taken, otherwise the text of its error.
+/// `variant_is_held` says whether the backend holds a variant of the claim of this swap's shape.
 ///
 /// A text that says a node holds the replacement already is [`AnswerKind::Sent`] whatever else it holds. A refusal for
 /// the signatures is told apart only when the text holds none of the other answers: it takes the place of
 /// [`AnswerKind::Other`] (CRD ch.51 §51.6M, status note of 2026-12-30, item 2). A text that also holds a refusal for
 /// the fee, a pending claim that cannot be replaced or an input that is missing or spent keeps the kind it had before.
-pub(crate) fn answer_kind(error: Option<&str>) -> AnswerKind {
+/// A memory-pool conflict while the backend holds a variant, with no input missing or spent in the text, is
+/// [`AnswerKind::TakesNoReplacement`]; without a held variant it stays [`AnswerKind::InputMissingOrSpent`].
+pub(crate) fn answer_kind(error: Option<&str>, variant_is_held: bool) -> AnswerKind {
     let Some(text) = error else {
         return AnswerKind::Sent;
     };
@@ -220,6 +234,11 @@ pub(crate) fn answer_kind(error: Option<&str>) -> AnswerKind {
         AnswerKind::RefusedForFee
     } else if lowered.contains(NOT_REPLACEABLE_PHRASE) {
         AnswerKind::NotReplaceable
+    } else if variant_is_held
+        && lowered.contains(MEMPOOL_CONFLICT_PHRASE)
+        && !INPUT_MISSING_PHRASES.iter().any(|phrase| lowered.contains(phrase))
+    {
+        AnswerKind::TakesNoReplacement
     } else if refused_as_input_spent(text) {
         AnswerKind::InputMissingOrSpent
     } else if let Some(refusal) = signature_refusal(text) {
@@ -643,7 +662,7 @@ pub async fn replace_pending_claim<T: UtxoCommonOps>(coin: &T, claim: PendingCla
         };
         let answer = fields.rpc_client.send_transaction(&tx).compat().await;
         let error = answer.err().map(|e| format!("{e:?}"));
-        return match answer_kind(error.as_deref()) {
+        return match answer_kind(error.as_deref(), variant_is_held) {
             AnswerKind::Sent => ClaimReplacement::Sent {
                 tx: tx.into(),
                 nonce: None,
@@ -671,7 +690,9 @@ pub async fn replace_pending_claim<T: UtxoCommonOps>(coin: &T, claim: PendingCla
                 }
             },
             AnswerKind::RefusedForSignatures(refusal) => refused_for_signatures(first_refused, refusal),
-            AnswerKind::NotReplaceable => ClaimReplacement::NotReplaceable { node_answered: true },
+            AnswerKind::NotReplaceable | AnswerKind::TakesNoReplacement => {
+                ClaimReplacement::NotReplaceable { node_answered: true }
+            },
             AnswerKind::InputMissingOrSpent => refused_or(
                 first_refused,
                 not_taken("the servers answer that the claimed output is missing or spent"),
