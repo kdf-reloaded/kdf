@@ -234,7 +234,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - **Taking a swap's lock no longer fails when its holder releases it at the same moment.** When the lock file was
   present at the first try and gone when it was read, the attempt ended with an error. It now tries once more, and
-  takes the lock or answers that another runner holds it. Detail: PR #PRNUM; CRD ch.44, status update of 2026-12-31
+  takes the lock or answers that another runner holds it. Detail: PR #798; CRD ch.44, status update of 2026-12-31
   in §44.9A.4.
 - **The taker's lock-time refund of its funding now uses the timelock branch.** In a version-two swap on UTXO coins,
   the taker's refund of its funding by lock time now pushes the script data `[OP_1]`, which selects the timelock
