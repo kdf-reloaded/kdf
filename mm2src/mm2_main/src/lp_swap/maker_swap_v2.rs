@@ -1472,10 +1472,11 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for I
     type StateMachine = MakerSwapStateMachine<M, T>;
 
     async fn on_changed(self: Box<Self>, sm: &mut Self::StateMachine) -> StateResult<Self::StateMachine> {
+        // CRD ch.52 R12, R22: each failed read ends in `Aborted` with its own reason, whose text is the read's error.
         let maker_coin_start_block = match sm.maker_coin.current_block().compat().await {
             Ok(b) => b,
             Err(e) => {
-                let reason = AbortReason::InternalError(format!("Failed to get maker coin block: {}", e));
+                let reason = AbortReason::FailedToGetMakerCoinBlock(e);
                 return Self::change_state(Aborted::new(reason), sm).await;
             },
         };
@@ -1483,7 +1484,7 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for I
         let taker_coin_start_block = match sm.taker_coin.current_block().compat().await {
             Ok(b) => b,
             Err(e) => {
-                let reason = AbortReason::InternalError(format!("Failed to get taker coin block: {}", e));
+                let reason = AbortReason::FailedToGetTakerCoinBlock(e);
                 return Self::change_state(Aborted::new(reason), sm).await;
             },
         };
@@ -1496,7 +1497,7 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for I
         {
             Ok(fee) => fee,
             Err(e) => {
-                let reason = AbortReason::InternalError(format!("Failed to get maker payment fee: {}", e));
+                let reason = AbortReason::FailedToGetMakerPaymentFee(e.into_inner().to_string());
                 return Self::change_state(Aborted::new(reason), sm).await;
             },
         };
@@ -1509,7 +1510,7 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for I
         {
             Ok(fee) => fee,
             Err(e) => {
-                let reason = AbortReason::InternalError(format!("Failed to get taker payment spend fee: {}", e));
+                let reason = AbortReason::FailedToGetTakerPaymentSpendFee(e.into_inner().to_string());
                 return Self::change_state(Aborted::new(reason), sm).await;
             },
         };
