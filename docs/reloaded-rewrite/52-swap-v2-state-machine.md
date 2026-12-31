@@ -3100,6 +3100,13 @@ remains zero while any higher value is capped to one.
 > built in a unit test. The capping of the stricter policy is covered as
 > before.
 
+> *Pointer (2026-12-31, Reloaded-original, clean side).* To the reason
+> given for item 6 of the note above: the two machines can be built and
+> run up to the gate in a unit test. What keeps item 6 on the state
+> source is the gate's clock: at both call sites the gate runs on the
+> node's clock, which a test cannot drive without a change to the node's
+> code, so a test of the order would wait the whole window of R20.
+
 **T12.** *Reservation released on pre-commitment failure.* A swap driven
 to the terminal abort state from any pre-commitment state, for both
 roles, contributes zero to the reserved total for both coins immediately
@@ -3356,6 +3363,14 @@ payment plus the dex fee is raised, and one that covers both is not
 > held afterwards, and nothing is broadcast. When the whole amount needs
 > one input more than the volume, the stored estimate is the one for the
 > whole amount, higher than the one for the volume alone.
+
+> **Status note (2026-12-31, Reloaded-original, clean side).** *The
+> premium (the note above).* With a non-zero premium, a taker coin whose
+> unspent outputs cover the volume, the dex fee and the send fee, but not
+> the premium on top, ends the swap at the estimate in the same way, and
+> its record holds the premium. When the premium makes the whole amount
+> need one input more, the stored estimate is the one for the whole
+> amount with the premium.
 
 ## 52.13 Deferred Work
 
@@ -3877,3 +3892,10 @@ divergence rather than resolving it.
   2026-12-26) and this repository's code. No forbidden-class input, so
   chapter 01 R38 is not engaged and no gate pass is required. No cleared
   sentence was edited.
+- *Clean-side addition of 2026-12-31, two test notes:* the third status
+  note of that date after T34 (the premium) and the pointer after the
+  status note of 2026-12-30 after T11 (the reason item 6 stays on the
+  state source). Reloaded-original; it rests on R12 and its notes of
+  2026-12-31, R20, T11, T34 and this repository's tests. No
+  forbidden-class input, so chapter 01 R38 is not engaged and no gate
+  pass is required. No cleared sentence was edited.
