@@ -1,4 +1,10 @@
 fn main() {
+    // Without these, Cargo reruns this script when any file in the package changes.
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=utxo/bchrpc.proto");
+    println!("cargo:rerun-if-changed=z_coin/service.proto");
+    println!("cargo:rerun-if-changed=z_coin/compact_formats.proto");
+
     let mut prost = prost_build::Config::new();
     prost.out_dir("utxo");
     prost.compile_protos(&["utxo/bchrpc.proto"], &["utxo"]).unwrap();
