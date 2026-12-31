@@ -712,20 +712,36 @@ pub(super) async fn wait_for_own_claim<C: OwnClaim + ?Sized>(
     }
 }
 
+/// The opening of the text of `TakerPaymentSpendConfirmFailed` when the taker's refund of the taker payment ended the
+/// maker's care of its claim (the claim is lost); [`maker_claim_ended_at_once_text`] writes it.
+const MAKER_CLAIM_LOST_OPENING: &str = "The taker refunded the taker payment on ";
+
+/// The fixed part of the text of `TakerPaymentSpendConfirmFailed` when the resends of the run are used up (R133 item 2);
+/// [`maker_claim_ended_at_once_text`] writes it after the coin and the claim.
+const MAKER_CLAIM_ATTEMPTS_USED_UP_PART: &str = " of the taker payment was mined and failed after the ";
+
 /// The text of `TakerPaymentSpendConfirmFailed` for the two endings at once of R133 item 2; `None` for the other
 /// endings.
 pub(super) fn maker_claim_ended_at_once_text(ticker: &str, end: &ClaimWaitEnd) -> Option<String> {
     match end {
         ClaimWaitEnd::AttemptsUsedUp { claim, attempts } => Some(format!(
-            "The {ticker} spend {:02x} of the taker payment was mined and failed after the {attempts} resends of this run",
+            "The {ticker} spend {:02x}{MAKER_CLAIM_ATTEMPTS_USED_UP_PART}{attempts} resends of this run",
             claim.tx_hash
         )),
         ClaimWaitEnd::Refunded { claim, refund } => Some(format!(
-            "The taker refunded the taker payment on {ticker} in {refund} before the spend {:02x} was confirmed",
+            "{MAKER_CLAIM_LOST_OPENING}{ticker} in {refund} before the spend {:02x} was confirmed",
             claim.tx_hash
         )),
         ClaimWaitEnd::Confirmed | ClaimWaitEnd::AtDeadline { .. } => None,
     }
+}
+
+/// Whether `text`, the text of a maker's `TakerPaymentSpendConfirmFailed`, is one of the two endings at once of R133
+/// item 2 ([`maker_claim_ended_at_once_text`]), after which the refund chain follows also past the 30-day limit (plan
+/// `claim-care-by-chain-time`, decision 9). Every other text, the 30-day end and the cut-off texts of earlier versions
+/// included, is not.
+pub(super) fn maker_claim_ended_at_once(text: &str) -> bool {
+    text.contains(MAKER_CLAIM_LOST_OPENING) || text.contains(MAKER_CLAIM_ATTEMPTS_USED_UP_PART)
 }
 
 /// What the recovery of a finished swap whose record holds its own confirmed claim does after its look at the claimed

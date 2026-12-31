@@ -786,6 +786,126 @@ to `MakerPaymentRefundRequired`.
 > the swap's coins answer again, refunds the maker payment. No sentence
 > of R19 is changed.
 
+> **Status note (2026-12-31, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-29 and 2026-12-30; plan `claim-care-by-chain-time`,
+> step A2).** *A version-two swap's care of its own claim ends on a chain
+> fact.* No sentence above is changed. Where R19, R33 or the notes after
+> R19, R33 and R34 say otherwise for the points below, this note wins.
+>
+> 1. *The ends.* The maker's `TakerPaymentSpent` cares for its claim of
+>    the taker payment, on the taker coin. The taker's `MakerPaymentSpent`
+>    cares for its claim of the maker payment, on the maker coin. The end
+>    of the notes of 2026-11-23 after R19 and R33 (3700 seconds past a
+>    lock time, and past the entry of the state) goes. The care ends in
+>    one of three ways:
+>    - *Done*: the claim has the confirmations of the gate of those notes.
+>      The state goes to `Completed`.
+>    - *Lost*: a look at the claimed payment finds the counterparty's
+>      refund of it with the swap's confirmations of the claimed coin, at
+>      least one. A refund below that count ends nothing.
+>    - *30 days* after the swap's last lock time (the later of the two
+>      payment lock times), by the wall clock.
+>
+>    A read, a refund gate or a look that gives no answer ends nothing.
+> 2. *The rounds.* The care follows the pacing of the legacy stage
+>    (chapter 51 §51.6M, status note of 2026-12-30). The claim is read
+>    every 15 seconds. Every 600 seconds the claimed payment is looked at,
+>    and after a look that found nothing the claim's bytes are broadcast
+>    again as they stand, on every family. A spend of the claimed payment
+>    that the look finds and that carries the swap's secret is read from
+>    then on as the claim. A claim that was mined and failed is built and
+>    sent anew as the note of 2026-11-26 after R19 says, at most three
+>    times per run and not stored; the broadcasts of the failed claim
+>    stop. While a read answers "mined and failed", no look is made, so
+>    the *Lost* end is not reached in that time; only a coin whose mined
+>    transactions can fail gives that answer, and a UTXO coin never does.
+>    A restart resumes at the claim the swap's event holds and reaches
+>    the same ends.
+> 3. *The counterparty can refund.* Each round asks the claimed coin's
+>    refund gate about the counterparty's payment, with that payment's
+>    lock time, through `can_refund_htlc_of_payment` (chapter 51, status
+>    note of 2026-12-30). The answer "can refund now" is said once in an
+>    info line. It ends nothing, and the pauses do not change.
+> 4. *The maker after a lost claim.* `TakerPaymentSpent` gets a
+>    transition to `MakerPaymentRefundRequired`; the note of 2026-11-23
+>    after R19 no longer holds where it says that no refund follows the
+>    claim and that the state has no such transition. The reason is
+>    `TakerPaymentSpendNotConfirmedInTime`. Its text names the taker
+>    coin, the taker's refund and the claim, and does not open with the
+>    fixed phrase of that note. The refund state looks at the taker
+>    payment first (R21).
+> 5. *The taker after a lost claim.* `MakerPaymentSpent` goes to
+>    `Aborted` with `MakerPaymentSpendNotConfirmedInTime`. The text says
+>    that the maker refunded the maker payment before the claim was
+>    confirmed, and that nothing of the taker is left to refund: the
+>    maker's spend of the taker payment gave the secret. It does not open
+>    with the fixed phrase. Nothing is sent after it, and R35 is
+>    unchanged.
+> 6. *The 30-day end.* Both roles go to `Aborted` with the discriminant
+>    and the fixed phrase of the notes of 2026-11-23. The text names the
+>    coin and the claim and says that the claim is not confirmed 30 days
+>    after the swap's last lock time and that nothing more is sent.
+>    Nothing is sent after it; R44 applies.
+> 7. *The taker's look at the maker payment.* The version-two maker coin
+>    gets two reads: the spend of the maker payment, and whether that
+>    spend is the maker's refund. Their default answers that it cannot
+>    tell, so a coin without them has no *Lost* end in the taker role.
+>    - A UTXO-based coin has both. The spend is searched on the agreed
+>      path of the search for the spend of the taker payment. The
+>      branch of the payment's script that the spend takes tells the
+>      maker's refund from the taker's claim, and a claim is taken only
+>      when the maker's secret is read from it.
+>    - An EVM coin keeps the default: version-two swaps with EVM coins
+>      are not part of release 0.7.0 (maintainer's decision of
+>      2026-12-30).
+>    - A record whose `MakerPaymentSpent` event lacks `maker_payment`
+>      (item 9 of the note of 2026-12-22 after R34) has no look: the
+>      claim is broadcast again without one.
+> 8. *`recover_funds_of_swap` at the 30-day end.* On a UTXO-based claimed
+>    coin the call makes one bounded look at the claimed payment, on
+>    agreeing hosts, and sends at most the recorded claim, once:
+>    - the claim, or a spend with the swap's secret, is on chain or
+>      waiting to be mined: nothing is sent;
+>    - the counterparty's refund is found and not yet final: nothing is
+>      sent;
+>    - the counterparty's refund is final: the maker makes one attempt of
+>      its refund step with the reason of item 4, and answers as that
+>      step does; the taker has nothing left, and nothing is sent;
+>    - a determined "nothing spent the payment": the recorded claim is
+>      broadcast once, and the answer names it;
+>    - a look that gives no answer, or a recorded claim that does not
+>      parse: nothing is sent.
+>
+>    A taker swap that ended as item 5 says answers that nothing is left.
+>    A second call sees the claim the first one sent by its look, as the
+>    servers hold it waiting or mined, also after a restart; two calls in
+>    a row send at most one claim. A broadcast that the servers refused
+>    may be sent again by the next call. On an EVM claimed coin, and for
+>    a record that ended at the earlier 3700-second end, the call keeps
+>    the "not recoverable" answer. `my_swap_recovery_status` answers that
+>    a swap at the 30-day end is recoverable when the coins file gives the
+>    claimed coin the protocol type `UTXO`, whether the coin is enabled or
+>    not. The type is read from the coins file; the call itself acts on
+>    the enabled coin of that type. A taker swap that ended as item 5
+>    says stays not recoverable.
+> 9. *`recovered_later`.* Item 8 of the note of 2026-12-22 after R34 says
+>    that a record that holds a claim never shows a refund. That no
+>    longer holds for the maker, whose recovery may now send its claim
+>    and later a refund. For a maker swap a confirmed claim is taken
+>    first; claims that are not confirmed are left out, and the other
+>    entries are taken as for a legacy swap. A taker swap is unchanged.
+> 10. *Known limits.*
+>     - The follow-up of item 7 of the note of 2026-12-22 after R34 reads
+>       a claim only within its window, which ends 30 days after the
+>       maker payment's lock time. A claim that the call of item 8
+>       broadcasts comes after that window. It never gets `confirmed_at`,
+>       and `recovered_later` does not show it, even when the chain has
+>       confirmed it.
+>
+> No message between the two nodes changes, no event type or
+> discriminant is added and the record's layout does not change. The
+> reference was not checked for this note. Built in PR #794.
+
 **R20.** *The propagation gate.* Before committing its own payment, the
 maker MUST establish that the taker's funding transaction is actually on
 the network. The gate MUST be: poll the taker coin for the transaction
@@ -1275,6 +1395,11 @@ and a ten-second poll interval. Failure MUST transition to
 > after R32). A claim that is not confirmed yet is only read again.
 > Neither leads to a refund, and the bound of the note above is
 > unchanged. No sentence of R33 is changed.
+
+> *Pointer (2026-12-31, Reloaded-original, clean side; plan
+> `claim-care-by-chain-time`, step A2).* The care of the taker's own claim
+> in `MakerPaymentSpent` ends on a chain fact, as the status note of this
+> date after R19 states for both roles. No sentence of R33 is changed.
 
 **R34.** *Two independent refund states.*
 `TakerFundingRefundRequired` MUST immediately broadcast the

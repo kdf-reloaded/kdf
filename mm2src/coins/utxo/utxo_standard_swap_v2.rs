@@ -330,6 +330,20 @@ impl MakerCoinSwapOpsV2 for UtxoStandardCoin {
     async fn spend_maker_payment_v2(&self, args: SpendMakerPaymentArgs<'_, Self>) -> Result<UtxoTx, TransactionErr> {
         utxo_common::spend_maker_payment_v2(self, args).await
     }
+
+    async fn find_maker_payment_spend_tx(
+        &self,
+        maker_payment: &UtxoTx,
+        from_block: u64,
+        wait_until: u64,
+    ) -> MmResult<UtxoTx, FindPaymentSpendError> {
+        let policy = crate::MmCoin::swap_evidence_policy(self);
+        utxo_common::find_maker_payment_spend_tx(self, maker_payment, from_block, wait_until, &policy).await
+    }
+
+    fn is_maker_payment_refund_v2(&self, spend_tx: &UtxoTx) -> bool {
+        utxo_common::is_maker_payment_refund_v2(spend_tx)
+    }
 }
 
 #[async_trait]

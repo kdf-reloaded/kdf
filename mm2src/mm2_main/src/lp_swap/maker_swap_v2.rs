@@ -32,8 +32,9 @@ use coins::swap_evidence::is_undetermined;
 use coins::{CanRefundHtlc, FeeApproxStage, FundingTxSpend, MakerCoinSwapOpsV2, MmCoin, RefundMakerPaymentTimelockArgs,
             SearchForFundingSpendErr, SendMakerPaymentArgs, SwapTxTypeWithSecretHash, TakerCoinSwapOpsV2, ToBytes,
             TradePreimageValue, Transaction, ValidateTakerFundingArgs};
+use common::custom_futures::FutureTimerExt;
 use common::executor::Timer;
-use common::log::{error, id_for_log, info, warn};
+use common::log::{debug, error, id_for_log, info, warn};
 use common::mm_number::MmNumber;
 use common::now_ms;
 use crypto::secret_hash_algo::SecretHashAlgo;
@@ -51,6 +52,7 @@ use uuid::Uuid;
 
 use super::check_balance::check_balance_for_v2_swap_start;
 use super::evidence_wait::{recovery_unanswered_text, Read};
+use super::legacy_claim_wait::CLAIM_WAIT_PACING;
 use super::one_host_followup::OneHostTry;
 use super::one_host_v2::{one_more_attempt_at_bound, refund_send_failed_on_one_host, refund_sent_on_one_host, strict,
                          waited_on_single_not_yet, FailedRefundSend};
@@ -60,6 +62,11 @@ use super::swap_v2_common::*;
 use super::swap_v2_pb::*;
 use super::swap_v2_record::{StoredTxs, SwapLeg};
 use super::swap_v2_signed_store::{self, hash_text};
+use super::v2_claim_care::{care_for_v2_claim, claim_broadcast_refused_answer, claim_display,
+                           claim_look_unanswered_answer, claim_not_parsed_answer, claim_on_chain_answer,
+                           maker_care_next, maker_v2_claim_lost_reason, recover_claim_at_care_end,
+                           refund_not_final_answer, v2_claim_care_end, ClaimCareRecovery, ClaimRecovery,
+                           MakerCareNext, V2ClaimLook, V2OwnClaim};
 use super::SwapConfirmationsSettings;
 
 /// Maximum allowed difference between maker and taker `started_at` timestamps (seconds).
@@ -901,9 +908,15 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> TransitionF
     for Completed<M, T>
 {
 }
-// The claim of the taker payment is broadcast in this state, so it has no transition to a refund state.
+// The 30-day end of the care of the claim (plan `claim-care-by-chain-time`, decision 9).
 impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> TransitionFrom<TakerPaymentSpent<M, T>>
     for Aborted<M, T>
+{
+}
+// The claim is lost: the taker's refund of the taker payment is confirmed, and the maker payment is refunded (plan
+// `claim-care-by-chain-time`, Part A).
+impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> TransitionFrom<TakerPaymentSpent<M, T>>
+    for MakerPaymentRefundRequired<M, T>
 {
 }
 
@@ -2458,40 +2471,128 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for T
 
     async fn on_changed(self: Box<Self>, sm: &mut Self::StateMachine) -> StateResult<Self::StateMachine> {
         if sm.require_taker_payment_spend_confirm {
-            // The claim of the taker payment is broadcast. Its confirmation is read until 3700 seconds past
-            // the maker payment locktime, and for at least 3700 seconds (CRD ch.52 R19; ch.51 R100 item 9). This
-            // state never leads to a refund.
-            let taker_coin = &sm.taker_coin;
-            let confs = confirmation_gate_confs(sm.conf_settings.taker_coin_confs);
-            let nota = sm.conf_settings.taker_coin_nota;
-            let claim_tx_hash = match sm.taker_coin.parse_tx(&self.taker_payment_spend.tx_hex) {
-                Ok(tx) => Ok(hex::encode(tx.tx_hash().0)),
-                Err(_) => Err(hex::encode(&self.taker_payment_spend.tx_hex.0)),
-            };
-            let claim = own_claim_name(sm.taker_coin.ticker(), claim_tx_hash);
+            // The claim of the taker payment is broadcast. Its care ends only when it is confirmed, when the taker's
+            // refund of the taker payment is confirmed, or 30 days after the swap's last lock time (plan
+            // `claim-care-by-chain-time`, Part A; CRD ch.52 R19).
             let machine: &MakerSwapStateMachine<M, T> = sm;
-            let confirmed = await_own_claim_confirmation(
-                &claim,
-                own_claim_confirmation_deadline(machine.maker_payment_locktime(), now_ms() / 1000),
-                CONFIRMATION_POLL_SECS,
-                || now_ms() / 1000,
-                log_own_claim_line,
-                self.taker_payment_spend.tx_hex.clone(),
-                |claim_tx: BytesJson, wait_until| {
-                    taker_coin
-                        .wait_for_confirmations(&claim_tx, confs, nota, wait_until, CONFIRMATION_POLL_SECS)
-                        .compat()
+            let party = MakerOwnClaim {
+                sm: machine,
+                state: &self,
+            };
+            let last_lock = machine
+                .maker_payment_locktime()
+                .max(self.negotiation_data.taker_payment_locktime);
+            let care_end = v2_claim_care_end(last_lock, CLAIM_WAIT_PACING.care_limit_secs);
+            let claim = self.taker_payment_spend.tx_hex.clone();
+            let end = care_for_v2_claim(&party, claim, care_end, CLAIM_WAIT_PACING).await;
+            let hash = |claim: &BytesJson| claim_tx_hash(&machine.taker_coin, claim);
+            match maker_care_next(end, machine.taker_coin.ticker(), hash) {
+                MakerCareNext::Completed => (),
+                // The claim is lost: the refund of the maker payment follows, through the refund state, which looks at
+                // the taker payment first (CRD ch.52 R21).
+                MakerCareNext::RefundMakerPayment(reason) => {
+                    let next = MakerPaymentRefundRequired::new(
+                        self.maker_coin_start_block,
+                        self.taker_coin_start_block,
+                        self.negotiation_data.clone(),
+                        self.maker_payment.clone(),
+                        reason,
+                    );
+                    return Self::change_state(next, sm).await;
                 },
-                || send_claim_of_taker_payment_again(machine, &self.taker_payment.tx_hex, &self.negotiation_data),
-            )
-            .await;
-            if !confirmed {
-                let reason = maker_own_claim_not_confirmed_reason(&claim);
-                return Self::change_state(Aborted::new(reason), sm).await;
+                // The 30 days: the swap ends with its existing failed state; nothing is sent after it.
+                MakerCareNext::Aborted(reason) => return Self::change_state(Aborted::new(reason), sm).await,
             }
         }
 
         Self::change_state(Completed::new(), sm).await
+    }
+}
+
+/// The hash of the claim `claim` on `coin`, as hex; its bytes as hex when they do not parse.
+fn claim_tx_hash<C: MmCoin + TakerCoinSwapOpsV2>(coin: &C, claim: &BytesJson) -> Result<String, String> {
+    match coin.parse_tx(claim) {
+        Ok(tx) => Ok(hex::encode(tx.tx_hash().0)),
+        Err(_) => Err(hex::encode(&claim.0)),
+    }
+}
+
+/// The maker's care of its claim of the taker payment, on the taker coin (`v2_claim_care.rs`).
+struct MakerOwnClaim<'a, M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> {
+    sm: &'a MakerSwapStateMachine<M, T>,
+    state: &'a TakerPaymentSpent<M, T>,
+}
+
+#[async_trait::async_trait]
+impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> V2OwnClaim for MakerOwnClaim<'_, M, T> {
+    fn care_uuid(&self) -> &Uuid { &self.sm.uuid }
+
+    fn claimed_ticker(&self) -> &str { self.sm.taker_coin.ticker() }
+
+    fn claim_hash(&self, claim: &BytesJson) -> String { claim_display(claim_tx_hash(&self.sm.taker_coin, claim)) }
+
+    async fn read_claim(&self, claim: &BytesJson, wait_until: u64) -> Result<(), String> {
+        let confs = confirmation_gate_confs(self.sm.conf_settings.taker_coin_confs);
+        let nota = self.sm.conf_settings.taker_coin_nota;
+        self.sm
+            .taker_coin
+            .wait_for_confirmations(claim, confs, nota, wait_until, super::WAIT_CONFIRM_INTERVAL)
+            .compat()
+            .await
+    }
+
+    /// The look of the refund step at the taker payment ([`look_at_taker_payment`]); a refund it finds is final with
+    /// the swap's taker-coin confirmations, at least one.
+    async fn look_at_claimed_payment(&self, bound_secs: f64) -> V2ClaimLook {
+        let sm = self.sm;
+        let taker_payment = match sm.taker_coin.parse_tx(&self.state.taker_payment.tx_hex) {
+            Ok(tx) => tx,
+            Err(_) => return V2ClaimLook::Undetermined,
+        };
+        let look = Box::pin(look_at_taker_payment(
+            sm,
+            &taker_payment,
+            self.state.taker_coin_start_block,
+        ));
+        match look.timeout_secs(bound_secs).await {
+            Ok(Ok(None)) => V2ClaimLook::Nothing,
+            Ok(Ok(Some((true, claim)))) => V2ClaimLook::Claimed(claim.tx_hex),
+            Ok(Ok(Some((false, refund)))) => {
+                let confirmations = std::cmp::max(1, sm.conf_settings.taker_coin_confs);
+                let until = now_ms() / 1000 + REFUND_LOOK_WINDOW_SECS;
+                let read = sm.taker_coin.wait_for_confirmations(
+                    &refund.tx_hex,
+                    confirmations,
+                    false,
+                    until,
+                    super::WAIT_CONFIRM_INTERVAL,
+                );
+                V2ClaimLook::Refunded {
+                    refund: self.claim_hash(&refund.tx_hex),
+                    is_final: read.compat().await.is_ok(),
+                }
+            },
+            Ok(Err(_)) | Err(_) => V2ClaimLook::Undetermined,
+        }
+    }
+
+    async fn counterparty_can_refund(&self, bound_secs: f64) -> bool {
+        let sm = self.sm;
+        let secret_hash = sm.secret_hash();
+        let gate = sm.taker_coin.can_refund_htlc_of_payment(
+            &self.state.taker_payment.tx_hex,
+            &secret_hash,
+            self.state.negotiation_data.taker_payment_locktime,
+        );
+        matches!(gate.timeout_secs(bound_secs).await, Ok(Ok(CanRefundHtlc::CanRefundNow)))
+    }
+
+    async fn broadcast_claim(&self, claim: &BytesJson) -> Result<String, String> {
+        self.sm.taker_coin.send_raw_tx_bytes(claim).compat().await
+    }
+
+    async fn send_failed_claim_again(&self) -> Result<BytesJson, String> {
+        send_claim_of_taker_payment_again(self.sm, &self.state.taker_payment.tx_hex, &self.state.negotiation_data).await
     }
 }
 
@@ -2745,21 +2846,32 @@ pub(super) fn recoverable_maker_refund<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin
 /// `recover_funds_of_swap` for a maker swap of version two. A swap that ended at the bound of its refund step, or at
 /// the bound of a read outside it ([`recoverable_maker_refund`]), runs one attempt of the refund step with fresh
 /// reads (the gate, and the look at the taker payment when the swap reached the claim step); it refunds only when
-/// every read gave an answer the refund may rest on. The answer is the RPC's existing one; a swap with any other
-/// ending gets the RPC's existing "not recoverable" answer.
+/// every read gave an answer the refund may rest on. A swap at the 30-day end of the care of its claim
+/// ([`maker_claim_care_limit_state`]) is recovered by [`recover_maker_claim_care_end`] when `claim_care` says so. The
+/// answer is the RPC's existing one; a swap with any other ending gets the RPC's existing "not recoverable" answer.
 pub(super) async fn recover_maker_swap_v2<M, T>(
     uuid: Uuid,
     repr: MakerSwapDbRepr,
     storage: MakerSwapStorage,
     maker_coin: M,
     taker_coin: T,
+    claim_care: ClaimCareRecovery,
     trace: &super::RecoveryStages,
 ) -> Result<super::RecoveredSwap, String>
 where
     M: MmCoin + MakerCoinSwapOpsV2,
     T: MmCoin + TakerCoinSwapOpsV2,
     M::Tx: Into<coins::TransactionEnum>,
+    T::Tx: Into<coins::TransactionEnum>,
 {
+    if let Some(spent) = maker_claim_care_limit_state::<M, T>(&repr.events) {
+        return match claim_care {
+            ClaimCareRecovery::Recovered => {
+                recover_maker_claim_care_end(uuid, repr, storage, maker_coin, taker_coin, spent, trace).await
+            },
+            ClaimCareRecovery::HeldOut => ERR!("{}", NOT_RECOVERABLE_V2),
+        };
+    }
     let state: MakerPaymentRefundRequired<M, T> = match recoverable_maker_refund(&repr.events) {
         Some(state) => state,
         None => return ERR!("{}", NOT_RECOVERABLE_V2),
@@ -2772,7 +2884,22 @@ where
         Ok((machine, _)) => machine.into_inner(),
         Err(e) => return ERR!("{}", e),
     };
-    match state.refund_attempt(&sm, &claim_step).await {
+    let attempt = state.refund_attempt(&sm, &claim_step).await;
+    maker_refund_answer(&sm, attempt, trace)
+}
+
+/// The answer of `recover_funds_of_swap` after one attempt of the maker's refund step.
+fn maker_refund_answer<M, T>(
+    sm: &MakerSwapStateMachine<M, T>,
+    attempt: MakerRefundAttempt<M::Tx>,
+    trace: &super::RecoveryStages,
+) -> Result<super::RecoveredSwap, String>
+where
+    M: MmCoin + MakerCoinSwapOpsV2,
+    T: MmCoin + TakerCoinSwapOpsV2,
+    M::Tx: Into<coins::TransactionEnum>,
+{
+    match attempt {
         MakerRefundAttempt::Refunded(refund_tx) => Ok(super::RecoveredSwap {
             action: super::RecoveredSwapAction::RefundedMyPayment,
             coin: sm.maker_coin.ticker().to_owned(),
@@ -2816,6 +2943,108 @@ where
                 other => ERR!("{}", other),
             }
         },
+    }
+}
+
+/// The maker's 30-day end of the care of its claim in the saved events (claim care by chain time, step A2):
+/// `TakerPaymentSpent`, then `Aborted` with the text of that end ([`is_own_claim_care_limit_text`]). The state of the
+/// care, rebuilt from that event; `None` for every other ending.
+pub(super) fn maker_claim_care_limit_state<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2>(
+    events: &[MakerSwapEvent],
+) -> Option<TakerPaymentSpent<M, T>> {
+    match events {
+        [.., MakerSwapEvent::TakerPaymentSpent {
+            maker_coin_start_block,
+            taker_coin_start_block,
+            maker_payment,
+            taker_payment,
+            taker_payment_spend,
+            negotiation_data,
+        }, MakerSwapEvent::Aborted {
+            reason: AbortReason::InternalError(text),
+        }] if is_own_claim_care_limit_text(text) => Some(TakerPaymentSpent::new(
+            *maker_coin_start_block,
+            *taker_coin_start_block,
+            maker_payment.clone(),
+            taker_payment.clone(),
+            taker_payment_spend.clone(),
+            negotiation_data.clone(),
+        )),
+        _ => None,
+    }
+}
+
+/// `recover_funds_of_swap` for a maker swap at the 30-day end of the care of its claim (plan `claim-care-by-chain-time`,
+/// decision 18, on the model of CRD ch.51 T62). One strict look at the taker payment
+/// ([`recover_claim_at_care_end`]): the claim on chain sends nothing; the taker's confirmed refund runs one attempt
+/// of the refund step of the maker payment; a determined "nothing spent it" broadcasts the recorded claim once; any
+/// other answer sends nothing.
+async fn recover_maker_claim_care_end<M, T>(
+    uuid: Uuid,
+    repr: MakerSwapDbRepr,
+    storage: MakerSwapStorage,
+    maker_coin: M,
+    taker_coin: T,
+    spent: TakerPaymentSpent<M, T>,
+    trace: &super::RecoveryStages,
+) -> Result<super::RecoveredSwap, String>
+where
+    M: MmCoin + MakerCoinSwapOpsV2,
+    T: MmCoin + TakerCoinSwapOpsV2,
+    M::Tx: Into<coins::TransactionEnum>,
+    T::Tx: Into<coins::TransactionEnum>,
+{
+    let claim_step = claim_step_from_history(&repr.events);
+    let mut repr = repr;
+    repr.events.pop();
+    let recreate_ctx = SwapRecreateCtx { maker_coin, taker_coin };
+    let sm = match MakerSwapStateMachine::recreate_machine(uuid, storage, repr, recreate_ctx).await {
+        Ok((machine, _)) => machine.into_inner(),
+        Err(e) => return ERR!("{}", e),
+    };
+    let ticker = sm.taker_coin.ticker().to_owned();
+    let claim = spent.taker_payment_spend.tx_hex.clone();
+    let claim_tx = match sm.taker_coin.parse_tx(&claim) {
+        Ok(tx) => tx,
+        Err(_) => return ERR!("{}", claim_not_parsed_answer("taker payment", &ticker)),
+    };
+    let party = MakerOwnClaim { sm: &sm, state: &spent };
+    match recover_claim_at_care_end(&party, &claim, CLAIM_WAIT_PACING.look_bound_secs).await {
+        ClaimRecovery::OnChain { claim } => ERR!("{}", claim_on_chain_answer("taker payment", &ticker, &claim)),
+        ClaimRecovery::RefundedFinal { refund } => {
+            let reason = maker_v2_claim_lost_reason(&ticker, &refund, &party.claim_hash(&claim));
+            let state = MakerPaymentRefundRequired::new(
+                spent.maker_coin_start_block,
+                spent.taker_coin_start_block,
+                spent.negotiation_data.clone(),
+                spent.maker_payment.clone(),
+                reason,
+            );
+            let attempt = state.refund_attempt(&sm, &claim_step).await;
+            maker_refund_answer(&sm, attempt, trace)
+        },
+        ClaimRecovery::RefundNotFinal { refund } => ERR!(
+            "{}",
+            refund_not_final_answer("taker", "taker payment", &ticker, &refund)
+        ),
+        ClaimRecovery::Broadcast(Ok(_)) => Ok(super::RecoveredSwap {
+            action: super::RecoveredSwapAction::SpentOtherPayment,
+            coin: ticker,
+            transaction: claim_tx.into(),
+        }),
+        ClaimRecovery::Broadcast(Err(e)) => {
+            debug!(
+                "Swap {}: the broadcast of the recorded {} claim was not taken: {}",
+                id_for_log(&uuid),
+                ticker,
+                e
+            );
+            ERR!(
+                "{}",
+                claim_broadcast_refused_answer("taker payment", &ticker, &party.claim_hash(&claim))
+            )
+        },
+        ClaimRecovery::Unanswered => ERR!("{}", claim_look_unanswered_answer("taker payment", &ticker)),
     }
 }
 
@@ -2899,22 +3128,7 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> MakerPaymen
                     Ok(tx) => tx,
                     Err(_) => return MakerRefundAttempt::HistoryLacksInputs,
                 };
-                let wait_until = now_ms() / 1000 + REFUND_LOOK_WINDOW_SECS;
-                // The look reads the counterparty's payment: it stays strict, also inside a relaxing scope (CRD
-                // ch.52, the status note of 2026-12-22 after R34, item 3).
-                let look = sm.taker_coin.find_taker_payment_spend_tx(
-                    &taker_payment_tx,
-                    self.taker_coin_start_block,
-                    wait_until,
-                );
-                let found = match strict(look).await {
-                    Ok(spend) => {
-                        let is_refund = sm.taker_coin.is_taker_payment_refund_v2(&spend);
-                        let extracted = sm.taker_coin.extract_secret_v2(&sm.secret_hash(), &spend).await;
-                        maker_look_found(is_refund, extracted, sm.secret.as_slice(), StoredTx::from_tx(&spend))
-                    },
-                    Err(e) => spend_search_error(&e),
-                };
+                let found = look_at_taker_payment(sm, &taker_payment_tx, self.taker_coin_start_block).await;
                 match judge_look(found, true) {
                     Look::RefundGoesOn => (),
                     Look::Claimed(taker_payment_spend) => {
@@ -2948,6 +3162,31 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> MakerPaymen
                 AbortReason::InternalError(format!("Maker payment refund failed: {}", text))
             })),
         }
+    }
+}
+
+/// The maker's look at the taker payment `taker_payment_tx` from `taker_coin_start_block`, in the form
+/// [`judge_look`] takes: the refund step and the care of the claim make it (CRD ch.52 R21; plan
+/// `claim-care-by-chain-time`, Part A). A found spend is told by its structure: the taker's refund, or a claim that
+/// carries the maker's own secret.
+async fn look_at_taker_payment<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2>(
+    sm: &MakerSwapStateMachine<M, T>,
+    taker_payment_tx: &T::Tx,
+    taker_coin_start_block: u64,
+) -> Result<Option<(bool, StoredTx)>, String> {
+    let wait_until = now_ms() / 1000 + REFUND_LOOK_WINDOW_SECS;
+    // The look reads the counterparty's payment: it stays strict, also inside a relaxing scope (CRD ch.52, the status
+    // note of 2026-12-22 after R34, item 3).
+    let look = sm
+        .taker_coin
+        .find_taker_payment_spend_tx(taker_payment_tx, taker_coin_start_block, wait_until);
+    match strict(look).await {
+        Ok(spend) => {
+            let is_refund = sm.taker_coin.is_taker_payment_refund_v2(&spend);
+            let extracted = sm.taker_coin.extract_secret_v2(&sm.secret_hash(), &spend).await;
+            maker_look_found(is_refund, extracted, sm.secret.as_slice(), StoredTx::from_tx(&spend))
+        },
+        Err(e) => spend_search_error(&e),
     }
 }
 
@@ -3007,22 +3246,22 @@ mod tests {
         }
     }
 
-    /// CRD ch.52 R19: after the claim of the taker payment is broadcast, `TakerPaymentSpent` ends in `Completed`
-    /// or `Aborted` only. The transition markers are what `change_state` accepts, so a transition to the refund
-    /// state from this state does not compile.
+    /// Plan `claim-care-by-chain-time`, Part A: the care of the claim of the taker payment ends in `Completed`
+    /// (done), in `MakerPaymentRefundRequired` (lost: the taker's refund of the taker payment is confirmed) or in
+    /// `Aborted` (30 days after the swap's last lock time). The transition markers are what `change_state` accepts.
     #[test]
-    fn taker_payment_spent_has_no_transition_to_the_refund_state() {
+    fn taker_payment_spent_ends_done_lost_or_at_the_limit() {
         fn accepts<Next: TransitionFrom<Prev>, Prev>() {}
         accepts::<Completed<EthCoin, EthCoin>, TakerPaymentSpent<EthCoin, EthCoin>>();
         accepts::<Aborted<EthCoin, EthCoin>, TakerPaymentSpent<EthCoin, EthCoin>>();
+        accepts::<MakerPaymentRefundRequired<EthCoin, EthCoin>, TakerPaymentSpent<EthCoin, EthCoin>>();
 
+        // The state takes the next state of each end from `maker_care_next`, whose ends `v2_claim_care.rs` tests.
         let whole_file = include_str!("maker_swap_v2.rs");
         let mod_tests_pos = whole_file.find("mod tests {").expect("this test module should exist");
-        let source: String = whole_file[..mod_tests_pos]
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        assert!(!source.contains("TransitionFrom<TakerPaymentSpent<M, T>> for MakerPaymentRefundRequired<M, T>"));
+        let source = &whole_file[..mod_tests_pos];
+        assert_eq!(source.matches("maker_care_next(end,").count(), 1);
+        assert_eq!(source.matches("care_for_v2_claim(").count(), 1);
     }
 
     /// CRD ch.51 R100 item 9: a state whose read stays undetermined until the bound of its wait ends in `Aborted`,
@@ -3054,8 +3293,10 @@ mod tests {
         assert_eq!(source.matches("await_taker_payment_confirmation(sm,").count(), 2);
     }
 
-    /// The look at the taker payment is made at one place, `refund_attempt`, which the refund state and the manual
-    /// recovery both run; the look asks the coin whether a found spend is the taker's refund.
+    /// The look at the taker payment is made at one place, `look_at_taker_payment`, which the refund step
+    /// (`refund_attempt`, run by the refund state and the manual recovery) and the care of the claim both use; the
+    /// look asks the coin whether a found spend is the taker's refund. The manual recovery runs the refund step after
+    /// a refund-step ending and after the taker's confirmed refund at the 30-day end of the claim's care.
     #[test]
     fn the_state_and_the_recovery_share_the_look_that_tells_a_taker_refund() {
         let whole_file = include_str!("maker_swap_v2.rs");
@@ -3063,8 +3304,9 @@ mod tests {
         let source = &whole_file[..mod_tests_pos];
         assert_eq!(source.matches(".find_taker_payment_spend_tx(").count(), 1);
         assert_eq!(source.matches(".is_taker_payment_refund_v2(").count(), 1);
+        assert_eq!(source.matches("look_at_taker_payment(").count(), 2);
         assert_eq!(source.matches("self.refund_attempt(sm, &claim_step)").count(), 1);
-        assert_eq!(source.matches("state.refund_attempt(&sm, &claim_step)").count(), 1);
+        assert_eq!(source.matches("state.refund_attempt(&sm, &claim_step)").count(), 2);
     }
 
     /// CRD ch.52 R18: the search for the funding spend judges a found taker payment by its own wait and the ⅔
