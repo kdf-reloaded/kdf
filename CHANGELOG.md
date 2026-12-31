@@ -531,7 +531,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   and an activation whose own address is not in the wallet fails with the import command (decisions 1 to 5, the
   maintainer's decisions of 2026-12-30).
 
-## [0.6.2-beta.1] — unreleased
+## [0.6.2-beta.1] — 2026-12-30
+
+### Changed
+
+#### Swaps
+
+- **When a node refuses a swap transaction for its signature type, the swap now says so and points to the coins
+  file.** A node can refuse a payment, the taker fee, a claim or a refund because the transaction is signed for the
+  wrong type, for example when a coin's entry lacks its signature settings. The stored error of the step, the answer
+  of `recover_funds_of_swap` about a claim that is still being tried, and one line at the error level now name the
+  refusal and ask to check `fork_id` and `signature_version` of the coin in the coins file; when the fee of a claim
+  was refused as well, this reason comes first. The phrase and the line hold no text of the server, no address and
+  no transaction. The tries and the events of the swap are unchanged. Detail: PR #779, the change of PR #765 for this
+  version; CRD ch.51 §51.6M, status note of 2026-12-29.
 
 ### Fixed
 
@@ -8275,7 +8288,8 @@ Tag `v0.2.0-beta.1` (2026-08-05) was cut on `staging` from the development line 
 2026-11-08; until then its entries were listed under 0.3.0-alpha.1. The correction of its KMD fee
 entry is in the 0.3.0-alpha.1 section (the entry marked "Superseded (issue #11)").
 
-[Unreleased]: https://github.com/kdf-reloaded/kdf/compare/v0.6.1-beta.1...HEAD
+[Unreleased]: https://github.com/kdf-reloaded/kdf/compare/v0.6.2-beta.1...HEAD
+[0.6.2-beta.1]: https://github.com/kdf-reloaded/kdf/compare/v0.6.1-beta.1...v0.6.2-beta.1
 [0.6.1-beta.1]: https://github.com/kdf-reloaded/kdf/compare/v0.6.0-beta.1...v0.6.1-beta.1
 [0.6.0-beta.1]: https://github.com/kdf-reloaded/kdf/compare/v0.5.3-beta.1...v0.6.0-beta.1
 [0.5.3-beta.1]: https://github.com/kdf-reloaded/kdf/compare/v0.5.2-beta.1...v0.5.3-beta.1
