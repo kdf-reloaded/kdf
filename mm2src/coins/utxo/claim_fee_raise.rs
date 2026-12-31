@@ -3,17 +3,20 @@
 //!
 //! # Purpose
 //!
-//! On a coin whose entry sets [`CLAIM_REPLACEABLE_KEY`], every legacy claim that
-//! [`super::utxo_common::send_maker_spends_taker_payment`] and [`super::utxo_common::send_taker_spends_maker_payment`]
-//! build signals replaceability (BIP 125, [`SEQUENCE_REPLACEABLE`]) and carries the lock time 0: the claim branch of
-//! the HTLC script has no time lock, and with a sequence that is not final a lock time in the future would make the
-//! claim not final. The swap's claim stages decide when a pending claim gets a replacement; [`replace_pending_claim`]
-//! decides whether one is sent and at which fee, and sends it.
+//! Every legacy claim that [`super::utxo_common::send_maker_spends_taker_payment`] and
+//! [`super::utxo_common::send_taker_spends_maker_payment`] build signals replaceability (BIP 125,
+//! [`SEQUENCE_REPLACEABLE`]) and carries the lock time [`REPLACEABLE_CLAIM_LOCK_TIME`], unless the coin is one of those
+//! [`claim_replaceable_for`] names: the claim branch of the HTLC script has no time lock, and with a sequence that is
+//! not final a lock time in the future would make the claim not final. This follows the coin itself; there is no
+//! setting and no opt-out (the maintainer's decision of 2026-12-31). The swap's claim stages decide when a pending
+//! claim gets a replacement; [`replace_pending_claim`] decides whether one is sent and at which fee, and sends it.
 //!
 //! # Public exports
 //!
-//! - [`CLAIM_REPLACEABLE_KEY`], [`claim_replaceable_from_conf`] and [`claim_never_replaceable`]: the setting.
-//! - [`legacy_claim_sequence_and_lock_time`] and [`SpendLockTime`]: the sequence and the lock time of a claim.
+//! - [`claim_replaceable_for`]: whether the legacy claims of a coin are replaceable.
+//! - [`CLAIM_REPLACEABLE_KEY`] and [`ignored_claim_replaceable_key`]: the former coins-file key, which is ignored.
+//! - [`legacy_claim_sequence_and_lock_time`], [`REPLACEABLE_CLAIM_LOCK_TIME`] and [`SpendLockTime`]: the sequence and
+//!   the lock time of a claim.
 //! - [`raised_by_step`], [`replacement_fee`], [`fee_cap`], [`fee_within_cap`], [`answer_kind`] and [`check_outputs`]:
 //!   the decisions, without a backend.
 //! - [`named_minimum_rate`]: the minimum a refusal for the fee names.
@@ -21,11 +24,11 @@
 //!
 //! # Invariants
 //!
-//! - The setting takes effect only through the two claim builders above and the gate of the coins that use them
+//! - The rule takes effect only through the two claim builders above and the gate of the coins that use them
 //!   (`UtxoStandardCoin`, `QtumCoin`). Refunds, payments and every other family keep the final sequence and their lock
 //!   time.
 //! - A replacement spends the same payment output with the same redeem script, script data, key, sequence and lock
-//!   time 0, and has one output to the same address. Only that output's value is lower.
+//!   time [`REPLACEABLE_CLAIM_LOCK_TIME`], and has one output to the same address. Only that output's value is lower.
 //! - A replacement's fee never exceeds a tenth of the claimed value, and its output never falls below the coin's dust.
 //! - Nothing is sent while the output of a variant of the claim is spent, or while that cannot be read. The record of
 //!   recently spent outputs is locked from that check until the broadcast has answered, so no send of the wallet can
@@ -55,11 +58,16 @@ use serde_json::Value as Json;
 use serialization::serialize;
 use std::collections::HashSet;
 
-/// The coins-file key that makes the legacy claims of a UTXO coin replaceable (a JSON boolean, `false` when absent).
+/// The former coins-file key that made the legacy claims of a UTXO coin replaceable. Since the maintainer's decision of
+/// 2026-12-31 a coin entry that still carries it, with any value, activates as without it; the activation writes one
+/// debug line ([`ignored_claim_replaceable_key`]).
 pub const CLAIM_REPLACEABLE_KEY: &str = "claim_replaceable";
 
 /// The input sequence of a claim that signals replaceability (BIP 125): below `0xfffffffe`.
 pub const SEQUENCE_REPLACEABLE: u32 = SEQUENCE_FINAL - 2;
+
+/// The lock time of a legacy claim that signals replaceability, of the first claim and of every replacement alike.
+pub(crate) const REPLACEABLE_CLAIM_LOCK_TIME: u32 = 0;
 
 /// The share of the claimed value that caps the fee of a replacement: one tenth.
 const CAP_DIVISOR: u64 = 10;
@@ -93,29 +101,26 @@ const INPUT_MISSING_PHRASES: [&str; 3] = ["missingorspent", "missing inputs", "a
 /// answers with the code [`is_not_in_mempool_rpc_error`] reads).
 pub(crate) const UNKNOWN_TRANSACTION_PHRASE: &str = "no such mempool or blockchain transaction";
 
-/// Reads [`CLAIM_REPLACEABLE_KEY`] of a coin entry: `false` when the key is absent (or JSON `null`).
+/// Whether the legacy claims of the coin `ticker` with the entry `conf` signal replaceability and get a higher fee
+/// while pending (the maintainer's decision of 2026-12-31): every coin but these two, whose claims stay final as
+/// before:
+/// - a coin of the BCH protocol type, whose nodes relay no replacement;
+/// - KMD, whose claim carries the lock time of the KMD interest (kept final until the maintainer decides its form).
 ///
-/// # Errors
-///
-/// The JSON text of a value that is not a boolean.
-pub(crate) fn claim_replaceable_from_conf(conf: &Json) -> Result<bool, String> {
-    match &conf[CLAIM_REPLACEABLE_KEY] {
-        Json::Null => Ok(false),
-        Json::Bool(replaceable) => Ok(*replaceable),
-        other => Err(other.to_string()),
-    }
+/// The entry's [`CLAIM_REPLACEABLE_KEY`] plays no part.
+pub(crate) fn claim_replaceable_for(ticker: &str, conf: &Json) -> bool {
+    let is_bch = conf["protocol"]["type"].as_str() == Some("BCH");
+    !(is_bch || ticker == "KMD")
 }
 
-/// Why the coin `ticker` with the entry `conf` must never build a replaceable claim, or `None`: KMD, whose claim
-/// carries a lock time for its interest, and a coin of the BCH protocol type, whose nodes relay no replacement.
-pub(crate) fn claim_never_replaceable(ticker: &str, conf: &Json) -> Option<&'static str> {
-    if ticker == "KMD" {
-        return Some("its claim carries a lock time for the KMD interest");
-    }
-    if conf["protocol"]["type"].as_str() == Some("BCH") {
-        return Some("the nodes of a coin of the BCH protocol type relay no replacement");
-    }
-    None
+/// The debug line for the coin `ticker` whose entry `conf` still carries [`CLAIM_REPLACEABLE_KEY`], with any value, or
+/// `None` without the key. The key is ignored.
+pub(crate) fn ignored_claim_replaceable_key(ticker: &str, conf: &Json) -> Option<String> {
+    conf.get(CLAIM_REPLACEABLE_KEY)?;
+    Some(format!(
+        "{ticker}: the coin entry's '{CLAIM_REPLACEABLE_KEY}' is ignored; whether a claim of this coin signals \
+         replaceability follows the coin itself"
+    ))
 }
 
 /// The lock time of a legacy HTLC spend.
@@ -128,11 +133,12 @@ pub enum SpendLockTime {
 }
 
 /// The input sequence and the lock time of a legacy claim of a coin with the configuration `conf` whose HTLC has the
-/// lock time `htlc_time_lock`: replaceable with the lock time 0 on a coin with [`CLAIM_REPLACEABLE_KEY`], otherwise
-/// final with the lock time of today.
+/// lock time `htlc_time_lock`: replaceable with the lock time [`REPLACEABLE_CLAIM_LOCK_TIME`] on a coin whose
+/// [`UtxoCoinConf::claim_replaceable`] is set ([`claim_replaceable_for`]), otherwise final with the HTLC's lock time,
+/// which [`UtxoCommonOps::p2sh_tx_locktime`] turns into the transaction's, as before.
 pub(crate) fn legacy_claim_sequence_and_lock_time(conf: &UtxoCoinConf, htlc_time_lock: u32) -> (u32, SpendLockTime) {
     match conf.claim_replaceable {
-        true => (SEQUENCE_REPLACEABLE, SpendLockTime::Exact(0)),
+        true => (SEQUENCE_REPLACEABLE, SpendLockTime::Exact(REPLACEABLE_CLAIM_LOCK_TIME)),
         false => (SEQUENCE_FINAL, SpendLockTime::FromHtlc(htlc_time_lock)),
     }
 }
@@ -410,7 +416,8 @@ impl ClaimShape {
         }
     }
 
-    /// The claim of this shape with the output value `value`, signed: sequence [`SEQUENCE_REPLACEABLE`], lock time 0.
+    /// The claim of this shape with the output value `value`, signed: sequence [`SEQUENCE_REPLACEABLE`], lock time
+    /// [`REPLACEABLE_CLAIM_LOCK_TIME`].
     fn build<T: UtxoCommonOps>(&self, coin: &T, value: u64) -> Result<UtxoTx, String> {
         let output = TransactionOutput {
             value,
@@ -423,7 +430,7 @@ impl ClaimShape {
             vec![output],
             self.script_data.clone(),
             SEQUENCE_REPLACEABLE,
-            0,
+            REPLACEABLE_CLAIM_LOCK_TIME,
             &self.key_pair,
         )
     }
@@ -533,7 +540,8 @@ async fn read_fees<T: UtxoCommonOps>(coin: &T, shape: &ClaimShape, base: u64) ->
     })
 }
 
-/// [`crate::SwapOps::replace_pending_legacy_claim`] for a UTXO coin with [`CLAIM_REPLACEABLE_KEY`] (part 4).
+/// [`crate::SwapOps::replace_pending_legacy_claim`] for a UTXO coin whose claims are replaceable
+/// ([`claim_replaceable_for`], the maintainer's decision of 2026-12-31); any other coin sends nothing.
 ///
 /// In this order: the variants that do not spend the swap's payment output are left out; a variant in a block sends
 /// nothing ([`ClaimReplacement::Mined`]); a variant whose state cannot be read sends nothing; a variant whose output

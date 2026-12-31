@@ -1,10 +1,10 @@
 //! The raise of the fee of a pending legacy claim (plan `legacy-claim-finality-and-fee-raise`, parts 3 and 4).
 //!
 //! On a coin whose [`coins::SwapOps::raises_pending_claim_fee`] answers `true` (the EVM coins and the tokens with their
-//! own cap, and the UTXO coins with `claim_replaceable`), the maker's `STAGE-CONFIRM-SPEND` and the taker's
-//! `STAGE-CONFIRM-MAKER-PAYMENT-SPEND` replace a claim that no look shows mined with the same claim at a higher fee:
-//! signed with the same nonce on an EVM coin, spending the same payment output on a UTXO coin. Every other coin never
-//! enters this module.
+//! own cap, and, by the maintainer's decision of 2026-12-31, every standard UTXO coin but KMD and QTUM as a UTXO coin),
+//! the maker's `STAGE-CONFIRM-SPEND` and the taker's `STAGE-CONFIRM-MAKER-PAYMENT-SPEND` replace a claim that no look
+//! shows mined with the same claim at a higher fee: signed with the same nonce on an EVM coin, spending the same
+//! payment output on a UTXO coin. Every other coin never enters this module.
 //!
 //! On a UTXO coin the look also sees a claim that waits in a memory pool. A spend with the swap's secret that a look
 //! finds there is adopted as on every coin, joins the variants held, and the raise goes on: the coin answers when a

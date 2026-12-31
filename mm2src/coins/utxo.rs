@@ -953,11 +953,11 @@ pub struct UtxoCoinConf {
     /// [`chain_room::DEFAULT_UNCONFIRMED_CHAIN_LIMIT`] when the key is absent, `0` for no limit (no check of the
     /// room of the wallet's chain of unconfirmed transactions, no measurement).
     pub unconfirmed_chain_limit: u32,
-    /// The optional `claim_replaceable` key (plan `legacy-claim-finality-and-fee-raise`, part 4), `false` when it is
-    /// absent: whether the legacy claims this coin builds with [`utxo_common::send_maker_spends_taker_payment`] and
-    /// [`utxo_common::send_taker_spends_maker_payment`] signal BIP 125 replaceability with lock time 0, and whether a
-    /// pending claim gets a replacement with a higher fee ([`claim_fee_raise`]). Refused at activation for KMD and for
-    /// a coin of the BCH protocol type.
+    /// Whether the legacy claims this coin builds with [`utxo_common::send_maker_spends_taker_payment`] and
+    /// [`utxo_common::send_taker_spends_maker_payment`] signal BIP 125 replaceability, and whether a pending claim gets
+    /// a replacement with a higher fee ([`claim_fee_raise`]). Set at activation from the coin itself, not from a key
+    /// (the maintainer's decision of 2026-12-31, [`claim_fee_raise::claim_replaceable_for`]): `false` for a coin of
+    /// the BCH protocol type and for KMD, `true` otherwise.
     pub claim_replaceable: bool,
     /// The coin's own `min_volume_claim_fee_multiple` (plan `swap-minimum-for-claim-fee`), `None` when the entry has
     /// none: how many times the claim fee an own maker order must offer of this coin at least. It wins over the

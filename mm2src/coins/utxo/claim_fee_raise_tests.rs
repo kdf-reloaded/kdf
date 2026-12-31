@@ -1,9 +1,12 @@
 //! Plan `legacy-claim-finality-and-fee-raise`, part 4, for the UTXO coin side, against a scripted Electrum server:
-//! the setting `claim_replaceable`, the claim it builds, and the replacement of a pending claim. No wait and no
+//! which coins build a replaceable claim (the maintainer's decision of 2026-12-31: every coin but KMD and a coin of the
+//! BCH protocol type, with no key), the claim they build, and the replacement of a pending claim. No wait and no
 //! network.
 
 use super::order_posting_latency::script_hashes_of_test_coin;
 use super::*;
+use crate::eth::alloy_compat::transport::test_support::{captured_log_lines_of_this_thread, install_log_capture};
+use crate::utxo::bch::{bch_coin_over_fields_for_test, BchCoin};
 use crate::utxo::claim_fee_raise::{named_minimum_rate, raised_by_step, SEQUENCE_REPLACEABLE};
 use crate::utxo::min_fee_retry::MinFeeRetry;
 use crate::utxo::rpc_clients::electrum_rpc_client::electrum_client_over_stub;
@@ -21,10 +24,17 @@ const SECRET: [u8; 32] = [7; 32];
 const HTLC_VALUE: u64 = 1_000_000;
 const UNKNOWN: &str = "No such mempool or blockchain transaction";
 
-/// A coin over a scripted server at `rate` base units per kilobyte, with the setting `replaceable` and the dust
-/// `dust`. The server lists no unspent output, takes every broadcast and answers nothing readable for a transaction
-/// asked for by its id, unless a test scripts otherwise.
+/// A coin over a scripted server at `rate` base units per kilobyte, with the flag `replaceable` that the activation
+/// sets from the coin (`false` as for KMD and a coin of the BCH protocol type) and the dust `dust`. The server lists no
+/// unspent output, takes every broadcast and answers nothing readable for a transaction asked for by its id, unless a
+/// test scripts otherwise.
 fn coin_with(rate: u64, replaceable: bool, dust: u64) -> (UtxoStandardCoin, StubServer) {
+    let (fields, server) = stub_fields(rate, replaceable, dust);
+    (utxo_coin_from_fields(fields), server)
+}
+
+/// The fields of [`coin_with`], and its server.
+fn stub_fields(rate: u64, replaceable: bool, dust: u64) -> (UtxoCoinFields, StubServer) {
     let (p2pkh_hash, p2pk_hash) = script_hashes_of_test_coin(false);
     let (client, server) = electrum_client_over_stub(|server| {
         server.set_scripthash_result(LIST, &p2pkh_hash, json!([]));
@@ -36,7 +46,7 @@ fn coin_with(rate: u64, replaceable: bool, dust: u64) -> (UtxoStandardCoin, Stub
     fields.conf.min_fee_retry = MinFeeRetry::new(true);
     fields.conf.claim_replaceable = replaceable;
     fields.dust_amount = dust;
-    (utxo_coin_from_fields(fields), server)
+    (fields, server)
 }
 
 fn gated_coin() -> (UtxoStandardCoin, StubServer) { coin_with(1000, true, 1000) }
@@ -218,57 +228,181 @@ fn conf_of(ticker: &str, extra: Json, policy: UnrecognisedEnumPolicy) -> Result<
         .map_err(|e| e.into_inner())
 }
 
-/// Test 1: the setting is a boolean, `false` when absent, and is refused as `true` on KMD (mutation g) and on a coin of
-/// the BCH protocol type (mutation i); a value that is not a boolean refuses the activation.
+/// The entry of a coin of the BCH protocol type.
+fn bch_entry() -> Json { json!({"protocol": {"type": "BCH", "protocol_data": {"slp_prefix": "simpleledger"}}}) }
+
+/// The flag the activation of the coin `ticker` with the entry `extra` sets.
+fn replaceable_after_activation(ticker: &str, extra: Json) -> bool {
+    conf_of(ticker, extra, UnrecognisedEnumPolicy::Fail)
+        .expect("the coin activates")
+        .claim_replaceable
+}
+
+/// The maintainer's decision of 2026-12-31: with no key, a standard UTXO coin and QTUM build replaceable claims, KMD
+/// and a coin of the BCH protocol type do not; the activation with the fallback policy and the callers that read only
+/// address fields decide alike.
 #[test]
-fn the_setting_is_read_and_refused_where_a_claim_must_stay_final() {
-    let policy = UnrecognisedEnumPolicy::Fail;
-    let replaceable = |ticker: &str, extra: Json| conf_of(ticker, extra, policy).map(|conf| conf.claim_replaceable);
-    assert_eq!(replaceable("RIC", json!({})).unwrap(), false);
-    assert_eq!(replaceable("RIC", json!({"claim_replaceable": null})).unwrap(), false);
-    assert_eq!(replaceable("RIC", json!({"claim_replaceable": false})).unwrap(), false);
-    assert_eq!(replaceable("RIC", json!({"claim_replaceable": true})).unwrap(), true);
-    for value in [json!("true"), json!(1), json!({})] {
-        let err = replaceable("RIC", json!({ "claim_replaceable": value })).unwrap_err();
-        assert!(matches!(err, UtxoConfError::InvalidClaimReplaceable { .. }), "{err:?}");
-        assert!(err.to_string().contains("'claim_replaceable'"), "{err}");
+fn the_coin_itself_says_whether_its_claims_are_replaceable() {
+    assert!(replaceable_after_activation("RIC", json!({})));
+    assert!(replaceable_after_activation(
+        "QTUM",
+        json!({"protocol": {"type": "QTUM"}})
+    ));
+    assert!(!replaceable_after_activation("KMD", json!({})));
+    assert!(!replaceable_after_activation("BCH", bch_entry()));
+    for policy in [UnrecognisedEnumPolicy::WarnAndFallBack, UnrecognisedEnumPolicy::NotUsed] {
+        assert!(conf_of("RIC", json!({}), policy).unwrap().claim_replaceable);
+        assert!(!conf_of("KMD", json!({}), policy).unwrap().claim_replaceable);
+    }
+}
+
+/// Decision 4 of 2026-12-31: an entry that still carries `claim_replaceable`, `false`, `true` or a value that is no
+/// boolean, activates as without it (mutation: the key read again as an opt-out), and its claims signal. Each such
+/// activation writes one debug line that names the key and the ticker; one without the key and a caller that reads
+/// only address fields write none. KMD with the key activates too and stays final.
+#[test]
+fn an_entry_with_the_former_key_activates_as_without_it() {
+    let capturing = install_log_capture();
+    let lines_naming = |ticker: &str| {
+        let named = format!("{ticker}: the coin entry's 'claim_replaceable' is ignored");
+        captured_log_lines_of_this_thread()
+            .iter()
+            .filter(|line| line.contains(&named))
+            .count()
+    };
+    let expected = usize::from(capturing);
+    for (ticker, value) in [("RICF", json!(false)), ("RICT", json!(true)), ("RICX", json!("x"))] {
+        let conf = conf_of(
+            ticker,
+            json!({ "claim_replaceable": value }),
+            UnrecognisedEnumPolicy::Fail,
+        )
+        .unwrap();
+        assert!(conf.claim_replaceable, "{ticker}");
+        assert_eq!(lines_naming(ticker), expected, "{ticker}");
+
+        let (mut fields, _server) = stub_fields(1000, false, 1000);
+        fields.conf.claim_replaceable = conf.claim_replaceable;
+        let tx = claim(&utxo_coin_from_fields(fields));
+        assert_eq!(tx.inputs[0].sequence, SEQUENCE_REPLACEABLE, "{ticker}");
+        assert_eq!(tx.lock_time, 0, "{ticker}");
+    }
+    assert!(!replaceable_after_activation("KMD", json!({"claim_replaceable": true})));
+    assert_eq!(lines_naming("KMD"), expected);
+
+    conf_of("RICN", json!({}), UnrecognisedEnumPolicy::Fail).unwrap();
+    assert_eq!(lines_naming("RICN"), 0);
+    conf_of(
+        "RICA",
+        json!({"claim_replaceable": true}),
+        UnrecognisedEnumPolicy::NotUsed,
+    )
+    .unwrap();
+    assert_eq!(lines_naming("RICA"), 0);
+}
+
+/// The key of a coin, on both sides of the HTLC.
+fn key_of(fields: &UtxoCoinFields) -> Key {
+    let key_pair = fields.priv_key_policy.key_pair_or_err().unwrap();
+    Key {
+        public: key_pair.public().to_vec(),
+        secret: key_pair.private().secret.to_vec(),
+    }
+}
+
+/// Both claims `coin` builds for a payment of [`HTLC_VALUE`] whose HTLC has the lock time `time_lock`.
+fn claims_on<T: SwapOps + AsRef<UtxoCoinFields>>(coin: &T, time_lock: u32) -> Vec<UtxoTx> {
+    let key = key_of(coin.as_ref());
+    let payment = payment_tx_bytes(HTLC_VALUE);
+    let maker = coin.send_maker_spends_taker_payment(&payment, time_lock, &key.public, &SECRET, &key.secret, &None);
+    let taker = coin.send_taker_spends_maker_payment(&payment, time_lock, &key.public, &SECRET, &key.secret, &None);
+    [maker, taker]
+        .into_iter()
+        .map(|fut| utxo_tx(block_on(fut.compat()).expect("the claim is sent")))
+        .collect()
+}
+
+/// The fields of the coin `ticker` with the entry `extra` over a scripted server, with the flag its activation sets.
+fn fields_of_kind(ticker: &str, extra: Json) -> (UtxoCoinFields, StubServer) {
+    let (mut fields, server) = stub_fields(1000, false, 1000);
+    fields.conf.claim_replaceable = replaceable_after_activation(ticker, extra);
+    fields.conf.ticker = ticker.to_owned();
+    (fields, server)
+}
+
+/// The claim form per coin kind, with no key: a standard UTXO coin and QTUM signal with the lock time 0 and raise a
+/// pending claim's fee (mutation: the coin made final); a coin of the BCH protocol type keeps the final sequence and
+/// the lock time its `p2sh_tx_locktime` gives (mutation: BCH made signalling), and raises nothing.
+#[test]
+fn the_claim_form_per_coin_kind() {
+    let (fields, _server) = fields_of_kind("RIC", json!({}));
+    let coin = utxo_coin_from_fields(fields);
+    assert!(coin.raises_pending_claim_fee());
+    mock_locktime();
+    for tx in claims_on(&coin, TIME_LOCK) {
+        assert_eq!((tx.inputs[0].sequence, tx.lock_time), (0xffff_fffd, 0));
     }
 
-    let err = replaceable("KMD", json!({"claim_replaceable": true})).unwrap_err();
-    assert!(
-        matches!(err, UtxoConfError::ClaimReplaceableNotAllowed { .. }),
-        "{err:?}"
-    );
-    assert!(err.to_string().contains("'claim_replaceable'"), "{err}");
-    assert!(err.to_string().contains("KMD"), "{err}");
-    assert_eq!(replaceable("KMD", json!({"claim_replaceable": false})).unwrap(), false);
+    let (fields, _server) = fields_of_kind("QTUM", json!({"protocol": {"type": "QTUM"}}));
+    let coin = QtumCoin::from(UtxoArc::new(fields));
+    assert!(coin.raises_pending_claim_fee());
+    for tx in claims_on(&coin, TIME_LOCK) {
+        assert_eq!((tx.inputs[0].sequence, tx.lock_time), (0xffff_fffd, 0));
+    }
 
-    let bch = json!({"protocol": {"type": "BCH", "protocol_data": {"slp_prefix": "simpleledger"}}});
-    let mut bch_true = bch.clone();
-    bch_true["claim_replaceable"] = json!(true);
-    let err = replaceable("BCH", bch_true.clone()).unwrap_err();
-    assert!(
-        matches!(err, UtxoConfError::ClaimReplaceableNotAllowed { .. }),
-        "{err:?}"
-    );
-    assert!(err.to_string().contains("'claim_replaceable'"), "{err}");
-    assert_eq!(replaceable("BCH", bch).unwrap(), false);
+    let (mut fields, _server) = fields_of_kind("BCH", bch_entry());
+    fields.conf.overwintered = false;
+    fields.conf.zcash = false;
+    fields.conf.tx_version = 1;
+    fields.conf.version_group_id = 0;
+    fields.conf.consensus_branch_id = 0;
+    fields.conf.fork_id = 0x40;
+    fields.conf.signature_version = SignatureVersion::ForkId;
+    let coin = bch_coin_over_fields_for_test(fields);
+    assert!(!coin.raises_pending_claim_fee());
+    BchCoin::p2sh_tx_locktime
+        .mock_safe(|_, lock_time| MockResult::Return(Box::pin(futures::future::ok(lock_time + 1))));
+    for tx in claims_on(&coin, TIME_LOCK) {
+        assert_eq!((tx.inputs[0].sequence, tx.lock_time), (SEQUENCE_FINAL, TIME_LOCK + 1));
+    }
+}
 
-    // The activation with the fallback policy refuses it too; a caller that reads only address fields builds no claim,
-    // so it is not refused.
-    let fallback = UnrecognisedEnumPolicy::WarnAndFallBack;
-    assert!(conf_of("KMD", json!({"claim_replaceable": true}), fallback).is_err());
-    assert!(conf_of(
-        "KMD",
-        json!({"claim_replaceable": true}),
-        UnrecognisedEnumPolicy::NotUsed
-    )
-    .is_ok());
+/// KMD, with no key, keeps the claim of today until the maintainer decides its form: the final sequence and the lock
+/// time of the KMD rule, the HTLC's lock time or, when that is older, an hour before now plus twice 777 seconds
+/// (mutation: KMD made signalling). It raises nothing and replaces no pending claim.
+#[test]
+fn a_kmd_claim_stays_final_with_its_lock_time_and_is_not_raised() {
+    let (fields, server) = fields_of_kind("KMD", json!({}));
+    let coin = utxo_coin_from_fields(fields);
+    assert!(!coin.raises_pending_claim_fee());
+
+    let future_lock = (now_ms() / 1000) as u32 + 100_000;
+    for tx in claims_on(&coin, future_lock) {
+        assert_eq!((tx.inputs[0].sequence, tx.lock_time), (SEQUENCE_FINAL, future_lock));
+    }
+    let before = (now_ms() / 1000) as u32;
+    let claims = claims_on(&coin, TIME_LOCK);
+    let after = (now_ms() / 1000) as u32;
+    for tx in &claims {
+        assert_eq!(tx.inputs[0].sequence, SEQUENCE_FINAL);
+        let recent = (before - 3600 + 2 * 777)..=(after - 3600 + 2 * 777);
+        assert!(recent.contains(&tx.lock_time), "{} not in {recent:?}", tx.lock_time);
+    }
+
+    let pending = &claims[1];
+    show(&server, pending, 0);
+    list_outputs_of(&server, &[pending]);
+    let broadcasts = server.requests(BROADCAST);
+    match replace(&coin, HTLC_VALUE, &[pending], None) {
+        ClaimReplacement::NotSent(reason) => assert_eq!(reason, "the coin does not replace a pending claim"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(server.requests(BROADCAST), broadcasts);
 }
 
 /// Tests 1 and 7: on a gated coin both claims (the first one, the resend and the recovery all go through these two
-/// builders) signal replaceability with the lock time 0 (mutations a and b); on a coin without the setting they keep
-/// the final sequence and the HTLC lock time, and the gate is off.
+/// builders) signal replaceability with the lock time 0 (mutations a and b); on a coin whose claims stay final (KMD, a
+/// coin of the BCH protocol type) they keep the final sequence and the HTLC lock time, and the gate is off.
 #[test]
 fn a_claim_of_a_gated_coin_signals_replaceability_with_lock_time_zero() {
     for claimant in [LegacyClaimant::Maker, LegacyClaimant::Taker] {
@@ -287,7 +421,7 @@ fn a_claim_of_a_gated_coin_signals_replaceability_with_lock_time_zero() {
     }
 }
 
-/// Test 1: a refund of a gated coin keeps the sequence and the lock time it has without the setting.
+/// Test 1: a refund of a gated coin keeps the sequence and the lock time of a coin whose claims stay final.
 #[test]
 fn a_refund_of_a_gated_coin_keeps_the_final_sequence_and_its_lock_time() {
     mock_locktime();
@@ -774,7 +908,8 @@ fn the_answers_of_the_broadcast_are_told_apart() {
     ));
 }
 
-/// A held variant that does not signal replaceability (sent before the setting was on) is not replaced.
+/// A held variant that does not signal replaceability (a final claim, as one sent before the maintainer's decision of
+/// 2026-12-31) is not replaced.
 #[test]
 fn a_held_variant_without_the_signal_is_not_replaced() {
     let (plain, _server) = coin_with(1000, false, 1000);
@@ -992,7 +1127,8 @@ fn a_spend_of_another_shape_is_never_replaced() {
     assert!(fee_of(&replacement, HTLC_VALUE) < 900);
 }
 
-/// A transaction that does not spend the swap's payment is no variant, and a coin without the setting replaces nothing.
+/// A transaction that does not spend the swap's payment is no variant, and a coin whose claims stay final replaces
+/// nothing.
 #[test]
 fn only_the_claim_of_the_swap_on_a_gated_coin_is_replaced() {
     let (coin, server) = gated_coin();
