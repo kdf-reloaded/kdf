@@ -136,20 +136,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   after a mined failure at most 600 s apart instead of hourly. A Tendermint coin answers whether a refund is
   possible by the HTLC's state and expiry height. Detail: PR #782; plan `claim-care-by-chain-time` step A1; CRD
   ch.51 §51.6M and ch.18, status notes of 2026-12-30.
-- **A version-two swap keeps caring for its claim until the chain decides, not for an hour.** In both roles the
-  care of the node's own claim no longer ends about an hour after a lock time. It ends when the claim is confirmed,
-  when the counterparty's refund of the claimed payment is confirmed, or 30 days after the swap's last lock time.
-  Until then the claim is read, and every 600 s the claimed payment is looked at and the claim's bytes are broadcast
-  again. A maker whose claim is lost to the taker's refund now refunds its own payment. A taker whose claim is lost
-  to the maker's refund ends with a failed state that says nothing of the taker is left to refund. To see that
-  refund, a UTXO maker coin gets a read of the spend of the maker payment; other coins keep a default that cannot
-  tell, so they end on the confirmed claim or after 30 days. `recover_funds_of_swap` on a swap at the 30-day end,
-  with a UTXO claimed coin, looks once at the claimed payment and broadcasts the recorded claim once, only when
-  nothing spent the payment; after the counterparty's final refund the maker makes one attempt to refund its own
-  payment. `recovered_later` of a version-two maker takes a confirmed claim first. A legacy maker record that stopped
-  between the two events of a lost claim, or of used-up resends, goes on to the refund also past the 30 days.
-  Detail: PR #794; plan `claim-care-by-chain-time` step A2; CRD ch.52, status note of 2026-12-31 after R19, and
-  ch.51 §51.6M, status note of 2026-12-31.
+- **A version-two swap keeps caring for its claim until the chain decides, not for an hour.** In both roles the care
+  of the node's own claim no longer ends about an hour after a lock time. It ends when the claim is confirmed, when
+  the counterparty's refund of the claimed payment is confirmed, or 30 days after the swap's last lock time. Until
+  then the claim is read, and every 600 s the claimed payment is looked at and the claim's bytes are broadcast again.
+  A maker whose claim is lost to the taker's refund now refunds its own payment. A taker whose claim is lost to the
+  maker's refund ends with a failed state that says nothing of the taker is left to refund. To see that refund, a UTXO
+  maker coin gets a read of the spend of the maker payment; other coins keep a default that cannot tell, so they end
+  on the confirmed claim or after 30 days. `recover_funds_of_swap` on a swap at the 30-day end, with a UTXO claimed
+  coin, looks once at the claimed payment and broadcasts the recorded claim once, only when nothing spent the payment;
+  after the counterparty's final refund the maker makes one attempt to refund its own payment.
+  `my_swap_recovery_status` shows a swap at the 30-day end as recoverable when the claimed coin is of the protocol
+  type UTXO. `recovered_later` of a version-two maker takes a confirmed claim first. A legacy maker record that
+  stopped between the two events of a lost claim, or of used-up resends, goes on to the refund also past the 30 days.
+  Detail: PR #794; plan `claim-care-by-chain-time` step A2; CRD ch.52, status note of 2026-12-31 after R19, and ch.51
+  §51.6M, status note of 2026-12-31.
 - **A watcher helps the maker's claim confirm.** Once the maker has claimed the taker payment, a watcher sends that
   claim again, as the same bytes, at each search interval until it is confirmed at the swap's confirmation count or
   the job ends. The claim is the maker's own transaction and pays only the maker. A backend that answers that it
