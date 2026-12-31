@@ -6926,6 +6926,22 @@ without the read of R141, R145 excepted.
 > record's layout does not change. The reference was not checked for this
 > note. Built in PR #782.
 
+> **Status note (2026-12-31, Reloaded-original, clean side; plan
+> `claim-care-by-chain-time`, step A2).** *The maker's resume past the
+> 30-day end tells the ends apart.* The status note of 2026-12-30 just
+> above is not changed. Its item 3 says that a maker record whose last
+> event is `TakerPaymentSpendConfirmFailed`, with no
+> `MakerPaymentWaitRefundStarted` after it, finishes without a refund
+> attempt when it is resumed at or past the limit. That holds for the
+> 30-day end and for every other text, the cut-off texts of earlier
+> versions included. Two ends of item 1 of that note emit the refund
+> events at once: *Lost* and *Attempts used up*. A record that stopped
+> between the two events of one of those ends goes on, also past the
+> limit, to the refund of the maker payment, as it does before the limit.
+> The record's text tells the ends apart: the resume matches the two texts
+> by the same constants the stage writes them with. The reference was not
+> checked for this note. Built in PR #794.
+
 ## 51.7 Bound Message Contract
 
 **R41.** *Six message kinds, one envelope.* The legacy swap message
