@@ -24,6 +24,9 @@ Out, each refused with its own clear error where a Taproot address can reach it:
   output.
 - Swaps: no swap address is a Taproot address.
 - `convertaddress` from or to a Taproot address, and message verification against one.
+- The watched address of the balance stream: watching an address is receiving on it.
+- QRC20 tokens and Qtum delegation: they turn the address into a 20-byte hash for a contract call, which a
+  Taproot address does not have.
 - Witness versions 2 to 16. They stay refused, as today.
 
 ## 2. Starting point (dev at 0.7.0-alpha.1)
@@ -88,6 +91,8 @@ Out, each refused with its own clear error where a Taproot address can reach it:
    - size and fee of a withdraw to a Taproot output;
    - a coin without the key refuses the withdraw and reports the address as not valid;
    - each path of the "Out" list refuses a Taproot address.
+
+   Built in PR #790 (rule R38.6.2a). No coins entry carries the key before step 3.
 3. **Lab row.** A send on a Bitcoin regtest node to a `bcrt1p…` address of that node: the node accepts the
    transaction, a block confirms it, and the node's wallet sees the output as its own. Then the key in the BTC
    entries of the shared coins file.

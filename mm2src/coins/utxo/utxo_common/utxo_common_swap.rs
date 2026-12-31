@@ -2553,6 +2553,12 @@ where
     }
 }
 
+/// The script data of the maker's refund of its version-two payment by lock time (CRD ch.15 R13): `[OP_1]`, read by
+/// the outer `OP_IF` of the maker payment script, whose true arm is the refund by lock time.
+pub(crate) fn maker_payment_v2_timelock_refund_script_data() -> Script {
+    Builder::default().push_opcode(Opcode::OP_1).into_script()
+}
+
 /// §15.4.3 — Maker timelock-refund of the maker payment.
 pub async fn refund_maker_payment_v2_timelock<T>(
     coin: &T,
@@ -2570,7 +2576,7 @@ where
         try_tx_s!(args
             .tx_type_with_secret_hash
             .redeem_script(args.time_lock as u32, htlc_kp.public(), &taker_pub));
-    let script_data = Builder::default().push_opcode(Opcode::OP_1).into_script();
+    let script_data = maker_payment_v2_timelock_refund_script_data();
     build_and_broadcast_maker_v2_spend(
         coin,
         args.payment_tx,
@@ -2581,6 +2587,17 @@ where
         &htlc_kp,
     )
     .await
+}
+
+/// The script data of the maker's refund of its version-two payment with the taker's secret (CRD ch.15 R14):
+/// `[taker_secret, OP_0, OP_0]`. The outer `OP_IF` reads the last `OP_0` (its false arm), the nested `OP_IF` the one
+/// below it (its false arm, the maker's refund with the taker's secret).
+pub(crate) fn maker_payment_v2_secret_refund_script_data(taker_secret: &[u8]) -> Script {
+    Builder::default()
+        .push_data(taker_secret)
+        .push_opcode(Opcode::OP_0)
+        .push_opcode(Opcode::OP_0)
+        .into_script()
 }
 
 /// §15.4.4 — Maker immediate refund by revealing the taker's secret.
@@ -2598,13 +2615,20 @@ where
     };
     let redeem = try_tx_s!(tx_type.redeem_script(args.time_lock as u32, htlc_kp.public(), args.taker_pub));
     // Selects the maker-refund-with-taker-secret branch (outer ELSE → inner ELSE).
-    let script_data = Builder::default()
-        .push_data(args.taker_secret.as_slice())
-        .push_opcode(Opcode::OP_0)
-        .push_opcode(Opcode::OP_0)
-        .into_script();
+    let script_data = maker_payment_v2_secret_refund_script_data(args.taker_secret.as_slice());
     let prev_bytes = serialize(args.maker_payment_tx).take();
     build_and_broadcast_maker_v2_spend(coin, &prev_bytes, redeem, script_data, SEQUENCE_FINAL, 0, &htlc_kp).await
+}
+
+/// The script data of the taker's claim of the version-two maker payment with the maker's secret (CRD ch.15 R15):
+/// `[maker_secret, OP_1, OP_0]`. The outer `OP_IF` reads the `OP_0` (its false arm), the nested `OP_IF` the `OP_1`
+/// below it (its true arm, the taker's claim with the maker's secret).
+pub(crate) fn maker_payment_v2_claim_script_data(maker_secret: &[u8]) -> Script {
+    Builder::default()
+        .push_data(maker_secret)
+        .push_opcode(Opcode::OP_1)
+        .push_opcode(Opcode::OP_0)
+        .into_script()
 }
 
 /// §15.4.5 — Taker spends the maker payment by revealing the maker secret.
@@ -2627,11 +2651,7 @@ where
         htlc_kp.public(),
     ));
     // Selects the taker-spends-with-maker-secret branch (outer ELSE → inner IF).
-    let script_data = Builder::default()
-        .push_data(&args.maker_secret)
-        .push_opcode(Opcode::OP_1)
-        .push_opcode(Opcode::OP_0)
-        .into_script();
+    let script_data = maker_payment_v2_claim_script_data(&args.maker_secret);
     let prev_bytes = serialize(args.maker_payment_tx).take();
     build_and_broadcast_maker_v2_spend(coin, &prev_bytes, redeem, script_data, SEQUENCE_FINAL, 0, &htlc_kp).await
 }
@@ -2800,6 +2820,12 @@ where
     Ok(())
 }
 
+/// The script data of the taker's refund of its funding by lock time (CRD ch.15 R18, the status note of 2026-12-30
+/// after it): `[OP_1]`, read by the outer `OP_IF` of the funding script, whose true arm is the refund by lock time.
+pub(crate) fn taker_funding_timelock_refund_script_data() -> Script {
+    Builder::default().push_opcode(Opcode::OP_1).into_script()
+}
+
 /// §15.5.3 — Taker timelock-refund of the funding payment.
 pub async fn refund_taker_funding_timelock<T>(
     coin: &T,
@@ -2816,10 +2842,7 @@ where
             .tx_type_with_secret_hash
             .redeem_script(args.time_lock as u32, htlc_kp.public(), &maker_pub));
     // Outer-IF true arm selects the timelock branch.
-    let script_data = Builder::default()
-        .push_opcode(Opcode::OP_1)
-        .push_opcode(Opcode::OP_0)
-        .into_script();
+    let script_data = taker_funding_timelock_refund_script_data();
     build_and_broadcast_maker_v2_spend(
         coin,
         args.payment_tx,
@@ -2830,6 +2853,17 @@ where
         &htlc_kp,
     )
     .await
+}
+
+/// The script data of the taker's refund of its funding with its own secret (CRD ch.15 R19):
+/// `[taker_secret, OP_0, OP_0]`. The outer `OP_IF` reads the last `OP_0` (its false arm), the nested `OP_IF` the one
+/// below it (its false arm, the refund with the secret).
+pub(crate) fn taker_funding_secret_refund_script_data(taker_secret: &[u8]) -> Script {
+    Builder::default()
+        .push_data(taker_secret)
+        .push_opcode(Opcode::OP_0)
+        .push_opcode(Opcode::OP_0)
+        .into_script()
 }
 
 /// §15.5.4 — Taker immediate refund of the funding payment by revealing the taker's own secret.
@@ -2848,11 +2882,7 @@ where
         args.maker_pubkey,
     ));
     // Outer-ELSE / inner-ELSE branch: reveal taker secret then prove ownership.
-    let script_data = Builder::default()
-        .push_data(args.taker_secret.as_slice())
-        .push_opcode(Opcode::OP_0)
-        .push_opcode(Opcode::OP_0)
-        .into_script();
+    let script_data = taker_funding_secret_refund_script_data(args.taker_secret.as_slice());
     let prev_bytes = serialize(args.funding_tx).take();
     build_and_broadcast_maker_v2_spend(coin, &prev_bytes, redeem, script_data, SEQUENCE_FINAL, 0, &htlc_kp).await
 }
@@ -3396,6 +3426,12 @@ where
     broadcast_v2_swap_spend(coin, tx).await
 }
 
+/// The script data of the taker's refund of the taker payment by lock time (CRD ch.15 R24): `[OP_1]`, read by the
+/// one `OP_IF` of the taker payment script, whose true arm is the refund by lock time.
+pub(crate) fn taker_payment_v2_timelock_refund_script_data() -> Script {
+    Builder::default().push_opcode(Opcode::OP_1).into_script()
+}
+
 /// §15.5.9 — Timelock-refund of a taker-payment (post cooperative funding spend).
 pub async fn refund_combined_taker_payment<T>(
     coin: &T,
@@ -3414,7 +3450,7 @@ where
             .redeem_script(args.time_lock as u32, htlc_kp.public(), &maker_pub));
     // The taker-payment script has only one OP_IF — `OP_1` selects the
     // timelock-refund branch.
-    let script_data = Builder::default().push_opcode(Opcode::OP_1).into_script();
+    let script_data = taker_payment_v2_timelock_refund_script_data();
     build_and_broadcast_maker_v2_spend(
         coin,
         args.payment_tx,

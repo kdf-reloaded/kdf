@@ -156,6 +156,13 @@ where
         let to = coin
             .address_from_str(&req.to)
             .map_to_mm(WithdrawError::InvalidAddress)?;
+        // CRD ch.38 R38.6.2a item 8: a hardware wallet does not pay to a Taproot address until its row with a device
+        // emulator passes; refused before any unspent output is listed.
+        if to.hash.is_witness_v1_program() && matches!(coin.as_ref().priv_key_policy, PrivKeyPolicy::Trezor) {
+            return MmError::err(WithdrawError::UnsupportedError(
+                "A withdraw from a hardware wallet to a Taproot address is not supported yet".to_owned(),
+            ));
+        }
 
         let is_p2pkh = to.prefix == conf.pub_addr_prefix && to.t_addr_prefix == conf.pub_t_addr_prefix;
         let is_p2sh = to.prefix == conf.p2sh_addr_prefix && to.t_addr_prefix == conf.p2sh_t_addr_prefix && conf.segwit;

@@ -91,6 +91,10 @@ pub trait QtumBasedCoin: UtxoCommonOps + MarketCoinOps {
         let to_address_format: QtumAddressFormat =
             json::from_value(to_address_format).map_err(|e| ERRL!("Error on parse Qtum address format {:?}", e))?;
         let from_address = try_s!(self.utxo_address_from_any_format(from));
+        // CRD ch.38 R38.6.2a item 7: a Taproot address has no form of another kind.
+        if from_address.hash.is_witness_v1_program() {
+            return ERR!("A Taproot address cannot be converted: {}", from);
+        }
         match to_address_format {
             QtumAddressFormat::Wallet => Ok(from_address.to_string()),
             QtumAddressFormat::Contract => Ok(try_s!(display_as_contract_address(from_address))),
@@ -1400,6 +1404,10 @@ pub fn contract_addr_from_utxo_addr(address: Address) -> MmResult<H160, ScriptHa
         AddressHashEnum::AddressHash(h) => Ok(h.take().into()),
         AddressHashEnum::WitnessScriptHash(_) => MmError::err(ScriptHashTypeNotSupported {
             script_hash_type: "Witness".to_owned(),
+        }),
+        // CRD ch.38 R38.6.2a item 7: a Taproot program is no 20-byte hash of a contract call.
+        AddressHashEnum::WitnessV1Program(_) => MmError::err(ScriptHashTypeNotSupported {
+            script_hash_type: "Taproot".to_owned(),
         }),
     }
 }

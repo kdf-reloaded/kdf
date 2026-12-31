@@ -26,6 +26,8 @@ pub enum Type {
     P2SH,
     P2WPKH,
     P2WSH,
+    /// Witness version 1 (Taproot) output, `OP_1 <32-byte program>`; a destination of a send only.
+    P2TR,
 }
 
 #[derive(Clone, Debug, Default, Display, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -233,9 +235,12 @@ impl Address {
         t_addr_prefix: u8,
     ) -> Result<Address, String> {
         let s = SegwitAddress::from_str(segaddr).map_err(|e| e.to_string())?;
-        let mut hash = match s.program.len() {
-            20 => AddressHashEnum::default_address_hash(),
-            32 => AddressHashEnum::default_witness_script_hash(),
+        // The witness version decides the kind: a 32-byte version 1 program is not a version 0 script hash
+        // (CRD ch.38 R38.6.2a item 3).
+        let mut hash = match (s.witness_version(), s.program.len()) {
+            (0, 20) => AddressHashEnum::default_address_hash(),
+            (0, 32) => AddressHashEnum::default_witness_script_hash(),
+            (1, 32) => AddressHashEnum::WitnessV1Program(Default::default()),
             _ => return Err("Expect either 20 or 32 bytes long hash".into()),
         };
         hash.copy_from_slice(&s.program);
@@ -400,5 +405,34 @@ mod tests {
         };
         let a: Address = "1DmFp16U73RrVZtYUbo2Ectt8mAnYScpqM".into();
         assert_eq!(a.to_cashaddress("prefix", 0, 5).unwrap(), expected);
+    }
+
+    /// CRD ch.38 R38.6.2a item 3: a version 1 address becomes a hash of its own kind and is written back as the
+    /// same Bech32m address; a 32-byte version 0 address stays a version 0 script hash.
+    #[test]
+    fn segwit_address_keeps_its_witness_version() {
+        let taproot = "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0";
+        let a = Address::from_segwitaddress(taproot, ChecksumType::DSHA256, 0, 0).unwrap();
+        assert!(a.hash.is_witness_v1_program());
+        assert_eq!(
+            a.hash.to_vec(),
+            hex_bytes("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
+        );
+        assert_eq!(a.hrp.as_deref(), Some("bc"));
+        assert_eq!(a.to_string(), taproot);
+        assert_eq!(a.display_address().unwrap(), taproot);
+        assert_eq!(a.to_segwitaddress().unwrap().to_string(), taproot);
+
+        let p2wsh = "tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7";
+        let b = Address::from_segwitaddress(p2wsh, ChecksumType::DSHA256, 0, 0).unwrap();
+        assert!(b.hash.is_witness_script_hash());
+        assert_eq!(b.to_string(), p2wsh);
+    }
+
+    fn hex_bytes(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
     }
 }
