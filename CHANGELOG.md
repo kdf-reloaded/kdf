@@ -357,7 +357,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`claim-care-by-chain-time`](docs/plans/claim-care-by-chain-time.md) — new, planning, in PR #762; step A1 in PR
   #782, which adds decisions 15 and 16 (the legacy maker's end after its resends are used up stays, and a legacy
   taker's new claim after a mined failure comes at most 600 s apart once the counterparty can refund); step A2 in PR
-  #NNN, which adds decisions 17 and 18 (the version-two taker's read of the maker's refund, for UTXO coins, and the
+  #794, which adds decisions 17 and 18 (the version-two taker's read of the maker's refund, for UTXO coins, and the
   manual recovery of a version-two swap at the 30-day end) and a known limit of the follow-up of a recovered claim.
   The care of a swap's own claim (sending it again and raising its fee) ends only when the claim or the counterparty's
   refund is confirmed, for legacy and version-two swaps. A party's long waits end 30 days after the swap's last lock
