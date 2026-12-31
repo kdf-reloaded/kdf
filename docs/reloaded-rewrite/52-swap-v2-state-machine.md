@@ -532,6 +532,27 @@ trade-fee estimates.
 > not changed. The reference was not checked for this note. Test row T34
 > (its status note of 2026-12-31).
 
+> **Status note (2026-12-31, Reloaded-original, clean side).** *The
+> taker's send-fee estimate.* The taker now obtains the sender-side
+> estimate for the taker coin for the whole amount of its funding: the
+> taker volume plus the total dex-fee spend plus the premium, the amount
+> of item 1 of the status note of 2026-12-28 above. Before, it obtained
+> it for the taker volume alone. On a UTXO coin whose funding needed one
+> input more than the volume, the estimate, the balance check and the
+> send-fee reservation then fell short by the fee of that input.
+>
+> 1. *The order.* The order of the reads is unchanged. The dex fee is
+>    computed from values the swap already holds, not read. A dex fee
+>    that cannot be computed now ends the swap before the two estimates.
+> 2. *The wallet.* A wallet that covers the volume but not the whole
+>    amount ends at the estimate with `FailedToGetTakerPaymentFee` (item
+>    5 of the note above).
+> 3. *The maker.* The maker's estimate is unchanged: the maker payment
+>    is the maker volume.
+>
+> The reference was not checked for this note. Test row T34 (its second
+> status note of 2026-12-31).
+
 **R13.** *Negotiate.* `Initialized` MUST begin repeatedly broadcasting
 the maker's negotiation message (R52) and then wait for the taker's
 negotiation message within the negotiation budget (R51). It MUST then
@@ -3292,6 +3313,15 @@ payment plus the dex fee is raised, and one that covers both is not
 > discriminants is written in the form of §52.10A item 4 and read back
 > unchanged.
 
+> **Status note (2026-12-31, Reloaded-original, clean side).** *The
+> taker's send-fee estimate (the second status note of 2026-12-31 after
+> R12).* A taker coin whose unspent outputs cover the volume and its
+> send fee, but not the whole funding amount, ends the swap at the
+> estimate with `FailedToGetTakerPaymentFee`; nothing is reserved or
+> held afterwards, and nothing is broadcast. When the whole amount needs
+> one input more than the volume, the stored estimate is the one for the
+> whole amount, higher than the one for the volume alone.
+
 ## 52.13 Deferred Work
 
 **D1.** *A structured refusal taxonomy.* R38 and R39 bind seven
@@ -3797,5 +3827,11 @@ divergence rather than resolving it.
   status note of 2026-12-30 after R20, and the status note of that date
   after T34. Reloaded-original; it rests on R5, R12 and its note of
   2026-12-28, R20, R22, R30, R36, §52.10A item 4, T34 and this
+  repository's code. No forbidden-class input, so chapter 01 R38 is not
+  engaged and no gate pass is required. No cleared sentence was edited.
+- *Clean-side addition of 2026-12-31, the taker's send-fee estimate:* the
+  second status note of that date after R12 and the second status note
+  of that date after T34. Reloaded-original; it rests on R12 and its
+  notes of 2026-12-28 and 2026-12-31, R36, R58, T34 and this
   repository's code. No forbidden-class input, so chapter 01 R38 is not
   engaged and no gate pass is required. No cleared sentence was edited.

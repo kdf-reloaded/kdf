@@ -2,16 +2,20 @@
 //! with the reason of that read, for either role. Each test makes a fresh run of a machine over two UTXO coins whose
 //! scripted native daemons answer only some methods, so that exactly one of the four reads fails: the start height
 //! of the maker coin, the start height of the taker coin, the fee to send the role's own payment, and the fee to
-//! spend the incoming payment.
+//! spend the incoming payment. Two more taker tests check that the estimate of the fee to send the taker funding is
+//! asked for the whole amount the funding holds: the volume, the dex fee and the premium.
 
 use super::maker_swap_v2::{MakerSwapEvent, MakerSwapStateMachine};
 use super::swap_v2_common::{AbortReason, MakerSwapStorage, SwapRecreateCtx, TakerSwapStorage};
+use super::swap_v2_pb::MakerNegotiation;
 use super::swap_v2_start::{start_maker_swap_v2, start_taker_swap_v2};
 use super::swap_v2_start_tests::{assert_released, fresh_start, node_with_network};
 use super::taker_swap_v2::{TakerSwapEvent, TakerSwapStateMachine};
+use super::SwapsContext;
 use coins::utxo::utxo_standard::UtxoStandardCoin;
-use coins::MmCoinEnum;
+use coins::{CommonSwapOpsV2, FeeApproxStage, MmCoin, MmCoinEnum, TradePreimageValue};
 use common::block_on;
+use common::mm_number::MmNumber;
 use db_common::sqlite::rusqlite::params;
 use mm2_core::mm_ctx::MmArc;
 use mm2_state_machine::storable_state_machine::{StateMachineStorage, StorableStateMachine};
@@ -31,9 +35,12 @@ const BLOCK: &[&str] = &["getblockcount"];
 /// The methods a daemon answers so that the start-height read and the send-fee estimate of its coin succeed.
 const BLOCK_AND_SEND_FEE: &[&str] = &["getblockcount", "listunspent", "importaddress"];
 
-/// A loopback native daemon that answers the methods `answered` and refuses every other one. It lists one unspent
-/// output of the wallet, larger than any volume of these tests, and records the name of every method it is asked.
-/// Its thread stops when the value is dropped.
+/// The unspent outputs a daemon lists unless a test gives its own: one, larger than any volume of these tests.
+const ONE_LARGE_UNSPENT: &[&str] = &["100"];
+
+/// A loopback native daemon that answers the methods `answered` and refuses every other one. It lists the unspent
+/// outputs of the wallet it was given, as decimal amounts in this order, and records the name of every method it is
+/// asked. Its thread stops when the value is dropped.
 struct Daemon {
     port: u16,
     stop: Arc<AtomicBool>,
@@ -44,31 +51,41 @@ impl Drop for Daemon {
     fn drop(&mut self) { self.stop.store(true, Ordering::SeqCst); }
 }
 
-fn answer(method: &str, params: &Json, answered: &[&str]) -> Result<Json, String> {
+fn answer(method: &str, params: &Json, answered: &[&str], unspents: &[&str]) -> Result<Json, String> {
     if !answered.contains(&method) {
         return Err(format!("{REFUSAL} {method}"));
     }
     match method {
         "getblockcount" => Ok(json!(1000)),
         "importaddress" => Ok(Json::Null),
-        "listunspent" => Ok(json!([{
-            "txid": "1111111111111111111111111111111111111111111111111111111111111111", "vout": 0,
-            "address": params[2][0], "scriptPubKey": "00", "amount": 100, "confirmations": 100, "spendable": true,
-        }])),
+        "listunspent" => Ok(Json::Array(
+            unspents
+                .iter()
+                .enumerate()
+                .map(|(vout, amount)| {
+                    json!({
+                        "txid": "1111111111111111111111111111111111111111111111111111111111111111", "vout": vout,
+                        "address": params[2][0], "scriptPubKey": "00",
+                        "amount": serde_json::from_str::<Json>(amount).unwrap(), "confirmations": 100,
+                        "spendable": true,
+                    })
+                })
+                .collect(),
+        )),
         _ => Err(format!("{REFUSAL} {method}")),
     }
 }
 
-fn reply_to(request: &Json, answered: &[&str], asked: &Mutex<Vec<String>>) -> Json {
+fn reply_to(request: &Json, answered: &[&str], unspents: &[&str], asked: &Mutex<Vec<String>>) -> Json {
     let method = request["method"].as_str().unwrap_or_default();
     asked.lock().unwrap().push(method.to_owned());
-    match answer(method, &request["params"], answered) {
+    match answer(method, &request["params"], answered, unspents) {
         Ok(result) => json!({ "result": result, "error": null, "id": request["id"] }),
         Err(message) => json!({ "result": null, "error": { "code": -32601, "message": message }, "id": request["id"] }),
     }
 }
 
-fn serve(mut stream: TcpStream, answered: &[&str], asked: &Mutex<Vec<String>>) {
+fn serve(mut stream: TcpStream, answered: &[&str], unspents: &[&str], asked: &Mutex<Vec<String>>) {
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
     let mut raw = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -95,10 +112,10 @@ fn serve(mut stream: TcpStream, answered: &[&str], asked: &Mutex<Vec<String>>) {
         Json::Array(requests) => Json::Array(
             requests
                 .iter()
-                .map(|request| reply_to(request, answered, asked))
+                .map(|request| reply_to(request, answered, unspents, asked))
                 .collect(),
         ),
-        request => reply_to(request, answered, asked),
+        request => reply_to(request, answered, unspents, asked),
     }
     .to_string();
     let response = format!(
@@ -110,7 +127,10 @@ fn serve(mut stream: TcpStream, answered: &[&str], asked: &Mutex<Vec<String>>) {
 }
 
 impl Daemon {
-    fn start(answered: &'static [&'static str]) -> Daemon {
+    fn start(answered: &'static [&'static str]) -> Daemon { Daemon::start_listing(answered, ONE_LARGE_UNSPENT) }
+
+    /// A daemon that lists the unspent outputs `unspents`.
+    fn start_listing(answered: &'static [&'static str], unspents: &'static [&'static str]) -> Daemon {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind the scripted daemon");
         let port = listener.local_addr().unwrap().port();
         listener.set_nonblocking(true).unwrap();
@@ -123,7 +143,7 @@ impl Daemon {
                     Ok((stream, _)) => {
                         stream.set_nonblocking(false).ok();
                         let asked = asked_thread.clone();
-                        std::thread::spawn(move || serve(stream, answered, &asked));
+                        std::thread::spawn(move || serve(stream, answered, unspents, &asked));
                     },
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(5));
@@ -347,4 +367,170 @@ fn each_failed_read_of_the_takers_first_state_aborts_with_its_own_reason() {
     for case in cases(Role::Taker) {
         check_case(Role::Taker, &case);
     }
+}
+
+// The send-fee estimate of the taker funding --------------------------------------------------------------------
+
+/// The taker volume of `fresh_start`.
+fn taker_volume() -> MmNumber { MmNumber::from("20") }
+
+/// What the taker funding of the swap `uuid` over `taker_coin`, as `fresh_start` builds it, holds: the volume, the
+/// total dex-fee spend and the premium, which is zero there.
+fn funding_amount(ctx: &MmArc, uuid: Uuid, taker_coin: &MmCoinEnum) -> MmNumber {
+    let taker_coin = utxo(taker_coin);
+    let htlc_pub = taker_coin.try_derive_htlc_pubkey_v2_bytes(uuid.as_bytes()).unwrap();
+    let net_config = mm2_net_config::net_config_for(ctx.netid()).unwrap();
+    let dex_fee =
+        super::compute_dex_fee_v2_with_taker_pubkey_from_coin(net_config, &taker_coin, "M", &taker_volume(), &htlc_pub);
+    &taker_volume() + &dex_fee.total_spend_amount()
+}
+
+/// The coin's estimate of the fee to send a payment of `amount` at the swap start, `None` when it fails.
+fn send_fee_estimate(coin: &MmCoinEnum, amount: &MmNumber) -> Option<MmNumber> {
+    block_on(utxo(coin).get_sender_trade_fee(
+        TradePreimageValue::Exact(amount.to_decimal()),
+        FeeApproxStage::StartSwap,
+    ))
+    .ok()
+    .map(|fee| fee.amount)
+}
+
+/// No daemon of the run was asked to send a transaction.
+fn assert_nothing_sent(daemons: [&Daemon; 2], case: &str) {
+    for daemon in daemons {
+        assert!(
+            !daemon.asked().iter().any(|method| method == "sendrawtransaction"),
+            "{case}: a transaction was sent"
+        );
+    }
+}
+
+/// CRD ch.52 R12, R36: the fee to send the taker funding is estimated for the whole amount the funding holds. The one
+/// unspent output of the taker coin covers the volume and the fee to send it, but not the volume with the dex fee, so
+/// the estimate fails and the swap ends in `Aborted` with `FailedToGetTakerPaymentFee` before anything is held.
+#[test]
+fn the_takers_send_fee_estimate_fails_when_the_coin_covers_the_volume_but_not_the_funding() {
+    const CASE: &str = "the volume is covered, the funding is not";
+    const UNSPENT: &str = "20.01";
+    let (ctx, _rx) = node_with_network();
+    let maker_daemon = Daemon::start(BLOCK);
+    let taker_daemon = Daemon::start_listing(BLOCK_AND_SEND_FEE, &[UNSPENT]);
+    let m = maker_daemon.coin(&ctx, "M", false);
+    let t = taker_daemon.coin(&ctx, "T", false);
+    let uuid = Uuid::new_v4();
+
+    // The amounts are chosen so that an estimate for the volume alone succeeds and fits the one output.
+    let volume_fee = send_fee_estimate(&t, &taker_volume());
+    assert!(volume_fee.is_some(), "{CASE}: the estimate for the volume alone fails");
+    assert!(
+        volume_fee.is_some_and(|fee| &taker_volume() + &fee <= MmNumber::from(UNSPENT)),
+        "{CASE}: the output does not cover the volume and its send fee"
+    );
+    assert!(
+        funding_amount(&ctx, uuid, &t) > MmNumber::from(UNSPENT),
+        "{CASE}: the output covers the whole funding"
+    );
+
+    block_on(start_taker_swap_v2(fresh_start(&ctx, uuid, &m, &t), (&m, &t)));
+
+    let repr = block_on(TakerSwapStorage::new(ctx.clone()).get_repr(uuid)).unwrap();
+    assert!(
+        matches!(repr.events.as_slice(), [TakerSwapEvent::Aborted {
+            reason: AbortReason::FailedToGetTakerPaymentFee(_)
+        }]),
+        "{CASE}: expected the one event Aborted with FailedToGetTakerPaymentFee"
+    );
+    assert_released(&ctx, uuid, &m, &t);
+    assert_nothing_sent([&maker_daemon, &taker_daemon], CASE);
+}
+
+/// CRD ch.52 R12, R36: the first unspent output of the taker coin covers the volume and the fee to send it, both
+/// together cover the whole funding. The first state passes, and the stored `Initialized` event carries the estimate
+/// for the whole funding, which spends both outputs, higher than the one for the volume alone, which spends one. The
+/// run is then ended by a maker negotiation that fails its first check, so nothing is sent.
+#[test]
+fn the_takers_stored_send_fee_estimate_is_the_one_for_the_whole_funding() {
+    const CASE: &str = "the funding needs a second input";
+    let (ctx, _rx) = node_with_network();
+    let maker_daemon = Daemon::start(BLOCK);
+    let taker_daemon = Daemon::start_listing(BLOCK_AND_SEND_FEE, &["20.01", "30"]);
+    let m = maker_daemon.coin(&ctx, "M", false);
+    let t = taker_daemon.coin(&ctx, "T", false);
+    let uuid = Uuid::new_v4();
+
+    let volume_fee = send_fee_estimate(&t, &taker_volume());
+    let funding_fee = send_fee_estimate(&t, &funding_amount(&ctx, uuid, &t));
+    assert!(
+        volume_fee
+            .as_ref()
+            .is_some_and(|fee| &taker_volume() + fee <= MmNumber::from("20.01")),
+        "{CASE}: the first output does not cover the volume and its send fee"
+    );
+    let (Some(volume_fee), Some(funding_fee)) = (volume_fee, funding_fee) else {
+        panic!("{CASE}: an estimate fails");
+    };
+    assert!(
+        funding_fee > volume_fee,
+        "{CASE}: the estimate for the whole funding is not higher than the one for the volume"
+    );
+
+    let run = {
+        let (ctx, m, t) = (ctx.clone(), m.clone(), t.clone());
+        std::thread::spawn(move || block_on(start_taker_swap_v2(fresh_start(&ctx, uuid, &m, &t), (&m, &t))))
+    };
+    let storage = TakerSwapStorage::new(ctx.clone());
+    let mut first_event = None;
+    for _ in 0..300 {
+        if let Some(event) = block_on(storage.get_repr(uuid))
+            .ok()
+            .and_then(|repr| repr.events.first().cloned())
+        {
+            first_event = Some(event);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let stored_fee = match first_event {
+        Some(TakerSwapEvent::Initialized { taker_payment_fee, .. }) => taker_payment_fee,
+        Some(_) => panic!("{CASE}: the first event is not Initialized"),
+        None => panic!("{CASE}: no event was stored"),
+    };
+    assert!(stored_fee.coin == "T", "{CASE}: the send fee is not billed to T");
+    assert!(
+        stored_fee.amount == funding_fee,
+        "{CASE}: the stored estimate is not the one for the whole funding"
+    );
+
+    // A maker negotiation whose start time is far from the taker's ends the run at its first check.
+    {
+        let swap_ctx = SwapsContext::from_ctx(&ctx).unwrap();
+        let mut inboxes = swap_ctx.swap_v2_msgs.lock().unwrap();
+        let Some(inbox) = inboxes.get_mut(&uuid) else {
+            panic!("{CASE}: the running swap has no inbox");
+        };
+        inbox.maker_negotiation = Some(MakerNegotiation {
+            started_at: 1,
+            payment_locktime: 0,
+            secret_hash: vec![],
+            maker_coin_htlc_pub: vec![],
+            taker_coin_htlc_pub: vec![],
+            maker_coin_swap_contract: None,
+            taker_coin_swap_contract: None,
+            taker_coin_address: String::new(),
+        });
+    }
+    assert!(run.join().is_ok(), "{CASE}: the run panicked");
+
+    let repr = block_on(storage.get_repr(uuid)).unwrap();
+    assert!(
+        matches!(repr.events.as_slice(), [
+            TakerSwapEvent::Initialized { .. },
+            TakerSwapEvent::Aborted {
+                reason: AbortReason::NegotiationFailed(_)
+            }
+        ]),
+        "{CASE}: expected Initialized, then Aborted with NegotiationFailed"
+    );
+    assert_released(&ctx, uuid, &m, &t);
+    assert_nothing_sent([&maker_daemon, &taker_daemon], CASE);
 }

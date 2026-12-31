@@ -1819,10 +1819,21 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for I
             },
         };
 
+        // A dex fee that cannot be computed aborts before `Initialized`.
+        let required = match sm.taker_start_required_amount() {
+            Ok(required) => required,
+            Err(e) => {
+                let reason = AbortReason::InternalError(format!("Failed to compute the dex fee: {}", e));
+                return Self::change_state(Aborted::new(reason), sm).await;
+            },
+        };
+
         let stage = FeeApproxStage::StartSwap;
+        // The send fee is estimated for the whole funding amount (volume, dex fee and premium), which is what
+        // the taker funding's output holds, not for the volume alone.
         let taker_payment_trade_fee = match sm
             .taker_coin
-            .get_sender_trade_fee(TradePreimageValue::Exact(sm.taker_volume.to_decimal()), stage.clone())
+            .get_sender_trade_fee(TradePreimageValue::Exact(required.to_decimal()), stage.clone())
             .await
         {
             Ok(f) => f,
@@ -1839,14 +1850,6 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for I
             },
         };
 
-        // A dex fee that cannot be computed aborts before `Initialized`.
-        let required = match sm.taker_start_required_amount() {
-            Ok(required) => required,
-            Err(e) => {
-                let reason = AbortReason::InternalError(format!("Failed to compute the dex fee: {}", e));
-                return Self::change_state(Aborted::new(reason), sm).await;
-            },
-        };
         if let Err(e) = check_balance_for_v2_swap_start(
             &sm.ctx,
             &sm.uuid,
