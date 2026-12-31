@@ -501,6 +501,37 @@ trade-fee estimates.
 >
 > The reference was not checked for this note. Test row T34.
 
+> **Status note (2026-12-31, Reloaded-original, clean side; maintainer's
+> decision of 2026-12-30).** *The start reads end with their own
+> reasons.* The last sentence of item 5 of the note above no longer
+> holds. At the first state of either role, a failed read ends the swap
+> in `Aborted` with its own discriminant:
+>
+> 1. *The start heights.* A failed read of the maker coin's height ends
+>    with `FailedToGetMakerCoinBlock`, and of the taker coin's height
+>    with `FailedToGetTakerCoinBlock`, for both roles.
+> 2. *The maker's estimates.* The sender-side estimate for the maker
+>    coin ends with `FailedToGetMakerPaymentFee`, and the receiver-side
+>    estimate for the taker coin with `FailedToGetTakerPaymentSpendFee`
+>    (R22).
+> 3. *The taker's estimates.* The sender-side estimate for the taker
+>    coin ends with `FailedToGetTakerPaymentFee`, and the receiver-side
+>    estimate for the maker coin with `FailedToGetMakerPaymentSpendFee`
+>    (R36).
+> 4. *The text.* Each value is the error of the read, as for a balance
+>    that cannot be read (item 3 of the note above). It reaches the same
+>    places as the text of the internal error before.
+> 5. *The order.* The reads keep the order of this rule. On a UTXO coin
+>    the sender-side estimate is built from the wallet's unspent outputs,
+>    so a wallet that cannot fund the swap can end at that estimate, with
+>    its reason, before the balance check is reached.
+>
+> Each discriminant is stored in the form §52.10A item 4 gives for a text
+> value, and a record that ends with one of them refuses resume as any
+> `Aborted` record does. Other places that end with an internal error are
+> not changed. The reference was not checked for this note. Test row T34
+> (its status note of 2026-12-31).
+
 **R13.** *Negotiate.* `Initialized` MUST begin repeatedly broadcasting
 the maker's negotiation message (R52) and then wait for the taker's
 negotiation message within the negotiation budget (R51). It MUST then
@@ -966,6 +997,11 @@ converts a healthy swap into a timeout.
 > fresh only on standard UTXO coins. The events and the reason
 > vocabularies of R22 and R36 are unchanged. The reference was not checked
 > for this note. Test row T11 (its status note of 2026-12-30).
+
+> *Pointer (2026-12-31, Reloaded-original, clean side).* To item 4 of the
+> note above: under the non-default policy of R30, which no operator can
+> select (item 6 of the status note of 2026-12-26 after R5), the funding
+> spend would follow this read directly; R100 is not claimed for it.
 
 **R21.** *Refund state.* `MakerPaymentRefundRequired` MUST branch on the
 reason it carries:
@@ -3247,6 +3283,15 @@ For the taker funding of an ERC20 taker coin, an allowance below the
 payment plus the dex fee is raised, and one that covers both is not
 (chapter 17 §17.5.3).
 
+> **Status note (2026-12-31, Reloaded-original, clean side).** *The start
+> reads (the status note of 2026-12-31 after R12).* For each role, each of
+> the two height reads and the two estimates that fails ends the swap in
+> `Aborted` with its own discriminant, whose text carries the read's
+> error; the record holds that one event and refuses resume; nothing is
+> reserved or held afterwards, and nothing is broadcast. Each of the
+> discriminants is written in the form of §52.10A item 4 and read back
+> unchanged.
+
 ## 52.13 Deferred Work
 
 **D1.** *A structured refusal taxonomy.* R38 and R39 bind seven
@@ -3747,3 +3792,10 @@ divergence rather than resolving it.
   R44, T11, chapter 51 §51.6G R100 and this repository's code. No
   forbidden-class input, so chapter 01 R38 is not engaged and no gate
   pass is required. No cleared sentence was edited.
+- *Clean-side addition of 2026-12-31:* the status note of that date after
+  R12 (the start reads end with their own reasons), the pointer after the
+  status note of 2026-12-30 after R20, and the status note of that date
+  after T34. Reloaded-original; it rests on R5, R12 and its note of
+  2026-12-28, R20, R22, R30, R36, §52.10A item 4, T34 and this
+  repository's code. No forbidden-class input, so chapter 01 R38 is not
+  engaged and no gate pass is required. No cleared sentence was edited.
