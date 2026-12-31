@@ -2048,6 +2048,32 @@ from the chain (R31). Their repeats therefore MUST be bound to the
 lifetime of the emitting state and MUST be stopped when it exits, so a
 resumed or abandoned swap does not leave a broadcaster running.
 
+> **Status note (2026-12-31, Reloaded-original, clean side; maintainer's
+> decision of 2026-12-26).** *Faster repeats of two taker messages.* In
+> this project the taker funding information and the taker payment-spend
+> preimage are no longer repeated at the flat interval of the table
+> above:
+>
+> 1. *The schedule.* Each is broadcast at once, then every 30 seconds
+>    while less than 180 seconds have passed since that first broadcast,
+>    then every 600 seconds. The broadcasts therefore fall at 0, 30, 60,
+>    90, 120, 150 and 180 seconds, and every 600 seconds after the one at
+>    180 seconds.
+> 2. *Why.* The maker waits for each of the two with a receive budget of
+>    180 seconds (R51). At the flat interval, one lost message used up
+>    that whole budget; now the next copy comes within it.
+> 3. *The window.* The 180 seconds count from the first broadcast of the
+>    repeat, so a state that runs again after a resume starts with the
+>    30-second interval again.
+> 4. *Not changed.* The messages and their encoding, where each repeat
+>    starts and when it ends (the table above and T21), and every other
+>    repeat, the maker's included.
+>
+> A peer receives more copies of the same message; the single-slot inbox
+> of R49 already makes repeated broadcasts idempotent at the receiver.
+> The reference was not checked for this note. Test row T21 (its status
+> note of 2026-12-31).
+
 **R53.** *Non-message waits.* Waits that are not message receives MUST
 use their own deadlines and poll intervals: every confirmation wait polls
 at ten seconds against its stage-specific deadline (R11, R24); the
@@ -3154,6 +3180,15 @@ maker payment arrives; and the maker-payment-information and
 payment-spend-preimage repeats stop when their emitting state exits,
 including when it exits into a refund state.
 
+> **Status note (2026-12-31, Reloaded-original, clean side).** *The
+> faster repeats (the status note of 2026-12-31 after R52).* The
+> funding-information and payment-spend-preimage repeats broadcast at 0,
+> 30, 60, 90, 120, 150 and 180 seconds and then every 600 seconds, on a
+> clock the test controls; a receiver that misses the first broadcast
+> gets the next one within the maker's budget of 180 seconds. Both
+> repeats stop when their handle is dropped, as before. The maker's
+> repeats keep the interval of 600 seconds.
+
 **T22.** *Abort after commitment is distinguishable.* A maker whose
 refund broadcast fails, and a taker whose maker-payment spend fails,
 each terminate with the abort event carrying the reason discriminant
@@ -3835,3 +3870,10 @@ divergence rather than resolving it.
   notes of 2026-12-28 and 2026-12-31, R36, R58, T34 and this
   repository's code. No forbidden-class input, so chapter 01 R38 is not
   engaged and no gate pass is required. No cleared sentence was edited.
+- *Clean-side addition of 2026-12-31, the faster repeats:* the status
+  note of that date after R52 and the status note of that date after
+  T21. Reloaded-original; it rests on R49, R51, R52, T21, the plan
+  `v2-swap-start-path` (section 3 item 8, decided by the maintainer on
+  2026-12-26) and this repository's code. No forbidden-class input, so
+  chapter 01 R38 is not engaged and no gate pass is required. No cleared
+  sentence was edited.

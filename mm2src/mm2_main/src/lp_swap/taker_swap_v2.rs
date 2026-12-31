@@ -2185,11 +2185,10 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for T
             })),
             swap_uuid: sm.uuid.as_bytes().to_vec(),
         };
-        let _funding_info_repeat = super::broadcast_swap_v2_msg_every(
+        let _funding_info_repeat = super::broadcast_swap_v2_msg_two_phase(
             sm.ctx.clone(),
             sm.p2p_topic.clone(),
             funding_info_msg,
-            super::TX_INFO_SEND_INTERVAL,
             sm.p2p_keypair,
         );
 
@@ -2716,13 +2715,8 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for T
             )),
             swap_uuid: sm.uuid.as_bytes().to_vec(),
         };
-        let _abort_handle = super::broadcast_swap_v2_msg_every(
-            sm.ctx.clone(),
-            sm.p2p_topic.clone(),
-            preimage_msg,
-            super::TX_INFO_SEND_INTERVAL,
-            sm.p2p_keypair,
-        );
+        let _abort_handle =
+            super::broadcast_swap_v2_msg_two_phase(sm.ctx.clone(), sm.p2p_topic.clone(), preimage_msg, sm.p2p_keypair);
 
         // Wait for maker to spend taker payment (reveals maker secret).
         match await_taker_payment_spend(sm, &taker_payment_tx, self.maker_coin_start_block).await {
