@@ -21,7 +21,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   replacements, such as Rincoin Community Core or Litecoin Core without `-mempoolreplacement=1`, ends the raises of a
   claim with one info line; after a restart the node tries once more. No coins file entry needs a change. Detail: PR
   #797; plan `legacy-claim-finality-and-fee-raise`, decisions of 2026-12-31; CRD ch.51, status note of 2026-12-31 at
-  the end of §51.6M.
+  the end of §51.6M; CRD ch.37, status note of 2026-12-31 at the end of §37.5.11.
 - **Update every node before you enable swap watchers.** This version changes how a node reads the claims and
   refunds of UTXO swap payments, which swap watchers rely on. *It is strongly recommended that every node that runs
   as a watcher (`is_watcher`) or whose swaps use watchers (`use_watchers`) is updated to this version before watcher

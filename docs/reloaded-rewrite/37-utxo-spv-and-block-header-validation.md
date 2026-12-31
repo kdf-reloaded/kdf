@@ -2036,6 +2036,21 @@ error, never another value.
 > headers of all four algorithms, and T37.5.11.4 for the four legacy claim and
 > refund rows; the version-two rows are not driven for Kerrigan.
 
+> **Status note (2026-12-31, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-31).** *A legacy claim reads no median in Reloaded.*
+> No sentence above is changed. In Reloaded, the row "Legacy claim with the
+> secret" of R37.5.11.6 holds only for the coins whose claims stay final:
+> KMD and a coin of the BCH protocol type. On every other coin of the common
+> UTXO claim path, Kerrigan included, a legacy claim carries the sequence
+> `0xFFFFFFFD` and the lock-time 0 (ch.51, status note of 2026-12-31 at the
+> end of §51.6M). It reads no median, so a failed median query does not stop
+> it. The legacy refund rows and the version-two rows are not changed: a
+> refund still forms its lock-time from the median, and a failed read still
+> aborts it before anything is signed. T37.5.11.4 checks this for Kerrigan:
+> the two legacy claim rows carry `0xFFFFFFFD` and lock-time 0, and with a
+> failing median query the claim is still built while the refund is not.
+> Built in PR #797.
+
 ### 37.5.12 Proof-of-node headers (version 100)
 
 > **Status (2026-12-17, Reloaded-original, clean side; maintainer decision of
