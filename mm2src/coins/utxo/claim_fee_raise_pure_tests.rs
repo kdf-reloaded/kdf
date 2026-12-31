@@ -108,18 +108,18 @@ fn a_fee_above_the_cap_becomes_the_cap_where_that_is_enough() {
 /// Brief test 4: the answers of a broadcast, by their text.
 #[test]
 fn the_answers_of_a_broadcast_are_told_apart() {
-    assert_eq!(answer_kind(None), AnswerKind::Sent);
-    assert_eq!(answer_kind(Some("258: txn-already-known")), AnswerKind::Sent);
-    assert_eq!(answer_kind(Some("txn-already-in-mempool")), AnswerKind::Sent);
+    assert_eq!(answer_kind(None, false), AnswerKind::Sent);
+    assert_eq!(answer_kind(Some("258: txn-already-known"), false), AnswerKind::Sent);
+    assert_eq!(answer_kind(Some("txn-already-in-mempool"), false), AnswerKind::Sent);
     for fee in [
         "66: insufficient fee, rejecting replacement 0a0b; new feerate 0.0001 <= old feerate 0.0001",
         "66: min relay fee not met, 200 < 300",
         "66: mempool min fee not met, 226 < 704",
     ] {
-        assert_eq!(answer_kind(Some(fee)), AnswerKind::RefusedForFee, "{fee}");
+        assert_eq!(answer_kind(Some(fee), false), AnswerKind::RefusedForFee, "{fee}");
     }
     assert_eq!(
-        answer_kind(Some("64: non-BIP125-replaceable")),
+        answer_kind(Some("64: non-BIP125-replaceable"), false),
         AnswerKind::NotReplaceable
     );
     for missing in [
@@ -127,10 +127,17 @@ fn the_answers_of_a_broadcast_are_told_apart() {
         "Missing inputs",
         "the output is already spent",
     ] {
-        assert_eq!(answer_kind(Some(missing)), AnswerKind::InputMissingOrSpent, "{missing}");
+        assert_eq!(
+            answer_kind(Some(missing), false),
+            AnswerKind::InputMissingOrSpent,
+            "{missing}"
+        );
     }
-    assert_eq!(answer_kind(Some("the connection was closed")), AnswerKind::Other);
-    assert_eq!(answer_kind(Some("66: insufficient fee")), AnswerKind::RefusedForFee);
+    assert_eq!(answer_kind(Some("the connection was closed"), false), AnswerKind::Other);
+    assert_eq!(
+        answer_kind(Some("66: insufficient fee"), false),
+        AnswerKind::RefusedForFee
+    );
 }
 
 /// CRD ch.51 T92 (§51.6M, status note of 2026-12-30, item 2; mutation s7): a refusal for the signatures alone is its
@@ -143,11 +150,11 @@ fn t92_a_refusal_for_the_signatures_is_told_apart_only_alone() {
     const SIG_TYPE: &str = "16: old-style-sig-fork-id";
     const SIGNATURE: &str = "16: mandatory-script-verify-flag-failed (Signature must use SIGHASH_FORKID)";
     assert_eq!(
-        answer_kind(Some(SIG_TYPE)),
+        answer_kind(Some(SIG_TYPE), false),
         AnswerKind::RefusedForSignatures(SignatureRefusal::SignatureType)
     );
     assert_eq!(
-        answer_kind(Some(SIGNATURE)),
+        answer_kind(Some(SIGNATURE), false),
         AnswerKind::RefusedForSignatures(SignatureRefusal::Signature)
     );
     for (other, kind) in [
@@ -162,23 +169,93 @@ fn t92_a_refusal_for_the_signatures_is_told_apart_only_alone() {
     ] {
         for refusal in [SIG_TYPE, SIGNATURE] {
             assert_eq!(
-                answer_kind(Some(&format!("{other}; {refusal}"))),
+                answer_kind(Some(&format!("{other}; {refusal}")), false),
                 kind,
                 "the other answer does not win after the refusal for the signatures"
             );
             assert_eq!(
-                answer_kind(Some(&format!("{refusal}; {other}"))),
+                answer_kind(Some(&format!("{refusal}; {other}")), false),
                 kind,
                 "the other answer does not win before the refusal for the signatures"
             );
         }
     }
     assert_eq!(
-        answer_kind(Some(
-            "16: mandatory-script-verify-flag-failed (Script failed an OP_EQUALVERIFY operation)"
-        )),
+        answer_kind(
+            Some("16: mandatory-script-verify-flag-failed (Script failed an OP_EQUALVERIFY operation)"),
+            false
+        ),
         AnswerKind::Other
     );
+}
+
+/// A node that takes no replacements answers the conflict with the variant it holds as `txn-mempool-conflict`: with a
+/// held variant of the claim that is a node that takes no replacement; without one it stays an input missing or spent.
+#[test]
+fn a_mempool_conflict_with_a_held_variant_is_a_node_that_takes_no_replacement() {
+    for text in [
+        "txn-mempool-conflict",
+        "26: txn-mempool-conflict",
+        "Rpc request sendrawtransaction failed with HTTP status code 500 Internal Server Error, response body of 76 \
+         bytes, daemon error code -26, daemon error message: txn-mempool-conflict",
+    ] {
+        assert_eq!(answer_kind(Some(text), true), AnswerKind::TakesNoReplacement, "{text}");
+        assert_eq!(
+            answer_kind(Some(text), false),
+            AnswerKind::InputMissingOrSpent,
+            "{text}"
+        );
+    }
+}
+
+/// A conflict in a text that also says an input is missing or spent stays an input missing or spent, even with a held
+/// variant.
+#[test]
+fn a_mempool_conflict_beside_a_missing_input_stays_an_input_missing_or_spent() {
+    for text in [
+        "txn-mempool-conflict; bad-txns-inputs-missingorspent",
+        "Missing inputs; txn-mempool-conflict",
+        "txn-mempool-conflict: the output is already spent",
+    ] {
+        for held in [true, false] {
+            assert_eq!(
+                answer_kind(Some(text), held),
+                AnswerKind::InputMissingOrSpent,
+                "{text}, held {held}"
+            );
+        }
+    }
+}
+
+/// The refusals of a replacement by a node that takes replacements keep their kinds, with a held variant or without:
+/// one for the fee stays a refusal for the fee, and one for too many replacements, which names no fee, stays an input
+/// missing or spent.
+#[test]
+fn the_refusals_of_a_replacement_keep_their_kinds() {
+    const FOR_FEE: &str = "66: insufficient fee, rejecting replacement 0a0b; new feerate 0.0001 <= old feerate 0.0001";
+    const TOO_MANY: &str = "rejecting replacement 0a0b; too many potential replacements (101 > 100)";
+    for held in [true, false] {
+        assert_eq!(
+            answer_kind(Some(FOR_FEE), held),
+            AnswerKind::RefusedForFee,
+            "held {held}"
+        );
+        assert_eq!(
+            answer_kind(Some(TOO_MANY), held),
+            AnswerKind::InputMissingOrSpent,
+            "held {held}"
+        );
+        assert_eq!(
+            answer_kind(Some(&format!("txn-mempool-conflict; {FOR_FEE}")), held),
+            AnswerKind::RefusedForFee,
+            "held {held}"
+        );
+        assert_eq!(
+            answer_kind(Some("txn-mempool-conflict (code 18): non-BIP125-replaceable"), held),
+            AnswerKind::NotReplaceable,
+            "held {held}"
+        );
+    }
 }
 
 /// Without a backend: a variant the backend holds whose output is not listed is told apart, also an older one; the
