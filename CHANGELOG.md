@@ -305,7 +305,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   fee. When that amount needed one more input on a UTXO coin, the estimate, the balance check and the fee
   reservation were low by that input's fee. The estimate is now asked for the whole amount. A wallet that covers
   the volume but not the whole amount now ends at the estimate with `FailedToGetTakerPaymentFee`, not at the balance
-  check with `BalanceCheckFailure`. Detail: PR #PRNUM; plan `v2-swap-start-path` step 2; CRD ch.52, second status
+  check with `BalanceCheckFailure`. Detail: PR #801; plan `v2-swap-start-path` step 2; CRD ch.52, second status
   note of 2026-12-31 after R12.
 - **A watcher that waits to refund still claims the maker payment when the maker's claim appears.** A watcher job
   that had decided to refund the taker payment waited for the taker coin to let the refund go and did not search the
@@ -511,7 +511,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   the EVM family are deferred until new version-two contracts exist, after 0.7.0; no start in the browser build; in
   PR #771. Two steps added before step 2: the funding and the payment saved before their broadcast, in PR #773,
   and the check that they are seen on the network, in PR #781. The start reads end with their own reasons, in PR
-  #800. The taker's send-fee estimate covers its whole funding, in PR #PRNUM.
+  #800. The taker's send-fee estimate covers its whole funding, in PR #801.
 - [`tendermint-activation-features`](docs/plans/tendermint-activation-features.md) — status note: item 6, the task
   form of `enable_tendermint_token`, is to be built in 0.7.0, mirroring `task::enable_erc20`; item 7, hardware
   signing, is parked until the Trezor firmware supports Cosmos; new section *Tendermint swaps on* (0.7.0), built on
