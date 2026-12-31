@@ -2049,7 +2049,10 @@ error, never another value.
 > aborts it before anything is signed. T37.5.11.4 checks this for Kerrigan:
 > the two legacy claim rows carry `0xFFFFFFFD` and lock-time 0, and with a
 > failing median query the claim is still built while the refund is not.
-> Built in PR #797.
+> This also changes the sentence of R37.5.11.9 that says the claims and
+> refunds of a Kerrigan entry without `"KRGN"` abort like the reference's:
+> without the value, a legacy Kerrigan claim now goes through and a refund
+> still aborts. Built in PR #797.
 
 ### 37.5.12 Proof-of-node headers (version 100)
 
