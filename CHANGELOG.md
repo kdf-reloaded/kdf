@@ -389,6 +389,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   SLP tests that check that a refusal does not quote a transaction now take the bytes the check received: a
   transaction carries the second it was signed in as its lock time, so two signings can differ. What the tests
   assert is unchanged; only test code changed. Detail: PR #787.
+- **A version-two taker start is tested with a premium.** Two tests run the taker's first step with a non-zero
+  premium: a wallet that covers the volume and the dex fee but not the premium ends at the send-fee estimate, and
+  the stored estimate is the one for the whole amount with the premium. Only test code changed. Detail: PR #803;
+  CRD ch.52, third status note of 2026-12-31 after T34, and the pointer of 2026-12-31 after the T11 note.
 
 ### Documentation
 
