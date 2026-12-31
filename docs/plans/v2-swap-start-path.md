@@ -148,6 +148,8 @@ In short, from ch.13 §13.7B and the ch.52 note after R5 (the rows `v2.6.0-beta`
    R12). It is tested for UTXO taker coins. Whether the estimate of an ERC20 taker coin includes an approve stays
    with this held step.
 3. **The faster repeats** of section 3 item 8.
+   *Progress 2026-12-31:* built in PR #PRNUM, as section 3 item 8 states, for the two taker messages only; the
+   180 seconds count from the first broadcast of each repeat (CRD ch.52, status note of 2026-12-31 after R52).
 4. **Lab rows** of step 7 of the umbrella plan: a version-two swap started by the other implementation and taken
    by this project, as maker and as taker, for UTXO and EVM pairs; and the reverse, recorded as a divergence if
    it fails.
