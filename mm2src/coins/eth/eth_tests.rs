@@ -5886,3 +5886,39 @@ fn tron_refusal_text_is_plain() {
     assert!(!text.contains("P10"));
     assert!(!text.contains("pending"));
 }
+
+/// Claim care by chain time, step A2: version two with EVM keeps the default read of the maker payment's spend. It
+/// answers undetermined at once, without a node call, so the taker's claim care never takes it for "not spent", and
+/// no spend is told to be the maker's refund.
+#[test]
+fn the_default_read_of_the_maker_payment_spend_is_undetermined_on_evm() {
+    let (_ctx, coin) = eth_coin_for_test(EthCoinType::Eth, vec!["http://dummy.dummy".into()], None);
+    let unsigned = UnSignedEthTx {
+        nonce: U256::from(3u64),
+        gas_price: U256::from(1_000_000_000u64),
+        gas: U256::from(150_000u64),
+        action: Action::Call(coin.swap_contract_address),
+        value: U256::zero(),
+        data: vec![],
+    };
+    let key =
+        mm2_eth::keys::Secret::from_str("4646464646464646464646464646464646464646464646464646464646464646").unwrap();
+    let payment = unsigned.sign(&key, Some(1));
+    let read = block_on(crate::MakerCoinSwapOpsV2::find_maker_payment_spend_tx(
+        &coin,
+        &payment,
+        0,
+        u64::MAX,
+    ));
+    match read {
+        Err(e) => match e.get_inner() {
+            crate::FindPaymentSpendError::Internal(text) => {
+                assert!(crate::swap_evidence::is_undetermined(text), "{text}");
+                assert!(text.contains(crate::MAKER_PAYMENT_SPEND_NOT_READ));
+            },
+            other => panic!("the default answers undetermined, not {other:?}"),
+        },
+        Ok(_) => panic!("the default finds no spend"),
+    }
+    assert!(!crate::MakerCoinSwapOpsV2::is_maker_payment_refund_v2(&coin, &payment));
+}

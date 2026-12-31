@@ -173,6 +173,7 @@ mod swap_v2_visibility_tests;
 #[path = "lp_swap/trade_preimage.rs"] mod trade_preimage;
 #[path = "lp_swap/unfinished_swaps_view.rs"]
 pub(crate) mod unfinished_swaps_view;
+#[path = "lp_swap/v2_claim_care.rs"] mod v2_claim_care;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "lp_swap/v2_send_fee_reservation_tests.rs"]
 mod v2_send_fee_reservation_tests;

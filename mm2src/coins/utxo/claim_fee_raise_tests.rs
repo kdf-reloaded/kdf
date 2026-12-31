@@ -1362,3 +1362,49 @@ fn a_claim_mined_on_a_daemon_without_a_transaction_index_is_refused_as_input_spe
     }
     assert!(daemon.lock().unwrap().sent.is_empty());
 }
+
+/// The regtest finding of a daemon that takes no replacements (its default on Litecoin Core 0.21): it holds the first
+/// variant, which signals replaceability, and refuses the replacement with the code -26 and `txn-mempool-conflict`,
+/// which reaches the coin in the transport form. That is a node that takes no replacement, not a spent output: one
+/// replacement was sent, and the scheduled raises end. Without a held variant the same answer stays a refusal as input
+/// missing or spent.
+#[test]
+fn a_mempool_conflict_of_a_daemon_that_takes_no_replacements_is_not_replaceable() {
+    let (first, _raised) = first_and_raised();
+    let daemon = SharedDaemon::default();
+    {
+        let mut daemon = daemon.lock().unwrap();
+        daemon.shown.insert(txid_hex(&first), (first.clone(), 0));
+        daemon.listed = vec![first.clone()];
+        daemon.refusal = Some(json!({"code": -26, "message": "txn-mempool-conflict"}));
+    }
+    let coin = native_coin(&daemon);
+
+    let answer = replace(&coin, HTLC_VALUE, &[&first], None);
+
+    assert!(
+        matches!(answer, ClaimReplacement::NotReplaceable { node_answered: true }),
+        "{answer:?}"
+    );
+    {
+        let daemon = daemon.lock().unwrap();
+        assert_eq!(daemon.methods, [GET_RAW, LIST_UNSPENT, SEND_RAW]);
+        assert_eq!(daemon.sent.len(), 1);
+        assert_eq!(
+            daemon.sent[0].inputs[0].previous_output,
+            first.inputs[0].previous_output
+        );
+    }
+
+    // The daemon holds no variant.
+    let daemon = SharedDaemon::default();
+    daemon.lock().unwrap().refusal = Some(json!({"code": -26, "message": "txn-mempool-conflict"}));
+    let coin = native_coin(&daemon);
+    match replace(&coin, HTLC_VALUE, &[&first], None) {
+        ClaimReplacement::NotTaken(reason) => {
+            assert_eq!(reason, "the servers answer that the claimed output is missing or spent")
+        },
+        other => panic!("expected the refusal as input spent, got {other:?}"),
+    }
+    assert_eq!(daemon.lock().unwrap().sent.len(), 1);
+}
