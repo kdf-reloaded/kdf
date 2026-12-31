@@ -175,6 +175,11 @@ debug-assertions = false # TODO: Should we enable in the future?
 opt-level = 0
 strip = false
 codegen-units = 128
+# Keep debug info out of the linker's input: with `unpacked`, rustc leaves the DWARF in per-object
+# `.dwo` files next to the objects instead of copying all of it through the link of every binary and
+# test executable (the debug `mm2_reloaded` binary is ~900 MB). Linux only effect; the `test` profile
+# inherits from `dev`. Release profiles are untouched.
+split-debuginfo = "unpacked"
 
 [profile.release.package."*"]
 # Turns debugging symbols off for the out-of-workspace dependencies.
