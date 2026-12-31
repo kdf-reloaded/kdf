@@ -142,6 +142,15 @@ at the 30-day end of the claim care comes after that window. The follow-up then 
 the status of the later recovery does not show it, even when the chain has confirmed it. The claim itself is not
 affected. A2 does not change the window.
 
+**Open after A2.** Two points wait for the step that brings version-two swaps with EVM coins:
+
+- the read of decision 17 for the EVM family; until then an EVM maker coin answers "cannot tell";
+- a look at the claimed payment while a read answers "mined and failed": A2 makes none in that time, so the *Lost*
+  end is not reached there on a coin whose mined transactions can fail (EVM, TRON, QRC20).
+
+A later change may start the follow-up window of a claim that `recover_funds_of_swap` sends at its send, which
+removes the known limit above.
+
 **Where (dev b15da221a):**
 
 | Site | Today | Change |

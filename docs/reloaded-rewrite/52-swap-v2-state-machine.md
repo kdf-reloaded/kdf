@@ -816,8 +816,11 @@ to `MakerPaymentRefundRequired`.
 >    then on as the claim. A claim that was mined and failed is built and
 >    sent anew as the note of 2026-11-26 after R19 says, at most three
 >    times per run and not stored; the broadcasts of the failed claim
->    stop. A restart resumes at the claim the swap's event holds and
->    reaches the same ends.
+>    stop. While a read answers "mined and failed", no look is made, so
+>    the *Lost* end is not reached in that time; only a coin whose mined
+>    transactions can fail gives that answer, and a UTXO coin never does.
+>    A restart resumes at the claim the swap's event holds and reaches
+>    the same ends.
 > 3. *The counterparty can refund.* Each round asks the claimed coin's
 >    refund gate about the counterparty's payment, with that payment's
 >    lock time, through `can_refund_htlc_of_payment` (chapter 51, status
@@ -879,7 +882,12 @@ to `MakerPaymentRefundRequired`.
 >    a row send at most one claim. A broadcast that the servers refused
 >    may be sent again by the next call. On an EVM claimed coin, and for
 >    a record that ended at the earlier 3700-second end, the call keeps
->    the "not recoverable" answer.
+>    the "not recoverable" answer. `my_swap_recovery_status` answers that
+>    a swap at the 30-day end is recoverable when the coins file gives the
+>    claimed coin the protocol type `UTXO`, whether the coin is enabled or
+>    not. The type is read from the coins file; the call itself acts on
+>    the enabled coin of that type. A taker swap that ended as item 5
+>    says stays not recoverable.
 > 9. *`recovered_later`.* Item 8 of the note of 2026-12-22 after R34 says
 >    that a record that holds a claim never shows a refund. That no
 >    longer holds for the maker, whose recovery may now send its claim
@@ -893,8 +901,6 @@ to `MakerPaymentRefundRequired`.
 >       broadcasts comes after that window. It never gets `confirmed_at`,
 >       and `recovered_later` does not show it, even when the chain has
 >       confirmed it.
->     - `my_swap_recovery_status` still answers that a swap at an end of
->       this note is not recoverable.
 >
 > No message between the two nodes changes, no event type or
 > discriminant is added and the record's layout does not change. The
