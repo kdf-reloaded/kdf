@@ -242,7 +242,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   information and the taker payment-spend preimage were repeated every 600 seconds, while the maker waits for each
   of them for 180 seconds. They are now broadcast at once, every 30 seconds for the first 180 seconds, and every 600
   seconds after that, so a lost first copy is followed by another within the maker's wait. The messages and the
-  maker's repeats are unchanged. Detail: PR #PRNUM; plan `v2-swap-start-path` step 3; CRD ch.52, status note of
+  maker's repeats are unchanged. Detail: PR #802; plan `v2-swap-start-path` step 3; CRD ch.52, status note of
   2026-12-31 after R52.
 
 ### Fixed
@@ -518,7 +518,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   PR #771. Two steps added before step 2: the funding and the payment saved before their broadcast, in PR #773,
   and the check that they are seen on the network, in PR #781. The start reads end with their own reasons, in PR
   #800. The taker's send-fee estimate covers its whole funding, in PR #801. Step 3, the faster repeats, in PR
-  #PRNUM.
+  #802.
 - [`tendermint-activation-features`](docs/plans/tendermint-activation-features.md) — status note: item 6, the task
   form of `enable_tendermint_token`, is to be built in 0.7.0, mirroring `task::enable_erc20`; item 7, hardware
   signing, is parked until the Trezor firmware supports Cosmos; new section *Tendermint swaps on* (0.7.0), built on
