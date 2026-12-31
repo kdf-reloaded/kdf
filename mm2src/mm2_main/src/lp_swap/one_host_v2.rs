@@ -13,8 +13,8 @@
 //!   after the lock time of the refunded payment ([`waited_on_single_not_yet`]).
 //! - The follow-up looks at such refunds of finished swaps of version two too, and at their claims until an agreed
 //!   read shows them confirmed ([`V2FollowFacts`]).
-//! - `recovered_later` is given for a finished swap of version two that failed; a claim counts only once confirmed
-//!   ([`recovered_later_of_v2`]).
+//! - `recovered_later` is given for a finished swap of version two that failed; a claim counts only once confirmed,
+//!   and the filter of the claims depends on the role ([`recovered_later_of_v2`]).
 
 use super::maker_swap_v2::{MakerSwapDbRepr, MakerSwapEvent};
 use super::one_host_followup::{one_host_refund_text, OneHostTry};
@@ -293,19 +293,26 @@ pub(super) fn taker_completed(event: Option<&TakerSwapEvent>) -> bool {
 }
 
 /// The member `recovered_later` from the entries `attempts` of a finished swap of version two that failed (CRD ch.52,
-/// the status note of 2026-12-22 after R34, item 8).
+/// the status note of 2026-12-22 after R34, item 8), of the swap type `swap_type` ([`MAKER_SWAP_V2_TYPE`] or
+/// [`TAKER_SWAP_V2_TYPE`]).
 ///
 /// The claim filter of a swap of version two is this one place. A claim counts only once an agreed read showed it
-/// confirmed (`confirmed_at`, set by the follow-up): only then did it take the counterparty's payment.
+/// confirmed (`confirmed_at`, set by the follow-up): only then did it take the counterparty's payment. A claim is an
+/// entry of the claim action with a recorded transaction.
 ///
-/// The filter rests on this premise: only the taker's recovery of version two sends a claim, the claim of the maker
-/// payment, and only after the maker spent the taker payment; the maker's recovery of version two sends refunds only
-/// (a test pins it in the source of the maker's recovery). So a record that holds a claim with a recorded
-/// transaction, whatever its `broadcast`, shows only a confirmed claim, and never a refund: every refund of that swap
-/// lost. A change that lets the maker's recovery claim must change this filter too. Without such a claim the
-/// entries are taken as for a legacy swap ([`recovered_later_of`]): the newest confirmed one, else the newest
-/// `accepted` or `found` one; an entry with `sent_on_one_host` only once it has `confirmed_at`.
-pub(super) fn recovered_later_of_v2(attempts: &[RecoveryEntry]) -> Option<RecoveredLater> {
+/// - The taker: its recovery sends the claim of the maker payment only after the maker spent the taker payment, so
+///   every refund of a swap whose record holds a claim lost. Such a record shows only a confirmed claim, whatever its
+///   `broadcast`, and never a refund.
+/// - The maker: since claim care by chain time, step A2, the maker's recovery also sends a claim, the recorded claim
+///   of the taker payment at the 30-day end of its care, so the earlier premise that the maker's recovery of version
+///   two sends refunds only no longer holds. Its recovery refunds the maker payment only after the taker's refund of
+///   the taker payment is confirmed, that is after the claim lost. So a confirmed claim is the member; otherwise the
+///   claims that are not confirmed are left out, and the refund after a lost claim shows.
+///
+/// Without such a claim the entries are taken as for a legacy swap ([`recovered_later_of`]): the newest confirmed
+/// one, else the newest `accepted` or `found` one; an entry with `sent_on_one_host` only once it has `confirmed_at`.
+/// A type that is not the maker's takes the taker's rule, the stricter one.
+pub(super) fn recovered_later_of_v2(attempts: &[RecoveryEntry], swap_type: u8) -> Option<RecoveredLater> {
     let is_claim =
         |entry: &RecoveryEntry| entry.action == Some(RecoveredSwapAction::SpentOtherPayment) && entry.tx_hash.is_some();
     if !attempts.iter().any(is_claim) {
@@ -316,19 +323,28 @@ pub(super) fn recovered_later_of_v2(attempts: &[RecoveryEntry]) -> Option<Recove
         .filter(|entry| is_claim(entry) && entry.confirmed_at.is_some())
         .cloned()
         .collect();
+    if swap_type == MAKER_SWAP_V2_TYPE && confirmed.is_empty() {
+        let without_claims: Vec<RecoveryEntry> = attempts.iter().filter(|entry| !is_claim(entry)).cloned().collect();
+        return recovered_later_of(&without_claims, false);
+    }
     recovered_later_of(&confirmed, false)
 }
 
-/// The member `recovered_later` of an answer that carries the swap of version two `uuid`: present for a swap that
-/// `failed` ([`v2_swap_failed`]) and whose recovery record holds such an entry ([`recovered_later_of_v2`]). The record
-/// is read for such a swap only. A record that cannot be read gives no member and one log line; the answer is given
-/// all the same.
-pub(super) async fn recovered_later_for_v2_answer(ctx: &MmArc, uuid: &Uuid, failed: bool) -> Option<RecoveredLater> {
+/// The member `recovered_later` of an answer that carries the swap of version two `uuid` of the swap type
+/// `swap_type`: present for a swap that `failed` ([`v2_swap_failed`]) and whose recovery record holds such an entry
+/// ([`recovered_later_of_v2`], whose claim filter depends on the role). The record is read for such a swap only. A
+/// record that cannot be read gives no member and one log line; the answer is given all the same.
+pub(super) async fn recovered_later_for_v2_answer(
+    ctx: &MmArc,
+    uuid: &Uuid,
+    swap_type: u8,
+    failed: bool,
+) -> Option<RecoveredLater> {
     if !failed {
         return None;
     }
     match load_attempts(ctx, uuid).await {
-        Ok(attempts) => recovered_later_of_v2(&attempts),
+        Ok(attempts) => recovered_later_of_v2(&attempts, swap_type),
         Err(reason) => {
             log_error(format!(
                 "Swap {}: the recovery record could not be read, so the answer has no member recovered_later: {}",

@@ -6,12 +6,14 @@
 
 use super::claim_retry::ClaimRetry;
 use super::maker_swap::MakerSwapEvent as LegacyMakerEvent;
-use super::maker_swap_v2::{recoverable_maker_refund, MakerSwapEvent as MakerV2Event};
+use super::maker_swap_v2::{maker_claim_care_limit_state, recoverable_maker_refund, MakerSwapEvent as MakerV2Event};
 use super::one_host_v2::{maker_completed, recovered_later_of_v2, taker_completed, v2_swap_failed};
 use super::recovery_record::{load_attempts, recovered_later_of, refunded_to_the_maker, RecoveredLater, RecoveryEntry};
 use super::swap_v2_common::RecoveryInFlight;
 use super::taker_swap::TakerSwapEvent as LegacyTakerEvent;
-use super::taker_swap_v2::{recoverable_taker_refund, TakerSwapEvent as TakerV2Event};
+use super::taker_swap_v2::{recoverable_taker_refund, taker_claim_care_end, TakerClaimCareEnd,
+                           TakerSwapEvent as TakerV2Event};
+use super::v2_claim_care::{claim_care_end_shown_recoverable, claimed_coin};
 use super::{RecoveredSwapAction, SavedSwap, SavedSwapIo, SwapError, TransactionIdentifier, MAKER_SWAP_V2_TYPE,
             TAKER_SWAP_V2_TYPE};
 use coins::utxo::utxo_standard::UtxoStandardCoin;
@@ -253,13 +255,23 @@ async fn status_of_request(
             let (maker_coin, taker_coin) = (row.my_coin(), row.other_coin());
             return status(&ctx, uuid, SwapRole::Maker, SwapRecordVersion::V2, StatusFacts {
                 finished: row.is_finished(),
-                recoverable: recoverable_maker_refund::<UtxoStandardCoin, UtxoStandardCoin>(row.events()).is_some(),
+                // A refund-step ending, or the 30-day end of the claim's care on a claimed coin whose config entry
+                // is of the UTXO family ([`claim_care_end_shown_recoverable`]).
+                recoverable: recoverable_maker_refund::<UtxoStandardCoin, UtxoStandardCoin>(row.events()).is_some()
+                    || (maker_claim_care_limit_state::<UtxoStandardCoin, UtxoStandardCoin>(row.events()).is_some()
+                        && claim_care_end_shown_recoverable(
+                            &ctx,
+                            claimed_coin(MAKER_SWAP_V2_TYPE, maker_coin, taker_coin),
+                        )),
                 refund_not_before: None,
                 recorded_by_swap: maker_v2_recorded(row.events(), maker_coin, taker_coin),
                 failed_sends: Vec::new(),
                 claim_retry: None,
-                recovered_later: v2_swap_failed(row.is_finished(), maker_completed(row.events().last()))
-                    .then_some(RecoveredLaterRule::V2),
+                recovered_later: v2_swap_failed(row.is_finished(), maker_completed(row.events().last())).then_some(
+                    RecoveredLaterRule::V2 {
+                        swap_type: MAKER_SWAP_V2_TYPE,
+                    },
+                ),
             })
             .await;
         }
@@ -272,13 +284,24 @@ async fn status_of_request(
             let (maker_coin, taker_coin) = (row.other_coin(), row.my_coin());
             return status(&ctx, uuid, SwapRole::Taker, SwapRecordVersion::V2, StatusFacts {
                 finished: row.is_finished(),
-                recoverable: recoverable_taker_refund::<UtxoStandardCoin, UtxoStandardCoin>(row.events()).is_some(),
+                // As for the maker; the taker's Lost end is answered without a send and is not shown recoverable.
+                recoverable: recoverable_taker_refund::<UtxoStandardCoin, UtxoStandardCoin>(row.events()).is_some()
+                    || (matches!(
+                        taker_claim_care_end::<UtxoStandardCoin, UtxoStandardCoin>(row.events()),
+                        Some(TakerClaimCareEnd::AtLimit(_))
+                    ) && claim_care_end_shown_recoverable(
+                        &ctx,
+                        claimed_coin(TAKER_SWAP_V2_TYPE, maker_coin, taker_coin),
+                    )),
                 refund_not_before: None,
                 recorded_by_swap: taker_v2_recorded(row.events(), maker_coin, taker_coin),
                 failed_sends: Vec::new(),
                 claim_retry: None,
-                recovered_later: v2_swap_failed(row.is_finished(), taker_completed(row.events().last()))
-                    .then_some(RecoveredLaterRule::V2),
+                recovered_later: v2_swap_failed(row.is_finished(), taker_completed(row.events().last())).then_some(
+                    RecoveredLaterRule::V2 {
+                        swap_type: TAKER_SWAP_V2_TYPE,
+                    },
+                ),
             })
             .await;
         }
@@ -347,8 +370,8 @@ struct StatusFacts {
 enum RecoveredLaterRule {
     /// A legacy swap: whether the claims are left out (a taker whose maker refunded its payment).
     Legacy { without_claims: bool },
-    /// A swap of version two ([`recovered_later_of_v2`]).
-    V2,
+    /// A swap of version two of this swap type ([`recovered_later_of_v2`]).
+    V2 { swap_type: u8 },
 }
 
 async fn status(
@@ -361,7 +384,7 @@ async fn status(
     let attempts = load_attempts(ctx, &uuid).await.map_err(internal)?;
     let recovered_later = facts.recovered_later.and_then(|rule| match rule {
         RecoveredLaterRule::Legacy { without_claims } => recovered_later_of(&attempts, without_claims),
-        RecoveredLaterRule::V2 => recovered_later_of_v2(&attempts),
+        RecoveredLaterRule::V2 { swap_type } => recovered_later_of_v2(&attempts, swap_type),
     });
     Ok(SwapRecoveryStatus {
         uuid,

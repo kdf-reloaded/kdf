@@ -64,6 +64,20 @@ Line references are to dev b15da221a, everywhere in this plan, unless another co
     2026-12-30).
 16. While a race is open, the v1 taker's resend of a claim that was mined and failed comes at most 600 s apart, as
     the sending again of R138. Before the race it stays hourly (maintainer's decision of 2026-12-30).
+17. The v2 taker sees the maker's refund of the maker payment through a new read of the v2 maker coin: the spend of
+    the maker payment, and whether that spend is the maker's refund. Its default answers "cannot tell", so a family
+    without it has no *Lost* end and ends on *Done* or after 30 days. Step A2 builds it for UTXO coins only;
+    version-two swaps with EVM coins are not part of release 0.7.0, and their read comes with the new contracts
+    (maintainer's decision of 2026-12-30).
+18. `recover_funds_of_swap` recovers a v2 swap that ended at the 30-day limit of its claim care, in the way it
+    recovers a v1 swap there, and step A2 builds it (maintainer's decision of 2026-12-30). It looks once at the
+    claimed payment, and sends nothing after a look that cannot tell:
+    - the claim is on chain: nothing is sent;
+    - the counterparty's refund is final: the maker makes one attempt to refund its own payment; the taker has
+      nothing left;
+    - nothing is found: the recorded claim is broadcast once.
+
+    A v2 taker swap that ended because the maker refunded has nothing left. Two calls in a row send at most once.
 
 ## Part A — own-claim care ends on a chain fact
 
@@ -116,6 +130,26 @@ follows the schedule.
 | v2 taker | the failed state of the claim, naming the maker's refund; nothing of the taker is left to refund, because the maker's spend of the taker payment gave the secret |
 
 The PR of each role names the event or state it uses.
+
+**The v2 status of a later recovery (step A2).** With decision 18, a v2 maker's manual recovery can send its claim,
+and, after the taker's final refund, a refund of its own payment. The status of a later recovery of a v2 maker
+(`recovered_later`) therefore takes a confirmed claim first. A claim that is not confirmed yet is left out, so a
+later refund shows. The status of a v2 taker does not change.
+
+**Known limit after A2.** The node's follow-up of a recovered swap confirms a claim only within 30 days after the
+maker payment's lock time, the swap's last lock time in a usual swap. A claim that `recover_funds_of_swap` broadcasts
+at the 30-day end of the claim care comes after that window. The follow-up then never marks the claim confirmed, and
+the status of the later recovery does not show it, even when the chain has confirmed it. The claim itself is not
+affected. A2 does not change the window.
+
+**Open after A2.** Two points wait for the step that brings version-two swaps with EVM coins:
+
+- the read of decision 17 for the EVM family; until then an EVM maker coin answers "cannot tell";
+- a look at the claimed payment while a read answers "mined and failed": A2 makes none in that time, so the *Lost*
+  end is not reached there on a coin whose mined transactions can fail (EVM, TRON, QRC20).
+
+A later change may start the follow-up window of a claim that `recover_funds_of_swap` sends at its send, which
+removes the known limit above.
 
 **Where (dev b15da221a):**
 
@@ -329,7 +363,7 @@ first checks them against the code and lists the old and the new pauses.
    - the race-open pacing of decision 13 in both v1 roles;
    - the Tendermint refund gate of decision 7 with its new method.
 2. A2: v2, both roles: the chain-fact ends, the paths after a lost claim, v1's resend of the recorded claim, the
-   urgency and the 30-day limit.
+   urgency and the 30-day limit; the read of decision 17 for UTXO coins and the recovery of decision 18.
 3. A3: the v2 fee raise: EVM in both roles and the UTXO v2 taker claim built replaceable, with the new-block
    condition.
 4. A4: the v2 searches of decision 10; the 30-day limit of the v1 taker's secret read and of the refund waits

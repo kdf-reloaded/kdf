@@ -1161,6 +1161,52 @@ fn a_resume_after_the_failed_event_of_the_care_finishes_only_past_the_30_days() 
     ));
 }
 
+/// The crash window between the two events of an ending at once (R133 item 2): a record whose last event is the
+/// failed event of the Lost end, or of the end after the resends were used up, goes on to the refund also past the
+/// 30 days, as before the limit. The failed event of the 30-day end, and the cut-off text of an earlier version,
+/// finish past the limit. The texts are the ones the stage writes, with the prefix of `ERRL!`.
+#[test]
+fn past_the_30_days_only_the_endings_at_once_resume_at_the_refund() {
+    let now = common::now_ms() / 1000;
+    let past = Maker::new(now - 40 * 86_400, now - 31 * 86_400, 30 * 86_400);
+    let failed = |text: String| MakerSwapEvent::TakerPaymentSpendConfirmFailed(ERRL!("{}", text).into());
+    let claim = ident(&tx(CLAIM));
+
+    let lost = ClaimWaitEnd::Refunded {
+        claim: claim.clone(),
+        refund: "b0b0".to_owned(),
+    };
+    let lost_text = maker_claim_ended_at_once_text("ticker", &lost).unwrap();
+    let phrase = crate::mm2::lp_swap::swap_v2_common::OWN_CLAIM_NOT_CONFIRMED_PHRASE.trim_end();
+    assert!(!lost_text.contains(phrase), "{lost_text}");
+    assert!(matches!(
+        past.command_after(vec![failed(lost_text)]),
+        Some(MakerSwapCommand::RefundMakerPayment)
+    ));
+
+    let used_up = ClaimWaitEnd::AttemptsUsedUp {
+        claim: claim.clone(),
+        attempts: 3,
+    };
+    let used_up_text = maker_claim_ended_at_once_text("ticker", &used_up).unwrap();
+    assert!(matches!(
+        past.command_after(vec![failed(used_up_text)]),
+        Some(MakerSwapCommand::RefundMakerPayment)
+    ));
+
+    let limit_text = claim_care_limit_text("ticker", &claim);
+    assert!(matches!(
+        past.command_after(vec![failed(limit_text)]),
+        Some(MakerSwapCommand::Finish)
+    ));
+    // The text an earlier version wrote at its cut-off.
+    let earlier = "!wait for taker payment spend confirmations: Waited too long until 1 for transaction".to_owned();
+    assert!(matches!(
+        past.command_after(vec![failed(earlier)]),
+        Some(MakerSwapCommand::Finish)
+    ));
+}
+
 /// The first raise needs a new block since the start of the care, whose height is the baseline: at an unmoved height
 /// no raise is sent, however often one is due.
 #[test]
