@@ -490,8 +490,8 @@ fn a_fresh_maker_run_writes_its_record_and_releases_everything() {
         matches!(repr.events.as_slice(), [MakerSwapEvent::Aborted {
             reason: AbortReason::FailedToGetMakerCoinBlock(_)
         }]),
-        "{:?}",
-        repr.events
+        "expected the one event Aborted with FailedToGetMakerCoinBlock, found {} events",
+        repr.events.len()
     );
     assert!(
         !block_on(storage.get_unfinished()).unwrap().contains(&uuid),
@@ -542,8 +542,8 @@ fn a_fresh_taker_run_writes_its_record_with_the_dex_fee_and_releases_everything(
         matches!(repr.events.as_slice(), [TakerSwapEvent::Aborted {
             reason: AbortReason::FailedToGetMakerCoinBlock(_)
         }]),
-        "{:?}",
-        repr.events
+        "expected the one event Aborted with FailedToGetMakerCoinBlock, found {} events",
+        repr.events.len()
     );
     assert!(
         !block_on(storage.get_unfinished()).unwrap().contains(&uuid),

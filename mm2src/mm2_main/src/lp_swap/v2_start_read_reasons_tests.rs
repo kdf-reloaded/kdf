@@ -266,7 +266,11 @@ fn check_case(role: Role, case: &Case) {
             let repr = block_on(storage.get_repr(uuid)).unwrap();
             let reason = match repr.events.as_slice() {
                 [MakerSwapEvent::Aborted { reason }] => reason.clone(),
-                other => panic!("{role:?} {}: {other:?}", case.reason),
+                other => panic!(
+                    "{role:?} {}: expected the one event Aborted, found {} events",
+                    case.reason,
+                    other.len()
+                ),
             };
             let resumed = block_on(MakerSwapStateMachine::recreate_machine(
                 uuid,
@@ -282,7 +286,11 @@ fn check_case(role: Role, case: &Case) {
             let repr = block_on(storage.get_repr(uuid)).unwrap();
             let reason = match repr.events.as_slice() {
                 [TakerSwapEvent::Aborted { reason }] => reason.clone(),
-                other => panic!("{role:?} {}: {other:?}", case.reason),
+                other => panic!(
+                    "{role:?} {}: expected the one event Aborted, found {} events",
+                    case.reason,
+                    other.len()
+                ),
             };
             let resumed = block_on(TakerSwapStateMachine::recreate_machine(
                 uuid,
@@ -295,10 +303,10 @@ fn check_case(role: Role, case: &Case) {
     };
 
     let (discriminant, text) = discriminant_and_text(&reason);
-    assert_eq!(discriminant, case.reason, "{role:?}: {reason}");
+    assert_eq!(discriminant, case.reason, "{role:?}: the reason's discriminant");
     assert!(
         text.contains(REFUSAL),
-        "{role:?} {}: the text carries the read's error: {text}",
+        "{role:?} {}: the text carries the read's error",
         case.reason
     );
     assert_eq!(
@@ -308,7 +316,11 @@ fn check_case(role: Role, case: &Case) {
         case.reason
     );
     match refused {
-        Some(error) => assert!(error.contains("Cannot recreate from Aborted"), "{error}"),
+        Some(error) => assert!(
+            error.contains("Cannot recreate from Aborted"),
+            "{role:?} {}: the recreate error names the Aborted record",
+            case.reason
+        ),
         None => panic!("{role:?} {}: the aborted record resumed", case.reason),
     }
     assert_released(&ctx, uuid, &m, &t);

@@ -790,7 +790,7 @@ fn every_start_read_reason_is_written_in_the_reference_form_and_refuses_resume()
             match refused {
                 Some(error) => assert!(
                     error.contains("Cannot recreate from Aborted"),
-                    "{discriminant}: {error}"
+                    "{discriminant}: the recreate error names the Aborted record"
                 ),
                 None => panic!("{discriminant}: the aborted record resumed"),
             }
