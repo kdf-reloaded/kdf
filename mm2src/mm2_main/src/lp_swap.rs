@@ -179,6 +179,10 @@ mod v2_send_fee_reservation_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "lp_swap/v2_start_balance_tests.rs"]
 mod v2_start_balance_tests;
+// The fresh runs of these tests ask scripted daemons on a loopback socket.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "lp_swap/v2_start_read_reasons_tests.rs"]
+mod v2_start_read_reasons_tests;
 // The tests of the cached balance and allowance reads listen on a loopback socket.
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "lp_swap/evm_read_cache_tests.rs"]

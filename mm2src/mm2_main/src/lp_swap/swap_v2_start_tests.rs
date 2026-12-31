@@ -6,7 +6,7 @@ use super::chain_places::chain_places_tests::{node_with_swaps_dir, reserved, utx
 use super::maker_swap_v2::MakerSwapEvent;
 use super::secret_hash_algo_selection_tests::with_real_coins::{evm, trx, EvmStub};
 use super::swap_lock::{SwapLock, SwapLockOps};
-use super::swap_v2_common::{FreshSwapV2, MakerSwapStorage, TakerSwapStorage};
+use super::swap_v2_common::{AbortReason, FreshSwapV2, MakerSwapStorage, TakerSwapStorage};
 use super::swap_v2_start::{choose_swap_start, coin_lacking_swap_v2, declares_swap_v2, new_order_swap_version,
                            own_protocol_info, start_maker_swap_v2, start_taker_swap_v2, v2_secret_hash_algo,
                            StartRefusal, SwapStart};
@@ -350,7 +350,7 @@ fn the_v2_secret_hash_algo_follows_the_families() {
 // Fresh runs ----------------------------------------------------------------------------------------------------
 
 /// A node with a directory of saved swaps, a database and a P2P context whose commands the test reads.
-fn node_with_network() -> (MmArc, mpsc::Receiver<AdexBehaviourCmd>) {
+pub(super) fn node_with_network() -> (MmArc, mpsc::Receiver<AdexBehaviourCmd>) {
     let ctx = node_with_swaps_dir();
     let conn = Connection::open_in_memory().unwrap();
     let _ = ctx.sqlite_connection.pin(Arc::new(Mutex::new(conn)));
@@ -394,7 +394,7 @@ fn counterparty() -> secp256k1::PublicKey {
     secp256k1::PublicKey::from_secret_key(&secp256k1::Secp256k1::new(), &secret)
 }
 
-fn fresh_start(
+pub(super) fn fresh_start(
     ctx: &MmArc,
     uuid: Uuid,
     maker_coin: &MmCoinEnum,
@@ -419,7 +419,7 @@ fn fresh_start(
 
 /// Nothing of the swap is held any more: no place, no reserved amount, no inbox, no active-swap entry, and the swap
 /// lock is free again (CRD ch.52 R59).
-fn assert_released(ctx: &MmArc, uuid: Uuid, maker_coin: &MmCoinEnum, taker_coin: &MmCoinEnum) {
+pub(super) fn assert_released(ctx: &MmArc, uuid: Uuid, maker_coin: &MmCoinEnum, taker_coin: &MmCoinEnum) {
     assert_eq!(reserved(maker_coin), 0, "a place of the maker coin is still held");
     assert_eq!(reserved(taker_coin), 0, "a place of the taker coin is still held");
     assert_eq!(
@@ -485,8 +485,11 @@ fn a_fresh_maker_run_writes_its_record_and_releases_everything() {
     );
     assert_eq!(repr.dex_fee_amount, estimate.fee_amount());
     assert_eq!(repr.dex_fee_burn, estimate.burn_amount());
+    // CRD ch.52 R12, R22: no daemon answers the maker coin, so its start-height read fails first.
     assert!(
-        matches!(repr.events.as_slice(), [MakerSwapEvent::Aborted { .. }]),
+        matches!(repr.events.as_slice(), [MakerSwapEvent::Aborted {
+            reason: AbortReason::FailedToGetMakerCoinBlock(_)
+        }]),
         "{:?}",
         repr.events
     );
@@ -534,8 +537,11 @@ fn a_fresh_taker_run_writes_its_record_with_the_dex_fee_and_releases_everything(
     );
     assert_eq!(repr.dex_fee_amount, dex_fee.fee_amount());
     assert_eq!(repr.dex_fee_burn, dex_fee.burn_amount());
+    // CRD ch.52 R12, R36: no daemon answers the maker coin, so its start-height read fails first.
     assert!(
-        matches!(repr.events.as_slice(), [TakerSwapEvent::Aborted { .. }]),
+        matches!(repr.events.as_slice(), [TakerSwapEvent::Aborted {
+            reason: AbortReason::FailedToGetMakerCoinBlock(_)
+        }]),
         "{:?}",
         repr.events
     );
