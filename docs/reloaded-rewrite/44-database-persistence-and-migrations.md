@@ -877,6 +877,21 @@ with a reference build, the following hold.
 > cannot be read keeps the swap at its state on every start. A browser
 > build keeps no such file.
 
+> **Reloaded status update (2026-12-31, Reloaded-original; informative).**
+> *A lock released while it is taken.* When the exclusive create of
+> `<uuid>.lock` finds the file present and the file is gone when RELOADED
+> reads it, the holder has just released the lock. RELOADED then tries the
+> exclusive create once more, once only: if it creates the file, it takes
+> the lock with the read-back of the status update of 2026-11-22 above; if
+> the file exists again, another runner took the lock first, and the lock
+> is answered as held, without reading that file; an error of that create
+> is an error, as for the first create. Any other failed read of an
+> existing file is still an error. This differs from the last row of
+> R44.9A.8 for a file that is missing when read: the reference fails
+> there. Nothing in the directory differs from what a later attempt would
+> leave, a missing file holds no lock for either implementation, and items
+> 2 to 5 of R44.9A.13 still hold.
+
 ### 44.9A.5 Tests
 
 T44.9A.1 *Lock content form.* After RELOADED takes a swap lock and after each
@@ -1244,3 +1259,8 @@ T44.9B.5 *Unwritable file.* With a read-only `.migration` file holding the
   repository's own code and chapter 52. The forbidden corpus was not
   consulted, and it needs no Dirty Gate pass. No cleared sentence was
   edited.
+- *Reloaded-original addition (2026-12-31): the status update of that date
+  in §44.9A.4 on a lock released while it is taken.* Written from this
+  repository's own code and R44.9A.8, R44.9A.13 and the status update of
+  2026-11-22 in §44.9A.4. The forbidden corpus was not consulted, and it
+  needs no Dirty Gate pass. No cleared sentence was edited.
