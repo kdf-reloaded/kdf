@@ -140,7 +140,7 @@ In short, from ch.13 §13.7B and the ch.52 note after R5 (the rows `v2.6.0-beta`
    version-two swap starts with an EVM coin on either side. The design work of this step goes into that plan. The
    two items "at the latest" above also concern UTXO pairs; where they go is open.
    *Progress 2026-12-31:* the first of the two items, the own abort reasons of the start reads, is built for every
-   pair, in PR #PRNUM (CRD ch.52, status note of 2026-12-31 after R12). The second stays open: for a UTXO taker
+   pair, in PR #800 (CRD ch.52, status note of 2026-12-31 after R12). The second stays open: for a UTXO taker
    coin the send-fee estimate is asked for the taker volume only, while the funding also moves the premium and the
    dex fee.
 3. **The faster repeats** of section 3 item 8.
