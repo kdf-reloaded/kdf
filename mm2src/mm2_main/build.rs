@@ -114,39 +114,49 @@ fn mm_version(crate_version: &str) -> String {
 /// Emits `rerun-if-changed` for the git files that decide the commit hash and time in the version:
 /// HEAD, the ref HEAD points to, and packed-refs. Handles a linked worktree (".git" is a file naming the
 /// worktree git dir, whose "commondir" file names the shared one). Emits nothing without a git dir (tarball build).
-fn emit_git_rerun() {
+fn emit_git_rerun() -> bool {
     let repo = root().join("../..");
     let dot_git = repo.join(".git");
-    let git_dir = if dot_git.is_dir() {
-        dot_git
+    // Paths of an in-tree ".git" directory are emitted relative to the package, so they move with a copy of the tree.
+    // A linked worktree's git dir is outside the tree, so its paths stay absolute.
+    let (git_dir, prefix) = if dot_git.is_dir() {
+        (dot_git, Some("../../.git"))
     } else if let Ok(text) = fs::read_to_string(&dot_git) {
         match text.trim().strip_prefix("gitdir:") {
-            Some(p) => repo.join(p.trim()),
-            None => return,
+            Some(p) => (repo.join(p.trim()), None),
+            None => return false,
         }
     } else {
-        return;
+        return false;
+    };
+    let head_p = git_dir.join("HEAD");
+    let head = match fs::read_to_string(&head_p) {
+        Ok(h) => h,
+        Err(_) => return false,
     };
     let common_dir = match fs::read_to_string(git_dir.join("commondir")) {
         Ok(c) => git_dir.join(c.trim()),
         Err(_) => git_dir.clone(),
     };
-    let head_p = git_dir.join("HEAD");
-    let head = match fs::read_to_string(&head_p) {
-        Ok(h) => h,
-        Err(_) => return,
-    };
-    let mut watch = vec![head_p, common_dir.join("packed-refs")];
+    // "logs/HEAD" changes on every commit, checkout, reset and rebase (reflogs are on by default). It also covers
+    // a branch whose ref lives only in "packed-refs": a commit then creates a new loose ref file, which was not
+    // watched before, while HEAD and packed-refs stay untouched.
+    let mut watch = vec![head_p, git_dir.join("logs/HEAD"), common_dir.join("packed-refs")];
     if let Some(r) = head.trim().strip_prefix("ref:") {
         let r = r.trim();
         watch.push(git_dir.join(r));
         watch.push(common_dir.join(r));
     }
     for p in watch {
-        if p.exists() {
-            println!("cargo:rerun-if-changed={}", p.display());
+        if !p.exists() {
+            continue;
+        }
+        match (prefix, p.strip_prefix(&git_dir)) {
+            (Some(prefix), Ok(rel)) => println!("cargo:rerun-if-changed={}/{}", prefix, rel.display()),
+            _ => println!("cargo:rerun-if-changed={}", p.display()),
         }
     }
+    true
 }
 
 /// Returns the `version` of the `[package]` table in the given Cargo manifest text, if there is one.
@@ -190,14 +200,23 @@ fn main() {
     }
 
     println!("cargo:rerun-if-env-changed=MANUAL_MM_VERSION");
-    // The version files live in the repository root. `rerun-if-changed` paths are relative to this package.
-    // A path that does not exist makes Cargo rerun the script on every build, so only existing files are named.
-    for name in ["MM_VERSION", "MM_DATETIME"] {
+    // With a git dir, "MM_DATETIME" is an output of `mm_version` (rewritten after each commit), so it is not watched:
+    // the git files emitted by `emit_git_rerun` trigger the rerun. Without a git dir (tarball build) it is an input and is watched.
+    // "MM_VERSION" is an input and is watched. `rerun-if-changed` paths are relative to this package, and a path that
+    // does not exist makes Cargo rerun the script on every build, so only existing files are named.
+    // An "MM_VERSION" created after a build is picked up only when git changes, or after a clean build or a touch
+    // of build.rs.
+    let has_git = emit_git_rerun();
+    let names: &[&str] = if has_git {
+        &["MM_VERSION"]
+    } else {
+        &["MM_VERSION", "MM_DATETIME"]
+    };
+    for name in names {
         if root().join("../..").join(name).exists() {
             println!("cargo:rerun-if-changed=../../{}", name);
         }
     }
-    emit_git_rerun();
     let crate_version = mm_crate_version();
     mm_version(&crate_version);
 
