@@ -116,7 +116,7 @@ Read the breaking changes in the [`CHANGELOG`](CHANGELOG.md) before you upgrade.
 - A new node no longer logs a false error about its empty swap database at its first start.
 - Maker orders of a shielded coin (ARRR) are no longer cancelled or shrunk while the change of the node's own
   transaction waits for a block.
-- When a node refuses a swap transaction because of its signature type, the swap now says so and points to the coin
+- When a node refuses a swap transaction because of its signature type, the swap now says so and points to the coins
   file.
 
 ## Next

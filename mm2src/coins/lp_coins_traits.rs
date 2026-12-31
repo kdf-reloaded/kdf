@@ -1606,6 +1606,17 @@ pub trait MmCoin: SwapOps + WatcherOps + MarketCoinOps + fmt::Debug + Send + Syn
         stage: FeeApproxStage,
     ) -> TradePreimageResult<TradeFee>;
 
+    /// [`Self::get_fee_to_send_taker_fee`] with the gas estimate it makes taken in `mode` (CRD ch.57, status note of
+    /// 2026-12-31 after R57.5.3b, item 6). A coin without a read cache ignores the mode.
+    async fn get_fee_to_send_taker_fee_by_mode(
+        &self,
+        dex_fee_amount: BigDecimal,
+        stage: FeeApproxStage,
+        _mode: ReadMode,
+    ) -> TradePreimageResult<TradeFee> {
+        self.get_fee_to_send_taker_fee(dex_fee_amount, stage).await
+    }
+
     /// required transaction confirmations number to ensure double-spend safety
     fn required_confirmations(&self) -> u64;
 

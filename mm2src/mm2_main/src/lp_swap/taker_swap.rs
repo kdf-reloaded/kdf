@@ -5549,8 +5549,16 @@ pub async fn check_balance_for_taker_swap(
         None => {
             let net_cfg = net_config_or_panic(ctx.netid());
             let dex_fee = dex_fee_amount_from_taker_coin(net_cfg, my_coin, other_coin.ticker(), &volume);
+            // CRD ch.57, status note of 2026-12-31 after R57.5.3b, item 6: the gas of the taker-fee send is an
+            // order-time figure in every check but that of a swap start, also in the check of `buy` and `sell`, whose
+            // balances read fresh (decision D9): it is no balance read, and nothing is signed with it.
+            let send_fee_mode = if matches!(stage, FeeApproxStage::StartSwap) {
+                ReadMode::Fresh
+            } else {
+                ReadMode::Cached
+            };
             let fee_to_send_dex_fee = my_coin
-                .get_fee_to_send_taker_fee(dex_fee.to_decimal(), stage.clone())
+                .get_fee_to_send_taker_fee_by_mode(dex_fee.to_decimal(), stage.clone(), send_fee_mode)
                 .await
                 .mm_err(|e| CheckBalanceError::from_trade_preimage_error(e, my_coin.ticker()))?;
             let preimage_value = TradePreimageValue::Exact(volume.to_decimal());
@@ -5672,8 +5680,10 @@ pub async fn taker_swap_trade_preimage(
         paid_from_trading_vol: false,
     };
 
+    // CRD ch.57, status note of 2026-12-31 after R57.5.3b, item 6: `trade_preimage` takes the gas of the taker-fee
+    // send through the cache, as it reads its sender fee below.
     let fee_to_send_taker_fee = my_coin
-        .get_fee_to_send_taker_fee(dex_amount.to_decimal(), stage.clone())
+        .get_fee_to_send_taker_fee_by_mode(dex_amount.to_decimal(), stage.clone(), ReadMode::Cached)
         .await
         .mm_err(|e| TradePreimageRpcError::from_trade_preimage_error(e, my_coin_ticker))?;
 
@@ -5947,7 +5957,7 @@ pub async fn calc_max_taker_vol(
         let max_possible_2 = &max_possible - &max_trade_fee.amount;
         let max_dex_fee = dex_fee_amount_from_taker_coin(net_cfg, coin, other_coin, &max_possible_2);
         let max_fee_to_send_taker_fee = coin
-            .get_fee_to_send_taker_fee(max_dex_fee.to_decimal(), stage)
+            .get_fee_to_send_taker_fee_by_mode(max_dex_fee.to_decimal(), stage, mode)
             .await
             .mm_err(|e| CheckBalanceError::from_trade_preimage_error(e, my_coin))?;
         let min_max_possible = &max_possible_2 - &max_fee_to_send_taker_fee.amount;
