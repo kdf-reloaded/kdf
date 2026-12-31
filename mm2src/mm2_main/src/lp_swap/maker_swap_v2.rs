@@ -2974,8 +2974,8 @@ pub(super) fn maker_claim_care_limit_state<M: MmCoin + MakerCoinSwapOpsV2, T: Mm
     }
 }
 
-/// `recover_funds_of_swap` for a maker swap at the 30-day end of the care of its claim (the maintainer's decision Q3
-/// (b) on step A2, on the model of CRD ch.51 T62). One strict look at the taker payment
+/// `recover_funds_of_swap` for a maker swap at the 30-day end of the care of its claim (plan `claim-care-by-chain-time`,
+/// decision 18, on the model of CRD ch.51 T62). One strict look at the taker payment
 /// ([`recover_claim_at_care_end`]): the claim on chain sends nothing; the taker's confirmed refund runs one attempt
 /// of the refund step of the maker payment; a determined "nothing spent it" broadcasts the recorded claim once; any
 /// other answer sends nothing.

@@ -2018,3 +2018,103 @@ fn the_recovery_runs_the_refund_step_the_gate_builds() {
         "let state: MakerPaymentRefundRequired<M, T> = match recoverable_maker_refund(&repr.events) {"
     )));
 }
+
+/// A node whose coins config holds MARTY, the claimed coin of the stored records (the taker coin of
+/// [`maker_repr`], the maker coin of [`taker_repr`]), with `protocol`; `None` holds no entry for it.
+fn node_with_marty(protocol: Option<Json>) -> Node {
+    let dbdir = std::env::temp_dir().join(format!("kdf-recovery-status-{}", Uuid::new_v4()));
+    let coins: Vec<Json> = protocol
+        .into_iter()
+        .map(|protocol| json!({ "coin": "MARTY", "protocol": protocol }))
+        .collect();
+    let builder = mm2_core::mm_ctx::MmCtxBuilder::default()
+        .with_conf(json!({ "netid": 8762, "dbdir": dbdir.to_string_lossy(), "coins": coins }));
+    let ctx = builder.into_mm_arc();
+    let _ = ctx.sqlite_connection.pin(std::sync::Arc::new(std::sync::Mutex::new(
+        db_common::sqlite::rusqlite::Connection::open_in_memory().unwrap(),
+    )));
+    block_on(crate::mm2::database::init_and_migrate_db(&ctx)).unwrap();
+    std::fs::create_dir_all(crate::mm2::lp_swap::my_swaps_dir(&ctx)).unwrap();
+    Node { ctx, dbdir }
+}
+
+/// The maker's 30-day end of the claim's care: `TakerPaymentSpent`, then `Aborted` with the text of that end.
+fn maker_claim_care_limit_events() -> Vec<MakerV2Event> {
+    use crate::mm2::lp_swap::swap_v2_common::{maker_own_claim_not_confirmed_reason, own_claim_name};
+    vec![
+        MakerV2Event::TakerPaymentSpent {
+            maker_coin_start_block: 1,
+            taker_coin_start_block: 2,
+            maker_payment: StoredTx::with_fixed_hash(vec![0xAA]),
+            taker_payment: StoredTx::with_fixed_hash(vec![0xEE]),
+            taker_payment_spend: StoredTx::with_fixed_hash(vec![0xEF]),
+            negotiation_data: maker_negotiation(),
+        },
+        MakerV2Event::Aborted {
+            reason: maker_own_claim_not_confirmed_reason(&own_claim_name("MARTY", Ok("ef".to_owned()))),
+        },
+    ]
+}
+
+/// The taker's end of the claim's care: `MakerPaymentSpent`, then `Aborted` with `reason`.
+fn taker_claim_care_events(reason: AbortReason) -> Vec<TakerV2Event> {
+    vec![
+        TakerV2Event::MakerPaymentSpent {
+            maker_coin_start_block: 7,
+            taker_coin_start_block: 8,
+            maker_payment_spend: StoredTx::with_fixed_hash(vec![0xAB]),
+            negotiation_data: taker_negotiation(),
+            taker_payment: StoredTx::with_fixed_hash(vec![0xBB]),
+            maker_payment: Some(StoredTx::with_fixed_hash(vec![0xAA])),
+            taker_payment_spend: Some(StoredTx::with_fixed_hash(vec![0xBC])),
+        },
+        TakerV2Event::Aborted { reason },
+    ]
+}
+
+fn taker_at_limit_reason() -> AbortReason {
+    use crate::mm2::lp_swap::swap_v2_common::{own_claim_name, taker_own_claim_not_confirmed_reason};
+    taker_own_claim_not_confirmed_reason(&own_claim_name("MARTY", Ok("ab".to_owned())))
+}
+
+fn taker_lost_reason() -> AbortReason {
+    use crate::mm2::lp_swap::v2_claim_care::{taker_care_next, TakerCareNext, V2ClaimCareEnd};
+    let end = V2ClaimCareEnd::Lost {
+        claim: BytesJson::from(vec![0xAB]),
+        refund: "ac".to_owned(),
+    };
+    match taker_care_next(end, "MARTY", |_| Ok("ab".to_owned())) {
+        TakerCareNext::Aborted(reason) => reason,
+        TakerCareNext::Completed => panic!("the Lost end aborts"),
+    }
+}
+
+/// Claim care by chain time, step A2 (plan decision 18): `my_swap_recovery_status` shows the 30-day end of either
+/// role's claim care as recoverable when the claimed coin's config entry is of protocol type "UTXO", with the coin
+/// not enabled, as `recover_funds_of_swap` acts on it; an ETH entry or no entry is not, and the taker's Lost end never
+/// is.
+#[test]
+fn the_status_shows_the_30_day_end_of_the_claim_care_as_recoverable_on_a_utxo_claimed_coin() {
+    let utxo = Some(json!({ "type": "UTXO" }));
+    let eth = Some(json!({ "type": "ETH", "protocol_data": { "chain_id": 1 } }));
+    for (protocol, shown) in [(utxo.clone(), true), (eth, false), (None, false)] {
+        let node = node_with_marty(protocol.clone());
+        let maker = node.store_maker("RIN", NOW - DAY, maker_claim_care_limit_events(), true);
+        assert_eq!(node.status(&maker).unwrap().recoverable, shown, "maker, {protocol:?}");
+        let taker = node.store_taker("RIN", NOW - DAY, taker_claim_care_events(taker_at_limit_reason()), true);
+        assert_eq!(node.status(&taker).unwrap().recoverable, shown, "taker, {protocol:?}");
+    }
+    let node = node_with_marty(utxo);
+    let lost = node.store_taker("RIN", NOW - DAY, taker_claim_care_events(taker_lost_reason()), true);
+    assert!(!node.status(&lost).unwrap().recoverable, "the taker's Lost end");
+    // Another text after the same events is not the 30-day end.
+    let other = node.store_taker(
+        "RIN",
+        NOW - DAY,
+        taker_claim_care_events(AbortReason::MakerPaymentSpendNotConfirmedInTime(
+            "another cause".to_owned(),
+        )),
+        true,
+    );
+    assert!(!node.status(&other).unwrap().recoverable);
+}

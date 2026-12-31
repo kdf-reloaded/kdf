@@ -30,11 +30,14 @@ use super::legacy_claim_wait::ClaimWaitPacing;
 use super::swap_v2_common::{maker_own_claim_not_confirmed_reason, own_claim_name,
                             taker_own_claim_not_confirmed_reason, AbortReason, MAX_CLAIM_RESENDS,
                             SPEND_SECRET_NOT_EXTRACTED};
+use super::MAKER_SWAP_V2_TYPE;
 use async_trait::async_trait;
 use coins::swap_evidence::is_mined_and_failed;
+use coins::CoinProtocol;
 use common::executor::Timer;
 use common::log::id_for_log;
 use common::log::log_crate::Level;
+use mm2_core::mm_ctx::MmArc;
 use rpc::v1::types::Bytes as BytesJson;
 use uuid::Uuid;
 
@@ -389,13 +392,36 @@ pub(super) async fn care_for_v2_claim<C: V2OwnClaim + ?Sized>(
 // The manual recovery at the 30-day end ------------------------------------------------------------------------------
 
 /// Whether `recover_funds_of_swap` recovers the 30-day end of a claim's care, and the taker's Lost end, by the family
-/// of the claimed coin (the maintainer's decision Q3 (b) on step A2).
+/// of the claimed coin (plan `claim-care-by-chain-time`, decision 18).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ClaimCareRecovery {
     /// The claimed coin is of the UTXO family: the end is recovered.
     Recovered,
     /// Version two with EVM is held out of release 0.7.0: the end keeps the "not recoverable" answer.
     HeldOut,
+}
+
+/// The claimed coin of a version-two swap of `swap_type`: the taker coin for the maker ([`MAKER_SWAP_V2_TYPE`]), the
+/// maker coin for the taker.
+pub(super) fn claimed_coin<T>(swap_type: u8, maker_coin: T, taker_coin: T) -> T {
+    if swap_type == MAKER_SWAP_V2_TYPE {
+        taker_coin
+    } else {
+        maker_coin
+    }
+}
+
+/// Whether `my_swap_recovery_status` shows the 30-day end of a claim's care as recoverable by the claimed coin
+/// `ticker`: its entry in the coins config of `ctx` has the protocol type "UTXO". The status reads the config, so its
+/// answer does not depend on whether the coin is enabled, as for the refund endings; a missing entry, another type or
+/// an entry that does not parse answers `false`.
+///
+/// The dispatch of `recover_funds_of_swap` tests the variant of the enabled coin instead, `MmCoinEnum::UtxoCoin`
+/// ([`ClaimCareRecovery`]). The two agree: an entry of protocol type "UTXO" activates as that variant, the legacy
+/// activation and the task activation alike, and no other type does.
+pub(super) fn claim_care_end_shown_recoverable(ctx: &MmArc, ticker: &str) -> bool {
+    let protocol = coins::coin_conf(ctx, ticker)["protocol"].clone();
+    !protocol.is_null() && matches!(CoinProtocol::from_conf_json(protocol), Ok(CoinProtocol::UTXO))
 }
 
 /// What one manual recovery of a claim at the 30-day end of its care found and did. It makes one look at the claimed
