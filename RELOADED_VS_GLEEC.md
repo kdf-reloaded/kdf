@@ -124,11 +124,12 @@ The developer-facing rule (mandatory for AI assistants, strong recommendation fo
 - The raised fee of a pending claim of a legacy swap (CRD ch.51, third status note of 2026-12-20, status notes of
   2026-12-21 and 2026-12-23 at the end of §51.6M): while a claim waits to be mined, the node sends it again with a
   higher fee on a fixed schedule. On EVM coins this is on by default, under the same nonce; the new coin setting
-  `claim_fee_raise_cap` of an ERC20 token replaces the token's cap, and `0` turns the raises off. On UTXO coins it is
-  off unless the coin entry sets the new `claim_replaceable` to `true`, which makes every claim of a legacy swap on
-  the coin signal replaceability (BIP 125). No message between the two nodes changes. Reloaded-original; the
-  reference was not checked. See [`docs/NETWORK_CONFIG.md`](docs/NETWORK_CONFIG.md#claim-fee-raises), "Claim fee
-  raises". Detail: PR #683, PR #688, PR #707.
+  `claim_fee_raise_cap` of an ERC20 token replaces the token's cap, and `0` turns the raises off. On the standard
+  UTXO coins and QTUM it is always on: every claim of a legacy swap that the node sends itself signals replaceability
+  (BIP 125), and the former coin setting `claim_replaceable` is ignored. KMD and a coin of the BCH protocol type keep a final claim. No message
+  between the two nodes changes. Reloaded-original; the reference was not checked. See
+  [`docs/NETWORK_CONFIG.md`](docs/NETWORK_CONFIG.md#claim-fee-raises), "Claim fee raises". Detail: PR #683, PR #688,
+  PR #707, PR #797.
 - A readiness check before a swap starts (CRD ch.51 §51.6G, status note of 2026-11-26): a maker answers a taker's request only while both coins' swap reads can be agreed, and pauses the announcement of its orders with a coin that cannot; a taker refuses `buy`/`sell` and stops before the taker fee in that case. This is a Reloaded addition.
 - The readiness check also reads the chain time (the median time past) of a UTXO coin from as many servers as a refund needs, and starts no swap when it cannot be read (CRD ch.51, second status note of 2026-12-17 under R100). GLEEC KDF's behavior here was not checked. This is a Reloaded addition.
 - A check of the room in the chain of unconfirmed transactions (PR #636; CRD ch.51, status note of 2026-12-15 before §51.7): a UTXO coin starts no swap and sends no withdraw when the wallet's chain of unconfirmed transactions has no room for the sends it needs, counting the places running swaps have reserved and keeping two free. The limit is 25 for every UTXO coin; `unconfirmed_chain_limit` in the coin's entry sets another one, and `0` turns the check off. A maker without room does not answer a taker's request. Among unconfirmed outputs, those with the shortest chain are spent first. This is a Reloaded addition.

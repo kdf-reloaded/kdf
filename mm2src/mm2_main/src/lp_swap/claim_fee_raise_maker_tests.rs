@@ -705,7 +705,8 @@ fn a_late_stage_raises_at_once_and_none_after_the_end_of_the_care() {
     assert!(times_of("raise").is_empty());
 }
 
-/// The maker's taker coin as a UTXO coin with `claim_replaceable` (plan part 4): the stub coin's claim is a UTXO
+/// The maker's taker coin as a UTXO coin whose claims are replaceable (plan part 4, with the maintainer's decision of
+/// 2026-12-31): the stub coin's claim is a UTXO
 /// transaction, so R138 broadcasts its bytes again, and `Chain::raises_fee` makes it raise.
 fn utxo_coin() { TestCoin::claim_is_utxo_transaction.mock_safe(|_| MockResult::Return(true)); }
 

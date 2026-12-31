@@ -10697,9 +10697,11 @@ pub(crate) mod header_read_path_tests {
     }
 }
 
-/// CRD ch.37 T37.5.11.4 for a `"KRGN"` coin: the claims and refunds of a legacy swap form their lock-time from the
-/// median that the Kerrigan layout reads from the served window, and carry the sequence of their path. With a failing
-/// median query nothing is signed or broadcast. The Electrum fetches are mocked, so nothing touches the network.
+/// CRD ch.37 T37.5.11.4 for a `"KRGN"` coin: the refunds of a legacy swap form their lock-time from the median that
+/// the Kerrigan layout reads from the served window and carry the non-final sequence; with a failing median query no
+/// refund is signed or broadcast. The legacy claims read no median: they are replaceable with the lock time 0 (the
+/// maintainer's decision of 2026-12-31), also when the median query fails. The Electrum fetches are mocked, so nothing
+/// touches the network.
 #[cfg(not(target_arch = "wasm32"))]
 mod kerrigan_htlc_locktime_tests {
     use super::header_read_path_tests::{coin_from_protocol, serve, Fixture, KRGN_WINDOW_MEDIAN};
@@ -10712,8 +10714,8 @@ mod kerrigan_htlc_locktime_tests {
     use std::sync::Mutex;
 
     const HTLC_VALUE: u64 = 1_000_000;
-    /// The sequence of a claim (final) and of a refund (non-final).
-    const SEQUENCE_CLAIM: u32 = 0xffff_ffff;
+    /// The sequence of a claim (replaceable, BIP 125) and of a refund (non-final).
+    const SEQUENCE_REPLACEABLE_CLAIM: u32 = 0xffff_fffd;
     const SEQUENCE_REFUND: u32 = 0xffff_fffe;
 
     type Spend = fn(UtxoStandardCoin, &[u8], u32, &[u8], &[u8], &[u8]) -> TransactionFut;
@@ -10768,62 +10770,71 @@ mod kerrigan_htlc_locktime_tests {
     }
 
     #[test]
-    fn a_krgn_claim_and_refund_carry_the_median_lock_time_and_the_sequence_of_their_path() {
+    fn a_krgn_refund_carries_the_median_lock_time_and_its_claim_is_replaceable_with_lock_time_zero() {
         let window = Fixture::kerrigan().list;
         let secret = [0x22u8; 32];
         let secret_hash = [0x44u8; 20];
         let median = KRGN_WINDOW_MEDIAN as u32;
-        let cases: [(&str, Spend, &[u8], u32); 4] = [
+        // Each case with the sequence it carries and whether its lock time comes from the median (`true`) or is 0.
+        let cases: [(&str, Spend, &[u8], u32, bool); 4] = [
             (
                 "legacy claim, maker spends the taker payment",
                 send_maker_spends_taker_payment::<UtxoStandardCoin>,
                 &secret[..],
-                SEQUENCE_CLAIM,
+                SEQUENCE_REPLACEABLE_CLAIM,
+                false,
             ),
             (
                 "legacy claim, taker spends the maker payment",
                 send_taker_spends_maker_payment::<UtxoStandardCoin>,
                 &secret[..],
-                SEQUENCE_CLAIM,
+                SEQUENCE_REPLACEABLE_CLAIM,
+                false,
             ),
             (
                 "legacy refund, taker",
                 send_taker_refunds_payment::<UtxoStandardCoin>,
                 &secret_hash[..],
                 SEQUENCE_REFUND,
+                true,
             ),
             (
                 "legacy refund, maker",
                 send_maker_refunds_payment::<UtxoStandardCoin>,
                 &secret_hash[..],
                 SEQUENCE_REFUND,
+                true,
             ),
         ];
-        for (name, spend, secret_or_hash, sequence) in cases {
+        for (name, spend, secret_or_hash, sequence, from_median) in cases {
             // An HTLC lock-time far below the median, exactly at median - 1, and above it.
             for time_lock in [median - 1_000_000, median - 1, median + 1_000] {
                 let tx = run_spend(&window, spend, time_lock, secret_or_hash)
                     .unwrap_or_else(|| panic!("{name} at {time_lock}: no transaction reached the broadcast"));
-                assert_eq!(tx.lock_time, (median - 1).max(time_lock), "{name} at {time_lock}");
+                let lock_time = if from_median { (median - 1).max(time_lock) } else { 0 };
+                assert_eq!(tx.lock_time, lock_time, "{name} at {time_lock}");
                 assert_eq!(tx.inputs[0].sequence, sequence, "{name} at {time_lock}");
             }
         }
     }
 
     #[test]
-    fn a_krgn_spend_is_not_signed_or_broadcast_when_the_median_query_fails() {
+    fn a_failing_median_query_blocks_a_krgn_refund_but_not_its_replaceable_claim() {
         // Eleven 100-byte records of zeros: the Kerrigan layout does not read them, the even split reads a zero
         // time, and the range check refuses it, so the median query fails.
         let unreadable = vec![0u8; 11 * 100];
         let secret = [0x22u8; 32];
         let secret_hash = [0x44u8; 20];
-        assert!(run_spend(
+        // The claim reads no median, so it reaches the broadcast.
+        let claim = run_spend(
             &unreadable,
             send_maker_spends_taker_payment::<UtxoStandardCoin>,
             1_700_000_000,
-            &secret
+            &secret,
         )
-        .is_none());
+        .expect("the claim reaches the broadcast");
+        assert_eq!(claim.lock_time, 0);
+        assert_eq!(claim.inputs[0].sequence, SEQUENCE_REPLACEABLE_CLAIM);
         assert!(run_spend(
             &unreadable,
             send_maker_refunds_payment::<UtxoStandardCoin>,

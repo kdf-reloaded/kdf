@@ -10,38 +10,44 @@ fn outpoint(n: u8) -> OutPoint {
     }
 }
 
-/// The setting: absent or `null` is false, a boolean is itself, anything else is refused with its text.
+/// The maintainer's decision of 2026-12-31: every coin's claims are replaceable but those of KMD and of a coin of the
+/// BCH protocol type; QTUM and a UTXO coin named like a BCH one are replaceable, and the former key changes nothing.
 #[test]
-fn the_setting_is_a_boolean_and_false_when_absent() {
-    assert_eq!(claim_replaceable_from_conf(&json!({})), Ok(false));
-    assert_eq!(
-        claim_replaceable_from_conf(&json!({ "claim_replaceable": null })),
-        Ok(false)
-    );
-    assert_eq!(
-        claim_replaceable_from_conf(&json!({ "claim_replaceable": false })),
-        Ok(false)
-    );
-    assert_eq!(
-        claim_replaceable_from_conf(&json!({ "claim_replaceable": true })),
-        Ok(true)
-    );
-    for bad in [json!(1), json!("true"), json!([true]), json!({})] {
-        let err = claim_replaceable_from_conf(&json!({ "claim_replaceable": bad.clone() })).unwrap_err();
-        assert_eq!(err, bad.to_string());
+fn every_coin_but_kmd_and_bch_protocol_coins_takes_a_replaceable_claim() {
+    let utxo = json!({ "protocol": { "type": "UTXO" } });
+    let bch = json!({ "protocol": { "type": "BCH", "protocol_data": { "slp_prefix": "slptest" } } });
+    assert!(!claim_replaceable_for("KMD", &utxo));
+    assert!(!claim_replaceable_for("tBCH", &bch));
+    assert!(!claim_replaceable_for("BCH", &bch));
+    assert!(claim_replaceable_for("RIN", &utxo));
+    assert!(claim_replaceable_for("RIN", &json!({})));
+    assert!(claim_replaceable_for(
+        "QTUM",
+        &json!({ "protocol": { "type": "QTUM" } })
+    ));
+    assert!(claim_replaceable_for("BCH", &utxo));
+    for value in [json!(false), json!(true), json!("x"), json!(null)] {
+        let with_key = |entry: &Json| {
+            let mut entry = entry.clone();
+            entry[CLAIM_REPLACEABLE_KEY] = value.clone();
+            entry
+        };
+        assert!(claim_replaceable_for("RIN", &with_key(&utxo)), "{value}");
+        assert!(!claim_replaceable_for("KMD", &with_key(&utxo)), "{value}");
+        assert!(!claim_replaceable_for("tBCH", &with_key(&bch)), "{value}");
     }
 }
 
-/// KMD and a coin of the BCH protocol type never take a replaceable claim; another coin, QTUM and a UTXO coin named
-/// like a BCH one do.
+/// The former key, with any value, gives one debug line that names the key and the ticker; without it there is none.
 #[test]
-fn kmd_and_bch_protocol_coins_never_take_a_replaceable_claim() {
-    assert!(claim_never_replaceable("KMD", &json!({ "protocol": { "type": "UTXO" } })).is_some());
-    let bch = json!({ "protocol": { "type": "BCH", "protocol_data": { "slp_prefix": "slptest" } } });
-    assert!(claim_never_replaceable("tBCH", &bch).is_some());
-    assert!(claim_never_replaceable("RIN", &json!({ "protocol": { "type": "UTXO" } })).is_none());
-    assert!(claim_never_replaceable("QTUM", &json!({ "protocol": { "type": "QTUM" } })).is_none());
-    assert!(claim_never_replaceable("BCH", &json!({ "protocol": { "type": "UTXO" } })).is_none());
+fn the_former_key_with_any_value_gives_a_line_that_names_it_and_the_ticker() {
+    assert_eq!(ignored_claim_replaceable_key("RIN", &json!({})), None);
+    assert_eq!(ignored_claim_replaceable_key("RIN", &json!("not an object")), None);
+    for value in [json!(false), json!(true), json!("x"), json!(null), json!({})] {
+        let line = ignored_claim_replaceable_key("RIN", &json!({ "claim_replaceable": value })).unwrap();
+        assert!(line.starts_with("RIN: "), "{line}");
+        assert!(line.contains("'claim_replaceable' is ignored"), "{line}");
+    }
 }
 
 /// The step is 10 %, rounded up.

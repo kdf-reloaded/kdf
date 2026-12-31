@@ -685,31 +685,30 @@ an amount stops the token's activation with an error naming the key. When the cu
 fee of the claim's first variant, only one replacement goes out, at the cap and below the current fee; a higher
 `claim_fee_raise_cap` lets the raises follow the fee for such a token.
 
-**UTXO coins.** The raises are off by default. A coin's entry in the coins file turns them on:
+**UTXO coins.** The raises are always on for the standard UTXO coins and QTUM; there is no setting. Every claim of a
+legacy swap that the node sends itself on such a coin signals replaceability (BIP 125) and carries the lock time 0,
+and a replacement pays its higher fee out of the claimed amount. A replacement also pays at least the node's minimum
+for a replacement, and the minimum a server names when it refuses one, but never more than 10 % of the claimed value.
+Two coins keep a final claim and get no raise: KMD, until a replaceable KMD claim has passed a regtest check, and a
+coin of the BCH protocol type, whose nodes relay no replacement. The claim that a node prepares for a swap watcher to
+send stays final as well. Shielded coins, SLP tokens and QRC20 tokens are not changed.
 
-| Key (coin entry) | Value | Default |
-|---|---|---|
-| `claim_replaceable` | `true` or `false` | `false` |
+A daemon that refuses replacements leaves the first claim the only one. Some daemons accept them only with an option
+that is off by default: Rincoin Community Core and Litecoin Core, for example, need `-mempoolreplacement=1`. When a
+daemon that holds the pending claim refuses a replacement, because it takes none or because the claim cannot be
+replaced, the swap node says so once and raises no fee for that claim until it restarts; after a restart it tries
+once more. On a coin read through its own daemon without a transaction index, each raise that comes due after the
+claim was mined sends one replacement, which the daemon refuses because its input is spent; nothing else follows from
+it. See [A UTXO coin read through its own daemon](#a-utxo-coin-read-through-its-own-daemon).
 
-With `true`, every claim of a legacy swap on the coin signals replaceability (BIP 125) and carries the lock time 0, and
-a replacement pays its higher fee out of the claimed amount. A replacement also pays at least the node's minimum for a
-replacement, and the minimum a server names when it refuses one, but never more than 10 % of the claimed value. Set it
-only for a coin whose nodes accept BIP 125 replacements; without that, every replacement is refused and the first claim
-stays the only one. Some daemons accept them only with an option that is off by default: Rincoin Community Core and
-Litecoin Core, for example, need `-mempoolreplacement=1`. When a daemon that holds the pending claim refuses a
-replacement because it takes none, the swap node says once that the claim cannot be replaced and raises no fee for
-that claim until it restarts. `true` is refused at activation for KMD, whose claim carries a lock time for its
-interest, and for a coin of the BCH protocol type; a value that is not a boolean is refused too. The setting changes the
-claims of the standard UTXO coins and of QTUM; shielded coins, SLP tokens and QRC20 tokens are not changed.
-On a coin read through its own daemon without a transaction index, each raise that comes due after the claim was
-mined sends one replacement, which the daemon refuses because its input is spent; nothing else follows from it. See
-[A UTXO coin read through its own daemon](#a-utxo-coin-read-through-its-own-daemon).
+A coin entry that still carries the former key `claim_replaceable`, with any value, activates as without it: the key
+is ignored, and the node writes one debug line that names it.
 
-GLEEC compatibility: both settings are Reloaded-original; the reference was not checked, so no GLEEC-compatible value is
-named. See [`GLEEC_COMPATIBILITY.md`](GLEEC_COMPATIBILITY.md).
+GLEEC compatibility: the raises and the EVM setting `claim_fee_raise_cap` are Reloaded-original; the reference was
+not checked, so no GLEEC-compatible value is named. See [`GLEEC_COMPATIBILITY.md`](GLEEC_COMPATIBILITY.md).
 
-Read more: CRD ch.51, third status note of 2026-12-20, status note of 2026-12-21 and status note of 2026-12-23 at the end
-of §51.6M.
+Read more: CRD ch.51, third status note of 2026-12-20, status note of 2026-12-21, status note of 2026-12-23 and status
+note of 2026-12-31 at the end of §51.6M.
 
 ### Electrum Servers over TLS
 

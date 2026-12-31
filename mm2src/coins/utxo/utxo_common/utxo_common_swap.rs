@@ -662,8 +662,9 @@ pub fn send_maker_spends_taker_payment<T: UtxoCommonOps>(
         &try_tx_fus!(Public::from_slice(taker_pub)),
         key_pair.public(),
     );
-    // Plan `legacy-claim-finality-and-fee-raise`, part 4: on a coin with `claim_replaceable` the claim signals BIP 125
-    // replaceability and carries the lock time 0.
+    // Plan `legacy-claim-finality-and-fee-raise`, part 4, with the maintainer's decision of 2026-12-31: on a coin whose
+    // claims are replaceable (every coin but KMD and the BCH protocol type) the claim signals BIP 125 replaceability
+    // and carries the lock time 0.
     let (sequence, lock_time) = legacy_claim_sequence_and_lock_time(&coin.as_ref().conf, time_lock);
     let fut = async move {
         let transaction = send_legacy_htlc_spend(
@@ -726,8 +727,9 @@ pub fn send_taker_spends_maker_payment<T: UtxoCommonOps>(
         &try_tx_fus!(Public::from_slice(maker_pub)),
         key_pair.public(),
     );
-    // Plan `legacy-claim-finality-and-fee-raise`, part 4: on a coin with `claim_replaceable` the claim signals BIP 125
-    // replaceability and carries the lock time 0.
+    // Plan `legacy-claim-finality-and-fee-raise`, part 4, with the maintainer's decision of 2026-12-31: on a coin whose
+    // claims are replaceable (every coin but KMD and the BCH protocol type) the claim signals BIP 125 replaceability
+    // and carries the lock time 0.
     let (sequence, lock_time) = legacy_claim_sequence_and_lock_time(&coin.as_ref().conf, time_lock);
     let fut = async move {
         let transaction = send_legacy_htlc_spend(
