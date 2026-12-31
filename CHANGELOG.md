@@ -11,6 +11,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Breaking changes and upgrade notes
 
+- **Every legacy claim on a standard UTXO coin or QTUM is now replaceable, and the setting `claim_replaceable` is
+  gone.** The claim signals replaceability (BIP 125) with the lock time 0, and while it is pending its fee is raised
+  out of the claimed amount on the existing schedule, at most 10 % of the claimed value. There is no opt-out: *a coin
+  entry that set `claim_replaceable` to `false` now gets replaceable claims too.* The key is ignored with any value,
+  with one debug line, and no longer refuses an activation. KMD and a coin of the BCH protocol type keep a final
+  claim and get no raise; shielded coins, SLP tokens and QRC20 tokens are not changed. A daemon that refuses
+  replacements, such as Rincoin Community Core or Litecoin Core without `-mempoolreplacement=1`, ends the raises of a
+  claim with one info line; after a restart the node tries once more. No coins file entry needs a change. Detail: PR
+  #797; plan `legacy-claim-finality-and-fee-raise`, decisions of 2026-12-31; CRD ch.51, status note of 2026-12-31 at
+  the end of §51.6M.
 - **Update every node before you enable swap watchers.** This version changes how a node reads the claims and
   refunds of UTXO swap payments, which swap watchers rely on. *It is strongly recommended that every node that runs
   as a watcher (`is_watcher`) or whose swaps use watchers (`use_watchers`) is updated to this version before watcher
@@ -295,15 +305,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   its memory pool, with its code for an unknown transaction and an HTTP error status. The node read that answer as
   unreadable, so after the first raise no further replacement was sent and the claim was only broadcast again. The
   answer now counts as "not held" in both forms, as the watcher already read it; any other error still sends nothing.
-  Electrum servers are not affected. No coin of the coins file sets `claim_replaceable` yet. Detail: PR #788; plan
+  Electrum servers are not affected. Detail: PR #788; plan
   `legacy-claim-finality-and-fee-raise` part 4.
-- **A daemon that takes no replacements stops the fee raises of a pending claim with one line.** On a coin with
-  `claim_replaceable`, a daemon that does not replace transactions in its memory pool refuses each replacement for
+- **A daemon that takes no replacements stops the fee raises of a pending claim with one line.** On a UTXO coin whose
+  claims are replaceable, a daemon that does not replace transactions in its memory pool refuses each replacement for
   its conflict with the pending claim. Litecoin Core does so unless `-mempoolreplacement=1` is set. The swap node read
   that refusal as the claimed output being missing or spent, so it sent one refused replacement at every raise time.
-  While the backend holds the pending claim, the refusal now counts as a claim that cannot be replaced: one info
-  line, and no more raises for that claim until the swap node restarts. Without a held claim, and with a text that
-  names a missing or spent input, the reading does not change. Detail: PR #793.
+  While the backend holds the pending claim, the refusal now counts as a claim that cannot be replaced: one info line,
+  and no more raises for that claim until the swap node restarts. Without a held claim, and with a text that names a
+  missing or spent input, the reading does not change. Detail: PR #793.
 
 #### ARRR and other shielded coins
 
@@ -390,6 +400,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   counters and the bot-loop test) in PR #727; Stage 1 items 1 to 6 (cached balance and allowance reads, the wider fee
   reuse) and the order loop's part of item 9 in PR #750. The balance watch of a whole platform with one grouped call
   moves to the Multicall step.
+- [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — decisions of
+  2026-12-31: every legacy claim on a standard UTXO coin or QTUM is replaceable, with no setting; KMD and the BCH
+  protocol type stay final, and KMD follows later after a regtest check; in PR #797.
 - [`solana-support`](docs/plans/solana-support.md) — SOL and SPL swaps planned for 0.7.0, built and tested on devnet;
   mainnet swaps stay off while no mainnet swap program is deployed; steps S6c, S6b (Token-2022), S11c, S11d and
   S11f, in PR #723.

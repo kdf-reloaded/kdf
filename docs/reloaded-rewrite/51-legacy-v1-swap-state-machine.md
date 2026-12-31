@@ -6926,6 +6926,35 @@ without the read of R141, R145 excepted.
 > record's layout does not change. The reference was not checked for this
 > note. Built in PR #782.
 
+> **Status note (2026-12-31, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-31).** *The claims of UTXO-based coins are always
+> replaceable.* No sentence above is changed. Where the status note of
+> 2026-12-21 above that starts "The fee of a pending claim is raised on
+> UTXO-based coins that are marked for it" says otherwise for the points
+> below, this note wins.
+>
+> 1. *No setting.* The coin setting `claim_replaceable` of its item 1 is
+>    removed, with no opt-out. Items 2 to 4 of that note apply to every
+>    coin of the common UTXO claim path (the standard UTXO coins and QTUM
+>    as a UTXO coin) without a setting, except two coins whose claims stay
+>    as they were without the setting, final and with no raise: KMD,
+>    whose claim carries a lock time for its interest, and a coin of the
+>    BCH protocol type. z-coins, SLP tokens and QRC20 tokens are not
+>    changed.
+> 2. *The former key.* A coin entry that still carries
+>    `claim_replaceable`, with any value, activates as without it. The key
+>    is ignored, and the activation writes one debug line that names it
+>    and the coin. No value refuses an activation any more.
+> 3. *A daemon that refuses replacements.* A refusal that says the pending
+>    claim cannot be replaced, and a memory-pool conflict while the backend
+>    holds a variant of the claim, with no input named as missing or
+>    spent, end the raises of that claim for the run with one info line.
+>    The node keeps no record of it: after a restart it tries once more.
+>
+> No message between the two nodes changes, no event type is added and the
+> record's layout does not change. The reference was not checked for this
+> note. Built in PR #797.
+
 ## 51.7 Bound Message Contract
 
 **R41.** *Six message kinds, one envelope.* The legacy swap message

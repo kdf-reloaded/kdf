@@ -1,6 +1,6 @@
 # Plan: a legacy swap's claim is final, survives a reorganization and is mined in time
 
-**Status:** in progress (all four parts built: PRs #665, #676, #683 and #688, with the replacement at the cap in PR #707; open: no coin enables `claim_replaceable` yet, and no lab row of "Tests and lab" is recorded here) — **Last reviewed:** 2026-12-26
+**Status:** in progress (all four parts built: PRs #665, #676, #683 and #688, with the replacement at the cap in PR #707; open: the replaceable KMD claim after its regtest check, and no lab row of "Tests and lab" is recorded here) — **Last reviewed:** 2026-12-31
 
 **CRD:** ch.51, new Reloaded-original status notes at the end of §51.6M, one per part, with their test rows. They
 change R75 item 1, R82 item 1, R130 (item 1, the trigger of a resend, and item 5, no event), R133, R135 item 3 and
@@ -143,6 +143,22 @@ The maintainer's decisions of 2026-12-19:
 - **UTXO coins.** Part 4 enables its setting for no coin. The coins file change follows per coin after a lab check
   of its daemon.
 
+The maintainer's decisions of 2026-12-31, which replace the last item above:
+
+- **UTXO claims are always replaceable.** Every legacy claim of a standard UTXO coin and of QTUM signals
+  replaceability, and its fee is raised by the schedule of part 4. The coin setting `claim_replaceable` is removed,
+  with no opt-out, and no coins file entry is changed. A coin entry that still carries the key activates as before;
+  the key is ignored, with one debug line. A daemon that refuses replacements, with or without an option that is
+  off by default, ends the raises of that claim for the run with one info line. Nothing is persisted, so after a
+  restart the node tries once more and stops again.
+- **Scope.** SLP tokens, QRC20 tokens and shielded coins are not changed. A coin of the BCH protocol type keeps a
+  final claim and no raise: its nodes relay no replacement.
+- **KMD.** For now the KMD claim stays as today: final, with today's lock time, and no raise. Today that lock time
+  is the HTLC's refund lock time, which lies in the future; a claim that signals replaceability with it would not be
+  final until then. A follow-up makes the KMD claim replaceable with only a recent lock time, built fresh for every
+  claim and every replacement, if a regtest check passes: a KMD claim with such a lock time that is sent again, as
+  the same bytes, more than an hour after it was built.
+
 ## Tests and lab
 
 - Unit tests with the scripted coin and clock for every answer above. For part 3: an older variant mined after a
@@ -152,6 +168,8 @@ The maintainer's decisions of 2026-12-19:
   gas price that keeps the claim pending until the replacement (part 3).
 - Lab, UTXO: needs a regtest daemon that relays replacements. Without it, part 4 is covered by unit tests only,
   and no coin is enabled.
+- Lab, UTXO, after the decisions of 2026-12-31: a regtest check per daemon that a raise is taken, or that a refusal
+  ends the raises with one info line; for KMD, the check of the follow-up above.
 
 ## Non-goals
 
