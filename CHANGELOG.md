@@ -383,6 +383,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   counters and the bot-loop test) in PR #727; Stage 1 items 1 to 6 (cached balance and allowance reads, the wider fee
   reuse) and the order loop's part of item 9 in PR #750. The balance watch of a whole platform with one grouped call
   moves to the Multicall step.
+- [`shielded-broadcast-watch`](docs/plans/shielded-broadcast-watch.md) — new, planning: every own shielded
+  transaction in light mode goes to two servers at once. The node checks with the other servers that they have it,
+  adds one more server if none does after 60 s, and sends it to every server every 5 blocks until it is mined or
+  expired. The answering server is named in the log, and withdrawals are kept in the own-send record so that a
+  restart resumes the watch. The privacy cost is that two server operators see the node's IP address with every send.
 - [`solana-support`](docs/plans/solana-support.md) — SOL and SPL swaps planned for 0.7.0, built and tested on devnet;
   mainnet swaps stay off while no mainnet swap program is deployed; steps S6c, S6b (Token-2022), S11c, S11d and
   S11f, in PR #723.
