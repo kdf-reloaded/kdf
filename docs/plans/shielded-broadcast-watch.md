@@ -148,8 +148,11 @@ Size: step 1 about half a day; steps 2–4 three to five days with tests; step 5
 ## Privacy
 
 **What the servers learn.** Decision 1 lists it: with this plan, every admitted server can link the
-node's IP address to each of its shielded transactions. A server never learns more than that, because
-amounts, addresses and memos stay shielded.
+node's IP address to each of its shielded transactions.
+- In a withdrawal between shielded addresses, the amounts, addresses and memos stay shielded.
+- A swap payment, spend or refund has a transparent HTLC side whose address and amount are public on
+  chain, so the servers can link those to the node's IP address.
+- Fees and transaction sizes are public.
 
 **How a user can hide the IP address today.**
 - **A system-wide VPN** carries every connection of the node, including its DNS queries when the VPN
@@ -170,8 +173,9 @@ amounts, addresses and memos stay shielded.
   address. The servers could then link the node's sends to each other, but not to the node's IP
   address. Separate circuits per server are a question for the proxy work (its open question O1).
 
-**Latency through Tor or a VPN.** Building a connection through Tor takes a few seconds, and each
-request adds about a second. The +15 s and +60 s checks leave room for that. A check that fails or
+**Latency through Tor or a VPN.** A connection through Tor typically takes longer to build, and each
+request takes longer than a direct one (not measured for this plan). The +15 s and +60 s checks are
+expected to leave room for that. A check that fails or
 times out counts as "not seen", like the case without a server to ask. The worst case is therefore one
 early send to a further server, never a missed resend. Longer connect timeouts in proxy mode are an
 open question of the proxy work (O3).
