@@ -5,8 +5,8 @@
 use super::*;
 use crate::swap_evidence::{self, SwapEvidencePolicy};
 use crate::utxo::claim_fee_raise::UNKNOWN_TRANSACTION_PHRASE;
-use crate::utxo::rpc_clients::{is_daemon_error_code, is_not_in_mempool_error, NativeClient, NativeClientImpl,
-                               SpentOutputInfo, UtxoRpcError};
+use crate::utxo::rpc_clients::{is_daemon_error_code, is_not_in_mempool_error, is_not_in_mempool_rpc_error,
+                               NativeClient, NativeClientImpl, SpentOutputInfo, UtxoRpcError};
 use crate::utxo::zip317::Zip317Bytes;
 use crate::{FeeApproxStage, FoundSwapTxSpend, TransactionEnum, WatcherAnswer, WatcherSearchCursor,
             WatcherSearchForSwapTxSpendInput, WatcherSearchMakerPaymentSpendInput, WatcherSpend, WatcherSpendSearch,
@@ -42,20 +42,21 @@ const NO_MEMPOOL_TRANSACTION_PHRASE: &str = "no such mempool transaction";
 /// or an Electrum server's error that carries one of the daemons' phrases for an unknown transaction (case ignored).
 /// Any other error answer (a daemon still loading its blocks, a rate limit, a server's own error) is not.
 fn fetch_says_not_found(error: &UtxoRpcError) -> bool {
+    if is_not_in_mempool_rpc_error(error) {
+        return true;
+    }
     match error {
-        UtxoRpcError::Transport(e) => is_not_in_mempool_error(e),
         UtxoRpcError::ResponseParseError(e) => {
             let text = e.to_string().to_ascii_lowercase();
-            is_not_in_mempool_error(e)
-                || [
-                    UNKNOWN_TRANSACTION_PHRASE,
-                    NO_INFORMATION_PHRASE,
-                    NO_MEMPOOL_TRANSACTION_PHRASE,
-                ]
-                .iter()
-                .any(|phrase| text.contains(phrase))
+            [
+                UNKNOWN_TRANSACTION_PHRASE,
+                NO_INFORMATION_PHRASE,
+                NO_MEMPOOL_TRANSACTION_PHRASE,
+            ]
+            .iter()
+            .any(|phrase| text.contains(phrase))
         },
-        UtxoRpcError::InvalidResponse(_) | UtxoRpcError::Internal(_) => false,
+        UtxoRpcError::Transport(_) | UtxoRpcError::InvalidResponse(_) | UtxoRpcError::Internal(_) => false,
     }
 }
 

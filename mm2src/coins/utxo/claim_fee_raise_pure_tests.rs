@@ -238,3 +238,52 @@ fn the_minimum_a_refusal_names_is_a_rate() {
     let largest = format!("min relay fee not met, 300 < {}", u64::MAX);
     assert_eq!(named_minimum_rate(&largest, 300), Some(u64::MAX));
 }
+
+/// The failed read of a variant by its id, with the error `error`.
+fn read_error(error: common::jsonrpc_client::JsonRpcErrorType) -> MmError<UtxoRpcError> {
+    use common::jsonrpc_client::{JsonRpcError, JsonRpcRequest, JsonRpcRequestEnum};
+    MmError::new(UtxoRpcError::from(JsonRpcError {
+        client_info: "coin: RIC".to_owned(),
+        request: JsonRpcRequestEnum::Single(JsonRpcRequest {
+            jsonrpc: "1.0".to_owned(),
+            id: "0".to_owned(),
+            method: "getrawtransaction".to_owned(),
+            params: vec![],
+        }),
+        error,
+    }))
+}
+
+/// A variant is not held when the daemon answers the code -5, as a JSON-RPC error answer or named in the text of an
+/// HTTP error status (the transport form of a native daemon's answer), or when an Electrum server answers its phrase.
+/// A transport error without a daemon code, or with another code, and a JSON-RPC error answer with another code, say
+/// nothing of the variant.
+#[test]
+fn only_the_code_minus_5_or_the_electrum_phrase_says_a_variant_is_not_held() {
+    use common::jsonrpc_client::{JsonRpcErrorType, JsonRpcRemoteAddr};
+    let failed_status = |code: i64| {
+        JsonRpcErrorType::Transport(format!(
+            "Rpc request getrawtransaction failed with HTTP status code 500 Internal Server Error, response body of 120 \
+             bytes, daemon error code {code}, daemon error message: No such mempool or blockchain transaction"
+        ))
+    };
+    let answer = |answer: Json| JsonRpcErrorType::Response(JsonRpcRemoteAddr("127.0.0.1:1".to_owned()), answer);
+
+    assert!(answer_says_unknown(&read_error(failed_status(-5))));
+    assert!(!answer_says_unknown(&read_error(failed_status(-32601))));
+    // The code -50 begins with -5 and is another code.
+    assert!(!answer_says_unknown(&read_error(failed_status(-50))));
+    assert!(!answer_says_unknown(&read_error(JsonRpcErrorType::Transport(
+        "Connection refused (os error 111)".to_owned()
+    ))));
+
+    assert!(answer_says_unknown(&read_error(answer(
+        json!({"code": -5, "message": "No such mempool transaction"})
+    )),));
+    assert!(answer_says_unknown(&read_error(answer(
+        json!({"code": 2, "message": "No such mempool or blockchain transaction"})
+    )),));
+    assert!(!answer_says_unknown(&read_error(answer(
+        json!({"code": -32601, "message": "Method not found"})
+    )),));
+}
