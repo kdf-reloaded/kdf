@@ -143,6 +143,10 @@ In short, from ch.13 §13.7B and the ch.52 note after R5 (the rows `v2.6.0-beta`
    pair, in PR #800 (CRD ch.52, status note of 2026-12-31 after R12). The second stays open: for a UTXO taker
    coin the send-fee estimate is asked for the taker volume only, while the funding also moves the premium and the
    dex fee.
+   *Progress 2026-12-31, second item:* built in PR #PRNUM. The taker's send-fee estimate is asked for the whole
+   funding amount: the volume, the dex fee and the premium (CRD ch.52, second status note of 2026-12-31 after
+   R12). It is tested for UTXO taker coins. Whether the estimate of an ERC20 taker coin includes an approve stays
+   with this held step.
 3. **The faster repeats** of section 3 item 8.
 4. **Lab rows** of step 7 of the umbrella plan: a version-two swap started by the other implementation and taken
    by this project, as maker and as taker, for UTXO and EVM pairs; and the reverse, recorded as a divergence if
