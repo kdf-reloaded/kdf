@@ -1871,7 +1871,9 @@ item 7 refuses a Taproot address.
 > - *The kind (item 3).* The kind of an address hash has a third value for a
 >   version-1 program. The builder of a witness script and the writer of a
 >   segwit address take the witness version from that kind, so neither can
->   write version 0 for it.
+>   write version 0 for it. The writer of an output script sends a
+>   version-1 program to the witness script whatever the format of the
+>   address, so it cannot be written into a legacy script either.
 > - *Texts.* A coin that does not opt in answers "Taproot addresses are not
 >   enabled for" and the ticker. A reason of item 2 arrives as "Invalid
 >   address:", the address and the reason. The refusals of item 7 say: "A

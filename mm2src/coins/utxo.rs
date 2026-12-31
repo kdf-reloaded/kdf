@@ -3163,6 +3163,11 @@ where
 }
 
 pub fn output_script(address: &Address, script_type: ScriptType) -> Script {
+    // CRD ch.38 R38.6.2a item 3: a version 1 program is written only as `OP_1 <program>`, whatever the address format
+    // and the script type, so it never reaches a P2PKH or a P2SH script over its 32 bytes.
+    if address.hash.is_witness_v1_program() {
+        return Builder::build_witness_script(&address.hash);
+    }
     match address.addr_format {
         UtxoAddressFormat::Segwit => Builder::build_witness_script(&address.hash),
         _ => match script_type {

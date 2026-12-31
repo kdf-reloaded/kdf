@@ -170,6 +170,43 @@ fn withdraw_to_taproot_pays_op_1_with_the_fee_of_the_built_transaction() {
     }
 }
 
+/// R38.6.2a item 3: `output_script` writes a version 1 program as `OP_1 <program>` also for an address of the
+/// Standard format and for the P2PKH and P2SH script types; a legacy address keeps its P2PKH script and a version 0
+/// segwit address its `OP_0` script.
+#[test]
+fn output_script_writes_a_v1_program_as_op_1_in_every_format() {
+    let mut program = AddressHashEnum::WitnessV1Program(Default::default());
+    program.copy_from_slice(&hex::decode(PROGRAM).unwrap());
+    let standard_v1 = Address {
+        prefix: 0,
+        t_addr_prefix: 0,
+        hrp: None,
+        hash: program,
+        checksum_type: ChecksumType::DSHA256,
+        addr_format: UtxoAddressFormat::Standard,
+    };
+    for script_type in [ScriptType::P2PKH, ScriptType::P2SH] {
+        assert_eq!(
+            hex::encode(output_script(&standard_v1, script_type).to_bytes()),
+            format!("5120{PROGRAM}"),
+            "{script_type:?}"
+        );
+    }
+
+    let legacy = btc_coin(false, true).as_ref().derivation_method.unwrap_iguana().clone();
+    let legacy_hash = hex::encode(legacy.hash.to_vec());
+    assert_eq!(
+        hex::encode(output_script(&legacy, ScriptType::P2PKH).to_bytes()),
+        format!("76a914{legacy_hash}88ac")
+    );
+
+    let p2wsh = Address::from_segwitaddress(&p2wsh_of_program(), ChecksumType::DSHA256, 0, 0).unwrap();
+    assert_eq!(
+        hex::encode(output_script(&p2wsh, ScriptType::P2PKH).to_bytes()),
+        format!("0020{PROGRAM}")
+    );
+}
+
 /// R38.6.2a item 5: the Taproot address under the test and regtest prefixes is paid by a coin of that prefix.
 #[test]
 fn withdraw_to_taproot_under_the_test_and_regtest_prefixes() {
