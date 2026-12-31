@@ -148,7 +148,7 @@ In short, from ch.13 §13.7B and the ch.52 note after R5 (the rows `v2.6.0-beta`
    R12). It is tested for UTXO taker coins. Whether the estimate of an ERC20 taker coin includes an approve stays
    with this held step.
    *Progress 2027-01-01:* the balance check of `buy` and `sell` and `trade_preimage` ask the same estimate before
-   the swap when this node would put the tag `2` on the order, in PR #PRNUM (CRD ch.52, status note of 2027-01-01
+   the swap when this node would put the tag `2` on the order, in PR #805 (CRD ch.52, status note of 2027-01-01
    after R12).
 3. **The faster repeats** of section 3 item 8.
    *Progress 2026-12-31:* built in PR #802, as section 3 item 8 states, for the two taker messages only; the

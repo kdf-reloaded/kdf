@@ -317,7 +317,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `buy` and `sell` and the preview of `trade_preimage` asked for the fee to send the taker volume alone. When this
   node would put the version-two tag on the order, they now ask for the fee to send the volume and the dex fee
   together, as the swap's first step does, and the preview reports the fee its check counts. A pair that runs the
-  legacy swap is unchanged. Detail: PR #PRNUM; plan `v2-swap-start-path` step 2; CRD ch.52, status note of
+  legacy swap is unchanged. Detail: PR #805; plan `v2-swap-start-path` step 2; CRD ch.52, status note of
   2027-01-01 after R12.
 - **A watcher that waits to refund still claims the maker payment when the maker's claim appears.** A watcher job
   that had decided to refund the taker payment waited for the taker coin to let the refund go and did not search the
@@ -528,7 +528,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   PR #771. Two steps added before step 2: the funding and the payment saved before their broadcast, in PR #773,
   and the check that they are seen on the network, in PR #781. The start reads end with their own reasons, in PR
   #800. The taker's send-fee estimate covers its whole funding, in PR #801. Step 3, the faster repeats, in PR
-  #802. The same estimate before the swap, in PR #PRNUM.
+  #802. The same estimate before the swap, in PR #805.
 - [`tendermint-activation-features`](docs/plans/tendermint-activation-features.md) — status note: item 6, the task
   form of `enable_tendermint_token`, is to be built in 0.7.0, mirroring `task::enable_erc20`; item 7, hardware
   signing, is parked until the Trezor firmware supports Cosmos; new section *Tendermint swaps on* (0.7.0), built on
