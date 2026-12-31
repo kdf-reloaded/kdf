@@ -38,6 +38,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   only a swap that ended at the deadline of its refund step is recovered; the new one says that only a swap that
   ended at the deadline of its refund step, or at the deadline of a chain read with its own funds on chain, is
   recovered. *A client that matches the old text must be updated before upgrading.* Detail: PR #726.
+- **A SegWit address of witness version 0 that is written with the Bech32m checksum is refused.** Such an address
+  was accepted before, on every UTXO coin with SegWit. `withdraw`, `validateaddress`, `convertaddress` and message
+  verification now refuse it and name the reason, as BIP-350 asks. A version-0 address written as BIP-173 says
+  carries the Bech32 checksum and is taken as before. *No step is needed; a client that passes such an address gets
+  an error now.* Detail: PR #790; CRD ch.38 R38.6.2a item 2.
 
 ### Added
 
@@ -73,6 +78,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   not counted. No request to a node changes. Details:
   [EVM nodes that can read the swap history](docs/NETWORK_CONFIG.md#evm-nodes-that-can-read-the-swap-history).
   Detail: PR #727; CRD ch.35, status note of 2026-12-26 after T35.67; ch.64, status note of 2026-12-26.
+
+#### UTXO coins and Electrum
+
+- **A withdraw can pay to a Taproot address, for a coin that opts in.** `withdraw` and `task::withdraw` of a UTXO
+  coin take a Taproot address (witness version 1, such as `bc1p…`) as the destination when the coin's entry in the
+  coins file has `segwit`, a `bech32_hrp` and the new key `taproot_send` set to `true`, and `validateaddress` then
+  answers that the address is valid. The key says that Taproot is active on the coin's chain. It is off by default,
+  so nothing changes for a coin until its entry sets it. Without the key the withdraw is refused and
+  `validateaddress` answers that the address is not valid, both with "Taproot addresses are not enabled for" and
+  the ticker. This is sending only: the node does not receive on a Taproot address or spend from one, and no swap
+  uses one. `convertaddress`, message verification, the watched address of the balance stream, QRC20 tokens, Qtum
+  delegation and a withdraw from a hardware wallet refuse a Taproot address by name. Witness versions 2 to 16 stay
+  refused. On a coin with a `bech32_hrp`, the transaction history now shows the address of a Taproot output.
+  Detail: PR #790; CRD ch.38 R38.6.2a; plan `taproot-withdraw`.
 
 ### Changed
 
@@ -188,6 +207,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   inputs and change in a smaller form; this matters for a node that runs many swaps, because the entries of swap
   sends stay until the coin is disabled. Which coins are offered for a spend, and when an entry expires, is
   unchanged. Detail: PR #728; CRD ch.38 R38.5B.10.
+- **`withdraw` and `validateaddress` say why a SegWit address is refused.** For a well-formed SegWit address that is
+  refused for its witness version, for the form of its checksum or for the length of a version-1 program, the
+  answer is "Invalid address:", the address and the reason, in place of "Invalid address:" and the address alone.
+  The text for a witness version from 2 to 16 no longer says that only version 0 is supported. The texts for every
+  other string that is not an address are unchanged. Detail: PR #790; CRD ch.38 R38.6.2a items 2 and 6.
 
 ### Fixed
 
@@ -463,7 +487,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   23 to 28. In PR #771.
 - [`taproot-withdraw`](docs/plans/taproot-withdraw.md) — new, planning: a withdraw to a Taproot address (send only),
   with the address decoding of BIP-350, the coins-file key `taproot_send` by which a coin opts in, BTC first, the
-  tests, the lab row and the hardware wallet row. In PR #786.
+  tests, the lab row and the hardware wallet row. In PR #786. Step 2, the rule and the code of the send with its
+  tests, in PR #790; the "Out" list names the balance stream, QRC20 tokens and Qtum delegation.
 - [`native-daemon-descriptor-wallets`](docs/plans/native-daemon-descriptor-wallets.md) — new, planning, in PR #789: a
   UTXO coin read through its own daemon works with a descriptor wallet, as Bitcoin Core 30.0 and later have no other,
   and keeps the legacy wallet where a daemon has one. The node uses a watch-only wallet of its own, named from its id,

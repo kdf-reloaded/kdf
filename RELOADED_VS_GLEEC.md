@@ -478,6 +478,14 @@ The developer-facing rule (mandatory for AI assistants, strong recommendation fo
   shown, never sent after a redirect, and in the browser build they need the provider to allow the header (CORS). A
   key in the URL still works. GLEEC KDF ignores both inputs; a request without them is served as before, so no
   switch exists. CRD ch.35 R35.1.18.
+- **A withdraw to a Taproot address, send only.** A UTXO coin whose entry in the coins file has `segwit`, a
+  `bech32_hrp` and the key `taproot_send` set to `true` pays a withdraw to a Taproot address (witness version 1),
+  and `validateaddress` answers that such an address is valid. The key is off by default; without it the withdraw
+  is refused with a text that says so. The node does not receive on a Taproot address or spend from one, and no
+  swap uses one. For GLEEC KDF the CRD records only that such a withdraw is refused (R38.6.2); a coin without the
+  key keeps the refusal, so no switch exists. With this addition a SegWit address is decoded as BIP-350 asks on
+  every coin: a version-0 address written with the Bech32m checksum, accepted by KDF Reloaded before, is refused.
+  The CRD records no reference behavior for that case. CRD ch.38 R38.6.2a.
 
 ### Behavioural divergences without a compatibility switch
 

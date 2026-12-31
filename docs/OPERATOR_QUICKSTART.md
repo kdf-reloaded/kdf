@@ -118,6 +118,7 @@ coins file, shortened to its main members:
 | `name`, `fname` | The coin's short and full name. |
 | `pubtype`, `p2shtype`, `wiftype` | The version bytes of its addresses, script addresses and private keys. |
 | `segwit`, `bech32_hrp` | Whether the coin has SegWit, and the prefix of its SegWit addresses. |
+| `taproot_send` | Whether a withdraw may pay to a Taproot address. Set it only for a chain on which Taproot is active; it needs `segwit` and `bech32_hrp`, and absent means off. |
 | `txfee` | The fee rate in the smallest unit per kilobyte; absent means 1,000, and `0` asks the servers for an estimate. |
 | `dust` | The smallest output the network relays, in the smallest unit. |
 | `sign_message_prefix` | The prefix of the coin's signed messages. |
