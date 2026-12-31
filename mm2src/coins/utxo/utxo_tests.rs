@@ -6665,19 +6665,18 @@ mod swap_v2_taker_funding_tests {
     }
 
     /// §15.5.5 with R18's status note of 2026-12-30: the input script the refund by lock time now carries,
-    /// `[taker_sig, OP_1, redeem_script]`, reads as the refund by lock time.
+    /// `[taker_sig, OP_1, redeem_script]`, reads as the refund by lock time when the reader is given the spend that
+    /// carries it and the secret hash of that funding.
     #[test]
     fn should_classify_funding_refund_by_lock_time_in_its_one_flag_form_as_timelock_refund() {
         let redeem = taker_funding_script(LOCKTIME, &TAKER_SECRET_HASH, &taker_pub(), &maker_pub()).unwrap();
         let mut script_sig = Builder::default().push_data(&[0x42u8; 72]).into_bytes();
         script_sig.extend_from_slice(&taker_funding_timelock_refund_script_data());
         script_sig.extend_from_slice(&Builder::default().push_data(&redeem).into_bytes());
-        let ops: Vec<Opcode> = Script::from(script_sig.clone())
-            .iter()
-            .map(|i| i.unwrap().opcode)
-            .collect();
+        let script = Script::from(script_sig.clone());
+        let ops: Vec<Opcode> = script.iter().map(|i| i.unwrap().opcode).collect();
         assert_eq!(ops, vec![Opcode::OP_PUSHBYTES_72, Opcode::OP_1, Opcode::OP_PUSHDATA1]);
-        let tag = classify_funding_spend_script_sig(&script_sig);
+        let tag = classify_funding_spend_script_sig(&script_sig, &spend_with(&script), &TAKER_SECRET_HASH);
         assert_eq!(tag, FundingSpendBranchTag::Timelock);
     }
 
@@ -6820,10 +6819,11 @@ mod x5_v2_spend_reader_tests {
         }
     }
 
-    /// The input script of the funding's refund by lock time as `refund_taker_funding_timelock` builds it (R18,
-    /// script data `[OP_1, OP_0]`): the outer `OP_IF` reads the `OP_0` just below the redeem script and the nested
-    /// one the `OP_1` below that, so the script engine runs the move into the taker payment, and the spend is read
-    /// as that branch.
+    /// The input script of the funding's refund by lock time as `refund_taker_funding_timelock` built it before
+    /// R18's status note of 2026-12-30 (R18, script data `[OP_1, OP_0]`): the outer `OP_IF` reads the `OP_0` just
+    /// below the redeem script and the nested one the `OP_1` below that, so the script engine runs the move into
+    /// the taker payment, and the spend is read as that branch.
+    // That builder now pushes `[OP_1]`; the test is kept as a reading test of the older form.
     #[test]
     fn x5_t1_the_r18_script_data_reads_as_the_move_into_the_taker_payment() {
         for hash in hashes() {
