@@ -8,5 +8,7 @@ const PROTOS: [&str; 5] = [
 ];
 
 fn main() {
+    // Without this, Cargo scans the whole package for newer files (path- and mtime-order sensitive).
+    println!("cargo:rerun-if-changed=build.rs");
     // prost_build::compile_protos(&PROTOS, &["proto"]).unwrap();
 }
