@@ -258,8 +258,11 @@ async fn status_of_request(
                 recorded_by_swap: maker_v2_recorded(row.events(), maker_coin, taker_coin),
                 failed_sends: Vec::new(),
                 claim_retry: None,
-                recovered_later: v2_swap_failed(row.is_finished(), maker_completed(row.events().last()))
-                    .then_some(RecoveredLaterRule::V2),
+                recovered_later: v2_swap_failed(row.is_finished(), maker_completed(row.events().last())).then_some(
+                    RecoveredLaterRule::V2 {
+                        swap_type: MAKER_SWAP_V2_TYPE,
+                    },
+                ),
             })
             .await;
         }
@@ -277,8 +280,11 @@ async fn status_of_request(
                 recorded_by_swap: taker_v2_recorded(row.events(), maker_coin, taker_coin),
                 failed_sends: Vec::new(),
                 claim_retry: None,
-                recovered_later: v2_swap_failed(row.is_finished(), taker_completed(row.events().last()))
-                    .then_some(RecoveredLaterRule::V2),
+                recovered_later: v2_swap_failed(row.is_finished(), taker_completed(row.events().last())).then_some(
+                    RecoveredLaterRule::V2 {
+                        swap_type: TAKER_SWAP_V2_TYPE,
+                    },
+                ),
             })
             .await;
         }
@@ -347,8 +353,8 @@ struct StatusFacts {
 enum RecoveredLaterRule {
     /// A legacy swap: whether the claims are left out (a taker whose maker refunded its payment).
     Legacy { without_claims: bool },
-    /// A swap of version two ([`recovered_later_of_v2`]).
-    V2,
+    /// A swap of version two of this swap type ([`recovered_later_of_v2`]).
+    V2 { swap_type: u8 },
 }
 
 async fn status(
@@ -361,7 +367,7 @@ async fn status(
     let attempts = load_attempts(ctx, &uuid).await.map_err(internal)?;
     let recovered_later = facts.recovered_later.and_then(|rule| match rule {
         RecoveredLaterRule::Legacy { without_claims } => recovered_later_of(&attempts, without_claims),
-        RecoveredLaterRule::V2 => recovered_later_of_v2(&attempts),
+        RecoveredLaterRule::V2 { swap_type } => recovered_later_of_v2(&attempts, swap_type),
     });
     Ok(SwapRecoveryStatus {
         uuid,

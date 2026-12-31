@@ -25,6 +25,7 @@ use crate::mm2::lp_swap::swap_v2_rpcs;
 use crate::mm2::lp_swap::taker_swap::REOPEN_LOOKBACK_SECS;
 use crate::mm2::lp_swap::taker_swap_v2::{TakerSwapDbRepr, TakerSwapEvent as TakerV2Event};
 use crate::mm2::lp_swap::{RecoveredSwap, RecoveredSwapAction, RecoveryStages};
+use crate::mm2::lp_swap::{MAKER_SWAP_V2_TYPE, TAKER_SWAP_V2_TYPE};
 use coins::broadcast_watch::RecordedRebroadcast;
 use coins::one_host_refund::{within, OneHostScope};
 use coins::utxo::UtxoTx;
@@ -979,9 +980,13 @@ fn t52_30_the_followup_skips_a_swap_of_version_two_past_its_window_and_waits_for
 #[test]
 fn t52_30_recovered_later_of_version_two_takes_a_one_host_refund_only_once_confirmed() {
     let mut entry = run_refund_on_one_host("RIN", &refund_tx());
-    assert_eq!(recovered_later_of_v2(std::slice::from_ref(&entry)), None);
+    assert_eq!(
+        recovered_later_of_v2(std::slice::from_ref(&entry), TAKER_SWAP_V2_TYPE),
+        None
+    );
     entry.confirmed_at = Some(1_800_000_100_000);
-    let later = recovered_later_of_v2(std::slice::from_ref(&entry)).expect("the confirmed refund is taken");
+    let later =
+        recovered_later_of_v2(std::slice::from_ref(&entry), TAKER_SWAP_V2_TYPE).expect("the confirmed refund is taken");
     assert_eq!(later.action, RecoveredSwapAction::RefundedMyPayment);
     assert_eq!(later.coin, "RIN");
     assert_eq!(later.confirmed_at, Some(1_800_000_100_000));
@@ -1088,9 +1093,25 @@ fn t52_30_an_unreadable_record_gives_no_member_and_one_log_line() {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, b"not a record").unwrap();
 
-    assert_eq!(block_on(recovered_later_for_v2_answer(&node.ctx, &uuid, false)), None);
+    assert_eq!(
+        block_on(recovered_later_for_v2_answer(
+            &node.ctx,
+            &uuid,
+            MAKER_SWAP_V2_TYPE,
+            false
+        )),
+        None
+    );
     assert!(logged_lines_naming(&uuid).is_empty());
-    assert_eq!(block_on(recovered_later_for_v2_answer(&node.ctx, &uuid, true)), None);
+    assert_eq!(
+        block_on(recovered_later_for_v2_answer(
+            &node.ctx,
+            &uuid,
+            MAKER_SWAP_V2_TYPE,
+            true
+        )),
+        None
+    );
     assert_eq!(
         warnings_with(
             &uuid,
@@ -1135,30 +1156,33 @@ fn refund_entry(coin: &str) -> RecoveryEntry {
 #[test]
 fn t52_30_recovered_later_of_version_two_takes_a_claim_only_once_confirmed() {
     let claim = claim_entry("RIN", None);
-    assert_eq!(recovered_later_of_v2(std::slice::from_ref(&claim)), None);
+    assert_eq!(
+        recovered_later_of_v2(std::slice::from_ref(&claim), TAKER_SWAP_V2_TYPE),
+        None
+    );
     let refund = refund_entry("KMD");
     assert_eq!(
-        recovered_later_of_v2(&[refund.clone(), claim.clone()]),
+        recovered_later_of_v2(&[refund.clone(), claim.clone()], TAKER_SWAP_V2_TYPE),
         None,
         "a refund was shown next to an unconfirmed claim"
     );
 
     let confirmed = claim_entry("RIN", Some(1_800_000_200_000));
     for attempts in [vec![confirmed.clone()], vec![refund.clone(), confirmed.clone()]] {
-        let later = recovered_later_of_v2(&attempts).expect("the confirmed claim is taken");
+        let later = recovered_later_of_v2(&attempts, TAKER_SWAP_V2_TYPE).expect("the confirmed claim is taken");
         assert_eq!(later.action, RecoveredSwapAction::SpentOtherPayment);
         assert_eq!(later.coin, "RIN");
         assert_eq!(later.confirmed_at, Some(1_800_000_200_000));
         assert!(later.tx_hash == tx(MY_CLAIM).tx_hash(), "not the hash of the claim");
     }
 
-    let later = recovered_later_of_v2(std::slice::from_ref(&refund)).expect("the refund is taken");
+    let later = recovered_later_of_v2(std::slice::from_ref(&refund), TAKER_SWAP_V2_TYPE).expect("the refund is taken");
     assert_eq!(later.action, RecoveredSwapAction::RefundedMyPayment);
     // A claim entry without a transaction does not hide the refund.
     let mut without_tx = claim_entry("RIN", None);
     without_tx.tx_hash = None;
     without_tx.tx_hex = None;
-    let later = recovered_later_of_v2(&[refund, without_tx]).expect("the refund is taken");
+    let later = recovered_later_of_v2(&[refund, without_tx], TAKER_SWAP_V2_TYPE).expect("the refund is taken");
     assert_eq!(later.action, RecoveredSwapAction::RefundedMyPayment);
 }
 
@@ -1227,7 +1251,7 @@ fn t52_30_the_followup_confirms_a_claim_of_version_two_only_by_agreed_reads() {
         );
         assert!(follow_up.follows(&uuid));
     }
-    assert_eq!(recovered_later_of_v2(&node.entries(&uuid)), None);
+    assert_eq!(recovered_later_of_v2(&node.entries(&uuid), TAKER_SWAP_V2_TYPE), None);
 
     let reads = confirmation_reads(vec![Ok(())]);
     block_on(follow_up.round(&node.ctx));
@@ -1236,7 +1260,7 @@ fn t52_30_the_followup_confirms_a_claim_of_version_two_only_by_agreed_reads() {
     assert_eq!(entry.broadcast, RecoveryBroadcast::Found);
     assert_eq!(*reads.borrow(), vec![(tx(MY_CLAIM).tx_hex(), 1)]);
     assert_eq!(warnings_with(&uuid, "is confirmed by agreed reads"), 1);
-    let later = recovered_later_of_v2(&node.entries(&uuid)).expect("the confirmed claim is taken");
+    let later = recovered_later_of_v2(&node.entries(&uuid), TAKER_SWAP_V2_TYPE).expect("the confirmed claim is taken");
     assert_eq!(later.action, RecoveredSwapAction::SpentOtherPayment);
 
     block_on(follow_up.round(&node.ctx));
@@ -1262,7 +1286,7 @@ fn t52_30_the_followup_leaves_a_mined_and_failed_claim_of_version_two_alone() {
     );
     assert_eq!(reads.borrow().len(), 1);
     assert_eq!(node.the_entry(&uuid).confirmed_at, None);
-    assert_eq!(recovered_later_of_v2(&node.entries(&uuid)), None);
+    assert_eq!(recovered_later_of_v2(&node.entries(&uuid), TAKER_SWAP_V2_TYPE), None);
     assert!(!follow_up.follows(&uuid));
     assert_eq!(rebroadcasts.load(Ordering::SeqCst), 0, "a claim was broadcast");
 }
@@ -1426,28 +1450,67 @@ fn taker_source() -> String { squeezed(include_str!("taker_swap_v2.rs")) }
 
 fn maker_source() -> String { squeezed(include_str!("maker_swap_v2.rs")) }
 
-/// CRD ch.52, the status note of 2026-12-22 after R34, item 8: the premise of the claim filter of version two
-/// ([`recovered_later_of_v2`]), that the maker's recovery of version two never ends with a claim. The stub coin has no
-/// operations of version two, so the maker's recovery is not run and its source is checked instead. The only action
-/// the maker's source answers is the refund of the maker payment, it names no claim and notes no failed send itself,
-/// and the trace of the attempt is used only by the refund's failed send, which notes a refund.
+/// CRD ch.52, the status note of 2026-12-22 after R34, item 8, as changed by claim care by chain time, step A2: the
+/// maker's recovery of version two now ends with a claim in one place only, the broadcast of its recorded claim at the
+/// 30-day end of the care, so the claim filter of version two ([`recovered_later_of_v2`]) depends on the role. In the
+/// source: the maker's recovery answers the refund of the maker payment and that one claim, it notes no failed send
+/// itself, and the trace of the attempt is used only by the refund's failed send, which notes a refund.
 #[test]
-fn t52_30_the_makers_recovery_of_version_two_never_ends_with_a_claim() {
+fn t52_30_the_makers_recovery_of_version_two_claims_only_at_the_end_of_the_claim_care() {
     let maker = maker_source();
-    assert!(!maker.contains("SpentOtherPayment"), "the maker's source names a claim");
-    assert_eq!(maker.matches("RecoveredSwapAction::").count(), 1);
-    assert_eq!(maker.matches("RecoveredSwap{").count(), 1);
+    assert_eq!(maker.matches("RecoveredSwapAction::SpentOtherPayment").count(), 1);
+    assert!(maker.contains(&squeezed(
+        "ClaimRecovery::Broadcast(Ok(_)) => Ok(super::RecoveredSwap {
+            action: super::RecoveredSwapAction::SpentOtherPayment,"
+    )));
+    assert_eq!(maker.matches("RecoveredSwapAction::").count(), 2);
+    assert_eq!(maker.matches("RecoveredSwap{").count(), 2);
     assert!(maker.contains(&squeezed(
         "MakerRefundAttempt::Refunded(refund_tx) => Ok(super::RecoveredSwap {
             action: super::RecoveredSwapAction::RefundedMyPayment,"
     )));
     assert_eq!(maker.matches("send_failed(").count(), 0);
-    assert_eq!(maker.matches("trace").count(), 2);
-    // The parameter is the last one: its trailing comma is squeezed away.
-    assert!(maker.contains("trace:&super::RecoveryStages)"));
     assert!(maker.contains("failed.note_in(trace,sm.maker_coin.ticker());"));
+    assert_eq!(maker.matches("failed.note_in(").count(), 1);
     let v2 = squeezed(include_str!("one_host_v2.rs"));
     assert!(v2.contains("trace.send_failed(RecoveredSwapAction::RefundedMyPayment,ticker,self.kept.clone());"));
+}
+
+/// The claim filter of version two by role (claim care by chain time, step A2): a maker record with a claim that is
+/// not confirmed and then a refund shows the refund, as the maker refunds only after its claim lost; a maker record
+/// with a confirmed claim shows the claim; the taker's rule is unchanged, and an unconfirmed claim hides its refunds.
+#[test]
+fn t52_30_the_claim_filter_of_version_two_depends_on_the_role() {
+    let claim = claim_entry("RIN", None);
+    let refund = refund_entry("KMD");
+    let confirmed = claim_entry("RIN", Some(1_800_000_200_000));
+
+    let later = recovered_later_of_v2(&[claim.clone(), refund.clone()], MAKER_SWAP_V2_TYPE)
+        .expect("the maker's refund after a lost claim is taken");
+    assert_eq!(later.action, RecoveredSwapAction::RefundedMyPayment);
+    assert_eq!(later.coin, "KMD");
+    assert_eq!(
+        recovered_later_of_v2(std::slice::from_ref(&claim), MAKER_SWAP_V2_TYPE),
+        None
+    );
+    for attempts in [vec![confirmed.clone()], vec![confirmed.clone(), refund.clone()]] {
+        let later = recovered_later_of_v2(&attempts, MAKER_SWAP_V2_TYPE).expect("the confirmed claim is taken");
+        assert_eq!(later.action, RecoveredSwapAction::SpentOtherPayment);
+        assert_eq!(later.confirmed_at, Some(1_800_000_200_000));
+    }
+
+    assert_eq!(
+        recovered_later_of_v2(&[claim.clone(), refund.clone()], TAKER_SWAP_V2_TYPE),
+        None,
+        "the taker's refund was shown next to an unconfirmed claim"
+    );
+    let later = recovered_later_of_v2(&[confirmed, refund.clone()], TAKER_SWAP_V2_TYPE).expect("the confirmed claim");
+    assert_eq!(later.action, RecoveredSwapAction::SpentOtherPayment);
+    // Without a claim both roles take the refund.
+    for swap_type in [MAKER_SWAP_V2_TYPE, TAKER_SWAP_V2_TYPE] {
+        let later = recovered_later_of_v2(std::slice::from_ref(&refund), swap_type).expect("the refund is taken");
+        assert_eq!(later.action, RecoveredSwapAction::RefundedMyPayment);
+    }
 }
 
 /// CRD ch.52, the status note of 2026-12-22 after R34, item 4,
@@ -1477,8 +1540,8 @@ fn t52_30_the_makers_look_is_strict_in_its_source() {
     let look = squeezed(
         "let look = sm
             .taker_coin
-            .find_taker_payment_spend_tx(&taker_payment_tx, self.taker_coin_start_block, wait_until);
-        let found = match strict(look).await {",
+            .find_taker_payment_spend_tx(taker_payment_tx, taker_coin_start_block, wait_until);
+        match strict(look).await {",
     );
     assert!(maker.contains(&look), "the maker's look does not run strict");
 }
