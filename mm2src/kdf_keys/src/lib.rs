@@ -52,12 +52,17 @@ lazy_static! {
 }
 
 /// A Bitcoin-family `script_pubkey` hash payload. Either a 20-byte
-/// `RIPEMD160(SHA256(pubkey|script))` (used by P2PKH/P2SH/P2WPKH) or a
-/// 32-byte `SHA256(script)` (used by P2WSH).
+/// `RIPEMD160(SHA256(pubkey|script))` (used by P2PKH/P2SH/P2WPKH), a
+/// 32-byte `SHA256(script)` (used by P2WSH), or the 32-byte program of a
+/// witness version 1 (Taproot) output.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum AddressHashEnum {
     AddressHash(H160),
     WitnessScriptHash(H256),
+    /// The 32-byte program of a witness version 1 (Taproot, BIP-341) output. A kind of its own, distinct from the
+    /// version 0 script hash of the same length: it is written only as an `OP_1 <32 bytes>` script and as a Bech32m
+    /// address (BIP-350), never in a version 0 form (CRD ch.38 R38.6.2a item 3).
+    WitnessV1Program(H256),
 }
 
 impl AddressHashEnum {
@@ -69,6 +74,7 @@ impl AddressHashEnum {
         match self {
             AddressHashEnum::AddressHash(h) => h.copy_from_slice(src),
             AddressHashEnum::WitnessScriptHash(s) => s.copy_from_slice(src),
+            AddressHashEnum::WitnessV1Program(p) => p.copy_from_slice(src),
         }
     }
 
@@ -76,11 +82,14 @@ impl AddressHashEnum {
         match self {
             AddressHashEnum::AddressHash(h) => h.to_vec(),
             AddressHashEnum::WitnessScriptHash(s) => s.to_vec(),
+            AddressHashEnum::WitnessV1Program(p) => p.to_vec(),
         }
     }
 
     pub fn is_address_hash(&self) -> bool { matches!(self, AddressHashEnum::AddressHash(_)) }
     pub fn is_witness_script_hash(&self) -> bool { matches!(self, AddressHashEnum::WitnessScriptHash(_)) }
+    /// True for the program of a witness version 1 (Taproot) output.
+    pub fn is_witness_v1_program(&self) -> bool { matches!(self, AddressHashEnum::WitnessV1Program(_)) }
 }
 
 impl fmt::Display for AddressHashEnum {
@@ -88,6 +97,7 @@ impl fmt::Display for AddressHashEnum {
         match self {
             AddressHashEnum::AddressHash(h) => f.write_str(&h.to_string()),
             AddressHashEnum::WitnessScriptHash(s) => f.write_str(&s.to_string()),
+            AddressHashEnum::WitnessV1Program(p) => f.write_str(&p.to_string()),
         }
     }
 }

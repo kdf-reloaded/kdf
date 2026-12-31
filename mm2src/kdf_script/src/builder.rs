@@ -41,11 +41,17 @@ impl Builder {
             .into_script()
     }
 
-    /// `OP_0 <hash>` — works for both P2WPKH (20-byte hash) and P2WSH
-    /// (32-byte hash); the hash size disambiguates.
+    /// `OP_0 <hash>` for P2WPKH (20-byte hash) and P2WSH (32-byte hash);
+    /// `OP_1 <32-byte program>` for a witness version 1 (Taproot) program.
+    /// The kind of the hash decides the version, so a version 1 program is
+    /// never written as a version 0 script.
     pub fn build_witness_script(address: &AddressHashEnum) -> Script {
+        let version = match address {
+            AddressHashEnum::AddressHash(_) | AddressHashEnum::WitnessScriptHash(_) => Opcode::OP_0,
+            AddressHashEnum::WitnessV1Program(_) => Opcode::OP_1,
+        };
         Builder::default()
-            .push_opcode(Opcode::OP_0)
+            .push_opcode(version)
             .push_bytes(&address.to_vec())
             .into_script()
     }

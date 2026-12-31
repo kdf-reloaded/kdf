@@ -471,6 +471,7 @@ impl<'a> UtxoConfBuilder<'a> {
         let is_pos = self.is_pos();
         let is_posv = self.is_posv();
         let segwit = self.segwit();
+        let taproot_send = self.taproot_send();
         let force_min_relay_fee = self.conf["force_min_relay_fee"].as_bool().unwrap_or(false);
         let mtp_block_count = self.mtp_block_count();
         let estimate_fee_mode = self.estimate_fee_mode();
@@ -520,6 +521,7 @@ impl<'a> UtxoConfBuilder<'a> {
             sign_message_prefix,
             bech32_hrp,
             segwit,
+            taproot_send,
             wif_prefix,
             tx_version,
             default_address_format,
@@ -770,6 +772,9 @@ impl<'a> UtxoConfBuilder<'a> {
     fn is_posv(&self) -> bool { self.conf["isPoSV"].as_u64() == Some(1) }
 
     fn segwit(&self) -> bool { self.conf["segwit"].as_bool().unwrap_or(false) }
+
+    /// The `taproot_send` key (CRD ch.38 R38.6.2a item 1): `false` unless the entry has it as `true`.
+    fn taproot_send(&self) -> bool { self.conf["taproot_send"].as_bool().unwrap_or(false) }
 
     fn mtp_block_count(&self) -> NonZeroU64 {
         json::from_value(self.conf["mtp_block_count"].clone()).unwrap_or(KMD_MTP_BLOCK_COUNT)

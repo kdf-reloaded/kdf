@@ -92,9 +92,25 @@ async fn electrum_subscription_targets(coin: &MmCoinEnum) -> Option<(ElectrumCli
     }
 }
 
+/// The watched address of the balance stream. A Taproot address is refused by name (CRD ch.38 R38.6.2a item 7):
+/// the stream watches the node's own addresses, and none of them is a Taproot address.
+fn watched_utxo_address(fields: &UtxoCoinFields, address: &str) -> Result<coins::utxo::Address, String> {
+    refuse_taproot_watch(address_from_str_unchecked(fields, address)?)
+}
+
+fn refuse_taproot_watch(address: coins::utxo::Address) -> Result<coins::utxo::Address, String> {
+    if address.hash.is_witness_v1_program() {
+        return Err(format!(
+            "A Taproot address cannot be watched by the balance stream: {}",
+            address
+        ));
+    }
+    Ok(address)
+}
+
 /// Script hash of a single Iguana-derivation address, if there is one.
 fn single_address_script_hash(fields: &UtxoCoinFields, address: Option<String>) -> Option<String> {
-    let address = address_from_str_unchecked(fields, &address?).ok()?;
+    let address = watched_utxo_address(fields, &address?).ok()?;
     Some(hex::encode(electrum_script_hash(&output_script(
         &address,
         ScriptType::P2PKH,
@@ -156,15 +172,15 @@ fn electrum_utxo_watch_address(coin: &MmCoinEnum) -> Option<String> {
 async fn watched_balance(coin: &MmCoinEnum, watched_address: &Option<String>) -> Result<coins::CoinBalance, String> {
     match (coin, watched_address.as_deref()) {
         (MmCoinEnum::UtxoCoin(c), Some(address)) if !c.as_ref().rpc_client.is_native() => {
-            let address = address_from_str_unchecked(c.as_ref(), address)?;
+            let address = watched_utxo_address(c.as_ref(), address)?;
             utxo_address_balance(c, &address).await.map_err(|e| e.to_string())
         },
         (MmCoinEnum::QtumCoin(c), Some(address)) if !c.as_ref().rpc_client.is_native() => {
-            let address = address_from_str_unchecked(c.as_ref(), address)?;
+            let address = watched_utxo_address(c.as_ref(), address)?;
             utxo_address_balance(c, &address).await.map_err(|e| e.to_string())
         },
         (MmCoinEnum::Bch(c), Some(address)) if !c.as_ref().rpc_client.is_native() => {
-            let address = address_from_str_unchecked(c.as_ref(), address)?;
+            let address = watched_utxo_address(c.as_ref(), address)?;
             utxo_address_balance(c, &address).await.map_err(|e| e.to_string())
         },
         _ => with_caller(RequestCaller::Stream, coin.my_balance().compat())
@@ -460,6 +476,24 @@ pub async fn enable_balance(
 #[cfg(test)]
 mod tests {
     use super::should_emit_balance_event;
+
+    /// CRD ch.38 R38.6.2a item 7: the balance stream refuses a Taproot address by name and keeps a version 0 one.
+    #[test]
+    fn a_taproot_address_is_not_watched() {
+        use coins::utxo::{Address, ChecksumType};
+
+        let taproot = "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0";
+        let address = Address::from_segwitaddress(taproot, ChecksumType::DSHA256, 0, 0).unwrap();
+        let refusal = super::refuse_taproot_watch(address).unwrap_err();
+        assert_eq!(
+            refusal,
+            format!("A Taproot address cannot be watched by the balance stream: {taproot}")
+        );
+
+        let p2wpkh = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
+        let address = Address::from_segwitaddress(p2wpkh, ChecksumType::DSHA256, 0, 0).unwrap();
+        assert_eq!(super::refuse_taproot_watch(address).unwrap().to_string(), p2wpkh);
+    }
 
     #[test]
     fn emits_when_watched_address_changes() {

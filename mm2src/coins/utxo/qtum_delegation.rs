@@ -243,6 +243,13 @@ impl QtumCoin {
                 reason: "Qtum doesn't support delegation for segwit".to_string(),
             });
         }
+        // CRD ch.38 R38.6.2a item 7: the staker becomes the 20-byte hash of a contract call, which a Taproot address
+        // does not have.
+        if utxo_common::is_taproot_address(&request.address) {
+            return MmError::err(DelegationError::AddressError(
+                "A delegation cannot be made to a Taproot address".to_owned(),
+            ));
+        }
         if let Some(staking_addr) = self.am_i_currently_staking().await.mm_err(Into::into)? {
             return MmError::err(DelegationError::AlreadyDelegating(staking_addr));
         }

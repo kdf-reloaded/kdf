@@ -875,6 +875,10 @@ pub struct UtxoCoinConf {
     /// will be the Segwit (starting from 3 for BTC case) instead of legacy
     /// https://en.bitcoin.it/wiki/Segregated_Witness
     pub segwit: bool,
+    /// The optional `taproot_send` key, `false` when it is absent: the coins file states that witness version 1
+    /// (Taproot) is active on the coin's chain. With `segwit` and a `bech32_hrp` it lets a withdraw pay to a Taproot
+    /// address (CRD ch.38 R38.6.2a item 1); see [`UtxoCoinConf::sends_to_taproot`].
+    pub taproot_send: bool,
     /// Does coin require transactions to be notarized to be considered as confirmed?
     /// https://komodoplatform.com/security-delayed-proof-of-work-dpow/
     pub requires_notarization: AtomicBool,
@@ -966,6 +970,10 @@ pub struct UtxoCoinConf {
 }
 
 impl UtxoCoinConf {
+    /// Whether a withdraw of this coin may pay to a Taproot address: only with `segwit`, a `bech32_hrp` and
+    /// `taproot_send` all set (CRD ch.38 R38.6.2a item 1).
+    pub fn sends_to_taproot(&self) -> bool { self.segwit && self.bech32_hrp.is_some() && self.taproot_send }
+
     /// The PoSV time of a transaction this coin builds now: the current time for a PoSV coin whose
     /// transaction version is above 1 (the versions that carry the field), `None` for every other coin.
     pub fn posv_time_now(&self) -> Option<u32> {
@@ -1043,6 +1051,9 @@ pub enum UnsupportedAddr {
     HrpError { ticker: String, hrp: String },
     #[display(fmt = "Segwit not activated in the config for {}", _0)]
     SegwitNotActivated(String),
+    /// CRD ch.38 R38.6.2a item 6: a Taproot address on a coin that does not opt in.
+    #[display(fmt = "Taproot addresses are not enabled for {}", _0)]
+    TaprootNotEnabled(String),
 }
 
 impl From<UnsupportedAddr> for WithdrawError {
@@ -2526,6 +2537,13 @@ where
     }
 
     let addresses = coin.addresses_from_script(&script)?;
+    // CRD ch.38 R38.6.2a item 8: no output to a Taproot address is handed to a hardware wallet.
+    if addresses.iter().any(|address| address.hash.is_witness_v1_program()) {
+        return Err(
+            "hardware_wallet:unsupported_script_signing_mode: Trezor signing of an output to a Taproot address is not supported"
+                .to_owned(),
+        );
+    }
     if addresses.len() != 1 {
         return Err(format!(
             "hardware_wallet:invalid_response: expected one output address for Trezor signing, found {}",
@@ -3145,6 +3163,11 @@ where
 }
 
 pub fn output_script(address: &Address, script_type: ScriptType) -> Script {
+    // CRD ch.38 R38.6.2a item 3: a version 1 program is written only as `OP_1 <program>`, whatever the address format
+    // and the script type, so it never reaches a P2PKH or a P2SH script over its 32 bytes.
+    if address.hash.is_witness_v1_program() {
+        return Builder::build_witness_script(&address.hash);
+    }
     match address.addr_format {
         UtxoAddressFormat::Segwit => Builder::build_witness_script(&address.hash),
         _ => match script_type {
@@ -3152,6 +3175,7 @@ pub fn output_script(address: &Address, script_type: ScriptType) -> Script {
             ScriptType::P2SH => Builder::build_p2sh(&address.hash),
             ScriptType::P2WPKH => Builder::build_witness_script(&address.hash),
             ScriptType::P2WSH => Builder::build_witness_script(&address.hash),
+            ScriptType::P2TR => Builder::build_witness_script(&address.hash),
         },
     }
 }
