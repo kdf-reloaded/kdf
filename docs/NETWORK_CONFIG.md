@@ -29,7 +29,7 @@ The original AtomicDEX network.
 | Minimum fee | Taker coin's minimum transaction amount (no additional network floor) |
 | Burn | KMD taker only — three ranges on the dust-floored total: at or below dust, a single fee output for exactly dust; above dust with a 75% share at or above dust, a 75%/25% fee/OP_RETURN split; otherwise a fee output of exactly dust and an OP_RETURN burn of the remainder |
 | No-fee waiver key | `0369aa10c061cd9e085f4adb7399375ba001b54136145cb748eb4c48657be13153` — a taker whose taker-coin swap public key equals this value pays no DEX fee, on both swap protocols, independently of the burn setting above |
-| Version-two no-fee tickers | `KMD` — a version-two swap with KMD on either side of the pair carries no dex fee |
+| Version-two no-fee tickers | None — a version-two swap pays the same dex fee as a legacy swap of the same pair, also with KMD |
 | Hardcoded seed nodes | None — provide `"seednodes"` in MM2.json |
 
 **Operator note:** a node on netid 8762 has no default seed nodes. Without `"seednodes"` in
@@ -43,12 +43,13 @@ converts to a 1,000-base-unit fee output and a 158-base-unit OP_RETURN output,
 matching a `v2.6.0-beta` node on the wire (issue #11) — not the 868/289 an
 earlier revision of this project produced.
 
-The version-two no-fee ticker exemption is now wired into the version-two
-swap machinery itself (both roles, before and after negotiation): a
-version-two swap with `KMD` on either side carries `NoFee` end to end, and
-the taker-payment-spend preimage takes the single-output `NoFee` layout.
-Previously the accessor existed but nothing in the version-two path consulted
-it.
+A version-two swap with `KMD` on either side pays the same dex fee as a
+legacy swap of the same pair: the discounted rate, with the split above.
+The `v2.6.0-beta` reference carries no dex fee for such a version-two swap.
+This project does not follow it, since version-two swaps run only between
+KDF Reloaded nodes and one fee rule serves both versions (CRD
+ch.16, status note of 2027-01-01 after R12B). A taker whose key is the
+waiver key still pays no dex fee.
 
 ### netid 6133 — GLEEC DEX
 
