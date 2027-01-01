@@ -246,10 +246,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   2026-12-31 after R52.
 - **A version-two swap with KMD on netid 8762 pays the same dex fee as a legacy swap.** A version-two swap with KMD
   on either side carried no dex fee on netid 8762. It now carries the dex fee of a legacy swap of the same pair: the
-  discounted KMD rate, of which a quarter is burned. One fee rule serves both versions, and a version-two swap starts
-  only between two KDF Reloaded nodes. A taker whose key is the network's waiver key still pays no dex fee, on both
-  versions. Netid 6133 is unchanged. Detail: PR #807; plan `v2-swap-start-path` section 3 item 11; CRD ch.16,
-  status note of 2027-01-01 after R12B.
+  discounted KMD rate; with KMD as the taker coin part of it is burned, as in a legacy swap. One fee rule serves both
+  versions, and a version-two swap starts only between two KDF Reloaded nodes. A taker whose key is the network's
+  waiver key still pays no dex fee, on both versions. Netid 6133 is unchanged. Detail: PR #807; plan
+  `v2-swap-start-path` section 3 item 11; CRD ch.16, status note of 2027-01-01 after R12B.
 
 ### Fixed
 

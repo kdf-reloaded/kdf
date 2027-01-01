@@ -361,8 +361,10 @@ takes the `NoFee` layout of R16.
 > This project's version-two no-fee ticker set is empty on both netids,
 > so R12B never yields `NoFee`. On netid 8762 a version-two swap with KMD
 > on either side carries the same dex fee as a legacy swap of the same
-> pair: the chapter-08 R8 descriptor, the discounted KMD rate with its
-> burn share (`WithBurn`). The reasons: a version-two swap starts only
+> pair, at the discounted KMD rate: with KMD as the taker coin the
+> chapter-08 R8 descriptor, whose burn part follows its three ranges
+> (`WithBurn`); with KMD as the maker coin the standard descriptor
+> (`Standard`). The reasons: a version-two swap starts only
 > between two nodes of this project (chapter 13, the status note
 > *Version two only between nodes of this project* at the end of
 > §13.7B), so no reference peer has to agree on the fee; and one fee

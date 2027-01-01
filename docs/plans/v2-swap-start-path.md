@@ -212,5 +212,5 @@ put no mark on the wire.
     by itself, and the readers of version-two spends.
 - 2027-01-01, maintainer:
   - The version-two KMD exemption of CRD ch.16 R12B is dropped now: on netid 8762 a version-two swap with KMD pays
-    the same dex fee as a legacy swap (the discounted rate, a quarter burned). The hook for a no-fee ticker set
-    stays. No new capability word.
+    the same dex fee as a legacy swap (the discounted rate; with KMD as the taker coin part of it is burned, as in
+    a legacy swap). The hook for a no-fee ticker set stays. No new capability word.
