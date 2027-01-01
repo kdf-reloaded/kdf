@@ -7324,7 +7324,8 @@ mod swap_v2_funding_spend_tests {
     }
 
     /// §15.5.6 step 3 — the preimage has a single output whose `script_pubkey`
-    /// is P2SH of the taker-payment redeem script, with value `funding_value - fee`.
+    /// is P2SH of the taker-payment redeem script, with the taker-payment value
+    /// it is given; the rest of the funding (here `FEE`) is the fee.
     #[test]
     fn should_build_funding_spend_preimage_with_expected_output_layout() {
         let fields = utxo_coin_fields_for_test(UtxoRpcClientEnum::Native(native_client_for_test()), None, false);
@@ -7336,8 +7337,8 @@ mod swap_v2_funding_spend_tests {
             maker_kp().public(),
         )
         .unwrap();
-        let signer =
-            build_funding_spend_preimage_tx(&fields, &funding, &taker_payment_redeem, FEE).expect("build preimage");
+        let signer = build_funding_spend_preimage_tx(&fields, &funding, &taker_payment_redeem, FUNDING_VALUE - FEE)
+            .expect("build preimage");
 
         assert_eq!(signer.outputs.len(), 1, "expected single P2SH(taker_payment) output");
         let expected_p2sh = Builder::build_p2sh(&dhash160(&taker_payment_redeem).into()).to_bytes();
@@ -7366,8 +7367,8 @@ mod swap_v2_funding_spend_tests {
         .unwrap();
         let funding_redeem =
             taker_funding_script(FUNDING_TIME_LOCK, &TAKER_SECRET_HASH, kp.public(), maker_kp().public()).unwrap();
-        let signer =
-            build_funding_spend_preimage_tx(&fields, &funding, &taker_payment_redeem, FEE).expect("build preimage");
+        let signer = build_funding_spend_preimage_tx(&fields, &funding, &taker_payment_redeem, FUNDING_VALUE - FEE)
+            .expect("build preimage");
         let sig = sign_funding_spend_input(&signer, &funding_redeem, &kp, &fields).expect("sign");
 
         // Recompute the cooperative-branch sighash and verify the supplied sig.
@@ -8443,8 +8444,10 @@ mod swap_v2_pre_burn_tests {
 /// CRD ch.15 R16/R17 regression (issue #11 batch 2): the version-two funding
 /// amount MUST be trading + premium + the dex-fee *total spend amount* (fee
 /// + burn for `WithBurn`, zero for `NoFee`), not `fee_amount()` alone, which
-/// silently omitted the burn leg. `send_taker_funding` (R16) and
-/// `validate_taker_funding` (R17) share the formula.
+/// silently omitted the burn leg. `send_taker_funding` (R16) uses it, and
+/// `validate_taker_funding` (R17), the funding spend and its check take the
+/// taker payment from `v2_taker_payment_value`, the same total spend without
+/// the premium.
 ///
 /// This is a source-shape regression pin rather than an end-to-end test:
 /// `send_taker_funding` broadcasts and `validate_taker_funding`'s
@@ -8456,8 +8459,20 @@ fn ch15_r16_r17_funding_amount_uses_total_spend_amount_not_fee_amount() {
     let src = include_str!("utxo_common/utxo_common_swap.rs");
     assert_eq!(
         src.matches("&args.dex_fee.total_spend_amount().to_decimal()").count(),
-        2,
-        "send_taker_funding (R16) and validate_taker_funding (R17) must both use total_spend_amount()"
+        1,
+        "send_taker_funding (R16) must use total_spend_amount()"
+    );
+    assert_eq!(
+        src.matches("trading_amount + &dex_fee.total_spend_amount().to_decimal()")
+            .count(),
+        1,
+        "the taker payment value must use total_spend_amount()"
+    );
+    assert_eq!(
+        src.matches("v2_taker_payment_value(decimals, &args.trading_amount, args.dex_fee)")
+            .count(),
+        1,
+        "validate_taker_funding (R17) must take the taker payment value"
     );
     assert!(
         !src.contains("&args.dex_fee.fee_amount().to_decimal()"),
@@ -9226,7 +9241,8 @@ mod spend_refusal_tests {
         assert_reaches_builder(result, &built, "v2 maker payment spend above the fee");
     }
 
-    /// CRD ch.15 R21 step 2: the funding value shall be at least the spend fee plus the coin's dust.
+    /// CRD ch.15 R21 step 2: the taker payment shall be at least the coin's dust, and the funding shall hold more than
+    /// the taker payment, so that the spend pays a fee.
     #[test]
     fn t60_5_v2_funding_spend_requires_fee_plus_dust() {
         let fields = utxo_coin_fields_for_test(UtxoRpcClientEnum::Native(native_client_for_test()), None, false);
@@ -9241,14 +9257,23 @@ mod spend_refusal_tests {
             });
             tx
         };
-        let at_minimum = SPEND_FEE + dust;
-        assert!(matches!(
-            build_funding_spend_preimage_tx(&fields, &funding_with(at_minimum - 1), &redeem, SPEND_FEE),
-            Err(crate::TxGenError::PrevOutputTooLow)
-        ));
-        let signer = build_funding_spend_preimage_tx(&fields, &funding_with(at_minimum), &redeem, SPEND_FEE)
-            .expect("fee plus dust is enough");
-        assert_eq!(signer.outputs[0].value, dust);
+        assert!(
+            matches!(
+                build_funding_spend_preimage_tx(&fields, &funding_with(SPEND_FEE + dust), &redeem, dust - 1),
+                Err(crate::TxGenError::PrevOutputTooLow)
+            ),
+            "a taker payment below the dust is refused"
+        );
+        assert!(
+            matches!(
+                build_funding_spend_preimage_tx(&fields, &funding_with(dust), &redeem, dust),
+                Err(crate::TxGenError::PrevOutputTooLow)
+            ),
+            "a funding that leaves no fee is refused"
+        );
+        let signer = build_funding_spend_preimage_tx(&fields, &funding_with(SPEND_FEE + dust), &redeem, dust)
+            .expect("a dust taker payment with a fee is built");
+        assert!(signer.outputs[0].value == dust, "the taker payment is the dust");
     }
 }
 
@@ -14563,8 +14588,8 @@ mod zec_v5_wiring {
         assert_eq!(signer.transaction_branch_id(), BRANCH_ID);
         sign_taker_payment_spend_input(&signer, &redeem, &taker, &fields, 3).unwrap();
 
-        let fee = 1_000;
-        let signer = build_funding_spend_preimage_tx(&fields, &payment, &redeem, fee).unwrap();
+        let taker_payment_value = 999_000;
+        let signer = build_funding_spend_preimage_tx(&fields, &payment, &redeem, taker_payment_value).unwrap();
         assert_eq!(signer.inputs[0].amount, 1_000_000);
         assert_eq!(signer.inputs[0].script_pubkey, Some(Script::from(spent_script)));
     }
@@ -14638,7 +14663,7 @@ mod zec_v5_wiring {
         assert!(maker.public().verify(&maker_digest, &maker_sig).unwrap());
 
         // The funding spend: the first signer signs `SIGHASH_ALL`, the receiver verifies and signs the same digest.
-        let signer = build_funding_spend_preimage_tx(&fields, &spent_tx, &redeem, 1_000).unwrap();
+        let signer = build_funding_spend_preimage_tx(&fields, &spent_tx, &redeem, 999_000).unwrap();
         let taker_sig = sign_funding_spend_input(&signer, &redeem, &taker, &fields).unwrap();
         let recorded = with_spent_output_recorded(&over_the_wire(&signer), &spent_output, BRANCH_ID);
         let digest = recorded
@@ -14800,6 +14825,8 @@ mod received_preimage_spent_output {
         let funding_redeem =
             taker_funding_script(FUNDING_TIME_LOCK as u32, &TAKER_SECRET_HASH, &taker_pub, &maker_pub).unwrap();
         let funding_tx = paying_tx(&receiver, &Builder::build_p2sh(&dhash160(&funding_redeem).into()));
+        // The taker payment holds 900_000 + 10_000 of the 1_000_000 the funding holds; the rest is the premium.
+        let dex_fee = DexFee::Standard(MmNumber::from((10_000u64, 100_000_000u64)));
         let args = GenTakerFundingSpendArgs {
             funding_tx: &funding_tx,
             maker_pub: &maker_pub,
@@ -14808,6 +14835,8 @@ mod received_preimage_spent_output {
             taker_secret_hash: &TAKER_SECRET_HASH,
             taker_payment_time_lock: PAYMENT_TIME_LOCK,
             maker_secret_hash: &MAKER_SECRET_HASH,
+            dex_fee: &dex_fee,
+            trading_amount: MmNumber::from((900_000u64, 100_000_000u64)).to_decimal(),
         };
         let authored = block_on(gen_taker_funding_spend_preimage(&author, &args, UNIQUE_DATA)).unwrap();
         let in_memory = authored.preimage.0;
@@ -18284,6 +18313,10 @@ mod saved_payment_tests;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "v2_saved_send_tests.rs"]
 mod v2_saved_send_tests;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "v2_funding_premium_tests.rs"]
+mod v2_funding_premium_tests;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "taproot_send_tests.rs"]

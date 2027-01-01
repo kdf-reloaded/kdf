@@ -1925,6 +1925,7 @@ mod docker_tests {
             rel_coin_fee,
             taker_fee,
             fee_to_send_taker_fee,
+            fee_to_spend_taker_funding: None,
             total_fees: vec![my_coin_total_fee, my_coin1_total_fee],
         });
         assert_eq!(expected, actual.result);
@@ -1960,6 +1961,7 @@ mod docker_tests {
             rel_coin_fee,
             taker_fee,
             fee_to_send_taker_fee,
+            fee_to_spend_taker_funding: None,
             total_fees: vec![my_coin_total_fee, my_coin1_total_fee],
         });
         assert_eq!(expected, actual.result);

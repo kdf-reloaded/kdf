@@ -1003,6 +1003,25 @@ pub enum ValidateSwapV2TxError {
     #[display(fmt = "Overflow: {}", _0)]
     Overflow(String),
 }
+/// Why one read of the least fee the maker takes for the spend of a version-two taker funding gave no value.
+#[derive(Clone, Debug, Display, PartialEq, Eq)]
+pub enum FundingSpendMinFeeError {
+    /// The read could not be made: no connected server, a transport or connection error, a timeout. The same read
+    /// can be made again later.
+    #[display(fmt = "the minimum fee of the funding spend could not be read yet: {}", _0)]
+    NotReady(String),
+    /// The Electrum server `server` answered with an error or with an answer that does not parse, and the coin has
+    /// another server that has not given such an answer: the read can be made on that one at once.
+    #[display(
+        fmt = "an Electrum server gave no usable minimum fee of the funding spend: {}",
+        reason
+    )]
+    BadAnswer { server: String, reason: String },
+    /// No read can give the minimum: the node answered with an error or an unreadable answer, or every server of
+    /// the coin has.
+    #[display(fmt = "the minimum fee of the funding spend could not be read: {}", _0)]
+    Refused(String),
+}
 /// Error validating a taker funding spend preimage.
 #[derive(Debug, Display)]
 pub enum ValidateTakerFundingSpendPreimageError {

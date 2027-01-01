@@ -492,6 +492,9 @@ pub struct TakerPreimage {
     pub rel_coin_fee: TradeFeeForTest,
     pub taker_fee: TradeFeeForTest,
     pub fee_to_send_taker_fee: TradeFeeForTest,
+    /// The fee of the spend of the taker funding, only in the answer for a pair this node tags version two.
+    #[serde(default)]
+    pub fee_to_spend_taker_funding: Option<TradeFeeForTest>,
     // the order of fees is not deterministic
     pub total_fees: Vec<TotalTradeFeeForTest>,
 }

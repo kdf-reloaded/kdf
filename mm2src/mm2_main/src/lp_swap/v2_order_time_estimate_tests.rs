@@ -1,7 +1,8 @@
 //! The order-time estimate of the fee to send a taker's payment. For a pair that this node's own decision runs as a
 //! version-two swap, `buy`/`sell` and `trade_preimage` ask the paying coin's estimate for the whole taker funding, the
-//! volume and the dex fee's total spend, as the first state of the version-two taker does. For a pair the decision
-//! runs as legacy, and at the start of a legacy swap, they ask it for the volume alone, as before.
+//! volume, the dex fee's total spend and the premium (the taker's own fee of the spend of the funding), as the first
+//! state of the version-two taker does, and the balance check asks for the premium with the volume. For a pair the
+//! decision runs as legacy, and at the start of a legacy swap, they ask it for the volume alone, as before.
 //!
 //! The coins are UTXO coins over scripted native daemons. The taker coin `T` lists two unspent outputs: the first
 //! covers the volume and the fee to send it but not the whole funding, so the funding needs a second input and its
@@ -9,7 +10,8 @@
 //! available, so a check can be judged right at the amount it requires.
 
 use super::*;
-use crate::mm2::lp_swap::v2_start_read_reasons_tests::{Daemon, BLOCK_AND_SEND_FEE};
+use crate::mm2::lp_swap::v2_start_read_reasons_tests::{Daemon, BLOCK_AND_SEND_FEE,
+                                                       BLOCK_AND_SEND_FEE_WITHOUT_RELAY_FEE};
 use crate::mm2::lp_swap::{reserve_v2_amount, LockedAmountV2Kind};
 use coins::{MmCoin, TestCoin};
 use common::block_on;
@@ -49,9 +51,12 @@ struct Pair {
     _daemons: [Daemon; 2],
 }
 
-fn pair(v2_setting: bool) -> Pair {
+fn pair(v2_setting: bool) -> Pair { pair_answering(v2_setting, BLOCK_AND_SEND_FEE) }
+
+/// [`pair`] with a daemon of `T` that answers the methods `taker_answers`.
+fn pair_answering(v2_setting: bool, taker_answers: &'static [&'static str]) -> Pair {
     let ctx = node(v2_setting);
-    let taker_daemon = Daemon::start_listing(BLOCK_AND_SEND_FEE, TAKER_UNSPENTS);
+    let taker_daemon = Daemon::start_listing(taker_answers, TAKER_UNSPENTS);
     let maker_daemon = Daemon::start_listing(BLOCK_AND_SEND_FEE, MAKER_UNSPENTS);
     let paying = taker_daemon.coin(&ctx, "T", false);
     let other = maker_daemon.coin(&ctx, "M", false);
@@ -74,10 +79,15 @@ fn required_besides_send_fee(paying: &MmCoinEnum, other_ticker: &str, stage: Fee
     &(&volume() + &dex_fee) + &fee_to_send_dex_fee
 }
 
-/// What the version-two taker funding of the order holds: the volume and the dex fee's total spend.
+/// The premium of a version-two taker funding of `T`: its own fee of the spend of the funding, 1000 base units per
+/// kilobyte over 496 bytes.
+fn premium() -> MmNumber { MmNumber::from("0.00000496") }
+
+/// What the version-two taker funding of the order holds: the volume, the dex fee's total spend and the premium.
 fn funding(paying: &MmCoinEnum, other_ticker: &str) -> MmNumber {
     let net_cfg = net_config_or_panic(8762);
-    &volume() + &compute_dex_fee_v2_from_coin(net_cfg, &**paying, other_ticker, &volume()).total_spend_amount()
+    let dex_fee = compute_dex_fee_v2_from_coin(net_cfg, &**paying, other_ticker, &volume()).total_spend_amount();
+    &(&volume() + &dex_fee) + &premium()
 }
 
 /// The coin's estimate of the fee to send a payment of `amount`.
@@ -166,10 +176,48 @@ fn a_version_two_order_is_checked_with_the_send_fee_of_the_whole_funding() {
     );
 
     let enough = pair(true);
-    leave_available(&enough.ctx, &(&besides + &funding_fee));
+    leave_available(&enough.ctx, &(&(&besides + &premium()) + &funding_fee));
     assert!(
         order_check(&enough.ctx, &enough.paying, &enough.other).is_ok(),
-        "a balance that covers the funding's send fee is refused"
+        "a balance that covers the premium and the funding's send fee is refused"
+    );
+}
+
+/// The premium at order time, `buy`/`sell` and `trade_preimage`: a balance that covers the volume, the dex fee, the
+/// fee to send the dex fee and the fee to send the whole funding, but not the premium the funding holds, is refused;
+/// one that covers the premium too passes.
+#[test]
+fn a_version_two_order_and_its_preview_ask_for_the_premium() {
+    let stage = FeeApproxStage::OrderIssue;
+    let (_, funding_fee) = estimates(stage.clone());
+    let short = pair(true);
+    let besides = required_besides_send_fee(&short.paying, "M", stage);
+    leave_available(&short.ctx, &(&besides + &funding_fee));
+    assert!(
+        refused_for_t(order_check(&short.ctx, &short.paying, &short.other)),
+        "an order that covers all but the premium is not refused"
+    );
+    let enough = pair(true);
+    leave_available(&enough.ctx, &(&(&besides + &funding_fee) + &premium()));
+    assert!(
+        order_check(&enough.ctx, &enough.paying, &enough.other).is_ok(),
+        "an order that covers the premium too is refused"
+    );
+
+    let stage = FeeApproxStage::TradePreimage;
+    let (_, funding_fee) = estimates(stage.clone());
+    let short = pair(true);
+    let besides = required_besides_send_fee(&short.paying, "M", stage);
+    leave_available(&short.ctx, &(&besides + &funding_fee));
+    assert!(
+        preview_refused_for_t(preview(&short)),
+        "a preview that covers all but the premium is not refused"
+    );
+    let enough = pair(true);
+    leave_available(&enough.ctx, &(&(&besides + &funding_fee) + &premium()));
+    assert!(
+        preview(&enough).is_ok(),
+        "a preview that covers the premium too is refused"
     );
 }
 
@@ -198,7 +246,8 @@ fn a_version_two_preview_reports_and_checks_the_send_fee_of_the_whole_funding() 
 }
 
 /// Test 3: for a version-two pair the preview and the `buy`/`sell` check use one estimate. The fee the preview reports
-/// is the one at which each check turns: a balance that covers it passes both, one smallest unit less fails both.
+/// is the one at which each check turns: a balance that covers it, with the premium, passes both, one smallest unit
+/// less fails both.
 #[test]
 fn the_preview_and_the_order_check_of_a_version_two_pair_use_one_estimate() {
     let reported = preview(&pair(true))
@@ -208,12 +257,12 @@ fn the_preview_and_the_order_check_of_a_version_two_pair_use_one_estimate() {
 
     for (short_by, case) in [(MmNumber::from(0), "covered"), (one_sat(), "one unit short")] {
         let for_preview = pair(true);
-        let besides = required_besides_send_fee(&for_preview.paying, "M", FeeApproxStage::TradePreimage);
+        let besides = &required_besides_send_fee(&for_preview.paying, "M", FeeApproxStage::TradePreimage) + &premium();
         leave_available(&for_preview.ctx, &(&(&besides + &reported) - &short_by));
         let preview_passes = preview(&for_preview).is_ok();
 
         let for_order = pair(true);
-        let besides = required_besides_send_fee(&for_order.paying, "M", FeeApproxStage::OrderIssue);
+        let besides = &required_besides_send_fee(&for_order.paying, "M", FeeApproxStage::OrderIssue) + &premium();
         leave_available(&for_order.ctx, &(&(&besides + &reported) - &short_by));
         let order_passes = order_check(&for_order.ctx, &for_order.paying, &for_order.other).is_ok();
 
@@ -294,6 +343,34 @@ fn a_legacy_pair_on_a_version_two_node_asks_for_the_volume_alone() {
     );
 }
 
+/// N2: the premium of a version-two pair reads the relay fee of the paying coin, though `T` does not force it. When
+/// that read fails, the `buy`/`sell` check and the preview are refused with a transport error, not judged with a
+/// premium of zero; with the setting off the order reads no premium and passes.
+#[test]
+fn a_failed_relay_fee_read_refuses_a_version_two_order_and_its_preview() {
+    let v2 = pair_answering(true, BLOCK_AND_SEND_FEE_WITHOUT_RELAY_FEE);
+    assert!(
+        matches!(
+            order_check(&v2.ctx, &v2.paying, &v2.other).map_err(MmError::into_inner),
+            Err(CheckBalanceError::Transport(_))
+        ),
+        "the order check of a version-two pair is not refused with a transport error"
+    );
+    assert!(
+        matches!(
+            preview(&v2).map_err(MmError::into_inner),
+            Err(TradePreimageRpcError::Transport(_))
+        ),
+        "the preview of a version-two pair is not refused with a transport error"
+    );
+
+    let legacy = pair_answering(false, BLOCK_AND_SEND_FEE_WITHOUT_RELAY_FEE);
+    assert!(
+        order_check(&legacy.ctx, &legacy.paying, &legacy.other).is_ok(),
+        "a legacy order, which reads no premium, is refused"
+    );
+}
+
 /// Test 2, the legacy swap start: on a node whose local decision runs the pair as version two, a swap that runs the
 /// legacy machine estimates the fee to send its payment for the volume alone, and its `Started` event carries that
 /// estimate.
@@ -341,4 +418,147 @@ fn the_legacy_swap_start_asks_for_the_volume_alone_on_a_version_two_node() {
         stored_fee.amount != funding_fee,
         "the legacy start estimates for the whole funding"
     );
+}
+
+/// The answer of `trade_preimage` for `preview`, as JSON, before the amounts are cut at the coins' decimals.
+fn answer_json(answer: TakerTradePreimage) -> Json {
+    json::to_value(crate::mm2::lp_swap::trade_preimage::TradePreimageResponse::from(answer)).unwrap()
+}
+
+/// The total of the answer `shown` for `coin`, as its amount and its required balance.
+fn total_of(shown: &Json, coin: &str) -> (MmNumber, MmNumber) {
+    let Some(total) = shown["total_fees"]
+        .as_array()
+        .and_then(|totals| totals.iter().find(|total| total["coin"] == coin))
+    else {
+        panic!("the answer has no total for the coin");
+    };
+    let amount: MmNumber = json::from_value(total["amount_fraction"].clone()).unwrap();
+    let required: MmNumber = json::from_value(total["required_balance_fraction"].clone()).unwrap();
+    (amount, required)
+}
+
+/// The member names of the answer `shown`, sorted.
+fn members(shown: &Json) -> Vec<String> {
+    let Some(object) = shown.as_object() else {
+        panic!("the answer is not an object");
+    };
+    let mut names: Vec<String> = object.keys().cloned().collect();
+    names.sort();
+    names
+}
+
+/// Today's members of the answer of a taker preview.
+const TAKER_MEMBERS: [&str; 5] = [
+    "base_coin_fee",
+    "fee_to_send_taker_fee",
+    "rel_coin_fee",
+    "taker_fee",
+    "total_fees",
+];
+
+/// The preview of a version-two pair lists the premium as its own fee in the taker coin and counts it in the total of
+/// that coin, in the amount and in the required balance. The balance check counts it once: a balance of the volume
+/// and the required balance of the total passes, one smallest unit less is refused.
+#[test]
+fn a_version_two_preview_lists_the_premium_as_its_own_fee() {
+    let answer = preview(&pair(true)).unwrap_or_else(|_| panic!("the preview of a covered order fails"));
+    let Some(premium_fee) = answer.fee_to_spend_taker_funding.clone() else {
+        panic!("the preview of a version-two pair lists no fee of the funding spend");
+    };
+    assert!(
+        premium_fee.coin == "T",
+        "the fee of the funding spend is not in the taker coin"
+    );
+    assert!(
+        premium_fee.amount == premium(),
+        "the fee of the funding spend is not the premium"
+    );
+    assert!(
+        !premium_fee.paid_from_trading_vol,
+        "the fee of the funding spend is paid from the volume"
+    );
+    let without = &(&answer.taker_fee.amount + &answer.base_coin_fee.amount) + &answer.fee_to_send_taker_fee.amount;
+    let shown = answer_json(answer);
+    let mut expected_members: Vec<String> = TAKER_MEMBERS.iter().map(|m| m.to_string()).collect();
+    expected_members.push("fee_to_spend_taker_funding".to_owned());
+    expected_members.sort();
+    assert!(members(&shown) == expected_members, "the answer has other members");
+    assert!(
+        shown["fee_to_spend_taker_funding"]["coin"] == "T",
+        "the member is not in the taker coin"
+    );
+    let (amount, required) = total_of(&shown, "T");
+    let with_premium = &without + &premium();
+    assert!(
+        amount == with_premium,
+        "the total of the taker coin does not count the premium"
+    );
+    assert!(
+        required == with_premium,
+        "the required balance of the taker coin does not count the premium"
+    );
+
+    for short_by in [MmNumber::from(0), one_sat()] {
+        let node = pair(true);
+        leave_available(&node.ctx, &(&(&volume() + &required) - &short_by));
+        let passes = preview(&node).is_ok();
+        assert!(
+            passes == (short_by == MmNumber::from(0)),
+            "the preview does not turn at the volume and the required balance"
+        );
+    }
+}
+
+/// A legacy pair answers as before: no member for the funding spend, today's members, and totals of the fees of
+/// today. The maker preview of either node answers with today's members.
+#[test]
+fn a_legacy_preview_and_a_maker_preview_answer_as_before() {
+    let answer = preview(&pair(false)).unwrap_or_else(|_| panic!("the preview of a covered order fails"));
+    assert!(
+        answer.fee_to_spend_taker_funding.is_none(),
+        "the preview of a legacy pair lists a fee of the funding spend"
+    );
+    let today = &(&answer.taker_fee.amount + &answer.base_coin_fee.amount) + &answer.fee_to_send_taker_fee.amount;
+    let rel_fee = answer.rel_coin_fee.clone();
+    let shown = answer_json(answer);
+    assert!(
+        members(&shown) == TAKER_MEMBERS,
+        "the answer of a legacy pair has other members"
+    );
+    let (amount, required) = total_of(&shown, "T");
+    assert!(
+        amount == today && required == today,
+        "the total of the taker coin of a legacy pair changed"
+    );
+    let (amount, required) = total_of(&shown, "M");
+    let required_today = if rel_fee.paid_from_trading_vol {
+        MmNumber::from(0)
+    } else {
+        rel_fee.amount.clone()
+    };
+    assert!(
+        amount == rel_fee.amount && required == required_today,
+        "the total of the other coin of a legacy pair changed"
+    );
+
+    for v2_setting in [false, true] {
+        let node = pair(v2_setting);
+        let req: TradePreimageRequest = json::from_value(json!({
+            "base": "T", "rel": "M", "swap_method": "setprice", "price": "1", "volume": VOLUME,
+        }))
+        .unwrap();
+        let answer = block_on(crate::mm2::lp_swap::maker_swap_trade_preimage(
+            &node.ctx,
+            req,
+            node.paying.clone(),
+            node.other.clone(),
+        ))
+        .unwrap_or_else(|_| panic!("the maker preview fails"));
+        let shown = json::to_value(crate::mm2::lp_swap::trade_preimage::TradePreimageResponse::from(answer)).unwrap();
+        assert!(
+            members(&shown) == ["base_coin_fee", "rel_coin_fee", "total_fees"],
+            "the maker preview has other members"
+        );
+    }
 }
