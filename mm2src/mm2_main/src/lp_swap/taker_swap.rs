@@ -54,7 +54,8 @@ use coins::saved_payment::SwapPaymentArgs;
 use coins::swap_evidence::is_undetermined;
 use coins::{is_tron_ticker_without_swaps, lp_coinfind, CanRefundHtlc, ClaimGasStep, DexFee, FeeApproxStage,
             FoundSwapTxSpend, LegacyClaimant, MmCoinEnum, OwnPaymentLook, PaymentBlockLock, PaymentInstructions,
-            ReadMode, TradeFee, TradePreimageValue, TransactionFut, ValidatePaymentInput};
+            ReadMode, TakerCoinSwapOpsV2, TradeFee, TradePreimageError, TradePreimageValue, TransactionFut,
+            ValidatePaymentInput};
 use common::custom_futures::FutureTimerExt;
 use common::executor::Timer;
 use common::log::log_crate::Level;
@@ -2307,6 +2308,8 @@ impl TakerSwap {
             fee_to_send_dex_fee: fee_to_send_dex_fee.clone(),
             taker_payment_trade_fee: taker_payment_trade_fee.clone(),
             maker_payment_spend_trade_fee: maker_payment_spend_trade_fee.clone(),
+            // A legacy swap has no funding and so no premium.
+            funding_premium: MmNumber::default(),
         };
         // CRD ch.35, status note of 2026-12-27 after T35.69, item 1: a swap start reads fresh.
         let check_balance_f = check_balance_for_taker_swap(
@@ -5524,22 +5527,51 @@ pub struct TakerSwapPreparedParams {
     fee_to_send_dex_fee: TradeFee,
     taker_payment_trade_fee: TradeFee,
     maker_payment_spend_trade_fee: TradeFee,
+    /// The premium a version-two taker funding holds on top of the volume and the dex fee (see
+    /// [`taker_order_funding_premium`]); zero for a legacy swap. The balance check asks for it with the volume.
+    funding_premium: MmNumber,
+}
+
+/// The premium the taker funding of an order of `my_coin` for `other_coin` holds, estimated at order time.
+///
+/// When this node's own decision for a new order of the pair is version two (`new_order_swap_version`), it is the
+/// taker's fee of the spend of the funding into the taker payment, read with the coin's own fee policy, the same read a
+/// version-two swap start makes for the premium. Otherwise it is zero, as a legacy swap has no funding. Version two runs
+/// here only for a standard UTXO coin, so any other coin gets zero.
+async fn taker_order_funding_premium(
+    ctx: &MmArc,
+    my_coin: &MmCoinEnum,
+    other_coin: &MmCoinEnum,
+) -> MmResult<MmNumber, TradePreimageError> {
+    if new_order_swap_version(ctx, my_coin, other_coin).version != TPU_SWAP_VERSION {
+        return Ok(MmNumber::default());
+    }
+    match my_coin {
+        MmCoinEnum::UtxoCoin(coin) => coin.taker_funding_spend_fee_v2().await.map(MmNumber::from),
+        _ => Ok(MmNumber::default()),
+    }
 }
 
 /// The amount whose send fee is estimated at order time for a taker order of `volume` of `my_coin` for `other_coin`.
 ///
 /// When this node's own decision for a new order of the pair is version two (`new_order_swap_version`, the decision
-/// that sets the order's tag; it reads both coins alike), the amount is what the taker funding holds: the volume and
-/// the dex fee's total spend, from the pubkey-blind version-two dex fee, before the swap's own key is known. A new
-/// swap carries no premium (`TakerSwapStateMachine::new_fresh`), so none is added. If the other side turns the match
-/// into a legacy swap, this estimate is the higher one. Otherwise the amount is the volume, as for a legacy swap.
-fn taker_order_send_amount(ctx: &MmArc, my_coin: &MmCoinEnum, other_coin: &MmCoinEnum, volume: &MmNumber) -> MmNumber {
+/// that sets the order's tag; it reads both coins alike), the amount is what the taker funding holds: the volume, the
+/// dex fee's total spend, from the pubkey-blind version-two dex fee, before the swap's own key is known, and the
+/// `funding_premium` (see [`taker_order_funding_premium`]). If the other side turns the match into a legacy swap, this
+/// estimate is the higher one. Otherwise the amount is the volume, as for a legacy swap.
+fn taker_order_send_amount(
+    ctx: &MmArc,
+    my_coin: &MmCoinEnum,
+    other_coin: &MmCoinEnum,
+    volume: &MmNumber,
+    funding_premium: &MmNumber,
+) -> MmNumber {
     if new_order_swap_version(ctx, my_coin, other_coin).version != TPU_SWAP_VERSION {
         return volume.clone();
     }
     let net_cfg = net_config_or_panic(ctx.netid());
     let dex_fee = compute_dex_fee_v2_from_coin(net_cfg, &**my_coin, other_coin.ticker(), volume);
-    volume + &dex_fee.total_spend_amount()
+    &(volume + &dex_fee.total_spend_amount()) + funding_premium
 }
 
 /// Checks the balances of a taker swap of `volume` of `my_coin` for `other_coin`.
@@ -5580,7 +5612,10 @@ pub async fn check_balance_for_taker_swap(
                 .get_fee_to_send_taker_fee_by_mode(dex_fee.to_decimal(), stage.clone(), send_fee_mode)
                 .await
                 .mm_err(|e| CheckBalanceError::from_trade_preimage_error(e, my_coin.ticker()))?;
-            let send_amount = taker_order_send_amount(ctx, my_coin, other_coin, &volume);
+            let funding_premium = taker_order_funding_premium(ctx, my_coin, other_coin)
+                .await
+                .mm_err(|e| CheckBalanceError::from_trade_preimage_error(e, my_coin.ticker()))?;
+            let send_amount = taker_order_send_amount(ctx, my_coin, other_coin, &volume, &funding_premium);
             let preimage_value = TradePreimageValue::Exact(send_amount.to_decimal());
             let taker_payment_trade_fee = my_coin
                 .get_sender_trade_fee_by_mode(preimage_value, stage.clone(), mode)
@@ -5596,6 +5631,7 @@ pub async fn check_balance_for_taker_swap(
                 fee_to_send_dex_fee,
                 taker_payment_trade_fee,
                 maker_payment_spend_trade_fee,
+                funding_premium,
             }
         },
     };
@@ -5605,6 +5641,8 @@ pub async fn check_balance_for_taker_swap(
         fee_to_send_dex_fee: params.fee_to_send_dex_fee,
     };
 
+    // A version-two taker funding holds the premium on top of the volume, so the balance must cover both.
+    let volume = &volume + &params.funding_premium;
     check_my_coin_balance_for_swap(
         ctx,
         my_coin,
@@ -5631,6 +5669,10 @@ pub struct TakerTradePreimage {
     pub taker_fee: TradeFee,
     /// The miner fee is paid to send the dex fee.
     pub fee_to_send_taker_fee: TradeFee,
+    /// The fee of the spend of the taker funding into the taker payment, in the taker coin: the premium the funding
+    /// holds ([`taker_order_funding_premium`]). Only for a pair whose order this node tags version two; `None`
+    /// otherwise.
+    pub fee_to_spend_taker_funding: Option<TradeFee>,
 }
 
 pub async fn taker_swap_trade_preimage(
@@ -5709,7 +5751,18 @@ pub async fn taker_swap_trade_preimage(
 
     // CRD ch.35, status note of 2026-12-27 after T35.69, item 4: `trade_preimage` reads through the cache. The
     // estimate is the one the balance check below gets, so the preview and `buy`/`sell` ask for the same amount.
-    let send_amount = taker_order_send_amount(ctx, &my_coin, &other_coin, &my_coin_volume);
+    let funding_premium = taker_order_funding_premium(ctx, &my_coin, &other_coin)
+        .await
+        .mm_err(|e| TradePreimageRpcError::from_trade_preimage_error(e, my_coin_ticker))?;
+    // The premium is its own fee of the answer for a pair whose order this node tags version two, the decision of
+    // `taker_order_funding_premium`; the balance check below counts it once, with the volume.
+    let fee_to_spend_taker_funding = (new_order_swap_version(ctx, &my_coin, &other_coin).version == TPU_SWAP_VERSION)
+        .then(|| TradeFee {
+            coin: my_coin_ticker.to_owned(),
+            amount: funding_premium.clone(),
+            paid_from_trading_vol: false,
+        });
+    let send_amount = taker_order_send_amount(ctx, &my_coin, &other_coin, &my_coin_volume, &funding_premium);
     let preimage_value = TradePreimageValue::Exact(send_amount.to_decimal());
     let my_coin_trade_fee = my_coin
         .get_sender_trade_fee_by_mode(preimage_value, stage.clone(), ReadMode::Cached)
@@ -5726,6 +5779,7 @@ pub async fn taker_swap_trade_preimage(
         fee_to_send_dex_fee: fee_to_send_taker_fee.clone(),
         taker_payment_trade_fee: my_coin_trade_fee.clone(),
         maker_payment_spend_trade_fee: other_coin_trade_fee.clone(),
+        funding_premium,
     };
     check_balance_for_taker_swap(
         ctx,
@@ -5773,6 +5827,7 @@ pub async fn taker_swap_trade_preimage(
         rel_coin_fee,
         taker_fee,
         fee_to_send_taker_fee,
+        fee_to_spend_taker_funding,
     })
 }
 

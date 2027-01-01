@@ -1327,6 +1327,38 @@ pub trait TakerCoinSwapOpsV2: ParseCoinAssocTypes + CommonSwapOpsV2 + Send + Syn
 
     async fn validate_taker_funding(&self, args: ValidateTakerFundingArgs<'_, Self>) -> ValidateSwapV2TxResult;
 
+    /// The taker's fee of the spend of its funding into the taker payment, under its own fee policy, in coin units.
+    /// The taker funding holds it on top of the volume and the dex fee (the premium), so that the spend pays its own
+    /// fee and the taker payment holds the volume and the dex fee exactly.
+    ///
+    /// # Errors
+    ///
+    /// When the coin's fee cannot be read.
+    async fn taker_funding_spend_fee_v2(&self) -> MmResult<BigDecimal, TradePreimageError>;
+
+    /// One read of the least fee the maker takes for the spend of the taker funding, in coin units. `skip` names the
+    /// Electrum servers that already gave an error or an unreadable answer to this read; another server is asked then.
+    ///
+    /// # Errors
+    ///
+    /// [`FundingSpendMinFeeError`]: whether the read can be made again, on another server, or not at all.
+    async fn funding_spend_min_fee_v2(&self, skip: &[String]) -> Result<BigDecimal, FundingSpendMinFeeError>;
+
+    /// The premium a taker funding holds, in coin units: the value of its funding output less the exact value of the
+    /// taker payment (`trading_amount` and the dex fee's total spend). Nothing is read from the network; the maker
+    /// asks it only of a funding it has validated, to show the premium in its record.
+    ///
+    /// `None` says that the coin has no such premium or the funding does not show one, which is the default. Only
+    /// the standard UTXO coin answers it.
+    fn taker_funding_premium_v2(
+        &self,
+        _funding_tx: &Self::Tx,
+        _dex_fee: &DexFee,
+        _trading_amount: &BigDecimal,
+    ) -> Option<BigDecimal> {
+        None
+    }
+
     async fn refund_taker_funding_timelock(&self, args: RefundTakerPaymentArgs<'_>)
         -> Result<Self::Tx, TransactionErr>;
 

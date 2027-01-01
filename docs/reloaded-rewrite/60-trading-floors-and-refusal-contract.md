@@ -410,6 +410,28 @@ coin's minimum transaction amount. For every family that can swap
 (§60.3), reloaded's value equals the reference's; the requirement is
 that it stays so (R60.6.6).
 
+> **Status note (2027-01-01, Reloaded-original, clean side; maintainer's
+> decisions of 2027-01-01).** *The version-two funding holds a premium.*
+> In this project the version-two taker now pays the fee of its funding
+> spend, as a premium in the funding
+> ([Chapter 15](15-swap-v2-utxo-path.md), the status note of 2027-01-01
+> after R22). No existing sentence is changed; where the two rules below
+> say otherwise, this note applies.
+>
+> 1. *The version-two bullet of R60.5.4.* The funding output is no
+>    longer checked for an exact value. It must hold the dex fee and the
+>    trading volume, the taker payment, plus a premium of at least the
+>    maker's minimum fee of the funding spend and more than zero. A lower
+>    value aborts the swap on the maker side before the maker pays, as
+>    the bullet says; a higher one passes.
+> 2. *Row 6 of R60.5.6.* The funding spend now pays exactly the taker
+>    payment and takes its fee from the premium, so its build refuses
+>    when the taker payment is below the coin's dust or when the funding
+>    holds nothing above it. The outcome column is unchanged.
+> 3. *The dex fee floor.* The dex fee inside the taker payment is the
+>    same figure as before, so the agreement on a small trade described
+>    above is unchanged.
+
 **R60.5.5 (W5) — no volume refusal at negotiation.** Neither protocol
 refuses a swap at negotiation or start because its volume, or its volume
 net of any fee, is below a floor or a dust limit. The legacy maker's
@@ -1440,3 +1462,7 @@ the bound value satisfies.
   were written by a context that never read the forbidden corpus, from the maintainer's decisions of 2026-12-22,
   R60.4.6 item 5 as cleared and this repository's own code. They take no forbidden-class input and need no Dirty Gate
   pass. Implemented in PR #702.
+- *Reloaded-original addition (2027-01-01), clean side.* The note of 2027-01-01 under R60.5.4 was written by a
+  context that never read the forbidden corpus, from the maintainer's decisions of 2027-01-01, chapter 15 and its
+  status note of 2027-01-01 after R22, and this repository's own code. It takes no forbidden-class input and needs
+  no Dirty Gate pass. No cleared sentence was edited.

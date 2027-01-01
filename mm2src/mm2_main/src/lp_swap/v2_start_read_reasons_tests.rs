@@ -2,25 +2,24 @@
 //! with the reason of that read, for either role. Each test makes a fresh run of a machine over two UTXO coins whose
 //! scripted native daemons answer only some methods, so that exactly one of the four reads fails: the start height
 //! of the maker coin, the start height of the taker coin, the fee to send the role's own payment, and the fee to
-//! spend the incoming payment. Two more taker tests check that the estimate of the fee to send the taker funding is
-//! asked for the whole amount the funding holds: the volume, the dex fee and the premium; two further ones run with a
-//! premium that is not zero.
+//! spend the incoming payment; the taker's read of its premium, its own fee of the spend of the funding, is a fifth.
+//! Two more taker tests check that the estimate of the fee to send the taker funding is asked for the whole amount
+//! the funding holds: the volume, the dex fee and the premium; two further ones check the premium itself, in the
+//! estimate, in the `Initialized` event and in a resumed machine.
 
-use super::chain_places::{check_swap_room, is_qrc20, release_swap_places, taker_places, SwapLeg};
 use super::maker_swap_v2::{MakerSwapEvent, MakerSwapStateMachine};
-use super::swap_v2_common::{AbortReason, FreshSwapV2, MakerSwapStorage, SwapRecreateCtx, TakerSwapStorage};
+use super::swap_v2_common::{AbortReason, MakerSwapStorage, SwapRecreateCtx, TakerSwapStorage};
 use super::swap_v2_pb::MakerNegotiation;
 use super::swap_v2_start::{start_maker_swap_v2, start_taker_swap_v2};
 use super::swap_v2_start_tests::{assert_released, fresh_start, node_with_network};
-use super::taker_swap_v2::{Initialize, TakerSwapEvent, TakerSwapStateMachine};
+use super::taker_swap_v2::{TakerSwapEvent, TakerSwapStateMachine};
 use super::SwapsContext;
 use coins::utxo::utxo_standard::UtxoStandardCoin;
-use coins::{CommonSwapOpsV2, DexFee, FeeApproxStage, MmCoin, MmCoinEnum, TradePreimageValue};
+use coins::{CommonSwapOpsV2, FeeApproxStage, MmCoin, MmCoinEnum, TradePreimageValue};
 use common::block_on;
 use common::mm_number::MmNumber;
 use db_common::sqlite::rusqlite::params;
 use mm2_core::mm_ctx::MmArc;
-use mm2_state_machine::prelude::StateMachineTrait;
 use mm2_state_machine::storable_state_machine::{StateMachineStorage, StorableStateMachine};
 use serde_json::{json, Value as Json};
 use std::io::{Read as _, Write as _};
@@ -34,9 +33,15 @@ use uuid::Uuid;
 const REFUSAL: &str = "the scripted daemon does not answer";
 
 /// The methods a daemon answers so that the start-height read of its coin succeeds.
-const BLOCK: &[&str] = &["getblockcount"];
-/// The methods a daemon answers so that the start-height read and the send-fee estimate of its coin succeed.
-pub(super) const BLOCK_AND_SEND_FEE: &[&str] = &["getblockcount", "listunspent", "importaddress"];
+pub(super) const BLOCK: &[&str] = &["getblockcount"];
+/// The methods a daemon answers so that the start-height read of its coin and the read of its relay fee, which the
+/// taker's premium takes, succeed.
+const BLOCK_AND_RELAY_FEE: &[&str] = &["getblockcount", "getnetworkinfo"];
+/// The methods a daemon answers so that the start-height read and the send-fee estimate of its coin succeed, and the
+/// read of its relay fee, which the taker's premium takes.
+pub(super) const BLOCK_AND_SEND_FEE: &[&str] = &["getblockcount", "listunspent", "importaddress", "getnetworkinfo"];
+/// [`BLOCK_AND_SEND_FEE`] without the relay fee: the taker's premium cannot be read.
+pub(super) const BLOCK_AND_SEND_FEE_WITHOUT_RELAY_FEE: &[&str] = &["getblockcount", "listunspent", "importaddress"];
 
 /// The unspent outputs a daemon lists unless a test gives its own: one, larger than any volume of these tests.
 const ONE_LARGE_UNSPENT: &[&str] = &["100"];
@@ -60,6 +65,12 @@ fn answer(method: &str, params: &Json, answered: &[&str], unspents: &[&str]) -> 
     }
     match method {
         "getblockcount" => Ok(json!(1000)),
+        // A relay fee of 1000 base units per kilobyte, the coin's own fee rate.
+        "getnetworkinfo" => Ok(json!({
+            "connections": 8, "localaddresses": [], "localservices": "0000000000000409", "networks": [],
+            "protocolversion": 70016, "relayfee": 0.00001, "subversion": "/stub/", "timeoffset": 0,
+            "version": 250000, "warnings": "",
+        })),
         "importaddress" => Ok(Json::Null),
         "listunspent" => Ok(Json::Array(
             unspents
@@ -219,11 +230,19 @@ fn cases(role: Role) -> [Case; 4] {
             taker_coin_answers: BLOCK,
             reason: "FailedToGetTakerPaymentSpendFee",
         }),
-        Role::Taker => (both_blocks("FailedToGetTakerPaymentFee"), Case {
-            maker_coin_answers: BLOCK,
-            taker_coin_answers: BLOCK_AND_SEND_FEE,
-            reason: "FailedToGetMakerPaymentSpendFee",
-        }),
+        // The taker coin answers its relay fee, so that the taker's premium is read before its send fee fails.
+        Role::Taker => (
+            Case {
+                maker_coin_answers: BLOCK,
+                taker_coin_answers: BLOCK_AND_RELAY_FEE,
+                reason: "FailedToGetTakerPaymentFee",
+            },
+            Case {
+                maker_coin_answers: BLOCK,
+                taker_coin_answers: BLOCK_AND_SEND_FEE,
+                reason: "FailedToGetMakerPaymentSpendFee",
+            },
+        ),
     };
     [
         Case {
@@ -268,14 +287,18 @@ fn stored_events(ctx: &MmArc, uuid: &Uuid) -> Json {
 /// Runs a fresh swap of `role` for `case` and checks what R12 binds for the failed read: the record holds the one
 /// event `Aborted` with the case's reason, whose text carries the error of the read, in the reference form;
 /// nothing is reserved or held afterwards; nothing was sent; and the record refuses resume.
-fn check_case(role: Role, case: &Case) {
+fn check_case(role: Role, case: &Case) { check_case_forcing(role, case, role == Role::Taker, role == Role::Maker) }
+
+/// [`check_case`] with the coins `M` and `T` forcing the node's minimum relay fee as `maker_forces` and
+/// `taker_forces` say.
+fn check_case_forcing(role: Role, case: &Case, maker_forces: bool, taker_forces: bool) {
     let (ctx, _rx) = node_with_network();
     let (maker_daemon, taker_daemon) = (
         Daemon::start(case.maker_coin_answers),
         Daemon::start(case.taker_coin_answers),
     );
-    let m = maker_daemon.coin(&ctx, "M", role == Role::Taker);
-    let t = taker_daemon.coin(&ctx, "T", role == Role::Maker);
+    let m = maker_daemon.coin(&ctx, "M", maker_forces);
+    let t = taker_daemon.coin(&ctx, "T", taker_forces);
     let uuid = Uuid::new_v4();
     let recreate_ctx = SwapRecreateCtx {
         maker_coin: utxo(&m),
@@ -372,14 +395,36 @@ fn each_failed_read_of_the_takers_first_state_aborts_with_its_own_reason() {
     }
 }
 
+/// The taker's read of its premium, its own fee of the spend of the funding: the premium is at least the node's
+/// minimum relay fee, also for a taker coin that does not force it, so a taker coin whose daemon does not answer its
+/// relay fee cannot read it, and the swap ends with its own reason before anything is reserved or sent.
+#[test]
+fn a_failed_read_of_the_takers_premium_aborts_with_its_own_reason() {
+    let case = Case {
+        maker_coin_answers: BLOCK,
+        taker_coin_answers: BLOCK_AND_SEND_FEE_WITHOUT_RELAY_FEE,
+        reason: "FailedToGetTakerFundingSpendFee",
+    };
+    check_case_forcing(Role::Taker, &case, false, false);
+}
+
 // The send-fee estimate of the taker funding --------------------------------------------------------------------
 
 /// The taker volume of `fresh_start`.
 fn taker_volume() -> MmNumber { MmNumber::from("20") }
 
+/// The premium of a taker coin of these tests: its own fee of the spend of the funding, 1000 base units per kilobyte
+/// over 496 bytes.
+pub(super) fn funding_premium() -> MmNumber { MmNumber::from("0.00000496") }
+
 /// What the taker funding of the swap `uuid` over `taker_coin`, as `fresh_start` builds it, holds: the volume, the
-/// total dex-fee spend and the premium, which is zero there.
-fn funding_amount(ctx: &MmArc, uuid: Uuid, taker_coin: &MmCoinEnum) -> MmNumber {
+/// total dex-fee spend and the premium ([`funding_premium`]).
+pub(super) fn funding_amount(ctx: &MmArc, uuid: Uuid, taker_coin: &MmCoinEnum) -> MmNumber {
+    &funding_without_premium(ctx, uuid, taker_coin) + &funding_premium()
+}
+
+/// The volume and the total dex-fee spend of the taker funding of the swap `uuid` over `taker_coin`.
+fn funding_without_premium(ctx: &MmArc, uuid: Uuid, taker_coin: &MmCoinEnum) -> MmNumber {
     let taker_coin = utxo(taker_coin);
     let htlc_pub = taker_coin.try_derive_htlc_pubkey_v2_bytes(uuid.as_bytes()).unwrap();
     let net_config = mm2_net_config::net_config_for(ctx.netid()).unwrap();
@@ -389,7 +434,7 @@ fn funding_amount(ctx: &MmArc, uuid: Uuid, taker_coin: &MmCoinEnum) -> MmNumber 
 }
 
 /// The coin's estimate of the fee to send a payment of `amount` at the swap start, `None` when it fails.
-fn send_fee_estimate(coin: &MmCoinEnum, amount: &MmNumber) -> Option<MmNumber> {
+pub(super) fn send_fee_estimate(coin: &MmCoinEnum, amount: &MmNumber) -> Option<MmNumber> {
     block_on(utxo(coin).get_sender_trade_fee(
         TradePreimageValue::Exact(amount.to_decimal()),
         FeeApproxStage::StartSwap,
@@ -399,7 +444,7 @@ fn send_fee_estimate(coin: &MmCoinEnum, amount: &MmNumber) -> Option<MmNumber> {
 }
 
 /// No daemon of the run was asked to send a transaction.
-fn assert_nothing_sent(daemons: [&Daemon; 2], case: &str) {
+pub(super) fn assert_nothing_sent(daemons: [&Daemon; 2], case: &str) {
     for daemon in daemons {
         assert!(
             !daemon.asked().iter().any(|method| method == "sendrawtransaction"),
@@ -409,7 +454,7 @@ fn assert_nothing_sent(daemons: [&Daemon; 2], case: &str) {
 }
 
 /// The first event of the swap `uuid` once the running swap has stored one, `None` when it stores none in 15 s.
-fn first_stored_event(storage: &TakerSwapStorage, uuid: Uuid) -> Option<TakerSwapEvent> {
+pub(super) fn first_stored_event(storage: &TakerSwapStorage, uuid: Uuid) -> Option<TakerSwapEvent> {
     for _ in 0..300 {
         if let Some(event) = block_on(storage.get_repr(uuid))
             .ok()
@@ -424,7 +469,7 @@ fn first_stored_event(storage: &TakerSwapStorage, uuid: Uuid) -> Option<TakerSwa
 
 /// Ends the running taker swap `uuid`, which waits for the maker negotiation, by a maker negotiation whose start time
 /// is far from the taker's, so that it fails its first check and nothing is sent.
-fn end_with_a_failed_negotiation(ctx: &MmArc, uuid: Uuid, case: &str) {
+pub(super) fn end_with_a_failed_negotiation(ctx: &MmArc, uuid: Uuid, case: &str) {
     let swap_ctx = SwapsContext::from_ctx(ctx).unwrap();
     let mut inboxes = swap_ctx.swap_v2_msgs.lock().unwrap();
     let Some(inbox) = inboxes.get_mut(&uuid) else {
@@ -544,96 +589,59 @@ fn the_takers_stored_send_fee_estimate_is_the_one_for_the_whole_funding() {
     assert_nothing_sent([&maker_daemon, &taker_daemon], CASE);
 }
 
-// A premium that is not zero ------------------------------------------------------------------------------------
+// The premium ------------------------------------------------------------------------------------------------
 
-/// The premium of the tests below.
-fn premium() -> MmNumber { MmNumber::from("1") }
-
-/// `start_taker_swap_v2` for a taker machine whose premium is `premium`. A fresh start has no premium input (CRD ch.52
-/// the status note after R5, item 2), so the machine is built the same way, given the premium, and run through the
-/// same steps: the room check and reservation of the taker's sends, the run from `Initialize`, and the release of the
-/// places on every end.
-async fn start_taker_with_premium(
-    start: FreshSwapV2<UtxoStandardCoin, UtxoStandardCoin>,
-    premium: MmNumber,
-    room_coins: (&MmCoinEnum, &MmCoinEnum),
-) {
-    let ctx = start.ctx.clone();
-    let uuid = start.uuid;
-    let mut machine = TakerSwapStateMachine::new_fresh(start).expect("the test machine is built");
-    machine.taker_premium = premium;
-    let dex_fee = machine.taker_dex_fee().expect("the dex fee of the test machine");
-    let (maker_room_coin, taker_room_coin) = room_coins;
-    let places = taker_places(
-        !matches!(dex_fee, DexFee::NoFee),
-        is_qrc20(maker_room_coin),
-        is_qrc20(taker_room_coin),
-    );
-    let legs = [
-        SwapLeg {
-            coin: taker_room_coin,
-            places: places.taker_coin,
-            amount: (&machine.taker_volume + &dex_fee.total_spend_amount()).to_decimal(),
-        },
-        SwapLeg {
-            coin: maker_room_coin,
-            places: places.maker_coin,
-            amount: 0.into(),
-        },
-    ];
-    if check_swap_room(&ctx, Some(uuid), &legs).await.is_ok() {
-        // The end of the run is read from the record.
-        let _ = machine.run(Box::new(Initialize::default())).await;
-    }
-    release_swap_places(&ctx, &uuid);
+/// `amounts` as one leaked list of decimal texts, for a daemon that lists them for the rest of the test.
+fn leaked_unspents(amounts: &[MmNumber]) -> &'static [&'static str] {
+    let texts: Vec<&'static str> = amounts
+        .iter()
+        .map(|amount| &*Box::leak(amount.to_decimal().to_string().into_boxed_str()))
+        .collect();
+    Box::leak(texts.into_boxed_slice())
 }
 
-/// CRD ch.52 R12, R36 with a premium: the one unspent output of the taker coin covers the volume, the dex fee and the
-/// fee to send them, but not the premium on top. The estimate for the whole funding, premium included, fails, so the
-/// swap ends in `Aborted` with `FailedToGetTakerPaymentFee` before anything is held, and nothing is sent.
+/// The volume and the dex fee of the swap `uuid` with the fee to send them from one unspent output of `T`: an
+/// output of exactly this covers the funding without the premium and the fee to send it, but not the premium on top.
+fn output_short_of_the_premium(uuid: Uuid) -> MmNumber {
+    let (ctx, _rx) = node_with_network();
+    let probe = Daemon::start(BLOCK_AND_SEND_FEE);
+    let t = probe.coin(&ctx, "T", false);
+    let without = funding_without_premium(&ctx, uuid, &t);
+    let Some(fee) = send_fee_estimate(&t, &without) else {
+        panic!("the estimate for the funding without the premium fails");
+    };
+    &without + &fee
+}
+
+/// CRD ch.52 R12, R36 with the premium: the one unspent output of the taker coin covers the volume, the dex fee and
+/// the fee to send them, but not the premium the taker reads at the start (its own fee of the spend of the funding).
+/// The estimate for the whole funding, premium included, fails, so the swap ends in `Aborted` with
+/// `FailedToGetTakerPaymentFee` before anything is held, and nothing is sent.
 #[test]
 fn the_takers_send_fee_estimate_fails_when_the_coin_covers_the_funding_but_not_the_premium() {
     const CASE: &str = "the funding without the premium is covered, the premium is not";
-    const UNSPENT: &str = "20.5";
+    let uuid = Uuid::new_v4();
+    let unspent = output_short_of_the_premium(uuid);
     let (ctx, _rx) = node_with_network();
     let maker_daemon = Daemon::start(BLOCK);
-    let taker_daemon = Daemon::start_listing(BLOCK_AND_SEND_FEE, &[UNSPENT]);
+    let taker_daemon = Daemon::start_listing(BLOCK_AND_SEND_FEE, leaked_unspents(std::slice::from_ref(&unspent)));
     let m = maker_daemon.coin(&ctx, "M", false);
     let t = taker_daemon.coin(&ctx, "T", false);
-    let uuid = Uuid::new_v4();
 
-    // The same amounts with a premium of zero pass the estimate and fit the one output; with the premium they do not.
-    let funding = funding_amount(&ctx, uuid, &t);
-    let funding_fee = send_fee_estimate(&t, &funding);
+    // The same amounts without the premium pass the estimate and fit the one output; with the premium they do not.
+    let without = funding_without_premium(&ctx, uuid, &t);
     assert!(
-        funding_fee.is_some(),
+        send_fee_estimate(&t, &without).is_some(),
         "{CASE}: the estimate for the funding without the premium fails"
     );
     assert!(
-        funding_fee.is_some_and(|fee| &funding + &fee <= MmNumber::from(UNSPENT)),
-        "{CASE}: the output does not cover the funding without the premium and its send fee"
-    );
-    let with_premium = &funding + &premium();
-    assert!(
-        with_premium > MmNumber::from(UNSPENT),
-        "{CASE}: the output covers the funding with the premium"
-    );
-    assert!(
-        send_fee_estimate(&t, &with_premium).is_none(),
+        send_fee_estimate(&t, &funding_amount(&ctx, uuid, &t)).is_none(),
         "{CASE}: the estimate for the funding with the premium succeeds"
     );
 
-    block_on(start_taker_with_premium(
-        fresh_start(&ctx, uuid, &m, &t),
-        premium(),
-        (&m, &t),
-    ));
+    block_on(start_taker_swap_v2(fresh_start(&ctx, uuid, &m, &t), (&m, &t)));
 
     let repr = block_on(TakerSwapStorage::new(ctx.clone()).get_repr(uuid)).unwrap();
-    assert!(
-        repr.taker_premium == premium(),
-        "{CASE}: the record does not hold the premium"
-    );
     assert!(
         matches!(repr.events.as_slice(), [TakerSwapEvent::Aborted {
             reason: AbortReason::FailedToGetTakerPaymentFee(_)
@@ -644,57 +652,53 @@ fn the_takers_send_fee_estimate_fails_when_the_coin_covers_the_funding_but_not_t
     assert_nothing_sent([&maker_daemon, &taker_daemon], CASE);
 }
 
-/// CRD ch.52 R12, R36 with a premium: the first unspent output of the taker coin covers the volume, the dex fee and
-/// the fee to send them, both together also cover the premium. The first state passes, the record holds the premium,
-/// and the stored `Initialized` event carries the estimate for the whole sum with the premium, which spends both
-/// outputs, higher than the one without it, which spends one. The run is then ended by a maker negotiation that fails
-/// its first check, so nothing is sent.
+/// CRD ch.52 R12, R36 with the premium: the first unspent output of the taker coin covers the volume, the dex fee and
+/// the fee to send them, both together also cover the premium. The first state passes; the stored `Initialized` event
+/// carries the premium the taker read with its own fee policy, and the estimate for the whole sum with the premium,
+/// which spends both outputs, higher than the one without it, which spends one. A machine recreated from the record
+/// takes the premium from that event, so the funding it sends holds it. The run is then ended by a maker negotiation
+/// that fails its first check, so nothing is sent.
 #[test]
-fn the_takers_stored_send_fee_estimate_includes_the_premium() {
+fn the_takers_initialized_event_carries_its_premium_and_the_estimate_includes_it() {
     const CASE: &str = "the premium needs a second input";
-    const FIRST: &str = "20.5";
+    let uuid = Uuid::new_v4();
+    let first = output_short_of_the_premium(uuid);
     let (ctx, _rx) = node_with_network();
     let maker_daemon = Daemon::start(BLOCK);
-    let taker_daemon = Daemon::start_listing(BLOCK_AND_SEND_FEE, &[FIRST, "30"]);
+    let taker_daemon = Daemon::start_listing(
+        BLOCK_AND_SEND_FEE,
+        leaked_unspents(&[first.clone(), MmNumber::from("30")]),
+    );
     let m = maker_daemon.coin(&ctx, "M", false);
     let t = taker_daemon.coin(&ctx, "T", false);
-    let uuid = Uuid::new_v4();
 
-    let funding = funding_amount(&ctx, uuid, &t);
-    let with_premium = &funding + &premium();
-    let funding_fee = send_fee_estimate(&t, &funding);
+    let without = funding_without_premium(&ctx, uuid, &t);
+    let with_premium = funding_amount(&ctx, uuid, &t);
+    let without_fee = send_fee_estimate(&t, &without);
     let premium_fee = send_fee_estimate(&t, &with_premium);
     assert!(
-        funding_fee
-            .as_ref()
-            .is_some_and(|fee| &funding + fee <= MmNumber::from(FIRST)),
-        "{CASE}: the first output does not cover the funding without the premium and its send fee"
-    );
-    assert!(
-        with_premium > MmNumber::from(FIRST),
+        with_premium > first,
         "{CASE}: the first output covers the funding with the premium"
     );
-    let (Some(funding_fee), Some(premium_fee)) = (funding_fee, premium_fee) else {
+    let (Some(without_fee), Some(premium_fee)) = (without_fee, premium_fee) else {
         panic!("{CASE}: an estimate fails");
     };
     assert!(
-        premium_fee > funding_fee,
+        premium_fee > without_fee,
         "{CASE}: the estimate with the premium is not higher than the one without it"
     );
 
     let run = {
         let (ctx, m, t) = (ctx.clone(), m.clone(), t.clone());
-        std::thread::spawn(move || {
-            block_on(start_taker_with_premium(
-                fresh_start(&ctx, uuid, &m, &t),
-                premium(),
-                (&m, &t),
-            ))
-        })
+        std::thread::spawn(move || block_on(start_taker_swap_v2(fresh_start(&ctx, uuid, &m, &t), (&m, &t))))
     };
     let storage = TakerSwapStorage::new(ctx.clone());
-    let stored_fee = match first_stored_event(&storage, uuid) {
-        Some(TakerSwapEvent::Initialized { taker_payment_fee, .. }) => taker_payment_fee,
+    let (stored_fee, stored_premium) = match first_stored_event(&storage, uuid) {
+        Some(TakerSwapEvent::Initialized {
+            taker_payment_fee,
+            taker_premium,
+            ..
+        }) => (taker_payment_fee, taker_premium),
         Some(_) => panic!("{CASE}: the first event is not Initialized"),
         None => panic!("{CASE}: no event was stored"),
     };
@@ -703,15 +707,38 @@ fn the_takers_stored_send_fee_estimate_includes_the_premium() {
         stored_fee.amount == premium_fee,
         "{CASE}: the stored estimate is not the one for the whole sum with the premium"
     );
+    assert!(
+        stored_premium == funding_premium(),
+        "{CASE}: the Initialized event does not carry the taker's own premium"
+    );
+
+    let recreate_ctx = SwapRecreateCtx {
+        maker_coin: utxo(&m),
+        taker_coin: utxo(&t),
+    };
+    let repr = block_on(storage.get_repr(uuid)).unwrap();
+    let Ok((restored, _)) = block_on(TakerSwapStateMachine::recreate_machine(
+        uuid,
+        storage.clone(),
+        repr,
+        recreate_ctx,
+    )) else {
+        panic!("{CASE}: the record does not resume");
+    };
+    let resumed = restored.into_inner();
+    assert!(
+        resumed.taker_premium == funding_premium(),
+        "{CASE}: a resumed machine does not take the premium from the Initialized event"
+    );
+    assert!(
+        resumed.taker_start_required_amount().ok() == Some(with_premium.clone()),
+        "{CASE}: a resumed machine does not fund the volume, the dex fee and the premium"
+    );
 
     end_with_a_failed_negotiation(&ctx, uuid, CASE);
     assert!(run.join().is_ok(), "{CASE}: the run panicked");
 
     let repr = block_on(storage.get_repr(uuid)).unwrap();
-    assert!(
-        repr.taker_premium == premium(),
-        "{CASE}: the record does not hold the premium"
-    );
     assert!(
         matches!(repr.events.as_slice(), [
             TakerSwapEvent::Initialized { .. },

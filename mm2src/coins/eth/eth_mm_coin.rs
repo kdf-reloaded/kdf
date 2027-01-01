@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::rpc_command::init_withdraw::{InitWithdrawCoin, WithdrawInProgressStatus, WithdrawTaskHandle};
+use crate::FundingSpendMinFeeError;
 #[cfg(not(target_arch = "wasm32"))]
 use common::request_caller::{with_caller, RequestCaller};
 
@@ -669,6 +670,14 @@ impl TakerCoinSwapOpsV2 for EthCoin {
 
     async fn validate_taker_funding(&self, args: ValidateTakerFundingArgs<'_, Self>) -> ValidateSwapV2TxResult {
         self.validate_taker_funding_impl(args).await
+    }
+
+    /// An EVM taker funding carries no premium: its approve call is paid from the taker's own gas balance, as before.
+    async fn taker_funding_spend_fee_v2(&self) -> MmResult<BigDecimal, TradePreimageError> { Ok(BigDecimal::from(0)) }
+
+    /// The EVM funding check does not use a minimum fee of the funding spend; zero keeps it as it was.
+    async fn funding_spend_min_fee_v2(&self, _skip: &[String]) -> Result<BigDecimal, FundingSpendMinFeeError> {
+        Ok(BigDecimal::from(0))
     }
 
     async fn refund_taker_funding_timelock(

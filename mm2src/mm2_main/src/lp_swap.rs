@@ -184,6 +184,10 @@ mod v2_start_balance_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "lp_swap/v2_start_read_reasons_tests.rs"]
 mod v2_start_read_reasons_tests;
+// The resumed machines of these tests are built over coins whose daemon does not answer.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "lp_swap/v2_funding_premium_tests.rs"]
+mod v2_funding_premium_tests;
 // The tests of the cached balance and allowance reads listen on a loopback socket.
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "lp_swap/evm_read_cache_tests.rs"]

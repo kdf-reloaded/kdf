@@ -76,6 +76,19 @@ pub const SWAP_TX_VISIBILITY_POLL_SECS: f64 = 1.0;
 /// negotiation messages before aborting.
 pub const NEGOTIATION_TIMEOUT_SEC: u64 = 90;
 
+/// How long after the taker funding information arrived the maker still signs and sends its payment (seconds). It
+/// stays inside the taker's 180 s wait for the maker payment (`NEGOTIATION_TIMEOUT_SEC` plus the 90 s grace
+/// `BASIC_COMM_TIMEOUT`).
+pub const MAKER_PAYMENT_SEND_WINDOW_SECS: u64 = 150;
+
+/// How long after the taker funding information arrived the maker reads again its minimum fee of the funding spend
+/// while the read cannot be made (seconds). It stays inside the taker's 180 s wait for the maker payment
+/// (`NEGOTIATION_TIMEOUT_SEC` plus the 90 s grace `BASIC_COMM_TIMEOUT`).
+pub const FUNDING_MIN_FEE_READ_WINDOW_SECS: u64 = 60;
+
+/// The pause between two reads of the maker's minimum fee of the funding spend that could not be made (seconds).
+pub const FUNDING_MIN_FEE_READ_INTERVAL_SECS: f64 = 5.0;
+
 /// The topic prefix used for V2 swap P2P messages (canonical definition in lp_swap.rs).
 pub const SWAP_V2_PREFIX: &str = "swapv2";
 
@@ -338,6 +351,14 @@ pub enum AbortReason {
     FailedToSendTakerFunding(String),
     #[display(fmt = "Failed to send taker payment: {}", _0)]
     FailedToSendTakerPayment(String),
+    // This project's additions ------------------------------------------------
+    /// The taker could not read the fee of the spend of its funding, the premium the funding holds (the first state).
+    #[display(fmt = "Failed to get taker funding spend fee: {}", _0)]
+    FailedToGetTakerFundingSpendFee(String),
+    /// The maker did not send its payment: the time to send it after the taker funding arrived has passed, or the
+    /// record does not say when the funding arrived.
+    #[display(fmt = "Maker payment send window passed: {}", _0)]
+    MakerPaymentSendWindowPassed(String),
 }
 
 /// Seconds between two reads of a confirmation (CRD ch.52 R19, R33).
@@ -2425,6 +2446,7 @@ mod tests {
             maker_payment_spend_fee: StoredTradeFee::of_coin("MAKER", MmNumber::from("0.002")),
             maker_payment_spend_headroom: MmNumber::from("0.002"),
             taker_payment_fee_reservable: Some(MmNumber::from("0.001")),
+            taker_premium: MmNumber::from(0),
         };
         let mut taker_value = serde_json::to_value(&taker_event).unwrap();
         let taker_fields = taker_value.get_mut("event_data").expect("Initialized has event_data");
@@ -2436,15 +2458,21 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("taker_payment_fee_reservable");
+        taker_fields.as_object_mut().unwrap().remove("taker_premium");
         let event: TakerSwapEvent = serde_json::from_value(taker_value).unwrap();
         match event {
             TakerSwapEvent::Initialized {
                 maker_payment_spend_headroom,
                 taker_payment_fee_reservable,
+                taker_premium,
                 ..
             } => {
                 assert_eq!(maker_payment_spend_headroom, MmNumber::from(0));
                 assert_eq!(taker_payment_fee_reservable, None);
+                assert!(
+                    taker_premium == MmNumber::from(0),
+                    "a record without the premium reads zero"
+                );
             },
             other => panic!("expected Initialized, got {other:?}"),
         }
@@ -2755,6 +2783,7 @@ mod tests {
                 preimage: BytesJson::from(vec![0xCC]),
                 signature: BytesJson::from(vec![0xDD]),
             },
+            taker_funding_premium: None,
         };
         let received = MakerSwapEvent::TakerPaymentReceived {
             maker_coin_start_block: 1,
@@ -3106,6 +3135,7 @@ mod tests {
             maker_payment: StoredTx::with_fixed_hash(vec![0xAA]),
             taker_funding: StoredTx::with_fixed_hash(vec![0xCC]),
             funding_spend_preimage: funding_spend_preimage(),
+            taker_funding_premium: None,
         }
     }
 
@@ -3276,6 +3306,7 @@ mod tests {
             negotiation_data: maker_negotiation(),
             taker_funding: StoredTx::with_fixed_hash(vec![0xCC]),
             maker_payment_trade_fee: StoredTradeFee::of_coin("RIN", common::mm_number::MmNumber::from("0.001")),
+            taker_funding_arrived_at: None,
         };
         let refused = [
             vec![maker_payment_sent(), confirmation_bound.clone()],
@@ -4359,6 +4390,7 @@ mod tests {
                 negotiation_data: negotiation_data.clone(),
                 taker_funding: StoredTx::with_fixed_hash(vec![0xAA]),
                 maker_payment_trade_fee: StoredTradeFee::of_coin("MAKER", MmNumber::from("0.001")),
+                taker_funding_arrived_at: None,
             },
             MakerSwapEvent::MakerPaymentSentFundingSpendGenerated {
                 maker_coin_start_block: 100,
@@ -4370,6 +4402,7 @@ mod tests {
                     preimage: BytesJson::from(vec![0xCC]),
                     signature: BytesJson::from(vec![0xDD]),
                 },
+                taker_funding_premium: None,
             },
             MakerSwapEvent::MakerPaymentRefundRequired {
                 maker_coin_start_block: 100,
@@ -4443,6 +4476,7 @@ mod tests {
                 maker_payment_spend_fee: StoredTradeFee::of_coin("MAKER", MmNumber::from("0.002")),
                 maker_payment_spend_headroom: MmNumber::from("0.002"),
                 taker_payment_fee_reservable: Some(MmNumber::from("0.001")),
+                taker_premium: MmNumber::from(0),
             },
             TakerSwapEvent::Negotiated {
                 maker_coin_start_block: 100,
@@ -4641,6 +4675,7 @@ mod tests {
                     maker_payment_spend_fee: StoredTradeFee::of_coin("MAKER", MmNumber::from("0.002")),
                     maker_payment_spend_headroom: MmNumber::from("0.002"),
                     taker_payment_fee_reservable: Some(MmNumber::from("0.001")),
+                    taker_premium: MmNumber::from(0),
                 },
                 TakerSwapEvent::Completed,
             ],
@@ -5019,6 +5054,7 @@ mod tests {
                             maker_payment_spend_fee: StoredTradeFee::of_coin("MAKER", MmNumber::from("0.002")),
                             maker_payment_spend_headroom: MmNumber::from("0.002"),
                             taker_payment_fee_reservable: Some(MmNumber::from("0.001")),
+                            taker_premium: MmNumber::from(0),
                         });
                     }
                     let storage = TakerSwapStorage::new(ctx.clone());
@@ -5198,6 +5234,7 @@ mod tests {
                 maker_payment_spend_fee: StoredTradeFee::of_coin("MAKER", MmNumber::from("0.002")),
                 maker_payment_spend_headroom: MmNumber::from("0.002"),
                 taker_payment_fee_reservable: Some(MmNumber::from("0.001")),
+                taker_premium: MmNumber::from(0),
             };
             block_on(storage.store_event(uuid, event1)).unwrap();
 
@@ -5313,6 +5350,7 @@ mod tests {
                     negotiation_data: negotiation_data.clone(),
                     taker_funding: StoredTx::with_fixed_hash(vec![0xAA]),
                     maker_payment_trade_fee: StoredTradeFee::of_coin("MAKER", MmNumber::from("0.001")),
+                    taker_funding_arrived_at: None,
                 },
                 MakerSwapEvent::Completed,
             ];
@@ -5386,6 +5424,7 @@ mod tests {
                 maker_payment_spend_fee: StoredTradeFee::of_coin("MAKER", MmNumber::from("0.002")),
                 maker_payment_spend_headroom: MmNumber::from("0.002"),
                 taker_payment_fee_reservable: Some(MmNumber::from("0.001")),
+                taker_premium: MmNumber::from(0),
             }))
             .unwrap();
 
