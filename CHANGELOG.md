@@ -244,6 +244,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   seconds after that, so a lost first copy is followed by another within the maker's wait. The messages and the
   maker's repeats are unchanged. Detail: PR #802; plan `v2-swap-start-path` step 3; CRD ch.52, status note of
   2026-12-31 after R52.
+- **A version-two swap with KMD on netid 8762 pays the same dex fee as a legacy swap.** A version-two swap with KMD
+  on either side carried no dex fee on netid 8762. It now carries the dex fee of a legacy swap of the same pair: the
+  discounted KMD rate, of which a quarter is burned. One fee rule serves both versions, and a version-two swap starts
+  only between two KDF Reloaded nodes. A taker whose key is the network's waiver key still pays no dex fee, on both
+  versions. Netid 6133 is unchanged. Detail: PR #PRNUM; plan `v2-swap-start-path` section 3 item 11; CRD ch.16,
+  status note of 2027-01-01 after R12B.
 
 ### Fixed
 
@@ -522,7 +528,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   PR #771. Two steps added before step 2: the funding and the payment saved before their broadcast, in PR #773,
   and the check that they are seen on the network, in PR #781. The start reads end with their own reasons, in PR
   #800. The taker's send-fee estimate covers its whole funding, in PR #801. Step 3, the faster repeats, in PR
-  #802.
+  #802. Section 3 item 11: a version-two swap pays the dex fee of a legacy swap, also with
+  KMD on netid 8762, in PR #PRNUM.
 - [`tendermint-activation-features`](docs/plans/tendermint-activation-features.md) — status note: item 6, the task
   form of `enable_tendermint_token`, is to be built in 0.7.0, mirroring `task::enable_erc20`; item 7, hardware
   signing, is parked until the Trezor firmware supports Cosmos; new section *Tendermint swaps on* (0.7.0), built on

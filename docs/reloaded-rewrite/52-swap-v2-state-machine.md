@@ -3328,6 +3328,15 @@ items 5 and 6).* For the taker:
   the premium, the send fee and the dex fee; when the dex fee cannot be
   computed, the required amount is an error, not a smaller amount.
 
+> **Status note (2027-01-01, Reloaded-original, clean side).** With the
+> version-two ticker exemption not applied (chapter 16, the status note
+> of 2027-01-01 after R12B), a pair with KMD on netid 8762 is a pair with
+> a dex fee, and this project's test of the first item uses it, for KMD
+> as the taker coin and as the maker coin. The third item stands; on a
+> production netid only the waiver key of chapter 16 R7 gives such a
+> pair, and the tests hold no swap key equal to it, so no test covers
+> the third item now.
+
 **T34.** *The balance check at the first state (the status note of
 2026-12-28 after R12).* For each role:
 - another swap's reservation in the own coin, or in the coin of either
@@ -3899,3 +3908,9 @@ divergence rather than resolving it.
   2026-12-31, R20, T11, T34 and this repository's tests. No
   forbidden-class input, so chapter 01 R38 is not engaged and no gate
   pass is required. No cleared sentence was edited.
+- *Clean-side addition of 2027-01-01, the version-two KMD fee:* the
+  status note of that date after T33. Reloaded-original; it rests on
+  T33, chapter 16 R7 and its status note of 2027-01-01 after R12B, and
+  this repository's tests. No forbidden-class input, so chapter 01 R38
+  is not engaged and no gate pass is required. No cleared sentence was
+  edited.
