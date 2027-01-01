@@ -1757,9 +1757,13 @@ behavior, except for `swap_key_check`; the row of each switch in
   R34), so these pairs trade normally there. Since plan item H3 (PR #250) Reloaded's swaps announce
   that key too, so the check refuses nothing; `false` only turns off the guard.
 - `fee_estimate_cache_secs: 0`, with no per-coin value — no fee reading is reused between
-  requests.
+  requests, and every gas-price reading of an EVM coin asks the fee history too. Without the key, a reading is
+  reused for a time that starts at the coin's `avg_blocktime`, at least 15 and at most 600 seconds (15 without
+  one), and an order-time gas-price reading leaves out the fee history on a chain that sends only legacy
+  transactions or answered no base fee.
 - `balance_cache_secs: 0` in the entry of every EVM coin — every balance and allowance read sends its request; by
-  default `my_balance` and the order-time checks take them from a cache that lives up to 60 seconds and that every
+  default `my_balance` and the order-time checks take them, and the gas estimates of a token's `approve` in an
+  order-time fee and of the DEX-fee send in a taker quote, from a cache that lives up to 60 seconds and that every
   own broadcast of the platform drops. The request keys `fresh` of `my_balance` and `cached` of
   `get_token_allowance` are Reloaded additions; a request without them is answered in the same form as before.
 - `electrum_spread_reads: false` — every read-only Electrum query goes to the highest-ranked

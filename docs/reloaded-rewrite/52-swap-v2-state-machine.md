@@ -553,6 +553,29 @@ trade-fee estimates.
 > The reference was not checked for this note. Test row T34 (its second
 > status note of 2026-12-31).
 
+> **Status note (2027-01-01, Reloaded-original, clean side; maintainer's
+> decision of 2026-12-31).** *The same estimate before the swap.* The
+> balance check of a taker's `buy` or `sell` and the preview of a taker
+> swap (`trade_preimage`) now ask the taker coin's sender-side estimate
+> for the amount of the funding when this node would put the tag `2` on
+> the new order of the pair (the plan `v2-swap-start-path`, section 3
+> item 1). Before, they asked it for the taker volume alone.
+>
+> 1. *The amount.* The taker volume plus the total dex-fee spend of the
+>    version-two dex fee, computed without the swap's own key, which is
+>    not known yet. A new swap has no premium, so none is added.
+> 2. *One estimate.* The preview reports the same estimate that its
+>    balance check counts, so the preview and the order agree.
+> 3. *A match that runs the legacy swap.* The other side may still turn
+>    the match into the legacy swap; the estimate is then the higher one.
+> 4. *Not changed.* A pair for which this node would put the tag `1`,
+>    and the legacy swap's own start, keep the estimate for the volume.
+>    The rest of the check is unchanged; it still counts the dex fee of
+>    the legacy swap and the fee to send it as its own transaction.
+>
+> The reference was not checked for this note. Test row T34 (its status
+> note of 2027-01-01).
+
 **R13.** *Negotiate.* `Initialized` MUST begin repeatedly broadcasting
 the maker's negotiation message (R52) and then wait for the taker's
 negotiation message within the negotiation budget (R51). It MUST then
@@ -3381,6 +3404,17 @@ payment plus the dex fee is raised, and one that covers both is not
 > need one input more, the stored estimate is the one for the whole
 > amount with the premium.
 
+> **Status note (2027-01-01, Reloaded-original, clean side).** *The
+> estimate before the swap (the status note of that date after R12).*
+> For a pair that this node runs as version two, the order check of
+> `buy` and `sell` and the preview ask the estimate for the volume and
+> the total dex-fee spend: a balance that covers what the check required
+> with the estimate for the volume, but not with the estimate for the
+> funding, is refused, and the preview reports the estimate its check
+> counts. With the setting off, for a pair that this node runs as the
+> legacy swap, and at the legacy swap's own start, the estimate is the
+> one for the volume alone.
+
 ## 52.13 Deferred Work
 
 **D1.** *A structured refusal taxonomy.* R38 and R39 bind seven
@@ -3908,6 +3942,13 @@ divergence rather than resolving it.
   2026-12-31, R20, T11, T34 and this repository's tests. No
   forbidden-class input, so chapter 01 R38 is not engaged and no gate
   pass is required. No cleared sentence was edited.
+- *Clean-side addition of 2027-01-01, the estimate before the swap:* the
+  status note of that date after R12 and the status note of that date
+  after T34. Reloaded-original; it rests on R12 and its notes of
+  2026-12-28 and 2026-12-31, T34, the plan `v2-swap-start-path` (section
+  3 item 1) and this repository's code. No forbidden-class input, so
+  chapter 01 R38 is not engaged and no gate pass is required. No cleared
+  sentence was edited.
 - *Clean-side addition of 2027-01-01, the version-two KMD fee:* the
   status note of that date after T33. Reloaded-original; it rests on
   T33, chapter 16 R7 and its status note of 2027-01-01 after R12B, and

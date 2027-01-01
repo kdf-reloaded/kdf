@@ -24,8 +24,9 @@
 //! can be reused by later order-posting requests for at most the lifetime of the asking coin (R38.6.6k): the
 //! coin's own `fee_estimate_cache_secs` (0 to 600, fixed), else the top-level `MM2.json`
 //! `fee_estimate_cache_secs` (0 to 30, fixed), else the adaptive default. The adaptive lifetime starts at the
-//! coin's `avg_blocktime` (2 to 600 seconds, 15 without one) and doubles, up to 600 seconds, each time a fresh
-//! reading equals the previous one; a differing reading resets it. A fixed 0 disables the cache for the coin.
+//! coin's `avg_blocktime` (15 to 600 seconds, 15 without one; the lower bound was 2 before the maintainer decision
+//! of 2026-12-31) and doubles, up to 600 seconds, each time a fresh reading equals the previous one; a differing
+//! reading resets it. A fixed 0 disables the cache for the coin.
 //! The cache is reached only through a scope, so code outside a request neither reads from it nor writes to it,
 //! and its adaptive state is not touched either. What is cached across requests: the dynamic-fee estimate of a
 //! UTXO coin, the forced minimum relay fee of a UTXO coin and the resolved legacy gas price of an EVM chain.
@@ -33,6 +34,12 @@
 //! A reading is stored under a *key* coin and judged against the lifetime of the *asking* coin. They are the
 //! same coin for a UTXO reading; for the gas price of an EVM token the key is its platform coin, so that a
 //! platform and all its tokens share one reading and one adaptive state (R57.2.7).
+//!
+//! # Observations (CRD ch.57, status note of 2026-12-31 after R57.2.1)
+//!
+//! The cache also keeps short-lived facts that an order-time reading observed about a chain, such as a fee history
+//! without a base fee ([`FeeObservation`]). They are read and written only by [`order_time_reads`] callers inside a
+//! scope, so a swap or a broadcast never consults them, and they hold for [`FEE_OBSERVATION_SECS`].
 
 use crate::CoinsContext;
 use common::log::error;
@@ -45,7 +52,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 
 /// What kind of reading is memoized. Together with the key coin's ticker it forms the key of a reading.
@@ -69,8 +76,30 @@ pub const DEFAULT_FEE_ESTIMATE_CACHE_SECS: u64 = 15;
 pub const MAX_FEE_ESTIMATE_CACHE_SECS: u64 = 30;
 /// The largest value of a coin's own `fee_estimate_cache_secs` (R38.6.6k item 1).
 pub const MAX_COIN_FEE_ESTIMATE_CACHE_SECS: u64 = 600;
-/// The bounds of a lifetime taken from `avg_blocktime` (R38.6.6k item 3), in seconds.
-const BLOCKTIME_LIFETIME_BOUNDS: (f64, f64) = (2., 600.);
+/// The bounds of a lifetime taken from `avg_blocktime` (R38.6.6k item 3), in seconds. The lower bound is 15
+/// (CRD ch.38, status note of 2026-12-31 after R38.6.6k, maintainer decision of 2026-12-31); it was 2 before.
+const BLOCKTIME_LIFETIME_BOUNDS: (f64, f64) = (15., 600.);
+/// The relative half-width of the band within which a fresh gas price counts as unchanged, in percent of the stored
+/// one (CRD ch.38, status note of 2026-12-31 after R38.6.6k, item 4). The readings of one fast chain differ a little
+/// from node to node and from block to block; 2 percent is below what an order-time quote needs to follow, and above
+/// that jitter, so the lifetime can grow on such a chain.
+pub const GAS_PRICE_BAND_PERCENT: u64 = 2;
+/// The least half-width of that band, in wei: 0.001 gwei. A price near zero, such as that of a chain whose fee is a
+/// few wei, would otherwise have a band of a few wei and reset its lifetime on every change of one wei.
+pub const GAS_PRICE_BAND_FLOOR_WEI: u64 = 1_000_000;
+
+/// Whether the fresh gas price `new` counts as unchanged against the stored `old`: they differ by at most
+/// [`GAS_PRICE_BAND_PERCENT`] of `old`, and at least by the floor [`GAS_PRICE_BAND_FLOOR_WEI`] is allowed.
+fn gas_price_within_band(old: ethereum_types::U256, new: ethereum_types::U256) -> bool {
+    let difference = if new > old { new - old } else { old - new };
+    let relative = old.saturating_mul(GAS_PRICE_BAND_PERCENT.into()) / ethereum_types::U256::from(100);
+    difference <= relative.max(GAS_PRICE_BAND_FLOOR_WEI.into())
+}
+
+/// How long a [`FeeObservation`] holds once made, in seconds (CRD ch.57, status note of 2026-12-31 after R57.2.1):
+/// the longest any cached reading lives (R38.6.6k), so that a chain whose fee market changes is noticed by an
+/// order-time reading within the same bound.
+pub const FEE_OBSERVATION_SECS: u64 = MAX_COIN_FEE_ESTIMATE_CACHE_SECS;
 const FEE_ESTIMATE_CACHE_KEY: &str = "fee_estimate_cache_secs";
 
 /// Reads the top-level `MM2.json` integer `fee_estimate_cache_secs` (R38.6.6j item 2): `None` when the key is
@@ -111,7 +140,7 @@ pub fn per_coin_fee_estimate_cache_secs(entries: &[&Json]) -> Result<Option<u64>
 }
 
 /// The start value of the adaptive default (R38.6.6k item 3), in seconds: the `avg_blocktime` of the first of
-/// `entries` that has a positive number, in whole seconds clamped to 2 to 600, else 15. A value that is not a
+/// `entries` that has a positive number, in whole seconds clamped to 15 to 600, else 15. A value that is not a
 /// positive number is ignored.
 pub fn adaptive_start_secs(entries: &[&Json]) -> u64 {
     let blocktime = entries.iter().find_map(|entry| {
@@ -215,8 +244,22 @@ struct CachedReading {
 pub struct FeeEstimateCache {
     lifetime_of: Box<dyn Fn(&str) -> FeeLifetime + Send + Sync>,
     start_secs_of: Box<dyn Fn(&str) -> u64 + Send + Sync>,
-    clock: Box<dyn Fn() -> u64 + Send + Sync>,
+    /// The time in milliseconds; a test may put its own clock here.
+    clock: RwLock<Arc<dyn Fn() -> u64 + Send + Sync>>,
     readings: Mutex<HashMap<(FeeReadKind, String), CachedReading>>,
+    /// When each observation was last made, in milliseconds of the clock, by kind and key coin.
+    observations: Mutex<HashMap<(FeeObservation, String), u64>>,
+    /// The lock of each reading under which the requests that miss it fetch it one at a time (see
+    /// [`FeeEstimateCache::flight`]).
+    flights: Mutex<HashMap<(FeeReadKind, String), Arc<AsyncMutex<()>>>>,
+}
+
+/// A fact about a chain that an order-time reading observed and that later order-time readings of the chain may rely
+/// on for [`FEE_OBSERVATION_SECS`] (CRD ch.57, status note of 2026-12-31 after R57.2.1).
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum FeeObservation {
+    /// The chain's `eth_feeHistory` answered no base fee, or a base fee of zero.
+    NoBaseFee,
 }
 
 impl FeeEstimateCache {
@@ -265,13 +308,52 @@ impl FeeEstimateCache {
         FeeEstimateCache {
             lifetime_of: Box::new(lifetime_of),
             start_secs_of: Box::new(start_secs_of),
-            clock: Box::new(clock),
+            clock: RwLock::new(Arc::new(clock)),
             readings: Mutex::new(HashMap::new()),
+            observations: Mutex::new(HashMap::new()),
+            flights: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Puts the cache on the given clock, in milliseconds.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn use_test_clock(&self, clock: impl Fn() -> u64 + Send + Sync + 'static) {
+        *self.clock.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::new(clock);
+    }
+
+    fn now(&self) -> u64 {
+        let clock = self
+            .clock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        clock()
     }
 
     fn readings(&self) -> std::sync::MutexGuard<'_, HashMap<(FeeReadKind, String), CachedReading>> {
         self.readings.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn observations(&self) -> std::sync::MutexGuard<'_, HashMap<(FeeObservation, String), u64>> {
+        self.observations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Whether `observation` about `key` was made less than [`FEE_OBSERVATION_SECS`] ago. A clock that steps back
+    /// makes it too old.
+    fn holds(&self, observation: FeeObservation, key: &str) -> bool {
+        let now = self.now();
+        self.observations()
+            .get(&(observation, key.to_owned()))
+            .and_then(|made| now.checked_sub(*made))
+            .is_some_and(|age| age < FEE_OBSERVATION_SECS * 1000)
+    }
+
+    /// Records `observation` about `key` as made now.
+    fn record(&self, observation: FeeObservation, key: &str) {
+        let now = self.now();
+        self.observations().insert((observation, key.to_owned()), now);
     }
 
     /// The reading `(kind, key)` if it is younger than the lifetime of the `asking` coin.
@@ -280,7 +362,7 @@ impl FeeEstimateCache {
         if lifetime == FeeLifetime::Fixed(0) {
             return None;
         }
-        let now = (self.clock)();
+        let now = self.now();
         let readings = self.readings();
         let reading = readings.get(&(kind, key.to_owned()))?;
         let lifetime_secs = match lifetime {
@@ -295,23 +377,37 @@ impl FeeEstimateCache {
     }
 
     /// Keeps a reading that the `asking` coin just fetched, unless its lifetime is fixed at 0, and updates the
-    /// adaptive state of the entry (see the type's documentation).
+    /// adaptive state of the entry (see the type's documentation). Returns the value the entry holds now, which the
+    /// request uses: the fetched one, or for a gas price within the band the higher of it and the stored one
+    /// (CRD ch.38, status note of 2026-12-31 after R38.6.6k, item 4); `None` when nothing was kept.
     fn store<T: Clone + PartialEq + Send + Sync + 'static>(
         &self,
         kind: FeeReadKind,
         key: &str,
         asking: &str,
         value: &T,
-    ) {
+    ) -> Option<T> {
         if (self.lifetime_of)(asking) == FeeLifetime::Fixed(0) {
-            return;
+            return None;
         }
         let start_secs = (self.start_secs_of)(key);
-        let now = (self.clock)();
+        let now = self.now();
         let mut readings = self.readings();
         match readings.get_mut(&(kind, key.to_owned())) {
             Some(reading) => {
-                let unchanged = reading.value.downcast_ref::<T>() == Some(value);
+                // CRD ch.38, status note of 2026-12-31 after R38.6.6k, item 4: a gas price within the band of the stored
+                // one counts as unchanged, and the higher of the two is kept.
+                let in_band = match kind {
+                    FeeReadKind::EvmGasPrice => {
+                        let new = (value as &dyn Any).downcast_ref::<ethereum_types::U256>();
+                        match (reading.value.downcast_ref::<ethereum_types::U256>(), new) {
+                            (Some(old), Some(new)) => gas_price_within_band(*old, *new).then(|| (*old).max(*new)),
+                            _ => None,
+                        }
+                    },
+                    FeeReadKind::UtxoFeeEstimate | FeeReadKind::UtxoRelayFee | FeeReadKind::EvmFeePerGas { .. } => None,
+                };
+                let unchanged = in_band.is_some() || reading.value.downcast_ref::<T>() == Some(value);
                 if !unchanged {
                     reading.adaptive_secs = start_secs;
                 } else if now
@@ -323,8 +419,12 @@ impl FeeEstimateCache {
                         .saturating_mul(2)
                         .min(MAX_COIN_FEE_ESTIMATE_CACHE_SECS);
                 }
-                reading.value = Box::new(value.clone());
+                reading.value = match in_band {
+                    Some(higher) => Box::new(higher),
+                    None => Box::new(value.clone()),
+                };
                 reading.obtained_ms = now;
+                reading.value.downcast_ref::<T>().cloned()
             },
             None => {
                 readings.insert((kind, key.to_owned()), CachedReading {
@@ -332,6 +432,7 @@ impl FeeEstimateCache {
                     obtained_ms: now,
                     adaptive_secs: start_secs,
                 });
+                Some(value.clone())
             },
         }
     }
@@ -339,8 +440,28 @@ impl FeeEstimateCache {
     /// Drops the reading `(kind, key)`, so the next request that wants it reads afresh.
     pub fn discard(&self, kind: FeeReadKind, key: &str) { self.readings().remove(&(kind, key.to_owned())); }
 
-    /// Drops every entry keyed by the coin `ticker`.
-    pub fn forget_coin(&self, ticker: &str) { self.readings().retain(|(_, cached), _| cached != ticker); }
+    /// Drops every entry and every observation keyed by the coin `ticker`.
+    pub fn forget_coin(&self, ticker: &str) {
+        self.readings().retain(|(_, cached), _| cached != ticker);
+        self.observations().retain(|(_, observed), _| observed != ticker);
+        self.flights
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|(_, flying), _| flying != ticker);
+    }
+
+    /// The lock under which the requests of `asking` that miss the reading `(kind, key)` fetch it one at a time (CRD
+    /// ch.38, status note of 2026-12-31 after R38.6.6k, item 5). A request that waited for it finds the reading the
+    /// one before it stored, so concurrent misses of one reading send one fetch, and the reading is stored once.
+    /// `None` for a coin whose lifetime is a fixed 0, which stores nothing that another request could share: its
+    /// requests fetch at once, as before.
+    fn flight(&self, kind: FeeReadKind, key: &str, asking: &str) -> Option<Arc<AsyncMutex<()>>> {
+        if (self.lifetime_of)(asking) == FeeLifetime::Fixed(0) {
+            return None;
+        }
+        let mut flights = self.flights.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        Some(flights.entry((kind, key.to_owned())).or_default().clone())
+    }
 }
 
 type Slot = Arc<AsyncMutex<Option<Box<dyn Any + Send + Sync>>>>;
@@ -368,6 +489,34 @@ fn current_scope() -> Option<Arc<RequestFeeScope>> { CURRENT.with(|current| curr
 /// Whether the code being polled runs inside an order-posting request, that is whether [`memoize`] would
 /// reuse a reading. Meant for tests that check where a scope is entered.
 pub fn is_active() -> bool { current_scope().is_some() }
+
+/// The node's cache, when the code being polled runs inside an order-posting request that has it and the coin
+/// `asking` uses it (its lifetime is not a fixed 0).
+fn order_time_cache(asking: &str) -> Option<Arc<FeeEstimateCache>> {
+    let cache = current_scope()?.cache.clone()?;
+    ((cache.lifetime_of)(asking) != FeeLifetime::Fixed(0)).then_some(cache)
+}
+
+/// Whether the code being polled takes an order-time fee reading for the coin `asking` (CRD ch.57, status note of
+/// 2026-12-31 after R57.2.1): it runs inside an order-posting request with the node's cache, and the coin's lifetime
+/// is not a fixed 0. Only such a reading may leave out a fee source; a swap, a broadcast, and a coin whose
+/// `fee_estimate_cache_secs` is 0 read every source.
+pub fn order_time_reads(asking: &str) -> bool { order_time_cache(asking).is_some() }
+
+/// Whether an order-time reading for `asking` may rely on `observation` about the chain or coin `key`: see
+/// [`order_time_reads`]; the observation was recorded less than [`FEE_OBSERVATION_SECS`] ago. Always `false`
+/// outside such a reading.
+pub fn observed(observation: FeeObservation, key: &str, asking: &str) -> bool {
+    order_time_cache(asking).is_some_and(|cache| cache.holds(observation, key))
+}
+
+/// Records `observation` about `key` for later order-time readings; does nothing outside an order-time reading for
+/// `asking` (see [`order_time_reads`]).
+pub fn observe(observation: FeeObservation, key: &str, asking: &str) {
+    if let Some(cache) = order_time_cache(asking) {
+        cache.record(observation, key);
+    }
+}
 
 /// Puts a scope in place for the duration of one poll and restores the previous one afterwards, also when
 /// the poll panics.
@@ -456,6 +605,9 @@ where
 /// concurrent callers wait for the first fetch, and later callers reuse its value. The first caller of a fee
 /// estimate takes a young enough reading of an earlier request from the node's cache instead of fetching, and a
 /// value it fetched goes to the cache. A failed fetch is not remembered: the next caller fetches again.
+///
+/// Requests that miss the node's cache for one reading at the same time fetch it one at a time, so the first one
+/// fetches and the others take what it stored (CRD ch.38, status note of 2026-12-31 after R38.6.6k, item 5).
 pub async fn memoize_shared<T, E, F>(kind: FeeReadKind, key: &str, asking: &str, fetch: F) -> Result<T, E>
 where
     T: Clone + PartialEq + Send + Sync + 'static,
@@ -470,17 +622,30 @@ where
     if let Some(value) = reading.as_ref().and_then(|boxed| boxed.downcast_ref::<T>()) {
         return Ok(value.clone());
     }
-    if let Some(value) = scope
-        .cache
-        .as_ref()
-        .and_then(|cache| cache.lookup::<T>(kind, key, asking))
-    {
+    let cached = |cache: &Arc<FeeEstimateCache>| cache.lookup::<T>(kind, key, asking);
+    if let Some(value) = scope.cache.as_ref().and_then(cached) {
         *reading = Some(Box::new(value.clone()));
         return Ok(value);
     }
-    let value = fetch.await?;
-    if let Some(cache) = &scope.cache {
-        cache.store(kind, key, asking, &value);
+    // A miss: wait for any other request that is fetching this reading, then look again.
+    let flight = scope.cache.as_ref().and_then(|cache| cache.flight(kind, key, asking));
+    let _flying = match &flight {
+        Some(flight) => Some(flight.lock().await),
+        None => None,
+    };
+    if flight.is_some() {
+        if let Some(value) = scope.cache.as_ref().and_then(cached) {
+            *reading = Some(Box::new(value.clone()));
+            return Ok(value);
+        }
+    }
+    let mut value = fetch.await?;
+    if let Some(kept) = scope
+        .cache
+        .as_ref()
+        .and_then(|cache| cache.store(kind, key, asking, &value))
+    {
+        value = kept;
     }
     *reading = Some(Box::new(value.clone()));
     Ok(value)
@@ -838,13 +1003,15 @@ mod tests {
     #[test]
     fn the_block_time_lifetime_is_clamped_and_a_bad_block_time_is_ignored() {
         let from_blocktime = |value: Json| lifetime(json!({}), json!({ "avg_blocktime": value }));
-        assert_eq!(from_blocktime(json!(1)), 2);
-        assert_eq!(from_blocktime(json!(2)), 2);
+        // The lower bound is 15 since the maintainer decision of 2026-12-31 (it was 2).
+        assert_eq!(from_blocktime(json!(1)), 15);
+        assert_eq!(from_blocktime(json!(2)), 15);
+        assert_eq!(from_blocktime(json!(15)), 15);
         assert_eq!(from_blocktime(json!(600)), 600);
         assert_eq!(from_blocktime(json!(601)), 600);
         assert_eq!(from_blocktime(json!(86_400)), 600);
-        assert_eq!(from_blocktime(json!(7.9)), 7, "whole seconds");
-        assert_eq!(from_blocktime(json!(0.5)), 2);
+        assert_eq!(from_blocktime(json!(25.9)), 25, "whole seconds");
+        assert_eq!(from_blocktime(json!(0.5)), 15);
         for ignored in [json!(0), json!(-3), json!("60"), json!(null), json!(true)] {
             assert_eq!(from_blocktime(ignored.clone()), 15, "{ignored} is ignored");
         }
@@ -896,14 +1063,16 @@ mod tests {
     #[test]
     fn a_coins_lifetime_is_found_in_the_nodes_coins_list_with_the_platform_of_a_token() {
         let node = json!({"coins": [
-            {"coin": "ETH", "protocol": {"type": "ETH"}, "avg_blocktime": 12},
+            // 20, not 12: a start below 15 seconds is raised to 15 (CRD ch.38, status note of 2026-12-31 after
+            // R38.6.6k), which this test is not about.
+            {"coin": "ETH", "protocol": {"type": "ETH"}, "avg_blocktime": 20},
             {"coin": "JST", "protocol": {"type": "ERC20", "protocol_data": {"platform": "ETH"}}},
             {"coin": "OWN", "protocol": {"type": "ERC20", "protocol_data": {"platform": "ETH"}},
              "fee_estimate_cache_secs": 3},
             {"coin": "DOGE", "avg_blocktime": 60},
         ]});
-        assert_eq!(initial_secs_of(&node, "ETH"), Ok(12));
-        assert_eq!(initial_secs_of(&node, "JST"), Ok(12));
+        assert_eq!(initial_secs_of(&node, "ETH"), Ok(20));
+        assert_eq!(initial_secs_of(&node, "JST"), Ok(20));
         assert_eq!(initial_secs_of(&node, "OWN"), Ok(3));
         assert_eq!(initial_secs_of(&node, "DOGE"), Ok(60));
         assert_eq!(initial_secs_of(&node, "UNLISTED"), Ok(15));
@@ -1089,7 +1258,7 @@ mod tests {
     #[test]
     fn the_start_value_comes_from_the_block_time_clamped_or_is_15() {
         assert_eq!(lifetime(json!({}), json!({"avg_blocktime": 600})), 600);
-        assert_eq!(lifetime(json!({}), json!({"avg_blocktime": 1})), 2);
+        assert_eq!(lifetime(json!({}), json!({"avg_blocktime": 1})), 15);
         assert_eq!(lifetime(json!({}), json!({"avg_blocktime": 601})), 600);
         assert_eq!(lifetime(json!({}), json!({"avg_blocktime": 60})), 60);
         assert_eq!(lifetime(json!({}), json!({})), 15);
@@ -1097,7 +1266,7 @@ mod tests {
         // The entry starts there and doubles from there, and the cap holds whatever the start.
         let node = json!({"coins": [{"coin": "FAST", "avg_blocktime": 1}, {"coin": "SLOW", "avg_blocktime": 400}]});
         let start = |ticker: &str| adaptive_start_secs_of(&node, ticker);
-        assert_eq!((start("FAST"), start("SLOW"), start("NONE")), (2, 400, 15));
+        assert_eq!((start("FAST"), start("SLOW"), start("NONE")), (15, 400, 15));
         let (cache, now) = adaptive_cache(400);
         fetched(&cache, &now, ESTIMATE, "SLOW", 0, 7);
         assert!(!fetched(&cache, &now, ESTIMATE, "SLOW", 399, 7));
@@ -1108,7 +1277,7 @@ mod tests {
     }
 
     /// CRD ch.39 T39.11.4V.11 (this repository's part): a block time of 25 seconds, the Zcash spacing from ZIP 218,
-    /// is a positive number inside the bounds of 2 to 600, so the adaptive lifetime of the coin starts at 25 seconds
+    /// is a positive number inside the bounds of 15 to 600, so the adaptive lifetime of the coin starts at 25 seconds
     /// and doubles from there while fresh readings repeat.
     #[test]
     fn t39_11_4v_11_a_block_time_of_25_gives_the_start_value_25() {
@@ -1251,6 +1420,312 @@ mod tests {
             5,
             "BNB: 15 s then 30 s, independent of ETH"
         );
+    }
+
+    // ---- CRD ch.38, status note of 2026-12-31 after R38.6.6k (a maintainer decision) ---------------------------
+
+    /// T38.6.6k.1: a chain whose `avg_blocktime` is below 15 seconds, such as the 0.45 of a BNB entry, starts its
+    /// adaptive lifetime at 15 seconds, for the platform and for a token keyed by it; a differing reading resets it to
+    /// 15 seconds, and it doubles from there. The fixed lifetimes are unchanged.
+    #[test]
+    fn t38_6_6k_1_a_fast_chain_starts_its_adaptive_lifetime_at_15_seconds() {
+        let node = json!({"coins": [
+            {"coin": "BNB", "protocol": {"type": "ETH"}, "avg_blocktime": 0.45},
+            {"coin": "TKN-BEP20", "protocol": {"type": "ERC20", "protocol_data": {"platform": "BNB"}}},
+            {"coin": "FIXED", "avg_blocktime": 0.45, "fee_estimate_cache_secs": 3},
+        ]});
+        assert_eq!(adaptive_start_secs_of(&node, "BNB"), 15);
+        assert_eq!(adaptive_start_secs_of(&node, "TKN-BEP20"), 15);
+        assert_eq!(fee_estimate_lifetime_of(&node, "FIXED"), Ok(FeeLifetime::Fixed(3)));
+        let global_zero = json!({"fee_estimate_cache_secs": 0, "coins": node["coins"].clone()});
+        assert_eq!(fee_estimate_lifetime_of(&global_zero, "BNB"), Ok(FeeLifetime::Fixed(0)));
+
+        let now = Arc::new(AtomicU64::new(1_000_000));
+        let clock = now.clone();
+        let start_node = node.clone();
+        let cache = Arc::new(FeeEstimateCache::with_lifetimes(
+            |_| FeeLifetime::Adaptive,
+            move |ticker| adaptive_start_secs_of(&start_node, ticker),
+            move || clock.load(Ordering::SeqCst),
+        ));
+        let gas = FeeReadKind::EvmGasPrice;
+        let reads = AtomicUsize::new(0);
+        let ask = |asking: &str, value: u64, wait_secs: u64| {
+            now.fetch_add(wait_secs * 1000, Ordering::SeqCst);
+            let before = reads.load(Ordering::SeqCst);
+            block_on(run_in_scope(Some(cache.clone()), async {
+                memoize_shared(gas, "BNB", asking, counted(&reads, value))
+                    .await
+                    .unwrap()
+            }));
+            reads.load(Ordering::SeqCst) > before
+        };
+        assert!(ask("BNB", 7, 0));
+        assert!(!ask("TKN-BEP20", 7, 14), "young for 15 s, not 2 s");
+        assert!(ask("BNB", 7, 1), "fetched at 15 s");
+        assert!(!ask("BNB", 7, 29), "and doubled to 30 s");
+        assert!(ask("BNB", 8, 1), "a differing reading");
+        assert!(!ask("TKN-BEP20", 8, 14), "resets to 15 s, not 2 s");
+        assert!(ask("TKN-BEP20", 8, 1));
+    }
+
+    // ---- CRD ch.38, status note of 2026-12-31 after R38.6.6k, item 4: the band of the gas price ------------------
+
+    use ethereum_types::U256;
+
+    /// One order-time reading of `kind` for the chain `BNB` after `wait_secs`, fetching `wei`: the value the request
+    /// got, and whether it fetched.
+    fn wei_reading(
+        cache: &Arc<FeeEstimateCache>,
+        now: &AtomicU64,
+        kind: FeeReadKind,
+        wait_secs: u64,
+        wei: u128,
+    ) -> (u128, bool) {
+        now.fetch_add(wait_secs * 1000, Ordering::SeqCst);
+        let fetched = AtomicUsize::new(0);
+        let value = block_on(run_in_scope(Some(cache.clone()), async {
+            memoize_shared(kind, "BNB", "BNB", async {
+                fetched.fetch_add(1, Ordering::SeqCst);
+                Ok::<_, String>(U256::from(wei))
+            })
+            .await
+            .unwrap()
+        }));
+        (value.as_u128(), fetched.load(Ordering::SeqCst) == 1)
+    }
+
+    const GWEI: u128 = 1_000_000_000;
+
+    /// T38.6.6k.2: a gas price within 2 percent of the stored one counts as unchanged: the lifetime doubles, and the
+    /// higher of the two is kept, also when the fresh one is lower.
+    #[test]
+    fn t38_6_6k_2_a_gas_price_within_the_band_doubles_the_lifetime_and_keeps_the_higher_value() {
+        let gas = FeeReadKind::EvmGasPrice;
+        let (cache, now) = adaptive_cache(15);
+        assert_eq!(wei_reading(&cache, &now, gas, 0, GWEI), (GWEI, true));
+        assert_eq!(wei_reading(&cache, &now, gas, 15, 1_015_000_000), (1_015_000_000, true));
+        assert_eq!(
+            wei_reading(&cache, &now, gas, 29, 7),
+            (1_015_000_000, false),
+            "doubled to 30 s"
+        );
+        // Lower by 1.5 percent: within the band, so the higher value stays and the lifetime doubles again.
+        assert_eq!(wei_reading(&cache, &now, gas, 1, GWEI), (1_015_000_000, true));
+        assert_eq!(
+            wei_reading(&cache, &now, gas, 59, 7),
+            (1_015_000_000, false),
+            "doubled to 60 s"
+        );
+        // Exactly 2 percent of the stored value is within the band.
+        let (cache, now) = adaptive_cache(15);
+        wei_reading(&cache, &now, gas, 0, GWEI);
+        assert_eq!(wei_reading(&cache, &now, gas, 15, 1_020_000_000), (1_020_000_000, true));
+        assert!(!wei_reading(&cache, &now, gas, 29, 7).1, "doubled to 30 s");
+    }
+
+    /// T38.6.6k.2: a gas price just outside the band is stored as it is and resets the lifetime to the start value.
+    #[test]
+    fn t38_6_6k_2_a_gas_price_just_outside_the_band_resets_the_lifetime() {
+        let gas = FeeReadKind::EvmGasPrice;
+        for fresh in [1_020_000_001, 979_999_999] {
+            let (cache, now) = adaptive_cache(15);
+            wei_reading(&cache, &now, gas, 0, GWEI);
+            assert_eq!(wei_reading(&cache, &now, gas, 15, fresh), (fresh, true));
+            assert_eq!(wei_reading(&cache, &now, gas, 14, 7), (fresh, false));
+            assert!(wei_reading(&cache, &now, gas, 1, fresh).1, "{fresh}: back to 15 s");
+        }
+    }
+
+    /// T38.6.6k.2: near zero the band is at least 0.001 gwei wide, so a price of a few wei does not reset the lifetime
+    /// with every change.
+    #[test]
+    fn t38_6_6k_2_near_zero_the_band_is_at_least_a_thousandth_of_a_gwei() {
+        let gas = FeeReadKind::EvmGasPrice;
+        let (cache, now) = adaptive_cache(15);
+        wei_reading(&cache, &now, gas, 0, 10);
+        assert_eq!(wei_reading(&cache, &now, gas, 15, 1_000_010), (1_000_010, true));
+        assert!(!wei_reading(&cache, &now, gas, 29, 7).1, "doubled to 30 s");
+        assert_eq!(
+            wei_reading(&cache, &now, gas, 1, 10),
+            (1_000_010, true),
+            "10 is 1_000_000 below: within"
+        );
+        assert!(!wei_reading(&cache, &now, gas, 59, 7).1, "doubled to 60 s");
+        assert_eq!(
+            wei_reading(&cache, &now, gas, 1, 0).0,
+            0,
+            "0 is 1_000_010 below: outside, stored as it is"
+        );
+        assert!(wei_reading(&cache, &now, gas, 15, 0).1, "back to 15 s");
+        // 1_000_011 above the stored value is outside the floor, and 2 percent of it is 20_000.
+        assert_eq!(wei_reading(&cache, &now, gas, 60, 2_000_021), (2_000_021, true));
+        assert!(wei_reading(&cache, &now, gas, 15, 2_000_021).1, "back to 15 s");
+    }
+
+    /// T38.6.6k.2: a slow drift is followed: upwards the stored value is the latest reading; downwards it is never more
+    /// than the band above the latest reading.
+    #[test]
+    fn t38_6_6k_2_a_slow_drift_is_followed_and_nothing_stays_too_high() {
+        let gas = FeeReadKind::EvmGasPrice;
+        let (cache, now) = adaptive_cache(15);
+        let mut price = 10 * GWEI;
+        wei_reading(&cache, &now, gas, 0, price);
+        for _ in 0..40 {
+            price = price * 1015 / 1000;
+            let (value, fetched) = wei_reading(&cache, &now, gas, 600, price);
+            assert!(fetched);
+            assert_eq!(value, price, "upwards the latest reading is kept");
+        }
+        for _ in 0..80 {
+            price = price * 985 / 1000;
+            let (value, fetched) = wei_reading(&cache, &now, gas, 600, price);
+            assert!(fetched);
+            assert!(value >= price);
+            assert!(
+                value - price <= price / 50 + 1_000_000,
+                "{value} stays too high above {price}"
+            );
+        }
+    }
+
+    /// T38.6.6k.2: the band applies only to the legacy gas price: the readings of a UTXO coin and the EIP-1559
+    /// estimate keep the exact comparison.
+    #[test]
+    fn t38_6_6k_2_the_band_never_applies_to_another_kind() {
+        for (kind, case) in [
+            (FeeReadKind::UtxoFeeEstimate, "the UTXO estimate is not doubled"),
+            (FeeReadKind::UtxoRelayFee, "the UTXO relay fee is not doubled"),
+            (
+                FeeReadKind::EvmFeePerGas { gas_service: false },
+                "the EIP-1559 estimate is not doubled",
+            ),
+        ] {
+            let (cache, now) = adaptive_cache(15);
+            wei_reading(&cache, &now, kind, 0, GWEI);
+            assert_eq!(
+                wei_reading(&cache, &now, kind, 15, GWEI + 1),
+                (GWEI + 1, true),
+                "{case}"
+            );
+            assert!(wei_reading(&cache, &now, kind, 15, GWEI + 1).1, "{case}");
+        }
+    }
+
+    /// A future that is pending once, so that a second request is polled while the first one fetches.
+    #[derive(Default)]
+    struct YieldOnce(bool);
+
+    impl Future for YieldOnce {
+        type Output = ();
+
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+            if self.0 {
+                return Poll::Ready(());
+            }
+            self.0 = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    }
+
+    /// T38.6.6k.3: two requests that miss one reading at the same time send one fetch and both take its value; a
+    /// coin whose lifetime is a fixed 0 and code outside a request still fetch each time.
+    #[test]
+    fn t38_6_6k_3_two_requests_that_miss_one_reading_at_once_send_one_fetch() {
+        let cache = Arc::new(FeeEstimateCache::with_lifetimes(
+            |ticker| match ticker {
+                "OFF" => FeeLifetime::Fixed(0),
+                _ => FeeLifetime::Adaptive,
+            },
+            |_| 15,
+            || 1_000_000,
+        ));
+        let fetched = AtomicUsize::new(0);
+        let request = |asking: &'static str, wei: u64, scoped: bool| {
+            let cache = cache.clone();
+            let fetched = &fetched;
+            async move {
+                let read = memoize_shared(FeeReadKind::EvmGasPrice, "BNB", asking, async move {
+                    fetched.fetch_add(1, Ordering::SeqCst);
+                    YieldOnce::default().await;
+                    Ok::<_, String>(U256::from(wei))
+                });
+                if scoped {
+                    run_in_scope(Some(cache), read).await.unwrap()
+                } else {
+                    read.await.unwrap()
+                }
+            }
+        };
+        let both = block_on(join(request("BNB", 7, true), request("BNB", 8, true)));
+        assert_eq!(fetched.swap(0, Ordering::SeqCst), 1);
+        assert_eq!(both, (U256::from(7), U256::from(7)));
+        // Another key is a reading of its own.
+        cache.discard(FeeReadKind::EvmGasPrice, "BNB");
+        let both = block_on(join(request("OFF", 7, true), request("OFF", 8, true)));
+        assert_eq!(fetched.swap(0, Ordering::SeqCst), 2, "a fixed 0 shares nothing");
+        assert_eq!(both, (U256::from(7), U256::from(8)));
+        let both = block_on(join(request("BNB", 7, false), request("BNB", 8, false)));
+        assert_eq!(fetched.swap(0, Ordering::SeqCst), 2, "outside a request each fetches");
+        assert_eq!(both, (U256::from(7), U256::from(8)));
+    }
+
+    // ---- CRD ch.57, status note of 2026-12-31 after R57.2.1 (a maintainer decision) ----------------------------
+
+    /// T57.18 (the observation part): an observation is kept only by an order-time reading, holds for 600 seconds,
+    /// is not seen by a coin whose lifetime is a fixed 0 nor outside a scope, and is dropped with its coin.
+    #[test]
+    fn t57_18_an_observation_holds_for_order_time_readings_only_and_for_600_seconds() {
+        let no_base_fee = FeeObservation::NoBaseFee;
+        let now = Arc::new(AtomicU64::new(1_000_000));
+        let clock = now.clone();
+        let cache = Arc::new(FeeEstimateCache::with_lifetimes(
+            |ticker| match ticker {
+                "OFF" => FeeLifetime::Fixed(0),
+                _ => FeeLifetime::Adaptive,
+            },
+            |_| 15,
+            move || clock.load(Ordering::SeqCst),
+        ));
+        let in_scope = |f: &dyn Fn() -> bool| block_on(run_in_scope(Some(cache.clone()), async { f() }));
+        // Outside a scope nothing is recorded or seen.
+        observe(no_base_fee, "BNB", "BNB");
+        assert!(!in_scope(&|| observed(no_base_fee, "BNB", "BNB")));
+        assert!(!order_time_reads("BNB"));
+        // A scope without the node's cache is no order-time reading either.
+        assert!(!block_on(scoped(async {
+            observe(no_base_fee, "BNB", "BNB");
+            order_time_reads("BNB")
+        })));
+        assert!(!in_scope(&|| observed(no_base_fee, "BNB", "BNB")));
+        // Recorded inside, seen inside by every coin of the chain that uses the cache, not by one with a fixed 0.
+        assert!(in_scope(&|| {
+            observe(no_base_fee, "BNB", "TKN-BEP20");
+            order_time_reads("BNB") && !order_time_reads("OFF")
+        }));
+        assert!(in_scope(&|| observed(no_base_fee, "BNB", "BNB")));
+        assert!(!in_scope(&|| observed(no_base_fee, "BNB", "OFF")));
+        assert!(!observed(no_base_fee, "BNB", "BNB"), "never outside a scope");
+        assert!(!in_scope(&|| observed(no_base_fee, "ETH", "ETH")), "per chain");
+        // A coin with a fixed 0 records nothing.
+        assert!(!in_scope(&|| {
+            observe(no_base_fee, "ETH", "OFF");
+            observed(no_base_fee, "ETH", "ETH")
+        }));
+        // It holds for 600 seconds.
+        now.fetch_add(599_999, Ordering::SeqCst);
+        assert!(in_scope(&|| observed(no_base_fee, "BNB", "BNB")));
+        now.fetch_add(1, Ordering::SeqCst);
+        assert!(!in_scope(&|| observed(no_base_fee, "BNB", "BNB")), "expired at 600 s");
+        // Made again, it holds again; the coin's registration or disable drops it.
+        in_scope(&|| {
+            observe(no_base_fee, "BNB", "BNB");
+            true
+        });
+        assert!(in_scope(&|| observed(no_base_fee, "BNB", "BNB")));
+        cache.forget_coin("BNB");
+        assert!(!in_scope(&|| observed(no_base_fee, "BNB", "BNB")));
     }
 
     /// The node's own scope: the TTL comes from `MM2.json`, and the cache is the node's.

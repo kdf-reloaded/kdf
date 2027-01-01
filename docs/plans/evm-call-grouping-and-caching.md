@@ -314,6 +314,18 @@ little.
 > scope and its balances through the cache, so twenty passes within one lifetime read each input once. The loop keeps
 > its pace; no time bound was added. The change signals (item 7), Multicall (item 8) and the balance watch of a whole
 > platform with one grouped call (the rest of item 9) are not built; the last moves to the Multicall step.
+>
+> **Progress (maintainer decision of 2026-12-31).** One hour of a BNB maker's counts showed that the order loop's
+> re-check, reading in every pass, still sent one gas-price resolution, one fee history and one `approve` estimate per
+> pass. The bound of the second bullet is now built, with a window of 15 s rather than the balance lifetime: an own
+> order that stays missing is read once per 15 s, and at once when it has just gone missing. The bot's refresh pass
+> runs in one fee scope. Fee lifetimes from `avg_blocktime` start at 15 s or more. An order-time gas-price resolution
+> leaves out the fee history on a legacy-only chain or one without a base fee, and the order-time `approve` estimate
+> is cached like an allowance, as is the gas estimate of the DEX-fee send in a taker quote. A gas price within a band
+> of 2 % (at least 0.001 gwei) of the last one counts as unchanged for its lifetime, and requests that miss one
+> cached reading at the same time share one fetch. CRD ch.35 (status note of 2026-12-31 after T35.75, rows T35.76
+> to T35.78), ch.38 (after R38.6.6k) and ch.57 (after R57.2.1 and after R57.5.3b, rows T18 and T19). The
+> per-platform balance watch of the first bullet is still not built.
 
 ### Expected effect on the measured loop
 

@@ -26,6 +26,8 @@ use super::resumed_payment::{ask_after_failed_send, ask_already_sent_resumed, fa
 use super::signature_refusal::{say_refused_signature, with_signature_phrase};
 use super::stale_tip_watch::{sleep_observing_tip, StaleTipWatch};
 use super::swap_lock::{hand_over_if_lost, run_while_lock_held, LockOutcome, SwapLock, SwapLockOps};
+use super::swap_v2_start::new_order_swap_version;
+use super::swap_versioning::TPU_SWAP_VERSION;
 use super::swap_watcher::{use_watchers, SwapWatcherMsg, TakerSwapWatcherData, TAKER_WATCHER_REPEAT_SECS};
 use super::trade_preimage::{TradePreimageRequest, TradePreimageRpcError, TradePreimageRpcResult};
 use super::{already_sent_check_pubkey, check_held_htlc_key, derive_htlc_pubkeys, recover_within, recovery_key_pairs,
@@ -33,11 +35,12 @@ use super::{already_sent_check_pubkey, check_held_htlc_key, derive_htlc_pubkeys,
             validate_wire_field_len, validate_wire_pubkey, HtlcDetectionParams, PaymentOwner, RecoveryHtlcKey,
             RecoveryKeyRequest, RecoveryStage, RecoveryStages, RECOVER_FUNDS_TOTAL_BOUND};
 use super::{broadcast_my_swap_status, broadcast_swap_message_every, check_other_coin_balance_for_swap,
-            compute_dex_fee_with_taker_pubkey, dex_fee_amount_from_taker_coin, dex_fee_rate, dex_fee_threshold,
-            get_locked_amount, recv_swap_msg, swap_topic, AbortOnDropHandle, AtomicSwap, LockedAmount, MySwapInfo,
-            NegotiationDataMsg, NegotiationDataV2, NegotiationDataV3, RecoveredSwap, RecoveredSwapAction, SavedSwap,
-            SavedSwapIo, SavedTradeFee, SwapConfirmationsSettings, SwapError, SwapMsg, SwapsContext,
-            TransactionIdentifier, SWAP_WIRE_SECRET_HASH_MIN_LEN, WAIT_CONFIRM_INTERVAL};
+            compute_dex_fee_v2_from_coin, compute_dex_fee_with_taker_pubkey, dex_fee_amount_from_taker_coin,
+            dex_fee_rate, dex_fee_threshold, get_locked_amount, recv_swap_msg, swap_topic, AbortOnDropHandle,
+            AtomicSwap, LockedAmount, MySwapInfo, NegotiationDataMsg, NegotiationDataV2, NegotiationDataV3,
+            RecoveredSwap, RecoveredSwapAction, SavedSwap, SavedSwapIo, SavedTradeFee, SwapConfirmationsSettings,
+            SwapError, SwapMsg, SwapsContext, TransactionIdentifier, SWAP_WIRE_SECRET_HASH_MIN_LEN,
+            WAIT_CONFIRM_INTERVAL};
 use crate::mm2::lp_network::subscribe_to_topic;
 use crate::mm2::lp_ordermatch::{check_pre_trade_spend_safety, order_claim_fee_limit, swap_key_mismatch,
                                 untradable_coin_ticker, MatchBy, OrderConfirmationsSettings, TakerAction,
@@ -5523,6 +5526,22 @@ pub struct TakerSwapPreparedParams {
     maker_payment_spend_trade_fee: TradeFee,
 }
 
+/// The amount whose send fee is estimated at order time for a taker order of `volume` of `my_coin` for `other_coin`.
+///
+/// When this node's own decision for a new order of the pair is version two (`new_order_swap_version`, the decision
+/// that sets the order's tag; it reads both coins alike), the amount is what the taker funding holds: the volume and
+/// the dex fee's total spend, from the pubkey-blind version-two dex fee, before the swap's own key is known. A new
+/// swap carries no premium (`TakerSwapStateMachine::new_fresh`), so none is added. If the other side turns the match
+/// into a legacy swap, this estimate is the higher one. Otherwise the amount is the volume, as for a legacy swap.
+fn taker_order_send_amount(ctx: &MmArc, my_coin: &MmCoinEnum, other_coin: &MmCoinEnum, volume: &MmNumber) -> MmNumber {
+    if new_order_swap_version(ctx, my_coin, other_coin).version != TPU_SWAP_VERSION {
+        return volume.clone();
+    }
+    let net_cfg = net_config_or_panic(ctx.netid());
+    let dex_fee = compute_dex_fee_v2_from_coin(net_cfg, &**my_coin, other_coin.ticker(), volume);
+    volume + &dex_fee.total_spend_amount()
+}
+
 /// Checks the balances of a taker swap of `volume` of `my_coin` for `other_coin`.
 ///
 /// `mode` says how the balances and the allowance are read (CRD ch.35, status note of 2026-12-27 after T35.69, item 4).
@@ -5549,11 +5568,20 @@ pub async fn check_balance_for_taker_swap(
         None => {
             let net_cfg = net_config_or_panic(ctx.netid());
             let dex_fee = dex_fee_amount_from_taker_coin(net_cfg, my_coin, other_coin.ticker(), &volume);
+            // CRD ch.57, status note of 2026-12-31 after R57.5.3b, item 6: the gas of the taker-fee send is an
+            // order-time figure in every check but that of a swap start, also in the check of `buy` and `sell`, whose
+            // balances read fresh (decision D9): it is no balance read, and nothing is signed with it.
+            let send_fee_mode = if matches!(stage, FeeApproxStage::StartSwap) {
+                ReadMode::Fresh
+            } else {
+                ReadMode::Cached
+            };
             let fee_to_send_dex_fee = my_coin
-                .get_fee_to_send_taker_fee(dex_fee.to_decimal(), stage.clone())
+                .get_fee_to_send_taker_fee_by_mode(dex_fee.to_decimal(), stage.clone(), send_fee_mode)
                 .await
                 .mm_err(|e| CheckBalanceError::from_trade_preimage_error(e, my_coin.ticker()))?;
-            let preimage_value = TradePreimageValue::Exact(volume.to_decimal());
+            let send_amount = taker_order_send_amount(ctx, my_coin, other_coin, &volume);
+            let preimage_value = TradePreimageValue::Exact(send_amount.to_decimal());
             let taker_payment_trade_fee = my_coin
                 .get_sender_trade_fee_by_mode(preimage_value, stage.clone(), mode)
                 .await
@@ -5672,13 +5700,17 @@ pub async fn taker_swap_trade_preimage(
         paid_from_trading_vol: false,
     };
 
+    // CRD ch.57, status note of 2026-12-31 after R57.5.3b, item 6: `trade_preimage` takes the gas of the taker-fee
+    // send through the cache, as it reads its sender fee below.
     let fee_to_send_taker_fee = my_coin
-        .get_fee_to_send_taker_fee(dex_amount.to_decimal(), stage.clone())
+        .get_fee_to_send_taker_fee_by_mode(dex_amount.to_decimal(), stage.clone(), ReadMode::Cached)
         .await
         .mm_err(|e| TradePreimageRpcError::from_trade_preimage_error(e, my_coin_ticker))?;
 
-    // CRD ch.35, status note of 2026-12-27 after T35.69, item 4: `trade_preimage` reads through the cache.
-    let preimage_value = TradePreimageValue::Exact(my_coin_volume.to_decimal());
+    // CRD ch.35, status note of 2026-12-27 after T35.69, item 4: `trade_preimage` reads through the cache. The
+    // estimate is the one the balance check below gets, so the preview and `buy`/`sell` ask for the same amount.
+    let send_amount = taker_order_send_amount(ctx, &my_coin, &other_coin, &my_coin_volume);
+    let preimage_value = TradePreimageValue::Exact(send_amount.to_decimal());
     let my_coin_trade_fee = my_coin
         .get_sender_trade_fee_by_mode(preimage_value, stage.clone(), ReadMode::Cached)
         .await
@@ -5947,7 +5979,7 @@ pub async fn calc_max_taker_vol(
         let max_possible_2 = &max_possible - &max_trade_fee.amount;
         let max_dex_fee = dex_fee_amount_from_taker_coin(net_cfg, coin, other_coin, &max_possible_2);
         let max_fee_to_send_taker_fee = coin
-            .get_fee_to_send_taker_fee(max_dex_fee.to_decimal(), stage)
+            .get_fee_to_send_taker_fee_by_mode(max_dex_fee.to_decimal(), stage, mode)
             .await
             .mm_err(|e| CheckBalanceError::from_trade_preimage_error(e, my_coin))?;
         let min_max_possible = &max_possible_2 - &max_fee_to_send_taker_fee.amount;
@@ -16337,6 +16369,10 @@ mod t60_6_trade_preimage_tests {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "taker_derived_htlc_key_tests.rs"]
 mod taker_derived_htlc_key_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "v2_order_time_estimate_tests.rs"]
+mod v2_order_time_estimate_tests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "taker_claim_tests.rs"]

@@ -5,13 +5,15 @@ use crate::mm2::lp_ordermatch::lp_bot::price_service::{fetch_combined, parse_pri
 use crate::mm2::lp_ordermatch::lp_bot::{RunningState, StoppedState, StoppingState, TradingBotStarted,
                                         TradingBotStopped, TradingBotStopping, VolumeSettings};
 use crate::mm2::lp_ordermatch::{cancel_all_orders, CancelBy, TradingBotEvent};
+use crate::mm2::rpc::legacy_adapter::legacy_error;
 use crate::mm2::{lp_ordermatch::{cancel_order, create_maker_order_for_bot,
                                  lp_bot::{Provider, SimpleCoinMarketMakerCfg, SimpleMakerBotRegistry,
                                           TradingBotContext, TradingBotState},
                                  lp_bot::{RateInfos, TickerInfosRegistry},
-                                 update_maker_order, CancelOrderReq, MakerOrder, MakerOrderUpdateReq,
-                                 OrdermatchContext, SetPriceReq},
+                                 update_maker_order_core, CancelOrderReq, MakerOrder, MakerOrderResponse,
+                                 MakerOrderUpdateReq, OrdermatchContext, SetPriceReq, UpdateMakerOrderError},
                  lp_swap::{my_recent_swaps, MyRecentSwapsErr, MyRecentSwapsReq, MyRecentSwapsResponse, MySwapsFilter}};
+use coins::request_fee_scope::with_request_fee_scope;
 use coins::{lp_coinfind, GetNonZeroBalance};
 use common::Future01CompatExt;
 use common::{executor::{spawn, Timer},
@@ -589,27 +591,47 @@ async fn update_single_order(
 ) -> OrderProcessingResult {
     let (min_vol, _, calculated_price, is_max) = prepare_order(rates, &cfg, &key_trade_pair, ctx).await?;
 
-    let req = MakerOrderUpdateReq {
+    let req = || MakerOrderUpdateReq {
         uuid,
-        new_price: Some(calculated_price),
+        new_price: Some(calculated_price.clone()),
         max: is_max.into(),
         volume_delta: None,
-        min_volume: min_vol,
+        min_volume: min_vol.clone(),
         base_confs: cfg.base_confs,
         base_nota: cfg.base_nota,
         rel_confs: cfg.rel_confs,
         rel_nota: cfg.rel_nota,
     };
 
-    let resp = update_maker_order(ctx, req)
-        .await
-        .map_to_mm(OrderProcessingError::OrderUpdateError)?;
-    info!(
-        "Successfully update order for {} - uuid: {}",
-        key_trade_pair,
-        id_for_log(&resp.uuid)
-    );
-    Ok(true)
+    // CRD ch.42, status note of 2026-12-31 after R42.3.2 (a maintainer decision): an update that finds the order
+    // changed by another path since its checks (the order loop's re-check of a missing order, a balance update) is
+    // made again once, against the order as it is now. An order that changes again during that second update is left
+    // as it is until the next refresh. Neither case cancels the order.
+    let mut changed_once = false;
+    loop {
+        match update_maker_order_core(ctx.clone(), req()).await {
+            Ok(MakerOrderResponse(order, ..)) => {
+                info!(
+                    "Successfully update order for {} - uuid: {}",
+                    key_trade_pair,
+                    id_for_log(&order.uuid)
+                );
+                return Ok(true);
+            },
+            Err(e) if matches!(e.get_inner(), UpdateMakerOrderError::OrderStateChanged) => {
+                if changed_once {
+                    warn!(
+                        "Order with uuid: {} for {} changed again during its update; it is left as it is until the next refresh",
+                        id_for_log(&uuid),
+                        key_trade_pair
+                    );
+                    return Ok(false);
+                }
+                changed_once = true;
+            },
+            Err(e) => return MmError::err(OrderProcessingError::OrderUpdateError(legacy_error(e))),
+        }
+    }
 }
 
 async fn execute_update_order(
@@ -767,6 +789,20 @@ async fn process_bot_logic(ctx: &MmArc) {
         },
     };
 
+    refresh_bot_orders(ctx, cfg, rates_registry).await;
+}
+
+/// The refresh pass of the bot's orders at the prices `rates_registry`: every order of a configured pair is updated, and
+/// an order is created for each configured pair that has none.
+///
+/// The whole pass is one order-posting request (CRD ch.35, status note of 2026-12-31 after T35.75): the
+/// `update_maker_order` and `setprice` calls it makes join its request fee scope, so they share one fee reading per
+/// coin and chain instead of taking one each.
+pub(crate) async fn refresh_bot_orders(ctx: &MmArc, cfg: SimpleMakerBotRegistry, rates_registry: TickerInfosRegistry) {
+    with_request_fee_scope(ctx, refresh_bot_orders_in_scope(ctx, cfg, rates_registry)).await
+}
+
+async fn refresh_bot_orders_in_scope(ctx: &MmArc, cfg: SimpleMakerBotRegistry, rates_registry: TickerInfosRegistry) {
     let mut memoization_pair_registry: HashSet<String> = HashSet::new();
     let ordermatch_ctx = OrdermatchContext::from_ctx(ctx).unwrap();
     let maker_orders = ordermatch_ctx.maker_orders_ctx.lock().clone_orders();

@@ -3317,6 +3317,63 @@ impl EthCoin {
         contract_addr: Address,
         call_data: Bytes,
     ) -> Web3RpcResult<(U256, SwapFee)> {
+        self.estimate_contract_call_with_fee(contract_addr, call_data, None)
+            .await
+    }
+
+    /// The gas estimate of an ERC-20 `approve` for an order-time sender fee (CRD ch.57, status note of 2026-12-31
+    /// after R57.5.3b, item 3): priced, as every estimate, with a fee fetched for it (CRD ch.56 R6). Under the legacy
+    /// policy that fetch is an order-time resolution of the gas price, which may leave out `eth_feeHistory` (the
+    /// status note of 2026-12-31 after R57.2.1). Nothing is signed with it.
+    pub(crate) async fn order_time_approve_estimate(
+        &self,
+        token_addr: Address,
+        approve_data: Bytes,
+    ) -> Web3RpcResult<U256> {
+        let first_fee = self.order_time_estimation_fee().await?;
+        self.estimate_contract_call_with_fee(token_addr, approve_data, Some(first_fee))
+            .await
+            .map(|(gas, _fee)| gas)
+    }
+
+    /// The fee fields of an order-time estimation request (CRD ch.57, status note of 2026-12-31 after R57.5.3b, item
+    /// 4): fetched for it as CRD ch.56 R6 requires, and under the legacy policy an order-time resolution of the gas
+    /// price (the status note of 2026-12-31 after R57.2.1). Nothing is signed with them.
+    pub(crate) async fn order_time_estimation_fee(&self) -> Web3RpcResult<SwapFee> {
+        match self.swap_gas_fee_policy() {
+            SwapGasFeePolicy::Legacy => Ok(SwapFee::Legacy {
+                gas_price: self.resolve_gas_price_by(true).await?,
+            }),
+            _ => {
+                self.fresh_estimation_fee(EstimationFeeSource::SwapPolicy)
+                    .compat()
+                    .await
+            },
+        }
+    }
+
+    /// The order-time gas estimate of `request` (CRD ch.57, status note of 2026-12-31 after R57.5.3b, item 6), priced
+    /// with [`Self::order_time_estimation_fee`]. An error says whether fetching the fee failed (`true`) or the
+    /// estimate itself (`false`): only the latter is an estimation failure that a caller may explain by a balance.
+    pub(crate) async fn order_time_estimate(
+        &self,
+        request: CallRequest,
+    ) -> Result<U256, (MmError<Web3RpcError>, bool)> {
+        let first_fee = self.order_time_estimation_fee().await.map_err(|e| (e, true))?;
+        self.estimate_gas_priced(request, EstimationFeeSource::SwapPolicy, Some(first_fee))
+            .await
+            .map(|(gas, _fee)| gas)
+            .map_err(|e| (e, false))
+    }
+
+    /// [`Self::estimate_contract_call_priced`] with `first_fee`, when given, as the fee of the first estimation
+    /// request (see [`Self::estimate_gas_priced`]).
+    async fn estimate_contract_call_with_fee(
+        &self,
+        contract_addr: Address,
+        call_data: Bytes,
+        first_fee: Option<SwapFee>,
+    ) -> Web3RpcResult<(U256, SwapFee)> {
         let estimate_gas_req = CallRequest {
             value: Some(U256::zero()),
             data: Some(call_data),
@@ -3330,7 +3387,7 @@ impl EthCoin {
             max_fee_per_gas: None,
             max_priority_fee_per_gas: None,
         };
-        self.estimate_gas_priced(estimate_gas_req, EstimationFeeSource::SwapPolicy, None)
+        self.estimate_gas_priced(estimate_gas_req, EstimationFeeSource::SwapPolicy, first_fee)
             .await
     }
 
@@ -3994,16 +4051,48 @@ impl EthCoin {
                 crate::request_fee_scope::FeeReadKind::EvmGasPrice,
                 &chain,
                 &asking,
-                coin.resolve_gas_price(),
+                coin.resolve_gas_price_by(true),
             )
             .await
         };
         Box::new(fut.boxed().compat())
     }
 
-    /// Resolves the legacy gas price from all sources at once, see [`EthCoin::get_gas_price`].
-    async fn resolve_gas_price(&self) -> Web3RpcResult<U256> {
+    /// Whether an order-time resolution of the legacy gas price leaves out `eth_feeHistory` (CRD ch.57, status note of
+    /// 2026-12-31 after R57.2.1, items 1 and 2): only inside an order-posting request that uses the node's cache for
+    /// this coin, when the chain's platform sends only legacy transactions (`max_eth_tx_type` 0) or the fee history
+    /// answered no base fee for the chain within the last [`crate::request_fee_scope::FEE_OBSERVATION_SECS`].
+    fn order_time_skips_fee_history(&self) -> bool {
+        use crate::request_fee_scope::{observed, order_time_reads, FeeObservation};
+        if !order_time_reads(&self.ticker) {
+            return false;
+        }
+        let chain = self.gas_price_chain();
+        if observed(FeeObservation::NoBaseFee, &chain, &self.ticker) {
+            return true;
+        }
+        let Some(ctx) = MmArc::from_weak(&self.ctx) else {
+            return false;
+        };
+        let platform_entry = crate::coin_conf(&ctx, &chain);
+        resolve_max_eth_tx_type(&[&platform_entry], max_eth_tx_type_absent_unrestricted(&ctx)).0 == Some(0)
+    }
+
+    /// Resolves the legacy gas price from all sources at once, see [`EthCoin::get_gas_price`]. This is the resolution
+    /// fetched for its caller alone (CRD ch.56 R6), which asks every source.
+    async fn resolve_gas_price(&self) -> Web3RpcResult<U256> { self.resolve_gas_price_by(false).await }
+
+    /// Resolves the legacy gas price from all sources at once; `order_time` is a resolution for an order-time figure
+    /// only: that of [`EthCoin::get_gas_price`], whose value an order-posting request may share, or the price of an
+    /// order-time approve estimate ([`Self::order_time_approve_estimate`]).
+    ///
+    /// CRD ch.57, status note of 2026-12-31 after R57.2.1: such a resolution inside an order-posting request leaves
+    /// out `eth_feeHistory` on a chain that sends only legacy transactions or has shown no base fee
+    /// ([`Self::order_time_skips_fee_history`]), and it records a fee history without a base fee for the chain.
+    /// Every other resolution, which is every one of a swap and of a broadcast, asks every source.
+    async fn resolve_gas_price_by(&self, order_time: bool) -> Web3RpcResult<U256> {
         let coin = self.clone();
+        let skip_fee_history = order_time && self.order_time_skips_fee_history();
         // TODO refactor to error_log_passthrough once simple maker bot is merged
         let gas_station = async {
             match &coin.gas_station_url {
@@ -4038,6 +4127,9 @@ impl EthCoin {
 
         let eth_fee_history_price = async {
             use crate::eth::alloy_compat::assert_send_future;
+            if skip_fee_history {
+                return None;
+            }
             let provider = coin.alloy_provider();
             match assert_send_future(provider.client().request::<_, FeeHistoryResult>(
                 "eth_feeHistory",
@@ -4045,10 +4137,19 @@ impl EthCoin {
             ))
             .await
             {
-                Ok(res) => res
-                    .base_fee_per_gas
-                    .first()
-                    .map(|val| increase_by_percent(*val, BASE_BLOCK_FEE_DIFF_PCT)),
+                Ok(res) => {
+                    let base_fee = res.base_fee_per_gas.first().copied();
+                    if order_time && base_fee.is_none_or(|fee| fee.is_zero()) {
+                        // Only an order-time resolution records it (CRD ch.57, status note of 2026-12-31 after
+                        // R57.2.1, item 2).
+                        crate::request_fee_scope::observe(
+                            crate::request_fee_scope::FeeObservation::NoBaseFee,
+                            &coin.gas_price_chain(),
+                            &coin.ticker,
+                        );
+                    }
+                    base_fee.map(|val| increase_by_percent(val, BASE_BLOCK_FEE_DIFF_PCT))
+                },
                 Err(e) => {
                     common::log::debug!(
                         "Optional eth_feeHistory gas-price source is unavailable: {}; using remaining sources",

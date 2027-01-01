@@ -32,8 +32,8 @@
 //!   with a shorter settle time (a shorter lifetime) stored it (item 3).
 //! - The lock is never held across an `.await`, and a request is never sent under it.
 
-use super::{error, u256_to_big_decimal, BigDecimal, EthCoin, EthCoinType, Future01CompatExt, MmArc, Web3RpcResult,
-            U256};
+use super::{error, u256_to_big_decimal, BigDecimal, Bytes, EthCoin, EthCoinType, Future01CompatExt, MmArc,
+            Web3RpcResult, U256};
 use super::{BalanceError, CoinBalance, CoinsContext, ReadMode};
 use common::now_ms;
 use ethereum_types::Address;
@@ -138,6 +138,21 @@ pub(crate) enum ReadKey {
         token: Address,
         spender: Address,
     },
+    /// The raw gas estimate of an ERC-20 `approve` that `owner` sends to the token whose contract is `token`, for
+    /// `spender` (CRD ch.57, status note of 2026-12-31 after R57.5.3b): the approve part of an order-time sender fee.
+    ApproveEstimate {
+        owner: Address,
+        token: Address,
+        spender: Address,
+    },
+    /// The raw gas estimate of the transfer that `owner` sends to `to`: of the token whose contract is `token`, or of
+    /// the platform coin when `token` is `None` (CRD ch.57, status note of 2026-12-31 after R57.5.3b, item 6): the
+    /// order-time fee of the taker-fee send.
+    SendEstimate {
+        owner: Address,
+        token: Option<Address>,
+        to: Address,
+    },
 }
 
 impl ReadKey {
@@ -145,7 +160,8 @@ impl ReadKey {
     fn token(&self) -> Option<Address> {
         match self {
             ReadKey::Balance { token, .. } => *token,
-            ReadKey::Allowance { token, .. } => Some(*token),
+            ReadKey::Allowance { token, .. } | ReadKey::ApproveEstimate { token, .. } => Some(*token),
+            ReadKey::SendEstimate { token, .. } => *token,
         }
     }
 }
@@ -219,7 +235,7 @@ impl Default for EvmReadCache {
 impl EvmReadCache {
     /// Puts the cache on the given clock, in milliseconds. A clock that steps back makes an entry older than any
     /// lifetime.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-helpers"))]
     pub(crate) fn use_test_clock(&self, clock: impl Fn() -> u64 + Send + Sync + 'static) {
         *self.clock.write() = Arc::new(clock);
     }
@@ -468,6 +484,106 @@ impl EthCoin {
             },
             _ => fetch.await,
         }
+    }
+
+    /// The gas of the ERC-20 `approve` that the sender fee of the token whose contract is `token` adds when the
+    /// allowance is short, read in `mode` (CRD ch.57, status note of 2026-12-31 after R57.5.3b). `approve_data` is the
+    /// encoded call for `spender`.
+    ///
+    /// A fresh read, which is that of a swap start, is the raw estimate of the node, priced as before. A cached read,
+    /// at order time, of a coin whose cache is off (`balance_cache_secs` 0, or a TRON coin) sends the order-time
+    /// estimate ([`EthCoin::order_time_approve_estimate`]) each time. Otherwise the order-time estimate comes through
+    /// the cache as an entry of its own, which lives as long as a balance entry and is dropped by every broadcast of
+    /// the platform: a young entry sends nothing to the node, and a failed estimate is not stored. No configured gas
+    /// limit replaces it (a maintainer decision). The estimate is never scaled by `estimate_gas_mult` here (R57.5.3b
+    /// item 6).
+    ///
+    /// # Errors
+    ///
+    /// The estimate's error.
+    pub(crate) async fn approve_gas_by_mode(
+        &self,
+        token: Address,
+        spender: Address,
+        approve_data: Bytes,
+        mode: ReadMode,
+    ) -> Web3RpcResult<U256> {
+        if mode == ReadMode::Fresh {
+            return self.approve_gas_estimate(token, approve_data).compat().await;
+        }
+        let coin = self.clone();
+        let fetch = async move { coin.order_time_approve_estimate(token, approve_data).await };
+        let (cache, times) = match self.read_cache() {
+            Some((cache, times)) if times.lifetime_secs > 0 => (cache, times),
+            _ => return fetch.await,
+        };
+        let key = ReadKey::ApproveEstimate {
+            owner: self.my_address,
+            token,
+            spender,
+        };
+        cache.read(&self.gas_price_chain(), key, times, fetch).await
+    }
+
+    /// The gas of the taker-fee send that `request` describes, a transfer to `to`, at order time (CRD ch.57, status
+    /// note of 2026-12-31 after R57.5.3b, item 6).
+    ///
+    /// The coin's explicitly configured send limit (`gas_limit.eth_send_erc20` of a token, `gas_limit.eth_send_coins`
+    /// of a platform coin, from the coin's own entry, else for a token its platform coin's) is the gas when the coin's
+    /// cache is on. Without one the order-time estimate ([`EthCoin::order_time_estimate`]) comes through the cache as
+    /// an entry of its own, which lives as long as a balance entry and is dropped by every broadcast of the platform:
+    /// a configured value or a young entry sends nothing to the node. A coin whose cache is off (`balance_cache_secs`
+    /// 0, or a TRON coin) sends the order-time estimate each time.
+    ///
+    /// # Errors
+    ///
+    /// As [`EthCoin::order_time_estimate`]: the error, and whether fetching the fee failed (`true`) rather than the
+    /// estimate. An unusable `gas_limit` block, which the activation refused already, is reported as a failed estimate.
+    pub(crate) async fn order_time_send_gas(
+        &self,
+        request: super::CallRequest,
+        to: Address,
+    ) -> Result<U256, (MmError<super::Web3RpcError>, bool)> {
+        let token = match &self.coin_type {
+            EthCoinType::Erc20 { token_addr, .. } => Some(*token_addr),
+            EthCoinType::Eth | EthCoinType::Tron | EthCoinType::Trc20 { .. } => None,
+        };
+        let coin = self.clone();
+        let fetch = async move { coin.order_time_estimate(request).await };
+        let (cache, times) = match self.read_cache() {
+            Some((cache, times)) if times.lifetime_secs > 0 => (cache, times),
+            _ => return fetch.await,
+        };
+        let limit_name = if token.is_some() {
+            "eth_send_erc20"
+        } else {
+            "eth_send_coins"
+        };
+        if let Some(configured) = self.explicit_gas_limit(limit_name).map_err(|e| (e, false))? {
+            return Ok(U256::from(configured));
+        }
+        let key = ReadKey::SendEstimate {
+            owner: self.my_address,
+            token,
+            to,
+        };
+        cache.read(&self.gas_price_chain(), key, times, fetch).await
+    }
+
+    /// The member `name` of the `gas_limit` block that the coin's own coins-file entry, else (for a token) its platform
+    /// coin's, sets explicitly; `None` when the block in effect leaves it at its default, and when the node's context
+    /// is gone.
+    fn explicit_gas_limit(&self, name: &str) -> Web3RpcResult<Option<u64>> {
+        let Some(ctx) = MmArc::from_weak(&self.ctx) else {
+            return Ok(None);
+        };
+        let own = crate::coin_conf(&ctx, &self.ticker);
+        let platform = match &self.coin_type {
+            EthCoinType::Erc20 { platform, .. } => crate::coin_conf(&ctx, platform),
+            EthCoinType::Eth | EthCoinType::Tron | EthCoinType::Trc20 { .. } => Json::Null,
+        };
+        super::eth_gas_limit::explicit_gas_limit_from_confs(&[&own, &platform], name)
+            .map_to_mm(|e| super::Web3RpcError::Internal(e.to_string()))
     }
 
     /// The balance that `my_balance` with `fresh: true` answers (item 6): read with a request whatever the cache holds,
