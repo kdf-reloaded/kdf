@@ -262,7 +262,7 @@ no delay.
 ## Hardening
 
 Before a negative answer from the walk is acted on in a swap, three areas need to be
-elaborated and specified:
+elaborated and specified (done in ch.39 §39.11.5B, see step 1):
 
 - corroboration of negative answers by more than one independent endpoint;
 - checks that a block's transaction list is complete;
@@ -289,6 +289,12 @@ Each step is its own pull request and stays green on its own.
    named condition, reorg handling, and the hardening items once elaborated. Tests are
    specified as for T39.11.4h. No reference question is involved: the reference
    answers these questions from Electrum (R39.11.23).
+   Written on 2027-01-01 as ch.39 §39.11.5B (R39.11.5B.1--R39.11.5B.13, tests
+   T39.11.5B.1--T39.11.5B.5). The three hardening items are specified there: the
+   completeness checks of a block list (R39.11.5B.2, R39.11.5B.5(a)); a second endpoint
+   that must agree before a recovery acts on "not spent" with blocks from outside the
+   wallet cache (R39.11.5B.5(c)); and the bound on what one endpoint can decide (a
+   "spent" needs verified bytes, R39.11.5B.3 and R39.11.5B.4).
 2. **Already sent from the wallet** (wallet scan plus mempool nullifiers). Small.
 3. **Block walk with cache and reorg handling** for the spend questions, with
    scripted-endpoint tests. The largest step.

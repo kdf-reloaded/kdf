@@ -8696,6 +8696,234 @@ option chosen: a node started with one stored maker order whose coin fails the
 order-building check does what that option says, and a taker request for that
 order starts no swap under options (a) and (b).
 
+### 39.11.5B The block walk: swap questions from compact blocks, without an address index (Reloaded-original)
+
+> **Provenance (2027-01-01).** Reloaded-original. Written from the plan
+> [`arrr-htlc-lightwalletd-txwalk`](../plans/arrr-htlc-lightwalletd-txwalk.md), the maintainer's answers
+> to its five open questions of 2027-01-01, this repository's code, and the plan's step-0 measurements
+> of 2027-01-01 against public `lightwalletd` servers. It also rests on the public, MIT-licensed source
+> of Pirate's `lightwalletd` and on the consensus check of the public Pirate node source. No reference
+> question is involved: the reference answers these questions from Electrum (R39.11.23). No
+> forbidden-class input, so it needs no Dirty Gate pass. It adds rules and edits no cleared sentence.
+> D39.11.g is decided here (R39.11.5B.6, R39.11.5B.7). Every rule is *binding; Reloaded-original*.
+> Rules marked *from plan step N* take effect with that step of the plan. Until a step has landed, the
+> rules already in force (R39.11.4d, R39.11.20, R39.11.25, R39.11.28) apply unchanged.
+
+**R39.11.5B.1** *Sources and their order.*
+
+- For the two spend questions, the one-shot spend search of recovery (R39.11.22) and each poll of the
+  spend watch (R39.11.21), the sources are asked in this order:
+  1. the block walk of this subsection;
+  2. the address-index path (R39.11.4d, R39.11.4h, R39.11.4i, R39.11.20);
+  3. the Electrum fallback (R39.11.25).
+  A later source is asked only when the earlier ones gave no answer. *(From plan step 4.)*
+- For the already-sent question (R39.11.18), the order is:
+  1. the wallet's own send record (R39.11.26, R39.11.26a);
+  2. the wallet's own scan with the mempool nullifiers (R39.11.5B.8);
+  3. the address-index path;
+  4. the Electrum fallback.
+  *(From plan steps 2 and 4.)*
+- R39.11.27 is unchanged: a fresh swap's shielded payment skips the already-sent question, so the
+  already-sent order applies to restored swaps and to recovery only.
+
+**R39.11.5B.2** *The block list and the window.*
+
+- **Window.** It runs from the funding transaction's mined height to a tip read once at the start of
+  the question. The mined height is the one R39.11.4h(a) uses, never below the Sapling floor. The spend
+  watch extends the window on each poll to the tip read of that poll.
+- **Listed transactions.** Each height's transactions come from its compact block: `CompactTx.hash`
+  (internal byte order) and `CompactTx.index`.
+- **Inside the wallet's synced range,** the blocks come from the wallet's compact-block cache. They are
+  hash-chain validated (R39.8.0n) and cost no request.
+- **Outside it** (the recovery of a swap older than the wallet), they come from `GetBlockRange`, one
+  streamed request per 1,000 blocks. They are checked for their exact requested range, the height
+  order and the hash link from block to block, and the top block is checked against the lowest cached
+  block when the range ends there.
+- A block list that fails these checks gives no answer for its window (R39.11.5B.5).
+
+**R39.11.5B.3** *The transaction read.*
+
+- Each listed transaction of the window is fetched once with `GetTransaction`, with the hash selector
+  in internal byte order (R39.11.4c).
+- It is decoded with the Zcash reader (R39.11.16a), never with the shared UTXO parser.
+- The identifier computed from the returned bytes must equal the requested one. A mismatch, a decode
+  failure or a failed request leaves the question undetermined on that endpoint (R39.11.4b(f)).
+- A transaction already read for an earlier question is taken from the walk cache (R39.11.5B.9)
+  instead.
+
+**R39.11.5B.4** *The match.*
+
+- **Spend.** A transaction spends the HTLC when one of its inputs has the HTLC output of the funding
+  transaction as its previous output.
+- **Funding.** A transaction funds the HTLC when one of its outputs has exactly the HTLC's P2SH output
+  script. These are the rules R39.11.4d(c) applies to rows the index returns.
+- **Secret.** The first spend found in height and block order is the answer. Its secret is read from
+  the spending input's script and checked against the secret hash, as R39.11.21 and R39.11.22 do for a
+  spend found by any source.
+
+**R39.11.5B.5** *A negative answer ("not spent").* The walk answers "not spent" only when all of these
+hold for the whole window:
+
+- (a) every height of the window has a block list that passed R39.11.5B.2. Within each block,
+  `CompactTx.index` values strictly increase. Gaps between them are allowed: they are transactions
+  without shielded parts, which cannot spend the HTLC (the note below);
+- (b) every listed transaction was read under R39.11.5B.3, from the cache or from an endpoint that is
+  not marked "no transaction index" (R39.11.5B.6), and none matches under R39.11.5B.4;
+- (c) for the one-shot search of recovery, which acts on the answer: the block lists of the window come
+  from the wallet's compact-block cache, or two admitted endpoints served the same block hashes and the
+  same listed identifiers for every fetched height. The spend watch, which only waits on "not spent",
+  needs one endpoint.
+
+Otherwise the walk gives no answer, and the next source of R39.11.5B.1 is asked. A walk that stops at
+a bound of R39.11.5B.10 gives no answer either. A walk never turns a failure into "not spent".
+
+> **Why the compact block lists every possible spend (informative; measured 2027-01-01).**
+>
+> - **The listing rule.** Pirate's `lightwalletd` lists a transaction in a compact block when it has a
+>   Sapling spend or output, or an action of the Orchard-circuit pool. Ironwood actions of version-6
+>   transactions are carried in the `actions` field of `CompactTx`. The coinbase and transactions
+>   without shielded parts are not listed, which is why `CompactTx.index` has gaps.
+> - **The consensus rules.** A non-coinbase transaction may have a transparent output only when it has
+>   no transparent input (R39.11.4d). A transaction without a transparent output must have a Sapling
+>   output or an Ironwood bundle with outputs (the node's consensus check).
+> - **The conclusion.** A spend of the HTLC has a transparent input, so it has no transparent output,
+>   so it has a Sapling output or Ironwood actions, so it is listed.
+> - **Measured on mainnet** since the Ironwood activation at 4,161,185: 651 version-6 transactions with
+>   transparent inputs, no transparent output and only Ironwood actions, all found in compact blocks.
+>   Two samples were listed by each of five published servers.
+
+**R39.11.5B.6** *The transaction-index probe and the named condition "no transaction index" (decides
+D39.11.g, first question).*
+
+- **The probe.** Once per endpoint and activation, before the endpoint's first answer to a spend
+  question, the walk asks it for one mined transaction that has no transparent output. The transaction
+  is taken from the walk cache, or else found among the listed transactions of the cache at least 10
+  blocks below the tip.
+- **The mark.** An endpoint that answers with the node's not-found class of error is marked "no
+  transaction index" until the coin is activated again, with one `warn` line naming the endpoint and
+  carrying the node's message.
+- A transport failure, or a timeout, does not mark; the probe is repeated at the next question.
+- **What the mark does.** A marked endpoint is skipped by the walk, without a request. Its other uses
+  stay: tip, compact blocks, broadcast and the wallet half.
+- When every admitted endpoint is marked, the walk gives no answer at once. Its error names them and
+  says that the walk needs a server whose node keeps its transaction index (R39.11.17).
+- The mark never makes an answer negative.
+
+**R39.11.5B.7** *The taker's start check (decides D39.11.g, second question).* R39.11.28 gains a third
+way to pass: an admitted endpoint that passed the probe of R39.11.5B.6 and is not suspended
+(R39.11.31). *(From plan step 4.)* When the Electrum fallback is retired (R39.11.5B.13), such an
+endpoint and the address-index path are the only ways to pass. A coin with neither then refuses to
+start a taker swap, with the `StartFailed` of R39.11.28 and the probe's condition of each endpoint in
+its error.
+
+**R39.11.5B.8** *Already sent, from the wallet (from plan step 2).* After the own-send record
+(R39.11.26, R39.11.26a) and before any address question:
+
+- **"Sent".** It answers "sent" when the wallet's scan lists one of its own transactions with an output
+  of exactly the HTLC script, mined at or above the swap's start block (for the taker, its fee block).
+  The transaction is fetched to find that output, and the funding output is unspent while the swap runs, so a node without a
+  transaction index can serve it.
+- **"Not sent".** It answers "not sent" only when all of these hold:
+  - the wallet database has scanned through the tip read at the start of the question;
+  - no own transaction in the window pays the HTLC script;
+  - one `GetMempoolTx` read of an admitted endpoint, with an empty `Exclude` list, completed, and none of
+    its transactions carries the nullifier of an unspent note of the wallet. This also covers a payment broadcast just before a
+    crash, before its record was written.
+- **Otherwise,** it gives no answer and the next source of R39.11.5B.1 is asked.
+- Judging the window and the notes takes the wallet database's reads and one tip read, no address
+  question.
+
+**R39.11.5B.9** *The walk cache (maintainer's answer of 2027-01-01 to the plan's question 2).*
+
+- **What is stored.** Per block: its height and hash. Per listed transaction, either "nothing
+  transparent", or the previous outputs its transparent inputs spend and its P2SH output scripts.
+- **Where.** The rows live next to the compact blocks and share their life:
+  - a rewind deletes the rows above its height together with the blocks (R39.8.0al);
+  - a discarded or replaced compact-block cache takes its rows with it (R39.8.0n).
+- **Use.** They survive a restart and serve every swap of the coin, so no transaction is fetched twice.
+  An interrupted recovery resumes where it stopped.
+- **What is never stored.** Rows of a block that failed R39.11.5B.2, and rows from an endpoint later
+  marked under R39.11.5B.6.
+
+**R39.11.5B.10** *Pacing and bounds.*
+
+- **Pacing.** One endpoint answers a question at a time, in the order of R39.11.3, and its requests are
+  sequential.
+- **Bounds.** Each endpoint has the bounds of R39.11.4h(b) and (c) for each question: 1,024 requests and
+  120 seconds. A walk stopped by a bound gives no answer for that endpoint. The rows it read stay in
+  the cache, so the next call continues from there.
+- **Logging.** It follows R39.11.4h(d): `info` for the one-shot search, `debug` for the polls of the
+  spend watch. The lines name the window, the listed and fetched transactions, the cached rows used,
+  the requests and the elapsed time.
+- **Cost.** The walk sends nothing while no swap question is asked.
+
+**R39.11.5B.11** *Reorganizations.*
+
+- **Blocks from the wallet cache** follow the wallet's rewind (R39.8.0al). The next poll walks the new
+  blocks.
+- **Blocks fetched outside the cache** that no longer link are dropped with their rows above the fork,
+  block by block, down to at most `ZCOIN_REORG_REWIND_DEPTH` blocks. A deeper break drops the window's
+  rows, and the window is walked again.
+- **A secret, once read and checked** against the secret hash, is kept by the swap even if the block
+  holding the spend is orphaned. Whether the output is spent is derived again at the next question.
+- **An orphaned own payment** is handled by the own-send record (R39.11.26), whose mined height the
+  wallet's rewind clears.
+
+**R39.11.5B.12** *The mempool step (from plan step 5; the maintainer's answer to question 3: before
+the Electrum fallback is retired).*
+
+- The spend watch also matches, under R39.11.5B.4, each transaction that the wallet's mempool poll
+  (R39.8.0ai, R39.8.0aj) reports for the first time. Each is fetched once.
+- A spend found there ends the watch with its secret, as a mined one does.
+- The mempool never gives "not spent": an empty or failed mempool read changes nothing.
+- A spend seen in the mempool is not recorded in the walk cache until a block lists it.
+
+**R39.11.5B.13** *The retirement of the Electrum fallback (from plan step 7; the maintainer's answer to
+question 5).*
+
+- R39.11.25 is removed, and the Electrum part of R39.11.28 with it.
+- An `electrum_servers` field in a shielded coin's activation request is then ignored, with one log
+  line at `info` per activation saying that it is no longer used. It is never refused, because wallet
+  applications send it today.
+
+**T39.11.5B.1** *The walk (from plan step 3).* Against scripted endpoints and a scripted compact-block
+cache, tests shall show that:
+
+- a spend listed in a cached block is found, its secret read and checked, with no request beyond the
+  `GetTransaction` reads;
+- "not spent" is returned over a window whose every listed transaction was read, and over a window
+  with gaps in `CompactTx.index`;
+- a failed, mismatching or undecodable transaction read leaves the endpoint undetermined, and the next
+  endpoint decides;
+- blocks fetched outside the cache that do not link give no answer for the window;
+- a one-shot recovery search with fetched blocks gives "not spent" only when two endpoints agree, and
+  none when they differ;
+- the bounds of R39.11.5B.10 stop a walk, and the next call resumes from the cached rows;
+- a reorganization below the tip drops the rows above the fork, and the new blocks are walked;
+- a spend that pays only Ironwood outputs, listed with actions and no Sapling parts, is found.
+
+**T39.11.5B.2** *The probe and the start check (from plan step 4).* Tests shall show that:
+
+- an endpoint that answers the probe with the not-found error is marked and skipped, and a transport
+  failure does not mark;
+- every endpoint marked gives no answer at once, with the named condition;
+- the taker's start check passes with a probe-passing endpoint alone. After the retirement, it refuses
+  with no such endpoint and no address-index endpoint.
+
+**T39.11.5B.3** *Already sent from the wallet (from plan step 2).* Tests shall show that:
+
+- an own mined transaction paying the HTLC script answers "sent";
+- "not sent" needs all three conditions of R39.11.5B.8. Each missing condition alone (the wallet not
+  scanned through the tip, a mempool transaction with a nullifier of the wallet, a failed mempool read)
+  gives no answer.
+
+**T39.11.5B.4** *The mempool step (from plan step 5).* Tests shall show that a spend reported by the
+mempool poll ends the spend watch with its secret, and that an empty or failed mempool read never
+gives "not spent".
+
+**T39.11.5B.5** *The retirement (from plan step 7).* Tests shall show that an activation request with
+`electrum_servers` activates, logs the one line, and never opens an Electrum connection.
+
 ### 39.11.6 Endpoint naming, the endpoint that rejected, and suspension
 
 > **Provenance (2026-10-28).** R39.11.29 -- R39.11.31 are clean-room original
@@ -9367,6 +9595,13 @@ narrow the exposure: an endpoint without an address index is marked and skipped
 (R39.11.4i), the three swap questions go to the Electrum fallback when no admitted
 endpoint answers them (R39.11.25), and a taker that would pay with a shielded coin is
 refused at start when no source can watch its payment (R39.11.28).
+
+> **Status note (2027-01-01, Reloaded-original).** Both questions are decided by the maintainer's
+> answer of 2027-01-01 to the plan's question 4. An endpoint that fails the transaction-index probe is
+> excluded from the spend questions while it stays admitted for wallet use (R39.11.5B.6). A coin with
+> no source that can watch the taker's payment refuses to start a taker swap; once the Electrum fallback
+> is retired, a probe-passing endpoint or the address-index path are the only such sources
+> (R39.11.5B.7).
 
 D39.11.h **Decided 2026-10-28 (maintainer Decision AK): adopted as R39.11.26.** The
 proposal is kept below as the record. *(Reloaded-original proposal.)* This project records every
@@ -10344,3 +10579,11 @@ entries in its list cannot be told apart. Passing the position to the fallback c
 - *Reloaded-original addition (2026-12-19) -- the status note of that date after R39.11.27.* The fresh-swap skip
   also applies to a TRON coin. It records the maintainer's decision of that date and this repository's code; no
   forbidden-class input, so it needs no Dirty Gate pass. No cleared sentence is edited.
+- *Reloaded-original addition (2027-01-01) -- §39.11.5B, the block walk, and the status note of that
+  date after D39.11.g, with T39.11.5B.1--T39.11.5B.5.* The swap questions of a Light-mode shielded coin
+  answered from compact blocks without an address index: sources and order, the match, the conditions
+  of a negative answer, the transaction-index probe, the walk cache, the mempool step and the retirement
+  of the Electrum fallback. It records the maintainer's answers of 2027-01-01 to the plan's questions 1
+  to 5 and rests on this repository's code, the plan's step-0 measurements, and the public,
+  MIT-licensed `lightwalletd` and public Pirate node sources; no forbidden-class input, so it needs no
+  Dirty Gate pass. No cleared sentence is edited.
