@@ -633,22 +633,30 @@ fn t33_taker_resume_in_the_window_recreates_the_same_dex_fee() {
     }
 }
 
-/// T33 bullet 3: for a pair to which no dex fee applies, the entry is the taker volume plus the premium. On netid 8762
-/// a version-two pair with KMD on either side pays no dex fee (ch.16 R12B).
+/// On netid 8762 a version-two pair with KMD on either side pays the version-one dex fee: Reloaded does not apply the
+/// version-two ticker exemption of ch.16 R12B. The entry is the taker volume, the total dex-fee spend at the
+/// discounted KMD rate and the premium. With KMD as the taker coin the fee has a burn part; its total spend is the same
+/// total.
 #[test]
-fn t33_taker_exempt_pair_reserves_the_volume_and_the_premium() {
-    for (maker_ticker, taker_ticker) in [("KMD", "T"), ("M", "KMD")] {
+fn t33_taker_kmd_pair_reserves_the_volume_the_kmd_dex_fee_and_the_premium() {
+    let locked = |maker_ticker: &str, taker_ticker: &str| {
         let ctx = node();
         let (maker_coin, taker_coin) = (utxo_coin(&ctx, maker_ticker), utxo_coin(&ctx, taker_ticker));
         let (mut sm, _) = taker_machine(&ctx, &maker_coin, &taker_coin, vec![taker_initialized("0")]);
         sm.on_event(&taker_initialized("0"));
-        assert_eq!(
-            get_locked_amount(&ctx, taker_ticker),
-            num(TAKER_VOLUME) + num(TAKER_PREMIUM),
-            "{maker_ticker}/{taker_ticker}"
-        );
+        let total = get_locked_amount(&ctx, taker_ticker);
         sm.clean_up_context();
-    }
+        total
+    };
+    let expected = num(TAKER_VOLUME) + num(TAKER_VOLUME) * MmNumber::from((9, 7770)) + num(TAKER_PREMIUM);
+    assert!(
+        locked("KMD", "T") == expected,
+        "a KMD maker coin must reserve the volume, the KMD dex fee and the premium"
+    );
+    assert!(
+        locked("M", "KMD") == expected,
+        "a KMD taker coin must reserve the volume, the KMD dex fee and the premium"
+    );
 }
 
 /// The status note after R58, item 5: a dex fee that cannot be computed when the entry is re-created on resume

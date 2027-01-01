@@ -1807,14 +1807,19 @@ mod lp_swap_tests {
 
     /// Netid 8762 enables the KMD-only OP_RETURN burn policy (three ranges,
     /// ch.08 R8), and its burn key doubles as the no-fee waiver key (ch.08
-    /// R15C / ch.16 R7), so it MUST be non-empty (issue #11).
+    /// R15C / ch.16 R7), so it MUST be non-empty (issue #11). Its version-two
+    /// no-fee ticker set is empty: Reloaded does not apply ch.16 R12B, so a
+    /// version-two KMD pair pays the version-one fee.
     #[test]
     fn should_configure_kmd_burn_on_netid_8762() {
         let net_cfg = mm2_net_config::net_config_or_panic(8762);
         assert!(net_cfg.burn_enabled());
         assert_eq!(MmNumber::from(net_cfg.dex_fee_share()), MmNumber::from((3, 4)));
         assert!(!net_cfg.burn_addr_raw_pubkey().is_empty());
-        assert_eq!(net_cfg.no_fee_tickers_v2(), &["KMD"]);
+        assert!(
+            net_cfg.no_fee_tickers_v2().is_empty(),
+            "netid 8762 version-two no-fee ticker set must be empty"
+        );
     }
 
     /// The v3/netid-6133 reference emits a single standard fee output.

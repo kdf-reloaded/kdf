@@ -29,10 +29,12 @@ const SEED_NODES: &[&str] = &[];
 /// `burn_enabled()`. This is the `v2.6.0-beta` netid-8762 burn key.
 const BURN_ADDR_PUBKEY: &str = "0369aa10c061cd9e085f4adb7399375ba001b54136145cb748eb4c48657be13153";
 
-/// Version-two no-fee ticker set (CRD ch.16 R12B): KMD pairs are exempt from
-/// the version-two dex fee on netid 8762, following the `v2.6.0-beta`
-/// version-two swap machines.
-const NO_FEE_TICKERS_V2: &[&str] = &["KMD"];
+/// Version-two no-fee ticker set: empty on purpose. Reloaded does not apply
+/// the version-two ticker exemption of CRD ch.16 R12B, so a version-two swap
+/// with KMD on either side pays the same dex fee as a version-one swap of the
+/// same pair (see the ch.16 note of 2027-01-01 after R12B). The constant and
+/// its override stay as the hook for a later network.
+const NO_FEE_TICKERS_V2: &[&str] = &[];
 
 lazy_static! {
     static ref DEX_FEE_ADDR_RAW: Vec<u8> =

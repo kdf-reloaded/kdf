@@ -553,6 +553,29 @@ trade-fee estimates.
 > The reference was not checked for this note. Test row T34 (its second
 > status note of 2026-12-31).
 
+> **Status note (2027-01-01, Reloaded-original, clean side; maintainer's
+> decision of 2026-12-31).** *The same estimate before the swap.* The
+> balance check of a taker's `buy` or `sell` and the preview of a taker
+> swap (`trade_preimage`) now ask the taker coin's sender-side estimate
+> for the amount of the funding when this node would put the tag `2` on
+> the new order of the pair (the plan `v2-swap-start-path`, section 3
+> item 1). Before, they asked it for the taker volume alone.
+>
+> 1. *The amount.* The taker volume plus the total dex-fee spend of the
+>    version-two dex fee, computed without the swap's own key, which is
+>    not known yet. A new swap has no premium, so none is added.
+> 2. *One estimate.* The preview reports the same estimate that its
+>    balance check counts, so the preview and the order agree.
+> 3. *A match that runs the legacy swap.* The other side may still turn
+>    the match into the legacy swap; the estimate is then the higher one.
+> 4. *Not changed.* A pair for which this node would put the tag `1`,
+>    and the legacy swap's own start, keep the estimate for the volume.
+>    The rest of the check is unchanged; it still counts the dex fee of
+>    the legacy swap and the fee to send it as its own transaction.
+>
+> The reference was not checked for this note. Test row T34 (its status
+> note of 2027-01-01).
+
 **R13.** *Negotiate.* `Initialized` MUST begin repeatedly broadcasting
 the maker's negotiation message (R52) and then wait for the taker's
 negotiation message within the negotiation budget (R51). It MUST then
@@ -3328,6 +3351,15 @@ items 5 and 6).* For the taker:
   the premium, the send fee and the dex fee; when the dex fee cannot be
   computed, the required amount is an error, not a smaller amount.
 
+> **Status note (2027-01-01, Reloaded-original, clean side).** With the
+> version-two ticker exemption not applied (chapter 16, the status note
+> of 2027-01-01 after R12B), a pair with KMD on netid 8762 is a pair with
+> a dex fee, and this project's test of the first item uses it, for KMD
+> as the taker coin and as the maker coin. The third item stands; on a
+> production netid only the waiver key of chapter 16 R7 gives such a
+> pair, and the tests hold no swap key equal to it, so no test covers
+> the third item now.
+
 **T34.** *The balance check at the first state (the status note of
 2026-12-28 after R12).* For each role:
 - another swap's reservation in the own coin, or in the coin of either
@@ -3371,6 +3403,17 @@ payment plus the dex fee is raised, and one that covers both is not
 > its record holds the premium. When the premium makes the whole amount
 > need one input more, the stored estimate is the one for the whole
 > amount with the premium.
+
+> **Status note (2027-01-01, Reloaded-original, clean side).** *The
+> estimate before the swap (the status note of that date after R12).*
+> For a pair that this node runs as version two, the order check of
+> `buy` and `sell` and the preview ask the estimate for the volume and
+> the total dex-fee spend: a balance that covers what the check required
+> with the estimate for the volume, but not with the estimate for the
+> funding, is refused, and the preview reports the estimate its check
+> counts. With the setting off, for a pair that this node runs as the
+> legacy swap, and at the legacy swap's own start, the estimate is the
+> one for the volume alone.
 
 ## 52.13 Deferred Work
 
@@ -3899,3 +3942,16 @@ divergence rather than resolving it.
   2026-12-31, R20, T11, T34 and this repository's tests. No
   forbidden-class input, so chapter 01 R38 is not engaged and no gate
   pass is required. No cleared sentence was edited.
+- *Clean-side addition of 2027-01-01, the estimate before the swap:* the
+  status note of that date after R12 and the status note of that date
+  after T34. Reloaded-original; it rests on R12 and its notes of
+  2026-12-28 and 2026-12-31, T34, the plan `v2-swap-start-path` (section
+  3 item 1) and this repository's code. No forbidden-class input, so
+  chapter 01 R38 is not engaged and no gate pass is required. No cleared
+  sentence was edited.
+- *Clean-side addition of 2027-01-01, the version-two KMD fee:* the
+  status note of that date after T33. Reloaded-original; it rests on
+  T33, chapter 16 R7 and its status note of 2027-01-01 after R12B, and
+  this repository's tests. No forbidden-class input, so chapter 01 R38
+  is not engaged and no gate pass is required. No cleared sentence was
+  edited.

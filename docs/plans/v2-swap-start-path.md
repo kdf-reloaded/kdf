@@ -104,6 +104,11 @@ In short, from ch.13 §13.7B and the ch.52 note after R5 (the rows `v2.6.0-beta`
     `2` only for such a request, and a taker that sent `2` does not connect a reservation with `2` without the key.
     The key is not a security boundary. The order messages gain no member, so item 9 stands. Built for standard
     UTXO coins in PR #758; an EVM coin declares the key with step 2.
+11. **One dex-fee rule for both versions** (decision of 2027-01-01). A version-two swap pays the dex fee of a
+    legacy swap of the same pair. The version-two no-fee ticker set of CRD ch.16 R12B, `KMD` on netid 8762 in the
+    reference, is empty on both netids, and its network accessor stays for a later network. The waiver key of R7
+    still gives no fee on both versions. No capability key changes, since no released version declares
+    `swap_v2_1`. Built in PR #807 (CRD ch.16, status note of 2027-01-01 after R12B).
 
 ## 4. Steps
 
@@ -147,6 +152,9 @@ In short, from ch.13 §13.7B and the ch.52 note after R5 (the rows `v2.6.0-beta`
    funding amount: the volume, the dex fee and the premium (CRD ch.52, second status note of 2026-12-31 after
    R12). It is tested for UTXO taker coins. Whether the estimate of an ERC20 taker coin includes an approve stays
    with this held step.
+   *Progress 2027-01-01:* the balance check of `buy` and `sell` and `trade_preimage` ask the same estimate before
+   the swap when this node would put the tag `2` on the order, in PR #805 (CRD ch.52, status note of 2027-01-01
+   after R12).
 3. **The faster repeats** of section 3 item 8.
    *Progress 2026-12-31:* built in PR #802, as section 3 item 8 states, for the two taker messages only; the
    180 seconds count from the first broadcast of each repeat (CRD ch.52, status note of 2026-12-31 after R52).
@@ -205,3 +213,7 @@ put no mark on the wire.
     items are done: the two sends saved before their broadcast, the check that the funding is on the chain, the
     start reads ending with their own reasons, the refusal of a coin whose swap transactions the node cannot sign
     by itself, and the readers of version-two spends.
+- 2027-01-01, maintainer:
+  - The version-two KMD exemption of CRD ch.16 R12B is dropped now: on netid 8762 a version-two swap with KMD pays
+    the same dex fee as a legacy swap (the discounted rate; with KMD as the taker coin part of it is burned, as in
+    a legacy swap). The hook for a no-fee ticker set stays. No new capability word.

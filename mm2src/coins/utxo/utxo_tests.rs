@@ -8197,8 +8197,10 @@ mod swap_v2_pre_burn_tests {
         );
     }
 
-    /// CRD ch.16 T6 -- version-two exact vector, netid 8762, KMD taker
-    /// (`NoFee` by R12B). Trade 1 KMD: taker-payment value P = 99,999,504
+    /// CRD ch.16 T6 -- version-two exact vector, netid 8762, KMD taker,
+    /// `NoFee` descriptor. Reloaded does not apply R12B, so on version two a
+    /// KMD taker gets `NoFee` only from the waiver key (ch.16 R7); the layout
+    /// checked here is the same. Trade 1 KMD: taker-payment value P = 99,999,504
     /// (funding 100,000,000 minus the funding-spend fee S=496, chapter 15
     /// R21). This test starts directly from P -- the funding-spend
     /// conversion step itself is chapter 15's own R21/R22 concern, already
