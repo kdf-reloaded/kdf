@@ -495,7 +495,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   transaction index. A lookup takes tens of milliseconds, and a walk costs about 0.23 lookups per block. Step 0(c)
   stays open; in PR #812. Step 1, the rules in CRD ch.39 §39.11.5B (sources and their order, the match, when the walk
   may answer "not spent", the transaction-index probe, the walk cache, the mempool step and the later retirement of
-  the Electrum fallback), in PR #NNN.
+  the Electrum fallback), in PR #813.
 - [`arrr-ironwood-compatibility`](docs/plans/arrr-ironwood-compatibility.md) — note of 2026-12-30: this project's
   maintainer reports that the Sapling deprecation is expected sooner than the Pirate team's answer of 2026-09-28
   said; in PR #785.
