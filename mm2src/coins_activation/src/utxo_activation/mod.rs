@@ -10,4 +10,5 @@ pub use init_bch_activation::BchTaskManagerShared;
 pub use init_qtum_activation::QtumTaskManagerShared;
 pub use init_utxo_standard_activation::UtxoStandardTaskManagerShared;
 
+#[cfg(test)] mod deferred_daemon_read_tests;
 #[cfg(test)] mod tests;

@@ -18,8 +18,10 @@ pub struct NativeUnspent {
 pub struct ValidateAddressRes {
     #[serde(rename = "isvalid")]
     pub is_valid: bool,
+    // A daemon answers `{"isvalid": false}` alone for an address that is not valid for it.
+    #[serde(default)]
     pub address: String,
-    #[serde(rename = "scriptPubKey")]
+    #[serde(rename = "scriptPubKey", default)]
     pub script_pub_key: BytesJson,
     #[serde(rename = "segid")]
     pub seg_id: Option<u32>,
@@ -27,7 +29,7 @@ pub struct ValidateAddressRes {
     pub is_mine: Option<bool>,
     #[serde(rename = "iswatchonly")]
     pub is_watch_only: Option<bool>,
-    #[serde(rename = "isscript")]
+    #[serde(rename = "isscript", default)]
     pub is_script: bool,
     pub account: Option<String>,
 }
@@ -842,10 +844,11 @@ impl NativeClientImpl {
     /// On a descriptor wallet the import is `importdescriptors` of the address's descriptor
     /// ([`Self::import_address_descriptor`]).
     pub fn import_address(&self, address: &str, label: &str, rescan: bool) -> RpcRes<()> {
-        if self.wallet().descriptors {
-            return self.import_address_descriptor(address, label, rescan);
-        }
-        rpc_func!(self, "importaddress", address, label, rescan)
+        self.by_wallet_kind(
+            "importaddress",
+            || rpc_func!(self, "importaddress", address, label, rescan),
+            || self.import_address_descriptor(address, label, rescan),
+        )
     }
 
     /// https://developer.bitcoin.org/reference/rpc/validateaddress
@@ -991,11 +994,14 @@ impl NativeClientImpl {
     pub fn list_transactions(&self, count: u64, from: u64) -> RpcRes<Vec<ListTransactionsItem>> {
         let account = "*";
         // A descriptor wallet has no `include_watchonly` argument.
-        if self.wallet().descriptors {
-            return rpc_func!(self, "listtransactions", account, count, from);
-        }
-        let watch_only = true;
-        rpc_func!(self, "listtransactions", account, count, from, watch_only)
+        self.by_wallet_kind(
+            "listtransactions",
+            || {
+                let watch_only = true;
+                rpc_func!(self, "listtransactions", account, count, from, watch_only)
+            },
+            || rpc_func!(self, "listtransactions", account, count, from),
+        )
     }
 
     /// https://developer.bitcoin.org/reference/rpc/listreceivedbyaddress.html
@@ -1006,15 +1012,18 @@ impl NativeClientImpl {
         include_watch_only: bool,
     ) -> RpcRes<Vec<ReceivedByAddressItem>> {
         // A descriptor wallet has no `include_watchonly` argument.
-        if self.wallet().descriptors {
-            return rpc_func!(self, "listreceivedbyaddress", min_conf, include_empty);
-        }
-        rpc_func!(
-            self,
+        self.by_wallet_kind(
             "listreceivedbyaddress",
-            min_conf,
-            include_empty,
-            include_watch_only
+            || {
+                rpc_func!(
+                    self,
+                    "listreceivedbyaddress",
+                    min_conf,
+                    include_empty,
+                    include_watch_only
+                )
+            },
+            || rpc_func!(self, "listreceivedbyaddress", min_conf, include_empty),
         )
     }
 
@@ -1049,16 +1058,19 @@ impl NativeClientImpl {
     pub fn list_since_block(&self, block_hash: H256Json) -> RpcRes<ListSinceBlockRes> {
         let target_confirmations = 1;
         // A descriptor wallet has no `include_watchonly` argument.
-        if self.wallet().descriptors {
-            return rpc_func!(self, "listsinceblock", block_hash, target_confirmations);
-        }
-        let include_watch_only = true;
-        rpc_func!(
-            self,
+        self.by_wallet_kind(
             "listsinceblock",
-            block_hash,
-            target_confirmations,
-            include_watch_only
+            || {
+                let include_watch_only = true;
+                rpc_func!(
+                    self,
+                    "listsinceblock",
+                    block_hash.clone(),
+                    target_confirmations,
+                    include_watch_only
+                )
+            },
+            || rpc_func!(self, "listsinceblock", block_hash.clone(), target_confirmations),
         )
     }
 
@@ -1104,25 +1116,61 @@ impl NativeClientImpl {
 }
 
 impl NativeClientImpl {
-    /// Check whether input address is imported to daemon
+    /// Check whether input address is imported to daemon.
+    ///
+    /// The error is a text for the operator: it names no address of the daemon and quotes nothing of the daemon's
+    /// answer but its error code and message (CRD ch.51 R80/R81, ch.38 R38.6.9b). An address that the daemon does not
+    /// take as valid for it is an error with its own text, not a kind of "not imported".
     pub async fn is_address_imported(&self, address: &str) -> Result<bool, String> {
+        // The kind of the wallet is read after the deferred wallet choice (`require_local_daemon` false) is finished.
+        self.ensure_wallet_choice().await?;
+        self.is_address_in_chosen_wallet(address).await
+    }
+
+    /// [`Self::is_address_imported`] for the wallet in use now; the activation itself asks it, after it chose the
+    /// wallet.
+    pub(crate) async fn is_address_in_chosen_wallet(&self, address: &str) -> Result<bool, String> {
         // On a descriptor wallet `ismine` alone says that the address is in the wallet, and the daemon's
         // `validateaddress` has no `ismine`.
         if self.wallet().descriptors {
-            let address_info = try_s!(self.get_address_info(address).compat().await);
+            let address_info = self
+                .get_address_info(address)
+                .compat()
+                .await
+                .map_err(|e| self.check_failed_text("getaddressinfo", &e))?;
             return Ok(address_info.is_mine);
         }
-        let validate_res = try_s!(self.validate_address(address).compat().await);
-        match (validate_res.is_mine, validate_res.is_watch_only) {
+        let validated = self
+            .validate_address(address)
+            .compat()
+            .await
+            .map_err(|e| self.check_failed_text("validateaddress", &e))?;
+        // A daemon that finds the address invalid answers `isvalid` false, often with nothing else.
+        if !validated.is_valid {
+            return Err(address_not_valid_text());
+        }
+        match (validated.is_mine, validated.is_watch_only) {
             (Some(is_mine), Some(is_watch_only)) => Ok(is_mine || is_watch_only),
             // ignoring (Some(_), None) and (None, Some(_)) variants, there seem to be no known daemons that return is_mine,
             // but do not return is_watch_only, so it's ok to fallback to getaddressinfo
             _ => {
-                let address_info = try_s!(self.get_address_info(address).compat().await);
+                let address_info = self
+                    .get_address_info(address)
+                    .compat()
+                    .await
+                    .map_err(|e| self.check_failed_text("getaddressinfo", &e))?;
                 Ok(address_info.is_mine || address_info.is_watch_only.unwrap_or(false))
             },
         }
     }
+}
+
+/// The text of the error for an address that the daemon does not take as valid for it. The address is not repeated:
+/// the text that wraps this one names it.
+pub fn address_not_valid_text() -> String {
+    "the daemon does not take the address as valid: check that the coin entry's address prefixes (pubtype, p2shtype, \
+     wiftype) and network are the daemon's"
+        .to_owned()
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

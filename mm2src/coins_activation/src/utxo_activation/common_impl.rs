@@ -6,7 +6,7 @@ use crate::utxo_activation::utxo_standard_activation_result::{UtxoStandardActiva
 use coins::coin_balance::EnableCoinBalanceOps;
 use coins::hd_pubkey::RpcTaskXPubExtractor;
 use coins::hd_wallet::HDAddressId;
-use coins::utxo::UtxoActivationParams;
+use coins::utxo::{UtxoActivationParams, UtxoCoinFields};
 use coins::{MarketCoinOps, PrivKeyActivationPolicy, PrivKeyBuildPolicy};
 use crypto::hw_rpc_task::HwConnectStatuses;
 use crypto::{CryptoCtx, HwRpcError};
@@ -59,9 +59,38 @@ where
             AwaitingStatus = UtxoStandardAwaitingStatus,
             UserAction = UtxoStandardUserAction,
         > + EnableCoinBalanceOps
-        + MarketCoinOps,
+        + MarketCoinOps
+        + AsRef<UtxoCoinFields>,
 {
     let ticker = coin.ticker().to_owned();
+    // A native coin whose wallet choice is deferred (`require_local_daemon` false) sends its daemon no request: the
+    // block is 0 and the balances are zero, for the addresses the coin knows without the daemon (its own address under
+    // an Iguana key, none under an HD wallet).
+    if coin.daemon_read_deferred() {
+        let wallet_balance = match coin.as_ref().derivation_method.iguana() {
+            Some(_) => {
+                let address = coin
+                    .my_address()
+                    .map_to_mm(|error| InitUtxoStandardError::CoinCreationError {
+                        ticker: ticker.clone(),
+                        error,
+                    })?;
+                UtxoWalletBalance::iguana(&ticker, address, coins::CoinBalance::default())
+            },
+            None => UtxoWalletBalance::HD(coins::coin_balance::HDWalletBalance { accounts: vec![] }),
+        };
+        task_handle
+            .update_in_progress_status(UtxoStandardInProgressStatus::ActivatingCoin)
+            .mm_err(Into::into)?;
+        return Ok(UtxoStandardActivationResult {
+            wallet_balance,
+            swap_evidence_single_host: coins::swap_evidence::single_host_relaxed(ctx, &ticker),
+            swap_evidence_single_bchd_host: coins::swap_evidence::single_bchd_host_relaxed(ctx, &ticker),
+            ticker,
+            current_block: 0,
+            daemon_read_deferred: true,
+        });
+    }
     let current_block = coin
         .current_block()
         .compat()
@@ -113,6 +142,7 @@ where
         swap_evidence_single_bchd_host: coins::swap_evidence::single_bchd_host_relaxed(ctx, &ticker),
         ticker,
         current_block,
+        daemon_read_deferred: false,
     };
     Ok(result)
 }

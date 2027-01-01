@@ -434,6 +434,16 @@ impl UtxoRpcClientEnum {
         Box::new(fut.boxed().compat())
     }
 
+    /// Whether the client is a native one whose wallet choice is deferred and not made yet: no read of the daemon is
+    /// made for the coin's activation then.
+    #[inline]
+    pub fn daemon_read_deferred(&self) -> bool {
+        match self {
+            UtxoRpcClientEnum::Native(native) => native.wallet_choice_pending(),
+            _ => false,
+        }
+    }
+
     #[inline]
     pub fn is_native(&self) -> bool {
         match self {

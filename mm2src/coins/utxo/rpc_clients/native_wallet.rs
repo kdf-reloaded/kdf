@@ -279,6 +279,98 @@ impl NativeClientImpl {
         *self.deferred.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(deferred));
     }
 
+    /// The text of a failed request of the check of the node's own address: what was asked and why it failed, with
+    /// no address of the daemon and no quote of its answer (only the daemon's own error code and message).
+    pub(crate) fn check_failed_text(&self, method: &str, error: &JsonRpcError) -> String {
+        match &error.error {
+            JsonRpcErrorType::Transport(text) if !text.contains("HTTP status code") => {
+                "the daemon could not be reached".to_owned()
+            },
+            // Already written without the daemon's address.
+            JsonRpcErrorType::Transport(text) => format!("the request {method} failed: {text}"),
+            JsonRpcErrorType::Parse(..) => format!("the daemon's answer to {method} cannot be read"),
+            JsonRpcErrorType::Response(_, answer) => {
+                let code = answer["code"]
+                    .as_i64()
+                    .map(|code| format!(" with daemon error code {code}"));
+                let message = answer["message"]
+                    .as_str()
+                    .map(|message| format!(", daemon error message: {}", scrub_node_url(message, &self.uri)));
+                format!(
+                    "the request {method} failed{}{}",
+                    code.unwrap_or_default(),
+                    message.unwrap_or_default()
+                )
+            },
+            JsonRpcErrorType::InvalidRequest(text) => format!("the request {method} was refused: {text}"),
+        }
+    }
+
+    /// Whether the wallet choice of this coin is deferred (`require_local_daemon` false) and not made yet. No request
+    /// is sent to answer it. It is the state at the time of the call: it turns false once a request made the choice.
+    /// (The activation asks it at a time no request has run, so it says "deferred at build" there; a coin whose
+    /// choice is done reads its balance like any other.)
+    pub fn wallet_choice_pending(&self) -> bool { self.pending_deferred().is_some() }
+
+    /// The deferred wallet choice that is still owed, if any.
+    fn pending_deferred(&self) -> Option<Arc<DeferredActivation>> {
+        self.deferred
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .filter(|deferred| !deferred.is_done())
+    }
+
+    /// Finishes the deferred wallet choice (`require_local_daemon` false) when it is still owed, so that what is
+    /// read of the wallet after it is the kind of the chosen wallet. Nothing on the eager path.
+    pub(crate) async fn ensure_wallet_choice(&self) -> Result<(), String> {
+        match self.pending_deferred() {
+            Some(deferred) => deferred.ensure().await,
+            None => Ok(()),
+        }
+    }
+
+    /// A request whose form depends on the kind of the wallet (`importdescriptors` or `importaddress`, with or
+    /// without `include_watchonly`). The kind is read after the deferred wallet choice is finished: while the choice
+    /// is owed both forms are prepared (nothing is sent by a prepared form) and the one that fits the chosen
+    /// wallet is the one that is sent. On the eager path the kind is known and only its form is built.
+    pub(crate) fn by_wallet_kind<T: Send + 'static>(
+        &self,
+        method: &str,
+        legacy: impl FnOnce() -> RpcRes<T>,
+        descriptor: impl FnOnce() -> RpcRes<T>,
+    ) -> RpcRes<T> {
+        let Some(deferred) = self.pending_deferred() else {
+            return if self.wallet().descriptors {
+                descriptor()
+            } else {
+                legacy()
+            };
+        };
+        let (legacy, descriptor) = (legacy(), descriptor());
+        let wallet = self.wallet.clone();
+        let (client_info, request) = (JsonRpcClient::client_info(self), rpc_req!(self, method));
+        Box::new(
+            async move {
+                if let Err(text) = deferred.ensure().await {
+                    return Err(JsonRpcError {
+                        client_info,
+                        request: JsonRpcRequestEnum::Single(request),
+                        error: JsonRpcErrorType::Transport(text),
+                    });
+                }
+                let descriptors = wallet.lock().unwrap_or_else(|e| e.into_inner()).descriptors;
+                if descriptors {
+                    descriptor.compat().await
+                } else {
+                    legacy.compat().await
+                }
+            }
+            .boxed()
+            .compat(),
+        )
+    }
+
     /// https://developer.bitcoin.org/reference/rpc/listwallets.html
     pub fn list_wallets(&self) -> RpcRes<Vec<String>> { rpc_func!(self, "listwallets") }
 
@@ -463,7 +555,7 @@ impl NativeClientImpl {
     async fn finish_activation(&self, ticker: &str, wallet: NativeWallet, own_address: &str) -> Result<(), String> {
         self.set_wallet(wallet.clone());
         common::log::info!("{}", wallet_info_line(ticker, &wallet));
-        let imported = self.is_address_imported(own_address).await.map_err(|e| {
+        let imported = self.is_address_in_chosen_wallet(own_address).await.map_err(|e| {
             format!("{ticker}: the check whether the address {own_address} is in the wallet failed: {e}")
         })?;
         if imported {

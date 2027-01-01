@@ -1115,6 +1115,10 @@ pub trait MarketCoinOps {
 
     fn current_block(&self) -> Box<dyn Future<Item = u64, Error = String> + Send>;
 
+    /// Whether the coin's daemon is not read at activation: the coin is native and its wallet choice is deferred
+    /// (`require_local_daemon` false) and not made yet. Answered without a request.
+    fn daemon_read_deferred(&self) -> bool { false }
+
     fn display_priv_key(&self) -> Result<String, String>;
 
     /// Get the minimum amount to send.

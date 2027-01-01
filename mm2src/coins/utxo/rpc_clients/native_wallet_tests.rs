@@ -820,3 +820,116 @@ fn two_concurrent_first_requests_create_one_wallet() {
         .filter(|(_, method, _)| method == "getblockcount")
         .all(|(path, _, _)| path == &format!("/wallet/{NAME}")));
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The kind of the wallet is read after the deferred choice
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// A daemon without a default wallet that creates the wallet `NAME` (a descriptor wallet) when asked.
+fn descriptor_daemon_without_wallets() -> Daemon {
+    let made = Arc::new(AtomicBool::new(false));
+    Daemon::new(move |path, method, _| match method {
+        "listwallets" if made.load(Ordering::SeqCst) => Reply::Result(json!([NAME])),
+        "listwallets" => Reply::Result(json!([])),
+        "loadwallet" => Reply::Error(-18),
+        "getwalletinfo" if path.starts_with("/wallet/") => Reply::Result(json!({"descriptors": true})),
+        "getwalletinfo" => Reply::Error(-18),
+        "createwallet" => {
+            made.store(true, Ordering::SeqCst);
+            Reply::Result(json!({"name": NAME}))
+        },
+        "getaddressinfo" => Reply::Result(json!({"address": ADDRESS, "ismine": true})),
+        "listsinceblock" => Reply::Result(json!({"transactions": [], "lastblock": "00".repeat(32)})),
+        "importdescriptors" => Reply::Result(json!([{"success": true}])),
+        other => panic!("unexpected {other}"),
+    })
+}
+
+/// The first request after a deferred activation of a descriptor wallet is built in the form of that wallet: no
+/// `include_watchonly` argument of `listsinceblock`.
+#[test]
+fn the_first_list_since_block_of_a_deferred_descriptor_wallet_has_no_include_watchonly() {
+    let daemon = descriptor_daemon_without_wallets();
+    daemon.client.defer_activation("RIN", NAME, ADDRESS);
+    block_on(daemon.client.list_since_block(H256Json::default()).compat()).unwrap();
+    let (path, _, params) = daemon.call("listsinceblock");
+    assert_eq!(path, format!("/wallet/{NAME}"));
+    assert_eq!(params.as_array().unwrap().len(), 2, "{params}");
+}
+
+/// The first import after a deferred activation of a descriptor wallet is `importdescriptors`, never `importaddress`.
+#[test]
+fn the_first_import_of_a_deferred_descriptor_wallet_is_importdescriptors() {
+    let daemon = descriptor_daemon_without_wallets();
+    daemon.client.defer_activation("RIN", NAME, ADDRESS);
+    block_on(daemon.client.import_address(ADDRESS, ADDRESS, false).compat()).unwrap();
+    let methods = daemon.methods();
+    assert!(methods.contains(&"importdescriptors".to_owned()), "{methods:?}");
+    assert!(!methods.contains(&"importaddress".to_owned()), "{methods:?}");
+}
+
+/// Two requests built before the choice is made, both of the descriptor wallet's form.
+#[test]
+fn requests_built_while_the_choice_is_running_take_the_chosen_form() {
+    let daemon = descriptor_daemon_without_wallets();
+    daemon.client.defer_activation("RIN", NAME, ADDRESS);
+    let (first, second) = block_on(futures::future::join(
+        daemon.client.list_since_block(H256Json::default()).compat(),
+        daemon.client.list_transactions(10, 0).compat(),
+    ));
+    // The daemon answers `listtransactions` with an error of its own (a stub without it): the form is what counts.
+    let _ = (first, second);
+    for (_, method, params) in daemon.calls() {
+        match method.as_str() {
+            "listsinceblock" => assert_eq!(params.as_array().unwrap().len(), 2, "{params}"),
+            "listtransactions" => assert_eq!(params.as_array().unwrap().len(), 3, "{params}"),
+            _ => {},
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The check of the own address with a `validateaddress` answer that lacks fields
+// ---------------------------------------------------------------------------------------------------------------------
+
+fn legacy_daemon_validating_with(answer: Json) -> Daemon {
+    Daemon::new(move |_, method, _| match method {
+        "listwallets" => Reply::Error(-32601),
+        "getwalletinfo" => Reply::Result(json!({"walletname": ""})),
+        "validateaddress" => Reply::Result(answer.clone()),
+        "getaddressinfo" => Reply::Result(json!({"address": ADDRESS, "ismine": true})),
+        other => panic!("unexpected {other}"),
+    })
+}
+
+/// A daemon that finds the address invalid answers `{"isvalid": false}` alone: the activation fails with the text of
+/// an address that is not valid for the daemon, not with a parse error, and the text names no daemon address.
+#[test]
+fn an_address_the_daemon_finds_invalid_fails_with_its_own_text() {
+    let daemon = legacy_daemon_validating_with(json!({"isvalid": false}));
+    let error = activate(&daemon).unwrap_err();
+    assert!(error.contains(&address_not_valid_text()), "{error}");
+    assert!(error.contains(ADDRESS), "{error}");
+    assert!(
+        !error.contains("127.0.0.1") && !error.contains("could not be read"),
+        "{error}"
+    );
+    assert!(!error.contains(" of this node"), "{error}");
+}
+
+/// An answer of a valid address without `ismine` and `iswatchonly` is completed by `getaddressinfo`.
+#[test]
+fn a_valid_answer_without_ismine_is_completed_by_getaddressinfo() {
+    let daemon = legacy_daemon_validating_with(json!({"isvalid": true}));
+    activate(&daemon).unwrap();
+    assert!(daemon.methods().contains(&"getaddressinfo".to_owned()));
+}
+
+/// An answer that is not an object cannot be read: the text says so and names no daemon address.
+#[test]
+fn an_unreadable_validateaddress_answer_fails_without_the_daemons_address() {
+    let daemon = legacy_daemon_validating_with(json!("garbage"));
+    let error = activate(&daemon).unwrap_err();
+    assert!(error.contains("cannot be read"), "{error}");
+    assert!(!error.contains("127.0.0.1") && !error.contains("garbage"), "{error}");
+}

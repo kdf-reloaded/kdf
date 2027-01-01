@@ -101,26 +101,32 @@ impl InitStandaloneCoinActivationOps for BchCoin {
         _activation_request: &Self::ActivationRequest,
     ) -> MmResult<Self::ActivationResult, InitUtxoStandardError> {
         let ticker = self.ticker().to_owned();
-        let current_block = self
-            .current_block()
-            .compat()
-            .await
-            .map_to_mm(InitUtxoStandardError::from_block_height_err)?;
         let address = self
             .my_address()
             .map_to_mm(|error| InitUtxoStandardError::CoinCreationError {
                 ticker: ticker.clone(),
                 error,
             })?;
-
-        task_handle
-            .update_in_progress_status(UtxoStandardInProgressStatus::RequestingWalletBalance)
-            .mm_err(Into::into)?;
-        let balance = self
-            .my_balance()
-            .compat()
-            .await
-            .mm_err(|error| InitUtxoStandardError::from_balance_err(error, ticker.clone()))?;
+        // A native coin whose wallet choice is deferred (`require_local_daemon` false) sends its daemon no request.
+        let daemon_read_deferred = self.daemon_read_deferred();
+        let (current_block, balance) = if daemon_read_deferred {
+            (0, coins::CoinBalance::default())
+        } else {
+            let current_block = self
+                .current_block()
+                .compat()
+                .await
+                .map_to_mm(InitUtxoStandardError::from_block_height_err)?;
+            task_handle
+                .update_in_progress_status(UtxoStandardInProgressStatus::RequestingWalletBalance)
+                .mm_err(Into::into)?;
+            let balance = self
+                .my_balance()
+                .compat()
+                .await
+                .mm_err(|error| InitUtxoStandardError::from_balance_err(error, ticker.clone()))?;
+            (current_block, balance)
+        };
         task_handle
             .update_in_progress_status(UtxoStandardInProgressStatus::ActivatingCoin)
             .mm_err(Into::into)?;
@@ -131,6 +137,7 @@ impl InitStandaloneCoinActivationOps for BchCoin {
             swap_evidence_single_bchd_host: coins::swap_evidence::single_bchd_host_relaxed(&ctx, &ticker),
             ticker,
             current_block,
+            daemon_read_deferred,
         })
     }
 }

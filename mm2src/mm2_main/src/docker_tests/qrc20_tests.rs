@@ -61,7 +61,12 @@ impl QtumDockerOps {
     pub fn new() -> QtumDockerOps {
         let ctx = MmCtxBuilder::new().into_mm_arc();
         let confpath = get_qtum_conf_path();
-        let conf = json!({"decimals":8,"network":"regtest","confpath":confpath});
+        // The address prefixes of the QTUM regtest daemon: without them the coin's own address is in the default
+        // (KMD) form, which the daemon does not take as valid (it answers `isvalid` false and refuses `importaddress`).
+        let conf = json!({
+            "decimals":8,"network":"regtest","confpath":confpath,
+            "pubtype":120,"p2shtype":110,"wiftype":128,
+        });
         let req = json!({
             "method": "enable",
         });

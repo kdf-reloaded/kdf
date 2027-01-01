@@ -389,6 +389,7 @@ fn success_object_has_a_ticker_and_a_ticker_keyed_iguana_balance() {
         wallet_balance: UtxoWalletBalance::iguana("RIN", "Raddress".to_owned(), balance("1.5", "0")),
         swap_evidence_single_host: false,
         swap_evidence_single_bchd_host: false,
+        daemon_read_deferred: false,
     };
     assert_eq!(
         serde_json::to_value(&result).unwrap(),
@@ -413,6 +414,7 @@ fn success_object_reports_a_single_host_relaxation_only_when_relaxed() {
         wallet_balance: UtxoWalletBalance::iguana("RIN", "Raddress".to_owned(), balance("1", "0")),
         swap_evidence_single_host: false,
         swap_evidence_single_bchd_host: false,
+        daemon_read_deferred: false,
     };
     assert!(serde_json::to_value(&result)
         .unwrap()
@@ -438,6 +440,7 @@ fn success_object_reports_a_single_bchd_host_only_for_the_recorded_ticker() {
         wallet_balance: UtxoWalletBalance::iguana(ticker, "address".to_owned(), balance("1", "0")),
         swap_evidence_single_host: coins::swap_evidence::single_host_relaxed(&ctx, ticker),
         swap_evidence_single_bchd_host: coins::swap_evidence::single_bchd_host_relaxed(&ctx, ticker),
+        daemon_read_deferred: false,
     };
     let bch = serde_json::to_value(result_of("BCH")).unwrap();
     assert_eq!(bch["swap_evidence_single_bchd_host"], json!(true));
@@ -470,6 +473,7 @@ fn success_object_hd_form_keys_every_balance_by_the_ticker() {
         wallet_balance: UtxoWalletBalance::HD(hd),
         swap_evidence_single_host: false,
         swap_evidence_single_bchd_host: false,
+        daemon_read_deferred: false,
     };
     let wire = serde_json::to_value(&result).unwrap();
     assert_eq!(wire["wallet_balance"]["wallet_type"], json!("HD"));

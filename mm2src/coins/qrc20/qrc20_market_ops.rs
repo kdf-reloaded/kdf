@@ -115,6 +115,8 @@ impl MarketCoinOps for Qrc20Coin {
         utxo_common::tx_enum_from_bytes(self.as_ref(), bytes)
     }
 
+    fn daemon_read_deferred(&self) -> bool { self.utxo.rpc_client.daemon_read_deferred() }
+
     fn current_block(&self) -> Box<dyn Future<Item = u64, Error = String> + Send> {
         utxo_common::current_block(&self.utxo)
     }

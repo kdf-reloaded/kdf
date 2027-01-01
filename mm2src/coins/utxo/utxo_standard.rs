@@ -733,6 +733,8 @@ impl MarketCoinOps for UtxoStandardCoin {
         utxo_common::tx_enum_from_bytes(self.as_ref(), bytes)
     }
 
+    fn daemon_read_deferred(&self) -> bool { self.as_ref().rpc_client.daemon_read_deferred() }
+
     fn current_block(&self) -> Box<dyn Future<Item = u64, Error = String> + Send> {
         utxo_common::current_block(&self.utxo_arc)
     }
