@@ -496,6 +496,12 @@ mode, call the chapter-bound address-import helper for the
 pay-to-script-hash address so the node tracks spends; (6) return
 the success arm of the bound validation-result enumeration.
 
+> **Pointer (2027-01-01, Reloaded-original, clean side).** Step (4) no
+> longer asks for an exact value: the funding holds the taker payment and
+> a premium of at least the maker's minimum fee of the funding spend. See
+> the status note of 2027-01-01 after R22. R16 and R17 are unchanged as
+> written.
+
 **R18.** `refund_taker_funding_timelock` has the same shape as
 R13 but on the funding transaction, with the `TakerFunding`
 variant of the secret-hash-typed enumeration carrying the
@@ -600,6 +606,54 @@ fee estimate.
 > **taker**: a reference taker accepts this project's preimage only while the
 > fee in it lies within the band around the taker's own estimate. Chapter 39
 > §39.11.4W lists this check with the other counterparty fee checks.
+
+> **Status note (2027-01-01, Reloaded-original, clean side; maintainer's
+> decisions of 2027-01-01).** *The taker pays the spend of its funding.*
+> Before, the premium of R16 was zero, so the fee of the funding spend of
+> R21 came out of the funding and the taker payment held less than the
+> volume and the dex fee; the maker paid the difference when it spent the
+> taker payment. This note states the rule as this project now runs it.
+> No existing sentence is changed; where R16, R17, R21 or R22 says
+> otherwise, this note applies.
+>
+> 1. *The premium (R16).* The funding formula of R16 is unchanged. The
+>    premium in it is now the taker's own fee of the funding spend, read
+>    at the taker's first state: for a coin whose fee is per size, the
+>    spend-fee estimate of chapter 16 R14A over the 496 bytes of R40,
+>    under the taker's fee policy; for a coin that follows the ZIP 317
+>    rule, the conventional fee of the spend's shape (one
+>    pay-to-script-hash input that takes the cooperative branch, one
+>    pay-to-script-hash output). No message carries it.
+> 2. *The taker payment value.* The trading amount plus the dex fee's
+>    total spend amount, summed as an exact decimal and converted to base
+>    units once, by truncation, as R16 converts.
+> 3. *The maker's check (R17 step 4).* The funding output value must be
+>    at least the taker payment value plus a premium that is at least the
+>    maker's minimum and more than zero. A larger premium passes. The
+>    maker's minimum is the node's minimum relay fee over 496 bytes,
+>    rounded down, and zero when that fee is zero; for a ZIP 317 coin it
+>    is the fee of item 1, with no read. How the maker reads its minimum
+>    is in [Chapter 52](52-swap-v2-state-machine.md), the status note of
+>    2027-01-01 after R17.
+> 4. *The funding spend (R21 steps 2 and 3).* Its single output holds
+>    exactly the taker payment value, and its fee is the rest of the
+>    funding, the premium. The estimate of step (2) is not used. The
+>    build refuses when the taker payment value is below the coin's dust
+>    or when the funding holds nothing above it (chapter 60 R60.6.4).
+> 5. *The check of the preimage (R22 step 1).* The output value must
+>    equal the taker payment value exactly. The 10% band of R22, and its
+>    deferral under chapter 16 D5, no longer apply to the funding spend.
+>    The roles are those of the status note above: the maker builds, the
+>    taker checks.
+> 6. *Compatibility.* A version-two swap starts only between two nodes of
+>    this project that declare the key `swap_v2_1` (§15.11), and no
+>    released version declares it. A node built before this rule sends a
+>    funding without a premium, which this rule refuses before the maker
+>    pays; the taker then refunds its funding.
+>
+> The reference was not checked for this note. Tests: the UTXO tests of
+> the version-two funding premium, and chapter 52 T34 (its second status
+> note of 2027-01-01).
 
 **R23.** `sign_and_send_taker_funding_spend` (taker side, having
 received the maker's signature on top of the preimage) MUST: (1)
@@ -1368,3 +1422,8 @@ non-participation noted in chapter 16 R23.
   and the ch.51 status note of 2026-12-30 (end of §51.6E). The forbidden
   corpus was not consulted, and it needs no Dirty Gate pass. No cleared
   sentence was edited.
+- *Reloaded-original addition (2027-01-01): the status note after R22 on
+  the taker paying the spend of its funding, and the pointer after R17.*
+  Written from the maintainer's decisions of 2027-01-01 and this
+  repository's own code. The forbidden corpus was not consulted, and it
+  needs no Dirty Gate pass. No cleared sentence was edited.
