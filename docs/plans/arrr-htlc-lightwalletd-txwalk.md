@@ -329,8 +329,8 @@ All five were answered by the maintainer on 2027-01-01, each as recommended belo
 the walk goes first; walk results are persisted next to the compact blocks; the
 mempool step comes before the Electrum fallback is retired; an endpoint that fails the
 transaction-index probe is excluded from the spend questions, and a coin with no
-endpoint that passes it refuses to start taker swaps; `electrum_servers` is ignored
-with one log line after the retirement.
+endpoint that passes it refuses to start taker swaps that pay with the coin;
+`electrum_servers` is ignored with one log line after the retirement.
 
 1. **Order of sources for the spend questions.** Walk first, then the index, then
    Electrum (recommended)? Or keep the index first until the field check?

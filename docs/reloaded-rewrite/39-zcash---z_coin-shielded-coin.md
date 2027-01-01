@@ -8745,7 +8745,12 @@ order starts no swap under options (a) and (b).
 
 - Each listed transaction of the window is fetched once with `GetTransaction`, with the hash selector
   in internal byte order (R39.11.4c).
-- It is decoded with the Zcash reader (R39.11.16a), never with the shared UTXO parser.
+- It is decoded with the Zcash reader (R39.11.16a), never with the shared UTXO parser. The reader shall
+  read every transaction version the chain carries, including Pirate's version 6 with Ironwood actions
+  and with or without Sapling parts, and compute each version's identifier by that version's rule.
+  T39.6.5a proves this for two version-6 shapes with Sapling parts. The walk's own shape, transparent
+  inputs with only Ironwood actions, is proven by T39.11.5B.1 before the walk answers "not spent" (plan
+  step 3).
 - The identifier computed from the returned bytes must equal the requested one. A mismatch, a decode
   failure or a failed request leaves the question undetermined on that endpoint (R39.11.4b(f)).
 - A transaction already read for an earlier question is taken from the walk cache (R39.11.5B.9)
@@ -8796,9 +8801,13 @@ a bound of R39.11.5B.10 gives no answer either. A walk never turns a failure int
 D39.11.g, first question).*
 
 - **The probe.** Once per endpoint and activation, before the endpoint's first answer to a spend
-  question, the walk asks it for one mined transaction that has no transparent output. The transaction
-  is taken from the walk cache, or else found among the listed transactions of the cache at least 10
-  blocks below the tip.
+  question, the walk asks it for one mined transaction that has no transparent output. Candidates are
+  the listed transactions of the compact-block cache at least 10 blocks below the tip, newest first. A
+  compact block does not show whether a transaction has a transparent output, and one with an unspent
+  transparent output can be served without the index. So a probe counts only when the returned bytes
+  show no transparent output; otherwise the next candidate is tried, up to 5.
+- **No candidate.** When the cache holds no such transaction (a young cache), the probe has not run.
+  The endpoint is neither marked nor counted as passed, and it is probed again at the next question.
 - **The mark.** An endpoint that answers with the node's not-found class of error is marked "no
   transaction index" until the coin is activated again, with one `warn` line naming the endpoint and
   carrying the node's message.
@@ -8811,24 +8820,28 @@ D39.11.g, first question).*
 
 **R39.11.5B.7** *The taker's start check (decides D39.11.g, second question).* R39.11.28 gains a third
 way to pass: an admitted endpoint that passed the probe of R39.11.5B.6 and is not suspended
-(R39.11.31). *(From plan step 4.)* When the Electrum fallback is retired (R39.11.5B.13), such an
+(R39.11.31). The start check runs the probe on each endpoint that has not been probed in this
+activation. *(From plan step 4.)* When the Electrum fallback is retired (R39.11.5B.13), such an
 endpoint and the address-index path are the only ways to pass. A coin with neither then refuses to
-start a taker swap, with the `StartFailed` of R39.11.28 and the probe's condition of each endpoint in
-its error.
+start a taker swap that pays with the coin, with the `StartFailed` of R39.11.28 and the probe's
+condition of each endpoint in its error.
 
 **R39.11.5B.8** *Already sent, from the wallet (from plan step 2).* After the own-send record
 (R39.11.26, R39.11.26a) and before any address question:
 
 - **"Sent".** It answers "sent" when the wallet's scan lists one of its own transactions with an output
   of exactly the HTLC script, mined at or above the swap's start block (for the taker, its fee block).
-  The transaction is fetched to find that output, and the funding output is unspent while the swap runs, so a node without a
-  transaction index can serve it.
+  The transaction's bytes come from the wallet database when it holds them, and are fetched
+  otherwise. A fetch can fail, for example on a node without a transaction index once the funding
+  output is spent, as it may be in a recovery. A failed fetch gives no answer, never "not sent".
 - **"Not sent".** It answers "not sent" only when all of these hold:
   - the wallet database has scanned through the tip read at the start of the question;
   - no own transaction in the window pays the HTLC script;
-  - one `GetMempoolTx` read of an admitted endpoint, with an empty `Exclude` list, completed, and none of
-    its transactions carries the nullifier of an unspent note of the wallet. This also covers a payment broadcast just before a
-    crash, before its record was written.
+  - a `GetMempoolTx` read, with an empty `Exclude` list, completed on every admitted endpoint that is
+    not suspended (R39.11.31), and none of their transactions carries the nullifier of an unspent note
+    of the wallet. A payment broadcast just before a crash, before its record was written, may have
+    reached only the endpoint it was sent to, so every endpoint is read. A failed read on any of them
+    gives no answer.
 - **Otherwise,** it gives no answer and the next source of R39.11.5B.1 is asked.
 - Judging the window and the notes takes the wallet database's reads and one tip read, no address
   question.
@@ -8842,8 +8855,9 @@ its error.
   - a discarded or replaced compact-block cache takes its rows with it (R39.8.0n).
 - **Use.** They survive a restart and serve every swap of the coin, so no transaction is fetched twice.
   An interrupted recovery resumes where it stopped.
-- **What is never stored.** Rows of a block that failed R39.11.5B.2, and rows from an endpoint later
-  marked under R39.11.5B.6.
+- **What is never stored.** Rows of a block that failed R39.11.5B.2. Rows read from an endpoint that is
+  marked later under R39.11.5B.6 stay: they hold bytes checked against their identifiers
+  (R39.11.5B.3).
 
 **R39.11.5B.10** *Pacing and bounds.*
 
@@ -8900,7 +8914,11 @@ cache, tests shall show that:
   none when they differ;
 - the bounds of R39.11.5B.10 stop a walk, and the next call resumes from the cached rows;
 - a reorganization below the tip drops the rows above the fork, and the new blocks are walked;
-- a spend that pays only Ironwood outputs, listed with actions and no Sapling parts, is found.
+- a spend that pays only Ironwood outputs, listed with actions and no Sapling parts, is found;
+- the Zcash reader reads a recorded mainnet version-6 transaction with transparent inputs, no
+  transparent output and only Ironwood actions (for example the one at height 4,165,205, whose
+  identifier in display order starts `1c29e170`), re-serializes it byte for byte and computes the
+  chain's identifier.
 
 **T39.11.5B.2** *The probe and the start check (from plan step 4).* Tests shall show that:
 
@@ -9599,9 +9617,9 @@ refused at start when no source can watch its payment (R39.11.28).
 > **Status note (2027-01-01, Reloaded-original).** Both questions are decided by the maintainer's
 > answer of 2027-01-01 to the plan's question 4. An endpoint that fails the transaction-index probe is
 > excluded from the spend questions while it stays admitted for wallet use (R39.11.5B.6). A coin with
-> no source that can watch the taker's payment refuses to start a taker swap; once the Electrum fallback
-> is retired, a probe-passing endpoint or the address-index path are the only such sources
-> (R39.11.5B.7).
+> no source that can watch the taker's payment refuses to start a taker swap that pays with the coin;
+> once the Electrum fallback is retired, a probe-passing endpoint or the address-index path are the
+> only such sources (R39.11.5B.7).
 
 D39.11.h **Decided 2026-10-28 (maintainer Decision AK): adopted as R39.11.26.** The
 proposal is kept below as the record. *(Reloaded-original proposal.)* This project records every
