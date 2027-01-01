@@ -79,8 +79,29 @@ fn answer(method: &str, params: &Json, answered: &[&str], unspents: &[&str]) -> 
     }
 }
 
+/// The answers to the wallet questions an activation asks (the daemon has no named wallets, its default wallet is a
+/// legacy wallet, and every address is in it). They are not recorded as asked: the tests read what the coin asks
+/// after it is activated.
+fn wallet_answer(method: &str, id: &Json) -> Option<Json> {
+    match method {
+        "listwallets" => {
+            Some(json!({ "result": null, "error": { "code": -32601, "message": "Method not found" }, "id": id }))
+        },
+        "getwalletinfo" => Some(json!({ "result": { "walletname": "" }, "error": null, "id": id })),
+        "validateaddress" => Some(json!({
+            "result": { "isvalid": true, "address": "", "scriptPubKey": "", "isscript": false, "ismine": true,
+                        "iswatchonly": false },
+            "error": null, "id": id,
+        })),
+        _ => None,
+    }
+}
+
 fn reply_to(request: &Json, answered: &[&str], unspents: &[&str], asked: &Mutex<Vec<String>>) -> Json {
     let method = request["method"].as_str().unwrap_or_default();
+    if let Some(reply) = wallet_answer(method, &request["id"]) {
+        return reply;
+    }
     asked.lock().unwrap().push(method.to_owned());
     match answer(method, &request["params"], answered, unspents) {
         Ok(result) => json!({ "result": result, "error": null, "id": request["id"] }),
