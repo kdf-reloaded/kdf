@@ -108,7 +108,7 @@ In short, from ch.13 §13.7B and the ch.52 note after R5 (the rows `v2.6.0-beta`
     legacy swap of the same pair. The version-two no-fee ticker set of CRD ch.16 R12B, `KMD` on netid 8762 in the
     reference, is empty on both netids, and its network accessor stays for a later network. The waiver key of R7
     still gives no fee on both versions. No capability key changes, since no released version declares
-    `swap_v2_1`. Built in PR #PRNUM (CRD ch.16, status note of 2027-01-01 after R12B).
+    `swap_v2_1`. Built in PR #807 (CRD ch.16, status note of 2027-01-01 after R12B).
 
 ## 4. Steps
 
