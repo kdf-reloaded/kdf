@@ -499,7 +499,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   that pays the spend of the funding, the taker payment holds the volume and the dex fee exactly, and the maker pays
   only within 150 seconds after the funding information arrived. The section says what a watcher sees of these
   amounts and how a taker funding job ends when the maker does not pay. Section 12 lists this as built, and section
-  7.9 names the refund exit of one wait. No code changed. Detail: PR #NNN.
+  7.9 names the refund exit of one wait. No code changed. Detail: PR #814.
 - **The network configuration says what a UTXO coin read through its own daemon needs.** The new section [A UTXO coin
   read through its own daemon](docs/NETWORK_CONFIG.md#a-utxo-coin-read-through-its-own-daemon) names the daemon's
   wallet with the node's address in it, the import of each swap payment's address with `importaddress`, and the legacy
