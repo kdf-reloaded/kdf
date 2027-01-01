@@ -356,6 +356,26 @@ R8 fee. Under the exemption the version-two taker funding carries
 no fee component (chapter 15 R16), and the taker-payment spend
 takes the `NoFee` layout of R16.
 
+> **Status note (2027-01-01, Reloaded-original, clean side; the
+> maintainer's decision of 2027-01-01).** *Not applied in this project.*
+> This project's version-two no-fee ticker set is empty on both netids,
+> so R12B never yields `NoFee`. On netid 8762 a version-two swap with KMD
+> on either side carries the same dex fee as a legacy swap of the same
+> pair, at the discounted KMD rate: with KMD as the taker coin the
+> chapter-08 R8 descriptor, whose burn part follows its three ranges
+> (`WithBurn`); with KMD as the maker coin the standard descriptor
+> (`Standard`). The reasons: a version-two swap starts only
+> between two nodes of this project (chapter 13, the status note
+> *Version two only between nodes of this project* at the end of
+> §13.7B), so no reference peer has to agree on the fee; and one fee
+> rule serves both protocols. The network's accessor for the set stays,
+> empty, for a later network. The waiver key of R7 still yields `NoFee`
+> on both protocols. Where another chapter names the set or the
+> exemption (chapters 06, 08, 15, 17 and 52), this note applies. No
+> capability key changes, because no released version of this project
+> declares `swap_v2_1`. The text of R12B is unchanged; it records the
+> reference rows.
+
 ## 16.5 Bound Version-Two UTXO Taker-Payment-Spend Contract
 
 This section binds the wire contract of the version-two UTXO
@@ -600,6 +620,16 @@ KMD as the maker coin, MUST produce `NoFee` in both roles, both
 before and after negotiation. On netid 6133 the same pairs MUST
 produce `Standard`. On netid 8762 the legacy protocol for the same
 pair MUST produce the chapter-08 R8 descriptor.
+
+> **Status note (2027-01-01, Reloaded-original, clean side).** In this
+> project the netid-8762 half of T5 is replaced: a version-two swap with
+> KMD as the taker coin, and separately as the maker coin, produces the
+> same descriptor as the legacy computation for the same pair and
+> amount, in the estimate before negotiation and in the value with the
+> taker's key (the status note of 2027-01-01 after R12B). The netid-6133
+> half and the legacy half of T5 stand. The vectors of T6 keep the
+> `NoFee` layout, which this project reaches on netid 8762 only through
+> the waiver key of R7.
 
 **T6.** *Version-two exact vectors, netid 8762, KMD taker (NoFee
 by R12B).* Use eight decimals, premium zero, `S = 496` (KMD fixed
@@ -896,3 +926,10 @@ chapter 15 R26–R28 and R40 now defer to this chapter.
   **Passed the KDF Dirty Gate** with chapter 39 §39.11.4W on 2026-11-18,
   measure 0.03, no findings; the attestation is in chapter 39 §39.9. D5 and
   every other rule are unchanged.
+- *Clean-side addition of 2027-01-01, the version-two KMD fee:* the
+  status note of that date after R12B and the status note of that date
+  after T5. Reloaded-original; it records the maintainer's decision of
+  2027-01-01 and rests on R7, R12B, T5, T6, chapter 13 (the status note
+  *Version two only between nodes of this project*) and this
+  repository's code. No forbidden-class input, so chapter 01 R38 is not
+  engaged and no gate pass is required. No cleared sentence was edited.
