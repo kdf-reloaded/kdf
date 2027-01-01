@@ -1214,7 +1214,7 @@ withdraw answers `Transport` (HTTP 502, string).
 > withdraw time.
 
 > *Reloaded status (clean side, 2027-01-01; own design, plan package S6c):*
-> this project applies the finding's proposed fix (PR #PRNUM). `minimum`
+> this project applies the finding's proposed fix (PR #815). `minimum`
 > below is the node's `getMinimumBalanceForRentExemption` for an account of
 > 0 bytes, read from the same node as the withdraw's other reads;
 > `remainder` is the wallet's SOL balance less everything the transaction
@@ -2307,7 +2307,7 @@ SPL, the rent of its token account when it has none.
 > the sending side's admission also covers the rent-exempt minimum of the
 > wallet's own account (an account of 0 bytes), which must stay in the
 > wallet after the payment and the taker fee. It is not spent, so it is not
-> part of the fee answers. PR #PRNUM.
+> part of the fee answers. PR #815.
 
 **R40.6D.15 (floors).** The minimum trading volume stays 0.00777 for SOL and
 every SPL token (§40.6A); the minimum transaction amounts are those of S3 (one

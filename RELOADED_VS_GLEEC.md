@@ -301,7 +301,7 @@ The developer-facing rule (mandatory for AI assistants, strong recommendation fo
     it, and the node refuses it when it is sent.
   No switch: none of these is a compatibility target. CRD ch.40 D40.6B.2 to
   D40.6B.6; PR #425; the rent-exempt minimum: CRD ch.40, status note of
-  2027-01-01 after R40.6B.10, PR #PRNUM.
+  2027-01-01 after R40.6B.10, PR #815.
 - **Sums in Solana withdraw answers.** Members that add or subtract two
   amounts carry the coin's full decimals: `spent_by_me` and
   `my_balance_change` of a SOL withdraw, `my_balance_change` of an SPL
