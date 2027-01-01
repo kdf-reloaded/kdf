@@ -46,12 +46,17 @@ fn node_on(netid: u16) -> MmArc {
         .into_mm_arc()
 }
 
-/// The UTXO coin `ticker` of the node `ctx`, over a native daemon that does not answer. Its platform ticker is its
+/// The UTXO coin `ticker` of the node `ctx`, over a native daemon that answers only the wallet questions of an activation. Its platform ticker is its
 /// own ticker, so the fee to send from it is filed in its own bucket.
 fn utxo_coin(ctx: &MmArc, ticker: &str) -> UtxoStandardCoin {
     let confpath = std::env::temp_dir().join(format!("kdf-v2-send-fee-{}.conf", Uuid::new_v4()));
-    // No daemon listens on port 1.
-    std::fs::write(&confpath, "rpcuser=user\nrpcpassword=password\nrpcport=1\n").unwrap();
+    // The daemon answers the wallet questions of the activation and nothing else.
+    let port = super::chain_places::chain_places_tests::wallet_daemon();
+    std::fs::write(
+        &confpath,
+        format!("rpcuser=user\nrpcpassword=password\nrpcport={port}\n"),
+    )
+    .unwrap();
     let conf = json!({
         "coin": ticker, "asset": ticker, "txfee": 1000, "decimals": 8, "confpath": confpath.to_str().unwrap(),
     });

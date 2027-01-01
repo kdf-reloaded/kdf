@@ -767,6 +767,7 @@ impl InitStandaloneCoinActivationOps for ZCoin {
             check_utxo_maturity: None,
             path_to_address: None,
             swap_evidence_node: activation_request.swap_evidence_node.clone(),
+            require_local_daemon: true,
         };
 
         // Wire sync parameters from RPC request into protocol_info (R39.6.2)

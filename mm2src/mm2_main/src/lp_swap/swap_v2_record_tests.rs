@@ -79,10 +79,15 @@ fn node() -> Node {
     Node { ctx, dbdir }
 }
 
-/// The UTXO coin `ticker` of the node, built offline: no daemon listens on port 1.
+/// The UTXO coin `ticker` of the node, built over a daemon that answers only the wallet questions of an activation.
 fn utxo_coin(ctx: &MmArc, ticker: &str) -> UtxoStandardCoin {
     let confpath = std::env::temp_dir().join(format!("kdf-swap-record-v2-{}.conf", Uuid::new_v4()));
-    std::fs::write(&confpath, "rpcuser=user\nrpcpassword=password\nrpcport=1\n").unwrap();
+    let port = super::chain_places::chain_places_tests::wallet_daemon();
+    std::fs::write(
+        &confpath,
+        format!("rpcuser=user\nrpcpassword=password\nrpcport={port}\n"),
+    )
+    .unwrap();
     let conf = json!({
         "coin": ticker, "asset": ticker, "txfee": 1000, "decimals": 8, "confpath": confpath.to_str().unwrap(),
     });

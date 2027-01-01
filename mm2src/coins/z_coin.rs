@@ -3686,6 +3686,9 @@ impl<'a> UtxoCoinBuilderCommonOps for ZCoinBuilder<'a> {
     /// A swap spend or refund must always be able to pay the one fixed fee (CRD ch.39 R39.6.5f).
     fn requires_fixed_tx_fee(&self) -> bool { true }
 
+    /// The daemon of a shielded coin keeps a legacy wallet and the legacy form of every call.
+    fn chooses_native_wallet(&self) -> bool { false }
+
     /// The policy is over the lightwalletd servers of a Light-mode coin; `swap_evidence_node` must be one of them.
     /// A Native-mode coin is served by its own daemon (CRD ch.51 R100).
     fn swap_evidence_policy(&self) -> UtxoCoinBuildResult<crate::SwapEvidencePolicy> {

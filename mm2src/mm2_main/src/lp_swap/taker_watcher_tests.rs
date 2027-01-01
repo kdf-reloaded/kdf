@@ -1390,6 +1390,12 @@ mod on_utxo_coins {
                     None => Err((-5, "No such mempool or blockchain transaction".to_owned())),
                 }
             },
+            // The wallet questions of an activation: no named wallets, a legacy default wallet that holds every address.
+            "getwalletinfo" => Ok(json::json!({ "walletname": "" })),
+            "validateaddress" => Ok(json::json!({
+                "isvalid": true, "address": "", "scriptPubKey": "", "isscript": false, "ismine": true,
+                "iswatchonly": false,
+            })),
             "importaddress" => Ok(Json::Null),
             "listunspent" => Ok(json::json!([{
                 "txid": FUNDING_TXID, "vout": 0, "address": params[2][0], "scriptPubKey": "00", "amount": 10,

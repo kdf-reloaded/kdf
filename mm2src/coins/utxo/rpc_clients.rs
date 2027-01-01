@@ -76,6 +76,10 @@ pub type UnspentMap = HashMap<Address, Vec<UnspentInfo>>;
 pub(crate) mod native_rpc_client;
 pub use native_rpc_client::*;
 
+#[path = "rpc_clients/native_wallet.rs"]
+pub(crate) mod native_wallet;
+pub use native_wallet::*;
+
 #[path = "rpc_clients/electrum_types.rs"]
 pub(crate) mod electrum_types;
 pub use electrum_types::*;
@@ -109,6 +113,10 @@ mod electrum_pool_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "rpc_clients/broadcast_error_tests.rs"]
 mod broadcast_error_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "rpc_clients/native_wallet_tests.rs"]
+mod native_wallet_tests;
 
 type ElectrumScriptHash = String;
 type ScriptHashUnspents = Vec<ElectrumUnspent>;
@@ -388,7 +396,10 @@ impl UtxoRpcClientEnum {
                         }
                     },
                     Err(e) => {
-                        last_read_failed = matches!(e.get_inner(), UtxoRpcError::Transport(_));
+                        // The daemon's answer for a transaction it does not know, sent with an HTTP error status
+                        // too, is an answer, as the claim fee raise reads it: not a failed read, and no error line.
+                        let unknown = is_not_in_mempool_rpc_error(e.get_inner());
+                        last_read_failed = !unknown && matches!(e.get_inner(), UtxoRpcError::Transport(_));
                         if expiry_height > 0 {
                             let block = match selfi.get_block_count().compat().await {
                                 Ok(b) => b,
@@ -403,10 +414,17 @@ impl UtxoRpcClientEnum {
                                 return ERR!("The transaction {:?} has expired, current block {}", tx_hash, block);
                             }
                         }
-                        error!(
-                            "Error {:?} getting the transaction {:?}, retrying in 10 seconds",
-                            e, tx_hash
-                        )
+                        if unknown {
+                            info!(
+                                "The daemon does not know the transaction {:?} yet, checking again in {} seconds",
+                                tx_hash, check_every
+                            );
+                        } else {
+                            error!(
+                                "Error {:?} getting the transaction {:?}, retrying in 10 seconds",
+                                e, tx_hash
+                            )
+                        }
                     },
                 }
 

@@ -67,7 +67,9 @@ impl QtumDockerOps {
         });
         let priv_key = hex::decode("809465b17d0a4ddb3e4c69e8f23c2cabad868f51f8bed5c765ad1d6516c3306f").unwrap();
         let params = UtxoActivationParams::from_legacy_req(&req).unwrap();
-        let coin = block_on(qtum_coin_with_priv_key(&ctx, "QTUM", &conf, &params, &priv_key)).unwrap();
+        let coin = build_with_own_address_imported(&ctx, "QTUM", &confpath, || {
+            block_on(qtum_coin_with_priv_key(&ctx, "QTUM", &conf, &params, &priv_key))
+        });
         QtumDockerOps { ctx, coin }
     }
 
@@ -1516,7 +1518,9 @@ fn refused_payment_is_sent_again_after_a_block((base, rel): (&str, &str), port: 
     let qtum_key = *SecretKey::new(&mut rand::thread_rng()).as_ref();
     let ctx = MmCtxBuilder::new().into_mm_arc();
     let params = UtxoActivationParams::from_legacy_req(&json!({"method": "enable"})).unwrap();
-    let coin = block_on(qtum_coin_with_priv_key(&ctx, "QTUM", &qtum_conf, &params, &qtum_key)).unwrap();
+    let coin = build_with_own_address_imported(&ctx, "QTUM", &conf_path, || {
+        block_on(qtum_coin_with_priv_key(&ctx, "QTUM", &qtum_conf, &params, &qtum_key))
+    });
     let qtum = QtumDockerOps { ctx, coin };
     qtum.wait_ready(2);
     let coin = &qtum.coin;

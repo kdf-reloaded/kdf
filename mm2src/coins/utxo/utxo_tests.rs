@@ -3744,7 +3744,7 @@ fn test_native_is_address_imported_fallback_to_address_info_is_mine() {
     NativeClientImpl::get_address_info.mock_safe(|_, _| {
         let result = GetAddressInfoRes {
             is_mine: true,
-            is_watch_only: false,
+            is_watch_only: Some(false),
         };
         MockResult::Return(Box::new(futures01::future::ok(result)))
     });
@@ -3775,7 +3775,7 @@ fn test_native_is_address_imported_fallback_to_address_info_is_watch_only() {
     NativeClientImpl::get_address_info.mock_safe(|_, _| {
         let result = GetAddressInfoRes {
             is_mine: false,
-            is_watch_only: true,
+            is_watch_only: Some(true),
         };
         MockResult::Return(Box::new(futures01::future::ok(result)))
     });
@@ -3806,7 +3806,7 @@ fn test_native_is_address_imported_fallback_to_address_info_false() {
     NativeClientImpl::get_address_info.mock_safe(|_, _| {
         let result = GetAddressInfoRes {
             is_mine: false,
-            is_watch_only: false,
+            is_watch_only: Some(false),
         };
         MockResult::Return(Box::new(futures01::future::ok(result)))
     });

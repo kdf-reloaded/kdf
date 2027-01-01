@@ -239,7 +239,7 @@ fn a_swap_whose_run_never_took_the_lock_drops_its_places() {
 
 // ---------------------------------------------------------------------------------------------------------------
 // The places a coin's check entered into its ledger before the swap resumed. The coins are UTXO coins with their own
-// ledgers, over a native daemon that does not answer.
+// ledgers, over a native daemon that answers only the wallet questions of an activation.
 
 /// A node whose directory of saved swaps exists, so that a swap's lock can be taken.
 pub(crate) fn node_with_swaps_dir() -> MmArc {
@@ -257,11 +257,80 @@ pub(crate) fn node_without_swaps_dir() -> MmArc {
         .into_mm_arc()
 }
 
+/// A loopback daemon that answers the wallet questions an activation asks and nothing else: it has no named wallets
+/// (`listwallets` is an unknown method), its default wallet is a legacy wallet, and every address is in it. Returns
+/// the port. Its threads end with the test process.
+pub(crate) fn wallet_daemon() -> u16 {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            std::thread::spawn(move || {
+                let mut stream = stream.unwrap();
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                // The head and the body may arrive in separate segments: read up to the declared length.
+                let body = loop {
+                    let n = stream.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    let Some(end) = raw.windows(4).position(|window| window == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let head = String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase();
+                    let length = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if raw.len() >= end + 4 + length {
+                        break raw[end + 4..].to_vec();
+                    }
+                };
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let (status, answer) = match request["method"].as_str().unwrap_or_default() {
+                    "listwallets" => (
+                        "404 Not Found",
+                        json!({"result": null, "error": {"code": -32601, "message": "Method not found"}, "id": request["id"]}),
+                    ),
+                    "getwalletinfo" => (
+                        "200 OK",
+                        json!({"result": {"walletname": ""}, "error": null, "id": request["id"]}),
+                    ),
+                    "validateaddress" => (
+                        "200 OK",
+                        json!({"result": {"isvalid": true, "address": "", "scriptPubKey": "", "isscript": false,
+                            "ismine": true, "iswatchonly": false}, "error": null, "id": request["id"]}),
+                    ),
+                    _ => (
+                        "404 Not Found",
+                        json!({"result": null, "error": {"code": -32601, "message": "Method not found"}, "id": request["id"]}),
+                    ),
+                };
+                let answer = answer.to_string();
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                    answer.len()
+                );
+                let _ = stream.write_all(reply.as_bytes());
+            });
+        }
+    });
+    port
+}
+
 /// The UTXO coin `ticker` of the node `ctx`.
 pub(crate) fn utxo_coin(ctx: &MmArc, ticker: &str) -> MmCoinEnum {
     let confpath = std::env::temp_dir().join(format!("kdf-chain-places-{}.conf", Uuid::new_v4()));
-    // No daemon listens on port 1.
-    std::fs::write(&confpath, "rpcuser=user\nrpcpassword=password\nrpcport=1\n").unwrap();
+    // The daemon answers the wallet questions of the activation and nothing else.
+    std::fs::write(
+        &confpath,
+        format!("rpcuser=user\nrpcpassword=password\nrpcport={}\n", wallet_daemon()),
+    )
+    .unwrap();
     let conf = json!({
         "coin": ticker, "asset": ticker, "txfee": 1000, "decimals": 8, "confpath": confpath.to_str().unwrap(),
     });

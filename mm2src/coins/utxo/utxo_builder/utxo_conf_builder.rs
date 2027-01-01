@@ -922,6 +922,7 @@ mod tests {
             check_utxo_maturity: None,
             path_to_address: None,
             swap_evidence_node: None,
+            require_local_daemon: true,
         }
     }
 

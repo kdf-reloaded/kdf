@@ -183,8 +183,9 @@ pub struct GetAddressInfoRes {
     // as of now we are interested in ismine and iswatchonly fields only, but this response contains much more info
     #[serde(rename = "ismine")]
     pub is_mine: bool,
-    #[serde(rename = "iswatchonly")]
-    pub is_watch_only: bool,
+    /// Absent from the answer of Bitcoin Core 30 and later, which has no such field.
+    #[serde(rename = "iswatchonly", default)]
+    pub is_watch_only: Option<bool>,
 }
 
 #[derive(Debug)]
@@ -280,6 +281,12 @@ pub struct NativeClientImpl {
     /// The last answer of the watcher's transaction-index detection, when it was taken and how long it is kept
     /// (both in seconds) (CRD ch.09 §9.10B, status note of 2026-12-22).
     pub(crate) watcher_tx_index: std::sync::Mutex<Option<(crate::WatcherTxIndex, u64, u64)>>,
+    /// The wallet the requests go to; the daemon's default wallet, read as a legacy wallet, until the activation
+    /// of the coin chooses one (see `native_wallet.rs`).
+    pub(crate) wallet: Arc<std::sync::Mutex<NativeWallet>>,
+    /// The wallet choice a coin activated with `require_local_daemon` false still owes: made by the first request
+    /// that reaches the daemon, and tried again by each request until it succeeds (see `native_wallet.rs`).
+    pub(crate) deferred: std::sync::Mutex<Option<Arc<DeferredActivation>>>,
 }
 
 /// The debug form shows the daemon in its host-only form and the credentials as set, never their value (CRD ch.38
@@ -317,6 +324,8 @@ impl Default for NativeClientImpl {
             request_id: Default::default(),
             list_unspent_concurrent_map: ConcurrentRequestMap::new(),
             watcher_tx_index: Default::default(),
+            wallet: Default::default(),
+            deferred: Default::default(),
         }
     }
 }
@@ -357,50 +366,90 @@ impl JsonRpcClient for NativeClientImpl {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn transport(&self, request: JsonRpcRequestEnum) -> JsonRpcResponseFut {
-        use mm2_net::transport::slurp_req;
-
-        let request_body = try_fus!(json::to_string(&request));
-        // measure now only body length, because the `hyper` crate doesn't allow to get total HTTP packet length
-        self.event_handlers.on_outgoing_request(request_body.as_bytes());
-
-        let uri = self.uri.clone();
-
-        let http_request = try_fus!(Request::builder()
-            .method("POST")
-            .header(AUTHORIZATION, self.auth.clone())
-            .uri(uri.clone())
-            .body(Vec::from(request_body)));
-
-        let event_handles = self.event_handlers.clone();
-        let named_uri = uri.clone();
-        Box::new(slurp_req(http_request).boxed().compat().then(
-            move |result| -> Result<(JsonRpcRemoteAddr, JsonRpcResponseEnum), String> {
-                // The daemon is named in its host-only form in every text (CRD ch.38 R38.6.9b item 1).
-                let res = result.map_err(|e| scrub_node_url(&e.to_string(), &named_uri))?;
-                // measure now only body length, because the `hyper` crate doesn't allow to get total HTTP packet length
-                event_handles.on_incoming_response(&res.2);
-
-                // The daemon's answer is never quoted in a text: only its status, size, and for a JSON-RPC error
-                // answer the daemon's own error code and message (CRD ch.38 R38.6.9b item 4).
-                if res.0 != StatusCode::OK {
-                    return Err(ERRL!("{}", failed_answer_text(&request, res.0, &res.2, &named_uri)));
-                }
-
-                let body = unreadable_answer_text(&request, res.0, &res.2)?;
-                let response = json::from_str(body).map_err(|e| {
-                    ERRL!(
-                        "Rpc request {} got an answer of {} bytes that is not a JSON-RPC response: {:?} error at line {} column {}",
-                        request_name(&request),
-                        res.2.len(),
-                        e.classify(),
-                        e.line(),
-                        e.column()
-                    )
-                })?;
-                Ok((uri.into(), response))
-            },
-        ))
+        let deferred = self.deferred.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(deferred) = deferred.filter(|d| !d.is_done()) else {
+            return send_to_daemon(
+                self.request_uri(),
+                self.uri.clone(),
+                self.auth.clone(),
+                self.event_handlers.clone(),
+                request,
+            );
+        };
+        // The wallet choice is still owed: the first request to arrive makes it, the others wait for it, and a
+        // failed choice fails the request with its text and is tried again by the next request.
+        let (uri, auth, handlers, wallet) = (
+            self.uri.clone(),
+            self.auth.clone(),
+            self.event_handlers.clone(),
+            self.wallet.clone(),
+        );
+        Box::new(
+            async move {
+                deferred.ensure().await?;
+                let chosen = wallet.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                send_to_daemon(wallet_request_uri(&uri, &chosen), uri, auth, handlers, request)
+                    .compat()
+                    .await
+            }
+            .boxed()
+            .compat(),
+        )
     }
+}
+
+/// Sends one request to `request_uri` of the daemon whose own address (the one the texts name) is `uri`.
+#[cfg(not(target_arch = "wasm32"))]
+fn send_to_daemon(
+    request_uri: String,
+    uri: String,
+    auth: String,
+    event_handlers: Vec<RpcTransportEventHandlerShared>,
+    request: JsonRpcRequestEnum,
+) -> JsonRpcResponseFut {
+    use mm2_net::transport::slurp_req;
+
+    let request_body = try_fus!(json::to_string(&request));
+    // measure now only body length, because the `hyper` crate doesn't allow to get total HTTP packet length
+    event_handlers.on_outgoing_request(request_body.as_bytes());
+
+    // The request goes to the wallet's address on the daemon when a named wallet is in use; the client's own
+    // address (`uri`) stays the one the texts name.
+    let http_request = try_fus!(Request::builder()
+        .method("POST")
+        .header(AUTHORIZATION, auth)
+        .uri(request_uri)
+        .body(Vec::from(request_body)));
+
+    let event_handles = event_handlers;
+    let named_uri = uri.clone();
+    Box::new(slurp_req(http_request).boxed().compat().then(
+        move |result| -> Result<(JsonRpcRemoteAddr, JsonRpcResponseEnum), String> {
+            // The daemon is named in its host-only form in every text (CRD ch.38 R38.6.9b item 1).
+            let res = result.map_err(|e| scrub_node_url(&e.to_string(), &named_uri))?;
+            // measure now only body length, because the `hyper` crate doesn't allow to get total HTTP packet length
+            event_handles.on_incoming_response(&res.2);
+
+            // The daemon's answer is never quoted in a text: only its status, size, and for a JSON-RPC error
+            // answer the daemon's own error code and message (CRD ch.38 R38.6.9b item 4).
+            if res.0 != StatusCode::OK {
+                return Err(ERRL!("{}", failed_answer_text(&request, res.0, &res.2, &named_uri)));
+            }
+
+            let body = unreadable_answer_text(&request, res.0, &res.2)?;
+            let response = json::from_str(body).map_err(|e| {
+                ERRL!(
+                    "Rpc request {} got an answer of {} bytes that is not a JSON-RPC response: {:?} error at line {} column {}",
+                    request_name(&request),
+                    res.2.len(),
+                    e.classify(),
+                    e.line(),
+                    e.column()
+                )
+            })?;
+            Ok((uri.into(), response))
+        },
+    ))
 }
 
 /// What a text names of a request: the method of a single request, or the count and the distinct methods of a
@@ -790,7 +839,12 @@ impl NativeClient {
 #[cfg_attr(test, mockable)]
 impl NativeClientImpl {
     /// https://developer.bitcoin.org/reference/rpc/importaddress
+    /// On a descriptor wallet the import is `importdescriptors` of the address's descriptor
+    /// ([`Self::import_address_descriptor`]).
     pub fn import_address(&self, address: &str, label: &str, rescan: bool) -> RpcRes<()> {
+        if self.wallet().descriptors {
+            return self.import_address_descriptor(address, label, rescan);
+        }
         rpc_func!(self, "importaddress", address, label, rescan)
     }
 
@@ -936,6 +990,10 @@ impl NativeClientImpl {
     /// https://developer.bitcoin.org/reference/rpc/listtransactions.html
     pub fn list_transactions(&self, count: u64, from: u64) -> RpcRes<Vec<ListTransactionsItem>> {
         let account = "*";
+        // A descriptor wallet has no `include_watchonly` argument.
+        if self.wallet().descriptors {
+            return rpc_func!(self, "listtransactions", account, count, from);
+        }
         let watch_only = true;
         rpc_func!(self, "listtransactions", account, count, from, watch_only)
     }
@@ -947,6 +1005,10 @@ impl NativeClientImpl {
         include_empty: bool,
         include_watch_only: bool,
     ) -> RpcRes<Vec<ReceivedByAddressItem>> {
+        // A descriptor wallet has no `include_watchonly` argument.
+        if self.wallet().descriptors {
+            return rpc_func!(self, "listreceivedbyaddress", min_conf, include_empty);
+        }
         rpc_func!(
             self,
             "listreceivedbyaddress",
@@ -986,6 +1048,10 @@ impl NativeClientImpl {
     /// uses default target confirmations 1 and always includes watch_only addresses
     pub fn list_since_block(&self, block_hash: H256Json) -> RpcRes<ListSinceBlockRes> {
         let target_confirmations = 1;
+        // A descriptor wallet has no `include_watchonly` argument.
+        if self.wallet().descriptors {
+            return rpc_func!(self, "listsinceblock", block_hash, target_confirmations);
+        }
         let include_watch_only = true;
         rpc_func!(
             self,
@@ -1040,6 +1106,12 @@ impl NativeClientImpl {
 impl NativeClientImpl {
     /// Check whether input address is imported to daemon
     pub async fn is_address_imported(&self, address: &str) -> Result<bool, String> {
+        // On a descriptor wallet `ismine` alone says that the address is in the wallet, and the daemon's
+        // `validateaddress` has no `ismine`.
+        if self.wallet().descriptors {
+            let address_info = try_s!(self.get_address_info(address).compat().await);
+            return Ok(address_info.is_mine);
+        }
         let validate_res = try_s!(self.validate_address(address).compat().await);
         match (validate_res.is_mine, validate_res.is_watch_only) {
             (Some(is_mine), Some(is_watch_only)) => Ok(is_mine || is_watch_only),
@@ -1047,7 +1119,7 @@ impl NativeClientImpl {
             // but do not return is_watch_only, so it's ok to fallback to getaddressinfo
             _ => {
                 let address_info = try_s!(self.get_address_info(address).compat().await);
-                Ok(address_info.is_mine || address_info.is_watch_only)
+                Ok(address_info.is_mine || address_info.is_watch_only.unwrap_or(false))
             },
         }
     }
