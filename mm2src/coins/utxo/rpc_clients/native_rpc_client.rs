@@ -196,6 +196,9 @@ pub enum EstimateFeeMethod {
     Standard,
     /// estimatesmartfee added since 0.16.0 bitcoind RPC: https://bitcoincore.org/en/doc/0.16.0/rpc/util/estimatesmartfee/
     SmartFee,
+    /// Not detected yet: a coin activated with `require_local_daemon` false asks the daemon nothing at activation, so
+    /// the method is detected by the first estimate (each estimate detects it again; nothing is cached).
+    Detect,
 }
 
 #[derive(Debug, Deserialize)]
@@ -657,6 +660,22 @@ impl UtxoRpcClientOps for NativeClient {
         n_blocks: u32,
     ) -> UtxoRpcFut<u64> {
         match fee_method {
+            EstimateFeeMethod::Detect => {
+                let selfi = self.clone();
+                let mode = mode.clone();
+                let fut = async move {
+                    let detected = selfi
+                        .detect_fee_method()
+                        .compat()
+                        .await
+                        .map_to_mm(UtxoRpcError::Internal)?;
+                    selfi
+                        .estimate_fee_sat(decimals, &detected, &mode, n_blocks)
+                        .compat()
+                        .await
+                };
+                Box::new(fut.boxed().compat())
+            },
             EstimateFeeMethod::Standard => Box::new(self.estimate_fee(n_blocks).map(move |fee| {
                 if fee > 0.00001 {
                     (fee * 10.0_f64.powf(decimals as f64)) as u64

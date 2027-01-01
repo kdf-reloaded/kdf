@@ -840,6 +840,7 @@ fn descriptor_daemon_without_wallets() -> Daemon {
         },
         "getaddressinfo" => Reply::Result(json!({"address": ADDRESS, "ismine": true})),
         "listsinceblock" => Reply::Result(json!({"transactions": [], "lastblock": "00".repeat(32)})),
+        "listtransactions" => Reply::Result(json!([])),
         "importdescriptors" => Reply::Result(json!([{"success": true}])),
         other => panic!("unexpected {other}"),
     })
@@ -877,15 +878,23 @@ fn requests_built_while_the_choice_is_running_take_the_chosen_form() {
         daemon.client.list_since_block(H256Json::default()).compat(),
         daemon.client.list_transactions(10, 0).compat(),
     ));
-    // The daemon answers `listtransactions` with an error of its own (a stub without it): the form is what counts.
-    let _ = (first, second);
-    for (_, method, params) in daemon.calls() {
-        match method.as_str() {
-            "listsinceblock" => assert_eq!(params.as_array().unwrap().len(), 2, "{params}"),
-            "listtransactions" => assert_eq!(params.as_array().unwrap().len(), 3, "{params}"),
-            _ => {},
-        }
-    }
+    first.unwrap();
+    second.unwrap();
+    let calls = daemon.calls();
+    let params_of = |wanted: &str| -> Vec<Json> {
+        calls
+            .iter()
+            .filter(|(_, method, _)| method == wanted)
+            .map(|(_, _, params)| params.clone())
+            .collect()
+    };
+    let since_block = params_of("listsinceblock");
+    let transactions = params_of("listtransactions");
+    assert_eq!(since_block.len(), 1, "{:?}", daemon.methods());
+    assert_eq!(transactions.len(), 1, "{:?}", daemon.methods());
+    // The descriptor wallet's form: no `include_watchonly` argument.
+    assert_eq!(since_block[0].as_array().unwrap().len(), 2, "{}", since_block[0]);
+    assert_eq!(transactions[0].as_array().unwrap().len(), 3, "{}", transactions[0]);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

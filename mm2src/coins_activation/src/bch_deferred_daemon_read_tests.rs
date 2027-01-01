@@ -129,12 +129,8 @@ fn enable_bch_with_tokens_with_the_default_asks_the_daemon() {
         let (port, connections) = recording_dead_daemon();
         let ctx = node(port);
         let result = activate(&ctx, extra);
-        assert!(
-            connections.load(Ordering::SeqCst) > 0 || result.is_err(),
-            "the daemon was not asked"
-        );
-        if let Ok(result) = result {
-            assert!(result.get("daemon_read_deferred").is_none(), "{result}");
-        }
+        assert!(connections.load(Ordering::SeqCst) > 0, "the daemon was not asked");
+        // The daemon is down, so an activation that asked it fails, and no response carries the flag.
+        assert!(result.is_err(), "the activation did not fail: {result:?}");
     }
 }

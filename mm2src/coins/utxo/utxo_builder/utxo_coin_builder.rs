@@ -106,6 +106,17 @@ pub enum UtxoCoinBuildError {
     RpcPortIsNotSet,
     ErrorDetectingFeeMethod(String),
     ErrorDetectingDecimals(String),
+    /// A token entry without `decimals` of a coin activated with `require_local_daemon` false: the daemon is not
+    /// asked at activation, and the decimals cannot be read later.
+    #[display(
+        fmt = "{}: the coin entry has no `decimals`, and with require_local_daemon false the decimals of the token \
+               are not read from the daemon at activation: set `decimals` in the coin entry, or set \
+               require_local_daemon to true",
+        ticker
+    )]
+    DecimalsRequiredWithoutLocalDaemon {
+        ticker: String,
+    },
     /// The wallet of a coin read through its own daemon cannot be used: none could be chosen, the kind of the wallet
     /// cannot be read, or the node's own address is not in it. The text names the coin and what to do; it quotes no
     /// text of the daemon (CRD ch.38 R38.6.9b) and names no URL or host (CRD ch.51 R80, R81).
@@ -922,6 +933,9 @@ pub trait UtxoCoinBuilderCommonOps {
                     UtxoRpcClientEnum::Electrum(_) => EstimateFeeMethod::Standard,
                     #[cfg(not(target_arch = "wasm32"))]
                     UtxoRpcClientEnum::LightWalletD(_) => EstimateFeeMethod::Standard,
+                    // The wallet choice is still to be made (`require_local_daemon` false): the daemon is not asked
+                    // now, the first estimate detects the method.
+                    UtxoRpcClientEnum::Native(client) if client.wallet_choice_pending() => EstimateFeeMethod::Detect,
                     UtxoRpcClientEnum::Native(client) => client
                         .detect_fee_method()
                         .compat()
