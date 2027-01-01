@@ -551,7 +551,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   approval of zero only when the token needs one, a small allowance kept after each payment (or a standing allowance
   as an opt-in, to be decided), fee figures that count the extra energy of writing a zero token balance, warnings at
   order time and at withdraw, and an operator note. Measured on mainnet for USDT-TRC20: writing a zero balance or
-  allowance costs 6.6 TRX more; in PR #NNN.
+  allowance costs 6.6 TRX more; in PR #817.
 - [`v2-swap-start`](docs/plans/v2-swap-start.md) — new, planning: the order of work toward starting new
   version-two swaps, the questions for the maintainer and for the Spec Reader, and a check of three older swap
   plans against what 0.5 and 0.6 built; in PR #720. Status note: in 0.7.0 step 6 covers the standard UTXO coins, the
