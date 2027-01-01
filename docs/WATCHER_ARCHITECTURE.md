@@ -312,15 +312,17 @@ plan names no release for its steps.
 A v2 watcher job exists only for a v2 swap that starts, so the v2 column follows the scope of the v2 swap. A swap
 that pays no trading fee gets no v1 watcher: its message carries an empty fee field, and admission refuses it. The
 reference does the same. A v2 swap that pays no trading fee gets watcher jobs like any other, because the v2
-checks read no fee transaction. On `dev` a v2 swap with KMD on either side pays no dex fee on netid 8762. The open
-PR #807 makes such a swap pay the dex fee of a v1 swap of the same pair. Its funding and its taker payment then
-hold that fee, as for every other pair, and no check of a watcher changes.
+checks read no fee transaction. A v2 swap pays the dex fee of a v1 swap of the same pair, also with KMD on netid
+8762, where it paid none before (built in PR #807, `dev` at `1bdbd08ce`). Its funding and its taker payment hold
+that fee, as for every other pair, and no check of a watcher changes. A taker whose key is the network's waiver
+key still pays no dex fee.
 
 Sources: [plan `v1-watchers-more-families`][p-v1f], Scope, "What every family needs" and decisions X2, X3 and X7;
 [plan `v1-taker-watchers`][p-v1t], PR 4 and decision D5; [plan `v2-swap-watchers`][p-v2], sections 1 and 10 and
 decisions 23 to 28; [CRD ch.09][ch09], R10a, §9.10B B1 and the third status note of 2026-12-23; [CRD ch.17][ch17],
 the status note of 2026-12-26 after §17.2.2; [CRD ch.05][ch05], the status note of 2026-12-30 after R56;
-section 11.1 for the named exceptions.
+[plan `v2-swap-start-path`][p-v2sp], section 3 item 11; [CRD ch.16][ch16], the status note of 2027-01-01 after
+R12B; section 11.1 for the named exceptions.
 
 ## 5. The message
 
@@ -835,7 +837,8 @@ itself. None of it is a watcher's rule, and none of it is in a release yet.
 
 - **Until the chain decides (v1: PR #782; v2: PR #794).** A node no longer gives up its claim about an hour after
   a lock time. The care ends when the claim is confirmed, when the other party's refund of the claimed payment is
-  confirmed, or 30 days after the swap's last lock time. That is the limit of a watcher job (section 7.8).
+  confirmed, 30 days after the swap's last lock time, or for a v1 maker when its resends of a mined and failed
+  claim are used up. The 30 days are the limit of a watcher job too (section 7.8).
 - **A maker whose claim is lost to the taker's refund** refunds its own payment, in v1 and in v2. For a maker
   that is offline, the planned v2 maker refund job covers the same case by its one return (section 4.3).
 - **Sending again.** While its claim is not confirmed, a v1 maker sends the same claim again every 600 seconds;
@@ -1035,6 +1038,7 @@ Built on `dev`:
 | A coin signed by a hardware wallet is refused for swaps (section 4.4) | [CRD ch.05][ch05], status note of 2026-12-30 after R56; PR #775 | not released yet |
 | What the v2 jobs build on: the v2 swap starts between two standard UTXO coins of KDF Reloaded nodes; a send the node already has counts as sent; the funding and the maker payment are saved before their broadcast; each side checks that the other's transaction is seen (section 8.2) | plan [`v2-swap-start-path`][p-v2sp], step 1; PR #745, PR #748, PR #758, PR #773, PR #781 | not released yet |
 | Coin reads for the v2 jobs: a v2 spend is read by the branches its script takes, and the taker's refund of its funding by lock time takes the lock-time branch (section 4.3) | [CRD ch.15][ch15], the two status notes of 2026-12-30; PR #783, PR #791 | not released yet |
+| A v2 swap pays the dex fee of a v1 swap of the same pair, also with KMD on netid 8762 (section 4.4) | plan [`v2-swap-start-path`][p-v2sp], section 3 item 11; PR #807, `dev` at `1bdbd08ce` | not released yet |
 
 Planned:
 
@@ -1046,7 +1050,6 @@ Planned:
 | v1 refund-only jobs for QRC20 and TRON; EVM and ERC-20 through the reward form | the same plan, steps 6 and 7 |
 | v2 jobs: coin methods and the watcher side (phase 1), the party side (phase 2), lab tests (phase 3) | [`v2-swap-watchers`][p-v2], target 0.7.0, next to plan [`v2-swap-start`][p-v2s] |
 | The v2 amounts, for 0.7.0: the premium is the fee of the conversion, the taker payment is exactly the volume plus the dex fee, and the maker pays only within about 150 seconds of the funding information (section 4.3) | decided; its own PR is in progress and brings the plan text and the CRD note |
-| A v2 swap with KMD pays the dex fee of a v1 swap on netid 8762 (section 4.4) | PR #807, open; [`v2-swap-start-path`][p-v2sp] |
 | Open point of the v1 taker jobs: which claim of the maker two of the waits keep when that claim is replaced (section 7.9) | not decided |
 | New v2 contracts that let a watcher act on an EVM leg, and v2 swaps with an EVM coin | after 0.7.0; [`v2-swap-watchers`][p-v2], section 10 and decision 23 |
 
@@ -1067,6 +1070,7 @@ status line and progress notes; [plan `v2-swap-watchers`][p-v2], the header and 
 [ch05]: reloaded-rewrite/05-hd-wallet-support.md
 [ch09]: reloaded-rewrite/09-watcher-reward-infrastructure.md
 [ch15]: reloaded-rewrite/15-swap-v2-utxo-path.md
+[ch16]: reloaded-rewrite/16-swap-v2-pre-burn-output.md
 [ch17]: reloaded-rewrite/17-swap-v2-evm-path.md
 [ch28]: reloaded-rewrite/28-libp2p-modernization.md
 [ch44]: reloaded-rewrite/44-database-persistence-and-migrations.md
