@@ -10,7 +10,8 @@
 //! available, so a check can be judged right at the amount it requires.
 
 use super::*;
-use crate::mm2::lp_swap::v2_start_read_reasons_tests::{Daemon, BLOCK_AND_SEND_FEE};
+use crate::mm2::lp_swap::v2_start_read_reasons_tests::{Daemon, BLOCK_AND_SEND_FEE,
+                                                       BLOCK_AND_SEND_FEE_WITHOUT_RELAY_FEE};
 use crate::mm2::lp_swap::{reserve_v2_amount, LockedAmountV2Kind};
 use coins::{MmCoin, TestCoin};
 use common::block_on;
@@ -50,9 +51,12 @@ struct Pair {
     _daemons: [Daemon; 2],
 }
 
-fn pair(v2_setting: bool) -> Pair {
+fn pair(v2_setting: bool) -> Pair { pair_answering(v2_setting, BLOCK_AND_SEND_FEE) }
+
+/// [`pair`] with a daemon of `T` that answers the methods `taker_answers`.
+fn pair_answering(v2_setting: bool, taker_answers: &'static [&'static str]) -> Pair {
     let ctx = node(v2_setting);
-    let taker_daemon = Daemon::start_listing(BLOCK_AND_SEND_FEE, TAKER_UNSPENTS);
+    let taker_daemon = Daemon::start_listing(taker_answers, TAKER_UNSPENTS);
     let maker_daemon = Daemon::start_listing(BLOCK_AND_SEND_FEE, MAKER_UNSPENTS);
     let paying = taker_daemon.coin(&ctx, "T", false);
     let other = maker_daemon.coin(&ctx, "M", false);
@@ -336,6 +340,34 @@ fn a_legacy_pair_on_a_version_two_node_asks_for_the_volume_alone() {
     assert!(
         refused_for_t(order_check(&short.ctx, &short.paying, &other)),
         "a legacy pair one unit short of the volume's send fee is not refused"
+    );
+}
+
+/// N2: the premium of a version-two pair reads the relay fee of the paying coin, though `T` does not force it. When
+/// that read fails, the `buy`/`sell` check and the preview are refused with a transport error, not judged with a
+/// premium of zero; with the setting off the order reads no premium and passes.
+#[test]
+fn a_failed_relay_fee_read_refuses_a_version_two_order_and_its_preview() {
+    let v2 = pair_answering(true, BLOCK_AND_SEND_FEE_WITHOUT_RELAY_FEE);
+    assert!(
+        matches!(
+            order_check(&v2.ctx, &v2.paying, &v2.other).map_err(MmError::into_inner),
+            Err(CheckBalanceError::Transport(_))
+        ),
+        "the order check of a version-two pair is not refused with a transport error"
+    );
+    assert!(
+        matches!(
+            preview(&v2).map_err(MmError::into_inner),
+            Err(TradePreimageRpcError::Transport(_))
+        ),
+        "the preview of a version-two pair is not refused with a transport error"
+    );
+
+    let legacy = pair_answering(false, BLOCK_AND_SEND_FEE_WITHOUT_RELAY_FEE);
+    assert!(
+        order_check(&legacy.ctx, &legacy.paying, &legacy.other).is_ok(),
+        "a legacy order, which reads no premium, is refused"
     );
 }
 

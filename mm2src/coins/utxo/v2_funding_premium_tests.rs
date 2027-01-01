@@ -270,20 +270,30 @@ fn the_taker_refuses_a_preimage_one_unit_off() {
     }
 }
 
+/// A coin whose fee is `rate` per kilobyte and that does not force the minimum relay fee, over one Electrum server
+/// scripted by `script`.
+fn taker_coin_at(rate: u64, script: impl FnOnce(&StubServer)) -> (UtxoStandardCoin, StubServer) {
+    let (client, server) = electrum_client_over_stub(script);
+    let mut fields = utxo_coin_fields_for_test(UtxoRpcClientEnum::Electrum(client), None, false);
+    fields.tx_fee = TxFee::FixedPerKb(rate);
+    assert!(
+        !fields.conf.force_min_relay_fee,
+        "the coin does not force the relay fee"
+    );
+    (utxo_coin_from_fields(fields), server)
+}
+
 /// Test 5 (coin part): the taker's premium `S` is its own fee of the funding spend under its own fee policy, the fee
-/// over 496 bytes for a coin whose fee is per size.
+/// over 496 bytes for a coin whose fee is per size, when its node's relay fee is lower.
 #[test]
 fn the_taker_premium_is_its_own_fee_of_the_funding_spend() {
-    let coin_at = |rate: u64| {
-        let mut fields = utxo_coin_fields_for_test(UtxoRpcClientEnum::Native(native_client_for_test()), None, false);
-        fields.tx_fee = TxFee::FixedPerKb(rate);
-        utxo_coin_from_fields(fields)
-    };
+    let relay_fee = |server: &StubServer| server.set_result(RELAY_FEE, json!(0.00001));
+    let (coin, _server) = taker_coin_at(1000, relay_fee);
     assert!(
-        block_on(get_v2_funding_spend_fee(&coin_at(1000))).unwrap() == 496,
+        block_on(get_v2_funding_spend_fee(&coin)).unwrap() == 496,
         "1000 per kilobyte over 496 bytes"
     );
-    let coin = coin_at(3000);
+    let (coin, _server) = taker_coin_at(3000, relay_fee);
     assert!(
         block_on(get_v2_funding_spend_fee(&coin)).unwrap() == 1488,
         "3000 per kilobyte over 496 bytes"
@@ -292,6 +302,54 @@ fn the_taker_premium_is_its_own_fee_of_the_funding_spend() {
         block_on(coin.taker_funding_spend_fee_v2()).unwrap() == sat(1488),
         "the coin gives the premium in coin units"
     );
+}
+
+/// N2 (a): with a relay fee above the coin's own rate the taker's premium is its node's relay floor, the maker's
+/// minimum at that relay fee, though the coin does not force the relay fee; the relay fee is read once.
+#[test]
+fn a_relay_fee_above_the_own_rate_gives_the_relay_floor() {
+    let (coin, server) = taker_coin_at(1000, |server| server.set_result(RELAY_FEE, json!(0.00003)));
+    let premium = block_on(get_v2_funding_spend_fee(&coin)).unwrap();
+    assert!(premium == 1488, "3000 per kilobyte of relay fee over 496 bytes");
+    assert!(
+        premium == v2_funding_spend_min_fee_at(3000),
+        "the premium is the maker's minimum at the relay fee"
+    );
+    assert!(server.requests(RELAY_FEE) == 1, "the relay fee is read once");
+
+    let (coin, _server) = taker_coin_at(1000, |server| server.set_result(RELAY_FEE, json!(0.00002017)));
+    assert!(
+        block_on(get_v2_funding_spend_fee(&coin)).unwrap() == v2_funding_spend_min_fee_at(2017),
+        "the floor is rounded down as the maker's minimum"
+    );
+}
+
+/// N2 (b): with a relay fee below the coin's own rate the taker's premium is the coin's own fee; the relay fee is
+/// still read, once.
+#[test]
+fn a_relay_fee_below_the_own_rate_gives_the_own_fee() {
+    let (coin, server) = taker_coin_at(3000, |server| server.set_result(RELAY_FEE, json!(0.00002)));
+    assert!(
+        block_on(get_v2_funding_spend_fee(&coin)).unwrap() == 1488,
+        "the coin's own 3000 per kilobyte over 496 bytes"
+    );
+    assert!(server.requests(RELAY_FEE) == 1, "the relay fee is read once");
+}
+
+/// N2 (c): a relay fee that cannot be read is an error of the premium, for the fee method and for the coin's trait
+/// method alike.
+#[test]
+fn a_failed_relay_fee_read_is_an_error_of_the_premium() {
+    let (coin, server) = taker_coin_at(3000, |server| server.set_error(RELAY_FEE, "unknown method"));
+    assert!(
+        block_on(get_v2_funding_spend_fee(&coin)).is_err(),
+        "a failed relay-fee read is an error"
+    );
+    assert!(
+        block_on(coin.taker_funding_spend_fee_v2()).is_err(),
+        "the coin's premium is an error too"
+    );
+    assert!(server.requests(RELAY_FEE) == 2, "each premium reads the relay fee");
 }
 
 /// The maker's minimum is the relay fee over 496 bytes, rounded down; a relay fee of zero gives zero.

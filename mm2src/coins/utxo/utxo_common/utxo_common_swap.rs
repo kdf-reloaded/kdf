@@ -259,18 +259,26 @@ pub(crate) fn v2_funding_spend_bytes() -> Zip317Bytes {
 }
 
 /// The taker's fee `S` of the spend of its version-two funding into the taker payment, under its own fee policy: the
-/// premium the funding holds on top of the volume and the dex fee. For a coin whose fee is per size it is
-/// [`get_v2_swap_spend_fee`] over [`V2_SWAP_SPEND_TX_SIZE`] bytes; for a coin that follows the ZIP 317 rule it is the
-/// conventional fee of [`v2_funding_spend_bytes`], which the maker's minimum ([`v2_funding_spend_min_fee`]) equals.
+/// premium the funding holds on top of the volume and the dex fee. For a coin whose fee is per size it is the larger
+/// of the coin's own fee over [`V2_SWAP_SPEND_TX_SIZE`] bytes, as [`get_v2_swap_spend_fee`] reckons it, and the node's
+/// minimum relay fee over those bytes, rounded down ([`min_relay_fee_floor`], the formula of the maker's minimum
+/// [`v2_funding_spend_min_fee_at`]), whether or not the coin forces the minimum relay fee. Where the coin forces it,
+/// this is the value of [`get_v2_swap_spend_fee`]; either way it takes one read of the relay fee. For a coin that
+/// follows the ZIP 317 rule it is the conventional fee of [`v2_funding_spend_bytes`], which the maker's minimum
+/// ([`v2_funding_spend_min_fee`]) equals, with no read.
 ///
 /// # Errors
 ///
-/// When the coin's fee rate, or the node's minimum relay fee that the coin forces, cannot be read.
+/// For a coin whose fee is per size, when the coin's fee rate or the node's minimum relay fee cannot be read.
 pub async fn get_v2_funding_spend_fee<T: UtxoCommonOps>(coin: &T) -> UtxoRpcResult<u64> {
     if matches!(coin.as_ref().tx_fee, TxFee::Zip317 { .. }) {
         return Ok(v2_funding_spend_bytes().fee());
     }
-    get_v2_swap_spend_fee(coin, V2_SWAP_SPEND_TX_SIZE).await
+    // The coin's own fee, which `get_v2_swap_spend_fee` raises to the same floor only when the coin forces it: the
+    // floor is applied here in every case, with its one read.
+    let own_fee = coin.get_tx_fee().await?.legacy_fee_for_size(V2_SWAP_SPEND_TX_SIZE);
+    let relay_floor = min_relay_fee_floor(coin, V2_SWAP_SPEND_TX_SIZE).await?;
+    Ok(own_fee.max(relay_floor))
 }
 
 /// The maker's least fee of the funding spend for a node whose minimum relay fee is `relay_rate_per_kb` base units

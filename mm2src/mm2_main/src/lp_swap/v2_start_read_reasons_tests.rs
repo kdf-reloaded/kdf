@@ -34,8 +34,14 @@ const REFUSAL: &str = "the scripted daemon does not answer";
 
 /// The methods a daemon answers so that the start-height read of its coin succeeds.
 pub(super) const BLOCK: &[&str] = &["getblockcount"];
-/// The methods a daemon answers so that the start-height read and the send-fee estimate of its coin succeed.
-pub(super) const BLOCK_AND_SEND_FEE: &[&str] = &["getblockcount", "listunspent", "importaddress"];
+/// The methods a daemon answers so that the start-height read of its coin and the read of its relay fee, which the
+/// taker's premium takes, succeed.
+const BLOCK_AND_RELAY_FEE: &[&str] = &["getblockcount", "getnetworkinfo"];
+/// The methods a daemon answers so that the start-height read and the send-fee estimate of its coin succeed, and the
+/// read of its relay fee, which the taker's premium takes.
+pub(super) const BLOCK_AND_SEND_FEE: &[&str] = &["getblockcount", "listunspent", "importaddress", "getnetworkinfo"];
+/// [`BLOCK_AND_SEND_FEE`] without the relay fee: the taker's premium cannot be read.
+pub(super) const BLOCK_AND_SEND_FEE_WITHOUT_RELAY_FEE: &[&str] = &["getblockcount", "listunspent", "importaddress"];
 
 /// The unspent outputs a daemon lists unless a test gives its own: one, larger than any volume of these tests.
 const ONE_LARGE_UNSPENT: &[&str] = &["100"];
@@ -59,6 +65,12 @@ fn answer(method: &str, params: &Json, answered: &[&str], unspents: &[&str]) -> 
     }
     match method {
         "getblockcount" => Ok(json!(1000)),
+        // A relay fee of 1000 base units per kilobyte, the coin's own fee rate.
+        "getnetworkinfo" => Ok(json!({
+            "connections": 8, "localaddresses": [], "localservices": "0000000000000409", "networks": [],
+            "protocolversion": 70016, "relayfee": 0.00001, "subversion": "/stub/", "timeoffset": 0,
+            "version": 250000, "warnings": "",
+        })),
         "importaddress" => Ok(Json::Null),
         "listunspent" => Ok(Json::Array(
             unspents
@@ -218,11 +230,19 @@ fn cases(role: Role) -> [Case; 4] {
             taker_coin_answers: BLOCK,
             reason: "FailedToGetTakerPaymentSpendFee",
         }),
-        Role::Taker => (both_blocks("FailedToGetTakerPaymentFee"), Case {
-            maker_coin_answers: BLOCK,
-            taker_coin_answers: BLOCK_AND_SEND_FEE,
-            reason: "FailedToGetMakerPaymentSpendFee",
-        }),
+        // The taker coin answers its relay fee, so that the taker's premium is read before its send fee fails.
+        Role::Taker => (
+            Case {
+                maker_coin_answers: BLOCK,
+                taker_coin_answers: BLOCK_AND_RELAY_FEE,
+                reason: "FailedToGetTakerPaymentFee",
+            },
+            Case {
+                maker_coin_answers: BLOCK,
+                taker_coin_answers: BLOCK_AND_SEND_FEE,
+                reason: "FailedToGetMakerPaymentSpendFee",
+            },
+        ),
     };
     [
         Case {
@@ -375,17 +395,17 @@ fn each_failed_read_of_the_takers_first_state_aborts_with_its_own_reason() {
     }
 }
 
-/// The taker's read of its premium, its own fee of the spend of the funding: a taker coin that forces the node's
-/// minimum relay fee, which its daemon does not answer, cannot read it, and the swap ends with its own reason before
-/// anything is reserved or sent.
+/// The taker's read of its premium, its own fee of the spend of the funding: the premium is at least the node's
+/// minimum relay fee, also for a taker coin that does not force it, so a taker coin whose daemon does not answer its
+/// relay fee cannot read it, and the swap ends with its own reason before anything is reserved or sent.
 #[test]
 fn a_failed_read_of_the_takers_premium_aborts_with_its_own_reason() {
     let case = Case {
         maker_coin_answers: BLOCK,
-        taker_coin_answers: BLOCK_AND_SEND_FEE,
+        taker_coin_answers: BLOCK_AND_SEND_FEE_WITHOUT_RELAY_FEE,
         reason: "FailedToGetTakerFundingSpendFee",
     };
-    check_case_forcing(Role::Taker, &case, false, true);
+    check_case_forcing(Role::Taker, &case, false, false);
 }
 
 // The send-fee estimate of the taker funding --------------------------------------------------------------------

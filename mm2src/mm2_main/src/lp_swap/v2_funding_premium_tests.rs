@@ -4,8 +4,8 @@
 //! The read and the guard run with the clock and the sleep the tests give them; the resumed machines are recreated
 //! from saved logs over coins whose daemon does not answer; the start runs over scripted daemons.
 
-use super::maker_swap_v2::{maker_payment_send_window, read_funding_spend_min_fee, MakerSwapEvent, MinFeeReadEnd,
-                           TakerFundingReceived};
+use super::maker_swap_v2::{funding_arrival_recorded, maker_payment_send_window, read_funding_spend_min_fee,
+                           MakerSwapEvent, MinFeeReadEnd, TakerFundingReceived};
 use super::swap_v2_common::TakerSwapStorage;
 use super::swap_v2_common::{AbortReason, StoredTx, StoredTxPreimage, FUNDING_MIN_FEE_READ_INTERVAL_SECS,
                             FUNDING_MIN_FEE_READ_WINDOW_SECS, MAKER_PAYMENT_SEND_WINDOW_SECS, NEGOTIATION_TIMEOUT_SEC};
@@ -226,6 +226,32 @@ fn the_maker_payment_is_sent_only_within_150_s_of_the_arrival() {
     );
 }
 
+/// The text of a send-window refusal, `None` for any other result.
+fn window_text(result: Result<(), AbortReason>) -> Option<String> {
+    match result {
+        Err(AbortReason::MakerPaymentSendWindowPassed(text)) => Some(text),
+        _ => None,
+    }
+}
+
+/// N3: a record without an arrival time is refused at the start of the first send with the send window's reason and
+/// its text for an unknown arrival time; a recorded arrival time passes that check, however old it is, as the window
+/// itself is checked just before the send.
+#[test]
+fn a_record_without_an_arrival_time_is_refused_before_the_read() {
+    assert!(funding_arrival_recorded(Some(ARRIVED_AT)).is_ok(), "a recorded arrival");
+    assert!(
+        funding_arrival_recorded(Some(0)).is_ok(),
+        "an old recorded arrival is left to the window"
+    );
+    let early = window_text(funding_arrival_recorded(None));
+    assert!(early.is_some(), "no arrival time is a send-window refusal");
+    assert!(
+        early == window_text(maker_payment_send_window(None, ARRIVED_AT)),
+        "the same text as the window gives"
+    );
+}
+
 /// The body of `State for TakerFundingReceived<M, T>` in the maker's source.
 fn funding_received_body() -> &'static str {
     let source = include_str!("maker_swap_v2.rs");
@@ -243,10 +269,10 @@ fn position(body: &str, step: &str) -> usize {
     }
 }
 
-/// Addendum B and C: in the state that sends the maker payment, the re-entry with a saved maker payment broadcasts it
-/// again and returns before the guard, so it is not stopped by the send window; a first send checks the minimum fee
-/// before the funding check and the send window just before the payment is saved and sent, with the arrival time of
-/// the state.
+/// Addendum B and C, N3: in the state that sends the maker payment, the re-entry with a saved maker payment broadcasts
+/// it again and returns before the guard, so it is not stopped by the send window; a first send refuses a record
+/// without an arrival time before it parses or reads anything, checks the minimum fee before the funding check and
+/// the send window just before the payment is saved and sent, with the arrival time of the state.
 #[test]
 fn the_send_window_guards_the_first_send_only() {
     let body = funding_received_body();
@@ -255,7 +281,17 @@ fn the_send_window_guards_the_first_send_only() {
         body,
         ".after_maker_payment_send(sent, saved.funding_spend_preimage, taker_funding_premium, sm)",
     );
+    let arrival_check = position(body, "funding_arrival_recorded(self.taker_funding_arrived_at)");
+    let parse = position(body, "// Step 1: Parse the funding tx.");
     let min_fee_read = position(body, "read_funding_spend_min_fee(");
+    assert!(
+        saved_return < arrival_check && arrival_check < parse,
+        "a missing arrival time is refused after the saved payment and before Step 1"
+    );
+    assert!(
+        body.matches("funding_arrival_recorded(").count() == 1,
+        "the arrival time is checked once"
+    );
     let funding_check = position(body, ".validate_taker_funding(validation_args)");
     let guard = position(
         body,
@@ -279,8 +315,8 @@ fn the_send_window_guards_the_first_send_only() {
         "the guard runs once, on the first send"
     );
     assert!(
-        body.matches("self.taker_funding_arrived_at").count() == 2,
-        "the read and the guard use the state's arrival time"
+        body.matches("self.taker_funding_arrived_at").count() == 3,
+        "the arrival check, the read and the guard use the state's arrival time"
     );
 }
 

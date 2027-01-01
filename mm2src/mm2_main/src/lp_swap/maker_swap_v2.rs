@@ -1837,6 +1837,16 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for T
                 .await;
         }
 
+        // A record without the arrival time of the taker funding information (written before it was kept) cannot pass
+        // the send window before the payment: it ends here, with the window's reason, before anything is read.
+        if let Err(reason) = funding_arrival_recorded(self.taker_funding_arrived_at) {
+            warn!(
+                "Maker swap {}: the taker funding is not checked, its arrival time is not recorded",
+                id_for_log(&sm.uuid)
+            );
+            return Self::change_state(Aborted::new(reason), sm).await;
+        }
+
         let unique_data = sm.unique_data();
 
         // Step 1: Parse the funding tx.
@@ -2113,10 +2123,29 @@ pub(super) fn maker_payment_send_window(arrived_at: Option<u64>, now_secs: u64) 
         Some(_) => Err(AbortReason::MakerPaymentSendWindowPassed(format!(
             "more than {MAKER_PAYMENT_SEND_WINDOW_SECS} s passed since the taker funding arrived"
         ))),
-        None => Err(AbortReason::MakerPaymentSendWindowPassed(
-            "the arrival time of the taker funding is not recorded".to_owned(),
-        )),
+        None => Err(arrival_time_not_recorded()),
     }
+}
+
+/// The check at the start of a first send of the maker payment, before the read of the minimum fee and the funding
+/// check: `Ok` when `arrived_at`, the arrival time of the taker funding information, is recorded. A record without it
+/// would not pass [`maker_payment_send_window`] either, and is refused with the same reason.
+///
+/// # Errors
+///
+/// [`AbortReason::MakerPaymentSendWindowPassed`] with the fixed text [`maker_payment_send_window`] gives an arrival
+/// time that is not recorded.
+pub(super) fn funding_arrival_recorded(arrived_at: Option<u64>) -> Result<(), AbortReason> {
+    match arrived_at {
+        Some(_) => Ok(()),
+        None => Err(arrival_time_not_recorded()),
+    }
+}
+
+/// The one reason of a taker funding whose arrival time is not recorded, for [`maker_payment_send_window`] and
+/// [`funding_arrival_recorded`].
+fn arrival_time_not_recorded() -> AbortReason {
+    AbortReason::MakerPaymentSendWindowPassed("the arrival time of the taker funding is not recorded".to_owned())
 }
 
 impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> TakerFundingReceived<M, T> {
