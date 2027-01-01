@@ -5,10 +5,11 @@ describes how watchers work in KDF Reloaded for legacy (v1) swaps and for versio
 planned for release 0.7.0: who takes part, what a watcher holds, what it checks, when it acts and what it stores.
 Every section says what is built and what is planned, and ends with the plan or CRD item its rules come from.
 
-**Status:** 2026-12-29. Built on `dev`: v1 taker jobs for the UTXO-standard, BCH and QTUM families, kept over a
-restart (released in 0.6.0-beta.1), and, not released yet, three follow-ups of those jobs and the time rules of
-section 7 for them. Planned: more v1 coin families, v1 maker-side jobs and every v2 job. Section 12 has the
-detail.
+**Status:** 2027-01-01. Built on `dev`: v1 taker jobs for the UTXO-standard, BCH and QTUM families, kept over a
+restart (released in 0.6.0-beta.1), and, not released yet, the follow-ups of those jobs, the time rules of
+section 7 for them, and the reading of a spend by the branch its script takes. For v2, the swap itself starts
+between two standard UTXO coins, and the coin reads that the v2 jobs build on are there. Planned: more v1 coin
+families, v1 maker-side jobs and every v2 job. Section 12 has the detail.
 
 ## Contents
 
@@ -87,7 +88,7 @@ What a party has to accept:
   holder of the message. The times a party can rely on are therefore the lock times, as without watchers.
 - **The fee is fixed at signing.** A pre-signed transaction may be sent hours later, when its fee may be too low.
   A watcher cannot raise it, and sending the same bytes again does not help. The party's own node can still build
-  a new transaction when it returns.
+  a new transaction when it returns, and it raises the fee of its own pending v1 claim (section 8.3).
 - **A deadline counts the sending, not the confirmation.** On a slow or full chain a transaction sent at its
   deadline may still be unconfirmed at the lock time. By default a watcher acts well before its deadlines.
 
@@ -172,13 +173,20 @@ watcher then works in this order:
    interval until it is in the chain, someone else spent the output, or the job ends. The same holds when a later
    look finds the output not spent after an accepted send.
 
+**How a spend is read (built, PR #768).** Whether a spend of a payment is a claim or a refund is read from the
+branch that its script took: the watcher reads the item that the script's branch test reads, by its value and in
+any push form. Every spend found is therefore a claim or a refund. The secret of a claim is the 32-byte item whose
+hash matches the swap's secret hash, at any place of the spending input. The same rule serves the party's own node
+and `recover_funds_of_swap`. The released versions read both from one fixed place of the input (section 10).
+
 A watcher refunds only after an answer that the taker payment is not spent. A read that fails or stays unclear is
 never taken as "not spent". The job ends with one of five outcomes: claimed by the watcher, refunded by the
 watcher, claimed by the taker, refunded by the taker, or error. A watcher's transaction counts as done only when
 it is final. Section 7.8 says when a job ends.
 
 Sources: [CRD ch.09][ch09], §9.10A items 1, 2, 4 and 5, §9.10B B3, B7, B8 and B9 and the status notes of
-2026-12-23, 2026-12-26 (both) and 2026-12-27; [plan `v1-taker-watchers`][p-v1t], PR 2.
+2026-12-23, 2026-12-26 (both) and 2026-12-27; [CRD ch.51][ch51], the status note of 2026-12-30 at the end of
+§51.6E; [plan `v1-taker-watchers`][p-v1t], PR 2.
 
 ### 4.2 v1: jobs that are planned
 
@@ -204,7 +212,8 @@ limits (all steps)" and steps 2 to 7.
 ### 4.3 v2: four jobs (planned for 0.7.0)
 
 A v2 swap has three outputs: the taker funding, the taker payment that the funding is converted into, and the
-maker payment. A watcher acts on UTXO legs only.
+maker payment. A watcher acts on UTXO legs only. The jobs of this section are planned. Two coin reads that they
+build on are built, and are named where they apply.
 
 | Job | For | Pre-signed transactions | Follows | Sends |
 |---|---|---|---|---|
@@ -234,8 +243,10 @@ stops costs a party time; a refund sent next to a claim that confirms later can 
 
 **The one return to the maker's refund.** The taker-payment script has two branches: the refund by lock time,
 which reveals no secret, and the spend with the maker's secret. The watcher judges a spend of the taker payment
-by the branch it takes, not by its transaction identifier. A watcher that holds the maker's job sends the
-maker's refund by lock time again only when all of these hold:
+by the branch it takes, not by its transaction identifier. The coin read for this is built (PR #783): a v2 node
+reads a spend of the funding, of the taker payment and of the maker payment by the items that the script's
+branch tests read, and a secret as the 32-byte item whose hash matches, in any input of the spend. A watcher
+that holds the maker's job sends the maker's refund by lock time again only when all of these hold:
 
 - the taker payment has a spend on the refund branch with the confirmations that the swap requires;
 - the refund margin has passed since the watcher first saw that spend with those confirmations;
@@ -244,8 +255,38 @@ maker's refund by lock time again only when all of these hold:
 A final spend that reveals the maker's secret is the maker's claim, whatever its identifier. After it the watcher
 never sends the maker's refund.
 
-Sources: [plan `v2-swap-watchers`][p-v2], sections 2, 3 and 6 and decisions 1 and 4; [CRD ch.15][ch15], R8 to
-R10.
+**The refund of the funding by lock time (built as a coin method, PR #791).** The funding script has three
+branches: the refund by lock time, the conversion into the taker payment, and the refund with the taker's secret.
+The taker's refund by lock time now selects the lock-time branch, as the lock-time refunds of the two payments
+do. This is the transaction that a taker funding job holds, so the job depends on this correction.
+
+**The amounts of the three outputs.** A watcher reads amounts from the chain and compares them with its message.
+
+- *Built.* The funding holds the taker's volume, the dex fee and a premium. A swap started by `dev` has a premium
+  of zero. The conversion pays its own fee out of the funding, so the taker payment is the funding less that fee.
+- *Planned for 0.7.0, decided and not merged on the status date.* The taker adds the fee of the conversion to the
+  funding as the premium. The maker checks that the funding holds at least the volume, the dex fee and its own
+  minimum for that fee, and builds the conversion so that the taker payment is exactly the volume plus the dex
+  fee. The maker also does not send its payment later than about 150 seconds after the taker's funding
+  information arrived.
+- *What a v2 watcher sees then.* The funding output is larger than the taker payment by the premium. A taker
+  funding job follows that larger output, and the pre-signed refund of the funding returns all of it, less the
+  refund's own fee. The taker payment has an amount that both parties and the watcher can compute, so the
+  transactions of a taker payment job spend an output of exactly the volume plus the dex fee.
+- *What a v2 watcher checks then.* The check of the taker payment (section 6) can compare the output's amount with
+  the volume and the dex fee of the message, where today it could only know the funding less a fee. The rule is
+  written with phase 1 of the plan. The least value at admission (section 5.3) is read from the chain as before;
+  for a funding job that value includes the premium.
+- *The maker's time limit* adds no check: a watcher cannot know when a message reached the maker. A funding that
+  the maker does not answer in time stays unconverted, and the taker funding job ends as the table above says: by
+  the taker's own refund, or by the watcher's refund at the funding lock time plus the refund margin.
+
+The change comes with its own PR, which brings the plan text and the CRD note; until then this paragraph is the
+only place that names it.
+
+Sources: [plan `v2-swap-watchers`][p-v2], sections 2, 3, 5 and 6 and decisions 1, 4 and 21; [CRD ch.15][ch15], R8
+to R10, R18 and R21 and the two status notes of 2026-12-30; [plan `v2-swap-start-path`][p-v2sp], section 3 item 4
+and step 2; [CRD ch.52][ch52], the second status note of 2026-12-31 after R12.
 
 ### 4.4 Coin families
 
@@ -254,9 +295,9 @@ plan names no release for its steps.
 
 | Family | v1 | v2 |
 |---|---|---|
-| UTXO-standard, where the coin holds its private key (a single key or a software HD key); coins with segwit addresses included | taker jobs built, in 0.6.0; maker-side jobs planned (step 5) | planned for 0.7.0, for swaps between two such coins. The v2 swap is experimental and opt-in |
+| UTXO-standard, where the coin holds its private key (a single key or a software HD key); coins with segwit addresses included | taker jobs built, in 0.6.0; maker-side jobs planned (step 5) | jobs planned for 0.7.0, for swaps between two such coins. The v2 swap itself starts on `dev` for such pairs; it is experimental and opt-in (section 8.2) |
 | BCH, QTUM, with the same key rule | taker jobs built, in 0.6.0; maker-side jobs planned (step 5) | no v2 swap in 0.7.0 unless time is left; planned after it. The locks are the same UTXO scripts |
-| The same families with a hardware wallet or an external signer | do not take part in watcher jobs, on a party's node or on a watcher. A swap with a coin signed by a hardware wallet is to be refused before anything moves (named exception, section 11.1; the refusal is not built yet) | no v2 swap: the same refusal |
+| The same families with a hardware wallet or an external signer | do not take part in watcher jobs, on a party's node or on a watcher. A swap with a coin signed by a hardware wallet is refused when the order is placed, and is not started (named exception, section 11.1; built in PR #775, not released yet) | no v2 swap: the same refusal |
 | ARRR | planned (step 2). Open point: a pre-signed transaction must not expire | no v2 swap in 0.7.0 (named exception) |
 | SLP | planned (step 3). Open point: the token outputs of the spend and who pays its fee | no v2 swap in 0.7.0 (named exception) |
 | Siacoin | planned (step 4). It took part before 0.6.0 and was withdrawn, because it had no pre-signed claim | no v2 swap in 0.7.0 (named exception) |
@@ -271,12 +312,17 @@ plan names no release for its steps.
 A v2 watcher job exists only for a v2 swap that starts, so the v2 column follows the scope of the v2 swap. A swap
 that pays no trading fee gets no v1 watcher: its message carries an empty fee field, and admission refuses it. The
 reference does the same. A v2 swap that pays no trading fee gets watcher jobs like any other, because the v2
-checks read no fee transaction.
+checks read no fee transaction. A v2 swap pays the dex fee of a v1 swap of the same pair, also with KMD on netid
+8762, where it paid none before (built in PR #807, `dev` at `1bdbd08ce`). Its funding and its taker payment hold
+that fee, as for every other pair, and no check of a watcher changes. A taker whose key is the network's waiver
+key still pays no dex fee.
 
 Sources: [plan `v1-watchers-more-families`][p-v1f], Scope, "What every family needs" and decisions X2, X3 and X7;
 [plan `v1-taker-watchers`][p-v1t], PR 4 and decision D5; [plan `v2-swap-watchers`][p-v2], sections 1 and 10 and
 decisions 23 to 28; [CRD ch.09][ch09], R10a, §9.10B B1 and the third status note of 2026-12-23; [CRD ch.17][ch17],
-the status note of 2026-12-26 after §17.2.2; section 11.1 for the named exceptions.
+the status note of 2026-12-26 after §17.2.2; [CRD ch.05][ch05], the status note of 2026-12-30 after R56;
+[plan `v2-swap-start-path`][p-v2sp], section 3 item 11; [CRD ch.16][ch16], the status note of 2027-01-01 after
+R12B; section 11.1 for the named exceptions.
 
 ## 5. The message
 
@@ -308,10 +354,12 @@ The v1 pre-signed transactions each have one input and one output. The output pa
 that coin. The claim is built on the maker coin: its lock time is the maker payment's lock time, its sequence is
 final, and its input script holds the signature and the redeem script only. The refund is built on the taker
 coin: its lock time is exactly the taker payment's lock time, its sequence is final minus one, and its input
-script is complete. The fee of each is fixed when it is built.
+script is complete. The fee of each is fixed when it is built. The pre-signed claim stays final: the rule that
+makes a node's own v1 claims replaceable (section 8.3) covers only the claims that the node sends itself.
 
 Sources: [CRD ch.09][ch09], R1, R2, R6a, R6b, §9.10A items 3 and 20, §9.10B B2 and the second status note of
-2026-12-23; [plan `v2-swap-watchers`][p-v2], section 4 ("Where", "Content", "Signer");
+2026-12-23; [CRD ch.51][ch51], the second status note of 2026-12-31 at the end of §51.6M;
+[plan `v2-swap-watchers`][p-v2], section 4 ("Where", "Content", "Signer");
 [plan `v1-watchers-more-families`][p-v1f], decision X5 and step 5.
 
 ### 5.2 How a watcher ties a message to its sender
@@ -375,17 +423,19 @@ Every check is a read of the chain or of the message and costs the watcher nothi
 | | v1 taker job (built) | v2 jobs (planned) |
 |---|---|---|
 | The sender's stake | the fee transaction: every input signed by the signing key, not confirmed before the taker-coin start block, a lock time not older than the lock duration, and its fee output pays the coin's fee address | the funding output: script and amount |
-| The taker payment | every input signed by the signing key; output 0 pays the swap script built from the taker payment's lock time, the secret hash and both keys; the pre-signed refund carries that script; confirmations as the message asks, at most one | it spends the funding as the two parties agreed, and its output pays the taker-payment script |
+| The taker payment | every input signed by the signing key; output 0 pays the swap script built from the taker payment's lock time, the secret hash and both keys; the pre-signed refund carries that script; confirmations as the message asks, at most one | it spends the funding as the two parties agreed, and its output pays the taker-payment script. Its amount: section 4.3, "The amounts of the three outputs" |
 | The maker payment | fetched by its identifier when the watcher waits for the taker's own claim; from the refund deadline on, before a refund after a seen maker's claim, a look that it is not claimed, or is refunded | script and amount |
 | The pre-signed transactions | the script carried by the refund, as above | each spends the expected output, its lock time and sequence fit its use, and its signature verifies against the signer's key. Where it pays is the signer's choice |
-| The secret | read from the maker's claim and checked against the swap's hash before any use | read from the chain and checked against the hash |
+| A spend that is found | a claim or a refund, by the branch its script took (section 4.1; built) | the same, for the three v2 scripts (section 4.3; the coin read is built) |
+| The secret | the 32-byte item of the maker's claim whose hash matches the swap's hash, at any place of the input | the 32-byte item whose hash matches, in any input of the spend |
 | Before a refund | an answer that the output is not spent, and the coin's own check that the lock time has passed on the chain | the output is unspent at its lock time plus the refund margin, by clear looks of the same round (section 7.6) |
 
 The v1 checks include no amount, because the v1 message carries none.
 
 Sources: [CRD ch.09][ch09], R10b, §9.10A items 1, 5 and 21, §9.10B B3 and the status note of 2026-12-27;
-[plan `v1-taker-watchers`][p-v1t], PR 1 and "Already in place"; [plan `v2-swap-watchers`][p-v2], sections 5
-and 6.
+[CRD ch.51][ch51], the status note of 2026-12-30 at the end of §51.6E; [CRD ch.15][ch15], the status note of
+2026-12-30 at the end of §15.5; [plan `v1-taker-watchers`][p-v1t], PR 1 and "Already in place";
+[plan `v2-swap-watchers`][p-v2], sections 5 and 6.
 
 ## 7. Time rules
 
@@ -592,7 +642,8 @@ What this means for the two parties:
   claim is still not final at the refund deadline, the refund is mined, and the claim of the maker payment sent
   at the claim deadline is mined too.
 - With such watchers a maker has from its own broadcast until the refund deadline to get its claim of the taker
-  payment mined. With the defaults that deadline is close to the maker payment's lock time (section 7.10).
+  payment mined. With the defaults that deadline is close to the maker payment's lock time (section 7.10). The
+  maker's own node works for the same end while it runs (section 8.3).
 - A maker should not count on that time. The pre-signed refund is public (section 2), and from the taker
   payment's lock time on the chain accepts it from anyone. A maker's claim should be mined before that lock
   time, as without watchers. In the same way a taker's claim of the maker payment should be mined before the
@@ -615,7 +666,7 @@ Sources: [plan `v2-swap-watchers`][p-v2], section 6 and decisions 9, 13 and 14;
 
 "Settled" for a v1 taker job means a final spend of the taker payment and, after a claim, the final claim of the
 maker payment. The earlier of the two ends counts in every row. The end gets no spread. The released versions
-0.6.0-beta.1 and 0.6.1-beta.1 end a v1 taker job 30 days after the taker payment's lock time; a job stored by
+0.6.0-beta.1 to 0.6.2-beta.1 end a v1 taker job 30 days after the taker payment's lock time; a job stored by
 such a version gets the new end when it resumes.
 
 Sources: [CRD ch.09][ch09], §9.10B B9 and the status note of 2026-12-27 ("each watcher job keeps two deadlines");
@@ -625,7 +676,7 @@ limits (all steps)" and the progress note of 2026-12-28.
 ### 7.9 The v1 taker job as built
 
 The v1 taker jobs on `dev` follow sections 7.1 to 7.8 since PR #757, and the back-off of section 7.6 since PR #772.
-These changes are not in a release yet. Five details are particular to these jobs:
+These changes are not in a release yet. Six details are particular to these jobs:
 
 - **Rounds by phase.** In every wait that follows the taker payment after a claim or a refund, a round works by
   the phase it falls into: before the refund deadline, from the refund deadline on, or from the claim deadline on
@@ -646,13 +697,23 @@ These changes are not in a release yet. Five details are particular to these job
   refunded, and between two reads of the secret. A pause in a wait that follows the taker payment, and a pause
   between two reads of the secret, never runs past the bound it waits for.
 - **Jobs stored by an earlier version** resume with a spread of 0 and with the job end of section 7.8.
+- **A maker's claim that changes.** A maker's node may replace its pending claim of the taker payment by one with
+  a higher fee (section 8.3), so the claim that spends the taker payment can change its identifier before it is
+  mined. In the wait that follows the taker payment, each round takes the claim that its search finds: the latest
+  one is the one sent again and the one asked whether it is final. In the wait for the taker's own claim, and in
+  the wait for a claim of the maker payment to be final, the job keeps the claim it found first. It sends those
+  bytes again, which a node that holds a replacement refuses, and it asks whether that transaction is final.
+  A kept claim that was replaced never answers final, so a job in the second of these waits is not settled by the
+  replacement and runs to its end (section 7.8). Whether these two waits take the claim of each round as well is
+  an open point.
 
 A deadline says by when an action starts at the latest. It never stops an action that is still possible after it,
 such as a refund of the taker payment after the maker payment was refunded, or a resend of a transaction already
 sent.
 
-Sources: [CRD ch.09][ch09], §9.10B B8 and the status notes of 2026-12-26 ("after a refund"), 2026-12-27 (both) and
-2026-12-30; [plan `v1-watchers-more-families`][p-v1f], the progress notes of 2026-12-26, 2026-12-27 and 2026-12-28.
+Sources: [CRD ch.09][ch09], §9.10B B8 and the status notes of 2026-12-26 ("the maker's claim is sent again" and
+"after a refund"), 2026-12-27 (both) and 2026-12-30; [plan `v1-watchers-more-families`][p-v1f], the progress notes of
+2026-12-26, 2026-12-27 and 2026-12-28.
 
 ### 7.10 A worked timeline
 
@@ -718,11 +779,37 @@ Sources: the rules of sections 7.1 to 7.9; the numbers are this document's own a
   own payment that pays its address, and records it as `MakerPaymentSpentByWatcher` or
   `TakerPaymentRefundedByWatcher`. Such a transaction counts whoever sent it. Where a found transaction does not
   fit, the swap logs a warning and resumes as recorded.
+- **Its own claim is another transaction.** The claim that the taker's node sends itself is built anew and is not
+  the pre-signed one. Since PR #797 it is replaceable on the coins that section 8.3 names, and its fee is raised
+  while it waits. The pre-signed claim stays final, at its one fee. Both spend the maker payment and pay the taker's
+  own address, so whichever is mined gives the taker its coins.
 
 Sources: [CRD ch.09][ch09], §9.10A item 7, §9.10B B10 and B11 and the status note of 2026-12-24;
-[plan `v1-taker-watchers`][p-v1t], PR 3 and decisions D1, D2 and D9.
+[plan `v1-taker-watchers`][p-v1t], PR 3 and decisions D1, D2 and D9; [CRD ch.51][ch51], the second status note of
+2026-12-31 at the end of §51.6M.
 
 ### 8.2 v2 taker and maker (planned for 0.7.0)
+
+**What is built of the v2 swap itself.** The watcher side of a v2 party is planned; the swap it attaches to runs
+on `dev`, not in a release yet:
+
+- **The start.** With `use_trading_proto_v2` set, a pair of two standard UTXO coins starts a v2 swap, and only
+  when both sides are KDF Reloaded nodes that declare the capability key `swap_v2_1` for both coins. Every other
+  match runs a v1 swap (PR #748, PR #758).
+- **Saved before broadcast.** The taker funding and the maker payment are signed once and saved in the swap's own
+  file `SWAPS/V2_SIGNED/<uuid>.json` before their broadcast; a step that runs again sends the saved transaction
+  (PR #773). This file holds the two transactions that create outputs. It is not the store of pre-signed claims
+  and refunds of section 9.2, which is planned.
+- **Seen first.** The maker checks that the funding is seen on the network before it pays, and the taker checks
+  the maker payment the same way before it converts its funding (PR #781).
+- **Repeats.** The taker repeats its funding information and its claim data every 30 seconds for the first 180
+  seconds, then every 600 seconds (PR #802). These are messages of the swap. The publication of a watcher job
+  keeps the plan's rule below.
+- **A send the node already has counts as sent.** A claim, a refund or the conversion that a node answers with
+  "already known", or that is found on the node after another error, counts as sent (PR #745). The planned rule
+  "The same transaction" below needed this change first.
+
+**What is planned for the watcher side:**
 
 - **Builds once.** The taker builds three transactions (the funding refund, the claim of the maker payment, the
   refund of the taker payment). The maker builds two (its two refunds). Each is signed at one fee.
@@ -737,11 +824,39 @@ Sources: [CRD ch.09][ch09], §9.10A item 7, §9.10B B10 and B11 and the status n
 - **When it comes back.** The taker's own chance (section 7.4) leaves the taker time to act alone. If the stored
   transaction's fee has become too low, the party's own node can still build a new one; a watcher cannot.
 - **The swap record.** It gets no watcher event, no new state and no new abort reason. No swap message, swap
-  transaction or stored swap event changes. One small change to the v2 state machines comes first: today a claim
-  or refund whose send is refused because the same transaction is already there ends the swap as aborted,
-  although the coins are safe.
+  transaction or stored swap event changes.
 
-Sources: [plan `v2-swap-watchers`][p-v2], Context, sections 6 ("Publication"), 7 and 11 and decision 3.
+Sources: [plan `v2-swap-watchers`][p-v2], Context, sections 6 ("Publication"), 7 and 11 and decision 3;
+[plan `v2-swap-start-path`][p-v2sp], section 3 items 8 and 10 and steps 1 and 3; [CRD ch.52][ch52], the status
+notes of 2026-12-28 after R44, of 2026-12-30 after R20 and after R44 and of 2026-12-31 after R52.
+
+### 8.3 How a party's own node cares for its claim (built)
+
+A watcher works next to a party's own node. While that node runs, it does the following for the claim it sent
+itself. None of it is a watcher's rule, and none of it is in a release yet.
+
+- **Until the chain decides (v1: PR #782; v2: PR #794).** A node no longer gives up its claim about an hour after
+  a lock time. The care ends when the claim is confirmed, when the other party's refund of the claimed payment is
+  confirmed, 30 days after the swap's last lock time, or for a v1 maker when its resends of a mined and failed
+  claim are used up. The 30 days are the limit of a watcher job too (section 7.8).
+- **A maker whose claim is lost to the taker's refund** refunds its own payment, in v1 and in v2. For a maker
+  that is offline, the planned v2 maker refund job covers the same case by its one return (section 4.3).
+- **Sending again.** While its claim is not confirmed, a v1 maker sends the same claim again every 600 seconds;
+  a v2 party looks at the claimed payment every 600 seconds and sends its claim's bytes again. A watcher's resend
+  of the maker's claim (sections 4.1 and 4.3) does the same for a maker that is offline.
+- **A replaceable claim with a rising fee (v1, PR #797).** Every v1 claim that a node sends itself on a standard
+  UTXO coin or on QTUM is replaceable. While it is pending, its fee is raised out of the claimed amount, at most
+  10 % of the claimed value, and only after a new block. KMD and coins of the BCH protocol type keep a final claim
+  with no raise; shielded coins, SLP tokens and QRC20 tokens are not changed. A daemon that takes no replacements
+  ends the raises of that claim (PR #793). The setting `claim_replaceable` is gone.
+- **What this means for a watcher.** The maker's claim of the taker payment can change its identifier before it
+  is mined. A watcher reads a spend by its branch and its secret, not by an identifier (section 4.1), so a
+  replaced claim gives it the same secret. Section 7.9 says which claim a v1 taker job sends again and asks about.
+  The claim that a taker prepares for a watcher stays final (section 5.1).
+
+Sources: [plan `claim-care-by-chain-time`][p-cc], steps A1 and A2; [plan
+`legacy-claim-finality-and-fee-raise`][p-lcf], the decisions of 2026-12-31; [CRD ch.51][ch51] §51.6M, the status
+notes of 2026-12-30 (step A1) and 2026-12-31 (both); [CRD ch.52][ch52], the status note of 2026-12-31 after R19.
 
 ## 9. Restarts and storage
 
@@ -795,6 +910,9 @@ A v2 party keeps its pre-signed transactions in a store of its own, apart from t
 In v1 the taker's pre-signed transactions are in the swap record itself (section 8.1). A v1 record without them
 resumes and publishes nothing.
 
+The built file `SWAPS/V2_SIGNED/<uuid>.json` (section 8.2) is a different thing: it keeps the signed funding and
+the signed maker payment of a swap until they are broadcast, and holds no pre-signed claim or refund.
+
 Sources: [plan `v2-swap-watchers`][p-v2], sections 7 and 8; [CRD ch.44][ch44], R44.9.5; [CRD ch.51][ch51],
 §51.6H; [CRD ch.09][ch09], §9.10B B11.
 
@@ -807,6 +925,10 @@ Sources: [plan `v2-swap-watchers`][p-v2], sections 7 and 8; [CRD ch.44][ch44], R
   Reloaded taker, and the other way round, for the UTXO-standard, BCH and QTUM families. A reference watcher
   listens only for coins that were activated with the `enable` method, keeps no job over a restart and has no job
   limits.
+- **How a spend is read differs between versions.** The released versions 0.6.0-beta.1 to 0.6.2-beta.1 decide
+  whether a spend is a claim or a refund, and find the secret, at one fixed place of the spending input. `dev`
+  reads both as the script does (section 4.1). Every node that runs as a watcher, or whose swaps use watchers,
+  should run a version with this change before watchers are switched on; the changelog carries the same note.
 - **Position 17.** A reference watcher ignores positions after the 16th. When a maker under an HD wallet holds
   different HTLC keys on its two coins, only KDF Reloaded watchers can finish that swap. The taker's node logs
   one line about it.
@@ -826,14 +948,15 @@ Sources: [plan `v2-swap-watchers`][p-v2], sections 7 and 8; [CRD ch.44][ch44], R
 - **What a party cannot know.** No watcher announces itself or confirms a job, in v1 or v2. A party cannot tell
   whether any watcher holds its job.
 - **v2 has no reference counterpart.** The reference has no watcher for v2 swaps, so the v2 design has nothing
-  to be compatible with.
+  to be compatible with. A v2 swap itself starts only between two KDF Reloaded nodes (section 8.2).
 - **EVM in v1.** No reward form of the v1 swap contract is accepted by both a KDF Reloaded node and a reference
   node. A v1 swap with a reference node therefore keeps the plain form and has no watcher on an EVM coin.
 
 Sources: [CRD ch.09][ch09], §9.10A items 12, 14, 16 and 20, §9.10B B4 and the second status note of 2026-12-23,
 §9.10C items G1, G2 and E2; [CRD ch.28][ch28], R11a; [CRD ch.52][ch52], the status note of 2026-12-26 after R56;
 [plan `v2-swap-watchers`][p-v2], Context, sections 4 and 11; [plan `v1-watchers-more-families`][p-v1f],
-decisions X2 and X3; [GLEEC compatibility][compat], the row "Swap watchers".
+decisions X2 and X3; [CRD ch.51][ch51], the status note of 2026-12-30 at the end of §51.6E; the changelog,
+"Unreleased", "Breaking changes and upgrade notes"; [GLEEC compatibility][compat], the row "Swap watchers".
 
 ## 11. What is not covered, and what comes later
 
@@ -875,7 +998,7 @@ what a plan names no release for: the steps of plan `v1-watchers-more-families` 
 | A v2 swap for Lightning and Tendermint | the same decision; for Tendermint also plan `tendermint-activation-features`, "Tendermint swaps on" | the v2 swap does not apply to these families |
 | A v2 swap with an EVM coin on either side, and a watcher on a v2 EVM leg | plan `v2-swap-watchers`, decision 23; CRD ch.17, the status note of 2026-12-26 after §17.2.2 | the present v2 contracts pay only their caller, so no watcher can act; new contracts are planned after 0.7.0 |
 | A v2 swap in the browser build | plan `v2-swap-watchers`, decision 25 | the browser build does not keep the state of a v2 swap yet (CRD ch.52, D7) |
-| A swap with a coin signed by a hardware wallet, v1 or v2 | plan `v2-swap-watchers`, decision 27 | a swap signs with a key the node holds; the hardware signer is refused at the swap sends (CRD ch.50, R50.24, for EVM) |
+| A swap with a coin signed by a hardware wallet, v1 or v2 | plan `v2-swap-watchers`, decision 27; CRD ch.05, the status note of 2026-12-30 after R56 | a swap's claims and refunds are due at times nobody chooses, so the node must sign them alone. Such a coin is refused when an order is placed, and a new swap with it is not started (built in PR #775) |
 | Hardware wallets and external signers in v1 watcher jobs | plan `v1-taker-watchers`, PR 4, decision of 2026-12-23 | a coin opts in only when it holds its private key, as at the reference |
 | Lightning swaps, and so their watchers | plan `v2-swap-watchers`, decision 28 | a Lightning coin cannot trade: an order with one is refused |
 | NFT swaps, and so their watchers | the same plan, decisions 28 and 23 | an NFT swap is a v2 swap on EVM contracts (CRD ch.17), and no v2 swap starts with an EVM coin |
@@ -909,6 +1032,13 @@ Built on `dev`:
 | The time rules of section 7 for the v1 taker jobs: the two deadlines, the spread, the looks at the deadlines, the look before a refund after a seen claim, and the job end 30 days after the maker payment's lock time | the same step (its fourth part) and "Time limits (all steps)"; [CRD ch.09][ch09] §9.10B, status note of 2026-12-27 ("each watcher job keeps two deadlines") | not released yet |
 | The looks go on while a refund of the taker payment is due and not yet accepted (section 7.6) | the same step | not released yet |
 | For the v1 taker jobs: the shorter pause ends at the maker payment's lock time, and long waits back off (section 7.6) | the same step, planned follow-ups; [CRD ch.09][ch09] §9.10B, status note of 2026-12-30 | not released yet |
+| A spend of a UTXO swap payment is read by the branch its script takes, and the secret by its hash; the watcher's searches use it (section 4.1) | [CRD ch.51][ch51], status note of 2026-12-30 at the end of §51.6E; PR #768 | not released yet |
+| A party's own node cares for its claim until the chain decides, in v1 and v2 (section 8.3) | plan [`claim-care-by-chain-time`][p-cc], steps A1 and A2; PR #782, PR #794 | not released yet |
+| A node's own v1 claim is replaceable and its fee rises; the claim prepared for a watcher stays final (sections 5.1 and 8.3) | plan [`legacy-claim-finality-and-fee-raise`][p-lcf]; PR #793, PR #797 | not released yet |
+| A coin signed by a hardware wallet is refused for swaps (section 4.4) | [CRD ch.05][ch05], status note of 2026-12-30 after R56; PR #775 | not released yet |
+| What the v2 jobs build on: the v2 swap starts between two standard UTXO coins of KDF Reloaded nodes; a send the node already has counts as sent; the funding and the maker payment are saved before their broadcast; each side checks that the other's transaction is seen (section 8.2) | plan [`v2-swap-start-path`][p-v2sp], step 1; PR #745, PR #748, PR #758, PR #773, PR #781 | not released yet |
+| Coin reads for the v2 jobs: a v2 spend is read by the branches its script takes, and the taker's refund of its funding by lock time takes the lock-time branch (section 4.3) | [CRD ch.15][ch15], the two status notes of 2026-12-30; PR #783, PR #791 | not released yet |
+| A v2 swap pays the dex fee of a v1 swap of the same pair, also with KMD on netid 8762 (section 4.4) | plan [`v2-swap-start-path`][p-v2sp], section 3 item 11; PR #807, `dev` at `1bdbd08ce` | not released yet |
 
 Planned:
 
@@ -919,21 +1049,28 @@ Planned:
 | v1 maker-side jobs | the same plan, step 5 |
 | v1 refund-only jobs for QRC20 and TRON; EVM and ERC-20 through the reward form | the same plan, steps 6 and 7 |
 | v2 jobs: coin methods and the watcher side (phase 1), the party side (phase 2), lab tests (phase 3) | [`v2-swap-watchers`][p-v2], target 0.7.0, next to plan [`v2-swap-start`][p-v2s] |
+| The v2 amounts, for 0.7.0: the premium is the fee of the conversion, the taker payment is exactly the volume plus the dex fee, and the maker pays only within about 150 seconds of the funding information (section 4.3) | decided; its own PR is in progress and brings the plan text and the CRD note |
+| Open point of the v1 taker jobs: which claim of the maker two of the waits keep when that claim is replaced (section 7.9) | not decided |
 | New v2 contracts that let a watcher act on an EVM leg, and v2 swaps with an EVM coin | after 0.7.0; [`v2-swap-watchers`][p-v2], section 10 and decision 23 |
 
 The binding rules of the v2 design are written into the CRD with its first build step, as a section next to
 ch.09 §9.10B. Until then the plan is where the v2 design is described.
 
 Sources: [plan `v1-taker-watchers`][p-v1t], the status line; [plan `v1-watchers-more-families`][p-v1f], the
-status line and progress notes; [plan `v2-swap-watchers`][p-v2], the header and section 9; the changelog,
-sections "Unreleased" and "0.6.0-beta.1".
+status line and progress notes; [plan `v2-swap-watchers`][p-v2], the header and section 9; [plan
+`v2-swap-start-path`][p-v2sp], section 4; the changelog, sections "Unreleased", "0.6.2-beta.1" and "0.6.0-beta.1".
 
 [p-v1t]: plans/v1-taker-watchers.md
 [p-v1f]: plans/v1-watchers-more-families.md
 [p-v2]: plans/v2-swap-watchers.md
 [p-v2s]: plans/v2-swap-start.md
+[p-v2sp]: plans/v2-swap-start-path.md
+[p-cc]: plans/claim-care-by-chain-time.md
+[p-lcf]: plans/legacy-claim-finality-and-fee-raise.md
+[ch05]: reloaded-rewrite/05-hd-wallet-support.md
 [ch09]: reloaded-rewrite/09-watcher-reward-infrastructure.md
 [ch15]: reloaded-rewrite/15-swap-v2-utxo-path.md
+[ch16]: reloaded-rewrite/16-swap-v2-pre-burn-output.md
 [ch17]: reloaded-rewrite/17-swap-v2-evm-path.md
 [ch28]: reloaded-rewrite/28-libp2p-modernization.md
 [ch44]: reloaded-rewrite/44-database-persistence-and-migrations.md

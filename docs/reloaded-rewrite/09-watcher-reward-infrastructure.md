@@ -1902,6 +1902,44 @@ B13. **Tests this section adds** (beside those of the plan). A job received
 >   wait that doubles to one hour still finds a change within the hour, and
 >   gets back to the short interval as soon as something moves.
 
+> **Status note (2027-01-01, Reloaded-original, clean side; maintainer
+> decision of 2027-01-01): the finality of the maker's claim is read from the
+> current spend of the taker payment.** This note adds to B8, B9 and the
+> status notes of 2026-12-26 ("the maker's claim is sent again") and
+> 2026-12-30 above; their text stays as written. No reference input was used.
+> It needs no Dirty Gate pass.
+>
+> - *The gap.* A pending claim of a UTXO swap payment now has its fee raised
+>   (chapter 51, status note of 2026-12-31 at the end of §51.6M), so the
+>   maker's claim of the taker payment can be replaced by a variant with
+>   another transaction id. The wait for the taker's own claim, the read of the
+>   secret and the wait for the claim of the maker payment to become final
+>   kept the claim they were given and asked for the finality of those bytes.
+>   A replaced claim never answers final that way. The wait for the claim of
+>   the maker payment to become final then ran to the job's end with the error
+>   outcome, and kept the delayed search interval as its pause, because a
+>   claim that is not known final is an open spend.
+> - *The rule.* In these three waits, a round that needs the finality of the
+>   maker's claim while that claim is not known final searches the taker
+>   payment once, as the wait that follows the taker payment does. A claim
+>   found is the current claim: its finality is asked, and it takes the place
+>   of the kept claim in that wait and in the states that follow, so the
+>   watcher also sends the current claim again and passes it on. Any other
+>   answer (the taker payment not spent, a refund of it, an answer that is not
+>   clear, or a failed search) leaves the claim not known final for that
+>   round, and the kept claim stays.
+> - *What does not change.* A claim that answered final is kept and not asked
+>   again. A claim that is not replaced reads as before, because the search
+>   finds the same claim. The secret is the same in every variant of the
+>   claim. The pauses follow the status note of 2026-12-30: a claim that is not
+>   known final is an open spend, and once the current claim answers final the
+>   wait backs off or ends as that note and B9 say.
+> - *The cost.* At most one search of the taker payment per round of these
+>   waits, and only while the maker's claim is not known final. A search that
+>   keeps failing or keeps finding no claim leaves the claim not known final,
+>   even where the kept claim would have answered final; the wait for the
+>   claim of the maker payment to become final then runs to the job's end.
+
 ## 9.10C Reference Answers of the 2026-12-26 Watcher-Families Round
 
 > **Status (2026-12-26; KDF Spec Reader, watcher-families round).** This is
@@ -2897,3 +2935,13 @@ V3. The publish-subscribe overlay the substrate rides on is
   follows the same rule. *Inputs:* the maintainer's decisions of 2026-12-29
   and 2026-12-30 and this repository's own code. No reference input was
   used. It needs no Dirty Gate pass.
+- *Reloaded-original addition (2027-01-01): the finality of the maker's
+  claim is read from the current spend of the taker payment (§9.10B B8,
+  B9).* A status note of this date, at the end of §9.10B, records that the
+  wait for the taker's own claim, the read of the secret and the wait for the
+  claim of the maker payment to become final search the taker payment once
+  per round while the maker's claim is not known final, and take the claim
+  found as the current one, so a claim replaced by a fee raise still answers
+  final. *Inputs:* the maintainer's decision of 2027-01-01 and this
+  repository's own code. No reference input was used. It needs no Dirty Gate
+  pass.
