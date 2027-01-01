@@ -487,6 +487,15 @@ The developer-facing rule (mandatory for AI assistants, strong recommendation fo
   key keeps the refusal, so no switch exists. With this addition a SegWit address is decoded as BIP-350 asks on
   every coin: a version-0 address written with the Bech32m checksum, accepted by KDF Reloaded before, is refused.
   The CRD records no reference behavior for that case. CRD ch.38 R38.6.2a.
+- **Descriptor wallets on a coin's own daemon, and the activation parameter `require_local_daemon`.** A UTXO coin
+  in native mode reads through a watch-only descriptor wallet of the node's own (`kdf-` and 8 hex digits of the
+  node's id) unless the daemon's default wallet is a legacy wallet, so Bitcoin Core 30.0 and later can be used. The
+  activation fails with the import command when the node's own address is not in the wallet, on either kind of
+  wallet. `require_local_daemon` (default `true`) fails the activation when the daemon cannot be reached; `false`
+  defers the wallet and the address check to the first request that reaches the daemon, with no fallback to
+  Electrum servers. Shielded coins and native mode with a Trezor are not changed. Reloaded-original; the reference
+  was not checked. See [`docs/NETWORK_CONFIG.md`](docs/NETWORK_CONFIG.md#a-utxo-coin-read-through-its-own-daemon).
+  CRD ch.38, status note of 2027-01-01 at the end of §38.6.9. Detail: PR #806.
 
 ### Behavioural divergences without a compatibility switch
 

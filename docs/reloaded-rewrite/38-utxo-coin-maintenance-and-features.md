@@ -7380,6 +7380,47 @@ decided that such an error carries the daemon's error code and message and
 the body's size only, as R38.6.9b item 4 now states. Chapter 20 R-N3 states
 the same for the Sia wallet daemon.
 
+> **Status note (2027-01-01, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-30 and 2026-12-31, plan
+> `native-daemon-descriptor-wallets`).** *The native daemon's wallet.* No
+> sentence above is changed. A UTXO coin in native mode (not a shielded coin,
+> and not a coin activated with a Trezor) reads through a wallet that it takes
+> at activation:
+>
+> 1. *The wallet.* In this order: the node's own wallet `kdf-<8 hex digits of
+>    the node's rmd160>`, when the daemon has it loaded or can load it; the
+>    daemon's default wallet, when that is a legacy wallet; otherwise the
+>    node's own wallet, created watch-only, blank and with descriptors. The
+>    answers -32601 (no such method), -18 and -19 of the wallet calls lead to
+>    the next step. Once the node's own wallet is in use, every request goes to
+>    its path on the daemon; the texts keep naming the daemon in the host-only
+>    form of item 1 of R38.6.9b.
+> 2. *The node's own address.* When it is not in the wallet, the activation
+>    fails with a text that names the coin, the address, the wallet and the
+>    import command for it (`importdescriptors` with the descriptor
+>    `addr(<address>)#<checksum>` of BIP 380 and BIP 385, or `importaddress`
+>    on a legacy wallet). The node imports nothing for its own address. The
+>    text quotes no server text.
+> 3. *On a descriptor wallet* an import is one `importdescriptors` request,
+>    and `listtransactions`, `listreceivedbyaddress` and `listsinceblock` are
+>    sent without `include_watchonly`; `getaddressinfo`'s `ismine` alone says
+>    that an address is in the wallet. On a legacy wallet nothing changes.
+> 4. *The activation parameter `require_local_daemon`* (boolean, default
+>    `true`). With `true`, items 1 and 2 run at activation, and a daemon that
+>    cannot be reached fails it with a text that names the coin and no
+>    address. With `false`, the activation sends no request; items 1 and 2 run
+>    at the first request that reaches the daemon, a failure is not kept, and
+>    each request fails until they succeed. There is no fallback to Electrum
+>    servers. A value that is not a boolean refuses the activation with a text
+>    that names the key.
+> 5. *The wait for confirmations* reads the daemon's answer for an unknown
+>    transaction, also when it comes with an HTTP error status, as that
+>    answer and not as a failed read.
+>
+> The failures of the wallet calls carry the daemon's code and message as
+> item 4 of R38.6.9b says. No message between two nodes changes. The
+> reference was not checked for this note. Built in PR #806.
+
 ### 38.6.10 Dash-layout special transactions
 
 > **Clearance (chapter 01 R40) — passed the KDF Dirty Gate on 2026-11-18,

@@ -11,6 +11,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Breaking changes and upgrade notes
 
+- **A UTXO coin in native mode now needs its own address in the daemon's wallet before it activates, and by default
+  its activation must reach the daemon.** *When the node's address is not in the wallet, the activation fails with a
+  text that names the import command; import the address once, choosing from when the chain is scanned, and activate
+  again.* Before, such a coin activated and showed an empty balance. The node reads a watch-only descriptor wallet of
+  its own, `kdf-` and 8 hex digits of its id, which it creates when the daemon has no legacy default wallet, so the
+  first activation on such a daemon fails with that text. A daemon whose default wallet is a legacy wallet is used as
+  before. The new activation parameter `require_local_daemon` (default `true`) fails the activation when the daemon
+  cannot be reached; with `false` the activation asks the daemon nothing, the wallet and the address are checked at
+  the first request that reaches it, and until then each request fails. It does not fall back to Electrum servers.
+  Detail: PR #806; plan `native-daemon-descriptor-wallets`, decisions of 2026-12-30 and 2026-12-31; CRD ch.38, status
+  note of 2027-01-01 at the end of §38.6.9.
+
 - **Every legacy-swap claim that the node sends itself on a standard UTXO coin or QTUM is now replaceable, and the
   setting `claim_replaceable` is gone.** The claim signals replaceability (BIP 125) with the lock time 0, and while it
   is pending its fee is raised out of the claimed amount on the existing schedule, at most 10 % of the claimed value.
@@ -92,6 +104,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 #### UTXO coins and Electrum
 
+- **A UTXO coin read through its own daemon works with a descriptor wallet, so Bitcoin Core 30.0 and later can be
+  used in native mode.** On a descriptor wallet the node imports a swap payment's address with `importdescriptors`
+  and sends no `include_watchonly`; on a legacy wallet nothing changes. Several nodes can use one daemon, each with
+  its own wallet. Shielded coins are not changed, and a coin activated with a Trezor in native mode still needs a
+  daemon with a legacy wallet. See "A UTXO coin read through its own daemon" in `docs/NETWORK_CONFIG.md`. Detail: PR
+  #806; plan `native-daemon-descriptor-wallets`; CRD ch.38, status note of 2027-01-01 at the end of §38.6.9.
 - **A withdraw can pay to a Taproot address, for a coin that opts in.** `withdraw` and `task::withdraw` of a UTXO
   coin take a Taproot address (witness version 1, such as `bc1p…`) as the destination when the coin's entry in the
   coins file has `segwit`, a `bech32_hrp` and the new key `taproot_send` set to `true`, and `validateaddress` then
@@ -374,6 +392,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   and no more raises for that claim until the swap node restarts. Without a held claim, and with a text that names a
   missing or spent input, the reading does not change. Detail: PR #793.
 
+#### UTXO coins and Electrum
+
+- **The wait for a transaction's confirmations through a coin's own daemon no longer counts the daemon's "unknown
+  transaction" answer as a failed read.** The daemon sends that answer with an HTTP error status; it is now read as
+  the answer it is, as the raise of a claim's fee reads it, and each round of the wait writes an info line instead
+  of an error line. Detail: PR #806; plan `native-daemon-descriptor-wallets`, site 6; CRD ch.38, status note of
+  2027-01-01 at the end of §38.6.9, item 5.
+
 #### ARRR and other shielded coins
 
 - **A shielded coin that declares both a sighash suffix and version 6 transactions sends them in one word.** The
@@ -449,7 +475,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   read through its own daemon](docs/NETWORK_CONFIG.md#a-utxo-coin-read-through-its-own-daemon) names the daemon's
   wallet with the node's address in it, the import of each swap payment's address with `importaddress`, and the legacy
   wallet that this needs. Bitcoin Core 30.0 can no longer create or load a legacy wallet, so until descriptor wallets
-  are supported a native BTC node needs Bitcoin Core 29 or earlier. Detail: PR #788.
+  are supported a native BTC node needs Bitcoin Core 29 or earlier. Detail: PR #788. The section now describes the
+  descriptor wallets of PR #806 (see "Added").
 
 ### Plans touched
 
@@ -601,7 +628,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   UTXO coin read through its own daemon works with a descriptor wallet, as Bitcoin Core 30.0 and later have no other,
   and keeps the legacy wallet where a daemon has one. The node uses a watch-only wallet of its own, named from its id,
   and an activation whose own address is not in the wallet fails with the import command (decisions 1 to 5, the
-  maintainer's decisions of 2026-12-30).
+  maintainer's decisions of 2026-12-30). Decisions 6 to 8 of 2026-12-31 (the activation parameter
+  `require_local_daemon`, native mode with a Trezor as a known limit and a later step 4, and `listsinceblock`); step 2,
+  the change with its unit tests, in PR #806.
 
 ## [0.6.2-beta.1] — 2026-12-30
 

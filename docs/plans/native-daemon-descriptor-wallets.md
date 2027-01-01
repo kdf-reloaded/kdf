@@ -1,6 +1,6 @@
 # Plan: a UTXO coin read through its own daemon works with a descriptor wallet
 
-**Status:** planning — **Last reviewed:** 2026-12-30
+**Status:** planning — **Last reviewed:** 2026-12-31
 
 **CRD:** Reloaded-original, clean side. One dated status note in ch.38 (the native daemon client, next to
 R38.6.9b); no cleared sentence is edited.
@@ -41,6 +41,24 @@ R38.6.9b); no cleared sentence is edited.
    behavior for a node that uses a legacy wallet today: a missing own address now fails the activation with the
    import command, where the coin used to show an empty balance. The CHANGELOG names it as a breaking change.
 
+## Decided (maintainer's decisions of 2026-12-31)
+
+6. **A switch for the daemon at activation.** A native coin's activation takes the boolean `require_local_daemon`,
+   default `true`:
+   - `true`: the activation must reach the daemon. It takes the wallet by decision 4 and checks the node's own address
+     by decision 3. When the daemon cannot be asked, the activation fails with a text that says so for the coin.
+   - `false`: the activation asks the daemon nothing, as before this plan. The wallet is taken and the own address
+     checked at the first request that reaches the daemon. A failure there is not kept: each later request tries
+     again, so the coin works as soon as the daemon answers. Until then each request fails with a text that says the
+     daemon could not be used, and a missing own address gives the text of decision 3. The node does not fall back to
+     Electrum servers (decision of 2026-12-31 on the meaning of `false`).
+   The CHANGELOG names the switch and its default in the breaking change of decision 5.
+7. **Native mode with a Trezor.** The Trezor path has no address of its own when the coin is built, so decision 3
+   cannot apply to it. It is not changed in step 2 and keeps the legacy form: native mode with a Trezor needs a
+   daemon with a legacy wallet. NETWORK_CONFIG names this as a known limit. Proper support is step 4.
+8. **`listsinceblock`.** Its `include_watchonly` argument is handled as site 2: it is not sent on a descriptor
+   wallet. See site 2.
+
 ## Choices of this plan
 
 - **The id.** `rmd160` is chosen over the P2P peer id. The daemon's wallet holds the node's addresses anyway, and
@@ -54,7 +72,9 @@ R38.6.9b); no cleared sentence is edited.
    the send) and the validation of a v2 taker funding (one site; the error is logged).
 2. The two reads with `include_watchonly`: the history (`listtransactions`, through `list_transactions` and
    `list_all_transactions`) and the check at a restart whether the node's payment was already sent
-   (`listreceivedbyaddress` in `check_if_my_payment_sent`).
+   (`listreceivedbyaddress` in `check_if_my_payment_sent`). Added on 2026-12-31 (decision 8): `listsinceblock`
+   (through `list_since_block`, read by the search for a payment's spend and by the read of the wallet's transactions
+   mined since a block) passes the same argument and is handled the same way.
 3. The check whether an address is in the wallet (`is_address_imported`: `validateaddress`, then `getaddressinfo`).
    A current daemon's `validateaddress` has no `ismine`, so the `getaddressinfo` fallback is always taken, and its
    answer is read into a type whose `iswatchonly` is required. Bitcoin Core 30.0 no longer sends that field, so the
@@ -102,8 +122,11 @@ R38.6.9b); no cleared sentence is edited.
 ## Steps
 
 1. This plan.
-2. The change of the sites above with its unit tests, one PR.
-3. The lab rows below, then the NETWORK_CONFIG section "A UTXO coin read through its own daemon" updated.
+2. The change of the sites above with its unit tests, one PR, with the switch of decision 6. The NETWORK_CONFIG
+   section "A UTXO coin read through its own daemon" is updated in the same PR.
+3. The lab rows below, then site 5's choice and the NETWORK_CONFIG section updated from them.
+4. Native mode with a Trezor (decision 7): the wallet of decision 2 and a check of the address once the device has
+   given it. Planned later.
 
 ## Tests and lab
 
@@ -123,9 +146,25 @@ R38.6.9b); no cleared sentence is edited.
 - Lab, a legacy wallet (Bitcoin Core 27): the activation without the own address fails with the text of decision 3
   naming `importaddress`; after the import, one legacy swap, to show the legacy path is otherwise unchanged.
 - Unit test for site 6: the answer for an unknown transaction with an HTTP error status is not a failed read.
+- Unit tests for decision 6: `require_local_daemon` absent, `true` and `false`; a daemon that cannot be asked at an
+  activation with `true`; `false` with the daemon down at the activation and up later; `false` with the own address
+  missing at the first request and imported after it; a value that is not a boolean; two first requests at once take
+  one wallet.
+- What the lab rows above must also show, because no unit test can (step 2 chose these from the daemon's documented
+  answers):
+  - on Bitcoin Core 30, `getaddressinfo` answers `ismine` true for an address imported with an `addr()` descriptor
+    into the wallet of decision 2, so the check of decision 3 can pass;
+  - `createwallet` with `disable_private_keys` and `blank` true, `descriptors` true and `load_on_startup` true is
+    accepted on Bitcoin Core 27 and 30;
+  - `importdescriptors` with the time stamp `now` is accepted on that blank wallet, and the label is kept;
+  - `listunspent`, `listtransactions` and `listsinceblock` list the outputs of an `addr()` descriptor, and the search
+    for a payment's spend finds the spend through `listsinceblock` without `include_watchonly`;
+  - `loadwallet` answers -18 for a wallet the daemon does not have, on Bitcoin Core 27 and 30;
+  - a daemon built on Bitcoin Core 0.14 code answers `getwalletinfo` without `descriptors` (step 2 of decision 4).
 
 ## Non-goals
 
 - An automatic import of the node's own address, or a scan of the chain.
 - Wallets of the shielded coins' daemons.
 - A wallet name chosen by the operator.
+- A fallback from the daemon to Electrum servers.
