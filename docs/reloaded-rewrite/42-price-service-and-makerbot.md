@@ -89,6 +89,36 @@ R42.3.2 A reference price older than `price_elapsed_validity`, or missing for a
 pair, shall cause that pair to be skipped for that cycle rather than quoting on
 stale data.
 
+> **Status note (2026-12-31, Reloaded-original, clean side; maintainer
+> decision).** *An update that finds its order changed.* An update of a
+> maker order checks the order, reads balances and fees, and then writes. If
+> the order changed between the checks and the write, the update fails with
+> "Order state has changed after price/volume/balance checks". The
+> order loop's re-check of a missing own order is one path that changes an
+> order there: it lowers the order's volume to what the wallet holds. The bot
+> runs beside the order loop. Before this note, the bot cancelled an order
+> whose update failed for any reason, and a later refresh placed a new order
+> for the pair, with a new uuid. Now:
+> 1. *Once more.* When the bot's update fails because the order changed, the
+>    bot makes the same update again at once, against the order as it is
+>    now: the same price, volume settings and confirmations, which do not
+>    depend on the order's state.
+> 2. *Then leave it.* If that second update finds the order changed again,
+>    the bot leaves the order as it is, logs a warning, and updates it in the
+>    next refresh. It does not cancel it.
+> 3. *Every other failure* of the update cancels the order, as before.
+>
+> The re-check and the update are unchanged; the other path keeps its
+> change, and the bot's update applies over it.
+>
+> T42.3.3 *An update that finds its order changed.* A loopback node; the
+> bot's order of a token offers 10 and the wallet holds 5; the order is out
+> of the order book. The re-check runs inside the bot's update, after its
+> checks and before its write, by a test step of the update, not by timing.
+> It lowers the order's volume. The bot's refresh pass then leaves one order
+> of the pair, with the same uuid, the bot's price and a volume of at most
+> 5.
+
 ## 42.4 Price-aggregator response shape (R31 externally dictated)
 
 R42.4.1 The price-fetch shall consume the aggregator's per-ticker JSON, whose
@@ -200,4 +230,8 @@ history may read the same values by swap `uuid`.
 - *2026-11-07 status updates (§42.5, §42.6):* Reloaded-original (maintainer
   Decisions DO to DU); they only point to chapter 62. Inputs: this repository's
   code and tests; no reference fact is stated.
+- *2026-12-31 status note after R42.3.2 (a maintainer decision), with the
+  test row T42.3.3:* Reloaded-original. Inputs: this repository's code and
+  tests and a drive of this repository's tests; no reference input and no
+  forbidden-class input; no cleared sentence is changed.
 - *Forbidden corpus:* not consulted.

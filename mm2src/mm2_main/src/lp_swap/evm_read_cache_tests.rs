@@ -10,16 +10,18 @@ use super::{check_balance_for_maker_swap, check_balance_for_taker_swap};
 use crate::mm2::lp_ordermatch::{buy_core, sell_core, TakerOrderReq};
 use crate::mm2::rpc::lp_commands_legacy::{my_balance, my_balance_core, MyBalanceRequest};
 use coins::eth::{checksum_address, eth_coin_from_conf_and_request};
+use coins::request_fee_scope::with_request_fee_scope;
 use coins::{CoinProtocol, CoinsContext, FeeApproxStage, MmCoinEnum, ReadMode};
 use common::block_on;
 use common::mm_number::{BigDecimal, MmNumber};
+use common::request_caller::{with_caller, RequestCaller};
 use mm2_core::mm_ctx::{MmArc, MmCtxBuilder};
 use serde_json::{self as json, json, Value as Json};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -46,6 +48,19 @@ pub(crate) struct NodeState {
     pub(crate) tokens: Mutex<HashMap<String, u128>>,
     /// The allowances for the swap contract, by lower-case contract.
     pub(crate) allowances: Mutex<HashMap<String, u128>>,
+    /// The base fee that the fee history answers, in wei; 1 gwei when unset.
+    pub(crate) base_fee_wei: Mutex<Option<u128>>,
+    /// When not empty, the base fees that the fee history answers one after the other in turn, in wei, in place of
+    /// `base_fee_wei`: a base fee that moves with every block.
+    pub(crate) base_fees_wei: Mutex<Vec<u128>>,
+    /// The `eth_gasPrice` answer in wei; 1 gwei when unset.
+    pub(crate) gas_price_wei: Mutex<Option<u128>>,
+    /// The fee history's reward answers in wei, one after the other in turn; 1 gwei when empty.
+    pub(crate) rewards_wei: Mutex<Vec<u128>>,
+    /// The `eth_gasPrice` answers wander around 1 gwei by 1 percent: 1.01, 0.99 and 1 gwei in turn.
+    pub(crate) gas_price_wanders: AtomicBool,
+    gas_price_answers: AtomicU64,
+    fee_history_answers: AtomicU64,
     seen: Mutex<Vec<String>>,
 }
 
@@ -86,12 +101,36 @@ impl NodeState {
             return word(*self.allowances.lock().unwrap().get(token).unwrap_or(&0));
         }
         match label.as_str() {
-            "eth_gasPrice" | "eth_maxPriorityFeePerGas" => r#""0x3b9aca00""#.to_owned(),
-            "eth_feeHistory" => concat!(
-                r#"{"oldestBlock":"0x1","baseFeePerGas":["0x3b9aca00","0x3b9aca00"],"#,
-                r#""gasUsedRatio":[0.5],"reward":[["0x3b9aca00"]]}"#
-            )
-            .to_owned(),
+            "eth_gasPrice" if self.gas_price_wanders.load(Ordering::SeqCst) => {
+                let answers = self.gas_price_answers.fetch_add(1, Ordering::SeqCst);
+                let wei: u128 = [1_010_000_000, 990_000_000, 1_000_000_000][(answers % 3) as usize];
+                format!(r#""{wei:#x}""#)
+            },
+            "eth_gasPrice" => format!(
+                r#""{:#x}""#,
+                self.gas_price_wei.lock().unwrap().unwrap_or(1_000_000_000)
+            ),
+            "eth_maxPriorityFeePerGas" => r#""0x3b9aca00""#.to_owned(),
+            "eth_feeHistory" => {
+                let answers = self.fee_history_answers.fetch_add(1, Ordering::SeqCst) as usize;
+                let base = {
+                    let base_fees = self.base_fees_wei.lock().unwrap();
+                    match base_fees.get(answers % base_fees.len().max(1)) {
+                        Some(base) => *base,
+                        None => self.base_fee_wei.lock().unwrap().unwrap_or(1_000_000_000),
+                    }
+                };
+                let reward = {
+                    let rewards = self.rewards_wei.lock().unwrap();
+                    rewards
+                        .get(answers % rewards.len().max(1))
+                        .copied()
+                        .unwrap_or(1_000_000_000)
+                };
+                format!(
+                    r#"{{"oldestBlock":"0x1","baseFeePerGas":["{base:#x}","{base:#x}"],"gasUsedRatio":[0.5],"reward":[["{reward:#x}"]]}}"#
+                )
+            },
             "eth_estimateGas" => r#""0x5208""#.to_owned(),
             "eth_getTransactionCount" => r#""0x7""#.to_owned(),
             "eth_blockNumber" => r#""0x64""#.to_owned(),
@@ -275,11 +314,14 @@ struct Chain {
     node: EvmNode,
 }
 
-fn chain() -> Chain {
+fn chain() -> Chain { chain_of(json!({}), json!({})) }
+
+/// [`chain`] with the members `eth_extra` and `jst_extra` in the entries of `ETH` and `JST`.
+fn chain_of(eth_extra: Json, jst_extra: Json) -> Chain {
     let node = EvmNode::start();
     let conf = json!({
         "netid": mm2_net_config::SUPPORTED_NETIDS[0],
-        "coins": evm_coins_conf(json!({}), json!({})),
+        "coins": evm_coins_conf(eth_extra, jst_extra),
     });
     let ctx = MmCtxBuilder::new().with_conf(conf).into_mm_arc();
     let [eth, jst, jst2] = register_evm_coins(&ctx, &node);
@@ -410,6 +452,62 @@ fn t35_74_the_check_of_buy_and_sell_sends_its_requests_and_uses_the_answers() {
     };
     assert!(error.to_string().contains("balance"), "{error}");
     assert!(chain.state().count(&balance_of(JST)) >= 1);
+}
+
+// ---- CRD ch.57, status note of 2026-12-31 after R57.5.3b, item 6 (T57.19, the taker-fee send) ---------------------
+
+/// The balance check of `sell` of 1 `base` for `rel` as `sell_core` makes it (`taker_order_impl`): in one order-posting
+/// request, with the order stage and the fresh mode of decision D9. Whether the check passed.
+pub(crate) fn sell_check(ctx: &MmArc, base: &str, rel: &str) -> bool {
+    let check = async {
+        let my_coin = coins::lp_coinfind(ctx, base).await.unwrap().unwrap();
+        let other_coin = coins::lp_coinfind(ctx, rel).await.unwrap().unwrap();
+        check_balance_for_taker_swap(
+            ctx,
+            &my_coin,
+            &other_coin,
+            one(),
+            None,
+            None,
+            FeeApproxStage::OrderIssue,
+            ReadMode::Fresh,
+        )
+        .await
+    };
+    block_on(with_caller(
+        RequestCaller::OrderCheck,
+        with_request_fee_scope(ctx, check),
+    ))
+    .is_ok()
+}
+
+/// T57.19: the check of `buy` and `sell` takes the configured send limit of the taker-fee send and sends no estimate
+/// for it; without one it sends the estimate once within the balance lifetime. Its balances still read fresh (decision
+/// D9), and the check of the v1 taker start estimates each time.
+#[test]
+fn t57_19_the_check_of_buy_and_sell_takes_the_configured_send_limit_or_one_estimate_of_the_taker_fee_send() {
+    let estimates = |chain: &Chain| chain.state().count("eth_estimateGas");
+    let configured = chain_of(json!({}), json!({ "gas_limit": { "eth_send_erc20": 70_000 } }));
+    for _ in 0..2 {
+        configured.state().clear();
+        assert!(sell_check(&configured.ctx, "JST", "ETH"));
+        assert_eq!(estimates(&configured), 0);
+        assert_eq!(configured.state().count(&balance_of(JST)), 1, "the balance reads fresh");
+    }
+    let plain = chain();
+    plain.state().clear();
+    assert!(sell_check(&plain.ctx, "JST", "ETH"));
+    assert_eq!(estimates(&plain), 1);
+    plain.state().clear();
+    assert!(sell_check(&plain.ctx, "JST", "ETH"));
+    assert_eq!(estimates(&plain), 0);
+    assert_eq!(plain.state().count(&balance_of(JST)), 1, "the balance reads fresh");
+    // The check of the v1 taker start estimates each time.
+    for _ in 0..2 {
+        plain.state().clear();
+        assert!(plain.taker_check(&plain.jst, &plain.eth, FeeApproxStage::StartSwap, ReadMode::Fresh));
+        assert_eq!(estimates(&plain), 1);
+    }
 }
 
 // ---- T35.73 -------------------------------------------------------------------------------------------------------

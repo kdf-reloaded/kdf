@@ -205,6 +205,9 @@ pub(crate) struct ClaimFeeMinimum {
     orders: HashMap<Uuid, OrderRecord>,
     /// The lines to log once the lock is released.
     pending_lines: Vec<LogLine>,
+    /// The orders left to the step for the missing own orders since the lock was taken: their last read by that step
+    /// is forgotten once the lock is released (CRD ch.35, status note of 2026-12-31 after T35.75, item 2).
+    shown_again: Vec<Uuid>,
     /// The lines logged since the node started, in order.
     #[cfg(test)]
     lines: Vec<String>,
@@ -470,6 +473,7 @@ impl ClaimFeeMinimum {
             .is_some_and(|record| self.is_held_by_pace(record, view, now));
         if !held {
             self.record(uuid, facts, view, Shown::ToAnnounce, now);
+            self.shown_again.push(uuid);
         }
     }
 
@@ -538,12 +542,16 @@ fn volume_text(volume: &MmNumber) -> String { display_rounded_up(&volume.to_deci
 
 /// Runs `with` on the state and logs the lines it leaves once the lock is released.
 fn with_state<R>(ordermatch_ctx: &OrdermatchContext, with: impl FnOnce(&mut ClaimFeeMinimum, u64) -> R) -> R {
-    let (result, lines) = {
+    let (result, lines, shown_again) = {
         let mut state = ordermatch_ctx.claim_fee_minimum.lock();
         let now = state.now();
         let result = with(&mut state, now);
-        (result, state.take_lines())
+        (result, state.take_lines(), std::mem::take(&mut state.shown_again))
     };
+    // An order shown again is read by the next pass of the step for the missing own orders, whatever its window.
+    for uuid in shown_again {
+        ordermatch_ctx.missing_order_reads.lock().forget(&uuid);
+    }
     for line in lines {
         match line {
             LogLine::Info(line) => log::info!("{}", line),

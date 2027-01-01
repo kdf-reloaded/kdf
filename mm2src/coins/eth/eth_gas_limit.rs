@@ -261,6 +261,32 @@ pub fn gas_limits_from_confs(confs: &[&Json]) -> Result<(EthGasLimit, EthGasLimi
     Ok((v1.unwrap_or_default(), v2.unwrap_or_default()))
 }
 
+/// The member `name` of the `gas_limit` block (R57.5.1) that a coins-file entry of `confs` sets explicitly, or `None`
+/// when the block in effect leaves it at its default (CRD ch.57, status note of 2026-12-31 after R57.5.3b, item 6).
+///
+/// The parsed [`EthGasLimit`] cannot tell an explicit value from the default: an absent member takes the default
+/// there. This reads the member itself, from the block in effect by the rule of [`gas_limits_from_confs`]: the first
+/// entry of `confs` that carries a `gas_limit` block decides as a whole, so a token's own block without the member
+/// leaves it at the default even when its platform coin's block sets it.
+///
+/// # Errors
+///
+/// [`GasLimitConfError`] when the block in effect or the member has the wrong type; the activation refused such an
+/// entry already.
+pub(crate) fn explicit_gas_limit_from_confs(confs: &[&Json], name: &str) -> Result<Option<u64>, GasLimitConfError> {
+    for conf in confs {
+        let Some(block) = block_of(conf, GAS_LIMIT_KEY)? else {
+            continue;
+        };
+        return match block.get(name) {
+            None => Ok(None),
+            // Present, so the default given here is never used.
+            Some(_) => member(Some(block), GAS_LIMIT_KEY, name, 0).map(Some),
+        };
+    }
+    Ok(None)
+}
+
 /// The key of the per-coin gas-estimate multiplier (CRD R57.5.3b).
 const ESTIMATE_GAS_MULT_KEY: &str = "estimate_gas_mult";
 
@@ -1139,5 +1165,30 @@ mod tests {
                 assert!(!text.contains(forbidden), "{forbidden} leaked into {text}");
             }
         }
+    }
+
+    /// T57.19 (the send limits): only an `eth_send_coins` or `eth_send_erc20` that the `gas_limit` block in effect
+    /// carries is explicit.
+    #[test]
+    fn t57_19_only_a_send_limit_the_block_in_effect_carries_is_explicit() {
+        let explicit = |confs: &[&Json], name: &str| explicit_gas_limit_from_confs(confs, name).unwrap();
+        let with = json!({"gas_limit": {"eth_send_erc20": 70000, "eth_send_coins": 30000}});
+        let other = json!({"gas_limit": {"eth_payment": 1}});
+        assert_eq!(explicit(&[&json!({})], "eth_send_erc20"), None);
+        assert_eq!(explicit(&[&with], "eth_send_erc20"), Some(70000));
+        assert_eq!(explicit(&[&with], "eth_send_coins"), Some(30000));
+        assert_eq!(explicit(&[&json!({}), &with], "eth_send_erc20"), Some(70000));
+        assert_eq!(
+            explicit(&[&other, &with], "eth_send_erc20"),
+            None,
+            "the token's own block decides"
+        );
+        assert_eq!(
+            explicit(&[&json!({"gas_limit": null}), &with], "eth_send_coins"),
+            Some(30000)
+        );
+        let wrong = json!({"gas_limit": {"eth_send_erc20": -1}});
+        let error = explicit_gas_limit_from_confs(&[&wrong], "eth_send_erc20").unwrap_err();
+        assert_eq!(error.key, "gas_limit.eth_send_erc20");
     }
 }

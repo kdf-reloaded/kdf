@@ -13017,6 +13017,7 @@ fn ordermatch_ctx_without_worker() -> (Arc<OrdermatchContext>, mpsc::UnboundedRe
         chain_pause: Default::default(),
         claim_fee_minimum: Default::default(),
         failed_read_keep: Default::default(),
+        missing_order_reads: Default::default(),
         orderbook_tickers: Default::default(),
         original_tickers: Default::default(),
     };

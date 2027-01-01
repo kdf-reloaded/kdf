@@ -132,6 +132,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   order loop's re-check of the own orders that are missing from the order book reads its fees in one request scope
   and its balances through the cache above, so twenty passes within one lifetime read each input once. Detail: PR #750;
   CRD ch.57, status note of 2026-12-27 after R57.2.7.
+- **Own maker orders and the market maker bot send far fewer fee requests on fast EVM chains.** On a chain with
+  blocks shorter than 15 seconds, such as BNB, Arbitrum or Base, the order loop's re-check of own orders missing from
+  the order book and the bot's refresh kept asking for the gas price, the fee history and a gas estimate of the token
+  `approve`. A fee reading whose lifetime follows `avg_blocktime` now lives at least 15 seconds when neither the coin
+  nor `MM2.json` sets `fee_estimate_cache_secs`; a value that is set is used as before, also one below 15. For the
+  order-time requests, a new gas price within 2 % of the kept one, or within 0.001 gwei, counts as unchanged and the
+  higher of the two is kept, and the fee history is left out on a chain whose `max_eth_tx_type` is 0 or that showed
+  no base fee in the last ten minutes. The gas estimate of the token `approve` in an order-time fee quote and the gas
+  estimate of the DEX-fee send in a taker quote are kept like the allowance: up to `balance_cache_secs`, dropped by
+  every broadcast of the node on the platform. A DEX-fee send whose coin entry sets `gas_limit.eth_send_erc20` or
+  `gas_limit.eth_send_coins` takes that limit without an estimate. An own order that stays missing from the order
+  book is read at most once per 15 seconds; it is read at once when it has just gone missing, when its match timed
+  out or connected, or when a claim-fee change shows it again. The bot's refresh pass reads each chain's gas price
+  once, and order-time requests that miss one cached reading at the same moment share one request. The swap starts,
+  the swaps' own transactions and withdraw still read fresh; the check of `buy` and `sell` reads its balances and its
+  `approve` estimate fresh and takes the DEX-fee send estimate from the cache. In a test hour of a maker on a
+  BNB-like chain the requests went from 6,332 to 671. Detail: PR #804; CRD ch.38, status note of 2026-12-31 after
+  R38.6.6k; CRD ch.57, status notes of 2026-12-31 after R57.2.1 and after R57.5.3b; CRD ch.35, status note of
+  2026-12-31 after T35.75.
 
 #### Swaps
 
@@ -210,13 +229,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   Settings and details: [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PR #772; CRD ch.09 §9.10B,
   status note of 2026-12-30.
 - **When a node refuses a swap transaction for its signature type, the swap now says so and points to the coins
-  file.** A node can refuse a payment, the taker fee, a claim or a refund because the transaction is signed for the
-  wrong type, for example when a coin's entry lacks its signature settings. The stored error of the step, the answer
-  of `recover_funds_of_swap` about a claim that is still being tried, and one line at the error level now name the
-  refusal and ask to check `fork_id` and `signature_version` of the coin in the coins file; when the fee of a claim
-  was refused as well, this reason comes first. The phrase and the line hold no text of the server, no address and
-  no transaction. The tries and the events of the swap are unchanged. Detail: PR #765; CRD ch.51 §51.6M, status note
-  of 2026-12-29.
+  file.** (Also in 0.6.2-beta.1.) A node can refuse a payment, the taker fee, a claim or a refund because the
+  transaction is signed for the wrong type, for example when a coin's entry lacks its signature settings. The stored
+  error of the step, the answer of `recover_funds_of_swap` about a claim that is still being tried, and one line at
+  the error level now name the refusal and ask to check `fork_id` and `signature_version` of the coin in the coins
+  file; when the fee of a claim was refused as well, this reason comes first. The phrase and the line hold no text of
+  the server, no address and no transaction. The tries and the events of the swap are unchanged. Detail: PR #765;
+  CRD ch.51 §51.6M, status note of 2026-12-29.
 - **A claim that is broadcast again, or replaced at a raised fee, now also says when a node refuses it for its
   signature type.** The same line at the error level is written when a node refuses for its signatures a claim that
   is broadcast again while the swap waits for it, the recorded claim that a recovery broadcasts again, or a
@@ -365,6 +384,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   suffix, because activation refuses a suffix on an overwintered entry; ARRR as configured sends the same bytes as
   before, and so does every coin that declares one key or none. Detail: PR #760; CRD ch.59 R59.4A.1.
 
+#### Orders
+
+- **A bot update that meets a change of its order made in the meantime no longer cancels the order and places a new
+  one.** When another path, such as the order loop's re-check of an own order missing from the order book, changed a
+  bot order between the checks and the write of the bot's update, the update failed with "Order state has changed
+  after price/volume/balance checks", and the bot cancelled the order and placed a new one. The bot now makes the
+  update once more against the order as it is now; if the order changes again, the bot leaves it as it is until its
+  next refresh and writes one warning line. Every other update error still cancels the order, as before. Detail: PR
+  #804; CRD ch.42, status note of 2026-12-31 after R42.3.2.
+
 ### Tests
 
 - **A test on a local EVM chain counts the requests of a client loop.** It activates a platform coin and a token
@@ -445,8 +474,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   measured block time per family.
 - [`evm-call-grouping-and-caching`](docs/plans/evm-call-grouping-and-caching.md) — in progress: Stage 0 (request
   counters and the bot-loop test) in PR #727; Stage 1 items 1 to 6 (cached balance and allowance reads, the wider fee
-  reuse) and the order loop's part of item 9 in PR #750. The balance watch of a whole platform with one grouped call
-  moves to the Multicall step.
+  reuse) and the order loop's part of item 9 in PR #750; a progress note of 2026-12-31 under item 9 for the read of a
+  missing own order once per 15 seconds, the bot's refresh pass in one fee scope and the order-time fee reads, in PR
+  #804. The balance watch of a whole platform with one grouped call moves to the Multicall step.
+- [`order-posting-latency`](docs/plans/order-posting-latency.md) — a note of 2026-12-31: the lowest start of a fee
+  lifetime from `avg_blocktime` is 15 seconds, not 2; in PR #804.
 - [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — decisions of
   2026-12-31: every legacy-swap claim that the node sends itself on a standard UTXO coin or QTUM is replaceable, with
   no setting; KMD and the BCH protocol type stay final, and KMD follows later after a regtest check; in PR #797.

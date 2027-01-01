@@ -110,6 +110,73 @@ has failed it (R35.1.11 there). If neither source produced a value,
 resolution fails with an
 internal error. The two queries shall be issued concurrently.
 
+> **Status note (2026-12-31, Reloaded-original, clean side; maintainer
+> decision).** *Order-time resolutions leave out a fee history that
+> cannot win.* A BNB maker's call counts (chapter 35, status note of
+> 2026-12-26 after T35.67) showed one `eth_feeHistory` for each `eth_gasPrice`,
+> about 1,900 of each in one hour. The BNB entry sends only legacy
+> transactions, and its chain answers a base fee of zero. A zero raised by 13
+> percent is still zero, so that source can never be the maximum. The
+> resolution is as R57.2.1 describes, except as follows:
+> 1. *Legacy-only chain.* An order-time resolution does not send
+>    `eth_feeHistory` when the chain's platform coin sends only legacy
+>    transactions. An order-time resolution is one made inside an
+>    order-posting request, either for the shared reading of R57.2.6 and
+>    R57.2.7 or to price an order-time estimate of the status note of
+>    2026-12-31 after R57.5.3b: the `approve` (item 4) or the taker-fee send
+>    (item 6). A legacy-only platform is one whose `max_eth_tx_type` of
+>    chapter 35 D35.7 is 0, or absent, which reads as 0 unless the node's
+>    switch for an absent key says otherwise.
+> 2. *No base fee seen.* Such a resolution that gets a fee history without a
+>    base fee, or with a base fee of zero, records that for the chain. For the
+>    next **600 seconds**, the longest any reading lives (chapter 38
+>    R38.6.6k), the order-time resolutions of the chain's platform coin and
+>    of all its tokens leave out `eth_feeHistory`. After that, the next one
+>    asks again, so a chain that starts charging a base fee is seen within 10
+>    minutes. A fee history that fails is not recorded. A resolution outside
+>    an order-posting request neither reads nor makes the record.
+> 3. *Every other resolution asks both sources*, as before. That includes a
+>    swap's own transactions, a broadcast, a withdraw, the fee fields of
+>    every other gas-limit estimation (chapter 56 R6, also inside an
+>    order-posting request), and every resolution of a coin whose
+>    `fee_estimate_cache_secs` is 0.
+> 4. *`eth_gasPrice` is not left out.* On a chain that has a base fee, the
+>    node's own suggestion can be above the base fee raised by 13 percent: a
+>    suggestion of 12 gwei over a base fee of 10 gwei resolves to 12 gwei,
+>    where the fee history alone gives 11.3 gwei. Without `eth_gasPrice` the
+>    order-time price would come out lower than R57.2.1's, so every
+>    resolution sends it.
+>
+> *Risk.* On a legacy-only chain that does charge a base fee, an order-time
+> resolution can now be below a swap's own. That happens when the base fee
+> raised by 13 percent is above the node's suggestion. Such a chain's own node
+> normally suggests at least the base fee. The order-time figure is a quote,
+> and the swap reads its own fee fresh.
+>
+> **Compatibility:** for behaviour matching GLEEC KDF most closely, set
+> `fee_estimate_cache_secs` to `0` (chapter 38 R38.6.6j and R38.6.6k): such
+> a coin's resolutions always ask both sources.
+>
+> T18 *The fee history at order time.* Scripted nodes; a platform coin and
+> two tokens of one chain:
+> - with `max_eth_tx_type` 0, and with the key absent, a `get_trade_fee` of
+>   the token sends one `eth_gasPrice` and no `eth_feeHistory`. With 2 it
+>   sends both. With 0 and `fee_estimate_cache_secs` 0 it sends both. In
+>   every case, a swap's resolution and the fee fields of a gas-limit
+>   estimation (chapter 56 R6) inside an order-posting request send
+>   `eth_feeHistory`;
+> - with `max_eth_tx_type` 2, order-time resolutions with a base fee above
+>   zero each send `eth_feeHistory`. After one answers a base fee of zero,
+>   the order-time resolutions of the platform and of both tokens send none,
+>   while a swap's resolution still does. 600 seconds after the record, the
+>   next order-time resolution sends it again;
+> - with a suggestion of 12 gwei over a base fee of 10 gwei, an order-time
+>   resolution gives 12 gwei and sends both methods. With a suggestion of 10
+>   gwei it gives 11.3 gwei;
+> - an observation outside an order-posting request, or by a coin whose
+>   lifetime is a fixed 0, is neither recorded nor seen; it holds for 600
+>   seconds and is dropped with its coin.
+
 **R57.2.2** *Fee-history request and selection.* The `eth_feeHistory`
 request for this source shall ask for a **block count of one**, a newest
 block of *latest*, and an **empty reward-percentile list**. The base-fee
@@ -810,6 +877,119 @@ estimation** before the limit is used. Its complete contract:
 > [`docs/plans/evm-swap-gas-multiplier.md`](../plans/evm-swap-gas-multiplier.md).
 > Nothing here changes behavior; whether the multiplier should ever scale the fixed
 > limits is open and is not decided by this paragraph.
+
+> **Status note (2026-12-31, Reloaded-original, clean side; maintainer
+> decision).** *The approve part of an order-time sender fee.* A BNB
+> maker's call counts (chapter 35, status note of 2026-12-26 after T35.67)
+> showed about 1,900 `eth_estimateGas` in one hour. Each one was the
+> `approve` estimate of item 6, which the order loop's re-check and every
+> order update sent again while the token's allowance stayed short. The
+> sender fee keeps item 6 (the raw estimate, never scaled) and gets its
+> approve gas as follows:
+> 1. *A swap start* (a fresh read, chapter 35 status note of 2026-12-27 after
+>    T35.69, item 4) sends the estimate, as before.
+> 2. *No configured figure* (a later maintainer decision). No gas limit of the
+>    coin's entry stands in for the order-time estimate. In particular
+>    `gas_limit_v2.taker.approve_payment` (R57.6.1) prices the version-two
+>    taker contract's `takerPaymentApprove` (pointer of 2026-12-28 under
+>    R57.6.4), not the ERC-20 `approve` that this fee adds, so it is not used
+>    here.
+> 3. *At order time* (a cached read), the raw estimate is read through the cache of
+>    chapter 35 (status note of 2026-12-27 after T35.69) as an entry of its
+>    own, keyed by the platform, the own address, the token and the spender. It
+>    lives as long as the coin's balance entries (`balance_cache_secs`,
+>    60 by default) and is dropped by every own broadcast of the platform,
+>    under the same settle time and generation rules. A failed estimate is
+>    not stored.
+> 4. *What an order-time approve sends.* With a young entry (item 3), the
+>    approve part sends nothing to the node: no
+>    `eth_estimateGas` and no fee read. Only a miss sends the estimate. Its
+>    fee fields are fetched for it, as chapter 56 R6 requires of every
+>    estimation request. Under the legacy policy that fetch is an order-time
+>    resolution of the status note of 2026-12-31 after R57.2.1, so on a
+>    legacy-only chain it sends `eth_gasPrice` without `eth_feeHistory`. At
+>    order time nothing is signed with this estimate. A swap and every
+>    broadcast price their estimates as chapter 56 R6 says, with every
+>    source.
+> 5. *With the cache off* (`balance_cache_secs` 0, or a TRON coin), every
+>    order-time read sends the estimate as in item 4.
+> 6. *The taker-fee send at order time.* The fee of the DEX-fee transfer
+>    (R57.4.2) is quoted by the taker checks of `buy`, `sell`,
+>    `trade_preimage` and `max_taker_vol`. In each of them it takes its gas
+>    estimate as items 3 to 5 take the approve estimate, except that a
+>    configured send limit stands in for it:
+>    - the gas is the coin's explicitly configured send limit, when the
+>      `gas_limit` block in effect (R57.5.1) carries it: `eth_send_erc20` for
+>      a token, `eth_send_coins` for a platform coin. Which block is in
+>      effect follows R57.5.3: the token's own block as a whole, else its
+>      platform coin's. A value equal to the default still counts as
+>      configured. The parsed block cannot tell an explicit value from the
+>      default, so the member itself is read;
+>    - otherwise it is the raw estimate through the cache, as an entry keyed by
+>      the platform, the own address, the token (or none for the platform
+>      coin) and the destination, with the same lifetime and broadcast drop.
+>    With a configured limit or a young entry the estimate sends nothing to
+>    the node. A miss sends the estimate as in item 4. A failed estimate is
+>    still explained by the balances as before (R57.4.2) and is not stored. A
+>    fee that cannot be fetched for the estimate fails the quote as it is,
+>    without the balances explaining it. The quote's gas price is read as
+>    before. Three checks keep the live estimate: the swap start of a taker,
+>    its own DEX-fee send, and every signing path (chapter 56 R6). The check
+>    of `buy` and `sell` reads its balances fresh (chapter 35, decision D9),
+>    but this estimate is no balance read and nothing is signed with it, so
+>    it is an order-time figure there too. The approve part of that check's
+>    sender fee follows the check's fresh read and keeps the live estimate.
+>
+> *The field counts explained.* Before this note, an order-time approve
+> estimate fetched its fee fields with a full resolution of R57.2.1 that
+> bypassed the request scope and its cache (chapter 56 R6). Each estimate
+> therefore sent one `eth_gasPrice`, one `eth_feeHistory` and one
+> `eth_estimateGas`. That explains the three nearly equal counts of the
+> report. The fee history's reward percentiles, which jump from block to
+> block on BNB, do not enter the legacy resolution, which takes only the
+> base fee.
+>
+> **Compatibility:** for behaviour matching GLEEC KDF most closely, set
+> `balance_cache_secs` to `0` (chapter 35): every sender fee then estimates
+> the approve, and every taker-fee quote estimates its send.
+>
+> T19 *The approve part at order time.* Scripted nodes; a token with no
+> allowance:
+> - on a chain of the BNB shape (`avg_blocktime` 0.45, `max_eth_tx_type` 0,
+>   a stable gas price of 0.05 gwei and no base fee), the first order-time
+>   sender fee sends two `eth_gasPrice`, no `eth_feeHistory`, one
+>   `eth_estimateGas` and one allowance `eth_call`. The two `eth_gasPrice`
+>   are the shared reading and the one that prices the estimate. A second
+>   fee right after it sends nothing;
+> - two order-time sender fees within the lifetime send one
+>   `eth_estimateGas` and give the same fee. Each swap start sends its own,
+>   and a second token has its own entry. A broadcast of the platform drops
+>   the entry, so past the settle time the next order-time fee sends one
+>   again. The entry is used at 59 seconds and read again at 60;
+> - with `balance_cache_secs` 0, each order-time fee sends one;
+> - with `approve_payment` 51000 in the platform's `gas_limit_v2`, the first
+>   order-time fee still sends one estimate and the next one none; a swap
+>   start sends one;
+> - *the taker-fee send (item 6),* only a limit that the `gas_limit` block in
+>   effect carries counts as configured, and a member of the wrong type names
+>   its key;
+> - *the taker-fee send (item 6),* on the BNB shape: with `eth_send_erc20`
+>   70000 in the token's `gas_limit`, an order-time quote sends one
+>   `eth_gasPrice` and no estimate. The platform coin with `eth_send_coins`
+>   30000 sends no estimate either. A
+>   token whose own entry sets no limit sends one estimate. Without a limit,
+>   the first quote sends two `eth_gasPrice`, no `eth_feeHistory` and one
+>   `eth_estimateGas`, and a second one right after it sends nothing. The
+>   entry is dropped by a broadcast and lives 60 seconds. With
+>   `balance_cache_secs` 0 every quote estimates, also with a limit set. The
+>   v1 taker start's quote estimates each time, with every fee source;
+> - a failed order-time estimate is explained by the balances and is not
+>   stored; a fee that cannot be fetched for the estimate is not explained by
+>   them;
+> - the check of `sell`, made as `sell_core` makes it, sends no estimate for
+>   the taker-fee send with a configured limit, and one per lifetime without
+>   one. Its balance still reads fresh each time. The check of the v1 taker
+>   start estimates each time.
 
 **R57.5.4** *Implementation status (gap; closed 2026-10-28, see the "As built"
 note below).* When this item was written Reloaded read neither
@@ -2205,3 +2385,11 @@ pre-anchor baseline code.*
   56 and this repository's code. It takes no forbidden-class input, so
   chapter 01 R38 is not engaged and no gate pass is required. No cleared
   sentence was edited.
+- *Clean-side addition of 2026-12-31 (a maintainer decision) -- the status
+  note after R57.2.1 (the fee history at order time) with the test row T18,
+  and the status note after R57.5.3b (the approve part of an order-time
+  sender fee) with the test row T19.* Reloaded-original; they record the
+  maintainer's decision, a maker's call counts and this repository's code,
+  and rest on chapters 35, 38 and 56 and on the cleared pointer of 2026-12-28
+  under R57.6.4. They take no forbidden-class input, so chapter 01 R38 is not
+  engaged and no gate pass is required. No cleared sentence was edited.

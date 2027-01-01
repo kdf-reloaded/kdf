@@ -25,6 +25,8 @@ use crate::mm2::lp_ordermatch::lp_bot::simple_market_maker_bot::{tear_down_bot, 
                                                                  PRECISION_FOR_NOTIFICATION};
 use crate::mm2::lp_swap::MakerSwapStatusChanged;
 #[cfg(test)]
+pub(crate) use simple_market_maker_bot::refresh_bot_orders;
+#[cfg(test)]
 pub use simple_market_maker_bot::{process_price_request, StartSimpleMakerBotRequest};
 pub use simple_market_maker_bot::{start_simple_market_maker_bot, stop_simple_market_maker_bot};
 
