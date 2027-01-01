@@ -119,7 +119,7 @@ In short, from ch.13 §13.7B and the ch.52 note after R5 (the rows `v2.6.0-beta`
     arrived while the read cannot be made, asks another connected Electrum server after an error answer, and
     refuses at once after a native daemon's error answer. It pays only within 150 seconds after the arrival, which it
     records; a saved payment sent again is not bound by that. The rule applies to resumed swaps too, with no branch
-    for older records. The balance checks, the preview and the status show the premium. Built in PR #PRNUM (CRD
+    for older records. The balance checks, the preview and the status show the premium. Built in PR #811 (CRD
     ch.15, status note of 2027-01-01 after R22; CRD ch.52, status notes of 2027-01-01 after R12 and R17).
 
 ## 4. Steps
