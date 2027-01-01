@@ -755,6 +755,9 @@ impl ElectrumClientImpl {
     /// from it excluded. These are the names a directed request (R38.6.4g) is addressed to.
     pub fn server_addrs(&self) -> Vec<String> { self.pool.usable_addrs() }
 
+    /// The addresses of [`Self::server_addrs`] with an open connection now, in priority order.
+    pub(crate) fn connected_server_addrs(&self) -> Vec<String> { self.pool.connected_addrs() }
+
     /// The labels (`host:port`) of the usable servers that have served `blockchain.contract.event.get_history` since
     /// this client was built, of those whose last probe of it failed, and of those not asked yet.
     pub(crate) fn contract_history_servers(&self) -> ContractHistoryLists { self.pool.contract_history_servers() }
@@ -1228,6 +1231,11 @@ impl ElectrumClient {
     /// `blockchain.headers.subscribe` of `server`: its tip.
     pub fn blockchain_headers_subscribe_from(&self, server: &str) -> RpcRes<ElectrumBlockHeader> {
         rpc_func_from!(self, server, "blockchain.headers.subscribe")
+    }
+
+    /// `blockchain.relayfee` of `server`: its node's minimum relay fee, in coin units per kilobyte.
+    pub fn relay_fee_from(&self, server: &str) -> RpcRes<BigDecimal> {
+        rpc_func_from!(self, server, "blockchain.relayfee")
     }
 
     /// `blockchain.scripthash.get_history` of `server`.

@@ -7,8 +7,9 @@
 use super::*;
 use crate::eth::eth_gas_limit_call_site_tests::eth_coin;
 use crate::eth::{KeyPair, Public, UnSignedEthTx, TAKER_SWAP_V2};
-use crate::{FeeCapBelowBaseFee, GenTakerFundingSpendArgs, RefundMakerPaymentSecretArgs};
+use crate::{DexFee, FeeCapBelowBaseFee, GenTakerFundingSpendArgs, RefundMakerPaymentSecretArgs};
 use common::block_on;
+use mm2_number::{BigDecimal, MmNumber};
 use mocktopus::mocking::*;
 use serde_json::json;
 use std::cell::RefCell;
@@ -221,6 +222,9 @@ fn a_taker_payment_approve_follows_the_rule() {
         gas_price: 1_000_000_000u64.into(),
     }
     .sign(key.secret(), None);
+    // The EVM approve reads the amounts from the funding itself; the dex fee and the trading amount of the arguments
+    // are there for the UTXO funding spend only.
+    let dex_fee = DexFee::Standard(MmNumber::from(1u64));
     let approve = |coin: &EthCoin| {
         let (maker_pub, taker_pub) = (Public::from_slice(&[0x02; 64]), Public::from_slice(&[0x03; 64]));
         block_on(coin.taker_payment_approve(&GenTakerFundingSpendArgs {
@@ -231,6 +235,8 @@ fn a_taker_payment_approve_follows_the_rule() {
             taker_secret_hash: &[0x11; 32],
             taker_payment_time_lock: 1_800_003_600,
             maker_secret_hash: &[0x22; 32],
+            dex_fee: &dex_fee,
+            trading_amount: BigDecimal::from(1u64),
         }))
     };
     let approve_gas = U256::from(coin.gas_limit_v2.taker.approve_payment);

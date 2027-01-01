@@ -159,6 +159,11 @@ pub enum TradePreimageResponse {
         rel_coin_fee: TradeFeeResponse,
         taker_fee: TradeFeeResponse,
         fee_to_send_taker_fee: TradeFeeResponse,
+        /// The fee of the spend of the taker funding into the taker payment (the premium the funding holds), in the
+        /// taker coin. Only for a pair whose order this node tags version two; the answer of any other pair has no
+        /// such member.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        fee_to_spend_taker_funding: Option<TradeFeeResponse>,
         total_fees: Vec<TotalTradeFeeResponse>,
     },
 }
@@ -203,6 +208,11 @@ impl From<TakerTradePreimage> for TradePreimageResponse {
         TradePreimageResponse::accumulate_total_fees(&mut total_fees, taker.fee_to_send_taker_fee.clone());
         let fee_to_send_taker_fee = TradeFeeResponse::from(taker.fee_to_send_taker_fee);
 
+        let fee_to_spend_taker_funding = taker.fee_to_spend_taker_funding.map(|fee| {
+            TradePreimageResponse::accumulate_total_fees(&mut total_fees, fee.clone());
+            TradeFeeResponse::from(fee)
+        });
+
         let total_fees = total_fees
             .into_iter()
             .filter_map(TradePreimageResponse::filter_zero_total_fees)
@@ -212,6 +222,7 @@ impl From<TakerTradePreimage> for TradePreimageResponse {
             rel_coin_fee,
             taker_fee,
             fee_to_send_taker_fee,
+            fee_to_spend_taker_funding,
             total_fees,
         }
     }
@@ -238,9 +249,11 @@ impl TradePreimageResponse {
                 rel_coin_fee,
                 taker_fee,
                 fee_to_send_taker_fee,
+                fee_to_spend_taker_funding,
                 total_fees,
             } => [base_coin_fee, rel_coin_fee, taker_fee, fee_to_send_taker_fee]
                 .into_iter()
+                .chain(fee_to_spend_taker_funding.iter_mut())
                 .map(|f| f.coin.clone())
                 .chain(total_fees.iter().map(|f| f.coin.clone()))
                 .collect(),
@@ -267,9 +280,13 @@ impl TradePreimageResponse {
                 rel_coin_fee,
                 taker_fee,
                 fee_to_send_taker_fee,
+                fee_to_spend_taker_funding,
                 total_fees,
             } => {
-                for fee in [base_coin_fee, rel_coin_fee, taker_fee, fee_to_send_taker_fee] {
+                for fee in [base_coin_fee, rel_coin_fee, taker_fee, fee_to_send_taker_fee]
+                    .into_iter()
+                    .chain(fee_to_spend_taker_funding.iter_mut())
+                {
                     fee.round_for_display(decimals);
                 }
                 total_fees.iter_mut().for_each(|f| f.round_for_display(decimals));
@@ -736,12 +753,14 @@ mod tests {
             rel_coin_fee: fee("KMD"),
             taker_fee: fee("KMD"),
             fee_to_send_taker_fee: fee("RIN"),
+            fee_to_spend_taker_funding: Some(fee("RIN")),
             total_fees: vec![total("RIN")],
         };
         response.apply_display_rounding(&DisplayDecimals::from_pairs(&[("RIN", 8), ("KMD", 6)]), 8);
         let shown = serde_json::to_value(&response).unwrap();
         assert_eq!(shown["taker_fee"]["amount"], "0.333333");
         assert_eq!(shown["fee_to_send_taker_fee"]["amount"], "0.33333333");
+        assert_eq!(shown["fee_to_spend_taker_funding"]["amount"], "0.33333333");
         assert_eq!(shown["total_fees"][0]["required_balance"], "0.33333334");
     }
 

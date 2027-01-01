@@ -35,7 +35,7 @@ use coins::{CanRefundHtlc, FeeApproxStage, FundingTxSpend, MakerCoinSwapOpsV2, M
 use common::custom_futures::FutureTimerExt;
 use common::executor::Timer;
 use common::log::{debug, error, id_for_log, info, warn};
-use common::mm_number::MmNumber;
+use common::mm_number::{BigDecimal, MmNumber};
 use common::now_ms;
 use crypto::secret_hash_algo::SecretHashAlgo;
 use futures::compat::Future01CompatExt;
@@ -51,7 +51,7 @@ use std::marker::PhantomData;
 use uuid::Uuid;
 
 use super::check_balance::check_balance_for_v2_swap_start;
-use super::evidence_wait::{recovery_unanswered_text, Read};
+use super::evidence_wait::{recovery_unanswered_text, Read, WaitLog};
 use super::legacy_claim_wait::CLAIM_WAIT_PACING;
 use super::one_host_followup::OneHostTry;
 use super::one_host_v2::{one_more_attempt_at_bound, refund_send_failed_on_one_host, refund_sent_on_one_host, strict,
@@ -122,6 +122,11 @@ pub enum MakerSwapEvent {
         negotiation_data: StoredMakerNegotiationData,
         taker_funding: StoredTx,
         maker_payment_trade_fee: StoredTradeFee,
+        /// When the taker funding information arrived, in seconds since the epoch: the maker sends its payment only
+        /// within [`MAKER_PAYMENT_SEND_WINDOW_SECS`] after it. This project's addition, additive and defaulted; a
+        /// record written before it has none, and such a swap does not send the maker payment.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        taker_funding_arrived_at: Option<u64>,
     },
     /// Maker payment broadcast and funding-spend preimage generated.
     MakerPaymentSentFundingSpendGenerated {
@@ -131,6 +136,12 @@ pub enum MakerSwapEvent {
         maker_payment: StoredTx,
         taker_funding: StoredTx,
         funding_spend_preimage: StoredTxPreimage,
+        /// The premium the validated taker funding holds, in coin units: the value of its funding output less the
+        /// exact taker payment ([`TakerCoinSwapOpsV2::taker_funding_premium_v2`]). The status shows it as the
+        /// premium. This project's addition, additive and defaulted; a record without it shows the premium column,
+        /// as before.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        taker_funding_premium: Option<MmNumber>,
     },
     /// Maker payment needs to be refunded (error recovery).
     MakerPaymentRefundRequired {
@@ -543,6 +554,8 @@ pub struct TakerFundingReceived<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + Take
     pub negotiation_data: StoredMakerNegotiationData,
     pub taker_funding: StoredTx,
     pub maker_payment_trade_fee: StoredTradeFee,
+    /// When the taker funding information arrived (seconds since the epoch); `None` for a record written before it.
+    pub taker_funding_arrived_at: Option<u64>,
     _p: PhantomData<(M, T)>,
 }
 
@@ -553,6 +566,7 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> TakerFundin
         negotiation_data: StoredMakerNegotiationData,
         taker_funding: StoredTx,
         maker_payment_trade_fee: StoredTradeFee,
+        taker_funding_arrived_at: Option<u64>,
     ) -> Self {
         TakerFundingReceived {
             maker_coin_start_block,
@@ -560,6 +574,7 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> TakerFundin
             negotiation_data,
             taker_funding,
             maker_payment_trade_fee,
+            taker_funding_arrived_at,
             _p: PhantomData,
         }
     }
@@ -572,6 +587,8 @@ pub struct MakerPaymentSentFundingSpendGenerated<M: MmCoin + MakerCoinSwapOpsV2,
     pub maker_payment: StoredTx,
     pub taker_funding: StoredTx,
     pub funding_spend_preimage: StoredTxPreimage,
+    /// The premium the validated taker funding holds, in coin units, where the taker coin shows one.
+    pub taker_funding_premium: Option<MmNumber>,
     _p: PhantomData<(M, T)>,
 }
 
@@ -583,6 +600,7 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> MakerPaymen
         maker_payment: StoredTx,
         taker_funding: StoredTx,
         funding_spend_preimage: StoredTxPreimage,
+        taker_funding_premium: Option<MmNumber>,
     ) -> Self {
         MakerPaymentSentFundingSpendGenerated {
             maker_coin_start_block,
@@ -591,6 +609,7 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> MakerPaymen
             maker_payment,
             taker_funding,
             funding_spend_preimage,
+            taker_funding_premium,
             _p: PhantomData,
         }
     }
@@ -1046,12 +1065,14 @@ where
                 negotiation_data,
                 taker_funding,
                 maker_payment_trade_fee,
+                taker_funding_arrived_at,
             } => Box::new(TakerFundingReceived::new(
                 maker_coin_start_block,
                 taker_coin_start_block,
                 negotiation_data,
                 taker_funding,
                 maker_payment_trade_fee,
+                taker_funding_arrived_at,
             )),
             MakerSwapEvent::MakerPaymentSentFundingSpendGenerated {
                 maker_coin_start_block,
@@ -1060,6 +1081,7 @@ where
                 maker_payment,
                 taker_funding,
                 funding_spend_preimage,
+                taker_funding_premium,
             } => Box::new(MakerPaymentSentFundingSpendGenerated::new(
                 maker_coin_start_block,
                 taker_coin_start_block,
@@ -1067,6 +1089,7 @@ where
                 maker_payment,
                 taker_funding,
                 funding_spend_preimage,
+                taker_funding_premium,
             )),
             MakerSwapEvent::MakerPaymentRefundRequired {
                 maker_coin_start_block,
@@ -1359,6 +1382,7 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> StorableSta
             negotiation_data: self.negotiation_data.clone(),
             taker_funding: self.taker_funding.clone(),
             maker_payment_trade_fee: self.maker_payment_trade_fee.clone(),
+            taker_funding_arrived_at: self.taker_funding_arrived_at,
         }
     }
 }
@@ -1375,6 +1399,7 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> StorableSta
             maker_payment: self.maker_payment.clone(),
             taker_funding: self.taker_funding.clone(),
             funding_spend_preimage: self.funding_spend_preimage.clone(),
+            taker_funding_premium: self.taker_funding_premium.clone(),
         }
     }
 }
@@ -1740,6 +1765,8 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for W
                 return Self::change_state(Aborted::new(reason), sm).await;
             },
         };
+        // The time the maker payment window and the reads of the minimum fee of the funding spend count from.
+        let taker_funding_arrived_at = now_ms() / 1000;
 
         // Parse the funding tx to verify it's well-formed.
         let taker_funding = match sm.taker_coin.parse_tx(&funding_info.tx_bytes) {
@@ -1758,6 +1785,7 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for W
                 // CRD ch.52 §52.10A item 4: the bytes and the identifier.
                 StoredTx::from_tx(&taker_funding),
                 self.maker_payment_trade_fee.clone(),
+                Some(taker_funding_arrived_at),
             ),
             sm,
         )
@@ -1801,8 +1829,11 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for T
                 hash_of,
             )
             .await;
+            // The premium of the funding, for the status, once the saved payment was sent again: best effort, offline,
+            // and `None` when it cannot be computed; it never stops the state.
+            let taker_funding_premium = self.resent_funding_premium(sm);
             return self
-                .after_maker_payment_send(sent, saved.funding_spend_preimage, sm)
+                .after_maker_payment_send(sent, saved.funding_spend_preimage, taker_funding_premium, sm)
                 .await;
         }
 
@@ -1839,6 +1870,25 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for T
             &sm.taker_volume,
             &self.negotiation_data.taker_coin_htlc_pub,
         );
+        // The least premium the funding must hold: the maker's minimum fee of the funding spend, read again while the
+        // read cannot be made, for at most `FUNDING_MIN_FEE_READ_WINDOW_SECS` after the funding arrived.
+        let taker_coin = &sm.taker_coin;
+        let funding_spend_min_fee = match read_funding_spend_min_fee(
+            &sm.uuid,
+            sm.taker_coin.ticker(),
+            self.taker_funding_arrived_at,
+            |skip: Vec<String>| async move { taker_coin.funding_spend_min_fee_v2(&skip).await },
+            || now_ms() / 1000,
+            Timer::sleep,
+        )
+        .await
+        {
+            Ok(fee) => fee,
+            Err(end) => {
+                let reason = AbortReason::FailedToValidateTx(format!("Taker funding validation failed: {}", end));
+                return Self::change_state(Aborted::new(reason), sm).await;
+            },
+        };
         let validation_args = ValidateTakerFundingArgs {
             funding_tx: &taker_funding,
             payment_time_lock: self.negotiation_data.taker_payment_locktime,
@@ -1849,12 +1899,19 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for T
             dex_fee: &dex_fee,
             premium_amount: sm.taker_premium.to_decimal(),
             trading_amount: sm.taker_volume.to_decimal(),
+            funding_spend_min_fee,
             swap_unique_data: &unique_data,
         };
         if let Err(e) = sm.taker_coin.validate_taker_funding(validation_args).await {
             let reason = AbortReason::FailedToValidateTx(format!("Taker funding validation failed: {}", e));
             return Self::change_state(Aborted::new(reason), sm).await;
         }
+        // The premium the validated funding holds above the exact taker payment, for the status; nothing is read from
+        // the network, and `None` where the coin shows none.
+        let taker_funding_premium = sm
+            .taker_coin
+            .taker_funding_premium_v2(&taker_funding, &dex_fee, &sm.taker_volume.to_decimal())
+            .map(MmNumber::from);
 
         // Step 3: The propagation gate (CRD ch.52 R17 step 2, R20): by default the taker funding must be seen on
         // the network, with one rebroadcast; the stricter policy waits for its confirmation instead. Nothing of the
@@ -1904,6 +1961,8 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for T
             taker_secret_hash: &self.negotiation_data.taker_secret_hash,
             taker_payment_time_lock: self.negotiation_data.taker_payment_locktime,
             maker_secret_hash: &sm.secret_hash(),
+            dex_fee: &dex_fee,
+            trading_amount: sm.taker_volume.to_decimal(),
         };
         let preimage_result = match sm
             .taker_coin
@@ -1938,6 +1997,15 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for T
             preimage: preimage_result.preimage.to_bytes().into(),
             signature: preimage_result.signature.to_bytes().into(),
         };
+        // The last check before the maker payment is signed and sent: the taker waits for it for 180 s after it sent the
+        // funding information, so the maker sends only within `MAKER_PAYMENT_SEND_WINDOW_SECS` after it arrived.
+        if let Err(reason) = maker_payment_send_window(self.taker_funding_arrived_at, now_ms() / 1000) {
+            warn!(
+                "Maker swap {}: the maker payment is not sent, its send window has passed",
+                id_for_log(&sm.uuid)
+            );
+            return Self::change_state(Aborted::new(reason), sm).await;
+        }
         // The save writes the preimage with the payment, in one write before the broadcast.
         let save = swap_v2_signed_store::maker_payment_save(&sm.ctx, sm.uuid, stored_preimage.clone());
         let maker_coin = &sm.maker_coin;
@@ -1949,17 +2017,117 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for T
             hash_of,
         )
         .await;
-        self.after_maker_payment_send(sent, stored_preimage, sm).await
+        self.after_maker_payment_send(sent, stored_preimage, taker_funding_premium, sm)
+            .await
+    }
+}
+
+/// Why the maker's read of its minimum fee of the funding spend ended without a value. The text names no server and
+/// no error; the reads' errors went to the debug log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MinFeeReadEnd {
+    /// The read could not be made until `FUNDING_MIN_FEE_READ_WINDOW_SECS` after the funding arrived.
+    NotReadyInTime,
+    /// The node, or every server of the coin, answered with an error or with an answer that does not parse.
+    Refused,
+}
+
+impl std::fmt::Display for MinFeeReadEnd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MinFeeReadEnd::NotReadyInTime => write!(
+                f,
+                "the minimum fee of the funding spend could not be read (the read could not be made in time)"
+            ),
+            MinFeeReadEnd::Refused => write!(
+                f,
+                "the minimum fee of the funding spend could not be read (no server gave a usable answer)"
+            ),
+        }
+    }
+}
+
+/// The maker's minimum fee of the funding spend, read by `read` with the list of the Electrum servers that gave an
+/// error or an unreadable answer, on the model of `retry_while_undetermined`. A read that could not be made is made
+/// again every `FUNDING_MIN_FEE_READ_INTERVAL_SECS` until `FUNDING_MIN_FEE_READ_WINDOW_SECS` after `arrived_at`, the
+/// arrival of the taker funding information; the first wait is logged at WARN, the later ones at DEBUG, in fixed texts.
+/// A server's bad answer moves the read to another server at once, within the same window; a refusal ends it at once.
+/// With no arrival time (a record written before it was kept) the read is made once.
+pub(super) async fn read_funding_spend_min_fee<R, RFut, Sleep, SleepFut>(
+    swap_uuid: &Uuid,
+    ticker: &str,
+    arrived_at: Option<u64>,
+    mut read: R,
+    now_secs: impl Fn() -> u64,
+    mut sleep: Sleep,
+) -> Result<BigDecimal, MinFeeReadEnd>
+where
+    R: FnMut(Vec<String>) -> RFut,
+    RFut: std::future::Future<Output = Result<BigDecimal, coins::FundingSpendMinFeeError>>,
+    Sleep: FnMut(f64) -> SleepFut,
+    SleepFut: std::future::Future<Output = ()>,
+{
+    let deadline = match arrived_at {
+        Some(arrived_at) => arrived_at.saturating_add(FUNDING_MIN_FEE_READ_WINDOW_SECS),
+        None => now_secs(),
+    };
+    let mut skip = Vec::new();
+    let mut log = WaitLog::new();
+    loop {
+        let reason = match read(skip.clone()).await {
+            Ok(fee) => return Ok(fee),
+            Err(coins::FundingSpendMinFeeError::Refused(reason)) => {
+                debug!("Maker swap {}: {}", id_for_log(swap_uuid), reason);
+                return Err(MinFeeReadEnd::Refused);
+            },
+            Err(coins::FundingSpendMinFeeError::BadAnswer { server, reason }) => {
+                debug!("Maker swap {}: {}", id_for_log(swap_uuid), reason);
+                if now_secs() >= deadline {
+                    return Err(MinFeeReadEnd::Refused);
+                }
+                skip.push(server);
+                continue;
+            },
+            Err(coins::FundingSpendMinFeeError::NotReady(reason)) => reason,
+        };
+        let now = now_secs();
+        if now >= deadline {
+            debug!("Maker swap {}: {}", id_for_log(swap_uuid), reason);
+            return Err(MinFeeReadEnd::NotReadyInTime);
+        }
+        log.note(swap_uuid, ticker, Read::FundingSpendMinFee, &reason);
+        sleep(FUNDING_MIN_FEE_READ_INTERVAL_SECS.min((deadline - now) as f64)).await;
+    }
+}
+
+/// The guard before the maker payment is signed and sent: `Ok` while no more than `MAKER_PAYMENT_SEND_WINDOW_SECS`
+/// have passed at `now_secs` since `arrived_at`, the arrival of the taker funding information. An unknown arrival
+/// time (a record written before it was kept) does not send either.
+///
+/// # Errors
+///
+/// [`AbortReason::MakerPaymentSendWindowPassed`] with a fixed text.
+pub(super) fn maker_payment_send_window(arrived_at: Option<u64>, now_secs: u64) -> Result<(), AbortReason> {
+    match arrived_at {
+        Some(arrived_at) if now_secs.saturating_sub(arrived_at) <= MAKER_PAYMENT_SEND_WINDOW_SECS => Ok(()),
+        Some(_) => Err(AbortReason::MakerPaymentSendWindowPassed(format!(
+            "more than {MAKER_PAYMENT_SEND_WINDOW_SECS} s passed since the taker funding arrived"
+        ))),
+        None => Err(AbortReason::MakerPaymentSendWindowPassed(
+            "the arrival time of the taker funding is not recorded".to_owned(),
+        )),
     }
 }
 
 impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> TakerFundingReceived<M, T> {
-    /// The end of the state after the send of the maker payment, first or again: the next state with the payment and
-    /// `funding_spend_preimage`, or `Aborted` with the reason of today's failed send.
+    /// The end of the state after the send of the maker payment, first or again: the next state with the payment,
+    /// `funding_spend_preimage` and `taker_funding_premium` (the premium the validated funding holds, for the status),
+    /// or `Aborted` with the reason of today's failed send.
     async fn after_maker_payment_send(
         &self,
         sent: swap_v2_signed_store::SendEnd<M::Tx>,
         funding_spend_preimage: StoredTxPreimage,
+        taker_funding_premium: Option<MmNumber>,
         sm: &mut MakerSwapStateMachine<M, T>,
     ) -> StateResult<MakerSwapStateMachine<M, T>> {
         let maker_payment = match sent {
@@ -1984,10 +2152,50 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> TakerFundin
                 StoredTx::from_tx(&maker_payment),
                 self.taker_funding.clone(),
                 funding_spend_preimage,
+                taker_funding_premium,
             ),
             sm,
         )
         .await
+    }
+
+    /// The premium of the funding of this state for the event after a saved maker payment was sent again: the run that
+    /// saved the payment validated the funding, and the premium is read from it again with the dex fee of that check.
+    /// Nothing is read from the network. Best effort: when the funding does not parse, the network has no
+    /// configuration or the coin shows no premium, the answer is `None` with a DEBUG line, and the status of the record
+    /// shows its premium column.
+    pub(super) fn resent_funding_premium(&self, sm: &MakerSwapStateMachine<M, T>) -> Option<MmNumber> {
+        let Ok(funding) = sm.taker_coin.parse_tx(&self.taker_funding.tx_hex) else {
+            debug!(
+                "Maker swap {}: no premium for the status, the saved taker funding does not parse",
+                id_for_log(&sm.uuid)
+            );
+            return None;
+        };
+        let Some(net_config) = mm2_net_config::net_config_for(sm.ctx.netid()) else {
+            debug!(
+                "Maker swap {}: no premium for the status, the network has no configuration",
+                id_for_log(&sm.uuid)
+            );
+            return None;
+        };
+        let dex_fee = super::compute_dex_fee_v2_with_taker_pubkey_from_coin(
+            net_config,
+            &sm.taker_coin,
+            sm.maker_coin.ticker(),
+            &sm.taker_volume,
+            &self.negotiation_data.taker_coin_htlc_pub,
+        );
+        let premium = sm
+            .taker_coin
+            .taker_funding_premium_v2(&funding, &dex_fee, &sm.taker_volume.to_decimal());
+        if premium.is_none() {
+            debug!(
+                "Maker swap {}: no premium for the status, the taker funding shows none",
+                id_for_log(&sm.uuid)
+            );
+        }
+        premium.map(MmNumber::from)
     }
 }
 

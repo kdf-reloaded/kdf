@@ -1682,6 +1682,7 @@ fn maker_payment_sent() -> MakerV2Event {
         maker_payment: StoredTx::with_fixed_hash(vec![0xAA]),
         taker_funding: StoredTx::with_fixed_hash(vec![0xCC]),
         funding_spend_preimage: preimage(),
+        taker_funding_premium: None,
     }
 }
 

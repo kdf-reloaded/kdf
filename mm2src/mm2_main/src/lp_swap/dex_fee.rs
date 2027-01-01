@@ -429,6 +429,10 @@ mod tests {
     /// `maker_payment_spent_confirmation_timeout_no_longer_falls_back_to_empty_bytes`
     /// documents for T1/D8); this checks the fixed call sites' source shape directly
     /// instead, the same way `t16_4a`/`t16_4b` above do.
+    ///
+    /// `maker_swap_v2.rs` has a fifth site: the best-effort read of the premium of the taker funding for the status
+    /// after a saved maker payment is sent again (`resent_funding_premium`). On `None` it gives no premium; it does
+    /// not abort the state and never panics.
     #[test]
     fn t18_net_config_for_replaces_net_config_or_panic_in_v2_swap_files() {
         let maker_swap_v2 = include_str!("maker_swap_v2.rs");
@@ -446,8 +450,8 @@ mod tests {
             maker_swap_v2
                 .matches("mm2_net_config::net_config_for(sm.ctx.netid())")
                 .count(),
-            4,
-            "maker_swap_v2.rs should have exactly 4 net_config_for call sites (P2.1)"
+            5,
+            "maker_swap_v2.rs should have exactly 5 net_config_for call sites (P2.1 and the resend premium)"
         );
         assert_eq!(
             taker_swap_v2

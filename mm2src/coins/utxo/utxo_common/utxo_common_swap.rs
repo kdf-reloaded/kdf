@@ -13,7 +13,7 @@ use crate::utxo::min_fee_retry::{raise_to_kept_rate, read_fee_estimate, send_wit
 use crate::utxo::rpc_clients::SpentOutputInfo;
 use crate::utxo::utxo_tx_shown;
 use crate::utxo::zip317::{self, Zip317Bytes};
-use crate::{SpendSafeAmountError, SwapKeyDisagreement};
+use crate::{FundingSpendMinFeeError, SpendSafeAmountError, SwapKeyDisagreement};
 use chain::TxHashAlgo;
 use kdf_crypto::ripemd160;
 use primitives::hash::H160;
@@ -235,6 +235,172 @@ pub(crate) async fn claim_fee_limit<T: UtxoCommonOps>(
 pub async fn get_v2_swap_spend_fee<T: UtxoCommonOps>(coin: &T, tx_size: u64) -> UtxoRpcResult<u64> {
     let fee = coin.get_tx_fee().await?.legacy_fee_for_size(tx_size);
     apply_min_relay_fee_to_htlc_spend(coin, tx_size, fee).await
+}
+
+/// The length of the redeem script of a version-two taker funding ([`taker_funding_script`]) with compressed keys: the
+/// embedded hash is always 20 bytes, so the length does not depend on the keys, the hash or the lock time.
+pub(crate) const V2_FUNDING_REDEEM_SCRIPT_LEN: usize = 180;
+
+/// The length of a P2SH scriptPubKey: `OP_HASH160`, a 20-byte push and `OP_EQUAL`.
+const P2SH_SCRIPT_PUBKEY_LEN: usize = 23;
+
+/// The transparent bytes ZIP 317 counts for the spend of a version-two taker funding into the taker payment, from the
+/// shape alone: one P2SH input that takes the cooperative branch (a signature of each side, the branch items `OP_1`
+/// and `OP_0` and the funding redeem script), and one P2SH output, the taker payment.
+pub(crate) fn v2_funding_spend_bytes() -> Zip317Bytes {
+    // The script data above the first signature push: the second signature push and the two branch items.
+    let script_data_len = zip317::SIGNATURE_PUSH_LEN as usize + 2;
+    let redeem_script = Script::from(vec![0u8; V2_FUNDING_REDEEM_SCRIPT_LEN]);
+    p2sh_spend_bytes(
+        script_data_len,
+        &redeem_script,
+        zip317::output_len(P2SH_SCRIPT_PUBKEY_LEN),
+    )
+}
+
+/// The taker's fee `S` of the spend of its version-two funding into the taker payment, under its own fee policy: the
+/// premium the funding holds on top of the volume and the dex fee. For a coin whose fee is per size it is
+/// [`get_v2_swap_spend_fee`] over [`V2_SWAP_SPEND_TX_SIZE`] bytes; for a coin that follows the ZIP 317 rule it is the
+/// conventional fee of [`v2_funding_spend_bytes`], which the maker's minimum ([`v2_funding_spend_min_fee`]) equals.
+///
+/// # Errors
+///
+/// When the coin's fee rate, or the node's minimum relay fee that the coin forces, cannot be read.
+pub async fn get_v2_funding_spend_fee<T: UtxoCommonOps>(coin: &T) -> UtxoRpcResult<u64> {
+    if matches!(coin.as_ref().tx_fee, TxFee::Zip317 { .. }) {
+        return Ok(v2_funding_spend_bytes().fee());
+    }
+    get_v2_swap_spend_fee(coin, V2_SWAP_SPEND_TX_SIZE).await
+}
+
+/// The maker's least fee of the funding spend for a node whose minimum relay fee is `relay_rate_per_kb` base units
+/// per kilobyte: that rate over [`V2_SWAP_SPEND_TX_SIZE`] bytes, rounded down. A rate of zero gives zero.
+pub(crate) fn v2_funding_spend_min_fee_at(relay_rate_per_kb: u64) -> u64 {
+    ActualTxFee::Dynamic(relay_rate_per_kb).fee_for_shape(V2_SWAP_SPEND_TX_SIZE, Zip317Bytes::default())
+}
+
+/// How a failed read of the node's minimum relay fee counts for the maker's funding check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RelayFeeReadFailure {
+    /// The read could not be made: no connected server, a transport or connection error, a timeout.
+    NotReady,
+    /// The node or the server answered, with an error or with an answer that does not parse.
+    BadAnswer,
+}
+
+/// The one classification of a failed relay-fee read. An error answer (a JSON-RPC error object), a result that does
+/// not parse, an invalid request, and a native daemon's answer that the client could not take (an HTTP error status,
+/// a body that is not UTF-8 or not a JSON-RPC response, which reach the coin as transport texts) are answers. Every
+/// other transport error (no connected server, a refused or broken connection, a timeout, an Electrum server that
+/// could not be reached) is a read that was not made.
+pub(crate) fn relay_fee_read_failure(error: &common::jsonrpc_client::JsonRpcError) -> RelayFeeReadFailure {
+    if crate::utxo::rpc_clients::is_daemon_answer_error(error) {
+        RelayFeeReadFailure::BadAnswer
+    } else {
+        RelayFeeReadFailure::NotReady
+    }
+}
+
+/// The one read of the node's minimum relay fee for the maker's funding check ([`v2_funding_spend_min_fee`]). A native
+/// daemon is asked through its client: an answer refuses at once, a read that was not made can be made again. An
+/// Electrum coin asks one server by name: the first connected server that is not in `skip`, else the first other
+/// server of the pool that is not. A server's error or unreadable answer names that server, so that the next read asks
+/// another; it refuses when the coin has no other server that has not given such an answer.
+async fn read_relay_fee_for_funding_check(
+    fields: &UtxoCoinFields,
+    skip: &[String],
+) -> Result<BigDecimal, FundingSpendMinFeeError> {
+    match &fields.rpc_client {
+        UtxoRpcClientEnum::Native(_) => get_min_relay_fee(fields)
+            .await
+            .map_err(|e| match relay_fee_read_failure(&e) {
+                RelayFeeReadFailure::NotReady => FundingSpendMinFeeError::NotReady(e.to_string()),
+                RelayFeeReadFailure::BadAnswer => FundingSpendMinFeeError::Refused(e.to_string()),
+            }),
+        UtxoRpcClientEnum::Electrum(client) => {
+            let servers = client.server_addrs();
+            let next = client
+                .connected_server_addrs()
+                .into_iter()
+                .chain(servers.iter().cloned())
+                .find(|server| !skip.contains(server));
+            let Some(server) = next else {
+                return Err(FundingSpendMinFeeError::Refused(
+                    "no Electrum server of the coin gave a usable answer".to_owned(),
+                ));
+            };
+            client
+                .relay_fee_from(&server)
+                .compat()
+                .await
+                .map_err(|e| match relay_fee_read_failure(&e) {
+                    RelayFeeReadFailure::NotReady => FundingSpendMinFeeError::NotReady(e.to_string()),
+                    RelayFeeReadFailure::BadAnswer => {
+                        let another = servers.iter().any(|other| *other != server && !skip.contains(other));
+                        if another {
+                            FundingSpendMinFeeError::BadAnswer {
+                                server: server.clone(),
+                                reason: e.to_string(),
+                            }
+                        } else {
+                            FundingSpendMinFeeError::Refused(e.to_string())
+                        }
+                    },
+                })
+        },
+        #[cfg(not(target_arch = "wasm32"))]
+        UtxoRpcClientEnum::LightWalletD(_) => Err(FundingSpendMinFeeError::Refused(
+            "a light-wallet backend has no relay fee for a version-two swap".to_owned(),
+        )),
+    }
+}
+
+/// One read of the maker's least fee of the spend of a version-two taker funding, in base units. For a coin whose fee
+/// is per size it is the node's minimum relay fee over [`V2_SWAP_SPEND_TX_SIZE`] bytes, rounded down
+/// ([`v2_funding_spend_min_fee_at`]), read by [`read_relay_fee_for_funding_check`]; for a coin that follows the ZIP
+/// 317 rule it is the conventional fee of [`v2_funding_spend_bytes`], with no read.
+///
+/// # Errors
+///
+/// [`FundingSpendMinFeeError`]: the read was not made, a server gave an error or an unreadable answer and another one
+/// can be asked, or no read can give the minimum.
+pub async fn v2_funding_spend_min_fee<T: UtxoCommonOps>(
+    coin: &T,
+    skip: &[String],
+) -> Result<u64, FundingSpendMinFeeError> {
+    let fields = coin.as_ref();
+    if matches!(fields.tx_fee, TxFee::Zip317 { .. }) {
+        return Ok(v2_funding_spend_bytes().fee());
+    }
+    let relay_fee = read_relay_fee_for_funding_check(fields, skip).await?;
+    let rate = sat_from_big_decimal(&relay_fee, fields.decimals)
+        .map_err(|e| FundingSpendMinFeeError::Refused(e.to_string()))?;
+    Ok(v2_funding_spend_min_fee_at(rate))
+}
+
+/// The value of the taker payment of a version-two swap, in base units: the trading amount and the dex fee's total
+/// spend, converted once by truncation, as the funding formula of [`taker_funding_outputs`] converts its sum.
+pub(crate) fn v2_taker_payment_value(
+    decimals: u8,
+    trading_amount: &BigDecimal,
+    dex_fee: &DexFee,
+) -> NumConversResult<u64> {
+    let total = trading_amount + &dex_fee.total_spend_amount().to_decimal();
+    sat_from_big_decimal(&total, decimals)
+}
+
+/// The premium a version-two taker funding holds, in base units: the value of its funding output less the taker
+/// payment of [`v2_taker_payment_value`]. `None` when the funding has no funding output, the taker payment cannot be
+/// converted, or the output holds less than the taker payment.
+pub(crate) fn v2_taker_funding_premium(
+    decimals: u8,
+    funding_tx: &UtxoTx,
+    trading_amount: &BigDecimal,
+    dex_fee: &DexFee,
+) -> Option<u64> {
+    let funding_value = funding_tx.outputs.get(DEFAULT_SWAP_VOUT)?.value;
+    let taker_payment = v2_taker_payment_value(decimals, trading_amount, dex_fee).ok()?;
+    funding_value.checked_sub(taker_payment)
 }
 
 /// Constructs and broadcasts the taker DEX fee transaction.
@@ -2778,10 +2944,19 @@ where
     .map_to_mm(ValidateSwapV2TxError::WrongSecretHash)?;
     let expected_script_pubkey: Bytes = Builder::build_p2sh(&dhash160(&expected_redeem).into()).into();
 
-    // CRD ch.15 R17: same total-spend-amount formula as the builder (R16).
-    let total = &args.trading_amount + &args.premium_amount + &args.dex_fee.total_spend_amount().to_decimal();
-    let expected_amount_sat = sat_from_big_decimal(&total, coin.as_ref().decimals)
+    // The taker pays the fee of the funding spend: the funding holds the taker payment (the volume and the dex fee's
+    // total spend, converted as the funding formula converts) and a premium above it. The premium is at least the
+    // maker's minimum fee of the spend and more than zero; an overpaid premium is the taker's own money.
+    let decimals = coin.as_ref().decimals;
+    let taker_payment_sat = v2_taker_payment_value(decimals, &args.trading_amount, args.dex_fee)
         .mm_err(|e| ValidateSwapV2TxError::InternalError(e.to_string()))?;
+    let min_fee_sat = sat_from_big_decimal(&args.funding_spend_min_fee, decimals)
+        .mm_err(|e| ValidateSwapV2TxError::InternalError(e.to_string()))?;
+    let least_funding_sat = taker_payment_sat.checked_add(min_fee_sat.max(1)).ok_or_else(|| {
+        MmError::new(ValidateSwapV2TxError::Overflow(
+            "the least funding value overflows".to_owned(),
+        ))
+    })?;
 
     let actual = args
         .funding_tx
@@ -2794,10 +2969,13 @@ where
             expected_script_pubkey, actual.script_pubkey
         )));
     }
-    if actual.value != expected_amount_sat {
+    if actual.value < least_funding_sat {
         return MmError::err(ValidateSwapV2TxError::WrongPaymentTx(format!(
-            "amount mismatch: expected {}, got {}",
-            expected_amount_sat, actual.value
+            "amount too low: expected at least {} (the taker payment {} and a premium of at least {}), got {}",
+            least_funding_sat,
+            taker_payment_sat,
+            min_fee_sat.max(1),
+            actual.value
         )));
     }
 
@@ -3072,7 +3250,7 @@ pub fn is_maker_payment_refund_v2(spend_tx: &UtxoTx) -> bool {
 //      spend tx and signs the input with its own HTLC keypair, returning
 //      `TxPreimageWithSig { preimage, signature: a_sig }`.
 //   2. Party B (`validate_taker_funding_spend_preimage`) re-derives the
-//      same skeleton (allowing ±10% on the fee output) and verifies
+//      same skeleton (the taker-payment output exact) and verifies
 //      `a_sig` against the cooperative-branch sighash for the funding
 //      redeem script.
 //   3. Party B (`sign_and_send_taker_funding_spend`) signs with its own
@@ -3085,28 +3263,25 @@ pub fn is_maker_payment_refund_v2(spend_tx: &UtxoTx) -> bool {
 // instance's keypair, and the counterpart pub is read from `args`.
 
 /// Build the unsigned funding-spend preimage with a single P2SH output bound
-/// to the taker-payment redeem script (§15.5.6 step 3). Pure / sync so that
-/// unit tests can drive it without RPC; the async wrapper computes `fee`
-/// via `get_htlc_spend_fee` first.
+/// to the taker-payment redeem script (§15.5.6 step 3), of exactly
+/// `taker_payment_value`; the fee is the rest of the funding, the premium the
+/// taker paid. Pure / sync so that unit tests can drive it without RPC.
 pub(crate) fn build_funding_spend_preimage_tx(
     fields: &UtxoCoinFields,
     funding_tx: &UtxoTx,
     taker_payment_redeem: &Script,
-    fee: u64,
+    taker_payment_value: u64,
 ) -> Result<TransactionInputSigner, TxGenError> {
     let funding_output = funding_tx
         .outputs
         .get(DEFAULT_SWAP_VOUT)
         .ok_or_else(|| TxGenError::PrevTxIsNotValid("funding tx has no output 0".to_string()))?;
-    // CRD ch.15 R21 step 2, ch.60 R60.6.4: the funding value must be at least the spend fee plus the coin's dust.
-    let min_funding_value = fee
-        .checked_add(fields.dust_amount)
-        .ok_or(TxGenError::PrevOutputTooLow)?;
-    if funding_output.value < min_funding_value {
+    // CRD ch.60 R60.6.4: the taker payment is at least the coin's dust; the funding holds more than it, the fee.
+    if taker_payment_value < fields.dust_amount || funding_output.value <= taker_payment_value {
         return Err(TxGenError::PrevOutputTooLow);
     }
     let output = TransactionOutput {
-        value: funding_output.value - fee,
+        value: taker_payment_value,
         script_pubkey: Builder::build_p2sh(&dhash160(taker_payment_redeem).into()).into(),
     };
     let n_time = if fields.conf.is_pos {
@@ -3246,13 +3421,17 @@ where
         args.maker_pub,
     )
     .map_to_mm(TxGenError::Other)?;
-    // CRD ch.15 R21 / ch.16 R14A: the version-two funding-spend fee estimate
-    // (496 bytes, proportional, not rounded up to a whole kilobyte).
-    let fee = get_v2_swap_spend_fee(coin, V2_SWAP_SPEND_TX_SIZE)
-        .await
-        .mm_err(|e| TxGenError::Rpc(e.to_string()))?;
-    let signer =
-        build_funding_spend_preimage_tx(coin.as_ref(), args.funding_tx, &taker_payment_redeem, fee).map_to_mm(|e| e)?;
+    // The taker payment holds the volume and the dex fee's total spend exactly; the fee of the spend is the premium
+    // of the funding, paid by the taker.
+    let taker_payment_value = v2_taker_payment_value(coin.as_ref().decimals, &args.trading_amount, args.dex_fee)
+        .mm_err(|e| TxGenError::Other(e.to_string()))?;
+    let signer = build_funding_spend_preimage_tx(
+        coin.as_ref(),
+        args.funding_tx,
+        &taker_payment_redeem,
+        taker_payment_value,
+    )
+    .map_to_mm(|e| e)?;
     let sig =
         sign_funding_spend_input(&signer, &funding_redeem, &htlc_kp, coin.as_ref()).map_to_mm(TxGenError::Signing)?;
     Ok(TxPreimageWithSig {
@@ -3276,17 +3455,10 @@ where
             "funding tx has no output 0".to_string(),
         ))
     })?;
-    // CRD ch.15 R22 / ch.16 R14A: same 496-byte proportional fee estimate as
-    // the builder (R21); the ±10% tolerance below is chapter 15 R22's own
-    // and is unchanged by this batch (chapter 16 D5).
-    let expected_fee = get_v2_swap_spend_fee(coin, V2_SWAP_SPEND_TX_SIZE)
-        .await
+    // The taker payment holds the volume and the dex fee's total spend exactly, converted as the funding formula
+    // converts; the fee of the spend is the rest of the funding, the premium the taker put in.
+    let expected_value = v2_taker_payment_value(coin.as_ref().decimals, &gen_args.trading_amount, gen_args.dex_fee)
         .mm_err(|e| ValidateTakerFundingSpendPreimageError::InternalError(e.to_string()))?;
-    let expected_value = funding_output.value.checked_sub(expected_fee).ok_or_else(|| {
-        MmError::new(ValidateTakerFundingSpendPreimageError::InvalidPreimage(
-            "funding value below expected fee".to_string(),
-        ))
-    })?;
 
     let signer = &with_spent_output_recorded(
         &preimage.preimage.0,
@@ -3320,13 +3492,11 @@ where
             "preimage output script does not match taker-payment P2SH".to_string(),
         ));
     }
-    // ±10% fee tolerance on the output value.
+    // The output value is exact: no tolerance.
     let actual_value = signer.outputs[0].value;
-    let diff = actual_value.abs_diff(expected_value);
-    let tolerance = expected_value / 10;
-    if diff > tolerance {
+    if actual_value != expected_value {
         return MmError::err(ValidateTakerFundingSpendPreimageError::InvalidPreimage(format!(
-            "preimage output value {} differs from expected {} by more than 10% (fee tolerance)",
+            "preimage output value {} is not the taker payment value {}",
             actual_value, expected_value
         )));
     }

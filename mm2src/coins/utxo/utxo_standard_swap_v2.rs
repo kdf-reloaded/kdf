@@ -12,17 +12,18 @@ use crate::hd_wallet::{HDAccountOps, HDAddress, HDWalletOps};
 use crate::utxo::utxo_common;
 use crate::utxo::utxo_standard::UtxoStandardCoin;
 use crate::utxo::{UtxoCoinFields, UtxoHDAccount, UtxoHDWallet, UtxoTx};
-use crate::{CommonSwapOpsV2, DerivationMethod, DexFee, FindPaymentSpendError, FundingTxSpend, GenPreimageResult,
-            GenTakerFundingSpendArgs, GenTakerPaymentSpendArgs, MakerCoinSwapOpsV2, ParseCoinAssocTypes,
-            PrivKeyPolicy, RefundFundingSecretArgs, RefundMakerPaymentSecretArgs, RefundMakerPaymentTimelockArgs,
-            RefundTakerPaymentArgs, SearchForFundingSpendErr, SendMakerPaymentArgs, SendTakerFundingArgs,
-            SpendMakerPaymentArgs, TakerCoinSwapOpsV2, ToBytes, TransactionErr, TxPreimageWithSig,
-            ValidateMakerPaymentArgs, ValidateSwapV2TxResult, ValidateTakerFundingArgs,
-            ValidateTakerFundingSpendPreimageResult, ValidateTakerPaymentSpendPreimageResult};
+use crate::{CommonSwapOpsV2, DerivationMethod, DexFee, FindPaymentSpendError, FundingSpendMinFeeError, FundingTxSpend,
+            GenPreimageResult, GenTakerFundingSpendArgs, GenTakerPaymentSpendArgs, MakerCoinSwapOpsV2,
+            ParseCoinAssocTypes, PrivKeyPolicy, RefundFundingSecretArgs, RefundMakerPaymentSecretArgs,
+            RefundMakerPaymentTimelockArgs, RefundTakerPaymentArgs, SearchForFundingSpendErr, SendMakerPaymentArgs,
+            SendTakerFundingArgs, SpendMakerPaymentArgs, TakerCoinSwapOpsV2, ToBytes, TradePreimageError,
+            TransactionErr, TxPreimageWithSig, ValidateMakerPaymentArgs, ValidateSwapV2TxResult,
+            ValidateTakerFundingArgs, ValidateTakerFundingSpendPreimageResult, ValidateTakerPaymentSpendPreimageResult};
 use async_trait::async_trait;
 use crypto::{Bip32DerPathOps, Bip44Chain, ChildNumber};
 use keys::{Address, Error as KeysError, Public, Signature};
 use mm2_err_handle::prelude::*;
+use mm2_number::BigDecimal;
 use primitives::hash::H264;
 use script::TransactionInputSigner;
 use serialization::{deserialize, serialize, Error as SerError};
@@ -366,6 +367,29 @@ impl TakerCoinSwapOpsV2 for UtxoStandardCoin {
 
     async fn validate_taker_funding(&self, args: ValidateTakerFundingArgs<'_, Self>) -> ValidateSwapV2TxResult {
         utxo_common::validate_taker_funding(self, args).await
+    }
+
+    async fn taker_funding_spend_fee_v2(&self) -> MmResult<BigDecimal, TradePreimageError> {
+        let fee = utxo_common::get_v2_funding_spend_fee(self)
+            .await
+            .mm_err(TradePreimageError::from)?;
+        Ok(utxo_common::big_decimal_from_sat_unsigned(fee, self.as_ref().decimals))
+    }
+
+    async fn funding_spend_min_fee_v2(&self, skip: &[String]) -> Result<BigDecimal, FundingSpendMinFeeError> {
+        let fee = utxo_common::v2_funding_spend_min_fee(self, skip).await?;
+        Ok(utxo_common::big_decimal_from_sat_unsigned(fee, self.as_ref().decimals))
+    }
+
+    fn taker_funding_premium_v2(
+        &self,
+        funding_tx: &UtxoTx,
+        dex_fee: &DexFee,
+        trading_amount: &BigDecimal,
+    ) -> Option<BigDecimal> {
+        let decimals = self.as_ref().decimals;
+        let premium = utxo_common::v2_taker_funding_premium(decimals, funding_tx, trading_amount, dex_fee)?;
+        Some(utxo_common::big_decimal_from_sat_unsigned(premium, decimals))
     }
 
     async fn refund_taker_funding_timelock(&self, args: RefundTakerPaymentArgs<'_>) -> Result<UtxoTx, TransactionErr> {

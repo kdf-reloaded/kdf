@@ -99,6 +99,11 @@ pub enum TakerSwapEvent {
         /// of 2026-12-22 after §52.10A, item 5).
         #[serde(default)]
         taker_payment_fee_reservable: Option<MmNumber>,
+        /// The premium the taker funding holds on top of the volume and the dex fee: the taker's fee of the spend of
+        /// the funding into the taker payment, read at the start. This project's addition, additive and defaulted: a
+        /// record without it resumes with a premium of zero.
+        #[serde(default)]
+        taker_premium: MmNumber,
     },
     Negotiated {
         maker_coin_start_block: u64,
@@ -401,9 +406,10 @@ where
     MakerCoin: MmCoin + MakerCoinSwapOpsV2,
     TakerCoin: MmCoin + TakerCoinSwapOpsV2,
 {
-    /// Builds the machine of a new taker swap from the inputs of CRD ch.52 the status note after R5, item 2: no
-    /// premium, the node's persistent peer-to-peer key as the message key (R47), the fixed confirmation-order policy
-    /// (item 6), and nothing reserved yet (the reservation is made when `Initialized` is applied, R58). The record is
+    /// Builds the machine of a new taker swap from the inputs of CRD ch.52 the status note after R5, item 2: a
+    /// premium of zero until `Initialize` reads it (the taker's fee of the funding spend), the node's persistent
+    /// peer-to-peer key as the message key (R47), the fixed confirmation-order policy (item 6), and nothing reserved
+    /// yet (the reservation is made when `Initialized` is applied, R58). The record is
     /// written by the start sequence of R5 when the run starts; its dex-fee columns hold the fee and burn the taker
     /// funding is built with, computed here by the same function.
     ///
@@ -591,10 +597,19 @@ pub struct Initialized<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwap
     pub maker_payment_spend_fee: StoredTradeFee,
     pub maker_payment_spend_headroom: MmNumber,
     pub taker_payment_fee_reservable: Option<MmNumber>,
+    pub taker_premium: MmNumber,
     _p: PhantomData<(M, T)>,
 }
 impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> Initialized<M, T> {
-    pub fn new(mb: u64, tb: u64, tf: StoredTradeFee, mf: StoredTradeFee, mh: MmNumber, tfr: Option<MmNumber>) -> Self {
+    pub fn new(
+        mb: u64,
+        tb: u64,
+        tf: StoredTradeFee,
+        mf: StoredTradeFee,
+        mh: MmNumber,
+        tfr: Option<MmNumber>,
+        premium: MmNumber,
+    ) -> Self {
         Initialized {
             maker_coin_start_block: mb,
             taker_coin_start_block: tb,
@@ -602,6 +617,7 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> Initialized
             maker_payment_spend_fee: mf,
             maker_payment_spend_headroom: mh,
             taker_payment_fee_reservable: tfr,
+            taker_premium: premium,
             _p: PhantomData,
         }
     }
@@ -1218,8 +1234,9 @@ where
 
         // Only `Initialized` records the headroom, but the swap owes it for as
         // long as the maker payment is unspent, so recover it from the log
-        // rather than from whichever event we happen to be resuming at.
-        let (maker_payment_spend_headroom, taker_payment_fee_reservable) = repr
+        // rather than from whichever event we happen to be resuming at. The
+        // premium the funding holds is taken from the same event.
+        let (maker_payment_spend_headroom, taker_payment_fee_reservable, taker_premium) = repr
             .events
             .iter()
             .chain(std::iter::once(&last_event))
@@ -1228,10 +1245,12 @@ where
                     taker_payment_fee,
                     maker_payment_spend_headroom,
                     taker_payment_fee_reservable,
+                    taker_premium,
                     ..
                 } => Some((
                     maker_payment_spend_headroom.clone(),
                     self::taker_payment_fee_reservable(taker_payment_fee, taker_payment_fee_reservable),
+                    taker_premium.clone(),
                 )),
                 _ => None,
             })
@@ -1245,6 +1264,7 @@ where
                 maker_payment_spend_fee,
                 maker_payment_spend_headroom,
                 taker_payment_fee_reservable,
+                taker_premium,
             } => Box::new(Initialized::new(
                 maker_coin_start_block,
                 taker_coin_start_block,
@@ -1252,6 +1272,7 @@ where
                 maker_payment_spend_fee,
                 maker_payment_spend_headroom,
                 taker_payment_fee_reservable,
+                taker_premium,
             )),
             TakerSwapEvent::Negotiated {
                 maker_coin_start_block,
@@ -1411,7 +1432,7 @@ where
             maker_volume: repr.maker_volume,
             taker_coin: recreate_ctx.taker_coin,
             taker_volume: repr.taker_volume,
-            taker_premium: repr.taker_premium,
+            taker_premium,
             secret_hash_algo: repr.secret_hash_algo,
             conf_settings: repr.conf_settings,
             uuid,
@@ -1518,8 +1539,10 @@ where
                 taker_payment_fee,
                 maker_payment_spend_headroom,
                 taker_payment_fee_reservable,
+                taker_premium,
                 ..
             } => {
+                self.taker_premium = taker_premium.clone();
                 self.taker_payment_fee_reservable =
                     self::taker_payment_fee_reservable(taker_payment_fee, taker_payment_fee_reservable);
                 self.reserve_taker_payment_volume();
@@ -1611,6 +1634,7 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> StorableSta
             maker_payment_spend_fee: self.maker_payment_spend_fee.clone(),
             maker_payment_spend_headroom: self.maker_payment_spend_headroom.clone(),
             taker_payment_fee_reservable: self.taker_payment_fee_reservable.clone(),
+            taker_premium: self.taker_premium.clone(),
         }
     }
 }
@@ -1819,6 +1843,17 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for I
             },
         };
 
+        // The premium of the funding: the taker's own fee of the spend of the funding into the taker payment, so that
+        // the taker pays that spend and the taker payment holds the volume and the dex fee exactly. Read before
+        // anything is reserved or sent; a failed read aborts with its own reason.
+        sm.taker_premium = match sm.taker_coin.taker_funding_spend_fee_v2().await {
+            Ok(fee) => MmNumber::from(fee),
+            Err(e) => {
+                let reason = AbortReason::FailedToGetTakerFundingSpendFee(e.into_inner().to_string());
+                return Self::change_state(Aborted::new(reason), sm).await;
+            },
+        };
+
         // A dex fee that cannot be computed aborts before `Initialized`.
         let required = match sm.taker_start_required_amount() {
             Ok(required) => required,
@@ -1884,6 +1919,7 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for I
                 maker_payment_spend_trade_fee.into(),
                 maker_payment_spend_headroom,
                 taker_payment_fee_reservable,
+                sm.taker_premium.clone(),
             ),
             sm,
         )
@@ -2329,6 +2365,15 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State
             },
         };
 
+        // The dex fee of the swap, the same one the funding was built with: the taker payment holds the volume and its
+        // total spend exactly.
+        let dex_fee = match sm.taker_dex_fee() {
+            Ok(dex_fee) => dex_fee,
+            Err(e) => {
+                let reason = AbortReason::InternalError(format!("Failed to compute the dex fee: {}", e));
+                return self.abort_to_funding_refund_required(reason, sm).await;
+            },
+        };
         // Step 2: Validate funding spend preimage.
         let gen_funding_spend_args = GenTakerFundingSpendArgs {
             funding_tx: &taker_funding_tx,
@@ -2338,6 +2383,8 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State
             taker_secret_hash: &taker_secret_hash,
             taker_payment_time_lock: sm.taker_payment_locktime(),
             maker_secret_hash: &self.negotiation_data.maker_secret_hash,
+            dex_fee: &dex_fee,
+            trading_amount: sm.taker_volume.to_decimal(),
         };
 
         let preimage = match sm.taker_coin.parse_preimage(&self.funding_spend_preimage.preimage) {
@@ -2516,6 +2563,15 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for M
             },
         };
 
+        // The dex fee of the swap, the same one the funding was built with: the taker payment holds the volume and its
+        // total spend exactly.
+        let dex_fee = match sm.taker_dex_fee() {
+            Ok(dex_fee) => dex_fee,
+            Err(e) => {
+                let reason = AbortReason::InternalError(format!("Failed to compute the dex fee: {}", e));
+                return self.abort_to_funding_refund_required(reason, sm).await;
+            },
+        };
         let gen_funding_spend_args = GenTakerFundingSpendArgs {
             funding_tx: &taker_funding_tx,
             maker_pub: &maker_taker_coin_pub,
@@ -2524,6 +2580,8 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for M
             taker_secret_hash: &taker_secret_hash,
             taker_payment_time_lock: sm.taker_payment_locktime(),
             maker_secret_hash: &self.negotiation_data.maker_secret_hash,
+            dex_fee: &dex_fee,
+            trading_amount: sm.taker_volume.to_decimal(),
         };
 
         let preimage = match sm.taker_coin.parse_preimage(&self.funding_spend_preimage.preimage) {
