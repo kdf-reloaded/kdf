@@ -496,11 +496,17 @@ The activation parameter `require_local_daemon` (boolean, default `true`) says w
 
   The activation response keeps its usual fields, but nothing in it was read from the daemon. `enable` gives
   `balance` and `unspendable_balance` as `"0"`. The task methods give `current_block` as `0` and a `wallet_balance`
-  with zero balances: for a single-address key the node's own address, for an HD wallet an empty list of accounts.
-  `enable_bch_with_tokens` gives `current_block` as `0` and, when it is asked for balances, zero balances for BCH
-  and for each SLP token. These zeros are placeholders, not a balance. Every such response then carries
-  `"daemon_read_deferred": true`, a key that is absent in every other case. A wallet that sees it reads the balance
-  with `my_balance` before it shows one. The coin stays enabled.
+  with zero balances: for a single-address key the node's own address; for an HD wallet its account, created without
+  a scan when it is missing, with the activated address. `enable_bch_with_tokens` gives `current_block` as `0` and,
+  when it is asked for balances, zero balances for BCH and for each SLP token. These zeros are placeholders, not a
+  balance. Every such response then carries `"daemon_read_deferred": true`, a key that is absent in every other case.
+  A wallet that sees it reads the balance with `my_balance` before it shows one. The coin stays enabled. With
+  `tx_history` set, the history loop is usually the first request, so the wallet is taken and the address checked a
+  few seconds after the activation.
+
+  Two coin-entry values that the activation would otherwise read from the daemon are handled without it. With
+  `txfee` `0` the fee method is found by each fee estimate, not at the activation. A QRC20 token entry must set
+  `decimals`: without it the activation is refused with a text that names the key and `require_local_daemon`.
 
 For the `enable` method the parameter sits at the top level of the request; for the task methods, in
 `activation_params` beside `"mode"`. A value that is not a boolean refuses the activation with a text that names the

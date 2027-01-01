@@ -55,9 +55,15 @@ R38.6.9b); no cleared sentence is edited.
    - The response to an activation with `false` (maintainer's decision of 2027-01-01): the usual shape, with
      placeholders where the daemon would be read. `enable` gives `balance` and `unspendable_balance` as `"0"`; the
      task methods give `current_block` `0` and a `wallet_balance` with zero balances (a single-address key: its own
-     address; an HD wallet: an empty list of accounts); `enable_bch_with_tokens` gives `current_block` `0` and,
-     when balances are asked for, zero balances for BCH and each SLP token. All add `"daemon_read_deferred": true`,
-     absent in every other case. The coin stays enabled. Wallets read the key and then the balance with `my_balance`.
+     address; an HD wallet: its account, created without a scan when it is missing, with the activated address;
+     maintainer's decision of 2027-01-01 on the review of step 2); `enable_bch_with_tokens` gives `current_block`
+     `0` and, when balances are asked for, zero balances for BCH and each SLP token. All add
+     `"daemon_read_deferred": true`, absent in every other case. The coin stays enabled. Wallets read the key and
+     then the balance with `my_balance`.
+   - No other daemon read at activation with `false` (maintainer's decision of 2027-01-01 on the review of step 2):
+     a coin entry with `txfee` `0` has its fee method found by each fee estimate, and a QRC20 token entry without
+     `decimals` is refused with a text that names the key. The decimals are a fixed value of the built coin, so they
+     cannot wait for a first read.
    The CHANGELOG names the switch and its default in the breaking change of decision 5.
 7. **Native mode with a Trezor.** The Trezor path has no address of its own when the coin is built, so decision 3
    cannot apply to it. It is not changed in step 2 and keeps the legacy form: native mode with a Trezor needs a

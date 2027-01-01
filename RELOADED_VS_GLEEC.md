@@ -493,9 +493,10 @@ The developer-facing rule (mandatory for AI assistants, strong recommendation fo
   activation fails with the import command when the node's own address is not in the wallet, on either kind of
   wallet. `require_local_daemon` (default `true`) fails the activation when the daemon cannot be reached; `false`
   defers the wallet and the address check to the first request that reaches the daemon, with no fallback to
-  Electrum servers; its activation response holds placeholder zeros and `"daemon_read_deferred": true`. Shielded coins and native mode with a Trezor are not changed. Reloaded-original; the reference
-  was not checked. See [`docs/NETWORK_CONFIG.md`](docs/NETWORK_CONFIG.md#a-utxo-coin-read-through-its-own-daemon).
-  CRD ch.38, status note of 2027-01-01 at the end of §38.6.9. Detail: PR #806.
+  Electrum servers; its activation response holds placeholder zeros and `"daemon_read_deferred": true`. Shielded
+  coins and native mode with a Trezor are not changed. Reloaded-original; the reference was not checked. See
+  [`docs/NETWORK_CONFIG.md`](docs/NETWORK_CONFIG.md#a-utxo-coin-read-through-its-own-daemon). CRD ch.38, status
+  note of 2027-01-01 at the end of §38.6.9. Detail: PR #806.
 
 ### Behavioural divergences without a compatibility switch
 

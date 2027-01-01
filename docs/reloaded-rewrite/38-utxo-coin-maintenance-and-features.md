@@ -7415,11 +7415,15 @@ the same for the Sia wallet daemon.
 >    placeholders (maintainer's decision of 2027-01-01): `enable` gives
 >    `balance` and `unspendable_balance` as `"0"`, the task methods give
 >    `current_block` `0` and zero balances (the own address of a single-address
->    key, no accounts for an HD wallet), `enable_bch_with_tokens` gives
+>    key; for an HD wallet its account, created without a scan when it is
+>    missing, with the activated address), `enable_bch_with_tokens` gives
 >    `current_block` `0` and zero balances for BCH and each SLP token, and all
 >    add `"daemon_read_deferred": true`, which is absent in every other case.
->    The coin stays enabled. A value that is not a boolean refuses the
->    activation with a text that names the key.
+>    The coin stays enabled. Nothing else is read at such an activation: with
+>    `txfee` `0` each fee estimate finds the fee method, and a QRC20 token
+>    entry without `decimals` is refused with a text that names the key. A
+>    value that is not a boolean refuses the activation with a text that
+>    names the key.
 > 5. *The wait for confirmations* reads the daemon's answer for an unknown
 >    transaction, also when it comes with an HTTP error status, as that
 >    answer and not as a failed read.
