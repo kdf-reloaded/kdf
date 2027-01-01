@@ -719,18 +719,21 @@ preimage together with its signature.
 >    with the funding validation reason of R22, before the maker pays.
 > 3. *The send window, just before step 4.* The maker signs and sends its
 >    payment only while no more than 150 seconds have passed since the
->    arrival. After that, or when the arrival time is not recorded, the
->    swap ends in `Aborted` with its own discriminant,
->    `MakerPaymentSendWindowPassed`. The taker waits 180 seconds for the
->    maker payment (R51), so a maker that pays stays inside that wait.
+>    arrival. After that, the swap ends in `Aborted` with its own
+>    discriminant, `MakerPaymentSendWindowPassed`. The taker waits 180
+>    seconds for the maker payment (R51), counted from its send of the
+>    funding information, while the 150 seconds count from the maker's
+>    arrival; a maker that pays stays inside that wait when the funding
+>    information reaches it within 30 seconds of the send.
 > 4. *A saved payment.* The re-entry that sends a saved maker payment
 >    again (the status note of 2026-12-30 after R44) comes before the read
 >    and the window and is not bound by them.
 > 5. *Resumed swaps.* The rule applies to every swap, one resumed from
->    storage included. A record without an arrival time is refused by the
->    send window; a funding with a premium of zero is refused by the
->    check. In both cases the maker has not paid, and the taker refunds
->    its funding.
+>    storage included. A record without an arrival time is refused right
+>    after the re-entry of item 4, before the read of item 2, with the
+>    discriminant of item 3; a funding with a premium of zero is refused
+>    by the check. In both cases the maker has not paid, and the taker
+>    refunds its funding.
 > 6. *The status.* The event of `MakerPaymentSentFundingSpendGenerated`
 >    carries the premium the checked funding holds, as a member that is
 >    additive and defaulted, and the maker's status shows it. When a saved
@@ -3524,7 +3527,7 @@ payment plus the dex fee is raised, and one that covers both is not
 >    another at once, and a read with no usable server refuses.
 > 4. *The send window.* 150 seconds after the arrival still pays, 151
 >    seconds does not, and a missing arrival time does not; the window
->    guards the first send only, and the time limits stay inside the
+>    guards the first send only, and the time limits stay below the
 >    taker's 180-second wait.
 > 5. *The records.* A resumed maker keeps its arrival time and its
 >    premium, and an older record has neither; the status of both roles
@@ -3533,6 +3536,12 @@ payment plus the dex fee is raised, and one that covers both is not
 > The UTXO tests of the same name pin the funding check, the exact output
 > of the funding spend and of its preimage check, the two fees of the
 > ZIP 317 rule and the classification of a failed read of the relay fee.
+> After the review of 2027-01-01 they also pin the taker's premium at no
+> less than its node's minimum relay fee for the spend, whether or not
+> the coin forces that fee, and a failed read of that fee as an error of
+> the premium; the tests above pin a record without an arrival time as
+> refused before the read, and a failed read as a refused version-two
+> order and preview.
 
 ## 52.13 Deferred Work
 

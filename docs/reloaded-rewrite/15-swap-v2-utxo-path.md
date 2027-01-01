@@ -620,10 +620,12 @@ fee estimate.
 >    premium in it is now the taker's own fee of the funding spend, read
 >    at the taker's first state: for a coin whose fee is per size, the
 >    spend-fee estimate of chapter 16 R14A over the 496 bytes of R40,
->    under the taker's fee policy; for a coin that follows the ZIP 317
->    rule, the conventional fee of the spend's shape (one
->    pay-to-script-hash input that takes the cooperative branch, one
->    pay-to-script-hash output). No message carries it.
+>    under the taker's fee policy, and at least the node's minimum relay
+>    fee over those bytes, rounded down, whether or not the coin forces
+>    that fee; for a coin that follows the ZIP 317 rule, the
+>    conventional fee of the spend's shape (one pay-to-script-hash input
+>    that takes the cooperative branch, one pay-to-script-hash output).
+>    No message carries it.
 > 2. *The taker payment value.* The trading amount plus the dex fee's
 >    total spend amount, summed as an exact decimal and converted to base
 >    units once, by truncation, as R16 converts.
