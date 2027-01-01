@@ -1102,19 +1102,25 @@ fn order_gas_price(chain: &Chain, coin: &EthCoin) -> U256 {
 #[test]
 fn t57_18_a_legacy_only_chain_sends_no_fee_history_at_order_time_and_every_source_elsewhere() {
     within_limit(|| {
-        for (platform, history_at_order_time, case) in [
-            (json!({ "max_eth_tx_type": 0 }), 0, "max_eth_tx_type 0"),
+        // The names of the cases and their fee-history reads at order time, by position, apart from the coin entries.
+        const CASES: [&str; 4] = [
+            "max_eth_tx_type 0",
+            "max_eth_tx_type absent",
+            "max_eth_tx_type 2",
+            "max_eth_tx_type 0 with fee_estimate_cache_secs 0",
+        ];
+        const HISTORY_AT_ORDER_TIME: [usize; 4] = [0, 0, 1, 1];
+        let platforms = [
+            json!({ "max_eth_tx_type": 0 }),
             // An absent key reads as 0 (chapter 35 D35.7), as for the RBTC and SBCH entries of the coins file.
-            (json!({}), 0, "max_eth_tx_type absent"),
-            (json!({ "max_eth_tx_type": 2 }), 1, "max_eth_tx_type 2"),
+            json!({}),
+            json!({ "max_eth_tx_type": 2 }),
             // A coin with `fee_estimate_cache_secs` 0 reads every source, as GLEEC KDF does.
-            (
-                json!({ "max_eth_tx_type": 0, "fee_estimate_cache_secs": 0 }),
-                1,
-                "max_eth_tx_type 0 with fee_estimate_cache_secs 0",
-            ),
-        ] {
-            let chain = chain_with(platform.clone(), json!({}));
+            json!({ "max_eth_tx_type": 0, "fee_estimate_cache_secs": 0 }),
+        ];
+        for (position, case) in CASES.into_iter().enumerate() {
+            let history_at_order_time = HISTORY_AT_ORDER_TIME[position];
+            let chain = chain_with(platforms[position].clone(), json!({}));
             trade_fee_rpc(&chain, "JST");
             assert_eq!(chain.node.count("eth_gasPrice"), 1, "{case}");
             assert_eq!(chain.node.count("eth_feeHistory"), history_at_order_time, "{case}");
@@ -1149,12 +1155,15 @@ fn t57_18_a_fee_history_without_a_base_fee_lets_the_order_time_readings_of_the_c
         order_gas_price(&chain, &chain.eth);
         assert_eq!(chain.node.count("eth_feeHistory"), 1);
         // From then on the order-time readings of the platform and of its tokens leave it out.
-        for coin in [&chain.jst, &chain.eth, &chain.jst2] {
+        // The names of the cases, by position, apart from the coins, which hold their keys.
+        const CASES: [&str; 3] = ["JST", "ETH", "JST2"];
+        let coins = [&chain.jst, &chain.eth, &chain.jst2];
+        for (position, case) in CASES.into_iter().enumerate() {
             chain.advance_secs(61);
             chain.node.clear();
-            order_gas_price(&chain, coin);
-            assert_eq!(chain.node.count("eth_gasPrice"), 1, "{}", coin.ticker);
-            assert_eq!(chain.node.count("eth_feeHistory"), 0, "{}", coin.ticker);
+            order_gas_price(&chain, coins[position]);
+            assert_eq!(chain.node.count("eth_gasPrice"), 1, "{case}");
+            assert_eq!(chain.node.count("eth_feeHistory"), 0, "{case}");
         }
         // A swap transaction still asks it, and does not renew the record.
         chain.node.clear();

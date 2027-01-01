@@ -197,13 +197,10 @@ fn t35_77_the_bots_refresh_pass_resolves_the_gas_price_of_a_chain_once() {
     evm.state.clear();
     bot_pass(&node);
     let octx = node.octx();
-    for (order, case) in [
-        (uuid, "the bot updated the first order and did not cancel it"),
-        (second.uuid, "the bot updated the second order and did not cancel it"),
-    ] {
-        let kept = octx.maker_orders_ctx.lock().get_order(&order).is_some();
-        assert!(kept, "{case}");
-    }
+    let first_kept = octx.maker_orders_ctx.lock().get_order(&uuid).is_some();
+    assert!(first_kept, "the bot updated the first order and did not cancel it");
+    let second_kept = octx.maker_orders_ctx.lock().get_order(&second.uuid).is_some();
+    assert!(second_kept, "the bot updated the second order and did not cancel it");
     assert!(
         evm.state.count(&balance_of(JST)) >= 1,
         "the bot read the order's balance"
