@@ -349,6 +349,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   are cut at the deadlines. See [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PR #763; CRD ch.09
   §9.10B, status note of 2026-12-29 ("the wait for the refund to become possible keeps searching the taker
   payment").
+- **A watcher finds the maker's claim final after the maker raised its fee.** Since the fee of a pending claim is
+  raised, the maker's claim of the taker payment can be replaced by a variant with another transaction id. A watcher
+  job that waited for the taker's own claim, read the secret, or waited for the claim of the maker payment to become
+  final asked only for the finality of the claim it had first seen. After a fee raise that claim never answered
+  final: the job kept reading at the search interval until its end 30 days after the maker payment's lock time and
+  then ended with an error. No funds were at risk. Now these waits search the taker payment once per round while the
+  maker's claim is not known final, and use the claim found there: they ask its finality, send it again, and pass it
+  on. A claim that is not replaced is read as before. Detail: PR #CFRN; CRD ch.09 §9.10B, status note of 2027-01-01
+  ("the finality of the maker's claim is read from the current spend of the taker payment").
 - **A node reads a spend of a UTXO swap payment as the script does.** Whether a found spend of a swap payment is a
   claim or a refund was decided by the item at one fixed place of the spending input, and a spend in another valid
   form was not recognized: a search reported an error for it, and a secret pushed in another form or at another
@@ -590,7 +599,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   follow-ups: the end of the shorter pause, the back-off, and the unclear look from the refund deadline on. In PR
   #764. Step 5 names what a watcher checks on the chain before it sends a maker's claim again, and when the maker may
   publish that claim; Step 7 names the limits on a watcher's own contract call. In PR #769. A progress note: the
-  end of the shorter pause and the back-off are built; in PR #772.
+  end of the shorter pause and the back-off are built; in PR #772. Step 1 gets the fix of the finality of the
+  maker's claim after a fee raise; in PR #CFRN.
 - [`v2-swap-watchers`](docs/plans/v2-swap-watchers.md) — admission of a v2 job gets bounds: a length bound on
   every field of the message, a bounded waiting room for a message whose output is not on the chain yet, the node's
   swap minimum as the least value of the output, and the kind of job as part of the job's key. A checked message notes

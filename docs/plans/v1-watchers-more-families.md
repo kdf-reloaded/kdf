@@ -289,6 +289,14 @@ Progress note of 2026-12-30: PR #772 builds the first two follow-ups (CRD ch.09 
 claim of the maker payment to be final now keep the shorter pause and a look at each deadline too. The third
 follow-up is not built yet.
 
+Progress note of 2027-01-01 (maintainer decision of 2027-01-01): since the fee of a pending claim is raised, the
+maker's claim of the taker payment can be replaced by a variant with another transaction id. The wait for the
+taker's own claim, the read of the secret and the wait for the claim of the maker payment to be final judged the
+claim's finality by the claim first seen, which a replaced claim never answers. They now search the taker payment
+once per round while the claim is not known final and use the claim found, as the waits that follow the taker
+payment already do (CRD ch.09 §9.10B, status note of 2027-01-01). Tests: a replaced claim that becomes final ends the
+job as claimed, the pauses follow the back-off, and a claim that is not replaced is read as before.
+
 Later follow-ups go into this step as separate PRs when they are decided, for example an indication in
 `watcher::jobs` of whether the job store is open. Resending the taker's payment is not decided and not part of
 this plan.
