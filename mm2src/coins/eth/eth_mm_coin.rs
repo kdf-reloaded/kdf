@@ -312,6 +312,20 @@ impl MmCoin for EthCoin {
         dex_fee_amount: BigDecimal,
         stage: FeeApproxStage,
     ) -> TradePreimageResult<TradeFee> {
+        self.get_fee_to_send_taker_fee_by_mode(dex_fee_amount, stage, ReadMode::Fresh)
+            .await
+    }
+
+    /// The gas estimate is made in `mode` (CRD ch.57, status note of 2026-12-31 after R57.5.3b, item 6): a fresh read,
+    /// which is that of a swap, estimates with a fee fetched for the estimate (CRD ch.56 R6); a cached read, at order
+    /// time, takes [`EthCoin::order_time_send_gas`]. Either way a failed estimate is explained by the balances as
+    /// before.
+    async fn get_fee_to_send_taker_fee_by_mode(
+        &self,
+        dex_fee_amount: BigDecimal,
+        stage: FeeApproxStage,
+        mode: ReadMode,
+    ) -> TradePreimageResult<TradeFee> {
         let dex_fee_amount = wei_from_big_decimal(&dex_fee_amount, self.decimals).mm_err(Into::into)?;
 
         // pass the dummy params — preimage destination only, never broadcast.
@@ -369,16 +383,26 @@ impl MmCoin for EthCoin {
         // propagated unchanged.
         // The fee that prices the estimation is fetched for it, and a failure to fetch it is not an estimation
         // failure, so it does not reach the balance checks below.
-        let estimation_fee = self
-            .fresh_estimation_fee(EstimationFeeSource::SwapPolicy)
-            .compat()
-            .await
-            .mm_err(Into::into)?;
-        let estimated_gas = match self
-            .estimate_gas_priced(estimate_gas_req, EstimationFeeSource::SwapPolicy, Some(estimation_fee))
-            .await
-        {
-            Ok((gas, _fee)) => gas,
+        let estimate = if mode == ReadMode::Fresh {
+            let estimation_fee = self
+                .fresh_estimation_fee(EstimationFeeSource::SwapPolicy)
+                .compat()
+                .await
+                .mm_err(Into::into)?;
+            self.estimate_gas_priced(estimate_gas_req, EstimationFeeSource::SwapPolicy, Some(estimation_fee))
+                .await
+                .map(|(gas, _fee)| gas)
+        } else {
+            // At order time the configured send limit or a cached estimate, and else an estimate priced by an
+            // order-time fee (CRD ch.57, status note of 2026-12-31 after R57.5.3b, item 6).
+            match self.order_time_send_gas(estimate_gas_req, to_addr).await {
+                Ok(gas) => Ok(gas),
+                Err((fee_err, true)) => return Err(fee_err).mm_err(TradePreimageError::from),
+                Err((estimate_err, false)) => Err(estimate_err),
+            }
+        };
+        let estimated_gas = match estimate {
+            Ok(gas) => gas,
             // CRD ch.56 R5: a fee cap below the base fee is not a balance problem, so it is reported as what it
             // is before the balances are consulted. It reaches here only after the one retry of D5(a).
             Err(estimate_err) if matches!(estimate_err.get_inner(), Web3RpcError::FeeCapBelowBaseFee(_)) => {
@@ -517,9 +541,10 @@ impl EthCoin {
                     let spender = self.my_address;
                     let approve_function = ERC20_CONTRACT.function("approve")?;
                     let approve_data = approve_function.encode_input(&[Token::Address(spender), Token::Uint(value)])?;
+                    // CRD ch.57, status note of 2026-12-31 after R57.5.3b: at order time the estimate through the
+                    // cache; a swap start estimates afresh.
                     let approve_gas_limit = self
-                        .approve_gas_estimate(token_addr, Bytes::from(approve_data))
-                        .compat()
+                        .approve_gas_by_mode(token_addr, spender, Bytes::from(approve_data), mode)
                         .await
                         .mm_err(Into::into)?;
 

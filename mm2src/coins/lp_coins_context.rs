@@ -447,6 +447,15 @@ impl CoinsContext {
         })))
     }
 
+    /// Puts the node's fee-estimate cache (CRD ch.38 R38.6.6j) and its EVM read cache (CRD ch.35, status note of
+    /// 2026-12-27 after T35.69) on the given clock, in milliseconds. Meant for tests that drive simulated time.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn use_test_clock(&self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) {
+        let fee_clock = clock.clone();
+        self.fee_estimate_cache.use_test_clock(move || fee_clock());
+        self.evm_read_cache.use_test_clock(move || clock());
+    }
+
     /// Waits until no other activation of any of `tickers` is running and returns the guard that holds their
     /// activation locks (CRD ch.55 R55.1.12).
     ///

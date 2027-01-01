@@ -6602,6 +6602,20 @@ same estimate up to three times in sequence.
 > (R38.6.6k); it is implemented that way, as a reading of its own kind with its
 > own entry and its own adaptive state.
 
+> **Status note (2026-12-31, Reloaded-original, clean side).** *The top-level
+> key when it is not set.* Item 2 above says that the top-level
+> `fee_estimate_cache_secs` has "default 15". That is not the rule that holds.
+> Since R38.6.6k (maintainer Decisions AD and AI of 2026-10-28), a node whose
+> `MM2.json` does not set the key gives every coin without a per-coin value the
+> adaptive lifetime of R38.6.6k item 3. That lifetime starts at the coin's
+> `avg_blocktime` and doubles while fresh readings repeat. The 15 seconds of
+> item 2 are only the start value of a coin with no `avg_blocktime`. This
+> repository's code does the same: `request_fee_scope::fee_estimate_lifetime`
+> gives the coin's own value, else the top-level value, else the adaptive
+> lifetime, and no fixed 15. A top-level value that is set, from 0 to 30, is
+> a fixed lifetime as item 2 says. The bounds of the start value are in the
+> status note of 2026-12-31 after R38.6.6k. Item 2's text is left as it was.
+
 R38.6.6k *Per-coin cache lifetime (Reloaded-original, maintainer Decisions AD
 and AI of 2026-10-28; written on the clean side from those decisions and a
 market maker's field report, no forbidden-class input).* The lifetime of a
@@ -6721,6 +6735,108 @@ minimum relay fee follows the same lifetimes.
 > coin's client. The lifetime of that reading follows the token's own
 > `fee_estimate_cache_secs`, else the QTUM entry's, else the node's setting or
 > the adaptive default (R38.6.6k items 1 to 3; `request_fee_scope::fee_estimate_lifetime`).
+
+> **Status note (2026-12-31, Reloaded-original, clean side; maintainer
+> decision).** *The lowest start value is 15 seconds, a small change of
+> the gas price counts as no change, and concurrent misses share one
+> fetch.* A BNB maker reported one hour of the call counts of chapter 35
+> (status note of
+> 2026-12-26 after T35.67). They showed about 1,900 legacy gas-price
+> resolutions in the hour. The entry's `avg_blocktime` of 0.45 gave a start
+> value of 2 seconds under item 3, and a reading that moves with every block
+> reset the lifetime to those 2 seconds after each fetch.
+> 1. *Bounds.* The start value of item 3 is the coin's `avg_blocktime` in
+>    whole seconds, raised to at least **15** (before: 2) and lowered to at
+>    most 600. A coin with no `avg_blocktime` still starts at 15 seconds. So a
+>    node whose `MM2.json` does not set `fee_estimate_cache_secs` (status note
+>    of 2026-12-31 after R38.6.6j) gives a coin without a per-coin value a
+>    lifetime that starts at its `avg_blocktime` clamped to 15 to 600 seconds.
+>    It doubles on equal readings and returns to that start on a differing
+>    one, as before.
+> 2. *Unchanged.* The fixed lifetimes of items 1 and 2 are unchanged: a
+>    per-coin value, or a top-level value, may still be lower than 15,
+>    including 0. The cap of 600 seconds is unchanged. R38.6.6j items 3 and 4
+>    hold: a swap's own transactions always read fresh.
+> 3. *Which coins it changes.* In this project's default coins file
+>    (`netid8762/coins` of 2026-12-31), 405 entries have an `avg_blocktime`
+>    below 15 seconds. The coins whose fee readings go through the cache are
+>    the UTXO coins and the EVM platforms with their tokens. Among them,
+>    these change: the 20 EVM platforms AVAX, BNB, ETH-ARB20, ETH-BASE, EWT,
+>    FLR, GLEEC, HYPE, KCS, MNT, MON, MOVR, PEER, POL, RBTC, SBCH, TAO, XDAI,
+>    XDC and XPL, and with them their tokens, which share the platform's
+>    gas-price reading (R57.2.7 of chapter 57; 377 token entries). The one
+>    UTXO entry below 15 seconds, CHIPS (`avg_blocktime` 10), has a fixed
+>    `txfee` and forces no relay fee, so it reads nothing through the cache.
+>    Nothing changes for it, nor for the Tendermint, TRON and Solana entries
+>    below 15 seconds, which read no fee through this cache either.
+> 4. *A band for the gas price.* For the shared legacy gas price of chapter 57
+>    R57.2.7 only, a fresh reading counts as equal to the stored one under
+>    item 3 when the two differ by at most 2 percent of the stored value, or
+>    by at most 0.001 gwei (1,000,000 wei) when that is more. Within the band:
+>    - the entry keeps the higher of the two, and the request that fetched
+>      uses that value, so an order-time price never drops within the band;
+>    - the time of the entry becomes the time of the fetch;
+>    - the lifetime doubles as for an equal reading, that is only when the
+>      previous reading was at least its lifetime old.
+>    Outside the band, the fresh reading is stored as it is and the lifetime
+>    returns to the start value, as before. A slow rise is therefore
+>    followed reading by reading, and a fall leaves the entry at most one
+>    band above the latest reading. The readings of a UTXO coin and the
+>    EIP-1559 estimate of chapter 57 keep the exact comparison.
+> 5. *One fetch for concurrent misses.* Before this note, the sharing of
+>    item 1 of R38.6.6j held within one request: two order-posting requests
+>    that missed the same reading at the same moment each fetched it. Now the
+>    node's cache holds one lock per reading, keyed by its kind and key coin.
+>    A request that misses the cache takes that lock and looks again. If
+>    another request stored the reading while this one waited, it takes that
+>    value. Otherwise it fetches and stores. So concurrent misses of one
+>    reading send one fetch, and the reading is stored once. This covers
+>    every reading of this cache, of every kind. A coin whose lifetime is a
+>    fixed 0 stores nothing to share, so its requests do not wait and fetch
+>    as before. A failed fetch stores nothing, and the next waiting request
+>    fetches. Code outside a request is not affected, so a swap's
+>    transactions still read fresh.
+>
+> *Rationale.* A chain faster than one block in 15 seconds moves its fee
+> reading with nearly every block. Below 15 seconds the lifetime therefore
+> mostly decides how many requests are sent, not how fresh the order-time
+> quote is. A swap's own fee is read fresh in any case. The gas price of such
+> a chain also differs a little from node to node and from block to block. An
+> exact comparison then resets the lifetime with every reading, so it never
+> grows. The floor of 0.001 gwei keeps a price of a few wei from resetting it
+> with every change of one wei. The order loop's re-check, the bot's pass
+> and an operator's `setprice` are separate requests that can run at the
+> same time, so on a fast chain they can miss one reading together (item 5).
+>
+> **Compatibility:** none needed. The key affects only the node's own reads;
+> `fee_estimate_cache_secs: 0` still turns the reuse off.
+>
+> T38.6.6k.1 *A fast chain starts at 15 seconds.* With no top-level key, a
+> platform coin with `avg_blocktime` 0.45 and its token start their adaptive
+> lifetime at 15 seconds. A reading 14 seconds old is reused, and one 15
+> seconds old is fetched again. Equal readings double the lifetime, and a
+> differing reading brings it back to 15 seconds. A per-coin value of 3 stays
+> a fixed 3, and a top-level 0 stays a fixed 0.
+>
+> T38.6.6k.2 *The band of the gas price.* On the adaptive default with a start
+> of 15 seconds:
+> - a gas price 1.5 percent above, or exactly 2 percent above, the stored one
+>   doubles the lifetime. One 1.5 percent below doubles it too, and the higher
+>   value is kept and given to the request;
+> - one 2 percent and 1 wei above or below is stored as it is, and the next
+>   lifetime is 15 seconds;
+> - a stored 10 wei and a fresh 1,000,010 wei are within the band, and
+>   1,000,011 wei more than the stored value is not;
+> - in a rise of 1.5 percent per reading the entry is always the latest
+>   reading. In a fall of 1.5 percent per reading it is never more than the
+>   band above it;
+> - for the UTXO estimate, the UTXO relay fee and the EIP-1559 estimate, a
+>   change of 1 wei resets the lifetime.
+>
+> T38.6.6k.3 *One fetch for concurrent misses.* Two requests that miss one
+> reading at the same time send one fetch, and both get its value. For a coin
+> whose lifetime is a fixed 0, and for two fetches outside a request, each
+> sends its own and gets its own value.
 
 R38.6.6l *Explicit withdraw fee descriptors: the reference's arithmetic
 (reference-bound; authored by the KDF Spec Reader 2026-11-03 from the rows
@@ -8534,3 +8650,11 @@ R38.8.6 **Tests (two-direction, observable).**
   after T38.5B.19. Reloaded-original; they record this repository's code; no
   reference input and no forbidden-class input; no cleared sentence is
   changed.
+- *Clean-side addition of 2026-12-31 (a maintainer decision):* the status
+  note of that date after R38.6.6j (the top-level `fee_estimate_cache_secs`
+  when it is not set) and the status note of that date after R38.6.6k (the
+  lowest start value of 15 seconds, the band of the gas price and one fetch
+  for concurrent misses) with the test rows T38.6.6k.1 to T38.6.6k.3.
+  Reloaded-original; they record the maintainer's decision, a maker's call
+  counts and this repository's code and coins file; no reference input and
+  no forbidden-class input; no cleared sentence is changed.

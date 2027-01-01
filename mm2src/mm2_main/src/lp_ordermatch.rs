@@ -498,6 +498,9 @@ pub(crate) struct OrdermatchContext {
     /// The own maker orders that the step for the missing own orders keeps although their volume could not be read
     /// (CRD ch.60 R60.4.6 item 5, switch `keep_order_on_failed_read`).
     pub(crate) failed_read_keep: PaMutex<FailedReadKeep>,
+    /// When the order loop's re-check last read each own maker order that stays missing from the local order book
+    /// (CRD ch.35, status note of 2026-12-31 after T35.75).
+    pub(crate) missing_order_reads: PaMutex<MissingOrderReads>,
     #[cfg(target_arch = "wasm32")]
     ordermatch_db: ConstructibleDb<OrdermatchDb>,
 }
@@ -540,6 +543,7 @@ impl Default for OrdermatchContext {
             chain_pause: Default::default(),
             claim_fee_minimum: Default::default(),
             failed_read_keep: Default::default(),
+            missing_order_reads: Default::default(),
             orderbook_tickers: Default::default(),
             original_tickers: Default::default(),
         }
@@ -597,6 +601,7 @@ pub fn init_ordermatch_context(ctx: &MmArc) -> OrdermatchInitResult<()> {
         chain_pause: Default::default(),
         claim_fee_minimum: Default::default(),
         failed_read_keep: Default::default(),
+        missing_order_reads: Default::default(),
         orderbook_tickers,
         original_tickers,
         #[cfg(target_arch = "wasm32")]
@@ -640,6 +645,7 @@ impl OrdermatchContext {
                 chain_pause: Default::default(),
                 claim_fee_minimum: Default::default(),
                 failed_read_keep: Default::default(),
+                missing_order_reads: Default::default(),
                 orderbook_tickers: Default::default(),
                 original_tickers: Default::default(),
             })
@@ -676,6 +682,7 @@ impl OrdermatchContext {
                 chain_pause: Default::default(),
                 claim_fee_minimum: Default::default(),
                 failed_read_keep: Default::default(),
+                missing_order_reads: Default::default(),
                 orderbook_tickers: Default::default(),
                 original_tickers: Default::default(),
                 ordermatch_db: ConstructibleDb::new(&ctx2),

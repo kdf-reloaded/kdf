@@ -166,6 +166,8 @@ rustls-pemfile = "2.2"
 libp2p = { workspace = true, features = ["gossipsub", "noise", "ping", "macros", "yamux"] }
 
 [dev-dependencies]
+# The test clock of the node's fee and EVM read caches (`CoinsContext::use_test_clock`).
+coins = { path = "../coins", features = ["test-helpers"] }
 crypto = { path = "../crypto", features = ["test-helpers"] }
 mocktopus = "0.8.0"
 testcontainers = { path = "../testcontainers-vendored" }

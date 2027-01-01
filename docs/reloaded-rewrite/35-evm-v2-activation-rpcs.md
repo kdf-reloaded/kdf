@@ -2304,6 +2304,168 @@ never wait under item 2.
 > `cached` each call sends a request and stores nothing. `fresh` or `cached`
 > given as a string is an error naming the key.
 
+> **Status note (2026-12-31, Reloaded-original, clean side; maintainer
+> decision).** *The order loop's re-check and the bot's pass send fewer
+> requests.* A BNB maker reported one hour of the counts of the status note
+> of 2026-12-26 after T35.67: 9,640 requests, of which 6,589 were under
+> `order_check`. The note of 2026-12-27 above (item 4) and chapter 57 (status
+> note of 2026-12-27 after R57.2.7, item 3) let the re-check of a missing own
+> order run in every pass of the order loop, about every 2 seconds. Each
+> pass that reads takes a fee reading, so a fee lifetime of 2 seconds gave
+> one reading per pass. This note adds the following, together with the
+> notes of the same date in chapter 38 (after R38.6.6k) and chapter 57
+> (after R57.2.1 and after R57.5.3b):
+> 1. *One read per window.* An own maker order that is missing from the
+>    local order book is read at once: its balance, its fee and its maximum
+>    volume. While it stays missing at the start of every pass, it is read
+>    again only once **15 seconds** have passed since its last read. The
+>    passes in between make no read for it and do not announce it. This
+>    replaces, for an order that stays missing, item 3 of the chapter 57
+>    note named above: a missing order is now announced within 15 seconds,
+>    not within one pass. A clock that steps back counts as the window
+>    having passed.
+> 2. *Checks without a read still run in every pass.* An order that the
+>    startup found untradable, whose pair cannot trade now, that is paused,
+>    or that is hidden or waiting for the claim fee is still recognized in
+>    every pass, without a read, as before. Such an order, and an order that
+>    a pass found in the order book, loses its last read, so it is read at
+>    once when it is missing and not held back again. An order that is
+>    cancelled or filled is not among the own orders, so it is not read.
+>    A read whose result the pass does not apply does not count either: when
+>    a pause or a hold starts during the reads, when the order has a match
+>    that has not connected, or when the read fails and the order is kept
+>    (chapter 60 R60.4.6 item 5), the next pass reads the order again, as
+>    before. Three events also make the next pass read the order at once
+>    (a later maintainer decision): a match of the order that times out and
+>    gives its volume back, a match of the order that connects, and a claim
+>    fee change that shows a hidden or waiting order again and leaves it to
+>    this step. So the window holds back only an order whose read was
+>    applied and that is missing again with none of these events. That
+>    includes an order that the step announced and that left the order book
+>    before the next pass for another reason: it is read again 15 seconds
+>    after the read that announced it.
+> 3. *Why a fixed 15 seconds.* The window is the lowest start of a fee
+>    lifetime (chapter 38, status note of 2026-12-31 after R38.6.6k). The
+>    balance entries live 60 seconds by default, so a window as long as
+>    their lifetime would delay a restore by up to a minute. At 15 seconds,
+>    a read finds at most one new fee reading and mostly cached balances.
+>    There is no switch. `balance_cache_secs` 0 and `fee_estimate_cache_secs`
+>    0 still make every read reach the node.
+> 4. *The bot's pass is one request.* The refresh pass of the market-making
+>    bot, the updates of its orders and the creations of the missing ones,
+>    runs inside one order-posting request scope. An update or creation
+>    inside it joins that scope instead of opening its own. A nested scope
+>    always joins the outer one. So within one pass, the orders of one chain
+>    share one gas-price reading, as the consumers of one `setprice` do.
+>
+> T35.76 *One read per window.* A loopback node; one own maker order of a
+> token, taken out of the order book after each pass; both caches off:
+> - the first pass reads the token balance. Passes 0.777 seconds apart do
+>   not read it again until 15 seconds have passed, and the pass at 15
+>   seconds reads it. A pass whose clock stepped back reads it;
+> - an order that a pass found in the order book is read at once in the next
+>   pass in which it is missing;
+> - an order held back as untradable within the window makes no read, and is
+>   read at once in the first pass after it is no longer held back;
+> - an order whose read was not applied, because its match had not
+>   connected or because the read failed and the order was kept, is read
+>   again in the next pass;
+> - an order the step announced, which then left the order book, is read
+>   in the next pass after its match timed out, after its match connected,
+>   and after the claim fee showed it again; with none of these it waits
+>   for the window.
+>
+> T35.77 *The bot's pass is one request.* Two bot orders of two tokens of
+> one chain, with `fee_estimate_cache_secs` 0: one refresh pass updates both
+> orders, keeps them and sends one `eth_gasPrice`. Two separate
+> `update_maker_order` calls send two.
+>
+> T35.78 *An hour of a BNB-like maker.* A loopback node whose platform entry
+> has `avg_blocktime` 0.45 and `max_eth_tx_type` 0. It answers as the BNB
+> nodes did: a stable gas price of 0.05 gwei, and a fee history with a base
+> fee of zero and rewards that jump from block to block. One token order with
+> no allowance stays missing. The re-check runs every 2 seconds
+> and a bot pass every 30 seconds, on a test clock, for one simulated hour.
+> The counts that `node_status` shows (status note of 2026-12-26 after
+> T35.67), summed over the platform and its tokens, stay within these
+> bounds: no `eth_feeHistory`, at most 100 `eth_gasPrice`, 80
+> `eth_estimateGas`, 600 `eth_call` and 100 `eth_getBalance`, and 900
+> requests in all. Two variants run the same hour:
+> - the node's gas price wanders by 1 percent between answers (1.01, 0.99
+>   and 1 gwei in turn). It stays within the same `eth_gasPrice` bound as a
+>   stable price, by the band of chapter 38 (status note of 2026-12-31 after
+>   R38.6.6k, item 4);
+> - a `sell` of the token is checked with each bot pass, as `sell` checks
+>   it. Its reads stay fresh (decision D9), and so does the estimate of the
+>   `approve` in its sender fee, which asks every fee source: one
+>   `eth_feeHistory` per check. The taker-fee send is estimated once per
+>   balance lifetime (chapter 57, status note of 2026-12-31 after R57.5.3b,
+>   item 6). The bounds are 120 `eth_feeHistory`, 300 `eth_gasPrice`, 260
+>   `eth_estimateGas` and 320 `eth_getBalance`;
+> - an Arbitrum-like chain: `avg_blocktime` 0.25, `max_eth_tx_type` 2, a
+>   stable `eth_gasPrice` of 0.01 gwei and a base fee that differs at every
+>   answer by more than the band, so the legacy gas price differs at every
+>   reading and its lifetime stays at the start value. A `sell` is checked
+>   with each bot pass. Every coin of this drive is built on its own, as
+>   the legacy `enable` builds a token: each has a node set of its own,
+>   which counts the requests that coin sends. The gas-price reading and
+>   the read cache are still shared under the platform's ticker. The
+>   resolutions that price no estimate, which are the misses of the shared
+>   reading, stay within 260 (3,600 / 15 plus a margin). The estimates
+>   count on the token's node set and none on the platform's. At most 260
+>   `eth_estimateGas` and 600 `eth_feeHistory` are sent.
+>
+> T35.78 also runs an hour of an L2-like chain: `avg_blocktime` 0.25,
+> `max_eth_tx_type` 2, `swap_gas_fee_policy` `Medium`, an `eth_gasPrice` of
+> 0.001 gwei, and a token whose allowance for the swap contract covers the
+> order, so no `approve` is estimated. The bot pass and the re-check run at
+> the same time, so their readings can miss together. Two base fees are
+> driven:
+> - a base fee near zero, 2.9 to 3.2 million wei, which moves at each answer
+>   by much less than 1 million wei. The legacy gas price stays within the
+>   band, so its lifetime doubles up to the cap. At most 60 `eth_gasPrice`
+>   and 60 `eth_feeHistory` are sent;
+> - a base fee near 50 million wei, which moves by several percent at each
+>   answer, more than the band. At most 260 `eth_gasPrice` and 260
+>   `eth_feeHistory` are sent.
+>
+> In both, no `eth_estimateGas` is sent.
+>
+> The same drive, with the constants and paths before this note and the
+> notes it names, against the counts with them. One run of each row; the
+> counts of a row whose readings miss together vary a little between runs:
+>
+> | Hour | `eth_gasPrice` | `eth_feeHistory` | `eth_estimateGas` | `eth_call` | `eth_getBalance` | All |
+> |---|---|---|---|---|---|---|
+> | BNB-like, before | 1,936 | 1,936 | 1,920 | 480 | 60 | 6,332 |
+> | BNB-like, after | 71 | 0 | 60 | 480 | 60 | 671 |
+> | Wandering price, before | 3,387 | 3,387 | 1,920 | 480 | 60 | 9,234 |
+> | Wandering price, after | 71 | 0 | 60 | 480 | 60 | 671 |
+> | With a `sell` check, before | 2,176 | 2,176 | 2,160 | 720 | 300 | 7,532 |
+> | With a `sell` check, after | 251 | 120 | 240 | 720 | 300 | 1,631 |
+> | Arbitrum-like, before | 3,952 | 3,952 | 2,160 | 720 | 300 | 11,084 |
+> | Arbitrum-like, lowest lifetime 15 s only | 2,395 | 2,395 | 2,160 | 720 | 300 | 7,970 |
+> | Arbitrum-like, after | 300 | 300 | 240 | 720 | 300 | 1,860 |
+> | L2, base fee near zero, before | 2,016 | 2,016 | 0 | 480 | 60 | 4,572 |
+> | L2, near zero, lowest lifetime 15 s only | 248 | 248 | 0 | 480 | 60 | 1,036 |
+> | L2, near zero, with the band | 12 | 12 | 0 | 480 | 60 | 564 |
+> | L2, near zero, after | 11 | 11 | 0 | 480 | 60 | 562 |
+> | L2, moving base fee, before | 2,016 | 2,016 | 0 | 480 | 60 | 4,572 |
+> | L2, moving, lowest lifetime 15 s only | 251 | 251 | 0 | 480 | 60 | 1,042 |
+> | L2, moving, with the band | 216 | 216 | 0 | 480 | 60 | 972 |
+> | L2, moving, after | 188 | 188 | 0 | 480 | 60 | 916 |
+>
+> The rows "lowest lifetime 15 s only" and "with the band" keep every other
+> path of this note and of the notes it names as before. "After" adds one
+> fetch for readings that miss together (chapter 38, status note of
+> 2026-12-31 after R38.6.6k, item 5). In the Arbitrum-like hour, the
+> platform's node set counted 228 `eth_gasPrice` before and 15 after, and
+> the token's 3,724 before and 285 after; all `eth_estimateGas` count on the
+> token's node set.
+>
+> In this drive the bot's pass runs without a caller of its own, so 240 of
+> the `eth_call` in each row are counted under `other`.
+
 R35.1.13 **Token-metadata reads (informative; Reloaded choice).** In both
 reference rows the reads of an ERC-20 contract's `symbol` and `decimals`
 (`get_token_info`, and the on-chain decimals read of R35.1.2 phase 5) do not
@@ -4739,6 +4901,13 @@ is decided together with this item.
   the allowance lifetime, `get_token_allowance` and the balance stream) and
   rests on the plan
   `evm-call-grouping-and-caching`, chapters 17, 51 and 57, and this
+  repository's code. It takes no forbidden-class input, so chapter 01 R38 is
+  not engaged and no gate pass is required. No cleared sentence was edited.
+- *Clean-side addition of 2026-12-31 (a maintainer decision) -- the status
+  note after T35.75 (the order loop's re-check and the bot's pass send fewer
+  requests) with the test rows T35.76 to T35.78.* Reloaded-original; it
+  records the maintainer's decision and a maker's call counts, and rests on
+  the plan `evm-call-grouping-and-caching`, chapters 38 and 57, and this
   repository's code. It takes no forbidden-class input, so chapter 01 R38 is
   not engaged and no gate pass is required. No cleared sentence was edited.
 - *Pointer added 2026-12-20 -- the note after the status note "TRON switched

@@ -307,6 +307,17 @@ impl OrdermatchContext {
         true
     }
 
+    /// Marks the own order as one the startup found untradable, or no longer; for the tests of the paths that check it.
+    #[cfg(test)]
+    pub(crate) fn set_kept_untradable(&self, uuid: Uuid, kept: bool) {
+        let mut untradable = self.untradable_orders.lock();
+        if kept {
+            untradable.kept_at_startup.insert(uuid);
+        } else {
+            untradable.kept_at_startup.remove(&uuid);
+        }
+    }
+
     /// Whether the startup found the own order untradable. It is the check of the paths that hold no coin object.
     pub(crate) fn is_kept_untradable(&self, uuid: &Uuid) -> bool {
         self.untradable_orders.lock().kept_at_startup.contains(uuid)
