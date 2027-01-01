@@ -1,6 +1,6 @@
 # Plan: ARRR swap questions from `lightwalletd` blocks, without an address index
 
-**Status:** planning (target: after the 0.4.0 beta) — **Last reviewed:** 2027-01-01
+**Status:** in progress (target 0.7.0) — **Last reviewed:** 2027-01-01
 
 > **Context.** The maintainer wants KDF Reloaded to answer every ARRR swap question
 > without Electrum. An ARRR swap asks three questions about its HTLC, a transparent
@@ -20,8 +20,12 @@
 >
 > **Decided (maintainer, 2026-10-28):** the Electrum fallback stays for the beta
 > (0.3.0-beta.1), and this plan's work comes after it. Its last step retires the
-> fallback. Nothing else here is decided. No part of it is implemented on `dev` as of
-> 2027-01-01.
+> fallback. No part of it is implemented on `dev` as of 2027-01-01.
+>
+> **Decided (maintainer, 2026-12-30):** this plan's work goes into 0.7.0.
+>
+> **Decided (maintainer, 2027-01-01):** open questions 1 to 5 are answered as
+> recommended (see "Open questions").
 >
 > **Measured (2027-01-01):** steps 0(a), 0(b), 0(d) and 0(e), with read-only requests
 > made outside the node; no probe code was added. Step 0(c) could not be measured yet.
@@ -34,8 +38,8 @@
   transaction lookups.
 - **Spent / spend watch** needs the walk. It costs about **0.23 transaction lookups
   per block** on ARRR mainnet since the Ironwood activation: a whole taker watch is
-  about 30 lookups on average and 106 at most. The block lists for a live swap are already in the wallet's compact-block
-  cache, so they cost no extra requests.
+  about 30 lookups on average and 106 at most. The block lists for a live swap are
+  already in the wallet's compact-block cache, so they cost no extra requests.
 - **The walk removes the address-index dependency, not the transaction-index one.** A
   mined ARRR transaction without a transparent output can only be fetched from a node
   that keeps its transaction index (R39.11.4b, R39.11.4c, D39.11.g). The nodes that
@@ -85,10 +89,11 @@ transparent output must have a Sapling output or an Ironwood bundle with outputs
 Measured for step 0(d) on 2027-01-01: since the Ironwood activation at height
 4,161,185, 1,686 version-6 transactions carried Ironwood actions and no Sapling parts.
 651 of them had transparent inputs and no transparent output, the shape of an HTLC
-spend that pays Ironwood. All of them are listed in compact blocks. Two sample
-transactions were also listed by every one of the five published servers that
-answered (of the nine in the coins file). The walk's negative answer therefore
-covers spends that pay Ironwood outputs too.
+spend that pays Ironwood. All 651 were found in compact blocks; that every such
+transaction is listed follows from the rule above. Two sample transactions were also
+listed by every one of the five published servers that answered (of the nine in the
+coins file). The walk's negative answer therefore covers spends that pay Ironwood
+outputs too.
 
 ## The three questions
 
@@ -156,13 +161,13 @@ R39.11.17, not the address-index one.
 - **Detection.** For each endpoint, probe once whether it serves a mined
   shielded-to-shielded transaction from the cache. A failure marks the endpoint "no
   transaction index" for the spend questions, in the way R39.11.4i marks "no address
-  index", with its own named condition. This is the decision D39.11.g asks for, so it
-  needs the maintainer's answer (open question 4).
+  index", with its own named condition. This is the decision D39.11.g asks for; the
+  maintainer decided that such an endpoint is excluded (open question 4).
 - **Already sent is unaffected** (see the previous section).
 - **Measured (step 0(b), 2027-01-01).** The five published servers that answered all
   served 23 of 23 mined version-6 transactions without a transparent output, so each
-  keeps its transaction index. The other four of the nine in the coins file did not
-  answer the probe's client at all, so they show nothing either way.
+  keeps its transaction index. The other four of the nine in the coins file could not
+  be reached over gRPC with the probe's client, so they show nothing either way.
 - **Unmined transactions.** A node serves those from its mempool without the index; that
   is to be verified in step 0(c). No answering server lacked the index, so step 0(c)
   could not be measured yet. The mempool step below therefore also gives a node
@@ -199,7 +204,7 @@ no delay.
   deleted with the blocks (R39.8.0al), and a discarded cache takes its rows with it
   (R39.8.0n). All swaps of the coin share the cache, so a poll or a second recovery
   never fetches a transaction twice, and an interrupted recovery resumes where it
-  stopped. Whether the rows survive a restart is open question 2.
+  stopped. The rows survive a restart (open question 2).
 
 ## Request rate and bounds
 
@@ -243,7 +248,7 @@ no delay.
 - **Order of sources for the spend questions**, until the last step: walk, then the
   address-index path, then Electrum. The walk goes first because each poll then costs
   less (usually no request, against at least four index reads), and because it does
-  not rest on the node defect R39.11.4d works around. Open question 1.
+  not rest on the node defect R39.11.4d works around. Decided (open question 1).
 
 ## What the walk cannot do
 
@@ -288,7 +293,7 @@ Each step is its own pull request and stays green on its own.
 3. **Block walk with cache and reorg handling** for the spend questions, with
    scripted-endpoint tests. The largest step.
 4. **Source order and the R39.11.28 update.** Small.
-5. **Mempool step** (optional, see open question 3).
+5. **Mempool step**, before step 7 (open question 3).
 6. **Field check.** A swap between two Reloaded nodes whose lists hold only endpoints
    without an address index and no `electrum_servers`, and a recovery of an old swap.
 7. **Retire the Electrum fallback (last step).** Remove R39.11.25, the fallback code and the
@@ -314,15 +319,21 @@ Each step is its own pull request and stays green on its own.
 
 ## Open questions
 
-All five are decisions for after 0.3.0-beta.1; none needed an answer before it.
+All five were answered by the maintainer on 2027-01-01, each as recommended below:
+the walk goes first; walk results are persisted next to the compact blocks; the
+mempool step comes before the Electrum fallback is retired; an endpoint that fails the
+transaction-index probe is excluded from the spend questions, and a coin with no
+endpoint that passes it refuses to start taker swaps; `electrum_servers` is ignored
+with one log line after the retirement.
 
 1. **Order of sources for the spend questions.** Walk first, then the index, then
    Electrum (recommended)? Or keep the index first until the field check?
 2. **Cached walk results.** Persist them next to the compact blocks, so they survive
    a restart (recommended)? Or keep them in memory only?
-3. **Mempool step.** Before Electrum is retired, for latency parity? Or after?
+3. **Mempool step.** Before Electrum is retired, for latency parity (recommended)? Or
+   after?
 4. **D39.11.g.** Should an endpoint without a transaction index be excluded from the
-   spend questions? Should a coin with no endpoint that passes the probe refuse to
-   start swaps?
+   spend questions (recommended: yes)? Should a coin with no endpoint that passes the
+   probe refuse to start taker swaps (recommended: yes)?
 5. **`electrum_servers` after retirement.** Ignore it with a log line (recommended,
    because wallet applications send it today)? Or reject it?

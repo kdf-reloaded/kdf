@@ -488,10 +488,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Plans touched
 
-- [`arrr-htlc-lightwalletd-txwalk`](docs/plans/arrr-htlc-lightwalletd-txwalk.md) — measurements of 2027-01-01 (steps
-  0(a), 0(b), 0(d) and 0(e)): a transaction that pays only Ironwood outputs is listed in compact blocks, so the walk's
-  negative answer covers Ironwood spends too. Every published server that answered keeps its transaction index. A
-  lookup takes tens of milliseconds, and a walk costs about 0.23 lookups per block. Step 0(c) stays open; in PR #812.
+- [`arrr-htlc-lightwalletd-txwalk`](docs/plans/arrr-htlc-lightwalletd-txwalk.md) — in progress, target 0.7.0
+  (maintainer's decision of 2026-12-30); its five open questions are answered as recommended. Measurements of
+  2027-01-01 (steps 0(a), 0(b), 0(d) and 0(e)): a transaction that pays only Ironwood outputs is listed in compact
+  blocks, so the walk's negative answer covers Ironwood spends too. Every published server that answered keeps its
+  transaction index. A lookup takes tens of milliseconds, and a walk costs about 0.23 lookups per block. Step 0(c)
+  stays open; in PR #812.
 - [`arrr-ironwood-compatibility`](docs/plans/arrr-ironwood-compatibility.md) — note of 2026-12-30: this project's
   maintainer reports that the Sapling deprecation is expected sooner than the Pirate team's answer of 2026-09-28
   said; in PR #785.
