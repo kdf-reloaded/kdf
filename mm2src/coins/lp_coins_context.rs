@@ -456,6 +456,14 @@ impl CoinsContext {
         self.evm_read_cache.use_test_clock(move || clock());
     }
 
+    /// The wakes of the maker balance watch of the EVM platform `platform` (CRD ch.35, status note of 2027-01-01 after
+    /// T35.78, item 9): one message each time `my_balance` with `fresh: true` stored an amount of the platform that
+    /// differs from the one stored before, at most one per 5 seconds. A later call replaces the channel, so only the
+    /// latest watch of the platform is woken.
+    pub fn evm_balance_wakes(&self, platform: &str) -> futures::channel::mpsc::UnboundedReceiver<()> {
+        self.evm_read_cache.balance_wakes(platform)
+    }
+
     /// Waits until no other activation of any of `tickers` is running and returns the guard that holds their
     /// activation locks (CRD ch.55 R55.1.12).
     ///
