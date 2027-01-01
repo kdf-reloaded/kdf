@@ -415,6 +415,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   next refresh and writes one warning line. Every other update error still cancels the order, as before. Detail: PR
   #804; CRD ch.42, status note of 2026-12-31 after R42.3.2.
 
+#### Solana
+
+- **A Solana withdraw that the network would refuse for its rent-exempt minimum is now refused at once.** A Solana
+  account that holds any SOL must hold at least the rent-exempt minimum of its size, which the node states. A SOL
+  withdraw that would leave less than that, but more than nothing, now answers `NotSufficientBalance`
+  with the minimum added to `required`; sending the whole balance with `max` still works. SOL sent to an address
+  that has no account yet must be at least the minimum, or the answer is `AmountTooLow` with the minimum as
+  `threshold`. An SPL token withdraw whose fee and rent would leave the SOL balance under the minimum answers
+  `NotSufficientPlatformBalanceForFee` with the minimum added to `required`. Before, such a withdraw was built and
+  answered normally, and the node refused it when it was sent. Detail: PR #PRNUM; plan `solana-support`, package
+  S6c; CRD ch.40, status note of 2027-01-01 after the finding "No rent guard on SOL" of R40.6B.10, and after
+  R40.6D.14.
+
 ### Tests
 
 - **A test on a local EVM chain counts the requests of a client loop.** It activates a platform coin and a token
@@ -526,7 +539,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   system-wide VPN or Tor hides the address (section "Privacy" of the plan); in PR #796.
 - [`solana-support`](docs/plans/solana-support.md) — SOL and SPL swaps planned for 0.7.0, built and tested on devnet;
   mainnet swaps stay off while no mainnet swap program is deployed; steps S6c, S6b (Token-2022), S11c, S11d and
-  S11f, in PR #723.
+  S11f, in PR #723; S6c (the rent-exempt guard) done in PR #PRNUM.
 - [`v2-swap-start`](docs/plans/v2-swap-start.md) — new, planning: the order of work toward starting new
   version-two swaps, the questions for the maintainer and for the Spec Reader, and a check of three older swap
   plans against what 0.5 and 0.6 built; in PR #720. Status note: in 0.7.0 step 6 covers the standard UTXO coins, the

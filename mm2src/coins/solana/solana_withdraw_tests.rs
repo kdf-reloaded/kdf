@@ -18,7 +18,12 @@ use std::time::Duration;
 
 const PASSPHRASE: &str = "spice describe gravity federal blast come thank unfair canal monkey style afraid";
 const FEE: u64 = 5_000;
+/// The scripted node's rent quote is `(128 + data_len) * RENT_PER_BYTE` lamports.
+const RENT_PER_BYTE: u64 = 6_960;
+/// The rent of a classic token account (165 bytes).
 const RENT: u64 = 2_039_280;
+/// The rent-exempt minimum of a wallet's account (0 bytes).
+const MINIMUM: u64 = 890_880;
 const SYSTEM_PROGRAM: Pubkey = Pubkey::new_from_array([0; 32]);
 
 fn mint() -> Pubkey { Pubkey::new_from_array([9; 32]) }
@@ -34,13 +39,12 @@ fn wallet_key() -> Keypair {
 fn wallet() -> Pubkey { wallet_key().pubkey() }
 
 /// What the scripted node knows: SOL balances, existing accounts with their owner program, token-account amounts
-/// as `(raw, decimals)`, the quoted fee and the quoted rent.
+/// as `(raw, decimals)` and the quoted fee. The rent is quoted by size, see [`RENT_PER_BYTE`].
 struct Script {
     sol: HashMap<Pubkey, u64>,
     accounts: HashMap<Pubkey, Pubkey>,
     token_amounts: HashMap<Pubkey, (u64, u8)>,
     fee: u64,
-    rent: u64,
 }
 
 impl Script {
@@ -50,7 +54,6 @@ impl Script {
             accounts: HashMap::new(),
             token_amounts: HashMap::new(),
             fee: FEE,
-            rent: RENT,
         }
     }
 
@@ -96,7 +99,13 @@ fn answer(script: &Script, method: &str, params: &Json) -> Reply {
             "value": { "blockhash": solana_hash::Hash::new_from_array([7; 32]).to_string(), "lastValidBlockHeight": 100 }
         })),
         "getFeeForMessage" => Reply::Result(json!({ "context": context, "value": script.fee })),
-        "getMinimumBalanceForRentExemption" => Reply::Result(json!(script.rent)),
+        "getMinimumBalanceForRentExemption" => match params.get(0).and_then(Json::as_u64) {
+            Some(len) => Reply::Result(json!((128 + len) * RENT_PER_BYTE)),
+            None => Reply::RpcError {
+                code: -32602,
+                message: "Invalid params",
+            },
+        },
         "getAccountInfo" => {
             let owner = pubkey_param(params, 0).and_then(|key| script.accounts.get(&key).copied());
             let value = owner.map_or(Json::Null, |owner| {
@@ -171,6 +180,14 @@ impl ScriptedNode {
     }
 
     fn was_called(&self, method: &str) -> bool { self.methods().iter().any(|name| name == method) }
+
+    /// The `data_len` of every rent quote asked, in order.
+    fn rent_sizes(&self) -> Vec<u64> {
+        self.params_of("getMinimumBalanceForRentExemption")
+            .iter()
+            .map(|params| params[0].as_u64().expect("a data length"))
+            .collect()
+    }
 }
 
 fn read_body(stream: &mut TcpStream) -> Json {
@@ -531,9 +548,11 @@ fn t40_6b_10_existing_destination_gets_the_transfer_only() {
     let fee = solana_fee_details(&details);
     assert_eq!(fee.rent_amount, 0.into());
     assert_eq!(fee.total_amount, fee.fee_amount);
-    assert!(
-        !node.was_called("getMinimumBalanceForRentExemption"),
-        "no rent is quoted"
+    // No rent is quoted for a token account; the rent guard reads the minimum of a wallet's account, as SOL is left.
+    assert_eq!(
+        node.rent_sizes(),
+        vec![0],
+        "no rent is quoted for a token account, the wallet's minimum once"
     );
     let wire = serde_json::to_value(&details.fee_details).expect("serializable");
     assert!(wire["rent_amount"] == "0", "the rent is the string 0");
@@ -1328,4 +1347,336 @@ fn error_member_sums_carry_nine_decimals() {
     ));
     let (body, _) = wire(&error);
     assert_eq!(body["error_data"]["required"], "0.000005000");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The rent guard (CRD ch.40 R40.6B.10, the finding "No rent guard on SOL", and its status note of plan package S6c):
+// a withdraw may leave the wallet nothing or at least the rent-exempt minimum of a wallet's account (0 bytes,
+// `MINIMUM` here), and a recipient without an account must receive at least that minimum.
+// ---------------------------------------------------------------------------------------------------------------
+
+fn lamports(units: u64) -> BigDecimal { units_to_amount(units, 9) }
+
+/// The scripted node quotes the test constants.
+#[test]
+fn rent_guard_the_scripted_rent_quotes() {
+    assert!(
+        (128 + SPL_TOKEN_ACCOUNT_LEN as u64) * RENT_PER_BYTE == RENT,
+        "a token account"
+    );
+    assert!(128 * RENT_PER_BYTE == MINIMUM, "a wallet's account");
+}
+
+/// SOL, sender side: a remainder of zero or of at least the minimum passes; a remainder one lamport below the
+/// minimum answers `NotSufficientBalance` with `required` = amount + fee + minimum, in nine decimals.
+#[test]
+fn rent_guard_sol_sender_remainder() {
+    let balance = 1_000_000_000;
+    let to = other_wallet().to_string();
+
+    // Remainder zero: the exact spend.
+    let (node, coin) = sol_node(balance);
+    let details = withdraw(&coin, request("SOL", &to, "0.999995", false)).expect("a withdraw");
+    assert!(
+        decode(&details).1[0].data == system_transfer_data(balance - FEE),
+        "the whole balance less the fee"
+    );
+    assert_eq!(node.rent_sizes(), vec![0], "the minimum of a wallet's account is read");
+
+    // Remainder one lamport below the minimum.
+    let amount = balance - FEE - (MINIMUM - 1);
+    let error = error_of(withdraw(
+        &coin,
+        request("SOL", &to, &lamports(amount).to_string(), false),
+    ));
+    assert!(
+        matches!(&error, WithdrawError::NotSufficientBalance { coin, available, required }
+            if coin == "SOL" && *available == dec("1") && *required == lamports(amount + FEE + MINIMUM)),
+        "{error:?}"
+    );
+    let (body, _) = wire(&error);
+    assert_eq!(body["error_data"]["required"], "1.000000001");
+    assert_eq!(body["error_data"]["available"], "1");
+
+    // Remainder exactly the minimum.
+    let amount = balance - FEE - MINIMUM;
+    let details = withdraw(&coin, request("SOL", &to, &lamports(amount).to_string(), false)).expect("a withdraw");
+    assert!(
+        decode(&details).1[0].data == system_transfer_data(amount),
+        "the amount is sent"
+    );
+}
+
+/// SOL `max` to another address leaves nothing and passes, also when the balance is small.
+#[test]
+fn rent_guard_sol_max_to_another_address_leaves_nothing() {
+    for balance in [1_000_000_000, MINIMUM + FEE] {
+        let (_node, coin) = sol_node(balance);
+        let details = withdraw(&coin, request("SOL", &other_wallet().to_string(), "0", true)).expect("a withdraw");
+        assert!(
+            decode(&details).1[0].data == system_transfer_data(balance - FEE),
+            "the balance less the fee"
+        );
+        assert_eq!(details.spent_by_me, lamports(balance));
+    }
+}
+
+/// SOL to the wallet itself: the transaction takes only the fee, so `required` is fee + minimum.
+#[test]
+fn rent_guard_sol_to_the_wallet_itself_counts_only_the_fee() {
+    let me = wallet().to_string();
+    let (_node, coin) = sol_node(500_000);
+    let error = error_of(withdraw(&coin, request("SOL", &me, "0.0001", false)));
+    assert!(
+        matches!(&error, WithdrawError::NotSufficientBalance { coin, available, required }
+            if coin == "SOL" && *available == lamports(500_000) && *required == lamports(895_880)),
+        "{error:?}"
+    );
+    let (body, _) = wire(&error);
+    assert_eq!(body["error_data"]["required"], "0.000895880");
+
+    // `max` to the wallet itself leaves the balance less the fee, so the guard applies too.
+    let error = error_of(withdraw(&coin, request("SOL", &me, "0", true)));
+    assert!(
+        matches!(&error, WithdrawError::NotSufficientBalance { required, .. } if *required == lamports(FEE + MINIMUM)),
+        "{error:?}"
+    );
+
+    // A balance of fee + minimum leaves exactly the minimum.
+    let (node, coin) = sol_node(895_880);
+    let details = withdraw(&coin, request("SOL", &me, "0.0001", false)).expect("a withdraw");
+    assert_eq!(details.received_by_me, dec("0.0001"));
+    assert!(
+        !node.was_called("getAccountInfo"),
+        "the wallet's own account is not tested as a recipient"
+    );
+}
+
+/// When the sender side and the recipient side both fail, the sender side answers.
+#[test]
+fn rent_guard_sol_sender_side_answers_first() {
+    let (_node, coin) = sol_node(500_000);
+    let error = error_of(withdraw(
+        &coin,
+        request("SOL", &other_wallet().to_string(), "0.0001", false),
+    ));
+    assert!(
+        matches!(&error, WithdrawError::NotSufficientBalance { coin, required, .. }
+            if coin == "SOL" && *required == lamports(100_000 + FEE + MINIMUM)),
+        "{error:?}"
+    );
+}
+
+/// SOL, recipient side: a recipient without an account must receive at least the minimum, `max` included; an
+/// existing account may receive any amount; an amount of at least the minimum makes no existence read.
+#[test]
+fn rent_guard_sol_recipient_without_an_account() {
+    let to = other_wallet().to_string();
+
+    let (node, coin) = sol_node(1_000_000_000);
+    let error = error_of(withdraw(
+        &coin,
+        request("SOL", &to, &lamports(MINIMUM - 1).to_string(), false),
+    ));
+    assert!(
+        matches!(&error, WithdrawError::AmountTooLow { amount, threshold }
+            if *amount == lamports(MINIMUM - 1) && *threshold == lamports(MINIMUM)),
+        "{error:?}"
+    );
+    let asked = node.params_of("getAccountInfo");
+    assert!(
+        asked.len() == 1 && asked[0][0] == to.as_str(),
+        "the recipient's account was read once"
+    );
+
+    // An amount of at least the minimum passes, without an existence read.
+    let (node, coin) = sol_node(1_000_000_000);
+    for amount in [MINIMUM, MINIMUM + 1] {
+        let details = withdraw(&coin, request("SOL", &to, &lamports(amount).to_string(), false)).expect("a withdraw");
+        assert!(
+            decode(&details).1[0].data == system_transfer_data(amount),
+            "the amount is sent"
+        );
+    }
+    assert!(!node.was_called("getAccountInfo"), "no existence read");
+
+    // An existing account gets a small amount.
+    let node = spawn(
+        Script::new()
+            .with_sol(wallet(), 1_000_000_000)
+            .with_account(other_wallet(), SYSTEM_PROGRAM),
+    );
+    let coin = sol_on(&node.url);
+    let details = withdraw(&coin, request("SOL", &to, "0.000000001", false)).expect("a withdraw");
+    assert!(
+        decode(&details).1[0].data == system_transfer_data(1),
+        "one lamport is sent"
+    );
+
+    // `max` below the minimum to a recipient without an account.
+    let (_node, coin) = sol_node(500_000);
+    let error = error_of(withdraw(&coin, request("SOL", &to, "0", true)));
+    assert!(
+        matches!(&error, WithdrawError::AmountTooLow { amount, threshold }
+            if *amount == lamports(500_000 - FEE) && *threshold == lamports(MINIMUM)),
+        "{error:?}"
+    );
+    // The same `max` to an existing account passes.
+    let node = spawn(
+        Script::new()
+            .with_sol(wallet(), 500_000)
+            .with_account(other_wallet(), SYSTEM_PROGRAM),
+    );
+    let coin = sol_on(&node.url);
+    assert!(
+        withdraw(&coin, request("SOL", &to, "0", true)).is_ok(),
+        "an existing account gets the max"
+    );
+}
+
+/// A request that fails a test of R40.6B.9 still gets that answer, and the minimum is not read.
+#[test]
+fn rent_guard_sol_keeps_the_earlier_answers() {
+    let to = other_wallet().to_string();
+    let (node, coin) = sol_node(500_000);
+    let error = error_of(withdraw(&coin, request("SOL", &to, "0.001", false)));
+    assert!(
+        matches!(&error, WithdrawError::NotSufficientBalance { required, .. } if *required == lamports(1_000_000 + FEE)),
+        "{error:?}"
+    );
+    let error = error_of(withdraw(&coin, request("SOL", &to, "0.0000000001", false)));
+    assert!(
+        matches!(&error, WithdrawError::AmountTooLow { threshold, .. } if *threshold == dec("0.000000001")),
+        "{error:?}"
+    );
+    let (_node_at_fee, coin_at_fee) = sol_node(FEE);
+    let error = error_of(withdraw(&coin_at_fee, request("SOL", &to, "0", true)));
+    assert!(
+        matches!(&error, WithdrawError::AmountTooLow { amount, threshold }
+            if *amount == 0.into() && *threshold == dec("0.000000001")),
+        "{error:?}"
+    );
+    assert!(node.rent_sizes().is_empty(), "no minimum is read");
+}
+
+/// SPL: what the fee and the rent leave of the SOL balance must be nothing or at least the minimum; one lamport
+/// below answers `NotSufficientPlatformBalanceForFee` with `required` = fee + rent + minimum, with and without a
+/// created destination.
+#[test]
+fn rent_guard_spl_sol_remainder() {
+    let to = other_wallet().to_string();
+    for (destination_exists, spent) in [(false, FEE + RENT), (true, FEE)] {
+        let script = |sol: u64| {
+            let script = Script::new().with_sol(wallet(), sol).with_token_account(
+                &wallet(),
+                &SPL_TOKEN_PROGRAM_ID,
+                12_500_000,
+                6,
+            );
+            if destination_exists {
+                script.with_token_account(&other_wallet(), &SPL_TOKEN_PROGRAM_ID, 0, 6)
+            } else {
+                script
+            }
+        };
+        let rent_quotes = if destination_exists { vec![] } else { vec![165] };
+
+        // One lamport below the minimum.
+        let node = spawn(script(spent + MINIMUM - 1));
+        let token = token_on(&node.url, SPL_TOKEN_PROGRAM_ID, 6);
+        let error = error_of(withdraw(&token, request("USDC", &to, "1", false)));
+        assert!(
+            matches!(&error, WithdrawError::NotSufficientPlatformBalanceForFee { coin, available, required }
+                if coin == "SOL" && *available == lamports(spent + MINIMUM - 1)
+                    && *required == lamports(spent + MINIMUM)),
+            "{error:?}"
+        );
+        let (body, _) = wire(&error);
+        let expected = with_nine(spent + MINIMUM);
+        assert!(body["error_data"]["required"] == expected.as_str(), "nine decimals");
+        assert_eq!(node.rent_sizes(), [rent_quotes.clone(), vec![0]].concat());
+
+        // Remainder zero: the minimum is not read.
+        let node = spawn(script(spent));
+        let token = token_on(&node.url, SPL_TOKEN_PROGRAM_ID, 6);
+        assert!(
+            withdraw(&token, request("USDC", &to, "1", false)).is_ok(),
+            "remainder zero"
+        );
+        assert_eq!(node.rent_sizes(), rent_quotes);
+
+        // Remainder exactly the minimum.
+        let node = spawn(script(spent + MINIMUM));
+        let token = token_on(&node.url, SPL_TOKEN_PROGRAM_ID, 6);
+        assert!(
+            withdraw(&token, request("USDC", &to, "1", false)).is_ok(),
+            "remainder the minimum"
+        );
+    }
+}
+
+/// `lamports` as SOL with nine decimals, the text of a sum member.
+fn with_nine(units: u64) -> String { format!("{}.{:09}", units / 1_000_000_000, units % 1_000_000_000) }
+
+/// SPL: SOL below fee plus rent still gets the earlier `required` (fee plus rent), and the minimum is not read.
+#[test]
+fn rent_guard_spl_keeps_the_earlier_answer() {
+    let node = spawn(Script::new().with_sol(wallet(), FEE + RENT - 1).with_token_account(
+        &wallet(),
+        &SPL_TOKEN_PROGRAM_ID,
+        12_500_000,
+        6,
+    ));
+    let token = token_on(&node.url, SPL_TOKEN_PROGRAM_ID, 6);
+    let error = error_of(withdraw(
+        &token,
+        request("USDC", &other_wallet().to_string(), "1", false),
+    ));
+    assert!(
+        matches!(&error, WithdrawError::NotSufficientPlatformBalanceForFee { required, .. }
+            if *required == lamports(FEE + RENT)),
+        "{error:?}"
+    );
+    assert_eq!(node.rent_sizes(), vec![165], "the token account's rent only");
+}
+
+/// The wire form of each refusal of the rent guard: the error token, the data members and HTTP 400.
+#[test]
+fn rent_guard_refusals_on_the_wire() {
+    let to = other_wallet().to_string();
+    let (_node, coin) = sol_node(500_000);
+    let sender = error_of(withdraw(&coin, request("SOL", &to, "0.0001", false)));
+    let (_node, coin) = sol_node(1_000_000_000);
+    let recipient = error_of(withdraw(&coin, request("SOL", &to, "0.0001", false)));
+    let node = spawn(Script::new().with_sol(wallet(), FEE + RENT + 1).with_token_account(
+        &wallet(),
+        &SPL_TOKEN_PROGRAM_ID,
+        12_500_000,
+        6,
+    ));
+    let token = token_on(&node.url, SPL_TOKEN_PROGRAM_ID, 6);
+    let platform = error_of(withdraw(&token, request("USDC", &to, "1", false)));
+    for (error, token, members) in [
+        (&sender, "NotSufficientBalance", &["coin", "available", "required"][..]),
+        (&recipient, "AmountTooLow", &["amount", "threshold"][..]),
+        (
+            &platform,
+            "NotSufficientPlatformBalanceForFee",
+            &["coin", "available", "required"][..],
+        ),
+    ] {
+        let (body, status) = wire(error);
+        assert!(body["error_type"] == token, "the error token: {token}");
+        assert!(
+            keys_of(&body["error_data"]) == names(members),
+            "the data members: {token}"
+        );
+        assert!(status == StatusCode::BAD_REQUEST, "HTTP 400: {token}");
+    }
+    let (body, _) = wire(&recipient);
+    assert_eq!(body["error_data"]["amount"], "0.0001");
+    assert_eq!(body["error_data"]["threshold"], "0.00089088");
+    let (body, _) = wire(&platform);
+    assert_eq!(body["error_data"]["coin"], "SOL");
+    assert_eq!(body["error_data"]["required"], "0.002935160");
 }

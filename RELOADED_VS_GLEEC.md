@@ -293,9 +293,15 @@ The developer-facing rule (mandatory for AI assistants, strong recommendation fo
   - a recipient that is a token account is refused with `InvalidAddress`;
   - a Token-2022 token is refused at activation with a text that says so;
   - `AmountTooLow` for an SPL token names one smallest unit of the token's
-    decimals as its threshold, not one lamport.
+    decimals as its threshold, not one lamport;
+  - a withdraw that would leave the SOL balance above zero but under the
+    rent-exempt minimum, or send SOL under that minimum to an address with no
+    account, is refused with `NotSufficientBalance`,
+    `NotSufficientPlatformBalanceForFee` or `AmountTooLow`; GLEEC KDF builds
+    it, and the node refuses it when it is sent.
   No switch: none of these is a compatibility target. CRD ch.40 D40.6B.2 to
-  D40.6B.6; PR #425.
+  D40.6B.6; PR #425; the rent-exempt minimum: CRD ch.40, status note of
+  2027-01-01 after R40.6B.10, PR #PRNUM.
 - **Sums in Solana withdraw answers.** Members that add or subtract two
   amounts carry the coin's full decimals: `spent_by_me` and
   `my_balance_change` of a SOL withdraw, `my_balance_change` of an SPL

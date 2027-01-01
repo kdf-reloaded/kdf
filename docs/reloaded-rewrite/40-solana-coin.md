@@ -1213,6 +1213,37 @@ withdraw answers `Transport` (HTTP 502, string).
 > `getMinimumBalanceForRentExemption` and answer a structured error at
 > withdraw time.
 
+> *Reloaded status (clean side, 2027-01-01; own design, plan package S6c):*
+> this project applies the finding's proposed fix (PR #PRNUM). `minimum`
+> below is the node's `getMinimumBalanceForRentExemption` for an account of
+> 0 bytes, read from the same node as the withdraw's other reads;
+> `remainder` is the wallet's SOL balance less everything the transaction
+> takes from it (the fee, the amount unless the recipient is the wallet
+> itself, and for a token the rent of a created account).
+>
+> - *SOL withdraw, sender side.* When the remainder is above zero and below
+>   the minimum, the answer is `NotSufficientBalance` (HTTP 400,
+>   `{coin, available, required}`), `required` being what the transaction
+>   takes from the wallet plus the minimum, as a sum (R40.2A.4): the amount
+>   and the fee, or only the fee when the recipient is the wallet itself. A
+>   `max` withdraw leaves nothing and is not refused on this ground.
+> - *SOL withdraw, recipient side.* When the recipient has no account and
+>   the amount is below the minimum, the answer is `AmountTooLow`
+>   (`{amount, threshold}`), `threshold` being the minimum. This applies to
+>   `max` as well. An existing recipient account is not tested.
+> - *SPL withdraw.* When the SOL remainder is above zero and below the
+>   minimum, the answer is `NotSufficientPlatformBalanceForFee`, `required`
+>   being the fee plus the rent plus the minimum, as a sum.
+> - These tests come after the ones R40.6B.9 and R40.6B.10 already make, so
+>   an answer those give is unchanged. When both SOL tests fail, the sender
+>   side answers.
+> - *The chain's rule these tests follow* (public validator source, read on
+>   2027-01-01): a transaction may not leave an account with a balance above
+>   zero and below the minimum when that account did not exist before the
+>   transaction or the transaction lowered its balance; an existing account
+>   may receive any amount. So the sender side applies to every wallet, and
+>   an existing recipient account is not tested.
+
 **R40.6B.11** *Token-2022 withdraw.* For a token whose `program_id` is not
 the classic Token program the transfer cannot be built, and the answer is
 `InternalError` (HTTP 500, string). The request gets that far only if the
@@ -2271,6 +2302,12 @@ not exist. A swap is admitted only when the SOL balance covers, on the sending
 side, the payment's fee, its rent deposits and one refund's fee (and the taker
 fee's figures for a taker), and on the receiving side one claim's fee and, for
 SPL, the rent of its token account when it has none.
+
+> *Reloaded status (clean side, 2027-01-01; own design, plan package S6c):*
+> the sending side's admission also covers the rent-exempt minimum of the
+> wallet's own account (an account of 0 bytes), which must stay in the
+> wallet after the payment and the taker fee. It is not spent, so it is not
+> part of the fee answers. PR #PRNUM.
 
 **R40.6D.15 (floors).** The minimum trading volume stays 0.00777 for SOL and
 every SPL token (§40.6A); the minimum transaction amounts are those of S3 (one
