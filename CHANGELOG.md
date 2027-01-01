@@ -466,6 +466,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   section 8.3 says what a party's own node does for its claim, and section 7.9 says which claim of the maker a
   watcher job sends again when the maker replaces it. Section 4.3 names, as planned for 0.7.0, the amounts of the
   three version-two outputs and what a watcher sees and checks of them. No code changed. Detail: PR #808.
+- **The watcher architecture document says which claim of the maker a v1 taker job works with.**
+  [`docs/WATCHER_ARCHITECTURE.md`](docs/WATCHER_ARCHITECTURE.md), section 7.9, now says that every wait of a v1
+  taker job works with the current claim of the taker payment, also after the maker raised the fee of that claim
+  (built in PR #809). Section 12 lists this as built, and the open point it named before is gone. No code changed.
+  Detail: PR #NNN.
 - **The network configuration says what a UTXO coin read through its own daemon needs.** The new section [A UTXO coin
   read through its own daemon](docs/NETWORK_CONFIG.md#a-utxo-coin-read-through-its-own-daemon) names the daemon's
   wallet with the node's address in it, the import of each swap payment's address with `importaddress`, and the legacy
