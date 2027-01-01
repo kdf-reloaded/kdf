@@ -36,7 +36,7 @@ const REFUSAL: &str = "the scripted daemon does not answer";
 /// The methods a daemon answers so that the start-height read of its coin succeeds.
 const BLOCK: &[&str] = &["getblockcount"];
 /// The methods a daemon answers so that the start-height read and the send-fee estimate of its coin succeed.
-const BLOCK_AND_SEND_FEE: &[&str] = &["getblockcount", "listunspent", "importaddress"];
+pub(super) const BLOCK_AND_SEND_FEE: &[&str] = &["getblockcount", "listunspent", "importaddress"];
 
 /// The unspent outputs a daemon lists unless a test gives its own: one, larger than any volume of these tests.
 const ONE_LARGE_UNSPENT: &[&str] = &["100"];
@@ -44,7 +44,7 @@ const ONE_LARGE_UNSPENT: &[&str] = &["100"];
 /// A loopback native daemon that answers the methods `answered` and refuses every other one. It lists the unspent
 /// outputs of the wallet it was given, as decimal amounts in this order, and records the name of every method it is
 /// asked. Its thread stops when the value is dropped.
-struct Daemon {
+pub(super) struct Daemon {
     port: u16,
     stop: Arc<AtomicBool>,
     asked: Arc<Mutex<Vec<String>>>,
@@ -133,7 +133,7 @@ impl Daemon {
     fn start(answered: &'static [&'static str]) -> Daemon { Daemon::start_listing(answered, ONE_LARGE_UNSPENT) }
 
     /// A daemon that lists the unspent outputs `unspents`.
-    fn start_listing(answered: &'static [&'static str], unspents: &'static [&'static str]) -> Daemon {
+    pub(super) fn start_listing(answered: &'static [&'static str], unspents: &'static [&'static str]) -> Daemon {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind the scripted daemon");
         let port = listener.local_addr().unwrap().port();
         listener.set_nonblocking(true).unwrap();
@@ -160,7 +160,7 @@ impl Daemon {
 
     /// The UTXO coin `ticker` of the node `ctx` over this daemon, with a fixed fee rate. A coin that forces the
     /// node's minimum relay fee reads that fee for the estimate of the fee to spend a payment of the coin.
-    fn coin(&self, ctx: &MmArc, ticker: &str, force_min_relay_fee: bool) -> MmCoinEnum {
+    pub(super) fn coin(&self, ctx: &MmArc, ticker: &str, force_min_relay_fee: bool) -> MmCoinEnum {
         let confpath = std::env::temp_dir().join(format!("kdf-v2-start-read-{}.conf", Uuid::new_v4()));
         std::fs::write(
             &confpath,

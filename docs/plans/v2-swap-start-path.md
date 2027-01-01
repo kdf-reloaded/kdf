@@ -147,6 +147,9 @@ In short, from ch.13 §13.7B and the ch.52 note after R5 (the rows `v2.6.0-beta`
    funding amount: the volume, the dex fee and the premium (CRD ch.52, second status note of 2026-12-31 after
    R12). It is tested for UTXO taker coins. Whether the estimate of an ERC20 taker coin includes an approve stays
    with this held step.
+   *Progress 2027-01-01:* the balance check of `buy` and `sell` and `trade_preimage` ask the same estimate before
+   the swap when this node would put the tag `2` on the order, in PR #805 (CRD ch.52, status note of 2027-01-01
+   after R12).
 3. **The faster repeats** of section 3 item 8.
    *Progress 2026-12-31:* built in PR #802, as section 3 item 8 states, for the two taker messages only; the
    180 seconds count from the first broadcast of each repeat (CRD ch.52, status note of 2026-12-31 after R52).
