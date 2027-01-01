@@ -697,23 +697,29 @@ These changes are not in a release yet. Six details are particular to these jobs
   refunded, and between two reads of the secret. A pause in a wait that follows the taker payment, and a pause
   between two reads of the secret, never runs past the bound it waits for.
 - **Jobs stored by an earlier version** resume with a spread of 0 and with the job end of section 7.8.
-- **A maker's claim that changes.** A maker's node may replace its pending claim of the taker payment by one with
-  a higher fee (section 8.3), so the claim that spends the taker payment can change its identifier before it is
-  mined. In the wait that follows the taker payment, each round takes the claim that its search finds: the latest
-  one is the one sent again and the one asked whether it is final. In the wait for the taker's own claim, and in
-  the wait for a claim of the maker payment to be final, the job keeps the claim it found first. It sends those
-  bytes again, which a node that holds a replacement refuses, and it asks whether that transaction is final.
-  A kept claim that was replaced never answers final, so a job in the second of these waits is not settled by the
-  replacement and runs to its end (section 7.8). Whether these two waits take the claim of each round as well is
-  an open point.
+- **A maker's claim that changes (PR #809).** A maker's node may replace its pending claim of the taker payment by
+  one with a higher fee (section 8.3), so the claim that spends the taker payment can change its identifier before
+  it is mined. Every wait of the job works with the current claim. In the wait that follows the taker payment,
+  each round takes the claim that its search finds. In the wait for the taker's own claim, in the read of the
+  secret and in the wait for a claim of the maker payment to be final, a round that needs the finality of the
+  maker's claim, while that claim is not known final, searches the taker payment once. A claim found there is the
+  current claim: its finality is asked, and it takes the place of the claim held so far in that wait and in the
+  waits that follow, so the watcher also sends the current claim again and passes it on. Any other answer (the
+  taker payment not spent, a refund of it, an answer that is not clear, or a failed search) leaves the claim not
+  known final for that round, and the claim held so far stays. A claim that answered final is kept and not asked
+  again, and a claim that is not replaced reads as before. The read of the secret keeps reading the claim it was
+  given, because the secret is the same in every variant of the claim. The cost is at most one search of the taker
+  payment per round of these three waits. A search that keeps failing, or keeps finding no claim, leaves the claim
+  not known final; the wait for a claim of the maker payment to be final then runs to the job's end (section 7.8).
 
 A deadline says by when an action starts at the latest. It never stops an action that is still possible after it,
 such as a refund of the taker payment after the maker payment was refunded, or a resend of a transaction already
 sent.
 
 Sources: [CRD ch.09][ch09], §9.10B B8 and the status notes of 2026-12-26 ("the maker's claim is sent again" and
-"after a refund"), 2026-12-27 (both) and 2026-12-30; [plan `v1-watchers-more-families`][p-v1f], the progress notes of
-2026-12-26, 2026-12-27 and 2026-12-28.
+"after a refund"), 2026-12-27 (both), 2026-12-30 and 2027-01-01 ("the finality of the maker's claim is read from the
+current spend of the taker payment"); [plan `v1-watchers-more-families`][p-v1f], the progress notes of 2026-12-26,
+2026-12-27, 2026-12-28 and 2027-01-01.
 
 ### 7.10 A worked timeline
 
@@ -851,7 +857,8 @@ itself. None of it is a watcher's rule, and none of it is in a release yet.
   ends the raises of that claim (PR #793). The setting `claim_replaceable` is gone.
 - **What this means for a watcher.** The maker's claim of the taker payment can change its identifier before it
   is mined. A watcher reads a spend by its branch and its secret, not by an identifier (section 4.1), so a
-  replaced claim gives it the same secret. Section 7.9 says which claim a v1 taker job sends again and asks about.
+  replaced claim gives it the same secret. A v1 taker job works with the current claim in every wait: it is the
+  claim sent again and the claim whose finality is asked (section 7.9).
   The claim that a taker prepares for a watcher stays final (section 5.1).
 
 Sources: [plan `claim-care-by-chain-time`][p-cc], steps A1 and A2; [plan
@@ -1035,6 +1042,7 @@ Built on `dev`:
 | A spend of a UTXO swap payment is read by the branch its script takes, and the secret by its hash; the watcher's searches use it (section 4.1) | [CRD ch.51][ch51], status note of 2026-12-30 at the end of §51.6E; PR #768 | not released yet |
 | A party's own node cares for its claim until the chain decides, in v1 and v2 (section 8.3) | plan [`claim-care-by-chain-time`][p-cc], steps A1 and A2; PR #782, PR #794 | not released yet |
 | A node's own v1 claim is replaceable and its fee rises; the claim prepared for a watcher stays final (sections 5.1 and 8.3) | plan [`legacy-claim-finality-and-fee-raise`][p-lcf]; PR #793, PR #797 | not released yet |
+| For the v1 taker jobs: the finality of the maker's claim is read from the current spend of the taker payment, so a claim replaced by a fee raise is found final (section 7.9) | plan [`v1-watchers-more-families`][p-v1f], step 1, progress note of 2027-01-01; [CRD ch.09][ch09] §9.10B, status note of 2027-01-01; PR #809 | not released yet |
 | A coin signed by a hardware wallet is refused for swaps (section 4.4) | [CRD ch.05][ch05], status note of 2026-12-30 after R56; PR #775 | not released yet |
 | What the v2 jobs build on: the v2 swap starts between two standard UTXO coins of KDF Reloaded nodes; a send the node already has counts as sent; the funding and the maker payment are saved before their broadcast; each side checks that the other's transaction is seen (section 8.2) | plan [`v2-swap-start-path`][p-v2sp], step 1; PR #745, PR #748, PR #758, PR #773, PR #781 | not released yet |
 | Coin reads for the v2 jobs: a v2 spend is read by the branches its script takes, and the taker's refund of its funding by lock time takes the lock-time branch (section 4.3) | [CRD ch.15][ch15], the two status notes of 2026-12-30; PR #783, PR #791 | not released yet |
@@ -1050,7 +1058,6 @@ Planned:
 | v1 refund-only jobs for QRC20 and TRON; EVM and ERC-20 through the reward form | the same plan, steps 6 and 7 |
 | v2 jobs: coin methods and the watcher side (phase 1), the party side (phase 2), lab tests (phase 3) | [`v2-swap-watchers`][p-v2], target 0.7.0, next to plan [`v2-swap-start`][p-v2s] |
 | The v2 amounts, for 0.7.0: the premium is the fee of the conversion, the taker payment is exactly the volume plus the dex fee, and the maker pays only within about 150 seconds of the funding information (section 4.3) | decided; its own PR is in progress and brings the plan text and the CRD note |
-| Open point of the v1 taker jobs: which claim of the maker two of the waits keep when that claim is replaced (section 7.9) | not decided |
 | New v2 contracts that let a watcher act on an EVM leg, and v2 swaps with an EVM coin | after 0.7.0; [`v2-swap-watchers`][p-v2], section 10 and decision 23 |
 
 The binding rules of the v2 design are written into the CRD with its first build step, as a section next to
