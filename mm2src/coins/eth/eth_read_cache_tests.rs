@@ -1102,27 +1102,31 @@ fn order_gas_price(chain: &Chain, coin: &EthCoin) -> U256 {
 #[test]
 fn t57_18_a_legacy_only_chain_sends_no_fee_history_at_order_time_and_every_source_elsewhere() {
     within_limit(|| {
-        for (platform, history_at_order_time) in [
-            (json!({ "max_eth_tx_type": 0 }), 0),
+        for (platform, history_at_order_time, case) in [
+            (json!({ "max_eth_tx_type": 0 }), 0, "max_eth_tx_type 0"),
             // An absent key reads as 0 (chapter 35 D35.7), as for the RBTC and SBCH entries of the coins file.
-            (json!({}), 0),
-            (json!({ "max_eth_tx_type": 2 }), 1),
+            (json!({}), 0, "max_eth_tx_type absent"),
+            (json!({ "max_eth_tx_type": 2 }), 1, "max_eth_tx_type 2"),
             // A coin with `fee_estimate_cache_secs` 0 reads every source, as GLEEC KDF does.
-            (json!({ "max_eth_tx_type": 0, "fee_estimate_cache_secs": 0 }), 1),
+            (
+                json!({ "max_eth_tx_type": 0, "fee_estimate_cache_secs": 0 }),
+                1,
+                "max_eth_tx_type 0 with fee_estimate_cache_secs 0",
+            ),
         ] {
             let chain = chain_with(platform.clone(), json!({}));
             trade_fee_rpc(&chain, "JST");
-            assert_eq!(chain.node.count("eth_gasPrice"), 1, "{platform}");
-            assert_eq!(chain.node.count("eth_feeHistory"), history_at_order_time, "{platform}");
+            assert_eq!(chain.node.count("eth_gasPrice"), 1, "{case}");
+            assert_eq!(chain.node.count("eth_feeHistory"), history_at_order_time, "{case}");
             // A swap transaction asks every source.
             chain.node.clear();
             swap_gas_price(&chain);
-            assert_eq!(chain.node.count("eth_feeHistory"), 1, "{platform}");
+            assert_eq!(chain.node.count("eth_feeHistory"), 1, "{case}");
             // So do the fee fields of a gas-limit estimation inside an order-posting request (chapter 56 R6).
             chain.node.clear();
             let estimation_fee = chain.eth.fresh_estimation_fee(EstimationFeeSource::Legacy).compat();
             block_on(with_request_fee_scope(&chain.ctx, estimation_fee)).unwrap();
-            assert_eq!(chain.node.count("eth_feeHistory"), 1, "{platform}");
+            assert_eq!(chain.node.count("eth_feeHistory"), 1, "{case}");
         }
     });
 }
@@ -1394,7 +1398,10 @@ fn t57_19_a_failed_order_time_taker_fee_estimate_is_explained_by_the_balances_an
         chain.node.estimate_fails.store(true, Ordering::SeqCst);
         let (fee, counts) = order_taker_fee(&chain, &chain.jst);
         let error = fee.unwrap_err();
-        assert!(error.contains("available 0"), "{error}");
+        assert!(
+            error.contains("available 0"),
+            "a failed estimate is explained by the balances"
+        );
         assert_eq!(counts[2], 1);
         let (fee, counts) = order_taker_fee(&chain, &chain.jst);
         assert!(fee.is_err());
@@ -1405,7 +1412,10 @@ fn t57_19_a_failed_order_time_taker_fee_estimate_is_explained_by_the_balances_an
         chain.node.fees_fail.store(true, Ordering::SeqCst);
         let (fee, counts) = order_taker_fee(&chain, &chain.jst);
         let error = fee.unwrap_err();
-        assert!(!error.contains("available"), "{error}");
+        assert!(
+            !error.contains("available"),
+            "a fee that cannot be fetched is not explained by the balances"
+        );
         assert_eq!(counts, [1, 0, 0]);
     });
 }

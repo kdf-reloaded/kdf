@@ -197,9 +197,12 @@ fn t35_77_the_bots_refresh_pass_resolves_the_gas_price_of_a_chain_once() {
     evm.state.clear();
     bot_pass(&node);
     let octx = node.octx();
-    for order in [uuid, second.uuid] {
+    for (order, case) in [
+        (uuid, "the bot updated the first order and did not cancel it"),
+        (second.uuid, "the bot updated the second order and did not cancel it"),
+    ] {
         let kept = octx.maker_orders_ctx.lock().get_order(&order).is_some();
-        assert!(kept, "the bot updated {order} and did not cancel it");
+        assert!(kept, "{case}");
     }
     assert!(
         evm.state.count(&balance_of(JST)) >= 1,
@@ -397,22 +400,19 @@ fn t35_78_an_hour_of_a_token_on_its_own_node_set_with_a_moving_base_fee_stays_wi
 fn t35_78_an_hour_of_an_l2_like_chain_stays_within_the_bounds() {
     for (prices, bound) in [(GasPrices::L2NearZeroBaseFee, 60), (GasPrices::L2MovingBaseFee, 260)] {
         let hour = bnb_like_hour(prices, false);
+        let name = prices.name();
         let count = |method: &str| hour.by_method.get(method).copied().unwrap_or(0);
         assert!(
             count("eth_gasPrice") <= bound,
-            "{prices:?}: eth_gasPrice {}",
+            "{name}: eth_gasPrice {}",
             count("eth_gasPrice")
         );
         assert!(
             count("eth_feeHistory") <= bound,
-            "{prices:?}: eth_feeHistory {}",
+            "{name}: eth_feeHistory {}",
             count("eth_feeHistory")
         );
-        assert_eq!(
-            count("eth_estimateGas"),
-            0,
-            "{prices:?}: the allowance needs no approve"
-        );
+        assert_eq!(count("eth_estimateGas"), 0, "{name}: the allowance needs no approve");
     }
 }
 
@@ -444,6 +444,17 @@ impl GasPrices {
     /// Whether the drive runs the bot's pass and the order loop's re-check at the same time, as a node does, so that
     /// two order-time requests can miss the shared gas-price reading together.
     fn concurrent(self) -> bool { matches!(self, GasPrices::L2NearZeroBaseFee | GasPrices::L2MovingBaseFee) }
+
+    /// The fixed name of the case, for the texts of the assertions and the printed counts.
+    fn name(self) -> &'static str {
+        match self {
+            GasPrices::Bnb => "BNB-like",
+            GasPrices::WanderByOnePercent => "wandering by 1 percent",
+            GasPrices::MovingBaseFee => "Arbitrum-like",
+            GasPrices::L2NearZeroBaseFee => "L2, base fee near zero",
+            GasPrices::L2MovingBaseFee => "L2, moving base fee",
+        }
+    }
 }
 
 /// The counts of one simulated hour.
@@ -458,6 +469,7 @@ struct HourCounts {
 /// the check of a `sell` of JST for ETH with each bot pass when `sells`: the requests of every caller, by method. The
 /// counts by caller and method are printed.
 fn bnb_like_hour(prices: GasPrices, sells: bool) -> HourCounts {
+    let name = prices.name();
     // The chain's members are those of the platform's entry; the token takes them from there.
     let platform = match prices {
         GasPrices::Bnb | GasPrices::WanderByOnePercent => json::json!({ "avg_blocktime": 0.45, "max_eth_tx_type": 0 }),
@@ -534,7 +546,7 @@ fn bnb_like_hour(prices: GasPrices, sells: bool) -> HourCounts {
         octx.wait_trie_ops_flushed();
         node.published();
     }
-    println!("T35.78 {prices:?} sells={sells} the bot placed its order again {replaced} times");
+    println!("T35.78 {name} sells={sells} the bot placed its order again {replaced} times");
     assert!(
         octx.maker_orders_ctx.lock().get_order(&uuid).is_some(),
         "the order stayed for the hour"
@@ -555,7 +567,7 @@ fn bnb_like_hour(prices: GasPrices, sells: bool) -> HourCounts {
                     .unwrap_or(0);
                 let count = count - earlier;
                 if count > 0 {
-                    println!("T35.78 {prices:?} sells={sells} {set} {caller} {method} {count}");
+                    println!("T35.78 {name} sells={sells} {set} {caller} {method} {count}");
                     *hour.by_method.entry(method.clone()).or_default() += count;
                     *hour
                         .by_node_set
@@ -569,7 +581,7 @@ fn bnb_like_hour(prices: GasPrices, sells: bool) -> HourCounts {
     }
     let total: u64 = hour.by_method.values().sum();
     println!(
-        "T35.78 {prices:?} sells={sells} total {total} {:?} by node set {:?}",
+        "T35.78 {name} sells={sells} total {total} {:?} by node set {:?}",
         hour.by_method, hour.by_node_set
     );
     hour

@@ -1593,15 +1593,22 @@ mod tests {
     /// estimate keep the exact comparison.
     #[test]
     fn t38_6_6k_2_the_band_never_applies_to_another_kind() {
-        for kind in [
-            FeeReadKind::UtxoFeeEstimate,
-            FeeReadKind::UtxoRelayFee,
-            FeeReadKind::EvmFeePerGas { gas_service: false },
+        for (kind, case) in [
+            (FeeReadKind::UtxoFeeEstimate, "the UTXO estimate is not doubled"),
+            (FeeReadKind::UtxoRelayFee, "the UTXO relay fee is not doubled"),
+            (
+                FeeReadKind::EvmFeePerGas { gas_service: false },
+                "the EIP-1559 estimate is not doubled",
+            ),
         ] {
             let (cache, now) = adaptive_cache(15);
             wei_reading(&cache, &now, kind, 0, GWEI);
-            assert_eq!(wei_reading(&cache, &now, kind, 15, GWEI + 1), (GWEI + 1, true));
-            assert!(wei_reading(&cache, &now, kind, 15, GWEI + 1).1, "{kind:?}: not doubled");
+            assert_eq!(
+                wei_reading(&cache, &now, kind, 15, GWEI + 1),
+                (GWEI + 1, true),
+                "{case}"
+            );
+            assert!(wei_reading(&cache, &now, kind, 15, GWEI + 1).1, "{case}");
         }
     }
 
