@@ -493,6 +493,14 @@ The activation parameter `require_local_daemon` (boolean, default `true`) says w
   as the daemon answers. Until then every request fails with a text about the daemon, and a missing address gives
   the import text above. The node does not fall back to Electrum servers.
 
+  The activation response keeps its usual fields, but nothing in it was read from the daemon. `enable` gives
+  `balance` and `unspendable_balance` as `"0"`. The task methods give `current_block` as `0` and a `wallet_balance`
+  with zero balances: for a single-address key the node's own address, for an HD wallet an empty list of accounts.
+  `enable_bch_with_tokens` gives `current_block` as `0` and, when it is asked for balances, zero balances for BCH
+  and for each SLP token. These zeros are placeholders, not a balance. Every such response then carries
+  `"daemon_read_deferred": true`, a key that is absent in every other case. A wallet that sees it reads the balance
+  with `my_balance` before it shows one. The coin stays enabled.
+
 For the `enable` method the parameter sits at the top level of the request; for the task methods, in
 `activation_params` beside `"mode"`. A value that is not a boolean refuses the activation with a text that names the
 key.
@@ -500,7 +508,8 @@ key.
 Known limit: a coin in native mode with a Trezor keeps the earlier form. It uses the daemon's default wallet with
 `importaddress`, so it needs a daemon with a legacy wallet (Bitcoin Core 29 or earlier). Some releases create a legacy
 wallet only on request: on Bitcoin Core 27, for example, `createwallet` with `descriptors` set to `false` needs the
-daemon option `-deprecatedrpc=create_bdb`. Shielded coins are not changed.
+daemon option `-deprecatedrpc=create_bdb`. Such a coin does not check its address at activation, so
+`require_local_daemon` has no effect on it. Shielded coins are not changed.
 
 GLEEC compatibility: the node's own wallet, the check of its address at activation and `require_local_daemon` are
 Reloaded-original; the reference was not checked. See [`GLEEC_COMPATIBILITY.md`](GLEEC_COMPATIBILITY.md).

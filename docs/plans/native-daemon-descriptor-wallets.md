@@ -47,11 +47,17 @@ R38.6.9b); no cleared sentence is edited.
    default `true`:
    - `true`: the activation must reach the daemon. It takes the wallet by decision 4 and checks the node's own address
      by decision 3. When the daemon cannot be asked, the activation fails with a text that says so for the coin.
-   - `false`: the activation asks the daemon nothing, as before this plan. The wallet is taken and the own address
+   - `false`: the activation asks the daemon nothing. The wallet is taken and the own address
      checked at the first request that reaches the daemon. A failure there is not kept: each later request tries
      again, so the coin works as soon as the daemon answers. Until then each request fails with a text that says the
      daemon could not be used, and a missing own address gives the text of decision 3. The node does not fall back to
      Electrum servers (decision of 2026-12-31 on the meaning of `false`).
+   - The response to an activation with `false` (maintainer's decision of 2027-01-01): the usual shape, with
+     placeholders where the daemon would be read. `enable` gives `balance` and `unspendable_balance` as `"0"`; the
+     task methods give `current_block` `0` and a `wallet_balance` with zero balances (a single-address key: its own
+     address; an HD wallet: an empty list of accounts); `enable_bch_with_tokens` gives `current_block` `0` and,
+     when balances are asked for, zero balances for BCH and each SLP token. All add `"daemon_read_deferred": true`,
+     absent in every other case. The coin stays enabled. Wallets read the key and then the balance with `my_balance`.
    The CHANGELOG names the switch and its default in the breaking change of decision 5.
 7. **Native mode with a Trezor.** The Trezor path has no address of its own when the coin is built, so decision 3
    cannot apply to it. It is not changed in step 2 and keeps the legacy form: native mode with a Trezor needs a
@@ -149,7 +155,8 @@ R38.6.9b); no cleared sentence is edited.
 - Unit tests for decision 6: `require_local_daemon` absent, `true` and `false`; a daemon that cannot be asked at an
   activation with `true`; `false` with the daemon down at the activation and up later; `false` with the own address
   missing at the first request and imported after it; a value that is not a boolean; two first requests at once take
-  one wallet.
+  one wallet; `enable` and `enable_utxo` with `false` and the daemon down succeed with the placeholder zeros and
+  `"daemon_read_deferred": true`, and with `true` carry no such key.
 - What the lab rows above must also show, because no unit test can (step 2 chose these from the daemon's documented
   answers):
   - on Bitcoin Core 30, `getaddressinfo` answers `ismine` true for an address imported with an `addr()` descriptor

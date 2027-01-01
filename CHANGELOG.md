@@ -20,6 +20,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   before. The new activation parameter `require_local_daemon` (default `true`) fails the activation when the daemon
   cannot be reached; with `false` the activation asks the daemon nothing, the wallet and the address are checked at
   the first request that reaches it, and until then each request fails. It does not fall back to Electrum servers.
+  Such an activation still answers in the usual shape, with zero balances and `current_block` `0` as placeholders,
+  and adds `"daemon_read_deferred": true`; a wallet that sees the key reads the balance with `my_balance`.
   Detail: PR #806; plan `native-daemon-descriptor-wallets`, decisions of 2026-12-30 and 2026-12-31; CRD ch.38, status
   note of 2027-01-01 at the end of §38.6.9.
 

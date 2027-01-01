@@ -7381,7 +7381,7 @@ the body's size only, as R38.6.9b item 4 now states. Chapter 20 R-N3 states
 the same for the Sia wallet daemon.
 
 > **Status note (2027-01-01, Reloaded-original, clean side; maintainer's
-> decisions of 2026-12-30 and 2026-12-31, plan
+> decisions of 2026-12-30, 2026-12-31 and 2027-01-01, plan
 > `native-daemon-descriptor-wallets`).** *The native daemon's wallet.* No
 > sentence above is changed. A UTXO coin in native mode (not a shielded coin,
 > and not a coin activated with a Trezor) reads through a wallet that it takes
@@ -7411,8 +7411,15 @@ the same for the Sia wallet daemon.
 >    address. With `false`, the activation sends no request; items 1 and 2 run
 >    at the first request that reaches the daemon, a failure is not kept, and
 >    each request fails until they succeed. There is no fallback to Electrum
->    servers. A value that is not a boolean refuses the activation with a text
->    that names the key.
+>    servers. The response to such an activation keeps its shape with
+>    placeholders (maintainer's decision of 2027-01-01): `enable` gives
+>    `balance` and `unspendable_balance` as `"0"`, the task methods give
+>    `current_block` `0` and zero balances (the own address of a single-address
+>    key, no accounts for an HD wallet), `enable_bch_with_tokens` gives
+>    `current_block` `0` and zero balances for BCH and each SLP token, and all
+>    add `"daemon_read_deferred": true`, which is absent in every other case.
+>    The coin stays enabled. A value that is not a boolean refuses the
+>    activation with a text that names the key.
 > 5. *The wait for confirmations* reads the daemon's answer for an unknown
 >    transaction, also when it comes with an HTTP error status, as that
 >    answer and not as a failed read.
@@ -8699,3 +8706,10 @@ R38.8.6 **Tests (two-direction, observable).**
   Reloaded-original; they record the maintainer's decision, a maker's call
   counts and this repository's code and coins file; no reference input and
   no forbidden-class input; no cleared sentence is changed.
+- *Clean-side addition of 2027-01-01 (maintainer decisions):* the status
+  note of that date at the end of §38.6.9 (native mode through a wallet of
+  the node: the wallet choice, the own address, the import form, the
+  activation key `require_local_daemon` and the wait for confirmations).
+  Reloaded-original; it records the maintainer's decisions of 2026-12-30,
+  2026-12-31 and 2027-01-01 and this repository's code; no reference input
+  and no forbidden-class input; no cleared sentence is changed.
