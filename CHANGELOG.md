@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-<!-- How to add an entry: put it under the matching ### group and #### area (add the area heading if it is missing), as a bold one-sentence summary in plain words, then the detail, ending with "Detail: PR #815; CRD ch.X RY". A change that an older version can no longer read or undo, or that needs a step from the user before or after upgrading, also gets an emphasized plain-words item under "### Breaking changes and upgrade notes" at the top of the section. -->
+<!-- How to add an entry: put it under the matching ### group and #### area (add the area heading if it is missing), as a bold one-sentence summary in plain words, then the detail, ending with "Detail: PR #816; CRD ch.X RY". A change that an older version can no longer read or undo, or that needs a step from the user before or after upgrading, also gets an emphasized plain-words item under "### Breaking changes and upgrade notes" at the top of the section. -->
 <!-- The same PR updates every affected document: the CRD chapter, the plan body and its "Plans touched" row, RELOADED_VS_GLEEC.md, docs/GLEEC_COMPATIBILITY.md and "Known limitations" below; a plan's Status line is left to the maintainer. -->
 
 ### Breaking changes and upgrade notes
@@ -99,7 +99,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   balance. Swap starts, `buy` and `sell`, the allowance read before a payment, withdraw, and every swap and watcher
   read stay single reads. In a test hour of a maker with orders of two tokens of one platform, the requests went from
   302 to 72. GLEEC KDF has no such key. Details and which address to use:
-  [EVM balance reads in one call](docs/NETWORK_CONFIG.md#evm-balance-reads-in-one-call-multicall3). Detail: PR #815;
+  [EVM balance reads in one call](docs/NETWORK_CONFIG.md#evm-balance-reads-in-one-call-multicall3). Detail: PR #816;
   plan `evm-call-grouping-and-caching` Stage 1 items 8 and 9; CRD ch.35, status note of 2027-01-01 after T35.78;
   ch.64, status note of 2027-01-01.
 - **The balance lifetime of an EVM coin can be set in blocks, and for the whole node.** The new key
@@ -111,14 +111,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   nothing set the lifetime stays 60 seconds. A value of the wrong form stops the activation of the coin, or the
   start of the node for a key of `MM2.json`, with an error naming the key. Details:
   [cache lifetime in seconds or blocks](docs/NETWORK_CONFIG.md#evm-balance-reads-in-one-call-multicall3). Detail:
-  PR #815; CRD ch.35, status note of 2027-01-01 after T35.78, item 8 and row T35.90.
+  PR #816; CRD ch.35, status note of 2027-01-01 after T35.78, item 8 and row T35.90.
 - **For wallet maintainers: `my_balance` with `"fresh": true` works as a refresh button on an EVM coin.** It reads the
   balance from the node whatever the cache holds, as before. Where the platform has a Multicall3 address, the same
   single request now reads the balances of the whole platform, the platform coin and its enabled tokens with their
   allowances, and the node keeps them for the next reads. When a stored balance or allowance changed, the platform's
   maker balance watch polls at once, at most once per 5 seconds per platform, so the maximum volume of the maker
   orders follows right away. Within the settle time after an own send it reads only the coin asked for, as before.
-  Non-EVM coins are unchanged. Detail: PR #815; CRD ch.35, status note of 2027-01-01 after T35.78, item 9 and row
+  Non-EVM coins are unchanged. Detail: PR #816; CRD ch.35, status note of 2027-01-01 after T35.78, item 9 and row
   T35.91.
 
 #### UTXO coins and Electrum
@@ -185,7 +185,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **The EVM coins of one platform share one maker balance watch.** While an EVM platform has maker orders, one
   balance watch polls the platform coin and all its tokens together every 30 seconds, instead of one watch per coin.
   With a Multicall3 address, a poll whose balances ran out of the cache reads them all in one call. Every own
-  broadcast still drops the platform's balances. Other coins keep their watch as before. Detail: PR #815; CRD ch.35,
+  broadcast still drops the platform's balances. Other coins keep their watch as before. Detail: PR #816; CRD ch.35,
   status note of 2027-01-01 after T35.78.
 - **The two order-time gas estimates of an EVM coin are kept for 600 seconds and use the shared gas price.** The gas
   estimate of the token `approve` in an order-time fee quote and the gas estimate of the DEX-fee send in a taker
@@ -194,7 +194,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   already keeps for the chain, not one read for them. A coin with its cache switched off still estimates every time,
   and a coin entry's `gas_limit` for the send still wins. The check of `buy` and `sell`, the swap starts and the
   swaps' own transactions are unchanged. In the test hour of a BNB-like maker the requests went from 671 to 557.
-  Detail: PR #815; CRD ch.56, status note of 2027-01-01 after R6; ch.57, status note of 2027-01-01 after the status
+  Detail: PR #816; CRD ch.56, status note of 2027-01-01 after R6; ch.57, status note of 2027-01-01 after the status
   note of 2026-12-31 after R57.5.3b.
 
 #### Swaps
@@ -530,7 +530,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   #804. The balance watch of a whole platform with one grouped call moves to the Multicall step. A progress note of
   2027-01-01: item 8 (Multicall3, opt-in per platform) and the rest of item 9 (one balance watch per platform), the
   balance lifetime in blocks, the group read of `my_balance` with `"fresh": true`, and the 600-second order-time
-  estimates with the shared gas price, in PR #815; the tip tracker and the HTTP log filter (7a, 7b) are left for a
+  estimates with the shared gas price, in PR #816; the tip tracker and the HTTP log filter (7a, 7b) are left for a
   later change.
 - [`order-posting-latency`](docs/plans/order-posting-latency.md) — a note of 2026-12-31: the lowest start of a fee
   lifetime from `avg_blocktime` is 15 seconds, not 2; in PR #804.
@@ -4634,7 +4634,7 @@ the previous version used. The safe way:
 
 ## [0.4.1-beta.1] — 2026-11-21
 
-<!-- How to add an entry: put it under the matching ### group and #### area (add the area heading if it is missing), as a bold one-sentence summary in plain words, then the detail, ending with "Detail: PR #815; CRD ch.X RY". -->
+<!-- How to add an entry: put it under the matching ### group and #### area (add the area heading if it is missing), as a bold one-sentence summary in plain words, then the detail, ending with "Detail: PR #816; CRD ch.X RY". -->
 <!-- The same PR updates every affected document: the CRD chapter, the plan body and its "Plans touched" row, RELOADED_VS_GLEEC.md, docs/GLEEC_COMPATIBILITY.md and "Known limitations" below; a plan's Status line is left to the maintainer. -->
 
 ### Upgrade note: a shielded wallet database already migrated by a development build
