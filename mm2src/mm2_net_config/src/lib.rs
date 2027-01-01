@@ -83,8 +83,9 @@ pub trait NetConfig: Send + Sync + 'static {
 
     /// Version-two-protocol no-fee ticker set (CRD ch.16 R12B). If the maker
     /// or taker coin's ticker is in this set, a version-two dex-fee
-    /// computation yields `NoFee`. Empty by default; `["KMD"]` on netid 8762,
-    /// empty on netid 6133.
+    /// computation yields `NoFee`. Empty by default and empty on both
+    /// production networks: Reloaded does not apply R12B on netid 8762 (see
+    /// the ch.16 note of 2027-01-01 after R12B).
     fn no_fee_tickers_v2(&self) -> &'static [&'static str] { &[] }
 
     // ── Seed Nodes ───────────────────────────────────────────────────
@@ -182,8 +183,12 @@ mod tests {
         assert_eq!(cfg.burn_addr_pubkey(), EXPECTED_BURN_PUBKEY);
         let decoded = hex::decode(cfg.burn_addr_pubkey()).expect("burn pubkey hex should be valid");
         assert_eq!(cfg.burn_addr_raw_pubkey(), decoded.as_slice());
-        // Version-two KMD pairs are exempt from the dex fee (ch.16 R12B).
-        assert_eq!(cfg.no_fee_tickers_v2(), &["KMD"]);
+        // Reloaded does not apply the version-two ticker exemption of ch.16
+        // R12B: version-two KMD pairs pay the version-one dex fee.
+        assert!(
+            cfg.no_fee_tickers_v2().is_empty(),
+            "netid 8762 version-two no-fee ticker set must be empty"
+        );
     }
 
     #[test]
