@@ -693,6 +693,116 @@ fn t52_26_every_event_and_every_reason_discriminant_reads() {
     assert!(events_from_json::<MakerSwapEvent>(&array.to_string(), &fee_coins).is_err());
 }
 
+/// The reasons this node writes for a failed read of the first state (CRD ch.52 R12): those of the maker's list
+/// (R22) and those of the taker's list (R36), each with its text.
+fn start_read_reasons(swap_type: u8) -> [(&'static str, AbortReason); 4] {
+    let text = || "a read error".to_owned();
+    let fee_reasons = if swap_type == MAKER_SWAP_V2_TYPE {
+        [
+            (
+                "FailedToGetMakerPaymentFee",
+                AbortReason::FailedToGetMakerPaymentFee(text()),
+            ),
+            (
+                "FailedToGetTakerPaymentSpendFee",
+                AbortReason::FailedToGetTakerPaymentSpendFee(text()),
+            ),
+        ]
+    } else {
+        [
+            (
+                "FailedToGetTakerPaymentFee",
+                AbortReason::FailedToGetTakerPaymentFee(text()),
+            ),
+            (
+                "FailedToGetMakerPaymentSpendFee",
+                AbortReason::FailedToGetMakerPaymentSpendFee(text()),
+            ),
+        ]
+    };
+    let [send_fee, receive_fee] = fee_reasons;
+    [
+        (
+            "FailedToGetMakerCoinBlock",
+            AbortReason::FailedToGetMakerCoinBlock(text()),
+        ),
+        (
+            "FailedToGetTakerCoinBlock",
+            AbortReason::FailedToGetTakerCoinBlock(text()),
+        ),
+        send_fee,
+        receive_fee,
+    ]
+}
+
+/// CRD ch.52 R12 with §52.10A items 4 and 7: the `Aborted` event of each first-state read reason is appended in the
+/// reference form (a one-member object with the text), reads back with the same reason, and the record refuses
+/// resume, for both roles.
+#[test]
+fn every_start_read_reason_is_written_in_the_reference_form_and_refuses_resume() {
+    let ctx = node();
+    for swap_type in [MAKER_SWAP_V2_TYPE, TAKER_SWAP_V2_TYPE] {
+        for (discriminant, reason) in start_read_reasons(swap_type) {
+            let uuid = Uuid::new_v4();
+            let recreate_ctx = SwapRecreateCtx {
+                maker_coin: utxo_coin(&ctx, "M"),
+                taker_coin: utxo_coin(&ctx, "T"),
+            };
+            let refused = if swap_type == MAKER_SWAP_V2_TYPE {
+                insert_row(&ctx, &uuid, &reference_maker_row(SecretHashAlgo::DHASH160, false));
+                let mut storage = MakerSwapStorage::new(ctx.clone());
+                let aborted = MakerSwapEvent::Aborted { reason: reason.clone() };
+                block_on(storage.store_event(uuid, aborted.clone())).unwrap();
+                let repr = block_on(storage.get_repr(uuid)).unwrap();
+                assert_eq!(
+                    repr.events.last().map(|e| serde_json::to_value(e).unwrap()),
+                    Some(serde_json::to_value(&aborted).unwrap()),
+                    "{discriminant}"
+                );
+                block_on(MakerSwapStateMachine::recreate_machine(
+                    uuid,
+                    storage,
+                    repr,
+                    recreate_ctx,
+                ))
+                .err()
+                .map(|e| e.to_string())
+            } else {
+                insert_row(&ctx, &uuid, &reference_taker_row(SecretHashAlgo::DHASH160, false));
+                let mut storage = TakerSwapStorage::new(ctx.clone());
+                let aborted = TakerSwapEvent::Aborted { reason: reason.clone() };
+                block_on(storage.store_event(uuid, aborted.clone())).unwrap();
+                let repr = block_on(storage.get_repr(uuid)).unwrap();
+                assert_eq!(
+                    repr.events.last().map(|e| serde_json::to_value(e).unwrap()),
+                    Some(serde_json::to_value(&aborted).unwrap()),
+                    "{discriminant}"
+                );
+                block_on(TakerSwapStateMachine::recreate_machine(
+                    uuid,
+                    storage,
+                    repr,
+                    recreate_ctx,
+                ))
+                .err()
+                .map(|e| e.to_string())
+            };
+            assert_eq!(
+                stored_events(&ctx, &uuid).last(),
+                Some(&event("Aborted", json!({ "reason": { discriminant: "a read error" } }))),
+                "{discriminant}"
+            );
+            match refused {
+                Some(error) => assert!(
+                    error.contains("Cannot recreate from Aborted"),
+                    "{discriminant}: the recreate error names the Aborted record"
+                ),
+                None => panic!("{discriminant}: the aborted record resumed"),
+            }
+        }
+    }
+}
+
 // T27 --------------------------------------------------------------------------
 
 /// T27: the row a swap of this node writes has rational amounts, the reference code and 32 zero bytes for no own

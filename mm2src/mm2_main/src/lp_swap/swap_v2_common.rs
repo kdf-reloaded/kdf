@@ -250,10 +250,11 @@ pub enum AbortReason {
     #[display(fmt = "Taker payment refund failed: {}", _0)]
     TakerPaymentRefundFailed(String),
     // The discriminants of the five reference vocabularies that the list above lacks, each with the value type of
-    // its table (CRD ch.52 §52.10A item 4, item 7.5). This node reads them from stored records and writes only two
-    // itself: `BalanceCheckFailure`, at the balance check of the first state (R12), and
-    // `TakerPaymentSpendNotConfirmedInTime`, when the taker's confirmed refund of the taker payment ended the maker's
-    // care of its claim (plan `claim-care-by-chain-time`, Part A).
+    // its table (CRD ch.52 §52.10A item 4, item 7.5). This node reads them from stored records, and writes some of
+    // them itself. It writes the first seven at the first state of either role (R12): the two start-height reasons and
+    // the two fee-estimate reasons of the role's own list (R22, R36) for a failed read, and `BalanceCheckFailure` at
+    // the balance check. It also writes `TakerPaymentSpendNotConfirmedInTime`, when the taker's confirmed refund of
+    // the taker payment ended the maker's care of its claim (plan `claim-care-by-chain-time`, Part A).
     #[display(fmt = "Failed to get maker coin block: {}", _0)]
     FailedToGetMakerCoinBlock(String),
     #[display(fmt = "Failed to get taker coin block: {}", _0)]

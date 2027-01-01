@@ -1803,37 +1803,18 @@ const MAX_STARTED_AT_DIFF: u64 = 60;
 impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for Initialize<M, T> {
     type StateMachine = TakerSwapStateMachine<M, T>;
     async fn on_changed(self: Box<Self>, sm: &mut Self::StateMachine) -> StateResult<Self::StateMachine> {
+        // CRD ch.52 R12, R36: each failed read ends in `Aborted` with its own reason, whose text is the read's error.
         let maker_coin_start_block = match sm.maker_coin.current_block().compat().await {
             Ok(b) => b,
             Err(e) => {
-                let reason = AbortReason::InternalError(format!("Failed to get maker coin block: {}", e));
+                let reason = AbortReason::FailedToGetMakerCoinBlock(e);
                 return Self::change_state(Aborted::new(reason), sm).await;
             },
         };
         let taker_coin_start_block = match sm.taker_coin.current_block().compat().await {
             Ok(b) => b,
             Err(e) => {
-                let reason = AbortReason::InternalError(format!("Failed to get taker coin block: {}", e));
-                return Self::change_state(Aborted::new(reason), sm).await;
-            },
-        };
-
-        let stage = FeeApproxStage::StartSwap;
-        let taker_payment_trade_fee = match sm
-            .taker_coin
-            .get_sender_trade_fee(TradePreimageValue::Exact(sm.taker_volume.to_decimal()), stage.clone())
-            .await
-        {
-            Ok(f) => f,
-            Err(e) => {
-                let reason = AbortReason::InternalError(format!("Failed to get taker payment fee: {}", e));
-                return Self::change_state(Aborted::new(reason), sm).await;
-            },
-        };
-        let maker_payment_spend_trade_fee = match sm.maker_coin.get_receiver_trade_fee(stage).compat().await {
-            Ok(f) => f,
-            Err(e) => {
-                let reason = AbortReason::InternalError(format!("Failed to get maker payment spend fee: {}", e));
+                let reason = AbortReason::FailedToGetTakerCoinBlock(e);
                 return Self::change_state(Aborted::new(reason), sm).await;
             },
         };
@@ -1846,6 +1827,29 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for I
                 return Self::change_state(Aborted::new(reason), sm).await;
             },
         };
+
+        let stage = FeeApproxStage::StartSwap;
+        // The send fee is estimated for the whole funding amount (volume, dex fee and premium), which is what
+        // the taker funding's output holds, not for the volume alone.
+        let taker_payment_trade_fee = match sm
+            .taker_coin
+            .get_sender_trade_fee(TradePreimageValue::Exact(required.to_decimal()), stage.clone())
+            .await
+        {
+            Ok(f) => f,
+            Err(e) => {
+                let reason = AbortReason::FailedToGetTakerPaymentFee(e.into_inner().to_string());
+                return Self::change_state(Aborted::new(reason), sm).await;
+            },
+        };
+        let maker_payment_spend_trade_fee = match sm.maker_coin.get_receiver_trade_fee(stage).compat().await {
+            Ok(f) => f,
+            Err(e) => {
+                let reason = AbortReason::FailedToGetMakerPaymentSpendFee(e.into_inner().to_string());
+                return Self::change_state(Aborted::new(reason), sm).await;
+            },
+        };
+
         if let Err(e) = check_balance_for_v2_swap_start(
             &sm.ctx,
             &sm.uuid,
@@ -2181,11 +2185,10 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for T
             })),
             swap_uuid: sm.uuid.as_bytes().to_vec(),
         };
-        let _funding_info_repeat = super::broadcast_swap_v2_msg_every(
+        let _funding_info_repeat = super::broadcast_swap_v2_msg_two_phase(
             sm.ctx.clone(),
             sm.p2p_topic.clone(),
             funding_info_msg,
-            super::TX_INFO_SEND_INTERVAL,
             sm.p2p_keypair,
         );
 
@@ -2712,13 +2715,8 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for T
             )),
             swap_uuid: sm.uuid.as_bytes().to_vec(),
         };
-        let _abort_handle = super::broadcast_swap_v2_msg_every(
-            sm.ctx.clone(),
-            sm.p2p_topic.clone(),
-            preimage_msg,
-            super::TX_INFO_SEND_INTERVAL,
-            sm.p2p_keypair,
-        );
+        let _abort_handle =
+            super::broadcast_swap_v2_msg_two_phase(sm.ctx.clone(), sm.p2p_topic.clone(), preimage_msg, sm.p2p_keypair);
 
         // Wait for maker to spend taker payment (reveals maker secret).
         match await_taker_payment_spend(sm, &taker_payment_tx, self.maker_coin_start_block).await {

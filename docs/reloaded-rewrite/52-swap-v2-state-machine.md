@@ -501,6 +501,58 @@ trade-fee estimates.
 >
 > The reference was not checked for this note. Test row T34.
 
+> **Status note (2026-12-31, Reloaded-original, clean side; maintainer's
+> decision of 2026-12-30).** *The start reads end with their own
+> reasons.* The last sentence of item 5 of the note above no longer
+> holds. At the first state of either role, a failed read ends the swap
+> in `Aborted` with its own discriminant:
+>
+> 1. *The start heights.* A failed read of the maker coin's height ends
+>    with `FailedToGetMakerCoinBlock`, and of the taker coin's height
+>    with `FailedToGetTakerCoinBlock`, for both roles.
+> 2. *The maker's estimates.* The sender-side estimate for the maker
+>    coin ends with `FailedToGetMakerPaymentFee`, and the receiver-side
+>    estimate for the taker coin with `FailedToGetTakerPaymentSpendFee`
+>    (R22).
+> 3. *The taker's estimates.* The sender-side estimate for the taker
+>    coin ends with `FailedToGetTakerPaymentFee`, and the receiver-side
+>    estimate for the maker coin with `FailedToGetMakerPaymentSpendFee`
+>    (R36).
+> 4. *The text.* Each value is the error of the read, as for a balance
+>    that cannot be read (item 3 of the note above). It reaches the same
+>    places as the text of the internal error before.
+> 5. *The order.* The reads keep the order of this rule. On a UTXO coin
+>    the sender-side estimate is built from the wallet's unspent outputs,
+>    so a wallet that cannot fund the swap can end at that estimate, with
+>    its reason, before the balance check is reached.
+>
+> Each discriminant is stored in the form §52.10A item 4 gives for a text
+> value, and a record that ends with one of them refuses resume as any
+> `Aborted` record does. Other places that end with an internal error are
+> not changed. The reference was not checked for this note. Test row T34
+> (its status note of 2026-12-31).
+
+> **Status note (2026-12-31, Reloaded-original, clean side).** *The
+> taker's send-fee estimate.* The taker now obtains the sender-side
+> estimate for the taker coin for the whole amount of its funding: the
+> taker volume plus the total dex-fee spend plus the premium, the amount
+> of item 1 of the status note of 2026-12-28 above. Before, it obtained
+> it for the taker volume alone. On a UTXO coin whose funding needed one
+> input more than the volume, the estimate, the balance check and the
+> send-fee reservation then fell short by the fee of that input.
+>
+> 1. *The order.* The order of the reads is unchanged. The dex fee is
+>    computed from values the swap already holds, not read. A dex fee
+>    that cannot be computed now ends the swap before the two estimates.
+> 2. *The wallet.* A wallet that covers the volume but not the whole
+>    amount ends at the estimate with `FailedToGetTakerPaymentFee` (item
+>    5 of the note above).
+> 3. *The maker.* The maker's estimate is unchanged: the maker payment
+>    is the maker volume.
+>
+> The reference was not checked for this note. Test row T34 (its second
+> status note of 2026-12-31).
+
 **R13.** *Negotiate.* `Initialized` MUST begin repeatedly broadcasting
 the maker's negotiation message (R52) and then wait for the taker's
 negotiation message within the negotiation budget (R51). It MUST then
@@ -966,6 +1018,11 @@ converts a healthy swap into a timeout.
 > fresh only on standard UTXO coins. The events and the reason
 > vocabularies of R22 and R36 are unchanged. The reference was not checked
 > for this note. Test row T11 (its status note of 2026-12-30).
+
+> *Pointer (2026-12-31, Reloaded-original, clean side).* To item 4 of the
+> note above: under the non-default policy of R30, which no operator can
+> select (item 6 of the status note of 2026-12-26 after R5), the funding
+> spend would follow this read directly; R100 is not claimed for it.
 
 **R21.** *Refund state.* `MakerPaymentRefundRequired` MUST branch on the
 reason it carries:
@@ -1990,6 +2047,32 @@ payment from the chain (R18) and the taker learns of its payment's spend
 from the chain (R31). Their repeats therefore MUST be bound to the
 lifetime of the emitting state and MUST be stopped when it exits, so a
 resumed or abandoned swap does not leave a broadcaster running.
+
+> **Status note (2026-12-31, Reloaded-original, clean side; maintainer's
+> decision of 2026-12-26).** *Faster repeats of two taker messages.* In
+> this project the taker funding information and the taker payment-spend
+> preimage are no longer repeated at the flat interval of the table
+> above:
+>
+> 1. *The schedule.* Each is broadcast at once, then every 30 seconds
+>    while less than 180 seconds have passed since that first broadcast,
+>    then every 600 seconds. The broadcasts therefore fall at 0, 30, 60,
+>    90, 120, 150 and 180 seconds, and every 600 seconds after the one at
+>    180 seconds.
+> 2. *Why.* The maker waits for each of the two with a receive budget of
+>    180 seconds (R51). At the flat interval, one lost message used up
+>    that whole budget; now the next copy comes within it.
+> 3. *The window.* The 180 seconds count from the first broadcast of the
+>    repeat, so a state that runs again after a resume starts with the
+>    30-second interval again.
+> 4. *Not changed.* The messages and their encoding, where each repeat
+>    starts and when it ends (the table above and T21), and every other
+>    repeat, the maker's included.
+>
+> A peer receives more copies of the same message; the single-slot inbox
+> of R49 already makes repeated broadcasts idempotent at the receiver.
+> The reference was not checked for this note. Test row T21 (its status
+> note of 2026-12-31).
 
 **R53.** *Non-message waits.* Waits that are not message receives MUST
 use their own deadlines and poll intervals: every confirmation wait polls
@@ -3017,6 +3100,13 @@ remains zero while any higher value is capped to one.
 > built in a unit test. The capping of the stricter policy is covered as
 > before.
 
+> *Pointer (2026-12-31, Reloaded-original, clean side).* To the reason
+> given for item 6 of the note above: the two machines can be built and
+> run up to the gate in a unit test. What keeps item 6 on the state
+> source is the gate's clock: at both call sites the gate runs on the
+> node's clock, which a test cannot drive without a change to the node's
+> code, so a test of the order would wait the whole window of R20.
+
 **T12.** *Reservation released on pre-commitment failure.* A swap driven
 to the terminal abort state from any pre-commitment state, for both
 roles, contributes zero to the reserved total for both coins immediately
@@ -3096,6 +3186,15 @@ when their reply arrives; the funding-information repeat stops when the
 maker payment arrives; and the maker-payment-information and
 payment-spend-preimage repeats stop when their emitting state exits,
 including when it exits into a refund state.
+
+> **Status note (2026-12-31, Reloaded-original, clean side).** *The
+> faster repeats (the status note of 2026-12-31 after R52).* The
+> funding-information and payment-spend-preimage repeats broadcast at 0,
+> 30, 60, 90, 120, 150 and 180 seconds and then every 600 seconds, on a
+> clock the test controls; a receiver that misses the first broadcast
+> gets the next one within the maker's budget of 180 seconds. Both
+> repeats stop when their handle is dropped, as before. The maker's
+> repeats keep the interval of 600 seconds.
 
 **T22.** *Abort after commitment is distinguishable.* A maker whose
 refund broadcast fails, and a taker whose maker-payment spend fails,
@@ -3246,6 +3345,32 @@ items 5 and 6).* For the taker:
 For the taker funding of an ERC20 taker coin, an allowance below the
 payment plus the dex fee is raised, and one that covers both is not
 (chapter 17 §17.5.3).
+
+> **Status note (2026-12-31, Reloaded-original, clean side).** *The start
+> reads (the status note of 2026-12-31 after R12).* For each role, each of
+> the two height reads and the two estimates that fails ends the swap in
+> `Aborted` with its own discriminant, whose text carries the read's
+> error; the record holds that one event and refuses resume; nothing is
+> reserved or held afterwards, and nothing is broadcast. Each of the
+> discriminants is written in the form of §52.10A item 4 and read back
+> unchanged.
+
+> **Status note (2026-12-31, Reloaded-original, clean side).** *The
+> taker's send-fee estimate (the second status note of 2026-12-31 after
+> R12).* A taker coin whose unspent outputs cover the volume and its
+> send fee, but not the whole funding amount, ends the swap at the
+> estimate with `FailedToGetTakerPaymentFee`; nothing is reserved or
+> held afterwards, and nothing is broadcast. When the whole amount needs
+> one input more than the volume, the stored estimate is the one for the
+> whole amount, higher than the one for the volume alone.
+
+> **Status note (2026-12-31, Reloaded-original, clean side).** *The
+> premium (the note above).* With a non-zero premium, a taker coin whose
+> unspent outputs cover the volume, the dex fee and the send fee, but not
+> the premium on top, ends the swap at the estimate in the same way, and
+> its record holds the premium. When the premium makes the whole amount
+> need one input more, the stored estimate is the one for the whole
+> amount with the premium.
 
 ## 52.13 Deferred Work
 
@@ -3745,5 +3870,32 @@ divergence rather than resolving it.
   the status note of that date after R44, and the status note of that
   date after T11. Reloaded-original; it rests on R17, R20, R29, R30, R36,
   R44, T11, chapter 51 §51.6G R100 and this repository's code. No
+  forbidden-class input, so chapter 01 R38 is not engaged and no gate
+  pass is required. No cleared sentence was edited.
+- *Clean-side addition of 2026-12-31:* the status note of that date after
+  R12 (the start reads end with their own reasons), the pointer after the
+  status note of 2026-12-30 after R20, and the status note of that date
+  after T34. Reloaded-original; it rests on R5, R12 and its note of
+  2026-12-28, R20, R22, R30, R36, §52.10A item 4, T34 and this
+  repository's code. No forbidden-class input, so chapter 01 R38 is not
+  engaged and no gate pass is required. No cleared sentence was edited.
+- *Clean-side addition of 2026-12-31, the taker's send-fee estimate:* the
+  second status note of that date after R12 and the second status note
+  of that date after T34. Reloaded-original; it rests on R12 and its
+  notes of 2026-12-28 and 2026-12-31, R36, R58, T34 and this
+  repository's code. No forbidden-class input, so chapter 01 R38 is not
+  engaged and no gate pass is required. No cleared sentence was edited.
+- *Clean-side addition of 2026-12-31, the faster repeats:* the status
+  note of that date after R52 and the status note of that date after
+  T21. Reloaded-original; it rests on R49, R51, R52, T21, the plan
+  `v2-swap-start-path` (section 3 item 8, decided by the maintainer on
+  2026-12-26) and this repository's code. No forbidden-class input, so
+  chapter 01 R38 is not engaged and no gate pass is required. No cleared
+  sentence was edited.
+- *Clean-side addition of 2026-12-31, two test notes:* the third status
+  note of that date after T34 (the premium) and the pointer after the
+  status note of 2026-12-30 after T11 (the reason item 6 stays on the
+  state source). Reloaded-original; it rests on R12 and its notes of
+  2026-12-31, R20, T11, T34 and this repository's tests. No
   forbidden-class input, so chapter 01 R38 is not engaged and no gate
   pass is required. No cleared sentence was edited.

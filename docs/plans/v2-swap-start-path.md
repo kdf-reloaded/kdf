@@ -139,7 +139,17 @@ In short, from ch.13 §13.7B and the ch.52 note after R5 (the rows `v2.6.0-beta`
    *Held 2026-12-30:* not in 0.7.0 (see Decisions). Until new version-two contracts are planned and built, no
    version-two swap starts with an EVM coin on either side. The design work of this step goes into that plan. The
    two items "at the latest" above also concern UTXO pairs; where they go is open.
+   *Progress 2026-12-31:* the first of the two items, the own abort reasons of the start reads, is built for every
+   pair, in PR #800 (CRD ch.52, status note of 2026-12-31 after R12). The second stays open: for a UTXO taker
+   coin the send-fee estimate is asked for the taker volume only, while the funding also moves the premium and the
+   dex fee.
+   *Progress 2026-12-31, second item:* built in PR #801. The taker's send-fee estimate is asked for the whole
+   funding amount: the volume, the dex fee and the premium (CRD ch.52, second status note of 2026-12-31 after
+   R12). It is tested for UTXO taker coins. Whether the estimate of an ERC20 taker coin includes an approve stays
+   with this held step.
 3. **The faster repeats** of section 3 item 8.
+   *Progress 2026-12-31:* built in PR #802, as section 3 item 8 states, for the two taker messages only; the
+   180 seconds count from the first broadcast of each repeat (CRD ch.52, status note of 2026-12-31 after R52).
 4. **Lab rows** of step 7 of the umbrella plan: a version-two swap started by the other implementation and taken
    by this project, as maker and as taker, for UTXO and EVM pairs; and the reverse, recorded as a divergence if
    it fails.

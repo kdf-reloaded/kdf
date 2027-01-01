@@ -238,6 +238,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   answer is "Invalid address:", the address and the reason, in place of "Invalid address:" and the address alone.
   The text for a witness version from 2 to 16 no longer says that only version 0 is supported. The texts for every
   other string that is not an address are unchanged. Detail: PR #790; CRD ch.38 R38.6.2a items 2 and 6.
+- **A version-two taker repeats its funding information and its claim data faster at first.** The taker funding
+  information and the taker payment-spend preimage were repeated every 600 seconds, while the maker waits for each
+  of them for 180 seconds. They are now broadcast at once, every 30 seconds for the first 180 seconds, and every 600
+  seconds after that, so a lost first copy is followed by another within the maker's wait. The messages and the
+  maker's repeats are unchanged. Detail: PR #802; plan `v2-swap-start-path` step 3; CRD ch.52, status note of
+  2026-12-31 after R52.
 
 ### Fixed
 
@@ -293,6 +299,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   30 seconds and broadcasts it once more after the first miss. A maker whose check fails ends the swap before it
   sends anything; a taker whose check fails goes on to refund its funding. Detail: PR #781; plan
   `v2-swap-start-path` step 1, *Added 2026-12-30*; CRD ch.52, status note of 2026-12-30 after R20.
+- **A version-two swap that cannot read a start height or a fee estimate ends with its own reason.** At the first
+  step of either side, a failed read of a coin's block height or of a fee estimate ended the swap with
+  `InternalError`. It now ends with `FailedToGetMakerCoinBlock` or `FailedToGetTakerCoinBlock`, and with
+  `FailedToGetMakerPaymentFee` or `FailedToGetTakerPaymentSpendFee` for the maker, and `FailedToGetTakerPaymentFee`
+  or `FailedToGetMakerPaymentSpendFee` for the taker. The text of the reason is the error of the read. A client
+  that matched `InternalError` for these failures reads the new reasons. Detail: PR #800; plan
+  `v2-swap-start-path` step 2; CRD ch.52, status note of 2026-12-31 after R12.
+- **A version-two taker's send-fee estimate covers its whole funding.** At the first step, the taker asked for the
+  fee to send its funding as if the funding held the volume alone. The funding also holds the premium and the dex
+  fee. When that amount needed one more input on a UTXO coin, the estimate, the balance check and the fee
+  reservation were low by that input's fee. The estimate is now asked for the whole amount. A wallet that covers
+  the volume but not the whole amount now ends at the estimate with `FailedToGetTakerPaymentFee`, not at the balance
+  check with `BalanceCheckFailure`. Detail: PR #801; plan `v2-swap-start-path` step 2; CRD ch.52, second status
+  note of 2026-12-31 after R12.
 - **A watcher that waits to refund still claims the maker payment when the maker's claim appears.** A watcher job
   that had decided to refund the taker payment waited for the taker coin to let the refund go and did not search the
   taker payment meanwhile. When the taker coin's chain stalled, the watcher did not see a maker's claim of the taker
@@ -369,6 +389,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   SLP tests that check that a refusal does not quote a transaction now take the bytes the check received: a
   transaction carries the second it was signed in as its lock time, so two signings can differ. What the tests
   assert is unchanged; only test code changed. Detail: PR #787.
+- **A version-two taker start is tested with a premium.** Two tests run the taker's first step with a non-zero
+  premium: a wallet that covers the volume and the dex fee but not the premium ends at the send-fee estimate, and
+  the stored estimate is the one for the whole amount with the premium. Only test code changed. Detail: PR #803;
+  CRD ch.52, third status note of 2026-12-31 after T34, and the pointer of 2026-12-31 after the T11 note.
 
 ### Documentation
 
@@ -496,7 +520,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   of this project (section 3 item 10, the key `swap_v2_1`); in PR #758. Status note: step 2, the EVM start, and
   the EVM family are deferred until new version-two contracts exist, after 0.7.0; no start in the browser build; in
   PR #771. Two steps added before step 2: the funding and the payment saved before their broadcast, in PR #773,
-  and the check that they are seen on the network, in PR #781.
+  and the check that they are seen on the network, in PR #781. The start reads end with their own reasons, in PR
+  #800. The taker's send-fee estimate covers its whole funding, in PR #801. Step 3, the faster repeats, in PR
+  #802.
 - [`tendermint-activation-features`](docs/plans/tendermint-activation-features.md) — status note: item 6, the task
   form of `enable_tendermint_token`, is to be built in 0.7.0, mirroring `task::enable_erc20`; item 7, hardware
   signing, is parked until the Trezor firmware supports Cosmos; new section *Tendermint swaps on* (0.7.0), built on

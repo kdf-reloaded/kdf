@@ -1,7 +1,8 @@
 //! CRD ch.52 T11: the propagation gate of version-two swaps (R20, R29 item 3). The gate runs on a scripted clock, so
-//! no test waits the thirty seconds of its window. The two machines cannot be built in a unit test, so the wiring of
-//! the gate into `TakerFundingReceived` and `MakerPaymentAndFundingSpendPreimgReceived` is pinned at the source
-//! level, as in `swap_v2_signed_store_tests.rs`.
+//! no test waits the thirty seconds of its window. In the machines the gate runs on the node's clock (`now_ms` and
+//! `Timer::sleep` at the call sites), which a test cannot drive without a production change, so the place of the gate
+//! in `TakerFundingReceived` and `MakerPaymentAndFundingSpendPreimgReceived` is pinned on the state source, as in
+//! `swap_v2_signed_store_tests.rs`.
 
 use super::swap_v2_common::{poll_tx_visibility, tx_visibility_gate, TxVisibility, SWAP_TX_VISIBILITY_GRACE_SECS,
                             SWAP_TX_VISIBILITY_POLL_SECS};
