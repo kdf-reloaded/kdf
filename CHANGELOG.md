@@ -457,6 +457,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   for v1 and v2 swaps and their watchers, each with the place it was decided and the reason. Section 4.4 follows
   the scope of the v2 swap in 0.7.0: standard UTXO coins, experimental and opt-in. No code changed. Detail: PR
   #771.
+- **The watcher architecture document follows the swap changes merged up to 2027-01-01.**
+  [`docs/WATCHER_ARCHITECTURE.md`](docs/WATCHER_ARCHITECTURE.md) now describes as built: the reading of a spend by
+  the branch its script takes (PR #768, PR #783), the refund of a version-two funding by lock time on its own branch
+  (PR #791), the claim care of a party's own node until the chain decides (PR #782, PR #794), the replaceable
+  legacy claim next to the final claim that a taker prepares for a watcher (PR #793, PR #797), the refusal of a coin
+  signed by a hardware wallet (PR #775), and what is built of the version-two swap itself (section 8.2). A new
+  section 8.3 says what a party's own node does for its claim, and section 7.9 says which claim of the maker a
+  watcher job sends again when the maker replaces it. Section 4.3 names, as planned for 0.7.0, the amounts of the
+  three version-two outputs and what a watcher sees and checks of them. No code changed. Detail: PR #808.
 - **The network configuration says what a UTXO coin read through its own daemon needs.** The new section [A UTXO coin
   read through its own daemon](docs/NETWORK_CONFIG.md#a-utxo-coin-read-through-its-own-daemon) names the daemon's
   wallet with the node's address in it, the import of each swap payment's address with `importaddress`, and the legacy
