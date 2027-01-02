@@ -89,6 +89,37 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   not counted. No request to a node changes. Details:
   [EVM nodes that can read the swap history](docs/NETWORK_CONFIG.md#evm-nodes-that-can-read-the-swap-history).
   Detail: PR #727; CRD ch.35, status note of 2026-12-26 after T35.67; ch.64, status note of 2026-12-26.
+- **An EVM platform can read its balances in one call through Multicall3.** When the platform coin's entry in the
+  coins file names a Multicall3 contract in the new key `multicall3_address`, a cached read that misses reads the
+  platform coin's balance and, for each enabled token of the platform, its balance and its allowance for the swap
+  contract, in one `eth_call`, and stores them all. The key is opt-in, with no built-in default, and a token uses its
+  platform coin's key. A value that is not `0x` and 40 hex digits stops the activation with an error naming the key.
+  Once per session and platform the node checks that the address holds code; without code, or when the grouped call
+  fails or cannot be read, the balances are read one by one as before, and a failed inner call reads only its own
+  balance. Swap starts, `buy` and `sell`, the allowance read before a payment, withdraw, and every swap and watcher
+  read stay single reads. In a test hour of a maker with orders of two tokens of one platform, the requests went from
+  302 to 72. GLEEC KDF has no such key. Details and which address to use:
+  [EVM balance reads in one call](docs/NETWORK_CONFIG.md#evm-balance-reads-in-one-call-multicall3). Detail: PR #816;
+  plan `evm-call-grouping-and-caching` Stage 1 items 8 and 9; CRD ch.35, status note of 2027-01-01 after T35.78;
+  ch.64, status note of 2027-01-01.
+- **The balance lifetime of an EVM coin can be set in blocks, and for the whole node.** The new key
+  `balance_cache_blocks` of a coin entry sets the lifetime of the cached balances and allowances as a number of
+  blocks, multiplied by the platform coin's `avg_blocktime` and kept between 60 and 900 seconds. The new top-level
+  keys `evm_balance_cache_secs` (0 to 3600) and `evm_balance_cache_blocks` of `MM2.json` set both for every EVM coin
+  whose entry does not set them. For each key the coin entry wins over `MM2.json`, and a token's own entry over its
+  platform coin's. When both seconds and blocks are set, the shorter lifetime wins; 0 seconds means no cache. With
+  nothing set the lifetime stays 60 seconds. A value of the wrong form stops the activation of the coin, or the
+  start of the node for a key of `MM2.json`, with an error naming the key. Details:
+  [cache lifetime in seconds or blocks](docs/NETWORK_CONFIG.md#evm-balance-reads-in-one-call-multicall3). Detail:
+  PR #816; CRD ch.35, status note of 2027-01-01 after T35.78, item 8 and row T35.90.
+- **For wallet maintainers: `my_balance` with `"fresh": true` works as a refresh button on an EVM coin.** It reads the
+  balance from the node whatever the cache holds, as before. Where the platform has a Multicall3 address, the same
+  single request now reads the balances of the whole platform, the platform coin and its enabled tokens with their
+  allowances, and the node keeps them for the next reads. When a stored balance or allowance changed, the platform's
+  maker balance watch polls at once, at most once per 5 seconds per platform, so the maximum volume of the maker
+  orders follows right away; the first fresh read after an own send counts as a change. Within the settle time after an own send it reads only the coin asked for, as before.
+  Non-EVM coins are unchanged. Detail: PR #816; CRD ch.35, status note of 2027-01-01 after T35.78, item 9 and row
+  T35.91.
 
 #### UTXO coins and Electrum
 
@@ -151,6 +182,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   BNB-like chain the requests went from 6,332 to 671. Detail: PR #804; CRD ch.38, status note of 2026-12-31 after
   R38.6.6k; CRD ch.57, status notes of 2026-12-31 after R57.2.1 and after R57.5.3b; CRD ch.35, status note of
   2026-12-31 after T35.75.
+- **The EVM coins of one platform share one maker balance watch.** While an EVM platform has maker orders, one
+  balance watch polls the platform coin and all its tokens together every 30 seconds, instead of one watch per coin.
+  With a Multicall3 address, a poll whose balances ran out of the cache reads them all in one call. Every own
+  broadcast still drops the platform's balances. Other coins keep their watch as before. Detail: PR #816; CRD ch.35,
+  status note of 2027-01-01 after T35.78.
+- **The two order-time gas estimates of an EVM coin are kept for 600 seconds and use the shared gas price.** The gas
+  estimate of the token `approve` in an order-time fee quote and the gas estimate of the DEX-fee send in a taker
+  quote were kept for the balance lifetime, 60 seconds by default. They are now kept for 600 seconds, and every own
+  broadcast on the platform still drops them. Under the legacy fee policy their price is the gas price the node
+  already keeps for the chain, not one read for them. A coin with its cache switched off still estimates every time,
+  and a coin entry's `gas_limit` for the send still wins. The check of `buy` and `sell`, the swap starts and the
+  swaps' own transactions are unchanged. In the test hour of a BNB-like maker the requests went from 671 to 557.
+  Detail: PR #816; CRD ch.56, status note of 2027-01-01 after R6; ch.57, status note of 2027-01-01 after the status
+  note of 2026-12-31 after R57.5.3b.
 
 #### Swaps
 
@@ -554,7 +599,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   counters and the bot-loop test) in PR #727; Stage 1 items 1 to 6 (cached balance and allowance reads, the wider fee
   reuse) and the order loop's part of item 9 in PR #750; a progress note of 2026-12-31 under item 9 for the read of a
   missing own order once per 15 seconds, the bot's refresh pass in one fee scope and the order-time fee reads, in PR
-  #804. The balance watch of a whole platform with one grouped call moves to the Multicall step.
+  #804. The balance watch of a whole platform with one grouped call moves to the Multicall step. A progress note of
+  2027-01-01: item 8 (Multicall3, opt-in per platform) and the rest of item 9 (one balance watch per platform), the
+  balance lifetime in blocks, the group read of `my_balance` with `"fresh": true`, and the 600-second order-time
+  estimates with the shared gas price, in PR #816; the tip tracker and the HTTP log filter (7a, 7b) are left for a
+  later change.
 - [`order-posting-latency`](docs/plans/order-posting-latency.md) — a note of 2026-12-31: the lowest start of a fee
   lifetime from `avg_blocktime` is 15 seconds, not 2; in PR #804.
 - [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — decisions of

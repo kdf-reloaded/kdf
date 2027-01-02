@@ -580,6 +580,98 @@ that can read the swap history) and chapter 64 (status note of 2026-12-19 after 
 (status note of 2026-12-21 after R17.8.2); for the request counts, chapter 35 (status note of 2026-12-26 after
 T35.67).
 
+### EVM balance reads in one call (Multicall3)
+
+A maker with orders of several tokens of one EVM platform reads the same balances again and again. The platform
+coin's entry in the coins file can name a Multicall3 contract. Then the balance of the platform coin, and for each
+enabled token of the platform its balance and its allowance for the swap contract, are read in one `eth_call`:
+
+| Key (platform coin entry) | Value | Default |
+|---|---|---|
+| `multicall3_address` | the contract's address, a string of `0x` and 40 hex digits | absent: every balance is read on its own |
+
+A token uses the key of its platform coin's entry. A value that is not such an address stops the activation of the
+platform coin and its tokens with an error naming the key. Leave the key out to switch the grouped reads off.
+
+How it works:
+
+- Once per session and platform, the node asks its node for the contract's code at the address (`eth_getCode`). When
+  there is none, every balance is read on its own for the rest of the session, and one INFO line says so. When the
+  node does not answer, the check is made again at a later grouped read.
+- Balances are read in one call for cached reads, plus `my_balance` with `"fresh": true`: the cached reads are
+  `my_balance` without `fresh`, the order-time checks, the maker balance watch and the order loop. When one of their
+  balances is not in the cache, the whole group of the platform is read in one call and stored. A token whose node
+  list differs from its platform coin's is read on its own.
+- The call goes to the node a single read of the platform coin would use. When the call fails, reverts, or answers
+  something that cannot be read, the balances asked for are read on their own, and the group is not tried again for
+  one cache lifetime. When one inner call fails, only that balance is read on its own.
+- `my_balance` with `"fresh": true` reads the whole group of the platform in one call too, and stores every balance
+  and allowance it got. Within the settle time after an own send it reads only the coin asked for and stores nothing,
+  as before.
+- Swap starts, `buy` and `sell`, the allowance read before a payment, withdraw, and every swap and watcher read stay
+  single reads, whatever the key says.
+
+Which address to use:
+
+- Put the address in the coins file only for a chain where the real Multicall3 is deployed. The node checks only that
+  some code is at the address, not which code.
+- The Multicall3 project (<https://github.com/mds1/multicall3>) reports that the private key of its deployer is
+  compromised, and that once a custom contract was deployed at the Multicall3 address on another chain (Ancient8).
+- A contract at that address only answers reads. A wrong contract can give wrong balances or allowances to the
+  order-time checks, so an order can be placed with a volume the swap then refuses. It cannot sign anything or move
+  funds, and the swap starts and the reads before a payment stay single reads.
+- On 2027-01-01 the platforms of the default coins file without code at the canonical address
+  `0xcA11bde05977b3631167028862bE2a173976CA11` were EWT, GLEEC, PEER, SBCH and XDC. Leave the key out there.
+
+**One balance watch per platform.** While an EVM platform has maker orders, one balance watch runs for the platform
+coin and all its tokens together, every 30 seconds, instead of one watch per coin. With the key and code at the
+address, a poll whose balances have run out of the cache reads all of them in one call. A changed balance is seen when
+its cache lifetime ends, as before, and every own broadcast still drops the platform's balances. When
+`my_balance` with `"fresh": true` stores a balance or allowance of the platform that differs from the one stored before,
+the watch polls once at once, at most once per 5 seconds per platform, so the maximum volume of the orders follows
+right away. A fresh read after an own send counts as a change too: the send dropped the stored balances, so what the
+fresh read stores is new. That poll takes the balances the fresh read stored from the cache, and it updates the
+orders only for a balance that differs from the one the watch saw last. Other coins keep their watch as before.
+
+**Cache lifetime in seconds or blocks.** How long the node keeps an EVM coin's balances and allowances can be set
+in seconds or in blocks, per coin or for the whole node:
+
+| Key | Where | Unit | Range |
+|---|---|---|---|
+| `balance_cache_secs` | the coin's entry in the coins file | seconds | 0 to 3600; 0 means no cache |
+| `balance_cache_blocks` | the coin's entry in the coins file | blocks | a positive integer |
+| `evm_balance_cache_secs` | top level of `MM2.json` | seconds | 0 to 3600; 0 means no cache |
+| `evm_balance_cache_blocks` | top level of `MM2.json` | blocks | a positive integer |
+
+How the node picks the lifetime of a coin:
+
+- Each key is looked up on its own. The coin's entry wins over `MM2.json`. A token looks at its own entry first, then
+  at its platform coin's entry; when neither has the key, the `MM2.json` key applies.
+- A number of blocks is multiplied by the platform coin's `avg_blocktime` and kept between 60 and 900 seconds. A
+  platform without a usable `avg_blocktime` gets 60 seconds.
+- When both a number of seconds and a number of blocks are set, the shorter lifetime wins. Only values that are set
+  count: the default of 60 seconds never shortens a number of blocks.
+- A lifetime of 0 seconds means no cache, whatever the blocks say.
+- With nothing set anywhere, the lifetime is 60 seconds, as before.
+
+Example: on BNB Smart Chain, with `avg_blocktime` 0.45, `balance_cache_blocks: 400` gives 400 × 0.45 = 180 seconds.
+
+The lifetime covers the balances and the allowances for the swap contract, whether they are read in one call or one by
+one. Own sends still drop them, the settle time after a send stays, and the order-time gas estimates keep their 600
+seconds. A value of the wrong form stops the activation of the coin (a key of the coins file) or the start of the
+node (a key of `MM2.json`) with an error naming the key.
+
+**For wallet maintainers.** On an EVM coin, `my_balance` with `"fresh": true` works as a refresh button. It reads the
+balance from the node whatever the cache holds. Where the platform has a Multicall3 address, one request reads the
+balances of the whole chain group, the platform coin and its enabled tokens, and the node keeps them for the next
+reads. When a balance changed, the node updates its maker orders at once; a fresh read after an own send counts as a
+change.
+
+> **Compatibility:** a KDF Reloaded addition. GLEEC KDF has none of these keys; a coins file and an `MM2.json`
+> without them read as before. See [GLEEC compatibility](GLEEC_COMPATIBILITY.md).
+
+Read more: CRD chapter 35 (status note of 2027-01-01 after T35.78).
+
 ### EVM node API keys
 
 Some node providers want an API key. There are three ways to send one:

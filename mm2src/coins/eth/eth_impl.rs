@@ -1959,8 +1959,11 @@ impl EthCoin {
         // CRD ch.35, status note of 2026-12-27 after T35.69, item 3: the token's own `balance_cache_secs`, else the
         // platform coin's.
         // The settle time after a broadcast follows the platform coin's `avg_blocktime`; both are kept on the token.
-        let read_cache_times = super::ReadCacheTimes::from_confs(&conf, Some(&crate::coin_conf(&ctx, &self.ticker)))
-            .map_to_mm(Erc20BuildError::InvalidConfig)?;
+        // The lifetime in seconds or in blocks, from the token's entries, else from the node's configuration (CRD ch.35,
+        // status note of 2027-01-01 after T35.78, item 8).
+        let read_cache_times =
+            super::ReadCacheTimes::from_confs_on_node(&conf, Some(&crate::coin_conf(&ctx, &self.ticker)), &ctx.conf)
+                .map_to_mm(Erc20BuildError::InvalidConfig)?;
         // The token's own `estimate_gas_mult` member, else the platform coin's (CRD R57.5.3b item 1).
         let estimate_gas_mult = estimate_gas_mult_from_confs(&[&conf])
             .map_to_mm(|e| Erc20BuildError::InvalidConfig(e.to_string()))?
@@ -3322,9 +3325,7 @@ impl EthCoin {
     }
 
     /// The gas estimate of an ERC-20 `approve` for an order-time sender fee (CRD ch.57, status note of 2026-12-31
-    /// after R57.5.3b, item 3): priced, as every estimate, with a fee fetched for it (CRD ch.56 R6). Under the legacy
-    /// policy that fetch is an order-time resolution of the gas price, which may leave out `eth_feeHistory` (the
-    /// status note of 2026-12-31 after R57.2.1). Nothing is signed with it.
+    /// after R57.5.3b, item 3), priced with [`Self::order_time_estimation_fee`]. Nothing is signed with it.
     pub(crate) async fn order_time_approve_estimate(
         &self,
         token_addr: Address,
@@ -3337,12 +3338,17 @@ impl EthCoin {
     }
 
     /// The fee fields of an order-time estimation request (CRD ch.57, status note of 2026-12-31 after R57.5.3b, item
-    /// 4): fetched for it as CRD ch.56 R6 requires, and under the legacy policy an order-time resolution of the gas
-    /// price (the status note of 2026-12-31 after R57.2.1). Nothing is signed with them.
+    /// 4). Nothing is signed with them.
+    ///
+    /// CRD ch.56, status note of 2027-01-01 after R6 (maintainer decision of 2027-01-01): under the legacy policy the
+    /// price is the shared reading of [`Self::get_gas_price`], which an order-posting request shares within its fee
+    /// scope and which is resolved afresh outside one; no price is fetched for the estimate. Under an EIP-1559 tier
+    /// policy the fee is fetched for it as CRD ch.56 R6 says: the only cached EIP-1559 reading is that of the
+    /// `get_eth_estimated_fee_per_gas` request, which a wallet also signs with.
     pub(crate) async fn order_time_estimation_fee(&self) -> Web3RpcResult<SwapFee> {
         match self.swap_gas_fee_policy() {
             SwapGasFeePolicy::Legacy => Ok(SwapFee::Legacy {
-                gas_price: self.resolve_gas_price_by(true).await?,
+                gas_price: self.get_gas_price().compat().await?,
             }),
             _ => {
                 self.fresh_estimation_fee(EstimationFeeSource::SwapPolicy)
@@ -4083,8 +4089,8 @@ impl EthCoin {
     async fn resolve_gas_price(&self) -> Web3RpcResult<U256> { self.resolve_gas_price_by(false).await }
 
     /// Resolves the legacy gas price from all sources at once; `order_time` is a resolution for an order-time figure
-    /// only: that of [`EthCoin::get_gas_price`], whose value an order-posting request may share, or the price of an
-    /// order-time approve estimate ([`Self::order_time_approve_estimate`]).
+    /// only: that of [`EthCoin::get_gas_price`], whose value an order-posting request may share, and which also prices
+    /// the order-time estimates ([`Self::order_time_estimation_fee`]).
     ///
     /// CRD ch.57, status note of 2026-12-31 after R57.2.1: such a resolution inside an order-posting request leaves
     /// out `eth_feeHistory` on a chain that sends only legacy transactions or has shown no base fee

@@ -399,6 +399,16 @@ where it comes from is open with the maintainer.
 > Test row T35.68 of chapter 35. The tests that compare a whole `node_status`
 > answer, such as T64.9, now expect the new fields.
 
+> **Status note (2027-01-01, Reloaded-original, clean side; maintainer
+> decision of 2027-01-01).** *Which node the grouped reads use.* Chapter 35,
+> status note of 2027-01-01 after T35.78, adds a grouped balance read through
+> Multicall3 for an EVM platform. No existing sentence is changed. The
+> grouped read and its code check (`eth_getCode`) go through the platform
+> coin's node set, in the order and under the holds of this chapter, as a
+> single read of the platform coin does.
+>
+> Test rows T35.80 and T35.81 of chapter 35.
+
 ## 64.9 Baseline Verifications
 
 **V64.1** This chapter replaces behavior that is this repository's own: the
@@ -440,3 +450,9 @@ sentences of those chapters it amends is listed in their status notes.
   it rests on chapter 35 (status note of 2026-12-26 after T35.67) and on this
   repository's code. The forbidden corpus was not consulted, and no sentence
   of the chapter was changed.
+- *Clean-side addition of 2027-01-01 (a maintainer decision of 2027-01-01):*
+  the status note after the note of 2026-12-26 after D64.3 (which node the
+  grouped reads use). Reloaded-original; it rests on chapter 35 (status
+  note of 2027-01-01 after T35.78) and on this repository's code. The
+  forbidden corpus was not consulted, and no sentence of the chapter was
+  changed.
