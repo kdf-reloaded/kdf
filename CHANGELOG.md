@@ -682,6 +682,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   later change. A note of 2027-01-02, in PR #823: the change signals (7a, 7b) were built and measured, and are parked,
   because with Multicall3 one grouped refresh costs less than polling for logs; a WebSocket source (7c) is the way
   forward.
+- [`evm-v2-transaction-history`](docs/plans/evm-v2-transaction-history.md) — new, planning, target 0.7.0: the v2
+  `my_tx_history` for EVM coins and ERC-20 tokens, with the account and address targets under an HD login. One
+  writer per platform; token transfers from the node's logs; the sources for transfers of the platform coin; the
+  cost in node requests; its six decisions; the measurements of its step 0 on public nodes; in PR #826.
 - [`hd-key-unification`](docs/plans/hd-key-unification.md) — item H6 is under way: ERC20 `withdraw` with `from` has
   been served since PR #438, and Siacoin `withdraw` honors `from` in PR #838. The history `target` and the balance
   events for every HD address stay open. The plan's Status line is unchanged.
