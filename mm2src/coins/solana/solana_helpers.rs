@@ -91,21 +91,22 @@ impl SolanaCoin {
         Ok(result)
     }
 
-    /// The reads of a SOL withdraw, all from one node: the latest blockhash, the fee quote for a transfer and the
-    /// balance of the wallet.
-    pub(crate) async fn withdraw_reads(&self) -> Result<(solana_hash::Hash, u64, u64), RpcError> {
+    /// The reads and checks of a SOL withdraw of `amount` (or of the whole balance with `max`) to `to`, all on one
+    /// node: the latest blockhash, the fee quote for a transfer, the balance of the wallet, the rent-exempt minimum
+    /// of a wallet's account and, when the rent guard needs it, whether the recipient's account exists (CRD ch.40
+    /// R40.1.5, R40.6B.9 and the finding "No rent guard on SOL" of R40.6B.10). The outer error is the node's (a
+    /// transport failure reruns the reads on the next node); the inner one is the withdraw's own refusal.
+    pub(crate) async fn withdraw_reads(
+        &self,
+        to: Pubkey,
+        max: bool,
+        amount: BigDecimal,
+    ) -> Result<Result<crate::solana::solana_mm_coin::SolWithdrawPlan, MmError<WithdrawError>>, RpcError> {
         let coin = self.clone();
         self.rpc()
             .run(move |node| {
-                let coin = coin.clone();
-                async move {
-                    let hash = node.get_latest_blockhash().await?;
-                    let to = coin.key_pair.pubkey();
-                    let tx = solana_system_transaction::transfer(&coin.key_pair, &to, LAMPORTS_DUMMY_AMOUNT, hash);
-                    let fee = node.get_fee_for_message(tx.message()).await?;
-                    let balance = node.get_balance(&coin.key_pair.pubkey()).await?;
-                    Ok((hash, fee, balance))
-                }
+                let (coin, amount) = (coin.clone(), amount.clone());
+                async move { crate::solana::solana_mm_coin::plan_withdraw_on_node(&coin, &node, &to, max, &amount).await }
             })
             .await
     }

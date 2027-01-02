@@ -335,6 +335,31 @@ every reserved-amount entry the swap holds (R59).
 >    fixed value in the code, read by a fresh start and by a resume; a
 >    test pins it.
 
+> **Status note (2027-01-02, Reloaded-original, clean side; maintainer's
+> decision of 2027-01-02).** *The taker's room check counts the premium.*
+> Item 1 of the note above checked the room for the volume and the dex
+> fee only. Since the taker funding holds a premium (the second status
+> note of 2027-01-01 after R12), this note adds it. No existing sentence
+> is changed.
+>
+> 1. *One read.* The fresh start reads the premium once, before the room
+>    check, and checks the room for the whole funding: the volume, the
+>    dex fee and the premium. `Initialize` takes the same value and does
+>    not read it again, so the room check, the balance check, the send-fee
+>    estimate, the funding, the reservation and the event of `Initialized`
+>    use one value. Nothing new is stored.
+> 2. *A failed read.* The room check is skipped, since nothing can move
+>    before `Initialize`, and `Initialize` ends the swap in `Aborted` with
+>    `FailedToGetTakerFundingSpendFee`, after the two start-height reads
+>    as before. A start whose height read fails too still ends with the
+>    height's reason.
+> 3. *Other swaps.* The amount that other starts see as held by a running
+>    taker, from `Initialized` until its funding is sent, includes its
+>    premium.
+>
+> The reference was not checked for this note. Tests: the tests of the
+> version-two funding premium and of the send-fee reservation.
+
 **R6.** *Single runner per swap.* Before any state runs, the runner MUST
 acquire a per-swap-identifier exclusion lock with a forty-second
 time-to-live. If the lock is held, the runner MUST wait one full
@@ -1308,6 +1333,39 @@ order:
 Check 3 is the only length check anywhere in the version-two negotiation
 and MUST be preserved; R71 extends the symmetric obligation to the
 maker.
+
+> **Status note (2027-01-02, Reloaded-original, clean side; maintainer's
+> decisions of 2027-01-02).** *The maker's address.* Check 7 above and
+> R72 were not held in this project: the taker did not check the
+> maker's taker-coin address, and it built the maker's output of its
+> payment-spend preimage (chapter 16 R14, the rows `WithBurn` and
+> `NoFee`) with its own address. The maker's check of that preimage
+> refused it, and the swap ended in refunds. This note states the rule
+> as this project now runs it. No existing sentence is changed.
+>
+> 1. *Check 7.* When the maker's negotiation arrives, after checks 5 and
+>    6 and before the taker replies (R26), the taker coin maps the
+>    maker's taker-coin address. A standard UTXO coin parses it in the
+>    coin's address formats and takes only a base58 P2PKH address with
+>    the coin's prefixes and checksum, a P2WPKH address under the coin's
+>    Bech32 prefix, or a cash-address P2PKH address under the coin's
+>    cash-address prefix. An EVM coin does not read the text and takes
+>    the address of the maker's taker-coin public key. A value the coin
+>    refuses ends the swap in `Aborted` with `NegotiationFailed` and a
+>    fixed text, before anything is sent, and, as for the other checks,
+>    with no refusal on the wire (property 1 of the introduction).
+> 2. *The preimage (R31).* The taker pays the maker at that address,
+>    mapped again from the `Negotiated` event in the same way. A value
+>    the coin refuses, which only a record from before this rule can
+>    carry, ends in `TakerPaymentRefundRequired` with
+>    `FailedToParseAddress` and the same fixed text.
+> 3. *The maker* builds and checks its payout with its own address, the
+>    one it sent; it is unchanged. With `Standard` the maker appends its
+>    payout itself (chapter 16 R14), so that variant was not affected.
+>
+> The reference was not checked for this note. Tests: the UTXO and EVM
+> tests of the maker's payout address and the swap tests of the same
+> name.
 
 **R26.** *Reply then await acknowledgement.* After its checks pass the
 taker MUST assemble its own negotiation payload — its start time, its
@@ -4090,5 +4148,18 @@ divergence rather than resolving it.
   and its notes, R17, R22, R36, R44 and its note of 2026-12-30, R51, T34,
   chapter 15 and its status note of 2027-01-01 after R22, the
   maintainer's decisions of 2027-01-01 and this repository's code. No
+  forbidden-class input, so chapter 01 R38 is not engaged and no gate
+  pass is required. No cleared sentence was edited.
+- *Clean-side addition of 2027-01-02, the taker's room check:* the status
+  note of that date after the status note of 2026-12-28 after R5.
+  Reloaded-original; it rests on R5 and its notes, R12 and its second
+  status note of 2027-01-01, the maintainer's decision of 2027-01-02 and
+  this repository's code. No forbidden-class input, so chapter 01 R38 is
+  not engaged and no gate pass is required. No cleared sentence was
+  edited.
+- *Clean-side addition of 2027-01-02, the maker's address:* the status
+  note of that date after R25. Reloaded-original; it rests on R25, R26,
+  R31, R72, the introduction's property 1, chapter 16 R14, the
+  maintainer's decisions of 2027-01-02 and this repository's code. No
   forbidden-class input, so chapter 01 R38 is not engaged and no gate
   pass is required. No cleared sentence was edited.

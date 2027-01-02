@@ -203,6 +203,55 @@ pub(crate) fn try_enabled_hd_address_info(
     enabled_hd_address_info_from_account(fields, &hd_wallet.address_format, default_account, context)
 }
 
+/// The fixed refusal text of [`TakerCoinSwapOpsV2::maker_payout_address_v2`] for a standard UTXO coin.
+pub(crate) const MAKER_PAYOUT_ADDRESS_REFUSED: &str =
+    "the maker's taker-coin address is not a P2PKH or P2WPKH address of this coin";
+
+/// [`TakerCoinSwapOpsV2::maker_payout_address_v2`] of a standard UTXO coin with the fields `fields`, activated with
+/// the address format `activated_format`. `negotiated` is parsed as the coin parses an address it is given (base58
+/// with the coin's prefixes, Bech32 or a cash address), and only these kinds are taken, each paid by the P2PKH or
+/// P2WPKH script that [`crate::utxo::output_script`] writes for it:
+///
+/// - a base58 P2PKH address with the coin's `pub_addr_prefix`, `pub_t_addr_prefix` and checksum;
+/// - a P2WPKH address (witness version 0, a 20-byte program) under the coin's `bech32_hrp`;
+/// - a cash-address P2PKH address under the coin's cash-address prefix, that of its coins-file entry or of its
+///   activation.
+///
+/// Every other value is refused, a P2SH, P2WSH or Taproot address among them.
+///
+/// # Errors
+///
+/// [`MAKER_PAYOUT_ADDRESS_REFUSED`] for a refused value.
+pub(crate) fn maker_payout_address(
+    fields: &UtxoCoinFields,
+    activated_format: &keys::AddressFormat,
+    negotiated: &str,
+) -> Result<Address, &'static str> {
+    let conf = &fields.conf;
+    let address =
+        utxo_common::address_from_str_unchecked(fields, negotiated).map_err(|_| MAKER_PAYOUT_ADDRESS_REFUSED)?;
+    if !address.hash.is_address_hash() {
+        return Err(MAKER_PAYOUT_ADDRESS_REFUSED);
+    }
+    let taken = match &address.addr_format {
+        keys::AddressFormat::Standard => {
+            address.prefix == conf.pub_addr_prefix
+                && address.t_addr_prefix == conf.pub_t_addr_prefix
+                && address.checksum_type == conf.checksum_type
+        },
+        keys::AddressFormat::Segwit => conf.bech32_hrp.is_some() && address.hrp == conf.bech32_hrp,
+        keys::AddressFormat::CashAddress { .. } => {
+            address.prefix == conf.pub_addr_prefix
+                && (address.addr_format == conf.default_address_format || address.addr_format == *activated_format)
+        },
+    };
+    if taken {
+        Ok(address)
+    } else {
+        Err(MAKER_PAYOUT_ADDRESS_REFUSED)
+    }
+}
+
 #[async_trait]
 impl ParseCoinAssocTypes for UtxoStandardCoin {
     type Address = Address;
@@ -440,6 +489,11 @@ impl TakerCoinSwapOpsV2 for UtxoStandardCoin {
 
     async fn refund_combined_taker_payment(&self, args: RefundTakerPaymentArgs<'_>) -> Result<UtxoTx, TransactionErr> {
         utxo_common::refund_combined_taker_payment(self, args).await
+    }
+
+    /// The maker's address is parsed from `negotiated` by [`maker_payout_address`]; the public key is not used.
+    fn maker_payout_address_v2(&self, negotiated: &str, _maker_pub: &Public) -> Result<Address, &'static str> {
+        maker_payout_address(self.as_ref(), utxo_common::addr_format(self), negotiated)
     }
 
     async fn gen_taker_payment_spend_preimage(

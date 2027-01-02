@@ -213,7 +213,7 @@ limits (all steps)" and steps 2 to 7.
 
 A v2 swap has three outputs: the taker funding, the taker payment that the funding is converted into, and the
 maker payment. A watcher acts on UTXO legs only. The jobs of this section are planned. Two coin reads that they
-build on are built, and are named where they apply.
+build on, and the amounts of the three outputs, are built, and are named where they apply.
 
 | Job | For | Pre-signed transactions | Follows | Sends |
 |---|---|---|---|---|
@@ -260,33 +260,39 @@ branches: the refund by lock time, the conversion into the taker payment, and th
 The taker's refund by lock time now selects the lock-time branch, as the lock-time refunds of the two payments
 do. This is the transaction that a taker funding job holds, so the job depends on this correction.
 
-**The amounts of the three outputs.** A watcher reads amounts from the chain and compares them with its message.
+**The amounts of the three outputs (built in the swap, PR #811).** A watcher reads amounts from the chain and
+compares them with its message.
 
-- *Built.* The funding holds the taker's volume, the dex fee and a premium. A swap started by `dev` has a premium
-  of zero. The conversion pays its own fee out of the funding, so the taker payment is the funding less that fee.
-- *Planned for 0.7.0, decided and not merged on the status date.* The taker adds the fee of the conversion to the
-  funding as the premium. The maker checks that the funding holds at least the volume, the dex fee and its own
-  minimum for that fee, and builds the conversion so that the taker payment is exactly the volume plus the dex
-  fee. The maker also does not send its payment later than about 150 seconds after the taker's funding
-  information arrived.
-- *What a v2 watcher sees then.* The funding output is larger than the taker payment by the premium. A taker
+- *What the swap does.* The funding holds the taker's volume, the dex fee and a premium. The premium is the
+  taker's own fee for the conversion. For a coin whose fee is per size, the taker reads it under its own fee
+  policy, and it is at least its node's minimum relay fee for that transaction; for a coin under the ZIP 317 rule
+  it is the conventional fee of that transaction. No swap message carries it. The maker checks that the funding
+  holds at least the volume, the dex fee and a premium that is no less than the maker's own minimum for that fee
+  and more than zero; a larger premium passes. The maker builds the conversion so that the taker payment is
+  exactly the volume plus the dex fee, and the taker checks that amount exactly. The premium is the conversion's
+  fee.
+- *The maker's send window.* The maker sends its payment only within 150 seconds after the taker's funding
+  information arrived. A saved maker payment that is sent again is not bound by that.
+- *A funding that the maker does not answer with its payment.* The maker refuses, before it pays, a funding with
+  no premium or with a premium below its minimum. The swap also ends before the maker pays when the maker cannot
+  read its minimum or when the send window has passed. The funding then stays unconverted, and the taker refunds
+  it. A funding with no premium comes from a build of `dev` before PR #811, or from a swap resumed from a record
+  of such a build; no released version declares the capability key `swap_v2_1`.
+- *What a v2 watcher sees.* The funding output is larger than the taker payment by the premium. A taker
   funding job follows that larger output, and the pre-signed refund of the funding returns all of it, less the
   refund's own fee. The taker payment has an amount that both parties and the watcher can compute, so the
   transactions of a taker payment job spend an output of exactly the volume plus the dex fee.
-- *What a v2 watcher checks then.* The check of the taker payment (section 6) can compare the output's amount with
-  the volume and the dex fee of the message, where today it could only know the funding less a fee. The rule is
-  written with phase 1 of the plan. The least value at admission (section 5.3) is read from the chain as before;
-  for a funding job that value includes the premium.
-- *The maker's time limit* adds no check: a watcher cannot know when a message reached the maker. A funding that
-  the maker does not answer in time stays unconverted, and the taker funding job ends as the table above says: by
-  the taker's own refund, or by the watcher's refund at the funding lock time plus the refund margin.
-
-The change comes with its own PR, which brings the plan text and the CRD note; until then this paragraph is the
-only place that names it.
+- *What a v2 watcher checks (planned).* The check of the taker payment (section 6) can compare the output's amount
+  with the volume and the dex fee of the message. The rule is written with phase 1 of the plan. The least value
+  at admission (section 5.3) is read from the chain; for a funding job that value includes the premium.
+- *The maker's send window* adds no check: a watcher cannot know when a message reached the maker. An unconverted
+  funding ends the taker funding job as the table above says: by the taker's own refund, or by the watcher's
+  refund at the funding lock time plus the refund margin.
 
 Sources: [plan `v2-swap-watchers`][p-v2], sections 2, 3, 5 and 6 and decisions 1, 4 and 21; [CRD ch.15][ch15], R8
-to R10, R18 and R21 and the two status notes of 2026-12-30; [plan `v2-swap-start-path`][p-v2sp], section 3 item 4
-and step 2; [CRD ch.52][ch52], the second status note of 2026-12-31 after R12.
+to R10, R18 and R21, the two status notes of 2026-12-30 and the status note of 2027-01-01 after R22;
+[plan `v2-swap-start-path`][p-v2sp], section 3 items 4 and 12 and step 2; [CRD ch.52][ch52], the second status
+note of 2026-12-31 after R12 and the status note of 2027-01-01 after R17.
 
 ### 4.4 Coin families
 
@@ -710,7 +716,9 @@ These changes are not in a release yet. Six details are particular to these jobs
   again, and a claim that is not replaced reads as before. The read of the secret keeps reading the claim it was
   given, because the secret is the same in every variant of the claim. The cost is at most one search of the taker
   payment per round of these three waits. A search that keeps failing, or keeps finding no claim, leaves the claim
-  not known final; the wait for a claim of the maker payment to be final then runs to the job's end (section 7.8).
+  not known final; the wait for a claim of the maker payment to be final then runs to the job's end
+  (section 7.8), unless a final refund of the maker payment takes the job to the wait that follows the taker
+  payment.
 
 A deadline says by when an action starts at the latest. It never stops an action that is still possible after it,
 such as a refund of the taker payment after the maker payment was refunded, or a resend of a transaction already
@@ -811,6 +819,9 @@ on `dev`, not in a release yet:
 - **Repeats.** The taker repeats its funding information and its claim data every 30 seconds for the first 180
   seconds, then every 600 seconds (PR #802). These are messages of the swap. The publication of a watcher job
   keeps the plan's rule below.
+- **The taker pays the conversion.** The funding holds a premium that is the conversion's fee, the taker payment
+  is exactly the volume plus the dex fee, and the maker pays only within 150 seconds after the funding information
+  arrived (PR #811; section 4.3).
 - **A send the node already has counts as sent.** A claim, a refund or the conversion that a node answers with
   "already known", or that is found on the node after another error, counts as sent (PR #745). The planned rule
   "The same transaction" below needed this change first.
@@ -833,8 +844,9 @@ on `dev`, not in a release yet:
   transaction or stored swap event changes.
 
 Sources: [plan `v2-swap-watchers`][p-v2], Context, sections 6 ("Publication"), 7 and 11 and decision 3;
-[plan `v2-swap-start-path`][p-v2sp], section 3 items 8 and 10 and steps 1 and 3; [CRD ch.52][ch52], the status
-notes of 2026-12-28 after R44, of 2026-12-30 after R20 and after R44 and of 2026-12-31 after R52.
+[plan `v2-swap-start-path`][p-v2sp], section 3 items 8, 10 and 12 and steps 1 and 3; [CRD ch.52][ch52], the status
+notes of 2026-12-28 after R44, of 2026-12-30 after R20 and after R44, of 2026-12-31 after R52 and of 2027-01-01
+after R17.
 
 ### 8.3 How a party's own node cares for its claim (built)
 
@@ -1047,6 +1059,7 @@ Built on `dev`:
 | What the v2 jobs build on: the v2 swap starts between two standard UTXO coins of KDF Reloaded nodes; a send the node already has counts as sent; the funding and the maker payment are saved before their broadcast; each side checks that the other's transaction is seen (section 8.2) | plan [`v2-swap-start-path`][p-v2sp], step 1; PR #745, PR #748, PR #758, PR #773, PR #781 | not released yet |
 | Coin reads for the v2 jobs: a v2 spend is read by the branches its script takes, and the taker's refund of its funding by lock time takes the lock-time branch (section 4.3) | [CRD ch.15][ch15], the two status notes of 2026-12-30; PR #783, PR #791 | not released yet |
 | A v2 swap pays the dex fee of a v1 swap of the same pair, also with KMD on netid 8762 (section 4.4) | plan [`v2-swap-start-path`][p-v2sp], section 3 item 11; PR #807, `dev` at `1bdbd08ce` | not released yet |
+| The v2 amounts: the taker's funding holds a premium that is the fee of the conversion, the taker payment is exactly the volume plus the dex fee, and the maker pays only within 150 seconds of the funding information (section 4.3) | plan [`v2-swap-start-path`][p-v2sp], section 3 item 12; [CRD ch.15][ch15], status note of 2027-01-01 after R22; [CRD ch.52][ch52], status note of 2027-01-01 after R17; PR #811, `dev` at `ec0cd5ea1` | not released yet |
 
 Planned:
 
@@ -1057,7 +1070,6 @@ Planned:
 | v1 maker-side jobs | the same plan, step 5 |
 | v1 refund-only jobs for QRC20 and TRON; EVM and ERC-20 through the reward form | the same plan, steps 6 and 7 |
 | v2 jobs: coin methods and the watcher side (phase 1), the party side (phase 2), lab tests (phase 3) | [`v2-swap-watchers`][p-v2], target 0.7.0, next to plan [`v2-swap-start`][p-v2s] |
-| The v2 amounts, for 0.7.0: the premium is the fee of the conversion, the taker payment is exactly the volume plus the dex fee, and the maker pays only within about 150 seconds of the funding information (section 4.3) | decided; its own PR is in progress and brings the plan text and the CRD note |
 | New v2 contracts that let a watcher act on an EVM leg, and v2 swaps with an EVM coin | after 0.7.0; [`v2-swap-watchers`][p-v2], section 10 and decision 23 |
 
 The binding rules of the v2 design are written into the CRD with its first build step, as a section next to
