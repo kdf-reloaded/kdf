@@ -355,6 +355,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   swap from before this change whose address is refused goes to the refund. EVM coins and legacy swaps are unchanged.
   Detail: PR #820; plan `v2-swap-start-path`, Decisions of 2027-01-02; CRD ch.52, status note of 2027-01-02 after
   R25; ch.16, pointer of 2027-01-02 after R14.
+- **A version-two maker checks the taker's spend against the address it sent.** The maker now keeps in its swap
+  record the taker-coin address it sent in its negotiation, and checks and spends the taker's payment with that
+  address, mapped as the taker maps it. Before, it asked for its current address again; after a restart with the
+  coin's coins-file entry in another address format (legacy or segwit, same key), the two no longer matched and the
+  swap ended in refunds. A record without the address, or with one the coin does not take, uses the current address
+  as before. The new member `taker_coin_maker_address` of the maker's negotiation data shows in the swap's events in
+  `my_swap_status`, `my_recent_swaps` and the event stream. Detail: PR #XXX; plan `v2-swap-start-path`, Decisions of
+  2027-01-02; CRD ch.52, status note of 2027-01-02 after §52.10A.
 - **Taking a swap's lock no longer fails when its holder releases it at the same moment.** When the lock file was
   present at the first try and gone when it was read, the attempt ended with an error. It now tries once more, and
   takes the lock or answers that another runner holds it. Detail: PR #798; CRD ch.44, status update of 2026-12-31
@@ -717,7 +725,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   #802. The same estimate before the swap, in PR #805. Section 3 item 11: a version-two swap pays the dex fee of a
   legacy swap, also with KMD on netid 8762, in PR #807. Section 3 item 12: the taker pays the spend of its funding,
   in PR #811, and its room check counts the premium, in PR #819. Decisions of 2027-01-02: the taker pays the maker at
-  the maker's address, in PR #820.
+  the maker's address, in PR #820. The maker keeps the address it sent, in PR #XXX.
 - [`tendermint-activation-features`](docs/plans/tendermint-activation-features.md) — status note: item 6, the task
   form of `enable_tendermint_token`, is to be built in 0.7.0, mirroring `task::enable_erc20`; item 7, hardware
   signing, is parked until the Trezor firmware supports Cosmos; new section *Tendermint swaps on* (0.7.0), built on
