@@ -549,6 +549,9 @@ impl From<tendermint::TendermintCoinRpcError> for DelegationError {
             tendermint::TendermintCoinRpcError::PerformanceFeeIsTooLow => {
                 DelegationError::InternalError("performance fee is too low".into())
             },
+            e @ tendermint::TendermintCoinRpcError::HtlcQueryFailed { .. } => {
+                DelegationError::InternalError(e.to_string())
+            },
         }
     }
 }

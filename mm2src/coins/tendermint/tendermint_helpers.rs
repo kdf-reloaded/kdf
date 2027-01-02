@@ -44,6 +44,12 @@ const CHAIN_REFUND_GRACE_BLOCKS: u64 = 10;
 /// is awaited (the same note, item 2).
 const CHAIN_REFUND_MIN_POLL_SECS: f64 = 5.;
 
+/// The Cosmos SDK's root codespace: the codespace of the not-found answer of a query for an id the HTLC module does not
+/// hold (CRD ch.18, status note of 2027-01-01 after D18.11.11, item 1).
+const SDK_CODESPACE: &str = "sdk";
+/// The SDK's key-not-found code, the code of that not-found answer (the same note).
+const SDK_KEY_NOT_FOUND_CODE: u32 = 22;
+
 /// Results per page and the page cap of the claim search (CRD ch.18 R18.11.16).
 const CLAIM_SEARCH_PER_PAGE: u8 = 100;
 const CLAIM_SEARCH_MAX_PAGES: u32 = 10;
@@ -347,6 +353,15 @@ impl TendermintCoin {
     // ————————————————————————————————————————————————————————————
 
     pub(super) async fn request_tx(&self, hash: String) -> MmResult<Tx, TendermintCoinRpcError> {
+        Ok(self.request_tx_with_code(hash).await?.0)
+    }
+
+    /// The node's copy of the transaction `hash` and the result code of its execution, which the same answer carries
+    /// (`None` when the answer holds no result).
+    pub(super) async fn request_tx_with_code(
+        &self,
+        hash: String,
+    ) -> MmResult<(Tx, Option<u32>), TendermintCoinRpcError> {
         let request = GetTxRequest { hash: hash.clone() };
         let response = self
             .rpc_client()
@@ -360,9 +375,11 @@ impl TendermintCoin {
             .await?;
 
         let response = GetTxResponse::decode(response.value.as_slice())?;
-        response
+        let code = response.tx_response.as_ref().map(|tx_response| tx_response.code);
+        let tx = response
             .tx
-            .or_mm_err(|| TendermintCoinRpcError::InvalidResponse(format!("Tx {} does not exist", hash)))
+            .or_mm_err(|| TendermintCoinRpcError::InvalidResponse(format!("Tx {} does not exist", hash)))?;
+        Ok((tx, code))
     }
 
     pub(super) async fn get_tx_status_code_or_none(
@@ -1029,7 +1046,28 @@ impl TendermintCoin {
             )
             .await?;
 
-        Ok(QueryHtlcResponse::decode(htlc_type, response.value.as_slice())?)
+        // CRD ch.18, status note of 2027-01-01 after D18.11.11, item 1: the answer's code and codespace are read
+        // before its value.
+        let empty: &[u8] = &[];
+        let value = match response.code {
+            // A record, or no record when the value is empty.
+            cosmrs::tendermint::abci::Code::Ok => response.value.as_slice(),
+            // The module's not-found answer reaches the node's answer as the SDK's key-not-found error.
+            cosmrs::tendermint::abci::Code::Err(code)
+                if code.get() == SDK_KEY_NOT_FOUND_CODE && response.codespace == SDK_CODESPACE =>
+            {
+                empty
+            },
+            // Any other failure is the node's, never "no record". The log is not quoted.
+            cosmrs::tendermint::abci::Code::Err(code) => {
+                return MmError::err(TendermintCoinRpcError::HtlcQueryFailed {
+                    coin: self.ticker.clone(),
+                    code: code.get(),
+                    codespace: response.codespace,
+                });
+            },
+        };
+        Ok(QueryHtlcResponse::decode(htlc_type, value)?)
     }
 
     /// Finds the oldest successful claim of the HTLC `htlc_id` (CRD ch.18 R18.11.16 and R18.11.19, ch.51 R91).

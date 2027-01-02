@@ -347,6 +347,9 @@ note).*
 
 #### S3. Query and fee result codes
 
+*Built in PR #835, behind the swap switch (CRD ch.18, status notes of 2027-01-01 after D18.11.11 and after
+D18.11.12).*
+
 - D18.11.11 (*Decided*, item 10) changes the own-payment check (R18.11.22, R18.11.54), the spend search (R18.11.16)
   and the payment validation (R18.11.5), which read the same query answer: code 0 without a record or the module's
   not-found code is "not sent", any other code is retried within the step's time and then an error (T18.11.12
@@ -362,6 +365,8 @@ lookup by hash. The R100 table entry changes from `SwapsOff` to `Adopted` in S6,
 
 #### S5. Saved records from other nodes
 
+*Built in PR #835, behind the swap switch (CRD ch.18, status note of 2027-01-02 after D18.11.13).*
+
 A Tendermint swap saved by a GLEEC or Komodo node loads in Reloaded and is shown and recovered as Reloaded shows its
 own. Records written by Reloaded need not load elsewhere.
 
@@ -375,6 +380,9 @@ own. Records written by Reloaded need not load elsewhere.
 #### S6. Switching swaps on
 
 - `TENDERMINT_SWAPS_AVAILABLE` becomes `true`; the refusal tests retire; the R100 entry becomes `Adopted`.
+- Precondition: row (i) of T18.11.16 has shown, on an Iris and a Nucleus node, the code and codespace of the HTLC
+  query's answer for an unknown id. S3 reads code 22 of codespace `sdk` as "no record" (the status note of 2027-01-01
+  after D18.11.11); a chain that answered otherwise would stop every swap before its payment.
 - The coins file decides per coin through `wallet_only`; a chain without an HTLC dialect stays wallet-only.
 - Documentation: CHANGELOG (highlight and upgrade note), `RELOADED_VS_GLEEC.md`, `docs/GLEEC_COMPATIBILITY.md`,
   `README.md`, and dated status notes under the availability notes of ch.18 and ch.36. The difference of *Decided*

@@ -36,11 +36,11 @@ use super::{already_sent_check_pubkey, check_held_htlc_key, derive_htlc_pubkeys,
             RecoveryKeyRequest, RecoveryStage, RecoveryStages, RECOVER_FUNDS_TOTAL_BOUND};
 use super::{broadcast_my_swap_status, broadcast_swap_message_every, check_other_coin_balance_for_swap,
             compute_dex_fee_v2_from_coin, compute_dex_fee_with_taker_pubkey, dex_fee_amount_from_taker_coin,
-            dex_fee_rate, dex_fee_threshold, get_locked_amount, recv_swap_msg, swap_topic, AbortOnDropHandle,
-            AtomicSwap, LockedAmount, MySwapInfo, NegotiationDataMsg, NegotiationDataV2, NegotiationDataV3,
-            RecoveredSwap, RecoveredSwapAction, SavedSwap, SavedSwapIo, SavedTradeFee, SwapConfirmationsSettings,
-            SwapError, SwapMsg, SwapsContext, TransactionIdentifier, SWAP_WIRE_SECRET_HASH_MIN_LEN,
-            WAIT_CONFIRM_INTERVAL};
+            dex_fee_rate, dex_fee_threshold, get_locked_amount, payment_fee_as_reserved, recv_swap_msg, swap_topic,
+            AbortOnDropHandle, AtomicSwap, LockedAmount, MySwapInfo, NegotiationDataMsg, NegotiationDataV2,
+            NegotiationDataV3, RecoveredSwap, RecoveredSwapAction, SavedSwap, SavedSwapIo, SavedTradeFee,
+            SwapConfirmationsSettings, SwapError, SwapMsg, SwapsContext, TransactionIdentifier,
+            SWAP_WIRE_SECRET_HASH_MIN_LEN, WAIT_CONFIRM_INTERVAL};
 use crate::mm2::lp_network::subscribe_to_topic;
 use crate::mm2::lp_ordermatch::{check_pre_trade_spend_safety, order_claim_fee_limit, swap_key_mismatch,
                                 untradable_coin_ticker, MatchBy, OrderConfirmationsSettings, TakerAction,
@@ -5481,7 +5481,12 @@ impl AtomicSwap for TakerSwap {
             &self.r().data.maker_coin,
             &self.taker_amount,
         );
-        let trade_fee = self.r().data.fee_to_send_taker_fee.clone().map(TradeFee::from);
+        // CRD ch.18 D18.11.13 (b), decided 2027-01-02, reading (i): a fee to send the taker fee that names a paying
+        // Tendermint token counts toward the token's platform coin, with the amount as recorded.
+        let trade_fee = payment_fee_as_reserved(
+            &self.taker_coin,
+            self.r().data.fee_to_send_taker_fee.clone().map(TradeFee::from),
+        );
         if self.r().taker_fee.is_none() {
             result.push(LockedAmount {
                 coin: self.taker_coin.ticker().to_owned(),
@@ -5492,7 +5497,10 @@ impl AtomicSwap for TakerSwap {
 
         // if taker payment is not sent yet it must be virtually locked
         if self.r().taker_payment.is_none() {
-            let trade_fee = self.r().data.taker_payment_trade_fee.clone().map(TradeFee::from);
+            let trade_fee = payment_fee_as_reserved(
+                &self.taker_coin,
+                self.r().data.taker_payment_trade_fee.clone().map(TradeFee::from),
+            );
             result.push(LockedAmount {
                 coin: self.taker_coin.ticker().to_owned(),
                 amount: self.taker_amount.clone(),

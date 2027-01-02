@@ -613,6 +613,16 @@ pub enum TendermintCoinRpcError {
     UnexpectedAccountType { prefix: String },
     #[display(fmt = "Performance fee is too low")]
     PerformanceFeeIsTooLow,
+    /// The node answered the HTLC query with a failure other than "not found" (CRD ch.18, status note of 2027-01-01
+    /// after D18.11.11, item 2). The text names the coin, the code and the codespace; it carries neither a node address
+    /// nor the answer's log.
+    #[display(
+        fmt = "The node of {} answered the HTLC query with the error code {} of the codespace '{}'",
+        coin,
+        code,
+        codespace
+    )]
+    HtlcQueryFailed { coin: String, code: u32, codespace: String },
 }
 
 impl From<DecodeError> for TendermintCoinRpcError {
