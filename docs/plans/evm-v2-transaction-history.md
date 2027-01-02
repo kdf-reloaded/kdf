@@ -74,7 +74,8 @@ addresses at once. No hook in the HD wallet is needed.
 Every EVM node serves `eth_getLogs`. One filter can name several token contracts and, in an indexed member of
 the `Transfer` event, several addresses. So one request per window finds the transfers that any own address
 sent in any enabled token, and a second one finds those that any own address received. The number of addresses
-and tokens does not change the number of requests, within the limits a node puts on a filter.
+and tokens does not change the number of requests, within the limits a node puts on a filter. A filter always
+names the token contracts: some public nodes refuse a log filter without a contract address (section 8).
 
 These reads go through the log-window helper, which gets a filter on the indexed members. The helper's rules for
 a node's window size, its refusals and its lookback limit apply. The history keeps its own window state:
@@ -213,7 +214,7 @@ Rules that hold for every step:
 
 | Step | What | Depends on |
 |---|---|---|
-| 0 | Measure on the nodes of the coins file, for the EVM chains the lab uses: which serve `trace_filter`, the log window and lookback each allows, and whether a filter with several contracts and several addresses is taken. A short note with the figures | none |
+| 0 | Measure on the nodes of the coins file which serve `trace_filter`, the log window and lookback each allows, and whether a filter with several contracts and several addresses is taken. **Done on 2027-01-02 for six chains; section 8 has the figures** | none |
 | 1 | CRD text (a new section of ch.35, written on the clean side) for sections 3.1 to 3.6, 3.8 and 3.9. Code: the writer for token transfers from logs with the pass of section 3.6 and the rules of section 4, the log-window helper's filter on indexed members with its own window state, the store, the v2 method for a single-key login, history on for tokens of the v2 activation route | decisions D2 to D5 |
 | 2 | The platform coin: source A where a node serves it; sources C and D elsewhere | decision D1; step 1 |
 | 3 | The `target` for an HD login: every known address in the writer, the filter and the amounts per target in the answer | the gated answer on the target rules; the UTXO lane's shape of `target` and its naming rule for the store |
@@ -261,8 +262,9 @@ Decided:
 
 ## 7. Risks
 
-- **Public nodes and logs.** Some nodes allow only a short window or only recent blocks. The walk back then takes
-  long or stops early. Step 0 measures it; section 3.8 makes the answer say where the history starts.
+- **Public nodes and logs.** Some nodes allow only a short window or only recent blocks (section 8). The walk back
+  then takes long, has to move to another node, or stops early. Section 3.8 makes the answer say where the
+  history starts.
 - **The platform coin without traces.** Source C cannot name the sender of a transfer made inside a contract
   call, and it has no history before the activation. The row of its own kind keeps the sums right; it does not
   replace the missing detail.
@@ -274,3 +276,29 @@ Decided:
   the addresses over several filters, which multiplies the log reads.
 - **Two lanes, one request member.** The `target` is added by the UTXO lane; this plan's step 3 builds on it. If
   that lane's order changes, step 3 adds the member itself in the agreed form.
+
+## 8. Measurements of step 0 (2027-01-02)
+
+Asked: the 31 public endpoints that the default coins file lists for six platforms (ETH, BNB, POL, AVAX,
+Arbitrum, Base), each with seven read-only requests: the block number, one `trace_filter` over two blocks, and
+`eth_getLogs` for the `Transfer` event with two addresses in an indexed member: 1,000 blocks at the tip with two
+contract addresses and with none, 10,001 blocks at the tip, 1,000 blocks one million blocks below the tip, and
+1,000 blocks at a quarter of the chain's height. One run; an endpoint's answer can differ at another time.
+
+| Question | Answer |
+|---|---|
+| `trace_filter` | answered by 2 of 31 endpoints (one on ETH, one on Base). The others answered that the method does not exist, is not served on the public endpoint, or needs a paid plan |
+| A log filter with several addresses in an indexed member and several contracts, 1,000 blocks at the tip | answered by 25 of 31. One endpoint allows at most 500 blocks. Five answered no log request in this run (rate limit, or every request after the block number refused) |
+| The same filter without a contract address | refused by five endpoints of one provider, which ask for a contract address |
+| The window | the limits that endpoints stated: 500, 1,000, 2,000, 5,000 and 10,000 blocks. 12 endpoints answered 10,001 blocks |
+| Blocks one million below the tip | answered by 17 of 31. Seven endpoints state that they serve only the most recent 10,000 or 1,024 blocks |
+| Blocks at a quarter of the chain | answered by 11 of 31, at least one on every platform, and only one each on BNB and AVAX |
+
+What follows for the plan:
+
+- Source A is the exception on public nodes, so sources C and D carry the platform coin for most users under
+  the proposal of decision D1.
+- Token history from logs works on every platform measured, with the filter form of section 3.3.
+- The walk back depends on which node answers: on each platform only some endpoints serve older blocks. The
+  history's own window state has to remember per node how far back it answers, and the walk has to prefer those
+  nodes.
