@@ -324,17 +324,46 @@ pub fn get_prefilled_slp_privkey() -> [u8; 32] { SLP_TOKEN_OWNERS.lock().unwrap(
 
 pub fn get_slp_token_id() -> String { hex::encode(SLP_TOKEN_ID.lock().unwrap().as_slice()) }
 
-pub fn import_address<T>(coin: &T)
-where
-    T: MarketCoinOps + AsRef<UtxoCoinFields>,
-{
-    match coin.as_ref().rpc_client {
-        UtxoRpcClientEnum::Native(ref native) => {
-            let my_address = coin.my_address().unwrap();
-            native.import_address(&my_address, &my_address, false).wait().unwrap()
-        },
-        _ => panic!("Expected NativeClient"),
-    }
+/// The configuration file of the daemon of a UTXO asset chain, as `utxo_asset_docker_node` stores it.
+pub fn utxo_asset_conf_path(ticker: &str) -> PathBuf {
+    let mut conf_path = coin_daemon_data_dir(ticker, true).expect("default coin data directory");
+    conf_path.push(format!("{}.conf", ticker));
+    conf_path
+}
+
+/// Builds a native coin whose own address is in the daemon's wallet before the build that is kept.
+///
+/// Activation refuses a coin whose own address is not in the wallet the node chooses (the node imports nothing for
+/// its own address), so the harness imports it through a raw RPC client of the daemon, as the operator of a real
+/// node does. The first `build` finds the address missing and says which address it is; that address is imported
+/// into the wallet the node would choose, by the command that fits the wallet: `importaddress` into a legacy default
+/// wallet, `importdescriptors` into the node's named descriptor wallet (created first when the daemon has none).
+/// The second `build` is the one that is used. The check of the build itself is not weakened.
+pub fn build_with_own_address_imported<T, E: std::fmt::Display>(
+    ctx: &MmArc,
+    ticker: &str,
+    conf_path: &std::path::Path,
+    mut build: impl FnMut() -> Result<T, E>,
+) -> T {
+    use coins::utxo::rpc_clients::{wallet_name_from_rmd160, NativeClientImpl};
+
+    let error = match build() {
+        Ok(coin) => return coin,
+        Err(e) => e.to_string(),
+    };
+    let address = error
+        .split("the address ")
+        .nth(1)
+        .filter(|rest| rest.contains(" of this node"))
+        .and_then(|rest| rest.split(" of this node").next())
+        .unwrap_or_else(|| panic!("the build of the coin failed for a reason other than the address of the node not being imported"))
+        .to_owned();
+    let client = NativeClientImpl::from_conf_file(ticker, conf_path, true).expect("daemon configuration");
+    let wallet_name = wallet_name_from_rmd160(ctx.rmd160().as_slice());
+    // Chooses the wallet as the build does (and creates the node's wallet on a daemon without a legacy one).
+    let _ = block_on(client.activate_wallet(ticker, &wallet_name, &address));
+    client.import_address(&address, &address, false).wait().unwrap();
+    build().unwrap_or_else(|_| panic!("the build of the coin failed after the address of the node was imported"))
 }
 
 /// Build `Qrc20Coin` from ticker and privkey without filling the balance.
@@ -364,18 +393,18 @@ pub fn qrc20_coin_from_privkey(ticker: &str, priv_key: &[u8]) -> (MmArc, Qrc20Co
     });
     let params = Qrc20ActivationParams::from_legacy_req(&req).unwrap();
 
-    let coin = block_on(qrc20_coin_from_conf_and_params(
-        &ctx,
-        ticker,
-        platform,
-        &conf,
-        &params,
-        priv_key,
-        contract_address,
-    ))
-    .unwrap();
+    let coin = build_with_own_address_imported(&ctx, ticker, &confpath, || {
+        block_on(qrc20_coin_from_conf_and_params(
+            &ctx,
+            ticker,
+            platform,
+            &conf,
+            &params,
+            priv_key,
+            contract_address,
+        ))
+    });
 
-    import_address(&coin);
     (ctx, coin)
 }
 
@@ -432,8 +461,9 @@ pub fn utxo_coin_from_privkey(ticker: &str, priv_key: &[u8]) -> (MmArc, UtxoStan
     let conf = json!({"asset":ticker,"txversion":4,"overwintered":1,"txfee":1000,"network":"regtest"});
     let req = json!({"method":"enable"});
     let params = UtxoActivationParams::from_legacy_req(&req).unwrap();
-    let coin = block_on(utxo_standard_coin_with_priv_key(&ctx, ticker, &conf, &params, priv_key)).unwrap();
-    import_address(&coin);
+    let coin = build_with_own_address_imported(&ctx, ticker, &utxo_asset_conf_path(ticker), || {
+        block_on(utxo_standard_coin_with_priv_key(&ctx, ticker, &conf, &params, priv_key))
+    });
     (ctx, coin)
 }
 
@@ -540,7 +570,9 @@ pub fn generate_qtum_coin_with_random_privkey(
     let priv_key = SecretKey::new(&mut rand::thread_rng());
     let ctx = MmCtxBuilder::new().into_mm_arc();
     let params = UtxoActivationParams::from_legacy_req(&req).unwrap();
-    let coin = block_on(qtum_coin_with_priv_key(&ctx, "QTUM", &conf, &params, priv_key.as_ref())).unwrap();
+    let coin = build_with_own_address_imported(&ctx, "QTUM", &confpath, || {
+        block_on(qtum_coin_with_priv_key(&ctx, "QTUM", &conf, &params, priv_key.as_ref()))
+    });
 
     let timeout = 30; // timeout if test takes more than 30 seconds to run
     let my_address = coin.my_address().expect("!my_address");
@@ -578,7 +610,9 @@ pub fn generate_segwit_qtum_coin_with_random_privkey(
     let priv_key = SecretKey::new(&mut rand::thread_rng());
     let ctx = MmCtxBuilder::new().into_mm_arc();
     let params = UtxoActivationParams::from_legacy_req(&req).unwrap();
-    let coin = block_on(qtum_coin_with_priv_key(&ctx, "QTUM", &conf, &params, priv_key.as_ref())).unwrap();
+    let coin = build_with_own_address_imported(&ctx, "QTUM", &confpath, || {
+        block_on(qtum_coin_with_priv_key(&ctx, "QTUM", &conf, &params, priv_key.as_ref()))
+    });
 
     let timeout = 30; // timeout if test takes more than 30 seconds to run
     let my_address = coin.my_address().expect("!my_address");

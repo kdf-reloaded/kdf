@@ -1870,10 +1870,36 @@ pub struct UtxoActivationParams {
     /// list; in the native mode only the daemon's own address is accepted.
     #[serde(default)]
     pub swap_evidence_node: Option<String>,
+    /// Native mode only: whether activation must reach the coin's daemon (default `true`). With `true` activation
+    /// chooses the daemon's wallet and checks the node's own address in it, and fails when the daemon cannot be
+    /// asked. With `false` activation sends the daemon no request; the choice and the check run at the first
+    /// request that reaches the daemon, and are tried again by each request until they succeed.
+    #[serde(
+        default = "require_local_daemon_default",
+        deserialize_with = "deserialize_require_local_daemon"
+    )]
+    pub require_local_daemon: bool,
+}
+
+fn require_local_daemon_default() -> bool { true }
+
+/// The text of the refusal of a `require_local_daemon` that is not a boolean.
+pub const REQUIRE_LOCAL_DAEMON_NOT_BOOLEAN: &str = "'require_local_daemon' must be true or false";
+
+fn deserialize_require_local_daemon<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match <Json as serde::Deserialize>::deserialize(deserializer)? {
+        Json::Bool(value) => Ok(value),
+        _ => Err(serde::de::Error::custom(REQUIRE_LOCAL_DAEMON_NOT_BOOLEAN)),
+    }
 }
 
 #[derive(Debug, Display)]
 pub enum UtxoFromLegacyReqErr {
+    #[display(fmt = "{}", REQUIRE_LOCAL_DAEMON_NOT_BOOLEAN)]
+    InvalidRequireLocalDaemon,
     UnexpectedMethod,
     InvalidElectrumServers(json::Error),
     InvalidMergeParams(json::Error),
@@ -1938,6 +1964,12 @@ impl UtxoActivationParams {
             .unwrap_or(PrivKeyActivationPolicy::IguanaPrivKey);
         let swap_evidence_node = json::from_value(req["swap_evidence_node"].clone())
             .map_to_mm(UtxoFromLegacyReqErr::InvalidSwapEvidenceNode)?;
+        // Absent means `true`; anything but a boolean is refused (a `null` is not a boolean).
+        let require_local_daemon = match req.get("require_local_daemon") {
+            None => true,
+            Some(Json::Bool(value)) => *value,
+            Some(_) => return MmError::err(UtxoFromLegacyReqErr::InvalidRequireLocalDaemon),
+        };
 
         Ok(UtxoActivationParams {
             mode,
@@ -1953,6 +1985,7 @@ impl UtxoActivationParams {
             check_utxo_maturity,
             path_to_address: None,
             swap_evidence_node,
+            require_local_daemon,
         })
     }
 }
@@ -3259,6 +3292,7 @@ pub fn address_by_conf_and_pubkey_str(
         check_utxo_maturity: None,
         path_to_address: None,
         swap_evidence_node: None,
+        require_local_daemon: true,
     };
     let conf_builder = UtxoConfBuilder::new(conf, &params, coin)
         // Only the address fields are read here, never the signing algorithm.

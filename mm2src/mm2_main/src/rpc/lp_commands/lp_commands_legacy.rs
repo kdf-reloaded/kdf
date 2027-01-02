@@ -356,6 +356,10 @@ struct CoinInitResponse<'a> {
     /// (`swap_evidence_allow_single_host`).
     #[serde(skip_serializing_if = "coins::swap_evidence::is_false")]
     swap_evidence_single_bchd_host: bool,
+    /// Present and `true` only for a native coin activated with `require_local_daemon` false: its daemon was not
+    /// read, so `balance` and `unspendable_balance` are `"0"` and not the daemon's.
+    #[serde(skip_serializing_if = "coins::swap_evidence::is_false")]
+    daemon_read_deferred: bool,
 }
 
 /// How long `electrum` waits for the balance of a freshly registered coin (CRD ch.55 R55.4.6).
@@ -428,16 +432,23 @@ async fn legacy_activation_response(
     let instance = try_s!(CoinsContext::from_ctx(ctx)).instance_id(&ticker).await;
     // The caller's bound is also the budget of the Electrum calls of the read, so that an Electrum client fails over
     // from a server that does not answer inside that bound (CRD ch.38 R38.6.4j item 1). Other clients ignore it.
-    let call_budget = bound_secs.map_or(std::time::Duration::MAX, std::time::Duration::from_secs_f64);
-    let balance = balance_of_registered_coin(
-        with_call_budget(call_budget, async {
-            coin.my_balance().compat().await.map_err(|e| e.to_string())
-        }),
-        bound_secs,
-        keep_coin_on_failure,
-        || deregister_coin_after_failed_balance_read(ctx, &ticker, instance),
-    )
-    .await?;
+    // A native coin whose wallet choice is deferred (`require_local_daemon` false) sends its daemon no request at
+    // activation: there is no balance read, so no failed read that deregisters the coin.
+    let daemon_read_deferred = coin.daemon_read_deferred();
+    let balance = if daemon_read_deferred {
+        coins::CoinBalance::default()
+    } else {
+        let call_budget = bound_secs.map_or(std::time::Duration::MAX, std::time::Duration::from_secs_f64);
+        balance_of_registered_coin(
+            with_call_budget(call_budget, async {
+                coin.my_balance().compat().await.map_err(|e| e.to_string())
+            }),
+            bound_secs,
+            keep_coin_on_failure,
+            || deregister_coin_after_failed_balance_read(ctx, &ticker, instance),
+        )
+        .await?
+    };
     let res = CoinInitResponse {
         result: "success",
         address: try_s!(coin.my_address()),
@@ -449,6 +460,7 @@ async fn legacy_activation_response(
         mature_confirmations: coin.mature_confirmations(),
         swap_evidence_single_host: coins::swap_evidence::single_host_relaxed(ctx, &ticker),
         swap_evidence_single_bchd_host: coins::swap_evidence::single_bchd_host_relaxed(ctx, &ticker),
+        daemon_read_deferred,
     };
     let res = try_s!(json::to_vec(&res));
     Ok(try_s!(Response::builder().body(res)))
@@ -1301,5 +1313,112 @@ mod tests {
                 "{ticker} registered"
             );
         }
+    }
+
+    /// A daemon that counts every connection and closes it without an answer, as a daemon that is down does.
+    fn recording_dead_daemon() -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = connections.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        (port, connections)
+    }
+
+    /// The node with the coin `RIN` of a daemon at `port` in its coin list, and a key.
+    fn node_with_native_coin(port: u16) -> MmArc {
+        let confpath = std::env::temp_dir().join(format!("kdf-legacy-enable-{}-{port}.conf", std::process::id()));
+        std::fs::write(
+            &confpath,
+            format!("rpcuser=user\nrpcpassword=password\nrpcport={port}\n"),
+        )
+        .unwrap();
+        let ctx = MmCtxBuilder::new()
+            .with_conf(json!({
+                "coins": [{
+                    "coin": "RIN", "asset": "RIN", "txfee": 1000, "decimals": 8, "mm2": 1,
+                    "confpath": confpath.to_str().unwrap(), "protocol": {"type": "UTXO"},
+                }],
+            }))
+            .into_mm_arc();
+        crypto::CryptoCtx::init_with_iguana_passphrase(ctx.clone(), "deferred daemon read test passphrase").unwrap();
+        ctx
+    }
+
+    /// `enable` with `require_local_daemon` false and the daemon down succeeds without a request to the daemon: the
+    /// balances are "0", `daemon_read_deferred` is true, and the coin stays registered.
+    #[test]
+    fn enable_with_a_deferred_read_sends_the_daemon_no_request() {
+        let (port, connections) = recording_dead_daemon();
+        let ctx = node_with_native_coin(port);
+        // The steps of `enable` up to the response (the topic subscription after it needs a network the test has not).
+        let req = json!({"method": "enable", "coin": "RIN", "mm2": 1, "require_local_daemon": false});
+        let coin = block_on(lp_coininit(&ctx, "RIN", &req)).unwrap();
+        let response = block_on(legacy_activation_response(
+            &ctx,
+            &coin,
+            None,
+            enable_keeps_coin_on_balance_failure(&ctx),
+        ))
+        .unwrap();
+        let body: Json = json::from_slice(response.body()).unwrap();
+        assert_eq!(
+            body["result"],
+            json!("success"),
+            "expected equal: body[\"result\"] == json!(\"success\")"
+        );
+        assert_eq!(
+            body["balance"],
+            json!("0"),
+            "expected equal: body[\"balance\"] == json!(\"0\")"
+        );
+        assert_eq!(
+            body["unspendable_balance"],
+            json!("0"),
+            "expected equal: body[\"unspendable_balance\"] == json!(\"0\")"
+        );
+        assert_eq!(
+            body["daemon_read_deferred"],
+            json!(true),
+            "expected equal: body[\"daemon_read_deferred\"] == json!(true)"
+        );
+        assert_eq!(
+            connections.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "expected equal: connections.load(std::sync::atomic::Ordering::SeqCst) == 0"
+        );
+        assert!(block_on(coins::lp_coinfind_registered(&ctx, "RIN")).unwrap().is_some());
+    }
+
+    /// With `require_local_daemon` true (the default) `enable` asks the daemon, and a success response has no
+    /// `daemon_read_deferred` key.
+    #[test]
+    fn enable_with_the_default_asks_the_daemon_and_its_response_has_no_deferred_key() {
+        let (port, connections) = recording_dead_daemon();
+        let ctx = node_with_native_coin(port);
+        block_on(enable(ctx, json!({"method": "enable", "coin": "RIN", "mm2": 1}))).unwrap_err();
+        assert!(
+            connections.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "expected: connections.load(std::sync::atomic::Ordering::SeqCst) > 0"
+        );
+        let response = CoinInitResponse {
+            result: "success",
+            address: String::new(),
+            balance: BigDecimal::from(0),
+            unspendable_balance: BigDecimal::from(0),
+            coin: "RIN",
+            required_confirmations: 1,
+            requires_notarization: false,
+            mature_confirmations: None,
+            swap_evidence_single_host: false,
+            swap_evidence_single_bchd_host: false,
+            daemon_read_deferred: false,
+        };
+        assert!(json::to_value(&response).unwrap().get("daemon_read_deferred").is_none());
     }
 }

@@ -106,6 +106,22 @@ pub enum UtxoCoinBuildError {
     RpcPortIsNotSet,
     ErrorDetectingFeeMethod(String),
     ErrorDetectingDecimals(String),
+    /// A token entry without `decimals` of a coin activated with `require_local_daemon` false: the daemon is not
+    /// asked at activation, and the decimals cannot be read later.
+    #[display(
+        fmt = "{}: the coin entry has no `decimals`, and with require_local_daemon false the decimals of the token \
+               are not read from the daemon at activation: set `decimals` in the coin entry, or set \
+               require_local_daemon to true",
+        ticker
+    )]
+    DecimalsRequiredWithoutLocalDaemon {
+        ticker: String,
+    },
+    /// The wallet of a coin read through its own daemon cannot be used: none could be chosen, the kind of the wallet
+    /// cannot be read, or the node's own address is not in it. The text names the coin and what to do; it quotes no
+    /// text of the daemon (CRD ch.38 R38.6.9b) and names no URL or host (CRD ch.51 R80, R81).
+    #[display(fmt = "{}", _0)]
+    NativeWalletUnusable(String),
     InvalidBlockchainNetwork(String),
     /// No Electrum server could be connected within the call budget; the text names the coin and each server
     /// with its failure (CRD ch.38 R38.6.4k-R item 5, R38.6.4i).
@@ -344,11 +360,12 @@ pub trait UtxoFieldsWithIguanaPrivKeyBuilder: UtxoCoinBuilderCommonOps {
         };
 
         let my_script_pubkey = output_script(&my_address, ScriptType::P2PKH).to_bytes();
-        let derivation_method = DerivationMethod::Iguana(my_address);
+        let derivation_method = DerivationMethod::Iguana(my_address.clone());
         let priv_key_policy = PrivKeyPolicy::KeyPair(key_pair);
 
         let swap_evidence = self.swap_evidence_policy()?;
         let rpc_client = self.rpc_client().await?;
+        self.activate_native_wallet(&rpc_client, &my_address).await?;
         let tx_fee = self.tx_fee(&rpc_client).await?;
         let decimals = self.decimals(&rpc_client).await?;
         let dust_amount = self.dust_amount();
@@ -495,6 +512,7 @@ pub trait UtxoFieldsWithGlobalHDBuilder: UtxoCoinBuilderCommonOps + UtxoFieldsWi
 
         let swap_evidence = self.swap_evidence_policy()?;
         let rpc_client = self.rpc_client().await?;
+        self.activate_native_wallet(&rpc_client, &activated_address).await?;
         let tx_fee = self.tx_fee(&rpc_client).await?;
         let decimals = self.decimals(&rpc_client).await?;
         let dust_amount = self.dust_amount();
@@ -915,6 +933,9 @@ pub trait UtxoCoinBuilderCommonOps {
                     UtxoRpcClientEnum::Electrum(_) => EstimateFeeMethod::Standard,
                     #[cfg(not(target_arch = "wasm32"))]
                     UtxoRpcClientEnum::LightWalletD(_) => EstimateFeeMethod::Standard,
+                    // The wallet choice is still to be made (`require_local_daemon` false): the daemon is not asked
+                    // now, the first estimate detects the method.
+                    UtxoRpcClientEnum::Native(client) if client.wallet_choice_pending() => EstimateFeeMethod::Detect,
                     UtxoRpcClientEnum::Native(client) => client
                         .detect_fee_method()
                         .compat()
@@ -934,6 +955,42 @@ pub trait UtxoCoinBuilderCommonOps {
         } else {
             HistorySyncState::NotEnabled
         }
+    }
+
+    /// Whether a coin read through its own daemon in the native mode chooses a wallet of the daemon at activation
+    /// (plan `native-daemon-descriptor-wallets`). The shielded coins' daemons keep the legacy form: they do not.
+    fn chooses_native_wallet(&self) -> bool { true }
+
+    /// Chooses the wallet of a coin read through its own daemon and checks that `own_address`, the address the coin
+    /// is activated for, is in it (decisions 2 to 5 of the plan). The client's requests go to that wallet from then
+    /// on. Nothing for the other backends, and nothing for a coin that keeps the legacy form.
+    async fn activate_native_wallet(
+        &self,
+        rpc_client: &UtxoRpcClientEnum,
+        own_address: &Address,
+    ) -> UtxoCoinBuildResult<()> {
+        let UtxoRpcClientEnum::Native(client) = rpc_client else {
+            return Ok(());
+        };
+        if !self.chooses_native_wallet() {
+            return Ok(());
+        }
+        let address = own_address
+            .display_address()
+            .map_to_mm(UtxoCoinBuildError::NativeWalletUnusable)?;
+        // The name of the node's databases (`MmCtx::dbdir`) names its wallet, too: the hash of the node key, pinned
+        // once at login.
+        let name = crate::utxo::rpc_clients::wallet_name_from_rmd160(self.ctx().rmd160().as_slice());
+        if !self.activation_params().require_local_daemon {
+            // The daemon is not asked now: the first request that reaches it chooses the wallet and checks the
+            // address, and each request tries again until that succeeds.
+            client.defer_activation(self.ticker(), &name, &address);
+            return Ok(());
+        }
+        client
+            .activate_wallet(self.ticker(), &name, &address)
+            .await
+            .map_to_mm(UtxoCoinBuildError::NativeWalletUnusable)
     }
 
     async fn rpc_client(&self) -> UtxoCoinBuildResult<UtxoRpcClientEnum> {
@@ -1119,6 +1176,9 @@ pub trait UtxoCoinBuilderCommonOps {
             request_id: 0u64.into(),
             list_unspent_concurrent_map: ConcurrentRequestMap::new(),
             watcher_tx_index: Default::default(),
+            wallet: Default::default(),
+            deferred: Default::default(),
+            fee_method: Default::default(),
         });
 
         Ok(NativeClient(client))

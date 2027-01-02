@@ -1,5 +1,7 @@
 #![allow(clippy::result_large_err)]
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod bch_deferred_daemon_read_tests;
 mod bch_with_tokens_activation;
 mod context;
 mod erc20_token_activation;

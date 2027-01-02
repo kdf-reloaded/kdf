@@ -16,6 +16,10 @@ pub struct UtxoStandardActivationResult {
     /// (`swap_evidence_allow_single_host`).
     #[serde(skip_serializing_if = "coins::swap_evidence::is_false")]
     pub swap_evidence_single_bchd_host: bool,
+    /// Present and `true` only for a native coin activated with `require_local_daemon` false: its daemon was not
+    /// read, so `current_block` is 0 and the balances are zero, not the daemon's.
+    #[serde(default, skip_serializing_if = "coins::swap_evidence::is_false")]
+    pub daemon_read_deferred: bool,
 }
 
 /// The wallet balance of a UTXO-family activation. Both forms key their balances by the activated ticker.

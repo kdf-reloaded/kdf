@@ -3660,7 +3660,7 @@ fn test_native_is_address_imported_validate_address_is_mine() {
     let client = native_client_for_test();
     NativeClientImpl::validate_address.mock_safe(|_, _| {
         let result = ValidateAddressRes {
-            is_valid: false,
+            is_valid: true,
             address: "".to_string(),
             script_pub_key: Default::default(),
             seg_id: None,
@@ -3683,7 +3683,7 @@ fn test_native_is_address_imported_validate_address_is_watch_only() {
     let client = native_client_for_test();
     NativeClientImpl::validate_address.mock_safe(|_, _| {
         let result = ValidateAddressRes {
-            is_valid: false,
+            is_valid: true,
             address: "".to_string(),
             script_pub_key: Default::default(),
             seg_id: None,
@@ -3706,7 +3706,7 @@ fn test_native_is_address_imported_validate_address_false() {
     let client = native_client_for_test();
     NativeClientImpl::validate_address.mock_safe(|_, _| {
         let result = ValidateAddressRes {
-            is_valid: false,
+            is_valid: true,
             address: "".to_string(),
             script_pub_key: Default::default(),
             seg_id: None,
@@ -3729,7 +3729,7 @@ fn test_native_is_address_imported_fallback_to_address_info_is_mine() {
     let client = native_client_for_test();
     NativeClientImpl::validate_address.mock_safe(|_, _| {
         let result = ValidateAddressRes {
-            is_valid: false,
+            is_valid: true,
             address: "".to_string(),
             script_pub_key: Default::default(),
             seg_id: None,
@@ -3744,7 +3744,7 @@ fn test_native_is_address_imported_fallback_to_address_info_is_mine() {
     NativeClientImpl::get_address_info.mock_safe(|_, _| {
         let result = GetAddressInfoRes {
             is_mine: true,
-            is_watch_only: false,
+            is_watch_only: Some(false),
         };
         MockResult::Return(Box::new(futures01::future::ok(result)))
     });
@@ -3760,7 +3760,7 @@ fn test_native_is_address_imported_fallback_to_address_info_is_watch_only() {
     let client = native_client_for_test();
     NativeClientImpl::validate_address.mock_safe(|_, _| {
         let result = ValidateAddressRes {
-            is_valid: false,
+            is_valid: true,
             address: "".to_string(),
             script_pub_key: Default::default(),
             seg_id: None,
@@ -3775,7 +3775,7 @@ fn test_native_is_address_imported_fallback_to_address_info_is_watch_only() {
     NativeClientImpl::get_address_info.mock_safe(|_, _| {
         let result = GetAddressInfoRes {
             is_mine: false,
-            is_watch_only: true,
+            is_watch_only: Some(true),
         };
         MockResult::Return(Box::new(futures01::future::ok(result)))
     });
@@ -3791,7 +3791,7 @@ fn test_native_is_address_imported_fallback_to_address_info_false() {
     let client = native_client_for_test();
     NativeClientImpl::validate_address.mock_safe(|_, _| {
         let result = ValidateAddressRes {
-            is_valid: false,
+            is_valid: true,
             address: "".to_string(),
             script_pub_key: Default::default(),
             seg_id: None,
@@ -3806,7 +3806,7 @@ fn test_native_is_address_imported_fallback_to_address_info_false() {
     NativeClientImpl::get_address_info.mock_safe(|_, _| {
         let result = GetAddressInfoRes {
             is_mine: false,
-            is_watch_only: false,
+            is_watch_only: Some(false),
         };
         MockResult::Return(Box::new(futures01::future::ok(result)))
     });

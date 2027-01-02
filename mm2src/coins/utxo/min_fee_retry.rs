@@ -781,14 +781,16 @@ async fn read_raw_estimate(coin: &UtxoCoinFields) -> Result<Option<f64>, String>
         UtxoRpcClientEnum::Native(client) => {
             let detected;
             let method = match &coin.tx_fee {
-                TxFee::Dynamic(method) => method,
+                TxFee::Dynamic(method) if !matches!(method, EstimateFeeMethod::Detect) => method,
                 _ => {
-                    detected = client.detect_fee_method().compat().await?;
+                    detected = client.cached_fee_method().await?;
                     &detected
                 },
             };
             match method {
-                EstimateFeeMethod::Standard => client.estimate_fee(blocks).compat().await.map_err(|e| e.to_string())?,
+                EstimateFeeMethod::Standard | EstimateFeeMethod::Detect => {
+                    client.estimate_fee(blocks).compat().await.map_err(|e| e.to_string())?
+                },
                 EstimateFeeMethod::SmartFee => {
                     client
                         .estimate_smart_fee(mode, blocks)

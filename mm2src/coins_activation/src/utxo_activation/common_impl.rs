@@ -6,7 +6,7 @@ use crate::utxo_activation::utxo_standard_activation_result::{UtxoStandardActiva
 use coins::coin_balance::EnableCoinBalanceOps;
 use coins::hd_pubkey::RpcTaskXPubExtractor;
 use coins::hd_wallet::HDAddressId;
-use coins::utxo::UtxoActivationParams;
+use coins::utxo::{UtxoActivationParams, UtxoCoinFields};
 use coins::{MarketCoinOps, PrivKeyActivationPolicy, PrivKeyBuildPolicy};
 use crypto::hw_rpc_task::HwConnectStatuses;
 use crypto::{CryptoCtx, HwRpcError};
@@ -59,15 +59,10 @@ where
             AwaitingStatus = UtxoStandardAwaitingStatus,
             UserAction = UtxoStandardUserAction,
         > + EnableCoinBalanceOps
-        + MarketCoinOps,
+        + MarketCoinOps
+        + AsRef<UtxoCoinFields>,
 {
     let ticker = coin.ticker().to_owned();
-    let current_block = coin
-        .current_block()
-        .compat()
-        .await
-        .map_to_mm(InitUtxoStandardError::from_block_height_err)?;
-
     // Construct an Xpub extractor without checking if the MarketMaker supports HD wallet ops.
     // [`EnableCoinBalanceOps::enable_coin_balance`] won't just use `xpub_extractor`
     // if the coin has been initialized with an Iguana priv key.
@@ -81,6 +76,41 @@ where
     } else {
         None
     };
+    // A native coin whose wallet choice is deferred (`require_local_daemon` false) sends its daemon no request: the
+    // block is 0 and the balances are zero, for the addresses the coin knows without the daemon (its own address under
+    // an Iguana key; under a software HD wallet the activated address, in its account, which is created here as an
+    // activation creates it, CRD ch.05 R35a).
+    if coin.daemon_read_deferred() {
+        // A Trezor native coin never defers, so `xpub_extractor` is `None`: the keys come from the software derivation.
+        let path_to_address = Some(HDAddressId::from(
+            &activation_params.path_to_address.clone().unwrap_or_default(),
+        ));
+        let wallet_balance = coin
+            .enable_coin_balance_without_reads(
+                xpub_extractor,
+                activation_params.min_addresses_number.unwrap_or_default(),
+                path_to_address,
+            )
+            .await
+            .mm_err(|error| InitUtxoStandardError::from_enable_balance_err(error, ticker.clone()))?;
+        task_handle
+            .update_in_progress_status(UtxoStandardInProgressStatus::ActivatingCoin)
+            .mm_err(Into::into)?;
+        return Ok(UtxoStandardActivationResult {
+            wallet_balance: UtxoWalletBalance::from_enable_coin_balance(&ticker, wallet_balance),
+            swap_evidence_single_host: coins::swap_evidence::single_host_relaxed(ctx, &ticker),
+            swap_evidence_single_bchd_host: coins::swap_evidence::single_bchd_host_relaxed(ctx, &ticker),
+            ticker,
+            current_block: 0,
+            daemon_read_deferred: true,
+        });
+    }
+    let current_block = coin
+        .current_block()
+        .compat()
+        .await
+        .map_to_mm(InitUtxoStandardError::from_block_height_err)?;
+
     task_handle
         .update_in_progress_status(UtxoStandardInProgressStatus::RequestingWalletBalance)
         .mm_err(Into::into)?;
@@ -113,6 +143,7 @@ where
         swap_evidence_single_bchd_host: coins::swap_evidence::single_bchd_host_relaxed(ctx, &ticker),
         ticker,
         current_block,
+        daemon_read_deferred: false,
     };
     Ok(result)
 }

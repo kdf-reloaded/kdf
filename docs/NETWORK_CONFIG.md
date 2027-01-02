@@ -463,20 +463,67 @@ Read more: CRD chapter 64, with chapter 35 (EVM), chapter 38 (Electrum) and chap
 ### A UTXO coin read through its own daemon
 
 A UTXO coin enabled in native mode (the `enable` method, or `"mode": {"rpc": "Native"}` of `task::enable_utxo::init`)
-uses the coin's own daemon instead of Electrum servers. The node reads its balance and its unspent outputs through the
-daemon's wallet, so the daemon needs the following:
+uses the coin's own daemon instead of Electrum servers. The node reads its balance, its unspent outputs and its history
+through a wallet of the daemon, so the daemon needs the following:
 
-- *Its wallet, with the node's address in it.* The node signs with its own key, so the address can be watch-only.
-  Import it once, for example with `importaddress <address> "" true`; the last argument makes the daemon scan the
-  chain for the address's earlier outputs.
-- *`importaddress` itself.* During a swap the node imports the address of each swap payment with `importaddress`,
-  without a scan.
-- *A legacy wallet.* `importaddress` works only in one. Bitcoin Core 30.0 and later can no longer create or load a
-  legacy wallet and have no `importaddress` (Bitcoin Core 30.0 release notes, "Wallet"). Until the node supports
-  descriptor wallets, a native BTC node therefore needs Bitcoin Core 29 or earlier; with a later release, use
-  Electrum servers. Some earlier releases create a legacy wallet only on request: on Bitcoin Core 27, for example,
-  `createwallet` with `descriptors` set to `false` needs the daemon option `-deprecatedrpc=create_bdb`.
+- *The node's own wallet, or a legacy default wallet.* At activation the node takes, in this order: its own wallet,
+  when the daemon has it loaded or can load it; otherwise the daemon's default wallet, when that is a legacy wallet;
+  otherwise its own wallet, which it creates. Its own wallet is a watch-only descriptor wallet with no keys, named
+  `kdf-` and the first 8 hex digits of the node's id (for example `kdf-1a2b3c4d`); the id is the same for every
+  activation from one seed, so several nodes can use one daemon, each with its wallet. The node logs once which
+  wallet it reads. Descriptor wallets work on Bitcoin Core 30.0 and later, which have no legacy wallets (Bitcoin Core
+  30.0 release notes, "Wallet"); a daemon that has no named wallets, for example one built on Bitcoin Core 0.14
+  code, is used with its legacy default wallet.
+- *The node's address in that wallet.* The node signs with its own key, so the address is watch-only. The node does
+  not import its own address and starts no scan of the chain, because only the operator knows from when the address
+  was used. When the address is not in the wallet, the activation fails with a text that names the import command
+  for that wallet: `importdescriptors` with the descriptor `addr(<address>)#<checksum>` on a descriptor wallet,
+  `importaddress` on a legacy wallet. Import it, choosing the time from which the chain is scanned, and activate the
+  coin again. A wallet the node has just created is empty, so the first activation on a daemon fails with that text,
+  and the next one, after the import, succeeds.
+- *The imports during a swap.* The node imports the address of each swap payment itself, without a scan:
+  `importdescriptors` on a descriptor wallet, `importaddress` on a legacy wallet.
 - *A transaction index* (`txindex=1`), if the node is also a watcher; see "Swap watchers" below.
+
+The activation parameter `require_local_daemon` (boolean, default `true`) says when the daemon is asked:
+
+- `true`: the activation must reach the daemon. It takes the wallet and checks the node's address as above, and when
+  the daemon cannot be reached the activation fails with a text that says so for the coin.
+- `false`: the activation asks the daemon nothing. The wallet is taken and the address checked at the first request
+  that reaches the daemon. A failure there is not kept: every later request tries again, so the coin works as soon
+  as the daemon answers. Until then every request fails with a text about the daemon, and a missing address gives
+  the import text above. The node does not fall back to Electrum servers.
+
+  The activation response keeps its usual fields, but nothing in it was read from the daemon. `enable` gives
+  `balance` and `unspendable_balance` as `"0"`. The task methods give `current_block` as `0` and a `wallet_balance`
+  with zero balances: for a single-address key the node's own address; for an HD wallet its account, created without
+  a scan when it is missing, with the activated address. `enable_bch_with_tokens` gives `current_block` as `0` and,
+  when it is asked for balances, zero balances for BCH and for each SLP token. These zeros are placeholders, not a
+  balance. Every such response then carries `"daemon_read_deferred": true`, a key that is absent in every other case.
+  A wallet that sees it reads the balance with `my_balance` before it shows one. The coin stays enabled. With
+  `tx_history` set, the history loop is usually the first request, so the wallet is taken and the address checked a
+  few seconds after the activation.
+
+  Two coin-entry values that the activation would otherwise read from the daemon are handled without it. With
+  `txfee` `0` the fee method is found by the first fee estimate, not at the activation, and kept. A QRC20 token
+  entry must set `decimals`: without it the activation is refused with a text that names the key and
+  `require_local_daemon`.
+
+For the `enable` method the parameter sits at the top level of the request; for the task methods, in
+`activation_params` beside `"mode"`. A value that is not a boolean refuses the activation with a text that names the
+key.
+
+Known limit: a coin in native mode with a Trezor keeps the earlier form. It uses the daemon's default wallet with
+`importaddress`, so it needs a daemon with a legacy wallet (Bitcoin Core 29 or earlier). Some releases create a legacy
+wallet only on request: on Bitcoin Core 27, for example, `createwallet` with `descriptors` set to `false` needs the
+daemon option `-deprecatedrpc=create_bdb`. Such a coin does not check its address at activation, so
+`require_local_daemon` has no effect on it. Shielded coins are not changed.
+
+GLEEC compatibility: the node's own wallet, the check of its address at activation and `require_local_daemon` are
+Reloaded-original; the reference was not checked. See [`GLEEC_COMPATIBILITY.md`](GLEEC_COMPATIBILITY.md).
+
+Read more: plan [`native-daemon-descriptor-wallets`](plans/native-daemon-descriptor-wallets.md); CRD ch.38, status
+note of 2027-01-01 at the end of §38.6.9.
 
 ### Swap evidence from one host
 

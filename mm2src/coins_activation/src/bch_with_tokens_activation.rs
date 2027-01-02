@@ -240,6 +240,10 @@ pub struct BchWithTokensActivationResult {
     /// (`swap_evidence_allow_single_host`).
     #[serde(skip_serializing_if = "coins::swap_evidence::is_false")]
     swap_evidence_single_bchd_host: bool,
+    /// Present and `true` only when the coin's daemon was not read: `require_local_daemon` is false and the choice of
+    /// the node's wallet is still to be made. `current_block` is then 0 and the balances, if asked for, are zero.
+    #[serde(skip_serializing_if = "coins::swap_evidence::is_false")]
+    daemon_read_deferred: bool,
 }
 
 impl GetPlatformBalance for BchWithTokensActivationResult {
@@ -505,16 +509,30 @@ impl PlatformWithTokensActivationOps for BchCoin {
             .encode()
             .map_to_mm(BchWithTokensActivationError::Internal)?;
 
-        let current_block = self
-            .as_ref()
-            .rpc_client
-            .get_block_count()
-            .compat()
-            .await
-            .mm_err(Into::into)?;
+        // With `require_local_daemon` false the wallet of the node is chosen at the first request the daemon gets. The
+        // activation sends none: the block is 0 and the balances are zero. The SLP balances are read from the
+        // daemon's unspents, not from bchd, so they are zero as well.
+        let daemon_read_deferred = self.daemon_read_deferred();
+        let current_block = if daemon_read_deferred {
+            0
+        } else {
+            self.as_ref()
+                .rpc_client
+                .get_block_count()
+                .compat()
+                .await
+                .mm_err(Into::into)?
+        };
 
         let pubkey = self.my_public_key().mm_err(Into::into)?.to_string();
-        let (bch_balance, token_balances, tickers) = if activation_request.get_balances() {
+        let (bch_balance, token_balances, tickers) = if activation_request.get_balances() && daemon_read_deferred {
+            let token_balances: TokenBalances = self
+                .get_slp_tokens_infos()
+                .keys()
+                .map(|token_ticker| (token_ticker.clone(), CoinBalance::default()))
+                .collect();
+            (Some(CoinBalance::default()), Some(token_balances), None)
+        } else if activation_request.get_balances() {
             let bch_unspents = self.bch_unspents_for_display(my_address).await.mm_err(Into::into)?;
             let bch_balance = bch_unspents.platform_balance(self.decimals());
 
@@ -537,6 +555,7 @@ impl PlatformWithTokensActivationOps for BchCoin {
             slp_addresses_infos: HashMap::new(),
             swap_evidence_single_host: coins::swap_evidence::single_host_relaxed(ctx, self.ticker()),
             swap_evidence_single_bchd_host: coins::swap_evidence::single_bchd_host_relaxed(ctx, self.ticker()),
+            daemon_read_deferred,
         };
 
         result
@@ -732,6 +751,7 @@ mod tests {
             slp_addresses_infos: slp,
             swap_evidence_single_host: false,
             swap_evidence_single_bchd_host: false,
+            daemon_read_deferred: false,
         };
         assert_eq!(
             serde_json::to_value(&result).unwrap(),
@@ -768,6 +788,7 @@ mod tests {
             slp_addresses_infos: slp,
             swap_evidence_single_host: false,
             swap_evidence_single_bchd_host: false,
+            daemon_read_deferred: false,
         };
         assert_eq!(
             serde_json::to_value(&result).unwrap(),
@@ -798,6 +819,7 @@ mod tests {
             slp_addresses_infos: HashMap::new(),
             swap_evidence_single_host: coins::swap_evidence::single_host_relaxed(ctx, "BCH"),
             swap_evidence_single_bchd_host: coins::swap_evidence::single_bchd_host_relaxed(ctx, "BCH"),
+            daemon_read_deferred: false,
         };
         let strict = serde_json::to_value(result_of(&ctx)).unwrap();
         assert!(strict.get("swap_evidence_single_bchd_host").is_none(), "{strict}");

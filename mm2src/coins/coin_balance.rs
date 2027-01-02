@@ -125,6 +125,18 @@ pub trait EnableCoinBalanceOps {
     ) -> MmResult<EnableCoinBalance, EnableCoinBalanceError>
     where
         XPubExtractor: HDXPubExtractor + Sync;
+
+    /// [`Self::enable_coin_balance`] for a coin activated without reading its daemon (`require_local_daemon` false):
+    /// the balances are zero and nothing is scanned. The HD account the activation would create is created all the
+    /// same (software extended key, storage), and the known addresses are raised as they would be.
+    async fn enable_coin_balance_without_reads<XPubExtractor>(
+        &self,
+        xpub_extractor: Option<&XPubExtractor>,
+        min_addresses_number: u32,
+        path_to_address: Option<HDAddressId>,
+    ) -> MmResult<EnableCoinBalance, EnableCoinBalanceError>
+    where
+        XPubExtractor: HDXPubExtractor + Sync;
 }
 
 #[async_trait]
@@ -135,6 +147,7 @@ where
         + MarketCoinOps
         + Sync,
     <Coin as CoinWithDerivationMethod>::Address: fmt::Display + Sync,
+    <Coin as HDWalletCoinOps>::Address: fmt::Display + Clone,
 {
     async fn enable_coin_balance<XPubExtractor>(
         &self,
@@ -168,6 +181,32 @@ where
                 )
                 .await
                 .map(EnableCoinBalance::HD),
+        }
+    }
+
+    async fn enable_coin_balance_without_reads<XPubExtractor>(
+        &self,
+        xpub_extractor: Option<&XPubExtractor>,
+        min_addresses_number: u32,
+        path_to_address: Option<HDAddressId>,
+    ) -> MmResult<EnableCoinBalance, EnableCoinBalanceError>
+    where
+        XPubExtractor: HDXPubExtractor + Sync,
+    {
+        match self.derivation_method() {
+            DerivationMethod::Iguana(my_address) => Ok(EnableCoinBalance::Iguana(IguanaWalletBalance {
+                address: my_address.to_string(),
+                balance: CoinBalance::default(),
+            })),
+            DerivationMethod::HDWallet(hd_wallet) => common_impl::enable_hd_wallet_without_reads(
+                self,
+                hd_wallet,
+                xpub_extractor,
+                min_addresses_number,
+                path_to_address,
+            )
+            .await
+            .map(EnableCoinBalance::HD),
         }
     }
 }
@@ -555,6 +594,140 @@ pub mod common_impl {
             result.accounts.push(account_balance);
         }
 
+        Ok(result)
+    }
+
+    /// The addresses an account knows on its chains, with zero balances: nothing is read from the daemon.
+    fn known_addresses_without_reads<Coin>(
+        coin: &Coin,
+        hd_account: &Coin::HDAccount,
+        chain: Bip44Chain,
+        ids: Range<u32>,
+    ) -> MmResult<Vec<HDAddressBalance>, EnableCoinBalanceError>
+    where
+        Coin: HDWalletBalanceOps + MarketCoinOps + Sync,
+        Coin::Address: fmt::Display + Clone,
+    {
+        ids.map(|address_id| {
+            let HDAddress {
+                address,
+                derivation_path,
+                ..
+            } = coin
+                .derive_address(hd_account, chain, address_id)
+                .mm_err(|e| EnableCoinBalanceError::from(BalanceError::from(e)))?;
+            Ok(HDAddressBalance {
+                address: address.to_string(),
+                gasfree_address: None,
+                derivation_path: RpcDerivationPath(derivation_path),
+                chain,
+                balance: coin_balance_map_for_ticker(coin.ticker(), CoinBalance::default()),
+            })
+        })
+        .collect()
+    }
+
+    /// [`enable_hd_account`] without a daemon read: the known addresses are listed and the chains are raised to the
+    /// minimum counts, all with zero balances, and nothing is scanned.
+    async fn enable_hd_account_without_reads<Coin>(
+        coin: &Coin,
+        hd_wallet: &Coin::HDWallet,
+        hd_account: &mut Coin::HDAccount,
+        min_addresses_number: u32,
+        path_to_address: Option<&HDAddressId>,
+    ) -> MmResult<HDAccountBalance, EnableCoinBalanceError>
+    where
+        Coin: HDWalletBalanceOps + MarketCoinOps + Sync,
+        Coin::Address: fmt::Display + Clone,
+    {
+        let mut addresses = Vec::new();
+        let (external_minimum, internal_minimum) = minimum_known_addresses(min_addresses_number, path_to_address);
+        for (chain, minimum) in [
+            (Bip44Chain::External, external_minimum),
+            (Bip44Chain::Internal, internal_minimum),
+        ] {
+            // A chain the coin does not use (the internal chain of an EVM coin) holds none.
+            let Ok(known) = hd_account.known_addresses_number(chain) else {
+                continue;
+            };
+            if minimum >= crypto::ChildNumber::HARDENED_FLAG {
+                return MmError::err(
+                    BalanceError::from(crate::hd_wallet::AccountUpdatingError::AddressLimitReached {
+                        max_addresses_number: crypto::ChildNumber::HARDENED_FLAG,
+                    })
+                    .into(),
+                );
+            }
+            let wanted = known.max(minimum);
+            addresses.extend(known_addresses_without_reads(coin, hd_account, chain, 0..wanted)?);
+            if wanted > known {
+                coin.set_known_addresses_number(hd_wallet, hd_account, chain, wanted)
+                    .await
+                    .mm_err(|e| EnableCoinBalanceError::from(BalanceError::from(e)))?;
+            }
+        }
+        let total_balance = sum_hd_address_balances(coin.ticker(), &addresses);
+        Ok(HDAccountBalance {
+            account_index: hd_account.account_id(),
+            derivation_path: RpcDerivationPath(hd_account.account_derivation_path()),
+            total_balance,
+            addresses,
+        })
+    }
+
+    /// [`enable_hd_wallet`] for a coin that sends its daemon no request at activation: the same account is created
+    /// (CRD ch.05 R35a) and the same addresses are known, with zero balances and no scan.
+    pub(crate) async fn enable_hd_wallet_without_reads<Coin, XPubExtractor>(
+        coin: &Coin,
+        hd_wallet: &Coin::HDWallet,
+        xpub_extractor: Option<&XPubExtractor>,
+        min_addresses_number: u32,
+        path_to_address: Option<HDAddressId>,
+    ) -> MmResult<HDWalletBalance, EnableCoinBalanceError>
+    where
+        Coin: HDWalletBalanceOps + MarketCoinOps + Sync,
+        Coin::Address: fmt::Display + Clone,
+        XPubExtractor: HDXPubExtractor + Sync,
+    {
+        let index_to_create = {
+            let accounts = hd_wallet.get_accounts_mut().await;
+            match &path_to_address {
+                Some(path) if !accounts.contains_key(&path.account_id) => {
+                    Some(NewAccountIndex::Requested(path.account_id))
+                },
+                Some(_) => None,
+                None if accounts.is_empty() => Some(NewAccountIndex::LowestUnused),
+                None => None,
+            }
+        };
+        if let Some(index) = index_to_create {
+            let mut new_account = coin
+                .create_new_account(hd_wallet, xpub_extractor, index)
+                .await
+                .mm_err(Into::into)?;
+            let account_balance = enable_hd_account_without_reads(
+                coin,
+                hd_wallet,
+                &mut new_account,
+                min_addresses_number,
+                path_to_address.as_ref(),
+            )
+            .await?;
+            return Ok(HDWalletBalance {
+                accounts: vec![account_balance],
+            });
+        }
+        let mut accounts = hd_wallet.get_accounts_mut().await;
+        let mut result = HDWalletBalance {
+            accounts: Vec::with_capacity(accounts.len()),
+        };
+        for (account_id, hd_account) in accounts.iter_mut() {
+            let account_path = path_to_address.as_ref().filter(|path| path.account_id == *account_id);
+            result.accounts.push(
+                enable_hd_account_without_reads(coin, hd_wallet, hd_account, min_addresses_number, account_path)
+                    .await?,
+            );
+        }
         Ok(result)
     }
 }

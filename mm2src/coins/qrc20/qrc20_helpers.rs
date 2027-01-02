@@ -87,6 +87,13 @@ impl<'a> UtxoCoinBuilderCommonOps for Qrc20CoinBuilder<'a> {
         if let Some(d) = self.conf()["decimals"].as_u64() {
             return Ok(d as u8);
         }
+        // The decimals of the coin are a plain field of the built coin, so they cannot wait for a first read: while the
+        // daemon is not to be asked at activation, an entry without them is refused.
+        if matches!(rpc_client, UtxoRpcClientEnum::Native(client) if client.wallet_choice_pending()) {
+            return MmError::err(UtxoCoinBuildError::DecimalsRequiredWithoutLocalDaemon {
+                ticker: self.ticker.to_owned(),
+            });
+        }
 
         rpc_client
             .token_decimals(&self.token_contract_address)
