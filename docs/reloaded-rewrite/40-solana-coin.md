@@ -2361,7 +2361,8 @@ under load, and how long a claim or refund is retried.
 > deadline; a state still unread then refuses the swap or the payment. The
 > dex fee of R40.6D.13 is valid only when one `TransferChecked` instruction
 > moves at least the expected amount from the taker's associated token
-> account for the mint. PR #831.
+> account for the mint. An account at a token account's address that is not a
+> token account of the classic Token program counts as missing. PR #831.
 
 ### 40.6D.1 Tests
 
