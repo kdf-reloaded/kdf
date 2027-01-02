@@ -545,6 +545,17 @@ remedy is R33.
 > decisions BY to CC on which surfaces stay documented divergences; R32--R35
 > record the reference target for the rest.
 
+> **Reloaded-original note (2027-01-02; not corpus-sourced).** The row
+> "`withdraw`: Sia" above records the reference, which ignores `from`. Under
+> a global-HD login, Reloaded's Siacoin `withdraw` and `task::withdraw::init`
+> honor `from`, in both selector forms: the selected address is the sender,
+> the change returns to it, and the key derived at its path signs. This is a
+> documented divergence from the reference, decided by the maintainer on
+> 2026-11-04 (plan `hd-key-unification`, item H6), so that every balance
+> Reloaded's Siacoin account methods show can be spent. A request without
+> `from` and a single-key login are unchanged. Chapter 20 R-W1 (the note of
+> 2027-01-02) and T-W8 to T-W13 bind the behavior.
+
 **R35a.** *Activation under a global-HD login lists the address at
 `path_to_address` from the first activation on.* *(Spec Reader 2026-11-07,
 rows `v2.6.0-beta` and `v3.0.0-beta` of chapter 02 §2.15A, identical at both;
@@ -2667,3 +2678,8 @@ surface.
   repository's own code, the cleared text of this rule and chapter 18
   R18.11.23a. The forbidden corpus was not consulted, and it needs no Dirty
   Gate pass. No cleared sentence was edited.
+- *Reloaded-original addition (2027-01-02): the status note after the
+  compatibility note of §5.9B R35 on the row "`withdraw`: Sia".* Written from
+  the maintainer decision of 2026-11-04, this repository's own code and
+  chapter 20 R-W1 (its note of the same date). The forbidden corpus was not
+  consulted, and it needs no Dirty Gate pass. No cleared sentence was edited.

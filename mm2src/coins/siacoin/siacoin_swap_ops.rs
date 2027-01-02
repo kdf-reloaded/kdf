@@ -1285,6 +1285,10 @@ impl SwapOps for SiaCoin {
 #[path = "siacoin_saved_fee_tests.rs"]
 mod siacoin_saved_fee_tests;
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "sia_withdraw_from_tests.rs"]
+mod sia_withdraw_from_tests;
+
 #[cfg(test)]
 mod swap_field_tests {
     use super::*;

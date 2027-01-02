@@ -15,9 +15,15 @@
 //! flat.
 //!
 //! # Invariants
-//! - Only `PrivKeyPolicy::KeyPair` (Iguana) is supported. HD-wallet
-//!   support is gated on upstream `sia-rust` work and is intentionally
-//!   not implemented here.
+//! - The coin's activation key (`PrivKeyPolicy::KeyPair`) is the sender and
+//!   the signer unless the coin is an HD wallet and the request names a
+//!   `from`; only that policy reaches an activated Sia coin.
+//! - Under an HD wallet a `from` is resolved against the coin's Sia HD
+//!   wallet before any request to walletd (CRD ch.20 R-W1, the note of
+//!   2027-01-02): the selected address is the sender, its unspent outputs
+//!   fund the transaction, its change output returns to it, and the key
+//!   derived at its path signs. Under a single key `from` is ignored, as at
+//!   the reference (one address, nothing to choose).
 //! - The miner fee is size-aware: it is derived from walletd's current
 //!   hastings-per-byte rate (`GET /api/txpool/fee`) multiplied by the
 //!   built transaction's serialized `V2TransactionBuilder::weight()`,
@@ -26,17 +32,21 @@
 use std::str::FromStr;
 
 use bigdecimal::BigDecimal;
+use crypto::{Bip44Chain, ChildNumber, DerivationPath as CryptoDerivationPath};
 use mm2_err_handle::mm_error::MmError;
+use mm2_err_handle::prelude::{MapMmError, OrMmError};
 use rpc::v1::types::Bytes as BytesJson;
 
 use common::now_ms;
 
+use crate::hd_wallet::{HDAccountOps, HDAddressId, HDWalletOps};
+use crate::siacoin::sia_hd_wallet::{derive_address_keypair, SiaHDWallet, SIA_COIN_TYPE};
 use crate::siacoin::sia_text;
 use crate::siacoin::{hastings_to_siacoin, siacoin_to_hastings, Address, ApiClientHelpers, Currency, SiaApiClient,
                      SiaCoin, SiaFeeDetails, SiaFeePolicy, SiaKeypair as Keypair, SiacoinElement, SiacoinOutput,
                      SpendPolicy, TxpoolFeeRequest, V2Transaction, V2TransactionBuilder};
-use crate::{Json, MarketCoinOps, PrivKeyPolicy, TransactionDetails, TransactionType, WithdrawError, WithdrawFee,
-            WithdrawRequest, WithdrawResult};
+use crate::{DerivationMethod, Json, MarketCoinOps, PrivKeyPolicy, TransactionDetails, TransactionType, WithdrawError,
+            WithdrawFee, WithdrawFrom, WithdrawRequest, WithdrawResult};
 
 /// Serialized size, in bytes, of a transaction shaped like the one
 /// `inputs`/`with_change` describe: a single output to `to`, the given
@@ -325,25 +335,137 @@ fn plan_inputs(
     })
 }
 
+/// The purpose level of every Sia HD path (`m/44'/1991'/...`, CRD ch.20 §20.4.1).
+const SIA_PURPOSE: u32 = 44;
+
+/// The number of levels of a Sia address path: purpose, coin type, account, chain, address.
+const ADDRESS_PATH_LEVELS: usize = 5;
+
+/// Turns the `from` of a request into the account, chain and index it names (CRD ch.20 R-W1, the note of 2027-01-02;
+/// the refusals of ch.49 R49.27b item 3). Pure: it looks at no wallet.
+///
+/// A derivation path must be a five-level address path `m/44'/1991'/{account}'/{chain}'/{index}'`, the form the Sia
+/// HD wallet reports for its addresses: every level is hardened, because SLIP-10 ed25519 has no other kind. Any other
+/// path, coin type or chain value answers `UnexpectedFromAddress`.
+#[allow(clippy::result_large_err)]
+fn sia_from_selector(from: &WithdrawFrom) -> Result<HDAddressId, MmError<WithdrawError>> {
+    let text = match from {
+        WithdrawFrom::AddressId(id) => return Ok(id.clone()),
+        WithdrawFrom::DerivationPath { derivation_path } => derivation_path,
+    };
+    let refuse = |why: &str| {
+        MmError::new(WithdrawError::UnexpectedFromAddress(format!(
+            "The derivation path '{text}' {why}"
+        )))
+    };
+    let path = CryptoDerivationPath::from_str(text).map_err(|_| refuse("is not a valid derivation path"))?;
+    let levels: Vec<ChildNumber> = path.iter().collect();
+    if levels.len() != ADDRESS_PATH_LEVELS {
+        return Err(refuse("is not a five-level address path"));
+    }
+    if !levels.iter().all(|level| level.is_hardened()) {
+        return Err(refuse(
+            "must have every level hardened, as the addresses of a Sia wallet do",
+        ));
+    }
+    if levels[0].index() != SIA_PURPOSE {
+        return Err(refuse("does not have the purpose 44'"));
+    }
+    if levels[1].index() != SIA_COIN_TYPE {
+        return Err(refuse(&format!("must have the coin type {SIA_COIN_TYPE}'")));
+    }
+    let chain =
+        Bip44Chain::try_from(levels[3].index()).map_err(|_| refuse("names a chain that Siacoin does not have"))?;
+    Ok(HDAddressId {
+        account_id: levels[2].index(),
+        chain,
+        address_id: levels[4].index(),
+    })
+}
+
+/// The sender a `from` selects under an HD wallet: its address and the key derived at its path.
+struct SelectedSender {
+    address: Address,
+    key_pair: Keypair,
+}
+
+/// Resolves `id` against `hd_wallet` (CRD ch.20 R-W1, the note of 2027-01-02). It asks no walletd, records nothing and
+/// adds no address to the wallet (ch.05 R35a item 4).
+///
+/// # Errors
+/// - [`WithdrawError::UnknownAccount`] when the wallet holds no account `id.account_id`;
+/// - [`WithdrawError::UnexpectedFromAddress`] when the chain is not the external one (Siacoin has no other), or when
+///   the index is at or above the chain's known-address count.
+#[allow(clippy::result_large_err)]
+async fn select_hd_sender(hd_wallet: &SiaHDWallet, id: HDAddressId) -> Result<SelectedSender, MmError<WithdrawError>> {
+    let HDAddressId {
+        account_id,
+        chain,
+        address_id,
+    } = id;
+    let account = hd_wallet
+        .get_account(account_id)
+        .await
+        .or_mm_err(|| WithdrawError::UnknownAccount { account_id })?;
+    let known = account.known_addresses_number(chain).map_err(|_| {
+        MmError::new(WithdrawError::UnexpectedFromAddress(
+            "Siacoin has only the external chain".to_owned(),
+        ))
+    })?;
+    if address_id >= known {
+        return Err(MmError::new(WithdrawError::UnexpectedFromAddress(format!(
+            "The address {address_id} of the account {account_id} is not known to the wallet"
+        ))));
+    }
+    let key_pair = derive_address_keypair(&account, chain, address_id).mm_err(Into::into)?;
+    Ok(SelectedSender {
+        address: key_pair.public().address(),
+        key_pair,
+    })
+}
+
+/// The key that signs a withdrawal.
+enum Signer<'a> {
+    /// The coin's activation key: the address of the activated account 0, external chain, index 0.
+    Activation(&'a Keypair),
+    /// The key derived at the path of the address `from` selected.
+    Selected(Keypair),
+}
+
+impl Signer<'_> {
+    fn key_pair(&self) -> &Keypair {
+        match self {
+            Signer::Activation(key_pair) => key_pair,
+            Signer::Selected(key_pair) => key_pair,
+        }
+    }
+}
+
 /// Assembles, signs, and returns a Sia withdraw transaction.
 pub struct SiaWithdrawBuilder<'a> {
     coin: &'a SiaCoin,
     req: WithdrawRequest,
     from_address: Address,
-    key_pair: &'a Keypair,
+    signer: Signer<'a>,
 }
 
 impl<'a> SiaWithdrawBuilder<'a> {
-    /// Construct a builder by extracting the Iguana keypair and its
-    /// derived address from `coin`.
+    /// Construct a builder: the sender is the coin's activation address, or,
+    /// under an HD wallet, the address the request's `from` selects.
     ///
     /// # Errors
     /// - [`WithdrawError::InternalError`] when the wallet is not in
-    ///   `PrivKeyPolicy::KeyPair` mode (HD/Trezor are not supported).
+    ///   `PrivKeyPolicy::KeyPair` mode (Trezor is not supported).
+    /// - Under an HD wallet with a `from`: [`WithdrawError::UnexpectedFromAddress`] and
+    ///   [`WithdrawError::UnknownAccount`], as `sia_from_selector` and `select_hd_sender` say. They are raised
+    ///   here, before any request to walletd.
     #[allow(clippy::result_large_err)]
-    pub fn new(coin: &'a SiaCoin, req: WithdrawRequest) -> Result<Self, MmError<WithdrawError>> {
-        let (key_pair, from_address) = match &*coin.priv_key_policy {
-            PrivKeyPolicy::KeyPair(kp) => (kp, kp.public().address()),
+    pub async fn new(
+        coin: &'a SiaCoin,
+        req: WithdrawRequest,
+    ) -> Result<SiaWithdrawBuilder<'a>, MmError<WithdrawError>> {
+        let key_pair = match &*coin.priv_key_policy {
+            PrivKeyPolicy::KeyPair(kp) => kp,
             _ => {
                 return Err(WithdrawError::InternalError(
                     "Only Iguana keypair is supported for Sia coin for now!".to_string(),
@@ -352,11 +474,21 @@ impl<'a> SiaWithdrawBuilder<'a> {
             },
         };
 
+        let (signer, from_address) = match (&*coin.derivation_method, &req.from) {
+            (DerivationMethod::HDWallet(hd_wallet), Some(from)) => {
+                let sender = select_hd_sender(hd_wallet, sia_from_selector(from)?).await?;
+                (Signer::Selected(sender.key_pair), sender.address)
+            },
+            // A single-key coin has one address and nothing to choose, so `from` is ignored, as at the reference;
+            // an HD coin without a `from` keeps its activated address.
+            _ => (Signer::Activation(key_pair), key_pair.public().address()),
+        };
+
         Ok(SiaWithdrawBuilder {
             coin,
             req,
             from_address,
-            key_pair,
+            signer,
         })
     }
 
@@ -389,10 +521,11 @@ impl<'a> SiaWithdrawBuilder<'a> {
         let basis = unspent.basis;
 
         let ticker = self.coin.ticker().to_string();
+        let key_pair = self.signer.key_pair();
         let env = PlanEnv {
             ticker: &ticker,
             from_address: &self.from_address,
-            key_pair: self.key_pair,
+            key_pair,
             to: &to,
         };
         let plan = plan_inputs(&env, self.req.max, &self.req.amount, unspent.outputs, fee_rate)?;
@@ -405,7 +538,7 @@ impl<'a> SiaWithdrawBuilder<'a> {
             })
             .miner_fee(plan.fee);
         for input in plan.inputs {
-            tx = tx.add_siacoin_input(input, SpendPolicy::PublicKey(self.key_pair.public()));
+            tx = tx.add_siacoin_input(input, SpendPolicy::PublicKey(key_pair.public()));
         }
         if plan.change_amount > Currency::ZERO {
             tx = tx.add_siacoin_output(SiacoinOutput {
@@ -413,7 +546,7 @@ impl<'a> SiaWithdrawBuilder<'a> {
                 address: self.from_address.clone(),
             });
         }
-        let signed = tx.sign_simple(vec![self.key_pair]).build();
+        let signed = tx.sign_simple(vec![key_pair]).build();
 
         // SC-denominated views, matching the RPC TransactionDetails contract.
         let spent = hastings_to_siacoin(plan.input_sum);
@@ -893,5 +1026,60 @@ mod tests {
         let chosen_weight = probe_weight(&[utxos[1].clone()], &to, &to, &kp, true);
         assert_eq!(plan.inputs.len(), 1);
         assert_eq!(plan.fee, fee_for_weight(Currency(3), chosen_weight));
+    }
+
+    // ---- the `from` selector (CRD ch.20 R-W1, the note of 2027-01-02; T-W12) ----
+
+    fn path_selector(path: &str) -> WithdrawFrom {
+        WithdrawFrom::DerivationPath {
+            derivation_path: path.to_owned(),
+        }
+    }
+
+    /// The five-level hardened path of a Sia address is read into its account, chain and index; the address-id
+    /// form is taken as it is.
+    #[test]
+    fn a_sia_address_path_is_read_into_account_chain_and_index() {
+        let id = sia_from_selector(&path_selector("m/44'/1991'/7'/0'/12'")).unwrap();
+        assert_eq!((id.account_id, id.chain, id.address_id), (7, Bip44Chain::External, 12));
+        // The internal chain reads; it is refused when it is resolved against an account.
+        let id = sia_from_selector(&path_selector("m/44'/1991'/0'/1'/0'")).unwrap();
+        assert_eq!(id.chain, Bip44Chain::Internal);
+
+        let id = sia_from_selector(&WithdrawFrom::AddressId(HDAddressId {
+            account_id: 3,
+            chain: Bip44Chain::External,
+            address_id: 4,
+        }))
+        .unwrap();
+        assert_eq!((id.account_id, id.chain, id.address_id), (3, Bip44Chain::External, 4));
+    }
+
+    /// Anything that is not a five-level hardened Sia address path answers `UnexpectedFromAddress`.
+    #[test]
+    fn other_paths_are_unexpected_from_addresses() {
+        for path in [
+            "",
+            "m",
+            "not a path",
+            "m/44'/1991'/0'/0'",
+            "m/44'/1991'/0'/0'/1'/2'",
+            "m/44'/141'/0'/0'/1'",
+            "m/49'/1991'/0'/0'/1'",
+            "m/44'/1991'/0'/0/1",
+            "m/44'/1991'/0'/0'/1",
+            "m/44'/1991/0'/0'/1'",
+            "m/44/1991'/0'/0'/1'",
+            "m/44'/1991'/0'/2'/1'",
+            "m/44'/1991'/0'/0'/2147483648",
+        ] {
+            match sia_from_selector(&path_selector(path)) {
+                Err(e) => assert!(
+                    matches!(e.into_inner(), WithdrawError::UnexpectedFromAddress(_)),
+                    "a path that is no Sia address path is an unexpected from address"
+                ),
+                Ok(_) => panic!("a path that is no Sia address path was accepted"),
+            }
+        }
     }
 }
