@@ -1392,7 +1392,7 @@ fn rent_guard_sol_sender_remainder() {
     assert!(
         matches!(&error, WithdrawError::NotSufficientBalance { coin, available, required }
             if coin == "SOL" && *available == dec("1") && *required == lamports(amount + FEE + MINIMUM)),
-        "{error:?}"
+        "the remainder below the minimum is refused"
     );
     let (body, _) = wire(&error);
     assert_eq!(body["error_data"]["required"], "1.000000001");
@@ -1430,7 +1430,7 @@ fn rent_guard_sol_to_the_wallet_itself_counts_only_the_fee() {
     assert!(
         matches!(&error, WithdrawError::NotSufficientBalance { coin, available, required }
             if coin == "SOL" && *available == lamports(500_000) && *required == lamports(895_880)),
-        "{error:?}"
+        "the fee plus the minimum is required"
     );
     let (body, _) = wire(&error);
     assert_eq!(body["error_data"]["required"], "0.000895880");
@@ -1439,7 +1439,7 @@ fn rent_guard_sol_to_the_wallet_itself_counts_only_the_fee() {
     let error = error_of(withdraw(&coin, request("SOL", &me, "0", true)));
     assert!(
         matches!(&error, WithdrawError::NotSufficientBalance { required, .. } if *required == lamports(FEE + MINIMUM)),
-        "{error:?}"
+        "the max to the wallet itself is refused"
     );
 
     // A balance of fee + minimum leaves exactly the minimum.
@@ -1463,7 +1463,7 @@ fn rent_guard_sol_sender_side_answers_first() {
     assert!(
         matches!(&error, WithdrawError::NotSufficientBalance { coin, required, .. }
             if coin == "SOL" && *required == lamports(100_000 + FEE + MINIMUM)),
-        "{error:?}"
+        "the sender side answers"
     );
 }
 
@@ -1481,7 +1481,7 @@ fn rent_guard_sol_recipient_without_an_account() {
     assert!(
         matches!(&error, WithdrawError::AmountTooLow { amount, threshold }
             if *amount == lamports(MINIMUM - 1) && *threshold == lamports(MINIMUM)),
-        "{error:?}"
+        "the amount below the minimum is too low"
     );
     let asked = node.params_of("getAccountInfo");
     assert!(
@@ -1519,7 +1519,7 @@ fn rent_guard_sol_recipient_without_an_account() {
     assert!(
         matches!(&error, WithdrawError::AmountTooLow { amount, threshold }
             if *amount == lamports(500_000 - FEE) && *threshold == lamports(MINIMUM)),
-        "{error:?}"
+        "the max below the minimum is too low"
     );
     // The same `max` to an existing account passes.
     let node = spawn(
@@ -1542,19 +1542,19 @@ fn rent_guard_sol_keeps_the_earlier_answers() {
     let error = error_of(withdraw(&coin, request("SOL", &to, "0.001", false)));
     assert!(
         matches!(&error, WithdrawError::NotSufficientBalance { required, .. } if *required == lamports(1_000_000 + FEE)),
-        "{error:?}"
+        "the earlier balance answer"
     );
     let error = error_of(withdraw(&coin, request("SOL", &to, "0.0000000001", false)));
     assert!(
         matches!(&error, WithdrawError::AmountTooLow { threshold, .. } if *threshold == dec("0.000000001")),
-        "{error:?}"
+        "the earlier amount answer"
     );
     let (_node_at_fee, coin_at_fee) = sol_node(FEE);
     let error = error_of(withdraw(&coin_at_fee, request("SOL", &to, "0", true)));
     assert!(
         matches!(&error, WithdrawError::AmountTooLow { amount, threshold }
             if *amount == 0.into() && *threshold == dec("0.000000001")),
-        "{error:?}"
+        "the earlier max answer"
     );
     assert!(node.rent_sizes().is_empty(), "no minimum is read");
 }
@@ -1589,7 +1589,7 @@ fn rent_guard_spl_sol_remainder() {
             matches!(&error, WithdrawError::NotSufficientPlatformBalanceForFee { coin, available, required }
                 if coin == "SOL" && *available == lamports(spent + MINIMUM - 1)
                     && *required == lamports(spent + MINIMUM)),
-            "{error:?}"
+            "the platform balance is one lamport short"
         );
         let (body, _) = wire(&error);
         let expected = with_nine(spent + MINIMUM);
@@ -1635,7 +1635,7 @@ fn rent_guard_spl_keeps_the_earlier_answer() {
     assert!(
         matches!(&error, WithdrawError::NotSufficientPlatformBalanceForFee { required, .. }
             if *required == lamports(FEE + RENT)),
-        "{error:?}"
+        "the earlier platform answer"
     );
     assert_eq!(node.rent_sizes(), vec![165], "the token account's rent only");
 }
@@ -1666,12 +1666,12 @@ fn rent_guard_refusals_on_the_wire() {
         ),
     ] {
         let (body, status) = wire(error);
-        assert!(body["error_type"] == token, "the error token: {token}");
+        assert!(body["error_type"] == token, "the error token differs");
         assert!(
             keys_of(&body["error_data"]) == names(members),
-            "the data members: {token}"
+            "the data members differ"
         );
-        assert!(status == StatusCode::BAD_REQUEST, "HTTP 400: {token}");
+        assert!(status == StatusCode::BAD_REQUEST, "the status is HTTP 400");
     }
     let (body, _) = wire(&recipient);
     assert_eq!(body["error_data"]["amount"], "0.0001");
