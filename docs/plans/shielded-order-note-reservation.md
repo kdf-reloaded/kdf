@@ -94,7 +94,9 @@
   Each entry holds the order identifier, the note, its value, the state (preparing, reserved, in a
   swap) and, while preparing, the identifier of the preparing transaction.
 - **Use.** Every selection of notes (`withdraw`, the taker's payment and fee, another order's
-  preparation) passes the reserved notes in the exclusion list.
+  preparation) passes the reserved notes in the exclusion list. In Native mode, where the build reads
+  the full node's unspent shielded outputs, the outputs with a reserved transaction identifier and
+  output index are dropped before the selection, so the rule holds in both modes.
 - **The order's own payment.** The maker payment of the order's own swap spends exactly its reserved
   note: its selection passes every other spendable note in the exclusion list, so the reserved note
   is the only candidate. When the reserved note is not spendable at payment time, the payment waits
