@@ -40,7 +40,7 @@
 | 7 | `stream::disable` errors | `DisableError` 400 | `UnknownClient`, `StreamerNotActive`, `InvalidStreamerId` 400 | R56 |
 | 8 | Identifiers `stream::disable` accepts | all eleven forms | nine; not `ORDERBOOK_UPDATE:`, `TASK:`, `DATA_NEEDED:` | R56 |
 | 9 | Second connection with a connected id | HTTP 500, first connection kept | replaces the first; its subscriptions are lost | R54 |
-| 10 | Configuration | `event_streaming_configuration`; endpoint off without it; CORS default `*` | endpoint always on; CORS from `event_stream_access_control`, else `rpccors`, else `http://localhost:3000` | R54 |
+| 10 | Configuration | `event_streaming_configuration`; endpoint off without it; CORS default `*` (not taken) | endpoint always on; CORS from `event_stream_access_control`, else `rpccors`, else `http://localhost:3000` | R54 |
 | 11 | Disconnect | client and its subscriptions removed | not removed in the code (see Facts) | R54 |
 | 12 | Queue per client | 1024 | 256 | R54 |
 | 13 | Heartbeat | `config.stream_interval_seconds`, default 5, message `{}`, first event at once | `interval_secs`, default 30, floor 5, message with `status` and `timestamp`, first event after one interval | R57 |
@@ -90,6 +90,10 @@ that binds the answer.
    `*` when that member is absent, exactly as at the reference. When the key is absent, keep the
    endpoint on and keep this repository's present CORS order. A node configured for the reference
    then behaves as the reference, and an existing configuration keeps working.
+   *Changed by the maintainer later on 2027-01-02:* when `access_control_allow_origin` is absent,
+   this repository's present CORS order applies even with the key present, and `*` only when the
+   operator sets it (R54 item 1). A native client is not affected; a browser client served from
+   another origin needs the origin set.
 6. **Legacy swap event wrapper (R59).** Recommended: send `{"timestamp", "event"}`, the saved-event
    object, as the reference. The redaction of ch.51 §51.6I stays and applies to the inner event.
 7. **Task status events (R65).** Recommended: build them, as their own step after the frame (step 5
@@ -161,10 +165,9 @@ About 11–15 days of work, plus reviews.
   follows on it.
 - **Refusals (question 3).** A client that relied on enabling before connecting breaks. None is
   known.
-- **Who can connect.** With `event_streaming_configuration` present and no
-  `access_control_allow_origin`, the CORS value is `*`, as at the reference, and the endpoint has no
-  authentication (ch.10 D3). An integrator sets `access_control_allow_origin` to its own origin; the
-  documents of step 6 say so.
+- **Who can connect.** The endpoint has no authentication (ch.10 D3), and the CORS value is `*` only
+  when the operator sets it (question 5). An integrator whose client runs in a browser sets
+  `access_control_allow_origin` to its own origin; the documents of step 6 say so.
 - **Task events to client 0 (R65).** A client connected with id 0 receives the events of every task
   started without a `client_id`, as at the reference.
 

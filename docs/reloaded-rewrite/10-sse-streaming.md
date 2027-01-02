@@ -1026,11 +1026,13 @@ as in R16. In addition:
    configuration object `event_streaming_configuration` with two optional
    members: `access_control_allow_origin`, the value of the CORS header, and
    `worker_path`, used by the browser build only (R67), default
-   `event_streaming_worker.js`. When the object is present, the CORS header
-   MUST be its `access_control_allow_origin`, and `*` when that member is
-   absent. *(Reloaded-original.)* When the object is absent, the
-   endpoint stays on and the CORS header follows R28, where the reference
-   turns the endpoint off and answers HTTP 500.
+   `event_streaming_worker.js`. When `access_control_allow_origin` is given,
+   the CORS header MUST be its value, `*` included. *(Reloaded-original;
+   maintainer decision of 2027-01-02.)* When that member or the whole object
+   is absent, the CORS header follows R28, where the reference answers `*`
+   for a missing member; `*` applies only when the operator sets it. When the
+   object is absent, the endpoint stays on, where the reference turns it off
+   and answers HTTP 500.
 2. *A second connection.* A connection whose `id` is already
    connected MUST be answered HTTP 500 with a plain-text body. The first
    connection is not disturbed and keeps its subscriptions.
@@ -1241,7 +1243,8 @@ streamer. The other streamers run for the life of the node.
 *(Reloaded-original.)* These stay and are not reference behavior: the balance
 stream's own additions, whose payload is bound separately; the lenient
 `config` of R57 and R58; the `interval_secs` alias, the 1-second floor and the
-precedence of `config` in R57; the endpoint without the configuration key
+precedence of `config` in R57; the CORS default and the endpoint without the
+configuration key
 (R54 item 1); the `Connection` header (R54 item 5); the redaction of R59; the
 filter on presentable orders in R61; the extra families of R63; the TRON
 refusal of R62; the wait before stopping in R64; the first heartbeat sent
@@ -1313,8 +1316,8 @@ receives none. The `status` RPC still answers the finished task.
 receives a `DATA_NEEDED:<data type>` event.
 
 **T10.19A.12** *Configuration.* With `event_streaming_configuration` `{}` the
-CORS header is `*`; with its `access_control_allow_origin` set, that value;
-without the key, the value of R28.
+CORS header is the value of R28; with its `access_control_allow_origin` set to
+an origin, that origin; set to `*`, `*`; without the key, the value of R28.
 
 **T10.19A.13** *Network first snapshot.* Enable the network stream with
 `stream_interval_seconds` 60. The first event arrives at once, not after 60
@@ -1405,16 +1408,18 @@ status events); each has a status note of this date.
   mechanically and found identical there; method: reading plus mechanical
   comparison; measure read on the chapter 01 R35 discretionary basis; after
   review changes a second pass on the same date, PASS, measure 0.03, no
-  findings):* §10.19A, R52 to R68 and T10.19A.1 to T10.19A.18, and the three
-  status notes of that date after R6, R17 and R23. They record the
-  maintainer's decision of 2027-01-02 that every streamer takes the reference
-  event frame and payloads, and the maintainer's answers of that date to the
-  thirteen questions of the plan `event-stream-reference-frame`. Written by a
-  session that never read the forbidden corpus. The reference facts come from
-  two Spec Reader notes of 2027-01-02, at the rows `v3.0.0-beta` and
-  `v2.6.0-beta` of chapter 02 §2.15A, that passed the KDF Dirty Gate; the
-  facts about this repository come from the same notes and from the cleared
-  text of this chapter and of chapters 18, 31, 38, 39, 51, 52, 55 and 59. The
-  names given are public RPC names, request and event field names, streamer
-  identifiers, `error_type` values and configuration keys. No cleared sentence
-  of the chapter is changed.
+  findings; after the maintainer's later CORS decision a third pass on the
+  changed lines, PASS, measure 0.00):* §10.19A, R52 to R68 and T10.19A.1 to
+  T10.19A.18, and the three status notes of that date after R6, R17 and R23.
+  They record the maintainer's decision of 2027-01-02 that every streamer
+  takes the reference event frame and payloads, and the maintainer's answers
+  of that date to the thirteen questions of the plan
+  `event-stream-reference-frame`. Written by a session that never read the
+  forbidden corpus. The reference facts come from two Spec Reader notes of
+  2027-01-02, at the rows `v3.0.0-beta` and `v2.6.0-beta` of chapter 02
+  §2.15A, that passed the KDF Dirty Gate; the facts about this repository come
+  from the same notes and from the cleared text of this chapter and of
+  chapters 18, 31, 38, 39, 51, 52, 55 and 59. The names given are public RPC
+  names, request and event field names, streamer identifiers, `error_type`
+  values and configuration keys. No cleared sentence of the chapter is
+  changed.
