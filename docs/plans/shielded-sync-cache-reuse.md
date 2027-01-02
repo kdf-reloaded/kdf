@@ -1,10 +1,33 @@
 # Plan: shielded (ZHTLC) sync — reuse the compact-block cache on a start change
 
-**Status:** parked (not started; `reset_wallet_scan_state` still recreates both stores) — **Last reviewed:** 2026-10-18
+**Status:** in progress (target 0.7.0) — **Last reviewed:** 2027-01-02
+
+> **Decided 2026-12-30:** the maintainer moved this plan into 0.7.0.
+> **Decided 2027-01-01:** every resume fills the ranges the cache lacks, not only a start change (item 4
+> of the state below).
 
 > **Context:** this is an optional performance
 > optimization, not a correctness fix. The current behavior is correct and
 > secure; this plan only removes avoidable re-downloading.
+
+## State (2027-01-02)
+
+Written, with tests, in `mm2src/coins/z_coin/z_coin_wallet_db.rs` (CRD ch.39, status notes of 2027-01-02
+after R39.8.0h and R39.8.0n):
+
+1. A start change recreates only the wallet database; the compact-block cache stays.
+2. The top window is the cache's highest block minus `ZCOIN_REORG_REWIND_DEPTH` (99), fixed once per
+   activation before the first server attempt. The blocks above it are fetched again, and a failover
+   does not drop more. This answers the "confirm value" of item 3 below. A later start therefore fetches
+   the top window and new blocks, not nothing.
+3. Only the height ranges the cache does not hold are fetched, holes included.
+4. Every activation and restart fills those ranges before it validates the joined segment. A gap that
+   one refill does not close discards the cache once. A hash or frontier mismatch still discards it
+   whole.
+
+Tests cover an earlier, a later and an unchanged start, a hole, a mismatch at the join, an orphaned
+tip, a restart during the fill, an unfinished swap, the stale-empty-checkpoint path, an ordinary restart
+with a hole, a failover and a repeated gap. The rest of this plan is kept as written.
 
 ## Background
 
