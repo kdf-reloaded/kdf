@@ -113,9 +113,11 @@ mainnet.
    - For the refund, the payer's balance is taken as it will be after the payment: today's balance
      minus the amount. A payer that pays its whole balance therefore counts as holding none.
    - For each balance that is zero, they add 15,000 energy times the chain's maximum energy factor
-     (`getDynamicEnergyMaxFactor` of `getchainparameters`, ×4.4 today), not the token's current
-     factor (from `getcontractinfo`). The factor can rise between the quote and a refund hours later,
-     and a refund short of energy is the costly failure. For USDT-TRC20 the two are equal today.
+     (`getDynamicEnergyMaxFactor` of `getchainparameters`), not the token's current factor (the
+     `energy_factor` of `getcontractinfo`). Both values are in units of 1/10,000: the multiplier is
+     1 + value / 10,000, so today's 34,000 is ×4.4. The factor can rise between the quote and a refund
+     hours later, and a refund short of energy is the costly failure. For USDT-TRC20 the two are equal
+     today.
    - When the dry run of decision 1 reverts or returns false, the payer's figure counts both
      approvals: the dry run of the approval of zero, and an estimate for the approval from zero that
      follows. That one cannot be dry run before the zero has landed, so it is estimated as the zero
