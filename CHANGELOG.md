@@ -569,7 +569,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   system-wide VPN or Tor hides the address (section "Privacy" of the plan); in PR #796.
 - [`solana-support`](docs/plans/solana-support.md) — SOL and SPL swaps planned for 0.7.0, built and tested on devnet;
   mainnet swaps stay off while no mainnet swap program is deployed; steps S6c, S6b (Token-2022), S11c, S11d and
-  S11f, in PR #723; S6c (the rent-exempt guard) done in PR #815.
+  S11f, in PR #723; S6c (the rent-exempt guard) done in PR #815; S6b (Token-2022) parked with its design, and
+  Token-2022 activation stays refused in 0.7.0, in PR #PRNUM.
 - [`v2-swap-start`](docs/plans/v2-swap-start.md) — new, planning: the order of work toward starting new
   version-two swaps, the questions for the maintainer and for the Spec Reader, and a check of three older swap
   plans against what 0.5 and 0.6 built; in PR #720. Status note: in 0.7.0 step 6 covers the standard UTXO coins, the
