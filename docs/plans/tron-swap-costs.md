@@ -9,7 +9,10 @@
 > before the call, and whether an approval is needed. This plan collects what the node can do about
 > it. The maintainer asked on 2027-01-01 for the standing approval rule, fee figures that know about
 > zero slots, warnings at order time and at withdraw, and an operator note. A one-time operator
-> action on the swap contract is described here too, but it is held until the mainnet phase.
+> action on the swap contract is described here too; it is done in the mainnet phase. On 2027-01-02
+> the maintainer decided that TRON approves the maximum allowance, as the EVM swaps do (decision 2).
+> The configurable allowance setting designed before that is kept as the parked plan
+> [`token-swap-allowances`](token-swap-allowances.md).
 >
 > The figures below were measured on 2027-01-01 with read-only requests to TronGrid:
 > `getchainparameters`, `getcontractinfo`, account reads and `triggerconstantcontract` simulations.
@@ -84,6 +87,11 @@ by the factor, so take them within about 15 %.
 - A withdraw already prices its transfer by a dry run, so its fee includes the zero-slot cost of the
   recipient.
 
+**The EVM swaps** (`mm2src/coins/eth/eth_impl.rs`, `mm2src/coins/eth/eth_swap_v2/mod.rs`). The legacy
+and the version-two ERC20 payments approve the maximum value (`U256::max_value()`) whenever the
+allowance is below what the payment needs. So each address approves each token for a swap contract
+once. They send no approval of zero first.
+
 **Staking is no help at this scale.** One staked TRX yields about 9.6 energy a day, so one USDT claim
 needs about 8,500 TRX staked.
 
@@ -93,20 +101,23 @@ mainnet.
 
 ## Decisions
 
-1. **The approval rule.** Dry run the approval of the new value first. The dry run succeeds only when
-   it does not revert and returns true, because a TRC20 token may answer false without reverting. Send
-   an approval of zero before it only when that dry run reverts or returns false. USDT-TRC20 needs no
-   approval of zero, so it saves 3.4 TRX whenever an allowance is left.
-2. **What allowance to leave** (to be decided by the maintainer):
-   - (A) approve the amount plus one unit and keep the one-unit residual. Every later approval costs
-     3.4 TRX instead of 10, and the allowance left is one unit;
-   - (B) a standing allowance of several payments' worth, as an opt-in setting. An approval is then
-     needed only every few swaps. The allowance is usable only by the owner's own payments (see
-     "The swap contract"), so what it exposes is a defect of the contract;
-   - (C) an unlimited allowance once: no later approval at all, and the whole token balance is exposed
-     to a defect of the contract;
-   - (D) no change.
-   The recommendation is (A) as the default and (B) as an opt-in.
+1. **The approval rule.** When the allowance is below what the payment needs, dry run the approval of
+   the new value (decision 2) first. The dry run succeeds only when it does not revert and returns
+   true, because a TRC20 token may answer false without reverting. Send an approval of zero before it
+   only when that dry run reverts or returns false. USDT-TRC20 needs no approval of zero, so a short
+   allowance that is not zero costs one approval, not two.
+2. **The maximum allowance** (the maintainer's decision of 2027-01-02). The new value is the maximum
+   (`U256::max_value()`), for every TRC20 token, with no setting and no parameter, as the EVM swaps do.
+   - An address then approves a token once. Every later payment pays no approval, which saves 10 TRX
+     per USDT payment.
+   - The allowance can be used only by the owner's own payments (see "The swap contract"). What it
+     exposes is the whole token balance, to a defect of the contract.
+   - Whether a token lowers an unlimited allowance at each `transferFrom` decides whether a payment
+     also writes the allowance slot. Either way the slot never becomes zero in practice. The mainnet
+     row of step 5 shows it for USDT-TRC20.
+   - The options weighed before (the amount plus one unit, a standing allowance as an opt-in, no
+     change) and the designed setting are in the parked plan
+     [`token-swap-allowances`](token-swap-allowances.md).
 3. **Fee figures that know the zero slots.** The payer's and the claimer's figures read the token
    balances of the addresses the calls will write: the contract for a payment, the payer for a refund,
    the claimer for a claim.
@@ -138,27 +149,27 @@ mainnet.
    - never empty a token balance that will be used again;
    - keep a TRX reserve per address;
    - the operator action below.
-6. **The one-time operator action, held until the mainnet phase.** Sending the smallest amount of
-   USDT to the swap contract once costs about 13 TRX. Afterwards every payment of every user saves
-   about 6.6 TRX, and the amount stays in the contract for good. It is done together with the first
-   mainnet row after all steps below have landed, and only with the maintainer's approval at that
-   time.
+6. **The one-time operator action, in the mainnet phase.** Sending the smallest amount of USDT to the
+   swap contract once costs about 13 TRX. Afterwards every payment of every user saves about 6.6 TRX,
+   and the amount stays in the contract for good. It is done together with the first mainnet row,
+   after steps 1–4 have landed.
 
 ## Steps
 
 Each step is its own pull request and stays green on its own.
 
-1. **The approval rule and the residual** (decisions 1 and 2). Tests with a scripted node: no
-   approval of zero when the dry run of the new value succeeds; an approval of zero first when it
-   reverts or returns false; the residual or the standing allowance the decision chooses. Nile rows: a
-   first and a second token payment with their approvals and energy.
+1. **The approval rule and the maximum allowance** (decisions 1 and 2). Tests with a scripted node:
+   no approval when the allowance covers the payment; an approval of the maximum when it is short; no
+   approval of zero when that dry run succeeds; an approval of zero first when it reverts or returns
+   false. Nile rows: a first token payment with its approval and a second one without, with their
+   energy. The mainnet row of step 5 shows whether USDT-TRC20 lowers the allowance.
 2. **Fee figures that know the zero slots** (decision 3). Tests for each written balance at zero and
    not zero, for a payment of the whole balance, for the two approvals after a failed dry run, and
    for the maximum factor read from the node. A Nile row compares the figure with the receipts.
 3. **The warnings** (decision 4). Tests for both warnings and for their absence.
 4. **The operator note** (decision 5), with the CHANGELOG and the compatibility documents.
 5. **Mainnet check**, after steps 1–4: one USDT-TRC20 swap with the addresses chosen by decision 5,
-   and the operator action of decision 6 if the maintainer approves it then.
+   and the operator action of decision 6.
 
 ## Effort
 

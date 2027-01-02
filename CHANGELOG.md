@@ -547,11 +547,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`solana-support`](docs/plans/solana-support.md) — SOL and SPL swaps planned for 0.7.0, built and tested on devnet;
   mainnet swaps stay off while no mainnet swap program is deployed; steps S6c, S6b (Token-2022), S11c, S11d and
   S11f, in PR #723.
-- [`tron-swap-costs`](docs/plans/tron-swap-costs.md) — new, planning: lower TRON swap costs for TRC20 tokens. An
-  approval of zero only when the token needs one, a small allowance kept after each payment (or a standing allowance
-  as an opt-in, to be decided), fee figures that count the extra energy of writing a zero token balance, warnings at
-  order time and at withdraw, and an operator note. Measured on mainnet for USDT-TRC20: writing a zero balance or
-  allowance costs 6.6 TRX more; in PR #817.
+- [`token-swap-allowances`](docs/plans/token-swap-allowances.md) — new, parked: a configurable allowance for EVM and
+  TRON token swaps, one `MM2.json` list matched by platform, coin and swap contract, kept for later because the node
+  approves the maximum; in PR #817.
+- [`tron-swap-costs`](docs/plans/tron-swap-costs.md) — new, planning: lower TRON swap costs for TRC20 tokens. A TRC20
+  payment approves the maximum allowance when the allowance is short, as the EVM swaps do, with an approval of zero
+  first only when the token needs one. Fee figures count the extra energy of writing a zero token balance, with
+  warnings at order time and at withdraw, and an operator note. Measured on mainnet for USDT-TRC20: writing a zero
+  balance or allowance costs 6.6 TRX more; in PR #817.
 - [`v2-swap-start`](docs/plans/v2-swap-start.md) — new, planning: the order of work toward starting new
   version-two swaps, the questions for the maintainer and for the Spec Reader, and a check of three older swap
   plans against what 0.5 and 0.6 built; in PR #720. Status note: in 0.7.0 step 6 covers the standard UTXO coins, the
