@@ -19,6 +19,9 @@
 //! - Every operation needs the platform's program (`require_program` of the platform coin).
 //! - A failed read of the freeze check is tried again until the validation deadline of `SwapTiming`; a state still
 //!   unread then refuses the swap, it never passes it.
+//! - An account at a token account's address that is not a token account of the classic Token program counts as
+//!   missing: the freeze check passes it, and the claim, the refund, the dex fee, the fee answers and the admission
+//!   figure add or price the creation of the token account (`classic_token_account_exists` of the platform coin).
 //! - Nothing here puts a key-derived value into an error text.
 
 use super::spl::{SplToken, SPL_TOKEN_ACCOUNT_LEN, TOKEN_2022_NOT_SUPPORTED};
@@ -57,7 +60,10 @@ fn moves_token_fee(
     signers.contains(authority)
         && view.instructions.iter().any(|ix| {
             ix.program == CLASSIC_TOKEN_PROGRAM
-                && matches!(TokenInstruction::unpack(&ix.data), Ok(TokenInstruction::TransferChecked { amount, .. }) if amount >= expected)
+                && matches!(
+                    TokenInstruction::unpack(&ix.data),
+                    Ok(TokenInstruction::TransferChecked { amount, .. }) if amount >= expected
+                )
                 && ix.accounts.first() == Some(&source)
                 && ix.accounts.get(1) == Some(mint)
                 && ix.accounts.get(2) == Some(destination)
@@ -89,8 +95,8 @@ impl SplToken {
     ///
     /// # Errors
     ///
-    /// The token is not a classic one, the platform cannot trade, the key field is refused, an account is frozen or is
-    /// not a token account, or the accounts could not be read before the deadline.
+    /// The token is not a classic one, the platform cannot trade, the key field is refused, an account is frozen, or
+    /// the accounts could not be read before the deadline.
     pub async fn check_swap_token_accounts(&self, other_field: &[u8]) -> Result<(), String> {
         self.require_swap_program()?;
         let counterparty = self.platform_coin.counterparty_key(other_field)?;
@@ -98,8 +104,9 @@ impl SplToken {
     }
 
     /// The freeze check of R40.6D.6 against `counterparty`: both accounts are read from one node of the pool at
-    /// `finalized`; an account that does not exist is not frozen. A failed read is tried again with the validation's
-    /// deadline and poll interval; an account still unread at the deadline refuses.
+    /// `finalized`; an account that does not exist is not frozen, and an account at the address that is not a token
+    /// account of the classic Token program counts as one that does not exist. A failed read is tried again with the
+    /// validation's deadline and poll interval; an account still unread at the deadline refuses.
     pub(crate) async fn token_accounts_not_frozen(&self, counterparty: &Pubkey) -> Result<(), String> {
         let platform = &self.platform_coin;
         let mint = self.mint();
@@ -124,15 +131,11 @@ impl SplToken {
             match read {
                 Ok(found) => {
                     for ((_, name), account) in accounts.iter().zip(found) {
-                        let Some(account) = account else {
-                            continue;
-                        };
-                        match classic_token_account_state(&account.owner, &account.data) {
-                            None => return Err(format!("The swap is refused: {name} is not a token account")),
-                            Some(state) if state.frozen => {
-                                return Err(format!("The swap is refused: {name} for the token is frozen"))
-                            },
-                            Some(_) => {},
+                        let frozen = account
+                            .and_then(|account| classic_token_account_state(&account.owner, &account.data))
+                            .is_some_and(|state| state.frozen);
+                        if frozen {
+                            return Err(format!("The swap is refused: {name} for the token is frozen"));
                         }
                     }
                     return Ok(());
@@ -198,15 +201,11 @@ impl SplToken {
         }
     }
 
-    /// Whether the classic token account of `wallet` for the mint exists at `finalized`, from one node.
+    /// Whether the classic token account of `wallet` for the mint exists at `finalized`, from one node. An account at
+    /// its address that is not a token account counts as missing.
     async fn token_account_exists(&self, wallet: &Pubkey) -> Result<bool, String> {
         let account = classic_token_account(wallet, &self.mint());
-        self.platform_coin
-            .rpc()
-            .get_account_info_finalized(&account)
-            .await
-            .map(|found| found.is_some())
-            .map_err(|e| format!("The token account could not be read: {e}"))
+        self.platform_coin.classic_token_account_exists(&account).await
     }
 
     /// The instructions of a token dex fee of `units` to `owner` (R40.6D.13): the creation of the fee address's token

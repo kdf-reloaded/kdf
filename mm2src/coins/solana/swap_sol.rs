@@ -881,6 +881,24 @@ impl SolanaCoin {
         Ok((terms, secret))
     }
 
+    /// Whether a token account of the classic Token program exists at `address` at `finalized`, from one node: the
+    /// account there is owned by that program and its data is a token account. An account that is not a token account
+    /// counts as missing, as no account does; the idempotent creation makes the token account at such an address too.
+    /// Every step that adds the creation or prices its rent decides with this read (R40.6D.10, R40.6D.13, R40.6D.14).
+    ///
+    /// # Errors
+    ///
+    /// The read failed.
+    pub(super) async fn classic_token_account_exists(&self, address: &Pubkey) -> Result<bool, String> {
+        self.rpc()
+            .get_account_info_finalized(address)
+            .await
+            .map(|found| {
+                found.is_some_and(|account| classic_token_account_state(&account.owner, &account.data).is_some())
+            })
+            .map_err(|e| format!("The token account could not be read: {e}"))
+    }
+
     /// The idempotent creation of this node's token account of the leg, when the leg has one and the account is not
     /// known to exist at `finalized` (R40.6D.10): this node pays its rent. A failed read adds the creation, which is
     /// idempotent: it creates nothing when the account exists, and without it a missing account makes the claim or
@@ -888,9 +906,9 @@ impl SolanaCoin {
     async fn creation_if_missing<T: SwapLeg>(&self, terms: &T) -> Option<Instruction> {
         let me = self.my_pubkey();
         let account = terms.token_account_of(&me)?;
-        match self.rpc().get_account_info_finalized(&account).await {
-            Ok(Some(_)) => None,
-            Ok(None) | Err(_) => terms.create_token_account(&me),
+        match self.classic_token_account_exists(&account).await {
+            Ok(true) => None,
+            Ok(false) | Err(_) => terms.create_token_account(&me),
         }
     }
 

@@ -153,6 +153,17 @@ fn put_token_account(world: &Arc<Mutex<World>>, address: &Pubkey, owner: &Pubkey
     });
 }
 
+/// Puts an account of the System program that holds lamports and no data at `address` into the world (hand-built):
+/// an account that is not a token account.
+fn put_system_account(world: &Arc<Mutex<World>>, address: &Pubkey) {
+    world.lock().expect("world").accounts.insert(address.to_string(), Acct {
+        lamports: rent(0),
+        owner: solana_sdk_ids::system_program::ID.to_string(),
+        executable: false,
+        data: Vec::new(),
+    });
+}
+
 /// The world with the payment account of `terms` (owned by the program) and its vault holding `held`.
 fn paid_spl(world: &Arc<Mutex<World>>, terms: &SplTerms, held: u64, frozen: bool) {
     let (payment, _) = terms.payment_address(&program());
@@ -916,6 +927,42 @@ fn the_freeze_check_retries_a_failed_read_within_the_deadline() {
     );
 }
 
+#[test]
+fn an_account_that_is_not_a_token_account_at_the_own_or_the_counterpartys_address_passes_the_freeze_check() {
+    for (at_own, at_other) in [(true, false), (false, true), (true, true)] {
+        let (coin, _stub, world) = one_node_token();
+        let terms = my_terms(&coin);
+        if at_own {
+            put_system_account(&world, &classic_token_account(&terms.sender, &mint()));
+        }
+        if at_other {
+            put_system_account(&world, &classic_token_account(&terms.receiver, &mint()));
+        }
+        assert!(
+            block_on(coin.check_swap_token_accounts(&field(&terms.receiver))).is_ok(),
+            "an account that is not a token account counts as missing, and a missing account is not frozen"
+        );
+    }
+    // A frozen token account next to it still refuses.
+    let (coin, _stub, world) = one_node_token();
+    let terms = my_terms(&coin);
+    put_system_account(&world, &classic_token_account(&terms.sender, &mint()));
+    put_token_account(
+        &world,
+        &classic_token_account(&terms.receiver, &mint()),
+        &terms.receiver,
+        0,
+        true,
+    );
+    assert!(
+        matches!(
+            block_on(coin.check_swap_token_accounts(&field(&terms.receiver))),
+            Err(e) if e.contains("counterparty") && e.contains("frozen")
+        ),
+        "a frozen token account still refuses"
+    );
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // R40.6D.10: the claim and the refund create a missing token account
 // ---------------------------------------------------------------------------------------------------------------
@@ -1053,6 +1100,105 @@ fn the_refund_creates_the_senders_token_account_only_when_it_is_missing() {
 }
 
 #[test]
+fn the_claim_creates_the_receivers_token_account_when_the_account_there_is_not_a_token_account() {
+    let (probe, _stub, _) = one_node_token();
+    let (terms, wire, secret) = spl_claim_fixture(&probe);
+    let me = terms.receiver;
+    let world = spl_world();
+    paid_spl(&world, &terms, terms.amount, false);
+    put_system_account(&world, &classic_token_account(&me, &mint()));
+    let (coin, a, _b) = spl_two_agreeing(&world);
+    for maker in [true, false] {
+        let sent = if maker {
+            block_on(
+                coin.send_maker_spends_taker_payment(
+                    &wire,
+                    terms.lock_time as u32,
+                    &field(&terms.sender),
+                    &secret,
+                    &[],
+                    &None,
+                )
+                .compat(),
+            )
+        } else {
+            block_on(
+                coin.send_taker_spends_maker_payment(
+                    &wire,
+                    terms.lock_time as u32,
+                    &field(&terms.sender),
+                    &secret,
+                    &[],
+                    &None,
+                )
+                .compat(),
+            )
+        };
+        let TransactionEnum::SolanaTransaction(sent) = sent.expect("sent") else {
+            panic!("a Solana transaction")
+        };
+        let instructions = top_level_instructions(&sent.tx_hex()).expect("decodes");
+        assert!(
+            instructions.len() == 2 && is_creation_of(&instructions[0], &me),
+            "the claim first creates the token account: an account that is not a token account counts as missing"
+        );
+        assert!(
+            instructions[1].data == terms.spend_instruction(&program(), &secret).data,
+            "the claim instruction is last"
+        );
+    }
+    assert!(a.count("sendTransaction") == 2, "both claims were sent");
+
+    // The receiver's fee answer and the receiving side's admission figure price the creation's rent.
+    let claim = 5000 + rent(SPL_TOKEN_ACCOUNT_LEN);
+    let receiver = block_on(coin.get_receiver_trade_fee(FeeApproxStage::WithoutApprox).compat()).expect("a fee");
+    assert!(
+        receiver.coin == "SOL" && receiver.amount == MmNumber::from(lamports_to_sol(claim)),
+        "the receiver's fee answer includes the rent of its token account"
+    );
+    assert!(
+        block_on(coin.swap_admission_lamports(SwapSide::Receiver)).expect("a figure") == claim,
+        "the receiving side's admission figure includes the rent of its token account"
+    );
+}
+
+#[test]
+fn the_refund_creates_the_senders_token_account_when_the_account_there_is_not_a_token_account() {
+    let (coin, stub, world) = one_node_token();
+    let terms = SplTerms {
+        lock_time: 1_795_021_693,
+        ..my_terms(&coin)
+    };
+    let me = terms.sender;
+    put_system_account(&world, &classic_token_account(&me, &mint()));
+    let own = Transaction::new_unsigned(Message::new(&[terms.payment_instruction(&program())], Some(&me)));
+    let refunded = block_on(
+        coin.send_maker_refunds_payment(
+            &bincode::serialize(&own).expect("serializes"),
+            terms.lock_time as u32,
+            &field(&terms.receiver),
+            &terms.secret_hash,
+            &[],
+            &None,
+        )
+        .compat(),
+    );
+    let TransactionEnum::SolanaTransaction(refunded) = refunded.expect("sent") else {
+        panic!("a Solana transaction")
+    };
+    let instructions = top_level_instructions(&refunded.tx_hex()).expect("decodes");
+    assert!(
+        instructions.len() == 2 && is_creation_of(&instructions[0], &me),
+        "the refund first creates the token account: an account that is not a token account counts as missing"
+    );
+    assert!(
+        instructions[1].data == terms.refund_instruction(&program()).data,
+        "the refund instruction is last"
+    );
+    assert!(stub.count("sendTransaction") == 1, "one refund was sent");
+}
+
+#[test]
 fn t40_6d_8_spl_the_refund_gate_is_the_platforms() {
     let world = spl_world();
     world.lock().expect("world").block_time = Some(1_795_000_000);
@@ -1142,6 +1288,42 @@ fn t40_6d_10_spl_the_fee_with_and_without_the_fee_addresss_token_account() {
             "nothing else is in the fee transaction"
         );
     }
+}
+
+#[test]
+fn the_fee_creates_the_fee_addresss_token_account_when_the_account_there_is_not_a_token_account() {
+    let (coin, stub, world) = one_node_token();
+    coin.platform_coin.set_dex_fee_owner_for_test(Some(fee_owner()));
+    put_system_account(&world, &classic_token_account(&fee_owner(), &mint()));
+    let sent = block_on(coin.send_taker_fee(&fee_of("0.0000015"), &FEE_ADDRESS, &UUID).compat()).expect("sent");
+    assert!(stub.count("sendTransaction") == 1, "one transaction was sent");
+    let TransactionEnum::SolanaTransaction(sent) = sent else {
+        panic!("a Solana transaction")
+    };
+    let instructions = top_level_instructions(&sent.tx_hex()).expect("decodes");
+    assert!(
+        instructions.len() == 3 && is_creation_of(&instructions[0], &fee_owner()),
+        "the fee first creates the token account: an account that is not a token account counts as missing"
+    );
+    assert!(
+        is_transfer_checked(&instructions[1]) == Some(2) && instructions[2].program == MEMO_PROGRAM_ID,
+        "the transfer and the memo follow the creation"
+    );
+
+    // The taker-fee answer and the taker's admission figure price the creation's rent.
+    let token_account = rent(SPL_TOKEN_ACCOUNT_LEN);
+    let fee_tx = 5000 + token_account;
+    let taker = block_on(coin.get_fee_to_send_taker_fee(1.into(), FeeApproxStage::WithoutApprox)).expect("a fee");
+    assert!(
+        taker.coin == "SOL" && taker.amount == MmNumber::from(lamports_to_sol(fee_tx)),
+        "the taker-fee answer includes the rent of the fee address's token account"
+    );
+    let sending = 5000 + rent(PAYMENT_ACCOUNT_SPACE) + token_account + 5000 + token_account + rent(0);
+    assert!(
+        block_on(coin.swap_admission_lamports(SwapSide::Sender { taker_fee: true })).expect("a figure")
+            == sending + fee_tx,
+        "the taker's admission figure includes the rent of the fee address's token account"
+    );
 }
 
 /// Hand-built: a signed fee transaction of `instructions`, paid by `payer` and signed by `signers` too (no captured
