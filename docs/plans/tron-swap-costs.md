@@ -93,9 +93,10 @@ mainnet.
 
 ## Decisions
 
-1. **The approval rule.** Dry run the approval of the new value first. Send an approval of zero before
-   it only when that dry run reverts. USDT-TRC20 needs no approval of zero, so it saves 3.4 TRX
-   whenever an allowance is left.
+1. **The approval rule.** Dry run the approval of the new value first. The dry run succeeds only when
+   it does not revert and returns true, because a TRC20 token may answer false without reverting. Send
+   an approval of zero before it only when that dry run reverts or returns false. USDT-TRC20 needs no
+   approval of zero, so it saves 3.4 TRX whenever an allowance is left.
 2. **What allowance to leave** (to be decided by the maintainer):
    - (A) approve the amount plus one unit and keep the one-unit residual. Every later approval costs
      3.4 TRX instead of 10, and the allowance left is one unit;
@@ -108,16 +109,29 @@ mainnet.
    The recommendation is (A) as the default and (B) as an opt-in.
 3. **Fee figures that know the zero slots.** The payer's and the claimer's figures read the token
    balances of the addresses the calls will write: the contract for a payment, the payer for a refund,
-   the claimer for a claim. For each balance that is zero, they add 15,000 energy times the token's
-   current energy factor (from `getcontractinfo`). The fixed estimates stay as the floor.
+   the claimer for a claim.
+   - For the refund, the payer's balance is taken as it will be after the payment: today's balance
+     minus the amount. A payer that pays its whole balance therefore counts as holding none.
+   - For each balance that is zero, they add 15,000 energy times the chain's maximum energy factor
+     (`getDynamicEnergyMaxFactor` of `getchainparameters`, ×4.4 today), not the token's current
+     factor (from `getcontractinfo`). The factor can rise between the quote and a refund hours later,
+     and a refund short of energy is the costly failure. For USDT-TRC20 the two are equal today.
+   - When the dry run of decision 1 reverts or returns false, the payer's figure counts both
+     approvals: the dry run of the approval of zero, and an estimate for the approval from zero that
+     follows. That one cannot be dry run before the zero has landed, so it is estimated as the zero
+     approval plus 15,000 energy times the maximum factor. For USDT that gives 33,764 + 66,000 =
+     99,764, the measured figure.
+   - The fixed estimates stay as the floor.
 4. **Warnings.**
    - At order time, when the address that would receive a TRC20 token holds none of it, the answer
      says that the claim costs about the stated amount of TRX more.
    - At withdraw, when the amount empties the sender's balance of that token, the answer says that the
-     next receipt of the token at this address costs about twice as much.
+     next receipt of the token at this address costs the zero-slot amount of decision 3 more, 6.6 TRX
+     for USDT.
    Warnings never refuse an order or a withdraw.
 5. **An operator note "lower TRON swap costs"** in the operator documentation:
-   - offer the TRC20 token as the maker's coin, because a maker pays no DEX fee on TRON;
+   - trade a TRC20 token as the maker where possible: the DEX fee is the taker's, and a taker that
+     pays with a TRC20 token sends the fee in one more token transfer, about 6.4–13 TRX for USDT;
    - receive a token at an address that already holds some of it;
    - never empty a token balance that will be used again;
    - keep a TRX reserve per address;
@@ -134,10 +148,11 @@ Each step is its own pull request and stays green on its own.
 
 1. **The approval rule and the residual** (decisions 1 and 2). Tests with a scripted node: no
    approval of zero when the dry run of the new value succeeds; an approval of zero first when it
-   reverts; the residual or the standing allowance the decision chooses. Nile rows: a first and a
-   second token payment with their approvals and energy.
+   reverts or returns false; the residual or the standing allowance the decision chooses. Nile rows: a
+   first and a second token payment with their approvals and energy.
 2. **Fee figures that know the zero slots** (decision 3). Tests for each written balance at zero and
-   not zero, and for a factor read from the node. A Nile row compares the figure with the receipts.
+   not zero, for a payment of the whole balance, for the two approvals after a failed dry run, and
+   for the maximum factor read from the node. A Nile row compares the figure with the receipts.
 3. **The warnings** (decision 4). Tests for both warnings and for their absence.
 4. **The operator note** (decision 5), with the CHANGELOG and the compatibility documents.
 5. **Mainnet check**, after steps 1–4: one USDT-TRC20 swap with the addresses chosen by decision 5,
