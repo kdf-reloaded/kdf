@@ -2606,6 +2606,20 @@ start height used.
 > start point that differs from the anchor is not applied and the local state is kept (R39.8.0be). In
 > that case `actual` is the anchor the wallet kept, not the floored request.
 >
+> **Status note (2027-01-02, Reloaded-original): the cache is kept on a start change.** A start that
+> differs from the anchor recreates only the wallet database, with its backup. The compact-block cache
+> stays in place, so the first bullet of the note above no longer applies to it:
+>
+> - Before the first server attempt of the activation, the height `H` = the cache's highest block minus
+>   `ZCOIN_REORG_REWIND_DEPTH` (99) is fixed. The blocks above `H` are deleted and fetched again, so an
+>   orphaned tip held in the cache is never scanned into the fresh wallet. Every server attempt of the
+>   activation deletes above the same `H`, so a failover drops no further blocks.
+> - Only the height ranges of the new start through the target that the cache does not hold are
+>   fetched (R39.8.0n): the blocks below the cache when the start moves earlier, the deleted top, holes
+>   and new blocks. Blocks below the new start stay cached for a later earlier start.
+> - The wallet is still scanned from the new start, as before: only the download is saved.
+> - With an unfinished swap nothing changes (R39.8.0be).
+>
 > **Status update (reloaded).** Implemented (convergence item #4). Reloaded now
 > emits `first_sync_block` **unconditionally** in the activation result. When no
 > `sync_params` start was supplied, `requested` falls back to the height the
@@ -2806,6 +2820,20 @@ every background pass (R39.8.0aa) would otherwise leave one more copy behind eac
 time. Wallet-database backups of the rebuild paths (R39.8.0x, R39.8.0al) are
 unaffected; a wallet database that has not scanned a block yet is deleted like the
 cache when it is replaced (R39.8.0ax).
+
+> **Status note (2027-01-02, Reloaded-original): every resume fills the missing ranges.** On every
+> activation and restart, before the cached segment is revalidated, the height ranges of the start
+> through the target that the cache does not hold are fetched, in the bounded batches above. Then the
+> whole joined segment is validated. The maintainer decided this on 2027-01-01.
+>
+> - A height gap in the cache is therefore filled, not a reason to discard the cache. A gap that is
+>   still there after one refill (for example a stored block whose height differs from its key)
+>   discards the cache and refetches it in full, once, so it cannot repeat on every pass.
+> - A hash or frontier mismatch still discards the whole cache, as above, including blocks below the
+>   start.
+> - The scan itself still refuses a height gap.
+> - One log line per pass names the start, the cached blocks reused, the fetched ranges and blocks, and
+>   the time the validation took.
 
 The dictated Pirate compact-block protobuf does not carry the modern optional
 `ChainMetadata` field. Before handing a bounded batch to a scanner that requires
@@ -10647,3 +10675,7 @@ entries in its list cannot be told apart. Passing the position to the fallback c
   this repository's code, the plan's step-0 measurements, and the public, MIT-licensed `lightwalletd`
   and public Pirate node sources; no forbidden-class input, so it needs no Dirty Gate pass. No cleared
   sentence is edited.
+- *Reloaded-original addition (2027-01-02) -- the status notes of that date after R39.8.0h and R39.8.0n.* The
+  compact-block cache is kept on a start change, and every resume fills the ranges the cache lacks. They record the
+  maintainer's decisions of 2026-12-30 and 2027-01-01 and this repository's code; no forbidden-class input, so they
+  need no Dirty Gate pass. No cleared sentence is edited.

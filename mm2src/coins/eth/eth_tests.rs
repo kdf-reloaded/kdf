@@ -128,12 +128,14 @@ pub(super) fn eth_coin_on_ctx(
     )
     .unwrap();
     // The times of the cached reads as the activation reads them: from the coin's own coins-file entry and, for a
-    // token, its platform coin's.
+    // token, its platform coin's, else from the node's configuration (CRD ch.35, status note of 2027-01-01 after
+    // T35.78, item 8).
     let platform_conf = match &coin_type {
         EthCoinType::Erc20 { platform, .. } => Some(crate::coin_conf(ctx, platform)),
         _ => None,
     };
-    let read_cache_times = ReadCacheTimes::from_confs(&crate::coin_conf(ctx, ticker), platform_conf.as_ref()).unwrap();
+    let read_cache_times =
+        ReadCacheTimes::from_confs_on_node(&crate::coin_conf(ctx, ticker), platform_conf.as_ref(), &ctx.conf).unwrap();
     let ticker = ticker.to_owned();
     let my_addr = key_pair.address();
     EthCoin(Arc::new(EthCoinImpl {
