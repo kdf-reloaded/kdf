@@ -505,8 +505,9 @@ The activation parameter `require_local_daemon` (boolean, default `true`) says w
   few seconds after the activation.
 
   Two coin-entry values that the activation would otherwise read from the daemon are handled without it. With
-  `txfee` `0` the fee method is found by the first fee estimate, not at the activation, and kept. A QRC20 token entry must set
-  `decimals`: without it the activation is refused with a text that names the key and `require_local_daemon`.
+  `txfee` `0` the fee method is found by the first fee estimate, not at the activation, and kept. A QRC20 token
+  entry must set `decimals`: without it the activation is refused with a text that names the key and
+  `require_local_daemon`.
 
 For the `enable` method the parameter sits at the top level of the request; for the task methods, in
 `activation_params` beside `"mode"`. A value that is not a boolean refuses the activation with a text that names the
