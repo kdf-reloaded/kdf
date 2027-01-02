@@ -10643,7 +10643,7 @@ entries in its list cannot be told apart. Passing the position to the fallback c
   answered from compact blocks without an address index: sources and order, the match, the conditions
   of a negative answer, the transaction-index probe, the walk cache, the mempool step and the retirement
   of the Electrum fallback. It records the maintainer's answers of 2027-01-01 to the plan's questions 1
-  to 5, and the decision of 2027-01-02 on a second endpoint (R39.11.5B.5(c) and (d)), and rests on
+  to 5, and the decision of 2027-01-02 on two fetched lists (R39.11.5B.5(c) and (d)), and rests on
   this repository's code, the plan's step-0 measurements, and the public, MIT-licensed `lightwalletd`
   and public Pirate node sources; no forbidden-class input, so it needs no Dirty Gate pass. No cleared
   sentence is edited.
