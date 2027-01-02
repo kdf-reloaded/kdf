@@ -2255,7 +2255,7 @@ be gone. The sender refunds with `sender_refund_*` once the refund gate
 > the time of the refund (it was closed after the payment), the refund
 > transaction first creates it (idempotently; the sender pays its rent), as
 > the claim does for the receiver. Maintainer decision of 2027-01-02.
-> PR #NNN.
+> PR #831.
 
 **R40.6D.11 (refund gate).** The time compared with the lock is the cluster's:
 the block time of the latest `finalized` slot. The gate answers "wait" with the
@@ -2320,7 +2320,7 @@ SPL, the rent of its token account when it has none.
 > for SPL, the sending side's admission also covers the rent of one token
 > account, because the refund may have to create the sender's token account
 > (the status note after R40.6D.10) and pays that rent before the refund
-> returns the deposits in the same transaction. PR #NNN.
+> returns the deposits in the same transaction. PR #831.
 
 **R40.6D.15 (floors).** The minimum trading volume stays 0.00777 for SOL and
 every SPL token (§40.6A); the minimum transaction amounts are those of S3 (one
@@ -2361,7 +2361,7 @@ under load, and how long a claim or refund is retried.
 > deadline; a state still unread then refuses the swap or the payment. The
 > dex fee of R40.6D.13 is valid only when one `TransferChecked` instruction
 > moves at least the expected amount from the taker's associated token
-> account for the mint. PR #NNN.
+> account for the mint. PR #831.
 
 ### 40.6D.1 Tests
 
