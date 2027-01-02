@@ -282,7 +282,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   the swap start, and the taker's room check before the start, count the premium, which the taker reads once;
   `trade_preimage` lists it as the new member `fee_to_spend_taker_funding` and counts it in `total_fees`;
   `my_swap_status`, `my_recent_swaps` and `active_swaps` show it. Legacy swaps are unchanged. Detail: PR #811 and PR
-  #PRNUM (the room check); plan `v2-swap-start-path` section 3 item 12; CRD ch.15, status note of 2027-01-01 after
+  #819 (the room check); plan `v2-swap-start-path` section 3 item 12; CRD ch.15, status note of 2027-01-01 after
   R22; CRD ch.52, second status note of 2027-01-01 after R12, status note of 2027-01-01 after R17 and status note of
   2027-01-02 after R5.
 
@@ -619,7 +619,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   #800. The taker's send-fee estimate covers its whole funding, in PR #801. Step 3, the faster repeats, in PR
   #802. The same estimate before the swap, in PR #805. Section 3 item 11: a version-two swap pays the dex fee of a
   legacy swap, also with KMD on netid 8762, in PR #807. Section 3 item 12: the taker pays the spend of its funding,
-  in PR #811, and its room check counts the premium, in PR #PRNUM.
+  in PR #811, and its room check counts the premium, in PR #819.
 - [`tendermint-activation-features`](docs/plans/tendermint-activation-features.md) — status note: item 6, the task
   form of `enable_tendermint_token`, is to be built in 0.7.0, mirroring `task::enable_erc20`; item 7, hardware
   signing, is parked until the Trezor firmware supports Cosmos; new section *Tendermint swaps on* (0.7.0), built on
