@@ -1622,7 +1622,7 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for I
                 taker_coin_htlc_pub: taker_coin_htlc_pub.to_vec(),
                 maker_coin_swap_contract: sm.maker_coin.swap_contract_address().map(|b| b.0),
                 taker_coin_swap_contract: sm.taker_coin.swap_contract_address().map(|b| b.0),
-                taker_coin_address,
+                taker_coin_address: taker_coin_address.clone(),
             })),
             swap_uuid: sm.uuid.as_bytes().to_vec(),
         };
@@ -1712,6 +1712,7 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for I
             maker_coin_swap_contract: taker_data.maker_coin_swap_contract.map(Into::into),
             taker_payment_locktime: taker_data.payment_locktime,
             taker_funding_locktime: taker_data.funding_locktime,
+            taker_coin_maker_address: Some(taker_coin_address),
         };
 
         Self::change_state(
@@ -2483,13 +2484,14 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for T
                 return self.abort_to_maker_payment_refund_required(reason, sm).await;
             },
         };
-        let taker_coin_maker_addr = match sm.taker_coin.try_my_addr().await {
-            Ok(address) => address,
-            Err(e) => {
-                let reason = AbortReason::InternalError(format!("Failed to select taker-coin V2 address: {}", e));
-                return self.abort_to_maker_payment_refund_required(reason, sm).await;
-            },
-        };
+        let taker_coin_maker_addr =
+            match maker_taker_coin_address(&sm.taker_coin, &self.negotiation_data, &taker_coin_maker_pub).await {
+                Ok(address) => address,
+                Err(e) => {
+                    let reason = AbortReason::InternalError(format!("Failed to select taker-coin V2 address: {}", e));
+                    return self.abort_to_maker_payment_refund_required(reason, sm).await;
+                },
+            };
         let taker_htlc_pub = match sm.taker_coin.parse_pubkey(&self.negotiation_data.taker_coin_htlc_pub) {
             Ok(p) => p,
             Err(e) => {
@@ -2622,13 +2624,14 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State
                 return self.abort_to_maker_payment_refund_required(reason, sm).await;
             },
         };
-        let taker_coin_maker_addr = match sm.taker_coin.try_my_addr().await {
-            Ok(address) => address,
-            Err(e) => {
-                let reason = AbortReason::InternalError(format!("Failed to select taker-coin V2 address: {}", e));
-                return self.abort_to_maker_payment_refund_required(reason, sm).await;
-            },
-        };
+        let taker_coin_maker_addr =
+            match maker_taker_coin_address(&sm.taker_coin, &self.negotiation_data, &taker_coin_maker_pub).await {
+                Ok(address) => address,
+                Err(e) => {
+                    let reason = AbortReason::InternalError(format!("Failed to select taker-coin V2 address: {}", e));
+                    return self.abort_to_maker_payment_refund_required(reason, sm).await;
+                },
+            };
         let taker_htlc_pub = match sm.taker_coin.parse_pubkey(&self.negotiation_data.taker_coin_htlc_pub) {
             Ok(p) => p,
             Err(e) => {
@@ -2968,6 +2971,33 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for M
     }
 }
 
+/// The maker's `maker_address` of [`coins::GenTakerPaymentSpendArgs`], for the check of the taker's spend preimage
+/// and for the spend of the taker payment. It is the taker-coin address the maker sent in its negotiation, stored in
+/// `negotiation_data`, as `taker_coin` maps it with `maker_pub`, the maker's taker-coin public key
+/// ([`TakerCoinSwapOpsV2::maker_payout_address_v2`]): the taker maps the same value with the same method, so both
+/// sides pay the maker at the same script even when the coin's current address writes another one. A record written
+/// before the maker stored that value, or a stored value the coin refuses, gives the coin's current address, as
+/// before; neither is an error of the swap.
+///
+/// # Errors
+///
+/// The error of `try_my_addr` when the current address is needed and cannot be selected.
+pub(super) async fn maker_taker_coin_address<T: TakerCoinSwapOpsV2>(
+    taker_coin: &T,
+    negotiation_data: &StoredMakerNegotiationData,
+    maker_pub: &T::Pubkey,
+) -> Result<T::Address, String> {
+    if let Some(sent) = &negotiation_data.taker_coin_maker_address {
+        match taker_coin.maker_payout_address_v2(sent, maker_pub) {
+            Ok(address) => return Ok(address),
+            Err(_) => {
+                debug!("The taker coin refuses the stored taker-coin address of the maker; its current address is used")
+            },
+        }
+    }
+    taker_coin.try_my_addr().await
+}
+
 /// Sends the maker's claim of the taker payment again, built as the state that claims without a preimage builds
 /// it, after the coin reported the claim mined but failed. Only a coin that skips the preimage exchange marks a
 /// claim so; for any other coin this answers an error, and the claim is only read again. Errors are for the debug
@@ -2986,7 +3016,8 @@ async fn send_claim_of_taker_payment_again<M: MmCoin + MakerCoinSwapOpsV2, T: Mm
         .taker_coin
         .try_derive_htlc_pubkey_v2(&unique_data)
         .map_err(|e| e.to_string())?;
-    let taker_coin_maker_addr = sm.taker_coin.try_my_addr().await.map_err(|e| e.to_string())?;
+    let taker_coin_maker_addr =
+        maker_taker_coin_address(&sm.taker_coin, negotiation_data, &taker_coin_maker_pub).await?;
     let taker_htlc_pub = sm
         .taker_coin
         .parse_pubkey(&negotiation_data.taker_coin_htlc_pub)

@@ -677,6 +677,7 @@ mod tests {
             maker_coin_swap_contract: None,
             taker_payment_locktime: 0,
             taker_funding_locktime: 0,
+            taker_coin_maker_address: None,
         }
     }
 
