@@ -8336,7 +8336,10 @@ pub(crate) mod tests {
 
         let activation = plan_activation(&history, 1_300, Some(31), 0);
         let error = attempt(&history, &activation, &mut server, 1_300).unwrap_err();
-        assert!(matches!(error, ShieldedFetchError::DuringSync(_)), "{error:?}");
+        assert!(
+            matches!(error, ShieldedFetchError::DuringSync(_)),
+            "the failed block request must end the attempt during the sync"
+        );
         assert_eq!(server.requested, vec![(31, 530), (531, 1030), (1031, 1300)]);
         assert_eq!(cached_block_heights(&history), heights(31..=1030));
         drop(history);
@@ -8412,7 +8415,10 @@ pub(crate) mod tests {
         assert_eq!(activation.drop_above, Some(151));
 
         let error = attempt(&history, &activation, &mut first, 250).unwrap_err();
-        assert!(matches!(error, ShieldedFetchError::BeforeSync(_)), "{error:?}");
+        assert!(
+            matches!(error, ShieldedFetchError::BeforeSync(_)),
+            "the failed tree-state query must end the attempt before the sync"
+        );
         assert_eq!(cached_block_heights(&history), heights(61..=151));
         assert!(first.requested.is_empty());
 
