@@ -3149,7 +3149,10 @@ plus optional reason that chapter 33 binds.
 >    stored value with the taker coin as the taker does (item 1 of the
 >    status note after R25), so both sides use the same address. With
 >    the `Standard` dex fee the payout the maker appends goes to that
->    address as well.
+>    address as well (code reading). After a change of the address
+>    format, the claimed amount is at the address in the format that was
+>    sent, which the balance of the coin in its new format does not
+>    show.
 > 3. *Fallback.* A record without the member, written before this note
 >    or by a reference node, or one with a value the coin refuses, uses
 >    the maker's current address, as before. Neither ends the swap.

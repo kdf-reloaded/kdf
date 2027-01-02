@@ -360,9 +360,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   address, mapped as the taker maps it. Before, it asked for its current address again; after a restart with the
   coin's coins-file entry in another address format (legacy or segwit, same key), the two no longer matched and the
   swap ended in refunds. A record without the address, or with one the coin does not take, uses the current address
-  as before. The new member `taker_coin_maker_address` of the maker's negotiation data shows in the swap's events in
-  `my_swap_status`, `my_recent_swaps` and the event stream. Detail: PR #828; plan `v2-swap-start-path`, Decisions of
-  2027-01-02; CRD ch.52, status note of 2027-01-02 after §52.10A.
+  as before. After such a format change the claimed amount is at the address in the format that was sent, which the
+  balance of the coin in its new format does not show. The new member `taker_coin_maker_address` of the maker's
+  negotiation data shows in the swap's events in `my_swap_status`, `my_recent_swaps` and the event stream. Detail:
+  PR #828; plan `v2-swap-start-path`, Decisions of 2027-01-02; CRD ch.52, status note of 2027-01-02 after §52.10A.
 - **Taking a swap's lock no longer fails when its holder releases it at the same moment.** When the lock file was
   present at the first try and gone when it was read, the attempt ended with an error. It now tries once more, and
   takes the lock or answers that another runner holds it. Detail: PR #798; CRD ch.44, status update of 2026-12-31
