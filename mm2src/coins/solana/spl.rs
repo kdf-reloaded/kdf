@@ -1,7 +1,7 @@
 use super::{CoinBalance, HistorySyncState, MarketCoinOps, MmCoin, SwapOps, TradeFee, TransactionEnum, WatcherOps};
 use crate::solana::rpc_pool::SolanaRpcPool;
 use crate::solana::solana_common::{amount_to_units, parse_recipient, truncate_amount, units_to_amount,
-                                   with_at_least_decimals};
+                                   with_at_least_decimals, WALLET_ACCOUNT_LEN};
 use crate::solana::{solana_common, swaps_unsupported, SolanaCoinSettings, SolanaCommonOps, SolanaFeeDetails};
 use crate::{BalanceFut, DexFee, FeeApproxStage, FoundSwapTxSpend, NegotiateSwapContractAddrErr, RawTransactionError,
             RawTransactionFut, RawTransactionRequest, SignatureResult, SolanaCoin, TradePreimageError,
@@ -323,6 +323,31 @@ async fn plan_withdraw_on_node(
                 platform.decimals,
             ),
         })));
+    }
+    // The rent guard, after the test above (the finding "No rent guard on SOL" of R40.6B.10): what the fee and the
+    // rent leave of the SOL balance must be nothing or at least the rent-exempt minimum of a wallet's account. The
+    // minimum is read only when something is left.
+    let Some(remainder) = sol_balance.checked_sub(sol_required) else {
+        return Ok(Err(MmError::new(WithdrawError::InternalError(
+            "The fee and the rent exceed the balance".to_string(),
+        ))));
+    };
+    if remainder > 0 {
+        let minimum = node.get_minimum_balance_for_rent_exemption(WALLET_ACCOUNT_LEN).await?;
+        if remainder < minimum {
+            return Ok(Err(MmError::new(WithdrawError::NotSufficientPlatformBalanceForFee {
+                coin: platform.ticker.clone(),
+                available: units_to_amount(sol_balance, platform.decimals),
+                // R40.2A.4, error members: `required` is the fee plus the rent plus the minimum, as a sum in the
+                // full decimals of SOL.
+                required: with_at_least_decimals(
+                    units_to_amount(fee, platform.decimals)
+                        + units_to_amount(rent, platform.decimals)
+                        + units_to_amount(minimum, platform.decimals),
+                    platform.decimals,
+                ),
+            })));
+        }
     }
     // A withdraw that reaches here moves a positive amount the account holds, so the account exists and the node
     // stated the mint's decimals.

@@ -27,6 +27,11 @@ use std::time::Duration;
 
 pub(crate) const JST: &str = "0x2b294f029fde858b2c62184e8390591755521d8e";
 pub(crate) const JST2: &str = "0x0000000000000000000000000000000000000a11";
+/// A third token of the chain, whose coins-file entry the tests of the platform watch add (CRD ch.35, status note of
+/// 2027-01-01 after T35.78).
+pub(crate) const JST3: &str = "0x0000000000000000000000000000000000000a12";
+/// The address Multicall3 is deployed at on most chains, in lower case.
+pub(crate) const MULTICALL3: &str = "0xca11bde05977b3631167028862be2a173976ca11";
 const SWAP_CONTRACT: &str = "0x24abe4c71fc658c91313b6552cd40cd808b3ea80";
 const KEY: [u8; 32] = [1u8; 32];
 /// One unit of an 18-decimal coin, in its smallest units.
@@ -34,6 +39,9 @@ pub(crate) const UNIT: u128 = 1_000_000_000_000_000_000;
 
 /// The label of a read of the own platform coin balance.
 pub(crate) const ETH_BALANCE: &str = "eth_getBalance";
+
+/// The label of a grouped read through Multicall3 (CRD ch.35, status note of 2027-01-01 after T35.78).
+pub(crate) const AGGREGATE3: &str = "aggregate3";
 
 pub(crate) fn balance_of(token: &str) -> String { format!("balanceOf {}", token.to_lowercase()) }
 
@@ -61,6 +69,11 @@ pub(crate) struct NodeState {
     pub(crate) gas_price_wanders: AtomicBool,
     gas_price_answers: AtomicU64,
     fee_history_answers: AtomicU64,
+    /// The lower-case address at which the node has Multicall3 code (CRD ch.35, status note of 2027-01-01 after
+    /// T35.78); no code anywhere when unset.
+    pub(crate) multicall_code_at: Mutex<Option<String>>,
+    /// The inner call of this label fails inside an `aggregate3` call.
+    pub(crate) inner_fails: Mutex<Option<String>>,
     seen: Mutex<Vec<String>>,
 }
 
@@ -78,10 +91,54 @@ impl NodeState {
             .unwrap_or_default()
             .trim_start_matches("0x")
             .to_lowercase();
+        NodeState::read_label(&to, &data)
+    }
+
+    /// The label of an `eth_call` of `data` (hex, lower case, without `0x`) to `to`.
+    fn read_label(to: &str, data: &str) -> String {
         match data.get(..8) {
             Some("70a08231") => format!("balanceOf {to}"),
             Some("dd62ed3e") => format!("allowance {to} 0x{}", &data[data.len() - 40..]),
+            Some("4d2301cc") => ETH_BALANCE.to_owned(),
+            Some("82ad56cb") => AGGREGATE3.to_owned(),
             _ => format!("eth_call {to}"),
+        }
+    }
+
+    /// The amount a read of `label` answers, when it is a balance or an allowance read.
+    fn amount_of(&self, label: &str) -> Option<u128> {
+        if label == ETH_BALANCE {
+            return Some(*self.eth_wei.lock().unwrap());
+        }
+        if let Some(token) = label.strip_prefix("balanceOf ") {
+            return Some(*self.tokens.lock().unwrap().get(token).unwrap_or(&0));
+        }
+        let rest = label.strip_prefix("allowance ")?;
+        let token = rest.split(' ').next()?;
+        Some(*self.allowances.lock().unwrap().get(token).unwrap_or(&0))
+    }
+
+    /// The answer of an `aggregate3` call: each inner call as the single read of the same entry answers it.
+    fn aggregate3(&self, request: &Json) -> String {
+        let params = &request["params"][0];
+        let data = params["data"]
+            .as_str()
+            .or_else(|| params["input"].as_str())
+            .unwrap_or_default();
+        let data = hex::decode(data.trim_start_matches("0x")).unwrap_or_default();
+        let failing = self.inner_fails.lock().unwrap().clone();
+        let inner = |target: ethereum_types::Address, call: &[u8]| {
+            let label = NodeState::read_label(&format!("{target:#x}"), &hex::encode(call));
+            if failing.as_deref() == Some(label.as_str()) {
+                return None;
+            }
+            let mut word = [0u8; 32];
+            ethereum_types::U256::from(self.amount_of(&label)?).to_big_endian(&mut word);
+            Some(word.to_vec())
+        };
+        match coins::eth::answer_aggregate3_for_test(&data, inner) {
+            Some(answer) => format!(r#""0x{}""#, hex::encode(answer)),
+            None => r#""0x""#.to_owned(),
         }
     }
 
@@ -101,6 +158,12 @@ impl NodeState {
             return word(*self.allowances.lock().unwrap().get(token).unwrap_or(&0));
         }
         match label.as_str() {
+            AGGREGATE3 => self.aggregate3(request),
+            "eth_getCode" => {
+                let at = request["params"][0].as_str().unwrap_or_default().to_lowercase();
+                let present = self.multicall_code_at.lock().unwrap().as_deref() == Some(at.as_str());
+                if present { r#""0x6080604052""# } else { r#""0x""# }.to_owned()
+            },
             "eth_gasPrice" if self.gas_price_wanders.load(Ordering::SeqCst) => {
                 let answers = self.gas_price_answers.fetch_add(1, Ordering::SeqCst);
                 let wei: u128 = [1_010_000_000, 990_000_000, 1_000_000_000][(answers % 3) as usize];
@@ -306,6 +369,23 @@ pub(crate) fn register_evm_coins(ctx: &MmArc, node: &EvmNode) -> [MmCoinEnum; 3]
     coins
 }
 
+/// The coin `ticker` of the chain, built over `node` as the legacy `enable` builds it, with the coins file of `ctx`.
+pub(crate) fn build_evm_coin(ctx: &MmArc, node: &EvmNode, ticker: &str) -> MmCoinEnum {
+    let conf = coins::coin_conf(ctx, ticker);
+    let protocol = CoinProtocol::from_conf_json(conf["protocol"].clone()).unwrap();
+    let request = json!({
+        "urls": [node.url],
+        "swap_contract_address": checksum_address(SWAP_CONTRACT),
+        // The one node is the trusted node of the swap evidence, so that orders of the coins can be placed.
+        "swap_evidence_node": node.url,
+    });
+    let coin = block_on(eth_coin_from_conf_and_request(
+        ctx, ticker, &conf, &request, &KEY, protocol,
+    ))
+    .expect("the coin of the chain builds");
+    MmCoinEnum::EthCoin(coin)
+}
+
 struct Chain {
     ctx: MmArc,
     eth: MmCoinEnum,
@@ -427,6 +507,33 @@ fn t35_74_the_balance_checks_of_the_v1_swap_starts_send_their_requests_and_use_t
     assert!(chain.maker_check(&chain.jst, &chain.eth, FeeApproxStage::OrderIssue, ReadMode::Cached));
     assert_eq!(chain.state().count(ETH_BALANCE), 0);
     assert_eq!(chain.state().count(&balance_of(JST)), 0);
+}
+
+/// T35.88 (CRD ch.35, status note of 2027-01-01 after T35.78, the hard rule): with a Multicall3 address and code at
+/// it, the checks of the v1 swap starts, `buy` and `sell` send their single reads as before and use their answers: no
+/// grouped call and no code check. The order-time checks that filled the entries did group.
+#[test]
+fn t35_88_with_multicall3_the_swap_starts_and_buy_and_sell_send_single_reads() {
+    let chain = chain_of(json!({ "multicall3_address": MULTICALL3 }), json!({}));
+    *chain.state().multicall_code_at.lock().unwrap() = Some(MULTICALL3.to_owned());
+    chain.state().clear();
+    assert!(chain.maker_check(&chain.jst, &chain.eth, FeeApproxStage::OrderIssue, ReadMode::Cached));
+    assert_eq!(chain.state().count(AGGREGATE3), 1, "the order-time check grouped");
+    chain.wrong_entries();
+    for mode in [ReadMode::Fresh, ReadMode::Cached] {
+        assert!(!chain.maker_check(&chain.eth, &chain.jst, FeeApproxStage::StartSwap, mode));
+        assert!(!chain.maker_check(&chain.jst, &chain.eth, FeeApproxStage::StartSwap, mode));
+        assert!(!chain.taker_check(&chain.eth, &chain.jst, FeeApproxStage::StartSwap, mode));
+        assert!(!chain.taker_check(&chain.jst, &chain.eth, FeeApproxStage::StartSwap, mode));
+    }
+    assert!(chain.state().count(ETH_BALANCE) >= 1);
+    assert!(chain.state().count(&balance_of(JST)) >= 1);
+    assert!(chain.state().count(&allowance_of(JST)) >= 1);
+    assert!(block_on(buy_core(chain.ctx.clone(), taker_request("JST", "ETH"))).is_err());
+    assert!(block_on(sell_core(chain.ctx.clone(), taker_request("JST", "ETH"))).is_err());
+    for label in [AGGREGATE3, "eth_getCode"] {
+        assert_eq!(chain.state().count(label), 0, "{label}");
+    }
 }
 
 fn taker_request(base: &str, rel: &str) -> TakerOrderReq {

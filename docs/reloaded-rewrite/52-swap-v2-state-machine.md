@@ -335,6 +335,31 @@ every reserved-amount entry the swap holds (R59).
 >    fixed value in the code, read by a fresh start and by a resume; a
 >    test pins it.
 
+> **Status note (2027-01-02, Reloaded-original, clean side; maintainer's
+> decision of 2027-01-02).** *The taker's room check counts the premium.*
+> Item 1 of the note above checked the room for the volume and the dex
+> fee only. Since the taker funding holds a premium (the second status
+> note of 2027-01-01 after R12), this note adds it. No existing sentence
+> is changed.
+>
+> 1. *One read.* The fresh start reads the premium once, before the room
+>    check, and checks the room for the whole funding: the volume, the
+>    dex fee and the premium. `Initialize` takes the same value and does
+>    not read it again, so the room check, the balance check, the send-fee
+>    estimate, the funding, the reservation and the event of `Initialized`
+>    use one value. Nothing new is stored.
+> 2. *A failed read.* The room check is skipped, since nothing can move
+>    before `Initialize`, and `Initialize` ends the swap in `Aborted` with
+>    `FailedToGetTakerFundingSpendFee`, after the two start-height reads
+>    as before. A start whose height read fails too still ends with the
+>    height's reason.
+> 3. *Other swaps.* The amount that other starts see as held by a running
+>    taker, from `Initialized` until its funding is sent, includes its
+>    premium.
+>
+> The reference was not checked for this note. Tests: the tests of the
+> version-two funding premium and of the send-fee reservation.
+
 **R6.** *Single runner per swap.* Before any state runs, the runner MUST
 acquire a per-swap-identifier exclusion lock with a forty-second
 time-to-live. If the lock is held, the runner MUST wait one full
@@ -4125,6 +4150,13 @@ divergence rather than resolving it.
   maintainer's decisions of 2027-01-01 and this repository's code. No
   forbidden-class input, so chapter 01 R38 is not engaged and no gate
   pass is required. No cleared sentence was edited.
+- *Clean-side addition of 2027-01-02, the taker's room check:* the status
+  note of that date after the status note of 2026-12-28 after R5.
+  Reloaded-original; it rests on R5 and its notes, R12 and its second
+  status note of 2027-01-01, the maintainer's decision of 2027-01-02 and
+  this repository's code. No forbidden-class input, so chapter 01 R38 is
+  not engaged and no gate pass is required. No cleared sentence was
+  edited.
 - *Clean-side addition of 2027-01-02, the maker's address:* the status
   note of that date after R25. Reloaded-original; it rests on R25, R26,
   R31, R72, the introduction's property 1, chapter 16 R14, the

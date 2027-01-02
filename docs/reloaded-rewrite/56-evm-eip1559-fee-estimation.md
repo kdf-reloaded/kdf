@@ -322,6 +322,41 @@ taken from the node has no headroom at all, so one full block defeats it
 > - **Out of scope.** The NFT withdraw estimation is classified in the text
 >   of its error only; it is not a typed variant there.
 
+> **Status note (2027-01-01, Reloaded-original, clean side; maintainer
+> decision of 2027-01-01).** *Unsigned order-time quotes take the shared
+> price.* Reloaded diverges from R6 for the two gas estimates that an
+> order-time quote makes and never signs: the `approve` of a token's
+> order-time sender fee and the DEX-fee send of an order-time taker-fee
+> quote (chapter 57, status note of 2026-12-31 after R57.5.3b, items 3, 4
+> and 6).
+> 1. *The price of an order-time estimate.* Under the legacy policy such an
+>    estimate is priced with the shared legacy gas price of chapter 57
+>    R57.2.6 and R57.2.7: the reading that `get_gas_price` gives inside the
+>    request's fee scope, not one fetched for the estimate. Outside a
+>    request scope that reading is resolved afresh, as before. Nothing is
+>    signed or broadcast with these estimates.
+> 2. *Under an EIP-1559 tier policy* the estimate keeps a fee fetched for
+>    it. The only cached EIP-1559 reading, that of the
+>    `get_eth_estimated_fee_per_gas` request (chapter 57, status note of
+>    2026-12-27 after R57.2.7), is also what a wallet signs with, so it is
+>    not a reading of order time only.
+> 3. *Every estimate whose fee is signed or broadcast* keeps a fee fetched
+>    for it, as R6 says: a swap start (a fresh read), the `approve` before a
+>    version-one token payment, withdraw and every other signing path. Their
+>    retry of D5 is unchanged.
+> 4. *Their lifetime.* The two order-time estimates live 600 seconds in the
+>    read cache of chapter 35 (chapter 57, status note of 2027-01-01 after
+>    R57.5.3b).
+>
+> T7 *An order-time estimate takes the shared price.* A scripted node of a
+> legacy-only chain. Inside one order-posting request, a taker-fee quote of
+> a token without a send limit sends its estimate and no `eth_gasPrice` of
+> its own once the shared reading is young; its first quote sends one
+> `eth_gasPrice`, which is the shared reading. The first order-time sender
+> fee of a token with no allowance sends one `eth_gasPrice`, one
+> `eth_estimateGas` and no `eth_feeHistory`. A swap start still sends the
+> estimate each time, priced by every fee source.
+
 ## 56.5 Tests
 
 **T1.** *Freshest-base-fee regression (the fix).* Given a synthesized
@@ -637,3 +672,10 @@ does not reach this chapter. Deferred by maintainer decision on 2026-10-18.
 
   Chapter 01 R38 is not engaged by these edits, and they need no gate
   pass.
+
+- *Clean-side addition of 2027-01-01 (a maintainer decision of 2027-01-01) --
+  the status note after R6 (unsigned order-time quotes take the shared
+  price) with the test row T7.* Reloaded-original; it records the
+  maintainer's decision and rests on chapters 35 and 57 and this
+  repository's code. It takes no forbidden-class input, so chapter 01 R38 is
+  not engaged and no gate pass is required. No cleared sentence was edited.

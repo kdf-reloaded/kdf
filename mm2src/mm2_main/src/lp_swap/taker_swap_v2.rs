@@ -407,7 +407,8 @@ where
     TakerCoin: MmCoin + TakerCoinSwapOpsV2,
 {
     /// Builds the machine of a new taker swap from the inputs of CRD ch.52 the status note after R5, item 2: a
-    /// premium of zero until `Initialize` reads it (the taker's fee of the funding spend), the node's persistent
+    /// premium of zero until `Initialize` takes it (the taker's fee of the funding spend, see `read_premium`; the
+    /// fresh start reads it before its room check and hands it to `Initialize`), the node's persistent
     /// peer-to-peer key as the message key (R47), the fixed confirmation-order policy (item 6), and nothing reserved
     /// yet (the reservation is made when `Initialized` is applied, R58). The record is
     /// written by the start sequence of R5 when the run starts; its dex-fee columns hold the fee and burn the taker
@@ -513,6 +514,21 @@ where
         ))
     }
 
+    /// The one read of the premium of the taker funding: the taker's own fee of the spend of the funding into the
+    /// taker payment (`taker_funding_spend_fee_v2`), so that the taker pays that spend and the taker payment holds the
+    /// volume and the dex fee exactly.
+    ///
+    /// # Errors
+    ///
+    /// The text of the read's error, which the reason `FailedToGetTakerFundingSpendFee` carries.
+    pub(crate) async fn read_premium(&self) -> TakerPremiumRead {
+        self.taker_coin
+            .taker_funding_spend_fee_v2()
+            .await
+            .map(MmNumber::from)
+            .map_err(|e| e.into_inner().to_string())
+    }
+
     /// What the taker funding takes from the taker coin besides the fee to send it: the volume, the total dex-fee
     /// spend and the premium (ch.52, the status note after R58, item 6). The balance check at initialisation adds
     /// the send fee in the coin that pays it.
@@ -580,11 +596,38 @@ where
     }
 }
 
+/// A read of the taker's premium ([`TakerSwapStateMachine::read_premium`]): the premium, or the text of the read's
+/// error.
+pub(crate) type TakerPremiumRead = Result<MmNumber, String>;
+
 // States (PhantomData-bound to the generic state machine) --------------------
 
-pub struct Initialize<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2>(PhantomData<(M, T)>);
+/// The first state of a taker swap.
+pub struct Initialize<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> {
+    /// The read of the premium that the fresh start made before its room check (`start_taker_swap_v2`), handed over
+    /// once: the state takes this value, or ends with this failed read, instead of reading again. `None`: nothing was
+    /// handed, and the state reads the premium itself. Never persisted.
+    premium_read: Option<TakerPremiumRead>,
+    _p: PhantomData<(M, T)>,
+}
+/// No handed read: the state reads the premium itself.
 impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> Default for Initialize<M, T> {
-    fn default() -> Self { Initialize(PhantomData) }
+    fn default() -> Self {
+        Initialize {
+            premium_read: None,
+            _p: PhantomData,
+        }
+    }
+}
+impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> Initialize<M, T> {
+    /// The first state of a fresh start that read the premium already: `read` is that read, which the state uses as
+    /// its own read of the premium, at the same point.
+    pub(crate) fn with_premium_read(read: TakerPremiumRead) -> Self {
+        Initialize {
+            premium_read: Some(read),
+            _p: PhantomData,
+        }
+    }
 }
 impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> std::fmt::Debug for Initialize<M, T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.debug_struct("Initialize").finish() }
@@ -1827,6 +1870,7 @@ const MAX_STARTED_AT_DIFF: u64 = 60;
 impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for Initialize<M, T> {
     type StateMachine = TakerSwapStateMachine<M, T>;
     async fn on_changed(self: Box<Self>, sm: &mut Self::StateMachine) -> StateResult<Self::StateMachine> {
+        let Initialize { premium_read, .. } = *self;
         // CRD ch.52 R12, R36: each failed read ends in `Aborted` with its own reason, whose text is the read's error.
         let maker_coin_start_block = match sm.maker_coin.current_block().compat().await {
             Ok(b) => b,
@@ -1843,13 +1887,17 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for I
             },
         };
 
-        // The premium of the funding: the taker's own fee of the spend of the funding into the taker payment, so that
-        // the taker pays that spend and the taker payment holds the volume and the dex fee exactly. Read before
-        // anything is reserved or sent; a failed read aborts with its own reason.
-        sm.taker_premium = match sm.taker_coin.taker_funding_spend_fee_v2().await {
-            Ok(fee) => MmNumber::from(fee),
+        // The premium of the funding (`read_premium`), before anything is reserved or sent: the read the fresh start
+        // handed over, which its room check counted, else a read made here. A failed read aborts with its own reason,
+        // here after the two start-height reads, also when the fresh start made it.
+        let premium_read = match premium_read {
+            Some(read) => read,
+            None => sm.read_premium().await,
+        };
+        sm.taker_premium = match premium_read {
+            Ok(premium) => premium,
             Err(e) => {
-                let reason = AbortReason::FailedToGetTakerFundingSpendFee(e.into_inner().to_string());
+                let reason = AbortReason::FailedToGetTakerFundingSpendFee(e);
                 return Self::change_state(Aborted::new(reason), sm).await;
             },
         };

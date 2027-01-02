@@ -991,6 +991,72 @@ estimation** before the limit is used. Its complete contract:
 >   one. Its balance still reads fresh each time. The check of the v1 taker
 >   start estimates each time.
 
+> **Status note (2027-01-01, Reloaded-original, clean side; maintainer
+> decision of 2027-01-01).** *Order-time estimates live 600 seconds and take
+> the shared price.* This note changes items 3, 4 and 6 of the status note of
+> 2026-12-31 above, and the rows of T19 that follow from them; the text above
+> stays as it was written.
+> 1. *Lifetime.* The order-time `approve` estimate (item 3) and the
+>    order-time estimate of the taker-fee send (item 6) live 600 seconds in
+>    the cache, in place of the coin's balance lifetime. An estimate follows
+>    the contract and the token's state, not the balance, and 600 seconds is
+>    the longest lifetime of a cached fee reading (chapter 38 R38.6.6k).
+>    Unchanged: every own broadcast of the platform drops them, the settle
+>    time after a broadcast applies, a failed estimate is not stored, a coin
+>    whose cache is off (`balance_cache_secs` 0, or a TRON coin) estimates
+>    each time, and a configured send limit still stands in for the send
+>    estimate.
+> 2. *Price.* Under the legacy policy an order-time estimate is priced with
+>    the shared legacy gas price of R57.2.6 and R57.2.7, the reading that the
+>    quote itself takes, not one fetched for the estimate (chapter 56, status
+>    note of 2027-01-01 after R6). A first order-time sender fee of a token
+>    with a short allowance therefore sends one `eth_gasPrice`, not two;
+>    within the lifetime of the shared reading an estimate sends no
+>    `eth_gasPrice` at all. Under an EIP-1559 tier policy the estimate keeps a
+>    fee fetched for it, because no cached reading of that fee is of order
+>    time only.
+> 3. *What stays fresh.* A swap start (a fresh read), every signing path and
+>    every broadcast estimate and price as before. The check of `buy` and
+>    `sell` keeps the live `approve` estimate of its fresh read; its taker-fee
+>    send estimate is an order-time figure (item 6 above) and now lives 600
+>    seconds.
+>
+> T19 as changed by this note: on the BNB shape the first order-time sender
+> fee sends one `eth_gasPrice`, no `eth_feeHistory`, one `eth_estimateGas`
+> and one allowance `eth_call`; the approve entry is used at 599 seconds and
+> read again at 600. For the taker-fee send, a token whose own entry sets no
+> limit sends its estimate without an `eth_gasPrice` of its own while the
+> shared reading is young; without a limit the first quote sends one
+> `eth_gasPrice` and one `eth_estimateGas`; the entry lives 600 seconds. A
+> fee that cannot be fetched still fails the quote without the balances
+> explaining it.
+>
+> T20 *Order-time estimates live 600 seconds.* Scripted nodes of the BNB
+> shape; a token with no allowance and no send limit:
+> - the approve estimate and the send estimate are reused after 61 and at
+>   599 seconds and sent again at 600;
+> - within the settle time after an own broadcast each order-time fee sends
+>   its estimate and stores nothing;
+> - past the settle time each is sent once and then reused.
+>
+> The T35.78 hour of a BNB-like maker (chapter 35), whose token order has a
+> short allowance, before and after this note:
+>
+> | Hour | `eth_gasPrice` | `eth_feeHistory` | `eth_estimateGas` | `eth_call` | `eth_getBalance` | All |
+> |---|---|---|---|---|---|---|
+> | BNB-like, before (dev) | 71 | 0 | 60 | 480 | 60 | 671 |
+> | BNB-like, after | 11 | 0 | 6 | 480 | 60 | 557 |
+> | With a `sell` check, before (dev) | 251 | 120 | 240 | 720 | 300 | 1,631 |
+> | With a `sell` check, after | 131 | 120 | 132 | 720 | 300 | 1,403 |
+> | Arbitrum-like, before (dev) | 300 | 300 | 240 | 720 | 300 | 1,860 |
+> | Arbitrum-like, after | 139 | 139 | 132 | 720 | 300 | 1,430 |
+>
+> One run of each row. The `approve` estimate falls from one per minute to
+> one per 10 minutes, and the 60 `eth_gasPrice` that priced it are gone. With
+> a `sell` check, its own `approve` estimate still reads fresh (120
+> `eth_feeHistory`, one per check), and its taker-fee send is estimated once
+> per 600 seconds. The bounds of T35.78 are unchanged.
+
 **R57.5.4** *Implementation status (gap; closed 2026-10-28, see the "As built"
 note below).* When this item was written Reloaded read neither
 `gas_limit` nor `gas_limit_v2`. Its V1 gas limits were compile-time
@@ -2393,3 +2459,11 @@ pre-anchor baseline code.*
   and rest on chapters 35, 38 and 56 and on the cleared pointer of 2026-12-28
   under R57.6.4. They take no forbidden-class input, so chapter 01 R38 is not
   engaged and no gate pass is required. No cleared sentence was edited.
+- *Clean-side addition of 2027-01-01 (a maintainer decision of 2027-01-01) --
+  the status note after the status note of 2026-12-31 after R57.5.3b
+  (order-time estimates live 600 seconds and take the shared price) with
+  the test row T20 and the changed rows of T19.* Reloaded-original; it
+  records the maintainer's decision and the counts of the T35.78 drive, and
+  rests on chapters 35, 38 and 56 and this repository's code. It takes no
+  forbidden-class input, so chapter 01 R38 is not engaged and no gate pass
+  is required. No cleared sentence was edited.
