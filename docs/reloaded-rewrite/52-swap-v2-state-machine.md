@@ -3133,6 +3133,43 @@ plus optional reason that chapter 33 binds.
 > R30. A resumed UTXO-to-UTXO record carries code `1`, so the code fix of
 > item 8.2 has to land together with the builder fix those notes propose.
 
+> **Status note (2027-01-02, Reloaded-original, clean side; maintainer's
+> decisions of 2027-01-02).** *The maker's sent address.* The maker
+> negotiation data of item 4 gains one member in this project:
+> `taker_coin_maker_address`, the maker's taker-coin address as text,
+> exactly as the maker sent it in its negotiation (R25 check 7). It has
+> the name the taker negotiation data of item 4 uses for the same value.
+> This note refines item 3 of the status note of that date after R25. No
+> existing sentence is changed.
+>
+> 1. *Written.* The maker's first state writes the member with the value
+>    it sends. A member without a value is left out.
+> 2. *Used.* Where the maker checks the taker's payment-spend preimage,
+>    spends the taker payment, or sends its claim again, it maps the
+>    stored value with the taker coin as the taker does (item 1 of the
+>    status note after R25), so both sides use the same address. With
+>    the `Standard` dex fee the payout the maker appends goes to that
+>    address as well (code reading). After a change of the address
+>    format, the claimed amount is at the address in the format that was
+>    sent, which the balance of the coin in its new format does not
+>    show.
+> 3. *Fallback.* A record without the member, written before this note
+>    or by a reference node, or one with a value the coin refuses, uses
+>    the maker's current address, as before. Neither ends the swap.
+> 4. *What it covers.* A restart between the negotiation and the claim
+>    with the coin's address format changed in the coins file (legacy
+>    P2PKH or segwit P2WPKH, the same key); an activation request cannot
+>    switch the format. A restart with another enabled HD address
+>    changes the maker's HTLC key as well (code reading), so the stored
+>    address alone does not make that swap claimable; a separate item
+>    handles the key.
+> 5. *Shown.* The member appears in the maker's events in the status
+>    answers and the event stream. A node before this note ignores it
+>    when reading.
+>
+> The reference was not checked for this note. Tests: the module
+> `v2_maker_stored_address_tests` of `mm2_main/src/lp_swap/`.
+
 ## 52.11 Invariants
 
 | Invariant                                                                     | Bound by      |
@@ -4160,6 +4197,12 @@ divergence rather than resolving it.
 - *Clean-side addition of 2027-01-02, the maker's address:* the status
   note of that date after R25. Reloaded-original; it rests on R25, R26,
   R31, R72, the introduction's property 1, chapter 16 R14, the
+  maintainer's decisions of 2027-01-02 and this repository's code. No
+  forbidden-class input, so chapter 01 R38 is not engaged and no gate
+  pass is required. No cleared sentence was edited.
+- *Clean-side addition of 2027-01-02, the maker's sent address:* the
+  status note of that date after §52.10A. Reloaded-original; it rests on
+  §52.10A item 4, R25, the status note of that date after R25, the
   maintainer's decisions of 2027-01-02 and this repository's code. No
   forbidden-class input, so chapter 01 R38 is not engaged and no gate
   pass is required. No cleared sentence was edited.
