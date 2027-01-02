@@ -309,9 +309,10 @@ Open, for the maintainer:
 - **D4. The legacy loops.** (a) The new writer replaces them, and the legacy `my_tx_history` reads the new rows.
   *Proposed.* Row identifiers change, and a token transfer becomes one row per transfer instead of one per
   transaction. Under an HD login the legacy method answers the rows of the activated address's account with the
-  amounts of the whole wallet (section 3.9). If this is chosen, a Spec Reader round on the reference's legacy EVM history comes first, so that
-  each visible difference is known and listed. (b) The legacy loops stay for the legacy method and the new writer
-  serves the v2 method only. Two writers and twice the requests when both are used.
+  amounts of the whole wallet (section 3.9). If this is chosen, a Spec Reader round on the reference's legacy EVM
+  history comes first, so that each visible difference is known and listed. (b) The legacy loops stay for the
+  legacy method and the new writer serves the v2 method only. Two writers and twice the requests when both are
+  used.
 - **D5. A fee row in the platform coin for a token transfer.** (a) Yes, as TRON, built with the platform coin's
   history in step 2. *Proposed.* (b) No.
 - **D6. How often the writer looks** (section 4 has the figures). (a) Every 60 seconds with `multicall3_address`
