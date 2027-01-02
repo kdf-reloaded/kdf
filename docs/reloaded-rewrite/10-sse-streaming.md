@@ -374,6 +374,225 @@ milliseconds.
 > placed again after a reconnect, or gives way to polling is open as chapter 38
 > D38.6.4Q.3.
 
+> **Status note (2027-01-02, KDF Spec Reader; the reference, and the maintainer decision of
+> 2027-01-02; KDF Dirty Gate: PASS on 2027-01-02, measure 0.04).** This note records what the
+> rows `v3.0.0-beta` and `v2.6.0-beta` of [chapter 02](02-baseline-state.md) §2.15A do with
+> `stream::balance::enable`. It then records what Reloaded does under the maintainer decision of
+> 2027-01-02. The two rows agree on everything in part 1 except the last paragraph of item 1.8.
+> The reference was read as source only; nothing here was observed on a running node. Part 2
+> replaces, by addition, three things in R25: the request fields, the single ticker-level
+> balance, and the message body. The text of R25 is not changed. The Electrum side under an HD
+> wallet is in [chapter 38](38-utxo-coin-maintenance-and-features.md), in the status note of
+> this date after R38.6.5.
+>
+> **1. The reference (informative).**
+>
+> 1.1 *Request.* The request has `client_id`, `coin`, and an optional
+> `config` object. Only an EVM coin accepts `config`, whether a platform coin
+> or an ERC20 token:
+> - its only key is `stream_interval_seconds`, a JSON number of seconds;
+> - a fraction is accepted;
+> - the default is 10;
+> - there is no lower bound.
+>
+> Any other key in `config` fails the call with `EnableError` (HTTP 400). Every
+> other accepted family fails the call with `EnableError` (HTTP 400) if any
+> `config` is given. Those families have no interval because notifications
+> drive them.
+>
+> 1.2 *Which coins are accepted.* These are accepted:
+> - standard UTXO coins, BCH and QTUM over Electrum;
+> - EVM platform coins and their ERC20 tokens;
+> - Tendermint coins;
+> - Z-coin.
+>
+> A UTXO coin on a native node is refused with `EnableError` (HTTP 400), in
+> single-address mode and in HD mode alike. Every other kind of coin is refused
+> with `CoinNotSupported` (HTTP 501). That includes Sia, SLP tokens and QRC20
+> tokens. A coin that is not activated gets `CoinNotFound` (HTTP 404). A
+> successful answer is the R22 envelope with `streamer_id` `BALANCE:<ticker>`.
+> There is one stream per ticker, shared by all its clients. A second client
+> joins the running stream: nothing restarts, and it gets no extra event.
+>
+> 1.3 *Event frame.* Each SSE `data:` line carries a JSON object with two
+> members, `_type` and `message`:
+> - `_type` is `BALANCE:<ticker>` for a normal event and
+>   `ERROR:BALANCE:<ticker>` for an error event. The ticker is the one given
+>   in `coin`.
+> - `message` carries the payload.
+>
+> The object has no `origin`, `payload` or `error` member. The JSON text is
+> followed by one space before the blank line that ends the event. This frame
+> is the same for every streamer at both rows, and it differs from the frame
+> of R17 (see item 3.1).
+>
+> 1.4 *Payload of the UTXO family and of EVM.* `message` is a JSON array.
+> Each entry has three members:
+> - `ticker`: the asset's ticker. A token entry carries the token's own
+>   ticker.
+> - `address`: the address string.
+> - `balance`: an object with `spendable` and `unspendable`. These are
+>   decimal numbers in the usual form of the RPC surface, inferred to be
+>   decimal strings.
+>
+> No entry names an HD account, a chain, an address index or a derivation
+> path. No entry carries a timestamp. Neither family sends a total per coin or
+> per account.
+>
+> 1.5 *Payload of the other two families.*
+> - *Tendermint:* an array of entries that have only `ticker` and `balance`,
+>   with no `address`. There is one entry for each asset whose balance
+>   changed.
+> - *Z-coin:* a single object with `ticker`, `address` (the shielded address)
+>   and `balance`. It is not an array.
+>
+> 1.6 *When events are sent.*
+> - *UTXO over Electrum:* one event for each script-hash notification. The
+>   event has one entry, for the notified address, with that address's own
+>   balance. Repeats are not filtered out: an unconfirmed transaction and its
+>   confirmation normally cause two events (inferred from the public Electrum
+>   protocol). Nothing is sent when the stream is enabled.
+> - *EVM:* the stream polls at its interval and sends at most one event per
+>   tick. The event lists every pair of address and asset whose balance
+>   differs from the last value sent for that pair. A tick with no change sends
+>   nothing. The first tick after the start sends every pair, zero balances
+>   included. `unspendable` is always 0. Each tick waits only for what is left
+>   of the interval, so a tick that runs longer than the interval is followed
+>   at once by the next.
+>
+> 1.7 *Error events.*
+> - *UTXO:* if the balance read fails, the stream sends one error event and
+>   carries on. Its `message` is the balance error in serialized form
+>   (inferred: the usual `error_type` and `error_data` shape).
+> - *EVM:* each pair whose read fails sends its own error event, with
+>   `message` `{ticker, address, error}`. The other pairs of that tick are
+>   still reported. If the address set cannot be read, the stream sends one
+>   error event and tries again at the next tick.
+>
+> 1.8 *EVM under an HD wallet.* Each tick reads the whole watched set again.
+> The set covers:
+> - every HD account the wallet holds;
+> - both chains, external and internal;
+> - every address index from 0 up to that chain's known-address count.
+>
+> The set is not filtered by use or by balance. Each tick also reads the
+> platform's token list again. An address is covered from the tick after it
+> is recorded, whichever RPC recorded it: either form of `get_new_address`,
+> `task::scan_for_new_addresses::init`, or `task::create_new_account::init`.
+> Its first entry is sent even at a zero balance. If the stream is enabled for
+> a token ticker, it streams that token for every address in the set
+> (inferred).
+>
+> The two rows differ here. At `v2.6.0-beta`, token balances cannot be read
+> under HD. Every pair of address and token therefore gives an error event on
+> every tick, while the platform coin streams normally, address by address.
+> At `v3.0.0-beta`, tokens stream address by address too.
+>
+> 1.9 *Limits.* There is no cap on the number of watched addresses. An EVM
+> tick sends one balance query for each pair of address and asset, all at
+> once.
+>
+> **2. Reloaded: maintainer decision of 2027-01-02. Not built as of
+> this note.**
+>
+> 2.1 *Wire shape, every coin (the reference shape).* For every coin the
+> stream accepts, the `message` of a normal event is a JSON array of entries
+> `{ticker, address, balance: {spendable, unspendable}}`, as in item 1.4.
+> There is one entry for each pair of watched address and asset. This
+> replaces the single ticker-level message body of R25. See items 3.2 and
+> 3.5 for what this leaves open.
+>
+> 2.2 *Request: the reference field plus a Reloaded alias.* Reloaded accepts
+> `config.stream_interval_seconds`, as the reference does. It keeps its own
+> top-level `interval_secs` as an alias for the same value. Reloaded-original,
+> not reference: both forms are accepted for every coin the stream serves, not
+> only for EVM, because every family here has the polling floor of item 2.3
+> (c).
+>
+> 2.3 *Reloaded additions that stay (Reloaded-original, not reference).*
+> - (a) *Snapshot at enable.* The first event after the stream starts lists
+>   every watched pair, zero balances included. This holds for UTXO coins
+>   too, where the reference sends nothing before the first notification.
+> - (b) *Send on change.* An entry is sent only when the pair's `spendable`
+>   or `unspendable` differs from the value last sent for that pair. A pair
+>   for which nothing has been sent yet counts as changed. An event is sent
+>   only when it has at least one entry. This applies after a notification
+>   too: a notification that leads to an unchanged balance sends nothing,
+>   where the reference sends an event for every UTXO notification.
+> - (c) *10-second floor, EVM included.* The interval is at least 10
+>   seconds for every family, EVM included. The reference EVM stream has no
+>   floor.
+> - (d) *UTXO coins on a native node.* These are streamed by polling, in
+>   single-address and HD mode alike, with the same entries. The reference
+>   refuses them.
+> - (e) *Sia, HD included.* A Sia coin is streamed. Under an HD login there
+>   is one entry for each address in its watched set (chapter 20 D1, chapter
+>   46). The reference refuses Sia and has no HD mode for Sia (chapter 49
+>   R49.43).
+>
+> Two things that were already Reloaded's do not change. A QRC20 token is
+> streamed (the note of 2026-11-15 above). A notification of R38.6.5 only
+> shortens the wait (the amendment of 2026-11-02 above).
+>
+> 2.4 *Reference defects fixed (Reloaded-original, not reference).* For the
+> UTXO family over Electrum, the chapter 38 note after R38.6.5 binds three
+> fixes:
+> - a failed hand-off of a new address to the stream does not fail the RPC
+>   that recorded the address;
+> - every newly recorded address joins a running stream, whichever RPC
+>   recorded it;
+> - subscription retries are bounded, so one address cannot hold up the
+>   stream.
+>
+> For EVM and every other polled family, a new address joins at the next
+> poll, as in item 1.8.
+>
+> **3. Not settled by the maintainer decision of 2027-01-02 (open).**
+>
+> 3.1 *Event frame.* R17 binds `{"origin", "payload", "error"}` for every
+> streamer. The reference frame is `{"_type", "message"}` (item 1.3). A client
+> written for the reference reads neither member of a Reloaded frame. The
+> maintainer decision of 2027-01-02 settles only what `message` contains.
+>
+> 3.2 *Tendermint and Z-coin.* The reference shapes in item 1.5 differ from item 2.1. If the
+> "every coin" of the maintainer decision of 2027-01-02 applies to them too, a client written
+> for the reference sees an extra `address` in each Tendermint entry, and an array where it
+> expects a single Z-coin object. Which way to go is open.
+>
+> 3.3 *Default interval.* When no value is given, R25 defaults to 30 seconds
+> and the reference EVM stream to 10 seconds.
+>
+> 3.4 *Error events.* Whether the error `message` takes the reference forms
+> of item 1.7 or a form of Reloaded's own.
+>
+> 3.5 *Timestamp.* R25 binds a timestamp in milliseconds. Reference entries
+> carry none. Whether Reloaded keeps one, and where, is open.
+>
+> 3.6 *Request edge cases.* Unknown keys inside `config`: the reference
+> refuses them with `EnableError` (HTTP 400). The case where `interval_secs`
+> and `config.stream_interval_seconds` are both given with different values.
+>
+> **Tests (for the implementer; the clean editor may renumber them).**
+>
+> T25.1 *Shape.* Use an Electrum UTXO coin under HD with two known
+> addresses. The first event after enable is a `message` array with one
+> entry per address. Each entry has `ticker`, `address`,
+> `balance.spendable` and `balance.unspendable`, and no account, chain,
+> index or path member.
+>
+> T25.2 *Send on change, pair by pair.* Fund one of the addresses. The next
+> event has exactly one entry, for that address. A notification that leaves
+> every balance unchanged sends no event.
+>
+> T25.3 *Request forms.* Each of these runs at a 10-second interval:
+> `config.stream_interval_seconds` 5, `interval_secs` 5, and an EVM
+> `config.stream_interval_seconds` of 0. `interval_secs` 20 is accepted and
+> runs at 20 seconds.
+>
+> T25.4 *EVM tokens under HD.* Use an EVM platform with one ERC20 token and
+> two known addresses. The first event has four entries, and each token entry
+> carries the token's ticker.
+
 **R26.** The non-balance streamers MUST follow the shared activation
 contract of R22 and the lifecycle contract of R8-R12, mapping activation
 failures into the bound activation error category unless a
@@ -970,3 +1189,41 @@ activated the streamer again before that signal is handled.
   inputs are this repository's code and the cleared chapter 38 §38.6.4Q. It
   takes no forbidden-class input, so chapter 01 R38 is not engaged and no gate
   pass is required.
+
+- *KDF Spec Reader addition of 2027-01-02 (KDF Dirty Gate: PASS on 2027-01-02, measure 0.04;
+  chapter 01 T1 and R40):*
+  the status note of that date after R25. Forbidden-class input was taken
+  under the two-team procedure of chapter 01 §1.4A, at the rows
+  `v3.0.0-beta` and `v2.6.0-beta` of chapter 02 §2.15A. The two rows were
+  compared by difference; they differ only in EVM token balances under an
+  HD wallet. The input covered:
+  - the balance stream's request and the families it accepts;
+  - the SSE event frame;
+  - the payload shape of each family;
+  - when events are sent, and the error events;
+  - the addresses an EVM stream covers under an HD wallet.
+
+  It was read against the reference again for the event frame and for the Tendermint and Z-coin
+  payloads. The parts marked Reloaded-original record the maintainer's decision of 2027-01-02
+  and this repository's code; they take no forbidden-class input. No source text, private helper
+  structure, log or error string, or internal decomposition was copied. The names given are
+  public RPC names, request and event field names, `error_type` values, and the Electrum method
+  name. No cleared sentence of the chapter is changed.
+
+  *Dirty Gate clearance (chapter 01 T1, R40):* PASS on 2027-01-02, measure
+  0.04. *Extent:* The balance-event stream at rows `v3.0.0-beta` and
+  `v2.6.0-beta` of chapter 02 §2.15A: the `stream::balance::enable` request
+  and the families it accepts; the SSE event frame; the UTXO, EVM, Tendermint
+  and Z-coin payloads and error events; the watched address set under an HD
+  wallet; Electrum script-hash subscription placement and re-subscription; and
+  the passing of a new address from the address RPCs to a running stream. At
+  `v3.0.0-beta`, 17 source files were examined, 9 in whole and 8 in the part
+  concerning this subject; at `v2.6.0-beta` the same subject was compared by
+  difference. *Method:* Reading, plus a read-only phrase search of the
+  candidate's own prose vocabulary and a check of every code-formatted token
+  against the per-token forced-vs-free test; the candidate has no source code
+  blocks. *Measure:* 0.04 on the discretionary-expression basis, with
+  dictated-interop and public-surface tokens excluded, read against the
+  per-identifier judgement standard; the residual comes from the granularity
+  of a few behavioral statements, not from any reproduced name, body or
+  literal.

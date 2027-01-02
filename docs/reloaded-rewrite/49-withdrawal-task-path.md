@@ -1179,6 +1179,16 @@ it records what is built and where it differs from the reference.
   the note below the tests maps every run to its emulator test, its unit test
   with mocks, or the check that stays open.
 
+*Status note (2027-01-02, KDF Spec Reader; maintainer decision of 2027-01-02; KDF Dirty Gate:
+PASS on 2027-01-02, measure 0.04), to item (6) of the note above.* Once the maintainer decision
+of 2027-01-02 is built, item (6) no longer describes this repository. This repository has
+Electrum script-hash subscriptions for the balance stream (chapter 38 R38.6.5). Under the
+maintainer decision of 2027-01-02, an address recorded by this task, or by any other address
+RPC, joins a running balance stream (chapter 38, the status note of 2027-01-02 after R38.6.5,
+item 2.2). If that step fails, the task does not end: it still reaches `Ok`, and
+`FailedScripthashSubscription` is still never answered. The reference step of R49.39 item 6 is
+unchanged.
+
 T49.36. *(R49.38, R49.41.)* With a software global-HD login and no
 hardware context, call `task::get_new_address::init` for an HD-activated
 UTXO coin, a QTUM coin, an EVM platform and an ERC-20 token. Each answers
@@ -2187,3 +2197,28 @@ addresses.
   of 3,910, all common phrases or wire fragments); the repository's clean-room
   gate tool was not applicable because the additions embed no code blocks.
   *Measure:* 0.03, on the discretionary-expression basis.
+- *KDF Spec Reader addition of 2027-01-02 (KDF Dirty Gate: PASS on 2027-01-02, measure 0.04;
+  gated with the chapter 10 and chapter 38 notes of that date):* the status
+  note of that date after the as-built note of 2026-11-22 in §49.2.3. It
+  records the maintainer's decision of 2027-01-02 and this
+  repository's code. It adds no reference fact: the reference step it names
+  is R49.39 item 6, which has already been cleared. No sentence of the
+  chapter is changed.
+
+  *Dirty Gate clearance (chapter 01 T1, R40):* PASS on 2027-01-02, measure
+  0.04. *Extent:* The balance-event stream at rows `v3.0.0-beta` and
+  `v2.6.0-beta` of chapter 02 §2.15A: the `stream::balance::enable` request
+  and the families it accepts; the SSE event frame; the UTXO, EVM, Tendermint
+  and Z-coin payloads and error events; the watched address set under an HD
+  wallet; Electrum script-hash subscription placement and re-subscription; and
+  the passing of a new address from the address RPCs to a running stream. At
+  `v3.0.0-beta`, 17 source files were examined, 9 in whole and 8 in the part
+  concerning this subject; at `v2.6.0-beta` the same subject was compared by
+  difference. *Method:* Reading, plus a read-only phrase search of the
+  candidate's own prose vocabulary and a check of every code-formatted token
+  against the per-token forced-vs-free test; the candidate has no source code
+  blocks. *Measure:* 0.04 on the discretionary-expression basis, with
+  dictated-interop and public-surface tokens excluded, read against the
+  per-identifier judgement standard; the residual comes from the granularity
+  of a few behavioral statements, not from any reproduced name, body or
+  literal.
