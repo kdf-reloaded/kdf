@@ -117,9 +117,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   single request now reads the balances of the whole platform, the platform coin and its enabled tokens with their
   allowances, and the node keeps them for the next reads. When a stored balance or allowance changed, the platform's
   maker balance watch polls at once, at most once per 5 seconds per platform, so the maximum volume of the maker
-  orders follows right away; the first fresh read after an own send counts as a change. Within the settle time after an own send it reads only the coin asked for, as before.
-  Non-EVM coins are unchanged. Detail: PR #816; CRD ch.35, status note of 2027-01-01 after T35.78, item 9 and row
-  T35.91.
+  orders follows right away; the first fresh read after an own send counts as a change. Within the settle time after an
+  own send it reads only the coin asked for, as before. Non-EVM coins are unchanged. Detail: PR #816; CRD ch.35, status
+  note of 2027-01-01 after T35.78, item 9 and row T35.91.
 
 #### UTXO coins and Electrum
 
@@ -355,6 +355,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 #### Swaps
 
+- **A version-two swap checks and signs the other side's spend correctly for fork-id coins.** When the taker coin of
+  a version-two swap signed with the coins-file signature version `fork_id` (RIN, BCH, BSV, XEC, XRG) or
+  `fork_id_rxd` (RXD), the taker refused the maker's signature of the funding spend, and the swap ended in refunds.
+  The side that receives a spend to check now records the amount of the output it spends for every coin, not only for
+  Zcash-family coins. Detail: PR #829; CRD ch.15, status note of 2027-01-02 after R28.
+- **A version-two taker pays the maker at the maker's address.** When the dex fee of a version-two swap of UTXO coins
+  had a burn part or was waived, the taker's spend of its payment paid the maker's share to the taker's own address;
+  the maker's check refused it, and both sides refunded after their lock times. The taker now pays the address the
+  maker sent in its negotiation, and checks it when the negotiation arrives: a value the taker coin does not take
+  (for a UTXO coin, a P2PKH address with the coin's prefixes, a P2WPKH address under the coin's Bech32 prefix, or a
+  cash-address P2PKH address under the coin's cash-address prefix) ends the swap before anything is sent. A stored
+  swap from before this change whose address is refused goes to the refund. EVM coins and legacy swaps are unchanged.
+  Detail: PR #820; plan `v2-swap-start-path`, Decisions of 2027-01-02; CRD ch.52, status note of 2027-01-02 after
+  R25; ch.16, pointer of 2027-01-02 after R14.
+- **A version-two maker checks the taker's spend against the address it sent.** The maker now keeps in its swap
+  record the taker-coin address it sent in its negotiation, and checks and spends the taker's payment with that
+  address, mapped as the taker maps it. Before, it asked for its current address again; after a restart with the
+  coin's coins-file entry in another address format (legacy or segwit, same key), the two no longer matched and the
+  swap ended in refunds. A record without the address, or with one the coin does not take, uses the current address
+  as before. After such a format change the claimed amount is at the address in the format that was sent, which the
+  balance of the coin in its new format does not show. The new member `taker_coin_maker_address` of the maker's
+  negotiation data shows in the swap's events in `my_swap_status`, `my_recent_swaps` and the event stream. Detail:
+  PR #828; plan `v2-swap-start-path`, Decisions of 2027-01-02; CRD ch.52, status note of 2027-01-02 after §52.10A.
 - **Taking a swap's lock no longer fails when its holder releases it at the same moment.** When the lock file was
   present at the first try and gone when it was read, the attempt ended with an error. It now tries once more, and
   takes the lock or answers that another runner holds it. Detail: PR #798; CRD ch.44, status update of 2026-12-31
@@ -540,6 +563,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Documentation
 
+- **The CRD has the rules for a note reserved for each maker order of a shielded coin.** Chapter 39, section
+  39.8.0.8, states how a maker order of ARRR holds a note of its own: the reservation and its size, the preparation
+  by a split or a merge, partial fills, updates and cancels, failures, the new `reserved_by_orders` balance field and
+  the lowered `spendable`, and the interface for a wallet on the same keys. A status note records that the ARRR
+  servers send no mempool entries today, so a pending ARRR receipt shows only once it is mined. No code changed.
+  Detail: PR #825; plan `shielded-order-note-reservation`.
+- **Four statements about the shielded coin's native mode are corrected.** CRD ch.39 carried four statements that
+  described a native mode built on the node's wallet: that the node accounts for its own unmined spends, so native
+  mode needs no local exclusion of the notes those spends use (R39.8.0ao), that native mode counts incoming
+  unconfirmed notes as not yet spendable (R39.8.0ag and a status note in §39.8.0.3), and a test note that rests on
+  the first. Dated status notes now say what the reference's native mode does and that Reloaded's native mode,
+  when it ships, uses the same exclusion as Light mode. Native mode stays refused in this release. No code changed.
+  Detail: PR #824.
 - **Swap watchers have an architecture document.** [`docs/WATCHER_ARCHITECTURE.md`](docs/WATCHER_ARCHITECTURE.md)
   describes how watchers work for legacy (v1) and version-two swaps in the form planned for 0.7.0: the principles,
   the roles and settings, the jobs per coin family, the message and admission, what a watcher checks, the time
@@ -603,7 +639,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   said; in PR #785.
 - [`arrr-native-and-ironwood-pool`](docs/plans/arrr-native-and-ironwood-pool.md) — note of 2026-12-30: native mode and
   the Ironwood pool are unparked with raised priority; the Ironwood wallet core comes first, then native mode, both
-  aimed at 0.7.0 but not at any cost; in PR #785.
+  aimed at 0.7.0 but not at any cost; in PR #785. Native mode rewritten on 2027-01-02: the shielded wallet stays in
+  the local wallet database, the node only serves blocks (`getblock`), single transactions (`getrawtransaction`)
+  and the broadcast, and the swap questions reuse the block walk with the node as the source. No daemon wallet and
+  no address index, and no transaction index either, because blocks are read whole. The maintainer's answers of
+  2027-01-02: a full node's state is believed alone (so is a Light-mode server the user marks as trusted), one wallet
+  database for both modes, and a node on another host, plain HTTP with a warning. With steps, sizes and risks; in PR
+  #824.
 - [`claim-care-by-chain-time`](docs/plans/claim-care-by-chain-time.md) — new, planning, in PR #762; step A1 in PR
   #782, which adds decisions 15 and 16 (the legacy maker's end after its resends are used up stays, and a legacy
   taker's new claim after a mined failure comes at most 600 s apart once the counterparty can refund); step A2 in PR
@@ -625,7 +667,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   2027-01-01: item 8 (Multicall3, opt-in per platform) and the rest of item 9 (one balance watch per platform), the
   balance lifetime in blocks, the group read of `my_balance` with `"fresh": true`, and the 600-second order-time
   estimates with the shared gas price, in PR #816; the tip tracker and the HTTP log filter (7a, 7b) are left for a
-  later change.
+  later change. A note of 2027-01-02, in PR #823: the change signals (7a, 7b) were built and measured, and are parked,
+  because with Multicall3 one grouped refresh costs less than polling for logs; a WebSocket source (7c) is the way
+  forward.
 - [`order-posting-latency`](docs/plans/order-posting-latency.md) — a note of 2026-12-31: the lowest start of a fee
   lifetime from `avg_blocktime` is 15 seconds, not 2; in PR #804.
 - [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — decisions of
@@ -638,6 +682,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   restart resumes the watch. The privacy cost: today one server can link the node's IP address to each of its
   shielded transactions, and with this change every admitted server can, through the sends and the lookups. A
   system-wide VPN or Tor hides the address (section "Privacy" of the plan); in PR #796.
+- [`shielded-order-note-reservation`](docs/plans/shielded-order-note-reservation.md) — new, planning, target 0.7.0:
+  each maker order that sells a shielded coin gets a note of its own when it is created, so that one order's swap no
+  longer takes the funds of the coin's other orders. A note that fits is reserved as it is; otherwise one self-send
+  splits or merges notes into one of the needed size, and the order is announced once that note is spendable. A
+  partial fill reserves the payment's change for the same order. A visible change for wallets: `my_balance` gains the
+  reserved amount, and `spendable` leaves the reserved notes out. An integrating wallet on the same keys gets a list
+  of the reserved notes; in PR #822.
 - [`shielded-sync-cache-reuse`](docs/plans/shielded-sync-cache-reuse.md) — in progress, target 0.7.0: a changed
   sync start keeps the compact-block cache, and every resume fills the ranges it lacks; in PR #818.
 - [`solana-support`](docs/plans/solana-support.md) — SOL and SPL swaps planned for 0.7.0, built and tested on devnet;
@@ -716,7 +767,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   #800. The taker's send-fee estimate covers its whole funding, in PR #801. Step 3, the faster repeats, in PR
   #802. The same estimate before the swap, in PR #805. Section 3 item 11: a version-two swap pays the dex fee of a
   legacy swap, also with KMD on netid 8762, in PR #807. Section 3 item 12: the taker pays the spend of its funding,
-  in PR #811, and its room check counts the premium, in PR #819.
+  in PR #811, and its room check counts the premium, in PR #819. Decisions of 2027-01-02: the taker pays the maker at
+  the maker's address, in PR #820. The maker keeps the address it sent, in PR #828.
 - [`tendermint-activation-features`](docs/plans/tendermint-activation-features.md) — status note: item 6, the task
   form of `enable_tendermint_token`, is to be built in 0.7.0, mirroring `task::enable_erc20`; item 7, hardware
   signing, is parked until the Trezor firmware supports Cosmos; new section *Tendermint swaps on* (0.7.0), built on

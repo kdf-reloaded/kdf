@@ -1,6 +1,6 @@
 # Plan: fewer EVM node calls (grouping, caching and change signals)
 
-**Status:** in progress — **Last reviewed:** 2026-12-26
+**Status:** in progress — **Last reviewed:** 2027-01-02
 
 **CRD:** none yet. The work will bind its behavior in ch.35 (EVM node capability), ch.57
 (EVM fee inputs) and ch.64 (node health) as dated status notes. The swap-critical reads it
@@ -346,6 +346,33 @@ little.
 > live 600 s in the cache and, under the legacy policy, take the shared gas price instead of one fetched for them (CRD
 > ch.56, status note of 2027-01-01 after R6; ch.57, status note of 2027-01-01 after the note of 2026-12-31 after
 > R57.5.3b).
+>
+> **Parked (maintainer decision of 2027-01-02).** The change signals of items 7a and 7b were built on top of the
+> Multicall3 step and measured in a simulated hour on one platform with a token and maker orders. They are parked,
+> not merged, because they cost more requests than they save:
+>
+> | Setup | Requests per hour | One token change, seen after | One native change, seen after |
+> |---|---|---|---|
+> | Lifetime 60 s (the default), no signals | 72 | 58 s | 28 s |
+> | Lifetime 300 s, no signals | 24 | 178 s | 16 s |
+> | Lifetime 300 s, signals with a stable HTTP log filter | 92 | 90 s | 192 s |
+> | Lifetime 300 s, signals in the other measured setups | 113 to 139 | 90 s | 16 to 192 s |
+>
+> The other setups are: no Multicall3 address, a node that refuses filters, a full filter pool, a filter lost at every
+> poll, and `eth_getLogs` only. The two right-hand columns each show one measured change. How soon it is seen depends on
+> where it falls between two reads, so the order of these figures between rows says little. With Multicall3, a refresh
+> of the whole platform is one grouped call, so at a 300 s lifetime the node sends about 24 requests an hour. Polling
+> for logs at the shortest interval, 120 s, with two reads per poll, costs about 60 requests an hour on its own, before
+> the refreshes it triggers. The default 60 s lifetime without signals is cheaper than every setup with signals.
+>
+> Signals can pay off only where the platform has no Multicall3 address: the same hour without an address sends 302
+> requests at the 60 s default, against 139 with signals at 300 s. An hour without an address at 300 s and without
+> signals was not measured.
+>
+> The way forward is a WebSocket subscription (item 7c), which delivers changes without polling and so has no
+> polling cost. The parked build keeps the order of signal sources, with the fallback from one source to the next,
+> in a small crate of its own that depends on no coin code. A WebSocket source can be added there as one more
+> source and reuse the EVM parts of the parked build. The build is kept, unmerged, for that work.
 
 ### Expected effect on the measured loop
 
@@ -460,7 +487,7 @@ Indicative provider prices for 10–15 million calls a month, from public price 
    sends and the maximum age as the only invalidation. HTTP only, so it works behind
    SOCKS5 unchanged.
 3. Stage 1 item 8: Multicall3 with the per-chain check and fallback.
-4. Stage 1 item 7a–b: tip tracker and HTTP log filter.
+4. Stage 1 item 7a–b: tip tracker and HTTP log filter. Built and parked (note of 2027-01-02 under item 9).
 5. Stage 1 item 7c: WebSocket transport with reconnect, resubscribe and gap fill. This is
    the largest piece. It also lifts the activation refusal of `ws://`/`wss://` node URLs,
    which is a user-visible change with its own CHANGELOG entry.
