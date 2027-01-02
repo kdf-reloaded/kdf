@@ -629,7 +629,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`evm-v2-transaction-history`](docs/plans/evm-v2-transaction-history.md) — new, planning, target 0.7.0: the v2
   `my_tx_history` for EVM coins and ERC-20 tokens, with the account and address targets under an HD login. One
   writer per platform; token transfers from the node's logs; the sources for transfers of the platform coin; the
-  cost in node requests; six open decisions; the measurements of its step 0 on public nodes; in PR #826.
+  cost in node requests; its six decisions; the measurements of its step 0 on public nodes; in PR #826.
 - [`order-posting-latency`](docs/plans/order-posting-latency.md) — a note of 2026-12-31: the lowest start of a fee
   lifetime from `avg_blocktime` is 15 seconds, not 2; in PR #804.
 - [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — decisions of

@@ -98,8 +98,8 @@ of an address. The sources that exist:
 | C. Balance change, then a block scan | a plain transfer to or from an own address, from the activation on. A transfer inside a contract call is seen only as a change of the balance | nothing beyond the coin's nodes. With `multicall3_address` set, the balances of all own addresses are one request | 1 grouped balance read per pass; 1 block read per block of the span in which a balance changed |
 | D. The node's own sends | what this node broadcast itself | nothing | none |
 
-The plan's proposal (decision D1): the writer asks each node once whether it serves `trace_filter` and uses
-source A where it does. Where no node does, it uses C and D. Source B is a later step with its own decision,
+Decided (D1): the writer asks each node once whether it serves `trace_filter` and uses source A where it
+does. Where no node does, it uses C and D. Source B is a later step with its own decision,
 because it adds a service and settings for each chain.
 
 **Source C in detail.** It is the common case: 2 of 31 measured public endpoints serve `trace_filter`
@@ -114,7 +114,7 @@ because it adds a service and settings for each chain.
   the span with balance reads at older blocks, which costs about the base-2 logarithm of the span in requests,
   and then reads each block in which the balance changed. A plain transfer to or from the address in such a block
   becomes a row.
-- *The bound.* A pass spends at most 40 requests on this (proposed), and resolves at most 4 changed blocks per
+- *The bound.* A pass spends at most 40 requests on this, and resolves at most 4 changed blocks per
   address. A node answers a balance at an older block only to some depth: 100 blocks below the tip on 30 of 31
   measured endpoints, 1,000 blocks on 21 (section 8). What the bound or the node's depth leaves unresolved
   becomes one row of its own kind, "balance change without a listed transaction", with the amount and the block
@@ -151,14 +151,14 @@ Reading the logs at every pass would cost more than everything else the node ask
 a pass first asks only whether anything changed. There are two paths, by the platform's configuration:
 
 - **Without `multicall3_address` (the default today).** No platform of the default coins file sets this key, so
-  this is the path a default installation runs. Every 5 minutes (proposed) the writer reads the block number and
+  this is the path a default installation runs. Every 5 minutes (decision D6) the writer reads the block number and
   the logs, and with source A the traces. With source C it also reads the platform coin's balance of each own
   address, one request per address.
-- **With `multicall3_address`.** Every 60 seconds (proposed) one grouped call reads the balance of the platform
+- **With `multicall3_address`.** Every 60 seconds (decision D6) one grouped call reads the balance of the platform
   coin and of every enabled token for every own address, and the block number with them. It is the writer's own
   read: the platform's balance watch follows the activated address only. The two log reads, and with source A
   the two trace reads, run when a balance changed. They also run after a longest interval without a change
-  (proposed: 10 minutes), which finds a transfer in and a transfer out that left the balance as it was, and
+  (10 minutes), which finds a transfer in and a transfer out that left the balance as it was, and
   brings reorganizations to light.
 
 A balance that another part of the node already read, such as the balance watch of a single-key login, may serve
@@ -230,7 +230,7 @@ What a single piece of work costs:
 | The walk back, platform coin, source A | the same again |
 | A new address, or a token enabled later | one walk back of the same depth again, shared by all that became known in one pass |
 
-What the history adds per hour while nothing happens, with the proposed intervals:
+What the history adds per hour while nothing happens, with the decided intervals:
 
 | Setup | Balance reads | Logs and block number | Per hour |
 |---|---|---|---|
@@ -272,10 +272,10 @@ Rules that hold for every step:
 | Step | What | Depends on |
 |---|---|---|
 | 0 | Measure on the nodes of the coins file which serve `trace_filter`, the log window and lookback each allows, and whether a filter with several contracts and several addresses is taken. **Done on 2027-01-02 for six chains; section 8 has the figures** | none |
-| 1 | CRD text (a new section of ch.35, written on the clean side) for sections 3.1 to 3.6, 3.8 and 3.9. Code: the writer for token transfers from logs with the pass of section 3.6 and the rules of section 4, the log-window helper's filter on indexed members with its own window state, the store, the v2 method for a single-key login, history on for tokens of the v2 activation route. The platform coin has no history yet after this step | decisions D2 to D4 and D6 |
-| 2 | The platform coin: source A where a node serves it; sources C and D elsewhere, with the data fee of a rollup's receipt; the fee row for a token transfer | decisions D1 and D5; step 1 |
+| 1 | CRD text (a new section of ch.35, written on the clean side) for sections 3.1 to 3.6, 3.8 and 3.9. Code: the writer for token transfers from logs with the pass of section 3.6 and the rules of section 4, the log-window helper's filter on indexed members with its own window state, the store, the v2 method for a single-key login, history on for tokens of the v2 activation route. The platform coin has no history yet after this step | the Spec Reader round of decision D4 |
+| 2 | The platform coin: source A where a node serves it; sources C and D elsewhere, with the data fee of a rollup's receipt; the fee row for a token transfer | step 1 |
 | 3 | The `target` for an HD login: every known address in the writer, and the row filter by account and by address in the answer | the UTXO lane's `target` type and its naming rule for the store |
-| 4 | Optional, with its own decision: source B, an explorer's account listing, per chain | decision D1 |
+| 4 | Optional, with its own decision: source B, an explorer's account listing, per chain | its own decision |
 | 5 | Lab rows on a test network and on one main network with public nodes; rows in `RELOADED_VS_GLEEC.md` and `docs/GLEEC_COMPATIBILITY.md`; the API reference | steps 1 to 3 |
 
 Each code step is one PR with its CRD note, built by the coder from a brief, and reviewed before it merges.
@@ -292,41 +292,34 @@ is checked to compile and to answer as before.
 
 ## 6. Decisions
 
-Open, for the maintainer:
+Decided on 2027-01-02:
 
-- **D1. The source for the platform coin.** (a) `trace_filter` where served, else balance change with a block
-  scan and the node's own sends; an explorer listing later as its own step. *Proposed.* It needs no second
-  service and no key, and works with every node of the coins file. (b) `trace_filter` only, as the legacy
-  history; on other nodes the platform coin has no v2 history. (c) An explorer listing first. It gives the whole
-  history at the lowest request cost, at the price of a service and a key per chain, as the TRON history has.
-- **D2. How far back the history goes.** (a) 90 days by default, with a setting of the coin for another depth or
-  for the whole chain. *Proposed.* (b) The whole chain always. Section 4 has the cost. (c) From the activation
-  on only.
-- **D3. The store.** (a) The coin's history store with the filter and paging in memory, as for the other
-  families. *Proposed.* One path for every family, shared with the UTXO target work. (b) The SQL history store
-  with its address index, as Tendermint. It pages and filters in the database, and would need a filter on a set
-  of addresses. Worth it only if lists grow past what memory paging serves well.
-- **D4. The legacy loops.** (a) The new writer replaces them, and the legacy `my_tx_history` reads the new rows.
-  *Proposed.* Row identifiers change, and a token transfer becomes one row per transfer instead of one per
-  transaction. Under an HD login the legacy method answers the rows of the activated address's account with the
-  amounts of the whole wallet (section 3.9). If this is chosen, a Spec Reader round on the reference's legacy EVM
-  history comes first, so that each visible difference is known and listed. (b) The legacy loops stay for the
-  legacy method and the new writer serves the v2 method only. Two writers and twice the requests when both are
-  used.
-- **D5. A fee row in the platform coin for a token transfer.** (a) Yes, as TRON, built with the platform coin's
-  history in step 2. *Proposed.* (b) No.
-- **D6. How often the writer looks** (section 4 has the figures). (a) Every 60 seconds with `multicall3_address`
-  and every 5 minutes without it. *Proposed.* A wallet that turns the history on wants a new transfer soon, and
-  the history is off unless `tx_history` asks for it. (b) Every 5 minutes on both paths: 24 requests per hour with
-  the grouped read. (c) A setting of the coin, with (a) as the default.
+- **D1. The source for the platform coin.** `trace_filter` where a node serves it, else the balance change with
+  the block search and the node's own sends (sources A, C and D of section 3.4). It needs no second service and
+  no key, and works with every node of the coins file. An explorer listing (source B) is a later step with its
+  own decision. Not chosen: `trace_filter` only, which leaves the platform coin without v2 history on most
+  public nodes; an explorer listing first, which needs a service and a key per chain.
+- **D2. How far back the history goes.** 90 days by default, with a setting of the coin for another depth or for
+  the whole chain. Not chosen: the whole chain always (section 4 has the cost); from the activation on only.
+- **D3. The store.** The coin's history store with the filter and paging in memory, as for the other families:
+  one path for every family, shared with the UTXO target work. Not chosen: the SQL history store with its
+  address index, as Tendermint. It is worth another look only if lists grow past what memory paging serves well.
+- **D4. The legacy loops.** The new writer replaces them, and the legacy `my_tx_history` reads the new rows. Row
+  identifiers change, and a token transfer becomes one row per transfer instead of one per transaction. Under an
+  HD login the legacy method answers the rows of the activated address's account with the amounts of the whole
+  wallet (section 3.9). A Spec Reader round on the reference's legacy EVM history comes before step 1, so that
+  each visible difference is known and listed. Not chosen: the legacy loops kept beside the new writer, with two
+  writers and twice the requests when both are used.
+- **D5. A fee row in the platform coin for a token transfer.** Yes, as TRON, built with the platform coin's
+  history in step 2.
+- **D6. How often the writer looks.** Every 60 seconds with `multicall3_address` and every 5 minutes without it
+  (section 4 has the figures). A wallet that turns the history on wants a new transfer soon, and the history is
+  off unless `tx_history` asks for it. Not chosen: every 5 minutes on both paths; a setting of the coin.
   What the interval means for source C: a pass spans the blocks of its interval, and source C can resolve a span
   only as deep as the node answers a balance at an older block (section 8: 100 blocks on 30 of 31 endpoints,
   1,000 blocks on 21). A 5-minute pass is 25 blocks at 12-second blocks and 150 at 2-second blocks. On a chain
   with sub-second blocks it is more than 1,000, so there source C on the default path ends mostly in the row
   without a transaction, and a shorter interval for such a chain costs more balance reads.
-
-Decided:
-
 - The reference serves no EVM coin through the v2 history method (CRD ch.05 §5.9B R35), so every rule of this
   plan is this project's own and is marked so in the CRD, in `RELOADED_VS_GLEEC.md` and in
   `docs/GLEEC_COMPATIBILITY.md`.
@@ -387,7 +380,7 @@ No platform of the default coins file sets `multicall3_address`.
 What follows for the plan:
 
 - Source A is the exception on public nodes, so sources C and D carry the platform coin for most users under
-  the proposal of decision D1.
+  decision D1.
 - Source C can halve a span of about 100 blocks on nearly every endpoint, and a longer one only on some; the
   writer learns the depth per node, as it learns the log window.
 - The path without a grouped balance read is the default, so section 4 gives its cost first.
