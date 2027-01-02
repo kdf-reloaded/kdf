@@ -11,6 +11,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Breaking changes and upgrade notes
 
+- **A Siacoin `withdraw` under an HD login now uses the address named in `from`.** Before, `from` was ignored and the
+  activated address paid. *Check any client that sends `from` with an SC withdraw under an HD login: it now gets that
+  address as the sender, or a refusal when the wallet does not know the address in this session.* A request without
+  `from` is unchanged. See "Siacoin" under "Added" below. Detail: PR #838.
 - **Every legacy-swap claim that the node sends itself on a standard UTXO coin or QTUM is now replaceable, and the
   setting `claim_replaceable` is gone.** The claim signals replaceability (BIP 125) with the lock time 0, and while it
   is pending its fee is raised out of the claimed amount on the existing schedule, at most 10 % of the claimed value.
@@ -144,11 +148,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `from` was ignored and the activated address paid, so a balance on any other address could be seen but not spent. A
   `from` that names an account the wallet does not hold is refused with `UnknownAccount`; an address the wallet has
   not created, the internal chain, or a path that is no Siacoin address path is refused with `UnexpectedFromAddress`.
-  Each refusal comes before any request to the node. A request without `from` builds the same transaction as before,
-  and under a single-key login `from` is still ignored. Swaps keep the activated address. *A client that sent `from`
-  with an SC withdraw under an HD login now gets that address as the sender, or a refusal if the wallet does not know
-  it.* Detail: PR #838; CRD ch.20 R-W1, note of 2027-01-02, and T-W8 to T-W13; CRD ch.05, note of 2027-01-02 in
-  §5.9B; plan `hd-key-unification`, item H6; `docs/GLEEC_COMPATIBILITY.md`.
+  Each refusal comes before any request to the node. The wallet keeps its Siacoin accounts in memory and activation
+  creates none: after every start, create the account again with `task::create_new_account::init` and let its scan, or
+  `task::scan_for_new_addresses::init`, find the addresses, before a `from` can name one of them. Until then every
+  `from` is answered `UnknownAccount`, also one that names the activated address. A request without `from` builds the
+  same transaction as before, and under a single-key login `from` is still ignored. Swaps keep the activated address.
+  *A client that sent `from` with an SC withdraw under an HD login now gets that address as the sender, or a refusal
+  if the wallet does not know it.* Detail: PR #838; CRD ch.20 R-W1, note of 2027-01-02, and T-W8 to T-W13; CRD ch.05,
+  note of 2027-01-02 in §5.9B; plan `hd-key-unification`, item H6; `docs/GLEEC_COMPATIBILITY.md`.
 
 ### Changed
 
