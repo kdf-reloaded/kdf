@@ -560,8 +560,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   each coin family, when events and error events are sent, and which addresses are watched under an HD wallet. They
   also record the maintainer decision of 2027-01-02: every coin gets the reference payload, a list of `{ticker,
   address, balance}` entries, and the reference request field next to this project's own. The notes say which of this
-  project's additions stay and which points the decision left open. The decision is not built yet. No code changed.
-  Detail: PR #837.
+  project's additions stay and which points the decision left open. Of the decision, only the watched address set of a
+  UTXO coin over Electrum is built so far. No code changed. Detail: PR #837.
 - **The CRD has the rules for a note reserved for each maker order of a shielded coin.** Chapter 39, section
   39.8.0.8, states how a maker order of ARRR holds a note of its own: the reservation and its size, the preparation
   by a split or a merge, partial fills, updates and cancels, failures, the new `reserved_by_orders` balance field and
