@@ -273,16 +273,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   taker payment took its fee out of the funding, so the maker received that much less. The taker funding now holds a
   premium on top of the volume and the dex fee, the taker's own fee of that spend and at least its node's minimum
   relay fee for it, and the taker payment holds the volume and the dex fee exactly. A taker whose node does not give
-  that fee cannot start such a swap or place such an order. The maker checks that the premium is at least its node's
-  minimum relay fee for the spend and more than zero. It reads that fee again for up to 60 seconds while the read
-  cannot be made, asks another Electrum server after an error answer, and pays only within 150 seconds after the
-  funding arrived, which keeps it inside the taker's 180-second wait when the funding reaches the maker within 30
+  that fee cannot start such a swap, place such an order or preview it. The maker checks that the premium is at least
+  its node's minimum relay fee for the spend and more than zero. It reads that fee again for up to 60 seconds while
+  the read cannot be made, asks another Electrum server after an error answer, and pays only within 150 seconds after
+  the funding arrived, which keeps it inside the taker's 180-second wait when the funding reaches the maker within 30
   seconds of its send. A funding without a premium, from a node built before this change or from a swap resumed from
   such a record, is refused before the maker pays, and the taker refunds it. The balance checks of `buy`, `sell` and
-  the swap start count the premium; `trade_preimage` lists it as the new member `fee_to_spend_taker_funding` and
-  counts it in `total_fees`; `my_swap_status`, `my_recent_swaps` and `active_swaps` show it. Legacy swaps are
-  unchanged. Detail: PR #811; plan `v2-swap-start-path` section 3 item 12; CRD ch.15, status note of 2027-01-01 after
-  R22; CRD ch.52, second status note of 2027-01-01 after R12 and status note of 2027-01-01 after R17.
+  the swap start, and the taker's room check before the start, count the premium, which the taker reads once;
+  `trade_preimage` lists it as the new member `fee_to_spend_taker_funding` and counts it in `total_fees`;
+  `my_swap_status`, `my_recent_swaps` and `active_swaps` show it. Legacy swaps are unchanged. Detail: PR #811 and PR
+  #819 (the room check); plan `v2-swap-start-path` section 3 item 12; CRD ch.15, status note of 2027-01-01 after
+  R22; CRD ch.52, second status note of 2027-01-01 after R12, status note of 2027-01-01 after R17 and status note of
+  2027-01-02 after R5.
 
 ### Fixed
 
@@ -429,6 +431,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   next refresh and writes one warning line. Every other update error still cancels the order, as before. Detail: PR
   #804; CRD ch.42, status note of 2026-12-31 after R42.3.2.
 
+#### Solana
+
+- **A Solana withdraw that the network would refuse for its rent-exempt minimum is now refused at once.** A Solana
+  account that holds any SOL must hold at least the rent-exempt minimum of its size, which the node states. A SOL
+  withdraw that would leave less than that, but more than nothing, now answers `NotSufficientBalance`
+  with the minimum added to `required`; sending the whole balance with `max` still works. SOL sent to an address
+  that has no account yet must be at least the minimum, or the answer is `AmountTooLow` with the minimum as
+  `threshold`. An SPL token withdraw whose fee and rent would leave the SOL balance under the minimum answers
+  `NotSufficientPlatformBalanceForFee` with the minimum added to `required`. Before, such a withdraw was built and
+  answered normally, and the node refused it when it was sent. Detail: PR #815; plan `solana-support`, package
+  S6c; CRD ch.40, status note of 2027-01-01 after the finding "No rent guard on SOL" of R40.6B.10, and after
+  R40.6D.14.
+
 ### Tests
 
 - **A test on a local EVM chain counts the requests of a client loop.** It activates a platform coin and a token
@@ -494,6 +509,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   taker job works with the current claim of the taker payment, also after the maker raised the fee of that claim
   (built in PR #809). Section 12 lists this as built, and the open point it named before is gone. No code changed.
   Detail: PR #810.
+- **The watcher architecture document describes the version-two amounts as built.** Section 4.3 of
+  [`docs/WATCHER_ARCHITECTURE.md`](docs/WATCHER_ARCHITECTURE.md) follows PR #811: the taker funding holds a premium
+  that pays the spend of the funding, the taker payment holds the volume and the dex fee exactly, and the maker pays
+  only within 150 seconds after the funding information arrived. The section says what a watcher sees of these
+  amounts and how a taker funding job ends when the maker does not pay. Section 12 lists this as built, and section
+  7.9 names the refund exit of one wait. No code changed. Detail: PR #814.
 - **The network configuration says what a UTXO coin read through its own daemon needs.** The new section [A UTXO coin
   read through its own daemon](docs/NETWORK_CONFIG.md#a-utxo-coin-read-through-its-own-daemon) names the daemon's
   wallet with the node's address in it, the import of each swap payment's address with `importaddress`, and the legacy
@@ -507,7 +528,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   2027-01-01 (steps 0(a), 0(b), 0(d) and 0(e)): a transaction that pays only Ironwood outputs is listed in compact
   blocks, so the walk's negative answer covers Ironwood spends too. Every published server that answered keeps its
   transaction index. A lookup takes tens of milliseconds, and a walk costs about 0.23 lookups per block. Step 0(c)
-  stays open; in PR #812.
+  stays open; in PR #812. Step 1, the rules in CRD ch.39 §39.11.5B (sources and their order, the match, when the walk
+  may answer "not spent", the transaction-index probe, the walk cache, the mempool step and the later retirement of
+  the Electrum fallback), in PR #813.
 - [`arrr-ironwood-compatibility`](docs/plans/arrr-ironwood-compatibility.md) — note of 2026-12-30: this project's
   maintainer reports that the Sapling deprecation is expected sooner than the Pirate team's answer of 2026-09-28
   said; in PR #785.
@@ -546,7 +569,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   system-wide VPN or Tor hides the address (section "Privacy" of the plan); in PR #796.
 - [`solana-support`](docs/plans/solana-support.md) — SOL and SPL swaps planned for 0.7.0, built and tested on devnet;
   mainnet swaps stay off while no mainnet swap program is deployed; steps S6c, S6b (Token-2022), S11c, S11d and
-  S11f, in PR #723.
+  S11f, in PR #723; S6c (the rent-exempt guard) done in PR #815.
 - [`token-swap-allowances`](docs/plans/token-swap-allowances.md) — new, parked: a configurable allowance for EVM and
   TRON token swaps, one `MM2.json` list matched by platform, coin and swap contract, kept for later because the node
   approves the maximum; in PR #817.
@@ -619,7 +642,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   #800. The taker's send-fee estimate covers its whole funding, in PR #801. Step 3, the faster repeats, in PR
   #802. The same estimate before the swap, in PR #805. Section 3 item 11: a version-two swap pays the dex fee of a
   legacy swap, also with KMD on netid 8762, in PR #807. Section 3 item 12: the taker pays the spend of its funding,
-  in PR #811.
+  in PR #811, and its room check counts the premium, in PR #819.
 - [`tendermint-activation-features`](docs/plans/tendermint-activation-features.md) — status note: item 6, the task
   form of `enable_tendermint_token`, is to be built in 0.7.0, mirroring `task::enable_erc20`; item 7, hardware
   signing, is parked until the Trezor firmware supports Cosmos; new section *Tendermint swaps on* (0.7.0), built on
