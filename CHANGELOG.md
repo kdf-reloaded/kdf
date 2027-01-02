@@ -819,6 +819,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   and keeps the legacy wallet where a daemon has one. The node uses a watch-only wallet of its own, named from its id,
   and an activation whose own address is not in the wallet fails with the import command (decisions 1 to 5, the
   maintainer's decisions of 2026-12-30).
+- [`external-funding-backend`](docs/plans/external-funding-backend.md) — new plan, in planning: a host wallet
+  as the funding source of a coin's swap payments; design input and open questions, no code. A second round with
+  the first host's answers: a hold per swap before either party pays, the outputs recomputed by the host from the
+  swap parameters, three reservation states, three modes of a stop and a recovery document; the relay of the node's
+  chain connection is dropped in favor of the node-wide proxy plan. A third round: in this mode the node starts no
+  wallet scan of its own and answers "funding backend not ready" with a reason, never zero; the socket session, the
+  first finality values, versioned templates and an interface that names no pool; own orders pause and resume from
+  the host's status answer; a report of the deadline of the next step a running swap needs the node online for
+  (E11); a section on a consensus upgrade of the chain. The first draft of the protocol document,
+  [`FUNDING_BACKEND_PROTOCOL.md`](docs/FUNDING_BACKEND_PROTOCOL.md), defines the status, hold and build calls; in
+  PR #620.
 - [`node-outbound-proxy`](docs/plans/node-outbound-proxy.md) — new, planning: an optional SOCKS5 proxy for every
   outbound connection of the node, with names resolved by the proxy, no direct connection when the proxy is
   unavailable, no destination filtering in the node, and the clock check off in that mode; six work packages; in
