@@ -540,6 +540,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Documentation
 
+- **The CRD has the rules for event streams in the reference frame.** Chapter 10, section 10.19A, states how every
+  event stream switches to the reference event frame `{"_type", "message"}` and the reference payloads: the `ERROR:`
+  prefix of an error event, the `ORDERBOOK_UPDATE:` identifier, the error names of the enable and disable methods, the
+  configuration key, a second connection, the heartbeat, the legacy swap event, and the task status and data request
+  events. Status notes in chapters 31, 39, 51 and 55 point to it. The maintainer's answers of 2027-01-02 to the plan's
+  thirteen questions are folded in. No code changed.
 - **The CRD has the rules for a note reserved for each maker order of a shielded coin.** Chapter 39, section
   39.8.0.8, states how a maker order of ARRR holds a note of its own: the reservation and its size, the preparation
   by a split or a merge, partial fills, updates and cancels, failures, the new `reserved_by_orders` balance field and
@@ -621,6 +627,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   claim fee is raised only after a new block. The stale-tip warning is added to every wait that depends on a chain's
   time. No order is announced, matched or started on a coin whose chain shows no new block for too long, with a
   measured block time per family.
+- [`event-stream-reference-frame`](docs/plans/event-stream-reference-frame.md) — new, planning (maintainer
+  decision of 2027-01-02): every event stream takes the reference frame and payloads. What changes, thirteen
+  questions answered by the maintainer as recommended, six steps, effort and risks. No code changed.
 - [`evm-call-grouping-and-caching`](docs/plans/evm-call-grouping-and-caching.md) — in progress: Stage 0 (request
   counters and the bot-loop test) in PR #727; Stage 1 items 1 to 6 (cached balance and allowance reads, the wider fee
   reuse) and the order loop's part of item 9 in PR #750; a progress note of 2026-12-31 under item 9 for the read of a

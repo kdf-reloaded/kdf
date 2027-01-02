@@ -123,6 +123,11 @@ separator before the dynamic component, no whitespace, no padding. They
 appear inside every SSE frame's JSON envelope as the `origin` field
 (R17).
 
+> **Status note (2027-01-02, clean side).** The order-book identifier becomes
+> `ORDERBOOK_UPDATE:<topic>`, two categories without an enable RPC are added
+> (`TASK:<task id>` and `DATA_NEEDED:<data type>`), and the identifier travels
+> in the frame's `_type` member, not in `origin`: §10.19A, R52 and R53.
+
 **R7.** The tag MUST derive equality, hashing, debug, serde, and clone.
 The hashable property is load-bearing: it is the registry key under
 which the broker deduplicates running streamers (R10).
@@ -222,6 +227,12 @@ and `<bool>` is the event's error indicator. No SSE event identifiers,
 no named SSE events, no retry directives, and no comment lines are part
 of the bound surface.
 
+> **Status note (2027-01-02, clean side).** For every streamer, the frame of
+> R17 is replaced by the reference frame `{"_type", "message"}`, with the
+> prefix `ERROR:` in `_type` for an error event: §10.19A R52. The
+> configuration key, a second connection, the disconnect and the queue are in
+> R54.
+
 **R18.** The response body MUST be a chunked stream produced by
 unfolding over the per-client receiver returned by `new_client`. When
 the underlying connection drops, the substrate MUST call
@@ -315,6 +326,13 @@ category verbatim. A later streamer-specific section MAY bind a more
 specific public error/status mapping when required for upstream
 interoperability; §10.18 does so for tx-history and §10.19 does so for
 shutdown-signal.
+
+> **Status note (2027-01-02, clean side).** Activation and deactivation
+> errors take the reference names and statuses: `EnableError` and
+> `DisableError` with HTTP 400, and `CoinNotFound`, `CoinNotSupported` and
+> `Internal` for the streamers that name a coin. An enable for a client that
+> is not connected, or that is already subscribed, is refused: §10.19A R55 and
+> R56.
 
 ## 10.10 Bound Concrete Streamers
 
@@ -932,6 +950,417 @@ the final `SHUTDOWN_SIGNAL` subscription removes the streamer, and a
 later process signal is not delivered to SSE clients unless a client has
 activated the streamer again before that signal is handled.
 
+## 10.19A The Reference Event Frame and Payloads (status note of 2027-01-02)
+
+*Status note (2027-01-02, clean side; the maintainer decision of 2027-01-02;
+the reference as read at the rows `v3.0.0-beta` and `v2.6.0-beta` of [chapter
+02](02-baseline-state.md) §2.15A, taken from two Spec Reader notes that passed
+the KDF Dirty Gate; this text passed the KDF Dirty Gate on 2027-01-02, measure
+0.03). Not built as of this note.* The maintainer decided on 2027-01-02 that
+every event streamer of this repository takes the reference event frame and
+the reference payloads, so that a client written for the reference can read
+this repository's streams. On the same date the maintainer answered the
+thirteen questions of the plan
+[`event-stream-reference-frame`](../plans/event-stream-reference-frame.md) as
+that plan recommended. This section binds the switch and those answers. It
+changes no sentence above: it replaces, by addition, the rules that §10.19A.9
+lists. The two rows agree on every subject of this section; the only
+difference between them in the streaming area is the EVM token balance under
+an HD wallet, which belongs to the balance stream's payload and is not bound
+here. Nothing here was observed on a running node. Each rule says whether it
+follows the reference or is Reloaded-original.
+
+### 10.19A.1 The frame
+
+**R52.** *(Reference.)* Every event, on every transport, MUST be a JSON object
+with exactly two members, in this order:
+
+- `_type`: the event's streamer identifier (R53) for a normal event, and the
+  text `ERROR:` followed by that identifier for an error event;
+- `message`: the event's JSON message body, verbatim.
+
+The object has no `origin`, `payload` or `error` member. On the native HTTP
+transport each event MUST be the byte sequence
+
+```
+data: {"_type":"<identifier>","message":<message JSON>} \n\n
+```
+
+that is, the JSON text, one space, and the blank line. No SSE event
+identifier, named event, retry directive or comment line is sent. A client
+that wants a keep-alive enables the heartbeat streamer (R57). The in-process
+event keeps its error indicator of R4; only the form on the wire changes.
+This replaces the frame of R17 and the `origin` sentence of R6.
+
+### 10.19A.2 Streamer identifiers
+
+**R53.** *(Reference.)* The streamer identifiers MUST be exactly these eleven
+forms, byte for byte, with the rules of R6 on case, separator and whitespace:
+
+| Category | Enable RPC | Identifier |
+| --- | --- | --- |
+| Heartbeat | `stream::heartbeat::enable` | `HEARTBEAT` |
+| Balance | `stream::balance::enable` | `BALANCE:<ticker>` |
+| Network | `stream::network::enable` | `NETWORK` |
+| Swap status | `stream::swap_status::enable` | `SWAP_STATUS` |
+| Order status | `stream::order_status::enable` | `ORDER_STATUS` |
+| Order book | `stream::orderbook::enable` | `ORDERBOOK_UPDATE:<topic>` |
+| Fee estimation | `stream::fee_estimator::enable` | `FEE_ESTIMATION:<ticker>` |
+| Transaction history | `stream::tx_history::enable` | `TX_HISTORY:<ticker>` |
+| Shutdown signal | `stream::shutdown_signal::enable` | `SHUTDOWN_SIGNAL` |
+| Task status | none (R65) | `TASK:<task id>` |
+| Data request | none (R66) | `DATA_NEEDED:<data type>` |
+
+The order-book identifier replaces `ORDERBOOK:<topic>` of R6, R22 and R24 in
+the enable answer, in `_type`, and in the string `stream::disable` accepts.
+The topic is unchanged: the pair's peer-to-peer order-book topic
+([chapter 32](32-orderbook-p2p-and-trie.md)). The last two categories have
+no enable RPC and no subscription; R65 and R66 say who receives them.
+
+### 10.19A.3 Connection and configuration
+
+**R54.** *(Reference unless marked.)* The endpoint and its `id` parameter stay
+as in R16. In addition:
+
+1. *Configuration key.* The node MUST read the optional top-level
+   configuration object `event_streaming_configuration` with two optional
+   members: `access_control_allow_origin`, the value of the CORS header, and
+   `worker_path`, used by the browser build only (R67), default
+   `event_streaming_worker.js`. When the object is present, the CORS header
+   MUST be its `access_control_allow_origin`, and `*` when that member is
+   absent. *(Reloaded-original.)* When the object is absent, the
+   endpoint stays on and the CORS header follows R28, where the reference
+   turns the endpoint off and answers HTTP 500.
+2. *A second connection.* A connection whose `id` is already
+   connected MUST be answered HTTP 500 with a plain-text body. The first
+   connection is not disturbed and keeps its subscriptions.
+3. *Disconnect.* When a connection ends, the client MUST be removed with all
+   its subscriptions, and a streamer whose last client left stops. This is
+   R18 restated, with the test T10.19A.6.
+4. *Queue.* A client that reads slowly MUST have up to 1024 events
+   queued; events beyond that are dropped for that client only, as R13 says
+   for its bound. This replaces the 256 of R12 and R13.
+5. *Headers.* *(Reloaded-original.)* The `Connection: keep-alive` header of
+   R16 stays. The reference sets none; a client does not see the difference.
+
+### 10.19A.4 Enable and disable
+
+**R55.** *(Reference unless marked.)* Every enable RPC:
+
+1. *Request.* Carries `client_id`, an unsigned 64-bit integer, optional with
+   default 0, except in `stream::orderbook::enable`, where it is required. The
+   streamer's own fields sit beside it at the same level (R22).
+2. *Success.* Answers the R22 envelope, `{"streamer_id": "<identifier>"}`.
+3. *Refusals every streamer shares.* Each of these fails with
+   `EnableError`, HTTP 400, with a text in `error_data`:
+   - (a) the client id has no open event-stream connection;
+   - (b) this client is already subscribed to this streamer;
+   - (c) the streamer could not start; the text carries the reason;
+   - (d) the client disconnected while the streamer was starting.
+4. *Coin-bound refusals.* The streamers that name a coin fail with
+   `CoinNotFound` (HTTP 404, no `error_data`) for a coin that is not
+   activated, with `CoinNotSupported` (HTTP 501, no `error_data`) for a coin
+   the streamer does not serve, and with `Internal` (HTTP 500) when the coin
+   lookup itself fails.
+5. *Decoding.* A request that cannot be decoded fails before any of this,
+   with the dispatcher's own error, as today. The balance stream is the one
+   exception *(reference)*: an unknown key inside its `config` fails with
+   `EnableError`, HTTP 400.
+6. *Joining.* A second client that enables a running streamer joins it.
+   Nothing restarts, the joining client gets no extra event, and the
+   configuration it sent is ignored: the configuration of the client that
+   started the streamer stays.
+
+These names and statuses replace `InitFailed` with HTTP 500 of R23 and the
+error names of R29.1, R38.1, R41 and R49; the statuses of R29.1, R38.1 and R41
+already agree. R23's single activation category for streamers without a
+specific surface becomes `EnableError` with HTTP 400.
+
+**R56.** *(Reference.)* `stream::disable` keeps the request, the success
+answer and the scope of R21. In addition:
+
+- `streamer_id` MUST have one of the eleven forms of R53; any other string
+  fails at request decoding.
+- Both refusals of R21 (a client that is not connected, a streamer that is not
+  running) MUST be `DisableError`, HTTP 400, with a text.
+- A `TASK:` or `DATA_NEEDED:` identifier passes decoding. No streamer of
+  either form ever runs, so the call answers `DisableError` as for a streamer
+  that is not running.
+
+### 10.19A.5 Payloads, streamer by streamer
+
+**R57.** *Heartbeat.* *(Reference unless marked.)*
+
+- *Request:* `client_id` and `config`. `config` has one member,
+  `stream_interval_seconds`, a JSON number of seconds, fractions accepted,
+  default 5. Any other key in `config` fails at decoding. *(Reloaded-original.)*
+  `config` may be left out, which selects the default, where the
+  reference requires it; the top-level `interval_secs` of this repository
+  stays as an alias for the same value, in whole seconds; an interval below
+  1 second, a negative one included, is raised to 1 second. When a request
+  carries both `config.stream_interval_seconds` and `interval_secs`, the
+  `config` value applies.
+- *Message:* `{}`, an empty object. No error event.
+- *When:* one event at once when the streamer starts, then one per
+  interval. *(Reloaded-original.)* The first event is sent after the
+  starting client's subscription is recorded, so that client receives it;
+  at the reference it can be lost.
+
+**R58.** *Network.* R29 to R32 stay, with three changes: the frame (R52); the
+activation error name `EnableError` (R55); and the first snapshot is
+taken at once when the streamer starts and always sent (reference), not one
+interval later. *(Reloaded-original.)* `config` may still be left out.
+
+**R59.** *Swap status.* *(Reference unless marked.)*
+
+- *Request:* `client_id` only. Other members are ignored.
+- *Message:* `{"swap_type": <tag>, "swap_data": {"uuid": <swap uuid>,
+  "event": <event>}}`, one stream for every swap of the node:
+
+  | `swap_type` | `event` |
+  | --- | --- |
+  | `MakerV1`, `TakerV1` | the saved-event object of a legacy swap, `{"timestamp": <milliseconds>, "event": {"type": <name>, "data": <data>}}`: the object that one entry of `events` has in the swap's saved record and in `my_swap_status`. `data` is absent for an event that has none. |
+  | `MakerV2`, `TakerV2` | `{"event_type": <name>, "event_data": <data>}`; `event_data` is absent for an event that has none. |
+
+  For a legacy swap the event name is at `swap_data.event.event.type` and its
+  time at `swap_data.event.timestamp`. The bare `{"type", "data"}` object this
+  repository sends today becomes the inner `event`.
+- *When:* one event for each new event a running swap of this node produces,
+  in order. Nothing is sent at enable, and events a swap had before a
+  restart are not sent again when it resumes. A failed step is a normal event
+  whose name is that step's failure event; there is no error event.
+- *(Reloaded-original.)* The redaction of
+  [chapter 51](51-legacy-v1-swap-state-machine.md) §51.6I, status note of
+  2026-12-07, item 2, stays and applies to the inner event: the blanked fields
+  keep their names and types, so a reference client still parses the event.
+
+**R60.** *Order status.* *(Reference; as built.)* Request `client_id` only.
+Message `{"order_type": <tag>, "order_data": <match>}`:
+
+| `order_type` | Sent when | `order_data` |
+| --- | --- | --- |
+| `MakerMatch` | this node, as maker, answered a taker's request with a reservation | maker match; `connect` and `connected` are null |
+| `TakerMatch` | this node, as taker, accepted a maker's reservation and sent its connect message | taker match; `connected` is null |
+| `MakerConnected` | this node, as maker, received and confirmed the taker's connect message | maker match; `connect` and `connected` are set |
+| `TakerConnected` | this node, as taker, received the maker's confirmation | taker match as stored before the confirmation |
+
+A maker match is `{request, reserved, connect, connected, last_updated}` and a
+taker match `{reserved, connect, connected, last_updated}`: the objects the
+values of `matches` have in `my_orders` and `order_status`, with the same
+number form. Nothing is sent when an order is created, updated, cancelled or
+finished, or at enable. No error event.
+
+**R61.** *Order book.* *(Reference; as built except the identifier.)*
+
+- *Request:* `client_id`, `base`, `rel`, all required.
+- *Identifier:* `ORDERBOOK_UPDATE:<topic>` (R53). A request for (`base`,
+  `rel`) and one for (`rel`, `base`) name the same streamer; `base` and `rel`
+  inside each item tell the directions apart.
+- *Message:* `{"order_type": <tag>, "order_data": <data>}`, where
+  `NewOrUpdatedItem` carries `{pubkey, base, rel, price, max_volume,
+  min_volume, uuid, created_at}` (`price`, `max_volume` and `min_volume` in
+  the rational array form of the order-book RPCs' `_rat` members,
+  `created_at` in seconds) and `RemovedItem` carries the order's uuid as a
+  string.
+- *When:* each time an order of the pair is added to the node's order book,
+  changed in it, or removed from it. There is no snapshot at enable: a client
+  that needs the present state calls `orderbook`. No error event.
+- *(Reloaded-original.)* An event is sent only for a presentable order:
+  [chapter 59](59-legacy-ordermatch-negotiation.md) R59.4C.3 keeps both the
+  new-or-updated and the removed event out for an order that is not
+  presentable, judged when the event would be sent.
+- *Refusals:* `EnableError` (R55) when `base` or `rel` is a wallet-only
+  ticker or the topic subscription fails. A coin that is not activated is not
+  refused for that reason alone.
+
+**R62.** *Fee estimation.* R33 to R38 stay, with these changes:
+
+- *Errors (reference):* the names of R55 items 3 and 4. *(Reloaded-original.)*
+  A TRON-family coin stays refused with HTTP 501
+  ([chapter 21](21-tron-integration.md) §21.11 D7), now as `CoinNotSupported`.
+- *Error events (reference):* `_type` `ERROR:FEE_ESTIMATION:<ticker>`. When
+  the estimate cannot be converted to gwei, `message` is `{"error": <text>}`.
+  When the estimate cannot be obtained, `message` is the node's
+  serialized error object, the members of an mmrpc 2.0 error answer
+  (`error`, `error_path`, `error_trace`, `error_type`, `error_data`). The
+  streamer carries on after either.
+
+**R63.** *Transaction history.* R39 to R45 stay, with these changes: the names
+of R55 items 3 and 4, and the error event of R44 carried as
+`ERROR:TX_HISTORY:<ticker>` with `{"error": <text>}`. *(Reloaded-original.)*
+The extra families this repository accepts (QRC20, SLP and Tendermint tokens)
+stay; a reference client never asks for them.
+
+**R64.** *Shutdown signal.* R46 to R51 stay, with these changes: the three
+refusals of R49 become `EnableError` (R55 item 3), and a request member other
+than `client_id` is ignored, not refused (reference). *(Reloaded-original.)*
+The node still waits until the event is sent before it starts to stop (R50).
+
+**R65.** *Task status (no enable RPC).* *(Reference.)*
+
+- Every task-managed RPC `task::<name>::init` already takes an optional
+  top-level `client_id`, default 0
+  ([chapter 55](55-coin-activation-wire-contract.md) R55.2.2). The node
+  MUST send that task's status changes straight to that client, whatever it
+  is subscribed to. This holds for every task family.
+- *Event:* `_type` `TASK:<task id>`, with the id the `init` call returned.
+  `message` is the object `task::<name>::status` returns as its result for
+  that task, `{"status": <tag>, "details": <value>}`, with `status` one of
+  `InProgress`, `UserActionRequired`, `Ok`, `Error`. No error event: a failed
+  task is a normal event with `status` `Error`.
+- *When:* at every status change after the task started: each new
+  in-progress step, each request for a user action, and the final `Ok` or
+  `Error`. The initial status is not sent, and a cancelled task sends
+  nothing.
+- If no client with that id is connected, the update is dropped and the task
+  is not affected. A client connected with id 0 therefore receives the events
+  of every task started without a `client_id`.
+- Reading a status through the stream does not forget a finished task; the
+  `status` RPC still answers it.
+
+This closes chapter 55 D55.1.
+
+**R66.** *Data request (no enable RPC).* *(Reference.)* The `DATA_NEEDED:`
+event of [chapter 31](31-central-application-context.md) R19 MUST be sent to
+every connected client, whatever it is subscribed to. Its message stays that
+of chapter 31 R19.
+
+**R67.** *Browser build.* D1 stays deferred (maintainer decision of
+2027-01-02). The reference, when `event_streaming_configuration` is present,
+creates a shared worker from `worker_path` at node start and posts every event
+to its message port as the JSON text of the R52 object, with one client, id 0.
+A build of that delivery takes this shape.
+
+**R68.** *Streams that belong to a coin.* *(Reference.)* The balance,
+fee-estimation and transaction-history streamers end when their coin is
+disabled, with no event. A later enable for the same ticker starts a new
+streamer. The other streamers run for the life of the node.
+
+### 10.19A.6 What stays this repository's own
+
+*(Reloaded-original.)* These stay and are not reference behavior: the balance
+stream's own additions, whose payload is bound separately; the lenient
+`config` of R57 and R58; the `interval_secs` alias, the 1-second floor and the
+precedence of `config` in R57; the endpoint without the configuration key
+(R54 item 1); the `Connection` header (R54 item 5); the redaction of R59; the
+filter on presentable orders in R61; the extra families of R63; the TRON
+refusal of R62; the wait before stopping in R64; the first heartbeat sent
+after the starting client's subscription (R57).
+
+These rules of other chapters bind a stream and stay in force:
+
+- [chapter 51](51-legacy-v1-swap-state-machine.md) §51.6I, the status note of
+  2026-12-07, item 2 (the redaction), and the status note of 2026-12-12 (the
+  amounts of a swap at the decimals of their coins, in the stream as well);
+- [chapter 52](52-swap-v2-state-machine.md), the status note of 2026-12-22,
+  item 7 (a version-two swap's stream events in the written form of its
+  item 3);
+- [chapter 38](38-utxo-coin-maintenance-and-features.md) R38.6.5 and
+  [chapter 18](18-tendermint-ibc-htlc.md) §18.7.3 (what triggers a balance
+  event);
+- [chapter 59](59-legacy-ordermatch-negotiation.md) R59.4C.3 (only
+  presentable orders in the order-book stream);
+- [chapter 39](39-zcash---z_coin-shielded-coin.md) R39.8.0bq item 3 (a change
+  event when the list of reserved notes changes). It waits: it needs an
+  identifier of its own, a twelfth form of R53, which a later note binds with
+  its payload. Until then no such event is sent, and the wallet polls the
+  method, as that item allows.
+
+### 10.19A.7 Tests
+
+**T10.19A.1** *Frame.* Enable the heartbeat for a connected client. The body
+matches `^data: \{"_type":"HEARTBEAT","message":\{\}\} \n\n` for every frame.
+This replaces T5.
+
+**T10.19A.2** *Error event.* A fee streamer whose estimator fails sends an
+event whose `_type` is `ERROR:FEE_ESTIMATION:<ticker>`, and the streamer
+sends its next estimate afterwards.
+
+**T10.19A.3** *Enable refusals.* An enable for a client id with no open
+connection, and a second enable of the same streamer by the same client, each
+fail with `EnableError`, HTTP 400, and start no streamer.
+
+**T10.19A.4** *Disable.* `stream::disable` for a client that is not connected
+and for a streamer that is not running each fail with `DisableError`, HTTP
+400. A `TASK:` identifier passes decoding and fails with `DisableError`. An
+unknown form fails at decoding.
+
+**T10.19A.5** *Second connection.* A second `GET /event-stream` with a
+connected id gets HTTP 500; the first connection keeps receiving its events.
+
+**T10.19A.6** *Disconnect.* A client that started a streamer disconnects. The
+streamer stops, and an enable by a new connection with the same id starts it
+again.
+
+**T10.19A.7** *Heartbeat request and timing.* `config.stream_interval_seconds`
+1.5 gives an event at enable and then one every 1.5 seconds, each with
+message `{}`. `interval_secs` 2 gives 2 seconds; an empty `config` gives 5.
+
+**T10.19A.8** *Order-book identifier.* The enable answer, every event's
+`_type`, and the `stream::disable` argument are `ORDERBOOK_UPDATE:<topic>`;
+`ORDERBOOK:<topic>` fails at decoding.
+
+**T10.19A.9** *Legacy swap event.* During a legacy swap, each event's name is
+at `swap_data.event.event.type`, and `swap_data.event.timestamp` equals the
+timestamp of the same event in the saved record.
+
+**T10.19A.10** *Task events.* Start `task::withdraw::init` with `client_id` 7
+while client 7 is connected and subscribed to nothing. Client 7 receives
+`TASK:<task id>` events ending in `Ok` or `Error`; a connected client 8
+receives none. The `status` RPC still answers the finished task.
+
+**T10.19A.11** *Data request.* A connected client with no subscription
+receives a `DATA_NEEDED:<data type>` event.
+
+**T10.19A.12** *Configuration.* With `event_streaming_configuration` `{}` the
+CORS header is `*`; with its `access_control_allow_origin` set, that value;
+without the key, the value of R28.
+
+**T10.19A.13** *Network first snapshot.* Enable the network stream with
+`stream_interval_seconds` 60. The first event arrives at once, not after 60
+seconds.
+
+**T10.19A.14** *Failed fee estimate.* A fee estimator that cannot obtain an
+estimate sends an `ERROR:FEE_ESTIMATION:<ticker>` event whose `message` has
+the members of an mmrpc 2.0 error answer, among them `error_type`.
+
+**T10.19A.15** *Shutdown-signal request.* `stream::shutdown_signal::enable`
+with a member other than `client_id` succeeds.
+
+**T10.19A.16** *Coin disabled.* A fee-estimation stream ends when its coin is
+disabled, without an event; a later enable for the ticker starts a new
+streamer.
+
+**T10.19A.17** *Joining.* A second client enables a running heartbeat with a
+different interval. Nothing restarts, the second client gets no extra event,
+and the interval of the first client stays.
+
+**T10.19A.18** *Queue.* A client that does not read receives at most 1024
+queued events; a client that reads receives every event.
+
+### 10.19A.8 Reading the earlier rules
+
+Where an earlier rule or test of this chapter names the `origin`, `payload` or
+`error` member, the `ORDERBOOK:` identifier, `InitFailed` or another error
+name that R55 or R56 replaces, the 256-event queue, or an event at the end of
+the first interval, it is read with this section.
+
+### 10.19A.9 Rules this section replaces, by addition
+
+R4 (on the wire only), R6 (the order-book string, the `origin` sentence, and
+two more categories), R12 and R13 (the queue bound), R16 (the HTTP 500 for a
+second connection, and the source of the CORS value), R17, R21 (the error
+names), R22 and R24 (the order-book identifier), R23, R26 (the error
+category), R28 (the configuration key it reads), R29.1, R31 items 1 to 3 (the
+first snapshot), R36 (the error event form), R38.1, R41, R44 (the error event
+form), R49, R51 (the frame sentence), and the tests T5, T9, T11, T14, T15, T16
+and T17 where they name the frame or an error name. D1 stays deferred (R67).
+In other chapters: [chapter 31](31-central-application-context.md) R19 (who
+receives the data-request event), [chapter
+51](51-legacy-v1-swap-state-machine.md) §51.6I (the form of the stream
+message), and [chapter 55](55-coin-activation-wire-contract.md) D55.1 (task
+status events); each has a status note of this date.
+
 ## 10.20 Provenance Footer
 
 - *Inputs:* the baseline workspace at the pinned baseline-revision
@@ -970,3 +1399,22 @@ activated the streamer again before that signal is handled.
   inputs are this repository's code and the cleared chapter 38 §38.6.4Q. It
   takes no forbidden-class input, so chapter 01 R38 is not engaged and no gate
   pass is required.
+- *Clean-side addition of 2027-01-02 (KDF Dirty Gate: PASS on 2027-01-02,
+  measure 0.03, no findings; extent: the reference event-streaming surface at
+  the row `v3.0.0-beta` (32 files), with the row `v2.6.0-beta` compared
+  mechanically and found identical there; method: reading plus mechanical
+  comparison; measure read on the chapter 01 R35 discretionary basis; after
+  review changes a second pass on the same date, PASS, measure 0.03, no
+  findings):* §10.19A, R52 to R68 and T10.19A.1 to T10.19A.18, and the three
+  status notes of that date after R6, R17 and R23. They record the
+  maintainer's decision of 2027-01-02 that every streamer takes the reference
+  event frame and payloads, and the maintainer's answers of that date to the
+  thirteen questions of the plan `event-stream-reference-frame`. Written by a
+  session that never read the forbidden corpus. The reference facts come from
+  two Spec Reader notes of 2027-01-02, at the rows `v3.0.0-beta` and
+  `v2.6.0-beta` of chapter 02 §2.15A, that passed the KDF Dirty Gate; the
+  facts about this repository come from the same notes and from the cleared
+  text of this chapter and of chapters 18, 31, 38, 39, 51, 52, 55 and 59. The
+  names given are public RPC names, request and event field names, streamer
+  identifiers, `error_type` values and configuration keys. No cleared sentence
+  of the chapter is changed.
