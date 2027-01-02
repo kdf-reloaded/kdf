@@ -271,6 +271,10 @@ struct LogsWindowState {
     next_background_id: AtomicU64,
     /// Seconds added to the clock that the refusal of a node reads. Only a test sets it.
     skip_clock_ahead_s: AtomicU64,
+    /// In a test, the UNIX seconds that clock starts from, taken when it is first read: the clock then moves only
+    /// when the test moves it, never with real time.
+    #[cfg(test)]
+    skip_clock_base_s: std::sync::OnceLock<u64>,
     /// The state of the filter route of each node that has been read through a filter, under the name `node_states`
     /// knows it by (CRD ch.17, status note of 2026-12-21 after R17.8.2, item 6). The lock is never held across an
     /// await.
@@ -866,9 +870,14 @@ impl LogsWindow {
         f(&mut states)
     }
 
-    /// The clock the refusal of a node reads, in UNIX seconds.
+    /// The clock the refusal of a node reads, in UNIX seconds. In a test it stands still from its first reading on and
+    /// moves only by [`Self::advance_skip_clock`].
     fn skip_clock_s(&self) -> u64 {
-        (now_ms() / 1000).saturating_add(self.0.skip_clock_ahead_s.load(AtomicOrdering::SeqCst))
+        #[cfg(not(test))]
+        let base = now_ms() / 1000;
+        #[cfg(test)]
+        let base = *self.0.skip_clock_base_s.get_or_init(|| now_ms() / 1000);
+        base.saturating_add(self.0.skip_clock_ahead_s.load(AtomicOrdering::SeqCst))
     }
 
     /// Moves the clock of the refusal forward by `seconds` (tests).
@@ -3344,6 +3353,27 @@ mod tests {
             nodes.forget_asked();
             nodes.read_on(0, 5_000, 7_499).unwrap();
             assert_eq!(nodes.ranges(), [(5_000, 5_999), (6_000, 6_999), (7_000, 7_499)]);
+        }
+
+        /// The clock of the refusal stands still in a test: real time that passes after a refusal does not make a try
+        /// due, so the margin of one second in the tests of this module holds however slowly they run.
+        #[test]
+        fn real_time_does_not_make_a_try_due_in_a_test() {
+            let nodes = nodes("GLR4C", &[A]);
+            nodes.set(A, |node| node.accepts = 0);
+            assert_single_block_refusal(nodes.read_on(0, 5_000, 5_999));
+            let refused_in_s = now_ms() / 1000;
+            nodes.forget_asked();
+            nodes.set(A, |node| node.accepts = ANY_RANGE);
+            nodes.window.advance_skip_clock(REFUSED_RETRY_S - 1);
+            wait_until("the next second of real time", || now_ms() / 1000 > refused_in_s);
+            assert_skipped(nodes.read_on(0, 5_000, 5_999));
+            assert_eq!(nodes.asked(), []);
+
+            // One more second of the test's clock makes the try due.
+            nodes.window.advance_skip_clock(1);
+            nodes.read_on(0, 5_000, 5_999).expect("the try is answered");
+            assert_eq!(nodes.ranges(), [(5_000, 5_000), (5_001, 5_999)]);
         }
 
         #[test]
