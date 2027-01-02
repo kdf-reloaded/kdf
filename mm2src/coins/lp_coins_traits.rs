@@ -1401,6 +1401,22 @@ pub trait TakerCoinSwapOpsV2: ParseCoinAssocTypes + CommonSwapOpsV2 + Send + Syn
     async fn refund_combined_taker_payment(&self, args: RefundTakerPaymentArgs<'_>)
         -> Result<Self::Tx, TransactionErr>;
 
+    /// The address the taker pays the maker at in the spend of the taker payment, the `maker_address` of
+    /// [`GenTakerPaymentSpendArgs`]. `negotiated` is the taker-coin address the maker sent in its negotiation, as the
+    /// maker wrote it; `maker_pub` is the maker's taker-coin public key of the same negotiation. The maker builds and
+    /// checks its payout with the address it sent, so the taker maps that value and never uses its own address there.
+    /// Every family maps it in its own way; the method has no default.
+    ///
+    /// # Errors
+    ///
+    /// A fixed text, which never contains `negotiated`, when the family refuses the value: it is empty, it does not
+    /// parse, or it names a kind of address the family does not pay the maker at.
+    fn maker_payout_address_v2(
+        &self,
+        negotiated: &str,
+        maker_pub: &Self::Pubkey,
+    ) -> Result<Self::Address, &'static str>;
+
     /// Whether this coin can skip taker payment spend preimage validation.
     /// Returns `true` for EVM coins that don't need preimage exchange.
     fn skip_taker_payment_spend_preimage(&self) -> bool { false }
