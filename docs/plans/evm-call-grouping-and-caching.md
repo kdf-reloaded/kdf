@@ -351,7 +351,7 @@ little.
 > Multicall3 step and measured in a simulated hour on one platform with a token and maker orders. They are parked,
 > not merged, because they cost more requests than they save:
 >
-> | Setup | Requests per hour | Token change seen within | Native change seen within |
+> | Setup | Requests per hour | One token change, seen after | One native change, seen after |
 > |---|---|---|---|
 > | Lifetime 60 s (the default), no signals | 72 | 58 s | 28 s |
 > | Lifetime 300 s, no signals | 24 | 178 s | 16 s |
@@ -359,10 +359,11 @@ little.
 > | Lifetime 300 s, signals in the other measured setups | 113 to 139 | 90 s | 16 to 192 s |
 >
 > The other setups are: no Multicall3 address, a node that refuses filters, a full filter pool, a filter lost at every
-> poll, and `eth_getLogs` only. With Multicall3, a refresh of the whole platform is one grouped call, so at a 300 s
-> lifetime the node sends about 24 requests an hour. Polling for logs at the shortest interval, 120 s, with two reads
-> per poll, costs about 60 requests an hour on its own, before the refreshes it triggers. The default 60 s lifetime
-> without signals is cheaper than every setup with signals and sees a native change sooner.
+> poll, and `eth_getLogs` only. The two right-hand columns each show one measured change. How soon it is seen depends on
+> where it falls between two reads, so the order of these figures between rows says little. With Multicall3, a refresh
+> of the whole platform is one grouped call, so at a 300 s lifetime the node sends about 24 requests an hour. Polling
+> for logs at the shortest interval, 120 s, with two reads per poll, costs about 60 requests an hour on its own, before
+> the refreshes it triggers. The default 60 s lifetime without signals is cheaper than every setup with signals.
 >
 > Signals can pay off only where the platform has no Multicall3 address: the same hour without an address sends 302
 > requests at the 60 s default, against 139 with signals at 300 s. An hour without an address at 300 s and without
