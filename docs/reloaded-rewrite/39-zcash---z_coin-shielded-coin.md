@@ -4613,6 +4613,11 @@ R39.8.0bh **Exclusion, and the order's own payment.**
    built, the payment is treated as one with too little spendable funds is today.
 3. *The in-flight exclusion is unchanged.* A note that an own unmined transaction spends stays out
    of every selection under §39.8.0.7, reserved or not.
+4. *A store that cannot be read.* The store is a side file, and it never stops a send that is not an
+   order's own payment: such a build goes on, leaves no note out and logs a warning, as every build
+   did before the store held reservations. The order's own payment fails, because it has no
+   fallback (item 2). The balance then reports no reserved amount (R39.8.0bo item 1), and a changed
+   start point is deferred (R39.8.0bp); neither fails for the store.
 
 R39.8.0bi **The size of a reserved note.**
 
@@ -4622,7 +4627,7 @@ R39.8.0bi **The size of a reserved note.**
 2. *A note that fits.* A free spendable note is reserved as it is when its value is at least
    `needed` and at most `needed` + max(1 % of the maximum volume, 10 × the fee). Of several such
    notes the smallest is taken; of notes of equal value, the one with the lowest transaction
-   identifier, then the lowest output index.
+   identifier in display byte order, then the lowest output index.
 3. *Otherwise,* a self-send makes a note of exactly `needed` (R39.8.0bj), by a split of one larger
    free note or by a merge of several smaller ones (R39.8.0bk). Several reserved notes for one order
    are never used.
@@ -4756,6 +4761,9 @@ R39.8.0bo **Balance.**
    - The start check of a swap of a reserved order checks that its note holds the swap's volume plus
      one fee, not `spendable`. Amounts locked by running swaps that pay from reserved notes are not
      subtracted from `spendable`, whose value already leaves those notes out.
+   - The room judgement of the chain pause (D39.8.0m) is given the lowered `spendable` for an order
+     or a send without a reservation. An order, or a swap of an order, that holds a note in the state
+     `reserved` is not asked: it has room by its note.
 
 R39.8.0bp **A changed start point waits while an order holds a reservation.** R39.8.0be applies
 also when an order of the coin holds a reservation in any state: the wallet database and the
