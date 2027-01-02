@@ -1,6 +1,6 @@
 # Plan: external funding backend (a host wallet funds the swap payments of a coin)
 
-**Status:** planning (second round, with the first host's answers; no code, no CRD chapter yet) — **Last reviewed:** 2026-12-30
+**Status:** planning (second round, with the first host's answers; no code, no CRD chapter yet) — **Last reviewed:** 2027-01-02
 
 > **Context:** the Pirate team asked (2026-12-12) for an optional mode in which a host wallet that
 > has already synced a shielded coin serves as that coin's wallet for the node, so that a user does
@@ -26,6 +26,10 @@
 > after the first irreversible payment; and the node's chain connection stays its own, optionally
 > through a node-wide proxy that is now a plan of its own
 > ([`node-outbound-proxy`](node-outbound-proxy.md)). The relay of the first draft is dropped.
+>
+> **A third round of answers** (2027-01-02) confirmed this shape and answered the four questions that
+> were open with the first host (the authentication of the socket, the finality values, the stop
+> modes, the template). They are worked in below and listed under "Decided in the third round".
 >
 > This document is input to a design pass. Nothing here is scheduled for a release, and no work
 > package starts implementation until the maintainer says so (see "Order of work").
@@ -77,7 +81,7 @@ in the node. A counterparty sees no difference.
 | Group | Node (KDF Reloaded) | Host wallet | Why |
 |---|---|---|---|
 | Sync and chain view | no wallet scan; its own chain view for swaps (tip, confirmations, HTLC detection) | syncs the wallet once | one sync instead of two is the purpose; the node still has to judge the chain itself |
-| Notes, balance, pools | asks the host; its orders follow the answer | holds the notes; reports spendable, reserved and available funds | only the wallet knows its notes, and which of them can fund a swap payment |
+| Notes, balance, pools | asks the host; its orders follow the answer; answers "funding backend not ready", never zero, while the host is not ready | holds the notes; reports spendable, reserved and available funds | only the wallet knows its notes, and which of them can fund a swap payment |
 | Hold per swap | asks for a hold before either party pays; declines the match if refused | holds an amount for the swap, against its own sends and other swaps; may reserve notes internally | a refusal after the counterparty paid its fee costs the counterparty that fee |
 | Input selection and reservation | none; keeps its ledger of amounts that swaps will need | selects and reserves at build time, durably, shared with its own sends; disjoint inputs for fee and payment | one authority, so that two engines never pick the same input |
 | Building, proving and signing the fee payment and the swap payment | states the outputs and the swap parameters they come from, the heights and the fee rule | recomputes the outputs from the parameters and refuses a mismatch; builds, proves, signs, returns the bytes | the spending key stays in one place; both sides check each other |
@@ -110,9 +114,31 @@ in the node. A counterparty sees no difference.
 - order of work: the proxy plan, E1 with the recovery document, and E10 are planned now; E2 to E7
   wait.
 
-**Still open** (see "Open questions"): the authentication protocol of the socket binding (the host
-proposes), the later finality rule, the details of the stop modes, and the design-pass points D1 to
-D9.
+**Decided in the third round** (2027-01-02, with the first host's answers):
+
+- the node starts no wallet scan of its own in this mode, and answers "funding backend not ready"
+  with a reason, never zero, while the host is not ready;
+- the socket binding is authenticated by a Noise handshake with a pre-shared key (the `NNpsk0`
+  pattern): 32 random bytes, new for every start of the node, handed over the inherited channel; no
+  request travels inside the handshake;
+- the first finality values of the shielded profile: final at 2 confirmations, expired when the
+  wallet has scanned one block past the expiry height and found the inputs unspent; the expiry stays
+  40 blocks after the target height;
+- the host alone decides when the inputs of a built transaction are spendable again; the node's own
+  rule closes only its saved requests;
+- the node learns of funds that are free again from **status** alone;
+- the three stop modes are enough; no call that cancels a waiting stop is added;
+- the recomputation by template is accepted, and templates are versioned, so that a changed contract
+  output is a new template and not a change of this protocol;
+- the funding interface names no pool;
+- an own order that the host's available funds no longer cover is paused while the host's pending
+  funds would cover it, and resumes from the **status** answer, by the per-order pause the node
+  already has; otherwise it is shrunk or canceled as today ("Host states");
+- the node reports, for every running swap, the deadline of the next step it has to be online for,
+  so that a host can show it ("The deadline the node reports", work package E11).
+
+**Still open** (see "Open questions"): what a consensus upgrade of the chain changes outside the
+funding interface (H5), the later finality rule, and the design-pass points D1 to D10.
 
 ## What exists today
 
@@ -155,6 +181,11 @@ Paths are under `mm2src/`.
 - **Two `.onion` lightwalletd servers are two hosts** *(2026-12-30)* for the rule of agreement
   between servers (ch.51 R100, counted by host name), so a coin with two such servers starts swaps
   without a trusted single server.
+- **A paused maker order exists** *(2027-01-02, at `dev` d4895899f)*. An own maker order that the
+  wallet cannot serve for the moment is paused, not canceled: it is not announced, keeps its own
+  reason in the node's answers, and is announced again when it resumes
+  (`mm2_main/src/lp_ordermatch/chain_pause.rs`). The shielded coin uses it while a swap's change is
+  not spendable yet (CRD ch.39 §39.8.0.8). This is not at the two read points above.
 - **A Noise implementation is already in the dependency tree** *(2026-12-30)*, through the
   peer-to-peer stack (`snow` in `Cargo.lock`).
 - **Nearest existing patterns of an outside signer:** a hardware wallet signs a UTXO funding
@@ -201,7 +232,10 @@ request carries the swap's context, and the host checks it against what its user
 
 ### Operations (protocol version 1)
 
-Names are placeholders until the protocol document is written.
+The first draft of the protocol document,
+[`FUNDING_BACKEND_PROTOCOL.md`](../FUNDING_BACKEND_PROTOCOL.md), defines **status**, **hold** and **build
+funding** (there `funding.status`, `funding.hold`, `funding.build`) with their members, errors, states
+and the templates of the recomputation. The other names here are placeholders until its next draft.
 
 1. **describe** — the protocol versions the host speaks and its optional capabilities (negotiated
    apart from the base version); the chain the host is on (a chain identifier the node compares
@@ -218,7 +252,9 @@ Names are placeholders until the protocol document is written.
 4. **receive address** — an address of the host for swap proceeds and refunds.
 5. **hold** — sets an amount aside for one swap (see "The hold"). The answer is yes, with a hold
    identifier, or a typed refusal.
-6. **release hold** — ends a hold whose swap ended before its last funding transaction was built.
+6. **release hold** — ends the steps of a hold that are not built, when the swap ended before its
+   last funding transaction was built; named by the hold identifier or by the identifier of the hold
+   request.
 7. **build funding** — the request carries an identifier chosen by the node (one per swap and step),
    the hold identifier, the purpose (fee or payment), the outputs in order, the swap parameters they
    come from, the validity fields, the fee rule and the swap's context. The host checks the request
@@ -242,7 +278,7 @@ There is no release of signed bytes (see "Reservation").
 - **Callbacks** (the linked library) carry the same JSON, so that there is one codec and one test
   suite for both bindings.
 - **Amounts** are integer decimal strings in atomic units. No floating point for an amount. A price is
-  an exact ratio of two atomic amounts, with the rounding rule stated in the protocol document.
+  the exact ratio of two atomic amounts and is never sent as a number, so nothing is rounded.
 - **Idempotency.** Before it sends a request that can lead to an irreversible step, the node persists
   the request identifier and a hash of its parameters in a canonical form (set in the protocol
   document, for example a JSON canonicalization scheme), so that the order of fields cannot change
@@ -288,7 +324,7 @@ are.
   legacy protocol), the host grants the hold only when it can fund both from independent spendable
   inputs, so that the payment never waits for the fee's change. Otherwise it refuses with a typed
   error that says the funds are sufficient but more spendable notes are needed. Splitting notes
-  ahead of a swap is a preparation the host offers its user, outside this protocol.
+  ahead of a swap is a preparation a host may offer its user, outside this protocol.
 - **Answer time.** A local operation of a few seconds: approval checks, spendability, selection and a
   durable record. No proof, no broadcast, no network round trip. A host that cannot answer within the
   matching timeout refuses.
@@ -300,20 +336,29 @@ are.
 - **End.** A hold becomes a reservation when the swap's last funding transaction is built; it is
   released when the swap ends before that, or when its authorization ends. Releasing a hold is always
   safe, since no bytes exist for it.
+- **A time limit and a release by request.** A hold ends step by step: a release ends the steps that
+  are not built, and never a built one. The request names a time from which the host may itself end
+  the steps that are still not built; the node sets it no earlier than the latest time at which the
+  swap can still ask for its last step. When a hold request gets no answer in time, the node declines
+  the match and releases by the request's identifier, since the hold may have been granted without
+  the node seeing the answer.
 
 ### Host states
 
 A host that runs is not always a host that may serve. The wallet read for this plan can be locked
 as a whole, have signing locked for one wallet, be switched to another of its wallets, run in a
 decoy mode that hides the real wallet, or be syncing again after a reset. **status** therefore
-answers with one of four states. The first host maps its modes as shown in the last column.
+answers with one of four states. Which of its modes a host maps to which state is its own choice.
 
-| State | Meaning | Balance | Hold, build funding | Look up, sent, receive address | The first host's modes |
-|---|---|---|---|---|---|
-| ready | synced and unlocked | answered | answered | answered | synced and ready |
-| catching up | syncing or rebuilding; height and hash say how far | answered, may be behind | refused | answered | syncing, rescanning |
-| signing locked | the wallet can be read, not spent from | answered | refused | answered | signing locked |
-| not available | the host does not serve now, and gives no reason | refused | refused | refused | app locked, another wallet selected, decoy mode |
+| State | Meaning | Balance (the host's answer) | Hold, build funding | Look up, sent, receive address |
+|---|---|---|---|---|
+| ready | synced and unlocked | answered | answered | answered |
+| catching up | syncing or rebuilding; height and hash say how far | answered, may be behind | a new one refused; a repeat answered from the record | answered |
+| signing locked | the wallet can be read, not spent from | answered | a new one refused; a repeat answered from the record | answered |
+| not available | the host does not serve now, and gives no reason | refused | refused, a repeat included | refused |
+
+The table is what the host answers to the node. What the node's own RPC answers in each state is
+the "Not ready" item below.
 
 - **"Not available" carries no reason on purpose.** A locked app, another wallet in front and a
   decoy mode look the same to the node, so the answer does not tell which of them it is.
@@ -323,12 +368,35 @@ answers with one of four states. The first host maps its modes as shown in the l
   activation in this mode. A host that answers with another identifier is treated as not available:
   its balance, address and transactions are never taken for the bound wallet's. In its RPC answers
   and its log the node reports this case with the same error as any other "not available".
-- **No remembered balance.** While the host is not available the node shows no balance for the coin
-  (an error that names the mode, not the last figure it saw), so that the node does not show what
-  the host withholds.
+- **"Not ready" is an error, never a zero.** While the host is in any state other than ready, the
+  node's `my_balance` for the coin and its checks of available funds answer with one typed error,
+  "funding backend not ready", that carries a reason: `syncing` (catching up), `locked` (signing
+  locked) or `unavailable` (not available, not reachable, or another wallet answers). The node never
+  reports a balance of zero for a host that is not ready, and never the last figure it saw, so that
+  it does not show what the host withholds.
+  - The checks are those of `setprice`, `update_maker_order`, `buy`, `sell`, `max_maker_vol`,
+    `max_taker_vol` and `trade_preimage`. They refuse with the error; none of them computes with
+    zero.
+  - The watch that shrinks or cancels maker orders after a balance change takes "not ready" as no
+    answer, not as an empty wallet. What happens to open orders while the host is not ready is
+    design point D2.
+  - The reason `unavailable` says nothing more, for the reason given above.
+  - The error and its reasons are part of the node's RPC, named in E7; the host's own states and
+    refusals are in the protocol document.
 - **A swap in flight goes on.** In every state the coin stays active for chain reads and for the
   spend and refund of an HTLC, and proceeds go to the stored address of the bound wallet. Only holds
   and funding wait for the ready state. The chain connection does not depend on the host state.
+- **Orders resume from the status answer.** While the host is ready and its available funds are
+  below what an own maker order needs (after a fill, for example, until the change is spendable),
+  the node looks at the pending figure of **status**: the funds the host expects to become spendable
+  without any action, its own change above all.
+  - When available and pending funds together cover the order, the order is paused with its own
+    reason and is not announced; when a later **status** shows the funds as available, it resumes.
+  - When they do not cover it, the order is shrunk or canceled, as an order of any coin is today
+    when its funds are gone.
+  - This is the per-order pause the node already has (see "What exists today"), with the rule it
+    applies to its own wallet's change, fed by the host's figures in place of the node's wallet. The
+    node applies no other rule to find out when funds are back.
 
 ### Outputs, validity and fee, in neutral terms
 
@@ -339,13 +407,22 @@ answers with one of four states. The first host maps its modes as shown in the l
 - The fee rule is a fixed amount, a rate, or "host decides, at most N"; the response states the fee.
 - A **family profile** in the protocol document says which output kinds, options and validity
   fields a family uses, how the host recomputes each output from the swap parameters (the script
-  template), what "spendable" means for it, and its parameters (the expiry delta, the pool of the
-  fee output, and the finality rule of "Reservation").
+  template), what "spendable" means for it, and its parameters (the expiry delta and the finality
+  rule of "Reservation").
+- **The interface names no pool.** It has no member for a pool, a note, a nullifier, an anchor or a
+  witness. The node says what has to be paid; which of its funds the host spends, and how it proves
+  and returns the change, is the host's matter under the chain's current rules. Where an output pays
+  an address, the address's own encoding says where the value goes.
+- **Templates are versioned.** A template has a name with a version, the node names it in the
+  request, and **describe** lists the templates a host knows. An output that has to change (for
+  example with a consensus upgrade of the chain) gets a new template; the protocol and the other
+  templates stay as they are. A swap keeps the template it started with.
 - **The shielded profile is the first.** The swap payment is `script` then `data` with no other
-  transparent output; the fee payment is one `address` output with memo and disclosure key, in the
-  pool the profile names (today Sapling, as the counterparty's check decrypts a Sapling output);
-  target and expiry heights are required, with an expiry 40 blocks after the target height;
-  "spendable" counts only the funds that the chain accepts as inputs of a script output.
+  transparent output; the fee payment is one `address` output with memo and disclosure key, to the
+  address the node states (today the network's fee address is a Sapling address, and the
+  counterparty's check decrypts a Sapling output); target and expiry heights are required, with an
+  expiry 40 blocks after the target height; "spendable" counts only the funds that the chain accepts
+  as inputs of a script output.
 
 ### Trust boundary: what each side checks
 
@@ -414,11 +491,19 @@ The already-sent answer no longer depends on a wallet database.
      cancellation, disconnection, a node check that failed, or no "sent" from the node.
   3. *Resolved:* when the transaction is final by the profile's rule, or when the wallet has scanned
      past the expiry height plus the profile's margin without seeing the spend.
-- **The finality rule of the first version uses block counts only:** final at N blocks deep, expired
-  at the expiry height plus M blocks passed unmined, N and M in the profile. The node applies the same
-  rule to its own saved requests, since it cannot read notarizations for this coin. A rule based on
-  notarization may follow in a later version of the profile, or as independent work, once the node
-  can read notarizations for the coin.
+- **The finality rule of the first version uses block counts only:** final at N confirmations,
+  expired when the chain has passed the expiry height by M blocks with the transaction unmined, N and
+  M in the profile. The shielded profile starts with N = 2 and M = 1. A transaction whose expiry
+  height is 140 can still be mined in block 140, so it counts as expired only when block 141 has been
+  scanned without it and its inputs have been checked to be unspent. A rule based on notarization
+  may follow in a later version of the profile, or as independent work, once the node can read
+  notarizations for the coin.
+- **When inputs are spendable again is the host's decision alone.** The host reconciles the signed
+  transaction and its inputs in its own scan before it makes any of them available. The node applies
+  the same counts to its own saved requests, and that closes only the node's record: the node never
+  tells the host that inputs are free, and no call exists for it. The node can be some blocks ahead
+  of the host, or on the other side of a reorganization, and one wallet must not get two answers.
+  The node learns of free funds from **status** alone.
 - **A reorganization** makes the host re-evaluate the affected reservations, and the node its saved
   requests.
 - The transaction's expiry (40 blocks in the shielded profile) is a property of the funding
@@ -459,6 +544,36 @@ refund. It keeps its own servers for this, as today:
 A relay of the node's chain calls through the host (way B of the first draft) is not needed with the
 proxy and is dropped: it would have made one relay the trusted server and left no Electrum fallback.
 
+### A consensus upgrade of the chain
+
+A chain can change its rules at a height: a new pool, a retired one, a new transaction version or a
+new consensus branch. The funding interface is built so that such a change stays on the host's side
+where it can: no pool is named, and a changed output is a new template. Four things are outside the
+funding interface and stay the node's own work, whatever the host does:
+
+- **The node's own transactions.** The claim of the counterparty's payment and the refund of the own
+  payment are built, proved and signed by the node and pay the stored receiving address. The node
+  has to know the transaction format and the consensus branch that are valid at the height where
+  they are mined, and it has to be able to pay the kind of address the host gives it. A swap that
+  runs across the activation height is claimed or refunded under the new rules, so the node's
+  release with them has to be in use before that height.
+- **The fee payment's destination and its check.** The destination is one address for the whole
+  network, and every counterparty checks the output by decrypting it with the fixed disclosure key.
+  A host cannot move this output elsewhere by itself; a change is a change for every node of the
+  network, with a compatibility rule of its own.
+- **What counts as spendable.** The swap payment has a script output, and the chain decides which
+  funds may be inputs of such a transaction. If an upgrade changes that, the host's "spendable"
+  changes with it, and the profile says so.
+- **Transactions built before the activation.** Where an upgrade changes the consensus branch, a
+  transaction is signed for one branch, and a funding transaction built for a target height before
+  the activation is refused after it. Near such an activation the node asks for an expiry height
+  below the activation height, or waits, so that no hold is spent on a transaction that can no
+  longer be mined.
+
+For the shielded coin's own announced upgrade the node's side is plan
+[`arrr-ironwood-compatibility`](arrr-ironwood-compatibility.md). The questions an upgrade raises for
+a host are H5.
+
 ### What a host that stops serving costs, by stage of the swap
 
 "Stops serving" means any host state other than ready. Where the node uses the proxy, a proxy that
@@ -475,11 +590,11 @@ stops the node.
 What follows:
 
 - Host states touch holds and funding only. The second and third stage need the chain, not the host.
-- **A mobile app closed during a swap stops the node.** The first host does not keep the node running
+- **A mobile app closed during a swap stops the node** where a host does not keep the node running
   in the background on mobile. For the side that claims second, an app closed past the
   counterparty's lock time loses the swap amount, and until watchers cover the coin nothing else can
   claim for it. The host shows the user the time until which the app has to stay open, or be opened
-  again (see "Recovery").
+  again (see "Recovery" and "The deadline the node reports").
 - A host may want to stop everything on purpose, for example in a decoy mode. That is possible only
   within these limits: at any time before the node's payment is sent; after that only for less time
   than is left before the deadlines. For the side that does not hold the secret, the deadline that
@@ -489,6 +604,20 @@ What follows:
   [`v1-watchers-more-families`](v1-watchers-more-families.md)), not a prerequisite of this mode.
   Nothing in it needs the host: every transaction a watcher holds is an HTLC spend or refund that the
   node builds alone. The hand-off to watchers sits between steps 4 and 5 of a funding step.
+
+### The deadline the node reports
+
+Until watchers cover the coin, a host can only tell its user how long the node has to stay online.
+The node therefore reports, for every running swap, the next step it has to be online for:
+
+- what the step is (for example: spend the counterparty's payment, or refund the own payment);
+- the time by which the step has to be done so that no funds are lost, or from which it becomes
+  possible, by the swap's role and stage (the table above);
+- whether a watcher has acknowledged the swap, in which case no deadline depends on the node.
+
+The report is part of the node's own RPC (its swap status answers, and the list that a refused stop
+returns), not a call of the funding protocol: the host asks the node, and the answer does not depend
+on the funding mode. Its members are design point D10; the work is package E11.
 
 ### Recovery after the first irreversible payment
 
@@ -532,9 +661,14 @@ whatever is open.
      swaps' lock times; a later stop in the third mode ends it.
   3. *now:* the node stops at once, as `stop` does today.
 - **Without the parameter nothing changes**, so no existing program is affected.
+- **No call cancels a waiting stop.** A stop in the second mode ends when the last swap has finished,
+  or with a stop in the third mode. The first host asked for nothing more: it asks in the first mode
+  everywhere, uses the second on desktop and on mobile while the app is open, and the third only on
+  its user's explicit request.
 - The host asks first and respects the answer: it waits, defers a change of transport until the node
-  is idle, or tells its user what a stop would cost now (the table above). A change from Tor to a
-  direct connection never happens without its user.
+  is idle, or tells its user what a stop would cost now (the table above). Whether a host changes its
+  transport without asking its user is its own decision; the node never falls back to a direct
+  connection by itself (proxy plan, rule 4).
 - **A decoy or duress mode is the host's matter, not the node's.** A refusal the user can see would
   itself show that something runs behind the decoy. What the host does with the answer, and what it
   shows, is its decision. The node's behavior is not changed for such a mode.
@@ -548,9 +682,13 @@ The node is the client; no listener is added to the node.
   directory only the user can open, or a Windows named pipe whose access list admits only the user.
   A session token, random for each node start, is handed to the node through a private inherited
   channel (for example standard input or an inherited descriptor), never on the command line, in a
-  log or in saved configuration. Both sides prove the token with an established authenticated
-  protocol that protects against replay and binds the proof to the session. The token authenticates
-  the node to the host; it grants no spending authority. Which protocol: see "Open questions".
+  log or in saved configuration. Both sides prove the token with a Noise handshake that uses it as
+  the pre-shared key (the `NNpsk0` pattern; an implementation is already in the node's dependency
+  tree): the token is 32 random bytes, the handshake carries no request, and the first request is
+  sent only when the handshake has completed. Every message after it is encrypted and bound to the
+  session, so a recorded message cannot be replayed into another one. The token authenticates the
+  node to the host; it grants no spending authority. The cipher suite and the framing are in the
+  protocol document.
 - **Callback binding** (the node linked into the app, as on Android and iOS): functions the
   embedding program registers at start, with the same JSON messages and semantics. The calls are
   asynchronous: the node hands over a request and a completion function, and the host answers later
@@ -564,7 +702,14 @@ The node is the client; no listener is added to the node.
 - The mode is an activation option of a coin, off by default. Chain servers are still required. The
   node keeps no wallet database and no spending key for the coin; start-height parameters do not
   apply.
-- `my_balance` answers from the host. Withdrawals, raw sends and the wallet history of the coin
+- **The node starts no scan of its own for the coin.** In this mode it downloads no blocks for a
+  wallet, keeps no block cache, runs no background sync and no poll for pending receipts, at
+  activation or later. It does not fall back to a scan of its own when the host is not ready, and it
+  does not start one "in the meantime" while the host catches up: two scans of one wallet are what
+  the mode removes. The node's chain reads for swaps (tip, confirmations, HTLC detection) are not a
+  wallet scan and stay.
+- `my_balance` answers from the host when the host is ready, and with the "funding backend not
+  ready" error of "Host states" otherwise. Withdrawals, raw sends and the wallet history of the coin
   belong to the host wallet in this mode; whether the node refuses them or forwards them is an open
   decision.
 - Native builds only at first; the browser build refuses shielded swaps today.
@@ -582,17 +727,20 @@ and without a design pass behind them.
 | E4 | Validator of a host-built transaction, with tests against wrong answers | 4 to 6 |
 | E5 | The hold at match and at swap start, saved requests with their hashes, restart, repeated broadcast, activation without a reachable host | 6 to 8 |
 | E6 | Reference backend (today's engine behind the protocol, as a small program, with the hold, the recomputation and the three reservation states) with a CI job | 7 to 11 |
-| E7 | Activation option, behavior of the node's other RPCs, compatibility row, user and integrator documents | 3 to 5 |
+| E7 | Activation option, behavior of the node's other RPCs with the "funding backend not ready" error in `my_balance` and the checks of available funds, compatibility row, user and integrator documents | 3 to 5 |
 | E8 | Lab rows with the reference backend; rows with a real host wallet when one exists | not sized |
 | E9 | Dropped: the relay of the first draft is replaced by the node-wide proxy ([`node-outbound-proxy`](node-outbound-proxy.md)) | — |
 | E10 | The three stop modes on `stop`, in both forms of the RPC: the closing of matching and new swaps, the typed error with the unfinished swaps and the maker orders, the wait for running swaps, tests, the RPC's documentation. Independent of E1 to E8 | 3 to 5 |
+| E11 | The deadline report: the next step a running swap needs the node online for, with its time, in the node's swap status answers and in the list of a refused stop; tests, the RPC's documentation. Independent of E1 to E8 | 2 to 4 |
 
 Total E1 to E7: about 40 to 60 days. E6 is part of the first delivery, not a follow-up.
 
 ### Order of work
 
 1. Now, as plans: the node-wide proxy ([`node-outbound-proxy`](node-outbound-proxy.md)), E1 with the
-   recovery document, and E10. No implementation starts until the maintainer says so.
+   recovery document, E10 and E11. The first draft of the protocol document
+   (status, hold, build) goes to the first host ahead of the rest of E1, so that its side can start.
+   No implementation starts in the node until the maintainer says so.
 2. E1 is agreed with the first host before E2 starts.
 3. E2 to E7 start only when the host has a working build call against the agreed protocol.
 4. Watchers for the coin go on independently ([`v1-watchers-more-families`](v1-watchers-more-families.md)).
@@ -617,6 +765,8 @@ themselves stay as they are for every other activation.
 - Swap wire formats and HTLC rules do not change; a counterparty cannot tell the mode.
 - The mode is off unless activated; a node without it behaves as before.
 - No swap of the coin reaches a payment without a hold granted for it.
+- The node starts no wallet scan for the coin, and answers "funding backend not ready" with a
+  reason, never a zero balance, while the host is not ready.
 - The node validates every transaction it did not build.
 - The reference backend and its CI job ship with the mode.
 
@@ -636,8 +786,8 @@ themselves stay as they are for every other activation.
   signer behind a host program that holds the watch-only wallet, not as a backend by itself.
 - **Account-based coins** (EVM, Tendermint) are out of scope: there is no input to reserve, and
   outside signing for them is the subject of the WalletConnect chapter (CRD ch.22).
-- **A full node's own wallet as the backend** is not pursued: the first host does not plan swaps in a
-  full node. Using a full node as the block source for the node's own scan is a different item, in
+- **A full node's own wallet as the backend** is not pursued in this plan. Using a full node as the
+  block source for the node's own scan is a different item, in
   [`arrr-native-and-ironwood-pool`](arrr-native-and-ironwood-pool.md) §1.
 
 ## Alternatives considered
@@ -682,6 +832,9 @@ themselves stay as they are for every other activation.
   resolved by the profile's rule (about the expiry of 40 blocks plus the margin).
 - The "not available" state has no reason and no end time; orders and funding steps of the coin
   wait on it for as long as it lasts.
+- A consensus upgrade of the chain during the life of this mode needs a release of the node before
+  its activation height, whatever the host does ("A consensus upgrade of the chain"); a node that is
+  not updated in time cannot claim or refund a running swap of the coin after it.
 - A mode used by one wallet is a standing cost if that wallet stops using it. The reference backend
   and the neutral interface are what limit this.
 
@@ -689,22 +842,36 @@ themselves stay as they are for every other activation.
 
 ### With the first host
 
-The questions of the first draft (1 to 7) were answered on 2026-12-15 and the follow-up questions on
-2026-12-26; the answers are worked into the sections above. Still open:
+The questions of the first draft (1 to 7) were answered on 2026-12-15, the follow-up questions on
+2026-12-26, and H1 to H4 on 2027-01-02; the answers are worked into the sections above.
 
-- **H1. Authentication protocol of the socket binding.** The host proposes the protocol. The node
-  accepts any established authenticated protocol that protects against replay and binds to the
-  session, and that brings no technical or licensing problem. One candidate needs no new
-  dependency: a Noise handshake with the session token as pre-shared key (the `NNpsk0` pattern),
-  whose implementation is already in the node's dependency tree.
-- **H2. Finality rule.** The first version uses block counts (N and M of "Reservation"); which values
-  the host prefers for this coin, and whether a rule based on notarization should follow, as a later
-  version of the profile or as independent work.
-- **H3. Stop modes.** Whether the three modes of "Stopping the node" cover what the host needs before
-  a change of transport or wallet, and which of them it uses on mobile and on desktop.
-- **H4. The template of the recomputation.** The host recomputes the HTLC script and the fee output
-  from the swap parameters; the protocol document will give the template, and the host confirms that
-  its builder can use it.
+- **H1. Authentication protocol of the socket binding.** Answered: the `NNpsk0` handshake with a
+  fresh 32-byte key for every start of the node ("Transport"). The cipher suite and the framing are
+  proposed in the protocol document.
+- **H2. Finality rule.** Answered for the first version: N = 2 and M = 1 ("Reservation"). Whether a
+  rule based on notarization follows is not asked for now.
+- **H3. Stop modes.** Answered: the three modes cover the host's needs ("Stopping the node").
+- **H4. The template of the recomputation.** Answered in principle: the host's builder already makes
+  the script payment from shielded inputs. The host confirms the exact bytes against the templates
+  of the protocol document.
+
+Still open:
+
+- **H5. A consensus upgrade of the chain** (see the section of that name). For an upgrade the host
+  plans for, the node's side needs to know, before it is active:
+  1. the activation height, and the release of the chain's node software that carries it;
+  2. whether outputs to today's addresses, and spends of today's funds, stay valid after it, and for
+     how long;
+  3. whether a transaction with a script output can still be funded after it, and from which funds
+     (today the chain accepts only one kind of input for it);
+  4. whether the consensus branch changes, so that transactions are signed differently from the
+     activation height, and what happens to a swap whose payment was mined before it and whose claim
+     or refund comes after it;
+  5. which kind of address the host will give as the receiving address after it.
+- **H6. The pending figure of status.** The node needs the funds the host expects to become
+  spendable (its own change, mainly) to tell an order that waits from one that can no longer be
+  funded ("Host states"). The host confirms that it can report the figure, and what it counts
+  (protocol document, open points).
 
 ### For the design pass
 
@@ -713,7 +880,8 @@ The questions of the first draft (1 to 7) were answered on 2026-12-15 and the fo
 - **D2.** What happens to the node's open orders for the coin while the host is not ready: canceled
   at once, or kept for a grace period while no new swap starts. A canceled order is seen by others;
   a kept one offers funds the node cannot see. In a decoy mode neither may show what the host
-  withholds.
+  withholds. (A ready host with too little available is not this point: those orders are paused and
+  resume, see "Host states".)
 - **D3.** What the wallet identifier of **describe** is made from, so that it is stable and says
   nothing about the wallet.
 - **D4.** What "the network accepts" and "the network refuses" mean with several servers, when one
@@ -727,6 +895,8 @@ The questions of the first draft (1 to 7) were answered on 2026-12-15 and the fo
   reference-behavior question first. Nothing is decided.
 - **D8.** Whether the UTXO family is designed before or after the first delivery.
 - **D9.** The release this targets.
+- **D10.** The members of the deadline report ("The deadline the node reports"): which RPC answers
+  carry it, how the step is named, and what is reported before the node's own payment is sent.
 
 ## Not in this plan
 
