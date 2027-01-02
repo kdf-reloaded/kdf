@@ -1025,6 +1025,17 @@ The chapter relies on one baseline-state claim:
   and measure are recorded in the status block of §18.11.22. Edits made
   after the pass on 2026-12-28 are listed in that status block and passed
   the KDF Dirty Gate delta check on 2026-12-28, measure 0.00.
+- *Status notes added 2027-01-01 and 2027-01-02, clean side (steps S3 and
+  S5 of the 0.7.0 Tendermint swaps-on work).* The status notes of
+  2027-01-01 after D18.11.11 (how this project reads the answer of the HTLC
+  query) and after D18.11.12 (the result code of the fee transaction) and
+  the status note of 2027-01-02 after D18.11.13 (saved records of a
+  reference node) record the maintainer's decisions of
+  2026-12-26 and 2027-01-02 and this repository's own behavior. The not-found answer of
+  the HTLC query rests on the public interfaces of the two HTLC modules
+  and of the Cosmos SDK (permitted-input class R4). They were written by a
+  context that never read the forbidden corpus, take no forbidden-class
+  input and need no Dirty Gate pass. No cleared sentence was edited.
 
 ---
 
@@ -2079,6 +2090,56 @@ this section):
   sees. The same reading would then serve the spend search, where an
   error answer is today "no spend yet", and the payment validation.
 
+> **Status note (2027-01-01, Reloaded-original, clean side; maintainer's
+> decision of 2026-12-26, option (b)).** *How this project reads the
+> answer of the HTLC query (step S3 of the plan
+> `tendermint-activation-features`).* These points rest on R18.11.5,
+> R18.11.16, R18.11.22, R18.11.53, R18.11.54 and D18.11.11, on the status
+> note of 2026-12-29 after D18.11.3, and on the public interfaces of the
+> Cosmos SDK and of the two HTLC modules (permitted-input class R4). They
+> take no input from the reference. Everything stays behind the Tendermint
+> swap switch. No sentence above is changed.
+>
+> 1. *One reading for every reader.* Every read of the HTLC query (the
+>    own-payment check of R18.11.22, the spend search of R18.11.16, the
+>    payment validation of R18.11.5, and the reads of the status note of
+>    2026-12-29: the wait for the chain's refund, the check before a claim
+>    and manual recovery) looks at the answer's `code` and `codespace`
+>    before its value:
+>    - code 0 with value bytes: the HTLC record, decoded as before;
+>    - code 0 without value bytes, or codespace `sdk` with code 22: **no
+>      record**. In the public sources of both modules the query answers an
+>      unknown id with the gRPC status "not found", which the SDK (read at
+>      cosmos-sdk v0.46.16) turns into its key-not-found error, code 22 of
+>      codespace `sdk`;
+>    - any other non-zero code, for example code 18 of codespace `sdk` for
+>      an id the module cannot read: a **failure on the node's side**, never
+>      "no record".
+> 2. *A failure on the node's side* counts as a failed call to the node
+>    (the last row of R18.11.54): the read answers an error, and each
+>    reader treats it as it already treats a failed call, within the time
+>    its step has; no repetition is added. The text of such an error names the coin, the code and
+>    the codespace; it names no node address and does not quote the
+>    answer's `log`.
+> 3. *What each reader does with the three results.*
+>
+>    | Reader | no record | failure on the node's side |
+>    | --- | --- | --- |
+>    | own-payment check (R18.11.22, R18.11.54) | not sent | an error (what the machine does with it: Chapter 51 R17) |
+>    | spend search (R18.11.16) | no spend yet | an error; before this note it read as "no spend yet" |
+>    | payment validation (R18.11.5) | the validation fails | the validation fails with an error that names the failure, not with "no HTLC" |
+>    | the reads of the status note of 2026-12-29 | as that note says | as a failed read in that note |
+>
+> 4. *Tests.* T18.11.12 under option (b): (ii) the answer with code 22 of
+>    codespace `sdk` and no value is not sent; (iii) an answer with another
+>    non-zero code and no value is an error after the check's tries, and is
+>    never "not sent". Also: code 0 without value bytes reads as no record;
+>    the spend search and the payment validation give an error, not "no
+>    spend yet" or a plain validation failure, for an answer with code 18.
+>    The real code and codespace of the not-found answer on an Iris and a
+>    Nucleus node stay owed as row (i) of T18.11.16 (an observation of
+>    class R6), which must pass before the swaps are switched on.
+
 **Taker fee with a burn part (completes R18.11.20, R18.11.21 and R18.11.28).**
 
 - **R18.11.55.** *The burn form is not reached by a swap at either
@@ -2147,6 +2208,25 @@ this section):
   (b) The maker also requires result code zero of the node's copy, which
   the same query answer carries. Recommended: (b). It refuses no fee
   transaction whose execution succeeded, so interoperability is unchanged.
+
+> **Status note (2027-01-01, Reloaded-original, clean side; maintainer's
+> decision of 2026-12-26, option (b)).** *The result code of the fee
+> transaction (step S3 of the plan `tendermint-activation-features`).*
+> This point rests on R18.11.21, R18.11.56, R18.11.57 and D18.11.12. It
+> takes no input from the reference. No sentence above is changed.
+>
+> 1. The maker's fee validation, in the standard and in the burn form,
+>    also requires result code 0 of the node's copy of the fee
+>    transaction, which the answer that returns the copy carries. A
+>    non-zero code fails the validation as any other failed check does
+>    (R18.11.56: the same outcome, after the same tries). An answer that
+>    carries no result code fails the validation as well, because it cannot
+>    show that the execution succeeded (maintainer's decision of
+>    2027-01-02); the node logs one warning for it, which names the coin and
+>    the transaction and no node address. No fee transaction whose execution
+>    succeeded, as the node's answer shows, is refused.
+> 2. *Tests.* T18.11.15, in both forms, and the answer without a result
+>    code in both forms, with its warning.
 
 **The automatic refund in wallet records (completes R18.11.15 -- R18.11.17).**
 
@@ -2468,6 +2548,49 @@ from T18.11.1 -- T18.11.3):
   taken as recorded); (c) ignore the recorded figures of such a record and
   estimate again at resume. Recommended: (b). The decision changes no
   message a peer sees and no stored record.
+
+> **Status note (2027-01-02, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-26, option (b), and of 2027-01-02).** *Saved
+> records of a reference node (step S5 of the plan
+> `tendermint-activation-features`).* These
+> points rest on R18.11.62 -- R18.11.69, the correction note after
+> R18.11.69, D18.11.13 and the status note of 2026-12-29 after D18.11.3.
+> They take no input from the reference beyond those rules. No sentence
+> above is changed.
+>
+> 1. *Identifiers.* A Tendermint transaction identifier of a reference
+>    record (R18.11.67) loads as it is stored, and `my_swap_status` and
+>    `my_recent_swaps` show it so. Wherever this node compares the hash of
+>    a Tendermint transaction with a recorded one, it compares without
+>    regard to letter case, so a hash given in upper case, as the chain's
+>    RPC and explorers print it, matches the same transaction.
+> 2. *The refund-failed event.* A reference record whose last events are
+>    `MakerPaymentRefundFailed` or `TakerPaymentRefundFailed` with only the
+>    payload of R18.11.68, then `Finished`, loads. Manual recovery of such a
+>    record reads the HTLC as the status note of 2026-12-29 says and
+>    answers by its state (R18.11.64); it writes nothing to the record.
+> 3. *Fee descriptors (D18.11.13 (b)).* Where a resumed swap reserves
+>    amounts from the descriptors of a record's `Started` data, the payment
+>    fee of a paying Tendermint token that names the token
+>    (`maker_payment_trade_fee` of a maker, `taker_payment_trade_fee` of a
+>    taker) counts toward the token's platform coin, with the amount as
+>    recorded: by R18.11.69 it is platform-coin gas in the platform coin's
+>    decimals. A taker's fee to send the taker fee
+>    (`fee_to_send_taker_fee`) that names the token also counts toward the
+>    platform coin, with the amount as recorded and not converted, although
+>    it was converted with the token's decimals (maintainer's decision of
+>    2027-01-02 on the reading of D18.11.13 (b)). A descriptor that names
+>    the platform coin, as this
+>    project writes them, is read as before. The record is not changed,
+>    and `my_swap_status` shows the descriptors as before: as stored, with
+>    the amount displayed in the decimals of the coin the descriptor
+>    names.
+> 4. *Tests.* T18.11.20, with maker and taker records of a token swap
+>    written from the rules of R18.11.67 -- R18.11.69 (no record saved by a
+>    reference node is copied into the tests): they load, they show the
+>    identifiers as stored, a hash given in upper case matches, manual
+>    recovery answers by the HTLC state, and the reserved amounts follow
+>    item 3.
 
 **Volume and fee checks for a token.**
 

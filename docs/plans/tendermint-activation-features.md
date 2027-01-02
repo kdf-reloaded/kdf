@@ -375,6 +375,9 @@ own. Records written by Reloaded need not load elsewhere.
 #### S6. Switching swaps on
 
 - `TENDERMINT_SWAPS_AVAILABLE` becomes `true`; the refusal tests retire; the R100 entry becomes `Adopted`.
+- Precondition: row (i) of T18.11.16 has shown, on an Iris and a Nucleus node, the code and codespace of the HTLC
+  query's answer for an unknown id. S3 reads code 22 of codespace `sdk` as "no record" (the status note of 2027-01-01
+  after D18.11.11); a chain that answered otherwise would stop every swap before its payment.
 - The coins file decides per coin through `wallet_only`; a chain without an HTLC dialect stays wallet-only.
 - Documentation: CHANGELOG (highlight and upgrade note), `RELOADED_VS_GLEEC.md`, `docs/GLEEC_COMPATIBILITY.md`,
   `README.md`, and dated status notes under the availability notes of ch.18 and ch.36. The difference of *Decided*
