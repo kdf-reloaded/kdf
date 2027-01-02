@@ -435,6 +435,14 @@ pub(crate) struct Script {
     pub(crate) info_delay: Option<std::time::Duration>,
     /// `GetLatestBlock` never answers an operation or a readiness probe.
     pub(crate) tip_hold: bool,
+    /// What `GetMempoolTx` answers; unscripted when unset.
+    pub(crate) mempool: Option<Result<Vec<MempoolTx>, EndpointError>>,
+    /// `GetMempoolTx` keeps its stream open until the caller's limit, then fails as a timeout.
+    pub(crate) mempool_hold: bool,
+    /// What `GetTransaction` answers for one transaction (internal byte order), before `transaction` does.
+    pub(crate) transactions_by_id: HashMap<[u8; 32], Result<RawTx, EndpointError>>,
+    /// `GetTransaction` never answers, as an endpoint that holds the request.
+    pub(crate) transaction_hold: bool,
 }
 
 /// Called with the bytes of every broadcast, before the scripted answer is returned.
@@ -442,6 +450,9 @@ pub(crate) type SendObserver = Arc<dyn Fn(&[u8]) + Send + Sync>;
 
 /// Called on every `GetLightdInfo`, before the scripted answer is returned.
 pub(crate) type InfoObserver = Arc<dyn Fn() + Send + Sync>;
+
+/// Called on every `GetMempoolTx`, before the scripted answer is returned.
+pub(crate) type MempoolObserver = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Default)]
 pub(crate) struct FakeTransport {
@@ -453,6 +464,7 @@ pub(crate) struct FakeTransport {
     pub(crate) sent: Mutex<Vec<Vec<u8>>>,
     pub(crate) on_send: Mutex<Option<SendObserver>>,
     pub(crate) on_info: Mutex<Option<InfoObserver>>,
+    pub(crate) on_mempool: Mutex<Option<MempoolObserver>>,
 }
 
 impl fmt::Debug for FakeTransport {
@@ -548,10 +560,18 @@ impl LightwalletdTransport for FakeTransport {
     async fn transaction(&self, server: &str, txid: [u8; 32]) -> Result<RawTx, EndpointError> {
         self.record(server, "tx");
         *self.last_txid.lock() = Some(txid);
+        if self.scripts.lock().get(server).is_some_and(|s| s.transaction_hold) {
+            std::future::pending::<()>().await;
+        }
         self.scripts
             .lock()
             .get(server)
-            .and_then(|s| s.transaction.clone())
+            .and_then(|s| {
+                s.transactions_by_id
+                    .get(&txid)
+                    .cloned()
+                    .or_else(|| s.transaction.clone())
+            })
             .unwrap_or_else(|| Err(Self::unscripted()))
     }
 
@@ -632,6 +652,26 @@ impl LightwalletdTransport for FakeTransport {
             Some(error) => Err(error),
             None => Ok(Vec::new()),
         }
+    }
+
+    async fn mempool_txs(&self, server: &str, limit: Duration) -> Result<Vec<MempoolTx>, EndpointError> {
+        self.record(server, "mempool");
+        let observer = self.on_mempool.lock().clone();
+        if let Some(observer) = observer {
+            observer();
+        }
+        if self.scripts.lock().get(server).is_some_and(|s| s.mempool_hold) {
+            tokio::time::sleep(limit).await;
+            return Err(EndpointError::Transport(
+                FailureReason::Timeout,
+                format!("GetMempoolTx did not end within {:?}", limit),
+            ));
+        }
+        self.scripts
+            .lock()
+            .get(server)
+            .and_then(|s| s.mempool.clone())
+            .unwrap_or_else(|| Err(Self::unscripted()))
     }
 }
 

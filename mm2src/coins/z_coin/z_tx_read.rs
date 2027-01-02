@@ -579,7 +579,7 @@ async fn recorded_own_send(coin: &ZCoin, client: &LightwalletdClient, script_pub
 }
 
 /// Whether `tx` has a transparent output of exactly `script_pubkey`.
-fn pays_script(tx: &ZTransaction, script_pubkey: &[u8]) -> bool {
+pub(crate) fn pays_script(tx: &ZTransaction, script_pubkey: &[u8]) -> bool {
     tx.transparent_bundle().is_some_and(|bundle| {
         bundle
             .vout
@@ -675,6 +675,22 @@ pub(crate) fn check_if_my_payment_sent(
                 // answers "not sent".
                 if let Some(tx) = recorded_own_send(&coin, client, &script_pubkey).await {
                     return Ok(Some(TransactionEnum::from(tx)));
+                }
+                // The wallet's own scan (R39.11.5B.1, R39.11.5B.8): "sent" from its own transactions; "not sent"
+                // only from endpoints whose mempool delivery is measured, which is none yet. No answer leaves the
+                // question to the address-index path below.
+                match super::z_already_sent::answer_from_wallet_scan(
+                    &coin.z_fields.shielded_history,
+                    client.backend(),
+                    &coin.as_ref().conf.ticker,
+                    &script_pubkey,
+                    search_from_block,
+                )
+                .await
+                {
+                    super::z_already_sent::ScanAnswer::Sent(tx) => return Ok(Some(TransactionEnum::from(tx))),
+                    super::z_already_sent::ScanAnswer::NotSent => return Ok(None),
+                    super::z_already_sent::ScanAnswer::NoAnswer => {},
                 }
                 let log = DetectionLog {
                     coin: &coin.as_ref().conf.ticker,

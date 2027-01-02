@@ -153,6 +153,7 @@ macro_rules! try_ztx_s {
     };
 }
 
+#[cfg(not(target_arch = "wasm32"))] mod z_already_sent;
 mod z_coin_ops;
 #[cfg(not(target_arch = "wasm32"))] mod z_electrum_fallback;
 #[cfg(not(target_arch = "wasm32"))] mod z_ironwood;

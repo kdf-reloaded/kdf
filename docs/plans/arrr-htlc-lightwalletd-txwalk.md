@@ -299,6 +299,11 @@ Each step is its own pull request and stays green on its own.
    one endpoint can decide (a "spent" needs verified bytes, R39.11.5B.3 and
    R39.11.5B.4).
 2. **Already sent from the wallet** (wallet scan plus mempool nullifiers). Small.
+   Implemented on 2027-01-02 (CRD ch.39, status note of that date after R39.11.5B.8). The wallet's own
+   scanned transactions answer "sent". "Not sent" stays off: in the public Pirate `lightwalletd` source,
+   a mempool entry gets no transaction identifier, so `GetMempoolTx` sends none. The mempool path is
+   built and tested, and is enabled per endpoint once a live measurement shows delivery. Every
+   configured endpoint is read, admitted or not (maintainer's decision of 2027-01-02).
 3. **Block walk with cache and reorg handling** for the spend questions, with
    scripted-endpoint tests. The largest step.
 4. **Source order and the R39.11.28 update.** Small.

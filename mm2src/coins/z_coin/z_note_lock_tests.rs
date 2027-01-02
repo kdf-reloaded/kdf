@@ -1911,6 +1911,25 @@ mod own_send_record {
         );
     }
 
+    /// W1 (R39.11.5B.1, R39.11.5B.8): with no record, the wallet's own scan gives no answer (its "not sent" is off
+    /// in production), so the question falls through to the address-index path as before and no mempool is read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn with_no_record_the_wallet_scan_gives_no_answer_and_the_address_path_is_asked() {
+        let Some(fixture) = LightCoinFixture::new() else { return };
+
+        let found = already_sent(&fixture, MY_KEY, OTHER_KEY).await;
+
+        assert!(found.is_none(), "the address-index path answers not sent");
+        assert!(
+            address_requests(&fixture) > 0,
+            "the address-index path was asked after the wallet scan gave no answer"
+        );
+        assert!(
+            !methods(&fixture).contains(&"mempool"),
+            "the wallet scan reads no mempool in production"
+        );
+    }
+
     /// A wallet database that cannot be read is no answer either way: with no own send kept outside it
     /// (R39.11.26a), the question goes on to the server path, which here fails on the same unreadable
     /// database (the backend's branch binding lives in it) and so returns the undetermined error. The
