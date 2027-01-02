@@ -368,6 +368,8 @@ impl PlatformWithTokensActivationOps for SolanaCoin {
             .await
             .map_to_mm(|error| SolanaWithTokensActivationError::PlatformCoinCreationError { ticker, error })?;
         platform_coin.check_swap_program(swap_program).await;
+        // R40.6D.13: the address the dex fee of a token goes to, for the fee answers of R40.6D.14.
+        platform_coin.set_dex_fee_owner_for_netid(ctx.netid());
         // R40.6C.1: the history is enabled before the instance is registered, so no answer sees it half started; the
         // writer itself starts in `on_platform_registered`.
         if tx_history {

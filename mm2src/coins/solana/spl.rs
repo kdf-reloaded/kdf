@@ -2,12 +2,14 @@ use super::{CoinBalance, HistorySyncState, MarketCoinOps, MmCoin, SwapOps, Trade
 use crate::solana::rpc_pool::SolanaRpcPool;
 use crate::solana::solana_common::{amount_to_units, parse_recipient, truncate_amount, units_to_amount,
                                    with_at_least_decimals, WALLET_ACCOUNT_LEN};
-use crate::solana::{solana_common, swaps_unsupported, SolanaCoinSettings, SolanaCommonOps, SolanaFeeDetails};
-use crate::{BalanceFut, DexFee, FeeApproxStage, FoundSwapTxSpend, NegotiateSwapContractAddrErr, RawTransactionError,
-            RawTransactionFut, RawTransactionRequest, SignatureResult, SolanaCoin, TradePreimageError,
-            TradePreimageFut, TradePreimageResult, TradePreimageValue, TransactionDetails, TransactionErr,
-            TransactionFut, TransactionType, UnexpectedDerivationMethod, ValidateAddressResult, ValidateFeeArgs,
-            ValidatePaymentInput, VerificationResult, WithdrawError, WithdrawFut, WithdrawRequest, WithdrawResult};
+use crate::solana::swap_program::SplTerms;
+use crate::solana::{solana_common, SolanaCoinSettings, SolanaCommonOps, SolanaFeeDetails, SolanaSwapTx};
+use crate::{BalanceFut, CanRefundHtlc, DexFee, FeeApproxStage, FoundSwapTxSpend, NegotiateSwapContractAddrErr,
+            RawTransactionError, RawTransactionFut, RawTransactionRequest, SignatureResult, SolanaCoin,
+            TradePreimageError, TradePreimageFut, TradePreimageResult, TradePreimageValue, TransactionDetails,
+            TransactionErr, TransactionFut, TransactionType, UnexpectedDerivationMethod, ValidateAddressResult,
+            ValidateFeeArgs, ValidatePaymentInput, VerificationResult, WithdrawError, WithdrawFut, WithdrawRequest,
+            WithdrawResult};
 use async_trait::async_trait;
 use bigdecimal::BigDecimal;
 use bincode::serialize;
@@ -505,34 +507,49 @@ impl MarketCoinOps for SplToken {
         self.platform_coin.send_raw_tx_bytes(tx)
     }
 
+    /// R40.6D.8, as for the platform: a transaction counts when it is included, successful and `finalized`.
     fn wait_for_confirmations(
         &self,
-        _tx: &[u8],
+        tx: &[u8],
         _confirmations: u64,
         _requires_nota: bool,
-        _wait_until: u64,
-        _check_every: u64,
+        wait_until: u64,
+        check_every: u64,
     ) -> Box<dyn Future<Item = (), Error = String> + Send> {
-        Box::new(futures01::future::err(swaps_unsupported(&self.conf.ticker)))
+        let coin = self.clone();
+        let tx = tx.to_vec();
+        let fut = async move {
+            coin.require_swap_program()?;
+            coin.platform_coin.wait_until_final(&tx, wait_until, check_every).await
+        };
+        Box::new(fut.boxed().compat())
     }
 
+    /// The spend of a token payment (R40.6D.12), in the form of the platform's.
     fn wait_for_tx_spend(
         &self,
-        _transaction: &[u8],
-        _wait_until: u64,
+        transaction: &[u8],
+        wait_until: u64,
         _from_block: u64,
         _swap_contract_address: &Option<BytesJson>,
     ) -> TransactionFut {
-        Box::new(futures01::future::err(TransactionErr::Plain(swaps_unsupported(
-            &self.conf.ticker,
-        ))))
+        let coin = self.clone();
+        let transaction = transaction.to_vec();
+        let fut = async move {
+            coin.require_swap_program().map_err(TransactionErr::Plain)?;
+            coin.platform_coin
+                .wait_for_spend::<SplTerms>(&transaction, &coin.mint(), wait_until)
+                .await
+                .map_err(TransactionErr::Plain)
+        };
+        Box::new(fut.boxed().compat())
     }
 
-    fn tx_enum_from_bytes(&self, _bytes: &[u8]) -> Result<TransactionEnum, String> {
-        Err(format!(
-            "Transaction decoding is not supported for {}",
-            self.conf.ticker
-        ))
+    fn tx_enum_from_bytes(&self, bytes: &[u8]) -> Result<TransactionEnum, String> {
+        self.require_classic()?;
+        SolanaSwapTx::from_wire(bytes)
+            .map(TransactionEnum::from)
+            .map_err(|e| format!("{}: {e}", self.conf.ticker))
     }
 
     fn current_block(&self) -> Box<dyn Future<Item = u64, Error = String> + Send> { self.platform_coin.current_block() }
@@ -545,16 +562,23 @@ impl MarketCoinOps for SplToken {
     fn min_trading_vol(&self) -> MmNumber { MmNumber::from("0.00777") }
 }
 
-// Swaps are not supported for Solana coins; every operation answers an error. Orders and trade previews are also
-// refused earlier (`untradable_coin_ticker`, CRD ch.60 R60.6.5). A swap that was imported from outside reaches these
-// methods, so none of them may abort (CRD ch.40 R40.6B.14).
+// The SPL legs of the legacy swap (CRD ch.40 §40.6D), classic Token program only. The token trades with its
+// platform's program (`require_program` of the platform coin); while the platform is wallet-only every operation
+// answers the platform's reason, and a token of any other program answers `TOKEN_2022_NOT_SUPPORTED` without a node
+// read (D40.6B.4 (a)). Orders and trade previews are refused earlier (`untradable_coin_ticker`, CRD ch.60 R60.6.5), and
+// a swap imported from outside reaches these methods, so none of them may abort (CRD ch.40 R40.6B.14).
 #[allow(forgetting_references, forgetting_copy_types, invalid_reference_casting)]
 #[async_trait]
 impl SwapOps for SplToken {
-    fn send_taker_fee(&self, _dex_fee: &DexFee, _fee_addr: &[u8], _uuid: &[u8]) -> TransactionFut {
-        Box::new(futures01::future::err(TransactionErr::Plain(swaps_unsupported(
-            &self.conf.ticker,
-        ))))
+    fn send_taker_fee(&self, dex_fee: &DexFee, fee_addr: &[u8], uuid: &[u8]) -> TransactionFut {
+        let coin = self.clone();
+        let (dex_fee, fee_addr, uuid) = (dex_fee.clone(), fee_addr.to_vec(), uuid.to_vec());
+        let fut = async move {
+            coin.send_spl_taker_fee(&dex_fee, &fee_addr, &uuid)
+                .await
+                .map(TransactionEnum::from)
+        };
+        Box::new(fut.boxed().compat())
     }
 
     fn send_maker_payment(
@@ -564,11 +588,16 @@ impl SwapOps for SplToken {
         taker_pub: &[u8],
         secret_hash: &[u8],
         amount: BigDecimal,
-        swap_contract_address: &Option<BytesJson>,
+        _swap_contract_address: &Option<BytesJson>,
     ) -> TransactionFut {
-        Box::new(futures01::future::err(TransactionErr::Plain(swaps_unsupported(
-            &self.conf.ticker,
-        ))))
+        let coin = self.clone();
+        let (maker_pub, taker_pub, secret_hash) = (maker_pub.to_vec(), taker_pub.to_vec(), secret_hash.to_vec());
+        let fut = async move {
+            coin.send_spl_payment(&maker_pub, &taker_pub, &secret_hash, time_lock, &amount)
+                .await
+                .map(TransactionEnum::from)
+        };
+        Box::new(fut.boxed().compat())
     }
 
     fn send_taker_payment(
@@ -578,11 +607,16 @@ impl SwapOps for SplToken {
         maker_pub: &[u8],
         secret_hash: &[u8],
         amount: BigDecimal,
-        swap_contract_address: &Option<BytesJson>,
+        _swap_contract_address: &Option<BytesJson>,
     ) -> TransactionFut {
-        Box::new(futures01::future::err(TransactionErr::Plain(swaps_unsupported(
-            &self.conf.ticker,
-        ))))
+        let coin = self.clone();
+        let (taker_pub, maker_pub, secret_hash) = (taker_pub.to_vec(), maker_pub.to_vec(), secret_hash.to_vec());
+        let fut = async move {
+            coin.send_spl_payment(&taker_pub, &maker_pub, &secret_hash, time_lock, &amount)
+                .await
+                .map(TransactionEnum::from)
+        };
+        Box::new(fut.boxed().compat())
     }
 
     fn send_maker_spends_taker_payment(
@@ -591,12 +625,19 @@ impl SwapOps for SplToken {
         time_lock: u32,
         taker_pub: &[u8],
         secret: &[u8],
-        htlc_privkey: &[u8],
-        swap_contract_address: &Option<BytesJson>,
+        _htlc_privkey: &[u8],
+        _swap_contract_address: &Option<BytesJson>,
     ) -> TransactionFut {
-        Box::new(futures01::future::err(TransactionErr::Plain(swaps_unsupported(
-            &self.conf.ticker,
-        ))))
+        let coin = self.clone();
+        let (payment, taker_pub, secret) = (taker_payment_tx.to_vec(), taker_pub.to_vec(), secret.to_vec());
+        let fut = async move {
+            coin.require_classic().map_err(TransactionErr::Plain)?;
+            coin.platform_coin
+                .claim_as_maker::<SplTerms>(&payment, &coin.mint(), time_lock, &taker_pub, &secret)
+                .await
+                .map(TransactionEnum::from)
+        };
+        Box::new(fut.boxed().compat())
     }
 
     fn send_taker_spends_maker_payment(
@@ -605,12 +646,19 @@ impl SwapOps for SplToken {
         time_lock: u32,
         maker_pub: &[u8],
         secret: &[u8],
-        htlc_privkey: &[u8],
-        swap_contract_address: &Option<BytesJson>,
+        _htlc_privkey: &[u8],
+        _swap_contract_address: &Option<BytesJson>,
     ) -> TransactionFut {
-        Box::new(futures01::future::err(TransactionErr::Plain(swaps_unsupported(
-            &self.conf.ticker,
-        ))))
+        let coin = self.clone();
+        let (payment, maker_pub, secret) = (maker_payment_tx.to_vec(), maker_pub.to_vec(), secret.to_vec());
+        let fut = async move {
+            coin.require_classic().map_err(TransactionErr::Plain)?;
+            coin.platform_coin
+                .claim_as_taker::<SplTerms>(&payment, &coin.mint(), time_lock, &maker_pub, &secret)
+                .await
+                .map(TransactionEnum::from)
+        };
+        Box::new(fut.boxed().compat())
     }
 
     fn send_taker_refunds_payment(
@@ -619,12 +667,19 @@ impl SwapOps for SplToken {
         time_lock: u32,
         maker_pub: &[u8],
         secret_hash: &[u8],
-        htlc_privkey: &[u8],
-        swap_contract_address: &Option<BytesJson>,
+        _htlc_privkey: &[u8],
+        _swap_contract_address: &Option<BytesJson>,
     ) -> TransactionFut {
-        Box::new(futures01::future::err(TransactionErr::Plain(swaps_unsupported(
-            &self.conf.ticker,
-        ))))
+        let coin = self.clone();
+        let (payment, maker_pub, secret_hash) = (taker_payment_tx.to_vec(), maker_pub.to_vec(), secret_hash.to_vec());
+        let fut = async move {
+            coin.require_classic().map_err(TransactionErr::Plain)?;
+            coin.platform_coin
+                .refund_payment::<SplTerms>(&payment, &coin.mint(), time_lock, &maker_pub, &secret_hash)
+                .await
+                .map(TransactionEnum::from)
+        };
+        Box::new(fut.boxed().compat())
     }
 
     fn send_maker_refunds_payment(
@@ -633,78 +688,230 @@ impl SwapOps for SplToken {
         time_lock: u32,
         taker_pub: &[u8],
         secret_hash: &[u8],
-        htlc_privkey: &[u8],
-        swap_contract_address: &Option<BytesJson>,
+        _htlc_privkey: &[u8],
+        _swap_contract_address: &Option<BytesJson>,
     ) -> TransactionFut {
-        Box::new(futures01::future::err(TransactionErr::Plain(swaps_unsupported(
-            &self.conf.ticker,
-        ))))
+        let coin = self.clone();
+        let (payment, taker_pub, secret_hash) = (maker_payment_tx.to_vec(), taker_pub.to_vec(), secret_hash.to_vec());
+        let fut = async move {
+            coin.require_classic().map_err(TransactionErr::Plain)?;
+            coin.platform_coin
+                .refund_payment::<SplTerms>(&payment, &coin.mint(), time_lock, &taker_pub, &secret_hash)
+                .await
+                .map(TransactionEnum::from)
+        };
+        Box::new(fut.boxed().compat())
     }
 
-    fn validate_fee(&self, _args: ValidateFeeArgs<'_>) -> Box<dyn Future<Item = (), Error = String> + Send> {
-        Box::new(futures01::future::err(swaps_unsupported(&self.conf.ticker)))
+    fn validate_fee(&self, args: ValidateFeeArgs<'_>) -> Box<dyn Future<Item = (), Error = String> + Send> {
+        let coin = self.clone();
+        let fee_tx = args.fee_tx.clone();
+        let expected_sender = args.expected_sender.to_vec();
+        let fee_addr = args.fee_addr.to_vec();
+        let dex_fee = args.dex_fee.clone();
+        let uuid = args.uuid.to_vec();
+        let min_block_number = args.min_block_number;
+        let fut = async move {
+            coin.validate_spl_fee(ValidateFeeArgs {
+                fee_tx: &fee_tx,
+                expected_sender: &expected_sender,
+                fee_addr: &fee_addr,
+                dex_fee: &dex_fee,
+                min_block_number,
+                uuid: &uuid,
+            })
+            .await
+        };
+        Box::new(fut.boxed().compat())
     }
 
+    /// The maker paid: the sender is the maker's key, the receiver the taker's (this node's) key.
     fn validate_maker_payment(&self, input: ValidatePaymentInput) -> Box<dyn Future<Item = (), Error = String> + Send> {
-        Box::new(futures01::future::err(swaps_unsupported(&self.conf.ticker)))
+        let coin = self.clone();
+        let fut = async move {
+            coin.require_classic()?;
+            coin.platform_coin
+                .validate_spl_payment(
+                    &input.payment_tx,
+                    input.time_lock,
+                    &input.maker_pub,
+                    &input.taker_pub,
+                    &input.secret_hash,
+                    &input.amount,
+                    &coin.mint(),
+                    coin.conf.decimals,
+                )
+                .await
+        };
+        Box::new(fut.boxed().compat())
     }
 
+    /// The taker paid: the sender is the taker's key, the receiver the maker's (this node's) key.
     fn validate_taker_payment(&self, input: ValidatePaymentInput) -> Box<dyn Future<Item = (), Error = String> + Send> {
-        Box::new(futures01::future::err(swaps_unsupported(&self.conf.ticker)))
+        let coin = self.clone();
+        let fut = async move {
+            coin.require_classic()?;
+            coin.platform_coin
+                .validate_spl_payment(
+                    &input.payment_tx,
+                    input.time_lock,
+                    &input.taker_pub,
+                    &input.maker_pub,
+                    &input.secret_hash,
+                    &input.amount,
+                    &coin.mint(),
+                    coin.conf.decimals,
+                )
+                .await
+        };
+        Box::new(fut.boxed().compat())
     }
 
+    /// The payment address derives from the amount (R40.6D.6), so the lookup needs it: the swap machines call
+    /// [`SwapOps::check_if_my_payment_sent_for_amount`], and this form refuses.
     fn check_if_my_payment_sent(
+        &self,
+        _time_lock: u32,
+        _my_pub: &[u8],
+        _other_pub: &[u8],
+        _secret_hash: &[u8],
+        _search_from_block: u64,
+        _swap_contract_address: &Option<BytesJson>,
+    ) -> Box<dyn Future<Item = Option<TransactionEnum>, Error = String> + Send> {
+        if let Err(e) = self.require_classic() {
+            return Box::new(futures01::future::err(e));
+        }
+        Box::new(futures01::future::err(
+            "A Solana payment is found by its amount: the lookup needs it".to_owned(),
+        ))
+    }
+
+    fn check_if_my_payment_sent_for_amount(
         &self,
         time_lock: u32,
         my_pub: &[u8],
         other_pub: &[u8],
         secret_hash: &[u8],
-        search_from_block: u64,
-        swap_contract_address: &Option<BytesJson>,
+        _search_from_block: u64,
+        _swap_contract_address: &Option<BytesJson>,
+        amount: &BigDecimal,
     ) -> Box<dyn Future<Item = Option<TransactionEnum>, Error = String> + Send> {
-        Box::new(futures01::future::err(swaps_unsupported(&self.conf.ticker)))
+        let coin = self.clone();
+        let (my_pub, other_pub, secret_hash, amount) = (
+            my_pub.to_vec(),
+            other_pub.to_vec(),
+            secret_hash.to_vec(),
+            amount.clone(),
+        );
+        let fut = async move {
+            let program = coin.require_swap_program()?;
+            let terms = coin.platform_coin.my_spl_payment_terms(
+                &my_pub,
+                &other_pub,
+                &secret_hash,
+                time_lock,
+                &amount,
+                &coin.mint(),
+                coin.conf.decimals,
+            )?;
+            match coin.platform_coin.find_payment_wire(&program, &terms).await? {
+                Some(wire) => Ok(Some(TransactionEnum::from(SolanaSwapTx::from_wire(&wire)?))),
+                None => Ok(None),
+            }
+        };
+        Box::new(fut.boxed().compat())
     }
 
     async fn search_for_swap_tx_spend_my(
         &self,
-        _time_lock: u32,
+        time_lock: u32,
         _my_pub: &[u8],
         _other_pub: &[u8],
-        _secret_hash: &[u8],
-        _tx: &[u8],
+        secret_hash: &[u8],
+        tx: &[u8],
         _search_from_block: u64,
         _swap_contract_address: &Option<BytesJson>,
     ) -> Result<Option<FoundSwapTxSpend>, String> {
-        Err(swaps_unsupported(&self.conf.ticker))
+        self.require_classic()?;
+        self.platform_coin
+            .search_spend_of_payment::<SplTerms>(tx, &self.mint(), time_lock, secret_hash)
+            .await
     }
 
     async fn search_for_swap_tx_spend_other(
         &self,
-        _time_lock: u32,
+        time_lock: u32,
         _my_pub: &[u8],
         _other_pub: &[u8],
-        _secret_hash: &[u8],
-        _tx: &[u8],
+        secret_hash: &[u8],
+        tx: &[u8],
         _search_from_block: u64,
         _swap_contract_address: &Option<BytesJson>,
     ) -> Result<Option<FoundSwapTxSpend>, String> {
-        Err(swaps_unsupported(&self.conf.ticker))
+        self.require_classic()?;
+        self.platform_coin
+            .search_spend_of_payment::<SplTerms>(tx, &self.mint(), time_lock, secret_hash)
+            .await
     }
 
-    fn extract_secret(&self, _secret_hash: &[u8], _spend_tx: &[u8]) -> Result<Vec<u8>, String> {
-        Err(format!("Secret extraction is not supported for {}", self.conf.ticker))
+    /// The secret of a top-level claim instruction in the bytes alone. A claim that is an inner instruction needs the
+    /// node: [`SwapOps::extract_secret_from_spend`] reads it.
+    fn extract_secret(&self, secret_hash: &[u8], spend_tx: &[u8]) -> Result<Vec<u8>, String> {
+        self.require_classic()?;
+        self.platform_coin.secret_from_wire::<SplTerms>(secret_hash, spend_tx)
     }
 
+    async fn extract_secret_from_spend(&self, secret_hash: &[u8], spend_tx: &[u8]) -> Result<Vec<u8>, String> {
+        self.require_classic()?;
+        self.platform_coin
+            .secret_from_spend::<SplTerms>(secret_hash, spend_tx)
+            .await
+    }
+
+    /// The platform's refund gate by the cluster's time, two nodes agreeing (R40.6D.11, R40.6D.16).
+    fn can_refund_htlc(&self, locktime: u64) -> Box<dyn Future<Item = CanRefundHtlc, Error = String> + Send + '_> {
+        Box::new(
+            async move {
+                self.require_swap_program()?;
+                Ok(self.platform_coin.refund_gate(locktime).await)
+            }
+            .boxed()
+            .compat(),
+        )
+    }
+
+    /// The platform's program, negotiated as the platform negotiates it (R40.6D.3). A token of another program than
+    /// the classic one has no contract.
     fn negotiate_swap_contract_addr(
         &self,
-        _other_side_address: Option<&[u8]>,
+        other_side_address: Option<&[u8]>,
     ) -> Result<Option<BytesJson>, MmError<NegotiateSwapContractAddrErr>> {
-        MmError::err(NegotiateSwapContractAddrErr::NoSwapContract)
+        if self.require_classic().is_err() {
+            return MmError::err(NegotiateSwapContractAddrErr::NoSwapContract);
+        }
+        self.platform_coin.negotiate_swap_contract_addr(other_side_address)
     }
 
-    /// `None` is safe only because every send, spend, refund and validate method of this impl answers an error, so no
-    /// funds can move with a fallback key.
+    /// `None`: the token signs with its platform's ed25519 key (R40.6D.5); the swap key it announces is
+    /// [`SwapOps::derive_htlc_pubkey`].
     fn get_htlc_key_pair(&self) -> Option<KeyPair> { None }
+
+    /// The platform's key in the 33-byte field of the negotiation (R40.6D.5).
+    fn derive_htlc_pubkey(
+        &self,
+        node_secp_pubkey: &keys::Public,
+    ) -> MmResult<[u8; crate::SWAP_HTLC_PUBKEY_LEN], crate::HtlcPubkeyError> {
+        self.require_classic().map_to_mm(crate::HtlcPubkeyError::NotAvailable)?;
+        self.platform_coin.derive_htlc_pubkey(node_secp_pubkey)
+    }
+
+    fn validate_other_pubkey(&self, raw_pubkey: &[u8]) -> MmResult<(), crate::HtlcPubkeyError> {
+        self.require_classic().map_to_mm(crate::HtlcPubkeyError::NotAvailable)?;
+        self.platform_coin.validate_other_pubkey(raw_pubkey)
+    }
+
+    /// A volume that is not a whole number of the token's smallest units is refused (R40.6D.6).
+    fn check_swap_volume_units(&self, volume: &BigDecimal) -> Result<(), String> { self.check_spl_volume_units(volume) }
 }
 
 #[async_trait]
@@ -760,10 +967,10 @@ impl MmCoin for SplToken {
     /// process reports for this token.
     fn history_sync_status(&self) -> HistorySyncState { self.platform_coin.history.state_of(&self.conf.ticker) }
 
-    /// Get fee to be paid per 1 swap transaction
+    /// The fee of one token payment, in SOL: its transaction fee plus the rents it deposits (CRD ch.40 R40.6D.14).
     fn get_trade_fee(&self) -> Box<dyn Future<Item = TradeFee, Error = String> + Send> {
-        let error = format!("get_trade_fee is not supported for {}", self.conf.ticker);
-        Box::new(futures01::future::err(error))
+        let coin = self.clone();
+        Box::new(async move { coin.spl_sender_trade_fee().await }.boxed().compat())
     }
 
     async fn get_sender_trade_fee(
@@ -771,15 +978,19 @@ impl MmCoin for SplToken {
         _value: TradePreimageValue,
         _stage: FeeApproxStage,
     ) -> TradePreimageResult<TradeFee> {
-        Err(MmError::new(TradePreimageError::InternalError(format!(
-            "Trade fees are not supported for {}",
-            self.conf.ticker
-        ))))
+        self.spl_sender_trade_fee()
+            .await
+            .map_err(|e| MmError::new(TradePreimageError::InternalError(e)))
     }
 
     fn get_receiver_trade_fee(&self, _stage: FeeApproxStage) -> TradePreimageFut<TradeFee> {
-        let error = TradePreimageError::InternalError(format!("Trade fees are not supported for {}", self.conf.ticker));
-        Box::new(futures01::future::err(MmError::new(error)))
+        let coin = self.clone();
+        let fut = async move {
+            coin.spl_receiver_trade_fee()
+                .await
+                .map_err(|e| MmError::new(TradePreimageError::InternalError(e)))
+        };
+        Box::new(fut.boxed().compat())
     }
 
     async fn get_fee_to_send_taker_fee(
@@ -787,10 +998,9 @@ impl MmCoin for SplToken {
         _dex_fee_amount: BigDecimal,
         _stage: FeeApproxStage,
     ) -> TradePreimageResult<TradeFee> {
-        Err(MmError::new(TradePreimageError::InternalError(format!(
-            "Trade fees are not supported for {}",
-            self.conf.ticker
-        ))))
+        self.spl_taker_fee_trade_fee()
+            .await
+            .map_err(|e| MmError::new(TradePreimageError::InternalError(e)))
     }
 
     fn required_confirmations(&self) -> u64 { self.conf.settings.required_confirmations() }
@@ -805,8 +1015,11 @@ impl MmCoin for SplToken {
         self.conf.settings.set_requires_notarization(requires_nota)
     }
 
-    /// No swap contract exists: Solana swaps are not supported.
-    fn swap_contract_address(&self) -> Option<BytesJson> { None }
+    /// The platform's program, when it can trade and the token is a classic one (CRD ch.40 R40.6D.3).
+    fn swap_contract_address(&self) -> Option<BytesJson> {
+        self.require_classic().ok()?;
+        self.platform_coin.swap_contract_address()
+    }
 
     fn mature_confirmations(&self) -> Option<u32> { Some(1) }
 

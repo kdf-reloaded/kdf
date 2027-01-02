@@ -1,5 +1,6 @@
 // solana_swap_ops — SwapOps and WatcherOps trait implementations for SolanaCoin.
 
+use super::swap_program::SolTerms;
 use super::swap_sol;
 use super::*;
 use crate::CanRefundHtlc;
@@ -74,7 +75,7 @@ impl SwapOps for SolanaCoin {
         let coin = self.clone();
         let (payment, taker_pub, secret) = (taker_payment_tx.to_vec(), taker_pub.to_vec(), secret.to_vec());
         let fut = async move {
-            coin.claim_as_maker(&payment, time_lock, &taker_pub, &secret)
+            coin.claim_as_maker::<SolTerms>(&payment, &(), time_lock, &taker_pub, &secret)
                 .await
                 .map(TransactionEnum::from)
         };
@@ -93,7 +94,7 @@ impl SwapOps for SolanaCoin {
         let coin = self.clone();
         let (payment, maker_pub, secret) = (maker_payment_tx.to_vec(), maker_pub.to_vec(), secret.to_vec());
         let fut = async move {
-            coin.claim_as_taker(&payment, time_lock, &maker_pub, &secret)
+            coin.claim_as_taker::<SolTerms>(&payment, &(), time_lock, &maker_pub, &secret)
                 .await
                 .map(TransactionEnum::from)
         };
@@ -112,7 +113,7 @@ impl SwapOps for SolanaCoin {
         let coin = self.clone();
         let (payment, maker_pub, secret_hash) = (taker_payment_tx.to_vec(), maker_pub.to_vec(), secret_hash.to_vec());
         let fut = async move {
-            coin.refund_payment(&payment, time_lock, &maker_pub, &secret_hash)
+            coin.refund_payment::<SolTerms>(&payment, &(), time_lock, &maker_pub, &secret_hash)
                 .await
                 .map(TransactionEnum::from)
         };
@@ -131,7 +132,7 @@ impl SwapOps for SolanaCoin {
         let coin = self.clone();
         let (payment, taker_pub, secret_hash) = (maker_payment_tx.to_vec(), taker_pub.to_vec(), secret_hash.to_vec());
         let fut = async move {
-            coin.refund_payment(&payment, time_lock, &taker_pub, &secret_hash)
+            coin.refund_payment::<SolTerms>(&payment, &(), time_lock, &taker_pub, &secret_hash)
                 .await
                 .map(TransactionEnum::from)
         };
@@ -250,7 +251,8 @@ impl SwapOps for SolanaCoin {
         _search_from_block: u64,
         _swap_contract_address: &Option<BytesJson>,
     ) -> Result<Option<FoundSwapTxSpend>, String> {
-        self.search_spend_of_payment(tx, time_lock, secret_hash).await
+        self.search_spend_of_payment::<SolTerms>(tx, &(), time_lock, secret_hash)
+            .await
     }
 
     async fn search_for_swap_tx_spend_other(
@@ -263,17 +265,18 @@ impl SwapOps for SolanaCoin {
         _search_from_block: u64,
         _swap_contract_address: &Option<BytesJson>,
     ) -> Result<Option<FoundSwapTxSpend>, String> {
-        self.search_spend_of_payment(tx, time_lock, secret_hash).await
+        self.search_spend_of_payment::<SolTerms>(tx, &(), time_lock, secret_hash)
+            .await
     }
 
     /// The secret of a top-level claim instruction in the bytes alone. A claim that is an inner instruction needs the
     /// node: [`SwapOps::extract_secret_from_spend`] reads it.
     fn extract_secret(&self, secret_hash: &[u8], spend_tx: &[u8]) -> Result<Vec<u8>, String> {
-        self.secret_from_wire(secret_hash, spend_tx)
+        self.secret_from_wire::<SolTerms>(secret_hash, spend_tx)
     }
 
     async fn extract_secret_from_spend(&self, secret_hash: &[u8], spend_tx: &[u8]) -> Result<Vec<u8>, String> {
-        self.secret_from_spend(secret_hash, spend_tx).await
+        self.secret_from_spend::<SolTerms>(secret_hash, spend_tx).await
     }
 
     /// The refund gate by the cluster's time, two nodes agreeing (R40.6D.11, R40.6D.16).

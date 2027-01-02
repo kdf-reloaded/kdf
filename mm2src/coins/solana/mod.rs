@@ -4,7 +4,8 @@
 //! # Sub-modules
 //! - `rpc_client` — KDF-original async JSON-RPC client (P14).
 //! - `rpc_pool` — failover-aware multi-endpoint dispatch layer (P14.11).
-//! - `swap_program`, `swap_decode`, `swap_sol` — the SOL legs of the legacy swap (CRD ch.40 §40.6D).
+//! - `swap_program`, `swap_decode`, `swap_sol` — the SOL legs of the legacy swap and the steps both legs share (CRD
+//!   ch.40 §40.6D); `swap_spl` — the steps only the SPL legs have.
 //! - `solana_types` — constants, traits, errors, `SolanaCoin` struct.
 //! - `solana_common` — shared transfer/balance helpers.
 //! - `solana_helpers` — inherent methods on `SolanaCoin`.
@@ -89,6 +90,9 @@ pub mod swap_program;
 mod swap_sol;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod swap_sol_tests;
+mod swap_spl;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod swap_spl_tests;
 pub use swap_program::WalletOnlyReason;
 pub use swap_sol::{SolanaSwapConfig, SolanaSwapTx, SwapProgramState, SwapSide};
 
