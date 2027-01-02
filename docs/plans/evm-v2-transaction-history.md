@@ -86,6 +86,17 @@ a node's window size, its refusals and its lookback limit apply. The history kee
   do. A history read that fails must not make a node less fit for a swap;
 - a swap read is never answered from anything the history stored.
 
+What this takes in the code, as read on 2027-01-02:
+
+- the history has a window state of its own beside the one of the swap reads. A node can then have two reads
+  through a filter and two cut requests running in the background at a time, one per state;
+- the node layer judges every request today, whoever sends it. Requests under the caller tag `history` get a mode
+  of their own: they are counted and answered as any other, and they change neither a node's health, nor the
+  order of the nodes, nor the record of what a node is able to do. The history still follows the order that
+  other requests produced;
+- a filter with more contracts or addresses than a fixed number goes out in several requests, and a node's
+  refusal of a filter's size halves the set. It never lowers a block window.
+
 ### 3.4 Transfers of the platform coin: the hard part
 
 A plain transfer of the platform coin leaves no log. A node has no standard request that lists the transactions
@@ -142,8 +153,10 @@ has one sender and one receiver, so this needs no second read.
   two rows.
 - A token transfer that an own address paid the fee for also gives a row in the platform coin's history, of the
   kind the TRON history uses for the fee of a token transfer (decision D5).
-- The fee and the time need the receipt and the block header: at most two more requests per new transaction, the
-  header once per block.
+- A token transfer of value zero gives no row, in either history method.
+- The fee and the time need the receipt and the block header, and a row keeps the bytes of its transaction as
+  the rows of the legacy history do: at most three more requests per new transaction (the transaction, the
+  receipt, the block header), the header once per block.
 
 ### 3.6 The pass, new blocks and reorganizations
 
@@ -198,6 +211,10 @@ The walk back in time is bounded (decision D2). The sync state of the answer nam
 covers for the coin, so a wallet can say "history since …". A walk that a node's lookback limit stops ends there
 and says so in the same way.
 
+The depth is the member `tx_history_days`: a number of days, or `"all"` for the whole chain. The platform's entry
+in the coins file gives the default for its chain, 90 when it has none. The activation request can carry the same
+member beside `tx_history`, and then it wins.
+
 ### 3.9 The store
 
 The rows go into the coin's history store, the one the v2 method already reads for TRON, Solana, UTXO, QTUM and
@@ -205,7 +222,9 @@ Sia, and the target filter and the paging work in memory on the loaded list (dec
 list is kept for the coin's wallet, not for the activated address, so that a login with another
 `path_to_address` finds the same history. The UTXO lane makes the same change; both use one helper and one
 naming rule, which that lane defines. Older lists of the legacy loops are not converted; the history is read
-again (plan `hd-key-unification`, item H6: "rebuilt, not migrated").
+again (plan `hd-key-unification`, item H6: "rebuilt, not migrated"). A list that a legacy loop wrote is moved
+aside under another name: it is not read again and not deleted. With the default depth, rows older than 90 days
+are therefore no longer in the answers after the change, until a larger depth is set.
 
 The legacy method reads the same list (decision D4). It answers what the v2 method answers for an absent target,
 as decided for the UTXO families: under an HD login the rows of the activated address's account, with the
@@ -224,7 +243,7 @@ What a single piece of work costs:
 | The block number and the log reads | 3; with source A 2 trace reads more |
 | The grouped balance read (with `multicall3_address`) | 1 for every address and token, with the block number |
 | The platform coin's balance without a grouped read (source C) | 1 per own address |
-| A new transaction | at most 2 (receipt, block header) |
+| A new transaction | at most 3 (transaction, receipt, block header) |
 | Source C, one change | about the base-2 logarithm of the span in balance reads, 1 block read per changed block, 1 receipt per own send; at most 40 per pass |
 | The walk back, tokens | 2 per window: the depth in blocks, divided by W, times 2 |
 | The walk back, platform coin, source A | the same again |
@@ -324,6 +343,9 @@ Decided on 2027-01-02:
   plan is this project's own and is marked so in the CRD, in `RELOADED_VS_GLEEC.md` and in
   `docs/GLEEC_COMPATIBILITY.md`.
 - The `target` has one form and one meaning for every coin family (section 3.7).
+- For step 1: a token transfer of value zero gives no row; a row keeps the bytes of its transaction
+  (section 3.5); a list of a legacy loop is moved aside, not deleted (section 3.9); the depth is set in the
+  coins file and can be overridden in the activation request (section 3.8).
 
 ## 7. Risks
 
