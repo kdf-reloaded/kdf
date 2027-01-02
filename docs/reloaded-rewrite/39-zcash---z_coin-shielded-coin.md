@@ -8734,7 +8734,8 @@ order starts no swap under options (a) and (b).
 - **Listed transactions.** Each height's transactions come from its compact block: `CompactTx.hash`
   (internal byte order) and `CompactTx.index`.
 - **Inside the wallet's synced range,** the blocks come from the wallet's compact-block cache. They are
-  hash-chain validated (R39.8.0n) and cost no request.
+  hash-chain validated (R39.8.0n) and cost no request. A recovery's "not spent" also needs the two
+  fetched lists of R39.11.5B.5(c).
 - **Outside it** (the recovery of a swap older than the wallet), they come from `GetBlockRange`, one
   streamed request per 1,000 blocks. They are checked for their exact requested range, the height
   order and the hash link from block to block, and the top block is checked against the lowest cached
@@ -8774,18 +8775,38 @@ hold for the whole window:
   without shielded parts, which cannot spend the HTLC (the note below);
 - (b) every listed transaction was read under R39.11.5B.3, from the cache or from an endpoint that is
   not marked "no transaction index" (R39.11.5B.6), and none matches under R39.11.5B.4;
-- (c) for the one-shot search of recovery, which acts on the answer: a second endpoint that passed the
-  probe of R39.11.5B.6 served, for every height of the window, the same block hashes and the same listed
-  identifiers as the first list. This holds whether the first list came from the wallet's compact-block
-  cache or was fetched. The cache was synced from one server, and a compact block's transaction list is
-  not bound to its block hash, so the cache alone does not count as a second source. Identifiers that
-  only the second endpoint lists are read and matched under R39.11.5B.3 and R39.11.5B.4. A difference in
-  a block hash gives no answer. *(Maintainer's decision of 2027-01-02.)*
+- (c) for the one-shot search of recovery, which acts on the answer: two different endpoints that
+  passed the probe of R39.11.5B.6 each served a fetched block list for every height of the window, and
+  their block hashes agree at every height. This holds also when the window lies inside the wallet's
+  compact-block cache:
+  - **The cache is never one of the two.** The server that synced it is not recorded and may be one of
+    the two endpoints, and a compact block's transaction list is not bound to its block hash. So the
+    cache cannot count as a separate source.
+  - **Inside the cache,** the cached list is a third list. Its block hashes must agree too, and its
+    rows spare the transaction reads.
+  - **The union is read.** Every identifier that any of the lists shows is read and matched under
+    R39.11.5B.3 and R39.11.5B.4, including one that only one list shows. A spend found that way is the
+    answer. An identifier that only one list shows and that matches nothing is not a spend and changes
+    nothing. "Not spent" holds when no identifier of the union matches.
+  - **No answer** comes from a block hash that differs at any height, from an identifier of the union
+    that cannot be read (b), or from fewer than two probe-passing endpoints. The next source of
+    R39.11.5B.1 is then asked.
+
+  *(Maintainer's decision of 2027-01-02.)*
 - (d) for the spend watch: each poll's "not spent" needs one endpoint, because the watch only waits on
-  it. Successive polls rotate over the endpoints that passed the probe, so that no single endpoint
-  decides the whole wait. Before the watch ends at its deadline without a spend, one more check of the
-  whole window is made under (c), with two endpoints. A spend found by that check ends the watch with
-  its secret. *(Maintainer's decision of 2027-01-02.)*
+  it.
+  - **Rotation.** Each poll's walk starts with the next probe-passing endpoint in the order of R39.11.3,
+    so that no single endpoint decides the whole wait. The pacing of R39.11.5B.10 is otherwise kept. With
+    one probe-passing endpoint, every poll starts with it.
+  - **The final check.** When the lock time of R39.11.21 is reached without a spend, one more check of
+    the whole window is made under (c). It runs before the wait-failed event and the refund path, and
+    the bounds of R39.11.5B.10 cap it for each endpoint. A spend found by it ends the watch with its
+    secret.
+  - **Otherwise** the watch ends as before, with the wait-failed outcome of R39.11.21 and the refund path.
+    This happens when the final check answers "not spent" or gives no answer, for example with one
+    probe-passing endpoint, a block hash that differs, a failed read or a bound.
+
+  *(Maintainer's decision of 2027-01-02.)*
 
 Otherwise the walk gives no answer, and the next source of R39.11.5B.1 is asked. A walk that stops at
 a bound of R39.11.5B.10 gives no answer either. A walk never turns a failure into "not spent".
@@ -8919,13 +8940,19 @@ cache, tests shall show that:
 - a failed, mismatching or undecodable transaction read leaves the endpoint undetermined, and the next
   endpoint decides;
 - blocks fetched outside the cache that do not link give no answer for the window;
-- a one-shot recovery search gives "not spent" only when a second probe-passing endpoint agrees on the
-  block hashes and listed identifiers, with the first list from the cache and with fetched blocks; it
-  gives no answer when a block hash differs; an identifier that only the second endpoint lists is read,
-  and a spend found that way is the answer;
-- the polls of the spend watch rotate over the probe-passing endpoints, and a watch that reaches its
-  deadline without a spend first makes the two-endpoint check of the whole window, which finds a spend
-  that one endpoint's lists omitted;
+- a one-shot recovery search gives "not spent" only when two different probe-passing endpoints served
+  fetched lists whose block hashes agree, also over a window inside the cache:
+  - the cache alone, or the cache and one endpoint, gives no answer, also when that endpoint is the one
+    the cache was synced from;
+  - a block hash that differs between any two of the lists gives no answer;
+  - an identifier that only one list shows (either endpoint's or the cache's) is read: a spend found that
+    way is the answer, and one that matches nothing leaves "not spent";
+- the polls of the spend watch start with each probe-passing endpoint in turn, and with one such
+  endpoint every poll starts with it;
+- at the lock time, before the wait-failed event, the watch makes the two-endpoint check of the whole
+  window within the bounds, and it finds a spend that one endpoint's lists omitted;
+- when that check answers "not spent" or gives no answer (one probe-passing endpoint, a block hash that
+  differs), the watch ends with the wait-failed outcome and the refund path;
 - the bounds of R39.11.5B.10 stop a walk, and the next call resumes from the cached rows;
 - a reorganization below the tip drops the rows above the fork, and the new blocks are walked;
 - a spend that pays only Ironwood outputs, listed with actions and no Sapling parts, is found;
