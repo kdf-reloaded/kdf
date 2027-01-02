@@ -536,7 +536,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   by a split or a merge, partial fills, updates and cancels, failures, the new `reserved_by_orders` balance field and
   the lowered `spendable`, and the interface for a wallet on the same keys. A status note records that the ARRR
   servers send no mempool entries today, so a pending ARRR receipt shows only once it is mined. No code changed.
-  Detail: PR #(pending); plan `shielded-order-note-reservation`.
+  Detail: PR #825; plan `shielded-order-note-reservation`.
 - **Swap watchers have an architecture document.** [`docs/WATCHER_ARCHITECTURE.md`](docs/WATCHER_ARCHITECTURE.md)
   describes how watchers work for legacy (v1) and version-two swaps in the form planned for 0.7.0: the principles,
   the roles and settings, the jobs per coin family, the message and admission, what a watcher checks, the time
