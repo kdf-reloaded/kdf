@@ -252,3 +252,6 @@ put no mark on the wire.
   checks that address when the negotiation arrives, before anything is sent; the preimage step maps it again for
   records from before the change. The legacy (0.6.x) line gets no port (PR #820; CRD ch.52, status note of
   2027-01-02 after R25).
+- 2027-01-02, maintainer: the maker keeps in its record the taker-coin address it sent, and checks and spends the
+  taker's payment with that address, mapped as the taker maps it; a record without it, or with a value the coin
+  refuses, uses the current address as before (PR #828; CRD ch.52, status note of 2027-01-02 after §52.10A).

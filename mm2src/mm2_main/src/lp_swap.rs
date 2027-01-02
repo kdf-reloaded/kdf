@@ -192,6 +192,10 @@ mod v2_funding_premium_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "lp_swap/v2_maker_payout_address_tests.rs"]
 mod v2_maker_payout_address_tests;
+// The run of the maker's first state asks scripted daemons on a loopback socket.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "lp_swap/v2_maker_stored_address_tests.rs"]
+mod v2_maker_stored_address_tests;
 // The tests of the cached balance and allowance reads listen on a loopback socket.
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "lp_swap/evm_read_cache_tests.rs"]

@@ -85,6 +85,7 @@ pub(super) fn maker_negotiation() -> StoredMakerNegotiationData {
         maker_coin_swap_contract: None,
         taker_payment_locktime: 1,
         taker_funding_locktime: 2,
+        taker_coin_maker_address: None,
     }
 }
 
