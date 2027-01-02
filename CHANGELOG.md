@@ -651,6 +651,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   restart resumes the watch. The privacy cost: today one server can link the node's IP address to each of its
   shielded transactions, and with this change every admitted server can, through the sends and the lookups. A
   system-wide VPN or Tor hides the address (section "Privacy" of the plan); in PR #796.
+- [`shielded-order-note-reservation`](docs/plans/shielded-order-note-reservation.md) — new, planning, target 0.7.0:
+  each maker order that sells a shielded coin gets a note of its own when it is created, so that one order's swap no
+  longer takes the funds of the coin's other orders. A note that fits is reserved as it is; otherwise one self-send
+  splits or merges notes into one of the needed size, and the order is announced once that note is spendable. A
+  partial fill reserves the payment's change for the same order. A visible change for wallets: `my_balance` gains the
+  reserved amount, and `spendable` leaves the reserved notes out. An integrating wallet on the same keys gets a list
+  of the reserved notes; in PR #822.
 - [`shielded-sync-cache-reuse`](docs/plans/shielded-sync-cache-reuse.md) — in progress, target 0.7.0: a changed
   sync start keeps the compact-block cache, and every resume fills the ranges it lacks; in PR #818.
 - [`solana-support`](docs/plans/solana-support.md) — SOL and SPL swaps planned for 0.7.0, built and tested on devnet;
