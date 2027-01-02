@@ -6324,6 +6324,149 @@ watched address produces a streamed balance event.
 >      request after a fixed 10 s (R38.6.4Q.6 item 4); a failed QRC20 balance read is
 >      repeated after 10 s in both. No peer observes the difference.
 
+> **Status note (2027-01-02, KDF Spec Reader; the reference, and the maintainer decision of
+> 2027-01-02; KDF Dirty Gate: PASS on 2027-01-02, measure 0.04).** This note records what the
+> rows `v3.0.0-beta` and `v2.6.0-beta` of chapter 02 §2.15A do with the balance stream of a UTXO
+> coin over Electrum under an HD wallet, and then what Reloaded does under the maintainer
+> decision of 2027-01-02. The two rows agree on every item of part 1. The reference was read as
+> source only. The wire shape and the request are in [chapter 10](10-sse-streaming.md), in the
+> status note of this date after R25. No sentence of R38.6.5 or of its decisions is changed.
+> Decision 1 agrees with item 1.1 below. Decisions 4 to 7 remain Reloaded's: the reference has
+> no polling and no coalescing of notifications.
+>
+> **1. The reference (informative).**
+>
+> 1.1 *Watched set.* Under an HD wallet the set covers:
+> - every HD account the wallet holds in memory;
+> - both chains, external and internal;
+> - every address index from 0 up to that chain's known-address count. This
+>   is the count the wallet saves, and new-address generation and address
+>   scans advance it.
+>
+> The set is not limited to the enabled address, and it is not filtered by
+> history or by balance. In single-address mode, the set is that one address.
+>
+> 1.2 *Subscriptions at the start.* When the stream starts, it reads the set
+> once. It then subscribes every address with `blockchain.scripthash.subscribe`,
+> one request per address, one after another. Each address goes on one
+> maintained connection, the first one that accepts it, not on all of them.
+> The enable call answers success before these subscriptions finish. If the
+> set cannot be read, the enable fails with `EnableError` (HTTP 400). While a
+> batch of subscriptions is in progress, the stream handles no notifications.
+> They queue until the batch is done.
+>
+> 1.3 *When the set is read again.* The set is read again only in two cases:
+> when the stream starts, and when a notification names a script hash the
+> stream does not know. If the hash still matches no address after that
+> read, the notification is dropped. No address leaves the set while the
+> stream runs.
+>
+> 1.4 *Native node.* A coin on a native node is refused (chapter 10 note,
+> item 1.2). No watch of any kind exists for it.
+>
+> 1.5 *Addresses recorded after the start.* A new address is watched only if
+> the RPC that recorded it hands it to a running stream.
+>
+> | RPC | Hands the new address to the stream? |
+> | --- | --- |
+> | `task::get_new_address::init` | yes, after the balance read and before the task ends |
+> | `task::scan_for_new_addresses::init` | yes, every address the scan newly found |
+> | `get_new_address` (direct form) | no |
+> | `task::create_new_account::init`, with or without its scan | no |
+> | `account_balance`, `task::account_balance::init` | no |
+>
+> The hand-off only queues the address. The subscription follows after the
+> RPC has answered. If no stream is running for the coin, the hand-off does
+> nothing and reports nothing. An address that was never handed over stays
+> unwatched until the stream restarts, that is, until it is enabled again
+> after its last client left. The restart reads the whole set again.
+>
+> The hand-off fails only when a stream is registered but no longer takes
+> input. In that case `task::get_new_address::init` and
+> `task::scan_for_new_addresses::init` end with `FailedScripthashSubscription`
+> (HTTP 500). The address or the scan result is already recorded at that
+> point, so a client that tries again gets one more address.
+>
+> 1.6 *Reconnect.* When a connection ends, its addresses go back to the
+> stream and are subscribed again on any maintained connection. If no
+> connection is maintained, each address waits and tries again about once a
+> second. No address has a retry limit. Until its subscription is accepted,
+> the stream handles no notifications for any address.
+>
+> Nothing is read and no event is sent after an address is subscribed again.
+> A change made while the address was not subscribed shows only at its next
+> notification (inferred). If a connection ends while no stream is running,
+> the addresses it gives back are dropped (inferred). It is not established
+> whether the set of known script hashes survives a reconnect of the whole
+> client unchanged.
+>
+> 1.7 *No cap.* There is no cap on subscriptions. The wallet's gap limit on
+> unused addresses limits how far the known counts grow (inferred).
+>
+> **2. Reloaded: maintainer decision of 2027-01-02, UTXO family over
+> Electrum.** Only item 2.1 is built as of this note.
+>
+> 2.1 *Watched set: the reference set.* The set is the one in item 1.1, as
+> decision 1 already states. As built, the stream subscribes every known HD
+> address when it starts. BCH has only the single-address path.
+>
+> 2.2 *Every newly recorded address joins (Reloaded-original; fixes the gap
+> in item 1.5).* This applies to every RPC that records a new address for a
+> coin whose stream is running:
+> - `get_new_address`;
+> - `task::get_new_address::init`;
+> - `task::scan_for_new_addresses::init`;
+> - `task::create_new_account::init`, with or without its scan.
+>
+> The address joins the watched set and is subscribed. Its first entry is
+> sent even at a zero balance, because a pair for which nothing has been sent
+> yet counts as changed (chapter 10 note, item 2.3 (b)).
+>
+> 2.3 *A failed hand-off is not fatal (Reloaded-original; fixes the last
+> paragraph of item 1.5).* The RPC that recorded the address answers success,
+> just as it would with no stream running, and the failure is logged. The
+> address stays in the watched set for the polling of decision 4. It is
+> subscribed again when the stream restarts. Reloaded never answers
+> `FailedScripthashSubscription`.
+>
+> 2.4 *Bounded retries (Reloaded-original; fixes item 1.6).* If the servers refuse an address's
+> subscription, the stream tries again a limited number of times and then leaves the address for
+> a later attempt. Meanwhile it goes on handling the notifications of the other addresses, and
+> its polling. The wait for a maintained connection under R38.6.4h is not changed, but it never
+> holds up the stream's other addresses or its polling. The maintainer decision of 2027-01-02
+> does not fix the number of tries or the gap between them (item 3).
+>
+> 2.5 *Polling covers every watched address.* Under decision 4, each poll
+> reads the balance of every address in the watched set. An address whose
+> subscription is missing or has failed is therefore still reported, no
+> later than one interval after its balance changes.
+>
+> 2.6 *Native node.* The coin is polled (chapter 10 note, item 2.3 (d)).
+>
+> **3. Open.** Three points are open:
+> - the number of tries and the gap between them in item 2.4;
+> - the cost of one poll under a large HD set, which is one balance read per
+>   address (decision 7 names the load on public servers as the reason for
+>   the floor);
+> - whether a subscription placed again after a reconnect leads to a balance
+>   read, which the reference does not do.
+>
+> T38.6.5.1 *Direct new address.* While the stream runs, call
+> `get_new_address`. An entry for the new address follows with a zero
+> balance. A later payment to it is reported.
+>
+> T38.6.5.2 *New account.* While the stream runs, call
+> `task::create_new_account::init` with its scan. Every address the scan
+> records joins the stream.
+>
+> T38.6.5.3 *Failed hand-off.* With a stream that is registered but takes no
+> input, `task::get_new_address::init` ends in `Ok`, and the address is
+> recorded once.
+>
+> T38.6.5.4 *One refused address.* A server refuses the subscription of one
+> address. Events for the other addresses go on. A payment to the refused
+> address is reported within one interval.
+
 ### 38.6.6 Fee policy, the whole-kilobyte fixed-fee option, and the UTXO trading floors
 
 > **Rewritten 2026-10-25 by the Spec Reader; gated by the KDF Dirty
@@ -8658,3 +8801,42 @@ R38.8.6 **Tests (two-direction, observable).**
   Reloaded-original; they record the maintainer's decision, a maker's call
   counts and this repository's code and coins file; no reference input and
   no forbidden-class input; no cleared sentence is changed.
+- *KDF Spec Reader addition of 2027-01-02 (KDF Dirty Gate: PASS on 2027-01-02, measure 0.04;
+  chapter 01 T1 and R40):*
+  the status note of that date after R38.6.5, with T38.6.5.1 to T38.6.5.4.
+  Forbidden-class input was taken under the two-team procedure of chapter
+  01 §1.4A, at the rows `v3.0.0-beta` and `v2.6.0-beta` of chapter 02
+  §2.15A. The two rows were compared by difference and show no change for
+  this subject. The input covered, for the balance stream of a UTXO coin
+  over Electrum under an HD wallet:
+  - the watched address set;
+  - the subscriptions at the start and when the set is read again;
+  - which address RPCs hand a new address to the stream, and the failure
+    of that hand-off;
+  - re-subscription after a connection ends;
+  - the absence of a cap.
+
+  The parts marked Reloaded-original record the
+  maintainer's decision of 2027-01-02 and this repository's code;
+  they take no forbidden-class input. No source text, private helper
+  structure, log or error string, or internal decomposition was copied.
+  The names given are public RPC names, `error_type` values, and the
+  Electrum method name. No sentence of the chapter is changed.
+
+  *Dirty Gate clearance (chapter 01 T1, R40):* PASS on 2027-01-02, measure
+  0.04. *Extent:* The balance-event stream at rows `v3.0.0-beta` and
+  `v2.6.0-beta` of chapter 02 §2.15A: the `stream::balance::enable` request
+  and the families it accepts; the SSE event frame; the UTXO, EVM, Tendermint
+  and Z-coin payloads and error events; the watched address set under an HD
+  wallet; Electrum script-hash subscription placement and re-subscription; and
+  the passing of a new address from the address RPCs to a running stream. At
+  `v3.0.0-beta`, 17 source files were examined, 9 in whole and 8 in the part
+  concerning this subject; at `v2.6.0-beta` the same subject was compared by
+  difference. *Method:* Reading, plus a read-only phrase search of the
+  candidate's own prose vocabulary and a check of every code-formatted token
+  against the per-token forced-vs-free test; the candidate has no source code
+  blocks. *Measure:* 0.04 on the discretionary-expression basis, with
+  dictated-interop and public-surface tokens excluded, read against the
+  per-identifier judgement standard; the residual comes from the granularity
+  of a few behavioral statements, not from any reproduced name, body or
+  literal.
