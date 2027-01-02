@@ -340,10 +340,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   the maker's check refused it, and both sides refunded after their lock times. The taker now pays the address the
   maker sent in its negotiation, and checks it when the negotiation arrives: a value the taker coin does not take
   (for a UTXO coin, a P2PKH address with the coin's prefixes, a P2WPKH address under the coin's Bech32 prefix, or a
-  cash address of the coin) ends the swap before anything is sent. A stored swap from before this change whose
-  address is refused goes to the refund. EVM coins and legacy swaps are unchanged. Detail: PR #820; plan
-  `v2-swap-start-path`, Decisions of 2027-01-02; CRD ch.52, status note of 2027-01-02 after R25; ch.16, pointer of
-  2027-01-02 after R14.
+  cash-address P2PKH address under the coin's cash-address prefix) ends the swap before anything is sent. A stored
+  swap from before this change whose address is refused goes to the refund. EVM coins and legacy swaps are unchanged.
+  Detail: PR #820; plan `v2-swap-start-path`, Decisions of 2027-01-02; CRD ch.52, status note of 2027-01-02 after
+  R25; ch.16, pointer of 2027-01-02 after R14.
 - **Taking a swap's lock no longer fails when its holder releases it at the same moment.** When the lock file was
   present at the first try and gone when it was read, the attempt ended with an error. It now tries once more, and
   takes the lock or answers that another runner holds it. Detail: PR #798; CRD ch.44, status update of 2026-12-31
