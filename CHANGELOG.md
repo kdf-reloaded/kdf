@@ -807,6 +807,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   and keeps the legacy wallet where a daemon has one. The node uses a watch-only wallet of its own, named from its id,
   and an activation whose own address is not in the wallet fails with the import command (decisions 1 to 5, the
   maintainer's decisions of 2026-12-30).
+- [`node-outbound-proxy`](docs/plans/node-outbound-proxy.md) — new, planning: an optional SOCKS5 proxy for every
+  outbound connection of the node, with names resolved by the proxy, no direct connection when the proxy is
+  unavailable, no destination filtering in the node, and the clock check off in that mode; six work packages; in
+  PR #766.
 
 ## [0.6.2-beta.1] — 2026-12-30
 
