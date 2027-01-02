@@ -25874,6 +25874,11 @@ mod failed_read_keep_tests;
 #[path = "lp_ordermatch/order_loop_read_reuse_tests.rs"]
 mod order_loop_read_reuse_tests;
 
+// The test listens on a loopback socket.
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "lp_ordermatch/platform_watch_tests.rs"]
+mod platform_watch_tests;
+
 /// The order-matching side of the start of version-two swaps (CRD ch.13 §13.7B; plan `v2-swap-start-path` section 3
 /// items 2, 3 and 7), with the key `swap_v2_1` in the protocol information (the maintainer's decision of 2026-12-28;
 /// CRD ch.59 §59.4A).

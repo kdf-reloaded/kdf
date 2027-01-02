@@ -821,8 +821,14 @@ pub(crate) async fn build_eth_coin(
     // token) its platform's, at the same point and under the same inheritance.
     // The settle time after a broadcast follows the platform coin's `avg_blocktime`; both are kept on the coin.
     let platform_entry = matches!(protocol, CoinProtocol::ERC20 { .. }).then_some(&platform_conf);
-    let read_cache_times =
-        super::ReadCacheTimes::from_confs(conf, platform_entry).map_to_mm(EthCoinBuildError::InvalidConfig)?;
+    // CRD ch.35, status note of 2027-01-01 after T35.78, item 8: the lifetime in seconds or in blocks, from the coin's
+    // entries, else from the node's configuration.
+    let read_cache_times = super::ReadCacheTimes::from_confs_on_node(conf, platform_entry, &ctx.conf)
+        .map_to_mm(EthCoinBuildError::InvalidConfig)?;
+    // CRD ch.35, status note of 2027-01-01 after T35.78, item 1: the platform coin's `multicall3_address`, which a
+    // token uses too, is checked here; an unusable value fails the activation with an error naming the key.
+    super::eth_multicall::multicall3_address_from(platform_entry.unwrap_or(conf))
+        .map_to_mm(EthCoinBuildError::InvalidConfig)?;
     // The gas-estimate multiplier (CRD R57.5.3b) is read at the same point and under the same inheritance.
     let estimate_gas_mult = coin_estimate_gas_mult(ctx, conf, &protocol)?;
     // Plan `legacy-claim-finality-and-fee-raise`, part 3: a token's own `claim_fee_raise_cap`, read from the token's
