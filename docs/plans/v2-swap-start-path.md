@@ -245,3 +245,7 @@ put no mark on the wire.
     this.
   - After the review: the taker's premium is at least its own node's minimum relay fee for the spend, whether or not
     the coin forces that fee, and a record without an arrival time is refused before the relay-fee read.
+- 2027-01-02, maintainer: the taker pays the maker at the taker-coin address the maker sent in its negotiation, and
+  checks that address when the negotiation arrives, before anything is sent; the preimage step maps it again for
+  records from before the change. The legacy (0.6.x) line gets no port (PR #PRNUM; CRD ch.52, status note of
+  2027-01-02 after R25).
