@@ -210,7 +210,7 @@ pub struct GetAddressInfoRes {
     pub is_watch_only: Option<bool>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub enum EstimateFeeMethod {
     /// estimatefee, deprecated in many coins: https://bitcoincore.org/en/doc/0.16.0/rpc/util/estimatefee/
     Standard,
@@ -312,6 +312,10 @@ pub struct NativeClientImpl {
     /// The wallet choice a coin activated with `require_local_daemon` false still owes: made by the first request
     /// that reaches the daemon, and tried again by each request until it succeeds (see `native_wallet.rs`).
     pub(crate) deferred: std::sync::Mutex<Option<Arc<DeferredActivation>>>,
+    /// The fee method the first estimate of a coin with a dynamic fee detected while the wallet choice was pending
+    /// (see [`EstimateFeeMethod::Detect`]). The daemon's method does not change during a session, so one successful
+    /// detection serves the client; a failed detection is not kept.
+    pub(crate) fee_method: std::sync::Mutex<Option<EstimateFeeMethod>>,
 }
 
 /// The debug form shows the daemon in its host-only form and the credentials as set, never their value (CRD ch.38
@@ -351,6 +355,7 @@ impl Default for NativeClientImpl {
             watcher_tx_index: Default::default(),
             wallet: Default::default(),
             deferred: Default::default(),
+            fee_method: Default::default(),
         }
     }
 }
@@ -684,11 +689,7 @@ impl UtxoRpcClientOps for NativeClient {
                 let selfi = self.clone();
                 let mode = mode.clone();
                 let fut = async move {
-                    let detected = selfi
-                        .detect_fee_method()
-                        .compat()
-                        .await
-                        .map_to_mm(UtxoRpcError::Internal)?;
+                    let detected = selfi.cached_fee_method().await.map_to_mm(UtxoRpcError::Internal)?;
                     selfi
                         .estimate_fee_sat(decimals, &detected, &mode, n_blocks)
                         .compat()
@@ -1064,6 +1065,16 @@ impl NativeClientImpl {
             },
             || rpc_func!(self, "listreceivedbyaddress", min_conf, include_empty),
         )
+    }
+
+    /// The fee method of the daemon: detected by the first call and kept for the client; a failed detection is not kept.
+    pub async fn cached_fee_method(&self) -> Result<EstimateFeeMethod, String> {
+        if let Some(method) = *self.fee_method.lock().unwrap_or_else(|e| e.into_inner()) {
+            return Ok(method);
+        }
+        let detected = self.detect_fee_method().compat().await?;
+        *self.fee_method.lock().unwrap_or_else(|e| e.into_inner()) = Some(detected);
+        Ok(detected)
     }
 
     pub fn detect_fee_method(&self) -> impl Future<Item = EstimateFeeMethod, Error = String> + Send {

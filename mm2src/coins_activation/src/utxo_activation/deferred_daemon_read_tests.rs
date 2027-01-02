@@ -108,19 +108,33 @@ fn enable_utxo_with_a_deferred_read_sends_the_daemon_no_request() {
     let (port, connections) = recording_dead_daemon();
     let ctx = node(port);
     let status = activate(&ctx, json!({"mode": {"rpc": "Native"}, "require_local_daemon": false}));
-    assert_eq!(status["status"], "Ok", "{status}");
+    assert_eq!(status["status"], "Ok", "expected equal: status[\"status\"] == \"Ok\"");
     let details = &status["details"];
-    assert_eq!(details["current_block"], json!(0), "{details}");
-    assert_eq!(details["daemon_read_deferred"], json!(true), "{details}");
-    assert_eq!(details["wallet_balance"]["wallet_type"], json!("Iguana"), "{details}");
+    assert_eq!(
+        details["current_block"],
+        json!(0),
+        "expected equal: details[\"current_block\"] == json!(0)"
+    );
+    assert_eq!(
+        details["daemon_read_deferred"],
+        json!(true),
+        "expected equal: details[\"daemon_read_deferred\"] == json!(true)"
+    );
+    assert_eq!(
+        details["wallet_balance"]["wallet_type"],
+        json!("Iguana"),
+        "expected equal: details[\"wallet_balance\"][\"wallet_type\"] == json!(\"Iguana\")"
+    );
     let address = details["wallet_balance"]["address"].as_str().unwrap();
     assert!(!address.is_empty());
     assert_eq!(
         details["wallet_balance"]["balance"]["RIN"],
-        json!({"spendable": "0", "unspendable": "0"}),
-        "{details}"
+        json!({"spendable": "0", "unspendable": "0"}), "expected equal: details[\"wallet_balance\"][\"balance\"][\"RIN\"] == json!({{\"spendable\": \"0\", \"unspenda...");
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        0,
+        "expected equal: connections.load(Ordering::SeqCst) == 0"
     );
-    assert_eq!(connections.load(Ordering::SeqCst), 0, "the daemon was asked");
     // The coin stays registered.
     assert!(block_on(coins::lp_coinfind_registered(&ctx, "RIN")).unwrap().is_some());
 }
@@ -136,9 +150,18 @@ fn enable_utxo_with_the_default_asks_the_daemon() {
         let (port, connections) = recording_dead_daemon();
         let ctx = node(port);
         let status = activate(&ctx, params);
-        assert_eq!(status["status"], "Error", "{status}");
-        assert!(connections.load(Ordering::SeqCst) > 0, "the daemon was not asked");
-        assert!(status["details"].get("daemon_read_deferred").is_none(), "{status}");
+        assert_eq!(
+            status["status"], "Error",
+            "expected equal: status[\"status\"] == \"Error\""
+        );
+        assert!(
+            connections.load(Ordering::SeqCst) > 0,
+            "expected: connections.load(Ordering::SeqCst) > 0"
+        );
+        assert!(
+            status["details"].get("daemon_read_deferred").is_none(),
+            "expected: status[\"details\"].get(\"daemon_read_deferred\").is_none()"
+        );
     }
 }
 
@@ -150,11 +173,11 @@ fn a_dynamic_fee_is_detected_at_its_first_use_not_at_activation() {
     let (port, connections) = recording_dead_daemon();
     let ctx = node_with(port, json!({"txfee": 0}));
     let status = activate(&ctx, json!({"mode": {"rpc": "Native"}, "require_local_daemon": false}));
-    assert_eq!(status["status"], "Ok", "{status}");
+    assert_eq!(status["status"], "Ok", "expected equal: status[\"status\"] == \"Ok\"");
     assert_eq!(
         connections.load(Ordering::SeqCst),
         0,
-        "the daemon was asked at activation"
+        "expected equal: connections.load(Ordering::SeqCst) == 0"
     );
     let coin = block_on(coins::lp_coinfind_registered(&ctx, "RIN")).unwrap().unwrap();
     let coins::MmCoinEnum::UtxoCoin(coin) = coin else {
@@ -164,7 +187,7 @@ fn a_dynamic_fee_is_detected_at_its_first_use_not_at_activation() {
     assert!(block_on(coin.get_tx_fee()).is_err());
     assert!(
         connections.load(Ordering::SeqCst) > 0,
-        "the first fee use did not reach the daemon"
+        "expected: connections.load(Ordering::SeqCst) > 0"
     );
 }
 
@@ -175,21 +198,37 @@ fn an_hd_coin_with_a_deferred_read_creates_its_account_and_asks_nothing() {
     let (port, connections) = recording_dead_daemon();
     let ctx = node_hd(port);
     let status = activate(&ctx, json!({"mode": {"rpc": "Native"}, "require_local_daemon": false}));
-    assert_eq!(status["status"], "Ok", "{status}");
+    assert_eq!(status["status"], "Ok", "expected equal: status[\"status\"] == \"Ok\"");
     let details = &status["details"];
-    assert_eq!(details["daemon_read_deferred"], json!(true), "{details}");
-    assert_eq!(details["wallet_balance"]["wallet_type"], json!("HD"), "{details}");
+    assert_eq!(
+        details["daemon_read_deferred"],
+        json!(true),
+        "expected equal: details[\"daemon_read_deferred\"] == json!(true)"
+    );
+    assert_eq!(
+        details["wallet_balance"]["wallet_type"],
+        json!("HD"),
+        "expected equal: details[\"wallet_balance\"][\"wallet_type\"] == json!(\"HD\")"
+    );
     let accounts = details["wallet_balance"]["accounts"].as_array().unwrap();
-    assert_eq!(accounts.len(), 1, "{details}");
-    assert_eq!(accounts[0]["account_index"], json!(0), "{details}");
+    assert_eq!(accounts.len(), 1, "expected equal: accounts.len() == 1");
+    assert_eq!(
+        accounts[0]["account_index"],
+        json!(0),
+        "expected equal: accounts[0][\"account_index\"] == json!(0)"
+    );
     let addresses = accounts[0]["addresses"].as_array().unwrap();
-    assert_eq!(addresses.len(), 1, "{details}");
+    assert_eq!(addresses.len(), 1, "expected equal: addresses.len() == 1");
     assert_eq!(
         addresses[0]["balance"]["RIN"],
         json!({"spendable": "0", "unspendable": "0"}),
-        "{details}"
+        "expected equal: addresses[0][\"balance\"][\"RIN\"] == json!({{\"spendable\": \"0\", \"unspendable\": \"0\"}})"
     );
-    assert_eq!(connections.load(Ordering::SeqCst), 0, "the daemon was asked");
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        0,
+        "expected equal: connections.load(Ordering::SeqCst) == 0"
+    );
     // The account exists in the wallet of the coin.
     let coin = block_on(coins::lp_coinfind_registered(&ctx, "RIN")).unwrap().unwrap();
     let coins::MmCoinEnum::UtxoCoin(coin) = coin else {

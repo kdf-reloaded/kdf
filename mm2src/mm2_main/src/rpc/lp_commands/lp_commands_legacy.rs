@@ -1367,14 +1367,30 @@ mod tests {
         ))
         .unwrap();
         let body: Json = json::from_slice(response.body()).unwrap();
-        assert_eq!(body["result"], json!("success"), "{body}");
-        assert_eq!(body["balance"], json!("0"), "{body}");
-        assert_eq!(body["unspendable_balance"], json!("0"), "{body}");
-        assert_eq!(body["daemon_read_deferred"], json!(true), "{body}");
+        assert_eq!(
+            body["result"],
+            json!("success"),
+            "expected equal: body[\"result\"] == json!(\"success\")"
+        );
+        assert_eq!(
+            body["balance"],
+            json!("0"),
+            "expected equal: body[\"balance\"] == json!(\"0\")"
+        );
+        assert_eq!(
+            body["unspendable_balance"],
+            json!("0"),
+            "expected equal: body[\"unspendable_balance\"] == json!(\"0\")"
+        );
+        assert_eq!(
+            body["daemon_read_deferred"],
+            json!(true),
+            "expected equal: body[\"daemon_read_deferred\"] == json!(true)"
+        );
         assert_eq!(
             connections.load(std::sync::atomic::Ordering::SeqCst),
             0,
-            "the daemon was asked"
+            "expected equal: connections.load(std::sync::atomic::Ordering::SeqCst) == 0"
         );
         assert!(block_on(coins::lp_coinfind_registered(&ctx, "RIN")).unwrap().is_some());
     }
@@ -1385,8 +1401,11 @@ mod tests {
     fn enable_with_the_default_asks_the_daemon_and_its_response_has_no_deferred_key() {
         let (port, connections) = recording_dead_daemon();
         let ctx = node_with_native_coin(port);
-        let error = block_on(enable(ctx, json!({"method": "enable", "coin": "RIN", "mm2": 1}))).unwrap_err();
-        assert!(connections.load(std::sync::atomic::Ordering::SeqCst) > 0, "{error}");
+        block_on(enable(ctx, json!({"method": "enable", "coin": "RIN", "mm2": 1}))).unwrap_err();
+        assert!(
+            connections.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "expected: connections.load(std::sync::atomic::Ordering::SeqCst) > 0"
+        );
         let response = CoinInitResponse {
             result: "success",
             address: String::new(),

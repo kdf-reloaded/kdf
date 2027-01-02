@@ -356,14 +356,14 @@ pub fn build_with_own_address_imported<T, E: std::fmt::Display>(
         .nth(1)
         .filter(|rest| rest.contains(" of this node"))
         .and_then(|rest| rest.split(" of this node").next())
-        .unwrap_or_else(|| panic!("the build of {ticker} failed for another reason: {error}"))
+        .unwrap_or_else(|| panic!("the build of the coin failed for a reason other than the address of the node not being imported"))
         .to_owned();
     let client = NativeClientImpl::from_conf_file(ticker, conf_path, true).expect("daemon configuration");
     let wallet_name = wallet_name_from_rmd160(ctx.rmd160().as_slice());
     // Chooses the wallet as the build does (and creates the node's wallet on a daemon without a legacy one).
     let _ = block_on(client.activate_wallet(ticker, &wallet_name, &address));
     client.import_address(&address, &address, false).wait().unwrap();
-    build().unwrap_or_else(|e| panic!("the build of {ticker} failed after the import of {address}: {e}"))
+    build().unwrap_or_else(|_| panic!("the build of the coin failed after the address of the node was imported"))
 }
 
 /// Build `Qrc20Coin` from ticker and privkey without filling the balance.

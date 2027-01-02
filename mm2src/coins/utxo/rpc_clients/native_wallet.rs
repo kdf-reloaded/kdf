@@ -73,6 +73,7 @@ impl DeferredActivation {
             watcher_tx_index: Default::default(),
             wallet: Default::default(),
             deferred: Default::default(),
+            fee_method: Default::default(),
         };
         probe
             .activate_wallet(&self.ticker, &self.wallet_name, &self.own_address)
@@ -499,6 +500,7 @@ impl NativeClientImpl {
             watcher_tx_index: Default::default(),
             wallet: Default::default(),
             deferred: Default::default(),
+            fee_method: Default::default(),
         })))
     }
 

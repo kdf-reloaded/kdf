@@ -84,8 +84,16 @@ fn enable_bch_with_tokens_with_a_deferred_read_sends_the_daemon_no_request() {
             json!({"require_local_daemon": false, "get_balances": get_balances}),
         )
         .unwrap();
-        assert_eq!(result["current_block"], json!(0), "{result}");
-        assert_eq!(result["daemon_read_deferred"], json!(true), "{result}");
+        assert_eq!(
+            result["current_block"],
+            json!(0),
+            "expected equal: result[\"current_block\"] == json!(0)"
+        );
+        assert_eq!(
+            result["daemon_read_deferred"],
+            json!(true),
+            "expected equal: result[\"daemon_read_deferred\"] == json!(true)"
+        );
         let bch = result["bch_addresses_infos"]
             .as_object()
             .unwrap()
@@ -104,18 +112,27 @@ fn enable_bch_with_tokens_with_a_deferred_read_sends_the_daemon_no_request() {
             assert_eq!(
                 bch["balances"],
                 json!({"spendable": "0", "unspendable": "0"}),
-                "{result}"
+                "expected equal: bch[\"balances\"] == json!({{\"spendable\": \"0\", \"unspendable\": \"0\"}})"
             );
             assert_eq!(
                 slp["balances"],
-                json!({"ASLP": {"spendable": "0", "unspendable": "0"}}),
-                "{result}"
-            );
+                json!({"ASLP": {"spendable": "0", "unspendable": "0"}}), "expected equal: slp[\"balances\"] == json!({{\"ASLP\": {{\"spendable\": \"0\", \"unspendable\": \"0\"}}}})");
         } else {
-            assert!(bch.get("balances").is_none(), "{result}");
-            assert_eq!(slp["tickers"], json!(["ASLP"]), "{result}");
+            assert!(
+                bch.get("balances").is_none(),
+                "expected: bch.get(\"balances\").is_none()"
+            );
+            assert_eq!(
+                slp["tickers"],
+                json!(["ASLP"]),
+                "expected equal: slp[\"tickers\"] == json!([\"ASLP\"])"
+            );
         }
-        assert_eq!(connections.load(Ordering::SeqCst), 0, "the daemon was asked");
+        assert_eq!(
+            connections.load(Ordering::SeqCst),
+            0,
+            "expected equal: connections.load(Ordering::SeqCst) == 0"
+        );
         // The platform and its token stay registered.
         assert!(block_on(coins::lp_coinfind_registered(&ctx, "BCH")).unwrap().is_some());
         assert!(block_on(coins::lp_coinfind_registered(&ctx, "ASLP")).unwrap().is_some());
@@ -129,8 +146,11 @@ fn enable_bch_with_tokens_with_the_default_asks_the_daemon() {
         let (port, connections) = recording_dead_daemon();
         let ctx = node(port);
         let result = activate(&ctx, extra);
-        assert!(connections.load(Ordering::SeqCst) > 0, "the daemon was not asked");
+        assert!(
+            connections.load(Ordering::SeqCst) > 0,
+            "expected: connections.load(Ordering::SeqCst) > 0"
+        );
         // The daemon is down, so an activation that asked it fails, and no response carries the flag.
-        assert!(result.is_err(), "the activation did not fail: {result:?}");
+        assert!(result.is_err(), "expected: result.is_err()");
     }
 }

@@ -75,7 +75,7 @@ impl Daemon {
         self.calls()
             .into_iter()
             .find(|(_, m, _)| m == method)
-            .unwrap_or_else(|| panic!("no {method} request in {:?}", self.methods()))
+            .unwrap_or_else(|| panic!("the expected request was not made to the stub"))
     }
 }
 
@@ -97,7 +97,7 @@ fn daemon_with_loaded_wallet(wallet_info: Json, own_address_in_wallet: bool) -> 
         "validateaddress" => Reply::Result(
             json!({"isvalid": true, "address": ADDRESS, "scriptPubKey": "", "isscript": false, "ismine": own_address_in_wallet, "iswatchonly": false}),
         ),
-        other => panic!("unexpected {other}"),
+        _ => panic!("the stub received a request or an answer it has no case for"),
     })
 }
 
@@ -128,7 +128,10 @@ fn the_checksum_agrees_with_every_vector_of_bip_380() {
         "raw(deedbeef)##9f8spxm",
         "raw(\u{dc})#00000000",
     ] {
-        assert!(!descriptor_checksum_is_valid(invalid), "{invalid}");
+        assert!(
+            !descriptor_checksum_is_valid(invalid),
+            "expected: !descriptor_checksum_is_valid(invalid)"
+        );
     }
     // A character outside the input charset has no checksum.
     assert_eq!(descriptor_with_checksum("raw(\u{dc})"), None);
@@ -144,14 +147,20 @@ fn a_wrong_checksum_character_is_refused() {
         let mut wrong: Vec<u8> = checksum.bytes().collect();
         wrong[at] = if wrong[at] == b'q' { b'p' } else { b'q' };
         let wrong = format!("{payload}{}", String::from_utf8(wrong).unwrap());
-        assert!(!descriptor_checksum_is_valid(&wrong), "{wrong}");
+        assert!(
+            !descriptor_checksum_is_valid(&wrong),
+            "expected: !descriptor_checksum_is_valid(&wrong)"
+        );
     }
 }
 
 #[test]
 fn the_descriptor_of_an_address_is_addr_with_its_checksum() {
     let descriptor = address_descriptor(ADDRESS).unwrap();
-    assert!(descriptor.starts_with(&format!("addr({ADDRESS})#")), "{descriptor}");
+    assert!(
+        descriptor.starts_with(&format!("addr({ADDRESS})#")),
+        "expected: descriptor.starts_with(&format!(\"addr({{ADDRESS}})#\"))"
+    );
     assert_eq!(descriptor.len(), format!("addr({ADDRESS})#").len() + 8);
     assert!(descriptor_checksum_is_valid(&descriptor));
 }
@@ -200,7 +209,7 @@ fn the_kind_of_the_wallet_is_read_from_getwalletinfo() {
                 name: Some(NAME.to_owned()),
                 descriptors
             },
-            "{info}"
+            "expected equal: daemon.client.wallet() == NativeWallet {{ name: Some(NAME.to_owned()), descriptors }}"
         );
         // The kind is read from the wallet, once.
         let (path, ..) = daemon.call("getwalletinfo");
@@ -219,7 +228,10 @@ fn an_unreadable_getwalletinfo_answer_fails_the_activation_without_quoting_it() 
         "RIN: the daemon's answer to getwalletinfo cannot be read, so the kind of its wallet is unknown and the coin \
          is not activated"
     );
-    assert!(!error.contains("DAEMONTEXTMARKER"), "{error}");
+    assert!(
+        !error.contains("DAEMONTEXTMARKER"),
+        "expected: !error.contains(\"DAEMONTEXTMARKER\")"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -242,7 +254,7 @@ fn daemon_without_the_wallet(default_info: Result<Json, i64>) -> Daemon {
         ("validateaddress", _) => Reply::Result(
             json!({"isvalid": true, "address": ADDRESS, "scriptPubKey": "", "isscript": false, "ismine": true, "iswatchonly": false}),
         ),
-        (other, _) => panic!("unexpected {other}"),
+        (_, _) => panic!("the stub received a request or an answer it has no case for"),
     })
 }
 
@@ -262,7 +274,7 @@ fn step_1_a_wallet_the_daemon_has_but_has_not_loaded_is_loaded() {
         "loadwallet" => Reply::Result(json!({"name": NAME})),
         "getwalletinfo" => Reply::Result(json!({"descriptors": true})),
         "getaddressinfo" => Reply::Result(json!({"address": ADDRESS, "ismine": true})),
-        other => panic!("unexpected {other}"),
+        _ => panic!("the stub received a request or an answer it has no case for"),
     });
     activate(&daemon).unwrap();
     assert_eq!(daemon.methods(), [
@@ -304,10 +316,14 @@ fn a_daemon_without_named_wallets_goes_to_step_2() {
             "validateaddress" => Reply::Result(
                 json!({"isvalid": true, "address": ADDRESS, "scriptPubKey": "", "isscript": false, "ismine": true, "iswatchonly": false}),
             ),
-            other => panic!("unexpected {other}"),
+            _ => panic!("the stub received a request or an answer it has no case for"),
         });
         activate(&daemon).unwrap();
-        assert_eq!(daemon.client.wallet(), legacy_default(), "{failing}");
+        assert_eq!(
+            daemon.client.wallet(),
+            legacy_default(),
+            "expected equal: daemon.client.wallet() == legacy_default()"
+        );
     }
 }
 
@@ -325,7 +341,7 @@ fn step_3_no_default_wallet_or_a_descriptor_default_creates_the_wallet_of_the_no
         assert_eq!(
             daemon.call("createwallet").2,
             json!([NAME, true, true, "", false, true, true]),
-            "{default_info:?}"
+            "expected equal: daemon.call(\"createwallet\").2 == json!([NAME, true, true, \"\", false, true, true])"
         );
         assert_eq!(daemon.client.wallet(), descriptor_wallet());
         // The wallet's kind is read at its own address.
@@ -346,12 +362,12 @@ fn a_failed_creation_fails_the_activation() {
         "loadwallet" => Reply::Error(-18),
         "getwalletinfo" => Reply::Error(-18),
         "createwallet" => Reply::Error(-32601),
-        other => panic!("unexpected {other}"),
+        _ => panic!("the stub received a request or an answer it has no case for"),
     });
     let error = activate(&daemon).unwrap_err();
     assert!(
         error.starts_with("RIN: the creation of the node's wallet failed"),
-        "{error}"
+        "expected: error.starts_with(\"RIN: the creation of the node's wallet failed\")"
     );
 }
 
@@ -392,7 +408,7 @@ fn an_own_address_missing_from_a_legacy_wallet_fails_with_importaddress() {
         ("validateaddress", _) => Reply::Result(
             json!({"isvalid": true, "address": ADDRESS, "scriptPubKey": "", "isscript": false, "ismine": false, "iswatchonly": false}),
         ),
-        (other, _) => panic!("unexpected {other}"),
+        (_, _) => panic!("the stub received a request or an answer it has no case for"),
     });
     drop(daemon);
     let error = activate(&daemon_missing).unwrap_err();
@@ -412,7 +428,7 @@ fn an_own_address_missing_from_a_legacy_wallet_fails_with_importaddress() {
 /// No server text, no URL, host or server address.
 fn assert_text_is_clean(text: &str) {
     for forbidden in ["daemon says no", "http", "127.0.0.1", "localhost"] {
-        assert!(!text.contains(forbidden), "{text}");
+        assert!(!text.contains(forbidden), "expected: !text.contains(forbidden)");
     }
 }
 
@@ -441,7 +457,7 @@ fn accepting_daemon() -> Daemon {
         "listtransactions" | "listreceivedbyaddress" => Reply::Result(json!([])),
         "listsinceblock" => Reply::Result(json!({"transactions": [], "lastblock": "00".repeat(32)})),
         "getaddressinfo" => Reply::Result(json!({"address": ADDRESS, "ismine": true})),
-        other => panic!("unexpected {other}"),
+        _ => panic!("the stub received a request or an answer it has no case for"),
     })
 }
 
@@ -482,14 +498,17 @@ fn an_importdescriptors_answer_with_success_false_is_an_error() {
         let error = block_on(daemon.client.import_address(ADDRESS, ADDRESS, false).compat()).unwrap_err();
         assert!(
             matches!(error.error, JsonRpcErrorType::Response(..)),
-            "{answer}: {error}"
+            "expected: matches!(error.error, JsonRpcErrorType::Response(..))"
         );
     }
     let daemon =
         Daemon::new(|_, _, _| Reply::Result(json!([{"success": false, "error": {"code": -4, "message": "no way"}}])));
     client_on(&daemon, descriptor_wallet());
     let error = block_on(daemon.client.import_address(ADDRESS, ADDRESS, false).compat()).unwrap_err();
-    assert!(error.to_string().contains("no way"), "{error}");
+    assert!(
+        error.to_string().contains("no way"),
+        "expected: error.to_string().contains(\"no way\")"
+    );
 }
 
 #[test]
@@ -532,7 +551,7 @@ fn is_address_imported_on_a_descriptor_wallet_reads_ismine_alone() {
     for in_wallet in [true, false] {
         let daemon = Daemon::new(move |_, method, _| match method {
             "getaddressinfo" => Reply::Result(json!({"address": ADDRESS, "ismine": in_wallet, "solvable": true})),
-            other => panic!("unexpected {other}"),
+            _ => panic!("the stub received a request or an answer it has no case for"),
         });
         client_on(&daemon, descriptor_wallet());
         assert_eq!(block_on(daemon.client.is_address_imported(ADDRESS)).unwrap(), in_wallet);
@@ -553,7 +572,7 @@ fn is_address_imported_on_a_legacy_wallet_reads_ismine_or_iswatchonly() {
                 Reply::Result(json!({"isvalid": true, "address": ADDRESS, "scriptPubKey": "", "isscript": false}))
             },
             "getaddressinfo" => Reply::Result(info.clone()),
-            other => panic!("unexpected {other}"),
+            _ => panic!("the stub received a request or an answer it has no case for"),
         });
         assert_eq!(block_on(daemon.client.is_address_imported(ADDRESS)).unwrap(), expected);
     }
@@ -589,12 +608,18 @@ fn wait_error(code: i64, id_byte: u8) -> (String, Vec<String>) {
 #[test]
 fn an_unknown_transaction_answer_with_an_http_error_status_is_not_a_failed_read() {
     let (error, lines) = wait_error(-5, 0x5a);
-    assert!(error.contains("Waited too long"), "{error}");
+    assert!(
+        error.contains("Waited too long"),
+        "expected: error.contains(\"Waited too long\")"
+    );
     assert!(
         !error.contains(&crate::swap_evidence::read_failed_suffix(true)),
-        "{error}"
+        "expected: !error.contains(&crate::swap_evidence::read_failed_suffix(true))"
     );
-    assert!(lines.iter().all(|line| !line.contains("Error ")), "{lines:?}");
+    assert!(
+        lines.iter().all(|line| !line.contains("Error ")),
+        "expected: lines.iter().all(|line| !line.contains(\"Error \"))"
+    );
 }
 
 /// Any other error of the read stays a failed read.
@@ -603,9 +628,12 @@ fn another_error_status_is_still_a_failed_read() {
     let (error, lines) = wait_error(-26, 0x5b);
     assert!(
         error.contains(&crate::swap_evidence::read_failed_suffix(true)),
-        "{error}"
+        "expected: error.contains(&crate::swap_evidence::read_failed_suffix(true))"
     );
-    assert!(lines.iter().any(|line| line.contains("Error ")), "{lines:?}");
+    assert!(
+        lines.iter().any(|line| line.contains("Error ")),
+        "expected: lines.iter().any(|line| line.contains(\"Error \"))"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -633,7 +661,7 @@ fn legacy_daemon(down: Arc<AtomicBool>, address_in_wallet: Arc<AtomicBool>) -> D
                 json!({"isvalid": true, "address": ADDRESS, "scriptPubKey": "", "isscript": false, "ismine": address_in_wallet.load(Ordering::SeqCst), "iswatchonly": false}),
             ),
             "getblockcount" => Reply::Result(json!(7)),
-            other => panic!("unexpected {other}"),
+            _ => panic!("the stub received a request or an answer it has no case for"),
         }
     })
 }
@@ -698,17 +726,26 @@ fn a_non_boolean_require_local_daemon_is_refused_naming_the_key() {
         let error = UtxoActivationParams::from_legacy_req(&json!({"method": "enable", "require_local_daemon": value}))
             .unwrap_err()
             .to_string();
-        assert!(error.contains("require_local_daemon"), "{error}");
+        assert!(
+            error.contains("require_local_daemon"),
+            "expected: error.contains(\"require_local_daemon\")"
+        );
         let error =
             json::from_value::<UtxoActivationParams>(json!({"mode": {"rpc": "Native"}, "require_local_daemon": value}))
                 .unwrap_err()
                 .to_string();
-        assert!(error.contains("require_local_daemon"), "{error}");
+        assert!(
+            error.contains("require_local_daemon"),
+            "expected: error.contains(\"require_local_daemon\")"
+        );
     }
     // Refused at activation, before any daemon is asked.
     let daemon = legacy_daemon(flag(false), flag(true));
     let error = build_native_coin(port_of(&daemon), json!({"require_local_daemon": "no"})).unwrap_err();
-    assert!(error.contains("require_local_daemon"), "{error}");
+    assert!(
+        error.contains("require_local_daemon"),
+        "expected: error.contains(\"require_local_daemon\")"
+    );
     assert!(daemon.calls().is_empty());
 }
 
@@ -723,12 +760,18 @@ fn with_the_default_activation_reaches_the_daemon_and_fails_when_it_cannot() {
 
     let down = legacy_daemon(flag(true), flag(true));
     let error = build_native_coin(port_of(&down), json!({"require_local_daemon": true})).unwrap_err();
-    assert!(error.ends_with(&daemon_not_reached_text("RIN")), "{error}");
+    assert!(
+        error.ends_with(&daemon_not_reached_text("RIN")),
+        "expected: error.ends_with(&daemon_not_reached_text(\"RIN\"))"
+    );
     assert!(
         error.contains("RIN") && error.contains("could not be reached"),
-        "{error}"
+        "expected: error.contains(\"RIN\") && error.contains(\"could not be reached\")"
     );
-    assert!(!error.contains("127.0.0.1") && !error.contains("http"), "{error}");
+    assert!(
+        !error.contains("127.0.0.1") && !error.contains("http"),
+        "expected: !error.contains(\"127.0.0.1\") && !error.contains(\"http\")"
+    );
 }
 
 /// `false`: activation sends the daemon no request, even when the daemon is down; the first request chooses the
@@ -737,7 +780,7 @@ fn with_the_default_activation_reaches_the_daemon_and_fails_when_it_cannot() {
 fn with_false_activation_sends_nothing_and_the_first_request_chooses_the_wallet() {
     let daemon = legacy_daemon(flag(false), flag(true));
     let coin = build_native_coin(port_of(&daemon), json!({"require_local_daemon": false})).unwrap();
-    assert!(daemon.calls().is_empty(), "{:?}", daemon.methods());
+    assert!(daemon.calls().is_empty(), "expected: daemon.calls().is_empty()");
     assert_eq!(block_count(&coin).unwrap(), 7);
     assert_eq!(daemon.methods(), [
         "listwallets",
@@ -747,7 +790,7 @@ fn with_false_activation_sends_nothing_and_the_first_request_chooses_the_wallet(
     ]);
     assert_eq!(block_count(&coin).unwrap(), 7);
     assert_eq!(block_count(&coin).unwrap(), 7);
-    assert_eq!(daemon.methods().len(), 6, "{:?}", daemon.methods());
+    assert_eq!(daemon.methods().len(), 6, "expected equal: daemon.methods().len() == 6");
 }
 
 /// `false` with the daemon down at activation and up later: the activation succeeds, the requests fail with the
@@ -759,8 +802,11 @@ fn with_false_a_daemon_down_at_activation_and_up_later_works_then() {
     let coin = build_native_coin(port_of(&daemon), json!({"require_local_daemon": false})).unwrap();
     for _ in 0..2 {
         let error = block_count(&coin).unwrap_err();
-        assert!(error.contains(&daemon_not_reached_text("RIN")), "{error}");
-        assert!(!error.contains("127.0.0.1"), "{error}");
+        assert!(
+            error.contains(&daemon_not_reached_text("RIN")),
+            "expected: error.contains(&daemon_not_reached_text(\"RIN\"))"
+        );
+        assert!(!error.contains("127.0.0.1"), "expected: !error.contains(\"127.0.0.1\")");
     }
     down.store(false, Ordering::SeqCst);
     assert_eq!(block_count(&coin).unwrap(), 7);
@@ -774,11 +820,17 @@ fn with_false_a_missing_own_address_is_retried_by_the_next_request() {
     let daemon = legacy_daemon(flag(false), present.clone());
     let coin = build_native_coin(port_of(&daemon), json!({"require_local_daemon": false})).unwrap();
     let error = block_count(&coin).unwrap_err();
-    assert!(error.contains("of this node is not in the default wallet"), "{error}");
-    assert!(error.contains("importaddress"), "{error}");
+    assert!(
+        error.contains("of this node is not in the default wallet"),
+        "expected: error.contains(\"of this node is not in the default wallet\")"
+    );
+    assert!(
+        error.contains("importaddress"),
+        "expected: error.contains(\"importaddress\")"
+    );
     assert!(
         !daemon.methods().contains(&"getblockcount".to_owned()),
-        "the request was not sent"
+        "expected: !daemon.methods().contains(&\"getblockcount\".to_owned())"
     );
     present.store(true, Ordering::SeqCst);
     assert_eq!(block_count(&coin).unwrap(), 7);
@@ -803,7 +855,7 @@ fn two_concurrent_first_requests_create_one_wallet() {
         },
         "getaddressinfo" => Reply::Result(json!({"address": ADDRESS, "ismine": true})),
         "getblockcount" => Reply::Result(json!(7)),
-        other => panic!("unexpected {other}"),
+        _ => panic!("the stub received a request or an answer it has no case for"),
     });
     daemon.client.defer_activation("RIN", NAME, ADDRESS);
     let (first, second) = block_on(futures::future::join(
@@ -811,7 +863,11 @@ fn two_concurrent_first_requests_create_one_wallet() {
         daemon.client.get_block_count().compat(),
     ));
     assert_eq!((first.unwrap(), second.unwrap()), (7, 7));
-    assert_eq!(creations.load(Ordering::SeqCst), 1, "{:?}", daemon.methods());
+    assert_eq!(
+        creations.load(Ordering::SeqCst),
+        1,
+        "expected equal: creations.load(Ordering::SeqCst) == 1"
+    );
     assert_eq!(daemon.client.wallet(), descriptor_wallet());
     // The requests after the choice go to the wallet of the node.
     assert!(daemon
@@ -842,7 +898,7 @@ fn descriptor_daemon_without_wallets() -> Daemon {
         "listsinceblock" => Reply::Result(json!({"transactions": [], "lastblock": "00".repeat(32)})),
         "listtransactions" => Reply::Result(json!([])),
         "importdescriptors" => Reply::Result(json!([{"success": true}])),
-        other => panic!("unexpected {other}"),
+        _ => panic!("the stub received a request or an answer it has no case for"),
     })
 }
 
@@ -855,7 +911,11 @@ fn the_first_list_since_block_of_a_deferred_descriptor_wallet_has_no_include_wat
     block_on(daemon.client.list_since_block(H256Json::default()).compat()).unwrap();
     let (path, _, params) = daemon.call("listsinceblock");
     assert_eq!(path, format!("/wallet/{NAME}"));
-    assert_eq!(params.as_array().unwrap().len(), 2, "{params}");
+    assert_eq!(
+        params.as_array().unwrap().len(),
+        2,
+        "expected equal: params.as_array().unwrap().len() == 2"
+    );
 }
 
 /// The first import after a deferred activation of a descriptor wallet is `importdescriptors`, never `importaddress`.
@@ -865,8 +925,14 @@ fn the_first_import_of_a_deferred_descriptor_wallet_is_importdescriptors() {
     daemon.client.defer_activation("RIN", NAME, ADDRESS);
     block_on(daemon.client.import_address(ADDRESS, ADDRESS, false).compat()).unwrap();
     let methods = daemon.methods();
-    assert!(methods.contains(&"importdescriptors".to_owned()), "{methods:?}");
-    assert!(!methods.contains(&"importaddress".to_owned()), "{methods:?}");
+    assert!(
+        methods.contains(&"importdescriptors".to_owned()),
+        "expected: methods.contains(&\"importdescriptors\".to_owned())"
+    );
+    assert!(
+        !methods.contains(&"importaddress".to_owned()),
+        "expected: !methods.contains(&\"importaddress\".to_owned())"
+    );
 }
 
 /// Two requests built before the choice is made, both of the descriptor wallet's form.
@@ -890,11 +956,97 @@ fn requests_built_while_the_choice_is_running_take_the_chosen_form() {
     };
     let since_block = params_of("listsinceblock");
     let transactions = params_of("listtransactions");
-    assert_eq!(since_block.len(), 1, "{:?}", daemon.methods());
-    assert_eq!(transactions.len(), 1, "{:?}", daemon.methods());
+    assert_eq!(since_block.len(), 1, "expected equal: since_block.len() == 1");
+    assert_eq!(transactions.len(), 1, "expected equal: transactions.len() == 1");
     // The descriptor wallet's form: no `include_watchonly` argument.
-    assert_eq!(since_block[0].as_array().unwrap().len(), 2, "{}", since_block[0]);
-    assert_eq!(transactions[0].as_array().unwrap().len(), 3, "{}", transactions[0]);
+    assert_eq!(
+        since_block[0].as_array().unwrap().len(),
+        2,
+        "expected equal: since_block[0].as_array().unwrap().len() == 2"
+    );
+    assert_eq!(
+        transactions[0].as_array().unwrap().len(),
+        3,
+        "expected equal: transactions[0].as_array().unwrap().len() == 3"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The fee method of a coin with a dynamic fee, detected by the first estimate
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// A descriptor-wallet daemon with no wallet yet, for the estimates of a deferred coin. It has no `estimatesmartfee`,
+/// so the detection picks `estimatefee`, which answers as `estimatefee_answer` says for its 1-based call number.
+fn fee_daemon(estimatefee_answer: impl Fn(usize) -> Reply + Send + 'static) -> Daemon {
+    let made = Arc::new(AtomicBool::new(false));
+    let estimatefee_calls = Arc::new(AtomicUsize::new(0));
+    Daemon::new(move |path, method, _| match method {
+        "listwallets" if made.load(Ordering::SeqCst) => Reply::Result(json!([NAME])),
+        "listwallets" => Reply::Result(json!([])),
+        "loadwallet" => Reply::Error(-18),
+        "getwalletinfo" if path.starts_with("/wallet/") => Reply::Result(json!({"descriptors": true})),
+        "getwalletinfo" => Reply::Error(-18),
+        "createwallet" => {
+            made.store(true, Ordering::SeqCst);
+            Reply::Result(json!({"name": NAME}))
+        },
+        "getaddressinfo" => Reply::Result(json!({"address": ADDRESS, "ismine": true})),
+        "estimatesmartfee" => Reply::Error(-32601),
+        "estimatefee" => estimatefee_answer(estimatefee_calls.fetch_add(1, Ordering::SeqCst) + 1),
+        _ => panic!("the stub received a request it has no case for"),
+    })
+}
+
+fn detection_attempts(daemon: &Daemon) -> usize {
+    daemon
+        .methods()
+        .iter()
+        .filter(|method| *method == "estimatesmartfee")
+        .count()
+}
+
+/// Two estimates of a deferred coin with a dynamic fee detect the method once: the second uses the kept one.
+#[test]
+fn a_dynamic_fee_method_is_detected_once_per_client() {
+    let daemon = fee_daemon(|_| Reply::Result(json!(0.0001)));
+    daemon.client.defer_activation("RIN", NAME, ADDRESS);
+    for _ in 0..2 {
+        let fee = block_on(
+            daemon
+                .client
+                .estimate_fee_sat(8, &EstimateFeeMethod::Detect, &None, 1)
+                .compat(),
+        );
+        assert!(fee.is_ok(), "the estimate of the deferred coin must succeed");
+    }
+    assert_eq!(detection_attempts(&daemon), 1, "the method must be detected once");
+}
+
+/// A detection that fails is not kept: the next estimate detects again, and once that succeeds it is kept.
+#[test]
+fn a_failed_detection_of_the_fee_method_is_tried_again() {
+    let daemon = fee_daemon(|call| {
+        if call == 1 {
+            Reply::Error(-8)
+        } else {
+            Reply::Result(json!(0.0001))
+        }
+    });
+    daemon.client.defer_activation("RIN", NAME, ADDRESS);
+    let estimate = || {
+        block_on(
+            daemon
+                .client
+                .estimate_fee_sat(8, &EstimateFeeMethod::Detect, &None, 1)
+                .compat(),
+        )
+    };
+    assert!(estimate().is_err(), "the first detection must fail");
+    assert_eq!(detection_attempts(&daemon), 1, "the first attempt must be made");
+    assert!(estimate().is_ok(), "the second estimate must detect again and succeed");
+    assert_eq!(detection_attempts(&daemon), 2, "the failed detection must not be kept");
+    assert!(estimate().is_ok(), "the third estimate must use the kept method");
+    assert_eq!(detection_attempts(&daemon), 2, "the successful detection must be kept");
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -907,7 +1059,7 @@ fn legacy_daemon_validating_with(answer: Json) -> Daemon {
         "getwalletinfo" => Reply::Result(json!({"walletname": ""})),
         "validateaddress" => Reply::Result(answer.clone()),
         "getaddressinfo" => Reply::Result(json!({"address": ADDRESS, "ismine": true})),
-        other => panic!("unexpected {other}"),
+        _ => panic!("the stub received a request or an answer it has no case for"),
     })
 }
 
@@ -917,13 +1069,19 @@ fn legacy_daemon_validating_with(answer: Json) -> Daemon {
 fn an_address_the_daemon_finds_invalid_fails_with_its_own_text() {
     let daemon = legacy_daemon_validating_with(json!({"isvalid": false}));
     let error = activate(&daemon).unwrap_err();
-    assert!(error.contains(&address_not_valid_text()), "{error}");
-    assert!(error.contains(ADDRESS), "{error}");
+    assert!(
+        error.contains(&address_not_valid_text()),
+        "expected: error.contains(&address_not_valid_text())"
+    );
+    assert!(error.contains(ADDRESS), "expected: error.contains(ADDRESS)");
     assert!(
         !error.contains("127.0.0.1") && !error.contains("could not be read"),
-        "{error}"
+        "expected: !error.contains(\"127.0.0.1\") && !error.contains(\"could not be read\")"
     );
-    assert!(!error.contains(" of this node"), "{error}");
+    assert!(
+        !error.contains(" of this node"),
+        "expected: !error.contains(\" of this node\")"
+    );
 }
 
 /// An answer of a valid address without `ismine` and `iswatchonly` is completed by `getaddressinfo`.
@@ -939,6 +1097,12 @@ fn a_valid_answer_without_ismine_is_completed_by_getaddressinfo() {
 fn an_unreadable_validateaddress_answer_fails_without_the_daemons_address() {
     let daemon = legacy_daemon_validating_with(json!("garbage"));
     let error = activate(&daemon).unwrap_err();
-    assert!(error.contains("cannot be read"), "{error}");
-    assert!(!error.contains("127.0.0.1") && !error.contains("garbage"), "{error}");
+    assert!(
+        error.contains("cannot be read"),
+        "expected: error.contains(\"cannot be read\")"
+    );
+    assert!(
+        !error.contains("127.0.0.1") && !error.contains("garbage"),
+        "expected: !error.contains(\"127.0.0.1\") && !error.contains(\"garbage\")"
+    );
 }

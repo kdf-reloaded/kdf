@@ -79,18 +79,32 @@ fn build(entry_extra: Json, require_local_daemon: bool) -> (Result<Qrc20Coin, St
 fn a_token_entry_without_decimals_is_refused_when_the_daemon_is_not_asked() {
     let (coin, connections) = build(json!({}), false);
     let error = coin.err().expect("the entry must be refused");
-    assert!(error.contains("`decimals`"), "{error}");
-    assert!(error.contains("require_local_daemon"), "{error}");
-    assert!(!error.contains("127.0.0.1") && !error.contains("http"), "{error}");
-    assert_eq!(connections.load(Ordering::SeqCst), 0, "the daemon was asked");
+    assert!(error.contains("`decimals`"), "expected: error.contains(\"`decimals`\")");
+    assert!(
+        error.contains("require_local_daemon"),
+        "expected: error.contains(\"require_local_daemon\")"
+    );
+    assert!(
+        !error.contains("127.0.0.1") && !error.contains("http"),
+        "expected: !error.contains(\"127.0.0.1\") && !error.contains(\"http\")"
+    );
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        0,
+        "expected equal: connections.load(Ordering::SeqCst) == 0"
+    );
 }
 
 /// An entry with `decimals` and a dynamic fee (`txfee: 0`) builds without asking the daemon.
 #[test]
 fn a_token_entry_with_decimals_and_a_dynamic_fee_is_built_without_asking_the_daemon() {
     let (coin, connections) = build(json!({"decimals": 8, "txfee": 0}), false);
-    assert!(coin.is_ok(), "{:?}", coin.err());
-    assert_eq!(connections.load(Ordering::SeqCst), 0, "the daemon was asked");
+    assert!(coin.is_ok(), "expected: coin.is_ok()");
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        0,
+        "expected equal: connections.load(Ordering::SeqCst) == 0"
+    );
 }
 
 /// With `require_local_daemon` true the build asks the daemon for the decimals of an entry without them.
@@ -98,5 +112,8 @@ fn a_token_entry_with_decimals_and_a_dynamic_fee_is_built_without_asking_the_dae
 fn a_token_entry_without_decimals_asks_the_daemon_by_default() {
     let (coin, connections) = build(json!({}), true);
     assert!(coin.is_err());
-    assert!(connections.load(Ordering::SeqCst) > 0, "the daemon was not asked");
+    assert!(
+        connections.load(Ordering::SeqCst) > 0,
+        "expected: connections.load(Ordering::SeqCst) > 0"
+    );
 }

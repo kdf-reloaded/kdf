@@ -783,7 +783,7 @@ async fn read_raw_estimate(coin: &UtxoCoinFields) -> Result<Option<f64>, String>
             let method = match &coin.tx_fee {
                 TxFee::Dynamic(method) if !matches!(method, EstimateFeeMethod::Detect) => method,
                 _ => {
-                    detected = client.detect_fee_method().compat().await?;
+                    detected = client.cached_fee_method().await?;
                     &detected
                 },
             };

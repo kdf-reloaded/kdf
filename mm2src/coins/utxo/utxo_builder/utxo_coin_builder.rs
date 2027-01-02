@@ -1178,6 +1178,7 @@ pub trait UtxoCoinBuilderCommonOps {
             watcher_tx_index: Default::default(),
             wallet: Default::default(),
             deferred: Default::default(),
+            fee_method: Default::default(),
         });
 
         Ok(NativeClient(client))
