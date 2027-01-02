@@ -215,6 +215,78 @@ fn t35_91_a_changed_fresh_read_wakes_the_watch_for_one_poll() {
     );
 }
 
+/// Counts the runs of the balance handlers, by ticker.
+struct HandlerRuns(Arc<std::sync::Mutex<Vec<String>>>);
+
+#[async_trait::async_trait]
+impl coins::BalanceTradeFeeUpdatedHandler for HandlerRuns {
+    async fn balance_updated(&self, coin: &MmCoinEnum, _new_balance: &BigDecimal) {
+        self.0.lock().unwrap().push(coin.ticker().to_owned());
+    }
+}
+
+/// T35.91: a fresh read after an own broadcast dropped the platform's entries stores them anew, and that counts as a
+/// change: it wakes the watch. The woken poll reads the entries the fresh read stored from the cache, with no request,
+/// and runs the balance handlers only for a balance that differs from what the watch saw last.
+#[test]
+fn t35_91_a_fresh_read_after_an_own_broadcast_wakes_the_watch_and_its_poll_reads_the_cache() {
+    let (node, evm, _) = maker_node(grouped());
+    *evm.state.multicall_code_at.lock().unwrap() = Some(MULTICALL3.to_owned());
+    let clock = test_clock(&node);
+    let generation = {
+        let octx = node.octx();
+        let mut maker_orders = octx.maker_orders_ctx.lock();
+        let generation = maker_orders.begin_platform_balance_watch("ETH", "JST", None).unwrap();
+        maker_orders.begin_platform_balance_watch("ETH", "JST2", None);
+        generation
+    };
+    let runs = Arc::new(std::sync::Mutex::new(Vec::new()));
+    block_on(coins::register_balance_update_handler(
+        node.ctx.clone(),
+        Box::new(HandlerRuns(runs.clone())),
+    ));
+    let handled = || std::mem::take(&mut *runs.lock().unwrap());
+    // A first poll by hand: the watch has seen both balances.
+    assert!(poll(&node, generation));
+    assert_eq!(handled().len(), 2, "the first poll saw both balances");
+    let jst = match block_on(lp_coinfind(&node.ctx, "JST")) {
+        Ok(Some(MmCoinEnum::EthCoin(coin))) => coin,
+        _ => panic!("JST is an EVM coin"),
+    };
+    let coins_ctx = CoinsContext::from_ctx(&node.ctx).unwrap();
+    let mut wakes = coins_ctx.evm_balance_wakes("ETH");
+    let labels = [
+        AGGREGATE3.to_owned(),
+        ETH_BALANCE.to_owned(),
+        balance_of(JST),
+        balance_of(JST2),
+    ];
+    let requests = || labels.iter().map(|label| evm.state.count(label)).sum::<usize>();
+    for (round, jst_units) in [(0, None), (1, Some(8))] {
+        if let Some(units) = jst_units {
+            evm.state.set_token(JST, units);
+        }
+        // An own broadcast drops the entries; the fresh read comes after the settle time.
+        coins_ctx.drop_evm_reads_after_broadcast("ETH");
+        clock.fetch_add(61_000, Ordering::SeqCst);
+        block_on(with_caller(RequestCaller::MyBalance, jst.refreshed_balance())).unwrap();
+        assert!(wakes.try_recv().is_ok(), "the fresh read after the drop woke the watch");
+        assert!(wakes.try_recv().is_err(), "one wake");
+        evm.state.clear();
+        // The woken poll.
+        assert!(poll(&node, generation));
+        assert_eq!(requests(), 0, "the woken poll read the cache");
+        match round {
+            0 => assert!(handled().is_empty(), "an unchanged balance runs no handler"),
+            _ => assert_eq!(
+                handled(),
+                vec!["JST".to_owned()],
+                "a changed balance runs the handlers once"
+            ),
+        }
+    }
+}
+
 /// T35.87: a base coin whose last order left leaves the watch, and the watch ends with its last member.
 #[test]
 fn t35_87_the_watch_ends_with_its_last_order() {

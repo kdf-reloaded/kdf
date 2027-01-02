@@ -2565,20 +2565,25 @@ never wait under item 2.
 >    start, as a bad top-level `fee_estimate_cache_secs` does; the error text
 >    of `balance_cache_secs` is unchanged.
 > 9. *The fresh read of the group.* On a platform with a group (items 1 to
->    3), `my_balance` with `fresh: true` of a member reads the whole group in
->    one grouped read, not joined with a read in flight, and stores every
+>    3), `my_balance` with `fresh: true` of a member reads the whole group
+>    in one grouped read, not joined with a read in flight, and stores every
 >    answer under the generation rule; the coin's answer is the one of its
 >    entry. Within the settle time after a broadcast drop, for one lifetime
 >    after a failed group or a failed inner call of the entry, and without
->    the key or code, it is the single read of the coin as before, and within
->    the settle time nothing is stored. A group that fails now, or whose inner
->    call of the coin's entry fails, falls back to the coin's single read, as
->    item 5 says. Each entry that a fresh read stores in place of one of
->    another amount, of any age, wakes the balance watch of the platform
->    (item 7) for one poll, at most once per platform in 5 seconds; a change
->    within that time is seen by the poll of the wake before it or by the
->    next regular poll. A cached read wakes nothing. The request stays under
->    the caller `my_balance`; no swap path reads it.
+>    the key or code, it is the single read of the coin as before, and
+>    within the settle time nothing is stored. A group that fails now, or
+>    whose inner call of the coin's entry fails, falls back to the coin's
+>    single read, as item 5 says. Each entry that a fresh read stores in
+>    place of one of another amount, of any age, or where none was held (as
+>    after the drop of an own broadcast, once its settle time is over),
+>    wakes the balance watch of the platform (item 7) for one poll, at most
+>    once per platform in 5 seconds; a change within that time is seen by
+>    the poll of the wake before it or by the next regular poll. A cached
+>    read wakes nothing. The woken poll reads the entries that the fresh
+>    read stored from the cache, with no request, and runs the balance
+>    handlers of a base coin only when its balance differs from the one the
+>    watch saw last. The request stays under the caller `my_balance`; no
+>    swap path reads it.
 >
 > T35.79 *The key.* Without the key a balance is its single read and no code
 > is asked for. A value of the wrong form fails the activation of the
@@ -2692,13 +2697,19 @@ never wait under item 2.
 > answer wakes the watch as a grouped one does. A group that reverts is
 > tried once and the coin is read alone, also at the next fresh read; a
 > failed inner call of the coin reads only that entry alone. Within the
-> settle time a fresh read is single and stores nothing. A changed amount of
-> another token of the group wakes the watch once; an unchanged amount does
-> not; a second change within 5 seconds of the wake does not wake it again,
-> one at 5 seconds does; a cached read that stores a changed amount does
-> not. With the watch running and no pause ending, an unchanged fresh read
-> leaves what the watch saw, and a changed one makes the watch poll and see
-> the new balance, with no further request.
+> settle time a fresh read is single and stores nothing. The first fresh
+> read, with nothing stored before, wakes the watch. A fresh read after an
+> own broadcast, past the settle time, wakes the watch once, grouped or
+> single; the entries it stored are then read from the cache, and the 5
+> seconds between wakes hold here too. A changed amount of another token of
+> the group wakes the watch once; an unchanged amount does not; a second
+> change within 5 seconds of the wake does not wake it again, one at 5
+> seconds does; a cached read that stores a changed amount does not. With
+> the watch running and no pause ending, an unchanged fresh read leaves what
+> the watch saw, and a changed one makes the watch poll and see the new
+> balance, with no further request. After an own broadcast, the poll that a
+> fresh read woke sends no request; it runs no balance handler for an
+> unchanged balance and runs them once for a changed one.
 
 R35.1.13 **Token-metadata reads (informative; Reloaded choice).** In both
 reference rows the reads of an ERC-20 contract's `symbol` and `decimals`

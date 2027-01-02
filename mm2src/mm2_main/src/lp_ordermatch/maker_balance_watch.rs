@@ -11,8 +11,8 @@
 //! The base coins of one EVM platform, the platform coin and its ERC-20 tokens, share one watch of the platform (CRD
 //! ch.35, status note of 2027-01-01 after T35.78, item 8). It lives while one of them has a maker order and reads each
 //! watched base coin through the cache in every poll, so a platform with a Multicall3 group reads all of them in one
-//! grouped call. The other coins keep a watch each. A fresh `my_balance` that stored a changed amount of the platform
-//! wakes its watch for one poll at once, at most once per 5 seconds (item 9).
+//! grouped call. The other coins keep a watch each. A fresh `my_balance` that stored a changed amount of the platform,
+//! or one where none was stored, wakes its watch for one poll at once, at most once per 5 seconds (item 9).
 use super::*;
 use coins::{CoinsContext, ReadMode};
 use common::request_caller::{with_caller, RequestCaller};

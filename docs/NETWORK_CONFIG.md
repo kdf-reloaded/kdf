@@ -597,10 +597,10 @@ How it works:
 - Once per session and platform, the node asks its node for the contract's code at the address (`eth_getCode`). When
   there is none, every balance is read on its own for the rest of the session, and one INFO line says so. When the
   node does not answer, the check is made again at a later grouped read.
-- Balances are read in one call only where a cached read is allowed: `my_balance` without `fresh`, the order-time
-  checks, the maker balance watch and the order loop. When one of their balances is not in the cache, the whole group
-  of the platform is read in one call and stored. A token whose node list differs from its platform coin's is read on
-  its own.
+- Balances are read in one call for cached reads, plus `my_balance` with `"fresh": true`: the cached reads are
+  `my_balance` without `fresh`, the order-time checks, the maker balance watch and the order loop. When one of their
+  balances is not in the cache, the whole group of the platform is read in one call and stored. A token whose node
+  list differs from its platform coin's is read on its own.
 - The call goes to the node a single read of the platform coin would use. When the call fails, reverts, or answers
   something that cannot be read, the balances asked for are read on their own, and the group is not tried again for
   one cache lifetime. When one inner call fails, only that balance is read on its own.
@@ -628,7 +628,9 @@ address, a poll whose balances have run out of the cache reads all of them in on
 its cache lifetime ends, as before, and every own broadcast still drops the platform's balances. When
 `my_balance` with `"fresh": true` stores a balance or allowance of the platform that differs from the one stored before,
 the watch polls once at once, at most once per 5 seconds per platform, so the maximum volume of the orders follows
-right away. Other coins keep their watch as before.
+right away. A fresh read after an own send counts as a change too: the send dropped the stored balances, so what the
+fresh read stores is new. That poll takes the balances the fresh read stored from the cache, and it updates the
+orders only for a balance that differs from the one the watch saw last. Other coins keep their watch as before.
 
 **Cache lifetime in seconds or blocks.** How long the node keeps an EVM coin's balances and allowances can be set
 in seconds or in blocks, per coin or for the whole node:
@@ -661,7 +663,8 @@ node (a key of `MM2.json`) with an error naming the key.
 **For wallet maintainers.** On an EVM coin, `my_balance` with `"fresh": true` works as a refresh button. It reads the
 balance from the node whatever the cache holds. Where the platform has a Multicall3 address, one request reads the
 balances of the whole chain group, the platform coin and its enabled tokens, and the node keeps them for the next
-reads. When a balance changed, the node updates its maker orders at once.
+reads. When a balance changed, the node updates its maker orders at once; a fresh read after an own send counts as a
+change.
 
 > **Compatibility:** a KDF Reloaded addition. GLEEC KDF has none of these keys; a coins file and an `MM2.json`
 > without them read as before. See [GLEEC compatibility](GLEEC_COMPATIBILITY.md).

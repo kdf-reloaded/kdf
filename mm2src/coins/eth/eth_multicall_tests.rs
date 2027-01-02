@@ -805,8 +805,9 @@ fn t35_91_without_the_key_or_code_a_fresh_read_is_single() {
             chain_with(json!({}))
         };
         *chain.node.code.lock().unwrap() = Code::None;
-        // A cached read first, so the session knows about the code.
+        // Cached reads first, so the session knows about the code and the coin's entry is held.
         chain.balance(&chain.eth, RequestCaller::OrderCheck);
+        chain.balance(&chain.jst, RequestCaller::OrderCheck);
         chain.node.clear();
         let mut wakes = chain.cache().balance_wakes("ETH");
         block_on(chain.jst.refreshed_balance()).unwrap();
@@ -863,9 +864,9 @@ fn t35_91_within_the_settle_time_a_fresh_read_stores_nothing() {
     assert!(wakes.try_recv().is_err(), "nothing stored, nothing woken");
 }
 
-/// T35.91: a fresh read that stores an amount other than the one stored before wakes the balance watch of the platform
-/// once; a second change within 5 seconds does not wake it again, one after them does, and an unchanged amount does
-/// not.
+/// T35.91: a fresh read that stores an amount other than the one stored before, or where none was stored, wakes the
+/// balance watch of the platform once; a second change within 5 seconds does not wake it again, one after them does,
+/// and an unchanged amount does not.
 #[test]
 fn t35_91_a_changed_fresh_read_wakes_the_watch_at_most_once_per_five_seconds() {
     let chain = grouped_chain();
@@ -873,10 +874,10 @@ fn t35_91_a_changed_fresh_read_wakes_the_watch_at_most_once_per_five_seconds() {
     let mut woken = || std::iter::from_fn(|| wakes.try_recv().ok()).count();
     let set_jst2 = |amount: u128| *chain.node.tokens.lock().unwrap().get_mut(&addr(JST2)).unwrap() = amount * UNIT;
     let fresh = || block_on(chain.jst.refreshed_balance()).unwrap();
-    // The first read stores; nothing was stored before.
+    // The first read stores where nothing was stored before: a change.
     fresh();
-    assert_eq!(woken(), 0, "nothing to compare with");
-    chain.advance_secs(1);
+    assert_eq!(woken(), 1, "nothing stored before");
+    chain.advance_secs(5);
     fresh();
     assert_eq!(woken(), 0, "an unchanged amount");
     set_jst2(4);
@@ -894,6 +895,48 @@ fn t35_91_a_changed_fresh_read_wakes_the_watch_at_most_once_per_five_seconds() {
     chain.advance_secs(6);
     fresh();
     assert_eq!(woken(), 0, "unchanged again");
+}
+
+/// T35.91: a fresh read after an own broadcast dropped the platform's entries, past the settle time, stores where
+/// nothing was stored: it wakes the watch once, grouped or single, and the entries it stored are then read from the
+/// cache. The 5 second gap holds here too.
+#[test]
+fn t35_91_a_fresh_read_after_an_own_broadcast_wakes_the_watch_once() {
+    let chain = grouped_chain();
+    let mut wakes = chain.cache().balance_wakes("ETH");
+    chain.balance(&chain.eth, RequestCaller::OrderCheck);
+    chain.cache().drop_after_broadcast("ETH");
+    chain.advance_secs(61);
+    chain.node.clear();
+    assert_eq!(block_on(chain.jst.refreshed_balance()).unwrap().spendable, units(7));
+    assert!(wakes.try_recv().is_ok(), "the fresh read after the drop woke the watch");
+    assert!(wakes.try_recv().is_err(), "one wake");
+    assert_eq!(chain.node.count(AGGREGATE3), 1);
+    assert_eq!(chain.balance(&chain.eth, RequestCaller::BalanceWatch), units(5));
+    assert_eq!(chain.balance(&chain.jst2, RequestCaller::BalanceWatch), units(9));
+    assert_eq!(
+        chain.node.total(),
+        1,
+        "the entries the fresh read stored are read from the cache"
+    );
+
+    // Single: each fresh read stores its own entry anew; the wakes keep 5 seconds apart.
+    let chain = chain_with(json!({}));
+    let mut wakes = chain.cache().balance_wakes("ETH");
+    for coin in [&chain.eth, &chain.jst, &chain.jst2] {
+        chain.balance(coin, RequestCaller::OrderCheck);
+    }
+    chain.cache().drop_after_broadcast("ETH");
+    chain.advance_secs(61);
+    let mut woken = || std::iter::from_fn(|| wakes.try_recv().ok()).count();
+    block_on(chain.jst.refreshed_balance()).unwrap();
+    assert_eq!(woken(), 1, "the fresh read after the drop woke the watch");
+    chain.advance_secs(4);
+    block_on(chain.jst2.refreshed_balance()).unwrap();
+    assert_eq!(woken(), 0, "within 5 seconds of the wake");
+    chain.advance_secs(1);
+    block_on(chain.eth.refreshed_balance()).unwrap();
+    assert_eq!(woken(), 1, "5 seconds after the wake");
 }
 
 /// T35.91: a cached read that stores a changed amount of the group, grouped or single, wakes nothing.

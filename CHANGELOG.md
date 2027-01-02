@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-<!-- How to add an entry: put it under the matching ### group and #### area (add the area heading if it is missing), as a bold one-sentence summary in plain words, then the detail, ending with "Detail: PR #816; CRD ch.X RY". A change that an older version can no longer read or undo, or that needs a step from the user before or after upgrading, also gets an emphasized plain-words item under "### Breaking changes and upgrade notes" at the top of the section. -->
+<!-- How to add an entry: put it under the matching ### group and #### area (add the area heading if it is missing), as a bold one-sentence summary in plain words, then the detail, ending with "Detail: PR #N; CRD ch.X RY". A change that an older version can no longer read or undo, or that needs a step from the user before or after upgrading, also gets an emphasized plain-words item under "### Breaking changes and upgrade notes" at the top of the section. -->
 <!-- The same PR updates every affected document: the CRD chapter, the plan body and its "Plans touched" row, RELOADED_VS_GLEEC.md, docs/GLEEC_COMPATIBILITY.md and "Known limitations" below; a plan's Status line is left to the maintainer. -->
 
 ### Breaking changes and upgrade notes
@@ -117,7 +117,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   single request now reads the balances of the whole platform, the platform coin and its enabled tokens with their
   allowances, and the node keeps them for the next reads. When a stored balance or allowance changed, the platform's
   maker balance watch polls at once, at most once per 5 seconds per platform, so the maximum volume of the maker
-  orders follows right away. Within the settle time after an own send it reads only the coin asked for, as before.
+  orders follows right away; the first fresh read after an own send counts as a change. Within the settle time after an own send it reads only the coin asked for, as before.
   Non-EVM coins are unchanged. Detail: PR #816; CRD ch.35, status note of 2027-01-01 after T35.78, item 9 and row
   T35.91.
 
@@ -4634,7 +4634,7 @@ the previous version used. The safe way:
 
 ## [0.4.1-beta.1] — 2026-11-21
 
-<!-- How to add an entry: put it under the matching ### group and #### area (add the area heading if it is missing), as a bold one-sentence summary in plain words, then the detail, ending with "Detail: PR #816; CRD ch.X RY". -->
+<!-- How to add an entry: put it under the matching ### group and #### area (add the area heading if it is missing), as a bold one-sentence summary in plain words, then the detail, ending with "Detail: PR #N; CRD ch.X RY". -->
 <!-- The same PR updates every affected document: the CRD chapter, the plan body and its "Plans touched" row, RELOADED_VS_GLEEC.md, docs/GLEEC_COMPATIBILITY.md and "Known limitations" below; a plan's Status line is left to the maintainer. -->
 
 ### Upgrade note: a shielded wallet database already migrated by a development build

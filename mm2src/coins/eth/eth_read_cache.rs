@@ -488,8 +488,8 @@ impl EvmReadCache {
     /// A read that sends its request whatever the cache holds and stores its answer as a new entry (item 6,
     /// `my_balance` with `fresh: true`), under the same generation rule as [`Self::read`]. With a lifetime of 0, and
     /// for a read that starts within the settle time after a broadcast drop (item 3), nothing is stored. A stored
-    /// answer that differs from the amount stored before wakes the platform's balance watch (CRD ch.35, status note of
-    /// 2027-01-01 after T35.78, item 9).
+    /// answer that differs from the amount stored before, or that no entry held before (as after a broadcast drop),
+    /// wakes the platform's balance watch (CRD ch.35, status note of 2027-01-01 after T35.78, item 9).
     pub(crate) async fn refresh<E, F>(
         &self,
         platform: &str,
@@ -518,7 +518,7 @@ impl EvmReadCache {
     /// The refresh of `key` by one grouped read of the whole group `plan` (CRD ch.35, status note of 2027-01-01 after
     /// T35.78, item 9; maintainer decision of 2027-01-01): `my_balance` with `fresh: true` on a platform with a group.
     /// Every answer of the group is stored as a new entry under the generation rule, and a stored answer that differs
-    /// from the amount stored before wakes the platform's balance watch. As [`Self::refresh`], `single` alone is read
+    /// from the amount stored before, or that no entry held before, wakes the platform's balance watch. As [`Self::refresh`], `single` alone is read
     /// with a lifetime of 0, within the settle time after a broadcast drop (nothing is stored), and for an entry the
     /// group does not answer. As [`Self::read_grouped`], `single` alone is read for one lifetime after the group as a
     /// whole failed, or after the inner call of `key` did; a group that fails now, or whose inner call of `key` fails,
@@ -641,7 +641,8 @@ impl EvmReadCache {
     }
 
     /// Stores `amount` as the entry `key` of `platform`, unless a drop raised the generation since `generation`.
-    /// `true` when it was stored in place of an entry of another amount, whatever that entry's age (item 9).
+    /// `true` when it was stored in place of an entry of another amount, whatever that entry's age, or where no entry
+    /// was held, as after a broadcast drop (item 9).
     fn store(&self, platform: &str, key: ReadKey, generation: u64, amount: U256) -> bool {
         let now = self.now();
         let mut platforms = self.platforms.lock();
@@ -652,7 +653,7 @@ impl EvmReadCache {
         reads
             .entries
             .insert(key, Entry { amount, read_ms: now })
-            .is_some_and(|before| before.amount != amount)
+            .is_none_or(|before| before.amount != amount)
     }
 
     /// A cached read of `key` that, on a miss, fills the group `plan` of the platform in one grouped read (CRD ch.35,
@@ -1069,8 +1070,8 @@ impl EthCoin {
 
     /// The balance that `my_balance` with `fresh: true` answers (item 6): read with a request whatever the cache holds,
     /// and stored as the coin's new entry. On a platform with a group the request is one grouped read of the whole
-    /// group, whose answers are all stored, and a changed amount wakes the platform's balance watch (CRD ch.35, status
-    /// note of 2027-01-01 after T35.78, item 9).
+    /// group, whose answers are all stored, and a changed or newly stored amount wakes the platform's balance watch
+    /// (CRD ch.35, status note of 2027-01-01 after T35.78, item 9).
     pub async fn refreshed_balance(&self) -> Result<CoinBalance, MmError<BalanceError>> {
         let fetch = EthCoin::my_balance(self).compat();
         let units = match self.read_cache() {
