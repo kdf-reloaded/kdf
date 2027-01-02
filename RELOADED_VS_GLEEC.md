@@ -756,6 +756,25 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   reverses.
   Code: `coins/siacoin/sia_withdraw.rs`.
 
+- **Siacoin `withdraw` honors `from` under an HD wallet.** GLEEC KDF has no account or address methods for a Siacoin
+  and ignores `from` on an SC `withdraw`: it spends from its one address. Reloaded keeps its Siacoin HD account and
+  address methods (the maintainer decision of 2026-11-04), so under a global-HD login `withdraw` and
+  `task::withdraw::init` resolve `from` against the coin's wallet, in the address-id form and in the derivation-path
+  form `m/44'/1991'/{account}'/0'/{index}'` (every level hardened, as the addresses the wallet reports). The selected
+  address is the sender: its unspent outputs fund the transaction, the change output returns to it, the key derived at
+  its path signs, `max` spends its whole balance, and `from` of the result is that address. A request without `from`,
+  as written for GLEEC KDF, is answered as there: the activated address and the same transaction. A `from` that names
+  an address the wallet does not know is refused here, where GLEEC KDF ignores it: `UnknownAccount` (with
+  `account_id`) for an account the wallet does not hold, `UnexpectedFromAddress` for an index at or above the chain's
+  known-address count, the internal chain (Siacoin has only the external one), and a path that is not a five-level Sia
+  address path. The refusal comes before any request to the node and records nothing. The wallet keeps its Siacoin
+  accounts in memory and activation creates none, so after every start a `from` is answered `UnknownAccount`, also one
+  that names the activated address, until the account is created again (`task::create_new_account::init`) and its
+  addresses are known again. Under a single-key login `from` is ignored, as at GLEEC KDF. Swaps keep the activation
+  key. No compat switch: the reference behavior cannot be reproduced for a `from` that names a known address, and a
+  request that relied on `from` being ignored is a request that named an address other than its own. CRD ch.20 R-W1
+  (note of 2027-01-02). Code: `coins/siacoin/sia_withdraw.rs`, `coins/siacoin/sia_hd_wallet.rs`.
+
 - **Siacoin transaction history on the mmrpc-2.0 `my_tx_history`.** GLEEC KDF
   serves SC history through the legacy tier-1 `my_tx_history` only, and rejects
   an SC request on the mmrpc-2.0 method with the not-supported error. Reloaded

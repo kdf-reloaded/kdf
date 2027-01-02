@@ -733,6 +733,61 @@ behavioural contract:
 the destination address by parsing the request string as a Sia
 address.
 
+> **Reloaded-original note (2027-01-02; not corpus-sourced; Reloaded
+> status: as built).** The reference ignores `from` for Siacoin; the
+> maintainer decision of 2026-11-04 keeps Reloaded's Siacoin HD account and
+> address methods and makes `withdraw` honor `from`, so that every balance
+> they show can be spent (plan `hd-key-unification`, item H6; chapter 05
+> §5.9B R35, row "`withdraw`: Sia"). R-W1 to R-W4 above read as follows.
+>
+> 1. *Under a global-HD login*, `withdraw` and `task::withdraw::init` resolve
+>    `from` against the coin's Siacoin HD wallet, before any request to
+>    walletd. Both selector forms of the shared withdraw request are served:
+>    the address id (`account_id`, `chain`, `address_id`) and the derivation
+>    path. A derivation path must be a standard five-level address path of
+>    the form the wallet reports for its addresses,
+>    `m/44'/1991'/{account}'/0'/{index}'`: purpose `44'`, coin type `1991'`
+>    (§20.4.1) and every level hardened, because SLIP-10 ed25519 has no
+>    other kind. Any other path, coin type, length or hardening, and a chain
+>    value other than `0` or `1`, answers `UnexpectedFromAddress`.
+> 2. *What must hold.* The account must exist in the wallet, else
+>    `UnknownAccount` with `account_id`. Siacoin has only the external
+>    chain: a selector on the internal chain answers
+>    `UnexpectedFromAddress`. The address must be already known, its index
+>    below the external chain's known-address count, else
+>    `UnexpectedFromAddress`. The refusals are checked in that order, use
+>    the variants and the HTTP 400 of the UTXO and EVM routes (chapter 49
+>    R49.27b item 3, R49.34 item 3), come before any request to walletd, and
+>    record nothing: a withdraw never adds an address to the wallet (chapter
+>    05 R35a item 4). On `task::withdraw::init` the refusal is the error of
+>    the task's status, as for a UTXO coin.
+> 3. *The selected address is the sender.* Its unspent outputs are listed,
+>    the change output returns to it, the key derived at its path signs,
+>    and `from` of the result is that address. `max: true` spends that
+>    address's whole balance. The fee rules of R-W3 and the result of R-W4
+>    are unchanged.
+> 4. *`from` absent* keeps the behavior of before: the activated address
+>    (account 0, external chain, index 0), signed with the activation
+>    keypair. The wallet need not hold an account for it (activation does
+>    not create one), and the transaction built for such a request is the
+>    one built before this note (T-W11).
+> 5. *A single key* (an iguana login, or `IguanaPrivKey` under an HD login)
+>    has one address and nothing to choose: `from` is ignored, as at the
+>    reference, and never refused (T-W13). This differs from the UTXO
+>    family, whose single-key withdraw refuses a `from` (chapter 49
+>    R49.27b item 1); that refusal is the reference's, and it has no Siacoin
+>    counterpart to match.
+> 6. *What does not change.* Swaps keep the activation key; Siacoin history
+>    (chapter 53 D53.5) and balance events are not touched by this note.
+>
+> Tests T-W8 to T-W13 (§20.9.5). The change is a documented divergence from
+> the reference, listed in `docs/GLEEC_COMPATIBILITY.md`: a request written
+> for the reference, without `from`, is answered as there; a `from` that
+> names an address the wallet does not know is refused here where the
+> reference ignores it. Code: `mm2src/coins/siacoin/sia_withdraw.rs`
+> (`sia_from_selector`, `select_hd_sender`), `sia_hd_wallet.rs`
+> (`derive_address_keypair`).
+
 **R-W2.** Fetch the source address's UTXO set from walletd and
 assemble a V2 transaction with one output of the requested amount
 and a change output back to the source address.
@@ -1016,6 +1071,44 @@ behaves identically (R-W3, R-W5).
 `amount`, and with each other fee type: every call fails with the
 invalid-fee-policy error (naming `UtxoPerKbyte` for a wrong type)
 and walletd is not asked for its fee rate (R-W3).
+
+**T-W8.** *(Reloaded-original; R-W1, note of 2027-01-02.)* Under a
+software global-HD login with account 0 holding three known external
+addresses, withdraw SC with `from` naming address 1 of account 0 in the
+address-id form, on `withdraw` and on `task::withdraw::init`. The inputs are
+outputs of address 1 only (address 0 holds a larger balance and is not
+listed), the change output goes to address 1, every input is satisfied by
+the public key of address 1 with a signature that verifies over the
+transaction's signing hash (and not by the activation key), and `from` of the
+result is address 1.
+
+**T-W9.** *(Reloaded-original.)* The same withdrawal with `from` in the
+derivation-path form `m/44'/1991'/0'/0'/1'` is the same transaction, byte for
+byte, on both routes.
+
+**T-W10.** *(Reloaded-original.)* `max: true` with `from` naming address 1
+spends exactly the outputs of address 1, leaves no change output, and pays
+the whole balance less the fee.
+
+**T-W11.** *(Reloaded-original.)* With `from` absent the activated address
+(account 0, external chain, index 0) is the sender and its activation key
+signs, on both routes, and the transaction equals the recorded transaction
+the code before the note built on the same fixture (same outputs, rate and
+keys). A wallet that holds no account still serves the request.
+
+**T-W12.** *(Reloaded-original.)* Each of these answers the named error on
+both routes, with HTTP 400 on the direct method, and walletd sees no request
+at all: an account the wallet does not hold (`UnknownAccount` with
+`account_id`), in both forms; an index equal to the known count, and one far
+above it (`UnexpectedFromAddress`); the internal chain in both forms; and a
+path of another coin type, of four or six levels, with a level that is not
+hardened, of another purpose, with a chain value of 2, and text that is no
+path (`UnexpectedFromAddress`).
+
+**T-W13.** *(Reloaded-original.)* Under a single-key derivation a request
+with any `from` (an address id, a path, a selector that would be refused
+under HD, text that is no path) is accepted and builds the same transaction
+as the request without it, on both routes.
 
 **T-W1.** Complete an SC withdrawal and inspect the returned
 transaction-details object. It carries a non-empty `tx_hex` and a
@@ -1477,3 +1570,10 @@ V3. The unit ratio, ed25519 scheme, address encoding, walletd
   travels with chapter 49 §49.2.3 for the KDF Dirty Gate. **KDF Dirty
   Gate: PASS on 2026-11-22, measure 0.03, no findings**, as recorded for §49.2.3
   in chapter 49's provenance footer. No cleared sentence was edited.
+- *Clean-context addition (2027-01-02, forbidden corpus not consulted):* the
+  Reloaded-original note after R-W1 and T-W8 to T-W13 rest on the maintainer
+  decision of 2026-11-04 (plan `hd-key-unification`, item H6), on chapter 05
+  §5.9B R35, chapter 49 R49.27b and R49.34, on this repository's own code and
+  tests, and on the bound revision of the external Sia library, read as a
+  permitted sibling source. They take no forbidden-class input, so chapter 01
+  R38 is not engaged and no gate pass is required.

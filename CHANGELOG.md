@@ -11,6 +11,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Breaking changes and upgrade notes
 
+- **A Siacoin `withdraw` under an HD login now uses the address named in `from`.** Before, `from` was ignored and the
+  activated address paid. *Check any client that sends `from` with an SC withdraw under an HD login: it now gets that
+  address as the sender, or a refusal when the wallet does not know the address in this session.* A request without
+  `from` is unchanged. See "Siacoin" under "Added" below. Detail: PR #838.
 - **Every legacy-swap claim that the node sends itself on a standard UTXO coin or QTUM is now replaceable, and the
   setting `claim_replaceable` is gone.** The claim signals replaceability (BIP 125) with the lock time 0, and while it
   is pending its fee is raised out of the claimed amount on the existing schedule, at most 10 % of the claimed value.
@@ -134,6 +138,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   delegation and a withdraw from a hardware wallet refuse a Taproot address by name. Witness versions 2 to 16 stay
   refused. On a coin with a `bech32_hrp`, the transaction history now shows the address of a Taproot output.
   Detail: PR #790; CRD ch.38 R38.6.2a; plan `taproot-withdraw`.
+
+#### Siacoin
+
+- **Under an HD login, a Siacoin `withdraw` can spend from any address the wallet shows.** `withdraw` and
+  `task::withdraw::init` of an SC coin now honor `from`, as an address id or as the derivation path
+  `m/44'/1991'/{account}'/0'/{index}'`. The named address is the sender: its outputs fund the transaction, the change
+  returns to it, its key signs, `max` spends its whole balance, and `from` of the result is that address. Before,
+  `from` was ignored and the activated address paid, so a balance on any other address could be seen but not spent. A
+  `from` that names an account the wallet does not hold is refused with `UnknownAccount`; an address the wallet has
+  not created, the internal chain, or a path that is no Siacoin address path is refused with `UnexpectedFromAddress`.
+  Each refusal comes before any request to the node. The wallet keeps its Siacoin accounts in memory and activation
+  creates none: after every start, create the account again with `task::create_new_account::init` and let its scan, or
+  `task::scan_for_new_addresses::init`, find the addresses, before a `from` can name one of them. Until then every
+  `from` is answered `UnknownAccount`, also one that names the activated address. A request without `from` builds the
+  same transaction as before, and under a single-key login `from` is still ignored. Swaps keep the activated address.
+  *A client that sent `from` with an SC withdraw under an HD login now gets that address as the sender, or a refusal
+  if the wallet does not know it.* Detail: PR #838; CRD ch.20 R-W1, note of 2027-01-02, and T-W8 to T-W13; CRD ch.05,
+  note of 2027-01-02 in §5.9B; plan `hd-key-unification`, item H6; `docs/GLEEC_COMPATIBILITY.md`.
 
 ### Changed
 
@@ -678,6 +700,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `my_tx_history` for EVM coins and ERC-20 tokens, with the account and address targets under an HD login. One
   writer per platform; token transfers from the node's logs; the sources for transfers of the platform coin; the
   cost in node requests; its six decisions; the measurements of its step 0 on public nodes; in PR #826.
+- [`hd-key-unification`](docs/plans/hd-key-unification.md) — item H6 is under way: ERC20 `withdraw` with `from` has
+  been served since PR #438, and Siacoin `withdraw` honors `from` in PR #838. The history `target` and the balance
+  events for every HD address stay open. The plan's Status line is unchanged.
 - [`order-posting-latency`](docs/plans/order-posting-latency.md) — a note of 2026-12-31: the lowest start of a fee
   lifetime from `avg_blocktime` is 15 seconds, not 2; in PR #804.
 - [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — decisions of

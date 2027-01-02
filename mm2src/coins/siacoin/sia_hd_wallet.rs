@@ -53,11 +53,13 @@
 //! `PrivKeyPolicy::KeyPair` built from `SINGLE_ADDRESS_MODE_PATH` as before (the
 //! same key `derive_address`'s account-0/External/address-0 output is proven,
 //! by this module's own test below, to equal), so every existing signing call
-//! site (`my_keypair()`, swap ops, withdraw) is untouched. What changed is that
+//! site (`my_keypair()`, swap ops, withdraw without `from`) is untouched. What changed is that
 //! the coin *also* now reports `DerivationMethod::HDWallet` and can serve
 //! read-only multi-account/multi-address balance discovery and account creation
-//! through the RPC surface above -- spending remains scoped to the single
-//! activated key (ch.20 R-T3). See the coder pass report for the full
+//! through the RPC surface above. Swaps remain scoped to the single activated
+//! key (ch.20 R-T3); `withdraw` honors `from`, so every address the account
+//! methods show can be spent (ch.20 R-W1, the note of 2027-01-02; see
+//! [`derive_address_keypair`]). See the coder pass report for the full
 //! reasoning and the scope this pass deliberately left open.
 
 use super::*;
@@ -191,14 +193,16 @@ impl HDWalletOps for SiaHDWallet {
 
 // ─── Derivation / account-creation free functions (mirrors utxo_common_hd.rs) ─
 
-/// Derives the address at `(hd_account, chain, address_id)`. `chain` must be
-/// `Bip44Chain::External` -- see the module doc comment for why `Internal` is
-/// rejected.
-pub fn derive_address(
+/// Derives the signing keypair of the address at `(hd_account, chain, address_id)`: the key whose public half is
+/// that address's owner (CRD ch.20 R-W1, the note of 2027-01-02). `chain` must be `Bip44Chain::External`; see the
+/// module doc comment. Crate-internal: the only callers are this module's [`derive_address`] and the withdraw path,
+/// which signs with the key of the address its `from` selects and drops the keypair with the transaction. The key
+/// bytes are read by reference from the derived node, as [`derive_address`] always did, and appear in no error text.
+pub(crate) fn derive_address_keypair(
     hd_account: &SiaHDAccount,
     chain: Bip44Chain,
     address_id: u32,
-) -> MmResult<HDAddress<Address, PublicKey>, AddressDerivingError> {
+) -> MmResult<SiaKeypair, AddressDerivingError> {
     if !matches!(chain, Bip44Chain::External) {
         // `HDAccountOps::known_addresses_number` already rejects `Internal` for
         // Sia; mirror that here so a caller cannot bypass it by calling
@@ -219,6 +223,19 @@ pub fn derive_address(
 
     let keypair = SiaKeypair::from_private_bytes(derived.signing_key.as_bytes())
         .map_err(|e| AddressDerivingError::Ed25519Bip32Error(format!("SiaKeypair::from_private_bytes: {}", e)))?;
+    Ok(keypair)
+}
+
+/// Derives the address at `(hd_account, chain, address_id)`. `chain` must be
+/// `Bip44Chain::External` -- see the module doc comment for why `Internal` is
+/// rejected.
+pub fn derive_address(
+    hd_account: &SiaHDAccount,
+    chain: Bip44Chain,
+    address_id: u32,
+) -> MmResult<HDAddress<Address, PublicKey>, AddressDerivingError> {
+    let chain_value = chain as u32;
+    let keypair = derive_address_keypair(hd_account, chain, address_id)?;
     let pubkey = keypair.public();
     let address = pubkey.address();
 

@@ -371,7 +371,7 @@ impl MmCoin for SiaCoin {
     fn withdraw(&self, req: WithdrawRequest) -> WithdrawFut {
         let coin = self.clone();
         let fut = async move {
-            let builder = SiaWithdrawBuilder::new(&coin, req)?;
+            let builder = SiaWithdrawBuilder::new(&coin, req).await?;
             builder.build().await
         };
         Box::new(fut.boxed().compat())
