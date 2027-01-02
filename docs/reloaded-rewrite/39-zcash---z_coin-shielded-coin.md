@@ -8941,6 +8941,29 @@ condition of each endpoint in its error.
 - **An orphaned own payment** is handled by the own-send record (R39.11.26), whose mined height the
   wallet's rewind clears.
 
+> **Status note (2027-01-02, Reloaded-original): plan step 3a, the walk for spends that prove themselves.**
+> Plan step 3 is split. Step 3a walks the blocks for the spend questions and answers only with a spend
+> that proves itself (R39.11.5B.4). A later step adds the negative answers of R39.11.5B.5, the probe of
+> R39.11.5B.6 and the two-endpoint checks. Step 3a implements R39.11.5B.2 to R39.11.5B.4 and
+> R39.11.5B.9 to R39.11.5B.11 with these refinements.
+>
+> - **Any other outcome asks the next source.** A refund, no spend found, a bound reached or a failed
+>   read gives no answer. The question then goes on to the address-index path, unchanged.
+> - **One bound per question.** The bounds of R39.11.5B.10 (1,024 requests and 120 seconds) cover the
+>   whole question, across all endpoints, instead of each endpoint. Endpoints answer one at a time, so
+>   per-endpoint bounds could hold a question for several times 120 seconds before the address-index
+>   path is asked. Rows read before a bound stay in the cache, and the next question continues from
+>   them.
+> - **The wallet's cached blocks count only inside its scanned range.** A cached compact block is used
+>   only between the wallet's sync start and its scanned height. Every other height of the window is
+>   fetched with `GetBlockRange`, at most 1,000 blocks per request, and checked as R39.11.5B.2 says.
+> - **A stored row that spends the output is fetched again.** The cache holds no transaction bytes. So
+>   before a stored row answers, its transaction is fetched, read and checked against its identifier.
+> - **Where the rows live.** The walk's two tables sit in the compact-block file. The wallet's schema
+>   check accepts the file with or without them. The wallet's rewind deletes the rows above its height
+>   together with the compact blocks, and a discard of the file removes them. A failed store or read
+>   of the rows is logged and never changes an answer.
+
 **R39.11.5B.12** *The mempool step (from plan step 5; the maintainer's answer to question 3: before
 the Electrum fallback is retired).*
 
@@ -10679,3 +10702,7 @@ entries in its list cannot be told apart. Passing the position to the fallback c
   compact-block cache is kept on a start change, and every resume fills the ranges the cache lacks. They record the
   maintainer's decisions of 2026-12-30 and 2027-01-01 and this repository's code; no forbidden-class input, so they
   need no Dirty Gate pass. No cleared sentence is edited.
+- *Reloaded-original addition (2027-01-02) -- the status note of that date after R39.11.5B.11.* Plan step 3a, the
+  block walk that answers only with a spend that proves itself, with one bound per question and the wallet's cached
+  blocks used only inside its scanned range. It rests on this repository's code and the plan; no forbidden-class
+  input, so it needs no Dirty Gate pass. No cleared sentence is edited.

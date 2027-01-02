@@ -341,6 +341,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   a hash mismatch still discards it. The wallet is still scanned from the new start, so only the download time is
   saved. Detail: PR #818; plan `shielded-sync-cache-reuse`; CRD ch.39, status notes of 2027-01-02 after R39.8.0h and
   R39.8.0n.
+- **An ARRR swap finds the other side's spend in the compact blocks before it asks a server's address index.** When
+  a swap or a recovery looks for the spend of an ARRR payment, it first walks the compact blocks from the payment's
+  block on. It uses the wallet's own cached blocks where the wallet has scanned and fetches the rest. It reads each
+  listed transaction once and keeps what it needs in a small cache next to the compact blocks, so a later question or
+  a restart does not read it again. Only a spend that proves itself, such as a claim that reveals the secret, is
+  answered this way. Anything else goes on to the address index and Electrum as before. One question is bounded at
+  1,024 requests and 120 seconds. Detail: PR #NNN; plan `arrr-htlc-lightwalletd-txwalk` step 3a; CRD ch.39, status
+  note of 2027-01-02 after R39.11.5B.11.
 
 ### Fixed
 
@@ -595,7 +603,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   transaction index. A lookup takes tens of milliseconds, and a walk costs about 0.23 lookups per block. Step 0(c)
   stays open; in PR #812. Step 1, the rules in CRD ch.39 §39.11.5B (sources and their order, the match, when the walk
   may answer "not spent", the transaction-index probe, the walk cache, the mempool step and the later retirement of
-  the Electrum fallback), in PR #813.
+  the Electrum fallback), in PR #813. Step 3a, the block walk for spends that prove themselves, in PR #NNN.
 - [`arrr-ironwood-compatibility`](docs/plans/arrr-ironwood-compatibility.md) — note of 2026-12-30: this project's
   maintainer reports that the Sapling deprecation is expected sooner than the Pirate team's answer of 2026-09-28
   said; in PR #785.

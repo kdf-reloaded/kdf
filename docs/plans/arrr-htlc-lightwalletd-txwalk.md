@@ -301,6 +301,13 @@ Each step is its own pull request and stays green on its own.
 2. **Already sent from the wallet** (wallet scan plus mempool nullifiers). Small.
 3. **Block walk with cache and reorg handling** for the spend questions, with
    scripted-endpoint tests. The largest step.
+   Split on 2027-01-02. Step 3a, implemented that day (CRD ch.39, status note of that date
+   after R39.11.5B.11): the walk answers only with a spend that proves itself, and any other
+   outcome asks the address-index path as before. One bound covers the whole question. The
+   wallet's cached blocks are used only inside its scanned range, and a cached spend is
+   fetched again before it answers. Step 3b adds the negative answers, the probe, the two
+   fetched lists, the rotating spend watch with its final check, and the trusted endpoint
+   that decides alone.
 4. **Source order and the R39.11.28 update.** Small.
 5. **Mempool step**, before step 7 (open question 3).
 6. **Field check.** A swap between two Reloaded nodes whose lists hold only endpoints
