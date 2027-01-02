@@ -117,9 +117,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   single request now reads the balances of the whole platform, the platform coin and its enabled tokens with their
   allowances, and the node keeps them for the next reads. When a stored balance or allowance changed, the platform's
   maker balance watch polls at once, at most once per 5 seconds per platform, so the maximum volume of the maker
-  orders follows right away; the first fresh read after an own send counts as a change. Within the settle time after an own send it reads only the coin asked for, as before.
-  Non-EVM coins are unchanged. Detail: PR #816; CRD ch.35, status note of 2027-01-01 after T35.78, item 9 and row
-  T35.91.
+  orders follows right away; the first fresh read after an own send counts as a change. Within the settle time after an
+  own send it reads only the coin asked for, as before. Non-EVM coins are unchanged. Detail: PR #816; CRD ch.35, status
+  note of 2027-01-01 after T35.78, item 9 and row T35.91.
 
 #### UTXO coins and Electrum
 
@@ -623,7 +623,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   2027-01-01: item 8 (Multicall3, opt-in per platform) and the rest of item 9 (one balance watch per platform), the
   balance lifetime in blocks, the group read of `my_balance` with `"fresh": true`, and the 600-second order-time
   estimates with the shared gas price, in PR #816; the tip tracker and the HTTP log filter (7a, 7b) are left for a
-  later change.
+  later change. A note of 2027-01-02, in PR #823: the change signals (7a, 7b) were built and measured, and are parked,
+  because with Multicall3 one grouped refresh costs less than polling for logs; a WebSocket source (7c) is the way
+  forward.
 - [`order-posting-latency`](docs/plans/order-posting-latency.md) — a note of 2026-12-31: the lowest start of a fee
   lifetime from `avg_blocktime` is 15 seconds, not 2; in PR #804.
 - [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — decisions of
