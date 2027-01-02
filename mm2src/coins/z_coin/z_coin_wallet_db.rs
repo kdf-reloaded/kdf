@@ -1,6 +1,7 @@
 use super::z_lightwalletd::{status_failure, EndpointError, EndpointHealth};
 use super::z_rpc::z_coin_grpc;
 use super::z_tx_addresses::{AddressSide, TxAddressStore, TxAddresses};
+use super::z_txwalk::{delete_walk_rows_above, WALK_CACHE_SCHEMA};
 use super::{CheckPointBlockInfo, ShieldedFetchError, ZCoinBuildError, ZcoinConsensusParams, ZcoinDecryptionParams};
 use crate::node_health::FailureReason;
 use crate::node_url::{host_only, lightwalletd_endpoint_url, scrub_node_url, scrub_urls_in_text, UNNAMED_NODE};
@@ -79,7 +80,7 @@ const LIGHTWALLETD_GRPC_SERVICE: &str = "pirate.wallet.sdk.rpc.CompactTxStreamer
 /// which costs well under a second. A divergence the wallet cannot rewind past
 /// goes to the rebuild path. The tests pin the 100-checkpoint window against the
 /// real backend, so a dependency bump that changes it fails them.
-const ZCOIN_REORG_REWIND_DEPTH: u64 = 99;
+pub(crate) const ZCOIN_REORG_REWIND_DEPTH: u64 = 99;
 
 /// How many times the wallet rewinds before giving up and rebuilding at its sync
 /// start.
@@ -1385,6 +1386,9 @@ impl ZCoinShieldedHistory {
             height
         )])
         .map_err(|e| format!("Failed to clear cached compact blocks above height {}: {}", height, e))?;
+        // The transaction-walk rows go with the blocks they describe (R39.11.5B.9).
+        delete_walk_rows_above(&conn, u64::from(u32::from(height)))
+            .map_err(|e| format!("Failed to clear walk rows above height {}: {}", height, e))?;
         Ok(())
     }
 
@@ -3339,10 +3343,14 @@ fn classify_compact_db(path: &Path) -> CompactDbGeneration {
     if schema_is_empty(&actual) {
         return CompactDbGeneration::AbsentOrEmpty;
     }
-    match recognized_compact_cache_fingerprint() {
-        Ok(reference) if actual == reference => CompactDbGeneration::Recognized,
-        Ok(_) => CompactDbGeneration::Unknown,
-        Err(_) => CompactDbGeneration::Corrupt,
+    // The transaction-walk tables (R39.11.5B.9) may sit in the file; they hold nothing the wallet needs.
+    match (
+        recognized_compact_cache_fingerprint(""),
+        recognized_compact_cache_fingerprint(WALK_CACHE_SCHEMA),
+    ) {
+        (Ok(reference), Ok(with_walk)) if actual == reference || actual == with_walk => CompactDbGeneration::Recognized,
+        (Ok(_), Ok(_)) => CompactDbGeneration::Unknown,
+        _ => CompactDbGeneration::Corrupt,
     }
 }
 
@@ -3359,10 +3367,11 @@ fn reference_legacy_wallet_fingerprint() -> Result<SchemaFingerprint, String> {
     schema_fingerprint(&conn)
 }
 
-fn recognized_compact_cache_fingerprint() -> Result<SchemaFingerprint, String> {
+fn recognized_compact_cache_fingerprint(walk_schema: &str) -> Result<SchemaFingerprint, String> {
     let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
     conn.execute_batch(RECOGNIZED_COMPACT_CACHE_SCHEMA)
         .map_err(|e| e.to_string())?;
+    conn.execute_batch(walk_schema).map_err(|e| e.to_string())?;
     schema_fingerprint(&conn)
 }
 

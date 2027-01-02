@@ -15,6 +15,7 @@
 use super::z_electrum_fallback::{FallbackError, SentAnswer, SpendAnswer};
 use super::z_lightwalletd::{txid_display_to_internal, DetectionLog, FundingFound, HtlcIndexError, LightwalletdClient,
                             OutputRef, SentOutcome, SpendOutcome};
+use super::z_txwalk::{spend_walk_then, wallet_of, WalkLimits};
 use super::ZCoin;
 use crate::utxo::rpc_clients::{UtxoRpcClientEnum, UtxoRpcClientOps};
 use crate::utxo::utxo_common::{self, classify_swap_spend, ensure_payment_pays_htlc, payment_script, PaymentOutputs,
@@ -239,10 +240,42 @@ async fn find_spend_over_lightwalletd(
         coin: &coin.as_ref().conf.ticker,
         polling,
     };
+    // The block walk goes first and answers only with a spend that proves itself (R39.11.5B.1). Any other
+    // outcome continues into the address-index path, unchanged.
+    let history = &coin.z_fields.shielded_history;
+    // A read of the wallet database waits for a held file, so it runs where a thread may sleep (R39.8.0ay item 2).
+    let (birthday, scanned) = tokio::task::block_in_place(|| {
+        (
+            history.wallet_sync_start_height().ok().flatten(),
+            history.scanned_height().ok().flatten(),
+        )
+    });
+    let wallet = wallet_of(history.compact_blocks_path(), birthday, scanned);
+    spend_walk_then(
+        client.backend(),
+        &wallet,
+        output,
+        from_block,
+        &log,
+        WalkLimits::default(),
+        || find_spend_over_index(coin, client, output, from_block, &log, own_payment),
+    )
+    .await
+}
+
+/// The address-index path of [`find_spend_over_lightwalletd`], then the Electrum fallback (R39.11.25).
+async fn find_spend_over_index(
+    coin: &ZCoin,
+    client: &LightwalletdClient,
+    output: &OutputRef,
+    from_block: u64,
+    log: &DetectionLog<'_>,
+    own_payment: bool,
+) -> Result<Option<(ZTransaction, usize)>, String> {
     let detected = if own_payment {
-        client.0.detect_own_output_spend(output, from_block, &log).await
+        client.0.detect_own_output_spend(output, from_block, log).await
     } else {
-        client.0.detect_output_spend(output, from_block, &log).await
+        client.0.detect_output_spend(output, from_block, log).await
     };
     match detected {
         Ok(SpendOutcome::NotSpent(_)) => Ok(None),
@@ -255,7 +288,7 @@ async fn find_spend_over_lightwalletd(
             } else {
                 coin.z_fields
                     .electrum_fallback
-                    .spend(client.backend(), output, &log)
+                    .spend(client.backend(), output, log)
                     .await
             };
             match asked {

@@ -658,6 +658,13 @@ impl LightwalletdTransport for Scripted {
             .unwrap_or_else(|| Err(EndpointError::Service("502 Bad Gateway".to_owned())))
     }
 
+    async fn block_range(&self, _server: &str, _start: u64, _end: u64) -> Result<Vec<BlockListing>, EndpointError> {
+        Err(EndpointError::Transport(
+            FailureReason::Unreachable,
+            "not scripted".to_owned(),
+        ))
+    }
+
     async fn send_transaction(&self, _server: &str, _data: Vec<u8>) -> Result<Option<String>, EndpointError> {
         Err(EndpointError::Transport(
             FailureReason::Unreachable,

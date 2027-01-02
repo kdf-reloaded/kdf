@@ -857,6 +857,17 @@ impl WalletBranchStore for FileBranchStore {
 // Transport
 // ---------------------------------------------------------------------------------------------
 
+/// One compact block as the block walk reads it (CRD ch.39 R39.11.5B.2): the block's hash fields and the
+/// transactions it lists, each as (transaction hash in internal byte order, index in the block). The lengths
+/// of the hash fields are the walk's to check.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct BlockListing {
+    pub height: u64,
+    pub hash: Vec<u8>,
+    pub prev_hash: Vec<u8>,
+    pub vtx: Vec<(Vec<u8>, u64)>,
+}
+
 /// A transaction as the service returns it.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct RawTx {
@@ -933,6 +944,9 @@ pub(crate) trait LightwalletdTransport: Send + Sync + fmt::Debug + 'static {
     async fn block_hash(&self, server: &str, height: u64) -> Result<[u8; 32], EndpointError>;
     /// `txid` is in internal byte order (R39.11.4c).
     async fn transaction(&self, server: &str, txid: [u8; 32]) -> Result<RawTx, EndpointError>;
+    /// The compact blocks of heights `start..=end` (`GetBlockRange`), as the endpoint streamed them, for the block
+    /// walk (R39.11.5B.2). The caller checks that they are the heights it asked for.
+    async fn block_range(&self, server: &str, start: u64, end: u64) -> Result<Vec<BlockListing>, EndpointError>;
     /// The identifier the server's node accepted the transaction under, when the answer carries one.
     async fn send_transaction(&self, server: &str, data: Vec<u8>) -> Result<Option<String>, EndpointError>;
     async fn taddr_balance(&self, server: &str, addresses: Vec<String>) -> Result<i64, EndpointError>;
@@ -1145,6 +1159,46 @@ impl LightwalletdTransport for GrpcTransport {
                 data: raw.data,
                 height: mined_height(raw.height),
             });
+        self.evict_on_transport_failure(server, result)
+    }
+
+    async fn block_range(&self, server: &str, start: u64, end: u64) -> Result<Vec<BlockListing>, EndpointError> {
+        let mut client = self.client(server).await?;
+        let request = z_coin_grpc::BlockRange {
+            start: Some(z_coin_grpc::BlockId {
+                height: start,
+                hash: Vec::new(),
+            }),
+            end: Some(z_coin_grpc::BlockId {
+                height: end,
+                hash: Vec::new(),
+            }),
+        };
+        let result = async {
+            let mut stream = Self::timed(client.get_block_range(request), "GetBlockRange").await?;
+            let mut blocks = Vec::new();
+            let limit = end.saturating_sub(start).saturating_add(1);
+            while let Some(block) = tokio::time::timeout(CALL_TIMEOUT, stream.next())
+                .await
+                .map_err(|_| EndpointError::Transport(FailureReason::Timeout, "GetBlockRange timed out".to_owned()))?
+            {
+                let block = block.map_err(status_error)?;
+                if blocks.len() as u64 >= limit {
+                    return Err(EndpointError::Service(format!(
+                        "GetBlockRange returned more than the {} blocks asked for",
+                        limit
+                    )));
+                }
+                blocks.push(BlockListing {
+                    height: block.height,
+                    hash: block.hash,
+                    prev_hash: block.prev_hash,
+                    vtx: block.vtx.into_iter().map(|tx| (tx.hash, tx.index)).collect(),
+                });
+            }
+            Ok(blocks)
+        }
+        .await;
         self.evict_on_transport_failure(server, result)
     }
 
@@ -1947,8 +2001,21 @@ impl LightwalletdBackend {
         result.map_err(|e| format!("its tip could not be read: {}", self.scrub(&e.to_string(), server)))
     }
 
+    /// `server`'s own `GetBlockRange` of `start..=end`, for the block walk (R39.11.5B.2).
+    pub(crate) async fn server_block_range(
+        &self,
+        server: &str,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<BlockListing>, EndpointError> {
+        let began = self.now();
+        let result = self.transport.block_range(server, start, end).await;
+        self.exchange_ended(server, began, result.as_ref().map(|_| ()));
+        result
+    }
+
     /// `server`'s own `GetTransaction` of `txid`, for a read that must come from that endpoint alone.
-    async fn server_transaction(&self, server: &str, txid: [u8; 32]) -> Result<RawTx, EndpointError> {
+    pub(crate) async fn server_transaction(&self, server: &str, txid: [u8; 32]) -> Result<RawTx, EndpointError> {
         let began = self.now();
         let result = self.transport.transaction(server, txid).await;
         self.exchange_ended(server, began, result.as_ref().map(|_| ()));

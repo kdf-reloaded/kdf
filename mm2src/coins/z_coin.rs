@@ -170,6 +170,7 @@ mod z_pirate1_tests;
 #[cfg(not(target_arch = "wasm32"))] mod z_tx_read;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod z_tx_read_fixtures;
+#[cfg(not(target_arch = "wasm32"))] mod z_txwalk;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod z_v6_construction_tests;
 

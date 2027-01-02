@@ -435,6 +435,15 @@ pub(crate) struct Script {
     pub(crate) info_delay: Option<std::time::Duration>,
     /// `GetLatestBlock` never answers an operation or a readiness probe.
     pub(crate) tip_hold: bool,
+    /// The compact block `GetBlockRange` streams per height; a height not listed is left out of the stream.
+    pub(crate) blocks: HashMap<u64, BlockListing>,
+    /// `GetBlockRange` fails with this, when set.
+    pub(crate) block_range_error: Option<EndpointError>,
+    /// The transaction `GetTransaction` answers per identifier (internal byte order), before `transaction` is
+    /// consulted.
+    pub(crate) transactions: HashMap<[u8; 32], Result<RawTx, EndpointError>>,
+    /// How long a `GetTransaction` or a `GetBlockRange` takes to be answered.
+    pub(crate) walk_delay: Option<std::time::Duration>,
 }
 
 /// Called with the bytes of every broadcast, before the scripted answer is returned.
@@ -453,6 +462,10 @@ pub(crate) struct FakeTransport {
     pub(crate) sent: Mutex<Vec<Vec<u8>>>,
     pub(crate) on_send: Mutex<Option<SendObserver>>,
     pub(crate) on_info: Mutex<Option<InfoObserver>>,
+    /// The `GetBlockRange` requests, in call order: server, first height, last height.
+    pub(crate) block_ranges: Mutex<Vec<(String, u64, u64)>>,
+    /// The `GetTransaction` requests, in call order: server, identifier in internal byte order.
+    pub(crate) asked_txids: Mutex<Vec<(String, [u8; 32])>>,
 }
 
 impl fmt::Debug for FakeTransport {
@@ -548,11 +561,31 @@ impl LightwalletdTransport for FakeTransport {
     async fn transaction(&self, server: &str, txid: [u8; 32]) -> Result<RawTx, EndpointError> {
         self.record(server, "tx");
         *self.last_txid.lock() = Some(txid);
+        self.asked_txids.lock().push((server.to_owned(), txid));
+        let delay = self.scripts.lock().get(server).and_then(|s| s.walk_delay);
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         self.scripts
             .lock()
             .get(server)
-            .and_then(|s| s.transaction.clone())
+            .and_then(|s| s.transactions.get(&txid).cloned().or_else(|| s.transaction.clone()))
             .unwrap_or_else(|| Err(Self::unscripted()))
+    }
+
+    async fn block_range(&self, server: &str, start: u64, end: u64) -> Result<Vec<BlockListing>, EndpointError> {
+        self.record(server, "range");
+        self.block_ranges.lock().push((server.to_owned(), start, end));
+        let delay = self.scripts.lock().get(server).and_then(|s| s.walk_delay);
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+        let scripts = self.scripts.lock();
+        let script = scripts.get(server).ok_or_else(Self::unscripted)?;
+        if let Some(error) = &script.block_range_error {
+            return Err(error.clone());
+        }
+        Ok((start..=end).filter_map(|h| script.blocks.get(&h).cloned()).collect())
     }
 
     async fn send_transaction(&self, server: &str, data: Vec<u8>) -> Result<Option<String>, EndpointError> {
