@@ -4657,6 +4657,12 @@ R39.8.0bh **Exclusion, and the order's own payment.**
    built, the payment is treated as one with too little spendable funds is today.
 3. *The in-flight exclusion is unchanged.* A note that an own unmined transaction spends stays out
    of every selection under §39.8.0.7, reserved or not.
+4. *A store that cannot be read.* The store is a side file, and it never stops a send that is not an
+   order's own payment: such a build goes on, leaves no reserved note out and logs a warning, as
+   every build did before the store held reservations; item 3 still holds. The order's own payment
+   fails, because it has no fallback (item 2). The balance then reports no reserved amount, so
+   `spendable` includes those notes (R39.8.0bo item 1), and a changed start point is deferred
+   (R39.8.0bp); neither fails for the store.
 
 R39.8.0bi **The size of a reserved note.**
 
@@ -4666,7 +4672,7 @@ R39.8.0bi **The size of a reserved note.**
 2. *A note that fits.* A free spendable note is reserved as it is when its value is at least
    `needed` and at most `needed` + max(1 % of the maximum volume, 10 × the fee). Of several such
    notes the smallest is taken; of notes of equal value, the one with the lowest transaction
-   identifier, then the lowest output index.
+   identifier in display byte order, then the lowest output index.
 3. *Otherwise,* a self-send makes a note of exactly `needed` (R39.8.0bj), by a split of one larger
    free note or by a merge of several smaller ones (R39.8.0bk). Several reserved notes for one order
    are never used.
@@ -4800,6 +4806,11 @@ R39.8.0bo **Balance.**
    - The start check of a swap of a reserved order checks that its note holds the swap's volume plus
      one fee, not `spendable`. Amounts locked by running swaps that pay from reserved notes are not
      subtracted from `spendable`, whose value already leaves those notes out.
+   - The room judgement of the chain pause (D39.8.0m) is given the lowered `spendable` for an order,
+     or a swap, without a reservation. An order, or a swap of an order, that holds a note in the state
+     `reserved` is not asked: it has room by its note. An order in the state `preparing` is not
+     announced at all (R39.8.0bj item 3), and an order in the state `in_swap` is paused until its
+     change is spendable (R39.8.0bl item 2).
 
 R39.8.0bp **A changed start point waits while an order holds a reservation.** R39.8.0be applies
 also when an order of the coin holds a reservation in any state: the wallet database and the
@@ -4830,7 +4841,8 @@ tests do: a reservation is written and read back after a restart; an entry whose
 removed; a withdrawal, a taker payment and another order's build never select a reserved note; a
 `withdraw` with `max` leaves it; the order's own payment selects only its note and fails, without
 another note, when that note is not spendable; a rebuild of the wallet database keeps the store and
-finds the note again by transaction and output index.
+finds the note again by transaction and output index; with a store that cannot be read, a build that
+is not an order's own payment goes on and the order's own payment fails (R39.8.0bh item 4).
 
 T39.8.0q *Fit and size (R39.8.0bi).* `needed` is the maximum volume plus 10 fees; a note within the
 margin is reserved as it is, the smallest first; a note above the margin is not.
@@ -4838,7 +4850,10 @@ margin is reserved as it is, the smallest first; a note above the margin is not.
 T39.8.0r *Balance and readers (R39.8.0bo).* `spendable` leaves a reserved note out, `reserved_by_orders`
 holds it, and the three fields sum to the total; `max_maker_vol` leaves out 10 fees; a reservation
 does not shrink or cancel its order in the balance watch; a reserved order's swap starts when the
-free balance is zero; a running swap paid from a reserved note is not subtracted twice.
+free balance is zero; a running swap paid from a reserved note is not subtracted twice; while own
+change is unconfirmed and the free funds are short, the room judgement pauses an order without a
+reservation and not a `reserved` one; with a store that cannot be read, the balance reports no
+reserved amount and does not fail.
 
 T39.8.0s *Preparing (R39.8.0bj, R39.8.0bk).* A split and a merge make one output of exactly `needed`;
 the order is announced only when it is spendable; three orders placed in quick succession from one
@@ -4855,7 +4870,7 @@ T39.8.0u *Updates, failures, restart (R39.8.0bm, R39.8.0bn, R39.8.0bp).* A highe
 without the old note; a lower volume with a split; three refused self-sends cancel the order with
 the reason in its status and event; a restart with the preparing transaction mined, pending and
 unknown; a reserved note spent by another transaction pauses and re-prepares the order; a changed
-start point with a reservation is deferred.
+start point with a reservation is deferred, and also when the store cannot be read.
 
 D39.8.0l **The merge cap.** *(Recorded 2027-01-02.)* 100 inputs per transaction is the maintainer's
 value until the proving time of a 100-input merge is measured (plan step 2). The measured value and
