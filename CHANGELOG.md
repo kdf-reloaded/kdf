@@ -362,10 +362,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 #### Swaps
 
 - **A version-two swap checks and signs the other side's spend correctly for fork-id coins.** When the taker coin of
-  a version-two swap signed with the coins-file signature version `fork_id` (RIN, BCH, BSV, XEC, XRG) or
-  `fork_id_rxd` (RXD), the taker refused the maker's signature of the funding spend, and the swap ended in refunds.
-  The side that receives a spend to check now records the amount of the output it spends for every coin, not only for
-  Zcash-family coins. Detail: PR #829; CRD ch.15, status note of 2027-01-02 after R28.
+  a version-two swap signed with the coins-file signature version `fork_id` (RIN, BCH, XEC, XRG) or `fork_id_rxd`
+  (RXD), the taker refused the maker's signature of the funding spend, and the swap ended in refunds. The side that
+  receives a spend to check now records the amount of the output it spends for every coin, not only for Zcash-family
+  coins. Detail: PR #829; CRD ch.15, status note of 2027-01-02 after R28.
 - **A version-two taker pays the maker at the maker's address.** When the dex fee of a version-two swap of UTXO coins
   had a burn part or was waived, the taker's spend of its payment paid the maker's share to the taker's own address;
   the maker's check refused it, and both sides refunded after their lock times. The taker now pays the address the
@@ -574,7 +574,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   by a split or a merge, partial fills, updates and cancels, failures, the new `reserved_by_orders` balance field and
   the lowered `spendable`, and the interface for a wallet on the same keys. A status note records that the ARRR
   servers send no mempool entries today, so a pending ARRR receipt shows only once it is mined. No code changed.
-  Detail: PR #825; plan `shielded-order-note-reservation`.
+  PR #834 adds the rules for a store that cannot be read and for the room judgement. Detail: PR #825; plan
+  `shielded-order-note-reservation`.
 - **Four statements about the shielded coin's native mode are corrected.** CRD ch.39 carried four statements that
   described a native mode built on the node's wallet: that the node accounts for its own unmined spends, so native
   mode needs no local exclusion of the notes those spends use (R39.8.0ao), that native mode counts incoming
@@ -824,6 +825,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   and keeps the legacy wallet where a daemon has one. The node uses a watch-only wallet of its own, named from its id,
   and an activation whose own address is not in the wallet fails with the import command (decisions 1 to 5, the
   maintainer's decisions of 2026-12-30).
+- [`node-outbound-proxy`](docs/plans/node-outbound-proxy.md) — new, planning: an optional SOCKS5 proxy for every
+  outbound connection of the node, with names resolved by the proxy, no direct connection when the proxy is
+  unavailable, no destination filtering in the node, and the clock check off in that mode; six work packages; in
+  PR #766.
 
 ## [0.6.2-beta.1] — 2026-12-30
 
