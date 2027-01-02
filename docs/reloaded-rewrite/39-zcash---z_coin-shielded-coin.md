@@ -8774,10 +8774,18 @@ hold for the whole window:
   without shielded parts, which cannot spend the HTLC (the note below);
 - (b) every listed transaction was read under R39.11.5B.3, from the cache or from an endpoint that is
   not marked "no transaction index" (R39.11.5B.6), and none matches under R39.11.5B.4;
-- (c) for the one-shot search of recovery, which acts on the answer: the block lists of the window come
-  from the wallet's compact-block cache, or two admitted endpoints served the same block hashes and the
-  same listed identifiers for every fetched height. The spend watch, which only waits on "not spent",
-  needs one endpoint.
+- (c) for the one-shot search of recovery, which acts on the answer: a second endpoint that passed the
+  probe of R39.11.5B.6 served, for every height of the window, the same block hashes and the same listed
+  identifiers as the first list. This holds whether the first list came from the wallet's compact-block
+  cache or was fetched. The cache was synced from one server, and a compact block's transaction list is
+  not bound to its block hash, so the cache alone does not count as a second source. Identifiers that
+  only the second endpoint lists are read and matched under R39.11.5B.3 and R39.11.5B.4. A difference in
+  a block hash gives no answer. *(Maintainer's decision of 2027-01-02.)*
+- (d) for the spend watch: each poll's "not spent" needs one endpoint, because the watch only waits on
+  it. Successive polls rotate over the endpoints that passed the probe, so that no single endpoint
+  decides the whole wait. Before the watch ends at its deadline without a spend, one more check of the
+  whole window is made under (c), with two endpoints. A spend found by that check ends the watch with
+  its secret. *(Maintainer's decision of 2027-01-02.)*
 
 Otherwise the walk gives no answer, and the next source of R39.11.5B.1 is asked. A walk that stops at
 a bound of R39.11.5B.10 gives no answer either. A walk never turns a failure into "not spent".
@@ -8806,8 +8814,9 @@ D39.11.g, first question).*
   compact block does not show whether a transaction has a transparent output, and one with an unspent
   transparent output can be served without the index. So a probe counts only when the returned bytes
   show no transparent output; otherwise the next candidate is tried, up to 5.
-- **No candidate.** When the cache holds no such transaction (a young cache), the probe has not run.
-  The endpoint is neither marked nor counted as passed, and it is probed again at the next question.
+- **No candidate.** When the cache holds no such transaction (a young cache), or all five candidates
+  show a transparent output, the probe has not run. The endpoint is neither marked nor counted as
+  passed, and it is probed again at the next question.
 - **The mark.** An endpoint that answers with the node's not-found class of error is marked "no
   transaction index" until the coin is activated again, with one `warn` line naming the endpoint and
   carrying the node's message.
@@ -8837,11 +8846,11 @@ condition of each endpoint in its error.
 - **"Not sent".** It answers "not sent" only when all of these hold:
   - the wallet database has scanned through the tip read at the start of the question;
   - no own transaction in the window pays the HTLC script;
-  - a `GetMempoolTx` read, with an empty `Exclude` list, completed on every admitted endpoint that is
-    not suspended (R39.11.31), and none of their transactions carries the nullifier of an unspent note
-    of the wallet. A payment broadcast just before a crash, before its record was written, may have
-    reached only the endpoint it was sent to, so every endpoint is read. A failed read on any of them
-    gives no answer.
+  - a `GetMempoolTx` read, with an empty `Exclude` list, completed on every admitted endpoint, and
+    none of their transactions carries the nullifier of an unspent note of the wallet. A payment
+    broadcast just before a crash, before its record was written, may have reached only the endpoint
+    it was sent to, so every endpoint is read. A suspended endpoint (R39.11.31) is read too, and a
+    failed read on any endpoint gives no answer.
 - **Otherwise,** it gives no answer and the next source of R39.11.5B.1 is asked.
 - Judging the window and the notes takes the wallet database's reads and one tip read, no address
   question.
@@ -8910,8 +8919,13 @@ cache, tests shall show that:
 - a failed, mismatching or undecodable transaction read leaves the endpoint undetermined, and the next
   endpoint decides;
 - blocks fetched outside the cache that do not link give no answer for the window;
-- a one-shot recovery search with fetched blocks gives "not spent" only when two endpoints agree, and
-  none when they differ;
+- a one-shot recovery search gives "not spent" only when a second probe-passing endpoint agrees on the
+  block hashes and listed identifiers, with the first list from the cache and with fetched blocks; it
+  gives no answer when a block hash differs; an identifier that only the second endpoint lists is read,
+  and a spend found that way is the answer;
+- the polls of the spend watch rotate over the probe-passing endpoints, and a watch that reaches its
+  deadline without a spend first makes the two-endpoint check of the whole window, which finds a spend
+  that one endpoint's lists omitted;
 - the bounds of R39.11.5B.10 stop a walk, and the next call resumes from the cached rows;
 - a reorganization below the tip drops the rows above the fork, and the new blocks are walked;
 - a spend that pays only Ironwood outputs, listed with actions and no Sapling parts, is found;
@@ -10602,6 +10616,7 @@ entries in its list cannot be told apart. Passing the position to the fallback c
   answered from compact blocks without an address index: sources and order, the match, the conditions
   of a negative answer, the transaction-index probe, the walk cache, the mempool step and the retirement
   of the Electrum fallback. It records the maintainer's answers of 2027-01-01 to the plan's questions 1
-  to 5 and rests on this repository's code, the plan's step-0 measurements, and the public,
-  MIT-licensed `lightwalletd` and public Pirate node sources; no forbidden-class input, so it needs no
-  Dirty Gate pass. No cleared sentence is edited.
+  to 5, and the decision of 2027-01-02 on a second endpoint (R39.11.5B.5(c) and (d)), and rests on
+  this repository's code, the plan's step-0 measurements, and the public, MIT-licensed `lightwalletd`
+  and public Pirate node sources; no forbidden-class input, so it needs no Dirty Gate pass. No cleared
+  sentence is edited.

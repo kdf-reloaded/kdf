@@ -292,9 +292,11 @@ Each step is its own pull request and stays green on its own.
    Written on 2027-01-01 as ch.39 §39.11.5B (R39.11.5B.1--R39.11.5B.13, tests
    T39.11.5B.1--T39.11.5B.5). The three hardening items are specified there: the
    completeness checks of a block list (R39.11.5B.2, R39.11.5B.5(a)); a second endpoint
-   that must agree before a recovery acts on "not spent" with blocks from outside the
-   wallet cache (R39.11.5B.5(c)); and the bound on what one endpoint can decide (a
-   "spent" needs verified bytes, R39.11.5B.3 and R39.11.5B.4).
+   that must agree before a recovery acts on "not spent", also with blocks from the
+   wallet cache, and a spend watch whose polls rotate over the endpoints and end with a
+   two-endpoint check (R39.11.5B.5(c) and (d), maintainer's decision of 2027-01-02); and
+   the bound on what one endpoint can decide (a "spent" needs verified bytes,
+   R39.11.5B.3 and R39.11.5B.4).
 2. **Already sent from the wallet** (wallet scan plus mempool nullifiers). Small.
 3. **Block walk with cache and reorg handling** for the spend questions, with
    scripted-endpoint tests. The largest step.
