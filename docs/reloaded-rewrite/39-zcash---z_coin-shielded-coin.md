@@ -4832,6 +4832,11 @@ The wallet keeps the listed notes out of its own sends, sweeps and consolidation
 does not do that can still spend a reserved note; R39.8.0bn item 5 then pauses the order, so a
 collision costs a delay, not funds. A wallet on a different seed needs nothing.
 
+*Status note (2027-01-02, clean side), to item 3 of R39.8.0bq.* The change event of item 3 waits. It
+needs an identifier of its own, which [chapter 10](10-sse-streaming.md) §10.19A R53 does not have yet;
+§10.19A.6 records that a later note binds it together with its payload. Until then no such event is
+sent, and a wallet polls the method, as item 3 allows.
+
 R39.8.0br **Ironwood.** A reservation names its pool. When the Ironwood wallet core exists, an
 Ironwood note is reserved the same way, named by its transaction and action index; a split or merge
 is made in the pool the order's payment spends from. Until then only Sapling notes are reserved.
@@ -11039,3 +11044,7 @@ entries in its list cannot be told apart. Passing the position to the fallback c
   whether it reports an incoming zero-confirmation note. *Scope attestation, in corpus-free terms:*
   the notes state observable behavior only, in this project's own words; no discretionary expression
   is reproduced. No cleared sentence is edited; the notes are added after the sentences they correct.
+- *Reloaded-original addition (2027-01-02) -- the status note of that date after R39.8.0bq.* It points to
+  chapter 10 §10.19A.6 and states that the change event of item 3 waits for an identifier. It rests on this
+  repository's own chapters only; no forbidden-class input, so it needs no Dirty Gate pass. No cleared sentence
+  is edited.

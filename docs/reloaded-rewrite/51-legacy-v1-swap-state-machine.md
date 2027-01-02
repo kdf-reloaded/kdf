@@ -4075,6 +4075,14 @@ items 1, 2 and 4 are Reloaded's own rules for them.
 Tests: `swap_status_answer_tests.rs` (item 1) and `redacted_copy_tests.rs`
 (items 2 and 4) in `mm2src/mm2_main/src/lp_swap/`.
 
+*Status note (2027-01-02, clean side), to item 2 of the note of 2026-12-07.*
+Under [chapter 10](10-sse-streaming.md) §10.19A R59 the swap-status stream
+message of a legacy swap changes form: its `event` becomes the saved-event
+object `{"timestamp", "event"}`, and the bare event sent so far becomes the
+inner `event`. The sentence of item 2 that the form of the stream message is
+unchanged describes the form before that change. The redaction of item 2
+applies to the inner event.
+
 *Status note (2026-12-12, clean side; Reloaded-original; maintainer decisions
 of 2026-12-12). The answers and the stream show the amounts of a swap at the
 decimals of their coins.* It changes no sentence above. It adds to items 1
@@ -11138,3 +11146,13 @@ reference rows alike.
   repository's own code and chapter 52. The forbidden corpus was not
   consulted, and it needs no Dirty Gate pass. No cleared sentence was
   edited.
+- *Clean-side addition of 2027-01-02 (KDF Dirty Gate: PASS on 2027-01-02,
+  measure 0.03, no findings; extent: the reference event-streaming surface at
+  the row `v3.0.0-beta` (32 files), with the row `v2.6.0-beta` compared
+  mechanically and found identical there; method: reading plus mechanical
+  comparison; measure read on the chapter 01 R35 discretionary basis; gated
+  together with chapter 10 §10.19A):* the status note of that date after the
+  status note of 2026-12-07 in §51.6I. It points to chapter 10 §10.19A,
+  records the maintainer's decision of 2027-01-02 on the event frame, and was
+  written by a session that never read the forbidden corpus. No cleared
+  sentence of the chapter is changed.

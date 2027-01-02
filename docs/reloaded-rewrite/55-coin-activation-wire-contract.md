@@ -1533,6 +1533,10 @@ task status change to the event-stream client named by `client_id`. Reloaded
 accepts `client_id` (R55.2.2) but streams nothing. The streaming contract
 belongs with [Chapter 10](10-sse-streaming.md) and is deferred to it.
 
+*Status note (2027-01-02, clean side).* [Chapter 10](10-sse-streaming.md)
+§10.19A R65 binds the task status events. Not built as of this note; until it
+is, the `client_id` of R55.2.2 stays accepted and unused.
+
 **D55.2** *(Withdrawn.)* Sia activation through the legacy methods is bound by
 [Chapter 46](46-sia-v2-activation-rpcs.md) R46.6.3 and referenced from
 R55.4.8; nothing is deferred.
@@ -1902,3 +1906,12 @@ R55.4.5 and the error body of R55.1.10.
   notes of that date in chapter 21 and states no behavior of its own; no
   forbidden-class input, so it needs no Dirty Gate pass. No cleared sentence
   is edited.
+- *Clean-side addition of 2027-01-02 (KDF Dirty Gate: PASS on 2027-01-02,
+  measure 0.03, no findings; extent: the reference event-streaming surface at
+  the row `v3.0.0-beta` (32 files), with the row `v2.6.0-beta` compared
+  mechanically and found identical there; method: reading plus mechanical
+  comparison; measure read on the chapter 01 R35 discretionary basis; gated
+  together with chapter 10 §10.19A):* the status note of that date after
+  D55.1. It points to chapter 10 §10.19A, records the maintainer's decision of
+  2027-01-02 on the event frame, and was written by a session that never read
+  the forbidden corpus. No cleared sentence of the chapter is changed.

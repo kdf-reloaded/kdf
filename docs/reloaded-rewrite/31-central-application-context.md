@@ -392,6 +392,12 @@ the chapter-10 streaming-manager broadcast surface as an
 `Event::new(category, message)` with the chapter-bound message
 being the chapter-bound JSON object named above.
 
+*Status note (2027-01-02, clean side).* The paragraph above does not say
+which clients receive the data-request event.
+[Chapter 10](10-sse-streaming.md) §10.19A R66 binds it: every connected
+client, whatever it is subscribed to, in the frame of R52 of that chapter. The
+message fields above are unchanged.
+
 **Bound answer operation and its query.** The chapter-bound
 facility MUST expose a chapter-bound answer operation that, given
 a chapter-bound data id and a chapter-bound answer payload, looks
@@ -714,3 +720,13 @@ state record by adding chapter-bound those fields.
   wire-identifier token `DATA_NEEDED:` together with its
   message fields `data_id`, `timeout_secs`, and `data`); no
   protected expression crossed.
+- *Clean-side addition of 2027-01-02 (KDF Dirty Gate: PASS on 2027-01-02,
+  measure 0.03, no findings; extent: the reference event-streaming surface at
+  the row `v3.0.0-beta` (32 files), with the row `v2.6.0-beta` compared
+  mechanically and found identical there; method: reading plus mechanical
+  comparison; measure read on the chapter 01 R35 discretionary basis; gated
+  together with chapter 10 §10.19A):* the status note of that date after the
+  data-needed outward event of R19. It points to chapter 10 §10.19A, records
+  the maintainer's decision of 2027-01-02 on the event frame, and was written
+  by a session that never read the forbidden corpus. No cleared sentence of
+  the chapter is changed.
