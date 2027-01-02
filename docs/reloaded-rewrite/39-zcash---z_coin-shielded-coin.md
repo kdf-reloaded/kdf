@@ -3900,6 +3900,19 @@ and a restarted interrupted first scan, add no wallet backup beyond the rebuild'
 own one, while a wallet that has scanned blocks is refused and left untouched
 (R39.8.0ax).
 
+> **Status note (2027-01-02, Reloaded-original, clean side).** *The ARRR servers send no mempool
+> entries today.* A fact about the servers. No sentence above is changed, and the code is not changed.
+>
+> A measurement of 2027-01-02 found that every ARRR `lightwalletd` server that answered, five public
+> ones and a local one, streamed no entry from `GetMempoolTx`: an own transaction stayed in the node's
+> mempool for 78 s, and none of them sent an entry, an identifier or a nullifier for it. In the
+> public `lightwalletd` source of Pirate Chain (master `43b29b4229cc`, dev `21223fa7732c`) a mempool
+> transaction is given no transaction identifier, and the stream leaves out an entry without one,
+> which matches the measurement. Until the servers change, a pending shielded receipt of ARRR is
+> reported as zero until its transaction is mined and scanned, the degraded case of R39.8.0ai. The
+> rules stay as they are, so that the view works once a server streams its mempool. R39.8.0bn
+> item 5 reads the same stream.
+
 T39.8.0g Pending-receipt tests shall use a mempool fixture to prove that a
 wallet-owned unconfirmed shielded output is reported in the non-spendable balance
 and never in the spendable balance or any tradable volume; that it is not offered
@@ -4543,6 +4556,273 @@ that a send makes before its build, such as the read behind the height the
 build is made for: when it is still refused after the wait of R39.8.0ay item 2,
 the send ends with that read's own error, which is not the typed error of
 item 3 and is not repeated.
+
+### 39.8.0.8 A note reserved for each maker order
+
+> **Provenance (2027-01-02, Reloaded-original, clean side).** This subsection records the
+> maintainer's decisions of 2027-01-02 and the answers of that date to the questions of plan
+> [`shielded-order-note-reservation`](../plans/shielded-order-note-reservation.md). It rests on this
+> repository's code, the public `zcash_client_backend` crate, the public Pirate node source (its
+> relay-fee and size limits) and the Zcash protocol specification (the sizes of a Sapling spend and
+> output); no forbidden-class input, so it needs no Dirty Gate pass. Nothing of
+> it reaches the wire: a counterparty of any version sees an ordinary order.
+
+R39.8.0bf **The contract.** A maker order whose sell coin is a shielded coin of this chapter holds one
+note of its own, reserved for it and for nothing else, from the order's creation until the order
+ends. A swap of the order pays from that note only, and no other spend of the wallet (a
+withdrawal, a taker swap, another order's swap or preparation) spends it. A wallet whose funds sit
+in one note can so keep several orders on the book at once: one order's swap never takes the note
+of another.
+
+1. *Which orders.* A maker order created by `setprice`, and a taker order that times out and turns
+   into a maker order (the reservation starts at the conversion). Taker swaps and withdrawals hold
+   no reservation; each of them is a single spend.
+2. *Modes.* The notes are the wallet database's (§39.8.0.2). Native mode is refused in this release
+   (R39.11.1a). The planned native mode feeds the same wallet database from the node's blocks, with no
+   wallet of the node (plan [`arrr-native-and-ironwood-pool`](../plans/arrr-native-and-ironwood-pool.md)),
+   so the rules of this subsection hold for it unchanged.
+3. *Pools.* Only Sapling notes are reserved until the Ironwood wallet core exists (R39.8.0br).
+
+R39.8.0bg **The reservation.**
+
+1. *Identity.* A reservation names its note by pool, transaction identifier and output index. The
+   identity does not rest on any row number of the wallet database, so it survives a rebuild of
+   that database (R39.8.0h) and an integrating wallet can match it (R39.8.0bq).
+2. *Store.* The reservations are kept in the node's side store of the coin, next to the wallet
+   database, which survives a rebuild of the wallet database. An entry holds: the order's
+   identifier; the pool, transaction identifier and output index of the note once it is known;
+   its value; the value the order needs (`needed`, R39.8.0bi); the state; while preparing, the
+   identifier of the preparing transaction and the number of failed tries (R39.8.0bn).
+3. *States.* `preparing` (no spendable note yet), `reserved` (the note is spendable and not spent),
+   `in_swap` (the note was spent by the order's own payment and the change is not spendable yet).
+4. *Lifetime.* An entry is written before the order is announced and before any preparing
+   transaction is broadcast, and it is removed when the order ends for any reason. It survives a
+   restart. An entry whose order no longer exists after a restart is removed, and its note is free.
+5. *Release.* A cancel, an order that ends after its last fill, and an order that ends for any
+   other reason release the note with no transaction.
+
+R39.8.0bh **Exclusion, and the order's own payment.**
+
+1. *Every other spend excludes the reserved notes.* Every note selection of the coin (a withdrawal,
+   a taker payment and its fee, another order's preparation, another order's payment) leaves out
+   every note of a reservation in the state `reserved`: the selection's exclusion list, filled from
+   the store with the wallet database's reference of each note at the time of the selection.
+2. *The order's own payment spends its note only.* The maker payment of the order's swap leaves out
+   every spendable note except the order's reserved note, so that note is the only one offered. It
+   never falls back to another note. When the reserved note is not spendable when the payment is
+   built, the payment is treated as one with too little spendable funds is today.
+3. *The in-flight exclusion is unchanged.* A note that an own unmined transaction spends stays out
+   of every selection under §39.8.0.7, reserved or not.
+
+R39.8.0bi **The size of a reserved note.**
+
+1. *`needed`.* The value an order needs is its maximum volume plus 10 times the fee of its maker
+   payment. On ARRR the fee is fixed (10,000 zatoshi), so an order of V needs V + 0.001 ARRR. The
+   nine fees beyond the first are a reserve for the payments of later partial fills (R39.8.0bl).
+2. *A note that fits.* A free spendable note is reserved as it is when its value is at least
+   `needed` and at most `needed` + max(1 % of the maximum volume, 10 × the fee). Of several such
+   notes the smallest is taken; of notes of equal value, the one with the lowest transaction
+   identifier, then the lowest output index.
+3. *Otherwise,* a self-send makes a note of exactly `needed` (R39.8.0bj), by a split of one larger
+   free note or by a merge of several smaller ones (R39.8.0bk). Several reserved notes for one order
+   are never used.
+
+R39.8.0bj **Preparing an order.**
+
+1. *At creation.* The order is saved with its reservation in the state `preparing` and returned to
+   the caller at once; the answer says that the order is preparing. It is not announced yet.
+2. *The way.* A note that fits (R39.8.0bi item 2) is reserved, the state becomes `reserved` and the
+   order is announced at once. Otherwise the smallest free spendable note larger than the fit
+   margin is split: a self-send with one output of exactly `needed` and the change. When no single
+   free note is large enough but several together are, they are merged (R39.8.0bk).
+3. *Announcement.* The order is announced once its reserved note is spendable: one confirmation and
+   the scan of that block (about one to two minutes on ARRR). The order's status says `preparing`
+   until then.
+4. *Own change in flight counts as pending funds.* When the free spendable notes are short, but the
+   change of the node's own unmined transactions that no reservation holds makes up the difference,
+   the order stays `preparing` and waits until that change is spendable, then takes item 2 again.
+   When several waiting orders count on the same change, it is given to them in the order of their
+   creation. An order that the mined change does not cover takes item 2 again with the funds free
+   then; that is no failed try of R39.8.0bn. When the funds are then short, the order is cancelled
+   with the reason that the balance is too low, as the balance watch cancels an order today.
+5. *A true shortfall refuses the order at creation,* as today: free spendable notes plus the
+   unreserved own change in flight are below `needed` plus the fee of the self-send it would need.
+6. *Orders that prepare together share one self-send.* When several orders of the coin wait to be
+   split at the same time, the node makes one self-send with one output of exactly `needed` for each
+   of them and one change output. An order created while that self-send is in flight waits for its
+   change under item 4.
+7. *Finding the reserved output.* The outputs of a Sapling transaction are in no fixed order. When
+   the self-send is scanned, the node takes its outputs to the wallet's own address whose value
+   equals an order's `needed`. Several outputs of one value go by ascending output index to the
+   waiting orders in the order of their creation. An output of that value left over is a free note.
+8. *A taker order that turns into a maker order* prepares from the conversion and is off the book
+   until its note is spendable. The answer of `buy` and `sell` and the order's status say so.
+
+R39.8.0bk **Merges.**
+
+1. *The size limit.* A transaction above 100,000 bytes does not relay with the fixed fee of ARRR: the
+   Pirate node's minimum relay fee is 100 zatoshi per 1,000 bytes. A Sapling spend takes 384 bytes
+   and a Sapling output 948 bytes, so one transaction carries at most about 250 inputs.
+2. *The cap.* A merge transaction has at most 100 inputs (D39.8.0l).
+3. *Rounds.* A merge that needs more inputs is made in rounds: the first round merges disjoint
+   batches in parallel, and a later round merges their outputs once they are spendable. Every
+   transaction of every round pays one fee.
+4. *Choice of notes.* The largest free notes first, so the fewest inputs reach the amount.
+5. *One pool.* A merge never mixes pools.
+
+R39.8.0bl **Partial fills.**
+
+1. *One swap at a time.* An order with a running swap takes no second match. A second taker is
+   answered as by an order without room, and the order stays on the book with its volume left.
+2. *The payment.* The maker payment spends the reserved note (R39.8.0bh item 2), pays the filled
+   amount plus one fee from the reserve, and returns the rest as change to the wallet's own
+   address. The reservation moves to that change in the state `in_swap`, and the order is paused
+   with its own reason until the change is spendable: the chain pause of ch.51 (second status note
+   of 2026-12-15 after R100), with the shielded coin's room judgement and its cause "the change of an
+   own transaction is not confirmed yet" (D39.8.0m). Example: an
+   order of 10 ARRR holds 10.001; a fill of 4 pays 4.0001, and the change of 6.0009 carries the
+   remaining 6 and nine fees.
+3. *Finding the change.* The change is the payment's output to the wallet's own address. It is
+   recorded when the payment is built, and matched by value when the payment is scanned.
+4. *End of the swap.* When the change is spendable, the state becomes `reserved` and the order
+   resumes with its remaining volume. When the remaining volume is below the order's minimum, the
+   order ends as today and the note is released.
+5. *A used-up reserve.* When the change holds less than the remaining volume plus one fee, the order
+   prepares again while it is paused: the change and free notes are merged into a note of the
+   remaining volume plus 10 fees. When the free notes are short of that, the volume on the book
+   becomes the change minus one fee.
+6. *A swap that ends without paying* leaves the note reserved, and the order resumes at once. That is
+   a swap that never attempted to broadcast its maker payment. After an attempt, even one that
+   returned an error, the payment may be out: the reservation stays `in_swap` until the swap's
+   already-sent answer (R39.11.26a) or the in-flight record (§39.8.0.7) settles whether the note was
+   spent, and the order resumes only then, on the note or on the change.
+
+R39.8.0bm **Updates and cancels.**
+
+1. *A higher volume* (`update_maker_order`) gives a new `needed`.
+   - When the free notes alone cover it, the old note stays reserved while the new note is
+     prepared, and the order keeps its old volume on the book. The old note is released when the
+     new one is reserved.
+   - When only the free notes together with the old note cover it, the preparation merges the old
+     note with free notes. The order is paused with its own reason until the new note is spendable,
+     and it resumes with the new volume.
+   - When even that is short, the update is refused, and the order keeps its volume and note.
+2. *A lower volume* keeps the note. When the note exceeds the new `needed` by more than the fit
+   margin, it is split again; the order stays on the book with the lower volume while the split is
+   mined, and the split's output for the order becomes its note.
+3. *A cancel* releases the note with no transaction (R39.8.0bg item 5).
+
+R39.8.0bn **Failures.**
+
+1. *A self-send refused at broadcast.* The notes are free again, and the order stays `preparing`
+   with the refusal as its reason. The preparation is tried again at the next block.
+2. *A self-send that is never mined.* A self-send not mined by its expiry height frees its notes
+   under §39.8.0.7, and the order prepares again from R39.8.0bj item 2.
+3. *Three tries.* After the third refused or dropped self-send of one preparation, the order is
+   cancelled automatically. The reason is logged and given in the order's final status and in its
+   cancel event. A try of R39.8.0bj item 4 is not counted.
+4. *A restart while preparing.* The stored preparing transaction is looked up: mined, its output is
+   reserved (item 7 of R39.8.0bj); pending, the order waits until it is mined or expires; unknown to
+   the wallet (a stop before the broadcast was recorded), the preparation starts again. After a
+   restart only an order whose note is reserved and spendable is announced.
+5. *A reserved note spent elsewhere.* When a scanned block, or a mempool entry, carries the
+   nullifier of a reserved note in a transaction this node did not send, the reservation is dropped
+   and the order is paused with that reason and prepares again from R39.8.0bj item 2. On ARRR the
+   servers send no mempool entries today (the status note of 2027-01-02 after R39.8.0aj1), so such
+   a spend is found when its block is scanned: a later pause, no loss of funds.
+6. *A rebuild of the wallet database* keeps the store. The reservations find their notes again by
+   their identity once the rescan has reached them. Until then an order whose note is not found is
+   not announced.
+
+R39.8.0bo **Balance.**
+
+1. *Fields.* `my_balance` of a shielded coin gains `reserved_by_orders`: the value of the reserved
+   notes in the state `reserved`. `spendable` leaves those notes out, and `unspendable` stays as
+   today: a note or change that is not spendable yet, reserved or not, is in it. The total is
+   `spendable` + `reserved_by_orders` + `unspendable`. A wallet that shows `spendable` +
+   `unspendable` as the total sees it drop by the reserved amount; the CHANGELOG says so as an
+   upgrade note.
+2. *Checks for a new send or a new order* read the lowered `spendable`: `setprice`,
+   `update_maker_order`, `max_maker_vol`, the balance check of `buy` and `sell`, `max_taker_vol`,
+   `trade_preimage`, and `withdraw` with `max`. For a new maker order of a shielded coin,
+   `max_maker_vol` leaves out 10 fees and the fees of the self-sends the order would need.
+3. *Checks of an existing order or swap judge a reserved order by its own funds.*
+   - The balance watch, which shrinks or cancels the coin's maker orders above the coin's maximum
+     volume after a balance change, judges an order with a reservation by its reservation: a
+     `reserved` order by its note, a `preparing` or `in_swap` order by the note or change it waits
+     for. Only orders without a reservation are judged by the lowered `spendable` (with the own
+     unconfirmed change the balance watch counts for a shielded coin, D39.8.0m). A reservation never
+     shrinks or cancels its own order.
+   - The start check of a swap of a reserved order checks that its note holds the swap's volume plus
+     one fee, not `spendable`. Amounts locked by running swaps that pay from reserved notes are not
+     subtracted from `spendable`, whose value already leaves those notes out.
+
+R39.8.0bp **A changed start point waits while an order holds a reservation.** R39.8.0be applies
+also when an order of the coin holds a reservation in any state: the wallet database and the
+compact-block cache are kept, the log line names the number of such orders, and the changed start
+applies at the first activation with neither an unfinished swap nor a reservation of the coin. A
+later start could otherwise leave a reserved note out of the rebuilt wallet.
+
+R39.8.0bq **An integrating wallet on the same keys.** A wallet that holds the same spending key sees
+the reserved notes as its own and can spend them. The node gives it:
+
+1. *A list.* A new method (working name `shielded_reserved_notes`; step 4 of the plan fixes the name
+   and records it here) takes a coin and answers one entry per reservation: the order identifier, the
+   pool, the transaction identifier in display byte order, the output index, the value in atomic
+   units as a string, and the state. No nullifier or key-derived value is sent.
+2. *The reserved amount* in `my_balance` (R39.8.0bo item 1).
+3. *A change event* on the node's event stream when the list changes. Polling the method is enough.
+
+The wallet keeps the listed notes out of its own sends, sweeps and consolidations. A wallet that
+does not do that can still spend a reserved note; R39.8.0bn item 5 then pauses the order, so a
+collision costs a delay, not funds. A wallet on a different seed needs nothing.
+
+R39.8.0br **Ironwood.** A reservation names its pool. When the Ironwood wallet core exists, an
+Ironwood note is reserved the same way, named by its transaction and action index; a split or merge
+is made in the pool the order's payment spends from. Until then only Sapling notes are reserved.
+
+T39.8.0p *Store and exclusion (R39.8.0bg, R39.8.0bh).* Over a real wallet database, as the note-lock
+tests do: a reservation is written and read back after a restart; an entry whose order is gone is
+removed; a withdrawal, a taker payment and another order's build never select a reserved note; a
+`withdraw` with `max` leaves it; the order's own payment selects only its note and fails, without
+another note, when that note is not spendable; a rebuild of the wallet database keeps the store and
+finds the note again by transaction and output index.
+
+T39.8.0q *Fit and size (R39.8.0bi).* `needed` is the maximum volume plus 10 fees; a note within the
+margin is reserved as it is, the smallest first; a note above the margin is not.
+
+T39.8.0r *Balance and readers (R39.8.0bo).* `spendable` leaves a reserved note out, `reserved_by_orders`
+holds it, and the three fields sum to the total; `max_maker_vol` leaves out 10 fees; a reservation
+does not shrink or cancel its order in the balance watch; a reserved order's swap starts when the
+free balance is zero; a running swap paid from a reserved note is not subtracted twice.
+
+T39.8.0s *Preparing (R39.8.0bj, R39.8.0bk).* A split and a merge make one output of exactly `needed`;
+the order is announced only when it is spendable; three orders placed in quick succession from one
+note all prepare, the later ones from the first one's change, in creation order; orders that prepare
+together share one self-send; the reserved output is found by value with ties by output index; a
+merge takes at most 100 inputs per transaction and goes in rounds above that; a true shortfall
+refuses the order.
+
+T39.8.0t *Fills (R39.8.0bl).* Two partial fills of one order: the second payment is paid from the
+first one's change, with eight fees left; a second taker is declined while a swap runs; a used-up
+reserve prepares again, or lowers the volume to the change minus one fee.
+
+T39.8.0u *Updates, failures, restart (R39.8.0bm, R39.8.0bn, R39.8.0bp).* A higher volume with and
+without the old note; a lower volume with a split; three refused self-sends cancel the order with
+the reason in its status and event; a restart with the preparing transaction mined, pending and
+unknown; a reserved note spent by another transaction pauses and re-prepares the order; a changed
+start point with a reservation is deferred.
+
+D39.8.0l **The merge cap.** *(Recorded 2027-01-02.)* 100 inputs per transaction is the maintainer's
+value until the proving time of a 100-input merge is measured (plan step 2). The measured value and
+any change of the cap are recorded here.
+
+D39.8.0m **The shielded coin's room judgement and own-change count have no rule yet.** *(Recorded
+2027-01-02.)* Since 0.6.2 a shielded coin answers the chain-room judgement of ch.51 (second status note
+of 2026-12-15 after R100) per order, with the cause "the change of an own transaction is not confirmed
+yet", and the balance watch counts the wallet's own unmined change as still owned. Both are in the code
+and the operator documentation but not yet in this chapter. R39.8.0bl item 2 and R39.8.0bo item 3 rest
+on them; their rule text is written with step 3 of plan `shielded-order-note-reservation`.
 
 ### 39.8.1 Envelope, method string & platform gate
 
@@ -10679,3 +10959,11 @@ entries in its list cannot be told apart. Passing the position to the fallback c
   compact-block cache is kept on a start change, and every resume fills the ranges the cache lacks. They record the
   maintainer's decisions of 2026-12-30 and 2027-01-01 and this repository's code; no forbidden-class input, so they
   need no Dirty Gate pass. No cleared sentence is edited.
+- *Reloaded-original addition (2027-01-02) -- §39.8.0.8, a note reserved for each maker order, with
+  T39.8.0p--T39.8.0u, D39.8.0l and D39.8.0m, and the status note of that date after R39.8.0aj1.* The
+  reservation, its size, the preparation, merges, partial fills, updates, failures, the balance fields and
+  readers, the deferred start change and the interface for an integrating wallet; and the measurement that the
+  ARRR servers send no mempool entries. They record the maintainer's decisions of 2027-01-02 and rest on this
+  repository's code, the public `zcash_client_backend` crate, the public Pirate node and `lightwalletd` sources
+  and the Zcash protocol specification; no forbidden-class input, so they need no Dirty Gate pass. No cleared
+  sentence is edited.
