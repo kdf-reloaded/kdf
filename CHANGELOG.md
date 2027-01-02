@@ -331,6 +331,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   R22; CRD ch.52, second status note of 2027-01-01 after R12, status note of 2027-01-01 after R17 and status note of
   2027-01-02 after R5.
 
+#### ARRR and other shielded coins
+
+- **A changed sync start of a shielded coin fetches only the compact blocks that the cache does not hold.**
+  Activation with a `sync_params` start that differs from the wallet's start used to delete the compact-block cache
+  and fetch every block from the new start again. It now recreates only the wallet database and keeps the cache. It
+  fetches the blocks below the cache when the start moves earlier, the cache's top 99 blocks again in case the tip
+  changed, and the new blocks. Every activation and restart also fills holes in the cache instead of discarding it;
+  a hash mismatch still discards it. The wallet is still scanned from the new start, so only the download time is
+  saved. Detail: PR #818; plan `shielded-sync-cache-reuse`; CRD ch.39, status notes of 2027-01-02 after R39.8.0h and
+  R39.8.0n.
+
 ### Fixed
 
 #### Swaps
@@ -616,6 +627,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   restart resumes the watch. The privacy cost: today one server can link the node's IP address to each of its
   shielded transactions, and with this change every admitted server can, through the sends and the lookups. A
   system-wide VPN or Tor hides the address (section "Privacy" of the plan); in PR #796.
+- [`shielded-sync-cache-reuse`](docs/plans/shielded-sync-cache-reuse.md) — in progress, target 0.7.0: a changed
+  sync start keeps the compact-block cache, and every resume fills the ranges it lacks; in PR #818.
 - [`solana-support`](docs/plans/solana-support.md) — SOL and SPL swaps planned for 0.7.0, built and tested on devnet;
   mainnet swaps stay off while no mainnet swap program is deployed; steps S6c, S6b (Token-2022), S11c, S11d and
   S11f, in PR #723; S6c (the rent-exempt guard) done in PR #815; S6b (Token-2022) parked with its design, and
