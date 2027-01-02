@@ -94,7 +94,7 @@ impl MarketCoinOps for SolanaCoin {
         let coin = self.clone();
         let transaction = transaction.to_vec();
         let fut = async move {
-            coin.wait_for_spend(&transaction, wait_until)
+            coin.wait_for_spend::<crate::solana::swap_program::SolTerms>(&transaction, &(), wait_until)
                 .await
                 .map_err(TransactionErr::Plain)
         };

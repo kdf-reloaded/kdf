@@ -174,3 +174,20 @@ pub(crate) fn top_level_instructions(wire: &[u8]) -> Result<Vec<ResolvedInstruct
         })
         .collect()
 }
+
+/// The keys that sign the transaction of wire bytes: the first `num_required_signatures` static account keys.
+///
+/// # Errors
+///
+/// The bytes are not a transaction, or its header names more signers than it has keys.
+pub(crate) fn signer_keys(wire: &[u8]) -> Result<Vec<Pubkey>, String> {
+    let transaction: VersionedTransaction =
+        bincode::deserialize(wire).map_err(|_| "the bytes are not a Solana transaction".to_owned())?;
+    let count = usize::from(transaction.message.header().num_required_signatures);
+    transaction
+        .message
+        .static_account_keys()
+        .get(..count)
+        .map(<[Pubkey]>::to_vec)
+        .ok_or_else(|| "the transaction names more signers than it has keys".to_owned())
+}

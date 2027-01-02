@@ -1,6 +1,9 @@
 //! # Purpose
-//! The SOL legs of the legacy swap (CRD ch.40 §40.6D): the coin's swap state, the transaction type of a swap
-//! message, and the inherent operations the `SwapOps`, `MarketCoinOps` and `MmCoin` methods of `SolanaCoin` call.
+//! The SOL and SPL legs of the legacy swap (CRD ch.40 §40.6D): the coin's swap state, the transaction type of a swap
+//! message, and the inherent operations the `SwapOps`, `MarketCoinOps` and `MmCoin` methods of `SolanaCoin` and
+//! `SplToken` call. The steps a SOL leg and a token leg have in common (the repeated-send check, the validation, the
+//! claim, the refund, the spend search and the secret) are written once over [`SwapLeg`]; a token leg adds the freeze
+//! check of its token accounts (R40.6D.6) and its own dex fee and fee answers.
 //!
 //! # Rules implemented
 //! R40.6D.2 (program check, reason), R40.6D.3, R40.6D.5, R40.6D.6 (payment, whole lamports), R40.6D.7 (sending),
@@ -14,11 +17,13 @@
 //!   and the caller waits or fails; it never refunds, claims, or answers "not spent" on it.
 //! - Lamport arithmetic is checked.
 //! - Nothing here puts a key-derived value into an error text.
+//! - A token leg is a leg of the classic Token program only (D40.6B.4 (a)).
 
 use super::rpc_client::{RpcError, SolanaRpcClient};
 use super::swap_decode::{decode_swap_tx, first_signature_of, top_level_instructions, SwapTxView};
-use super::swap_program::{check_program_account, check_program_data, memo_instruction, ProgramCheck, SolCall,
-                          SolTerms, WalletOnlyReason, MEMO_PROGRAM_ID};
+use super::swap_program::{check_program_account, check_program_data, classic_token_account_state, memo_instruction,
+                          ProgramCheck, SolCall, SolTerms, SplTerms, SwapLeg, TokenAccountState, WalletOnlyReason,
+                          MEMO_PROGRAM_ID};
 use super::*;
 use crate::{CanRefundHtlc, DexFee, HtlcPubkeyError, TradeFee, Transaction as CoinTransaction, SWAP_HTLC_PUBKEY_LEN};
 use common::executor::Timer;
@@ -33,7 +38,7 @@ pub(crate) const PAYMENT_ACCOUNT_SPACE: usize = 9;
 
 /// The seconds a refund gate answers "wait" for when the cluster's time could not be read (R40.6D.11).
 /// The scale of a lamport amount (nine decimals).
-const LAMPORT_SCALE: i64 = 9;
+const LAMPORT_SCALE: u8 = SOLANA_DEFAULT_DECIMALS as u8;
 const GATE_RETRY_SECS: u64 = 15;
 /// The signatures a page asks for.
 const SIGNATURE_PAGE: usize = 1000;
@@ -82,6 +87,9 @@ pub struct SolanaSwapConfig {
     /// The swap-evidence policy fixed at activation (CRD ch.51 R100).
     evidence_policy: Mutex<crate::SwapEvidencePolicy>,
     timing: Mutex<SwapTiming>,
+    /// The Solana address of the network's ed25519 dex-fee key (R40.6D.13), set at activation; a token's fee answer
+    /// needs it to know whether the fee address has a token account (R40.6D.14).
+    dex_fee_owner: Mutex<Option<Pubkey>>,
 }
 
 impl Default for SolanaSwapConfig {
@@ -91,6 +99,7 @@ impl Default for SolanaSwapConfig {
             evidence_node: Mutex::new(None),
             evidence_policy: Mutex::new(crate::SwapEvidencePolicy::NotAdopted),
             timing: Mutex::new(SwapTiming::default()),
+            dex_fee_owner: Mutex::new(None),
         }
     }
 }
@@ -99,14 +108,23 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> { mutex.lock().unwr
 
 /// Terms of a payment used to price a transaction; they never reach a sent transaction (the type exposes only the
 /// instructions that `fee_of` prices).
-struct PricingTerms(SolTerms);
+pub(super) struct PricingTerms<T: SwapLeg>(T);
 
-impl PricingTerms {
-    fn payment_instruction(&self, program: &Pubkey) -> Instruction { self.0.payment_instruction(program) }
+impl<T: SwapLeg> PricingTerms<T> {
+    pub(super) fn new(terms: T) -> Self { PricingTerms(terms) }
 
-    fn spend_instruction(&self, program: &Pubkey) -> Instruction { self.0.spend_instruction(program, &[0u8; 32]) }
+    pub(super) fn payment_instruction(&self, program: &Pubkey) -> Instruction { self.0.payment_instruction(program) }
 
-    fn refund_instruction(&self, program: &Pubkey) -> Instruction { self.0.refund_instruction(program) }
+    pub(super) fn spend_instruction(&self, program: &Pubkey) -> Instruction {
+        self.0.spend_instruction(program, &[0u8; 32])
+    }
+
+    pub(super) fn refund_instruction(&self, program: &Pubkey) -> Instruction { self.0.refund_instruction(program) }
+
+    /// The creation of `wallet`'s token account, when the leg has one.
+    pub(super) fn create_token_account(&self, wallet: &Pubkey) -> Option<Instruction> {
+        self.0.create_token_account(wallet)
+    }
 }
 
 /// A Solana wire transaction of a swap message (R40.6D.9): the bytes as they are sent and its first signature.
@@ -182,28 +200,57 @@ pub(crate) fn parse_swap_key(field: &[u8]) -> Result<Pubkey, MmError<HtlcPubkeyE
     Ok(Pubkey::new_from_array(bytes))
 }
 
+/// `amount` as a whole number of smallest units at `decimals`: more decimals is refused (R40.6D.6) with `not_whole`,
+/// and a value that is not a `u64` of units with `too_large`.
+fn exact_units(amount: &BigDecimal, decimals: u8, not_whole: &str, too_large: &str) -> Result<u64, String> {
+    let scaled = amount.with_scale(i64::from(decimals));
+    if &scaled != amount {
+        return Err(not_whole.to_owned());
+    }
+    crate::solana::solana_common::amount_to_units(amount, decimals).map_err(|_| too_large.to_owned())
+}
+
+/// `amount` in smallest units at `decimals`, rounded up (the dex fee's expected amount, R40.6D.13); a value that is not
+/// a `u64` of units is refused with `too_large`.
+fn ceil_units(amount: &BigDecimal, decimals: u8, too_large: &str) -> Result<u64, String> {
+    let truncated = amount.with_scale(i64::from(decimals));
+    let mut units =
+        crate::solana::solana_common::amount_to_units(&truncated, decimals).map_err(|_| too_large.to_owned())?;
+    if &truncated < amount {
+        units = units.checked_add(1).ok_or_else(|| too_large.to_owned())?;
+    }
+    Ok(units)
+}
+
 /// `amount` as whole lamports: more decimals than the coin has is refused (R40.6D.6), as is a value that is not a
 /// `u64` of lamports.
 pub(crate) fn exact_lamports(amount: &BigDecimal) -> Result<u64, String> {
-    let scaled = amount.with_scale(LAMPORT_SCALE);
-    if &scaled != amount {
-        return Err("The amount is not a whole number of lamports".to_owned());
-    }
-    crate::solana::solana_common::amount_to_units(amount, SOLANA_DEFAULT_DECIMALS as u8)
-        .map_err(|_| "The amount does not fit the lamports of the coin".to_owned())
+    exact_units(
+        amount,
+        LAMPORT_SCALE,
+        "The amount is not a whole number of lamports",
+        "The amount does not fit the lamports of the coin",
+    )
 }
 
 /// `amount` in lamports, rounded up (the dex fee's expected amount, R40.6D.13).
 fn ceil_lamports(amount: &BigDecimal) -> Result<u64, String> {
-    let truncated = amount.with_scale(LAMPORT_SCALE);
-    let mut units = crate::solana::solana_common::amount_to_units(&truncated, SOLANA_DEFAULT_DECIMALS as u8)
-        .map_err(|_| "The fee does not fit the lamports of the coin".to_owned())?;
-    if &truncated < amount {
-        units = units
-            .checked_add(1)
-            .ok_or_else(|| "The fee does not fit the lamports of the coin".to_owned())?;
-    }
-    Ok(units)
+    ceil_units(amount, LAMPORT_SCALE, "The fee does not fit the lamports of the coin")
+}
+
+/// `amount` as a whole number of the token's smallest units at `decimals` (R40.6D.6).
+pub(crate) fn exact_token_units(amount: &BigDecimal, decimals: u8) -> Result<u64, String> {
+    exact_units(
+        amount,
+        decimals,
+        "The amount is not a whole number of the token's smallest units",
+        "The amount does not fit the smallest units of the token",
+    )
+}
+
+/// `amount` in the token's smallest units at `decimals`, rounded up (the dex fee's expected amount, R40.6D.13).
+pub(crate) fn ceil_token_units(amount: &BigDecimal, decimals: u8) -> Result<u64, String> {
+    ceil_units(amount, decimals, "The fee does not fit the smallest units of the token")
 }
 
 fn secret_32(bytes: &[u8]) -> Result<[u8; 32], String> {
@@ -236,23 +283,23 @@ enum PaymentView {
         lamports: u64,
         rent_min: u64,
     },
+    /// A token payment: the owner of the payment account, and the vault.
+    TokenPayment { owner: Pubkey, vault: VaultRead },
+}
+
+/// What a node's read of a token payment's vault found (R40.6D.9).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum VaultRead {
+    Missing,
+    /// The account is not an initialized account of the classic Token program.
+    NotATokenAccount,
+    Account(TokenAccountState),
 }
 
 enum Verdict {
     Valid,
     Invalid(String),
     Undetermined(String),
-}
-
-fn instruction_is_payment(ix: &super::swap_decode::ResolvedInstruction, program: &Pubkey, terms: &SolTerms) -> bool {
-    ix.program == *program
-        && matches!(
-            SolCall::parse(&ix.data),
-            Some(SolCall::Payment { secret_hash, lock_time, amount })
-                if secret_hash == terms.secret_hash && lock_time == terms.lock_time && amount == terms.amount
-        )
-        && ix.accounts.first() == Some(&terms.sender)
-        && ix.accounts.get(1) == Some(&terms.receiver)
 }
 
 /// Reads one transaction of `signature` and decodes it; a transaction the node lists but cannot give is a failed
@@ -319,10 +366,10 @@ async fn read_account_state(node: &SolanaRpcClient, payment: &Pubkey) -> Result<
 /// recorded) and `gone` (the first slot at which it was found gone), both inclusive, are fetched, and the listing
 /// ends at the payment's own signature. The newest successful claim with the right secret, or refund, as wire bytes
 /// with `true` for a claim.
-async fn read_listing(
+async fn read_listing<T: SwapLeg>(
     node: &SolanaRpcClient,
     program: &Pubkey,
-    terms: &SolTerms,
+    terms: &T,
     payment_signature: &str,
     seen: Option<u64>,
     gone: u64,
@@ -339,11 +386,11 @@ async fn read_listing(
     };
     walk_history(node, &payment, Some(payment_signature), Some((low, gone)), |view| {
         view.instructions.iter().find_map(|ix| {
-            if ix.program != *program || ix.accounts.get(2) != Some(&payment) {
+            if ix.program != *program || ix.accounts.get(T::PAYMENT_POSITION) != Some(&payment) {
                 return None;
             }
-            match SolCall::parse(&ix.data)? {
-                SolCall::Spend { secret, .. } if sha256(&secret).to_vec() == terms.secret_hash => {
+            match T::parse_call(&ix.data)? {
+                SolCall::Spend { secret, .. } if sha256(&secret).to_vec() == terms.secret_hash() => {
                     Some((true, view.wire.clone()))
                 },
                 SolCall::Refund { .. } => Some((false, view.wire.clone())),
@@ -354,12 +401,12 @@ async fn read_listing(
     .await
 }
 
-async fn read_payment_view(
+async fn read_payment_view<T: SwapLeg>(
     node: &SolanaRpcClient,
     program: &Pubkey,
     signature: &str,
     peer_wire: &[u8],
-    terms: &SolTerms,
+    terms: &T,
 ) -> Result<PaymentView, RpcError> {
     let Some(answer) = node.get_transaction_base64(signature).await? else {
         return Ok(PaymentView::NotFinal);
@@ -373,28 +420,38 @@ async fn read_payment_view(
     if view.failed {
         return Ok(PaymentView::Failed);
     }
-    if !view
-        .instructions
-        .iter()
-        .any(|ix| instruction_is_payment(ix, program, terms))
-    {
+    if !view.instructions.iter().any(|ix| terms.is_payment(ix, program)) {
         return Ok(PaymentView::NoMatchingInstruction);
     }
     let (address, _) = terms.payment_address(program);
     match node.get_account_info_finalized(&address).await? {
         None => Ok(PaymentView::AccountMissing),
-        Some(account) => {
-            let rent_min = node.get_minimum_balance_for_rent_exemption(account.data.len()).await?;
-            Ok(PaymentView::Account {
-                owner: account.owner,
-                lamports: account.lamports,
-                rent_min,
-            })
+        // A token payment: the vault is the payment address's token account.
+        Some(account) => match terms.token_account_of(&address) {
+            Some(vault) => {
+                let vault = match node.get_account_info_finalized(&vault).await? {
+                    None => VaultRead::Missing,
+                    Some(vault) => classic_token_account_state(&vault.owner, &vault.data)
+                        .map_or(VaultRead::NotATokenAccount, VaultRead::Account),
+                };
+                Ok(PaymentView::TokenPayment {
+                    owner: account.owner,
+                    vault,
+                })
+            },
+            None => {
+                let rent_min = node.get_minimum_balance_for_rent_exemption(account.data.len()).await?;
+                Ok(PaymentView::Account {
+                    owner: account.owner,
+                    lamports: account.lamports,
+                    rent_min,
+                })
+            },
         },
     }
 }
 
-fn judge_payment(view: &PaymentView, program: &Pubkey, terms: &SolTerms) -> Verdict {
+fn judge_payment<T: SwapLeg>(view: &PaymentView, program: &Pubkey, terms: &T) -> Verdict {
     match view {
         PaymentView::NotFinal => Verdict::Undetermined("the payment transaction is not final".to_owned()),
         PaymentView::Unreadable => Verdict::Invalid("the payment transaction could not be read".to_owned()),
@@ -414,9 +471,30 @@ fn judge_payment(view: &PaymentView, program: &Pubkey, terms: &SolTerms) -> Verd
             if owner != program {
                 return Verdict::Invalid("the payment account is not owned by the swap program".to_owned());
             }
-            match terms.amount.checked_add(*rent_min) {
+            match terms.amount().checked_add(*rent_min) {
                 Some(needed) if *lamports >= needed => Verdict::Valid,
                 _ => Verdict::Invalid("the payment account holds less than the amount".to_owned()),
+            }
+        },
+        PaymentView::TokenPayment { owner, vault } => {
+            if owner != program {
+                return Verdict::Invalid("the payment account is not owned by the swap program".to_owned());
+            }
+            match vault {
+                VaultRead::Missing => Verdict::Invalid("the vault of the payment does not exist".to_owned()),
+                VaultRead::NotATokenAccount => {
+                    Verdict::Invalid("the vault of the payment is not an account of the Token program".to_owned())
+                },
+                VaultRead::Account(state) if state.owner != terms.payment_address(program).0 => {
+                    Verdict::Invalid("the vault of the payment is not owned by the payment address".to_owned())
+                },
+                VaultRead::Account(state) if state.frozen => {
+                    Verdict::Invalid("the vault of the payment is frozen".to_owned())
+                },
+                VaultRead::Account(state) if state.amount < terms.amount() => {
+                    Verdict::Invalid("the vault of the payment holds less than the amount".to_owned())
+                },
+                VaultRead::Account(_) => Verdict::Valid,
             }
         },
     }
@@ -476,13 +554,29 @@ impl SolanaCoin {
 
     pub(crate) fn evidence_node(&self) -> Option<String> { lock(&self.swap.evidence_node).clone() }
 
+    /// Records the Solana address of the ed25519 dex-fee key of the network `netid` (R40.6D.13); a network without a
+    /// configuration, or a key that is not 32 bytes of hex, leaves it unknown.
+    pub fn set_dex_fee_owner_for_netid(&self, netid: u16) {
+        let owner = mm2_net_config::net_config_for(netid)
+            .and_then(|config| hex::decode(config.dex_fee_pubkey_ed25519()).ok())
+            .and_then(|bytes| <[u8; 32]>::try_from(bytes.as_slice()).ok())
+            .map(Pubkey::new_from_array);
+        *lock(&self.swap.dex_fee_owner) = owner;
+    }
+
+    /// The Solana address of the network's dex-fee key, when the activation recorded it.
+    pub(crate) fn dex_fee_owner(&self) -> Option<Pubkey> { *lock(&self.swap.dex_fee_owner) }
+
+    #[cfg(test)]
+    pub(crate) fn set_dex_fee_owner_for_test(&self, owner: Option<Pubkey>) { *lock(&self.swap.dex_fee_owner) = owner; }
+
     #[cfg(test)]
     pub(crate) fn set_swap_state_for_test(&self, state: SwapProgramState) { *lock(&self.swap.state) = state; }
 
     #[cfg(test)]
     pub(crate) fn set_swap_timing(&self, timing: SwapTiming) { *lock(&self.swap.timing) = timing; }
 
-    fn timing(&self) -> SwapTiming { *lock(&self.swap.timing) }
+    pub(super) fn timing(&self) -> SwapTiming { *lock(&self.swap.timing) }
 
     /// The program check of the activation (R40.6D.2): reads the program account once at `finalized` (and, for the
     /// upgradeable loader, its program-data header) from one node, and records the result. The activation succeeds
@@ -521,14 +615,14 @@ impl SolanaCoin {
         reads.unwrap_or(Err(WalletOnlyReason::ProgramUnreadable))
     }
 
-    fn require_program(&self) -> Result<Pubkey, String> {
+    pub(super) fn require_program(&self) -> Result<Pubkey, String> {
         match &*lock(&self.swap.state) {
             SwapProgramState::Tradable(program) => Ok(*program),
             SwapProgramState::WalletOnly(reason) => Err(format!("{} cannot trade: {}", self.ticker, reason)),
         }
     }
 
-    fn my_pubkey(&self) -> Pubkey { self.key_pair.pubkey() }
+    pub(super) fn my_pubkey(&self) -> Pubkey { self.key_pair.pubkey() }
 
     /// The swap key of a field; the coin's own key is accepted in the same form.
     fn other_key(field: &[u8]) -> Result<Pubkey, String> {
@@ -544,42 +638,35 @@ impl SolanaCoin {
         Ok(key)
     }
 
+    /// The terms of the payment of `asset` in wire bytes that are at hand (not read from a node): the first top-level
+    /// payment instruction of the program.
+    fn payment_terms_in_wire<T: SwapLeg>(program: &Pubkey, wire: &[u8], asset: &T::Asset) -> Result<T, String> {
+        top_level_instructions(wire)?
+            .iter()
+            .filter(|ix| ix.program == *program)
+            .find_map(|ix| T::from_payment(ix, asset))
+            .ok_or_else(|| "The transaction holds no payment of the swap program".to_owned())
+    }
+
     /// `terms` of a payment whose wire bytes are at hand (not read from a node): the payment instruction of the
     /// program, checked against what the caller expects (R40.6D.10).
-    fn terms_from_wire(
+    fn terms_from_wire<T: SwapLeg>(
         &self,
         program: &Pubkey,
         wire: &[u8],
+        asset: &T::Asset,
         sender: Option<&Pubkey>,
         receiver: Option<&Pubkey>,
         time_lock: u32,
-    ) -> Result<SolTerms, String> {
-        let instructions = top_level_instructions(wire)?;
-        let terms = instructions
-            .iter()
-            .filter(|ix| ix.program == *program)
-            .find_map(|ix| match SolCall::parse(&ix.data)? {
-                SolCall::Payment {
-                    secret_hash,
-                    lock_time,
-                    amount,
-                } => Some(SolTerms {
-                    sender: *ix.accounts.first()?,
-                    receiver: *ix.accounts.get(1)?,
-                    secret_hash,
-                    lock_time,
-                    amount,
-                }),
-                _ => None,
-            })
-            .ok_or_else(|| "The transaction holds no payment of the swap program".to_owned())?;
-        if terms.lock_time != u64::from(time_lock) {
+    ) -> Result<T, String> {
+        let terms: T = Self::payment_terms_in_wire(program, wire, asset)?;
+        if terms.lock_time() != u64::from(time_lock) {
             return Err("The payment's lock time is not the swap's".to_owned());
         }
-        if sender.is_some_and(|key| *key != terms.sender) {
+        if sender.is_some_and(|key| *key != terms.sender()) {
             return Err("The payment's sender is not the expected key".to_owned());
         }
-        if receiver.is_some_and(|key| *key != terms.receiver) {
+        if receiver.is_some_and(|key| *key != terms.receiver()) {
             return Err("The payment's receiver is not the expected key".to_owned());
         }
         Ok(terms)
@@ -615,7 +702,10 @@ impl SolanaCoin {
     }
 
     /// Builds, signs and sends a transaction of `instructions` paid and signed by the coin's key (R40.6D.7).
-    async fn send_instructions(&self, instructions: Vec<Instruction>) -> Result<SolanaSwapTx, TransactionErr> {
+    pub(super) async fn send_instructions(
+        &self,
+        instructions: Vec<Instruction>,
+    ) -> Result<SolanaSwapTx, TransactionErr> {
         let (tx, swap_tx) = self.sign_instructions(&instructions).await?;
         self.broadcast(&tx, swap_tx).await
     }
@@ -686,10 +776,10 @@ impl SolanaCoin {
 
     /// The payment of `terms` that is on the chain, as wire bytes: the first successful payment instruction of the
     /// program in the history of the payment address (R40.6D.7). A failed read is an error.
-    pub(crate) async fn find_payment_wire(
+    pub(crate) async fn find_payment_wire<T: SwapLeg>(
         &self,
         program: &Pubkey,
-        terms: &SolTerms,
+        terms: &T,
     ) -> Result<Option<Vec<u8>>, String> {
         let (address, _) = terms.payment_address(program);
         let (program, terms) = (*program, *terms);
@@ -698,7 +788,7 @@ impl SolanaCoin {
                 walk_history(&node, &address, None, None, |view| {
                     view.instructions
                         .iter()
-                        .any(|ix| instruction_is_payment(ix, &program, &terms))
+                        .any(|ix| terms.is_payment(ix, &program))
                         .then(|| view.wire.clone())
                 })
                 .await
@@ -718,6 +808,16 @@ impl SolanaCoin {
         }
     }
 
+    /// The sender and the receiver of a payment this node sends: this node is the sender, the other side's key is
+    /// `other_field`.
+    fn my_payment_parties(&self, my_field: &[u8], other_field: &[u8]) -> Result<(Pubkey, Pubkey), String> {
+        let mine = Self::other_key(my_field)?;
+        if mine != self.my_pubkey() {
+            return Err("The sending key is not the coin's key".to_owned());
+        }
+        Ok((mine, self.counterparty_key(other_field)?))
+    }
+
     /// The terms of a payment this node sends: it is the sender, the other side's key is `other_field`.
     pub(crate) fn my_payment_terms(
         &self,
@@ -727,53 +827,97 @@ impl SolanaCoin {
         time_lock: u32,
         amount: &BigDecimal,
     ) -> Result<SolTerms, String> {
-        let mine = Self::other_key(my_field)?;
-        if mine != self.my_pubkey() {
-            return Err("The sending key is not the coin's key".to_owned());
-        }
+        let (sender, receiver) = self.my_payment_parties(my_field, other_field)?;
         Ok(SolTerms {
-            sender: mine,
-            receiver: self.counterparty_key(other_field)?,
+            sender,
+            receiver,
             secret_hash: hash_32(secret_hash)?,
             lock_time: u64::from(time_lock),
             amount: exact_lamports(amount)?,
         })
     }
 
+    /// The terms of a token payment this node sends of `mint` (`decimals`): it is the sender, the other side's key is
+    /// `other_field`; the amount must be a whole number of the token's smallest units (R40.6D.6).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn my_spl_payment_terms(
+        &self,
+        my_field: &[u8],
+        other_field: &[u8],
+        secret_hash: &[u8],
+        time_lock: u32,
+        amount: &BigDecimal,
+        mint: &Pubkey,
+        decimals: u8,
+    ) -> Result<SplTerms, String> {
+        let (sender, receiver) = self.my_payment_parties(my_field, other_field)?;
+        Ok(SplTerms {
+            sender,
+            receiver,
+            mint: *mint,
+            secret_hash: hash_32(secret_hash)?,
+            lock_time: u64::from(time_lock),
+            amount: exact_token_units(amount, decimals)?,
+        })
+    }
+
     /// The terms of the payment in `payment_wire` for a claim by this node, and the secret checked against its hash.
-    fn claim_terms(
+    fn claim_terms<T: SwapLeg>(
         &self,
         program: &Pubkey,
         payment_wire: &[u8],
+        asset: &T::Asset,
         time_lock: u32,
         sender_field: &[u8],
         secret: &[u8],
-    ) -> Result<(SolTerms, [u8; 32]), String> {
+    ) -> Result<(T, [u8; 32]), String> {
         let sender = self.counterparty_key(sender_field)?;
         let me = self.my_pubkey();
-        let terms = self.terms_from_wire(program, payment_wire, Some(&sender), Some(&me), time_lock)?;
+        let terms: T = self.terms_from_wire(program, payment_wire, asset, Some(&sender), Some(&me), time_lock)?;
         let secret = secret_32(secret)?;
-        if sha256(&secret).to_vec() != terms.secret_hash {
+        if sha256(&secret).to_vec() != terms.secret_hash() {
             return Err("The secret is not the payment's".to_owned());
         }
         Ok((terms, secret))
+    }
+
+    /// The idempotent creation of this node's token account of the leg, when the leg has one and the account is not
+    /// known to exist at `finalized` (R40.6D.10): this node pays its rent. A failed read adds the creation, which is
+    /// idempotent: it creates nothing when the account exists, and without it a missing account makes the claim or
+    /// the refund fail.
+    async fn creation_if_missing<T: SwapLeg>(&self, terms: &T) -> Option<Instruction> {
+        let me = self.my_pubkey();
+        let account = terms.token_account_of(&me)?;
+        match self.rpc().get_account_info_finalized(&account).await {
+            Ok(Some(_)) => None,
+            Ok(None) | Err(_) => terms.create_token_account(&me),
+        }
+    }
+
+    /// The instructions of this node's claim: the creation of its token account when it is missing (a token), then
+    /// the claim with the secret.
+    async fn claim_instructions<T: SwapLeg>(&self, program: &Pubkey, terms: &T, secret: &[u8; 32]) -> Vec<Instruction> {
+        let mut instructions: Vec<Instruction> = self.creation_if_missing(terms).await.into_iter().collect();
+        instructions.push(terms.spend_instruction(program, secret));
+        instructions
     }
 
     /// The maker's claim of the taker's payment, made with the maker's own secret (R40.6D.10). It is sent only when
     /// (a) the payment account is present at `finalized` by the evidence rule, (c) the cluster's time is at least
     /// 300 s before the lock time, and (b) the node's simulation of the claim succeeds; otherwise nothing is sent and
     /// the error names the condition.
-    pub(crate) async fn claim_as_maker(
+    pub(crate) async fn claim_as_maker<T: SwapLeg>(
         &self,
         payment_wire: &[u8],
+        asset: &T::Asset,
         time_lock: u32,
         sender_field: &[u8],
         secret: &[u8],
     ) -> Result<SolanaSwapTx, TransactionErr> {
         let plain = TransactionErr::Plain;
         let program = self.require_program().map_err(plain)?;
-        let (terms, secret) = self
-            .claim_terms(&program, payment_wire, time_lock, sender_field, secret)
+        let (terms, secret): (T, _) = self
+            .claim_terms(&program, payment_wire, asset, time_lock, sender_field, secret)
             .map_err(plain)?;
         let (payment, _) = terms.payment_address(&program);
         match self.payment_account_present(&payment).await {
@@ -792,7 +936,7 @@ impl SolanaCoin {
         match self.cluster_time_for_claim_margin().await {
             Ok(time)
                 if terms
-                    .lock_time
+                    .lock_time()
                     .checked_sub(time)
                     .is_some_and(|left| left >= MAKER_CLAIM_MARGIN_SECS) => {},
             Ok(_) => {
@@ -806,9 +950,8 @@ impl SolanaCoin {
                 )))
             },
         }
-        let (tx, swap_tx) = self
-            .sign_instructions(&[terms.spend_instruction(&program, &secret)])
-            .await?;
+        let instructions = self.claim_instructions(&program, &terms, &secret).await;
+        let (tx, swap_tx) = self.sign_instructions(&instructions).await?;
         match self.simulation_succeeds(&tx).await {
             Ok(true) => {},
             Ok(false) => {
@@ -825,17 +968,18 @@ impl SolanaCoin {
     /// unless the payment account is known to be gone at `finalized` (an undetermined read does not hold it back),
     /// after a successful simulation, before or after the lock time, and retried until the account is known to be
     /// gone or the retry time is out.
-    pub(crate) async fn claim_as_taker(
+    pub(crate) async fn claim_as_taker<T: SwapLeg>(
         &self,
         payment_wire: &[u8],
+        asset: &T::Asset,
         time_lock: u32,
         sender_field: &[u8],
         secret: &[u8],
     ) -> Result<SolanaSwapTx, TransactionErr> {
         let plain = TransactionErr::Plain;
         let program = self.require_program().map_err(plain)?;
-        let (terms, secret) = self
-            .claim_terms(&program, payment_wire, time_lock, sender_field, secret)
+        let (terms, secret): (T, _) = self
+            .claim_terms(&program, payment_wire, asset, time_lock, sender_field, secret)
             .map_err(plain)?;
         let (payment, _) = terms.payment_address(&program);
         let timing = self.timing();
@@ -844,10 +988,8 @@ impl SolanaCoin {
             if let Ok(false) = self.payment_account_present(&payment).await {
                 return Err(plain("Claim not sent: the payment account is gone".to_owned()));
             }
-            let attempt = match self
-                .sign_instructions(&[terms.spend_instruction(&program, &secret)])
-                .await
-            {
+            let instructions = self.claim_instructions(&program, &terms, &secret).await;
+            let attempt = match self.sign_instructions(&instructions).await {
                 Err(e) => e,
                 Ok((tx, swap_tx)) => match self.simulation_succeeds(&tx).await {
                     Ok(true) => match self.broadcast(&tx, swap_tx).await {
@@ -867,9 +1009,13 @@ impl SolanaCoin {
 
     /// Refunds this node's own payment in `payment_wire` (R40.6D.10); this node is the sender. The refund gate is the
     /// caller's (R40.6D.11).
-    pub(crate) async fn refund_payment(
+    ///
+    /// For a token, when this node's token account for the mint is missing (it was closed after the payment), the
+    /// refund transaction first creates it, this node paying its rent (maintainer decision of 2027-01-02).
+    pub(crate) async fn refund_payment<T: SwapLeg>(
         &self,
         payment_wire: &[u8],
+        asset: &T::Asset,
         time_lock: u32,
         receiver_field: &[u8],
         secret_hash: &[u8],
@@ -878,13 +1024,15 @@ impl SolanaCoin {
         let program = self.require_program().map_err(plain)?;
         let receiver = self.counterparty_key(receiver_field).map_err(plain)?;
         let me = self.my_pubkey();
-        let terms = self
-            .terms_from_wire(&program, payment_wire, Some(&me), Some(&receiver), time_lock)
+        let terms: T = self
+            .terms_from_wire(&program, payment_wire, asset, Some(&me), Some(&receiver), time_lock)
             .map_err(plain)?;
-        if hash_32(secret_hash).map_err(plain)? != terms.secret_hash {
+        if hash_32(secret_hash).map_err(plain)? != terms.secret_hash() {
             return Err(plain("The secret hash is not the payment's".to_owned()));
         }
-        self.send_instructions(vec![terms.refund_instruction(&program)]).await
+        let mut instructions: Vec<Instruction> = self.creation_if_missing(&terms).await.into_iter().collect();
+        instructions.push(terms.refund_instruction(&program));
+        self.send_instructions(instructions).await
     }
 
     /// Validates the other side's payment (R40.6D.9). Only the first signature of the peer's bytes is used; the
@@ -901,11 +1049,7 @@ impl SolanaCoin {
         amount: &BigDecimal,
     ) -> Result<(), String> {
         let program = self.require_program()?;
-        let (sender, receiver) = if counterparty_is_sender {
-            (self.counterparty_key(sender_field)?, Self::other_key(receiver_field)?)
-        } else {
-            (Self::other_key(sender_field)?, self.counterparty_key(receiver_field)?)
-        };
+        let (sender, receiver) = self.payment_parties(sender_field, receiver_field, counterparty_is_sender)?;
         let terms = SolTerms {
             sender,
             receiver,
@@ -913,6 +1057,57 @@ impl SolanaCoin {
             lock_time: u64::from(time_lock),
             amount: exact_lamports(amount)?,
         };
+        self.validate_payment(&program, wire, &terms).await
+    }
+
+    /// The sender and the receiver of the other side's payment from their fields: the counterparty's key must not be
+    /// the coin's own (R40.6D.5).
+    fn payment_parties(
+        &self,
+        sender_field: &[u8],
+        receiver_field: &[u8],
+        counterparty_is_sender: bool,
+    ) -> Result<(Pubkey, Pubkey), String> {
+        if counterparty_is_sender {
+            Ok((self.counterparty_key(sender_field)?, Self::other_key(receiver_field)?))
+        } else {
+            Ok((Self::other_key(sender_field)?, self.counterparty_key(receiver_field)?))
+        }
+    }
+
+    /// Validates the other side's token payment of `mint` (`decimals`) (R40.6D.9): as for SOL, and the instruction is
+    /// `spl_payment` of the classic Token program for the mint, the payment account is owned by the program, and the
+    /// vault holds at least the amount and is not frozen.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn validate_spl_payment(
+        &self,
+        wire: &[u8],
+        time_lock: u32,
+        sender_field: &[u8],
+        receiver_field: &[u8],
+        secret_hash: &[u8],
+        amount: &BigDecimal,
+        mint: &Pubkey,
+        decimals: u8,
+    ) -> Result<(), String> {
+        let program = self.require_program()?;
+        let (sender, receiver) = self.payment_parties(sender_field, receiver_field, true)?;
+        let terms = SplTerms {
+            sender,
+            receiver,
+            mint: *mint,
+            secret_hash: hash_32(secret_hash)?,
+            lock_time: u64::from(time_lock),
+            amount: exact_token_units(amount, decimals)?,
+        };
+        self.validate_payment(&program, wire, &terms).await
+    }
+
+    /// The validation loop of R40.6D.9 for `terms`: only the first signature of the peer's bytes is used; the
+    /// transaction and the accounts are read from the nodes, two of them agreeing (R40.6D.16). An undetermined read is
+    /// tried again until the deadline and never answers "valid".
+    async fn validate_payment<T: SwapLeg>(&self, program: &Pubkey, wire: &[u8], terms: &T) -> Result<(), String> {
+        let (program, terms) = (*program, *terms);
         let signature = first_signature_of(wire)?;
         let timing = self.timing();
         let deadline =
@@ -954,10 +1149,10 @@ impl SolanaCoin {
     /// # Errors
     ///
     /// The read is undetermined (a failed read, a disagreement, fewer than two answers).
-    pub(crate) async fn search_spend(
+    pub(crate) async fn search_spend<T: SwapLeg>(
         &self,
         program: &Pubkey,
-        terms: &SolTerms,
+        terms: &T,
         payment_signature: &str,
         seen: Option<u64>,
     ) -> Result<(Option<FoundSwapTxSpend>, Option<u64>), String> {
@@ -1010,15 +1205,16 @@ impl SolanaCoin {
     }
 
     /// The search for the spend of a payment given as wire bytes (R40.6D.12).
-    pub(crate) async fn search_spend_of_payment(
+    pub(crate) async fn search_spend_of_payment<T: SwapLeg>(
         &self,
         payment_wire: &[u8],
+        asset: &T::Asset,
         time_lock: u32,
         secret_hash: &[u8],
     ) -> Result<Option<FoundSwapTxSpend>, String> {
         let program = self.require_program()?;
-        let terms = self.terms_from_wire(&program, payment_wire, None, None, time_lock)?;
-        if hash_32(secret_hash)? != terms.secret_hash {
+        let terms: T = self.terms_from_wire(&program, payment_wire, asset, None, None, time_lock)?;
+        if hash_32(secret_hash)? != terms.secret_hash() {
             return Err("The secret hash is not the payment's".to_owned());
         }
         let signature = first_signature_of(payment_wire)?;
@@ -1039,28 +1235,15 @@ impl SolanaCoin {
     /// spend. A refunded payment has nothing left to refund, so the exit is the right one; ending the wait with an
     /// error instead would send the taker into a refund of a payment that is already gone. The maker's looks go
     /// through `search_for_swap_tx_spend_*`, which tell a claim from a refund.
-    pub(crate) async fn wait_for_spend(&self, payment_wire: &[u8], wait_until: u64) -> Result<TransactionEnum, String> {
+    pub(crate) async fn wait_for_spend<T: SwapLeg>(
+        &self,
+        payment_wire: &[u8],
+        asset: &T::Asset,
+        wait_until: u64,
+    ) -> Result<TransactionEnum, String> {
         let program = self.require_program()?;
         let payment_signature = first_signature_of(payment_wire)?;
-        let instructions = top_level_instructions(payment_wire)?;
-        let terms = instructions
-            .iter()
-            .filter(|ix| ix.program == program)
-            .find_map(|ix| match SolCall::parse(&ix.data)? {
-                SolCall::Payment {
-                    secret_hash,
-                    lock_time,
-                    amount,
-                } => Some(SolTerms {
-                    sender: *ix.accounts.first()?,
-                    receiver: *ix.accounts.get(1)?,
-                    secret_hash,
-                    lock_time,
-                    amount,
-                }),
-                _ => None,
-            })
-            .ok_or_else(|| "The transaction holds no payment of the swap program".to_owned())?;
+        let terms: T = Self::payment_terms_in_wire(&program, payment_wire, asset)?;
         let mut seen: Option<u64> = None;
         let poll = self.timing().poll;
         loop {
@@ -1084,7 +1267,11 @@ impl SolanaCoin {
     /// The secret of `secret_hash` in a spend transaction (R40.6D.12): the transaction is read from the nodes by its
     /// first signature, two agreeing, and its successful claim instruction of the program (top-level or inner) is
     /// read; the secret must hash to `secret_hash`.
-    pub(crate) async fn secret_from_spend(&self, secret_hash: &[u8], spend_wire: &[u8]) -> Result<Vec<u8>, String> {
+    pub(crate) async fn secret_from_spend<T: SwapLeg>(
+        &self,
+        secret_hash: &[u8],
+        spend_wire: &[u8],
+    ) -> Result<Vec<u8>, String> {
         let program = self.require_program()?;
         let hash = hash_32(secret_hash)?;
         let signature = first_signature_of(spend_wire)?;
@@ -1098,7 +1285,7 @@ impl SolanaCoin {
                     if view.failed {
                         return Ok(None);
                     }
-                    Ok(view.instructions.iter().find_map(|ix| match SolCall::parse(&ix.data)? {
+                    Ok(view.instructions.iter().find_map(|ix| match T::parse_call(&ix.data)? {
                         SolCall::Spend { secret, .. } if ix.program == program && sha256(&secret).to_vec() == hash => {
                             Some(secret)
                         },
@@ -1117,13 +1304,17 @@ impl SolanaCoin {
     }
 
     /// The secret in the top-level claim instruction of wire bytes, without a node (the sync `extract_secret`).
-    pub(crate) fn secret_from_wire(&self, secret_hash: &[u8], spend_wire: &[u8]) -> Result<Vec<u8>, String> {
+    pub(crate) fn secret_from_wire<T: SwapLeg>(
+        &self,
+        secret_hash: &[u8],
+        spend_wire: &[u8],
+    ) -> Result<Vec<u8>, String> {
         let program = self.require_program()?;
         let hash = hash_32(secret_hash)?;
         top_level_instructions(spend_wire)?
             .iter()
             .filter(|ix| ix.program == program)
-            .find_map(|ix| match SolCall::parse(&ix.data)? {
+            .find_map(|ix| match T::parse_call(&ix.data)? {
                 SolCall::Spend { secret, .. } if sha256(&secret).to_vec() == hash => Some(secret.to_vec()),
                 _ => None,
             })
@@ -1170,7 +1361,7 @@ impl SolanaCoin {
     }
 
     /// The text of a swap's uuid for the memo (R40.6D.13): the standard hyphenated lowercase form of its 16 bytes.
-    fn memo_text(uuid: &[u8]) -> Result<String, String> {
+    pub(super) fn memo_text(uuid: &[u8]) -> Result<String, String> {
         uuid::Uuid::from_slice(uuid)
             .map(|uuid| uuid.hyphenated().to_string())
             .map_err(|_| "The swap's uuid is not 16 bytes".to_owned())
@@ -1205,17 +1396,31 @@ impl SolanaCoin {
             return Err("Only the standard dex fee is valid for Solana coins".to_owned());
         };
         let expected = ceil_lamports(&amount.to_decimal())?;
-        let sender = match args.expected_sender.len() {
-            32 => Pubkey::new_from_array(
-                <[u8; 32]>::try_from(args.expected_sender).map_err(|_| "The sender key is not 32 bytes".to_owned())?,
-            ),
-            _ => self.counterparty_key(args.expected_sender)?,
-        };
+        let sender = self.fee_sender(args.expected_sender)?;
         let destination = Pubkey::new_from_array(
             <[u8; 32]>::try_from(args.fee_addr).map_err(|_| "The fee address is not 32 bytes".to_owned())?,
         );
         let memo = Self::memo_text(args.uuid)?;
-        let signature = tx.signature().to_owned();
+        let (view, height) = self.read_fee_transaction(tx.signature()).await?;
+        judge_fee(&view, height, &sender, &memo, args.min_block_number, |view| {
+            transferred(view, &sender, &destination) >= expected
+        })
+    }
+
+    /// The taker's key of a dex fee from its field: 32 bytes as they are, or the 33-byte swap key field.
+    pub(super) fn fee_sender(&self, field: &[u8]) -> Result<Pubkey, String> {
+        match field.len() {
+            32 => Ok(Pubkey::new_from_array(
+                <[u8; 32]>::try_from(field).map_err(|_| "The sender key is not 32 bytes".to_owned())?,
+            )),
+            _ => self.counterparty_key(field),
+        }
+    }
+
+    /// The dex fee transaction of `signature` as a node answers it, with the height of its block (R40.6D.13): tried
+    /// again until the validation deadline while the node has no final transaction or the read fails.
+    pub(super) async fn read_fee_transaction(&self, signature: &str) -> Result<(SwapTxView, Option<u64>), String> {
+        let signature = signature.to_owned();
         let timing = self.timing();
         let deadline =
             now_ms().saturating_add(u64::try_from(timing.validation_deadline.as_millis()).unwrap_or(u64::MAX));
@@ -1236,17 +1441,7 @@ impl SolanaCoin {
                 })
                 .await;
             match read {
-                Ok(Some((view, height))) => {
-                    return judge_fee(
-                        &view,
-                        height,
-                        &sender,
-                        &destination,
-                        expected,
-                        &memo,
-                        args.min_block_number,
-                    )
-                },
+                Ok(Some(found)) => return Ok(found),
                 Ok(None) | Err(_) => {
                     if now_ms() >= deadline {
                         return Err("The dex fee transaction could not be established".to_owned());
@@ -1258,7 +1453,7 @@ impl SolanaCoin {
     }
 
     /// The fee of a message of `instructions` paid by this coin's key, from one node (R40.6D.14).
-    async fn fee_of(&self, instructions: Vec<Instruction>) -> Result<u64, String> {
+    pub(super) async fn fee_of(&self, instructions: Vec<Instruction>) -> Result<u64, String> {
         let payer = self.my_pubkey();
         self.rpc()
             .run(move |node| {
@@ -1274,7 +1469,7 @@ impl SolanaCoin {
     }
 
     /// Terms for pricing only: the type has no way into a sent transaction.
-    fn pricing_terms(&self) -> PricingTerms {
+    fn pricing_terms(&self) -> PricingTerms<SolTerms> {
         PricingTerms(SolTerms {
             sender: self.my_pubkey(),
             receiver: Pubkey::new_from_array([1u8; 32]),
@@ -1284,7 +1479,7 @@ impl SolanaCoin {
         })
     }
 
-    fn sol_fee(&self, lamports: u64) -> TradeFee {
+    pub(super) fn sol_fee(&self, lamports: u64) -> TradeFee {
         TradeFee {
             coin: self.ticker.clone(),
             amount: crate::solana::solana_common::lamports_to_sol(lamports).into(),
@@ -1374,15 +1569,15 @@ impl SolanaCoin {
     }
 }
 
-/// Judges a dex fee transaction as the node answered it (R40.6D.13).
-fn judge_fee(
+/// Judges a dex fee transaction as the node answered it (R40.6D.13); `moves_the_fee` says whether its transfer moves
+/// at least the expected amount to the fee address.
+pub(super) fn judge_fee(
     view: &SwapTxView,
     height: Option<u64>,
     sender: &Pubkey,
-    destination: &Pubkey,
-    expected: u64,
     memo: &str,
     min_block_number: u64,
+    moves_the_fee: impl FnOnce(&SwapTxView) -> bool,
 ) -> Result<(), String> {
     if view.failed {
         return Err("The dex fee transaction failed".to_owned());
@@ -1390,7 +1585,7 @@ fn judge_fee(
     if view.accounts.first() != Some(sender) {
         return Err("The dex fee was not paid by the taker's key".to_owned());
     }
-    if transferred(view, sender, destination) < expected {
+    if !moves_the_fee(view) {
         return Err("The dex fee transaction moves less than the expected fee to the fee address".to_owned());
     }
     let memo_ok = view

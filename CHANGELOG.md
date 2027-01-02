@@ -643,7 +643,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`solana-support`](docs/plans/solana-support.md) — SOL and SPL swaps planned for 0.7.0, built and tested on devnet;
   mainnet swaps stay off while no mainnet swap program is deployed; steps S6c, S6b (Token-2022), S11c, S11d and
   S11f, in PR #723; S6c (the rent-exempt guard) done in PR #815; S6b (Token-2022) parked with its design, and
-  Token-2022 activation stays refused in 0.7.0, in PR #821.
+  Token-2022 activation stays refused in 0.7.0, in PR #821; S11c (the SPL swap legs, classic Token program only)
+  built and still unreachable until S11d, in PR #NNN.
 - [`token-swap-allowances`](docs/plans/token-swap-allowances.md) — new, parked: a configurable allowance for EVM and
   TRON token swaps, one `MM2.json` list matched by platform, coin and swap contract, kept for later because the node
   approves the maximum; in PR #817.

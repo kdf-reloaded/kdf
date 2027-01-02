@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 const FIXTURES: &str = include_str!("test_fixtures/devnet_swap.json");
-const PROGRAM: &str = "54mDjQz6jS9sggCV1P5GoUzqHaBEueGVZqmaMPLt2tDx";
+pub(super) const PROGRAM: &str = "54mDjQz6jS9sggCV1P5GoUzqHaBEueGVZqmaMPLt2tDx";
 const PAYMENT_1: &str = "3G7v3uGoADWCxkYjN3BrPNpdMKHBymT7YLNa9dqFeMKHRNomVHbVSmmH52qzhhVqA4VKiMMMkwByoipNJhjj312a";
 const CLAIM_1: &str = "5SRwg5RWPMt2SosTeA6H6iSqVvPhYjgjvaUyX38iNsTh1PrRsNeStgQuCJKUoDiN9Yd7Zh6Qdnzicf8ZCnnLpFRr";
 const PAYMENT_ADDRESS_1: &str = "Bxj7WMbnd7iAaN5AGpPcVR1LecJSDYCy6HWtpRKsSY7Z";
@@ -40,13 +40,13 @@ const REFUND_2: &str = "3JE5cZ3YxYbHmFTjAizvhAp7B4jonz9thyuGVcqQcQJXT37DE3i8LmqS
 const PAYMENT_ADDRESS_2: &str = "2jkYdBoU6Kh21K1e5PuaTdPedfgXivbzLE6rSLPid5Hu";
 const PROGRAM_DATA_ADDRESS: &str = "D8p7EfW7dqGJECToSvxqA4oLiBDNrzEhJbAE54DHFJdy";
 /// The rent-exempt minimum per byte on devnet, from the captured deposit (695,960 lamports for the nine bytes).
-const RENT_PER_BYTE: u64 = 5080;
+pub(super) const RENT_PER_BYTE: u64 = 5080;
 
-fn fixtures() -> Json { serde_json::from_str(FIXTURES).expect("the fixture file parses") }
+pub(super) fn fixtures() -> Json { serde_json::from_str(FIXTURES).expect("the fixture file parses") }
 
-fn key(text: &str) -> Pubkey { Pubkey::from_str(text).expect("a key") }
+pub(super) fn key(text: &str) -> Pubkey { Pubkey::from_str(text).expect("a key") }
 
-fn program() -> Pubkey { key(PROGRAM) }
+pub(super) fn program() -> Pubkey { key(PROGRAM) }
 
 fn tx_answer(signature: &str) -> Json { fixtures()["transactions"][signature].clone() }
 
@@ -77,7 +77,7 @@ fn captured_terms(signature: &str) -> SolTerms {
         .expect("a payment instruction")
 }
 
-fn field(key: &Pubkey) -> Vec<u8> { swap_key_field(key).to_vec() }
+pub(super) fn field(key: &Pubkey) -> Vec<u8> { swap_key_field(key).to_vec() }
 
 // ---------------------------------------------------------------------------------------------------------------
 // The scripted node
@@ -88,9 +88,9 @@ enum Answer {
     Error,
 }
 
-struct Stub {
-    url: String,
-    log: Arc<Mutex<Vec<(String, Json)>>>,
+pub(super) struct Stub {
+    pub(super) url: String,
+    pub(super) log: Arc<Mutex<Vec<(String, Json)>>>,
     stop: Arc<AtomicBool>,
 }
 
@@ -99,7 +99,7 @@ impl Drop for Stub {
 }
 
 impl Stub {
-    fn params_of(&self, method: &str) -> Vec<Json> {
+    pub(super) fn params_of(&self, method: &str) -> Vec<Json> {
         self.log
             .lock()
             .expect("the log")
@@ -109,7 +109,7 @@ impl Stub {
             .collect()
     }
 
-    fn count(&self, method: &str) -> usize { self.params_of(method).len() }
+    pub(super) fn count(&self, method: &str) -> usize { self.params_of(method).len() }
 }
 
 fn read_body(stream: &mut TcpStream) -> Json {
@@ -189,37 +189,39 @@ fn spawn_stub(handler: impl Fn(&str, &Json) -> Answer + Send + 'static) -> Stub 
 
 /// An account of the scripted chain.
 #[derive(Clone)]
-struct Acct {
-    lamports: u64,
-    owner: String,
-    executable: bool,
-    data: Vec<u8>,
+pub(super) struct Acct {
+    pub(super) lamports: u64,
+    pub(super) owner: String,
+    pub(super) executable: bool,
+    pub(super) data: Vec<u8>,
 }
 
 /// What a scripted node knows and which of its methods fail.
 #[derive(Default)]
-struct World {
-    transactions: Map<String, Json>,
-    signatures: Map<String, Vec<Json>>,
-    accounts: Map<String, Acct>,
+pub(super) struct World {
+    pub(super) transactions: Map<String, Json>,
+    pub(super) signatures: Map<String, Vec<Json>>,
+    pub(super) accounts: Map<String, Acct>,
     /// The latest finalized slot's block time; `None`: the block has no time.
-    block_time: Option<i64>,
-    block_height: u64,
-    fail: HashSet<String>,
+    pub(super) block_time: Option<i64>,
+    pub(super) block_height: u64,
+    pub(super) fail: HashSet<String>,
+    /// Methods that fail once, on their next call, and then answer again.
+    pub(super) fail_once: HashSet<String>,
     /// The slot the node answers account reads at (its finalized slot).
-    context_slot: u64,
+    pub(super) context_slot: u64,
     /// The most entries a listing page holds, whatever `limit` asks; 0 is no cap.
-    page_cap: usize,
+    pub(super) page_cap: usize,
     /// The error `simulateTransaction` answers; `None`: the simulation succeeds.
-    simulate_err: Option<Json>,
+    pub(super) simulate_err: Option<Json>,
 }
 
 /// A slot after every captured transaction.
-const FINALIZED_SLOT: u64 = 523_686_000;
+pub(super) const FINALIZED_SLOT: u64 = 523_686_000;
 /// The slot of an entry whose transaction the fixtures do not hold (between the payment and the finalized slot).
-const MID_SLOT: u64 = 523_685_300;
+pub(super) const MID_SLOT: u64 = 523_685_300;
 
-fn fixture_world() -> Arc<Mutex<World>> {
+pub(super) fn fixture_world() -> Arc<Mutex<World>> {
     let fx = fixtures();
     let mut world = World {
         block_time: Some(1_795_000_000),
@@ -240,14 +242,14 @@ fn sig_entry(signature: &str, failed: bool) -> Json {
     sig_entry_at(signature, slot, failed)
 }
 
-fn sig_entry_at(signature: &str, slot: u64, failed: bool) -> Json {
+pub(super) fn sig_entry_at(signature: &str, slot: u64, failed: bool) -> Json {
     json!({ "signature": signature, "slot": slot, "err": if failed { json!({"InstructionError": [0, "Custom"]}) } else { Json::Null }, "blockTime": 1 })
 }
 
-fn node_over(world: Arc<Mutex<World>>) -> Stub {
+pub(super) fn node_over(world: Arc<Mutex<World>>) -> Stub {
     spawn_stub(move |method, params| {
-        let world = world.lock().expect("the world");
-        if world.fail.contains(method) {
+        let mut world = world.lock().expect("the world");
+        if world.fail.contains(method) || world.fail_once.remove(method) {
             return Answer::Error;
         }
         match method {
@@ -322,7 +324,7 @@ fn node_over(world: Arc<Mutex<World>>) -> Stub {
     })
 }
 
-fn quick() -> SwapTiming {
+pub(super) fn quick() -> SwapTiming {
     SwapTiming {
         poll: Duration::from_millis(10),
         validation_deadline: Duration::from_millis(250),
@@ -331,7 +333,7 @@ fn quick() -> SwapTiming {
 }
 
 /// A coin of a fixed seed over the nodes at `urls`, trading with `program`.
-fn coin_over(urls: Vec<String>) -> SolanaCoin {
+pub(super) fn coin_over(urls: Vec<String>) -> SolanaCoin {
     let key_pair = generate_key_pair_from_iguana_seed("solana swap tests".to_owned());
     let client = SolanaRpcPool::without_commitment(urls).expect("a pool");
     let coin = SolanaCoin(Arc::new(SolanaCoinImpl {
@@ -386,7 +388,7 @@ fn paid(world: &Arc<Mutex<World>>, address: &str, held: u64) {
     });
 }
 
-fn rent(len: usize) -> u64 { (128 + len as u64) * RENT_PER_BYTE }
+pub(super) fn rent(len: usize) -> u64 { (128 + len as u64) * RENT_PER_BYTE }
 
 // ---------------------------------------------------------------------------------------------------------------
 // T40.6D.1: configuration and the program check
@@ -1005,14 +1007,14 @@ fn t40_6d_7_an_instruction_of_another_program_is_not_the_payment() {
 // T40.6D.8: the refund gate
 // ---------------------------------------------------------------------------------------------------------------
 
-fn two_node_coin(first: Arc<Mutex<World>>, second: Arc<Mutex<World>>) -> (SolanaCoin, Stub, Stub) {
+pub(super) fn two_node_coin(first: Arc<Mutex<World>>, second: Arc<Mutex<World>>) -> (SolanaCoin, Stub, Stub) {
     let a = node_over(first);
     let b = node_over(second);
     let coin = coin_over(vec![a.url.clone(), b.url.clone()]);
     (coin, a, b)
 }
 
-fn gate(coin: &SolanaCoin, lock: u64) -> CanRefundHtlc {
+pub(super) fn gate(coin: &SolanaCoin, lock: u64) -> CanRefundHtlc {
     block_on(coin.can_refund_htlc(lock).compat()).expect("an answer")
 }
 
@@ -1392,13 +1394,15 @@ fn t40_6d_12_a_payment_is_sent_once_and_a_failed_read_sends_nothing() {
 // T40.6D.10: the dex fee
 // ---------------------------------------------------------------------------------------------------------------
 
-const UUID: [u8; 16] = [
+pub(super) const UUID: [u8; 16] = [
     0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
 ];
-const UUID_TEXT: &str = "12345678-9abc-def0-1122-334455667788";
-const FEE_ADDRESS: [u8; 32] = [0x77; 32];
+pub(super) const UUID_TEXT: &str = "12345678-9abc-def0-1122-334455667788";
+pub(super) const FEE_ADDRESS: [u8; 32] = [0x77; 32];
 
-fn fee_of(amount: &str) -> DexFee { DexFee::Standard(MmNumber::from(BigDecimal::from_str(amount).expect("a decimal"))) }
+pub(super) fn fee_of(amount: &str) -> DexFee {
+    DexFee::Standard(MmNumber::from(BigDecimal::from_str(amount).expect("a decimal")))
+}
 
 #[test]
 fn t40_6d_10_the_fee_is_a_transfer_with_the_uuid_memo() {
@@ -1886,7 +1890,7 @@ fn taker_claim(
     )
 }
 
-fn error_text(result: Result<TransactionEnum, TransactionErr>) -> String {
+pub(super) fn error_text(result: Result<TransactionEnum, TransactionErr>) -> String {
     match result {
         Err(e) => e.get_plain_text_format(),
         Ok(_) => panic!("an error"),

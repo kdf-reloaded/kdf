@@ -2250,6 +2250,13 @@ after a successful simulation, and is tried again until the account is known to
 be gone. The sender refunds with `sender_refund_*` once the refund gate
 (R40.6D.11) is open.
 
+> *Reloaded status (clean side, 2027-01-02; own design, plan package S11c):*
+> for SPL, when the sender has no associated token account for the mint at
+> the time of the refund (it was closed after the payment), the refund
+> transaction first creates it (idempotently; the sender pays its rent), as
+> the claim does for the receiver. Maintainer decision of 2027-01-02.
+> PR #NNN.
+
 **R40.6D.11 (refund gate).** The time compared with the lock is the cluster's:
 the block time of the latest `finalized` slot. The gate answers "wait" with the
 remaining seconds until that time reaches the lock, and "refund now" after. A
@@ -2309,6 +2316,12 @@ SPL, the rent of its token account when it has none.
 > wallet after the payment and the taker fee. It is not spent, so it is not
 > part of the fee answers. PR #815.
 
+> *Reloaded status (clean side, 2027-01-02; own design, plan package S11c):*
+> for SPL, the sending side's admission also covers the rent of one token
+> account, because the refund may have to create the sender's token account
+> (the status note after R40.6D.10) and pays that rent before the refund
+> returns the deposits in the same transaction. PR #NNN.
+
 **R40.6D.15 (floors).** The minimum trading volume stays 0.00777 for SOL and
 every SPL token (§40.6A); the minimum transaction amounts are those of S3 (one
 lamport; one smallest unit of the token).
@@ -2339,6 +2352,16 @@ under load, and how long a claim or refund is retried.
 > that address. There is no mainnet deployment. By the maintainer's decision of
 > 2026-11-22, Solana swaps are postponed until after 0.5.0: the SOL legs land
 > unreachable, and the SPL legs and the switch-on follow later (plan S11).
+
+> *Reloaded status (clean side, 2027-01-02; plan package S11c):* the SPL legs
+> are built for tokens of the classic Token program and, like the SOL legs,
+> unreachable until S11d switches Solana swaps on. A Token-2022 token is
+> refused in every swap operation while plan package S6b is parked. A failed
+> read in the freeze check of R40.6D.6 is read again until the step's
+> deadline; a state still unread then refuses the swap or the payment. The
+> dex fee of R40.6D.13 is valid only when one `TransferChecked` instruction
+> moves at least the expected amount from the taker's associated token
+> account for the mint. PR #NNN.
 
 ### 40.6D.1 Tests
 
