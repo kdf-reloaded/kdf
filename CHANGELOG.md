@@ -526,6 +526,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   unconfirmed notes as not yet spendable (R39.8.0ag and a status note in §39.8.0.3), and a test note that rests on
   the first. Dated status notes now say what the reference's native mode does and that Reloaded's native mode,
   when it ships, uses the same exclusion as Light mode. Native mode stays refused in this release. No code changed.
+  Detail: PR #824.
 - **Swap watchers have an architecture document.** [`docs/WATCHER_ARCHITECTURE.md`](docs/WATCHER_ARCHITECTURE.md)
   describes how watchers work for legacy (v1) and version-two swaps in the form planned for 0.7.0: the principles,
   the roles and settings, the jobs per coin family, the message and admission, what a watcher checks, the time
@@ -592,7 +593,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   and the broadcast, and the swap questions reuse the block walk with the node as the source. No daemon wallet and
   no address index, and no transaction index either, because blocks are read whole. The maintainer's answers of
   2027-01-02: a full node's state is believed alone (so is a Light-mode server the user marks as trusted), one wallet
-  database for both modes, and a node on another host, plain HTTP with a warning. With steps, sizes and risks.
+  database for both modes, and a node on another host, plain HTTP with a warning. With steps, sizes and risks; in PR
+  #824.
 - [`claim-care-by-chain-time`](docs/plans/claim-care-by-chain-time.md) — new, planning, in PR #762; step A1 in PR
   #782, which adds decisions 15 and 16 (the legacy maker's end after its resends are used up stays, and a legacy
   taker's new claim after a mined failure comes at most 600 s apart once the counterparty can refund); step A2 in PR
