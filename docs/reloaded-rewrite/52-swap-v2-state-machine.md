@@ -1334,6 +1334,39 @@ Check 3 is the only length check anywhere in the version-two negotiation
 and MUST be preserved; R71 extends the symmetric obligation to the
 maker.
 
+> **Status note (2027-01-02, Reloaded-original, clean side; maintainer's
+> decisions of 2027-01-02).** *The maker's address.* Check 7 above and
+> R72 were not held in this project: the taker did not check the
+> maker's taker-coin address, and it built the maker's output of its
+> payment-spend preimage (chapter 16 R14, the rows `WithBurn` and
+> `NoFee`) with its own address. The maker's check of that preimage
+> refused it, and the swap ended in refunds. This note states the rule
+> as this project now runs it. No existing sentence is changed.
+>
+> 1. *Check 7.* When the maker's negotiation arrives, after checks 5 and
+>    6 and before the taker replies (R26), the taker coin maps the
+>    maker's taker-coin address. A standard UTXO coin parses it in the
+>    coin's address formats and takes only a base58 P2PKH address with
+>    the coin's prefixes and checksum, a P2WPKH address under the coin's
+>    Bech32 prefix, or a cash-address P2PKH address under the coin's
+>    cash-address prefix. An EVM coin does not read the text and takes
+>    the address of the maker's taker-coin public key. A value the coin
+>    refuses ends the swap in `Aborted` with `NegotiationFailed` and a
+>    fixed text, before anything is sent, and, as for the other checks,
+>    with no refusal on the wire (property 1 of the introduction).
+> 2. *The preimage (R31).* The taker pays the maker at that address,
+>    mapped again from the `Negotiated` event in the same way. A value
+>    the coin refuses, which only a record from before this rule can
+>    carry, ends in `TakerPaymentRefundRequired` with
+>    `FailedToParseAddress` and the same fixed text.
+> 3. *The maker* builds and checks its payout with its own address, the
+>    one it sent; it is unchanged. With `Standard` the maker appends its
+>    payout itself (chapter 16 R14), so that variant was not affected.
+>
+> The reference was not checked for this note. Tests: the UTXO and EVM
+> tests of the maker's payout address and the swap tests of the same
+> name.
+
 **R26.** *Reply then await acknowledgement.* After its checks pass the
 taker MUST assemble its own negotiation payload — its start time, its
 funding locktime, its payment locktime, its own secret hash, its two
@@ -3100,6 +3133,43 @@ plus optional reason that chapter 33 binds.
 > R30. A resumed UTXO-to-UTXO record carries code `1`, so the code fix of
 > item 8.2 has to land together with the builder fix those notes propose.
 
+> **Status note (2027-01-02, Reloaded-original, clean side; maintainer's
+> decisions of 2027-01-02).** *The maker's sent address.* The maker
+> negotiation data of item 4 gains one member in this project:
+> `taker_coin_maker_address`, the maker's taker-coin address as text,
+> exactly as the maker sent it in its negotiation (R25 check 7). It has
+> the name the taker negotiation data of item 4 uses for the same value.
+> This note refines item 3 of the status note of that date after R25. No
+> existing sentence is changed.
+>
+> 1. *Written.* The maker's first state writes the member with the value
+>    it sends. A member without a value is left out.
+> 2. *Used.* Where the maker checks the taker's payment-spend preimage,
+>    spends the taker payment, or sends its claim again, it maps the
+>    stored value with the taker coin as the taker does (item 1 of the
+>    status note after R25), so both sides use the same address. With
+>    the `Standard` dex fee the payout the maker appends goes to that
+>    address as well (code reading). After a change of the address
+>    format, the claimed amount is at the address in the format that was
+>    sent, which the balance of the coin in its new format does not
+>    show.
+> 3. *Fallback.* A record without the member, written before this note
+>    or by a reference node, or one with a value the coin refuses, uses
+>    the maker's current address, as before. Neither ends the swap.
+> 4. *What it covers.* A restart between the negotiation and the claim
+>    with the coin's address format changed in the coins file (legacy
+>    P2PKH or segwit P2WPKH, the same key); an activation request cannot
+>    switch the format. A restart with another enabled HD address
+>    changes the maker's HTLC key as well (code reading), so the stored
+>    address alone does not make that swap claimable; a separate item
+>    handles the key.
+> 5. *Shown.* The member appears in the maker's events in the status
+>    answers and the event stream. A node before this note ignores it
+>    when reading.
+>
+> The reference was not checked for this note. Tests: the module
+> `v2_maker_stored_address_tests` of `mm2_main/src/lp_swap/`.
+
 ## 52.11 Invariants
 
 | Invariant                                                                     | Bound by      |
@@ -4124,3 +4194,15 @@ divergence rather than resolving it.
   this repository's code. No forbidden-class input, so chapter 01 R38 is
   not engaged and no gate pass is required. No cleared sentence was
   edited.
+- *Clean-side addition of 2027-01-02, the maker's address:* the status
+  note of that date after R25. Reloaded-original; it rests on R25, R26,
+  R31, R72, the introduction's property 1, chapter 16 R14, the
+  maintainer's decisions of 2027-01-02 and this repository's code. No
+  forbidden-class input, so chapter 01 R38 is not engaged and no gate
+  pass is required. No cleared sentence was edited.
+- *Clean-side addition of 2027-01-02, the maker's sent address:* the
+  status note of that date after §52.10A. Reloaded-original; it rests on
+  §52.10A item 4, R25, the status note of that date after R25, the
+  maintainer's decisions of 2027-01-02 and this repository's code. No
+  forbidden-class input, so chapter 01 R38 is not engaged and no gate
+  pass is required. No cleared sentence was edited.

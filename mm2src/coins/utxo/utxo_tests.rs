@@ -14675,14 +14675,17 @@ mod zec_v5_wiring {
     }
 }
 
-// ---- Version-two swaps: the received preimage of an overwintered coin ----
+// ---- Version-two swaps: the received preimage records the output it spends ----
 
-/// The signature digest of an overwintered transaction commits to the amount of the output an input spends, to the
-/// consensus branch id and, from version 5 on, to the scriptPubKey of that output. A preimage a node receives is
-/// parsed from transaction bytes, which carry none of the three for the digest's purposes, so the receiving side
-/// takes the amount and the script from the funding or taker-payment output the swap knows, and the branch id from
-/// its own configuration. These tests run the preimage through its wire form (serialize, then `parse_preimage`) for
-/// an overwintered version 4 coin and for a version 5 coin, for the funding spend and the taker-payment spend.
+/// A preimage a node receives is parsed from transaction bytes, which carry neither the amount nor the scriptPubKey
+/// of the output an input spends, and no consensus branch id below version 5. The signature digest commits to that
+/// amount for every coin but one that is not overwintered and signs under `base`: an overwintered coin, and a coin
+/// that signs under `fork_id` (with the fork-id bit), `fork_id_rxd` or `witness_v0`. An overwintered digest commits
+/// to the branch id too and, from version 5 on, to that scriptPubKey. So the receiving side takes the amount and the
+/// script from the funding or taker-payment output the swap knows, for every coin, and the branch id of an
+/// overwintered coin from its own configuration. These tests run the preimage through its wire form (serialize, then
+/// `parse_preimage`) for an overwintered version 4 coin, for a version 5 coin and for a coin that is not overwintered
+/// under each of the four signature versions, for the funding spend and the taker-payment spend.
 #[cfg(not(target_arch = "wasm32"))]
 mod received_preimage_spent_output {
     use super::order_posting_latency::my_address;
@@ -14694,8 +14697,8 @@ mod received_preimage_spent_output {
                                    sign_taker_payment_spend_input, validate_taker_funding_spend_preimage,
                                    validate_taker_payment_spend_preimage, with_spent_output_recorded};
     use crate::utxo::utxo_standard_swap_v2::UtxoTxPreimage;
-    use crate::{GenTakerFundingSpendArgs, GenTakerPaymentSpendArgs, TxPreimageWithSig};
-    use keys::{KeyPair, Public, Signature};
+    use crate::{DexFeeBurnDestination, GenTakerFundingSpendArgs, GenTakerPaymentSpendArgs, TxPreimageWithSig};
+    use keys::{KeyPair, Message, Public, Signature};
     use serialization::serialize;
 
     const SPENT_VALUE: u64 = 1_000_000;
@@ -14705,6 +14708,10 @@ mod received_preimage_spent_output {
     const MAKER_SECRET_HASH: [u8; 32] = [0xbb; 32];
     const MAKER_SECRET: [u8; 32] = [0x42; 32];
     const UNIQUE_DATA: &[u8] = b"received preimage";
+    /// The end of the reason both checks give for a signature that does not verify.
+    const SIGNATURE_REFUSAL: &str = "signature does not verify against cooperative branch";
+    const SIGHASH_ALL: u32 = 1;
+    const SIGHASH_SINGLE: u32 = 3;
 
     /// The coin shapes under test.
     #[derive(Clone, Copy, Debug)]
@@ -14713,6 +14720,20 @@ mod received_preimage_spent_output {
         Version4,
         /// Overwintered, `txversion` 5, the version group id `0x26a7270a` and the branch id `0x77190ad9`.
         Version5,
+        /// Not overwintered: `txversion` 2, no version group id and no branch id, signing under the given version
+        /// with the fork id of [`fork_id_of`].
+        NotOverwintered(SignatureVersion),
+    }
+
+    /// The fork id of the coin that is not overwintered: one with a fork value above the fork-id bit for `fork_id`,
+    /// the bit alone for `fork_id_rxd`, none for the two versions without the bit. The sighash types of the coin
+    /// carry it, and without the bit a fork-id coin would take the legacy digest, which does not read the amount.
+    fn fork_id_of(version: SignatureVersion) -> u32 {
+        match version {
+            SignatureVersion::ForkId => 0x0003_4840,
+            SignatureVersion::ForkIdRxd => 0x40,
+            SignatureVersion::Base | SignatureVersion::WitnessV0 => 0,
+        }
     }
 
     fn coin_of(shape: Shape, seed: &str) -> UtxoStandardCoin {
@@ -14735,8 +14756,17 @@ mod received_preimage_spent_output {
                 fields.conf.version_group_id = 0x26a7_270a;
                 fields.conf.consensus_branch_id = 0x7719_0ad9;
             },
+            Shape::NotOverwintered(version) => {
+                fields.conf.overwintered = false;
+                fields.conf.zcash = false;
+                fields.conf.tx_version = 2;
+                fields.conf.version_group_id = 0;
+                fields.conf.consensus_branch_id = 0;
+                fields.conf.signature_version = version;
+                fields.conf.fork_id = fork_id_of(version);
+            },
         }
-        assert!(fields.conf.overwintered);
+        assert_eq!(fields.conf.overwintered, !matches!(shape, Shape::NotOverwintered(_)));
         utxo_coin_from_fields(fields)
     }
 
@@ -14747,7 +14777,7 @@ mod received_preimage_spent_output {
         let conf = &coin.as_ref().conf;
         let mut tx = UtxoTx::default();
         tx.version = conf.tx_version;
-        tx.overwintered = true;
+        tx.overwintered = conf.overwintered;
         tx.version_group_id = conf.version_group_id;
         tx.consensus_branch_id = if conf.tx_version == 5 {
             conf.consensus_branch_id
@@ -14776,13 +14806,24 @@ mod received_preimage_spent_output {
 
     /// The `index`-th data push of a scriptSig, without the sighash-type byte that ends it.
     fn signature_push(script_sig: &Bytes, index: usize) -> Signature {
+        let push = signature_push_with_type(script_sig, index);
+        Signature::from(push[..push.len() - 1].to_vec())
+    }
+
+    /// The sighash-type byte that ends the `index`-th data push of a scriptSig.
+    fn sighash_byte(script_sig: &Bytes, index: usize) -> u8 {
+        *signature_push_with_type(script_sig, index)
+            .last()
+            .expect("the push is not empty")
+    }
+
+    fn signature_push_with_type(script_sig: &Bytes, index: usize) -> Vec<u8> {
         let script = Script::from(script_sig.to_vec());
         let instruction = script
             .get_instruction(index)
             .expect("the scriptSig has the instruction")
             .expect("the instruction decodes");
-        let push = instruction.data.expect("the instruction is a push");
-        Signature::from(push[..push.len() - 1].to_vec())
+        instruction.data.expect("the instruction is a push").to_vec()
     }
 
     fn mock_broadcast() {
@@ -14790,31 +14831,79 @@ mod received_preimage_spent_output {
             .mock_safe(|_, _| MockResult::Return(Box::new(futures01::future::ok(H256Json::default()))));
     }
 
+    /// The digest of input 0 as the swap code takes it: under the coin's signature version, with the coin's fork id
+    /// on the sighash type and with the amount the signer itself holds for the input.
+    fn digest_of(
+        coin: &UtxoStandardCoin,
+        signer: &TransactionInputSigner,
+        script_code: &Script,
+        base_type: u32,
+    ) -> Message {
+        let conf = &coin.as_ref().conf;
+        signer
+            .signature_hash(
+                0,
+                signer.inputs[0].amount,
+                script_code,
+                conf.signature_version,
+                base_type | conf.fork_id,
+            )
+            .unwrap()
+    }
+
+    /// Whether the digest of the coin commits to the amount of the spent output: every digest but the legacy one of
+    /// a coin that is not overwintered and signs under `base`.
+    fn digest_reads_the_amount(coin: &UtxoStandardCoin) -> bool {
+        let conf = &coin.as_ref().conf;
+        conf.overwintered || conf.signature_version != SignatureVersion::Base
+    }
+
     /// The signature of `public` over the digest of the received signer, taken with the amount and the script of
-    /// `spent` verifies; taken with another amount it does not.
+    /// `spent`, verifies. Taken with another amount it does not, but for the one digest that does not read the
+    /// amount.
     fn assert_digest_commits_to_the_spent_output(
+        receiver: &UtxoStandardCoin,
         received: &TransactionInputSigner,
         spent: &TransactionOutput,
-        branch_id: u32,
         script_code: &Script,
-        hash_type: u32,
+        base_type: u32,
         public: &Public,
         signature: &Signature,
     ) {
+        let branch_id = receiver.as_ref().conf.consensus_branch_id;
         let digest = |output: &TransactionOutput| {
-            with_spent_output_recorded(received, output, branch_id)
-                .signature_hash(0, output.value, script_code, SignatureVersion::Base, hash_type)
-                .unwrap()
+            let recorded = with_spent_output_recorded(received, output, branch_id);
+            digest_of(receiver, &recorded, script_code, base_type)
         };
-        assert!(public.verify(&digest(spent), signature).unwrap());
+        assert!(
+            public.verify(&digest(spent), signature).unwrap(),
+            "the signature does not verify under the receiver's digest"
+        );
         let mut other_amount = spent.clone();
         other_amount.value += 1;
-        assert!(!public.verify(&digest(&other_amount), signature).unwrap());
+        assert!(
+            public.verify(&digest(&other_amount), signature).unwrap() != digest_reads_the_amount(receiver),
+            "the digest of another amount"
+        );
         // A received version 4 signer has no branch id; the record gives it the receiving coin's.
         assert_eq!(
             with_spent_output_recorded(received, spent, branch_id).consensus_branch_id,
             branch_id
         );
+    }
+
+    /// The digest the receiver takes from the received signer, with the spent output recorded, is the digest the
+    /// author took from the signer it built.
+    fn receiver_digest_is_the_authors(
+        receiver: &UtxoStandardCoin,
+        received: &TransactionInputSigner,
+        authored: &TransactionInputSigner,
+        spent: &TransactionOutput,
+        script_code: &Script,
+        base_type: u32,
+    ) -> bool {
+        let recorded = with_spent_output_recorded(received, spent, receiver.as_ref().conf.consensus_branch_id);
+        digest_of(receiver, &recorded, script_code, base_type) == digest_of(receiver, authored, script_code, base_type)
     }
 
     fn funding_spend_case(shape: Shape) {
@@ -14842,22 +14931,41 @@ mod received_preimage_spent_output {
         let in_memory = authored.preimage.0;
         let author_signature = authored.signature;
         let received = parsed(&receiver, &in_memory);
+        assert!(
+            received.inputs[0].amount == 0 && received.inputs[0].script_pubkey.is_none(),
+            "the wire form carries the spent output"
+        );
 
         // An honest peer's signature verifies.
-        block_on(validate_taker_funding_spend_preimage(
+        let checked = block_on(validate_taker_funding_spend_preimage(
             &receiver,
             &args,
             &with_sig(received.clone(), &author_signature),
-        ))
-        .unwrap();
+        ));
+        assert!(
+            !matches!(&checked, Err(e) if e.to_string().contains(SIGNATURE_REFUSAL)),
+            "the funding spend: the counterparty's signature is refused"
+        );
+        assert!(checked.is_ok(), "the funding spend: the preimage is refused");
         assert_digest_commits_to_the_spent_output(
+            &receiver,
             &received,
             &funding_tx.outputs[0],
-            receiver.as_ref().conf.consensus_branch_id,
             &funding_redeem,
-            1,
+            SIGHASH_ALL,
             &maker_pub,
             &author_signature,
+        );
+        assert!(
+            receiver_digest_is_the_authors(
+                &receiver,
+                &received,
+                &in_memory,
+                &funding_tx.outputs[0],
+                &funding_redeem,
+                SIGHASH_ALL
+            ),
+            "the funding spend: the receiver's digest is not the author's"
         );
 
         // A signature of another key does not.
@@ -14882,11 +14990,49 @@ mod received_preimage_spent_output {
         let fresh =
             sign_funding_spend_input(&in_memory, &funding_redeem, key_pair_of(&receiver), receiver.as_ref()).unwrap();
         // The cooperative script pushes the maker's signature, then the taker's.
-        assert!(signature_push(&sent.inputs[0].script_sig, 0) == author_signature);
-        assert!(signature_push(&sent.inputs[0].script_sig, 1) == fresh, "{shape:?}");
+        let script_sig = &sent.inputs[0].script_sig;
+        assert!(signature_push(script_sig, 0) == author_signature);
+        assert!(signature_push(script_sig, 1) == fresh, "{shape:?}");
+
+        // Both signatures of the final script verify under the digest of the signer the author built, each with the
+        // key the funding script names for it. The repository has no script interpreter; this stands in for one.
+        let hash_type = SIGHASH_ALL | receiver.as_ref().conf.fork_id;
+        assert!(
+            sighash_byte(script_sig, 0) == hash_type as u8 && sighash_byte(script_sig, 1) == hash_type as u8,
+            "the funding spend: the sighash-type bytes of the final script"
+        );
+        assert!(
+            sent.outputs == in_memory.outputs,
+            "the funding spend: the final outputs"
+        );
+        let digest = digest_of(&author, &in_memory, &funding_redeem, SIGHASH_ALL);
+        assert!(
+            maker_pub.verify(&digest, &signature_push(script_sig, 0)).unwrap(),
+            "the funding spend: the maker's signature of the final script"
+        );
+        assert!(
+            taker_pub.verify(&digest, &signature_push(script_sig, 1)).unwrap(),
+            "the funding spend: the taker's signature of the final script"
+        );
     }
 
-    fn taker_payment_spend_case(shape: Shape) {
+    /// The dex fee of the taker-payment spend whose preimage the taker signs `SIGHASH_SINGLE`: the maker adds its
+    /// own output.
+    fn fee_the_maker_adds_its_output_to() -> DexFee { DexFee::Standard(MmNumber::from((10_000u64, 100_000_000u64))) }
+
+    /// The dex fee of the taker-payment spend whose preimage already holds the maker's output, after the fee and
+    /// the burn outputs: the taker signs `SIGHASH_ALL`.
+    fn fee_with_the_maker_output() -> DexFee {
+        DexFee::WithBurn {
+            fee_amount: MmNumber::from((7_500u64, 100_000_000u64)),
+            burn_amount: MmNumber::from((2_500u64, 100_000_000u64)),
+            burn_destination: DexFeeBurnDestination::PreBurnAccount {
+                burn_pubkey: key_pair_from_seed("received preimage burn").unwrap().public().to_vec(),
+            },
+        }
+    }
+
+    fn taker_payment_spend_case(shape: Shape, dex_fee: DexFee) {
         // The taker authors the preimage, the maker receives it.
         let author = coin_of(shape, "received preimage taker");
         let receiver = coin_of(shape, "received preimage maker");
@@ -14895,7 +15041,14 @@ mod received_preimage_spent_output {
             taker_payment_script(PAYMENT_TIME_LOCK as u32, &MAKER_SECRET_HASH, &taker_pub, &maker_pub).unwrap();
         let taker_tx = paying_tx(&receiver, &Builder::build_p2sh(&dhash160(&taker_redeem).into()));
         let maker_address = my_address(&receiver);
-        let dex_fee = DexFee::Standard(MmNumber::from((10_000u64, 100_000_000u64)));
+        // The taker signs `SIGHASH_SINGLE` where the maker adds its output, `SIGHASH_ALL` where the preimage holds it.
+        let maker_adds_its_output = matches!(dex_fee, DexFee::Standard(_));
+        let taker_type = if maker_adds_its_output {
+            SIGHASH_SINGLE
+        } else {
+            SIGHASH_ALL
+        };
+        let fork_id = receiver.as_ref().conf.fork_id;
         let args = GenTakerPaymentSpendArgs {
             taker_tx: &taker_tx,
             time_lock: PAYMENT_TIME_LOCK,
@@ -14912,27 +15065,53 @@ mod received_preimage_spent_output {
         let in_memory = authored.preimage.0;
         let author_signature = authored.signature;
         let received = parsed(&receiver, &in_memory);
+        assert!(
+            received.inputs[0].amount == 0 && received.inputs[0].script_pubkey.is_none(),
+            "the wire form carries the spent output"
+        );
 
-        // An honest peer's signature (`SIGHASH_SINGLE`) verifies.
-        block_on(validate_taker_payment_spend_preimage(
+        // An honest peer's signature verifies.
+        let checked = block_on(validate_taker_payment_spend_preimage(
             &receiver,
             &args,
             &with_sig(received.clone(), &author_signature),
-        ))
-        .unwrap();
+        ));
+        assert!(
+            !matches!(&checked, Err(e) if e.to_string().contains(SIGNATURE_REFUSAL)),
+            "the taker-payment spend: the taker's signature is refused"
+        );
+        assert!(checked.is_ok(), "the taker-payment spend: the preimage is refused");
         assert_digest_commits_to_the_spent_output(
+            &receiver,
             &received,
             &taker_tx.outputs[0],
-            receiver.as_ref().conf.consensus_branch_id,
             &taker_redeem,
-            3,
+            taker_type,
             &taker_pub,
             &author_signature,
+        );
+        assert!(
+            receiver_digest_is_the_authors(
+                &receiver,
+                &received,
+                &in_memory,
+                &taker_tx.outputs[0],
+                &taker_redeem,
+                taker_type
+            ),
+            "the taker-payment spend: the receiver's digest is not the author's"
         );
 
         // A signature of another key does not.
         let stranger = key_pair_from_seed("received preimage stranger").unwrap();
-        let wrong = sign_taker_payment_spend_input(&in_memory, &taker_redeem, &stranger, author.as_ref(), 3).unwrap();
+        let wrong = sign_taker_payment_spend_input(
+            &in_memory,
+            &taker_redeem,
+            &stranger,
+            author.as_ref(),
+            taker_type | fork_id,
+        )
+        .unwrap();
         let rejected = block_on(validate_taker_payment_spend_preimage(
             &receiver,
             &args,
@@ -14951,7 +15130,20 @@ mod received_preimage_spent_output {
             UNIQUE_DATA,
         ))
         .unwrap();
-        assert_eq!(sent.outputs.len(), 2, "the fee output, then the maker's");
+        if maker_adds_its_output {
+            assert_eq!(sent.outputs.len(), 2, "the fee output, then the maker's");
+            assert!(
+                sent.outputs[0] == in_memory.outputs[0],
+                "the fee output the taker signed"
+            );
+        } else {
+            assert_eq!(
+                sent.outputs.len(),
+                3,
+                "the fee output, the burn output, then the maker's"
+            );
+            assert!(sent.outputs == in_memory.outputs, "the outputs the taker signed");
+        }
         let final_signer = TransactionInputSigner {
             outputs: sent.outputs.clone(),
             ..in_memory
@@ -14961,12 +15153,36 @@ mod received_preimage_spent_output {
             &taker_redeem,
             key_pair_of(&receiver),
             receiver.as_ref(),
-            1,
+            SIGHASH_ALL | fork_id,
         )
         .unwrap();
         // The cooperative script pushes the maker's signature, then the taker's.
-        assert!(signature_push(&sent.inputs[0].script_sig, 0) == fresh, "{shape:?}");
-        assert!(signature_push(&sent.inputs[0].script_sig, 1) == author_signature);
+        let script_sig = &sent.inputs[0].script_sig;
+        assert!(signature_push(script_sig, 0) == fresh, "{shape:?}");
+        assert!(signature_push(script_sig, 1) == author_signature);
+
+        // Both signatures of the final script verify under the digest of the signer the author built, with the
+        // final outputs, each for its own sighash type and with the key the taker payment script names for it. The
+        // repository has no script interpreter; this stands in for one.
+        assert!(
+            sighash_byte(script_sig, 0) == (SIGHASH_ALL | fork_id) as u8
+                && sighash_byte(script_sig, 1) == (taker_type | fork_id) as u8,
+            "the taker-payment spend: the sighash-type bytes of the final script"
+        );
+        let maker_digest = digest_of(&author, &final_signer, &taker_redeem, SIGHASH_ALL);
+        assert!(
+            maker_pub.verify(&maker_digest, &signature_push(script_sig, 0)).unwrap(),
+            "the taker-payment spend: the maker's signature of the final script"
+        );
+        // The version 4 digest is implemented for `SIGHASH_ALL` only (see `signature_hash_overwintered`): under
+        // `SIGHASH_SINGLE` it is not the same for the preimage and for the final outputs, so that case is left out.
+        if !(matches!(shape, Shape::Version4) && maker_adds_its_output) {
+            let taker_digest = digest_of(&author, &final_signer, &taker_redeem, taker_type);
+            assert!(
+                taker_pub.verify(&taker_digest, &signature_push(script_sig, 1)).unwrap(),
+                "the taker-payment spend: the taker's signature of the final script"
+            );
+        }
     }
 
     #[test]
@@ -14977,35 +15193,168 @@ mod received_preimage_spent_output {
 
     #[test]
     fn received_taker_payment_spend_preimage_of_an_overwintered_version_4_coin() {
-        taker_payment_spend_case(Shape::Version4);
+        taker_payment_spend_case(Shape::Version4, fee_the_maker_adds_its_output_to());
     }
 
     #[test]
-    fn received_taker_payment_spend_preimage_of_a_version_5_coin() { taker_payment_spend_case(Shape::Version5); }
+    fn received_taker_payment_spend_preimage_of_a_version_5_coin() {
+        taker_payment_spend_case(Shape::Version5, fee_the_maker_adds_its_output_to());
+    }
 
-    /// A signer that is not overwintered is returned unchanged by the record.
+    // A coin that is not overwintered: the digest of `fork_id`, `fork_id_rxd` and `witness_v0` commits to the amount
+    // of the spent output, the digest of `base` does not.
+
     #[test]
-    fn recording_the_spent_output_leaves_a_coin_that_is_not_overwintered_unchanged() {
-        let mut fields = utxo_coin_fields_for_test(UtxoRpcClientEnum::Native(native_client_for_test()), None, false);
-        fields.conf.overwintered = false;
-        fields.conf.zcash = false;
-        fields.conf.tx_version = 2;
-        let mut spent = UtxoTx::default();
-        spent.version = 2;
-        spent.outputs.push(TransactionOutput {
-            value: SPENT_VALUE,
-            script_pubkey: vec![0xaa; 23].into(),
-        });
+    fn received_funding_spend_preimage_of_a_fork_id_coin() {
+        funding_spend_case(Shape::NotOverwintered(SignatureVersion::ForkId));
+    }
+
+    #[test]
+    fn received_funding_spend_preimage_of_a_fork_id_rxd_coin() {
+        funding_spend_case(Shape::NotOverwintered(SignatureVersion::ForkIdRxd));
+    }
+
+    #[test]
+    fn received_funding_spend_preimage_of_a_witness_v0_coin() {
+        funding_spend_case(Shape::NotOverwintered(SignatureVersion::WitnessV0));
+    }
+
+    #[test]
+    fn received_funding_spend_preimage_of_a_base_coin() {
+        funding_spend_case(Shape::NotOverwintered(SignatureVersion::Base));
+    }
+
+    #[test]
+    fn received_taker_payment_spend_preimage_of_a_fork_id_coin() {
+        taker_payment_spend_case(
+            Shape::NotOverwintered(SignatureVersion::ForkId),
+            fee_the_maker_adds_its_output_to(),
+        );
+    }
+
+    #[test]
+    fn received_taker_payment_spend_preimage_of_a_fork_id_rxd_coin() {
+        taker_payment_spend_case(
+            Shape::NotOverwintered(SignatureVersion::ForkIdRxd),
+            fee_the_maker_adds_its_output_to(),
+        );
+    }
+
+    #[test]
+    fn received_taker_payment_spend_preimage_of_a_witness_v0_coin() {
+        taker_payment_spend_case(
+            Shape::NotOverwintered(SignatureVersion::WitnessV0),
+            fee_the_maker_adds_its_output_to(),
+        );
+    }
+
+    #[test]
+    fn received_taker_payment_spend_preimage_of_a_base_coin() {
+        taker_payment_spend_case(
+            Shape::NotOverwintered(SignatureVersion::Base),
+            fee_the_maker_adds_its_output_to(),
+        );
+    }
+
+    #[test]
+    fn received_taker_payment_spend_preimage_with_the_maker_output_of_a_fork_id_coin() {
+        taker_payment_spend_case(
+            Shape::NotOverwintered(SignatureVersion::ForkId),
+            fee_with_the_maker_output(),
+        );
+    }
+
+    #[test]
+    fn received_taker_payment_spend_preimage_with_the_maker_output_of_a_fork_id_rxd_coin() {
+        taker_payment_spend_case(
+            Shape::NotOverwintered(SignatureVersion::ForkIdRxd),
+            fee_with_the_maker_output(),
+        );
+    }
+
+    #[test]
+    fn received_taker_payment_spend_preimage_with_the_maker_output_of_a_witness_v0_coin() {
+        taker_payment_spend_case(
+            Shape::NotOverwintered(SignatureVersion::WitnessV0),
+            fee_with_the_maker_output(),
+        );
+    }
+
+    #[test]
+    fn received_taker_payment_spend_preimage_with_the_maker_output_of_a_base_coin() {
+        taker_payment_spend_case(
+            Shape::NotOverwintered(SignatureVersion::Base),
+            fee_with_the_maker_output(),
+        );
+    }
+
+    /// A received signer of `shape`, the output it spends and the branch id of the coin.
+    fn received_signer_of(shape: Shape) -> (TransactionInputSigner, TransactionOutput, u32) {
+        let coin = coin_of(shape, "received preimage maker");
+        let spent = paying_tx(&coin, &Script::from(vec![0xaa; 23]));
         let outputs = vec![TransactionOutput {
             value: 10_000,
             script_pubkey: vec![0x51].into(),
         }];
-        let signer = build_taker_payment_spend_preimage_tx(&fields, &spent, outputs).unwrap();
-        let received = TransactionInputSigner::from_transaction(UtxoTx::from(signer), 0);
-        let recorded = with_spent_output_recorded(&received, &spent.outputs[0], 0x76b8_09bb);
-        assert_eq!(recorded.inputs[0].amount, received.inputs[0].amount);
-        assert_eq!(recorded.inputs[0].script_pubkey, received.inputs[0].script_pubkey);
-        assert_eq!(recorded.consensus_branch_id, received.consensus_branch_id);
+        let signer = build_taker_payment_spend_preimage_tx(coin.as_ref(), &spent, outputs).unwrap();
+        let received = parsed(&coin, &signer);
+        assert!(
+            received.inputs[0].amount == 0 && received.inputs[0].script_pubkey.is_none(),
+            "the wire form carries the spent output"
+        );
+        (
+            received,
+            spent.outputs[0].clone(),
+            coin.as_ref().conf.consensus_branch_id,
+        )
+    }
+
+    /// The record gives the signer of a coin that is not overwintered the amount and the scriptPubKey of the spent
+    /// output, under each signature version, and leaves its branch id as it was received.
+    #[test]
+    fn recording_the_spent_output_gives_a_coin_that_is_not_overwintered_the_amount_and_the_script() {
+        for version in [
+            SignatureVersion::Base,
+            SignatureVersion::ForkId,
+            SignatureVersion::ForkIdRxd,
+            SignatureVersion::WitnessV0,
+        ] {
+            let (received, spent, _) = received_signer_of(Shape::NotOverwintered(version));
+            let recorded = with_spent_output_recorded(&received, &spent, 0x76b8_09bb);
+            assert!(recorded.inputs[0].amount == SPENT_VALUE, "the amount is not recorded");
+            assert!(
+                recorded.inputs[0].script_pubkey == Some(Script::from(spent.script_pubkey.to_vec())),
+                "the scriptPubKey is not recorded"
+            );
+            assert!(
+                recorded.consensus_branch_id == received.consensus_branch_id,
+                "the branch id of a coin that is not overwintered is changed"
+            );
+            // The transaction itself is the one received.
+            assert!(
+                UtxoTx::from(recorded) == UtxoTx::from(received),
+                "the record changes the transaction"
+            );
+        }
+    }
+
+    /// The record gives the signer of an overwintered coin the amount and the scriptPubKey of the spent output and
+    /// the branch id of the receiving coin.
+    #[test]
+    fn recording_the_spent_output_gives_an_overwintered_coin_the_amount_the_script_and_the_branch_id() {
+        for shape in [Shape::Version4, Shape::Version5] {
+            let (received, spent, branch_id) = received_signer_of(shape);
+            let recorded = with_spent_output_recorded(&received, &spent, branch_id);
+            assert!(recorded.inputs[0].amount == SPENT_VALUE, "the amount is not recorded");
+            assert!(
+                recorded.inputs[0].script_pubkey == Some(Script::from(spent.script_pubkey.to_vec())),
+                "the scriptPubKey is not recorded"
+            );
+            assert!(
+                recorded.consensus_branch_id == branch_id,
+                "the branch id is not recorded"
+            );
+        }
     }
 }
 
@@ -18317,6 +18666,10 @@ mod v2_saved_send_tests;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "v2_funding_premium_tests.rs"]
 mod v2_funding_premium_tests;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "v2_maker_payout_address_tests.rs"]
+mod v2_maker_payout_address_tests;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "taproot_send_tests.rs"]

@@ -1038,6 +1038,11 @@ pub struct StoredMakerNegotiationData {
     pub maker_coin_swap_contract: Option<BytesJson>,
     pub taker_payment_locktime: u64,
     pub taker_funding_locktime: u64,
+    /// The taker-coin address the maker sent in its negotiation (`MakerNegotiation.taker_coin_address`), as it wrote
+    /// it, under the name the taker's stored negotiation gives the same value. `None` in a record written before the
+    /// maker stored it; then no member is written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taker_coin_maker_address: Option<String>,
 }
 
 /// Stored negotiation data from the taker side (used in taker events). The stored member names are those of the
@@ -2742,6 +2747,7 @@ mod tests {
             maker_coin_swap_contract: None,
             taker_payment_locktime: 1,
             taker_funding_locktime: 2,
+            taker_coin_maker_address: None,
         }
     }
 
@@ -4367,6 +4373,7 @@ mod tests {
             maker_coin_swap_contract: None,
             taker_payment_locktime: 1000,
             taker_funding_locktime: 2000,
+            taker_coin_maker_address: None,
         };
 
         let events = vec![
@@ -5326,6 +5333,7 @@ mod tests {
                 maker_coin_swap_contract: None,
                 taker_payment_locktime: 1000,
                 taker_funding_locktime: 2000,
+                taker_coin_maker_address: None,
             };
 
             // Append a sequence of events matching the happy path

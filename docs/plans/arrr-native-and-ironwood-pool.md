@@ -1,6 +1,6 @@
 # Plan: ARRR native mode and the Ironwood pool
 
-**Status:** planning (the v0.4.0 items shipped in PRs #227 to #288; native mode and the rest of the Ironwood pool are not designed yet) — **Last reviewed:** 2026-11-20
+**Status:** planning (the v0.4.0 items shipped in PRs #227 to #288; native mode and the rest of the Ironwood pool are not designed yet) — **Last reviewed:** 2027-01-02
 
 > **Context:** decided by the maintainer on 2026-10-28 (Decision X). Release 0.3.0-beta stays
 > Sapling-only. It builds version-6 transactions that carry a Sapling bundle and an empty Ironwood
@@ -49,29 +49,205 @@ Ironwood notes. A Sapling-only wallet therefore needs these two items to keep wo
 
 ### 1. Native mode (a shielded coin served by its own full node)
 
-What exists: the activation route, a native RPC client, and the older commitment-tree state cache.
+**Decided (maintainer, 2027-01-02).** Native mode keeps the shielded wallet in the same local wallet
+database as Light mode. The node is only the source of blocks and transactions and the broadcast
+path. The swap questions reuse the block walk of CRD ch.39 §39.11.5B (PR #813), with the node in the
+place of the `lightwalletd` endpoints: blocks come from `getblock` and single transactions from
+`getrawtransaction`. No daemon wallet and no address index are used, for the wallet or for swaps.
+Reading blocks whole turned out to make the node's transaction index unnecessary too (section "The
+transaction index is not needed" below).
 
-What is missing:
+**Design principle (maintainer, 2027-01-02): a trusted source's state is believed alone.** When the
+node uses a full node, it believes that node's state alone. A question that Light mode answers only
+with two agreeing servers (R39.11.5B.5(c)) is answered from the node. The same holds in Light mode
+for a server that the user marks as trusted: that one server's state is enough. In native mode the
+Merkle-root check of each block stays: it guards against a broken read, not against the node. The
+Light-mode half, a trusted mark per server and its use in R39.11.5B.5(c) and (d), belongs to the
+block-walk plan ([`arrr-htlc-lightwalletd-txwalk`](arrr-htlc-lightwalletd-txwalk.md)).
 
-- **Compact-block cache from full-node blocks.** Native activation does not convert the node's
-  blocks into the compact-block cache the wallet database scans. A fresh native activation
-  therefore fails the complete-through-tip scan gate (ch.39 R39.8.0f, its status update).
-- **One height authority for native mode**, matching what R39.11.9 to R39.11.11 bind for light
-  mode: tip, confirmations, expiry and the builder's target height. For confirmations and expiry,
-  use the fresh tip, as R39.11.10a requires in light mode.
-- **Ironwood activation discovery from the node** (design drafted on 2026-10-26, never implemented):
+#### How the reference does it (Spec Reader at `v2.6.0-beta` and `v3.0.0-beta`, gated 2027-01-01)
+
+- **The wallet.** The reference's native mode also feeds a local wallet database from the node. It
+  reads each block with its transactions, turns it into the compact form, and scans that with the
+  same scanner and files as Light mode. It imports no key and reads no shielded value from the node.
+  So the model above is the reference's model for the wallet.
+- **The swaps.** They do use the node's wallet. The HTLC address is imported as watch-only before the
+  payment, and the already-sent and spend questions read the node wallet's lists of its own
+  transactions. That path depends on the node wallet's import history, and it cannot see a spend of
+  the counterparty's HTLC, which this node never imported. Reloaded does not take it over.
+- **Version 6.** The reference's pinned parser reads transactions up to version 4. Its native sync
+  stops at the first block that holds a version-6 (Ironwood) transaction, and Ironwood transactions
+  are on ARRR mainnet since the activation at 4,161,185.
+- **Other gaps that Reloaded does not repeat:**
+  - no request timeout and no retry limit on a node that hangs or is down;
+  - no sync-start control: it always starts at the coin's checkpoint, more than two million blocks
+    back for ARRR;
+  - history confirmations follow the node's tip while the balance follows the scanned height.
+
+Four ch.39 statements described a native mode built on the node's wallet. Status notes of 2027-01-02
+correct them (after R39.8.0ao and R39.8.0ag, in §39.8.0.3 and at the end of the §39.8.0.7 tests).
+
+#### Facts about the node (public Pirate node source, commit `b14db80bfc1a`)
+
+- **Transaction index.** It is always on: the node sets it and its `-txindex` switch is disabled. So
+  `getrawtransaction` answers for any mined transaction on every Pirate node. Native mode does not
+  rely on it (below).
+- **Mempool first.** `getrawtransaction` looks a transaction up in the mempool before it asks the
+  index, so a mempool transaction is served with or without the index.
+- **Blocks.** `getblock` with verbosity 0 returns the whole serialized block, every transaction
+  included, in one request.
+- **Tree state.** `z_gettreestate` returns, for a given height, the Sapling and Ironwood tree roots
+  and frontiers, with a pointer to an earlier block when they did not change. That is what a wallet
+  needs to start at a height other than the Sapling activation.
+
+#### Design
+
+- **The block source.** Each height is read with `getblockhash` and `getblock` (verbosity 0).
+  - The block is decoded with the Zcash reader (R39.11.16a), which reads every version the chain
+    carries, version 6 included.
+  - The block's transaction identifiers must give the Merkle root of its header, and the header must
+    hash to the block hash asked for. So the identifiers of the block's transactions are bound to its
+    hash, which a compact block from a `lightwalletd` server is not (R39.11.5B.5(c)).
+  - For transactions of version 5 and later, the identifier commits to the effecting data only (inputs
+    with their previous outputs, outputs, shielded effects), not to the authorizing data such as the
+    input scripts. That covers what the walk matches: the previous outputs a transaction spends and
+    its output scripts. The secret read from an input script is checked against the secret hash on its
+    own (R39.11.5B.4).
+  - Step 0 confirms Pirate's identifier rule for version 6, and the Merkle check on blocks with
+    version-6 transactions, before any rule relies on it.
+  - A block that fails to decode or to match stops the round with an error status. The next round
+    tries it again. Nothing is skipped, and the sync never stops for good.
+- **The compact-block cache.** Each block is turned into the compact form by the listing rule of
+  Pirate's `lightwalletd` (a transaction with a Sapling spend or output, or Ironwood actions) and
+  stored in the same cache as Light mode's. The scanner, the wallet database, the rewinds and the
+  checks of R39.8.0n do not change.
+- **The walk rows for free.** The same pass writes the walk-cache rows of R39.11.5B.9 for every
+  transaction of the block, the transparent-only ones included, from the bytes it already holds. The
+  block walk then needs no transaction read inside the synced range to decide "not spent". A row
+  holds the previous outputs and the scripts, not the bytes. When a row shows a spend, the walk reads
+  the row's block again with `getblock` at the row's height and takes the spending transaction from
+  it, for the secret and for the answer.
+- **The start.** The sync start works as in Light mode (a date or a height, R39.8.0h). The start's
+  tree state comes from the node's `z_gettreestate`. The reference has no such control, so this is a
+  local, additive divergence.
+- **One height authority.** The node's tip (`getblockcount`) is the tip for confirmations, expiry and
+  the builder's target height, with a fresh read where R39.11.10a asks for one in Light mode.
+  Balance and history follow the scanned height, as in Light mode.
+- **Sends.** They are built locally from the wallet database and broadcast with `sendrawtransaction`.
+  The in-flight exclusion of §39.8.0.7 applies unchanged.
+- **Pending receipts.** The mempool poll of R39.8.0ai reads the node's `getrawmempool`, then each new
+  transaction once with `getrawtransaction`. A pending receipt is reported as in Light mode
+  (R39.8.0ag). The reference reports none, so this is a local divergence, and the compatibility notes
+  say so.
+- **Swaps.** The block walk of §39.11.5B runs with the node as its only endpoint.
+  - A recovery's "not spent" and the spend watch's final check (R39.11.5B.5(c) and (d)) are answered
+    from the node alone, by the design principle above, when every block of the window passed the
+    Merkle check and the node reports that it is synced.
+  - **Already sent.** After the own-send record, the wallet source of R39.11.5B.8 reads the node's
+    mempool. The node returns whole transactions with every nullifier, so its mempool condition is
+    evidence in native mode, and the check of the block-walk plan's step 2 that a `lightwalletd`
+    server delivers its mempool does not apply to the node.
+  - **The next source for already sent.** Native mode has no address index and no Electrum, the later
+    sources of R39.11.5B.1. When R39.11.5B.8 gives no answer (for example, a wallet start above the
+    window), the next source is the funding match of R39.11.5B.4 over the blocks from the swap's start
+    block to the tip, read whole, plus the node's mempool. It answers "sent" on a match. It answers
+    "not sent" when every block of that range was read and checked and the mempool read completed
+    with no match.
+  - The spend watch polls the node.
+  - The transaction-index probe of R39.11.5B.6 is not needed.
+- **The transaction index is not needed.** Every question finds its transactions in whole blocks or
+  in the mempool:
+  - **The walk.** Inside the synced range, the rows written from the raw blocks answer it, and a spend
+    they show is taken from its block, read again whole. Outside the synced range (a recovery of a
+    swap older than the wallet), the window's blocks are read whole with `getblock`.
+  - **The window's start.** It is the funding transaction's mined height when the walk rows or the
+    swap record know it. Otherwise it is the swap's start block, which the swap record keeps
+    (R39.11.5B.8 uses it too). A funding transaction is then found in the blocks it reads.
+  - **Already sent.** A "sent" answer takes the payment's bytes from the wallet database or from its
+    mined block, read whole.
+  - **Confirmations and the counterparty's payment.** The height of a transaction the swap waits for
+    comes from the blocks the sync reads.
+  - **The mempool.** `getrawmempool` and `getrawtransaction` for a mempool transaction, which the node
+    serves from its mempool.
+  - **History.** Its rows come from the wallet database and the node's own records, as in Light mode.
+    Nothing is fetched.
+  - **The scope.** This covers the wallet and the swap paths. An RPC that takes an arbitrary mined
+    transaction that is not the wallet's would still use `getrawtransaction`, and with it the index.
+    Pirate's node keeps the index on.
+- **Ironwood activation from the node** (drafted on 2026-10-26, never built):
   1. A configured `ironwood_activation_height` is used as is.
-  2. Otherwise, before a transaction is built, read the node's `getblockchaininfo`. An Ironwood
+  2. Otherwise, before a transaction is built, the node's `getblockchaininfo` is read. An Ironwood
      entry among its network upgrades that carries an activation height is recorded as the
      discovered height.
-  3. Otherwise, the node's consensus branch for the next block decides as the light-mode server
+  3. Otherwise, the node's consensus branch for the next block decides, as the Light-mode server
      branch does (ch.39 R39.6.4(c)). Ironwood's branch means active from the tip; another known
      branch means not yet active.
   4. Anything unreadable or not understood refuses the build with
-     `BuilderHeightError::IronwoodActivation`. Native mode never guesses, and never builds
-     version 4 once the node reports Ironwood's branch.
-- **Lifting the refusal of R39.11.1a**, with a live activation, a send, and a swap on mainnet as
-  evidence.
+     `BuilderHeightError::IronwoodActivation`. Native mode never guesses, and never builds version 4
+     once the node reports Ironwood's branch.
+- **The node connection** (maintainer, 2027-01-02).
+  - **Local node.** The credentials and the port come from the node's configuration file, as today.
+  - **A node on another host** (another machine of the LAN, a container or a virtual machine): the
+    activation request names the host, the port and the credentials, because the configuration file
+    is not on this machine. A plain-HTTP connection to a host other than this machine is allowed. It
+    logs one warning per activation saying that the credentials travel unencrypted, and is never
+    refused.
+  - Every request has a timeout. A node that is down or hangs shows a `TemporaryError` status
+  with its reason during activation and a log line after it. A send that waits for a sync round has a
+  bound.
+- **What is dropped.** The node-wallet calls of the old native client (`z_getbalance`,
+  `z_listunspent`, `z_sendmany`, `z_importkey`) and the old commitment-tree loop are not used by the
+  new native mode, and are removed with it.
+- **The end of the refusal.** R39.11.1a is lifted only after a live activation, a send, a swap in
+  each role and a recovery on mainnet.
+
+#### Steps
+
+Each step is its own pull request, stays green on its own, and keeps R39.11.1a in force until step 4.
+The Ironwood wallet core comes first (the note of 2026-12-30 above), and step 3 needs the walk of the
+block-walk plan's step 3 ([`arrr-htlc-lightwalletd-txwalk`](arrr-htlc-lightwalletd-txwalk.md)).
+
+0. **Measurements and CRD rules.** On a local Pirate node: `getblock` at verbosity 0 per second and in
+   bytes, over a mainnet range with version-6 blocks; Pirate's version-6 identifier rule and the Merkle
+   check on version-4 and version-6 blocks; `z_gettreestate` with its pointer to an earlier block; the
+   shape of `getblockchaininfo`'s upgrades and the field that says the node is synced; `getrawmempool`.
+   Then the native rules as a Reloaded-original section of ch.39.
+1. **The block source and the wallet.** The node client with timeouts and a configured host, the block
+   read and its checks, the compact form and the walk rows, the start from a tree state, the statuses,
+   and the height authority. Balance and history. Tests against scripted node answers and recorded
+   mainnet blocks.
+2. **Sends.** Withdraw, the in-flight exclusion with the §39.8.0.7 harness, the pending receipts from
+   the node's mempool, and the Ironwood activation from the node.
+3. **Swaps.** The block walk with the node as the source and its answers from the node alone, the
+   window's start, the already-sent read, the spend watch, recovery, and the taker's start check.
+4. **The lift.** R39.11.1a lifted, the compatibility and operator documents, and the lab rows on
+   mainnet: an activation from a recent start; a withdrawal; a swap as maker and as taker; a
+   recovery; a node stopped during the sync; a block with version-6 transactions.
+
+#### Size and risks
+
+- **Effort:** about 14–19 working days for steps 0–4, plus the lab rows: step 0 2 days, step 1 4–6,
+  step 2 3–4, step 3 3–5, step 4 2.
+- **Sync cost.** A start far back reads every block once. The step-0 measurement decides whether a
+  fresh wallet needs a recent start by default.
+- **Decoding.** Every transaction of every block is decoded, not only the shielded ones, so any
+  version the reader cannot read stops the sync at that block. The step-0 range and the recorded
+  blocks of step 1 cover the versions on mainnet.
+- **The node must be synced.** A node that is still catching up serves an old tip. The node's sync
+  state is read before a swap question is answered, and a node that is not synced gives no answer.
+  Step 0 confirms which field of `getblockchaininfo` says so.
+
+#### Answered questions (maintainer, 2027-01-02)
+
+1. **A recovery's "not spent" from one node.** The own synced node is enough, as the general design
+   principle above says. The Merkle-root check stays.
+2. **A node without a transaction index.** Dropped: native mode needs no index (section "The
+   transaction index is not needed"). ARRR is the only coin of the family in the coins file, and its
+   node keeps the index anyway.
+3. **One wallet database for both modes.** Shared, as in the reference. A change of mode is handled
+   like a change of the sync start (R39.8.0h).
+4. **The node's host.** A configured host is allowed, plain HTTP included, with a warning in the log
+   (section "The node connection").
 
 ### 2. The Ironwood pool
 
@@ -191,7 +367,7 @@ transaction from the light endpoint.
   Ironwood tree in `TreeState.ironwoodTree`. Scanning the pool needs an adapter on this side, not a
   backend change.
 - Can native mode and light mode share one wallet database for the same seed, or must they stay
-  separate?
+  separate? *Now open question 3 of §1.*
 - Is the capability word of section 4 temporary, as the maintainer expects (Decision BO)? If
   capabilities keep being needed, a far more universal flag, for every coin and visible to users,
   needs its own analysis (CRD ch.59 D5).
