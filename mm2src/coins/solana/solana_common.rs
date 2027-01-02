@@ -14,6 +14,10 @@ pub fn lamports_to_sol(lamports: u64) -> BigDecimal { units_to_amount(lamports, 
 /// The length in bytes of a Solana public key, and so of an address once base58-decoded.
 const SOLANA_PUBKEY_LEN: usize = 32;
 
+/// The data size in bytes of a wallet's own (system) account: what its rent-exempt minimum is quoted for (CRD ch.40
+/// R40.6B.10, the finding "No rent guard on SOL"; R40.6D.14).
+pub const WALLET_ACCOUNT_LEN: usize = 0;
+
 /// `validateaddress` (CRD ch.40 §40.6B.5, D40.6B.1 option (b)): valid iff the text is base58 that decodes to exactly
 /// 32 bytes. The text is not required to be 44 characters or to lie on the curve: a 32-byte key encodes to 32..=44
 /// characters, and a program-derived address is off the curve by construction. An invalid answer carries a reason.

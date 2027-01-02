@@ -1333,7 +1333,8 @@ impl SolanaCoin {
     }
 
     /// The SOL a node must hold to be admitted to a swap as `side` (R40.6D.14): the sending side's payment fee, its
-    /// rent deposit and one refund's fee (and the taker fee's fee for a taker); the receiving side's claim fee.
+    /// rent deposit, one refund's fee and the rent-exempt minimum of the wallet's own account, which stays in the
+    /// wallet (and the taker fee's fee for a taker); the receiving side's claim fee.
     pub async fn swap_admission_lamports(&self, side: SwapSide) -> Result<u64, String> {
         let program = self.require_program()?;
         let overflow = || "The admission figure overflows".to_owned();
@@ -1347,9 +1348,16 @@ impl SolanaCoin {
                 let refund = self
                     .fee_of(vec![self.pricing_terms().refund_instruction(&program)])
                     .await?;
+                // Not spent, so not part of any fee answer.
+                let reserve = self
+                    .rpc()
+                    .get_minimum_balance_for_rent_exemption(crate::solana::solana_common::WALLET_ACCOUNT_LEN)
+                    .await
+                    .map_err(|e| format!("The rent-exempt minimum could not be read: {e}"))?;
                 let mut total = fee
                     .checked_add(rent)
                     .and_then(|t| t.checked_add(refund))
+                    .and_then(|t| t.checked_add(reserve))
                     .ok_or_else(overflow)?;
                 if taker_fee {
                     let fee_fee = self.sol_taker_fee_trade_fee().await?;
