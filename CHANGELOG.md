@@ -559,7 +559,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   by a split or a merge, partial fills, updates and cancels, failures, the new `reserved_by_orders` balance field and
   the lowered `spendable`, and the interface for a wallet on the same keys. A status note records that the ARRR
   servers send no mempool entries today, so a pending ARRR receipt shows only once it is mined. No code changed.
-  Detail: PR #825; plan `shielded-order-note-reservation`.
+  PR #834 adds the rules for a store that cannot be read and for the room judgement. Detail: PR #825; plan
+  `shielded-order-note-reservation`.
 - **Four statements about the shielded coin's native mode are corrected.** CRD ch.39 carried four statements that
   described a native mode built on the node's wallet: that the node accounts for its own unmined spends, so native
   mode needs no local exclusion of the notes those spends use (R39.8.0ao), that native mode counts incoming

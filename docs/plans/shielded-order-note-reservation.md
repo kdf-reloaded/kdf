@@ -299,6 +299,13 @@ first, as a Reloaded-original section of ch.39, and each code step cites it.
    behavior in this step. Tests against the real wallet database, as the note-lock harness does,
    include two rows for the existing readers: a reservation does not shrink or cancel its order, and
    a reserved order's swap starts when the free balance is zero.
+   Three things have a simpler form in this step, until the later steps replace them:
+   - the reservation ends at the first attempt to broadcast the order's own payment, and the order
+     goes on without one (step 3 reserves the change again);
+   - an update that changes the volume releases the reservation, runs today's checks and tries the
+     fit again for the new volume (step 3 brings the rules for a higher and a lower volume);
+   - a reserved note that the scanned wallet no longer holds as unspent releases its reservation,
+     and the order goes on without one (step 4 pauses the order and prepares it again).
 2. **Split and merge.** The preparing state, the split, the merge with its batch cap, own change in
    flight counted as pending funds, one self-send for the orders that prepare together, finding the
    reserved output, the announcement when the note is spendable, the conversion of a taker order, the
