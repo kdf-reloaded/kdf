@@ -6,6 +6,8 @@ use super::*;
 impl MmCoin for Qrc20Coin {
     fn is_asset_chain(&self) -> bool { utxo_common::is_asset_chain(&self.utxo) }
 
+    fn no_local_swap_key(&self) -> bool { utxo_common::no_local_swap_key(self) }
+
     fn chain_disagreement(&self) -> Option<String> { crate::utxo::electrum_chain_disagreement(&self.utxo) }
 
     /// The policy stored at activation, with the capability rule of the contract-event history (CRD ch.51 R100 item
@@ -225,6 +227,13 @@ impl MmCoin for Qrc20Coin {
 }
 
 pub(crate) async fn qrc20_withdraw(coin: Qrc20Coin, req: WithdrawRequest) -> WithdrawResult {
+    // CRD ch.38 R38.6.2a item 7: the destination becomes the 20-byte hash of a contract call, which a Taproot address
+    // does not have; it is refused by name, also when the platform coin sends to Taproot.
+    if utxo_common::is_taproot_address(&req.to) {
+        return MmError::err(WithdrawError::InvalidAddress(
+            "A QRC20 token withdraw cannot pay to a Taproot address".to_owned(),
+        ));
+    }
     let to_addr = UtxoAddress::from_str(&req.to)
         .map_err(|e| e.to_string())
         .map_to_mm(WithdrawError::InvalidAddress)?;

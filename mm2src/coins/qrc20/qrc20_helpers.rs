@@ -514,7 +514,12 @@ impl UtxoCommonOps for Qrc20Coin {
     }
 
     fn address_from_str(&self, address: &str) -> Result<UtxoAddress, String> {
-        utxo_common::checked_address_from_str(self, address)
+        let address = utxo_common::checked_address_from_str(self, address)?;
+        // CRD ch.38 R38.6.2a item 7: a QRC20 token never takes a Taproot address, whatever its coins entry carries.
+        if address.hash.is_witness_v1_program() {
+            return ERR!("A QRC20 token does not take a Taproot address: {}", address);
+        }
+        Ok(address)
     }
 
     async fn get_current_mtp(&self) -> UtxoRpcResult<u32> { utxo_common::get_current_mtp(&self.utxo).await }

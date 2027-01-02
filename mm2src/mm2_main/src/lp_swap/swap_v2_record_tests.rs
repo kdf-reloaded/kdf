@@ -33,7 +33,8 @@ const OWN_VALUE: [u8; 32] = [0x5a; 32];
 
 /// A signed UTXO transaction (from this repository's coin tests); its identifier, as the coin computes it, is
 /// [`UTXO_TX_ID`].
-const UTXO_TX_HEX: &str = "01000000017f6af57604a18438921d5a1ce0c62af7e6f372fdf8c31a654796903f613145e6030000006b483045\
+pub(super) const UTXO_TX_HEX: &str =
+    "01000000017f6af57604a18438921d5a1ce0c62af7e6f372fdf8c31a654796903f613145e6030000006b483045\
 022100c335dd0f22e047b806a9d84e02b70aab609093e960888f6f1878e605a173e3da02201c274ce4983d8e519a47c4bd17aeca897b084954ce7\
 a9d77033100e06aa999304121036879df230663db4cd083c8eeb0f293f46abc460ad3c299b0089b72e6d472202cffffffff0280969800000000001\
 976a914eed5d3ad264ffc68fc0a6454e1696a30d8f405be88acbe0dae00000000001976a9148cfffc2409d063437d6aa8b75a009b9ba51b71fc88ac\
@@ -688,6 +689,116 @@ fn t52_26_every_event_and_every_reason_discriminant_reads() {
     assert!(events_from_json::<MakerSwapEvent>(&array.to_string(), &fee_coins).is_err());
 }
 
+/// The reasons this node writes for a failed read of the first state (CRD ch.52 R12): those of the maker's list
+/// (R22) and those of the taker's list (R36), each with its text.
+fn start_read_reasons(swap_type: u8) -> [(&'static str, AbortReason); 4] {
+    let text = || "a read error".to_owned();
+    let fee_reasons = if swap_type == MAKER_SWAP_V2_TYPE {
+        [
+            (
+                "FailedToGetMakerPaymentFee",
+                AbortReason::FailedToGetMakerPaymentFee(text()),
+            ),
+            (
+                "FailedToGetTakerPaymentSpendFee",
+                AbortReason::FailedToGetTakerPaymentSpendFee(text()),
+            ),
+        ]
+    } else {
+        [
+            (
+                "FailedToGetTakerPaymentFee",
+                AbortReason::FailedToGetTakerPaymentFee(text()),
+            ),
+            (
+                "FailedToGetMakerPaymentSpendFee",
+                AbortReason::FailedToGetMakerPaymentSpendFee(text()),
+            ),
+        ]
+    };
+    let [send_fee, receive_fee] = fee_reasons;
+    [
+        (
+            "FailedToGetMakerCoinBlock",
+            AbortReason::FailedToGetMakerCoinBlock(text()),
+        ),
+        (
+            "FailedToGetTakerCoinBlock",
+            AbortReason::FailedToGetTakerCoinBlock(text()),
+        ),
+        send_fee,
+        receive_fee,
+    ]
+}
+
+/// CRD ch.52 R12 with §52.10A items 4 and 7: the `Aborted` event of each first-state read reason is appended in the
+/// reference form (a one-member object with the text), reads back with the same reason, and the record refuses
+/// resume, for both roles.
+#[test]
+fn every_start_read_reason_is_written_in_the_reference_form_and_refuses_resume() {
+    let ctx = node();
+    for swap_type in [MAKER_SWAP_V2_TYPE, TAKER_SWAP_V2_TYPE] {
+        for (discriminant, reason) in start_read_reasons(swap_type) {
+            let uuid = Uuid::new_v4();
+            let recreate_ctx = SwapRecreateCtx {
+                maker_coin: utxo_coin(&ctx, "M"),
+                taker_coin: utxo_coin(&ctx, "T"),
+            };
+            let refused = if swap_type == MAKER_SWAP_V2_TYPE {
+                insert_row(&ctx, &uuid, &reference_maker_row(SecretHashAlgo::DHASH160, false));
+                let mut storage = MakerSwapStorage::new(ctx.clone());
+                let aborted = MakerSwapEvent::Aborted { reason: reason.clone() };
+                block_on(storage.store_event(uuid, aborted.clone())).unwrap();
+                let repr = block_on(storage.get_repr(uuid)).unwrap();
+                assert_eq!(
+                    repr.events.last().map(|e| serde_json::to_value(e).unwrap()),
+                    Some(serde_json::to_value(&aborted).unwrap()),
+                    "{discriminant}"
+                );
+                block_on(MakerSwapStateMachine::recreate_machine(
+                    uuid,
+                    storage,
+                    repr,
+                    recreate_ctx,
+                ))
+                .err()
+                .map(|e| e.to_string())
+            } else {
+                insert_row(&ctx, &uuid, &reference_taker_row(SecretHashAlgo::DHASH160, false));
+                let mut storage = TakerSwapStorage::new(ctx.clone());
+                let aborted = TakerSwapEvent::Aborted { reason: reason.clone() };
+                block_on(storage.store_event(uuid, aborted.clone())).unwrap();
+                let repr = block_on(storage.get_repr(uuid)).unwrap();
+                assert_eq!(
+                    repr.events.last().map(|e| serde_json::to_value(e).unwrap()),
+                    Some(serde_json::to_value(&aborted).unwrap()),
+                    "{discriminant}"
+                );
+                block_on(TakerSwapStateMachine::recreate_machine(
+                    uuid,
+                    storage,
+                    repr,
+                    recreate_ctx,
+                ))
+                .err()
+                .map(|e| e.to_string())
+            };
+            assert_eq!(
+                stored_events(&ctx, &uuid).last(),
+                Some(&event("Aborted", json!({ "reason": { discriminant: "a read error" } }))),
+                "{discriminant}"
+            );
+            match refused {
+                Some(error) => assert!(
+                    error.contains("Cannot recreate from Aborted"),
+                    "{discriminant}: the recreate error names the Aborted record"
+                ),
+                None => panic!("{discriminant}: the aborted record resumed"),
+            }
+        }
+    }
+}
+
 // T27 --------------------------------------------------------------------------
 
 /// T27: the row a swap of this node writes has rational amounts, the reference code and 32 zero bytes for no own
@@ -752,6 +863,7 @@ fn t52_27_appends_keep_the_reference_form() {
                 negotiation_data,
                 taker_funding: StoredTx::with_fixed_hash(vec![0xa1; 4]),
                 maker_payment_trade_fee: StoredTradeFee::of_coin("M", MmNumber::from("0.00000274")),
+                taker_funding_arrived_at: Some(1_700_000_000),
             },
             MakerSwapEvent::Completed,
         ] {
@@ -770,6 +882,11 @@ fn t52_27_appends_keep_the_reference_form() {
                 "tx_hex": "a1a1a1a1",
                 "tx_hash": hex::encode([0xab; 32]),
             })
+        );
+        // This project's additive member, with the arrival time of the taker funding in seconds.
+        assert_eq!(
+            events[1]["event_data"]["taker_funding_arrived_at"],
+            json!(1_700_000_000)
         );
         let negotiation = events[1]["event_data"]["negotiation_data"].as_object().unwrap();
         assert!(negotiation.contains_key("taker_coin_htlc_pub_from_taker"));
@@ -1188,4 +1305,246 @@ fn t52_31_the_reclaimed_funding_secret_reads_and_is_not_printed() {
         answer["swap_data"]["events"][1]["event_data"]["reason"]["TakerFundingReclaimedSecret"],
         json!(revealed)
     );
+}
+
+// T2: the saved sends beside the record ----------------------------------------------------
+
+/// A maker row in the reference form whose last event is `TakerFundingReceived`: the state that sends the maker
+/// payment.
+fn reference_maker_row_at_the_payment(algo: SecretHashAlgo) -> FixtureRow {
+    let (mb, tb) = blocks();
+    let received = event(
+        "TakerFundingReceived",
+        json!({ "maker_coin_start_block": mb, "taker_coin_start_block": tb,
+                "negotiation_data": maker_negotiation(), "taker_funding": tx(0xa1),
+                "maker_payment_trade_fee": trade_fee("M", "0.00000274", false) }),
+    );
+    let events = json!([maker_initialized(false), maker_waiting(false), received]);
+    reference_row(MAKER_SWAP_V2_TYPE, events, algo)
+}
+
+/// Every column of the row of the swap `uuid`, as stored.
+fn whole_row(ctx: &MmArc, uuid: &Uuid) -> Vec<db_common::sqlite::rusqlite::types::Value> {
+    let conn = ctx.sqlite_connection();
+    conn.query_row(
+        "SELECT * FROM my_swaps WHERE uuid = ?1",
+        params![uuid.to_string()],
+        |row| (0..row.as_ref().column_count()).map(|i| row.get(i)).collect(),
+    )
+    .unwrap()
+}
+
+/// T2 with a record of another node: a reference taker row whose last event is `Negotiated` and a reference maker
+/// row whose last event is `TakerFundingReceived` resume at the state that sends, and the file of the saved sends
+/// answers that nothing is saved, so the state sends a new transaction, saved first.
+#[test]
+fn t52_2_a_reference_row_at_a_send_state_resumes_with_no_saved_send() {
+    use super::swap_v2_signed_store::{saved_maker_payment, saved_taker_funding, signed_sends_dir};
+
+    let ctx = node();
+    let taker_uuid = Uuid::new_v4();
+    insert_row(&ctx, &taker_uuid, &reference_taker_row(SecretHashAlgo::DHASH160, false));
+    let storage = TakerSwapStorage::new(ctx.clone());
+    let repr = block_on(storage.get_repr(taker_uuid)).unwrap();
+    assert!(matches!(repr.events.last(), Some(TakerSwapEvent::Negotiated { .. })));
+    let recreate_ctx = SwapRecreateCtx {
+        maker_coin: utxo_coin(&ctx, "M"),
+        taker_coin: utxo_coin(&ctx, "T"),
+    };
+    block_on(TakerSwapStateMachine::recreate_machine(
+        taker_uuid,
+        storage,
+        repr,
+        recreate_ctx,
+    ))
+    .unwrap();
+    assert!(block_on(saved_taker_funding(&ctx, &taker_uuid)).unwrap().is_none());
+
+    let maker_uuid = Uuid::new_v4();
+    insert_row(
+        &ctx,
+        &maker_uuid,
+        &reference_maker_row_at_the_payment(SecretHashAlgo::DHASH160),
+    );
+    let storage = MakerSwapStorage::new(ctx.clone());
+    let repr = block_on(storage.get_repr(maker_uuid)).unwrap();
+    assert!(matches!(
+        repr.events.last(),
+        Some(MakerSwapEvent::TakerFundingReceived { .. })
+    ));
+    let recreate_ctx = SwapRecreateCtx {
+        maker_coin: utxo_coin(&ctx, "M"),
+        taker_coin: utxo_coin(&ctx, "T"),
+    };
+    block_on(MakerSwapStateMachine::recreate_machine(
+        maker_uuid,
+        storage,
+        repr,
+        recreate_ctx,
+    ))
+    .unwrap();
+    assert!(block_on(saved_maker_payment(&ctx, &maker_uuid)).unwrap().is_none());
+    assert!(!signed_sends_dir(&ctx).exists(), "a resume wrote a file of saved sends");
+}
+
+/// A save of the funding and of the maker payment leaves every column of both rows, `events_json` among them,
+/// byte-identical: an older node, and a reader in the reference form, see the record of today.
+#[test]
+fn t52_2_a_saved_send_leaves_the_row_and_its_events_unchanged() {
+    use super::swap_v2_common::StoredTxPreimage;
+    use super::swap_v2_signed_store::{maker_payment_save, signed_sends_path, taker_funding_save};
+
+    let ctx = node();
+    let (taker_uuid, maker_uuid) = (Uuid::new_v4(), Uuid::new_v4());
+    insert_row(&ctx, &taker_uuid, &reference_taker_row(SecretHashAlgo::DHASH160, false));
+    insert_row(
+        &ctx,
+        &maker_uuid,
+        &reference_maker_row_at_the_payment(SecretHashAlgo::SHA256),
+    );
+    let before = (whole_row(&ctx, &taker_uuid), whole_row(&ctx, &maker_uuid));
+
+    let taker_save = taker_funding_save(&ctx, taker_uuid).unwrap().save();
+    block_on(taker_save(hex::decode(UTXO_TX_HEX).unwrap())).unwrap();
+    let preimage = StoredTxPreimage {
+        preimage: vec![0xcc; 4].into(),
+        signature: vec![0xdd; 4].into(),
+    };
+    let maker_save = maker_payment_save(&ctx, maker_uuid, preimage).unwrap().save();
+    block_on(maker_save(hex::decode(UTXO_TX_HEX).unwrap())).unwrap();
+
+    assert!(signed_sends_path(&ctx, &taker_uuid).is_file() && signed_sends_path(&ctx, &maker_uuid).is_file());
+    let after = (whole_row(&ctx, &taker_uuid), whole_row(&ctx, &maker_uuid));
+    assert_eq!(after, before, "a save changed a row");
+    let file = std::fs::read_to_string(signed_sends_path(&ctx, &taker_uuid)).unwrap();
+    assert!(!stored_columns(&ctx, &taker_uuid).3.contains(UTXO_TX_HEX) && file.contains(UTXO_TX_HEX));
+}
+
+// The premium the status shows ----------------------------------------------------------------
+
+/// The `premium` of the status answer and of the list of recent swaps for the only swap `uuid` of the node, as
+/// decimal text.
+fn shown_premiums(ctx: &MmArc, uuid: &Uuid) -> (Json, Json) {
+    let request = serde_json::from_value(json!({ "uuid": uuid })).unwrap();
+    let status = status_answer(ctx, request);
+    let recent = match block_on(super::swap_v2_rpcs::my_recent_swaps_rpc(
+        ctx.clone(),
+        serde_json::from_value(json!({})).unwrap(),
+    )) {
+        Ok(answer) => serde_json::to_value(answer).unwrap(),
+        Err(_) => panic!("the list of recent swaps fails"),
+    };
+    (
+        status["swap_data"]["premium"]["decimal"].clone(),
+        recent["swaps"][0]["swap_data"]["premium"]["decimal"].clone(),
+    )
+}
+
+/// A reference taker row whose `Initialized` event holds the premium `premium` (none when `None`), with the premium
+/// column `column`.
+fn taker_row_with_premium(premium: Option<&str>, column: &'static str) -> FixtureRow {
+    let mut initialized = taker_initialized(false);
+    if let Some(premium) = premium {
+        initialized["event_data"]["taker_premium"] = json!(premium);
+    }
+    let mut row = reference_row(
+        TAKER_SWAP_V2_TYPE,
+        json!([initialized, taker_negotiated(false)]),
+        SecretHashAlgo::DHASH160,
+    );
+    row.amounts[2] = column;
+    row
+}
+
+/// A reference maker row whose last event is `MakerPaymentSentFundingSpendGenerated`, holding the premium of the
+/// validated funding `premium` (none when `None`), with the premium column `column`.
+fn maker_row_with_premium(premium: Option<&str>, column: &'static str) -> FixtureRow {
+    let (mb, tb) = blocks();
+    let mut sent = event(
+        "MakerPaymentSentFundingSpendGenerated",
+        json!({ "maker_coin_start_block": mb, "taker_coin_start_block": tb,
+                "negotiation_data": maker_negotiation(), "maker_payment": tx(0xb1), "taker_funding": tx(0xa1),
+                "funding_spend_preimage": { "preimage": hex::encode([0xcc; 4]), "signature": hex::encode([0xdd; 4]) } }),
+    );
+    if let Some(premium) = premium {
+        sent["event_data"]["taker_funding_premium"] = json!(premium);
+    }
+    let mut row = reference_row(
+        MAKER_SWAP_V2_TYPE,
+        json!([maker_initialized(false), maker_waiting(false), sent]),
+        SecretHashAlgo::DHASH160,
+    );
+    row.amounts[2] = column;
+    row
+}
+
+/// The taker's status and list show the premium of its `Initialized` event; a record whose event has no premium, or
+/// one of zero, shows the column as before. The record is not changed by the answer.
+#[test]
+fn the_taker_status_and_list_show_the_premium_of_the_initialized_event() {
+    for (row, expected) in [
+        (taker_row_with_premium(Some("0.00000496"), "0"), "0.00000496"),
+        (taker_row_with_premium(None, "0.1"), "0.1"),
+        (taker_row_with_premium(Some("0"), "0.1"), "0.1"),
+        (taker_row_with_premium(None, "0"), "0"),
+    ] {
+        let ctx = node();
+        let uuid = Uuid::new_v4();
+        insert_row(&ctx, &uuid, &row);
+        let before = whole_row(&ctx, &uuid);
+        let (status, recent) = shown_premiums(&ctx, &uuid);
+        assert!(status == json!(expected), "the taker status shows another premium");
+        assert!(recent == json!(expected), "the taker list shows another premium");
+        assert!(whole_row(&ctx, &uuid) == before, "the answer changed the record");
+    }
+}
+
+/// The maker's status and list show the premium its `MakerPaymentSentFundingSpendGenerated` event holds; a record
+/// whose event has none, or that has no such event, shows the column as before.
+#[test]
+fn the_maker_status_and_list_show_the_premium_of_the_validated_funding() {
+    for (row, expected) in [
+        (maker_row_with_premium(Some("0.00000500"), "0"), "0.000005"),
+        (maker_row_with_premium(None, "0.1"), "0.1"),
+        (reference_maker_row(SecretHashAlgo::DHASH160, false), "0"),
+    ] {
+        let ctx = node();
+        let uuid = Uuid::new_v4();
+        insert_row(&ctx, &uuid, &row);
+        let before = whole_row(&ctx, &uuid);
+        let (status, recent) = shown_premiums(&ctx, &uuid);
+        assert!(status == json!(expected), "the maker status shows another premium");
+        assert!(recent == json!(expected), "the maker list shows another premium");
+        assert!(whole_row(&ctx, &uuid) == before, "the answer changed the record");
+    }
+}
+
+/// The maker's `MakerPaymentSentFundingSpendGenerated` event writes the premium only when it has one, and an event
+/// written without it reads as none.
+#[test]
+fn the_maker_premium_member_is_additive() {
+    let row = maker_row_with_premium(None, "0");
+    let sent = row.events[2].clone();
+    let event: MakerSwapEvent = serde_json::from_value(sent).unwrap();
+    assert!(matches!(
+        &event,
+        MakerSwapEvent::MakerPaymentSentFundingSpendGenerated {
+            taker_funding_premium: None,
+            ..
+        }
+    ));
+    let written = serde_json::to_value(&event).unwrap();
+    assert!(
+        written["event_data"].get("taker_funding_premium").is_none(),
+        "an event without the premium writes the member"
+    );
+    let row = maker_row_with_premium(Some("0.00000500"), "0");
+    let event: MakerSwapEvent = serde_json::from_value(row.events[2].clone()).unwrap();
+    assert!(matches!(
+        &event,
+        MakerSwapEvent::MakerPaymentSentFundingSpendGenerated {
+            taker_funding_premium: Some(premium),
+            ..
+        } if *premium == MmNumber::from("0.000005")
+    ));
 }

@@ -126,8 +126,8 @@ In `WatcherOps`, implemented once in `utxo_common` and wired into the three fami
   output answers "not spent", and only it does; otherwise it reads the blocks from the taker-coin start block on,
   decoded by the node (`getblock` at verbosity 2, or the block's transaction identifiers and `getrawtransaction` with
   the block hash), on later searches only the new blocks, and the mempool when the blocks hold no spend. The same search serves the wait for a spend of
-  the maker payment (D3). A failed lookup is an error or undetermined, never "not spent". A spend whose scriptSig
-  selects `OP_0` is the claim, `OP_1` the refund.
+  the maker payment (D3). A failed lookup is an error or undetermined, never "not spent". A spend is the claim or
+  the refund by the branch its script takes (CRD ch.51, status note of 2026-12-30 at the end of §51.6E).
 
 Tests: template bytes pinned (lock time, sequence, scriptSig shape, the single output) for each family and both
 fee kinds; the fee rule at the edges; secret insertion against a pinned transaction; the fee check and the payment

@@ -121,6 +121,29 @@ impl Swap {
     }
 }
 
+impl Swap {
+    /// A spend of the payment whose input script is `script_sig`.
+    pub(crate) fn spend_with_script_sig(&self, script_sig: Vec<u8>) -> UtxoTx {
+        let mut spend = self.spend(None);
+        spend.inputs[0].script_sig = script_sig.into();
+        spend
+    }
+
+    /// A claim of the payment by [`SECRET`] whose branch item is a one-byte push of a zero byte, which the script
+    /// engine reads as false as it reads `OP_0` (CRD ch.51, status note of 2026-12-30 at the end of §51.6E).
+    pub(crate) fn claim_with_a_one_byte_zero_branch_item(&self) -> UtxoTx {
+        self.spend_with_script_sig(
+            Builder::default()
+                .push_bytes(&[1; 9])
+                .push_bytes(&SECRET)
+                .push_bytes(&[0x00])
+                .push_data(&self.redeem())
+                .into_bytes()
+                .take(),
+        )
+    }
+}
+
 /// The history of the payment's script hash a server shows: the payment, and the spend when there is one.
 pub(crate) fn show_history(server: &StubServer, swap: &Swap, spend: Option<&UtxoTx>) {
     let mut history = vec![json!({"tx_hash": txid_hex(&swap.payment), "height": 100})];
@@ -669,6 +692,142 @@ fn the_every_server_look_finds_a_proof_on_a_third_server_and_ignores_the_rest() 
     });
 }
 
+/// (u6) CRD ch.51, status note of 2026-12-30 at the end of §51.6E: the decision of a server's answer for a claim
+/// whose branch item is a one-byte zero push is "claimed", with the secret hash and without it.
+#[test]
+fn the_decision_on_a_claim_with_a_one_byte_zero_branch_item_is_claimed() {
+    use crate::utxo::rpc_clients::{BlockHashOrHeight, SpentOutputInfo};
+    use crate::utxo::utxo_common::{spend_decision, SpendDecision};
+    let swap = Swap::new();
+    let claim = swap.claim_with_a_one_byte_zero_branch_item();
+    let answer = Some(SpentOutputInfo {
+        spending_tx: claim.clone(),
+        input_index: 0,
+        spent_in_block: BlockHashOrHeight::Height(101),
+    });
+    for secret_hash in [Some(swap.secret_hash.as_slice()), None] {
+        assert_eq!(
+            spend_decision(&answer, TxHashAlgo::DSHA256, secret_hash),
+            SpendDecision::Claimed(claim.hash()),
+            "secret hash given: {}",
+            secret_hash.is_some()
+        );
+    }
+    // An index outside the inputs stays the server's data problem.
+    let outside = Some(SpentOutputInfo {
+        spending_tx: claim.clone(),
+        input_index: 1,
+        spent_in_block: BlockHashOrHeight::Height(101),
+    });
+    assert_eq!(
+        spend_decision(&outside, TxHashAlgo::DSHA256, Some(&swap.secret_hash)),
+        SpendDecision::Unclassified(claim.hash())
+    );
+}
+
+/// (u6) The wait for the spend takes, from one server, a claim that proves itself from the payment alone: one whose
+/// branch item is a one-byte zero push, and one whose secret stands below an extra push.
+#[test]
+fn wait_for_spend_takes_from_one_server_a_claim_that_proves_itself_in_another_form() {
+    block_on(async {
+        let servers = start_servers(2).await;
+        let swap = Swap::new();
+        let below_an_extra_push = swap.spend_with_script_sig(
+            Builder::default()
+                .push_bytes(&[0x55; 3])
+                .push_bytes(&[1; 9])
+                .push_bytes(&SECRET)
+                .push_opcode(Opcode::OP_0)
+                .push_data(&swap.redeem())
+                .into_bytes()
+                .take(),
+        );
+        let coin = utxo_coin(&[&servers[0], &servers[1]], None);
+        for claim in [swap.claim_with_a_one_byte_zero_branch_item(), below_an_extra_push] {
+            show_history(&servers[0], &swap, Some(&claim));
+            show_history(&servers[1], &swap, None);
+            let taken = wait_for_spend(&coin, &swap, 60).await.expect("the claim is taken");
+            assert_eq!(txid_hex(&taken), txid_hex(&claim));
+        }
+    });
+}
+
+/// (u7) A claim whose branch item is a one-byte zero push, shown by two agreeing servers, is found as a claim by the
+/// UTXO, QTUM and BCH families and at output 1 of an SLP-shaped payment.
+#[test]
+fn a_claim_with_a_one_byte_zero_branch_item_is_found_in_utxo_qtum_bch_and_slp() {
+    block_on(async {
+        let servers = start_servers(2).await;
+        let swap = Swap::new();
+        let claim = swap.claim_with_a_one_byte_zero_branch_item();
+        show_history(&servers[0], &swap, Some(&claim));
+        show_history(&servers[1], &swap, Some(&claim));
+        let new_fields = || adopted_fields(&[&servers[0], &servers[1]], None);
+        let utxo = utxo_coin_from_fields(new_fields());
+        let qtum = QtumCoin::from(UtxoArc::new(new_fields()));
+        let bch = bch_coin_over_fields_for_test(new_fields());
+        for (family, found) in [
+            ("UTXO", search_spend(&utxo, &swap).await),
+            ("QTUM", search_spend(&qtum, &swap).await),
+            ("BCH", search_spend(&bch, &swap).await),
+        ] {
+            assert!(is_claimed(&found), "{family}: {found:?}");
+        }
+
+        let slp = Swap::slp_shaped();
+        let claim = slp.claim_with_a_one_byte_zero_branch_item();
+        show_history(&servers[0], &slp, Some(&claim));
+        show_history(&servers[1], &slp, Some(&claim));
+        assert!(is_claimed(&search_spend_at_htlc_output(&utxo, &slp, true).await));
+        assert!(is_claimed(&search_spend_at_htlc_output(&utxo, &slp, false).await));
+    });
+}
+
+/// (u4) A spend whose branch item reads true and whose input also pushes the preimage of the secret hash is a
+/// refund: two agreeing servers show it refunded, and shown by one server only it proves nothing, neither in the
+/// search nor in the look on every server.
+#[test]
+fn a_refund_branch_spend_that_also_pushes_the_preimage_is_a_refund_and_no_proof() {
+    block_on(async {
+        let servers = start_servers(3).await;
+        let swap = Swap::new();
+        let refund = swap.spend_with_script_sig(
+            Builder::default()
+                .push_bytes(&[1; 9])
+                .push_bytes(&SECRET)
+                .push_opcode(Opcode::OP_1)
+                .push_data(&swap.redeem())
+                .into_bytes()
+                .take(),
+        );
+        let pair = utxo_coin(&[&servers[0], &servers[1]], None);
+        show_history(&servers[0], &swap, Some(&refund));
+        show_history(&servers[1], &swap, Some(&refund));
+        assert!(matches!(
+            search_spend(&pair, &swap).await,
+            Ok(Some(FoundSwapTxSpend::Refunded(_)))
+        ));
+
+        show_history(&servers[1], &swap, None);
+        let error = search_spend(&pair, &swap).await.expect_err("not taken from one server");
+        assert!(is_undetermined(&error), "{error}");
+
+        let three = utxo_coin(&[&servers[0], &servers[1], &servers[2]], None);
+        show_history(&servers[2], &swap, None);
+        let payment_bytes = serialize(&swap.payment).take();
+        let look = three
+            .search_for_swap_tx_spend_my_on_every_server(
+                TIME_LOCK,
+                &swap.my_pub,
+                &swap.other_pub,
+                &swap.secret_hash,
+                &payment_bytes,
+            )
+            .await;
+        assert!(look.is_none(), "{look:?}");
+    });
+}
+
 /// S, in every family: an undetermined read is `Err` that the engine's test accepts.
 #[test]
 fn an_undetermined_spend_read_is_marked_in_utxo_qtum_and_bch() {
@@ -1190,13 +1349,29 @@ mod swap_v2_reads {
     use crate::{FindPaymentSpendError, FundingTxSpend, SearchForFundingSpendErr, TakerCoinSwapOpsV2};
 
     /// A spend of the output the swap's payment has at its HTLC position, in the shape of the funding's cooperative
-    /// branch (neither the timelock selector nor a 32-byte secret after the signature).
+    /// branch: `[maker sig, taker sig, OP_1, OP_0, redeem]`, the nested item true below the outer item false (CRD
+    /// ch.15, the status note of 2026-12-30 at the end of §15.5).
     fn cooperative_spend(swap: &Swap) -> UtxoTx {
         let mut spend = swap.spend(None);
         spend.inputs[0].script_sig = Builder::default()
             .push_bytes(&[1; 9])
             .push_bytes(&[2; 9])
-            .push_bytes(&[3; 9])
+            .push_opcode(Opcode::OP_1)
+            .push_opcode(Opcode::OP_0)
+            .push_data(&swap.redeem())
+            .into_bytes();
+        spend
+    }
+
+    /// A spend of the funding by its refund with the secret: `[sig, secret, OP_0, OP_0, redeem]`, both items false.
+    fn secret_refund_spend(swap: &Swap, secret: [u8; 32]) -> UtxoTx {
+        let mut spend = swap.spend(None);
+        spend.inputs[0].script_sig = Builder::default()
+            .push_bytes(&[1; 9])
+            .push_bytes(&secret)
+            .push_opcode(Opcode::OP_0)
+            .push_opcode(Opcode::OP_0)
+            .push_data(&swap.redeem())
             .into_bytes();
         spend
     }
@@ -1281,13 +1456,13 @@ mod swap_v2_reads {
                 Ok(Some(FundingTxSpend::RefundedTimelock(_)))
             ));
 
-            let secret_refund = swap.spend(Some(SECRET));
+            let secret_refund = secret_refund_spend(&swap, SECRET);
             for server in &servers {
                 show_history(server, &swap, Some(&secret_refund));
             }
             assert!(matches!(
                 search_funding(&coin, &swap).await,
-                Ok(Some(FundingTxSpend::RefundedSecret { secret, .. })) if secret == SECRET
+                Ok(Some(FundingTxSpend::RefundedSecret { secret, .. })) if secret == Some(SECRET)
             ));
         });
     }
@@ -1348,7 +1523,7 @@ mod swap_v2_reads {
         block_on(async {
             let servers = start_servers(2).await;
             let swap = Swap::new();
-            show_history(&servers[0], &swap, Some(&swap.spend(Some(SECRET))));
+            show_history(&servers[0], &swap, Some(&secret_refund_spend(&swap, SECRET)));
             show_history(&servers[1], &swap, None);
             let coin = utxo_coin(&[&servers[0], &servers[1]], None);
             assert!(matches!(
@@ -1356,7 +1531,7 @@ mod swap_v2_reads {
                 Ok(Some(FundingTxSpend::RefundedSecret { .. }))
             ));
 
-            show_history(&servers[0], &swap, Some(&swap.spend(Some([9; 32]))));
+            show_history(&servers[0], &swap, Some(&secret_refund_spend(&swap, [9; 32])));
             let error = search_funding(&coin, &swap).await.expect_err("no proof");
             assert!(is_undetermined(marker_of_rpc(&error)), "{error}");
         });

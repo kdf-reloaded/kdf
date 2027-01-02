@@ -6,7 +6,10 @@
 use super::*;
 use crate::mm2::lp_swap::legacy_claim_wait::scripted::{named_rate_of, refused_for_fee, replaced_by};
 use crate::mm2::lp_swap::recovery_record::{record_claim_variant, RecoveryBroadcast};
+use crate::mm2::lp_swap::signature_refusal::take_refused_signature_lines;
+use coins::utxo::utxo_common::SignatureRefusal;
 use coins::ClaimReplacement;
+use common::log::id_for_log;
 
 /// A node whose swap recorded the claim `tx(1)` at `at`, with the maker payment's lock time `lock`.
 fn node_with_claim_at(lock: u64, at: u64) -> Node {
@@ -167,6 +170,14 @@ fn a_taken_nonce_gets_a_fresh_taker_claim() {
         raises_fee: true,
         reads_last: true,
         raises: [replaced_by(tx(2001)), ClaimReplacement::NonceTaken].into(),
+        // A new block with every read of the height.
+        then_height: Some(Box::new({
+            let mut blocks = 0;
+            move |_| {
+                blocks += 1;
+                Ok(blocks)
+            }
+        })),
         sends: [Ok(tx(4001))].into(),
         then_read: Some(Box::new(move |now, _| match now >= entered + 700 {
             true => Ok(()),
@@ -970,4 +981,173 @@ fn the_named_minimum_reaches_the_replacement_of_the_taker() {
         None,
         Some(named_rate_of(REFUSAL, &tx(2001))),
     ]);
+}
+
+// ---- CRD ch.51 T92 (§51.6M, status note of 2026-12-30): the refusal for the signatures of a broadcast again and of a
+// fee raise ----
+
+/// A refusal of a broadcast for a signature, inside the text of the server.
+const SIGNATURE_REFUSAL: &str =
+    "node.example:50002: mandatory-script-verify-flag-failed (Signature must be zero for failed CHECK(MULTI)SIG \
+     operation)";
+/// A refusal of a broadcast for a script check that is not one of a signature: no group of the note.
+const PLAIN_REFUSAL: &str =
+    "node.example:50002: mandatory-script-verify-flag-failed (Script failed an OP_EQUALVERIFY operation)";
+
+/// The line at the error level of the taker's step `step` for a refusal of the group `refusal`.
+fn taker_line(node: &Node, step: &str, refusal: SignatureRefusal) -> String {
+    format!(
+        "Swap {} (taker {step}, ticker): {}",
+        id_for_log(&node.uuid),
+        refusal.phrase("ticker")
+    )
+}
+
+/// The answer of a replacement refused for its signatures, without a refusal for the fee before it.
+fn refused_for_signatures(refusal: SignatureRefusal) -> ClaimReplacement {
+    ClaimReplacement::RefusedForSignatures {
+        refusal,
+        fee_floor: None,
+        named_min_rate: None,
+    }
+}
+
+/// No line holds a part of the server's text.
+fn assert_no_server_text(lines: &[String]) {
+    for line in lines {
+        for part in ["node.example", "50002", "mandatory-script", "CHECK(MULTI)SIG"] {
+            assert!(!line.contains(part), "a line holds a part of the server text");
+        }
+    }
+}
+
+/// T92 items 1 to 3, taker (mutations s1, s3 and s4): in one run two broadcasts of R138 and two replacements refused
+/// for their signatures write one line of each step, the broadcast first; neither the broadcasts nor the raises stop.
+#[test]
+fn t92_the_taker_writes_one_line_per_step_in_a_run() {
+    utxo_coin();
+    let entered = start_clock();
+    let node = node_with_claim_at(entered + 100_000, entered);
+    held_claim();
+    take_refused_signature_lines();
+    script(Chain {
+        raises_fee: true,
+        reads_last: true,
+        broadcast_refusal: Some(SIGNATURE_REFUSAL.to_owned()),
+        then_raise: Some(Box::new(|_, _| refused_for_signatures(SignatureRefusal::SignatureType))),
+        then_read: Some(Box::new(move |now, _| match now >= entered + 2_000 {
+            true => Ok(()),
+            false => pending(),
+        })),
+        ..Default::default()
+    });
+    assert_eq!(run_with_slow_raises(&node), CONFIRMED);
+    assert_eq!(times_of("broadcast"), [600, 1500].map(|s| entered + s));
+    assert_eq!(times_of("raise"), [900, 1800].map(|s| entered + s));
+    let lines = take_refused_signature_lines();
+    assert!(
+        lines
+            == [
+                taker_line(&node, "claim broadcast", SignatureRefusal::Signature),
+                taker_line(&node, "claim fee raise", SignatureRefusal::SignatureType),
+            ],
+        "the lines are not one of each step"
+    );
+    assert_no_server_text(&lines);
+    assert!(times_of(SEND).is_empty(), "{:?}", ops());
+    assert!(variants_of_the_record(&node).is_empty());
+}
+
+/// What a run of the taker's stage on a UTXO coin without raises did when the servers refuse every broadcast of R138
+/// with `refusal`: the operations, the events, the record's entries and the lines at the error level.
+fn r138_run_of_the_taker(refusal: &str) -> (Vec<String>, Vec<TakerSwapEvent>, Vec<RecoveryEntry>, Vec<String>) {
+    utxo_coin();
+    let entered = start_clock();
+    let node = node_with_claim_at(entered + 100_000, entered);
+    held_claim();
+    take_refused_signature_lines();
+    script(Chain {
+        reads_last: true,
+        broadcast_refusal: Some(refusal.to_owned()),
+        then_read: Some(Box::new(move |now, _| match now >= entered + 1_900 {
+            true => Ok(()),
+            false => pending(),
+        })),
+        ..Default::default()
+    });
+    let events = node.run(followed::QUICK);
+    let mut entries = node.entries();
+    // The two runs start at different moments of the clock.
+    for entry in entries.iter_mut() {
+        entry.started_at = 0;
+        entry.ended_at = 0;
+        entry.confirmed_at = entry.confirmed_at.map(|_| 0);
+    }
+    let ops: Vec<String> = ops()
+        .into_iter()
+        .zip(times_of_all().into_iter().map(|at| at - entered))
+        .map(|(op, at)| format!("{op} {at}"))
+        .collect();
+    (ops, events, entries, take_refused_signature_lines())
+}
+
+/// The clock at the start of every operation so far.
+fn times_of_all() -> Vec<u64> { with_chain(|c| c.op_times.clone()) }
+
+/// T92 item 1, taker (mutation s1): the broadcasts of R138 refused for their signatures write one line in the run, and
+/// otherwise the run is the one of the same script with a refusal of no group: the same operations at the same times,
+/// the same events and the same entries of the record. That refusal writes no line.
+#[test]
+fn t92_a_taker_broadcast_refused_for_its_signatures_changes_nothing_but_the_line() {
+    let (ops, events, entries, lines) = r138_run_of_the_taker(SIGNATURE_REFUSAL);
+    let (plain_ops, plain_events, plain_entries, plain_lines) = r138_run_of_the_taker(PLAIN_REFUSAL);
+    assert_eq!(lines.len(), 1, "the refused broadcasts are not named once");
+    assert!(lines[0].contains("(taker claim broadcast, ticker): "));
+    assert_no_server_text(&lines);
+    assert!(plain_lines.is_empty(), "a refusal of no group is named");
+    assert_eq!(ops.iter().filter(|op| op.starts_with("broadcast")).count(), 3);
+    assert_eq!(ops, plain_ops);
+    assert_eq!(events, plain_events);
+    assert_eq!(events, CONFIRMED);
+    assert_eq!(entries, plain_entries);
+}
+
+/// T92 item 2, taker (mutation s5): when the first replacement of an attempt was refused for its fee and the second for
+/// its signatures, the line is written and the next ask gets the first one as its floor, with the minimum it named.
+#[test]
+fn t92_the_floor_of_a_refused_fee_reaches_the_next_ask_of_the_taker() {
+    let entered = start_clock();
+    let node = node_with_claim_at(entered + 100_000, entered);
+    held_claim();
+    take_refused_signature_lines();
+    script(Chain {
+        raises_fee: true,
+        reads_last: true,
+        raises: [
+            ClaimReplacement::RefusedForSignatures {
+                refusal: SignatureRefusal::Signature,
+                fee_floor: Some(tx(3001)),
+                named_min_rate: Some(77_000),
+            },
+            replaced_by(tx(2002)),
+        ]
+        .into(),
+        then_read: Some(Box::new(move |now, bytes| {
+            match bytes == tx(2002).tx_hex() && now >= entered + 1_300 {
+                true => Ok(()),
+                false => pending(),
+            }
+        })),
+        ..Default::default()
+    });
+    assert_eq!(node.run(followed::QUICK), CONFIRMED);
+    assert_eq!(times_of("raise"), [600, 1200].map(|s| entered + s));
+    let floors: Vec<Option<Vec<u8>>> = with_chain(|c| c.raise_args.iter().map(|args| args.1.clone()).collect());
+    assert_eq!(floors, [None, Some(hex_of(3001))]);
+    assert_eq!(with_chain(|c| c.raise_rates.clone()), [None, Some(77_000)]);
+    assert!(
+        take_refused_signature_lines() == [taker_line(&node, "claim fee raise", SignatureRefusal::Signature)],
+        "the refused replacement is not named once"
+    );
+    assert_eq!(variants_of_the_record(&node), [hex_of(2002)]);
 }

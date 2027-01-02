@@ -388,6 +388,20 @@ fn orders_are_refused_for_a_watch_only_coin_and_its_token_with_and_without_the_f
     }
 }
 
+#[test]
+fn a_watch_only_coin_and_its_token_have_no_local_swap_key() {
+    // The predicate the order and swap-start refusals read: true for the public-key policy, false with a key.
+    let keyed = fixture(Chain::Iris);
+    assert!(!keyed.coin.no_local_swap_key());
+    for ledger in [false, true] {
+        for key in [secp_key(), ed25519_key()] {
+            let fx = watch_only(key, ledger);
+            assert!(fx.coin.no_local_swap_key(), "the coin, ledger {ledger}");
+            assert!(nyan(&fx).no_local_swap_key(), "the token, ledger {ledger}");
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // R36.14.17: every path that would sign with a node-held key is refused with `WatchOnlyCoin`
 // ---------------------------------------------------------------------------

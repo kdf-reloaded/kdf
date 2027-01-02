@@ -1,5 +1,6 @@
 use super::*;
 use crate::claim_fee_limit::ClaimFeeLimit;
+use crate::utxo::utxo_common::SignatureRefusal;
 use keys::Public;
 
 /// The answer of [`SwapOps::check_payment_pays_htlc`].
@@ -130,6 +131,17 @@ pub enum ClaimReplacement {
     /// The nodes answered the broadcast of a replacement and did not take it, for another reason than its fee; the
     /// next attempt comes at its time. The text names no node. Only a UTXO coin answers so (part 4).
     NotTaken(String),
+    /// The nodes refused the replacement for its signatures (CRD ch.51 §51.6M, status note of 2026-12-30, item 2):
+    /// nothing was sent, and the next attempt comes at its time. `refusal` is the group of the refusal; no text of a
+    /// node is kept. Only a UTXO coin answers so (part 4).
+    RefusedForSignatures {
+        refusal: SignatureRefusal,
+        /// The first replacement of the attempt when the nodes refused it for its fee: the fee floor of the next
+        /// attempt, as in [`ClaimReplacement::RefusedForFee`]; `None` otherwise.
+        fee_floor: Option<TransactionEnum>,
+        /// The minimum that refusal named, in base units per kilobyte; `None` without such a refusal.
+        named_min_rate: Option<u64>,
+    },
     /// Nothing was sent for another reason, such as a variant whose state could not be read or a node answer that
     /// the nonce is too low; the next attempt comes at its time. The text names no node.
     NotSent(String),
@@ -752,6 +764,21 @@ pub trait SwapOps {
         )))
     }
 
+    /// [`SwapOps::can_refund_htlc`] for the payment `payment_tx` of the swap with `secret_hash`, which is locked until
+    /// `locktime` (plan `claim-care-by-chain-time`, decision 7). The caller that asks about a payment it can name uses
+    /// this form, so that a coin whose refund depends on more than the lock time can answer by the payment itself.
+    ///
+    /// The default answers as [`SwapOps::can_refund_htlc`] does for `locktime`, so no other coin and no other caller of
+    /// that method changes.
+    async fn can_refund_htlc_of_payment(
+        &self,
+        _payment_tx: &[u8],
+        _secret_hash: &[u8],
+        locktime: u64,
+    ) -> Result<CanRefundHtlc, String> {
+        self.can_refund_htlc(locktime).compat().await
+    }
+
     /// CRD ch.39 R39.5.13. When the refund broadcast of this coin was rejected with `rejection` (the plain
     /// text of the failure) and the rejection says that the transaction is not yet final, returns the part
     /// of the node's text worth logging; the refund stage then waits and goes back to the refund gate
@@ -1192,6 +1219,36 @@ pub trait CommonSwapOpsV2: ParseCoinAssocTypes + Send + Sync + 'static {
 pub trait MakerCoinSwapOpsV2: ParseCoinAssocTypes + CommonSwapOpsV2 + Send + Sync + 'static {
     async fn send_maker_payment_v2(&self, args: SendMakerPaymentArgs<'_, Self>) -> Result<Self::Tx, TransactionErr>;
 
+    /// The maker payment of [`MakerCoinSwapOpsV2::send_maker_payment_v2`], with its bytes saved before they are
+    /// broadcast (CRD ch.52 R4 and R8, on the model of ch.51 R27a). The coin builds and signs the payment as
+    /// `send_maker_payment_v2` does, calls `save` with the signed bytes, and broadcasts only once `save` has answered
+    /// `Ok`; when it answers an error, nothing is broadcast and the send ends with an error that keeps no
+    /// transaction. A coin that signs again within the same send (the UTXO repeat at a raised fee rate) calls `save`
+    /// again before that broadcast. A broadcast that a node answers as already known, or after which the coin's nodes
+    /// show the transaction, counts as sent.
+    ///
+    /// `None` says that the coin has no such send, which is the default: the swap then sends through
+    /// `send_maker_payment_v2`, as before. Only the standard UTXO coin saves first; other coins keep the plain send.
+    async fn send_maker_payment_v2_saved_first(
+        &self,
+        _args: SendMakerPaymentArgs<'_, Self>,
+        _save: crate::saved_fee::SaveSignedFee,
+    ) -> Option<Result<Self::Tx, TransactionErr>> {
+        None
+    }
+
+    /// Broadcasts again the maker payment whose bytes `tx_bytes` the payment step saved through
+    /// [`MakerCoinSwapOpsV2::send_maker_payment_v2_saved_first`]. Nothing is signed. A transaction the coin's nodes
+    /// show, waiting or mined, counts as sent without a broadcast; otherwise the bytes are broadcast as they are, an
+    /// "already known" answer counts as sent, and after any other error the nodes are asked once more. An error says
+    /// that the saved transaction was not sent again.
+    ///
+    /// `None` says that the coin cannot broadcast a saved payment, which is the default. Only the standard UTXO coin
+    /// can.
+    async fn broadcast_saved_maker_payment_v2(&self, _tx_bytes: &[u8]) -> Option<Result<Self::Tx, TransactionErr>> {
+        None
+    }
+
     async fn validate_maker_payment_v2(&self, args: ValidateMakerPaymentArgs<'_, Self>) -> ValidateSwapV2TxResult;
 
     async fn refund_maker_payment_v2_timelock(
@@ -1205,13 +1262,102 @@ pub trait MakerCoinSwapOpsV2: ParseCoinAssocTypes + CommonSwapOpsV2 + Send + Syn
     ) -> Result<Self::Tx, TransactionErr>;
 
     async fn spend_maker_payment_v2(&self, args: SpendMakerPaymentArgs<'_, Self>) -> Result<Self::Tx, TransactionErr>;
+
+    /// Searches the chain from `from_block` until `wait_until` (unix seconds) for the transaction that spends
+    /// `maker_payment`, the version-two maker payment, as [`TakerCoinSwapOpsV2::find_taker_payment_spend_tx`] does for
+    /// the taker payment. The taker's claim care reads it to see the maker's refund of the maker payment (claim care
+    /// by chain time, step A2). "Timed out" is a determined "not spent"; any other error leaves the read undetermined.
+    ///
+    /// The default answers undetermined at once, with the marker of [`crate::swap_evidence::undetermined`]: a family
+    /// that cannot read the spend never tells the taker that the maker payment is unspent. Only the standard UTXO coin
+    /// reads it.
+    async fn find_maker_payment_spend_tx(
+        &self,
+        _maker_payment: &Self::Tx,
+        _from_block: u64,
+        _wait_until: u64,
+    ) -> MmResult<Self::Tx, FindPaymentSpendError> {
+        MmError::err(FindPaymentSpendError::Internal(crate::swap_evidence::undetermined(
+            MAKER_PAYMENT_SPEND_NOT_READ,
+            &[],
+        )))
+    }
+
+    /// Whether `spend_tx`, a found spend of the maker payment, is by its structure the maker's own refund of that
+    /// payment, by lock time or with the taker's secret. `true` only when the structure shows it; a family that cannot
+    /// tell the kind keeps the default `false`.
+    fn is_maker_payment_refund_v2(&self, _spend_tx: &Self::Tx) -> bool { false }
 }
+
+/// The fixed reason of the default [`MakerCoinSwapOpsV2::find_maker_payment_spend_tx`].
+pub const MAKER_PAYMENT_SPEND_NOT_READ: &str = "this coin does not read the spend of a version-two maker payment";
+
 /// V2 swap operations for the **taker coin** (funding + taker payment).
 #[async_trait]
 pub trait TakerCoinSwapOpsV2: ParseCoinAssocTypes + CommonSwapOpsV2 + Send + Sync + 'static {
     async fn send_taker_funding(&self, args: SendTakerFundingArgs<'_>) -> Result<Self::Tx, TransactionErr>;
 
+    /// The funding of [`TakerCoinSwapOpsV2::send_taker_funding`], with its bytes saved before they are broadcast
+    /// (CRD ch.52 R4 and R8, on the model of ch.51 R27a). The coin builds and signs the funding as
+    /// `send_taker_funding` does, calls `save` with the signed bytes, and broadcasts only once `save` has answered
+    /// `Ok`; when it answers an error, nothing is broadcast and the send ends with an error that keeps no
+    /// transaction. A coin that signs again within the same send (the UTXO repeat at a raised fee rate) calls `save`
+    /// again before that broadcast. A broadcast that a node answers as already known, or after which the coin's nodes
+    /// show the transaction, counts as sent.
+    ///
+    /// `None` says that the coin has no such send, which is the default: the swap then sends through
+    /// `send_taker_funding`, as before. Only the standard UTXO coin saves first; other coins keep the plain send.
+    async fn send_taker_funding_saved_first(
+        &self,
+        _args: SendTakerFundingArgs<'_>,
+        _save: crate::saved_fee::SaveSignedFee,
+    ) -> Option<Result<Self::Tx, TransactionErr>> {
+        None
+    }
+
+    /// Broadcasts again the funding whose bytes `tx_bytes` the funding step saved through
+    /// [`TakerCoinSwapOpsV2::send_taker_funding_saved_first`]. Nothing is signed. A transaction the coin's nodes
+    /// show, waiting or mined, counts as sent without a broadcast; otherwise the bytes are broadcast as they are, an
+    /// "already known" answer counts as sent, and after any other error the nodes are asked once more. An error says
+    /// that the saved transaction was not sent again.
+    ///
+    /// `None` says that the coin cannot broadcast a saved funding, which is the default. Only the standard UTXO coin
+    /// can.
+    async fn broadcast_saved_taker_funding(&self, _tx_bytes: &[u8]) -> Option<Result<Self::Tx, TransactionErr>> { None }
+
     async fn validate_taker_funding(&self, args: ValidateTakerFundingArgs<'_, Self>) -> ValidateSwapV2TxResult;
+
+    /// The taker's fee of the spend of its funding into the taker payment, under its own fee policy, in coin units.
+    /// The taker funding holds it on top of the volume and the dex fee (the premium), so that the spend pays its own
+    /// fee and the taker payment holds the volume and the dex fee exactly.
+    ///
+    /// # Errors
+    ///
+    /// When the coin's fee cannot be read.
+    async fn taker_funding_spend_fee_v2(&self) -> MmResult<BigDecimal, TradePreimageError>;
+
+    /// One read of the least fee the maker takes for the spend of the taker funding, in coin units. `skip` names the
+    /// Electrum servers that already gave an error or an unreadable answer to this read; another server is asked then.
+    ///
+    /// # Errors
+    ///
+    /// [`FundingSpendMinFeeError`]: whether the read can be made again, on another server, or not at all.
+    async fn funding_spend_min_fee_v2(&self, skip: &[String]) -> Result<BigDecimal, FundingSpendMinFeeError>;
+
+    /// The premium a taker funding holds, in coin units: the value of its funding output less the exact value of the
+    /// taker payment (`trading_amount` and the dex fee's total spend). Nothing is read from the network; the maker
+    /// asks it only of a funding it has validated, to show the premium in its record.
+    ///
+    /// `None` says that the coin has no such premium or the funding does not show one, which is the default. Only
+    /// the standard UTXO coin answers it.
+    fn taker_funding_premium_v2(
+        &self,
+        _funding_tx: &Self::Tx,
+        _dex_fee: &DexFee,
+        _trading_amount: &BigDecimal,
+    ) -> Option<BigDecimal> {
+        None
+    }
 
     async fn refund_taker_funding_timelock(&self, args: RefundTakerPaymentArgs<'_>)
         -> Result<Self::Tx, TransactionErr>;
@@ -1254,6 +1400,22 @@ pub trait TakerCoinSwapOpsV2: ParseCoinAssocTypes + CommonSwapOpsV2 + Send + Syn
     /// Refund a combined taker payment (after it was created from funding).
     async fn refund_combined_taker_payment(&self, args: RefundTakerPaymentArgs<'_>)
         -> Result<Self::Tx, TransactionErr>;
+
+    /// The address the taker pays the maker at in the spend of the taker payment, the `maker_address` of
+    /// [`GenTakerPaymentSpendArgs`]. `negotiated` is the taker-coin address the maker sent in its negotiation, as the
+    /// maker wrote it; `maker_pub` is the maker's taker-coin public key of the same negotiation. The maker builds and
+    /// checks its payout with the address it sent, so the taker maps that value and never uses its own address there.
+    /// Every family maps it in its own way; the method has no default.
+    ///
+    /// # Errors
+    ///
+    /// A fixed text, which never contains `negotiated`, when the family refuses the value: it is empty, it does not
+    /// parse, or it names a kind of address the family does not pay the maker at.
+    fn maker_payout_address_v2(
+        &self,
+        negotiated: &str,
+        maker_pub: &Self::Pubkey,
+    ) -> Result<Self::Address, &'static str>;
 
     /// Whether this coin can skip taker payment spend preimage validation.
     /// Returns `true` for EVM coins that don't need preimage exchange.
@@ -1309,11 +1471,22 @@ pub trait MmCoin: SwapOps + WatcherOps + MarketCoinOps + fmt::Debug + Send + Syn
 
     fn is_asset_chain(&self) -> bool;
 
-    /// The coin can be initialized, but it cannot participate in the swaps.
+    /// The coin can be initialized, but it cannot participate in the swaps: its coins-file entry says so, or this
+    /// node holds no private key that signs its swap transactions ([`MmCoin::no_local_swap_key`]).
     fn wallet_only(&self, ctx: &MmArc) -> bool {
+        if self.no_local_swap_key() {
+            return true;
+        }
         let coin_conf = coin_conf(ctx, self.ticker());
         coin_conf["wallet_only"].as_bool().unwrap_or(false)
     }
+
+    /// Whether this node holds no private key that signs this coin's swap transactions: the coin was activated under
+    /// a hardware-wallet policy or with an external signer (a browser wallet, a WalletConnect session, a public key
+    /// only). The releases of a swap (claims and refunds) fall due at times nobody chooses, so the node must sign
+    /// them by itself: such a coin is wallet-only, and a new swap with it is refused at its start. A swap that runs
+    /// already, or is resumed, never asks. Every family answers it; a family without such a policy answers `false`.
+    fn no_local_swap_key(&self) -> bool;
 
     fn withdraw(&self, req: WithdrawRequest) -> WithdrawFut;
 
@@ -1375,6 +1548,13 @@ pub trait MmCoin: SwapOps + WatcherOps + MarketCoinOps + fmt::Debug + Send + Syn
     /// is a new block, an own send, or a change of the coin's reserved places since. It sends a request only where the
     /// backend does not report new blocks by itself and a new block could change the judgement.
     async fn unconfirmed_chain_changed(&self, _last: crate::ChainRoomState) -> bool { false }
+
+    /// The value of the node's own unconfirmed change of this coin: what the coin's own transactions sent back to the
+    /// wallet and no block has mined yet (maintainer decision of 2026-12-30, Reloaded-original). It is not spendable
+    /// and never funds a swap; the sizing of the maker orders counts it as still owned, so that an order is neither
+    /// cancelled nor shrunk while a partly filled neighbor's change is on its way. Receipts from other senders are not
+    /// counted. The default, for a coin whose spendable balance already holds its unconfirmed change, is zero.
+    async fn own_unconfirmed_change(&self) -> BigDecimal { BigDecimal::from(0) }
 
     /// Reserves `places` in this coin's chain for the swap `uuid` without a check: a swap taking its places back after
     /// a restart, or a version-two swap at its start. The default keeps no ledger.
@@ -1473,6 +1653,17 @@ pub trait MmCoin: SwapOps + WatcherOps + MarketCoinOps + fmt::Debug + Send + Syn
         dex_fee_amount: BigDecimal,
         stage: FeeApproxStage,
     ) -> TradePreimageResult<TradeFee>;
+
+    /// [`Self::get_fee_to_send_taker_fee`] with the gas estimate it makes taken in `mode` (CRD ch.57, status note of
+    /// 2026-12-31 after R57.5.3b, item 6). A coin without a read cache ignores the mode.
+    async fn get_fee_to_send_taker_fee_by_mode(
+        &self,
+        dex_fee_amount: BigDecimal,
+        stage: FeeApproxStage,
+        _mode: ReadMode,
+    ) -> TradePreimageResult<TradeFee> {
+        self.get_fee_to_send_taker_fee(dex_fee_amount, stage).await
+    }
 
     /// required transaction confirmations number to ensure double-spend safety
     fn required_confirmations(&self) -> u64;

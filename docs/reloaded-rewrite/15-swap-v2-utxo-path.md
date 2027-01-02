@@ -406,6 +406,60 @@ timelock-refund alternative for the maker.
 > for the same spends. A failed median query aborts these spends before
 > signing. R14 and R15 are unchanged.
 
+> **Status note (2026-12-30, Reloaded-original, clean side; maintainer
+> decision of 2026-12-30): a version-two node reads a spend of a swap output by
+> the branches its script takes.** This note adds to §15.4, §15.5.5 and
+> §15.5.15 and applies the rule of the ch.51 status note of 2026-12-30 (end of
+> §51.6E) to the version-two scripts; the earlier text stays as written. No
+> reference input was used. It needs no Dirty Gate pass.
+>
+> - *The gap.* Three version-two readers decided a spend by fixed positions in
+>   the spending input's script. The read of how the taker funding was spent
+>   took the instruction after the first push: `OP_1` meant the refund by lock
+>   time, a direct 32-byte push meant the refund with the secret, and anything
+>   else meant the move into the taker payment. The read of a secret took only
+>   the first input, and only direct 32-byte pushes. The read of the taker's
+>   refund of the taker payment knew only one exact script. A spend that the
+>   chain accepts in another push form was then read as the wrong branch, or
+>   gave no secret, so the party that needs the secret could not claim.
+> - *The branch items.* The redeem script is the last push of the input
+>   script. Each `OP_IF` of the redeem script reads one item: the outer one the
+>   push just below the redeem script, a nested one the push below that. An
+>   item is read as the script engine reads a condition: false when it is
+>   empty or all its bytes are zero, the last byte also allowed to be `0x80`;
+>   true otherwise. Any push form counts as a push: `OP_0`, the direct pushes,
+>   `OP_PUSHDATA1/2/4`, `OP_1NEGATE` and `OP_1` to `OP_16`.
+> - *The taker funding* (`IF` lock-time refund `ELSE IF` move into the taker
+>   payment `ELSE` refund with the secret): outer item true is the refund by
+>   lock time; outer false and inner true is the move into the taker payment;
+>   both false is the refund with the secret.
+> - *The taker payment* (`IF` lock-time refund `ELSE` claim with the secret):
+>   item true is the taker's refund by lock time, false the maker's claim.
+> - *The maker payment* (`IF` lock-time refund `ELSE IF` claim with the maker's
+>   secret `ELSE` refund with the taker's secret): outer true is the maker's
+>   refund by lock time; outer false and inner true is the taker's claim; both
+>   false is the maker's refund with the taker's secret.
+> - *The secret.* A secret is any 32-byte push, in any input of the spend and in
+>   any push form, whose hash matches the hash the reader looks for (the swap's
+>   20-byte or 32-byte form, as before). A spend that takes a branch with a
+>   secret but carries no push that matches gives no secret and is read as that
+>   branch; a reader that needs the secret reports it not found, as before.
+> - *A script that does not read as pushes.* An input script with an
+>   instruction that is not a push, a truncated push, or fewer pushes than the
+>   branch items it needs plus the redeem script: the reader falls back to the
+>   secret. A push that matches the secret hash gives the branch with that
+>   secret (for the funding, the refund with the secret); otherwise the spend
+>   is read as the branch without a secret that the earlier text gave for "any
+>   other shape" (for the funding, the move into the taker payment; for the
+>   taker payment, not the taker's refund). An agreed spend never gives an
+>   error.
+> - *The self-proving read* (ch.51 R100) of a funding spend proves itself only
+>   when the branches read as the refund with the secret and a push matches
+>   the funding's secret hash.
+> - *Why.* A spend's meaning is the branch its script takes, not the bytes the
+>   usual signer writes. The rule is the one the version-one readers follow, so
+>   both protocols read a spend the same way.
+
 ## 15.6 Bound `TakerCoinSwapOpsV2` Methods
 
 The fourteen asynchronous methods plus one synchronous-flag
@@ -424,6 +478,13 @@ and the pay-to-script-hash output; (4) reuse the chapter-bound
 version-one output-generation and broadcast helpers; (5) return
 the funding transaction.
 
+> **Pointer (2026-12-30, Reloaded-original, clean side).** For a swap
+> state, the taker funding of R16 and the maker payment of R11 are signed
+> once and saved before their broadcast, and a saved transaction is
+> broadcast again as it is. See
+> [Chapter 52](52-swap-v2-state-machine.md), the status note of 2026-12-30
+> after R44. R11 and R16 are unchanged.
+
 **R17.** `validate_taker_funding` MUST: (1) parse the funding
 transaction; (2) reconstruct the expected script via the R8
 builder; (3) verify the output at the bound default index equals
@@ -435,12 +496,38 @@ mode, call the chapter-bound address-import helper for the
 pay-to-script-hash address so the node tracks spends; (6) return
 the success arm of the bound validation-result enumeration.
 
+> **Pointer (2027-01-01, Reloaded-original, clean side).** Step (4) no
+> longer asks for an exact value: the funding holds the taker payment and
+> a premium of at least the maker's minimum fee of the funding spend. See
+> the status note of 2027-01-01 after R22. R16 and R17 are unchanged as
+> written.
+
 **R18.** `refund_taker_funding_timelock` has the same shape as
 R13 but on the funding transaction, with the `TakerFunding`
 variant of the secret-hash-typed enumeration carrying the
 taker-secret-hash, and script-data `[OP_1, OP_0]` (the funding
 script's outer timelock branch is the true arm of the outer
 `OP_IF`).
+
+> **Status note (2026-12-30, Reloaded-original, clean side; maintainer
+> decision of 2026-12-30): the taker's refund of its funding by lock time
+> uses the script data `[OP_1]`.** This note replaces the script data of
+> R18; the rest of R18 stays as written. No reference input was used. It
+> needs no Dirty Gate pass.
+>
+> - *The rule.* Each `OP_IF` of the redeem script reads the item on top of
+>   the stack. The last push of the script data, the one just below the
+>   redeem script, is read by the outer `OP_IF`, and the push below it by a
+>   nested `OP_IF`. The funding script's outer timelock branch is the true
+>   arm of its outer `OP_IF`, so the script data `[OP_1]` alone selects it,
+>   as for the refunds by lock time of R13 and R24.
+> - *The input script* of this refund is therefore `[taker_sig, OP_1,
+>   redeem_script]`. Every other version-two spend keeps its script data.
+> - *Compatibility.* The taker sends this refund alone, and no peer
+>   validates it, so nothing that a peer sends or validates changes. The
+>   maker's search for the funding spend reads the new form as the refund
+>   by lock time, in this version and in earlier ones, which read the flag
+>   right after the signature.
 
 **R19.** `refund_taker_funding_secret` is the bound immediate
 refund: taker reveals her own secret on the funding script's
@@ -520,6 +607,56 @@ fee estimate.
 > fee in it lies within the band around the taker's own estimate. Chapter 39
 > §39.11.4W lists this check with the other counterparty fee checks.
 
+> **Status note (2027-01-01, Reloaded-original, clean side; maintainer's
+> decisions of 2027-01-01).** *The taker pays the spend of its funding.*
+> Before, the premium of R16 was zero, so the fee of the funding spend of
+> R21 came out of the funding and the taker payment held less than the
+> volume and the dex fee; the maker paid the difference when it spent the
+> taker payment. This note states the rule as this project now runs it.
+> No existing sentence is changed; where R16, R17, R21 or R22 says
+> otherwise, this note applies.
+>
+> 1. *The premium (R16).* The funding formula of R16 is unchanged. The
+>    premium in it is now the taker's own fee of the funding spend, read
+>    at the taker's first state: for a coin whose fee is per size, the
+>    spend-fee estimate of chapter 16 R14A over the 496 bytes of R40,
+>    under the taker's fee policy, and at least the node's minimum relay
+>    fee over those bytes, rounded down, whether or not the coin forces
+>    that fee; for a coin that follows the ZIP 317 rule, the
+>    conventional fee of the spend's shape (one pay-to-script-hash input
+>    that takes the cooperative branch, one pay-to-script-hash output).
+>    No message carries it.
+> 2. *The taker payment value.* The trading amount plus the dex fee's
+>    total spend amount, summed as an exact decimal and converted to base
+>    units once, by truncation, as R16 converts.
+> 3. *The maker's check (R17 step 4).* The funding output value must be
+>    at least the taker payment value plus a premium that is at least the
+>    maker's minimum and more than zero. A larger premium passes. The
+>    maker's minimum is the node's minimum relay fee over 496 bytes,
+>    rounded down, and zero when that fee is zero; for a ZIP 317 coin it
+>    is the fee of item 1, with no read. How the maker reads its minimum
+>    is in [Chapter 52](52-swap-v2-state-machine.md), the status note of
+>    2027-01-01 after R17.
+> 4. *The funding spend (R21 steps 2 and 3).* Its single output holds
+>    exactly the taker payment value, and its fee is the rest of the
+>    funding, the premium. The estimate of step (2) is not used. The
+>    build refuses when the taker payment value is below the coin's dust
+>    or when the funding holds nothing above it (chapter 60 R60.6.4).
+> 5. *The check of the preimage (R22 step 1).* The output value must
+>    equal the taker payment value exactly. The 10% band of R22, and its
+>    deferral under chapter 16 D5, no longer apply to the funding spend.
+>    The roles are those of the status note above: the maker builds, the
+>    taker checks.
+> 6. *Compatibility.* A version-two swap starts only between two nodes of
+>    this project that declare the key `swap_v2_1` (§15.11), and no
+>    released version declares it. A node built before this rule sends a
+>    funding without a premium, which this rule refuses before the maker
+>    pays; the taker then refunds its funding.
+>
+> The reference was not checked for this note. Tests: the UTXO tests of
+> the version-two funding premium, and chapter 52 T34 (its second status
+> note of 2027-01-01).
+
 **R23.** `sign_and_send_taker_funding_spend` (taker side, having
 received the maker's signature on top of the preimage) MUST: (1)
 re-derive the preimage transaction exactly as in R21; (2) sign
@@ -595,6 +732,29 @@ R9; (5) broadcast.
 For the chapter-16-bound `WithBurn` and `NoFee` arms, the
 preimage already carries all outputs and the maker MUST NOT
 append; see chapter 16 R18.
+
+> **Status note (2027-01-02, Reloaded-original, clean side).** *The
+> spent output of a received preimage.* A preimage travels as the bytes
+> of a transaction, which do not hold the amount or the `scriptPubKey`
+> of the output its input spends. Before the receiver of R22, R23, R27
+> and R28 hashes the preimage, it records both from the output the input
+> spends (the funding output, or the taker-payment output), for every
+> coin; an overwintered coin also records its consensus branch id. No
+> existing sentence is changed.
+>
+> 1. *Why.* The signature digests of the coins-file signature versions
+>    `fork_id` and `fork_id_rxd` (with the fork-id bit) and `witness_v0`
+>    commit to the amount, as the overwintered digests do. Recorded for
+>    overwintered coins only, the receiver hashed with the amount 0 and
+>    refused the other side's signature, and its own signature would
+>    have been over 0 as well.
+> 2. *Unchanged.* The bytes on the wire, the builders, the checks of the
+>    outputs and the digests themselves. The `base` digest does not read
+>    the amount, so its result is the same.
+>
+> Tests: the module `received_preimage_spent_output` of
+> `coins/utxo/utxo_tests.rs`, for the funding spend and both forms of
+> the taker-payment spend.
 
 **R29.** `find_taker_payment_spend_tx` MUST poll the chain from
 the caller-supplied starting block for any transaction spending
@@ -1271,3 +1431,29 @@ non-participation noted in chapter 16 R23.
   and the cleared facts of chapter 59 R59.4.7. The forbidden corpus was not
   consulted, and it needs no Dirty Gate pass. No cleared sentence was
   edited.
+- *Reloaded-original addition (2026-12-30): the status note after R18 on
+  the script data of the taker's refund of its funding by lock time.*
+  Written from this repository's own code and the script engine's public
+  rules. The forbidden corpus was not consulted, and it needs no Dirty Gate
+  pass. No cleared sentence was edited.
+- *Reloaded-original addition (2026-12-30): the pointer after R16 on the
+  funding and the maker payment saved before their broadcast.* Written
+  from this repository's own code and chapter 52. The forbidden corpus was
+  not consulted, and it needs no Dirty Gate pass. No cleared sentence was
+  edited.
+- *Reloaded-original addition (2026-12-30): the status note at the end of
+  §15.5 on reading a version-two spend by the branches its script takes.*
+  Written from this repository's own code, the script engine's public rules
+  and the ch.51 status note of 2026-12-30 (end of §51.6E). The forbidden
+  corpus was not consulted, and it needs no Dirty Gate pass. No cleared
+  sentence was edited.
+- *Reloaded-original addition (2027-01-01): the status note after R22 on
+  the taker paying the spend of its funding, and the pointer after R17.*
+  Written from the maintainer's decisions of 2027-01-01 and this
+  repository's own code. The forbidden corpus was not consulted, and it
+  needs no Dirty Gate pass. No cleared sentence was edited.
+- *Reloaded-original addition (2027-01-02): the status note after R28 on
+  the spent output of a received preimage.* Written from this repository's
+  own code and the public digest rules of the signature versions named
+  there. The forbidden corpus was not consulted, and it needs no Dirty
+  Gate pass. No cleared sentence was edited.

@@ -407,7 +407,8 @@ impl SwapOps for UtxoStandardCoin {
     /// CRD ch.51 §51.6L R138: the claim is a UTXO-based transaction.
     fn claim_is_utxo_transaction(&self) -> bool { true }
 
-    /// Plan `legacy-claim-finality-and-fee-raise`, part 4: only with the coin's `claim_replaceable`.
+    /// Plan `legacy-claim-finality-and-fee-raise`, part 4, with the maintainer's decision of 2026-12-31: on every coin
+    /// whose claims are replaceable ([`crate::utxo::UtxoCoinConf::claim_replaceable`]): every coin but KMD.
     fn raises_pending_claim_fee(&self) -> bool { self.as_ref().conf.claim_replaceable }
 
     async fn replace_pending_legacy_claim(&self, claim: crate::PendingClaimReplacement<'_>) -> crate::ClaimReplacement {
@@ -750,6 +751,8 @@ impl MarketCoinOps for UtxoStandardCoin {
 #[async_trait]
 impl MmCoin for UtxoStandardCoin {
     fn is_asset_chain(&self) -> bool { utxo_common::is_asset_chain(&self.utxo_arc) }
+
+    fn no_local_swap_key(&self) -> bool { utxo_common::no_local_swap_key(self) }
 
     fn chain_disagreement(&self) -> Option<String> { crate::utxo::electrum_chain_disagreement(&self.utxo_arc) }
 

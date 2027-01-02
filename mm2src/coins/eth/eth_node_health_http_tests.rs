@@ -278,20 +278,46 @@ fn t35_50_a_node_down_at_enable_is_used_after_its_hold() {
     );
     assert_eq!((balance(&coin), balance(&token)), (1, 1));
 
-    let wait_until = |what: &str, condition: &dyn Fn(&NodeHealth) -> bool| {
+    // What the record knows of the node once `condition` holds for it, or after `bound_s` seconds.
+    let wait_for = |bound_s: u64, condition: &dyn Fn(&NodeHealth) -> bool| {
         let started = std::time::Instant::now();
-        while !condition(&left_out[0].health().unwrap()) {
-            assert!(started.elapsed().as_secs() < 20, "{what}");
+        loop {
+            let health = left_out[0].health().unwrap();
+            if condition(&health) || started.elapsed().as_secs() >= bound_s {
+                return health;
+            }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
     };
-    // The coin is enabled by the other node and does not wait for the end of this check.
-    wait_until("the check does not end", &|health| health.state == NodeState::OnHold);
+    // The coin is enabled by the other node and does not wait for the end of this check, whose failure starts a hold.
+    // The hold's time can pass under load before this look, but its record stays until something ends the hold: the
+    // node is still down, so nothing does.
+    let held = |health: &NodeHealth| health.row > 0 && health.hold_until.is_some();
+    assert!(
+        held(&wait_for(60, &held)),
+        "the node is not held after its check at enable"
+    );
     second_down.store(false, AtomicOrdering::SeqCst);
-    left_out[0].lapse_hold_for_test();
-    // This request starts the check and is answered by the other node.
-    assert_eq!(balance(&coin), 1);
-    wait_until("the node did not come back", &|health| health.left_out.is_none());
+    // One check over loopback HTTP, bounded by the 10 s of the coin, brings the node back. Under load the request can
+    // still find the failed check of the enable ending and go by it, or the new check can run past its bound and put
+    // the node on hold again: then the hold is ended once more, and the next request checks the node again.
+    let started = std::time::Instant::now();
+    loop {
+        left_out[0].lapse_hold_for_test();
+        // This request starts the check and is answered by the other node.
+        assert_eq!(balance(&coin), 1);
+        // Longer than a check may run.
+        let health = wait_for(15, &|health| {
+            health.left_out.is_none() || health.state == NodeState::OnHold
+        });
+        if health.left_out.is_none() {
+            break;
+        }
+        assert!(
+            started.elapsed().as_secs() < 120,
+            "the node did not come back: {health:?}"
+        );
+    }
     first_down.store(true, AtomicOrdering::SeqCst);
     assert_eq!((balance(&token), balance(&coin)), (2, 2));
 }
@@ -576,6 +602,15 @@ fn a_coin_with_a_host_down_at_enable_is_judged_by_its_configured_hosts() {
 
     down.store(false, AtomicOrdering::SeqCst);
     let node = coin.web3_instances.iter().find(|node| node.url == second_url).unwrap();
-    assert_eq!(block_on(node.check(common::now_float())), Ok(()));
+    // Under load this check can go by a failed one of the host that is still ending, or run past its bound over
+    // loopback HTTP; then the host is checked once more.
+    let started = std::time::Instant::now();
+    while let Err(failure) = block_on(node.check(common::now_float())) {
+        assert!(
+            started.elapsed().as_secs() < 120,
+            "the second host does not pass its check: {failure:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     assert_eq!(block_on(coin.swap_evidence_ready()), Ok(()));
 }

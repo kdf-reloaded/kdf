@@ -33,12 +33,14 @@
 //!   [`SWAP_TX_VISIBILITY_GRACE_SECS`].
 
 use coins::lp_coinfind;
-use coins::swap_evidence::{is_mined_and_failed, is_undetermined};
-use coins::{MakerCoinSwapOpsV2, MmCoin, MmCoinEnum, ParseCoinAssocTypes, TakerCoinSwapOpsV2};
+use coins::swap_evidence::is_undetermined;
+use coins::{MakerCoinSwapOpsV2, MmCoin, MmCoinEnum, ParseCoinAssocTypes, RawTransactionRequest, TakerCoinSwapOpsV2,
+            Transaction};
 use common::executor::{spawn, Timer};
 use common::log::log_crate::Level;
-use common::log::{error, id_for_log, info, warn};
+use common::log::{debug, error, id_for_log, info, warn};
 use derive_more::Display;
+use futures::compat::Future01CompatExt;
 use futures::future::{abortable, AbortHandle};
 use mm2_core::mm_ctx::MmArc;
 use mm2_err_handle::prelude::*;
@@ -74,10 +76,137 @@ pub const SWAP_TX_VISIBILITY_POLL_SECS: f64 = 1.0;
 /// negotiation messages before aborting.
 pub const NEGOTIATION_TIMEOUT_SEC: u64 = 90;
 
+/// How long after the taker funding information arrived the maker still signs and sends its payment (seconds). It
+/// stays inside the taker's 180 s wait for the maker payment (`NEGOTIATION_TIMEOUT_SEC` plus the 90 s grace
+/// `BASIC_COMM_TIMEOUT`).
+pub const MAKER_PAYMENT_SEND_WINDOW_SECS: u64 = 150;
+
+/// How long after the taker funding information arrived the maker reads again its minimum fee of the funding spend
+/// while the read cannot be made (seconds). It stays inside the taker's 180 s wait for the maker payment
+/// (`NEGOTIATION_TIMEOUT_SEC` plus the 90 s grace `BASIC_COMM_TIMEOUT`).
+pub const FUNDING_MIN_FEE_READ_WINDOW_SECS: u64 = 60;
+
+/// The pause between two reads of the maker's minimum fee of the funding spend that could not be made (seconds).
+pub const FUNDING_MIN_FEE_READ_INTERVAL_SECS: f64 = 5.0;
+
 /// The topic prefix used for V2 swap P2P messages (canonical definition in lp_swap.rs).
 pub const SWAP_V2_PREFIX: &str = "swapv2";
 
 pub(super) fn confirmation_gate_confs(configured_confs: u64) -> u64 { configured_confs.min(1) }
+
+// The propagation gate ------------------------------------------------------
+
+/// How the propagation gate of a counterparty transaction ended (CRD ch.52 R20, R29 item 3).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum TxVisibility {
+    /// The backend showed the transaction, or answered the rebroadcast as one it already has.
+    Visible,
+    /// The window passed without the transaction being shown. `last_error` is the text of the last failed read, for
+    /// the debug log only: it may name a node, so it never goes into an event.
+    NotVisible { last_error: Option<String> },
+}
+
+/// The propagation gate (CRD ch.52 R20): reads the transaction with `read` every [`SWAP_TX_VISIBILITY_POLL_SECS`]
+/// until it is shown or [`SWAP_TX_VISIBILITY_GRACE_SECS`] have passed since the start on the clock `now_ms`, and on
+/// the first miss broadcasts it once more with `rebroadcast`, best effort.
+///
+/// `read` answers `Ok` when the backend shows the transaction; any error is a miss of that poll, never a failure of
+/// the gate. A rebroadcast answered as a transaction the backend already has, waiting or mined, counts as visible;
+/// any other answer of it changes nothing, and the next read decides.
+pub(super) async fn poll_tx_visibility<Read, ReadFut, Again, AgainFut, Sleep, SleepFut>(
+    mut read: Read,
+    rebroadcast: Again,
+    now_ms: impl Fn() -> u64,
+    mut sleep: Sleep,
+) -> TxVisibility
+where
+    Read: FnMut() -> ReadFut,
+    ReadFut: std::future::Future<Output = Result<(), String>>,
+    Again: FnOnce() -> AgainFut,
+    AgainFut: std::future::Future<Output = Result<(), String>>,
+    Sleep: FnMut(f64) -> SleepFut,
+    SleepFut: std::future::Future<Output = ()>,
+{
+    let window_ms = (SWAP_TX_VISIBILITY_GRACE_SECS * 1000.) as u64;
+    let start = now_ms();
+    let mut rebroadcast = Some(rebroadcast);
+    loop {
+        let last_error = match read().await {
+            Ok(()) => return TxVisibility::Visible,
+            Err(e) => e,
+        };
+        if let Some(rebroadcast) = rebroadcast.take() {
+            if let Err(e) = rebroadcast().await {
+                if coins::saved_fee::answer_means_already_known(&e) {
+                    return TxVisibility::Visible;
+                }
+            }
+        }
+        if now_ms().saturating_sub(start) >= window_ms {
+            return TxVisibility::NotVisible {
+                last_error: Some(last_error),
+            };
+        }
+        sleep(SWAP_TX_VISIBILITY_POLL_SECS).await;
+    }
+}
+
+/// [`poll_tx_visibility`] of `tx` on `coin`, for the swap `swap_uuid`: the read asks the coin's backend for the
+/// transaction by its id, and the rebroadcast sends the bytes this node holds. `now_ms` and `sleep` are the clock
+/// and the pause of the polls. The texts of failed reads and of a failed rebroadcast go to the debug log only.
+pub(super) async fn tx_visibility_gate<C, Tx, Sleep, SleepFut>(
+    coin: &C,
+    swap_uuid: &Uuid,
+    tx: &Tx,
+    now_ms: impl Fn() -> u64,
+    sleep: Sleep,
+) -> TxVisibility
+where
+    C: MmCoin,
+    Tx: Transaction + ?Sized,
+    Sleep: FnMut(f64) -> SleepFut,
+    SleepFut: std::future::Future<Output = ()>,
+{
+    let tx_hash = hex::encode(tx.tx_hash().0);
+    let tx_bytes = tx.tx_hex();
+    let read = || {
+        let request = RawTransactionRequest {
+            coin: coin.ticker().to_owned(),
+            tx_hash: tx_hash.clone(),
+        };
+        let shown = coin.get_raw_transaction(request).compat();
+        async move { shown.await.map(|_| ()).map_err(|e| e.to_string()) }
+    };
+    let rebroadcast = || {
+        info!(
+            "Swap {}: {} tx {} is not seen yet; it is broadcast once more",
+            id_for_log(swap_uuid),
+            coin.ticker(),
+            tx_hash
+        );
+        let sent = coin.send_raw_tx_bytes(&tx_bytes).compat();
+        async move {
+            let sent = sent.await.map(|_| ());
+            if let Err(e) = &sent {
+                debug!("Swap {}: the rebroadcast failed: {}", id_for_log(swap_uuid), e);
+            }
+            sent
+        }
+    };
+    let visibility = poll_tx_visibility(read, rebroadcast, now_ms, sleep).await;
+    if let TxVisibility::NotVisible {
+        last_error: Some(error),
+    } = &visibility
+    {
+        debug!(
+            "Swap {}: the last read of tx {} failed: {}",
+            id_for_log(swap_uuid),
+            tx_hash,
+            error
+        );
+    }
+    visibility
+}
 
 // Error / abort types --------------------------------------------------------
 
@@ -134,8 +263,11 @@ pub enum AbortReason {
     #[display(fmt = "Taker payment refund failed: {}", _0)]
     TakerPaymentRefundFailed(String),
     // The discriminants of the five reference vocabularies that the list above lacks, each with the value type of
-    // its table (CRD ch.52 §52.10A item 4, item 7.5). This node reads them from stored records and writes only
-    // `BalanceCheckFailure` itself, at the balance check of the first state (R12).
+    // its table (CRD ch.52 §52.10A item 4, item 7.5). This node reads them from stored records, and writes some of
+    // them itself. It writes the first seven at the first state of either role (R12): the two start-height reasons and
+    // the two fee-estimate reasons of the role's own list (R22, R36) for a failed read, and `BalanceCheckFailure` at
+    // the balance check. It also writes `TakerPaymentSpendNotConfirmedInTime`, when the taker's confirmed refund of
+    // the taker payment ended the maker's care of its claim (plan `claim-care-by-chain-time`, Part A).
     #[display(fmt = "Failed to get maker coin block: {}", _0)]
     FailedToGetMakerCoinBlock(String),
     #[display(fmt = "Failed to get taker coin block: {}", _0)]
@@ -219,6 +351,14 @@ pub enum AbortReason {
     FailedToSendTakerFunding(String),
     #[display(fmt = "Failed to send taker payment: {}", _0)]
     FailedToSendTakerPayment(String),
+    // This project's additions ------------------------------------------------
+    /// The taker could not read the fee of the spend of its funding, the premium the funding holds (the first state).
+    #[display(fmt = "Failed to get taker funding spend fee: {}", _0)]
+    FailedToGetTakerFundingSpendFee(String),
+    /// The maker did not send its payment: the time to send it after the taker funding arrived has passed, or the
+    /// record does not say when the funding arrived.
+    #[display(fmt = "Maker payment send window passed: {}", _0)]
+    MakerPaymentSendWindowPassed(String),
 }
 
 /// Seconds between two reads of a confirmation (CRD ch.52 R19, R33).
@@ -228,12 +368,13 @@ pub(super) const CONFIRMATION_POLL_SECS: u64 = 10;
 /// first could act (CRD ch.51 §51.6G R100 item 9).
 pub(super) const OWN_CLAIM_CONFIRMATION_WAIT_SECS: u64 = 3700;
 
-/// How many times one wait for the confirmation of the node's own claim sends the claim again.
+/// How many times one run of the care of the node's own claim sends anew a claim that was mined and failed
+/// (`v2_claim_care.rs`).
 pub(super) const MAX_CLAIM_RESENDS: u32 = 3;
 
-/// Until when the confirmation of the node's own claim is read (CRD ch.52 R19, R33; ch.51 §51.6G R100
-/// item 9): the later of `lock_time` plus 3700 seconds and 3700 seconds after `entered_at`, the moment the
-/// state was entered in its current run. `entered_at` is not stored, so a restart starts a new wait.
+/// The end of a bounded wait of a swap step on undetermined reads (CRD ch.51 §51.6G R100 item 9): the later of
+/// `lock_time` plus 3700 seconds and 3700 seconds after `entered_at`, the first unanswered read. The care of the
+/// node's own claim no longer ends here (plan `claim-care-by-chain-time`, Part A; `v2_claim_care.rs`).
 pub(super) fn own_claim_confirmation_deadline(lock_time: u64, entered_at: u64) -> u64 {
     lock_time.max(entered_at) + OWN_CLAIM_CONFIRMATION_WAIT_SECS
 }
@@ -247,100 +388,40 @@ pub(super) fn own_claim_name(ticker: &str, claim_tx_hash: Result<String, String>
     }
 }
 
-/// Writes one line of [`await_own_claim_confirmation`] to the log.
+/// Writes one line of the care of the node's own claim to the log.
 pub(super) fn log_own_claim_line(level: Level, line: String) { common::log::log_crate::log!(level, "{}", line) }
-
-/// Reads the confirmation of the node's own claim until it is read or `deadline` has passed (CRD ch.52 R19, R33).
-/// The answer is whether the confirmation was read.
-///
-/// `read` is given `deadline` as the time its attempt may wait until, and `now` is the clock in seconds. A
-/// failed attempt before `deadline` is repeated after `poll_secs`.
-///
-/// `report` receives the log lines. The first failed attempt of the wait gives one warning that names `claim`
-/// and carries no error text. The error text of a failed attempt comes from a node call and may hold what an
-/// operator keeps private, so it is reported at debug level only.
-///
-/// `sent` is the claim as it was broadcast, and `read` reads the confirmation of the claim it is given. A claim
-/// that was mined but failed (the coin marks it, see [`coins::swap_evidence::is_mined_and_failed`]) is sent
-/// again by `resend`, before the deadline, and the wait reads the claim `resend` answers from then on. A claim
-/// that is not confirmed yet is only read again. Neither leads to a refund. A wait sends the claim again at most
-/// [`MAX_CLAIM_RESENDS`] times (counted in memory, so a restart starts a new count); after that it only reads
-/// until the deadline.
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn await_own_claim_confirmation<C, F, Fut, R, RFut>(
-    claim: &str,
-    deadline: u64,
-    poll_secs: u64,
-    now: impl Fn() -> u64,
-    mut report: impl FnMut(Level, String),
-    sent: C,
-    mut read: F,
-    mut resend: R,
-) -> bool
-where
-    C: Clone,
-    F: FnMut(C, u64) -> Fut,
-    Fut: std::future::Future<Output = Result<(), String>>,
-    R: FnMut() -> RFut,
-    RFut: std::future::Future<Output = Result<C, String>>,
-{
-    let mut warned = false;
-    let mut resends = 0u32;
-    let mut current = sent;
-    loop {
-        let error = match read(current.clone(), deadline).await {
-            Ok(()) => return true,
-            Err(e) => e,
-        };
-        report(
-            Level::Debug,
-            format!("Read of the confirmation of the own {claim} failed: {error}"),
-        );
-        if now() >= deadline {
-            return false;
-        }
-        if is_mined_and_failed(&error) && resends < MAX_CLAIM_RESENDS {
-            resends += 1;
-            match resend().await {
-                Ok(again) => {
-                    current = again;
-                    report(
-                        Level::Warn,
-                        format!("The own {claim} was mined but failed; the claim is sent again"),
-                    );
-                },
-                Err(e) => report(Level::Debug, format!("Sending the own {claim} again failed: {e}")),
-            }
-        }
-        if !warned {
-            warned = true;
-            report(
-                Level::Warn,
-                format!("Confirmation of the own {claim} could not be read; it is read again every {poll_secs}s"),
-            );
-        }
-        Timer::sleep(poll_secs as f64).await;
-    }
-}
 
 /// The fixed opening phrase of the abort text of a swap whose own claim was broadcast and whose confirmation
 /// could not be read (CRD ch.52 R19, R33). By this phrase a reader of the event log tells such an abort from
 /// one with nothing committed (CRD ch.52 R44); no other abort text starts with it.
 pub const OWN_CLAIM_NOT_CONFIRMED_PHRASE: &str = "Own claim was broadcast but its confirmation could not be read: ";
 
-/// The abort text of an own claim whose confirmation could not be read: [`OWN_CLAIM_NOT_CONFIRMED_PHRASE`],
-/// then `claim`, the name [`own_claim_name`] gives. The text is stored with the swap and shown by the status
-/// RPCs, so it carries no error text of a node call.
-fn own_claim_not_confirmed_text(claim: &str) -> String { format!("{OWN_CLAIM_NOT_CONFIRMED_PHRASE}{claim}") }
+/// What the abort text of the 30-day end of the care of an own claim says after the claim's name (plan
+/// `claim-care-by-chain-time`, decision 9).
+const OWN_CLAIM_CARE_LIMIT_TEXT: &str =
+    "; it is not confirmed 30 days after the last lock time of the swap, and nothing more is sent";
 
-/// The maker's abort reason when the confirmation of its claim of the taker payment could not be read
-/// (CRD ch.52 R19).
+/// The abort text of an own claim whose care ended 30 days after the swap's last lock time:
+/// [`OWN_CLAIM_NOT_CONFIRMED_PHRASE`], then `claim`, the name [`own_claim_name`] gives, then what the end means. The
+/// text is stored with the swap and shown by the status RPCs, so it carries no error text of a node call.
+fn own_claim_not_confirmed_text(claim: &str) -> String {
+    format!("{OWN_CLAIM_NOT_CONFIRMED_PHRASE}{claim}{OWN_CLAIM_CARE_LIMIT_TEXT}")
+}
+
+/// Whether `text`, the text of a version-two swap's failed state, is that of the 30-day end of the care of its own
+/// claim ([`own_claim_not_confirmed_text`]); the manual recovery tells that end by it.
+pub(super) fn is_own_claim_care_limit_text(text: &str) -> bool {
+    text.starts_with(OWN_CLAIM_NOT_CONFIRMED_PHRASE) && text.ends_with(OWN_CLAIM_CARE_LIMIT_TEXT)
+}
+
+/// The maker's abort reason when the care of its claim of the taker payment ended 30 days after the swap's last lock
+/// time with the claim not confirmed (CRD ch.52 R19; plan `claim-care-by-chain-time`, decision 9).
 pub(super) fn maker_own_claim_not_confirmed_reason(claim: &str) -> AbortReason {
     AbortReason::InternalError(own_claim_not_confirmed_text(claim))
 }
 
-/// The taker's abort reason when the confirmation of its claim of the maker payment could not be read
-/// (CRD ch.52 R33).
+/// The taker's abort reason when the care of its claim of the maker payment ended 30 days after the swap's last lock
+/// time with the claim not confirmed (CRD ch.52 R33; plan `claim-care-by-chain-time`, decision 9).
 pub(super) fn taker_own_claim_not_confirmed_reason(claim: &str) -> AbortReason {
     AbortReason::MakerPaymentSpendNotConfirmedInTime(own_claim_not_confirmed_text(claim))
 }
@@ -957,6 +1038,11 @@ pub struct StoredMakerNegotiationData {
     pub maker_coin_swap_contract: Option<BytesJson>,
     pub taker_payment_locktime: u64,
     pub taker_funding_locktime: u64,
+    /// The taker-coin address the maker sent in its negotiation (`MakerNegotiation.taker_coin_address`), as it wrote
+    /// it, under the name the taker's stored negotiation gives the same value. `None` in a record written before the
+    /// maker stored it; then no member is written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taker_coin_maker_address: Option<String>,
 }
 
 /// Stored negotiation data from the taker side (used in taker events). The stored member names are those of the
@@ -2171,7 +2257,9 @@ impl Drop for RecoveryInFlight {
 /// `recover_funds_of_swap` for a swap of version two (CRD ch.51 §51.6D, status note of 2026-11-24): a swap that
 /// ended at the bound of its refund step runs that step once more with fresh reads, and a swap that ended at the
 /// bound of a read outside a refund step runs the refund step that holds its funds once
-/// (docs/plans/v2-recovery-of-capped-endings.md); any other ending gets the RPC's "not recoverable" answer. The
+/// (docs/plans/v2-recovery-of-capped-endings.md). A swap at the 30-day end of the care of its claim, and the taker's
+/// Lost end, is recovered when the claimed coin is of the UTXO family (claim care by chain time, step A2); any other
+/// ending gets the RPC's "not recoverable" answer. The
 /// caller holds the [`RecoveryInFlight`] guard of the swap. A send that ends with an error is noted in `trace` for the
 /// recovery record (CRD ch.51 R101).
 pub(super) async fn recover_funds_of_swap_v2(
@@ -2182,6 +2270,9 @@ pub(super) async fn recover_funds_of_swap_v2(
 ) -> Result<super::RecoveredSwap, String> {
     use super::maker_swap_v2::recover_maker_swap_v2;
     use super::taker_swap_v2::recover_taker_swap_v2;
+    // The claimed coin's family decides whether the end of a claim's care is recovered: the taker coin for the maker,
+    // the maker coin for the taker. Version two with EVM is held out of release 0.7.0.
+    use super::v2_claim_care::ClaimCareRecovery;
 
     if swap_type == super::MAKER_SWAP_V2_TYPE {
         let storage = MakerSwapStorage::new(ctx.clone());
@@ -2189,16 +2280,16 @@ pub(super) async fn recover_funds_of_swap_v2(
         let (maker_coin, taker_coin) = recovery_coins(ctx, &repr).await?;
         match (maker_coin, taker_coin) {
             (MmCoinEnum::EthCoin(m), MmCoinEnum::EthCoin(t)) => {
-                recover_maker_swap_v2(uuid, repr, storage, m, t, trace).await
+                recover_maker_swap_v2(uuid, repr, storage, m, t, ClaimCareRecovery::HeldOut, trace).await
             },
             (MmCoinEnum::UtxoCoin(m), MmCoinEnum::UtxoCoin(t)) => {
-                recover_maker_swap_v2(uuid, repr, storage, m, t, trace).await
+                recover_maker_swap_v2(uuid, repr, storage, m, t, ClaimCareRecovery::Recovered, trace).await
             },
             (MmCoinEnum::UtxoCoin(m), MmCoinEnum::EthCoin(t)) => {
-                recover_maker_swap_v2(uuid, repr, storage, m, t, trace).await
+                recover_maker_swap_v2(uuid, repr, storage, m, t, ClaimCareRecovery::HeldOut, trace).await
             },
             (MmCoinEnum::EthCoin(m), MmCoinEnum::UtxoCoin(t)) => {
-                recover_maker_swap_v2(uuid, repr, storage, m, t, trace).await
+                recover_maker_swap_v2(uuid, repr, storage, m, t, ClaimCareRecovery::Recovered, trace).await
             },
             _ => ERR!("{}", NOT_RECOVERABLE_V2),
         }
@@ -2208,16 +2299,16 @@ pub(super) async fn recover_funds_of_swap_v2(
         let (maker_coin, taker_coin) = recovery_coins(ctx, &repr).await?;
         match (maker_coin, taker_coin) {
             (MmCoinEnum::EthCoin(m), MmCoinEnum::EthCoin(t)) => {
-                recover_taker_swap_v2(uuid, repr, storage, m, t, trace).await
+                recover_taker_swap_v2(uuid, repr, storage, m, t, ClaimCareRecovery::HeldOut, trace).await
             },
             (MmCoinEnum::UtxoCoin(m), MmCoinEnum::UtxoCoin(t)) => {
-                recover_taker_swap_v2(uuid, repr, storage, m, t, trace).await
+                recover_taker_swap_v2(uuid, repr, storage, m, t, ClaimCareRecovery::Recovered, trace).await
             },
             (MmCoinEnum::UtxoCoin(m), MmCoinEnum::EthCoin(t)) => {
-                recover_taker_swap_v2(uuid, repr, storage, m, t, trace).await
+                recover_taker_swap_v2(uuid, repr, storage, m, t, ClaimCareRecovery::Recovered, trace).await
             },
             (MmCoinEnum::EthCoin(m), MmCoinEnum::UtxoCoin(t)) => {
-                recover_taker_swap_v2(uuid, repr, storage, m, t, trace).await
+                recover_taker_swap_v2(uuid, repr, storage, m, t, ClaimCareRecovery::HeldOut, trace).await
             },
             _ => ERR!("{}", NOT_RECOVERABLE_V2),
         }
@@ -2360,6 +2451,7 @@ mod tests {
             maker_payment_spend_fee: StoredTradeFee::of_coin("MAKER", MmNumber::from("0.002")),
             maker_payment_spend_headroom: MmNumber::from("0.002"),
             taker_payment_fee_reservable: Some(MmNumber::from("0.001")),
+            taker_premium: MmNumber::from(0),
         };
         let mut taker_value = serde_json::to_value(&taker_event).unwrap();
         let taker_fields = taker_value.get_mut("event_data").expect("Initialized has event_data");
@@ -2371,15 +2463,21 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("taker_payment_fee_reservable");
+        taker_fields.as_object_mut().unwrap().remove("taker_premium");
         let event: TakerSwapEvent = serde_json::from_value(taker_value).unwrap();
         match event {
             TakerSwapEvent::Initialized {
                 maker_payment_spend_headroom,
                 taker_payment_fee_reservable,
+                taker_premium,
                 ..
             } => {
                 assert_eq!(maker_payment_spend_headroom, MmNumber::from(0));
                 assert_eq!(taker_payment_fee_reservable, None);
+                assert!(
+                    taker_premium == MmNumber::from(0),
+                    "a record without the premium reads zero"
+                );
             },
             other => panic!("expected Initialized, got {other:?}"),
         }
@@ -2448,93 +2546,12 @@ mod tests {
     const NODE_ERROR: &str = "error sending request for url (https://node.example/v3/PRIVATE-KEY-MARKER)";
     const PRIVATE_MARKER: &str = "PRIVATE-KEY-MARKER";
 
-    /// A scripted confirmation read: each attempt takes the next answer and moves the clock on by `step`. The
-    /// answer is whether the confirmation was read, the number of attempts, and the reported log lines.
-    fn run_own_claim_confirmation(
-        deadline: u64,
-        start: u64,
-        step: u64,
-        answers: Vec<Result<(), String>>,
-    ) -> (bool, usize, Vec<(Level, String)>) {
-        let (confirmed, attempts, lines, _) = run_own_claim_confirmation_sending_again(deadline, start, step, answers);
-        (confirmed, attempts, lines)
-    }
-
-    /// As [`run_own_claim_confirmation`], with a scripted coin that numbers the claims it sends: the first claim
-    /// is number 0, each claim sent again the next number. Each read checks that it reads the latest claim. The
-    /// fourth value is the number of claims sent again.
-    fn run_own_claim_confirmation_sending_again(
-        deadline: u64,
-        start: u64,
-        step: u64,
-        answers: Vec<Result<(), String>>,
-    ) -> (bool, usize, Vec<(Level, String)>, usize) {
-        use std::cell::{Cell, RefCell};
-
-        let clock = Cell::new(start);
-        let attempts = Cell::new(0usize);
-        let sent_again = Cell::new(0usize);
-        let lines = RefCell::new(Vec::new());
-        let mut answers = answers.into_iter();
-        let confirmed = common::block_on(await_own_claim_confirmation(
-            "ETH claim tx hash ab12",
-            deadline,
-            0,
-            || clock.get(),
-            |level, line| lines.borrow_mut().push((level, line)),
-            0usize,
-            |claim, wait_until| {
-                assert_eq!(wait_until, deadline);
-                assert_eq!(claim, sent_again.get(), "the wait reads the latest claim");
-                attempts.set(attempts.get() + 1);
-                clock.set(clock.get() + step);
-                let answer = answers.next().expect("no further attempt is expected");
-                async move { answer }
-            },
-            || {
-                sent_again.set(sent_again.get() + 1);
-                let claim = sent_again.get();
-                async move { Ok::<usize, String>(claim) }
-            },
-        ));
-        (confirmed, attempts.get(), lines.into_inner(), sent_again.get())
-    }
-
     /// The error text of a confirmation read whose claim was mined but failed, as the coin marks it.
     fn mined_and_failed_error() -> String {
         format!(
             "{} (ETH receipt status failed)",
             coins::swap_evidence::mined_and_failed("ab12")
         )
-    }
-
-    /// A claim that was mined but failed is sent again, and the wait goes on with the new claim; nothing is
-    /// refunded (the wait ends only in a confirmation or at its deadline).
-    #[test]
-    fn own_claim_mined_and_failed_is_sent_again() {
-        let answers = vec![Err(mined_and_failed_error()), Ok(())];
-        let (confirmed, attempts, lines, sent_again) = run_own_claim_confirmation_sending_again(1000, 100, 10, answers);
-        assert!(confirmed, "the claim sent again is confirmed");
-        assert_eq!(attempts, 2, "the wait reads twice");
-        assert_eq!(sent_again, 1, "the claim is sent again once");
-        assert!(
-            lines.iter().all(|(_, line)| !line.contains("refund")),
-            "no line speaks of a refund"
-        );
-    }
-
-    /// A claim that is not confirmed yet is only read again; it is never sent again.
-    #[test]
-    fn own_claim_not_confirmed_yet_is_only_read_again() {
-        let answers = vec![
-            Err("not confirmed yet".to_string()),
-            Err(NODE_ERROR.to_string()),
-            Ok(()),
-        ];
-        let (confirmed, attempts, _, sent_again) = run_own_claim_confirmation_sending_again(1000, 100, 10, answers);
-        assert!(confirmed, "the claim is confirmed on the third read");
-        assert_eq!(attempts, 3, "the wait reads three times");
-        assert_eq!(sent_again, 0, "nothing is sent again");
     }
 
     /// A second recovery of the same swap is answered at once, and the right is given back when the first ends.
@@ -2548,31 +2565,6 @@ mod tests {
         drop(other);
         drop(first);
         drop(RecoveryInFlight::enter(uuid).expect("the right is given back"));
-    }
-
-    /// A wait sends a failed claim again at most three times; after that it only reads until the deadline.
-    #[test]
-    fn own_claim_resends_are_capped_per_wait() {
-        let answers = vec![Err(mined_and_failed_error()); 9];
-        let (confirmed, attempts, _, sent_again) = run_own_claim_confirmation_sending_again(1000, 100, 100, answers);
-        assert!(!confirmed, "the wait ends unconfirmed at the deadline");
-        assert_eq!(sent_again, 3, "the claim is sent again three times only");
-        assert!(attempts > 4, "the wait goes on reading after the cap");
-
-        let mut answers = vec![Err(mined_and_failed_error()); 4];
-        answers.push(Ok(()));
-        let (confirmed, _, _, sent_again) = run_own_claim_confirmation_sending_again(100_000, 100, 10, answers);
-        assert!(confirmed, "the last claim sent is read until it is confirmed");
-        assert_eq!(sent_again, 3);
-    }
-
-    /// A claim that was mined but failed at the deadline is not sent again, and the wait ends unconfirmed.
-    #[test]
-    fn own_claim_mined_and_failed_at_the_deadline_ends_the_wait() {
-        let answers = vec![Err(mined_and_failed_error())];
-        let (confirmed, _, _, sent_again) = run_own_claim_confirmation_sending_again(1000, 995, 10, answers);
-        assert!(!confirmed, "the wait ends unconfirmed");
-        assert_eq!(sent_again, 0, "nothing is sent again after the deadline");
     }
 
     /// A UTXO coin never marks a confirmation error as a mined claim that failed; only the marker does.
@@ -2755,6 +2747,7 @@ mod tests {
             maker_coin_swap_contract: None,
             taker_payment_locktime: 1,
             taker_funding_locktime: 2,
+            taker_coin_maker_address: None,
         }
     }
 
@@ -2796,6 +2789,7 @@ mod tests {
                 preimage: BytesJson::from(vec![0xCC]),
                 signature: BytesJson::from(vec![0xDD]),
             },
+            taker_funding_premium: None,
         };
         let received = MakerSwapEvent::TakerPaymentReceived {
             maker_coin_start_block: 1,
@@ -2920,6 +2914,145 @@ mod tests {
         }
     }
 
+    /// Claim care by chain time, step A2: the recovery takes the maker's 30-day end after `TakerPaymentSpent`, told by
+    /// the shared text of that end, and no other text after it.
+    #[test]
+    fn the_recovery_takes_the_maker_claim_care_end_by_its_text() {
+        use super::super::maker_swap_v2::{maker_claim_care_limit_state, recoverable_maker_refund};
+        use coins::eth::EthCoin;
+
+        let spent = MakerSwapEvent::TakerPaymentSpent {
+            maker_coin_start_block: 1,
+            taker_coin_start_block: 2,
+            maker_payment: StoredTx::with_fixed_hash(vec![0xAA]),
+            taker_payment: StoredTx::with_fixed_hash(vec![0xEE]),
+            taker_payment_spend: StoredTx::with_fixed_hash(vec![0xEF]),
+            negotiation_data: maker_negotiation(),
+        };
+        let at_limit = MakerSwapEvent::Aborted {
+            reason: maker_own_claim_not_confirmed_reason(&own_claim_name("RIN", Ok("ef".to_owned()))),
+        };
+        let state = maker_claim_care_limit_state::<EthCoin, EthCoin>(&[spent.clone(), at_limit.clone()])
+            .expect("the 30-day end is recovered");
+        assert_eq!(state.taker_payment_spend, StoredTx::with_fixed_hash(vec![0xEF]));
+        assert_eq!(state.maker_payment, StoredTx::with_fixed_hash(vec![0xAA]));
+        assert!(recoverable_maker_refund::<EthCoin, EthCoin>(&[spent.clone(), at_limit.clone()]).is_none());
+
+        let other_texts = [
+            format!("{OWN_CLAIM_NOT_CONFIRMED_PHRASE}RIN claim tx hash ef"),
+            "Own claim of the taker payment was not sent".to_owned(),
+            OWN_CLAIM_CARE_LIMIT_TEXT.to_owned(),
+        ];
+        for text in other_texts {
+            let events = [spent.clone(), MakerSwapEvent::Aborted {
+                reason: AbortReason::InternalError(text.clone()),
+            }];
+            assert!(
+                maker_claim_care_limit_state::<EthCoin, EthCoin>(&events).is_none(),
+                "{text}"
+            );
+        }
+        assert!(maker_claim_care_limit_state::<EthCoin, EthCoin>(std::slice::from_ref(&at_limit)).is_none());
+        assert!(maker_claim_care_limit_state::<EthCoin, EthCoin>(&[maker_refund_required(), at_limit]).is_none());
+        assert!(maker_claim_care_limit_state::<EthCoin, EthCoin>(&[spent, MakerSwapEvent::Completed]).is_none());
+    }
+
+    /// Claim care by chain time, step A2: the recovery takes the taker's 30-day end and its Lost end after
+    /// `MakerPaymentSpent`, each told by its shared text, and no other text after it.
+    #[test]
+    fn the_recovery_takes_the_taker_claim_care_ends_by_their_texts() {
+        use super::super::taker_swap_v2::{taker_claim_care_end, TakerClaimCareEnd};
+        use super::super::v2_claim_care::{taker_care_next, TakerCareNext, V2ClaimCareEnd};
+        use coins::eth::EthCoin;
+
+        let spent = TakerSwapEvent::MakerPaymentSpent {
+            maker_coin_start_block: 7,
+            taker_coin_start_block: 8,
+            maker_payment_spend: StoredTx::with_fixed_hash(vec![0xAB]),
+            negotiation_data: taker_negotiation(),
+            taker_payment: StoredTx::with_fixed_hash(vec![0xBB]),
+            maker_payment: Some(StoredTx::with_fixed_hash(vec![0xAA])),
+            taker_payment_spend: Some(StoredTx::with_fixed_hash(vec![0xBC])),
+        };
+        let aborted = |reason| TakerSwapEvent::Aborted { reason };
+        let at_limit = aborted(taker_own_claim_not_confirmed_reason(&own_claim_name(
+            "RIN",
+            Ok("ab".to_owned()),
+        )));
+        let lost = match taker_care_next(
+            V2ClaimCareEnd::Lost {
+                claim: BytesJson::from(vec![0xAB]),
+                refund: "ac".to_owned(),
+            },
+            "RIN",
+            |_| Ok("ab".to_owned()),
+        ) {
+            TakerCareNext::Aborted(reason) => aborted(reason),
+            TakerCareNext::Completed => panic!("the Lost end aborts"),
+        };
+        match taker_claim_care_end::<EthCoin, EthCoin>(&[spent.clone(), at_limit]) {
+            Some(TakerClaimCareEnd::AtLimit(state)) => {
+                assert_eq!(state.maker_payment_spend, StoredTx::with_fixed_hash(vec![0xAB]));
+                assert_eq!(state.maker_payment, Some(StoredTx::with_fixed_hash(vec![0xAA])));
+            },
+            _ => panic!("the 30-day end is recovered"),
+        }
+        assert!(matches!(
+            taker_claim_care_end::<EthCoin, EthCoin>(&[spent.clone(), lost.clone()]),
+            Some(TakerClaimCareEnd::Lost)
+        ));
+        let other_texts = [
+            format!("{OWN_CLAIM_NOT_CONFIRMED_PHRASE}RIN claim tx hash ab"),
+            "Maker payment spend was not confirmed in time".to_owned(),
+        ];
+        for text in other_texts {
+            let events = [
+                spent.clone(),
+                aborted(AbortReason::MakerPaymentSpendNotConfirmedInTime(text.clone())),
+            ];
+            assert!(taker_claim_care_end::<EthCoin, EthCoin>(&events).is_none(), "{text}");
+        }
+        // The same texts under another variant, or after another event, are not these ends.
+        let limit_text = own_claim_not_confirmed_text("RIN claim tx hash ab");
+        let events = [spent.clone(), aborted(AbortReason::InternalError(limit_text))];
+        assert!(taker_claim_care_end::<EthCoin, EthCoin>(&events).is_none());
+        assert!(taker_claim_care_end::<EthCoin, EthCoin>(&[lost]).is_none());
+        assert!(taker_claim_care_end::<EthCoin, EthCoin>(&[spent, TakerSwapEvent::Completed]).is_none());
+    }
+
+    /// Claim care by chain time, step A2: the end of a claim's care is recovered only when the claimed coin is of the
+    /// UTXO family, the taker coin for the maker and the maker coin for the taker; version two with EVM keeps the
+    /// "not recoverable" answer.
+    #[test]
+    fn the_claim_care_end_is_recovered_only_on_a_utxo_claimed_coin() {
+        let source = include_str!("swap_v2_common.rs");
+        let start = source.find("pub(super) async fn recover_funds_of_swap_v2(").unwrap();
+        let body = &source[start..start + source[start..].find("\n}\n").unwrap()];
+        for (maker, taker) in [
+            ("EthCoin", "EthCoin"),
+            ("UtxoCoin", "UtxoCoin"),
+            ("UtxoCoin", "EthCoin"),
+            ("EthCoin", "UtxoCoin"),
+        ] {
+            let arm = format!("(MmCoinEnum::{maker}(m), MmCoinEnum::{taker}(t)) => {{");
+            let care = |utxo: bool| match utxo {
+                true => "ClaimCareRecovery::Recovered",
+                false => "ClaimCareRecovery::HeldOut",
+            };
+            let maker_call = format!(
+                "recover_maker_swap_v2(uuid, repr, storage, m, t, {}, trace)",
+                care(taker == "UtxoCoin")
+            );
+            let taker_call = format!(
+                "recover_taker_swap_v2(uuid, repr, storage, m, t, {}, trace)",
+                care(maker == "UtxoCoin")
+            );
+            for call in [maker_call, taker_call] {
+                assert!(body.contains(&format!("{arm}\n                {call}.await")), "{call}");
+            }
+        }
+    }
+
     // Endings at the bound of a read outside a refund step (docs/plans/v2-recovery-of-capped-endings.md) ------
 
     /// Every reason variant that carries a text, one of each, for the endings a gate must refuse.
@@ -3008,6 +3141,7 @@ mod tests {
             maker_payment: StoredTx::with_fixed_hash(vec![0xAA]),
             taker_funding: StoredTx::with_fixed_hash(vec![0xCC]),
             funding_spend_preimage: funding_spend_preimage(),
+            taker_funding_premium: None,
         }
     }
 
@@ -3178,6 +3312,7 @@ mod tests {
             negotiation_data: maker_negotiation(),
             taker_funding: StoredTx::with_fixed_hash(vec![0xCC]),
             maker_payment_trade_fee: StoredTradeFee::of_coin("RIN", common::mm_number::MmNumber::from("0.001")),
+            taker_funding_arrived_at: None,
         };
         let refused = [
             vec![maker_payment_sent(), confirmation_bound.clone()],
@@ -3213,65 +3348,6 @@ mod tests {
         >();
     }
 
-    /// CRD ch.52 R19, R33: a confirmed own claim ends the wait at once, with nothing logged.
-    #[test]
-    fn own_claim_confirmation_succeeds_on_the_first_read() {
-        let (confirmed, attempts, lines) = run_own_claim_confirmation(1000, 100, 10, vec![Ok(())]);
-        assert!(confirmed);
-        assert_eq!(attempts, 1);
-        assert!(lines.is_empty());
-    }
-
-    /// CRD ch.52 R19, R33: a failed read before the deadline is repeated, and a later success completes.
-    #[test]
-    fn own_claim_confirmation_is_read_again_after_a_failure_before_the_deadline() {
-        let answers = vec![Err("node down".to_string()), Err("node down".to_string()), Ok(())];
-        let (confirmed, attempts, _) = run_own_claim_confirmation(1000, 100, 10, answers);
-        assert!(confirmed);
-        assert_eq!(attempts, 3);
-    }
-
-    /// CRD ch.52 R19, R33: a read that fails at or after the deadline ends the wait unconfirmed, which the
-    /// state turns into `Aborted`.
-    #[test]
-    fn own_claim_confirmation_ends_unconfirmed_once_the_deadline_has_passed() {
-        let answers = vec![Err("first".to_string()), Err("second".to_string())];
-        let (confirmed, attempts, _) = run_own_claim_confirmation(1000, 985, 10, answers);
-        assert!(!confirmed);
-        assert_eq!(attempts, 2);
-    }
-
-    /// One wait gives one warning, at its first failed read, which names the claim and carries no error text.
-    /// The error text of every failed read, the first one included, is reported at debug level only.
-    #[test]
-    fn own_claim_confirmation_warns_once_per_wait_and_keeps_error_text_at_debug_level() {
-        let answers = vec![Err(NODE_ERROR.to_string()); 4];
-        let (confirmed, attempts, lines) = run_own_claim_confirmation(1000, 965, 10, answers);
-        assert!(!confirmed);
-        assert_eq!(attempts, 4);
-
-        let warnings: Vec<&String> = lines
-            .iter()
-            .filter(|(l, _)| *l == Level::Warn)
-            .map(|(_, t)| t)
-            .collect();
-        assert_eq!(warnings.len(), 1, "{lines:?}");
-        assert!(warnings[0].contains("ETH claim tx hash ab12"), "{}", warnings[0]);
-        assert_eq!(lines[1].0, Level::Warn, "the warning follows the first failed read");
-
-        let debug: Vec<&String> = lines
-            .iter()
-            .filter(|(l, _)| *l == Level::Debug)
-            .map(|(_, t)| t)
-            .collect();
-        assert_eq!(debug.len(), 4, "{lines:?}");
-        assert!(debug.iter().all(|line| line.contains(NODE_ERROR)));
-        for (level, line) in &lines {
-            assert!(*level == Level::Debug || !line.contains(PRIVATE_MARKER), "{line}");
-            assert!(matches!(level, Level::Debug | Level::Warn));
-        }
-    }
-
     /// CRD ch.51 R100 item 9: the wait lasts 3700 seconds past the lock time, and a state entered later, as
     /// after a restart, has a full 3700 seconds.
     #[test]
@@ -3288,12 +3364,13 @@ mod tests {
         let by_hash = own_claim_not_confirmed_text(&own_claim_name("ETH", Ok("ab12".into())));
         assert_eq!(
             by_hash,
-            "Own claim was broadcast but its confirmation could not be read: ETH claim tx hash ab12"
+            "Own claim was broadcast but its confirmation could not be read: ETH claim tx hash ab12; it is not \
+             confirmed 30 days after the last lock time of the swap, and nothing more is sent"
         );
         let by_bytes = own_claim_not_confirmed_text(&own_claim_name("ETH", Err("f86b".into())));
         assert_eq!(
             by_bytes,
-            format!("{OWN_CLAIM_NOT_CONFIRMED_PHRASE}ETH claim tx bytes f86b")
+            format!("{OWN_CLAIM_NOT_CONFIRMED_PHRASE}ETH claim tx bytes f86b{OWN_CLAIM_CARE_LIMIT_TEXT}")
         );
     }
 
@@ -3301,8 +3378,6 @@ mod tests {
     #[test]
     fn own_claim_abort_reasons_carry_no_error_text() {
         let claim = own_claim_name("ETH", Ok("ab12".into()));
-        let (confirmed, _, _) = run_own_claim_confirmation(1000, 2000, 10, vec![Err(NODE_ERROR.to_string())]);
-        assert!(!confirmed);
         for reason in [
             maker_own_claim_not_confirmed_reason(&claim),
             taker_own_claim_not_confirmed_reason(&claim),
@@ -3312,7 +3387,10 @@ mod tests {
             for text in [shown, stored] {
                 assert!(!text.contains(PRIVATE_MARKER), "{text}");
                 assert!(!text.contains("url"), "{text}");
-                assert!(text.ends_with("ETH claim tx hash ab12") || text.ends_with("ETH claim tx hash ab12\"}"));
+                assert!(
+                    text.contains("ETH claim tx hash ab12; it is not confirmed 30 days after"),
+                    "{text}"
+                );
             }
         }
     }
@@ -3363,8 +3441,14 @@ mod tests {
             assert!(!source.contains("OWN_CLAIM_NOT_CONFIRMED_PHRASE"));
             assert!(!source.contains("own_claim_not_confirmed_text"));
         }
-        assert_eq!(maker.matches("maker_own_claim_not_confirmed_reason(").count(), 1);
-        assert_eq!(taker.matches("taker_own_claim_not_confirmed_reason(").count(), 1);
+        // The care of the claim builds both reasons in one place each (`v2_claim_care.rs`), and neither machine builds
+        // them itself.
+        let care = production(include_str!("v2_claim_care.rs"));
+        assert!(!care.contains(phrase));
+        assert_eq!(care.matches("maker_own_claim_not_confirmed_reason(").count(), 1);
+        assert_eq!(care.matches("taker_own_claim_not_confirmed_reason(").count(), 1);
+        assert!(!maker.contains("own_claim_not_confirmed_reason("));
+        assert!(!taker.contains("own_claim_not_confirmed_reason("));
 
         let timeouts: Vec<&str> = maker.split("AbortReason::ConfirmationTimeout(").skip(1).collect();
         assert!(!timeouts.is_empty());
@@ -4289,6 +4373,7 @@ mod tests {
             maker_coin_swap_contract: None,
             taker_payment_locktime: 1000,
             taker_funding_locktime: 2000,
+            taker_coin_maker_address: None,
         };
 
         let events = vec![
@@ -4312,6 +4397,7 @@ mod tests {
                 negotiation_data: negotiation_data.clone(),
                 taker_funding: StoredTx::with_fixed_hash(vec![0xAA]),
                 maker_payment_trade_fee: StoredTradeFee::of_coin("MAKER", MmNumber::from("0.001")),
+                taker_funding_arrived_at: None,
             },
             MakerSwapEvent::MakerPaymentSentFundingSpendGenerated {
                 maker_coin_start_block: 100,
@@ -4323,6 +4409,7 @@ mod tests {
                     preimage: BytesJson::from(vec![0xCC]),
                     signature: BytesJson::from(vec![0xDD]),
                 },
+                taker_funding_premium: None,
             },
             MakerSwapEvent::MakerPaymentRefundRequired {
                 maker_coin_start_block: 100,
@@ -4396,6 +4483,7 @@ mod tests {
                 maker_payment_spend_fee: StoredTradeFee::of_coin("MAKER", MmNumber::from("0.002")),
                 maker_payment_spend_headroom: MmNumber::from("0.002"),
                 taker_payment_fee_reservable: Some(MmNumber::from("0.001")),
+                taker_premium: MmNumber::from(0),
             },
             TakerSwapEvent::Negotiated {
                 maker_coin_start_block: 100,
@@ -4594,6 +4682,7 @@ mod tests {
                     maker_payment_spend_fee: StoredTradeFee::of_coin("MAKER", MmNumber::from("0.002")),
                     maker_payment_spend_headroom: MmNumber::from("0.002"),
                     taker_payment_fee_reservable: Some(MmNumber::from("0.001")),
+                    taker_premium: MmNumber::from(0),
                 },
                 TakerSwapEvent::Completed,
             ],
@@ -4972,6 +5061,7 @@ mod tests {
                             maker_payment_spend_fee: StoredTradeFee::of_coin("MAKER", MmNumber::from("0.002")),
                             maker_payment_spend_headroom: MmNumber::from("0.002"),
                             taker_payment_fee_reservable: Some(MmNumber::from("0.001")),
+                            taker_premium: MmNumber::from(0),
                         });
                     }
                     let storage = TakerSwapStorage::new(ctx.clone());
@@ -5151,6 +5241,7 @@ mod tests {
                 maker_payment_spend_fee: StoredTradeFee::of_coin("MAKER", MmNumber::from("0.002")),
                 maker_payment_spend_headroom: MmNumber::from("0.002"),
                 taker_payment_fee_reservable: Some(MmNumber::from("0.001")),
+                taker_premium: MmNumber::from(0),
             };
             block_on(storage.store_event(uuid, event1)).unwrap();
 
@@ -5242,6 +5333,7 @@ mod tests {
                 maker_coin_swap_contract: None,
                 taker_payment_locktime: 1000,
                 taker_funding_locktime: 2000,
+                taker_coin_maker_address: None,
             };
 
             // Append a sequence of events matching the happy path
@@ -5266,6 +5358,7 @@ mod tests {
                     negotiation_data: negotiation_data.clone(),
                     taker_funding: StoredTx::with_fixed_hash(vec![0xAA]),
                     maker_payment_trade_fee: StoredTradeFee::of_coin("MAKER", MmNumber::from("0.001")),
+                    taker_funding_arrived_at: None,
                 },
                 MakerSwapEvent::Completed,
             ];
@@ -5339,6 +5432,7 @@ mod tests {
                 maker_payment_spend_fee: StoredTradeFee::of_coin("MAKER", MmNumber::from("0.002")),
                 maker_payment_spend_headroom: MmNumber::from("0.002"),
                 taker_payment_fee_reservable: Some(MmNumber::from("0.001")),
+                taker_premium: MmNumber::from(0),
             }))
             .unwrap();
 

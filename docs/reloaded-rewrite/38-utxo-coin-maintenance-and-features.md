@@ -1776,6 +1776,123 @@ parser shall be able to **recognise** Taproot output address types returned by
 `blockchain.transaction.get`. Acceptance: withdraw to a bech32m address is
 refused; a verbose tx with a Taproot output parses without error.
 
+R38.6.2a *Withdraw to a Taproot address, send only (Reloaded-original;
+maintainer decisions of 2026-12-30; written on 2026-12-30 on the clean side,
+with no forbidden-class input. Sources: the published BIP-141, BIP-173,
+BIP-341 and BIP-350.)* For a coin that opts in (item 1), this rule replaces
+the first sentence of R38.6.2: a withdraw whose destination is a Taproot
+address is built and not refused. For every other coin the refusal of
+R38.6.2 holds, with the error of item 6. The recognition asked by the second
+sentence of R38.6.2 is not changed. Spending a Taproot output, receiving on
+a Taproot address and Taproot in swaps are not part of this rule.
+1. *A coin opts in.* A UTXO coin sends to Taproot addresses only when its
+   coins-file entry has `segwit` `true`, a `bech32_hrp`, and the key
+   `taproot_send` `true`. `taproot_send` is a boolean; an entry without it,
+   or with a value that is not a boolean, reads as `false`. The key states
+   that witness version 1 is active on the
+   coin's chain. On a chain where it is not active, an output to such an
+   address is not protected by a key, so the program holds no list of coins
+   and no default of `true`.
+2. *Decoding.* The decoding of a segwit address follows BIP-350, for every
+   coin. Witness version 0 is accepted only with the Bech32 checksum.
+   Witness version 1 is accepted only with the Bech32m checksum and only
+   with a program of 32 bytes. Each of these is refused with an error that
+   names what was found: version 0 with the Bech32m checksum; version 1 with
+   the Bech32 checksum; version 1 with a program of another length; a
+   version from 2 to 16; a version above 16. BIP-350 advises a sender to
+   accept versions 2 to 16 as recipients; this project does not send to
+   them. A version-0 address written with the Bech32m checksum was accepted
+   before this rule and is refused from this rule on.
+3. *A kind of its own.* The address value of a version-1 program is a kind
+   distinct from the 20-byte hash and from the 32-byte script hash of
+   version 0. No code path writes it as a version-0 script or as a version-0
+   address. Every path that reads the kind of an address either handles the
+   new kind or refuses it by name (items 5 and 7).
+4. *Script and address.* The output script is `OP_1`, a push of 32 bytes and
+   the program: the bytes `51 20` and the 32 bytes of the program, 34 bytes.
+   The address is written with the Bech32m checksum and the coin's
+   `bech32_hrp`.
+5. *Where it is accepted.* (a) As the destination of `withdraw` and of
+   `task::withdraw` of a UTXO coin that opts in, paid from the coin's usual
+   inputs. (b) In `validateaddress` of such a coin, which answers that the
+   address is valid. In both, the prefix of the address must be the coin's
+   `bech32_hrp`, as for a version-0 address.
+6. *A coin that does not opt in.* A withdraw to a Taproot address is refused
+   with the invalid-address error, and its text says that Taproot addresses
+   are not enabled for this coin. `validateaddress` answers that the address
+   is not valid, with the same reason in place of a bare "Invalid address".
+   This check comes before the check of the prefix. The reasons of item 2
+   reach the caller the same way. The texts for every other string that is
+   not an address stay as they were.
+7. *Refused by name.* Each of these refuses a Taproot address with an error
+   that names Taproot, also on a coin that opts in:
+   - `convertaddress` from a Taproot address, in the UTXO form and in the
+     Qtum form;
+   - message verification against a Taproot address;
+   - the watched address of the balance stream;
+   - a withdraw of a QRC20 token, a Qtum delegation, and every other path
+     that turns an address into a 20-byte hash for a contract call;
+   - `validateaddress` and message verification of a QRC20 token, whatever
+     the token's entry carries: a token never opts in;
+   - a withdraw from a hardware wallet, and the signing of any output to a
+     Taproot address by a hardware wallet (item 8).
+   No setting selects Taproot as the node's own address or address format,
+   and no swap takes an address of this kind.
+8. *Hardware wallets.* A withdraw from a hardware wallet to a Taproot
+   address is refused with its own error until a lab row with a device
+   emulator passes. A dated note here then lifts the refusal.
+9. *Size, fee and least value.* The output is 43 bytes (8 bytes of value,
+   1 byte of length, 34 bytes of script), as a version-0 script-hash output
+   is. The size and the fee of the transaction come from the built
+   transaction, as for every other output. The least value of the output is
+   the coin's dust setting.
+10. *History.* On a coin with a `bech32_hrp`, an output script of the form
+    of item 4 yields the address of item 4 in the transaction history and
+    in transaction details, whether or not the coin opts in. On a coin
+    without a `bech32_hrp` such an output has no address, as before.
+
+*Acceptance.* The valid and the invalid address vectors of BIP-350 decode or
+are refused as items 2 and 5 say, for the prefixes `bc`, `tb` and `bcrt`.
+The address `bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0`
+gives the script
+`512079be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798`,
+byte for byte, and the script gives the address back. A version-0 address
+with a 32-byte program still gives a version-0 script. A withdraw to a
+Taproot address has the size and the fee of item 9, with a legacy sender and
+with a segwit sender. A coin without the key refuses the withdraw and
+reports the address as not valid, with the reason of item 6. Each path of
+item 7 refuses a Taproot address.
+
+> **Status note (2026-12-31, as built).** Items 1 to 7, 9 and 10 are built,
+> with the tests of the acceptance paragraph. The refusal of item 8 is built;
+> the lab row that lifts it has not run. No coins entry carries
+> `taproot_send` yet: the key enters the BTC entries after the lab row of the
+> plan ([`taproot-withdraw`](../plans/taproot-withdraw.md), step 3).
+> - *The kind (item 3).* The kind of an address hash has a third value for a
+>   version-1 program. The builder of a witness script and the writer of a
+>   segwit address take the witness version from that kind, so neither can
+>   write version 0 for it. The writer of an output script sends a
+>   version-1 program to the witness script whatever the format of the
+>   address, so it cannot be written into a legacy script either.
+> - *Texts.* A coin that does not opt in answers "Taproot addresses are not
+>   enabled for" and the ticker. A reason of item 2 arrives as "Invalid
+>   address:", the address and the reason. The refusals of item 7 say: "A
+>   Taproot address cannot be converted", "Message verification against a
+>   Taproot address is not supported", "A Taproot address cannot be watched
+>   by the balance stream", "A QRC20 token withdraw cannot pay to a Taproot
+>   address", "A QRC20 token does not take a Taproot address", "A delegation
+>   cannot be made to a Taproot address" and "A withdraw from a hardware
+>   wallet to a Taproot address is not supported yet". A QRC20 token whose
+>   entry lacks the key answers with the text of a coin that does not opt in.
+> - *Size and fee (item 9), as the tests pin them* at a fee of 1,000 per
+>   kilobyte, one input, a payment and a change output: 235 bytes and a fee
+>   of 235 with a legacy sender; 153 virtual bytes and a fee of 156 with a
+>   segwit sender. Both equal the same withdraw to a version-0 script-hash
+>   address. The 3 above the size come from the allowance for the change
+>   output (R38.6.6b), which is the same for every destination.
+> - *Not changed.* A segwit address typed in upper case is refused by the
+>   check of the prefix, for a Taproot address as for a version-0 one.
+
 ### 38.6.3 P2PK show & spend
 R38.6.3 The project shall display a P2PK balance as part of the legacy
 (P2PKH) address balance and shall be able to spend P2PK inputs in withdraws and
@@ -6485,6 +6602,20 @@ same estimate up to three times in sequence.
 > (R38.6.6k); it is implemented that way, as a reading of its own kind with its
 > own entry and its own adaptive state.
 
+> **Status note (2026-12-31, Reloaded-original, clean side).** *The top-level
+> key when it is not set.* Item 2 above says that the top-level
+> `fee_estimate_cache_secs` has "default 15". That is not the rule that holds.
+> Since R38.6.6k (maintainer Decisions AD and AI of 2026-10-28), a node whose
+> `MM2.json` does not set the key gives every coin without a per-coin value the
+> adaptive lifetime of R38.6.6k item 3. That lifetime starts at the coin's
+> `avg_blocktime` and doubles while fresh readings repeat. The 15 seconds of
+> item 2 are only the start value of a coin with no `avg_blocktime`. This
+> repository's code does the same: `request_fee_scope::fee_estimate_lifetime`
+> gives the coin's own value, else the top-level value, else the adaptive
+> lifetime, and no fixed 15. A top-level value that is set, from 0 to 30, is
+> a fixed lifetime as item 2 says. The bounds of the start value are in the
+> status note of 2026-12-31 after R38.6.6k. Item 2's text is left as it was.
+
 R38.6.6k *Per-coin cache lifetime (Reloaded-original, maintainer Decisions AD
 and AI of 2026-10-28; written on the clean side from those decisions and a
 market maker's field report, no forbidden-class input).* The lifetime of a
@@ -6604,6 +6735,108 @@ minimum relay fee follows the same lifetimes.
 > coin's client. The lifetime of that reading follows the token's own
 > `fee_estimate_cache_secs`, else the QTUM entry's, else the node's setting or
 > the adaptive default (R38.6.6k items 1 to 3; `request_fee_scope::fee_estimate_lifetime`).
+
+> **Status note (2026-12-31, Reloaded-original, clean side; maintainer
+> decision).** *The lowest start value is 15 seconds, a small change of
+> the gas price counts as no change, and concurrent misses share one
+> fetch.* A BNB maker reported one hour of the call counts of chapter 35
+> (status note of
+> 2026-12-26 after T35.67). They showed about 1,900 legacy gas-price
+> resolutions in the hour. The entry's `avg_blocktime` of 0.45 gave a start
+> value of 2 seconds under item 3, and a reading that moves with every block
+> reset the lifetime to those 2 seconds after each fetch.
+> 1. *Bounds.* The start value of item 3 is the coin's `avg_blocktime` in
+>    whole seconds, raised to at least **15** (before: 2) and lowered to at
+>    most 600. A coin with no `avg_blocktime` still starts at 15 seconds. So a
+>    node whose `MM2.json` does not set `fee_estimate_cache_secs` (status note
+>    of 2026-12-31 after R38.6.6j) gives a coin without a per-coin value a
+>    lifetime that starts at its `avg_blocktime` clamped to 15 to 600 seconds.
+>    It doubles on equal readings and returns to that start on a differing
+>    one, as before.
+> 2. *Unchanged.* The fixed lifetimes of items 1 and 2 are unchanged: a
+>    per-coin value, or a top-level value, may still be lower than 15,
+>    including 0. The cap of 600 seconds is unchanged. R38.6.6j items 3 and 4
+>    hold: a swap's own transactions always read fresh.
+> 3. *Which coins it changes.* In this project's default coins file
+>    (`netid8762/coins` of 2026-12-31), 405 entries have an `avg_blocktime`
+>    below 15 seconds. The coins whose fee readings go through the cache are
+>    the UTXO coins and the EVM platforms with their tokens. Among them,
+>    these change: the 20 EVM platforms AVAX, BNB, ETH-ARB20, ETH-BASE, EWT,
+>    FLR, GLEEC, HYPE, KCS, MNT, MON, MOVR, PEER, POL, RBTC, SBCH, TAO, XDAI,
+>    XDC and XPL, and with them their tokens, which share the platform's
+>    gas-price reading (R57.2.7 of chapter 57; 377 token entries). The one
+>    UTXO entry below 15 seconds, CHIPS (`avg_blocktime` 10), has a fixed
+>    `txfee` and forces no relay fee, so it reads nothing through the cache.
+>    Nothing changes for it, nor for the Tendermint, TRON and Solana entries
+>    below 15 seconds, which read no fee through this cache either.
+> 4. *A band for the gas price.* For the shared legacy gas price of chapter 57
+>    R57.2.7 only, a fresh reading counts as equal to the stored one under
+>    item 3 when the two differ by at most 2 percent of the stored value, or
+>    by at most 0.001 gwei (1,000,000 wei) when that is more. Within the band:
+>    - the entry keeps the higher of the two, and the request that fetched
+>      uses that value, so an order-time price never drops within the band;
+>    - the time of the entry becomes the time of the fetch;
+>    - the lifetime doubles as for an equal reading, that is only when the
+>      previous reading was at least its lifetime old.
+>    Outside the band, the fresh reading is stored as it is and the lifetime
+>    returns to the start value, as before. A slow rise is therefore
+>    followed reading by reading, and a fall leaves the entry at most one
+>    band above the latest reading. The readings of a UTXO coin and the
+>    EIP-1559 estimate of chapter 57 keep the exact comparison.
+> 5. *One fetch for concurrent misses.* Before this note, the sharing of
+>    item 1 of R38.6.6j held within one request: two order-posting requests
+>    that missed the same reading at the same moment each fetched it. Now the
+>    node's cache holds one lock per reading, keyed by its kind and key coin.
+>    A request that misses the cache takes that lock and looks again. If
+>    another request stored the reading while this one waited, it takes that
+>    value. Otherwise it fetches and stores. So concurrent misses of one
+>    reading send one fetch, and the reading is stored once. This covers
+>    every reading of this cache, of every kind. A coin whose lifetime is a
+>    fixed 0 stores nothing to share, so its requests do not wait and fetch
+>    as before. A failed fetch stores nothing, and the next waiting request
+>    fetches. Code outside a request is not affected, so a swap's
+>    transactions still read fresh.
+>
+> *Rationale.* A chain faster than one block in 15 seconds moves its fee
+> reading with nearly every block. Below 15 seconds the lifetime therefore
+> mostly decides how many requests are sent, not how fresh the order-time
+> quote is. A swap's own fee is read fresh in any case. The gas price of such
+> a chain also differs a little from node to node and from block to block. An
+> exact comparison then resets the lifetime with every reading, so it never
+> grows. The floor of 0.001 gwei keeps a price of a few wei from resetting it
+> with every change of one wei. The order loop's re-check, the bot's pass
+> and an operator's `setprice` are separate requests that can run at the
+> same time, so on a fast chain they can miss one reading together (item 5).
+>
+> **Compatibility:** none needed. The key affects only the node's own reads;
+> `fee_estimate_cache_secs: 0` still turns the reuse off.
+>
+> T38.6.6k.1 *A fast chain starts at 15 seconds.* With no top-level key, a
+> platform coin with `avg_blocktime` 0.45 and its token start their adaptive
+> lifetime at 15 seconds. A reading 14 seconds old is reused, and one 15
+> seconds old is fetched again. Equal readings double the lifetime, and a
+> differing reading brings it back to 15 seconds. A per-coin value of 3 stays
+> a fixed 3, and a top-level 0 stays a fixed 0.
+>
+> T38.6.6k.2 *The band of the gas price.* On the adaptive default with a start
+> of 15 seconds:
+> - a gas price 1.5 percent above, or exactly 2 percent above, the stored one
+>   doubles the lifetime. One 1.5 percent below doubles it too, and the higher
+>   value is kept and given to the request;
+> - one 2 percent and 1 wei above or below is stored as it is, and the next
+>   lifetime is 15 seconds;
+> - a stored 10 wei and a fresh 1,000,010 wei are within the band, and
+>   1,000,011 wei more than the stored value is not;
+> - in a rise of 1.5 percent per reading the entry is always the latest
+>   reading. In a fall of 1.5 percent per reading it is never more than the
+>   band above it;
+> - for the UTXO estimate, the UTXO relay fee and the EIP-1559 estimate, a
+>   change of 1 wei resets the lifetime.
+>
+> T38.6.6k.3 *One fetch for concurrent misses.* Two requests that miss one
+> reading at the same time send one fetch, and both get its value. For a coin
+> whose lifetime is a fixed 0, and for two fetches outside a request, each
+> sends its own and gets its own value.
 
 R38.6.6l *Explicit withdraw fee descriptors: the reference's arithmetic
 (reference-bound; authored by the KDF Spec Reader 2026-11-03 from the rows
@@ -8417,3 +8650,11 @@ R38.8.6 **Tests (two-direction, observable).**
   after T38.5B.19. Reloaded-original; they record this repository's code; no
   reference input and no forbidden-class input; no cleared sentence is
   changed.
+- *Clean-side addition of 2026-12-31 (a maintainer decision):* the status
+  note of that date after R38.6.6j (the top-level `fee_estimate_cache_secs`
+  when it is not set) and the status note of that date after R38.6.6k (the
+  lowest start value of 15 seconds, the band of the gas price and one fetch
+  for concurrent misses) with the test rows T38.6.6k.1 to T38.6.6k.3.
+  Reloaded-original; they record the maintainer's decision, a maker's call
+  counts and this repository's code and coins file; no reference input and
+  no forbidden-class input; no cleared sentence is changed.

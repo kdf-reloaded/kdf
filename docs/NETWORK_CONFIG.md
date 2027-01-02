@@ -29,7 +29,7 @@ The original AtomicDEX network.
 | Minimum fee | Taker coin's minimum transaction amount (no additional network floor) |
 | Burn | KMD taker only — three ranges on the dust-floored total: at or below dust, a single fee output for exactly dust; above dust with a 75% share at or above dust, a 75%/25% fee/OP_RETURN split; otherwise a fee output of exactly dust and an OP_RETURN burn of the remainder |
 | No-fee waiver key | `0369aa10c061cd9e085f4adb7399375ba001b54136145cb748eb4c48657be13153` — a taker whose taker-coin swap public key equals this value pays no DEX fee, on both swap protocols, independently of the burn setting above |
-| Version-two no-fee tickers | `KMD` — a version-two swap with KMD on either side of the pair carries no dex fee |
+| Version-two no-fee tickers | None — a version-two swap pays the same dex fee as a legacy swap of the same pair, also with KMD |
 | Hardcoded seed nodes | None — provide `"seednodes"` in MM2.json |
 
 **Operator note:** a node on netid 8762 has no default seed nodes. Without `"seednodes"` in
@@ -43,12 +43,13 @@ converts to a 1,000-base-unit fee output and a 158-base-unit OP_RETURN output,
 matching a `v2.6.0-beta` node on the wire (issue #11) — not the 868/289 an
 earlier revision of this project produced.
 
-The version-two no-fee ticker exemption is now wired into the version-two
-swap machinery itself (both roles, before and after negotiation): a
-version-two swap with `KMD` on either side carries `NoFee` end to end, and
-the taker-payment-spend preimage takes the single-output `NoFee` layout.
-Previously the accessor existed but nothing in the version-two path consulted
-it.
+A version-two swap with `KMD` on either side pays the same dex fee as a
+legacy swap of the same pair: the discounted rate, with the split above.
+The `v2.6.0-beta` reference carries no dex fee for such a version-two swap.
+This project does not follow it, since version-two swaps run only between
+KDF Reloaded nodes and one fee rule serves both versions (CRD
+ch.16, status note of 2027-01-01 after R12B). A taker whose key is the
+waiver key still pays no dex fee.
 
 ### netid 6133 — GLEEC DEX
 
@@ -459,6 +460,24 @@ The request `electrum_servers` shows for each Electrum server of a coin whether 
 
 Read more: CRD chapter 64, with chapter 35 (EVM), chapter 38 (Electrum) and chapter 39 (`lightwalletd`).
 
+### A UTXO coin read through its own daemon
+
+A UTXO coin enabled in native mode (the `enable` method, or `"mode": {"rpc": "Native"}` of `task::enable_utxo::init`)
+uses the coin's own daemon instead of Electrum servers. The node reads its balance and its unspent outputs through the
+daemon's wallet, so the daemon needs the following:
+
+- *Its wallet, with the node's address in it.* The node signs with its own key, so the address can be watch-only.
+  Import it once, for example with `importaddress <address> "" true`; the last argument makes the daemon scan the
+  chain for the address's earlier outputs.
+- *`importaddress` itself.* During a swap the node imports the address of each swap payment with `importaddress`,
+  without a scan.
+- *A legacy wallet.* `importaddress` works only in one. Bitcoin Core 30.0 and later can no longer create or load a
+  legacy wallet and have no `importaddress` (Bitcoin Core 30.0 release notes, "Wallet"). Until the node supports
+  descriptor wallets, a native BTC node therefore needs Bitcoin Core 29 or earlier; with a later release, use
+  Electrum servers. Some earlier releases create a legacy wallet only on request: on Bitcoin Core 27, for example,
+  `createwallet` with `descriptors` set to `false` needs the daemon option `-deprecatedrpc=create_bdb`.
+- *A transaction index* (`txindex=1`), if the node is also a watcher; see "Swap watchers" below.
+
 ### Swap evidence from one host
 
 Before a swap refunds, or uses the swap's secret, the chain reads it rests on must agree between two
@@ -560,6 +579,98 @@ Read more: CRD chapter 35 (status note of 2026-12-19 after T35.56), chapter 51 (
 that can read the swap history) and chapter 64 (status note of 2026-12-19 after D64.3); for the filter route, chapter 17
 (status note of 2026-12-21 after R17.8.2); for the request counts, chapter 35 (status note of 2026-12-26 after
 T35.67).
+
+### EVM balance reads in one call (Multicall3)
+
+A maker with orders of several tokens of one EVM platform reads the same balances again and again. The platform
+coin's entry in the coins file can name a Multicall3 contract. Then the balance of the platform coin, and for each
+enabled token of the platform its balance and its allowance for the swap contract, are read in one `eth_call`:
+
+| Key (platform coin entry) | Value | Default |
+|---|---|---|
+| `multicall3_address` | the contract's address, a string of `0x` and 40 hex digits | absent: every balance is read on its own |
+
+A token uses the key of its platform coin's entry. A value that is not such an address stops the activation of the
+platform coin and its tokens with an error naming the key. Leave the key out to switch the grouped reads off.
+
+How it works:
+
+- Once per session and platform, the node asks its node for the contract's code at the address (`eth_getCode`). When
+  there is none, every balance is read on its own for the rest of the session, and one INFO line says so. When the
+  node does not answer, the check is made again at a later grouped read.
+- Balances are read in one call for cached reads, plus `my_balance` with `"fresh": true`: the cached reads are
+  `my_balance` without `fresh`, the order-time checks, the maker balance watch and the order loop. When one of their
+  balances is not in the cache, the whole group of the platform is read in one call and stored. A token whose node
+  list differs from its platform coin's is read on its own.
+- The call goes to the node a single read of the platform coin would use. When the call fails, reverts, or answers
+  something that cannot be read, the balances asked for are read on their own, and the group is not tried again for
+  one cache lifetime. When one inner call fails, only that balance is read on its own.
+- `my_balance` with `"fresh": true` reads the whole group of the platform in one call too, and stores every balance
+  and allowance it got. Within the settle time after an own send it reads only the coin asked for and stores nothing,
+  as before.
+- Swap starts, `buy` and `sell`, the allowance read before a payment, withdraw, and every swap and watcher read stay
+  single reads, whatever the key says.
+
+Which address to use:
+
+- Put the address in the coins file only for a chain where the real Multicall3 is deployed. The node checks only that
+  some code is at the address, not which code.
+- The Multicall3 project (<https://github.com/mds1/multicall3>) reports that the private key of its deployer is
+  compromised, and that once a custom contract was deployed at the Multicall3 address on another chain (Ancient8).
+- A contract at that address only answers reads. A wrong contract can give wrong balances or allowances to the
+  order-time checks, so an order can be placed with a volume the swap then refuses. It cannot sign anything or move
+  funds, and the swap starts and the reads before a payment stay single reads.
+- On 2027-01-01 the platforms of the default coins file without code at the canonical address
+  `0xcA11bde05977b3631167028862bE2a173976CA11` were EWT, GLEEC, PEER, SBCH and XDC. Leave the key out there.
+
+**One balance watch per platform.** While an EVM platform has maker orders, one balance watch runs for the platform
+coin and all its tokens together, every 30 seconds, instead of one watch per coin. With the key and code at the
+address, a poll whose balances have run out of the cache reads all of them in one call. A changed balance is seen when
+its cache lifetime ends, as before, and every own broadcast still drops the platform's balances. When
+`my_balance` with `"fresh": true` stores a balance or allowance of the platform that differs from the one stored before,
+the watch polls once at once, at most once per 5 seconds per platform, so the maximum volume of the orders follows
+right away. A fresh read after an own send counts as a change too: the send dropped the stored balances, so what the
+fresh read stores is new. That poll takes the balances the fresh read stored from the cache, and it updates the
+orders only for a balance that differs from the one the watch saw last. Other coins keep their watch as before.
+
+**Cache lifetime in seconds or blocks.** How long the node keeps an EVM coin's balances and allowances can be set
+in seconds or in blocks, per coin or for the whole node:
+
+| Key | Where | Unit | Range |
+|---|---|---|---|
+| `balance_cache_secs` | the coin's entry in the coins file | seconds | 0 to 3600; 0 means no cache |
+| `balance_cache_blocks` | the coin's entry in the coins file | blocks | a positive integer |
+| `evm_balance_cache_secs` | top level of `MM2.json` | seconds | 0 to 3600; 0 means no cache |
+| `evm_balance_cache_blocks` | top level of `MM2.json` | blocks | a positive integer |
+
+How the node picks the lifetime of a coin:
+
+- Each key is looked up on its own. The coin's entry wins over `MM2.json`. A token looks at its own entry first, then
+  at its platform coin's entry; when neither has the key, the `MM2.json` key applies.
+- A number of blocks is multiplied by the platform coin's `avg_blocktime` and kept between 60 and 900 seconds. A
+  platform without a usable `avg_blocktime` gets 60 seconds.
+- When both a number of seconds and a number of blocks are set, the shorter lifetime wins. Only values that are set
+  count: the default of 60 seconds never shortens a number of blocks.
+- A lifetime of 0 seconds means no cache, whatever the blocks say.
+- With nothing set anywhere, the lifetime is 60 seconds, as before.
+
+Example: on BNB Smart Chain, with `avg_blocktime` 0.45, `balance_cache_blocks: 400` gives 400 × 0.45 = 180 seconds.
+
+The lifetime covers the balances and the allowances for the swap contract, whether they are read in one call or one by
+one. Own sends still drop them, the settle time after a send stays, and the order-time gas estimates keep their 600
+seconds. A value of the wrong form stops the activation of the coin (a key of the coins file) or the start of the
+node (a key of `MM2.json`) with an error naming the key.
+
+**For wallet maintainers.** On an EVM coin, `my_balance` with `"fresh": true` works as a refresh button. It reads the
+balance from the node whatever the cache holds. Where the platform has a Multicall3 address, one request reads the
+balances of the whole chain group, the platform coin and its enabled tokens, and the node keeps them for the next
+reads. When a balance changed, the node updates its maker orders at once; a fresh read after an own send counts as a
+change.
+
+> **Compatibility:** a KDF Reloaded addition. GLEEC KDF has none of these keys; a coins file and an `MM2.json`
+> without them read as before. See [GLEEC compatibility](GLEEC_COMPATIBILITY.md).
+
+Read more: CRD chapter 35 (status note of 2027-01-01 after T35.78).
 
 ### EVM node API keys
 
@@ -667,26 +778,30 @@ an amount stops the token's activation with an error naming the key. When the cu
 fee of the claim's first variant, only one replacement goes out, at the cap and below the current fee; a higher
 `claim_fee_raise_cap` lets the raises follow the fee for such a token.
 
-**UTXO coins.** The raises are off by default. A coin's entry in the coins file turns them on:
+**UTXO coins.** The raises are always on for the standard UTXO coins and QTUM; there is no setting. Every claim of a
+legacy swap that the node sends itself on such a coin signals replaceability (BIP 125) and carries the lock time 0,
+and a replacement pays its higher fee out of the claimed amount. A replacement also pays at least the node's minimum
+for a replacement, and the minimum a server names when it refuses one, but never more than 10 % of the claimed value.
+Two coins keep a final claim and get no raise: KMD, until a replaceable KMD claim has passed a regtest check, and a
+coin of the BCH protocol type, whose nodes relay no replacement. The claim that a node prepares for a swap watcher to
+send stays final as well. Shielded coins, SLP tokens and QRC20 tokens are not changed.
 
-| Key (coin entry) | Value | Default |
-|---|---|---|
-| `claim_replaceable` | `true` or `false` | `false` |
+A daemon that refuses replacements leaves the first claim the only one. Some daemons accept them only with an option
+that is off by default: Rincoin Community Core and Litecoin Core, for example, need `-mempoolreplacement=1`. When a
+daemon that holds the pending claim refuses a replacement, because it takes none or because the claim cannot be
+replaced, the swap node says so once and raises no fee for that claim until it restarts; after a restart it tries
+once more. On a coin read through its own daemon without a transaction index, each raise that comes due after the
+claim was mined sends one replacement, which the daemon refuses because its input is spent; nothing else follows from
+it. See [A UTXO coin read through its own daemon](#a-utxo-coin-read-through-its-own-daemon).
 
-With `true`, every claim of a legacy swap on the coin signals replaceability (BIP 125) and carries the lock time 0, and
-a replacement pays its higher fee out of the claimed amount. A replacement also pays at least the node's minimum for a
-replacement, and the minimum a server names when it refuses one, but never more than 10 % of the claimed value. Set it
-only for a coin whose nodes accept BIP 125 replacements; without that, every replacement is refused and the first claim
-stays the only one. Some daemons accept them only with an option that is off by default: Rincoin Community Core, for
-example, needs `-mempoolreplacement=1`. `true` is refused at activation for KMD, whose claim carries a lock time for its
-interest, and for a coin of the BCH protocol type; a value that is not a boolean is refused too. The setting changes the
-claims of the standard UTXO coins and of QTUM; shielded coins, SLP tokens and QRC20 tokens are not changed.
+A coin entry that still carries the former key `claim_replaceable`, with any value, activates as without it: the key
+is ignored, and the node writes one debug line that names it.
 
-GLEEC compatibility: both settings are Reloaded-original; the reference was not checked, so no GLEEC-compatible value is
-named. See [`GLEEC_COMPATIBILITY.md`](GLEEC_COMPATIBILITY.md).
+GLEEC compatibility: the raises and the EVM setting `claim_fee_raise_cap` are Reloaded-original; the reference was
+not checked, so no GLEEC-compatible value is named. See [`GLEEC_COMPATIBILITY.md`](GLEEC_COMPATIBILITY.md).
 
-Read more: CRD ch.51, third status note of 2026-12-20, status note of 2026-12-21 and status note of 2026-12-23 at the end
-of §51.6M.
+Read more: CRD ch.51, third status note of 2026-12-20, status note of 2026-12-21, status note of 2026-12-23 and status
+note of 2026-12-31 at the end of §51.6M.
 
 ### Electrum Servers over TLS
 
@@ -912,6 +1027,12 @@ watcher claimed or refunded for it, the swap shows that in `my_swap_status`, als
   the claim of the maker payment as above, also when the taker coin's chain stalls before the taker payment's lock
   time; a taker's refund found then is followed. The refund goes only after a search answered that the taker payment
   is not spent. When the maker payment was refunded, a maker's claim that is not final does not hold the refund.
+- From the maker payment's lock time on, a job that only waits backs off. No deadline of the job is left then. Each
+  round that changes nothing doubles the pause, from `search_interval` up to one hour, both with the job's delay; a
+  round that sees a change goes back to `search_interval`. A job does not back off while it sees a spend of either
+  payment that is not final yet. Before that lock time the pauses stay short, with a look at each deadline; this
+  holds for the read of the secret of the maker's claim and for the wait for a claim of the maker payment to become
+  final too. The coin's own answer that the refund can go in some seconds only shortens a pause.
 - Jobs are kept over a restart. A job is stored once the swap's trading fee was checked, in the file
   `RELOADED_WATCHER_JOBS.db` next to `MM2.db` in the wallet's folder under `dbdir`. After a restart each stored job
   continues once both of its coins are activated, with the same deadlines and the same delay (a job stored by an

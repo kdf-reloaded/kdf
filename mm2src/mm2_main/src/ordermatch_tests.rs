@@ -9231,6 +9231,7 @@ mod tendermint_saved_orders {
                         ticker,
                         count: 24,
                         limit: 23,
+                        cause: Default::default(),
                     }),
                     false => Ok(()),
                 };
@@ -9743,6 +9744,7 @@ mod tendermint_saved_orders {
                             ticker: ticker.to_owned(),
                             count: *count,
                             limit: 23,
+                            cause: Default::default(),
                         }),
                         _ => Ok(()),
                     }
@@ -9813,6 +9815,7 @@ mod tendermint_saved_orders {
                     ticker: ticker.to_owned(),
                     count,
                     limit: 23,
+                    cause: Default::default(),
                 }
                 .to_string()
             }
@@ -9927,6 +9930,329 @@ mod tendermint_saved_orders {
                 ]);
                 assert_not_paused(&shown(&node, &plain.uuid));
                 assert!(pause_lines(&node).is_empty(), "the evidence pause has no part in it");
+            }
+
+            /// The wallet of a shielded coin: what it can spend, the value of its own unconfirmed change, and the block.
+            #[derive(Default)]
+            struct Wallet {
+                spendable: i64,
+                change: i64,
+                block: u64,
+            }
+
+            type SharedWallet = Arc<Mutex<Wallet>>;
+
+            const CHANGE_TEXT: &str = "BASE: the change of an own transaction is not confirmed yet";
+
+            /// BASE is a shielded coin with `wallet`: the spendable balance, the own change, the judgement of the
+            /// pause as `ZCoin` makes it (no room while own change is unconfirmed and the spendable value cannot fund
+            /// the ask), and the figures as the state of the judgement. Every fee is 0.1.
+            fn mock_shielded_wallet(spendable: i64, change: i64) -> SharedWallet {
+                use coins::{CoinBalance, TradeFee};
+                let wallet: SharedWallet = Arc::new(Mutex::new(Wallet {
+                    spendable,
+                    change,
+                    block: 1,
+                }));
+                let shared = wallet.clone();
+                TestCoin::my_balance.mock_safe(move |_| {
+                    let balance = CoinBalance::new(shared.lock().unwrap().spendable.into());
+                    MockResult::Return(Box::new(futures01::future::ok(balance)))
+                });
+                let shared = wallet.clone();
+                TestCoin::own_unconfirmed_change.mock_safe(move |coin| {
+                    let change = match coins::MarketCoinOps::ticker(coin) {
+                        "BASE" => shared.lock().unwrap().change,
+                        _ => 0,
+                    };
+                    MockResult::Return(Box::pin(async move { BigDecimal::from(change) }))
+                });
+                TestCoin::get_sender_trade_fee.mock_safe(|coin, _value, _stage| {
+                    let fee = TradeFee {
+                        coin: coin.ticker().to_owned(),
+                        amount: MmNumber::from("0.1"),
+                        paid_from_trading_vol: false,
+                    };
+                    MockResult::Return(Box::pin(async move { Ok(fee) }))
+                });
+                TestCoin::min_tx_amount.mock_safe(|_| MockResult::Return(0.into()));
+                fn refusal(wallet: &Wallet, ticker: &str, amount: &BigDecimal) -> Result<(), ChainRoomRefusal> {
+                    // As `ZCoin` judges: wait only when the spendable notes cannot fund the send and the spendable
+                    // notes plus the change can.
+                    let needed = amount + "0.1".parse::<BigDecimal>().unwrap();
+                    let funded = BigDecimal::from(wallet.spendable) >= needed;
+                    let covered = BigDecimal::from(wallet.spendable + wallet.change) >= needed;
+                    match ticker == "BASE" && wallet.change > 0 && !funded && covered {
+                        true => Err(ChainRoomRefusal::change_unconfirmed(ticker)),
+                        false => Ok(()),
+                    }
+                }
+                let shared = wallet.clone();
+                TestCoin::unconfirmed_chain_rooms.mock_safe(move |coin, asks: Vec<ChainRoomAsk>, _| {
+                    let ticker = coins::MarketCoinOps::ticker(coin).to_owned();
+                    let wallet = shared.lock().unwrap();
+                    let judgement = ChainRoomJudgement {
+                        answers: asks.iter().map(|ask| refusal(&wallet, &ticker, &ask.amount)).collect(),
+                        state: Some(ChainRoomState {
+                            shielded: Some((wallet.spendable as u64, wallet.change as u64)),
+                            height: Some(wallet.block),
+                            ..Default::default()
+                        }),
+                    };
+                    MockResult::Return(Box::pin(async move { judgement }))
+                });
+                let shared = wallet.clone();
+                TestCoin::unconfirmed_chain_changed.mock_safe(move |_, last| {
+                    let wallet = shared.lock().unwrap();
+                    let changed = last.shielded != Some((wallet.spendable as u64, wallet.change as u64))
+                        || last.height != Some(wallet.block);
+                    MockResult::Return(Box::pin(async move { changed }))
+                });
+                let shared = wallet.clone();
+                TestCoin::unconfirmed_chain_room.mock_safe(move |coin, request| {
+                    let ticker = coins::MarketCoinOps::ticker(coin).to_owned();
+                    let answer = refusal(&shared.lock().unwrap(), &ticker, &request.amount);
+                    MockResult::Return(Box::pin(async move { answer }))
+                });
+                wallet
+            }
+
+            /// The cancellations of orders, by a mocked deletion.
+            fn mock_cancellations() -> Arc<Mutex<Vec<Uuid>>> {
+                let cancelled = Arc::new(Mutex::new(Vec::<Uuid>::new()));
+                let log = cancelled.clone();
+                delete_my_maker_order.mock_safe(move |_, order, _| {
+                    log.lock().unwrap().push(order.uuid);
+                    MockResult::Return(Box::new(futures01::future::ok(())))
+                });
+                cancelled
+            }
+
+            fn max_of(node: &Restart, uuid: &Uuid) -> MmNumber {
+                let order_mutex = node.octx().maker_orders_ctx.lock().get_order(uuid).unwrap();
+                let max = block_on(order_mutex.lock()).max_base_vol.clone();
+                max
+            }
+
+            /// One note backs two orders. A partial fill spends it and its change is unmined: the spendable balance
+            /// is 0, yet the other orders are neither cancelled nor shrunk, and they are paused with their own
+            /// reason, which the next block ends: they are announced again in full.
+            #[test]
+            fn unmined_own_change_keeps_the_orders_whole_and_pauses_them_until_it_is_mined() {
+                let mut node = Restart::new(conf_with_a_wallet_only_test_coin());
+                node.activate(&TEST_COINS);
+                let _ready = mock_readiness(&[]);
+                let wallet = mock_shielded_wallet(20, 0);
+                let cancelled = mock_cancellations();
+                let first = announceable("BASE", "REL");
+                let second = announceable("BASE", "OTHER");
+                own(&mut node, &[&first, &second]);
+                let pairs = vec!["BASE:OTHER".to_owned(), "BASE:REL".to_owned()];
+                assert_eq!(pass(&mut node).0, pairs);
+
+                // The payment of a third order spent the note; 15 of it came back as change.
+                *wallet.lock().unwrap() = Wallet {
+                    spendable: 0,
+                    change: 15,
+                    block: 1,
+                };
+                let coin = MmCoinEnum::Test(TestCoin::new("BASE"));
+                let handler = BalanceUpdateOrdermatchHandler::new(node.ctx.clone());
+                block_on(handler.balance_updated(&coin, &BigDecimal::from(0)));
+                assert!(cancelled.lock().unwrap().is_empty());
+                for order in [&first, &second] {
+                    assert_eq!(max_of(&node, &order.uuid), MmNumber::from(10), "not shrunk");
+                }
+                assert_eq!(
+                    pass(&mut node),
+                    (Vec::new(), HashSet::new()),
+                    "no keep-alive, nothing announced"
+                );
+                for order in [&first, &second] {
+                    assert_paused(&shown(&node, &order.uuid), CHANGE_TEXT);
+                }
+                assert_eq!(node.maker_uuids().len(), 2, "no order is cancelled");
+                assert_eq!(chain_lines(&node).len(), 2, "one line for each pair");
+                assert!(chain_lines(&node)[0].ends_with("; its orders are paused"));
+
+                // The block mines the change.
+                *wallet.lock().unwrap() = Wallet {
+                    spendable: 15,
+                    change: 0,
+                    block: 2,
+                };
+                block_on(handler.balance_updated(&coin, &BigDecimal::from(15)));
+                assert_eq!(pass(&mut node).1, HashSet::from([first.uuid, second.uuid]));
+                assert_eq!(pass(&mut node), (pairs, HashSet::new()));
+                for order in [&first, &second] {
+                    assert_eq!(max_of(&node, &order.uuid), MmNumber::from(10), "announced in full");
+                    assert_not_paused(&shown(&node, &order.uuid));
+                }
+                assert!(cancelled.lock().unwrap().is_empty());
+            }
+
+            /// A shielded withdrawal leaves spendable 0 and change 5; the order has the minimum 1 and the maximum 10, every
+            /// fee is 0.1. The order is shrunk at once to 4.9, not cancelled, and paused for the unconfirmed change until
+            /// the block; then it is announced again at 4.9.
+            #[test]
+            fn a_withdrawal_with_change_back_shrinks_the_order_at_once_and_pauses_it_until_the_block() {
+                let mut node = Restart::new(conf_with_a_wallet_only_test_coin());
+                node.activate(&TEST_COINS);
+                let _ready = mock_readiness(&[]);
+                let wallet = mock_shielded_wallet(20, 0);
+                let cancelled = mock_cancellations();
+                let order = announceable("BASE", "REL");
+                own(&mut node, &[&order]);
+                assert_eq!(pass(&mut node).0, vec!["BASE:REL".to_owned()]);
+
+                *wallet.lock().unwrap() = Wallet {
+                    spendable: 0,
+                    change: 5,
+                    block: 1,
+                };
+                let coin = MmCoinEnum::Test(TestCoin::new("BASE"));
+                let handler = BalanceUpdateOrdermatchHandler::new(node.ctx.clone());
+                block_on(handler.balance_updated(&coin, &BigDecimal::from(0)));
+                assert!(cancelled.lock().unwrap().is_empty());
+                assert_eq!(max_of(&node, &order.uuid), MmNumber::from("4.9"), "5 less the fee");
+                assert_eq!(pass(&mut node), (Vec::new(), HashSet::new()));
+                assert_paused(&shown(&node, &order.uuid), CHANGE_TEXT);
+
+                *wallet.lock().unwrap() = Wallet {
+                    spendable: 5,
+                    change: 0,
+                    block: 2,
+                };
+                block_on(handler.balance_updated(&coin, &BigDecimal::from(5)));
+                assert_eq!(pass(&mut node).1, HashSet::from([order.uuid]));
+                assert_eq!(max_of(&node, &order.uuid), MmNumber::from("4.9"));
+                assert_not_paused(&shown(&node, &order.uuid));
+                assert!(cancelled.lock().unwrap().is_empty());
+            }
+
+            /// An order whose minimum not even the change would cover is not paused: the balance watch cancels it.
+            #[test]
+            fn an_order_that_the_change_cannot_cover_is_not_paused_and_is_cancelled() {
+                let mut node = Restart::new(conf_with_a_wallet_only_test_coin());
+                node.activate(&TEST_COINS);
+                let _ready = mock_readiness(&[]);
+                let _wallet = mock_shielded_wallet(0, 1);
+                let cancelled = mock_cancellations();
+                let order = announceable("BASE", "REL");
+                own(&mut node, &[&order]);
+                assert_eq!(pass(&mut node).0, vec!["BASE:REL".to_owned()], "not paused");
+                let coin = MmCoinEnum::Test(TestCoin::new("BASE"));
+                let handler = BalanceUpdateOrdermatchHandler::new(node.ctx.clone());
+                block_on(handler.balance_updated(&coin, &BigDecimal::from(0)));
+                assert_eq!(*cancelled.lock().unwrap(), vec![order.uuid]);
+            }
+
+            /// The room check of order placement (`place_taker_order`, reached through `lp_auto_buy`): an order that
+            /// spends the shielded coin is refused with the new text only when the change would cover it; otherwise
+            /// it is placed as before and the balance checks of the swap judge it.
+            #[test]
+            fn the_room_check_of_order_placement_waits_for_the_change_only_when_it_would_cover_the_order() {
+                let mut node = Restart::new(conf_with_a_wallet_only_test_coin());
+                node.activate(&TEST_COINS);
+                let wallet = mock_shielded_wallet(0, 5);
+                let base = MmCoinEnum::Test(TestCoin::new("BASE"));
+                let rel = MmCoinEnum::Test(TestCoin::new("REL"));
+                let sell = |volume: &str| -> AutoBuyInput {
+                    json::from_value(json::json!({
+                        "base": "BASE", "rel": "REL", "price": "2", "volume": volume, "method": "sell"
+                    }))
+                    .unwrap()
+                };
+                let error = block_on(lp_auto_buy(&node.ctx, &base, &rel, sell("3"))).expect_err("refused");
+                assert!(error.contains(CHANGE_TEXT), "{error}");
+                assert!(node.taker_uuids().is_empty());
+                assert_eq!(node.published().len(), 0, "no request is sent");
+
+                // 5 of change cannot cover 4.95 and the fee 0.1: the room check says nothing, and the order is placed
+                // as before; its balance is judged by the checks of the swap.
+                block_on(lp_auto_buy(&node.ctx, &base, &rel, sell("4.95"))).expect("placed as before");
+                assert_eq!(node.taker_uuids().len(), 1);
+                // No own change: the same.
+                wallet.lock().unwrap().change = 0;
+                block_on(lp_auto_buy(&node.ctx, &base, &rel, sell("3"))).expect("placed as before");
+                assert_eq!(node.taker_uuids().len(), 2);
+            }
+
+            /// The real path of a `sell`: `check_balance_for_taker_swap` judges the spendable balance first, so with
+            /// spendable 0 and own change 5 a sell of 3 gets the balance error, not the wait; no taker order is created.
+            #[test]
+            fn a_sell_through_the_real_path_gets_the_balance_error_not_the_wait() {
+                // The dex fee of the balance check needs a supported `netid`.
+                let mut node = Restart::with_conf(json::json!({
+                    "coins": conf_with_a_wallet_only_test_coin(),
+                    "netid": mm2_net_config::SUPPORTED_NETIDS[0],
+                }));
+                node.activate(&TEST_COINS);
+                let _wallet = mock_shielded_wallet(0, 5);
+                let fee_of = |coin: &str| coins::TradeFee {
+                    coin: coin.to_owned(),
+                    amount: MmNumber::from("0.1"),
+                    paid_from_trading_vol: false,
+                };
+                TestCoin::get_fee_to_send_taker_fee.mock_safe(move |coin, _, _| {
+                    let fee = fee_of(coins::MarketCoinOps::ticker(coin));
+                    MockResult::Return(Box::pin(async move { Ok(fee) }))
+                });
+                TestCoin::get_receiver_trade_fee.mock_safe(move |coin, _| {
+                    let fee = fee_of(coins::MarketCoinOps::ticker(coin));
+                    MockResult::Return(Box::new(futures01::future::ok(fee)))
+                });
+                let input: AutoBuyInput = json::from_value(json::json!({
+                    "base": "BASE", "rel": "REL", "price": "2", "volume": "3", "method": "sell"
+                }))
+                .unwrap();
+                let Err(error) = block_on(sell_core(node.ctx.clone(), input.into())) else {
+                    panic!("the sell is refused");
+                };
+                assert!(
+                    matches!(error.get_inner(), TakerOrderError::NotSufficientBalance { .. }),
+                    "{error:?}"
+                );
+                assert!(node.taker_uuids().is_empty());
+                assert_eq!(node.published().len(), 0, "no request is sent");
+            }
+
+            /// Spendable notes that fund the minimum of an order, while own change is unconfirmed, pause nothing.
+            #[test]
+            fn another_spendable_note_means_no_pause() {
+                let mut node = Restart::new(conf_with_a_wallet_only_test_coin());
+                node.activate(&TEST_COINS);
+                let _ready = mock_readiness(&[]);
+                let _wallet = mock_shielded_wallet(5, 15);
+                let order = announceable("BASE", "REL");
+                own(&mut node, &[&order]);
+                assert_eq!(pass(&mut node).0, vec!["BASE:REL".to_owned()]);
+                assert_not_paused(&shown(&node, &order.uuid));
+                assert!(chain_lines(&node).is_empty());
+            }
+
+            /// Funds that really left, with no change back to the wallet, still cancel an order below its minimum
+            /// and shrink it above it, as before.
+            #[test]
+            fn funds_that_left_still_cancel_below_the_minimum_and_shrink_above_it() {
+                for (balance, cancelled_expected) in [(0, true), (3, false)] {
+                    let mut node = Restart::new(conf_with_a_wallet_only_test_coin());
+                    node.activate(&TEST_COINS);
+                    let _ready = mock_readiness(&[]);
+                    let _wallet = mock_shielded_wallet(balance, 0);
+                    let cancelled = mock_cancellations();
+                    let order = announceable("BASE", "REL");
+                    own(&mut node, &[&order]);
+                    let coin = MmCoinEnum::Test(TestCoin::new("BASE"));
+                    let handler = BalanceUpdateOrdermatchHandler::new(node.ctx.clone());
+                    block_on(handler.balance_updated(&coin, &BigDecimal::from(balance)));
+                    assert_eq!(*cancelled.lock().unwrap() == vec![order.uuid], cancelled_expected);
+                    assert_eq!(node.maker_uuids().contains(&order.uuid), !cancelled_expected);
+                    if !cancelled_expected {
+                        // 3 less the fee 0.1.
+                        assert_eq!(max_of(&node, &order.uuid), MmNumber::from("2.9"));
+                    }
+                }
             }
 
             /// A large order without room does not hide a small one that has room; only the large one is shown as
@@ -12691,6 +13017,7 @@ fn ordermatch_ctx_without_worker() -> (Arc<OrdermatchContext>, mpsc::UnboundedRe
         chain_pause: Default::default(),
         claim_fee_minimum: Default::default(),
         failed_read_keep: Default::default(),
+        missing_order_reads: Default::default(),
         orderbook_tickers: Default::default(),
         original_tickers: Default::default(),
     };
@@ -24734,7 +25061,7 @@ mod t05_12b_swap_key_check_tests {
     }
 
     /// The order of the tests above: one match, already connected.
-    const MATCHED_ORDER_JSON: &str = r#"{"max_base_vol":"1","max_base_vol_rat":[[1,[1]],[1,[1]]],"min_base_vol":"0","min_base_vol_rat":[[0,[]],[1,[1]]],"price":"1","price_rat":[[1,[1]],[1,[1]]],"created_at":1589265312093,"updated_at":1589265312093,"base":"ETH","rel":"JST","matches":{"2f9afe84-7a89-4194-8947-45fba563118f":{"request":{"base":"ETH","rel":"JST","base_amount":"0.1","base_amount_rat":[[1,[1]],[1,[10]]],"rel_amount":"0.2","rel_amount_rat":[[1,[1]],[1,[5]]],"action":"Buy","uuid":"2f9afe84-7a89-4194-8947-45fba563118f","method":"request","sender_pubkey":"031d4256c4bc9f99ac88bf3dba21773132281f65f9bf23a59928bce08961e2f3","dest_pub_key":"0000000000000000000000000000000000000000000000000000000000000000","match_by":{"type":"Any"}},"reserved":{"base":"ETH","rel":"JST","base_amount":"0.1","base_amount_rat":[[1,[1]],[1,[10]]],"rel_amount":"0.1","rel_amount_rat":[[1,[1]],[1,[10]]],"taker_order_uuid":"2f9afe84-7a89-4194-8947-45fba563118f","maker_order_uuid":"5f6516ea-ccaa-453a-9e37-e1c2c0d527e3","method":"reserved","sender_pubkey":"c6a78589e18b482aea046975e6d0acbdea7bf7dbf04d9d5bd67fda917815e3ed","dest_pub_key":"031d4256c4bc9f99ac88bf3dba21773132281f65f9bf23a59928bce08961e2f3"},"connect":{"taker_order_uuid":"2f9afe84-7a89-4194-8947-45fba563118f","maker_order_uuid":"5f6516ea-ccaa-453a-9e37-e1c2c0d527e3","method":"connect","sender_pubkey":"031d4256c4bc9f99ac88bf3dba21773132281f65f9bf23a59928bce08961e2f3","dest_pub_key":"c6a78589e18b482aea046975e6d0acbdea7bf7dbf04d9d5bd67fda917815e3ed"},"connected":{"taker_order_uuid":"2f9afe84-7a89-4194-8947-45fba563118f","maker_order_uuid":"5f6516ea-ccaa-453a-9e37-e1c2c0d527e3","method":"connected","sender_pubkey":"c6a78589e18b482aea046975e6d0acbdea7bf7dbf04d9d5bd67fda917815e3ed","dest_pub_key":"031d4256c4bc9f99ac88bf3dba21773132281f65f9bf23a59928bce08961e2f3"},"last_updated":1589265314408}},"started_swaps":["2f9afe84-7a89-4194-8947-45fba563118f"],"uuid":"5f6516ea-ccaa-453a-9e37-e1c2c0d527e3"}"#;
+    pub(super) const MATCHED_ORDER_JSON: &str = r#"{"max_base_vol":"1","max_base_vol_rat":[[1,[1]],[1,[1]]],"min_base_vol":"0","min_base_vol_rat":[[0,[]],[1,[1]]],"price":"1","price_rat":[[1,[1]],[1,[1]]],"created_at":1589265312093,"updated_at":1589265312093,"base":"ETH","rel":"JST","matches":{"2f9afe84-7a89-4194-8947-45fba563118f":{"request":{"base":"ETH","rel":"JST","base_amount":"0.1","base_amount_rat":[[1,[1]],[1,[10]]],"rel_amount":"0.2","rel_amount_rat":[[1,[1]],[1,[5]]],"action":"Buy","uuid":"2f9afe84-7a89-4194-8947-45fba563118f","method":"request","sender_pubkey":"031d4256c4bc9f99ac88bf3dba21773132281f65f9bf23a59928bce08961e2f3","dest_pub_key":"0000000000000000000000000000000000000000000000000000000000000000","match_by":{"type":"Any"}},"reserved":{"base":"ETH","rel":"JST","base_amount":"0.1","base_amount_rat":[[1,[1]],[1,[10]]],"rel_amount":"0.1","rel_amount_rat":[[1,[1]],[1,[10]]],"taker_order_uuid":"2f9afe84-7a89-4194-8947-45fba563118f","maker_order_uuid":"5f6516ea-ccaa-453a-9e37-e1c2c0d527e3","method":"reserved","sender_pubkey":"c6a78589e18b482aea046975e6d0acbdea7bf7dbf04d9d5bd67fda917815e3ed","dest_pub_key":"031d4256c4bc9f99ac88bf3dba21773132281f65f9bf23a59928bce08961e2f3"},"connect":{"taker_order_uuid":"2f9afe84-7a89-4194-8947-45fba563118f","maker_order_uuid":"5f6516ea-ccaa-453a-9e37-e1c2c0d527e3","method":"connect","sender_pubkey":"031d4256c4bc9f99ac88bf3dba21773132281f65f9bf23a59928bce08961e2f3","dest_pub_key":"c6a78589e18b482aea046975e6d0acbdea7bf7dbf04d9d5bd67fda917815e3ed"},"connected":{"taker_order_uuid":"2f9afe84-7a89-4194-8947-45fba563118f","maker_order_uuid":"5f6516ea-ccaa-453a-9e37-e1c2c0d527e3","method":"connected","sender_pubkey":"c6a78589e18b482aea046975e6d0acbdea7bf7dbf04d9d5bd67fda917815e3ed","dest_pub_key":"031d4256c4bc9f99ac88bf3dba21773132281f65f9bf23a59928bce08961e2f3"},"last_updated":1589265314408}},"started_swaps":["2f9afe84-7a89-4194-8947-45fba563118f"],"uuid":"5f6516ea-ccaa-453a-9e37-e1c2c0d527e3"}"#;
 
     /// T15: the same requests under an iguana login, and with the switch off, are not refused by this check (they
     /// stop later, at the first thing `TestCoin` cannot answer).
@@ -24898,6 +25225,276 @@ mod t05_12b_swap_key_check_tests {
             swap_key_cancel_line(&uuid, &mismatch),
             format!("Maker order {uuid} cancelled: ETH cannot be swapped under this login: {EVM_REASON}")
         );
+    }
+}
+
+/// A coin whose swap transactions this node cannot sign by itself (`MmCoin::no_local_swap_key`: a hardware wallet or an
+/// external signer) is wallet-only: no order is placed or changed with it, and no new swap starts with it. What each
+/// family answers is pinned in the `coins` crate; here `TestCoin` answers it, so the sites run without any network.
+mod no_local_swap_key_tests {
+    use super::t05_12b_swap_key_check_tests::MATCHED_ORDER_JSON;
+    use super::*;
+    use crate::mm2::lp_swap::chain_places::hold_places_of_resumed_swap;
+    use coins::{CoinsContext, MarketCoinOps, MmCoinEnum};
+    use crypto::CryptoCtx;
+
+    /// `TRZ` is the coin without a local key; every other test coin holds its key.
+    fn mock_coins(keyless: &'static str) {
+        TestCoin::no_local_swap_key.mock_safe(move |coin| MockResult::Return(coin.ticker() == keyless));
+        TestCoin::min_trading_vol.mock_safe(|_| MockResult::Return(MmNumber::from("0.00000001")));
+    }
+
+    /// A node logged in with an iguana passphrase, with the coins activated.
+    fn ctx_with(tickers: &[&str]) -> MmArc {
+        let ctx = MmCtxBuilder::new().with_conf(json!({})).into_mm_arc();
+        CryptoCtx::init_with_iguana_passphrase(ctx.clone(), "an iguana passphrase of the test").unwrap();
+        let coins_ctx = CoinsContext::from_ctx(&ctx).unwrap();
+        for ticker in tickers {
+            block_on(coins_ctx.add_coin(MmCoinEnum::Test(TestCoin::new(ticker)))).unwrap();
+        }
+        ctx
+    }
+
+    fn pair(base: &str, rel: &str) -> (MmCoinEnum, MmCoinEnum) {
+        (
+            MmCoinEnum::Test(TestCoin::new(base)),
+            MmCoinEnum::Test(TestCoin::new(rel)),
+        )
+    }
+
+    fn set_price_req(base: &str, rel: &str) -> SetPriceReq {
+        json::from_value(json!({ "base": base, "rel": rel, "price": "1", "volume": "1" })).unwrap()
+    }
+
+    fn taker_body(base: &str, rel: &str, method: &str) -> Json {
+        json!({ "base": base, "rel": rel, "price": "1", "volume": "1", "method": method })
+    }
+
+    /// The two sides of the refusal: the pair and the text of each order RPC.
+    const SIDES: [(&str, &str, &str); 2] = [
+        ("TRZ", "KMD", "Base coin TRZ is wallet only"),
+        ("KMD", "TRZ", "Rel coin TRZ is wallet only"),
+    ];
+
+    /// `setprice`, `buy`, `sell` and the bot's order creation refuse the coin on the base side and on the rel side,
+    /// with the typed wallet-only error and its text.
+    #[test]
+    fn order_placement_refuses_the_coin_on_either_side() {
+        mock_coins("TRZ");
+        let ctx = ctx_with(&["TRZ", "KMD"]);
+        for (base, rel, expected) in SIDES {
+            let err = block_on(set_price_core(ctx.clone(), set_price_req(base, rel)))
+                .err()
+                .unwrap()
+                .into_inner();
+            match (&err, base) {
+                (SetPriceError::BaseCoinIsWalletOnly { coin }, "TRZ")
+                | (SetPriceError::RelCoinIsWalletOnly { coin }, _)
+                    if coin == "TRZ" => {},
+                _ => panic!("setprice {base}/{rel}: {err:?}"),
+            }
+            assert_eq!(err.to_string(), expected);
+            assert_eq!(json::to_value(&err).unwrap()["error_type"], "CoinIsWalletOnly");
+            let err = block_on(create_maker_order(&ctx, set_price_req(base, rel)))
+                .err()
+                .unwrap();
+            assert!(err.ends_with(expected), "setprice {base}/{rel}: {err}");
+            let refusal = block_on(create_maker_order_for_bot(&ctx, set_price_req(base, rel)))
+                .err()
+                .unwrap();
+            assert!(refusal.text.ends_with(expected), "bot {base}/{rel}: {}", refusal.text);
+            assert!(!refusal.below_claim_fee_limit);
+
+            for method in ["buy", "sell"] {
+                let input: AutoBuyInput = json::from_value(taker_body(base, rel, method)).unwrap();
+                let err = match method {
+                    "buy" => block_on(buy_core(ctx.clone(), input.into())),
+                    _ => block_on(sell_core(ctx.clone(), input.into())),
+                }
+                .err()
+                .unwrap()
+                .into_inner();
+                match (&err, base) {
+                    (TakerOrderError::BaseCoinIsWalletOnly { coin }, "TRZ")
+                    | (TakerOrderError::RelCoinIsWalletOnly { coin }, _)
+                        if coin == "TRZ" => {},
+                    _ => panic!("{method} {base}/{rel}: {err:?}"),
+                }
+                assert_eq!(err.to_string(), expected);
+                assert_eq!(json::to_value(&err).unwrap()["error_type"], "CoinIsWalletOnly");
+                let err = match method {
+                    "buy" => block_on(buy(ctx.clone(), taker_body(base, rel, method))),
+                    _ => block_on(sell(ctx.clone(), taker_body(base, rel, method))),
+                }
+                .err()
+                .unwrap();
+                assert!(err.ends_with(expected), "{method} {base}/{rel}: {err}");
+            }
+        }
+    }
+
+    /// The same requests with coins that hold their keys are not refused by this rule (they stop later, at the
+    /// first thing `TestCoin` cannot answer).
+    #[test]
+    fn order_placement_of_coins_with_their_keys_is_unchanged() {
+        mock_coins("none");
+        let ctx = ctx_with(&["TRZ", "KMD"]);
+        for (base, rel, _) in SIDES {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                block_on(create_maker_order(&ctx, set_price_req(base, rel)))
+            }));
+            if let Ok(Err(err)) = outcome {
+                assert!(!err.contains("is wallet only"), "setprice {base}/{rel}: {err}");
+            }
+            for method in ["buy", "sell"] {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match method {
+                    "buy" => block_on(buy(ctx.clone(), taker_body(base, rel, method))),
+                    _ => block_on(sell(ctx.clone(), taker_body(base, rel, method))),
+                }));
+                if let Ok(Err(err)) = outcome {
+                    assert!(!err.contains("is wallet only"), "{method} {base}/{rel}: {err}");
+                }
+            }
+        }
+    }
+
+    fn update_req(uuid: Uuid) -> MakerOrderUpdateReq {
+        MakerOrderUpdateReq {
+            uuid,
+            new_price: Some(2.into()),
+            max: None,
+            volume_delta: None,
+            min_volume: None,
+            base_confs: None,
+            base_nota: None,
+            rel_confs: None,
+            rel_nota: None,
+        }
+    }
+
+    /// Puts a maker order of the pair among the node's orders and returns its uuid.
+    fn add_maker_order(ctx: &MmArc, base: &str, rel: &str) -> Uuid {
+        let (base, rel) = pair(base, rel);
+        let order = MakerOrderBuilder::new(&base, &rel)
+            .with_max_base_vol(1.into())
+            .with_price(1.into())
+            .with_conf_settings(OrderConfirmationsSettings::default())
+            .build_unchecked();
+        OrdermatchContext::from_ctx(ctx)
+            .unwrap()
+            .maker_orders_ctx
+            .lock()
+            .add_order(&order, Arc::new(AsyncMutex::new(order.clone())));
+        order.uuid
+    }
+
+    /// `update_maker_order` (and the bot's update through it) refuses an order of the coin, on either side, with the
+    /// typed wallet-only error and its text; an order of coins with their keys is not refused by this rule.
+    #[test]
+    fn update_maker_order_refuses_an_order_of_the_coin_on_either_side() {
+        mock_coins("TRZ");
+        let ctx = ctx_with(&["TRZ", "KMD"]);
+        for (base, rel, expected) in SIDES {
+            let uuid = add_maker_order(&ctx, base, rel);
+            let err = block_on(update_maker_order_core(ctx.clone(), update_req(uuid)))
+                .err()
+                .unwrap()
+                .into_inner();
+            match (&err, base) {
+                (UpdateMakerOrderError::BaseCoinIsWalletOnly { coin }, "TRZ")
+                | (UpdateMakerOrderError::RelCoinIsWalletOnly { coin }, _)
+                    if coin == "TRZ" => {},
+                _ => panic!("update {base}/{rel}: {err:?}"),
+            }
+            assert_eq!(err.to_string(), expected);
+            assert_eq!(json::to_value(&err).unwrap()["error_type"], "CoinIsWalletOnly");
+            let err = block_on(update_maker_order(&ctx, update_req(uuid))).err().unwrap();
+            assert!(err.ends_with(expected), "update {base}/{rel}: {err}");
+        }
+
+        mock_coins("none");
+        let uuid = add_maker_order(&ctx, "TRZ", "KMD");
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            block_on(update_maker_order(&ctx, update_req(uuid)))
+        }));
+        if let Ok(Err(err)) = outcome {
+            assert!(!err.contains("is wallet only"), "{err}");
+        }
+    }
+
+    /// The maker start of a matched order (two test coins, so the legacy swap) asks the predicate, starts no swap,
+    /// reserves nothing and releases the places its match holds.
+    #[test]
+    fn the_maker_start_of_a_new_swap_is_refused() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static ASKED: AtomicBool = AtomicBool::new(false);
+        TestCoin::no_local_swap_key.mock_safe(|coin| {
+            ASKED.store(true, Ordering::SeqCst);
+            MockResult::Return(coin.ticker() == "JST")
+        });
+        TestCoin::reserve_chain_places.mock_safe(|_, _, _| panic!("no place is reserved"));
+        let released: Arc<Mutex<Vec<coins::SwapKey>>> = Default::default();
+        let seen = released.clone();
+        TestCoin::release_chain_places.mock_safe(move |_, key| {
+            seen.lock().unwrap().push(*key);
+            MockResult::Return(())
+        });
+        let ctx = ctx_with(&["ETH", "JST"]);
+        let maker_order: MakerOrder = json::from_str(MATCHED_ORDER_JSON).unwrap();
+        let maker_match = maker_order.matches.values().next().cloned().unwrap();
+        let uuid = maker_match.request.uuid;
+        // The places the match took for the swap.
+        let (eth, jst) = pair("ETH", "JST");
+        assert!(hold_places_of_resumed_swap(&ctx, uuid, &eth, &jst));
+        block_on(maker_swap_start(
+            ctx.clone(),
+            maker_match,
+            maker_order,
+            test_connect_signer(),
+        ));
+        assert!(ASKED.load(Ordering::SeqCst), "the start did not ask the predicate");
+        assert_eq!(crate::mm2::lp_swap::running_swaps_num(&ctx), 0);
+        assert_eq!(
+            *released.lock().unwrap(),
+            vec![*uuid.as_bytes(); 2],
+            "both coins' places"
+        );
+    }
+
+    /// The taker start of a matched order (the legacy swap) asks the predicate, starts no swap and reserves nothing.
+    #[test]
+    fn the_taker_start_of_a_new_swap_is_refused() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static ASKED: AtomicBool = AtomicBool::new(false);
+        TestCoin::no_local_swap_key.mock_safe(|coin| {
+            ASKED.store(true, Ordering::SeqCst);
+            MockResult::Return(coin.ticker() == "ETH")
+        });
+        TestCoin::reserve_chain_places.mock_safe(|_, _, _| panic!("no place is reserved"));
+        let ctx = ctx_with(&["ETH", "JST"]);
+        let maker_order: MakerOrder = json::from_str(MATCHED_ORDER_JSON).unwrap();
+        let maker_match = maker_order.matches.values().next().cloned().unwrap();
+        let (base, rel) = pair("ETH", "JST");
+        let taker_order = TakerOrderBuilder::new(&base, &rel).build_unchecked();
+        let taker_match = TakerMatch {
+            reserved: maker_match.reserved,
+            connect: TakerConnect {
+                sender_pubkey: H256Json::default(),
+                dest_pub_key: H256Json::default(),
+                maker_order_uuid: Uuid::new_v4(),
+                taker_order_uuid: Uuid::new_v4(),
+            },
+            connected: None,
+            last_updated: now_ms(),
+        };
+        block_on(taker_swap_start(
+            ctx.clone(),
+            taker_order,
+            taker_match,
+            test_connect_signer(),
+        ));
+        assert!(ASKED.load(Ordering::SeqCst), "the start did not ask the predicate");
+        assert_eq!(crate::mm2::lp_swap::running_swaps_num(&ctx), 0);
     }
 }
 
@@ -25276,6 +25873,11 @@ mod failed_read_keep_tests;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "lp_ordermatch/order_loop_read_reuse_tests.rs"]
 mod order_loop_read_reuse_tests;
+
+// The test listens on a loopback socket.
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "lp_ordermatch/platform_watch_tests.rs"]
+mod platform_watch_tests;
 
 /// The order-matching side of the start of version-two swaps (CRD ch.13 §13.7B; plan `v2-swap-start-path` section 3
 /// items 2, 3 and 7), with the key `swap_v2_1` in the protocol information (the maintainer's decision of 2026-12-28;
@@ -25701,6 +26303,89 @@ mod v2_swap_start_tests {
         let mut reserved = received_reservation(maker_choice(received_request(taker_order.clone().into())).0.into());
         reserved.swap_version = tag(7);
         assert_eq!(taker_choice(reserved), refused_other);
+    }
+
+    /// A coin whose swap transactions this node cannot sign by itself refuses the start in both roles and in both
+    /// protocols, before the tags are read: a pair of two standard UTXO coins that negotiated version two, and two
+    /// test coins on the legacy swap. The maker coin is named first. Coins with their keys start as before.
+    #[test]
+    fn a_coin_without_a_local_swap_key_refuses_the_start_in_both_roles_and_protocols() {
+        use crate::mm2::lp_swap::swap_v2_start::coin_without_local_swap_key;
+        let refused = |coin: &str| format!("{:?}", StartRefusal::NoLocalSwapKey { coin: coin.to_owned() });
+
+        // Version two: real UTXO coins with their keys, so the coin's answer is mocked at the pair check.
+        let ctx = node_running_v2();
+        let (m, t) = (utxo_coin(&ctx, "M"), utxo_coin(&ctx, "T"));
+        assert_eq!(
+            coin_without_local_swap_key(&m, &t),
+            None,
+            "software coins hold their keys"
+        );
+        let maker_order = MakerOrderBuilder::new(&m, &t)
+            .with_max_base_vol(1.into())
+            .with_price(1.into())
+            .with_swap_version(tag(2))
+            .build_unchecked();
+        let mut taker_order = TakerOrderBuilder::new(&m, &t)
+            .with_conf_settings(OrderConfirmationsSettings::default())
+            .with_swap_version(tag(2))
+            .build_unchecked();
+        taker_order.request.base_protocol_info = Some(own_protocol_info(&ctx, &m));
+        taker_order.request.rel_protocol_info = Some(own_protocol_info(&ctx, &t));
+        taker_order.request_offers_swap_v2 = true;
+        let request = received_request(taker_order.clone().into());
+        let reserved = reservation_for(
+            &ctx,
+            &maker_order,
+            &request,
+            (&m, &t),
+            (MmNumber::from(1), MmNumber::from(1)),
+            H256Json::default(),
+        );
+        let v2_maker_match = MakerMatch {
+            request,
+            reserved: reserved.clone(),
+            connect: None,
+            connected: None,
+            last_updated: 0,
+        };
+        let v2_taker_match = taker_match_for(received_reservation(reserved.into()));
+        let choices = || {
+            (
+                kind(&maker_start_choice(&v2_maker_match, &m, &t).1),
+                kind(&taker_start_choice(&taker_order, &v2_taker_match, &m, &t).1),
+            )
+        };
+        assert_eq!(choices(), ("v2".to_owned(), "v2".to_owned()));
+        coin_without_local_swap_key.mock_safe(|_, taker_coin| MockResult::Return(Some(taker_coin.ticker().to_owned())));
+        assert_eq!(choices(), (refused("T"), refused("T")));
+        coin_without_local_swap_key.mock_safe(|_, _| MockResult::Return(None));
+        assert_eq!(choices(), ("v2".to_owned(), "v2".to_owned()));
+
+        // Legacy: two test coins, whose own answer is read through the pair check.
+        let (eth, jst) = (
+            MmCoinEnum::Test(TestCoin::new("ETH")),
+            MmCoinEnum::Test(TestCoin::new("JST")),
+        );
+        coin_without_local_swap_key.mock_safe(|maker_coin, taker_coin| MockResult::Continue((maker_coin, taker_coin)));
+        for (keyless, expected) in [
+            (&["JST"][..], refused("JST")),
+            (&["ETH"][..], refused("ETH")),
+            (&["ETH", "JST"][..], refused("ETH")),
+            (&[][..], "legacy".to_owned()),
+        ] {
+            let keyless: Vec<String> = keyless.iter().map(|ticker| ticker.to_string()).collect();
+            TestCoin::no_local_swap_key.mock_safe(move |coin| {
+                MockResult::Return(keyless.contains(&coins::MarketCoinOps::ticker(coin).to_owned()))
+            });
+            for (own, other) in [((1, true), 1), ((2, true), 2)] {
+                let (_, choice) = maker_start_choice(&maker_match(own, other), &eth, &jst);
+                assert_eq!(kind(&choice), expected, "maker {own:?} {other}");
+                let (order, taker_match) = taker_side(own, other);
+                let (_, choice) = taker_start_choice(&order, &taker_match, &eth, &jst);
+                assert_eq!(kind(&choice), expected, "taker {own:?} {other}");
+            }
+        }
     }
 
     fn book_order(pubkey: &str, base: &str, rel: &str, declared: (bool, bool)) -> OrderbookItem {

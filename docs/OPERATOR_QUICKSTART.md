@@ -1,6 +1,6 @@
 # Operator quickstart
 
-This guide takes a clean Linux host to a running KDF Reloaded node from the signed `v0.6.1-beta.1` release:
+This guide takes a clean Linux host to a running KDF Reloaded node from the signed `v0.6.2-beta.1` release:
 download and check the binary, write a minimal configuration, start the node, activate one UTXO coin and one EVM
 coin, and place and cancel an order. It names the settings that are new in 0.5.0 and says where the node keeps its
 logs and data.
@@ -31,7 +31,7 @@ All commands run in one directory, for example `~/kdf`.
 
 ```sh
 mkdir -p ~/kdf && cd ~/kdf
-TAG=v0.6.1-beta.1
+TAG=v0.6.2-beta.1
 BASE=https://github.com/kdf-reloaded/kdf/releases/download/$TAG
 curl -fLO "$BASE/kdf-$TAG-x86_64-unknown-linux-gnu"
 curl -fLO "$BASE/SHA256SUMS"
@@ -118,6 +118,7 @@ coins file, shortened to its main members:
 | `name`, `fname` | The coin's short and full name. |
 | `pubtype`, `p2shtype`, `wiftype` | The version bytes of its addresses, script addresses and private keys. |
 | `segwit`, `bech32_hrp` | Whether the coin has SegWit, and the prefix of its SegWit addresses. |
+| `taproot_send` | Whether a withdraw may pay to a Taproot address. Set it only for a chain on which Taproot is active; it needs `segwit` and `bech32_hrp`, and absent means off. |
 | `txfee` | The fee rate in the smallest unit per kilobyte; absent means 1,000, and `0` asks the servers for an estimate. |
 | `dust` | The smallest output the network relays, in the smallest unit. |
 | `sign_message_prefix` | The prefix of the coin's signed messages. |
@@ -229,8 +230,8 @@ PASS='<your rpc_password>'
 curl -s $RPC --data "{\"userpass\":\"$PASS\",\"method\":\"version\"}"
 ```
 
-The answer looks like `{"result":"R0.6.1-beta.1-<hash>","datetime":"<build time>"}`: `R` marks KDF Reloaded,
-`0.6.1-beta.1` is the version and `<hash>` the source revision it was built from. Mention the whole `result` when
+The answer looks like `{"result":"R0.6.2-beta.1-<hash>","datetime":"<build time>"}`: `R` marks KDF Reloaded,
+`0.6.2-beta.1` is the version and `<hash>` the source revision it was built from. Mention the whole `result` when
 you report a problem.
 
 Check that the node reached the network:
@@ -371,6 +372,12 @@ for the next block and try again"`. All orders of a pair are hidden only when no
 order can therefore be shown as paused in `my_orders` while a smaller one of the same pair is still served. Once an
 order of the pair can be served again, usually after the next block, the orders are announced again without your
 help. See [Unconfirmed chain limit](NETWORK_CONFIG.md#unconfirmed-chain-limit).
+
+The orders of a shielded coin such as ARRR are paused in the same way while the change of one of your own
+transactions waits for a block and the notes you can spend now cannot pay an order's minimum volume. This happens
+when several orders are backed by one note and one of them is partly filled. The reason is then, for example,
+`"ARRR: the change of an own transaction is not confirmed yet"`. The orders keep their volume and are announced
+again once the change is mined.
 
 A taker's `buy` or `sell` on such a coin is refused with the `error_type` `SwapEvidenceNotReady` and a text that
 names the coin and the reason; try again when its servers answer. When a server does not answer, the log names it:

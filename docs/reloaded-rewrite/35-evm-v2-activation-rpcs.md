@@ -2304,6 +2304,413 @@ never wait under item 2.
 > `cached` each call sends a request and stores nothing. `fresh` or `cached`
 > given as a string is an error naming the key.
 
+> **Status note (2026-12-31, Reloaded-original, clean side; maintainer
+> decision).** *The order loop's re-check and the bot's pass send fewer
+> requests.* A BNB maker reported one hour of the counts of the status note
+> of 2026-12-26 after T35.67: 9,640 requests, of which 6,589 were under
+> `order_check`. The note of 2026-12-27 above (item 4) and chapter 57 (status
+> note of 2026-12-27 after R57.2.7, item 3) let the re-check of a missing own
+> order run in every pass of the order loop, about every 2 seconds. Each
+> pass that reads takes a fee reading, so a fee lifetime of 2 seconds gave
+> one reading per pass. This note adds the following, together with the
+> notes of the same date in chapter 38 (after R38.6.6k) and chapter 57
+> (after R57.2.1 and after R57.5.3b):
+> 1. *One read per window.* An own maker order that is missing from the
+>    local order book is read at once: its balance, its fee and its maximum
+>    volume. While it stays missing at the start of every pass, it is read
+>    again only once **15 seconds** have passed since its last read. The
+>    passes in between make no read for it and do not announce it. This
+>    replaces, for an order that stays missing, item 3 of the chapter 57
+>    note named above: a missing order is now announced within 15 seconds,
+>    not within one pass. A clock that steps back counts as the window
+>    having passed.
+> 2. *Checks without a read still run in every pass.* An order that the
+>    startup found untradable, whose pair cannot trade now, that is paused,
+>    or that is hidden or waiting for the claim fee is still recognized in
+>    every pass, without a read, as before. Such an order, and an order that
+>    a pass found in the order book, loses its last read, so it is read at
+>    once when it is missing and not held back again. An order that is
+>    cancelled or filled is not among the own orders, so it is not read.
+>    A read whose result the pass does not apply does not count either: when
+>    a pause or a hold starts during the reads, when the order has a match
+>    that has not connected, or when the read fails and the order is kept
+>    (chapter 60 R60.4.6 item 5), the next pass reads the order again, as
+>    before. Three events also make the next pass read the order at once
+>    (a later maintainer decision): a match of the order that times out and
+>    gives its volume back, a match of the order that connects, and a claim
+>    fee change that shows a hidden or waiting order again and leaves it to
+>    this step. So the window holds back only an order whose read was
+>    applied and that is missing again with none of these events. That
+>    includes an order that the step announced and that left the order book
+>    before the next pass for another reason: it is read again 15 seconds
+>    after the read that announced it.
+> 3. *Why a fixed 15 seconds.* The window is the lowest start of a fee
+>    lifetime (chapter 38, status note of 2026-12-31 after R38.6.6k). The
+>    balance entries live 60 seconds by default, so a window as long as
+>    their lifetime would delay a restore by up to a minute. At 15 seconds,
+>    a read finds at most one new fee reading and mostly cached balances.
+>    There is no switch. `balance_cache_secs` 0 and `fee_estimate_cache_secs`
+>    0 still make every read reach the node.
+> 4. *The bot's pass is one request.* The refresh pass of the market-making
+>    bot, the updates of its orders and the creations of the missing ones,
+>    runs inside one order-posting request scope. An update or creation
+>    inside it joins that scope instead of opening its own. A nested scope
+>    always joins the outer one. So within one pass, the orders of one chain
+>    share one gas-price reading, as the consumers of one `setprice` do.
+>
+> T35.76 *One read per window.* A loopback node; one own maker order of a
+> token, taken out of the order book after each pass; both caches off:
+> - the first pass reads the token balance. Passes 0.777 seconds apart do
+>   not read it again until 15 seconds have passed, and the pass at 15
+>   seconds reads it. A pass whose clock stepped back reads it;
+> - an order that a pass found in the order book is read at once in the next
+>   pass in which it is missing;
+> - an order held back as untradable within the window makes no read, and is
+>   read at once in the first pass after it is no longer held back;
+> - an order whose read was not applied, because its match had not
+>   connected or because the read failed and the order was kept, is read
+>   again in the next pass;
+> - an order the step announced, which then left the order book, is read
+>   in the next pass after its match timed out, after its match connected,
+>   and after the claim fee showed it again; with none of these it waits
+>   for the window.
+>
+> T35.77 *The bot's pass is one request.* Two bot orders of two tokens of
+> one chain, with `fee_estimate_cache_secs` 0: one refresh pass updates both
+> orders, keeps them and sends one `eth_gasPrice`. Two separate
+> `update_maker_order` calls send two.
+>
+> T35.78 *An hour of a BNB-like maker.* A loopback node whose platform entry
+> has `avg_blocktime` 0.45 and `max_eth_tx_type` 0. It answers as the BNB
+> nodes did: a stable gas price of 0.05 gwei, and a fee history with a base
+> fee of zero and rewards that jump from block to block. One token order with
+> no allowance stays missing. The re-check runs every 2 seconds
+> and a bot pass every 30 seconds, on a test clock, for one simulated hour.
+> The counts that `node_status` shows (status note of 2026-12-26 after
+> T35.67), summed over the platform and its tokens, stay within these
+> bounds: no `eth_feeHistory`, at most 100 `eth_gasPrice`, 80
+> `eth_estimateGas`, 600 `eth_call` and 100 `eth_getBalance`, and 900
+> requests in all. Two variants run the same hour:
+> - the node's gas price wanders by 1 percent between answers (1.01, 0.99
+>   and 1 gwei in turn). It stays within the same `eth_gasPrice` bound as a
+>   stable price, by the band of chapter 38 (status note of 2026-12-31 after
+>   R38.6.6k, item 4);
+> - a `sell` of the token is checked with each bot pass, as `sell` checks
+>   it. Its reads stay fresh (decision D9), and so does the estimate of the
+>   `approve` in its sender fee, which asks every fee source: one
+>   `eth_feeHistory` per check. The taker-fee send is estimated once per
+>   balance lifetime (chapter 57, status note of 2026-12-31 after R57.5.3b,
+>   item 6). The bounds are 120 `eth_feeHistory`, 300 `eth_gasPrice`, 260
+>   `eth_estimateGas` and 320 `eth_getBalance`;
+> - an Arbitrum-like chain: `avg_blocktime` 0.25, `max_eth_tx_type` 2, a
+>   stable `eth_gasPrice` of 0.01 gwei and a base fee that differs at every
+>   answer by more than the band, so the legacy gas price differs at every
+>   reading and its lifetime stays at the start value. A `sell` is checked
+>   with each bot pass. Every coin of this drive is built on its own, as
+>   the legacy `enable` builds a token: each has a node set of its own,
+>   which counts the requests that coin sends. The gas-price reading and
+>   the read cache are still shared under the platform's ticker. The
+>   resolutions that price no estimate, which are the misses of the shared
+>   reading, stay within 260 (3,600 / 15 plus a margin). The estimates
+>   count on the token's node set and none on the platform's. At most 260
+>   `eth_estimateGas` and 600 `eth_feeHistory` are sent.
+>
+> T35.78 also runs an hour of an L2-like chain: `avg_blocktime` 0.25,
+> `max_eth_tx_type` 2, `swap_gas_fee_policy` `Medium`, an `eth_gasPrice` of
+> 0.001 gwei, and a token whose allowance for the swap contract covers the
+> order, so no `approve` is estimated. The bot pass and the re-check run at
+> the same time, so their readings can miss together. Two base fees are
+> driven:
+> - a base fee near zero, 2.9 to 3.2 million wei, which moves at each answer
+>   by much less than 1 million wei. The legacy gas price stays within the
+>   band, so its lifetime doubles up to the cap. At most 60 `eth_gasPrice`
+>   and 60 `eth_feeHistory` are sent;
+> - a base fee near 50 million wei, which moves by several percent at each
+>   answer, more than the band. At most 260 `eth_gasPrice` and 260
+>   `eth_feeHistory` are sent.
+>
+> In both, no `eth_estimateGas` is sent.
+>
+> The same drive, with the constants and paths before this note and the
+> notes it names, against the counts with them. One run of each row; the
+> counts of a row whose readings miss together vary a little between runs:
+>
+> | Hour | `eth_gasPrice` | `eth_feeHistory` | `eth_estimateGas` | `eth_call` | `eth_getBalance` | All |
+> |---|---|---|---|---|---|---|
+> | BNB-like, before | 1,936 | 1,936 | 1,920 | 480 | 60 | 6,332 |
+> | BNB-like, after | 71 | 0 | 60 | 480 | 60 | 671 |
+> | Wandering price, before | 3,387 | 3,387 | 1,920 | 480 | 60 | 9,234 |
+> | Wandering price, after | 71 | 0 | 60 | 480 | 60 | 671 |
+> | With a `sell` check, before | 2,176 | 2,176 | 2,160 | 720 | 300 | 7,532 |
+> | With a `sell` check, after | 251 | 120 | 240 | 720 | 300 | 1,631 |
+> | Arbitrum-like, before | 3,952 | 3,952 | 2,160 | 720 | 300 | 11,084 |
+> | Arbitrum-like, lowest lifetime 15 s only | 2,395 | 2,395 | 2,160 | 720 | 300 | 7,970 |
+> | Arbitrum-like, after | 300 | 300 | 240 | 720 | 300 | 1,860 |
+> | L2, base fee near zero, before | 2,016 | 2,016 | 0 | 480 | 60 | 4,572 |
+> | L2, near zero, lowest lifetime 15 s only | 248 | 248 | 0 | 480 | 60 | 1,036 |
+> | L2, near zero, with the band | 12 | 12 | 0 | 480 | 60 | 564 |
+> | L2, near zero, after | 11 | 11 | 0 | 480 | 60 | 562 |
+> | L2, moving base fee, before | 2,016 | 2,016 | 0 | 480 | 60 | 4,572 |
+> | L2, moving, lowest lifetime 15 s only | 251 | 251 | 0 | 480 | 60 | 1,042 |
+> | L2, moving, with the band | 216 | 216 | 0 | 480 | 60 | 972 |
+> | L2, moving, after | 188 | 188 | 0 | 480 | 60 | 916 |
+>
+> The rows "lowest lifetime 15 s only" and "with the band" keep every other
+> path of this note and of the notes it names as before. "After" adds one
+> fetch for readings that miss together (chapter 38, status note of
+> 2026-12-31 after R38.6.6k, item 5). In the Arbitrum-like hour, the
+> platform's node set counted 228 `eth_gasPrice` before and 15 after, and
+> the token's 3,724 before and 285 after; all `eth_estimateGas` count on the
+> token's node set.
+>
+> In this drive the bot's pass runs without a caller of its own, so 240 of
+> the `eth_call` in each row are counted under `other`.
+
+> **Status note (2027-01-01, Reloaded-original, clean side; maintainer
+> decision of 2027-01-01).** *Balance reads in one call, and one balance watch
+> per platform.* The notes of 2026-12-27 after T35.69 and of 2026-12-31 after
+> T35.75 cache the order-time balance and allowance reads of an EVM platform.
+> This note groups those reads, runs one balance watch per platform, lets
+> the lifetime be set in blocks and for the whole node, and lets
+> `my_balance` with `fresh: true` read the group. No existing sentence is changed. Item 9 amends item 6 of
+> the note of 2026-12-27 for `my_balance` with `fresh: true` only; otherwise
+> the hard rule of that note holds as written: the swap starts (v1 and v2),
+> `buy` and `sell`, the agreed reads of chapter 51 R100, the allowance read
+> right before a payment, withdraw, every fresh read and every swap and
+> watcher path send their own single request, and none of them reaches a
+> grouped read.
+> 1. *The key.* The coins-file entry of a platform coin may name a Multicall3
+>    contract in `multicall3_address`, a string of `0x` and 40 hex digits.
+>    There is no built-in address; without the key nothing of items 2 to 5
+>    happens. A token uses its platform coin's entry. A value that is not such
+>    a string fails the activation of the platform coin and of a token over
+>    it, with an error that names the key and does not repeat the value.
+> 2. *The check.* Before the first grouped read of a session the node asks
+>    `eth_getCode` at the address, through the platform coin's nodes. Code of
+>    any length is a pass; the code is not compared with anything. An empty
+>    answer ends the grouped reads of the platform for the session, with one
+>    INFO line. A transport error or an error answer is no result: the read
+>    falls back (item 5) and the check is asked again at a later grouped
+>    read. The session ends with the platform's registration, disable or
+>    `make_passive`.
+> 3. *The group.* The group of a platform is the platform coin's balance and,
+>    for each enabled ERC-20 token of the platform with the same own address
+>    and the same nodes (the node set it shares with the platform coin, or an
+>    own node set over the same node list in the same order), its balance and
+>    its allowance for its swap contract. A token with other nodes is read on
+>    its own. One `eth_call` of `aggregate3((address,bool,bytes)[])` to the
+>    contract carries them, with `allowFailure` set on each: the platform
+>    coin's balance as `getEthBalance(owner)`, each token's as
+>    `balanceOf(owner)` and each allowance as `allowance(owner, spender)`. The
+>    call goes through the platform coin's node set as a single read of it
+>    does (chapter 64, status note of 2027-01-01). `node_status` counts it as
+>    one `eth_call` under the caller of the read that started it.
+> 4. *When the group is read.* Only a cached read of an entry of the group
+>    can start it: on a miss, the whole group is read and each answer is
+>    stored as an entry with its usual lifetime. A miss while a grouped read
+>    that answers the entry is in flight joins it; one grouped read is in
+>    flight per platform. A miss of an entry whose own single read is in
+>    flight joins that read. The rules of the note of 2026-12-27 hold: a
+>    grouped read in flight across a drop stores nothing, a read within the
+>    settle time after a broadcast is a single read that stores nothing, and
+>    with a lifetime of 0 every read is a single read. An allowance for
+>    another spender is not in the group.
+> 5. *The fallback.* When the grouped read fails as a whole -- no code, a
+>    transport error, an error answer such as a revert, or an answer that
+>    does not decode as the result of `aggregate3` with one result per inner
+>    call -- the read that asked reads its entry with its own single read, as
+>    without the key, and the grouped read is not started again for one
+>    lifetime of the asking coin. An inner call that failed, or that answered
+>    anything but one 32-byte word, is not stored, and only that entry is read
+>    with its single read.
+> 6. *Not in this change.* The tip tracker and the HTTP log filter of the
+>    plan `evm-call-grouping-and-caching` (its items 7a and 7b) are not in
+>    this change; the maintainer decision of 2027-01-01 moves them to a later
+>    change. The balance watch of item 7 sends no `eth_blockNumber`,
+>    `eth_newFilter`, `eth_getFilterChanges` or `eth_getLogs` of its own.
+> 7. *One balance watch per platform.* The watch of chapter 60 R60.4.5 and
+>    R60.4.6 runs once per EVM platform for the platform coin and its ERC-20
+>    tokens, in place of one watch per base coin; the coins of every other
+>    family keep their own. It runs while one of its base coins has a maker
+>    order, every 30 seconds as before. Each poll reads the balance of each
+>    watched base coin through the cache, so on a platform with a group the
+>    first miss reads all of them in one call, and a poll within the
+>    lifetime reads nothing. A base coin whose balance differs from the last
+>    one seen runs the balance handlers once, under the caller
+>    `balance_watch`, as before. A base coin whose last order leaves is taken
+>    out of the watch; the watch ends with its last base coin. A wake of
+>    item 9 ends the pause at once for one poll; the next pause of 30
+>    seconds starts after that poll.
+> 8. *The lifetime in seconds or blocks.* Besides `balance_cache_secs`
+>    (unchanged), a coin's coins-file entry may set `balance_cache_blocks`, a
+>    positive integer number of blocks, and `MM2.json` may set
+>    `evm_balance_cache_secs` (an integer from 0 to 3600, seconds) and
+>    `evm_balance_cache_blocks` (a positive integer, blocks). For each of the
+>    two units on its own, the coin's own entry, then for a token its
+>    platform coin's entry, gives the value; without either, the `MM2.json`
+>    key does. A number of blocks gives its value times the platform coin's
+>    `avg_blocktime` in seconds, at least 60 and at most 900; a platform
+>    without an `avg_blocktime` that is a positive number gets 60. When both
+>    units resolve to a value, the shorter lifetime wins; only values that are
+>    set count, so the default of 60 seconds never shortens a number of
+>    blocks. A resolved 0 seconds is no cache. With nothing set the lifetime is
+>    60 seconds, as before. The lifetime is that of the coin's balance and
+>    allowance entries, read grouped or single; it also bounds the pause after
+>    a failed group (item 5), and the settle time is capped at it as before.
+>    The broadcast drops and the lifetime of the order-time gas estimates
+>    (chapter 57, status note of 2027-01-01 after R57.5.3b) do not change. A
+>    value of the wrong form is an error that names the key and not the
+>    value: a key of a coins-file entry fails the activation of the coin (and
+>    of a token that reads the entry), a key of `MM2.json` stops the node's
+>    start, as a bad top-level `fee_estimate_cache_secs` does; the error text
+>    of `balance_cache_secs` is unchanged.
+> 9. *The fresh read of the group.* On a platform with a group (items 1 to
+>    3), `my_balance` with `fresh: true` of a member reads the whole group
+>    in one grouped read, not joined with a read in flight, and stores every
+>    answer under the generation rule; the coin's answer is the one of its
+>    entry. Within the settle time after a broadcast drop, for one lifetime
+>    after a failed group or a failed inner call of the entry, and without
+>    the key or code, it is the single read of the coin as before, and
+>    within the settle time nothing is stored. A group that fails now, or
+>    whose inner call of the coin's entry fails, falls back to the coin's
+>    single read, as item 5 says. Each entry that a fresh read stores in
+>    place of one of another amount, of any age, or where none was held (as
+>    after the drop of an own broadcast, once its settle time is over),
+>    wakes the balance watch of the platform (item 7) for one poll, at most
+>    once per platform in 5 seconds; a change within that time is seen by
+>    the poll of the wake before it or by the next regular poll. A cached
+>    read wakes nothing. The woken poll reads the entries that the fresh
+>    read stored from the cache, with no request, and runs the balance
+>    handlers of a base coin only when its balance differs from the one the
+>    watch saw last. The request stays under the caller `my_balance`; no
+>    swap path reads it.
+>
+> T35.79 *The key.* Without the key a balance is its single read and no code
+> is asked for. A value of the wrong form fails the activation of the
+> platform coin and of a token over it, naming the key.
+>
+> T35.80 *The check.* `eth_getCode` is sent once per session, also over
+> several lifetimes; the registration of the platform starts a new session.
+> With no code every entry is read alone for the session and the code is not
+> asked for again. A check whose exchange fails leaves the state unknown and
+> is sent again one lifetime later.
+>
+> T35.81 *The group.* A miss of one token's balance sends the code check and
+> one `aggregate3`, counted as one `eth_call` under the caller of the read;
+> the platform coin's balance, the other token's balance and both allowances
+> are then answered from the cache. After the lifetime one miss reads the
+> group again. An allowance for another spender is read alone.
+>
+> T35.82 *The fallback.* A failed inner call reads only its own entry alone
+> and stores that answer; the other entries of the group were stored. A
+> grouped call answered with an error or with an answer that does not decode
+> is sent once; the entries asked for are read alone, and the group is tried
+> again after one lifetime.
+>
+> T35.83 *Single flight, drops and the settle time.* Four reads of three
+> entries that miss together send one `aggregate3` and nothing else. A
+> grouped call answered after a broadcast drop stores nothing; within the
+> settle time reads are single reads; after it the group is read again. With
+> `balance_cache_secs` 0 nothing is grouped.
+>
+> T35.84 *The hard rule at the coin layer.* Fresh balance and allowance
+> reads, the platform balance read fresh, and the plain balance and
+> allowance reads each send their single request, with a Multicall3 address
+> and code present: no `aggregate3` and no `eth_getCode`. The refreshed
+> balance of `my_balance` with `fresh: true` is row T35.91.
+>
+> T35.85 *Not used.*
+>
+> T35.86 *Not used.*
+>
+> T35.87 *The watch of a platform.* The platform coin and its tokens are EVM
+> coins of one platform and a coin without an entry is not. The first base
+> coin starts the watch of the platform, the second joins it, a coin without
+> an order does not; no watch of one coin is registered. A poll reads both
+> watched tokens in one grouped call; the polls within the lifetime of 300
+> seconds read nothing, also after a change on the chain; the first poll
+> after it reads the group again in one grouped call. The watch loses a base coin with its
+> last order and ends with the last one.
+>
+> T35.88 *The hard rule at the entry points.* With the key and code present,
+> an order-time check groups; afterwards the checks of the v1 swap starts,
+> in both modes, and `buy` and `sell` refuse on the node's fresh answers and
+> send no `aggregate3` and no `eth_getCode`.
+>
+> T35.89 *An hour of a maker on a platform with three tokens.* A loopback
+> node whose platform entry has `avg_blocktime` 0.45; three tokens, a maker
+> order of two of them; the order loop's re-check every 2 seconds, a poll of
+> the balance watch every 30 seconds, a transfer of one token every 5
+> minutes, one simulated hour. The counts that `node_status` shows, summed
+> over the platform and its tokens:
+>
+> | Case | `eth_call` (of it `aggregate3`) | `eth_getBalance` | `eth_gasPrice` | `eth_getCode` | All |
+> |---|---|---|---|---|---|
+> | Before this change (T35.78) | 234 (0) | 57 | 11 | 0 | 302 |
+> | Address and code | 60 (60) | 0 | 11 | 1 | 72 |
+> | No address | 234 (0) | 57 | 11 | 0 | 302 |
+> | Address without code | 234 (0) | 57 | 11 | 1 | 303 |
+> | Failing inner call | 120 (60) | 0 | 11 | 1 | 132 |
+>
+> The same counts by caller:
+>
+> | Case | `balance_watch` | `order_check` | All |
+> |---|---|---|---|
+> | Before this change (T35.78) | 78 | 224 | 302 |
+> | Address and code | 39 | 33 | 72 |
+> | No address | 78 | 224 | 302 |
+> | Address without code | 78 | 225 | 303 |
+> | Failing inner call | 78 | 54 | 132 |
+>
+> With the address and code, the balance and allowance reads fall from 291
+> to 60 grouped calls, under `balance_watch` (39) and `order_check` (21);
+> `order_check` keeps its 11 `eth_gasPrice` and the one code check. Without
+> the address, the one watch per platform reads what the watches of the
+> single coins read. With the failing inner call, the failing token is read
+> alone (60 `eth_call`) and the group goes on for the others. A transfer is
+> seen when the entry's lifetime ends. The test asserts bounds on these
+> counts, not the exact numbers. The counts were measured again with the
+> lifetime keys of item 8 and the fresh read of item 9 built, with neither
+> in use: they are the same.
+>
+> T35.90 *The lifetime in seconds or blocks.* Nothing set gives 60
+> seconds, the times of today. For each unit the coin's entry wins over the
+> node's key, and a token's own entry over its platform's, whose
+> `avg_blocktime` counts the blocks; the node's keys apply to every coin of a
+> platform whose entries carry none. 100 blocks of 3 seconds keep a balance
+> 300 seconds, read grouped or single, and an allowance comes with the group.
+> Blocks give at least 60 and at most 900 seconds, also for a huge product,
+> and 60 without a usable `avg_blocktime`; 400 blocks of 0.45 seconds give
+> 180. Of two set values the shorter wins in both directions, also a node
+> value against an entry value; 1000 blocks of 0.45 seconds give 450, not the
+> default 60. 0 seconds, of the entry or of the node, is no cache whatever
+> the blocks say. The settle time is capped at the resolved lifetime. A
+> value of the wrong form names its key and not the value: at the entry it
+> fails the activation of the platform coin and of a token, at the node the
+> start.
+>
+> T35.91 *The fresh read of the group.* With the key and code, one fresh
+> read sends one `aggregate3`, under `my_balance`, and the platform coin's
+> balance, both tokens' balances and both allowances are then read from the
+> cache; a second fresh read reads the group again. Without the key, or with
+> no code, a fresh read is the coin's single read, and a changed single
+> answer wakes the watch as a grouped one does. A group that reverts is
+> tried once and the coin is read alone, also at the next fresh read; a
+> failed inner call of the coin reads only that entry alone. Within the
+> settle time a fresh read is single and stores nothing. The first fresh
+> read, with nothing stored before, wakes the watch. A fresh read after an
+> own broadcast, past the settle time, wakes the watch once, grouped or
+> single; the entries it stored are then read from the cache, and the 5
+> seconds between wakes hold here too. A changed amount of another token of
+> the group wakes the watch once; an unchanged amount does not; a second
+> change within 5 seconds of the wake does not wake it again, one at 5
+> seconds does; a cached read that stores a changed amount does not. With
+> the watch running and no pause ending, an unchanged fresh read leaves what
+> the watch saw, and a changed one makes the watch poll and see the new
+> balance, with no further request. After an own broadcast, the poll that a
+> fresh read woke sends no request; it runs no balance handler for an
+> unchanged balance and runs them once for a changed one.
+
 R35.1.13 **Token-metadata reads (informative; Reloaded choice).** In both
 reference rows the reads of an ERC-20 contract's `symbol` and `decimals`
 (`get_token_info`, and the on-chain decimals read of R35.1.2 phase 5) do not
@@ -4740,6 +5147,23 @@ is decided together with this item.
   rests on the plan
   `evm-call-grouping-and-caching`, chapters 17, 51 and 57, and this
   repository's code. It takes no forbidden-class input, so chapter 01 R38 is
+  not engaged and no gate pass is required. No cleared sentence was edited.
+- *Clean-side addition of 2026-12-31 (a maintainer decision) -- the status
+  note after T35.75 (the order loop's re-check and the bot's pass send fewer
+  requests) with the test rows T35.76 to T35.78.* Reloaded-original; it
+  records the maintainer's decision and a maker's call counts, and rests on
+  the plan `evm-call-grouping-and-caching`, chapters 38 and 57, and this
+  repository's code. It takes no forbidden-class input, so chapter 01 R38 is
+  not engaged and no gate pass is required. No cleared sentence was edited.
+- *Clean-side addition of 2027-01-01 (a maintainer decision of 2027-01-01) --
+  the status note after T35.78 (balance reads in one call, and one balance
+  watch per platform, with the lifetime in blocks and the fresh read of the
+  group) with the test rows T35.79 to T35.91, of which T35.85 and T35.86
+  are not used.* Reloaded-original; it records the maintainer's decisions
+  and rests on the plan `evm-call-grouping-and-caching`, chapters 38, 51,
+  57, 60 and 64, the public interface of Multicall3
+  (<https://github.com/mds1/multicall3>, MIT; function signatures only), and
+  this repository's code. It takes no forbidden-class input, so chapter 01 R38 is
   not engaged and no gate pass is required. No cleared sentence was edited.
 - *Pointer added 2026-12-20 -- the note after the status note "TRON switched
   on" of 2026-11-20.* Reloaded-original; it names the status notes of that

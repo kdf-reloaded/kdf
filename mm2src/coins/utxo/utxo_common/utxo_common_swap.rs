@@ -13,10 +13,11 @@ use crate::utxo::min_fee_retry::{raise_to_kept_rate, read_fee_estimate, send_wit
 use crate::utxo::rpc_clients::SpentOutputInfo;
 use crate::utxo::utxo_tx_shown;
 use crate::utxo::zip317::{self, Zip317Bytes};
-use crate::{SpendSafeAmountError, SwapKeyDisagreement};
+use crate::{FundingSpendMinFeeError, SpendSafeAmountError, SwapKeyDisagreement};
 use chain::TxHashAlgo;
 use kdf_crypto::ripemd160;
 use primitives::hash::H160;
+use script::Instruction;
 
 /// CRD ch.38 R38.6.6c / ch.15 R40: the reference size of an HTLC spend or refund transaction, in bytes.
 pub const DEFAULT_SWAP_TX_SPEND_SIZE: u64 = 496;
@@ -234,6 +235,180 @@ pub(crate) async fn claim_fee_limit<T: UtxoCommonOps>(
 pub async fn get_v2_swap_spend_fee<T: UtxoCommonOps>(coin: &T, tx_size: u64) -> UtxoRpcResult<u64> {
     let fee = coin.get_tx_fee().await?.legacy_fee_for_size(tx_size);
     apply_min_relay_fee_to_htlc_spend(coin, tx_size, fee).await
+}
+
+/// The length of the redeem script of a version-two taker funding ([`taker_funding_script`]) with compressed keys: the
+/// embedded hash is always 20 bytes, so the length does not depend on the keys, the hash or the lock time.
+pub(crate) const V2_FUNDING_REDEEM_SCRIPT_LEN: usize = 180;
+
+/// The length of a P2SH scriptPubKey: `OP_HASH160`, a 20-byte push and `OP_EQUAL`.
+const P2SH_SCRIPT_PUBKEY_LEN: usize = 23;
+
+/// The transparent bytes ZIP 317 counts for the spend of a version-two taker funding into the taker payment, from the
+/// shape alone: one P2SH input that takes the cooperative branch (a signature of each side, the branch items `OP_1`
+/// and `OP_0` and the funding redeem script), and one P2SH output, the taker payment.
+pub(crate) fn v2_funding_spend_bytes() -> Zip317Bytes {
+    // The script data above the first signature push: the second signature push and the two branch items.
+    let script_data_len = zip317::SIGNATURE_PUSH_LEN as usize + 2;
+    let redeem_script = Script::from(vec![0u8; V2_FUNDING_REDEEM_SCRIPT_LEN]);
+    p2sh_spend_bytes(
+        script_data_len,
+        &redeem_script,
+        zip317::output_len(P2SH_SCRIPT_PUBKEY_LEN),
+    )
+}
+
+/// The taker's fee `S` of the spend of its version-two funding into the taker payment, under its own fee policy: the
+/// premium the funding holds on top of the volume and the dex fee. For a coin whose fee is per size it is the larger
+/// of the coin's own fee over [`V2_SWAP_SPEND_TX_SIZE`] bytes, as [`get_v2_swap_spend_fee`] reckons it, and the node's
+/// minimum relay fee over those bytes, rounded down ([`min_relay_fee_floor`], the formula of the maker's minimum
+/// [`v2_funding_spend_min_fee_at`]), whether or not the coin forces the minimum relay fee. Where the coin forces it,
+/// this is the value of [`get_v2_swap_spend_fee`]; either way it takes one read of the relay fee. For a coin that
+/// follows the ZIP 317 rule it is the conventional fee of [`v2_funding_spend_bytes`], which the maker's minimum
+/// ([`v2_funding_spend_min_fee`]) equals, with no read.
+///
+/// # Errors
+///
+/// For a coin whose fee is per size, when the coin's fee rate or the node's minimum relay fee cannot be read.
+pub async fn get_v2_funding_spend_fee<T: UtxoCommonOps>(coin: &T) -> UtxoRpcResult<u64> {
+    if matches!(coin.as_ref().tx_fee, TxFee::Zip317 { .. }) {
+        return Ok(v2_funding_spend_bytes().fee());
+    }
+    // The coin's own fee, which `get_v2_swap_spend_fee` raises to the same floor only when the coin forces it: the
+    // floor is applied here in every case, with its one read.
+    let own_fee = coin.get_tx_fee().await?.legacy_fee_for_size(V2_SWAP_SPEND_TX_SIZE);
+    let relay_floor = min_relay_fee_floor(coin, V2_SWAP_SPEND_TX_SIZE).await?;
+    Ok(own_fee.max(relay_floor))
+}
+
+/// The maker's least fee of the funding spend for a node whose minimum relay fee is `relay_rate_per_kb` base units
+/// per kilobyte: that rate over [`V2_SWAP_SPEND_TX_SIZE`] bytes, rounded down. A rate of zero gives zero.
+pub(crate) fn v2_funding_spend_min_fee_at(relay_rate_per_kb: u64) -> u64 {
+    ActualTxFee::Dynamic(relay_rate_per_kb).fee_for_shape(V2_SWAP_SPEND_TX_SIZE, Zip317Bytes::default())
+}
+
+/// How a failed read of the node's minimum relay fee counts for the maker's funding check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RelayFeeReadFailure {
+    /// The read could not be made: no connected server, a transport or connection error, a timeout.
+    NotReady,
+    /// The node or the server answered, with an error or with an answer that does not parse.
+    BadAnswer,
+}
+
+/// The one classification of a failed relay-fee read. An error answer (a JSON-RPC error object), a result that does
+/// not parse, an invalid request, and a native daemon's answer that the client could not take (an HTTP error status,
+/// a body that is not UTF-8 or not a JSON-RPC response, which reach the coin as transport texts) are answers. Every
+/// other transport error (no connected server, a refused or broken connection, a timeout, an Electrum server that
+/// could not be reached) is a read that was not made.
+pub(crate) fn relay_fee_read_failure(error: &common::jsonrpc_client::JsonRpcError) -> RelayFeeReadFailure {
+    if crate::utxo::rpc_clients::is_daemon_answer_error(error) {
+        RelayFeeReadFailure::BadAnswer
+    } else {
+        RelayFeeReadFailure::NotReady
+    }
+}
+
+/// The one read of the node's minimum relay fee for the maker's funding check ([`v2_funding_spend_min_fee`]). A native
+/// daemon is asked through its client: an answer refuses at once, a read that was not made can be made again. An
+/// Electrum coin asks one server by name: the first connected server that is not in `skip`, else the first other
+/// server of the pool that is not. A server's error or unreadable answer names that server, so that the next read asks
+/// another; it refuses when the coin has no other server that has not given such an answer.
+async fn read_relay_fee_for_funding_check(
+    fields: &UtxoCoinFields,
+    skip: &[String],
+) -> Result<BigDecimal, FundingSpendMinFeeError> {
+    match &fields.rpc_client {
+        UtxoRpcClientEnum::Native(_) => get_min_relay_fee(fields)
+            .await
+            .map_err(|e| match relay_fee_read_failure(&e) {
+                RelayFeeReadFailure::NotReady => FundingSpendMinFeeError::NotReady(e.to_string()),
+                RelayFeeReadFailure::BadAnswer => FundingSpendMinFeeError::Refused(e.to_string()),
+            }),
+        UtxoRpcClientEnum::Electrum(client) => {
+            let servers = client.server_addrs();
+            let next = client
+                .connected_server_addrs()
+                .into_iter()
+                .chain(servers.iter().cloned())
+                .find(|server| !skip.contains(server));
+            let Some(server) = next else {
+                return Err(FundingSpendMinFeeError::Refused(
+                    "no Electrum server of the coin gave a usable answer".to_owned(),
+                ));
+            };
+            client
+                .relay_fee_from(&server)
+                .compat()
+                .await
+                .map_err(|e| match relay_fee_read_failure(&e) {
+                    RelayFeeReadFailure::NotReady => FundingSpendMinFeeError::NotReady(e.to_string()),
+                    RelayFeeReadFailure::BadAnswer => {
+                        let another = servers.iter().any(|other| *other != server && !skip.contains(other));
+                        if another {
+                            FundingSpendMinFeeError::BadAnswer {
+                                server: server.clone(),
+                                reason: e.to_string(),
+                            }
+                        } else {
+                            FundingSpendMinFeeError::Refused(e.to_string())
+                        }
+                    },
+                })
+        },
+        #[cfg(not(target_arch = "wasm32"))]
+        UtxoRpcClientEnum::LightWalletD(_) => Err(FundingSpendMinFeeError::Refused(
+            "a light-wallet backend has no relay fee for a version-two swap".to_owned(),
+        )),
+    }
+}
+
+/// One read of the maker's least fee of the spend of a version-two taker funding, in base units. For a coin whose fee
+/// is per size it is the node's minimum relay fee over [`V2_SWAP_SPEND_TX_SIZE`] bytes, rounded down
+/// ([`v2_funding_spend_min_fee_at`]), read by [`read_relay_fee_for_funding_check`]; for a coin that follows the ZIP
+/// 317 rule it is the conventional fee of [`v2_funding_spend_bytes`], with no read.
+///
+/// # Errors
+///
+/// [`FundingSpendMinFeeError`]: the read was not made, a server gave an error or an unreadable answer and another one
+/// can be asked, or no read can give the minimum.
+pub async fn v2_funding_spend_min_fee<T: UtxoCommonOps>(
+    coin: &T,
+    skip: &[String],
+) -> Result<u64, FundingSpendMinFeeError> {
+    let fields = coin.as_ref();
+    if matches!(fields.tx_fee, TxFee::Zip317 { .. }) {
+        return Ok(v2_funding_spend_bytes().fee());
+    }
+    let relay_fee = read_relay_fee_for_funding_check(fields, skip).await?;
+    let rate = sat_from_big_decimal(&relay_fee, fields.decimals)
+        .map_err(|e| FundingSpendMinFeeError::Refused(e.to_string()))?;
+    Ok(v2_funding_spend_min_fee_at(rate))
+}
+
+/// The value of the taker payment of a version-two swap, in base units: the trading amount and the dex fee's total
+/// spend, converted once by truncation, as the funding formula of [`taker_funding_outputs`] converts its sum.
+pub(crate) fn v2_taker_payment_value(
+    decimals: u8,
+    trading_amount: &BigDecimal,
+    dex_fee: &DexFee,
+) -> NumConversResult<u64> {
+    let total = trading_amount + &dex_fee.total_spend_amount().to_decimal();
+    sat_from_big_decimal(&total, decimals)
+}
+
+/// The premium a version-two taker funding holds, in base units: the value of its funding output less the taker
+/// payment of [`v2_taker_payment_value`]. `None` when the funding has no funding output, the taker payment cannot be
+/// converted, or the output holds less than the taker payment.
+pub(crate) fn v2_taker_funding_premium(
+    decimals: u8,
+    funding_tx: &UtxoTx,
+    trading_amount: &BigDecimal,
+    dex_fee: &DexFee,
+) -> Option<u64> {
+    let funding_value = funding_tx.outputs.get(DEFAULT_SWAP_VOUT)?.value;
+    let taker_payment = v2_taker_payment_value(decimals, trading_amount, dex_fee).ok()?;
+    funding_value.checked_sub(taker_payment)
 }
 
 /// Constructs and broadcasts the taker DEX fee transaction.
@@ -661,8 +836,9 @@ pub fn send_maker_spends_taker_payment<T: UtxoCommonOps>(
         &try_tx_fus!(Public::from_slice(taker_pub)),
         key_pair.public(),
     );
-    // Plan `legacy-claim-finality-and-fee-raise`, part 4: on a coin with `claim_replaceable` the claim signals BIP 125
-    // replaceability and carries the lock time 0.
+    // Plan `legacy-claim-finality-and-fee-raise`, part 4, with the maintainer's decision of 2026-12-31: on a coin whose
+    // claims are replaceable (every coin but KMD and the BCH protocol type) the claim signals BIP 125 replaceability
+    // and carries the lock time 0.
     let (sequence, lock_time) = legacy_claim_sequence_and_lock_time(&coin.as_ref().conf, time_lock);
     let fut = async move {
         let transaction = send_legacy_htlc_spend(
@@ -725,8 +901,9 @@ pub fn send_taker_spends_maker_payment<T: UtxoCommonOps>(
         &try_tx_fus!(Public::from_slice(maker_pub)),
         key_pair.public(),
     );
-    // Plan `legacy-claim-finality-and-fee-raise`, part 4: on a coin with `claim_replaceable` the claim signals BIP 125
-    // replaceability and carries the lock time 0.
+    // Plan `legacy-claim-finality-and-fee-raise`, part 4, with the maintainer's decision of 2026-12-31: on a coin whose
+    // claims are replaceable (every coin but KMD and the BCH protocol type) the claim signals BIP 125 replaceability
+    // and carries the lock time 0.
     let (sequence, lock_time) = legacy_claim_sequence_and_lock_time(&coin.as_ref().conf, time_lock);
     let fut = async move {
         let transaction = send_legacy_htlc_spend(
@@ -1328,8 +1505,8 @@ pub async fn search_for_swap_tx_spend_my_on_every_server(
                 return None;
             },
         };
-        return found_swap_spend(spend, coin.tx_hash_algo)
-            .map_err(|e| debug!("{}: spend not classified: {}", coin.conf.ticker, e))
+        return found_swap_spend(spend, coin.tx_hash_algo, Some(secret_hash))
+            .map_err(|e| debug!("{}: spend not read: {}", coin.conf.ticker, e))
             .ok();
     }
     let tx_hash_algo = coin.tx_hash_algo;
@@ -1340,9 +1517,11 @@ pub async fn search_for_swap_tx_spend_my_on_every_server(
             &payment.spent_script_pubkey,
             output_index,
             move |spent_output_info| {
-                // The every-server look counts a spend that cannot be classified as "not found at this server".
-                found_swap_spend(spent_output_info, tx_hash_algo)
-                    .map_err(|e| debug!("{}: spend at one server not classified: {}", ticker, e))
+                // Every spend is a claim or a refund (CRD ch.51, status note of 2026-12-30 at the end of §51.6E).
+                // Only a spend whose input index lies outside its transaction's inputs counts as "not found at this
+                // server".
+                found_swap_spend(spent_output_info, tx_hash_algo, Some(secret_hash))
+                    .map_err(|e| debug!("{}: spend at one server not read: {}", ticker, e))
                     .ok()
             },
         )
@@ -1387,57 +1566,28 @@ pub fn extract_secret(secret_hash: &[u8], spend_tx: &[u8]) -> Result<Vec<u8>, St
 
 /// The secret-extraction rule of [`extract_secret`], over the input scripts alone, so a coin that reads
 /// its transactions with a different parser (ZHTLC, CRD ch.39 R39.11.16a) applies the identical rule.
+///
+/// CRD ch.51, status note of 2026-12-30 at the end of §51.6E: the secret is the first push, in any input, at any
+/// position and in any push form, that is 32 bytes long and whose hash160 is the value the HTLC compares against
+/// (ch.51 R72A, see [`htlc_hash160_comparator`]).
+///
+/// # Errors
+///
+/// A `secret_hash` of another width than 20 or 32 bytes, and input scripts without such a push.
 pub(crate) fn extract_secret_from_script_sigs(
     secret_hash: &[u8],
     script_sigs: impl IntoIterator<Item = Script>,
 ) -> Result<Vec<u8>, String> {
-    for (input_idx, script) in script_sigs.into_iter().enumerate() {
-        let instruction = match script.get_instruction(1) {
-            Some(Ok(instr)) => instr,
-            Some(Err(e)) => {
-                log!("Warning: "[e]);
-                continue;
-            },
-            None => {
-                log!("Warning: couldn't find secret in "[input_idx]" input");
-                continue;
-            },
-        };
-
-        if instruction.opcode != Opcode::OP_PUSHBYTES_32 {
-            log!("Warning: expected "[Opcode::OP_PUSHBYTES_32]" opcode, found "[instruction.opcode] " in "[input_idx]" input");
-            continue;
-        }
-
-        let secret = match instruction.data {
-            Some(data) => data.to_vec(),
-            None => {
-                log!("Warning: secret is empty in "[input_idx] " input");
-                continue;
-            },
-        };
-
-        // ch.51 R72A: `secret_hash` may be R71's 20-byte default or R72's
-        // 32-byte alternate; either way, the revealed value on-chain is
-        // always checked against `OP_HASH160(secret)`, so that's what this
-        // extraction must reproduce and compare against too -- see
-        // htlc_hash160_comparator's doc comment for why that isn't simply
-        // `dhash160(secret_hash)` in the 32-byte case.
-        let expected_secret_hash = match htlc_hash160_comparator(secret_hash) {
-            Ok(h) => h,
-            Err(e) => {
-                error!("extract_secret: {}", e);
-                continue;
-            },
-        };
-        let actual_secret_hash = dhash160(&secret);
-        if actual_secret_hash != expected_secret_hash {
-            log!("Warning: invalid 'dhash160(secret)' "[actual_secret_hash]", expected "[expected_secret_hash]);
-            continue;
-        }
-        return Ok(secret);
-    }
-    ERR!("Couldn't extract secret")
+    let expected_secret_hash =
+        htlc_hash160_comparator(secret_hash).map_err(|e| ERRL!("Couldn't extract secret: {}", e))?;
+    script_sigs
+        .into_iter()
+        .find_map(|script| {
+            readable_pushes(&script)
+                .into_iter()
+                .find(|push| is_secret_of(push, &expected_secret_hash))
+        })
+        .ok_or_else(|| ERRL!("Couldn't extract secret"))
 }
 
 /// Whether `bytes` are the serialization of `tx`, with or without witness data.
@@ -1611,21 +1761,96 @@ pub(crate) enum SwapSpendKind {
     Refunded,
 }
 
-/// Classifies a spend of the swap output by its input script: `OP_0` third means the secret path
-/// (spent), `OP_1` second means the timelock path (refunded). Shared so that a coin which reads its
-/// transactions differently makes the same decision.
-pub(crate) fn classify_swap_spend(script: &Script) -> Option<SwapSpendKind> {
-    if let Some(Ok(ref i)) = script.iter().nth(2) {
-        if i.opcode == Opcode::OP_0 {
-            return Some(SwapSpendKind::Spent);
+/// The value an instruction of an input script pushes, read by value whatever its form: `OP_0`, a direct push and
+/// `OP_PUSHDATA1/2/4` push their data, `OP_1NEGATE` pushes `0x81` and `OP_1`..`OP_16` push the number. `None` for
+/// an instruction that pushes no value.
+fn pushed_value(instruction: &Instruction<'_>) -> Option<Vec<u8>> {
+    match instruction.opcode {
+        op if op <= Opcode::OP_PUSHDATA4 => instruction.data.map(<[u8]>::to_vec),
+        Opcode::OP_1NEGATE => Some(vec![0x81]),
+        op if (Opcode::OP_1..=Opcode::OP_16).contains(&op) => Some(vec![op as u8 - Opcode::OP_1 as u8 + 1]),
+        _ => None,
+    }
+}
+
+/// The pushes of an input script, when the whole script reads as a sequence of pushes; `None` for a script with an
+/// instruction that pushes no value or that cannot be decoded.
+pub(crate) fn script_pushes(script: &Script) -> Option<Vec<Vec<u8>>> {
+    script
+        .iter()
+        .map(|instruction| instruction.ok().as_ref().and_then(pushed_value))
+        .collect()
+}
+
+/// The pushes of an input script that can be read: every push up to the first instruction that cannot be decoded,
+/// past any instruction that pushes no value.
+fn readable_pushes(script: &Script) -> Vec<Vec<u8>> {
+    script
+        .iter()
+        .map_while(Result::ok)
+        .filter_map(|instruction| pushed_value(&instruction))
+        .collect()
+}
+
+/// The script engine's reading of a stack item as a condition: false when it is empty or every byte is zero, the
+/// last byte also allowed to be the sign byte `0x80`; true otherwise.
+pub(crate) fn reads_true(item: &[u8]) -> bool {
+    let last = item.len().saturating_sub(1);
+    item.iter()
+        .enumerate()
+        .any(|(index, byte)| *byte != 0 && !(index == last && *byte == 0x80))
+}
+
+/// Whether `push` is the secret of a swap whose HTLC compares against `expected` (see [`htlc_hash160_comparator`]):
+/// 32 bytes, as the claim branch requires, whose hash160 is `expected`.
+pub(crate) fn is_secret_of(push: &[u8], expected: &H160) -> bool { push.len() == 32 && dhash160(push) == *expected }
+
+/// The hash a redeem script commits to: the 20-byte push between `OP_HASH160` and `OP_EQUALVERIFY`, as
+/// [`payment_script`] builds it. `None` for a script that cannot be read or holds no such sequence.
+pub(crate) fn redeem_script_committed_hash(redeem_script: &[u8]) -> Option<H160> {
+    let script = Script::from(redeem_script.to_vec());
+    let instructions = script.iter().collect::<Result<Vec<_>, _>>().ok()?;
+    instructions.windows(3).find_map(|window| match window {
+        [hash160, push, equal_verify]
+            if hash160.opcode == Opcode::OP_HASH160
+                && push.opcode == Opcode::OP_PUSHBYTES_20
+                && equal_verify.opcode == Opcode::OP_EQUALVERIFY =>
+        {
+            push.data.map(H160::from)
+        },
+        _ => None,
+    })
+}
+
+/// Classifies a spend of the swap output by the input script that spends it (CRD ch.51, status note of 2026-12-30
+/// at the end of §51.6E), with one answer for every input script. The script read as pushes ends with the redeem
+/// script, and the push just below it is the item the redeem script's first `OP_IF` reads: false (see
+/// [`reads_true`]) is the claim branch, true the refund branch, in any push form. Only a script that does not read
+/// as at least two pushes is classified by its content: a claim when one of its readable pushes is the secret of
+/// `secret_hash` (see [`is_secret_of`]), otherwise a refund. Without `secret_hash`, the hash that the last readable
+/// push commits to as a redeem script is taken (see [`redeem_script_committed_hash`]). Shared so that every family,
+/// whichever parser reads its transactions, makes the same decision.
+pub(crate) fn classify_swap_spend(script: &Script, secret_hash: Option<&[u8]>) -> SwapSpendKind {
+    if let Some(pushes) = script_pushes(script) {
+        if let [.., branch_item, _redeem_script] = pushes.as_slice() {
+            return if reads_true(branch_item) {
+                SwapSpendKind::Refunded
+            } else {
+                SwapSpendKind::Spent
+            };
         }
     }
-    if let Some(Ok(ref i)) = script.iter().nth(1) {
-        if i.opcode == Opcode::OP_1 {
-            return Some(SwapSpendKind::Refunded);
-        }
+    let pushes = readable_pushes(script);
+    let expected = match secret_hash {
+        Some(secret_hash) => htlc_hash160_comparator(secret_hash).ok(),
+        None => pushes
+            .last()
+            .and_then(|redeem_script| redeem_script_committed_hash(redeem_script)),
+    };
+    match expected {
+        Some(expected) if pushes.iter().any(|push| is_secret_of(push, &expected)) => SwapSpendKind::Spent,
+        _ => SwapSpendKind::Refunded,
     }
-    None
 }
 
 /// The check that the payment output the search looks at (`output_index`, whose script is
@@ -1669,10 +1894,13 @@ pub(crate) fn ensure_payment_pays_htlc(
 }
 
 /// Classifies a found spend of a swap payment output as a claim or a refund by the script of the input that
-/// spends that output (`input_index`). An index outside the inputs is an error.
+/// spends that output (`input_index`), with [`classify_swap_spend`] (CRD ch.51, status note of 2026-12-30 at the
+/// end of §51.6E): every input script is a claim or a refund. The only error is an index outside the inputs, which
+/// the server that named the spend answered.
 pub(crate) fn found_swap_spend(
     spent_output_info: SpentOutputInfo,
     tx_hash_algo: TxHashAlgo,
+    secret_hash: Option<&[u8]>,
 ) -> Result<FoundSwapTxSpend, String> {
     let input_index = spent_output_info.input_index;
     let mut tx = spent_output_info.spending_tx;
@@ -1686,15 +1914,10 @@ pub(crate) fn found_swap_spend(
         )
     })?;
     let script: Script = input.script_sig.clone().into();
-    match classify_swap_spend(&script) {
-        Some(SwapSpendKind::Spent) => Ok(FoundSwapTxSpend::Spent(tx.into())),
-        Some(SwapSpendKind::Refunded) => Ok(FoundSwapTxSpend::Refunded(tx.into())),
-        None => ERR!(
-            "Couldn't find required instruction in script_sig of input {} of tx {:?}",
-            input_index,
-            tx
-        ),
-    }
+    Ok(match classify_swap_spend(&script, secret_hash) {
+        SwapSpendKind::Spent => FoundSwapTxSpend::Spent(tx.into()),
+        SwapSpendKind::Refunded => FoundSwapTxSpend::Refunded(tx.into()),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1747,7 +1970,7 @@ pub(crate) async fn search_for_swap_output_spend_of(
         ),
     };
     match spend {
-        Some(spent_output_info) => found_swap_spend(spent_output_info, coin.tx_hash_algo).map(Some),
+        Some(spent_output_info) => found_swap_spend(spent_output_info, coin.tx_hash_algo, Some(secret_hash)).map(Some),
         None => Ok(None),
     }
 }
@@ -1942,6 +2165,99 @@ pub fn non_final_rejection(rejection: &str) -> Option<String> {
     Some(chars[from..to].iter().collect())
 }
 
+/// The reason a node gives when it refuses a transaction signed for the rules before its change of the signature hash
+/// at a height.
+const OLD_STYLE_SIG_FORK_ID: &str = "old-style-sig-fork-id";
+/// The reason a node gives when it refuses a transaction signed for the rules after its change of the signature hash at
+/// a height.
+const NEW_STYLE_SIG_FORK_ID: &str = "new-style-sig-fork-id";
+/// The reasons of [`SignatureRefusal::SignatureType`].
+const SIGNATURE_TYPE_REASONS: [&str; 2] = [OLD_STYLE_SIG_FORK_ID, NEW_STYLE_SIG_FORK_ID];
+
+/// The start of a node's refusal for a script check that every block applies, up to the opening parenthesis that the
+/// script error follows.
+const MANDATORY_SCRIPT_FLAG_PREFIX: &str = "mandatory-script-verify-flag-failed (";
+/// The start of a node's refusal for a script check of its own relay policy, up to the opening parenthesis that the
+/// script error follows.
+const NON_MANDATORY_SCRIPT_FLAG_PREFIX: &str = "non-mandatory-script-verify-flag (";
+/// The prefixes of [`SignatureRefusal::Signature`].
+const SCRIPT_FLAG_PREFIXES: [&str; 2] = [MANDATORY_SCRIPT_FLAG_PREFIX, NON_MANDATORY_SCRIPT_FLAG_PREFIX];
+
+/// The script error of a signature check whose result left the script false.
+const SCRIPT_EVAL_FALSE: &str = "Script evaluated without error but finished with a false/empty top stack element";
+/// The script error of a failed `OP_CHECKSIGVERIFY`.
+const SCRIPT_CHECKSIGVERIFY: &str = "Script failed an OP_CHECKSIGVERIFY operation";
+/// The script error of a failed `OP_CHECKMULTISIGVERIFY`.
+const SCRIPT_CHECKMULTISIGVERIFY: &str = "Script failed an OP_CHECKMULTISIGVERIFY operation";
+/// The script error of a failed signature check whose signature is not empty.
+const SCRIPT_SIG_NULLFAIL: &str = "Signature must be zero for failed CHECK(MULTI)SIG operation";
+/// The script error of a signature whose hash type the node does not accept.
+const SCRIPT_SIG_HASHTYPE: &str = "Signature hash type missing or not understood";
+/// The script error of a node that requires a fork identifier in the signature hash, for a signature without one.
+const SCRIPT_MUST_USE_FORKID: &str = "Signature must use SIGHASH_FORKID";
+/// The script error of a node that does not accept a fork identifier in the signature hash, for a signature with one.
+const SCRIPT_ILLEGAL_FORKID: &str = "Illegal use of SIGHASH_FORKID";
+/// The script errors of a failed signature check, one of which follows a prefix of [`SCRIPT_FLAG_PREFIXES`] at once.
+const SIGNATURE_SCRIPT_ERRORS: [&str; 7] = [
+    SCRIPT_EVAL_FALSE,
+    SCRIPT_CHECKSIGVERIFY,
+    SCRIPT_CHECKMULTISIGVERIFY,
+    SCRIPT_SIG_NULLFAIL,
+    SCRIPT_SIG_HASHTYPE,
+    SCRIPT_MUST_USE_FORKID,
+    SCRIPT_ILLEGAL_FORKID,
+];
+
+/// The group of a node's refusal of a transaction for its signatures (CRD ch.51 §51.6M, status note of 2026-12-29,
+/// item 1).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SignatureRefusal {
+    /// The node refused the signature type: the transaction is signed for the other side of the node's change of the
+    /// signature hash at a height.
+    SignatureType,
+    /// The node refused a signature: a script check of a signature failed.
+    Signature,
+}
+
+impl SignatureRefusal {
+    /// The phrase of the group for a transaction that `ticker` sent (item 2). It holds no other part of the refusal.
+    pub fn phrase(self, ticker: &str) -> String {
+        match self {
+            SignatureRefusal::SignatureType => format!(
+                "the node refused the signature type of the transaction; check fork_id and signature_version of \
+                 {ticker} in the coins file"
+            ),
+            SignatureRefusal::Signature => format!(
+                "the node refused a signature of the transaction; if {ticker} needs another signature type, check \
+                 fork_id and signature_version of {ticker} in the coins file"
+            ),
+        }
+    }
+}
+
+/// The group of item 1 that `rejection`, the text of a node's or a server's refusal of a broadcast, matches, case
+/// ignored; `None` for any other refusal. A server that relays a node's refusal keeps the node's text inside its own,
+/// so the reason is looked for anywhere in the text. A script error counts only right after one of the prefixes.
+pub fn signature_refusal(rejection: &str) -> Option<SignatureRefusal> {
+    // ASCII lowercasing keeps every byte offset.
+    let lowered = rejection.to_ascii_lowercase();
+    if SIGNATURE_TYPE_REASONS.iter().any(|reason| lowered.contains(reason)) {
+        return Some(SignatureRefusal::SignatureType);
+    }
+    let script_error_follows = |prefix: &str| {
+        lowered.match_indices(prefix).any(|(at, _)| {
+            let rest = &lowered[at + prefix.len()..];
+            SIGNATURE_SCRIPT_ERRORS
+                .iter()
+                .any(|error| rest.starts_with(&error.to_ascii_lowercase()))
+        })
+    };
+    SCRIPT_FLAG_PREFIXES
+        .iter()
+        .any(|prefix| script_error_follows(prefix))
+        .then_some(SignatureRefusal::Signature)
+}
+
 /// Decides refund eligibility from the wall clock `now` (seconds), the HTLC `locktime`, and a lazily
 /// obtained `(p2sh_locktime, mtp)` pair consulted only once the wall-clock lock-time has passed.
 fn refund_eligibility(now: u64, locktime: u64, p2sh_locktime_and_mtp: Option<(u32, u32)>) -> CanRefundHtlc {
@@ -2049,6 +2365,15 @@ where
         PrivKeyPolicy::KeyPair(key_pair) => Some(*key_pair),
         PrivKeyPolicy::HDWallet { .. } | PrivKeyPolicy::Trezor => None,
     }
+}
+
+/// [`crate::MmCoin::no_local_swap_key`] for a UTXO-family coin: `true` under the Trezor policy, whose key stays on
+/// the device; `false` under a single key and under an HD key policy.
+pub fn no_local_swap_key<T>(coin: &T) -> bool
+where
+    T: AsRef<UtxoCoinFields>,
+{
+    coin.as_ref().priv_key_policy.key_pair().is_none()
 }
 
 /// CRD ch.05 R36 and R44 for a UTXO-family coin: whether the key a legacy swap announces differs from the key
@@ -2194,7 +2519,40 @@ pub async fn send_maker_payment_v2<T>(
 where
     T: UtxoCommonOps + GetUtxoListOps,
 {
-    let htlc_pub = try_tx_s!(get_htlc_pubkey_v2(&coin, args.swap_unique_data));
+    let outputs = maker_payment_v2_send_outputs(&coin, &args)?;
+    send_outputs_from_my_address_impl(coin, outputs).await
+}
+
+/// The maker payment of [`send_maker_payment_v2`], signed and saved before it is broadcast (CRD ch.52 R4, on the
+/// model of ch.51 R27a): every signed version is handed to `save`, and broadcast only once the swap has saved it. A
+/// save that fails broadcasts nothing.
+pub async fn send_maker_payment_v2_saved_first<T>(
+    coin: T,
+    args: SendMakerPaymentArgs<'_, crate::utxo::utxo_standard::UtxoStandardCoin>,
+    save: SaveSignedFee,
+) -> Result<UtxoTx, TransactionErr>
+where
+    T: UtxoCommonOps + GetUtxoListOps,
+{
+    let outputs = maker_payment_v2_send_outputs(&coin, &args)?;
+    crate::utxo::send_outputs_from_my_address_saved_first(coin, outputs, Some(SaveFirst::payment(save))).await
+}
+
+/// Broadcasts again the version-two payment (the taker funding or the maker payment) a swap saved, and signs
+/// nothing; see [`crate::utxo::broadcast_saved_utxo_tx`].
+pub async fn broadcast_saved_v2_payment<T>(coin: &T, tx_bytes: &[u8]) -> Result<UtxoTx, TransactionErr>
+where
+    T: UtxoCommonOps + GetUtxoListOps,
+{
+    crate::utxo::broadcast_saved_utxo_tx(coin, tx_bytes, SavedTx::Payment).await
+}
+
+/// The outputs of the version-two maker payment of `args`.
+fn maker_payment_v2_send_outputs<T: UtxoCommonOps>(
+    coin: &T,
+    args: &SendMakerPaymentArgs<'_, crate::utxo::utxo_standard::UtxoStandardCoin>,
+) -> Result<Vec<TransactionOutput>, TransactionErr> {
+    let htlc_pub = try_tx_s!(get_htlc_pubkey_v2(coin, args.swap_unique_data));
     let redeem = try_tx_s!(maker_payment_script(
         args.time_lock as u32,
         args.maker_secret_hash,
@@ -2203,8 +2561,12 @@ where
         args.taker_pub,
     ));
     let amount_sat = try_tx_s!(sat_from_big_decimal(&args.amount, coin.as_ref().decimals));
-    let outputs = maker_payment_v2_outputs(&redeem, amount_sat, args.maker_secret_hash, args.taker_secret_hash);
-    send_outputs_from_my_address_impl(coin, outputs).await
+    Ok(maker_payment_v2_outputs(
+        &redeem,
+        amount_sat,
+        args.maker_secret_hash,
+        args.taker_secret_hash,
+    ))
 }
 
 /// The outputs of the version-two maker payment, in order: the P2SH output of `redeem` carrying `amount_sat`, then
@@ -2367,6 +2729,12 @@ where
     }
 }
 
+/// The script data of the maker's refund of its version-two payment by lock time (CRD ch.15 R13): `[OP_1]`, read by
+/// the outer `OP_IF` of the maker payment script, whose true arm is the refund by lock time.
+pub(crate) fn maker_payment_v2_timelock_refund_script_data() -> Script {
+    Builder::default().push_opcode(Opcode::OP_1).into_script()
+}
+
 /// §15.4.3 — Maker timelock-refund of the maker payment.
 pub async fn refund_maker_payment_v2_timelock<T>(
     coin: &T,
@@ -2384,7 +2752,7 @@ where
         try_tx_s!(args
             .tx_type_with_secret_hash
             .redeem_script(args.time_lock as u32, htlc_kp.public(), &taker_pub));
-    let script_data = Builder::default().push_opcode(Opcode::OP_1).into_script();
+    let script_data = maker_payment_v2_timelock_refund_script_data();
     build_and_broadcast_maker_v2_spend(
         coin,
         args.payment_tx,
@@ -2395,6 +2763,17 @@ where
         &htlc_kp,
     )
     .await
+}
+
+/// The script data of the maker's refund of its version-two payment with the taker's secret (CRD ch.15 R14):
+/// `[taker_secret, OP_0, OP_0]`. The outer `OP_IF` reads the last `OP_0` (its false arm), the nested `OP_IF` the one
+/// below it (its false arm, the maker's refund with the taker's secret).
+pub(crate) fn maker_payment_v2_secret_refund_script_data(taker_secret: &[u8]) -> Script {
+    Builder::default()
+        .push_data(taker_secret)
+        .push_opcode(Opcode::OP_0)
+        .push_opcode(Opcode::OP_0)
+        .into_script()
 }
 
 /// §15.4.4 — Maker immediate refund by revealing the taker's secret.
@@ -2412,13 +2791,20 @@ where
     };
     let redeem = try_tx_s!(tx_type.redeem_script(args.time_lock as u32, htlc_kp.public(), args.taker_pub));
     // Selects the maker-refund-with-taker-secret branch (outer ELSE → inner ELSE).
-    let script_data = Builder::default()
-        .push_data(args.taker_secret.as_slice())
-        .push_opcode(Opcode::OP_0)
-        .push_opcode(Opcode::OP_0)
-        .into_script();
+    let script_data = maker_payment_v2_secret_refund_script_data(args.taker_secret.as_slice());
     let prev_bytes = serialize(args.maker_payment_tx).take();
     build_and_broadcast_maker_v2_spend(coin, &prev_bytes, redeem, script_data, SEQUENCE_FINAL, 0, &htlc_kp).await
+}
+
+/// The script data of the taker's claim of the version-two maker payment with the maker's secret (CRD ch.15 R15):
+/// `[maker_secret, OP_1, OP_0]`. The outer `OP_IF` reads the `OP_0` (its false arm), the nested `OP_IF` the `OP_1`
+/// below it (its true arm, the taker's claim with the maker's secret).
+pub(crate) fn maker_payment_v2_claim_script_data(maker_secret: &[u8]) -> Script {
+    Builder::default()
+        .push_data(maker_secret)
+        .push_opcode(Opcode::OP_1)
+        .push_opcode(Opcode::OP_0)
+        .into_script()
 }
 
 /// §15.4.5 — Taker spends the maker payment by revealing the maker secret.
@@ -2441,11 +2827,7 @@ where
         htlc_kp.public(),
     ));
     // Selects the taker-spends-with-maker-secret branch (outer ELSE → inner IF).
-    let script_data = Builder::default()
-        .push_data(&args.maker_secret)
-        .push_opcode(Opcode::OP_1)
-        .push_opcode(Opcode::OP_0)
-        .into_script();
+    let script_data = maker_payment_v2_claim_script_data(&args.maker_secret);
     let prev_bytes = serialize(args.maker_payment_tx).take();
     build_and_broadcast_maker_v2_spend(coin, &prev_bytes, redeem, script_data, SEQUENCE_FINAL, 0, &htlc_kp).await
 }
@@ -2457,29 +2839,38 @@ where
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum FundingSpendBranchTag {
     Timelock,
-    Secret([u8; 32]),
+    /// The refund with the secret, with the secret when a push of the spend matches the funding's secret hash.
+    Secret(Option<[u8; 32]>),
     Cooperative,
 }
 
-/// Inspect a funding-spend tx's input[0] script_sig at instruction index 1
-/// (immediately after the spender's signature push) and tell which branch
-/// of the V2 funding redeem script was taken.
-pub(crate) fn classify_funding_spend_script_sig(script_sig: &Bytes) -> FundingSpendBranchTag {
+/// Tells which branch of the version-two funding redeem script the input script `script_sig` of `spend_tx` takes
+/// (CRD ch.15, the status note of 2026-12-30 at the end of §15.5). The script read as pushes ends with the redeem
+/// script; the outer `OP_IF` reads the push just below it and the nested `OP_IF` the push below that, as the script
+/// engine reads a condition (see [`reads_true`]). Outer true is the refund by lock time, outer false and inner true
+/// the move into the taker payment, both false the refund with the secret. The secret is the push of
+/// [`extract_secret_v2`] for `secret_hash`, in any input of `spend_tx`; a refund with the secret without such a push
+/// is that branch without a secret. A script that does not read as pushes, or has fewer pushes than the branch
+/// items it needs plus the redeem script, is read by the secret: the refund with the secret when a push matches,
+/// otherwise the move into the taker payment.
+pub(crate) fn classify_funding_spend_script_sig(
+    script_sig: &Bytes,
+    spend_tx: &UtxoTx,
+    secret_hash: &[u8],
+) -> FundingSpendBranchTag {
+    let secret = extract_secret_v2(secret_hash, spend_tx).ok();
     let script: Script = script_sig.clone().into();
-    match script.get_instruction(1) {
-        Some(Ok(instr)) => match instr.opcode {
-            Opcode::OP_1 => FundingSpendBranchTag::Timelock,
-            Opcode::OP_PUSHBYTES_32 => match instr.data {
-                Some(d) if d.len() == 32 => {
-                    let mut secret = [0u8; 32];
-                    secret.copy_from_slice(d);
-                    FundingSpendBranchTag::Secret(secret)
-                },
-                _ => FundingSpendBranchTag::Cooperative,
-            },
-            _ => FundingSpendBranchTag::Cooperative,
-        },
-        _ => FundingSpendBranchTag::Cooperative,
+    if let Some(pushes) = script_pushes(&script) {
+        match pushes.as_slice() {
+            [.., outer, _redeem_script] if reads_true(outer) => return FundingSpendBranchTag::Timelock,
+            [.., inner, _outer, _redeem_script] if reads_true(inner) => return FundingSpendBranchTag::Cooperative,
+            [.., _inner, _outer, _redeem_script] => return FundingSpendBranchTag::Secret(secret),
+            _ => (),
+        }
+    }
+    match secret {
+        Some(secret) => FundingSpendBranchTag::Secret(Some(secret)),
+        None => FundingSpendBranchTag::Cooperative,
     }
 }
 
@@ -2488,7 +2879,32 @@ pub async fn send_taker_funding<T>(coin: T, args: SendTakerFundingArgs<'_>) -> R
 where
     T: UtxoCommonOps + GetUtxoListOps,
 {
-    let htlc_pub = try_tx_s!(get_htlc_pubkey_v2(&coin, args.swap_unique_data));
+    let outputs = taker_funding_outputs(&coin, &args)?;
+    send_outputs_from_my_address_impl(coin, outputs).await
+}
+
+/// The funding of [`send_taker_funding`], signed and saved before it is broadcast (CRD ch.52 R4, on the model of
+/// ch.51 R27a): every signed version is handed to `save`, and broadcast only once the swap has saved it. A save that
+/// fails broadcasts nothing.
+pub async fn send_taker_funding_saved_first<T>(
+    coin: T,
+    args: SendTakerFundingArgs<'_>,
+    save: SaveSignedFee,
+) -> Result<UtxoTx, TransactionErr>
+where
+    T: UtxoCommonOps + GetUtxoListOps,
+{
+    let outputs = taker_funding_outputs(&coin, &args)?;
+    crate::utxo::send_outputs_from_my_address_saved_first(coin, outputs, Some(SaveFirst::payment(save))).await
+}
+
+/// The outputs of the version-two taker funding of `args`: the P2SH output of the funding script, then a zero-value
+/// `OP_RETURN` output with the taker's secret hash.
+fn taker_funding_outputs<T: UtxoCommonOps>(
+    coin: &T,
+    args: &SendTakerFundingArgs<'_>,
+) -> Result<Vec<TransactionOutput>, TransactionErr> {
+    let htlc_pub = try_tx_s!(get_htlc_pubkey_v2(coin, args.swap_unique_data));
     let maker_pub = try_tx_s!(Public::from_slice(args.maker_pub));
     let redeem = try_tx_s!(taker_funding_script(
         args.funding_time_lock as u32,
@@ -2514,7 +2930,7 @@ where
             .push_bytes(args.taker_secret_hash)
             .into_bytes(),
     };
-    send_outputs_from_my_address_impl(coin, vec![htlc_out, op_return]).await
+    Ok(vec![htlc_out, op_return])
 }
 
 /// §15.5.2 — Validate a received taker funding V2 transaction.
@@ -2536,10 +2952,19 @@ where
     .map_to_mm(ValidateSwapV2TxError::WrongSecretHash)?;
     let expected_script_pubkey: Bytes = Builder::build_p2sh(&dhash160(&expected_redeem).into()).into();
 
-    // CRD ch.15 R17: same total-spend-amount formula as the builder (R16).
-    let total = &args.trading_amount + &args.premium_amount + &args.dex_fee.total_spend_amount().to_decimal();
-    let expected_amount_sat = sat_from_big_decimal(&total, coin.as_ref().decimals)
+    // The taker pays the fee of the funding spend: the funding holds the taker payment (the volume and the dex fee's
+    // total spend, converted as the funding formula converts) and a premium above it. The premium is at least the
+    // maker's minimum fee of the spend and more than zero; an overpaid premium is the taker's own money.
+    let decimals = coin.as_ref().decimals;
+    let taker_payment_sat = v2_taker_payment_value(decimals, &args.trading_amount, args.dex_fee)
         .mm_err(|e| ValidateSwapV2TxError::InternalError(e.to_string()))?;
+    let min_fee_sat = sat_from_big_decimal(&args.funding_spend_min_fee, decimals)
+        .mm_err(|e| ValidateSwapV2TxError::InternalError(e.to_string()))?;
+    let least_funding_sat = taker_payment_sat.checked_add(min_fee_sat.max(1)).ok_or_else(|| {
+        MmError::new(ValidateSwapV2TxError::Overflow(
+            "the least funding value overflows".to_owned(),
+        ))
+    })?;
 
     let actual = args
         .funding_tx
@@ -2552,10 +2977,13 @@ where
             expected_script_pubkey, actual.script_pubkey
         )));
     }
-    if actual.value != expected_amount_sat {
+    if actual.value < least_funding_sat {
         return MmError::err(ValidateSwapV2TxError::WrongPaymentTx(format!(
-            "amount mismatch: expected {}, got {}",
-            expected_amount_sat, actual.value
+            "amount too low: expected at least {} (the taker payment {} and a premium of at least {}), got {}",
+            least_funding_sat,
+            taker_payment_sat,
+            min_fee_sat.max(1),
+            actual.value
         )));
     }
 
@@ -2580,6 +3008,12 @@ where
     Ok(())
 }
 
+/// The script data of the taker's refund of its funding by lock time (CRD ch.15 R18, the status note of 2026-12-30
+/// after it): `[OP_1]`, read by the outer `OP_IF` of the funding script, whose true arm is the refund by lock time.
+pub(crate) fn taker_funding_timelock_refund_script_data() -> Script {
+    Builder::default().push_opcode(Opcode::OP_1).into_script()
+}
+
 /// §15.5.3 — Taker timelock-refund of the funding payment.
 pub async fn refund_taker_funding_timelock<T>(
     coin: &T,
@@ -2596,10 +3030,7 @@ where
             .tx_type_with_secret_hash
             .redeem_script(args.time_lock as u32, htlc_kp.public(), &maker_pub));
     // Outer-IF true arm selects the timelock branch.
-    let script_data = Builder::default()
-        .push_opcode(Opcode::OP_1)
-        .push_opcode(Opcode::OP_0)
-        .into_script();
+    let script_data = taker_funding_timelock_refund_script_data();
     build_and_broadcast_maker_v2_spend(
         coin,
         args.payment_tx,
@@ -2610,6 +3041,17 @@ where
         &htlc_kp,
     )
     .await
+}
+
+/// The script data of the taker's refund of its funding with its own secret (CRD ch.15 R19):
+/// `[taker_secret, OP_0, OP_0]`. The outer `OP_IF` reads the last `OP_0` (its false arm), the nested `OP_IF` the one
+/// below it (its false arm, the refund with the secret).
+pub(crate) fn taker_funding_secret_refund_script_data(taker_secret: &[u8]) -> Script {
+    Builder::default()
+        .push_data(taker_secret)
+        .push_opcode(Opcode::OP_0)
+        .push_opcode(Opcode::OP_0)
+        .into_script()
 }
 
 /// §15.5.4 — Taker immediate refund of the funding payment by revealing the taker's own secret.
@@ -2628,11 +3070,7 @@ where
         args.maker_pubkey,
     ));
     // Outer-ELSE / inner-ELSE branch: reveal taker secret then prove ownership.
-    let script_data = Builder::default()
-        .push_data(args.taker_secret.as_slice())
-        .push_opcode(Opcode::OP_0)
-        .push_opcode(Opcode::OP_0)
-        .into_script();
+    let script_data = taker_funding_secret_refund_script_data(args.taker_secret.as_slice());
     let prev_bytes = serialize(args.funding_tx).take();
     build_and_broadcast_maker_v2_spend(coin, &prev_bytes, redeem, script_data, SEQUENCE_FINAL, 0, &htlc_kp).await
 }
@@ -2640,24 +3078,20 @@ where
 /// The fixed reason of a search for the funding spend whose read failed.
 const FUNDING_SPEND_READ_FAILED: &str = "the read for the spend of the funding failed";
 
-/// Whether a spend of the taker funding output proves itself (CRD ch.51 R100): it takes the secret branch and the
-/// secret it carries hashes to the funding's secret hash.
+/// Whether a spend of the taker funding output proves itself (CRD ch.51 R100; CRD ch.15, the status note of
+/// 2026-12-30 at the end of §15.5): its branches read as the refund with the secret and a push of the spend hashes to
+/// the funding's secret hash.
 fn funding_spend_proves_itself(spend: &Option<SpentOutputInfo>, secret_hash: &[u8]) -> bool {
-    let Some(input) = spend
-        .as_ref()
-        .and_then(|info| info.spending_tx.inputs.get(info.input_index))
-    else {
+    let Some(info) = spend.as_ref() else {
         return false;
     };
-    match classify_funding_spend_script_sig(&input.script_sig) {
-        FundingSpendBranchTag::Secret(secret) => {
-            matches!(
-                crypto::secret_hash_algo::secret_matches_hash(&secret, secret_hash),
-                Ok(true)
-            )
-        },
-        FundingSpendBranchTag::Timelock | FundingSpendBranchTag::Cooperative => false,
-    }
+    let Some(input) = info.spending_tx.inputs.get(info.input_index) else {
+        return false;
+    };
+    matches!(
+        classify_funding_spend_script_sig(&input.script_sig, &info.spending_tx, secret_hash),
+        FundingSpendBranchTag::Secret(Some(_))
+    )
 }
 
 /// §15.5.5 — Locate and classify the spend of a taker funding output.
@@ -2729,7 +3163,7 @@ where
             spend_tx.inputs.len()
         ))
     })?;
-    let branch = classify_funding_spend_script_sig(&input.script_sig);
+    let branch = classify_funding_spend_script_sig(&input.script_sig, &spend_tx, secret_hash);
     let res = match branch {
         FundingSpendBranchTag::Timelock => FundingTxSpend::RefundedTimelock(spend_tx),
         FundingSpendBranchTag::Secret(secret) => FundingTxSpend::RefundedSecret { tx: spend_tx, secret },
@@ -2738,12 +3172,11 @@ where
     Ok(Some(res))
 }
 
-/// §15.5.15 — Recover the 32-byte protocol secret from a spend transaction
-/// by walking its input[0] script_sig instructions and matching the 32-byte
-/// push that is the secret of `secret_hash` (CRD ch.15, the status note after
-/// R6): `dhash160(push)` equals a 20-byte hash, or `sha256(push)` equals a
-/// 32-byte hash. A hash of any other width is refused with an error before
-/// the transaction is read (CRD ch.15, the status note after R30, item 1).
+/// §15.5.15 — Recover the 32-byte protocol secret from a spend transaction: the first 32-byte push, in any input's
+/// script_sig and in any push form (CRD ch.15, the status note of 2026-12-30 at the end of §15.5), that is the
+/// secret of `secret_hash` (CRD ch.15, the status note after R6): `dhash160(push)` equals a 20-byte hash, or
+/// `sha256(push)` equals a 32-byte hash. A hash of any other width is refused with an error before the transaction
+/// is read (CRD ch.15, the status note after R30, item 1).
 pub fn extract_secret_v2(secret_hash: &[u8], spend_tx: &UtxoTx) -> Result<[u8; 32], String> {
     if !matches!(secret_hash.len(), 20 | 32) {
         return Err(format!(
@@ -2751,55 +3184,67 @@ pub fn extract_secret_v2(secret_hash: &[u8], spend_tx: &UtxoTx) -> Result<[u8; 3
             secret_hash.len()
         ));
     }
-    let input = spend_tx
-        .inputs
-        .first()
-        .ok_or_else(|| "Spend tx has no inputs".to_string())?;
-    let script: Script = input.script_sig.clone().into();
-    for instr in script.iter().flatten() {
-        if instr.opcode != Opcode::OP_PUSHBYTES_32 {
-            continue;
-        }
-        let push = match instr.data {
-            Some(d) if d.len() == 32 => d,
-            _ => continue,
-        };
-        if crypto::secret_hash_algo::secret_matches_hash(push, secret_hash) == Ok(true) {
-            let mut out = [0u8; 32];
-            out.copy_from_slice(push);
-            return Ok(out);
-        }
+    if spend_tx.inputs.is_empty() {
+        return Err("Spend tx has no inputs".to_string());
     }
-    Err("Secret not found in spend transaction".to_string())
+    spend_tx
+        .inputs
+        .iter()
+        .find_map(|input| {
+            let script: Script = input.script_sig.clone().into();
+            readable_pushes(&script).into_iter().find_map(|push| {
+                let secret = <[u8; 32]>::try_from(push.as_slice()).ok()?;
+                (crypto::secret_hash_algo::secret_matches_hash(&secret, secret_hash) == Ok(true)).then_some(secret)
+            })
+        })
+        .ok_or_else(|| "Secret not found in spend transaction".to_string())
 }
 
-/// Whether a spend of the taker payment is, by its structure, the taker's timelock refund of it. The refund's
-/// input script is exactly `<signature> OP_1 <redeem script>`: the refund branch selector `OP_1` after the one
-/// signature push. A claim carries more pushes (both signatures, the secret) and selects its branch with `OP_0`,
-/// so no claim has this shape. Any other shape, or a script that does not parse, is not told to be a refund.
+/// Whether a spend of the taker payment is the taker's refund by lock time (CRD ch.15, the status note of 2026-12-30
+/// at the end of §15.5). The script read as pushes ends with the redeem script, and the push just below it is the
+/// item the redeem script's `OP_IF` reads: true (see [`reads_true`]) is the taker's refund by lock time, false the
+/// maker's claim, in any push form. A script that does not read as at least two pushes is not the refund, whether a
+/// push of it is the secret (the claim) or not.
 pub(crate) fn is_taker_payment_refund_script_sig(script_sig: &Bytes) -> bool {
     let script: Script = script_sig.clone().into();
-    let mut instructions = Vec::with_capacity(3);
-    for instruction in script.iter() {
-        match instruction {
-            Ok(instruction) => instructions.push(instruction),
-            Err(_) => return false,
-        }
-    }
-    match instructions.as_slice() {
-        [signature, selector, redeem] => {
-            signature.data.is_some() && selector.opcode == Opcode::OP_1 && redeem.data.is_some()
-        },
+    match script_pushes(&script).as_deref() {
+        Some([.., branch_item, _redeem_script]) => reads_true(branch_item),
         _ => false,
     }
 }
 
-/// Whether `spend_tx` is, by its structure, the taker's refund of the taker payment it spends (its input 0).
+/// Whether `spend_tx` is the taker's refund of the taker payment it spends (its input 0), read by the branch its
+/// input script takes (see [`is_taker_payment_refund_script_sig`]).
 pub fn is_taker_payment_refund_v2(spend_tx: &UtxoTx) -> bool {
     spend_tx
         .inputs
         .first()
         .is_some_and(|input| is_taker_payment_refund_script_sig(&input.script_sig))
+}
+
+/// Whether a spend of the version-two maker payment is the maker's own refund of it (claim care by chain time, step
+/// A2), read by the branch flags of the maker payment script ([`crate::utxo::swap_proto_v2_scripts::maker_payment_script`]).
+/// The script read as pushes ends with the redeem script; the outer `OP_IF` reads the push just below it and the
+/// inner `OP_IF` the push below that, as the script engine reads a condition (see [`reads_true`]). Outer true is the
+/// refund by lock time; outer false and inner false the refund with the taker's secret; outer false and inner true
+/// the taker's claim with the maker's secret. A script that does not read as pushes, or has too few of them for the
+/// branch it takes, is not the refund.
+pub(crate) fn is_maker_payment_refund_script_sig(script_sig: &Bytes) -> bool {
+    let script: Script = script_sig.clone().into();
+    match script_pushes(&script).as_deref() {
+        Some([.., outer, _redeem_script]) if reads_true(outer) => true,
+        Some([.., inner, _outer, _redeem_script]) => !reads_true(inner),
+        _ => false,
+    }
+}
+
+/// Whether `spend_tx` is the maker's refund of the version-two maker payment it spends (its input 0), read by the
+/// branch its input script takes (see [`is_maker_payment_refund_script_sig`]).
+pub fn is_maker_payment_refund_v2(spend_tx: &UtxoTx) -> bool {
+    spend_tx
+        .inputs
+        .first()
+        .is_some_and(|input| is_maker_payment_refund_script_sig(&input.script_sig))
 }
 
 // ─── V2 cooperative funding-spend helpers (chapter 15 §15.5.6 — §15.5.9) ───
@@ -2813,7 +3258,7 @@ pub fn is_taker_payment_refund_v2(spend_tx: &UtxoTx) -> bool {
 //      spend tx and signs the input with its own HTLC keypair, returning
 //      `TxPreimageWithSig { preimage, signature: a_sig }`.
 //   2. Party B (`validate_taker_funding_spend_preimage`) re-derives the
-//      same skeleton (allowing ±10% on the fee output) and verifies
+//      same skeleton (the taker-payment output exact) and verifies
 //      `a_sig` against the cooperative-branch sighash for the funding
 //      redeem script.
 //   3. Party B (`sign_and_send_taker_funding_spend`) signs with its own
@@ -2826,28 +3271,25 @@ pub fn is_taker_payment_refund_v2(spend_tx: &UtxoTx) -> bool {
 // instance's keypair, and the counterpart pub is read from `args`.
 
 /// Build the unsigned funding-spend preimage with a single P2SH output bound
-/// to the taker-payment redeem script (§15.5.6 step 3). Pure / sync so that
-/// unit tests can drive it without RPC; the async wrapper computes `fee`
-/// via `get_htlc_spend_fee` first.
+/// to the taker-payment redeem script (§15.5.6 step 3), of exactly
+/// `taker_payment_value`; the fee is the rest of the funding, the premium the
+/// taker paid. Pure / sync so that unit tests can drive it without RPC.
 pub(crate) fn build_funding_spend_preimage_tx(
     fields: &UtxoCoinFields,
     funding_tx: &UtxoTx,
     taker_payment_redeem: &Script,
-    fee: u64,
+    taker_payment_value: u64,
 ) -> Result<TransactionInputSigner, TxGenError> {
     let funding_output = funding_tx
         .outputs
         .get(DEFAULT_SWAP_VOUT)
         .ok_or_else(|| TxGenError::PrevTxIsNotValid("funding tx has no output 0".to_string()))?;
-    // CRD ch.15 R21 step 2, ch.60 R60.6.4: the funding value must be at least the spend fee plus the coin's dust.
-    let min_funding_value = fee
-        .checked_add(fields.dust_amount)
-        .ok_or(TxGenError::PrevOutputTooLow)?;
-    if funding_output.value < min_funding_value {
+    // CRD ch.60 R60.6.4: the taker payment is at least the coin's dust; the funding holds more than it, the fee.
+    if taker_payment_value < fields.dust_amount || funding_output.value <= taker_payment_value {
         return Err(TxGenError::PrevOutputTooLow);
     }
     let output = TransactionOutput {
-        value: funding_output.value - fee,
+        value: taker_payment_value,
         script_pubkey: Builder::build_p2sh(&dhash160(taker_payment_redeem).into()).into(),
     };
     let n_time = if fields.conf.is_pos {
@@ -2892,22 +3334,25 @@ pub(crate) fn build_funding_spend_preimage_tx(
 
 /// A preimage received from the counterparty is parsed from transaction bytes, which carry neither the amount
 /// nor the scriptPubKey of the output an input spends, and a parsed transaction of a version below 5 has no
-/// consensus branch id. The signature digest of an overwintered transaction commits to that amount, to the
-/// branch id and, from version 5 on (ZIP 244), to that scriptPubKey. So the receiving side records them before it
-/// signs or verifies: the amount and the scriptPubKey from the output it knows the input spends (the funding
-/// output or the taker payment output of the swap), the branch id from its own coin configuration. A signer that
-/// is not overwintered is returned unchanged.
+/// consensus branch id. The signature digest commits to that amount for an overwintered transaction and, for a
+/// coin that is not overwintered, under the signature versions `fork_id` (with the fork-id bit on the sighash
+/// type), `fork_id_rxd` and `witness_v0`; only the legacy digest of `base` does not read it. The digest of an
+/// overwintered transaction commits to the branch id as well and, from version 5 on (ZIP 244), to that
+/// scriptPubKey. So the receiving side records them before it signs or verifies: the amount and the scriptPubKey,
+/// for every coin, from the output it knows the input spends (the funding output or the taker payment output of
+/// the swap); the branch id, for an overwintered signer only, from its own coin configuration. The branch id of a
+/// signer that is not overwintered stays as it was parsed.
 pub(crate) fn with_spent_output_recorded(
     signer: &TransactionInputSigner,
     spent_output: &TransactionOutput,
     consensus_branch_id: u32,
 ) -> TransactionInputSigner {
     let mut signer = signer.clone();
+    if let Some(input) = signer.inputs.get_mut(DEFAULT_SWAP_VOUT) {
+        input.amount = spent_output.value;
+        input.script_pubkey = Some(spent_output.script_pubkey.clone().into());
+    }
     if signer.overwintered {
-        if let Some(input) = signer.inputs.get_mut(DEFAULT_SWAP_VOUT) {
-            input.amount = spent_output.value;
-            input.script_pubkey = Some(spent_output.script_pubkey.clone().into());
-        }
         signer.consensus_branch_id = consensus_branch_id;
     }
     signer
@@ -2987,13 +3432,17 @@ where
         args.maker_pub,
     )
     .map_to_mm(TxGenError::Other)?;
-    // CRD ch.15 R21 / ch.16 R14A: the version-two funding-spend fee estimate
-    // (496 bytes, proportional, not rounded up to a whole kilobyte).
-    let fee = get_v2_swap_spend_fee(coin, V2_SWAP_SPEND_TX_SIZE)
-        .await
-        .mm_err(|e| TxGenError::Rpc(e.to_string()))?;
-    let signer =
-        build_funding_spend_preimage_tx(coin.as_ref(), args.funding_tx, &taker_payment_redeem, fee).map_to_mm(|e| e)?;
+    // The taker payment holds the volume and the dex fee's total spend exactly; the fee of the spend is the premium
+    // of the funding, paid by the taker.
+    let taker_payment_value = v2_taker_payment_value(coin.as_ref().decimals, &args.trading_amount, args.dex_fee)
+        .mm_err(|e| TxGenError::Other(e.to_string()))?;
+    let signer = build_funding_spend_preimage_tx(
+        coin.as_ref(),
+        args.funding_tx,
+        &taker_payment_redeem,
+        taker_payment_value,
+    )
+    .map_to_mm(|e| e)?;
     let sig =
         sign_funding_spend_input(&signer, &funding_redeem, &htlc_kp, coin.as_ref()).map_to_mm(TxGenError::Signing)?;
     Ok(TxPreimageWithSig {
@@ -3017,17 +3466,10 @@ where
             "funding tx has no output 0".to_string(),
         ))
     })?;
-    // CRD ch.15 R22 / ch.16 R14A: same 496-byte proportional fee estimate as
-    // the builder (R21); the ±10% tolerance below is chapter 15 R22's own
-    // and is unchanged by this batch (chapter 16 D5).
-    let expected_fee = get_v2_swap_spend_fee(coin, V2_SWAP_SPEND_TX_SIZE)
-        .await
+    // The taker payment holds the volume and the dex fee's total spend exactly, converted as the funding formula
+    // converts; the fee of the spend is the rest of the funding, the premium the taker put in.
+    let expected_value = v2_taker_payment_value(coin.as_ref().decimals, &gen_args.trading_amount, gen_args.dex_fee)
         .mm_err(|e| ValidateTakerFundingSpendPreimageError::InternalError(e.to_string()))?;
-    let expected_value = funding_output.value.checked_sub(expected_fee).ok_or_else(|| {
-        MmError::new(ValidateTakerFundingSpendPreimageError::InvalidPreimage(
-            "funding value below expected fee".to_string(),
-        ))
-    })?;
 
     let signer = &with_spent_output_recorded(
         &preimage.preimage.0,
@@ -3061,13 +3503,11 @@ where
             "preimage output script does not match taker-payment P2SH".to_string(),
         ));
     }
-    // ±10% fee tolerance on the output value.
+    // The output value is exact: no tolerance.
     let actual_value = signer.outputs[0].value;
-    let diff = actual_value.abs_diff(expected_value);
-    let tolerance = expected_value / 10;
-    if diff > tolerance {
+    if actual_value != expected_value {
         return MmError::err(ValidateTakerFundingSpendPreimageError::InvalidPreimage(format!(
-            "preimage output value {} differs from expected {} by more than 10% (fee tolerance)",
+            "preimage output value {} is not the taker payment value {}",
             actual_value, expected_value
         )));
     }
@@ -3169,6 +3609,12 @@ where
     broadcast_v2_swap_spend(coin, tx).await
 }
 
+/// The script data of the taker's refund of the taker payment by lock time (CRD ch.15 R24): `[OP_1]`, read by the
+/// one `OP_IF` of the taker payment script, whose true arm is the refund by lock time.
+pub(crate) fn taker_payment_v2_timelock_refund_script_data() -> Script {
+    Builder::default().push_opcode(Opcode::OP_1).into_script()
+}
+
 /// §15.5.9 — Timelock-refund of a taker-payment (post cooperative funding spend).
 pub async fn refund_combined_taker_payment<T>(
     coin: &T,
@@ -3187,7 +3633,7 @@ where
             .redeem_script(args.time_lock as u32, htlc_kp.public(), &maker_pub));
     // The taker-payment script has only one OP_IF — `OP_1` selects the
     // timelock-refund branch.
-    let script_data = Builder::default().push_opcode(Opcode::OP_1).into_script();
+    let script_data = taker_payment_v2_timelock_refund_script_data();
     build_and_broadcast_maker_v2_spend(
         coin,
         args.payment_tx,
@@ -3726,12 +4172,44 @@ pub async fn find_taker_payment_spend_tx<T>(
 where
     T: UtxoCommonOps,
 {
-    let output = taker_payment.outputs.get(DEFAULT_SWAP_VOUT).ok_or_else(|| {
-        MmError::new(FindPaymentSpendError::InvalidInputTx(
-            "missing taker-payment output 0".to_string(),
-        ))
+    find_v2_payment_spend_tx(coin, taker_payment, "taker-payment", from_block, wait_until, policy).await
+}
+
+/// The search of [`find_taker_payment_spend_tx`] for the spend of the version-two maker payment, its output
+/// [`DEFAULT_SWAP_VOUT`], on the same agreed path (claim care by chain time, step A2). Its kind is told by
+/// [`is_maker_payment_refund_v2`] and the secret it carries.
+pub async fn find_maker_payment_spend_tx<T>(
+    coin: &T,
+    maker_payment: &UtxoTx,
+    from_block: u64,
+    wait_until: u64,
+    policy: &SwapEvidencePolicy,
+) -> MmResult<UtxoTx, FindPaymentSpendError>
+where
+    T: UtxoCommonOps,
+{
+    find_v2_payment_spend_tx(coin, maker_payment, "maker-payment", from_block, wait_until, policy).await
+}
+
+/// The search of [`find_taker_payment_spend_tx`] for any version-two payment whose swap output is
+/// [`DEFAULT_SWAP_VOUT`]; `payment_name` names the payment in the error of a payment without that output.
+async fn find_v2_payment_spend_tx<T>(
+    coin: &T,
+    payment_tx: &UtxoTx,
+    payment_name: &str,
+    from_block: u64,
+    wait_until: u64,
+    policy: &SwapEvidencePolicy,
+) -> MmResult<UtxoTx, FindPaymentSpendError>
+where
+    T: UtxoCommonOps,
+{
+    let output = payment_tx.outputs.get(DEFAULT_SWAP_VOUT).ok_or_else(|| {
+        MmError::new(FindPaymentSpendError::InvalidInputTx(format!(
+            "missing {payment_name} output 0"
+        )))
     })?;
-    let tx_hash = taker_payment.hash();
+    let tx_hash = payment_tx.hash();
     let script_pubkey = output.script_pubkey.clone();
     let from_block_i64 = from_block as i64;
     let tx_hash_algo = coin.as_ref().tx_hash_algo;
@@ -4148,5 +4626,358 @@ mod refund_wait_tests {
         assert!(!is_taker_payment_refund_v2(&spend_with(Bytes::new())));
         // A push that claims more bytes than the script holds.
         assert!(!is_taker_payment_refund_v2(&spend_with(vec![0x4b, 0x01].into())));
+    }
+
+    /// The input script of `items`, each an encoded instruction.
+    fn script_of(items: &[Vec<u8>]) -> Bytes { items.concat().into() }
+
+    fn direct_push(data: &[u8]) -> Vec<u8> { Builder::default().push_data(data).into_bytes().to_vec() }
+
+    /// CRD ch.15, the status note of 2026-12-30 at the end of §15.5 (t7): the item just below the redeem script
+    /// decides, in any push form: true is the taker's refund, false the maker's claim; a script that does not read
+    /// as pushes, or has fewer than two, is not the refund.
+    #[test]
+    fn x5_t7_the_taker_payment_refund_is_read_by_the_item_below_the_redeem_script() {
+        let signature = direct_push(&[0x42; 72]);
+        let redeem = direct_push(&[0xAA; 100]);
+        let trues = [
+            vec![Opcode::OP_1 as u8],
+            direct_push(&[1]),
+            direct_push(&[2]),
+            vec![Opcode::OP_2 as u8],
+            vec![Opcode::OP_1NEGATE as u8],
+            direct_push(&[0x80, 0]),
+        ];
+        let falses = [
+            vec![Opcode::OP_0 as u8],
+            vec![Opcode::OP_PUSHDATA1 as u8, 0],
+            direct_push(&[0]),
+            direct_push(&[0x80]),
+            direct_push(&[0, 0x80]),
+        ];
+        for (i, t) in trues.iter().enumerate() {
+            let refund = script_of(&[signature.clone(), t.clone(), redeem.clone()]);
+            assert!(
+                is_taker_payment_refund_v2(&spend_with(refund)),
+                "refund case: true form {i}"
+            );
+            // An item before the branch item does not count.
+            let refund = script_of(&[signature.clone(), falses[0].clone(), t.clone(), redeem.clone()]);
+            assert!(
+                is_taker_payment_refund_v2(&spend_with(refund)),
+                "refund case after a false item: true form {i}"
+            );
+        }
+        for (i, f) in falses.iter().enumerate() {
+            let claim = script_of(&[
+                signature.clone(),
+                direct_push(&[0x43; 72]),
+                direct_push(&[0x33; 32]),
+                f.clone(),
+                redeem.clone(),
+            ]);
+            assert!(
+                !is_taker_payment_refund_v2(&spend_with(claim)),
+                "claim case: false form {i}"
+            );
+            let claim = script_of(&[signature.clone(), trues[0].clone(), f.clone(), redeem.clone()]);
+            assert!(
+                !is_taker_payment_refund_v2(&spend_with(claim)),
+                "claim case below a true item: false form {i}"
+            );
+        }
+        assert!(!is_taker_payment_refund_v2(&spend_with(claim_script_sig())));
+
+        // The fallback: not a push, a truncated push, fewer than two pushes; with and without the secret.
+        let not_a_push = vec![Opcode::OP_DUP as u8];
+        for script in [
+            script_of(&[signature.clone(), trues[0].clone(), not_a_push.clone(), redeem.clone()]),
+            script_of(&[signature.clone(), direct_push(&[0x33; 32]), not_a_push, redeem.clone()]),
+            script_of(&[signature.clone(), trues[0].clone(), vec![
+                Opcode::OP_PUSHBYTES_75 as u8,
+                1,
+            ]]),
+            script_of(&[trues[0].clone()]),
+            script_of(&[direct_push(&[0x33; 32])]),
+        ] {
+            assert!(!is_taker_payment_refund_v2(&spend_with(script)));
+        }
+    }
+
+    /// Claim care by chain time, step A2: a spend of the version-two maker payment is the maker's refund by its
+    /// branch flags, in the order the maker payment's spends push them (signature, branch data, redeem script):
+    /// outer true is the refund by lock time, outer false with inner false the refund with the taker's secret, outer
+    /// false with inner true the taker's claim. Any push form of the flags counts; an unreadable script, or one with
+    /// too few pushes for its branch, is not the refund.
+    #[test]
+    fn a2_the_maker_payment_refund_is_read_by_its_branch_flags() {
+        let signature = direct_push(&[0x42; 72]);
+        let redeem = direct_push(&[0xAA; 100]);
+        let secret = direct_push(&[0x33; 32]);
+        let trues = [vec![Opcode::OP_1 as u8], direct_push(&[1]), direct_push(&[0x80, 0])];
+        let falses = [vec![Opcode::OP_0 as u8], direct_push(&[0]), direct_push(&[0x80])];
+        for (i, t) in trues.iter().enumerate() {
+            let by_lock_time = script_of(&[signature.clone(), t.clone(), redeem.clone()]);
+            assert!(
+                is_maker_payment_refund_v2(&spend_with(by_lock_time)),
+                "lock time refund: form {i}"
+            );
+            for (j, f) in falses.iter().enumerate() {
+                let claim = script_of(&[signature.clone(), secret.clone(), t.clone(), f.clone(), redeem.clone()]);
+                assert!(!is_maker_payment_refund_v2(&spend_with(claim)), "claim: forms {i}, {j}");
+            }
+        }
+        for (i, f) in falses.iter().enumerate() {
+            for (j, g) in falses.iter().enumerate() {
+                let with_secret = script_of(&[signature.clone(), secret.clone(), f.clone(), g.clone(), redeem.clone()]);
+                assert!(
+                    is_maker_payment_refund_v2(&spend_with(with_secret)),
+                    "secret refund: forms {i}, {j}"
+                );
+            }
+        }
+
+        // The branch data the maker payment's spends build, with a signature in front and the redeem script after.
+        let built = |data: Script| script_of(&[signature.clone(), data.to_bytes().take(), redeem.clone()]);
+        let claim_data = Builder::default()
+            .push_data(&[0x33; 32])
+            .push_opcode(Opcode::OP_1)
+            .push_opcode(Opcode::OP_0)
+            .into_script();
+        let secret_refund_data = Builder::default()
+            .push_data(&[0x34; 32])
+            .push_opcode(Opcode::OP_0)
+            .push_opcode(Opcode::OP_0)
+            .into_script();
+        let lock_time_data = Builder::default().push_opcode(Opcode::OP_1).into_script();
+        assert!(!is_maker_payment_refund_v2(&spend_with(built(claim_data))));
+        assert!(is_maker_payment_refund_v2(&spend_with(built(secret_refund_data))));
+        assert!(is_maker_payment_refund_v2(&spend_with(built(lock_time_data))));
+
+        // Unreadable or too short: not the refund.
+        for script in [
+            Bytes::new(),
+            vec![0x4b, 0x01].into(),
+            script_of(&[falses[0].clone()]),
+            script_of(&[
+                signature.clone(),
+                falses[0].clone(),
+                vec![Opcode::OP_DUP as u8],
+                redeem.clone(),
+            ]),
+            script_of(&[falses[0].clone(), redeem.clone()]),
+        ] {
+            assert!(!is_maker_payment_refund_v2(&spend_with(script)));
+        }
+        assert!(!is_maker_payment_refund_v2(&UtxoTx::default()));
+    }
+
+    /// The found spend of the funding at its input 0 with the input script of `items`.
+    fn found_funding_spend(items: &[Vec<u8>]) -> Option<SpentOutputInfo> {
+        Some(SpentOutputInfo {
+            spending_tx: spend_with(script_of(items)),
+            input_index: 0,
+            spent_in_block: BlockHashOrHeight::Height(1),
+        })
+    }
+
+    /// CRD ch.51 R100 and ch.15, the status note of 2026-12-30 at the end of §15.5 (t8): a funding spend proves
+    /// itself only when its branches read as the refund with the secret and a push matches the funding's secret
+    /// hash; a refund by lock time or a move into the taker payment that also pushes the secret proves nothing.
+    #[test]
+    fn x5_t8_a_funding_spend_proves_itself_only_by_the_secret_branch_and_a_matching_push() {
+        let secret = [0x5a; 32];
+        let signature = direct_push(&[0x42; 72]);
+        let redeem = direct_push(&[0xAA; 100]);
+        let op_0 = vec![Opcode::OP_0 as u8];
+        let op_1 = vec![Opcode::OP_1 as u8];
+        for hash in [dhash160(&secret).to_vec(), sha256(&secret).to_vec()] {
+            let secret_refund = [
+                signature.clone(),
+                direct_push(&secret),
+                op_0.clone(),
+                op_0.clone(),
+                redeem.clone(),
+            ];
+            assert!(funding_spend_proves_itself(&found_funding_spend(&secret_refund), &hash));
+
+            let other_secret = [
+                signature.clone(),
+                direct_push(&[0x99; 32]),
+                op_0.clone(),
+                op_0.clone(),
+                redeem.clone(),
+            ];
+            assert!(!funding_spend_proves_itself(&found_funding_spend(&other_secret), &hash));
+
+            let timelock_with_secret = [signature.clone(), direct_push(&secret), op_1.clone(), redeem.clone()];
+            assert!(!funding_spend_proves_itself(
+                &found_funding_spend(&timelock_with_secret),
+                &hash
+            ));
+
+            let cooperative_with_secret = [
+                direct_push(&secret),
+                signature.clone(),
+                op_1.clone(),
+                op_0.clone(),
+                redeem.clone(),
+            ];
+            assert!(!funding_spend_proves_itself(
+                &found_funding_spend(&cooperative_with_secret),
+                &hash
+            ));
+
+            // The fallback with a matching push reads as the refund with the secret.
+            let fallback = [
+                signature.clone(),
+                direct_push(&secret),
+                vec![Opcode::OP_DUP as u8],
+                redeem.clone(),
+            ];
+            assert!(funding_spend_proves_itself(&found_funding_spend(&fallback), &hash));
+
+            assert!(!funding_spend_proves_itself(&None, &hash));
+        }
+        // A spend that does not have the named input proves nothing.
+        let mut beyond = found_funding_spend(&[signature, direct_push(&secret), op_0.clone(), op_0, redeem]);
+        if let Some(info) = beyond.as_mut() {
+            info.input_index = 1;
+        }
+        assert!(!funding_spend_proves_itself(&beyond, dhash160(&secret).as_slice()));
+    }
+}
+
+/// CRD ch.51 T91: the refusals of a transaction for its signatures (§51.6M, status note of 2026-12-29).
+#[cfg(test)]
+mod signature_refusal_tests {
+    use super::*;
+
+    /// A signed transaction in hex, as a server quotes it after the node's text.
+    fn tx_hex() -> String { "0100000001e9a54be30d6481d6e4b9e943cfb8d7e7b908c6909d762c59f94b6b23533bbe32".repeat(4) }
+
+    /// The error of a broadcast that an Electrum server refused with the node's `reason`, followed by the transaction.
+    fn electrum_error(reason: &str) -> String {
+        format!(
+            "utxo_common_tx.rs:1] JsonRpcError {{ client_info: \"coin: RIN\", request: \
+             \"blockchain.transaction.broadcast\", error: Response(\"electrum1.example:50002\", \
+             Object({{\"code\": Number(1), \"message\": String(\"the transaction was rejected by network \
+             rules.\\n\\n{reason}\\n[{}]\")}})) }}",
+            tx_hex()
+        )
+    }
+
+    /// The error of a broadcast that a native node refused with `reason`.
+    fn native_error(reason: &str) -> String {
+        format!(
+            "utxo_common_tx.rs:1] JsonRpcError {{ client_info: \"coin: RIN\", request: \"sendrawtransaction\", \
+             error: Response(\"127.0.0.1:9332\", Object({{\"code\": Number(-26), \"message\": String(\"{reason}\")}})) }}"
+        )
+    }
+
+    /// The reasons of both groups, as a node gives them.
+    fn reasons() -> Vec<(String, SignatureRefusal)> {
+        let mut reasons: Vec<_> = SIGNATURE_TYPE_REASONS
+            .iter()
+            .map(|reason| (reason.to_string(), SignatureRefusal::SignatureType))
+            .collect();
+        for prefix in SCRIPT_FLAG_PREFIXES {
+            for error in SIGNATURE_SCRIPT_ERRORS {
+                reasons.push((format!("{prefix}{error})"), SignatureRefusal::Signature));
+            }
+        }
+        reasons
+    }
+
+    #[test]
+    fn t91_each_text_of_both_groups_is_matched_inside_a_server_error_and_a_node_error_in_any_case() {
+        let reasons = reasons();
+        assert_eq!(reasons.len(), 2 + 2 * 7);
+        for (reason, group) in reasons {
+            for text in [electrum_error(&reason), native_error(&reason)] {
+                for text in [text.clone(), text.to_uppercase(), text.to_lowercase()] {
+                    assert_eq!(signature_refusal(&text), Some(group), "{reason}");
+                }
+            }
+        }
+        // The texts as a node writes them.
+        assert_eq!(
+            signature_refusal(
+                "mandatory-script-verify-flag-failed (Signature must be zero for failed CHECK(MULTI)SIG operation)"
+            ),
+            Some(SignatureRefusal::Signature)
+        );
+        assert_eq!(
+            signature_refusal("non-mandatory-script-verify-flag (Signature must use SIGHASH_FORKID) (code 64)"),
+            Some(SignatureRefusal::Signature)
+        );
+        assert_eq!(
+            signature_refusal("Old-Style-Sig-Fork-Id (code 16)"),
+            Some(SignatureRefusal::SignatureType)
+        );
+    }
+
+    #[test]
+    fn t91_a_refusal_for_another_reason_is_not_matched() {
+        let not_after_the_prefix = format!(
+            "{MANDATORY_SCRIPT_FLAG_PREFIX}Operation not valid with the current stack size); {SCRIPT_CHECKSIGVERIFY}"
+        );
+        let after_a_space = format!("{NON_MANDATORY_SCRIPT_FLAG_PREFIX} {SCRIPT_SIG_NULLFAIL})");
+        let without_the_parenthesis = format!("mandatory-script-verify-flag-failed {SCRIPT_EVAL_FALSE}");
+        for reason in [
+            not_after_the_prefix,
+            after_a_space,
+            without_the_parenthesis,
+            MANDATORY_SCRIPT_FLAG_PREFIX.to_owned(),
+            NON_MANDATORY_SCRIPT_FLAG_PREFIX.to_owned(),
+            "mandatory-script-verify-flag-failed (Script failed an OP_EQUALVERIFY operation)".to_owned(),
+            "non-mandatory-script-verify-flag (Script failed an OP_EQUALVERIFY operation)".to_owned(),
+            "mandatory-script-verify-flag-failed (Locktime requirement not satisfied)".to_owned(),
+            "min relay fee not met, 200 < 1000".to_owned(),
+            "mempool min fee not met, 226 < 704".to_owned(),
+            "insufficient fee".to_owned(),
+            "non-final (code 64)".to_owned(),
+            "bad-txns-inputs-missingorspent".to_owned(),
+            "sig-fork-id".to_owned(),
+        ] {
+            for text in [electrum_error(&reason), native_error(&reason), reason.clone()] {
+                assert_eq!(signature_refusal(&text), None, "{reason}");
+            }
+        }
+    }
+
+    #[test]
+    fn t91_the_phrases_are_built_from_the_group_and_the_ticker() {
+        assert_eq!(
+            SignatureRefusal::SignatureType.phrase("RIN"),
+            "the node refused the signature type of the transaction; check fork_id and signature_version of RIN in \
+             the coins file"
+        );
+        assert_eq!(
+            SignatureRefusal::Signature.phrase("RIN"),
+            "the node refused a signature of the transaction; if RIN needs another signature type, check fork_id \
+             and signature_version of RIN in the coins file"
+        );
+    }
+
+    #[test]
+    fn t91_a_phrase_holds_no_part_of_the_server_text() {
+        const HOST: &str = "leaky-host.example";
+        const URL: &str = "https://leaky-host.example:50002/path";
+        let tx = tx_hex();
+        for (reason, group) in reasons() {
+            let text = format!("{} at {HOST} ({URL}) {tx}", electrum_error(&reason));
+            let refusal = signature_refusal(&text);
+            assert_eq!(refusal, Some(group), "the refusal is not matched");
+            let phrase = refusal.map(|refusal| refusal.phrase("RIN")).unwrap_or_default();
+            assert!(!phrase.contains(HOST), "the phrase holds a part of the server text");
+            assert!(!phrase.contains(URL), "the phrase holds a part of the server text");
+            assert!(!phrase.contains(&tx), "the phrase holds a part of the server text");
+            assert!(
+                !phrase.contains(&tx[..16]),
+                "the phrase holds a part of the server text"
+            );
+            assert!(!phrase.contains(&reason), "the phrase holds a part of the server text");
+        }
     }
 }

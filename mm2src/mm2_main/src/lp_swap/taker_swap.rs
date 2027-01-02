@@ -23,8 +23,11 @@ use super::recovery_record::{record_run_refund_failure, record_run_refund_on_one
 use super::resumed_payment::{ask_after_failed_send, ask_already_sent_resumed, failed_send_undetermined_at_cap_text,
                              not_sent_after_bound_text, undetermined_at_cap_text, FailedSendStep, FailedSendWait,
                              PaymentQuestion, ResumedPaymentAnswer, ResumedPaymentPacing, RESUMED_PAYMENT_PACING};
+use super::signature_refusal::{say_refused_signature, with_signature_phrase};
 use super::stale_tip_watch::{sleep_observing_tip, StaleTipWatch};
 use super::swap_lock::{hand_over_if_lost, run_while_lock_held, LockOutcome, SwapLock, SwapLockOps};
+use super::swap_v2_start::new_order_swap_version;
+use super::swap_versioning::TPU_SWAP_VERSION;
 use super::swap_watcher::{use_watchers, SwapWatcherMsg, TakerSwapWatcherData, TAKER_WATCHER_REPEAT_SECS};
 use super::trade_preimage::{TradePreimageRequest, TradePreimageRpcError, TradePreimageRpcResult};
 use super::{already_sent_check_pubkey, check_held_htlc_key, derive_htlc_pubkeys, recover_within, recovery_key_pairs,
@@ -32,11 +35,12 @@ use super::{already_sent_check_pubkey, check_held_htlc_key, derive_htlc_pubkeys,
             validate_wire_field_len, validate_wire_pubkey, HtlcDetectionParams, PaymentOwner, RecoveryHtlcKey,
             RecoveryKeyRequest, RecoveryStage, RecoveryStages, RECOVER_FUNDS_TOTAL_BOUND};
 use super::{broadcast_my_swap_status, broadcast_swap_message_every, check_other_coin_balance_for_swap,
-            compute_dex_fee_with_taker_pubkey, dex_fee_amount_from_taker_coin, dex_fee_rate, dex_fee_threshold,
-            get_locked_amount, recv_swap_msg, swap_topic, AbortOnDropHandle, AtomicSwap, LockedAmount, MySwapInfo,
-            NegotiationDataMsg, NegotiationDataV2, NegotiationDataV3, RecoveredSwap, RecoveredSwapAction, SavedSwap,
-            SavedSwapIo, SavedTradeFee, SwapConfirmationsSettings, SwapError, SwapMsg, SwapsContext,
-            TransactionIdentifier, SWAP_WIRE_SECRET_HASH_MIN_LEN, WAIT_CONFIRM_INTERVAL};
+            compute_dex_fee_v2_from_coin, compute_dex_fee_with_taker_pubkey, dex_fee_amount_from_taker_coin,
+            dex_fee_rate, dex_fee_threshold, get_locked_amount, recv_swap_msg, swap_topic, AbortOnDropHandle,
+            AtomicSwap, LockedAmount, MySwapInfo, NegotiationDataMsg, NegotiationDataV2, NegotiationDataV3,
+            RecoveredSwap, RecoveredSwapAction, SavedSwap, SavedSwapIo, SavedTradeFee, SwapConfirmationsSettings,
+            SwapError, SwapMsg, SwapsContext, TransactionIdentifier, SWAP_WIRE_SECRET_HASH_MIN_LEN,
+            WAIT_CONFIRM_INTERVAL};
 use crate::mm2::lp_network::subscribe_to_topic;
 use crate::mm2::lp_ordermatch::{check_pre_trade_spend_safety, order_claim_fee_limit, swap_key_mismatch,
                                 untradable_coin_ticker, MatchBy, OrderConfirmationsSettings, TakerAction,
@@ -50,7 +54,8 @@ use coins::saved_payment::SwapPaymentArgs;
 use coins::swap_evidence::is_undetermined;
 use coins::{is_tron_ticker_without_swaps, lp_coinfind, CanRefundHtlc, ClaimGasStep, DexFee, FeeApproxStage,
             FoundSwapTxSpend, LegacyClaimant, MmCoinEnum, OwnPaymentLook, PaymentBlockLock, PaymentInstructions,
-            ReadMode, TradeFee, TradePreimageValue, TransactionFut, ValidatePaymentInput};
+            ReadMode, TakerCoinSwapOpsV2, TradeFee, TradePreimageError, TradePreimageValue, TransactionFut,
+            ValidatePaymentInput};
 use common::custom_futures::FutureTimerExt;
 use common::executor::Timer;
 use common::log::log_crate::Level;
@@ -178,7 +183,7 @@ pub const TAKER_ERROR_EVENTS: [&str; 14] = [
 #[path = "taker_claim.rs"] mod taker_claim;
 pub(crate) use reopen_finished::{reopen_candidate, spawn_reopen_checks, ReopenCandidate, REOPEN_LOOKBACK_SECS};
 pub use reopen_finished::{MakerPaymentSettled, MakerPaymentSettlement};
-pub(crate) use taker_claim::spend_is_final;
+pub(crate) use taker_claim::{refund_is_final, spend_is_final};
 
 pub fn stats_taker_swap_dir(ctx: &MmArc) -> PathBuf { ctx.dbdir().join("SWAPS").join("STATS").join("TAKER") }
 
@@ -2303,6 +2308,8 @@ impl TakerSwap {
             fee_to_send_dex_fee: fee_to_send_dex_fee.clone(),
             taker_payment_trade_fee: taker_payment_trade_fee.clone(),
             maker_payment_spend_trade_fee: maker_payment_spend_trade_fee.clone(),
+            // A legacy swap has no funding and so no premium.
+            funding_premium: MmNumber::default(),
         };
         // CRD ch.35, status note of 2026-12-27 after T35.69, item 1: a swap start reads fresh.
         let check_balance_f = check_balance_for_taker_swap(
@@ -2705,6 +2712,9 @@ impl TakerSwap {
         let transaction = match fee_tx {
             Ok(t) => t,
             Err(err) => {
+                // CRD ch.51 §51.6M, status note of 2026-12-29, item 3: a refusal of the fee's signatures is named.
+                let ticker = self.taker_coin.ticker();
+                say_refused_signature(&self.uuid, "taker", ticker, "fee", &err.get_plain_text_format());
                 // CRD ch.51 §51.6M R140, R142: a send that kept its transaction is followed on a coin with the read.
                 let followed = followed_send(&self.taker_coin, &err);
                 let end = wait_if_followed(followed, &self.uuid, "taker", FollowedStep::Fee, Some(timeout), follow);
@@ -2736,7 +2746,7 @@ impl TakerSwap {
                             .fold(err.get_plain_text_format(), |text, bytes| {
                                 without_signed_fee(text, bytes)
                             });
-                        let text = with_wait_end(ERRL!("{}", text), wait_end);
+                        let text = with_signature_phrase(with_wait_end(ERRL!("{}", text), wait_end), ticker);
                         return Ok((Some(TakerSwapCommand::Finish), vec![
                             TakerSwapEvent::TakerFeeSendFailed(text.into()),
                         ]));
@@ -3127,18 +3137,24 @@ impl TakerSwap {
 
                     match payment_fut.compat().await {
                         Ok(t) => t,
-                        Err(err) => match self.taker_payment_after_failed_send(&err, pacing).await {
-                            Ok(found) => found,
-                            Err(text) => {
-                                // CRD ch.51, status note of 2026-12-14 after R50A: the event that ends the wait
-                                // after a failed send holds the transaction that the error of the send kept.
-                                return Ok((Some(TakerSwapCommand::Finish), vec![
-                                    TakerSwapEvent::TakerPaymentTransactionFailed(SwapError::of_failed_send(
-                                        ERRL!("{}", text),
-                                        err.get_tx().as_ref(),
-                                    )),
-                                ]));
-                            },
+                        Err(err) => {
+                            // CRD ch.51 §51.6M, status note of 2026-12-29, item 3: a refusal of the payment's
+                            // signatures is named.
+                            let ticker = self.taker_coin.ticker();
+                            say_refused_signature(&self.uuid, "taker", ticker, "payment", &err.get_plain_text_format());
+                            match self.taker_payment_after_failed_send(&err, pacing).await {
+                                Ok(found) => found,
+                                Err(text) => {
+                                    // CRD ch.51, status note of 2026-12-14 after R50A: the event that ends the wait
+                                    // after a failed send holds the transaction that the error of the send kept.
+                                    return Ok((Some(TakerSwapCommand::Finish), vec![
+                                        TakerSwapEvent::TakerPaymentTransactionFailed(SwapError::of_failed_send(
+                                            with_signature_phrase(ERRL!("{}", text), ticker),
+                                            err.get_tx().as_ref(),
+                                        )),
+                                    ]));
+                                },
+                            }
                         },
                     }
                 },
@@ -4042,6 +4058,9 @@ impl TakerSwap {
                 Ok(t) => break (t, true),
                 Err(err) => {
                     let rejection = err.get_plain_text_format();
+                    // CRD ch.51 §51.6M, status note of 2026-12-29, item 3: a refusal of the refund's signatures is
+                    // named.
+                    say_refused_signature(&self.uuid, "taker", self.taker_coin.ticker(), "refund", &rejection);
                     // R39.5.13: a refund the node rejected as non-final goes back to the gate until the
                     // refund deadline; nothing is published, the next attempt builds a fresh refund.
                     if let Some(node_text) = retried_refund_rejection(
@@ -4170,6 +4189,7 @@ impl TakerSwap {
                     // A new send that ended without one leaves the transaction of the first send, whose entry is
                     // written, unless the node is stopping.
                     let kept = tx_of_the_failure_event(&err, sent_again_for, self.ctx.is_stopping());
+                    let text = with_signature_phrase(text, self.taker_coin.ticker());
                     return Ok((Some(TakerSwapCommand::Finish), vec![
                         TakerSwapEvent::TakerPaymentRefundFailed(SwapError::of_failed_send(text, kept.as_ref())),
                     ]));
@@ -4345,23 +4365,16 @@ impl TakerSwap {
     }
 
     /// Whether the maker payment can be refunded by the maker: the look at it finds its refund final, or the maker
-    /// coin's refund gate at the maker payment's lock time answers that the refund can be made now. A look or a gate
-    /// that cannot be read, or a gate that says to wait, is no.
+    /// coin's refund gate about the maker payment answers that the refund can be made now (the gate by the payment's
+    /// record for a Tendermint coin, by the lock time for every other: plan `claim-care-by-chain-time`, decision 7). A
+    /// look or a gate that cannot be read, or a gate that says to wait, is no.
     async fn maker_payment_can_be_refunded(&self, bound_secs: f64) -> bool {
         if let ClaimLook::Refunded(refund) = self.look_at_claimed_payment(bound_secs).await {
             if self.spend_of_maker_payment_is_final(&refund, clock_secs()).await {
                 return true;
             }
         }
-        let lock = self.maker_payment_lock.load(Ordering::Relaxed);
-        matches!(
-            self.maker_coin
-                .can_refund_htlc(lock)
-                .compat()
-                .timeout_secs(bound_secs)
-                .await,
-            Ok(Ok(CanRefundHtlc::CanRefundNow))
-        )
+        self.claimed_payment_can_be_refunded(bound_secs).await
     }
 
     /// The outcome of a spend of the taker payment whose secret is proven by the swap's hash: the swap goes on to
@@ -4622,10 +4635,37 @@ impl TakerSwap {
         swap.maker_payment_refunded
             .store(maker_payment_refunded, Ordering::Relaxed);
         let command = saved.events.last().unwrap().get_command();
+        let care_ended = matches!(
+            saved.events.last().unwrap().event,
+            TakerSwapEvent::MakerPaymentSpendConfirmFailed(_) | TakerSwapEvent::MakerPaymentSpendFailed(_)
+        );
         for saved_event in saved.events {
             swap.apply_event(saved_event.event);
         }
+        // Plan `claim-care-by-chain-time`, decision 9: a record whose last event is a failed event of the claim care
+        // and that is resumed 30 days after the swap's last lock time or later finishes: no refund follows the 30-day
+        // end by itself, and `recover_funds_of_swap` stays available. A swap whose maker payment refund is confirmed
+        // keeps its way to the refund of the taker payment.
+        let command = match command {
+            Some(TakerSwapCommand::RefundTakerPayment)
+                if care_ended
+                    && !maker_payment_refunded
+                    && clock_secs() >= swap.claim_care_end(CLAIM_WAIT_PACING.care_limit_secs) =>
+            {
+                Some(TakerSwapCommand::Finish)
+            },
+            other => other,
+        };
         Ok((swap, command))
+    }
+
+    /// The end of the care of the claim by the wall clock: `limit_secs` after the swap's last lock time.
+    pub(super) fn claim_care_end(&self, limit_secs: u64) -> u64 {
+        let last_lock = self
+            .maker_payment_lock
+            .load(Ordering::Relaxed)
+            .max(self.r().data.taker_payment_lock);
+        last_lock.saturating_add(limit_secs)
     }
 
     /// The public key the already-sent check of the taker payment is made with (CRD ch.39 R39.5.11(c)).
@@ -5136,7 +5176,7 @@ impl TakerSwap {
             let recorded_bytes = recorded_claim.filter(|_| claim_again && self.maker_coin.claim_is_utxo_transaction());
             if let Some(recorded) = recorded_bytes {
                 let ticker = self.maker_coin.ticker();
-                match broadcast_recorded_claim(&self.maker_coin, &recorded).await {
+                match broadcast_recorded_claim(&self.maker_coin, &recorded, &self.uuid, "taker").await {
                     RecordedClaimSent::Taken(transaction) => {
                         return Ok(RecoveredSwap {
                             action: RecoveredSwapAction::SpentOtherPayment,
@@ -5487,6 +5527,51 @@ pub struct TakerSwapPreparedParams {
     fee_to_send_dex_fee: TradeFee,
     taker_payment_trade_fee: TradeFee,
     maker_payment_spend_trade_fee: TradeFee,
+    /// The premium a version-two taker funding holds on top of the volume and the dex fee (see
+    /// [`taker_order_funding_premium`]); zero for a legacy swap. The balance check asks for it with the volume.
+    funding_premium: MmNumber,
+}
+
+/// The premium the taker funding of an order of `my_coin` for `other_coin` holds, estimated at order time.
+///
+/// When this node's own decision for a new order of the pair is version two (`new_order_swap_version`), it is the
+/// taker's fee of the spend of the funding into the taker payment, read with the coin's own fee policy, the same read a
+/// version-two swap start makes for the premium. Otherwise it is zero, as a legacy swap has no funding. Version two runs
+/// here only for a standard UTXO coin, so any other coin gets zero.
+async fn taker_order_funding_premium(
+    ctx: &MmArc,
+    my_coin: &MmCoinEnum,
+    other_coin: &MmCoinEnum,
+) -> MmResult<MmNumber, TradePreimageError> {
+    if new_order_swap_version(ctx, my_coin, other_coin).version != TPU_SWAP_VERSION {
+        return Ok(MmNumber::default());
+    }
+    match my_coin {
+        MmCoinEnum::UtxoCoin(coin) => coin.taker_funding_spend_fee_v2().await.map(MmNumber::from),
+        _ => Ok(MmNumber::default()),
+    }
+}
+
+/// The amount whose send fee is estimated at order time for a taker order of `volume` of `my_coin` for `other_coin`.
+///
+/// When this node's own decision for a new order of the pair is version two (`new_order_swap_version`, the decision
+/// that sets the order's tag; it reads both coins alike), the amount is what the taker funding holds: the volume, the
+/// dex fee's total spend, from the pubkey-blind version-two dex fee, before the swap's own key is known, and the
+/// `funding_premium` (see [`taker_order_funding_premium`]). If the other side turns the match into a legacy swap, this
+/// estimate is the higher one. Otherwise the amount is the volume, as for a legacy swap.
+fn taker_order_send_amount(
+    ctx: &MmArc,
+    my_coin: &MmCoinEnum,
+    other_coin: &MmCoinEnum,
+    volume: &MmNumber,
+    funding_premium: &MmNumber,
+) -> MmNumber {
+    if new_order_swap_version(ctx, my_coin, other_coin).version != TPU_SWAP_VERSION {
+        return volume.clone();
+    }
+    let net_cfg = net_config_or_panic(ctx.netid());
+    let dex_fee = compute_dex_fee_v2_from_coin(net_cfg, &**my_coin, other_coin.ticker(), volume);
+    &(volume + &dex_fee.total_spend_amount()) + funding_premium
 }
 
 /// Checks the balances of a taker swap of `volume` of `my_coin` for `other_coin`.
@@ -5515,11 +5600,23 @@ pub async fn check_balance_for_taker_swap(
         None => {
             let net_cfg = net_config_or_panic(ctx.netid());
             let dex_fee = dex_fee_amount_from_taker_coin(net_cfg, my_coin, other_coin.ticker(), &volume);
+            // CRD ch.57, status note of 2026-12-31 after R57.5.3b, item 6: the gas of the taker-fee send is an
+            // order-time figure in every check but that of a swap start, also in the check of `buy` and `sell`, whose
+            // balances read fresh (decision D9): it is no balance read, and nothing is signed with it.
+            let send_fee_mode = if matches!(stage, FeeApproxStage::StartSwap) {
+                ReadMode::Fresh
+            } else {
+                ReadMode::Cached
+            };
             let fee_to_send_dex_fee = my_coin
-                .get_fee_to_send_taker_fee(dex_fee.to_decimal(), stage.clone())
+                .get_fee_to_send_taker_fee_by_mode(dex_fee.to_decimal(), stage.clone(), send_fee_mode)
                 .await
                 .mm_err(|e| CheckBalanceError::from_trade_preimage_error(e, my_coin.ticker()))?;
-            let preimage_value = TradePreimageValue::Exact(volume.to_decimal());
+            let funding_premium = taker_order_funding_premium(ctx, my_coin, other_coin)
+                .await
+                .mm_err(|e| CheckBalanceError::from_trade_preimage_error(e, my_coin.ticker()))?;
+            let send_amount = taker_order_send_amount(ctx, my_coin, other_coin, &volume, &funding_premium);
+            let preimage_value = TradePreimageValue::Exact(send_amount.to_decimal());
             let taker_payment_trade_fee = my_coin
                 .get_sender_trade_fee_by_mode(preimage_value, stage.clone(), mode)
                 .await
@@ -5534,6 +5631,7 @@ pub async fn check_balance_for_taker_swap(
                 fee_to_send_dex_fee,
                 taker_payment_trade_fee,
                 maker_payment_spend_trade_fee,
+                funding_premium,
             }
         },
     };
@@ -5543,6 +5641,8 @@ pub async fn check_balance_for_taker_swap(
         fee_to_send_dex_fee: params.fee_to_send_dex_fee,
     };
 
+    // A version-two taker funding holds the premium on top of the volume, so the balance must cover both.
+    let volume = &volume + &params.funding_premium;
     check_my_coin_balance_for_swap(
         ctx,
         my_coin,
@@ -5569,6 +5669,10 @@ pub struct TakerTradePreimage {
     pub taker_fee: TradeFee,
     /// The miner fee is paid to send the dex fee.
     pub fee_to_send_taker_fee: TradeFee,
+    /// The fee of the spend of the taker funding into the taker payment, in the taker coin: the premium the funding
+    /// holds ([`taker_order_funding_premium`]). Only for a pair whose order this node tags version two; `None`
+    /// otherwise.
+    pub fee_to_spend_taker_funding: Option<TradeFee>,
 }
 
 pub async fn taker_swap_trade_preimage(
@@ -5638,13 +5742,28 @@ pub async fn taker_swap_trade_preimage(
         paid_from_trading_vol: false,
     };
 
+    // CRD ch.57, status note of 2026-12-31 after R57.5.3b, item 6: `trade_preimage` takes the gas of the taker-fee
+    // send through the cache, as it reads its sender fee below.
     let fee_to_send_taker_fee = my_coin
-        .get_fee_to_send_taker_fee(dex_amount.to_decimal(), stage.clone())
+        .get_fee_to_send_taker_fee_by_mode(dex_amount.to_decimal(), stage.clone(), ReadMode::Cached)
         .await
         .mm_err(|e| TradePreimageRpcError::from_trade_preimage_error(e, my_coin_ticker))?;
 
-    // CRD ch.35, status note of 2026-12-27 after T35.69, item 4: `trade_preimage` reads through the cache.
-    let preimage_value = TradePreimageValue::Exact(my_coin_volume.to_decimal());
+    // CRD ch.35, status note of 2026-12-27 after T35.69, item 4: `trade_preimage` reads through the cache. The
+    // estimate is the one the balance check below gets, so the preview and `buy`/`sell` ask for the same amount.
+    let funding_premium = taker_order_funding_premium(ctx, &my_coin, &other_coin)
+        .await
+        .mm_err(|e| TradePreimageRpcError::from_trade_preimage_error(e, my_coin_ticker))?;
+    // The premium is its own fee of the answer for a pair whose order this node tags version two, the decision of
+    // `taker_order_funding_premium`; the balance check below counts it once, with the volume.
+    let fee_to_spend_taker_funding = (new_order_swap_version(ctx, &my_coin, &other_coin).version == TPU_SWAP_VERSION)
+        .then(|| TradeFee {
+            coin: my_coin_ticker.to_owned(),
+            amount: funding_premium.clone(),
+            paid_from_trading_vol: false,
+        });
+    let send_amount = taker_order_send_amount(ctx, &my_coin, &other_coin, &my_coin_volume, &funding_premium);
+    let preimage_value = TradePreimageValue::Exact(send_amount.to_decimal());
     let my_coin_trade_fee = my_coin
         .get_sender_trade_fee_by_mode(preimage_value, stage.clone(), ReadMode::Cached)
         .await
@@ -5660,6 +5779,7 @@ pub async fn taker_swap_trade_preimage(
         fee_to_send_dex_fee: fee_to_send_taker_fee.clone(),
         taker_payment_trade_fee: my_coin_trade_fee.clone(),
         maker_payment_spend_trade_fee: other_coin_trade_fee.clone(),
+        funding_premium,
     };
     check_balance_for_taker_swap(
         ctx,
@@ -5707,6 +5827,7 @@ pub async fn taker_swap_trade_preimage(
         rel_coin_fee,
         taker_fee,
         fee_to_send_taker_fee,
+        fee_to_spend_taker_funding,
     })
 }
 
@@ -5913,7 +6034,7 @@ pub async fn calc_max_taker_vol(
         let max_possible_2 = &max_possible - &max_trade_fee.amount;
         let max_dex_fee = dex_fee_amount_from_taker_coin(net_cfg, coin, other_coin, &max_possible_2);
         let max_fee_to_send_taker_fee = coin
-            .get_fee_to_send_taker_fee(max_dex_fee.to_decimal(), stage)
+            .get_fee_to_send_taker_fee_by_mode(max_dex_fee.to_decimal(), stage, mode)
             .await
             .mm_err(|e| CheckBalanceError::from_trade_preimage_error(e, my_coin))?;
         let min_max_possible = &max_possible_2 - &max_fee_to_send_taker_fee.amount;
@@ -5987,6 +6108,8 @@ impl OwnClaim for TakerSwap {
 
     fn claim_uuid(&self) -> &Uuid { &self.uuid }
 
+    fn claim_role(&self) -> &'static str { "taker" }
+
     fn claim_coin(&self) -> &MmCoinEnum { &self.maker_coin }
 
     /// The coin's spend search of the maker payment, bounded (R130 item 2, R137 item 1, R138 item 2).
@@ -6019,6 +6142,31 @@ impl OwnClaim for TakerSwap {
             .timeout_secs(bound_secs)
             .await;
         classify_claim_look(&self.maker_coin, &secret_hash, searched).await
+    }
+
+    /// The maker coin's refund gate about the maker payment, with `maker_payment_lock` (plan
+    /// `claim-care-by-chain-time`, Part A, urgency, and decision 7 for the gate of a Tendermint coin).
+    async fn claimed_payment_can_be_refunded(&self, bound_secs: f64) -> bool {
+        let (maker_payment, secret_hash) = {
+            let r = self.r();
+            let Some(maker_payment) = r.maker_payment.as_ref().map(|tx| tx.tx_hex.0.clone()) else {
+                return false;
+            };
+            (maker_payment, r.secret_hash.0.clone())
+        };
+        let lock = self.maker_payment_lock.load(Ordering::Relaxed);
+        matches!(
+            self.maker_coin
+                .can_refund_htlc_of_payment(&maker_payment, &secret_hash, lock)
+                .timeout_secs(bound_secs)
+                .await,
+            Ok(Ok(CanRefundHtlc::CanRefundNow))
+        )
+    }
+
+    /// The maker's refund counts as final by the rule of the taker's claim stage.
+    async fn claimed_refund_is_final(&self, refund: &coins::TransactionEnum, now: u64) -> bool {
+        self.spend_of_maker_payment_is_final(refund, now).await
     }
 
     /// The entry of a taker's claim, whose tries have no end by number: see [`record_taker_claim_failure`]. Its text
@@ -6745,6 +6893,67 @@ mod taker_swap_tests {
         let (sends, reads, result) = run_taker_payment_step_with_failed_send(true, true, &[Some(true)], 100_000);
         assert_eq!((sends, reads), (1, 1));
         assert_taker_payment_adopted(&result);
+    }
+
+    /// CRD ch.51 T91 (§51.6M, status note of 2026-12-29, item 3), taker payment: a payment send that a server refused
+    /// for its signatures ends the step with a payment-failed event whose text starts with the phrase, and writes one
+    /// line at the error level, for an error that kept the transaction and for one that did not.
+    #[test]
+    fn t91_a_taker_payment_refused_for_its_signatures_is_named() {
+        use crate::mm2::lp_swap::kept_send_follow::scripted::{assert_no_server_text, refused_by_server,
+                                                              refused_signature_reasons};
+        use crate::mm2::lp_swap::signature_refusal::take_refused_signature_lines;
+
+        thread_local! {
+            static REFUSAL: std::cell::RefCell<Option<coins::TransactionErr>> = const { std::cell::RefCell::new(None) };
+        }
+        for (reason, group) in refused_signature_reasons() {
+            let text = refused_by_server(reason);
+            for err in [
+                coins::TransactionErr::TxRecoverable(eth_tx_for_test().into(), text.clone()),
+                coins::TransactionErr::Plain(text.clone()),
+            ] {
+                let swap = taker_swap_for_payment_stage();
+                let now = now_ms() / 1000;
+                swap.w().data.started_at = now;
+                swap.w().data.maker_payment_wait = now + 1000;
+                swap.w().data.taker_payment_lock = now + 100_000 - 3700;
+                TestCoin::htlc_key_is_random_per_swap.mock_safe(|_| MockResult::Return(false));
+                TestCoin::check_if_my_payment_sent
+                    .mock_safe(|_, _, _, _, _, _, _| MockResult::Return(Box::new(futures01::future::ok(None))));
+                TestCoin::check_if_my_payment_sent_after_failed_send
+                    .mock_safe(|_, _, _, _, _, _| MockResult::Return(None));
+                REFUSAL.with(|refusal| *refusal.borrow_mut() = Some(err));
+                TestCoin::send_taker_payment.mock_safe(|_, _, _, _, _, _, _| {
+                    let err = REFUSAL
+                        .with(|refusal| refusal.borrow().clone())
+                        .expect("the refusal is set");
+                    MockResult::Return(Box::new(futures01::future::err(err)))
+                });
+                take_refused_signature_lines();
+                let result = block_on(swap.send_taker_payment_paced(TEST_RESUMED_PACING)).unwrap();
+                let ticker = swap.taker_coin.ticker();
+                let phrase = group.phrase(ticker);
+                let stored = taker_payment_failed_text(&result);
+                let error = stored.strip_prefix(&format!("{phrase}; ")).unwrap_or_default();
+                assert!(
+                    error.contains(reason),
+                    "the stored text does not start with the phrase, followed by the send's error"
+                );
+                assert!(!error.contains(&phrase), "the stored text holds the phrase twice");
+                let line = format!(
+                    "Swap {} (taker payment, {}): {}",
+                    id_for_log(&swap.uuid),
+                    ticker,
+                    phrase
+                );
+                assert!(
+                    take_refused_signature_lines() == [line.clone()],
+                    "not one line at the error level per refused broadcast"
+                );
+                assert_no_server_text(&line);
+            }
+        }
     }
 
     /// The same, taker: the read answers an error, in the fast phase and after it, and is asked again; the payment
@@ -8481,6 +8690,7 @@ mod taker_swap_tests {
                         ticker: "ticker".into(),
                         count: 24,
                         limit: 23,
+                        cause: Default::default(),
                     }),
                     false => Ok(()),
                 };
@@ -8514,6 +8724,29 @@ mod taker_swap_tests {
             assert_eq!(asked.len(), 1, "only the taker coin has places: {asked:?}");
             assert_eq!(asked[0].places, 2, "the fee and the payment");
             assert_eq!(asked[0].reserve_for, Some(*uuid.as_bytes()));
+        }
+
+        /// A shielded taker coin whose own change would cover the payment but is not confirmed yet stops the swap before
+        /// any fee is signed or sent, with the text of that cause (maintainer decision of 2026-12-30, Reloaded-original).
+        #[test]
+        fn unconfirmed_change_stops_the_swap_before_the_fee() {
+            let ctx = node_with_records();
+            let uuid = save_record_at_negotiated(&ctx);
+            script_fee_coin();
+            TestCoin::unconfirmed_chain_room.mock_safe(|_, _| {
+                let answer = Err(coins::ChainRoomRefusal::change_unconfirmed("ticker"));
+                MockResult::Return(Box::pin(async move { answer }))
+            });
+
+            let (command, events) = run_fee_step_from_record(&ctx, &uuid);
+
+            let error = fee_send_failed(&events);
+            assert!(
+                error.ends_with("ticker: the change of an own transaction is not confirmed yet"),
+                "{error}"
+            );
+            assert!(matches!(command, Some(TakerSwapCommand::Finish)));
+            assert_eq!((signed(), broadcast_asks()), (0, 0), "no fee was signed or sent");
         }
 
         /// A taker coin with room: the places are asked for in the step of the check, and the fee is sent.
@@ -12949,6 +13182,12 @@ mod taker_swap_tests {
         #[test]
         fn a_taker_fee_send_that_is_not_followed_fails_at_once() { scripted::check_a_send_that_is_not_followed(&FEE); }
 
+        /// T91, taker fee: a fee refused for its signatures is named in the failure event and in one line.
+        #[test]
+        fn t91_a_taker_fee_refused_for_its_signatures_is_named() {
+            scripted::check_a_refused_signature_is_named(&FEE, scripted::StoredText::Event);
+        }
+
         /// The refund step of a taker swap past its lock time whose refund send ends with `err`. Every look at
         /// the taker payment finds nothing and notes how many reads of the kept transaction came before it.
         fn refund_step_with(
@@ -13040,6 +13279,12 @@ mod taker_swap_tests {
         #[test]
         fn a_taker_refund_send_that_is_not_followed_fails_at_once() {
             scripted::check_a_send_that_is_not_followed(&REFUND);
+        }
+
+        /// T91, taker's refund: a refund refused for its signatures is named in the failure event and in one line.
+        #[test]
+        fn t91_a_taker_refund_refused_for_its_signatures_is_named() {
+            scripted::check_a_refused_signature_is_named(&REFUND, scripted::StoredText::Event);
         }
 
         // ---- one new send of the refund, when another transaction used the nonce of the kept one ----
@@ -13525,7 +13770,14 @@ mod taker_swap_tests {
             });
             let mut swap = taker_swap_before_its_claim();
             let dbdir = with_a_record_of_its_own(&mut swap);
-            let (_, events) = block_on(swap.spend_maker_payment_following(chain::pacing(), KEPT_SEND_PACING)).unwrap();
+            let (_, events) = block_on(swap.spend_maker_payment_following(
+                crate::mm2::lp_swap::legacy_claim_wait::ClaimWaitPacing {
+                    care_limit_secs: u64::MAX / 2,
+                    ..chain::pacing()
+                },
+                KEPT_SEND_PACING,
+            ))
+            .unwrap();
             assert!(
                 matches!(events.as_slice(), [TakerSwapEvent::MakerPaymentSpent(_)]),
                 "the second send of the run did not end the stage with the claim"
@@ -14873,6 +15125,14 @@ mod taker_swap_tests {
             followed::check_a_send_that_is_not_followed(&CLAIM);
         }
 
+        /// T91, taker's claim: a claim refused for its signatures is named in the text of its entry in the record
+        /// file (R118), which a failed send of the claim writes in the place of an event (R145), and in one line. The
+        /// kind of the failure is tested with `claim_failure_kind` and through a request.
+        #[test]
+        fn t91_a_taker_claim_refused_for_its_signatures_is_named_in_its_entry_and_one_line() {
+            followed::check_a_refused_signature_is_named(&CLAIM, followed::StoredText::EntryOfAKeptSend);
+        }
+
         /// R145: a later send of the run that kept its transaction is followed as the first one is; a transaction
         /// a node holds ends the stage as the claim, without an entry of R118.
         #[test]
@@ -16164,6 +16424,10 @@ mod t60_6_trade_preimage_tests {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "taker_derived_htlc_key_tests.rs"]
 mod taker_derived_htlc_key_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "v2_order_time_estimate_tests.rs"]
+mod v2_order_time_estimate_tests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "taker_claim_tests.rs"]

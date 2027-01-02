@@ -137,6 +137,7 @@ mod recovery_status_tests;
 #[path = "lp_swap/refund_retry.rs"] mod refund_retry;
 #[path = "lp_swap/resumed_payment.rs"] mod resumed_payment;
 #[path = "lp_swap/saved_swap.rs"] mod saved_swap;
+#[path = "lp_swap/signature_refusal.rs"] mod signature_refusal;
 #[path = "lp_swap/stale_tip_watch.rs"] mod stale_tip_watch;
 #[path = "lp_swap/swap_events.rs"] pub(crate) mod swap_events;
 #[path = "lp_swap/swap_lock.rs"] mod swap_lock;
@@ -152,11 +153,19 @@ pub mod nft_maker_swap_v2;
 #[path = "lp_swap/swap_v2_record_tests.rs"]
 mod swap_v2_record_tests;
 #[path = "lp_swap/swap_v2_rpcs.rs"] pub(crate) mod swap_v2_rpcs;
+#[path = "lp_swap/swap_v2_signed_store.rs"]
+mod swap_v2_signed_store;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "lp_swap/swap_v2_signed_store_tests.rs"]
+mod swap_v2_signed_store_tests;
 #[path = "lp_swap/swap_v2_start.rs"]
 pub(crate) mod swap_v2_start;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "lp_swap/swap_v2_start_tests.rs"]
 mod swap_v2_start_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "lp_swap/swap_v2_visibility_tests.rs"]
+mod swap_v2_visibility_tests;
 #[path = "lp_swap/swap_versioning.rs"] pub mod swap_versioning;
 #[path = "lp_swap/swap_watcher.rs"] pub mod swap_watcher;
 #[path = "lp_swap/taker_swap.rs"] mod taker_swap;
@@ -164,12 +173,29 @@ mod swap_v2_start_tests;
 #[path = "lp_swap/trade_preimage.rs"] mod trade_preimage;
 #[path = "lp_swap/unfinished_swaps_view.rs"]
 pub(crate) mod unfinished_swaps_view;
+#[path = "lp_swap/v2_claim_care.rs"] mod v2_claim_care;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "lp_swap/v2_send_fee_reservation_tests.rs"]
 mod v2_send_fee_reservation_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "lp_swap/v2_start_balance_tests.rs"]
 mod v2_start_balance_tests;
+// The fresh runs of these tests ask scripted daemons on a loopback socket.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "lp_swap/v2_start_read_reasons_tests.rs"]
+mod v2_start_read_reasons_tests;
+// The resumed machines of these tests are built over coins whose daemon does not answer.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "lp_swap/v2_funding_premium_tests.rs"]
+mod v2_funding_premium_tests;
+// The runs of these tests ask scripted daemons on a loopback socket.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "lp_swap/v2_maker_payout_address_tests.rs"]
+mod v2_maker_payout_address_tests;
+// The run of the maker's first state asks scripted daemons on a loopback socket.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "lp_swap/v2_maker_stored_address_tests.rs"]
+mod v2_maker_stored_address_tests;
 // The tests of the cached balance and allowance reads listen on a loopback socket.
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "lp_swap/evm_read_cache_tests.rs"]

@@ -55,6 +55,8 @@ pub(crate) enum Read {
     SpendSecret,
     /// The read of the secret from a watcher's claim of the maker payment (the taker).
     ClaimSecret,
+    /// The read of the minimum relay fee for the check of the taker funding (the maker of a version-two swap).
+    FundingSpendMinFee,
 }
 
 impl Read {
@@ -71,6 +73,7 @@ impl Read {
             Read::MakerPaymentConfirmation => "the confirmation of the maker payment",
             Read::SpendSecret => "the secret in the spend of the taker payment",
             Read::ClaimSecret => "the secret in the watcher's claim of the maker payment",
+            Read::FundingSpendMinFee => "the minimum relay fee for the check of the taker funding",
         }
     }
 
@@ -87,6 +90,7 @@ impl Read {
             Read::MakerPaymentConfirmation => "the read of the confirmation of the maker payment",
             Read::SpendSecret => "the read of the secret from the spend of the taker payment",
             Read::ClaimSecret => "the read of the secret from the watcher's claim of the maker payment",
+            Read::FundingSpendMinFee => "the read of the minimum relay fee for the check of the taker funding",
         }
     }
 
@@ -94,9 +98,11 @@ impl Read {
         match self {
             Read::Look | Read::MakerPaymentLook | Read::TakerFundingSearch => "the search failed or did not finish",
             Read::Gate | Read::TakerPaymentCheck | Read::MakerPaymentCheck => "the check failed",
-            Read::TakerPaymentConfirmation | Read::MakerPaymentConfirmation | Read::SpendSecret | Read::ClaimSecret => {
-                "the read failed or did not finish"
-            },
+            Read::TakerPaymentConfirmation
+            | Read::MakerPaymentConfirmation
+            | Read::SpendSecret
+            | Read::ClaimSecret
+            | Read::FundingSpendMinFee => "the read failed or did not finish",
         }
     }
 }

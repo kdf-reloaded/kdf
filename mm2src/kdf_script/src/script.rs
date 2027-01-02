@@ -72,6 +72,12 @@ impl ScriptAddress {
             hash,
         }
     }
+    pub fn new_p2tr(hash: AddressHashEnum) -> Self {
+        Self {
+            kind: keys::Type::P2TR,
+            hash,
+        }
+    }
 }
 
 /// Witness stack carried by a segwit input.
@@ -131,9 +137,8 @@ impl Script {
         self.data.len() == 34 && self.data[0] == Opcode::OP_0 as u8 && self.data[1] == Opcode::OP_PUSHBYTES_32 as u8
     }
 
-    /// `OP_1 <32>` — a witness v1 (Taproot, BIP-341) output. Recognition
-    /// only: KDF does not yet spend Taproot inputs, but it must classify
-    /// such outputs so verbose transactions carrying them parse cleanly.
+    /// `OP_1 <32>` — a witness v1 (Taproot, BIP-341) output. KDF pays to
+    /// such outputs and shows their address, but does not spend them.
     pub fn is_pay_to_witness_v1_taproot(&self) -> bool {
         self.data.len() == 34 && self.data[0] == Opcode::OP_1 as u8 && self.data[1] == Opcode::OP_PUSHBYTES_32 as u8
     }
@@ -426,6 +431,9 @@ impl Script {
             ScriptType::WitnessScript => Ok(vec![ScriptAddress::new_p2wsh(AddressHashEnum::WitnessScriptHash(
                 self.data[2..34].into(),
             ))]),
+            ScriptType::WitnessV1Taproot => Ok(vec![ScriptAddress::new_p2tr(AddressHashEnum::WitnessV1Program(
+                self.data[2..34].into(),
+            ))]),
             ScriptType::Multisig => {
                 let mut out = Vec::new();
                 let mut pc = 1;
@@ -439,11 +447,9 @@ impl Script {
                 Ok(out)
             },
             // Qtum AAL types are recognized at the type level but
-            // currently have no address recovery in KDF. Witness v1
-            // (Taproot) is likewise recognition-only for now.
+            // currently have no address recovery in KDF.
             ScriptType::NullData
             | ScriptType::NonStandard
-            | ScriptType::WitnessV1Taproot
             | ScriptType::CallSender
             | ScriptType::CreateSender
             | ScriptType::Call
@@ -677,6 +683,41 @@ mod tests {
         let s2 = Builder::build_witness_script(&a2);
         assert_eq!(s2.script_type(), ScriptType::WitnessScript);
         assert_eq!(s2.extract_destinations(), Ok(vec![ScriptAddress::new_p2wsh(a2)]));
+    }
+
+    /// CRD ch.38 R38.6.2a item 4 and acceptance: the Taproot address of BIP-350 gives `OP_1 <32 bytes>` byte for
+    /// byte, and that script gives the program back as a version 1 destination, written as the same address. The
+    /// same program read as a version 0 address still gives an `OP_0` script.
+    #[test]
+    fn taproot_address_script_round_trip() {
+        let taproot = "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0";
+        let address = Address::from_segwitaddress(taproot, ChecksumType::DSHA256, 0, 0).unwrap();
+        let s = Builder::build_witness_script(&address.hash);
+        let expected: Script = "512079be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798".into();
+        assert_eq!(s, expected);
+        assert_eq!(s.len(), 34);
+        assert_eq!(s.script_type(), ScriptType::WitnessV1Taproot);
+
+        let destinations = s.extract_destinations().unwrap();
+        assert_eq!(destinations, vec![ScriptAddress::new_p2tr(address.hash.clone())]);
+        assert_eq!(destinations[0].kind, keys::Type::P2TR);
+        let back = Address {
+            hash: destinations[0].hash.clone(),
+            ..address.clone()
+        };
+        assert_eq!(back.to_string(), taproot);
+
+        let v0 = Address::from_segwitaddress(
+            "tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7",
+            ChecksumType::DSHA256,
+            0,
+            0,
+        )
+        .unwrap();
+        let v0_script = Builder::build_witness_script(&v0.hash);
+        let expected: Script = "00201863143c14c5166804bd19203356da136c985678cd4d27a1b8c6329604903262".into();
+        assert_eq!(v0_script, expected);
+        assert_eq!(v0_script.script_type(), ScriptType::WitnessScript);
     }
 
     #[test]

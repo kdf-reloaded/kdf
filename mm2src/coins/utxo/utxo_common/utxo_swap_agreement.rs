@@ -243,11 +243,19 @@ pub(crate) enum SpendDecision {
     NotSpent,
     Claimed(H256),
     Refunded(H256),
-    /// Spent by a script of neither shape.
+    /// Spent by a transaction that has no input at the index the server named. Every input script is a claim or a
+    /// refund (CRD ch.51, status note of 2026-12-30 at the end of §51.6E), so this is the server's data, not a
+    /// classification.
     Unclassified(H256),
 }
 
-pub(crate) fn spend_decision(spend: &Option<SpentOutputInfo>, tx_hash_algo: TxHashAlgo) -> SpendDecision {
+/// The decision a server's answer shows, with [`classify_swap_spend`] on the input that spends the swap output (CRD
+/// ch.51, status note of 2026-12-30 at the end of §51.6E). `secret_hash` is the swap's, when the read knows it.
+pub(crate) fn spend_decision(
+    spend: &Option<SpentOutputInfo>,
+    tx_hash_algo: TxHashAlgo,
+    secret_hash: Option<&[u8]>,
+) -> SpendDecision {
     let Some(info) = spend else {
         return SpendDecision::NotSpent;
     };
@@ -257,7 +265,7 @@ pub(crate) fn spend_decision(spend: &Option<SpentOutputInfo>, tx_hash_algo: TxHa
     let kind = tx
         .inputs
         .get(info.input_index)
-        .and_then(|input| classify_swap_spend(&input.script_sig.clone().into()));
+        .map(|input| classify_swap_spend(&input.script_sig.clone().into(), secret_hash));
     match kind {
         Some(SwapSpendKind::Spent) => SpendDecision::Claimed(txid),
         Some(SwapSpendKind::Refunded) => SpendDecision::Refunded(txid),
@@ -265,11 +273,19 @@ pub(crate) fn spend_decision(spend: &Option<SpentOutputInfo>, tx_hash_algo: TxHa
     }
 }
 
-/// A claim whose secret hashes to the swap's secret hash proves itself (R100).
+/// A claim whose secret hashes to the swap's secret hash proves itself (R100): the input that spends the swap output
+/// is a claim by [`classify_swap_spend`] (CRD ch.51, status note of 2026-12-30 at the end of §51.6E), and the secret
+/// is found by [`extract_secret_from_script_sigs`].
 fn spend_proves_itself(spend: &Option<SpentOutputInfo>, secret_hash: Option<&[u8]>) -> bool {
     let (Some(info), Some(secret_hash)) = (spend, secret_hash) else {
         return false;
     };
+    let Some(input) = info.spending_tx.inputs.get(info.input_index) else {
+        return false;
+    };
+    if classify_swap_spend(&input.script_sig.clone().into(), Some(secret_hash)) != SwapSpendKind::Spent {
+        return false;
+    }
     extract_secret_from_script_sigs(
         secret_hash,
         info.spending_tx
@@ -281,8 +297,10 @@ fn spend_proves_itself(spend: &Option<SpentOutputInfo>, secret_hash: Option<&[u8
 }
 
 /// A claim proves itself from the payment alone, with no secret hash known (R100 item 3): the input spends the
-/// payment's HTLC outpoint, the redeem script it pushes hashes (hash160) to the payment output's P2SH, and the
-/// secret it pushes hashes to the hash the redeem script commits to (`OP_HASH160 <hash> OP_EQUALVERIFY`).
+/// payment's HTLC outpoint and reads as pushes; its last push, the redeem script, hashes (hash160) to the payment
+/// output's P2SH; the push below it, the branch item, reads false; and one of its pushes is a secret of the hash the
+/// redeem script commits to (`OP_HASH160 <hash> OP_EQUALVERIFY`). No push has a fixed position (CRD ch.51, status
+/// note of 2026-12-30 at the end of §51.6E).
 fn claim_proves_itself_from_payment(
     spend: &Option<SpentOutputInfo>,
     payment: &PaymentOutputs,
@@ -297,40 +315,23 @@ fn claim_proves_itself_from_payment(
     if input.previous_output.hash != payment.tx_hash || input.previous_output.index != output_index as u32 {
         return false;
     }
-    let script: Script = input.script_sig.clone().into();
-    // `<sig> <secret> OP_0 <redeem script>`: the claim path.
-    if classify_swap_spend(&script) != Some(SwapSpendKind::Spent) {
-        return false;
-    }
-    let push = |index: usize| match script.get_instruction(index) {
-        Some(Ok(instruction)) => instruction.data.map(|data| data.to_vec()),
-        _ => None,
-    };
-    let (Some(secret), Some(redeem)) = (push(1), push(3)) else {
+    let Some(pushes) = script_pushes(&input.script_sig.clone().into()) else {
         return false;
     };
-    if secret.len() != 32 {
+    let [.., branch_item, redeem_script] = pushes.as_slice() else {
+        return false;
+    };
+    if reads_true(branch_item) {
         return false;
     }
-    let redeem_p2sh = Builder::build_p2sh(&dhash160(&redeem).into()).to_bytes();
+    let redeem_p2sh = Builder::build_p2sh(&dhash160(redeem_script).into()).to_bytes();
     if redeem_p2sh != payment.spent_script_pubkey {
         return false;
     }
-    // The hash the redeem script commits to: the push that follows `OP_HASH160`.
-    let redeem_script = Script::from(redeem);
-    let mut committed = None;
-    let mut previous_was_hash160 = false;
-    for instruction in redeem_script.iter() {
-        let Ok(instruction) = instruction else {
-            return false;
-        };
-        if previous_was_hash160 {
-            committed = instruction.data.map(|data| data.to_vec());
-            break;
-        }
-        previous_was_hash160 = instruction.opcode == Opcode::OP_HASH160;
-    }
-    committed.map_or(false, |hash| hash.as_slice() == dhash160(&secret).as_slice())
+    let Some(committed) = redeem_script_committed_hash(redeem_script) else {
+        return false;
+    };
+    pushes.iter().any(|push| is_secret_of(push, &committed))
 }
 
 /// The spend of the output `output_index` of the payment, agreed on the servers under `policy`. `secret_hash` is
@@ -367,7 +368,7 @@ pub(crate) async fn agreed_spend(
                     })
             }
         },
-        |spend| spend_decision(spend, tx_hash_algo),
+        |spend| spend_decision(spend, tx_hash_algo, secret_hash),
         |spend| match secret_hash {
             // The secret hash of the swap is known: the claim's secret must hash to it.
             Some(_) => spend_proves_itself(spend, secret_hash),

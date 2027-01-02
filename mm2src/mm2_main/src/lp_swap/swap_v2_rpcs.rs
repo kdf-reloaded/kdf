@@ -37,7 +37,7 @@ use super::taker_swap_v2::TakerSwapEvent;
 use super::{active_swaps, active_swaps_using_coin, MySwapsFilter, SavedSwap, SavedSwapError, LEGACY_SWAP_TYPE,
             MAKER_SWAP_V2_TYPE, TAKER_SWAP_V2_TYPE};
 use common::log::{error, id_for_log, warn};
-use common::mm_number::MmNumberMultiRepr;
+use common::mm_number::{MmNumber, MmNumberMultiRepr};
 use common::{calc_total_pages, HttpStatusCode, PagingOptions};
 use derive_more::Display;
 use http::StatusCode;
@@ -188,6 +188,50 @@ impl<T> MySwapForRpc<T> {
             (&mut self.dex_fee, taker_decimals),
         ] {
             volume.decimal = display_truncated(&volume.decimal, decimals);
+        }
+    }
+}
+
+/// The premium the events of a version-two record hold, where they hold one: the status and the lists show it in
+/// place of the premium column, which a swap of version two leaves at zero. The record is not changed.
+pub(crate) trait PremiumInEvents: Sized {
+    /// The premium the first event that holds one carries; `None` when no event holds one.
+    fn premium_in_events(events: &[Self]) -> Option<MmNumber>;
+}
+
+impl PremiumInEvents for TakerSwapEvent {
+    /// The premium of the taker's `Initialized` event: the fee of the funding spend that the funding holds. An event
+    /// written before the member existed reads zero (the member is defaulted), which is taken as no premium, so that
+    /// such a record shows its column as before.
+    fn premium_in_events(events: &[Self]) -> Option<MmNumber> {
+        events.iter().find_map(|event| match event {
+            TakerSwapEvent::Initialized { taker_premium, .. } if *taker_premium != MmNumber::default() => {
+                Some(taker_premium.clone())
+            },
+            _ => None,
+        })
+    }
+}
+
+impl PremiumInEvents for MakerSwapEvent {
+    /// The premium of the maker's `MakerPaymentSentFundingSpendGenerated` event: what the validated taker funding
+    /// holds above the exact taker payment. An event without the member shows the column as before.
+    fn premium_in_events(events: &[Self]) -> Option<MmNumber> {
+        events.iter().find_map(|event| match event {
+            MakerSwapEvent::MakerPaymentSentFundingSpendGenerated {
+                taker_funding_premium, ..
+            } => taker_funding_premium.clone(),
+            _ => None,
+        })
+    }
+}
+
+impl<T: PremiumInEvents> MySwapForRpc<T> {
+    /// Puts the premium the events hold ([`PremiumInEvents`]) in place of the premium column; a record whose events
+    /// hold none keeps the column value.
+    fn show_premium_in_events(&mut self) {
+        if let Some(premium) = T::premium_in_events(&self.events) {
+            self.premium = premium.into();
         }
     }
 }
@@ -469,12 +513,13 @@ async fn fetch_swap_data(
         MAKER_SWAP_V2_TYPE => {
             let row = get_maker_swap_data_for_rpc(ctx, &uuid).await.mm_err(Into::into)?;
             let Some(mut row) = row else { return Ok(None) };
+            row.show_premium_in_events();
             let maker_decimals = display_decimals(ctx, row.my_coin()).await;
             let taker_decimals = display_decimals(ctx, row.other_coin()).await;
             row.round_for_display(maker_decimals, taker_decimals);
             let failed = v2_swap_failed(row.is_finished(), maker_completed(row.events().last()));
             let recovered_later = match with_recovered_later {
-                true => recovered_later_for_v2_answer(ctx, &uuid, failed).await,
+                true => recovered_later_for_v2_answer(ctx, &uuid, MAKER_SWAP_V2_TYPE, failed).await,
                 false => None,
             };
             Ok(Some(SwapRpcData::MakerV2(SwapWithRecoveredLater {
@@ -485,12 +530,13 @@ async fn fetch_swap_data(
         TAKER_SWAP_V2_TYPE => {
             let row = get_taker_swap_data_for_rpc(ctx, &uuid).await.mm_err(Into::into)?;
             let Some(mut row) = row else { return Ok(None) };
+            row.show_premium_in_events();
             let maker_decimals = display_decimals(ctx, row.other_coin()).await;
             let taker_decimals = display_decimals(ctx, row.my_coin()).await;
             row.round_for_display(maker_decimals, taker_decimals);
             let failed = v2_swap_failed(row.is_finished(), taker_completed(row.events().last()));
             let recovered_later = match with_recovered_later {
-                true => recovered_later_for_v2_answer(ctx, &uuid, failed).await,
+                true => recovered_later_for_v2_answer(ctx, &uuid, TAKER_SWAP_V2_TYPE, failed).await,
                 false => None,
             };
             Ok(Some(SwapRpcData::TakerV2(SwapWithRecoveredLater {

@@ -12,17 +12,18 @@ use crate::hd_wallet::{HDAccountOps, HDAddress, HDWalletOps};
 use crate::utxo::utxo_common;
 use crate::utxo::utxo_standard::UtxoStandardCoin;
 use crate::utxo::{UtxoCoinFields, UtxoHDAccount, UtxoHDWallet, UtxoTx};
-use crate::{CommonSwapOpsV2, DerivationMethod, DexFee, FindPaymentSpendError, FundingTxSpend, GenPreimageResult,
-            GenTakerFundingSpendArgs, GenTakerPaymentSpendArgs, MakerCoinSwapOpsV2, ParseCoinAssocTypes,
-            PrivKeyPolicy, RefundFundingSecretArgs, RefundMakerPaymentSecretArgs, RefundMakerPaymentTimelockArgs,
-            RefundTakerPaymentArgs, SearchForFundingSpendErr, SendMakerPaymentArgs, SendTakerFundingArgs,
-            SpendMakerPaymentArgs, TakerCoinSwapOpsV2, ToBytes, TransactionErr, TxPreimageWithSig,
-            ValidateMakerPaymentArgs, ValidateSwapV2TxResult, ValidateTakerFundingArgs,
-            ValidateTakerFundingSpendPreimageResult, ValidateTakerPaymentSpendPreimageResult};
+use crate::{CommonSwapOpsV2, DerivationMethod, DexFee, FindPaymentSpendError, FundingSpendMinFeeError, FundingTxSpend,
+            GenPreimageResult, GenTakerFundingSpendArgs, GenTakerPaymentSpendArgs, MakerCoinSwapOpsV2,
+            ParseCoinAssocTypes, PrivKeyPolicy, RefundFundingSecretArgs, RefundMakerPaymentSecretArgs,
+            RefundMakerPaymentTimelockArgs, RefundTakerPaymentArgs, SearchForFundingSpendErr, SendMakerPaymentArgs,
+            SendTakerFundingArgs, SpendMakerPaymentArgs, TakerCoinSwapOpsV2, ToBytes, TradePreimageError,
+            TransactionErr, TxPreimageWithSig, ValidateMakerPaymentArgs, ValidateSwapV2TxResult,
+            ValidateTakerFundingArgs, ValidateTakerFundingSpendPreimageResult, ValidateTakerPaymentSpendPreimageResult};
 use async_trait::async_trait;
 use crypto::{Bip32DerPathOps, Bip44Chain, ChildNumber};
 use keys::{Address, Error as KeysError, Public, Signature};
 use mm2_err_handle::prelude::*;
+use mm2_number::BigDecimal;
 use primitives::hash::H264;
 use script::TransactionInputSigner;
 use serialization::{deserialize, serialize, Error as SerError};
@@ -202,6 +203,55 @@ pub(crate) fn try_enabled_hd_address_info(
     enabled_hd_address_info_from_account(fields, &hd_wallet.address_format, default_account, context)
 }
 
+/// The fixed refusal text of [`TakerCoinSwapOpsV2::maker_payout_address_v2`] for a standard UTXO coin.
+pub(crate) const MAKER_PAYOUT_ADDRESS_REFUSED: &str =
+    "the maker's taker-coin address is not a P2PKH or P2WPKH address of this coin";
+
+/// [`TakerCoinSwapOpsV2::maker_payout_address_v2`] of a standard UTXO coin with the fields `fields`, activated with
+/// the address format `activated_format`. `negotiated` is parsed as the coin parses an address it is given (base58
+/// with the coin's prefixes, Bech32 or a cash address), and only these kinds are taken, each paid by the P2PKH or
+/// P2WPKH script that [`crate::utxo::output_script`] writes for it:
+///
+/// - a base58 P2PKH address with the coin's `pub_addr_prefix`, `pub_t_addr_prefix` and checksum;
+/// - a P2WPKH address (witness version 0, a 20-byte program) under the coin's `bech32_hrp`;
+/// - a cash-address P2PKH address under the coin's cash-address prefix, that of its coins-file entry or of its
+///   activation.
+///
+/// Every other value is refused, a P2SH, P2WSH or Taproot address among them.
+///
+/// # Errors
+///
+/// [`MAKER_PAYOUT_ADDRESS_REFUSED`] for a refused value.
+pub(crate) fn maker_payout_address(
+    fields: &UtxoCoinFields,
+    activated_format: &keys::AddressFormat,
+    negotiated: &str,
+) -> Result<Address, &'static str> {
+    let conf = &fields.conf;
+    let address =
+        utxo_common::address_from_str_unchecked(fields, negotiated).map_err(|_| MAKER_PAYOUT_ADDRESS_REFUSED)?;
+    if !address.hash.is_address_hash() {
+        return Err(MAKER_PAYOUT_ADDRESS_REFUSED);
+    }
+    let taken = match &address.addr_format {
+        keys::AddressFormat::Standard => {
+            address.prefix == conf.pub_addr_prefix
+                && address.t_addr_prefix == conf.pub_t_addr_prefix
+                && address.checksum_type == conf.checksum_type
+        },
+        keys::AddressFormat::Segwit => conf.bech32_hrp.is_some() && address.hrp == conf.bech32_hrp,
+        keys::AddressFormat::CashAddress { .. } => {
+            address.prefix == conf.pub_addr_prefix
+                && (address.addr_format == conf.default_address_format || address.addr_format == *activated_format)
+        },
+    };
+    if taken {
+        Ok(address)
+    } else {
+        Err(MAKER_PAYOUT_ADDRESS_REFUSED)
+    }
+}
+
 #[async_trait]
 impl ParseCoinAssocTypes for UtxoStandardCoin {
     type Address = Address;
@@ -297,6 +347,18 @@ impl MakerCoinSwapOpsV2 for UtxoStandardCoin {
         utxo_common::send_maker_payment_v2(self.clone(), args).await
     }
 
+    async fn send_maker_payment_v2_saved_first(
+        &self,
+        args: SendMakerPaymentArgs<'_, Self>,
+        save: crate::saved_fee::SaveSignedFee,
+    ) -> Option<Result<UtxoTx, TransactionErr>> {
+        Some(utxo_common::send_maker_payment_v2_saved_first(self.clone(), args, save).await)
+    }
+
+    async fn broadcast_saved_maker_payment_v2(&self, tx_bytes: &[u8]) -> Option<Result<UtxoTx, TransactionErr>> {
+        Some(utxo_common::broadcast_saved_v2_payment(self, tx_bytes).await)
+    }
+
     async fn validate_maker_payment_v2(&self, args: ValidateMakerPaymentArgs<'_, Self>) -> ValidateSwapV2TxResult {
         utxo_common::validate_maker_payment_v2(self, args).await
     }
@@ -318,6 +380,20 @@ impl MakerCoinSwapOpsV2 for UtxoStandardCoin {
     async fn spend_maker_payment_v2(&self, args: SpendMakerPaymentArgs<'_, Self>) -> Result<UtxoTx, TransactionErr> {
         utxo_common::spend_maker_payment_v2(self, args).await
     }
+
+    async fn find_maker_payment_spend_tx(
+        &self,
+        maker_payment: &UtxoTx,
+        from_block: u64,
+        wait_until: u64,
+    ) -> MmResult<UtxoTx, FindPaymentSpendError> {
+        let policy = crate::MmCoin::swap_evidence_policy(self);
+        utxo_common::find_maker_payment_spend_tx(self, maker_payment, from_block, wait_until, &policy).await
+    }
+
+    fn is_maker_payment_refund_v2(&self, spend_tx: &UtxoTx) -> bool {
+        utxo_common::is_maker_payment_refund_v2(spend_tx)
+    }
 }
 
 #[async_trait]
@@ -326,8 +402,43 @@ impl TakerCoinSwapOpsV2 for UtxoStandardCoin {
         utxo_common::send_taker_funding(self.clone(), args).await
     }
 
+    async fn send_taker_funding_saved_first(
+        &self,
+        args: SendTakerFundingArgs<'_>,
+        save: crate::saved_fee::SaveSignedFee,
+    ) -> Option<Result<UtxoTx, TransactionErr>> {
+        Some(utxo_common::send_taker_funding_saved_first(self.clone(), args, save).await)
+    }
+
+    async fn broadcast_saved_taker_funding(&self, tx_bytes: &[u8]) -> Option<Result<UtxoTx, TransactionErr>> {
+        Some(utxo_common::broadcast_saved_v2_payment(self, tx_bytes).await)
+    }
+
     async fn validate_taker_funding(&self, args: ValidateTakerFundingArgs<'_, Self>) -> ValidateSwapV2TxResult {
         utxo_common::validate_taker_funding(self, args).await
+    }
+
+    async fn taker_funding_spend_fee_v2(&self) -> MmResult<BigDecimal, TradePreimageError> {
+        let fee = utxo_common::get_v2_funding_spend_fee(self)
+            .await
+            .mm_err(TradePreimageError::from)?;
+        Ok(utxo_common::big_decimal_from_sat_unsigned(fee, self.as_ref().decimals))
+    }
+
+    async fn funding_spend_min_fee_v2(&self, skip: &[String]) -> Result<BigDecimal, FundingSpendMinFeeError> {
+        let fee = utxo_common::v2_funding_spend_min_fee(self, skip).await?;
+        Ok(utxo_common::big_decimal_from_sat_unsigned(fee, self.as_ref().decimals))
+    }
+
+    fn taker_funding_premium_v2(
+        &self,
+        funding_tx: &UtxoTx,
+        dex_fee: &DexFee,
+        trading_amount: &BigDecimal,
+    ) -> Option<BigDecimal> {
+        let decimals = self.as_ref().decimals;
+        let premium = utxo_common::v2_taker_funding_premium(decimals, funding_tx, trading_amount, dex_fee)?;
+        Some(utxo_common::big_decimal_from_sat_unsigned(premium, decimals))
     }
 
     async fn refund_taker_funding_timelock(&self, args: RefundTakerPaymentArgs<'_>) -> Result<UtxoTx, TransactionErr> {
@@ -378,6 +489,11 @@ impl TakerCoinSwapOpsV2 for UtxoStandardCoin {
 
     async fn refund_combined_taker_payment(&self, args: RefundTakerPaymentArgs<'_>) -> Result<UtxoTx, TransactionErr> {
         utxo_common::refund_combined_taker_payment(self, args).await
+    }
+
+    /// The maker's address is parsed from `negotiated` by [`maker_payout_address`]; the public key is not used.
+    fn maker_payout_address_v2(&self, negotiated: &str, _maker_pub: &Public) -> Result<Address, &'static str> {
+        maker_payout_address(self.as_ref(), utxo_common::addr_format(self), negotiated)
     }
 
     async fn gen_taker_payment_spend_preimage(

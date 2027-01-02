@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::rpc_command::init_withdraw::{InitWithdrawCoin, WithdrawInProgressStatus, WithdrawTaskHandle};
+use crate::FundingSpendMinFeeError;
 #[cfg(not(target_arch = "wasm32"))]
 use common::request_caller::{with_caller, RequestCaller};
 
@@ -62,8 +63,8 @@ impl EthCoin {
 
     /// [`MmCoin::wallet_only`] with the TRON swap switch given, so a test can evaluate the answer with swaps on.
     pub(crate) fn wallet_only_with_switch(&self, ctx: &MmArc, tron_swaps_available: bool) -> bool {
-        #[cfg(target_arch = "wasm32")]
-        if matches!(self.signer, EthSigner::Metamask(_)) {
+        // A MetaMask or Trezor signer: this node holds no key that signs the coin's swap transactions.
+        if self.no_local_swap_key() {
             return true;
         }
         if self.tron_swaps_switched_off(tron_swaps_available) {
@@ -87,6 +88,9 @@ impl EthCoin {
 #[async_trait]
 impl MmCoin for EthCoin {
     fn is_asset_chain(&self) -> bool { false }
+
+    /// A signer without a local secret: a Trezor device (native) or a MetaMask session (WASM).
+    fn no_local_swap_key(&self) -> bool { self.signer.local_secret().is_none() }
 
     fn swap_evidence_policy(&self) -> crate::SwapEvidencePolicy {
         use crate::swap_evidence::{effective_policy, SwapFamily};
@@ -113,7 +117,8 @@ impl MmCoin for EthCoin {
     /// practical lifecycle point -- order placement (`buy` / `sell` / `setprice`
     /// all gate on `wallet_only`) -- with a clean structured error, instead of
     /// letting it reach and abort inside a later HTLC key-derivation / signing
-    /// path. WASM-only: the MetaMask policy exists only on the browser target.
+    /// path. WASM-only: the MetaMask policy exists only on the browser target. A coin under the Trezor signer
+    /// (native) is wallet-only for the same reason: its key stays on the device ([`MmCoin::no_local_swap_key`]).
     ///
     /// A TRX or TRC20 coin follows its coins-config entry like an EVM coin while [`crate::TRON_SWAPS_AVAILABLE`] is
     /// `true`, and is wallet-only whatever its entry says while it is `false` (CRD ch.21 R-D1, R21.10B.9, R21.B3).
@@ -308,6 +313,20 @@ impl MmCoin for EthCoin {
         dex_fee_amount: BigDecimal,
         stage: FeeApproxStage,
     ) -> TradePreimageResult<TradeFee> {
+        self.get_fee_to_send_taker_fee_by_mode(dex_fee_amount, stage, ReadMode::Fresh)
+            .await
+    }
+
+    /// The gas estimate is made in `mode` (CRD ch.57, status note of 2026-12-31 after R57.5.3b, item 6): a fresh read,
+    /// which is that of a swap, estimates with a fee fetched for the estimate (CRD ch.56 R6); a cached read, at order
+    /// time, takes [`EthCoin::order_time_send_gas`]. Either way a failed estimate is explained by the balances as
+    /// before.
+    async fn get_fee_to_send_taker_fee_by_mode(
+        &self,
+        dex_fee_amount: BigDecimal,
+        stage: FeeApproxStage,
+        mode: ReadMode,
+    ) -> TradePreimageResult<TradeFee> {
         let dex_fee_amount = wei_from_big_decimal(&dex_fee_amount, self.decimals).mm_err(Into::into)?;
 
         // pass the dummy params — preimage destination only, never broadcast.
@@ -365,16 +384,26 @@ impl MmCoin for EthCoin {
         // propagated unchanged.
         // The fee that prices the estimation is fetched for it, and a failure to fetch it is not an estimation
         // failure, so it does not reach the balance checks below.
-        let estimation_fee = self
-            .fresh_estimation_fee(EstimationFeeSource::SwapPolicy)
-            .compat()
-            .await
-            .mm_err(Into::into)?;
-        let estimated_gas = match self
-            .estimate_gas_priced(estimate_gas_req, EstimationFeeSource::SwapPolicy, Some(estimation_fee))
-            .await
-        {
-            Ok((gas, _fee)) => gas,
+        let estimate = if mode == ReadMode::Fresh {
+            let estimation_fee = self
+                .fresh_estimation_fee(EstimationFeeSource::SwapPolicy)
+                .compat()
+                .await
+                .mm_err(Into::into)?;
+            self.estimate_gas_priced(estimate_gas_req, EstimationFeeSource::SwapPolicy, Some(estimation_fee))
+                .await
+                .map(|(gas, _fee)| gas)
+        } else {
+            // At order time the configured send limit or a cached estimate, and else an estimate priced by an
+            // order-time fee (CRD ch.57, status note of 2026-12-31 after R57.5.3b, item 6).
+            match self.order_time_send_gas(estimate_gas_req, to_addr).await {
+                Ok(gas) => Ok(gas),
+                Err((fee_err, true)) => return Err(fee_err).mm_err(TradePreimageError::from),
+                Err((estimate_err, false)) => Err(estimate_err),
+            }
+        };
+        let estimated_gas = match estimate {
+            Ok(gas) => gas,
             // CRD ch.56 R5: a fee cap below the base fee is not a balance problem, so it is reported as what it
             // is before the balances are consulted. It reaches here only after the one retry of D5(a).
             Err(estimate_err) if matches!(estimate_err.get_inner(), Web3RpcError::FeeCapBelowBaseFee(_)) => {
@@ -513,9 +542,10 @@ impl EthCoin {
                     let spender = self.my_address;
                     let approve_function = ERC20_CONTRACT.function("approve")?;
                     let approve_data = approve_function.encode_input(&[Token::Address(spender), Token::Uint(value)])?;
+                    // CRD ch.57, status note of 2026-12-31 after R57.5.3b: at order time the estimate through the
+                    // cache; a swap start estimates afresh.
                     let approve_gas_limit = self
-                        .approve_gas_estimate(token_addr, Bytes::from(approve_data))
-                        .compat()
+                        .approve_gas_by_mode(token_addr, spender, Bytes::from(approve_data), mode)
                         .await
                         .mm_err(Into::into)?;
 
@@ -642,6 +672,14 @@ impl TakerCoinSwapOpsV2 for EthCoin {
         self.validate_taker_funding_impl(args).await
     }
 
+    /// An EVM taker funding carries no premium: its approve call is paid from the taker's own gas balance, as before.
+    async fn taker_funding_spend_fee_v2(&self) -> MmResult<BigDecimal, TradePreimageError> { Ok(BigDecimal::from(0)) }
+
+    /// The EVM funding check does not use a minimum fee of the funding spend; zero keeps it as it was.
+    async fn funding_spend_min_fee_v2(&self, _skip: &[String]) -> Result<BigDecimal, FundingSpendMinFeeError> {
+        Ok(BigDecimal::from(0))
+    }
+
     async fn refund_taker_funding_timelock(
         &self,
         args: RefundTakerPaymentArgs<'_>,
@@ -703,6 +741,12 @@ impl TakerCoinSwapOpsV2 for EthCoin {
     ) -> Result<SignedEthTx, TransactionErr> {
         // In EVM, combined taker payment refund uses the same timelock path.
         self.refund_taker_payment_with_timelock_impl(args).await
+    }
+
+    /// The maker's address is that of its public key, as the taker-payment calls derive it; `negotiated` is not parsed,
+    /// since the maker writes its address in a shortened form. It is never refused.
+    fn maker_payout_address_v2(&self, _negotiated: &str, maker_pub: &Public) -> Result<Address, &'static str> {
+        Ok(public_to_address(maker_pub))
     }
 
     fn skip_taker_payment_spend_preimage(&self) -> bool { true }

@@ -14,7 +14,7 @@ use crate::eth::alloy_compat::transport::test_support::{error_body, result_body,
                                                         StubNodes};
 use crate::eth::fee_estimation::rpc::get_eth_estimated_fee_per_gas;
 use crate::lp_coins_ops::{disable_coin, disable_platform_with_dependents, get_trade_fee};
-use crate::request_fee_scope::with_request_fee_scope;
+use crate::request_fee_scope::{with_request_fee_scope, FeeReadKind};
 use crate::rpc_command::token_allowance::{get_token_allowance, GetTokenAllowanceRequest};
 use crate::{CoinsContext, MmCoinEnum, ReadMode, TradePreimageValue};
 use common::block_on;
@@ -32,6 +32,8 @@ const ROUTER: &str = "0x00000000000000000000000000000000000000f1";
 const TX_HASH: &str = "0x1111111111111111111111111111111111111111111111111111111111111111";
 /// One unit of an 18-decimal coin.
 const UNIT: u128 = 1_000_000_000_000_000_000;
+/// One gwei, in wei.
+const GWEI: u128 = 1_000_000_000;
 
 fn addr(text: &str) -> Address { Address::from_str(text).unwrap() }
 
@@ -52,6 +54,10 @@ struct Node {
     fees_fail: AtomicBool,
     /// The gas estimate is answered with an error.
     estimate_fails: AtomicBool,
+    /// The node's gas-price suggestion in wei; 1 gwei when unset.
+    gas_price_wei: Mutex<Option<u128>>,
+    /// The base fee that the fee history answers in wei; 1 gwei when unset.
+    base_fee_wei: Mutex<Option<u128>>,
     /// A sent transaction is refused.
     sends_refused: AtomicBool,
     /// The transactions the node accepted; the pending nonce of the own address is 7 plus this.
@@ -133,12 +139,17 @@ impl Node {
             "eth_gasPrice" | "eth_feeHistory" | "eth_maxPriorityFeePerGas" if fees_fail => {
                 Reply::Body(error_body(&call.request, -32000, "no fee"))
             },
-            "eth_gasPrice" => ok(r#""0x3b9aca00""#),
-            "eth_maxPriorityFeePerGas" => ok(r#""0x3b9aca00""#),
-            "eth_feeHistory" => ok(concat!(
-                r#"{"oldestBlock":"0x1","baseFeePerGas":["0x3b9aca00","0x3b9aca00"],"#,
-                r#""gasUsedRatio":[0.5],"reward":[["0x3b9aca00"]]}"#
+            "eth_gasPrice" => ok(&format!(
+                r#""{:#x}""#,
+                self.gas_price_wei.lock().unwrap().unwrap_or(GWEI)
             )),
+            "eth_maxPriorityFeePerGas" => ok(r#""0x3b9aca00""#),
+            "eth_feeHistory" => {
+                let base = self.base_fee_wei.lock().unwrap().unwrap_or(GWEI);
+                ok(&format!(
+                    r#"{{"oldestBlock":"0x1","baseFeePerGas":["{base:#x}","{base:#x}"],"gasUsedRatio":[0.5],"reward":[["0x3b9aca00"]]}}"#
+                ))
+            },
             "eth_estimateGas" if self.estimate_fails.load(Ordering::SeqCst) => {
                 Reply::Body(error_body(&call.request, -32000, "gas required exceeds allowance (0)"))
             },
@@ -1049,4 +1060,549 @@ fn the_reads_outside_the_requests_stay_fresh() {
     chain.node.clear();
     withdraw_bytes(&chain, &chain.eth, "1");
     assert!(chain.node.count("eth_gasPrice") >= 1);
+    // CRD ch.57, status notes of 2026-12-31 after R57.2.1 and R57.5.3b. This chain sends only legacy transactions (its
+    // entry gives no `max_eth_tx_type`): an order-time resolution leaves out the fee history, a swap transaction's asks
+    // it. The approve estimate an order-time fee stored is not used by a swap start, which sends its own.
+    // On the test clock, which is behind the readings taken so far, the next order-time resolution reads afresh.
+    fee_clock(&chain);
+    chain.node.clear();
+    trade_fee_rpc(&chain, "JST");
+    assert_eq!(chain.node.count("eth_gasPrice"), 1);
+    assert_eq!(chain.node.count("eth_feeHistory"), 0);
+    block_on(chain.eth.get_gas_price().compat()).unwrap();
+    assert_eq!(chain.node.count("eth_feeHistory"), 1);
+    order_fee(&chain);
+    chain.node.clear();
+    let start = chain
+        .jst
+        .get_sender_trade_fee(TradePreimageValue::Exact(units(1)), FeeApproxStage::StartSwap);
+    block_on(start).unwrap();
+    assert_eq!(chain.node.count("eth_estimateGas"), 1);
+}
+
+// ---- ch.57 T18 and T19 (status notes of 2026-12-31 after R57.2.1 and R57.5.3b, a maintainer decision) ----
+
+/// Puts the node's fee-estimate cache on the chain's clock as well.
+fn fee_clock(chain: &Chain) {
+    let clock = chain.now.clone();
+    CoinsContext::from_ctx(&chain.ctx)
+        .unwrap()
+        .fee_estimate_cache
+        .use_test_clock(move || clock.load(Ordering::SeqCst));
+}
+
+/// The legacy gas price as a swap transaction resolves it: outside any request scope.
+fn swap_gas_price(chain: &Chain) -> U256 { block_on(chain.eth.get_gas_price().compat()).unwrap() }
+
+/// The legacy gas price as an order-posting request of `coin` resolves it.
+fn order_gas_price(chain: &Chain, coin: &EthCoin) -> U256 {
+    block_on(with_request_fee_scope(&chain.ctx, coin.get_gas_price().compat())).unwrap()
+}
+
+#[test]
+fn t57_18_a_legacy_only_chain_sends_no_fee_history_at_order_time_and_every_source_elsewhere() {
+    within_limit(|| {
+        // The names of the cases and their fee-history reads at order time, by position, apart from the coin entries.
+        const CASES: [&str; 4] = [
+            "max_eth_tx_type 0",
+            "max_eth_tx_type absent",
+            "max_eth_tx_type 2",
+            "max_eth_tx_type 0 with fee_estimate_cache_secs 0",
+        ];
+        const HISTORY_AT_ORDER_TIME: [usize; 4] = [0, 0, 1, 1];
+        let platforms = [
+            json!({ "max_eth_tx_type": 0 }),
+            // An absent key reads as 0 (chapter 35 D35.7), as for the RBTC and SBCH entries of the coins file.
+            json!({}),
+            json!({ "max_eth_tx_type": 2 }),
+            // A coin with `fee_estimate_cache_secs` 0 reads every source, as GLEEC KDF does.
+            json!({ "max_eth_tx_type": 0, "fee_estimate_cache_secs": 0 }),
+        ];
+        for (position, case) in CASES.into_iter().enumerate() {
+            let history_at_order_time = HISTORY_AT_ORDER_TIME[position];
+            let chain = chain_with(platforms[position].clone(), json!({}));
+            trade_fee_rpc(&chain, "JST");
+            assert_eq!(chain.node.count("eth_gasPrice"), 1, "{case}");
+            assert_eq!(chain.node.count("eth_feeHistory"), history_at_order_time, "{case}");
+            // A swap transaction asks every source.
+            chain.node.clear();
+            swap_gas_price(&chain);
+            assert_eq!(chain.node.count("eth_feeHistory"), 1, "{case}");
+            // So do the fee fields of a gas-limit estimation inside an order-posting request (chapter 56 R6).
+            chain.node.clear();
+            let estimation_fee = chain.eth.fresh_estimation_fee(EstimationFeeSource::Legacy).compat();
+            block_on(with_request_fee_scope(&chain.ctx, estimation_fee)).unwrap();
+            assert_eq!(chain.node.count("eth_feeHistory"), 1, "{case}");
+        }
+    });
+}
+
+#[test]
+fn t57_18_a_fee_history_without_a_base_fee_lets_the_order_time_readings_of_the_chain_skip_it_for_600_seconds() {
+    within_limit(|| {
+        let chain = chain_with(json!({ "max_eth_tx_type": 2 }), json!({}));
+        fee_clock(&chain);
+        // A base fee above zero is not recorded: each fresh order-time reading asks the fee history.
+        order_gas_price(&chain, &chain.eth);
+        chain.advance_secs(20);
+        order_gas_price(&chain, &chain.eth);
+        assert_eq!(chain.node.count("eth_feeHistory"), 2);
+        // A base fee of zero is recorded for the chain.
+        *chain.node.base_fee_wei.lock().unwrap() = Some(0);
+        chain.advance_secs(60);
+        chain.node.clear();
+        let observed_at = chain.now.load(Ordering::SeqCst);
+        order_gas_price(&chain, &chain.eth);
+        assert_eq!(chain.node.count("eth_feeHistory"), 1);
+        // From then on the order-time readings of the platform and of its tokens leave it out.
+        // The names of the cases, by position, apart from the coins, which hold their keys.
+        const CASES: [&str; 3] = ["JST", "ETH", "JST2"];
+        let coins = [&chain.jst, &chain.eth, &chain.jst2];
+        for (position, case) in CASES.into_iter().enumerate() {
+            chain.advance_secs(61);
+            chain.node.clear();
+            order_gas_price(&chain, coins[position]);
+            assert_eq!(chain.node.count("eth_gasPrice"), 1, "{case}");
+            assert_eq!(chain.node.count("eth_feeHistory"), 0, "{case}");
+        }
+        // A swap transaction still asks it, and does not renew the record.
+        chain.node.clear();
+        swap_gas_price(&chain);
+        assert_eq!(chain.node.count("eth_feeHistory"), 1);
+        // The record holds for 600 seconds; the next reading asks the fee history again.
+        let held = chain.now.load(Ordering::SeqCst) - observed_at;
+        chain.advance_secs((600_000 - held) / 1000);
+        *chain.node.base_fee_wei.lock().unwrap() = Some(GWEI);
+        chain.node.clear();
+        order_gas_price(&chain, &chain.eth);
+        assert_eq!(chain.node.count("eth_feeHistory"), 1);
+        chain.advance_secs(61);
+        chain.node.clear();
+        order_gas_price(&chain, &chain.eth);
+        assert_eq!(chain.node.count("eth_feeHistory"), 1, "a base fee again: no record");
+    });
+}
+
+#[test]
+fn t57_18_an_order_time_reading_of_an_eip1559_chain_keeps_the_nodes_gas_price_suggestion() {
+    within_limit(|| {
+        // The node suggests 12 gwei over a base fee of 10 gwei; the fee history alone gives 10 gwei raised by 13
+        // percent, 11.3 gwei, which is below the suggestion. Leaving out `eth_gasPrice` would lower the price.
+        let chain = chain_with(json!({ "max_eth_tx_type": 2 }), json!({}));
+        *chain.node.gas_price_wei.lock().unwrap() = Some(12 * GWEI);
+        *chain.node.base_fee_wei.lock().unwrap() = Some(10 * GWEI);
+        assert_eq!(order_gas_price(&chain, &chain.jst), U256::from(12 * GWEI));
+        assert_eq!(chain.node.count("eth_gasPrice"), 1);
+        assert_eq!(chain.node.count("eth_feeHistory"), 1);
+        // Above the suggestion the fee history wins.
+        let chain = chain_with(json!({ "max_eth_tx_type": 2 }), json!({}));
+        *chain.node.gas_price_wei.lock().unwrap() = Some(10 * GWEI);
+        *chain.node.base_fee_wei.lock().unwrap() = Some(10 * GWEI);
+        assert_eq!(order_gas_price(&chain, &chain.jst), U256::from(11_300_000_000u64));
+    });
+}
+
+/// The order-time sender fee of `JST` and the number of gas estimates it sent.
+fn order_fee_estimates(chain: &Chain) -> (TradeFee, usize) {
+    chain.node.clear();
+    let fee = order_fee(chain);
+    (fee, chain.node.count("eth_estimateGas"))
+}
+
+/// The swap-start sender fee of `JST` and the number of gas estimates it sent.
+fn start_fee_estimates(chain: &Chain) -> (TradeFee, usize) {
+    chain.node.clear();
+    let value = TradePreimageValue::Exact(units(1));
+    let fee = block_on(chain.jst.get_sender_trade_fee(value, FeeApproxStage::StartSwap)).unwrap();
+    (fee, chain.node.count("eth_estimateGas"))
+}
+
+#[test]
+fn t57_19_the_order_time_approve_estimate_is_sent_once_within_the_balance_lifetime_and_again_after_a_broadcast() {
+    within_limit(|| {
+        // The allowance is 0, so every sender fee of `JST` adds an approve.
+        let chain = chain();
+        let (first, estimates) = order_fee_estimates(&chain);
+        assert_eq!(estimates, 1);
+        let (second, estimates) = order_fee_estimates(&chain);
+        assert_eq!((estimates, second.amount), (0, first.amount.clone()));
+        // A swap start estimates afresh, every time.
+        assert_eq!(start_fee_estimates(&chain).1, 1);
+        assert_eq!(start_fee_estimates(&chain).1, 1);
+        // Another token has an entry of its own.
+        chain.node.clear();
+        let fee = chain.jst2.get_sender_trade_fee_by_mode(
+            TradePreimageValue::Exact(units(1)),
+            FeeApproxStage::OrderIssue,
+            ReadMode::Cached,
+        );
+        block_on(with_request_fee_scope(&chain.ctx, fee)).unwrap();
+        assert_eq!(chain.node.count("eth_estimateGas"), 1);
+        // A broadcast of the platform drops the entry; past the settle time it is estimated once again.
+        let bytes = withdraw_bytes(&chain, &chain.eth, "1");
+        block_on(chain.eth.send_raw_tx_bytes(&bytes).compat()).unwrap();
+        chain.advance_secs(SETTLE_SECS);
+        assert_eq!(order_fee_estimates(&chain).1, 1);
+        assert_eq!(order_fee_estimates(&chain).1, 0);
+        // It lives 600 seconds (CRD ch.57, status note of 2027-01-01 after R57.5.3b), no longer as long as a balance
+        // entry.
+        chain.advance_secs(599);
+        assert_eq!(order_fee_estimates(&chain).1, 0);
+        chain.advance_secs(1);
+        assert_eq!(order_fee_estimates(&chain).1, 1);
+    });
+}
+
+#[test]
+fn t57_19_with_balance_cache_secs_0_each_order_time_fee_estimates_the_approve() {
+    within_limit(|| {
+        let chain = chain_with(json!({ "balance_cache_secs": 0 }), json!({}));
+        assert_eq!(order_fee_estimates(&chain).1, 1);
+        assert_eq!(order_fee_estimates(&chain).1, 1);
+    });
+}
+
+#[test]
+fn t57_19_a_configured_approve_payment_does_not_replace_the_order_time_approve_estimate() {
+    within_limit(|| {
+        // A maintainer decision: `gas_limit_v2.taker.approve_payment` prices the swap's approve path, not the
+        // order-time quote. The order-time approve is estimated once and then taken from the cache.
+        let configured = chain_with(
+            json!({ "gas_limit_v2": { "taker": { "approve_payment": 51_000 } } }),
+            json!({}),
+        );
+        assert_eq!(order_fee_estimates(&configured).1, 1);
+        assert_eq!(order_fee_estimates(&configured).1, 0);
+        assert_eq!(start_fee_estimates(&configured).1, 1, "a swap start estimates afresh");
+    });
+}
+
+/// The requests that two order-time sender fees of `JST`, one right after the other, send on a chain of the BNB
+/// shape: blocks of 0.45 s, legacy transactions only, a stable gas price of 0.05 gwei and no base fee; the token has
+/// no allowance. Printed by method.
+fn bnb_shape_quotes() -> [[usize; 4]; 2] {
+    let chain = chain_with(json!({ "avg_blocktime": 0.45, "max_eth_tx_type": 0 }), json!({}));
+    *chain.node.gas_price_wei.lock().unwrap() = Some(50_000_000);
+    *chain.node.base_fee_wei.lock().unwrap() = Some(0);
+    let allowance = allowance_of(JST, chain.swap_contract());
+    let quote = || {
+        chain.node.clear();
+        order_fee(&chain);
+        let counts = [
+            chain.node.count("eth_gasPrice"),
+            chain.node.count("eth_feeHistory"),
+            chain.node.count("eth_estimateGas"),
+            chain.node.count(&allowance),
+        ];
+        println!(
+            "one order-time quote: eth_gasPrice, eth_feeHistory, eth_estimateGas, allowance eth_call = {counts:?}"
+        );
+        counts
+    };
+    [quote(), quote()]
+}
+
+/// T57.19 (the requests of one quote): the first order-time sender fee sends one gas-price resolution without a fee
+/// history, which prices the fee and the approve estimate (CRD ch.57, status note of 2027-01-01 after R57.5.3b), one
+/// estimate and one allowance read; the second one, within the lifetimes, sends nothing.
+#[test]
+fn t57_19_the_requests_of_an_order_time_quote_on_a_chain_of_the_bnb_shape() {
+    within_limit(|| assert_eq!(bnb_shape_quotes(), [[1, 0, 1, 1], [0, 0, 0, 0]]));
+}
+
+/// The fee of the taker-fee send of `coin` for 1 unit at order time (`check_balance_for_taker_swap` of `buy` and
+/// `sell`), and the `eth_gasPrice`, `eth_feeHistory` and `eth_estimateGas` requests it sent.
+fn order_taker_fee(chain: &Chain, coin: &EthCoin) -> (Result<TradeFee, String>, [usize; 3]) {
+    chain.node.clear();
+    let fee = coin.get_fee_to_send_taker_fee_by_mode(units(1), FeeApproxStage::TradePreimage, ReadMode::Cached);
+    let fee = block_on(with_request_fee_scope(&chain.ctx, fee)).map_err(|e| e.to_string());
+    let counts = ["eth_gasPrice", "eth_feeHistory", "eth_estimateGas"].map(|method| chain.node.count(method));
+    (fee, counts)
+}
+
+/// The fee of the taker-fee send of `coin` for 1 unit as the v1 taker start reads it, and its requests as above.
+fn start_taker_fee(chain: &Chain, coin: &EthCoin) -> (Result<TradeFee, String>, [usize; 3]) {
+    chain.node.clear();
+    let fee = block_on(coin.get_fee_to_send_taker_fee(units(1), FeeApproxStage::StartSwap)).map_err(|e| e.to_string());
+    let counts = ["eth_gasPrice", "eth_feeHistory", "eth_estimateGas"].map(|method| chain.node.count(method));
+    (fee, counts)
+}
+
+/// A chain of the BNB shape (see [`bnb_shape_quotes`]) with `eth_extra` and `jst_extra` in the entries.
+fn bnb_shape_chain(eth_extra: Json, jst_extra: Json) -> Chain {
+    let mut platform = json!({ "avg_blocktime": 0.45, "max_eth_tx_type": 0 });
+    for (key, value) in eth_extra.as_object().unwrap() {
+        platform[key] = value.clone();
+    }
+    let chain = chain_with(platform, jst_extra);
+    *chain.node.gas_price_wei.lock().unwrap() = Some(50_000_000);
+    *chain.node.base_fee_wei.lock().unwrap() = Some(0);
+    chain
+}
+
+/// T57.19 (the taker-fee send): a configured send limit is the order-time gas and sends no estimate; without one the
+/// estimate is sent once within the balance lifetime, priced without a fee history; the v1 taker start estimates each
+/// time with every fee source.
+#[test]
+fn t57_19_the_order_time_taker_fee_send_takes_the_configured_limit_or_one_estimate_and_a_swap_estimates_each_time() {
+    within_limit(|| {
+        // A token and a platform coin with their send limit set: only the gas price of the fee is read.
+        let configured = bnb_shape_chain(
+            json!({ "gas_limit": { "eth_send_coins": 30_000 } }),
+            json!({ "gas_limit": { "eth_send_erc20": 70_000 } }),
+        );
+        // The quote itself is made at the coin's send limit (R57.4.2), which the activation parses from the same
+        // entry; the coins of this fixture are built without it.
+        let (fee, counts) = order_taker_fee(&configured, &configured.jst);
+        assert_eq!(counts, [1, 0, 0]);
+        fee.unwrap();
+        // The gas price of the chain is shared within its lifetime.
+        let (fee, counts) = order_taker_fee(&configured, &configured.eth);
+        assert_eq!(counts, [0, 0, 0]);
+        fee.unwrap();
+        // A token without a limit of its own takes no platform's `eth_send_erc20`: the platform's block sets none. Its
+        // estimate is priced by the young shared gas price (CRD ch.57, status note of 2027-01-01 after R57.5.3b).
+        assert_eq!(order_taker_fee(&configured, &configured.jst2).1, [0, 0, 1]);
+        // The v1 taker start estimates each time, with every fee source for the fee and for the estimate (chapter 56
+        // R6).
+        assert_eq!(start_taker_fee(&configured, &configured.jst).1, [2, 2, 1]);
+        assert_eq!(start_taker_fee(&configured, &configured.jst).1, [2, 2, 1]);
+
+        // Without a limit: one estimate, priced by the shared order-time resolution, then none within the lifetime.
+        let chain = bnb_shape_chain(json!({}), json!({}));
+        let (first, counts) = order_taker_fee(&chain, &chain.jst);
+        assert_eq!(counts, [1, 0, 1]);
+        let (second, counts) = order_taker_fee(&chain, &chain.jst);
+        assert_eq!(counts, [0, 0, 0]);
+        assert_eq!(second.unwrap().amount, first.unwrap().amount);
+        // The platform coin's send has an entry of its own.
+        assert_eq!(order_taker_fee(&chain, &chain.eth).1[2], 1);
+        assert_eq!(order_taker_fee(&chain, &chain.eth).1[2], 0);
+        // A broadcast of the platform drops the entries; past the settle time the estimate is sent once again.
+        let bytes = withdraw_bytes(&chain, &chain.eth, "1");
+        block_on(chain.eth.send_raw_tx_bytes(&bytes).compat()).unwrap();
+        chain.advance_secs(SETTLE_SECS);
+        assert_eq!(order_taker_fee(&chain, &chain.jst).1[2], 1);
+        // It lives 600 seconds (CRD ch.57, status note of 2027-01-01 after R57.5.3b).
+        chain.advance_secs(599);
+        assert_eq!(order_taker_fee(&chain, &chain.jst).1[2], 0);
+        chain.advance_secs(1);
+        assert_eq!(order_taker_fee(&chain, &chain.jst).1[2], 1);
+        // With the cache off each order-time fee sends the estimate, also with a limit set.
+        let off = bnb_shape_chain(
+            json!({ "balance_cache_secs": 0 }),
+            json!({ "gas_limit": { "eth_send_erc20": 70_000 } }),
+        );
+        assert_eq!(order_taker_fee(&off, &off.jst).1[2], 1);
+        assert_eq!(order_taker_fee(&off, &off.jst).1[2], 1);
+    });
+}
+
+/// T57.19 (the taker-fee send, a failed estimate): an order-time estimate that fails is explained by the balances as
+/// before and stores nothing; a fee that cannot be fetched is not explained by them.
+#[test]
+fn t57_19_a_failed_order_time_taker_fee_estimate_is_explained_by_the_balances_and_stores_nothing() {
+    within_limit(|| {
+        let chain = bnb_shape_chain(json!({}), json!({}));
+        chain.node.set_token(JST, 0);
+        chain.node.estimate_fails.store(true, Ordering::SeqCst);
+        let (fee, counts) = order_taker_fee(&chain, &chain.jst);
+        let error = fee.unwrap_err();
+        assert!(
+            error.contains("available 0"),
+            "a failed estimate is explained by the balances"
+        );
+        assert_eq!(counts[2], 1);
+        let (fee, counts) = order_taker_fee(&chain, &chain.jst);
+        assert!(fee.is_err());
+        assert_eq!(counts[2], 1, "a failed estimate is not stored");
+        // The estimate takes the quote's shared gas price (CRD ch.57, status note of 2027-01-01 after R57.5.3b), so a
+        // fee that cannot be fetched needs that reading gone: it is dropped, and no gas price can be fetched. That
+        // fails the fee as it is, without the balances explaining it.
+        chain.node.estimate_fails.store(false, Ordering::SeqCst);
+        chain.node.fees_fail.store(true, Ordering::SeqCst);
+        CoinsContext::from_ctx(&chain.ctx)
+            .unwrap()
+            .fee_estimate_cache
+            .discard(FeeReadKind::EvmGasPrice, &chain.jst.gas_price_chain());
+        let (fee, counts) = order_taker_fee(&chain, &chain.jst);
+        let error = fee.unwrap_err();
+        assert!(
+            !error.contains("available"),
+            "a fee that cannot be fetched is not explained by the balances"
+        );
+        assert_eq!(counts, [1, 0, 0]);
+    });
+}
+
+/// The requests of two order-time fees of the taker-fee send of `JST` on a chain of the BNB shape, printed by method.
+fn bnb_shape_taker_fees() -> [[usize; 3]; 2] {
+    let chain = bnb_shape_chain(json!({}), json!({}));
+    let quote = || {
+        let (_, counts) = order_taker_fee(&chain, &chain.jst);
+        println!("one order-time taker-fee send fee: eth_gasPrice, eth_feeHistory, eth_estimateGas = {counts:?}");
+        counts
+    };
+    [quote(), quote()]
+}
+
+/// T57.19 (the requests of one taker-fee send fee): the first sends one gas-price resolution without a fee history,
+/// which prices the fee and the estimate (CRD ch.57, status note of 2027-01-01 after R57.5.3b), and one estimate; the
+/// second, within the lifetimes, sends nothing.
+#[test]
+fn t57_19_the_requests_of_an_order_time_taker_fee_on_a_chain_of_the_bnb_shape() {
+    within_limit(|| assert_eq!(bnb_shape_taker_fees(), [[1, 0, 1], [0, 0, 0]]));
+}
+
+/// T57.20 (CRD ch.57, status note of 2027-01-01 after R57.5.3b; maintainer decision of 2027-01-01): the order-time
+/// `approve` estimate and the order-time taker-fee send estimate live 600 seconds, not as long as a balance entry.
+#[test]
+fn t57_20_the_order_time_estimates_live_600_seconds() {
+    within_limit(|| {
+        // The allowance is 0, so every sender fee of `JST` adds an approve; `JST` sets no send limit.
+        let chain = bnb_shape_chain(json!({}), json!({}));
+        assert_eq!(order_fee_estimates(&chain).1, 1, "the approve is estimated");
+        assert_eq!(order_taker_fee(&chain, &chain.jst).1[2], 1, "the send is estimated");
+        // Past the balance lifetime of 60 seconds both are still young.
+        chain.advance_secs(61);
+        assert_eq!(order_fee_estimates(&chain).1, 0, "the approve is reused after 61 s");
+        assert_eq!(
+            order_taker_fee(&chain, &chain.jst).1[2],
+            0,
+            "the send is reused after 61 s"
+        );
+        chain.advance_secs(599 - 61);
+        assert_eq!(order_fee_estimates(&chain).1, 0, "the approve is reused at 599 s");
+        assert_eq!(
+            order_taker_fee(&chain, &chain.jst).1[2],
+            0,
+            "the send is reused at 599 s"
+        );
+        chain.advance_secs(1);
+        assert_eq!(
+            order_fee_estimates(&chain).1,
+            1,
+            "the approve is estimated again at 600 s"
+        );
+        assert_eq!(
+            order_taker_fee(&chain, &chain.jst).1[2],
+            1,
+            "the send is estimated again at 600 s"
+        );
+    });
+}
+
+/// T57.20 (the settle time): within the settle time after an own broadcast of the platform, each order-time fee
+/// estimates and stores nothing.
+#[test]
+fn t57_20_within_the_settle_time_after_an_own_broadcast_the_estimates_are_not_stored() {
+    within_limit(|| {
+        let chain = bnb_shape_chain(json!({}), json!({}));
+        assert_eq!(order_fee_estimates(&chain).1, 1, "the approve is estimated");
+        assert_eq!(order_taker_fee(&chain, &chain.jst).1[2], 1, "the send is estimated");
+        let bytes = withdraw_bytes(&chain, &chain.eth, "1");
+        block_on(chain.eth.send_raw_tx_bytes(&bytes).compat()).unwrap();
+        chain.advance_secs(1);
+        for _ in 0..2 {
+            assert_eq!(
+                order_fee_estimates(&chain).1,
+                1,
+                "the approve is estimated within the settle time"
+            );
+            assert_eq!(
+                order_taker_fee(&chain, &chain.jst).1[2],
+                1,
+                "the send is estimated within the settle time"
+            );
+        }
+    });
+}
+
+/// T57.20 (the drop): an own broadcast of the platform drops both estimates; past the settle time each is estimated
+/// once and then reused.
+#[test]
+fn t57_20_an_own_broadcast_drops_the_order_time_estimates() {
+    within_limit(|| {
+        let chain = bnb_shape_chain(json!({}), json!({}));
+        assert_eq!(order_fee_estimates(&chain).1, 1, "the approve is estimated");
+        assert_eq!(order_taker_fee(&chain, &chain.jst).1[2], 1, "the send is estimated");
+        let bytes = withdraw_bytes(&chain, &chain.eth, "1");
+        block_on(chain.eth.send_raw_tx_bytes(&bytes).compat()).unwrap();
+        chain.advance_secs(SETTLE_SECS);
+        assert_eq!(
+            order_fee_estimates(&chain).1,
+            1,
+            "the approve is estimated after the drop"
+        );
+        assert_eq!(
+            order_taker_fee(&chain, &chain.jst).1[2],
+            1,
+            "the send is estimated after the drop"
+        );
+        assert_eq!(order_fee_estimates(&chain).1, 0, "the approve is stored again");
+        assert_eq!(order_taker_fee(&chain, &chain.jst).1[2], 0, "the send is stored again");
+    });
+}
+
+/// T56.7 (CRD ch.56, status note of 2027-01-01 after R6; maintainer decision of 2027-01-01): an order-time estimate
+/// is priced with the shared gas price of the chain and sends no `eth_gasPrice` of its own while that reading is
+/// young.
+#[test]
+fn t56_7_an_order_time_estimate_takes_the_shared_gas_price() {
+    within_limit(|| {
+        let chain = bnb_shape_chain(json!({}), json!({}));
+        // The first quote of the send resolves the shared reading once: it prices the quote and the estimate.
+        assert_eq!(order_taker_fee(&chain, &chain.jst).1, [1, 0, 1]);
+        // Another token's send, in a later request, estimates with the young shared reading and no price of its own.
+        assert_eq!(order_taker_fee(&chain, &chain.jst2).1, [0, 0, 1]);
+        // The approve of an order-time sender fee likewise sends no `eth_gasPrice` of its own.
+        chain.node.clear();
+        order_fee(&chain);
+        assert_eq!(chain.node.count("eth_estimateGas"), 1, "the approve is estimated");
+        assert_eq!(
+            chain.node.count("eth_gasPrice"),
+            0,
+            "the approve takes the shared price"
+        );
+        assert_eq!(
+            chain.node.count("eth_feeHistory"),
+            0,
+            "the approve reads no fee history"
+        );
+    });
+}
+
+/// T56.7 (the taker start): with a young order-time send estimate and a young shared reading, the v1 taker start
+/// still estimates its taker-fee send, priced by a fee fetched for it from every source.
+#[test]
+fn t56_7_a_taker_start_still_estimates_its_send_with_a_gas_price_fetched_for_it() {
+    within_limit(|| {
+        let chain = bnb_shape_chain(json!({}), json!({}));
+        assert_eq!(order_taker_fee(&chain, &chain.jst).1[2], 1);
+        for _ in 0..2 {
+            assert_eq!(
+                start_taker_fee(&chain, &chain.jst).1,
+                [2, 2, 1],
+                "the taker start reads fresh"
+            );
+        }
+    });
+}
+
+/// T56.7 (the sender fee of a swap start): with a young order-time approve estimate, the sender fee of a swap start
+/// still estimates the approve, priced by a gas price fetched for it.
+#[test]
+fn t56_7_a_swap_start_still_estimates_its_approve_with_a_gas_price_fetched_for_it() {
+    within_limit(|| {
+        let chain = bnb_shape_chain(json!({}), json!({}));
+        assert_eq!(order_fee_estimates(&chain).1, 1);
+        for _ in 0..2 {
+            let (_, estimates) = start_fee_estimates(&chain);
+            assert_eq!(estimates, 1, "the sender fee of a swap start estimates the approve");
+            assert!(
+                chain.node.count("eth_gasPrice") >= 1,
+                "the approve of a swap start fetches its gas price"
+            );
+        }
+    });
 }

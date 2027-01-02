@@ -1684,6 +1684,7 @@ fn t68_the_claim_items_of_recorded_by_swap_have_their_bytes_on_request() {
             maker_coin_swap_contract: None,
             taker_payment_locktime: 1_700_003_600,
             taker_funding_locktime: 1_700_007_200,
+            taker_coin_maker_address: None,
         },
     }))
     .unwrap();
