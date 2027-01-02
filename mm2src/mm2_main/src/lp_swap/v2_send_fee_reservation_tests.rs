@@ -613,6 +613,28 @@ fn t33_taker_volume_entry_holds_the_dex_fee() {
     sm.clean_up_context();
 }
 
+/// A running taker's volume entry, the premium included, counts for the start of every other swap: what the room
+/// check and the balance check of a second start take as locked by the other swaps (`get_locked_amount_by_other_swaps`)
+/// holds the running taker's volume, dex fee, premium and send fee, so a second concurrent start does not undercount.
+/// The swap's own check leaves its entries out.
+#[test]
+fn a_running_takers_premium_counts_for_another_start() {
+    let ctx = node();
+    let (maker_coin, taker_coin) = (utxo_coin(&ctx, "M"), utxo_coin(&ctx, "T"));
+    let (mut sm, _) = taker_machine(&ctx, &maker_coin, &taker_coin, vec![taker_initialized(SEND_FEE)]);
+    sm.on_event(&taker_initialized(SEND_FEE));
+    let another_start = Uuid::new_v4();
+    assert!(
+        super::get_locked_amount_by_other_swaps(&ctx, &another_start, "T") == taker_volume_entry() + num(SEND_FEE),
+        "another start does not count the running taker's premium"
+    );
+    assert!(
+        super::get_locked_amount_by_other_swaps(&ctx, &sm.uuid, "T") == MmNumber::from(0),
+        "the swap's own check counts its own entries"
+    );
+    sm.clean_up_context();
+}
+
 /// T33 bullet 2: resuming at each event of the R63 window re-creates the same amount as the live initialisation
 /// event reserved. No dex-fee value is persisted: it is computed again from the swap's own inputs.
 #[test]

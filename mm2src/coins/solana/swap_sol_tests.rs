@@ -1588,12 +1588,14 @@ fn t40_6d_11_the_fee_answers_and_the_admission_figures() {
     assert!(per_swap.amount == sol(5000 + deposit), "the fee of one swap payment");
 
     let admission = |side| block_on(coin.swap_admission_lamports(side)).expect("a figure");
+    // The wallet's own account keeps its rent-exempt minimum (an account of 0 bytes); it is in no fee answer.
+    let reserve = rent(0);
     assert!(
-        admission(SwapSide::Sender { taker_fee: false }) == 5000 + deposit + 5000,
-        "payment fee, rent and one refund"
+        admission(SwapSide::Sender { taker_fee: false }) == 5000 + deposit + 5000 + reserve,
+        "payment fee, rent, one refund and the wallet's minimum"
     );
     assert!(
-        admission(SwapSide::Sender { taker_fee: true }) == 5000 + deposit + 5000 + 5000,
+        admission(SwapSide::Sender { taker_fee: true }) == 5000 + deposit + 5000 + reserve + 5000,
         "the taker's figure adds the fee transaction's fee"
     );
     assert!(

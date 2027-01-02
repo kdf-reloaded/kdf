@@ -143,6 +143,7 @@ fn spawn(mode: Mode) -> Stub {
                             "blockhash": solana_hash::Hash::new_from_array([7; 32]).to_string(),
                             "lastValidBlockHeight": 100 } }),
                         "getFeeForMessage" => json!({ "context": context, "value": 5000 }),
+                        "getMinimumBalanceForRentExemption" => json!(890_880),
                         "sendTransaction" => json!(SIGNATURE),
                         _ => Json::Null,
                     };
@@ -454,9 +455,15 @@ fn one_withdraw_reads_from_one_node_and_a_failure_reruns_it_on_the_next() {
     let params: SolanaActivationParams =
         serde_json::from_value(json!({ "confirmation_commitment": "finalized", "client_urls": urls })).expect("params");
     let coin = block_on(solana_coin_from_conf_and_params("SOL", &json!({}), params, &[7u8; 32])).expect("a coin");
-    block_on(coin.withdraw_reads()).expect("the reads succeed");
+    // To the wallet itself, so the reads are the blockhash, the fee, the balance and the rent-exempt minimum.
+    let to = coin.key_pair.pubkey();
+    let reads = || block_on(coin.withdraw_reads(to, false, BigDecimal::from_str("0.1").expect("a decimal")));
+    assert!(matches!(reads(), Ok(Ok(_))), "the reads succeed");
     assert!(
-        a.count("getLatestBlockhash") == 1 && a.count("getFeeForMessage") == 1 && a.count("getBalance") == 1,
+        a.count("getLatestBlockhash") == 1
+            && a.count("getFeeForMessage") == 1
+            && a.count("getBalance") == 1
+            && a.count("getMinimumBalanceForRentExemption") == 1,
         "all reads on the first node"
     );
     assert!(b.total() == 0, "none on the second");
@@ -465,9 +472,12 @@ fn one_withdraw_reads_from_one_node_and_a_failure_reruns_it_on_the_next() {
     let clock_skip = coin.rpc().urls().len();
     assert!(clock_skip == 2);
     // Its health is remembered, so the failure happens in the middle of the operation.
-    block_on(coin.withdraw_reads()).expect("the second node takes over");
+    assert!(matches!(reads(), Ok(Ok(_))), "the second node takes over");
     assert!(
-        b.count("getLatestBlockhash") == 1 && b.count("getFeeForMessage") == 1 && b.count("getBalance") == 1,
+        b.count("getLatestBlockhash") == 1
+            && b.count("getFeeForMessage") == 1
+            && b.count("getBalance") == 1
+            && b.count("getMinimumBalanceForRentExemption") == 1,
         "the whole operation ran on the second node"
     );
 }

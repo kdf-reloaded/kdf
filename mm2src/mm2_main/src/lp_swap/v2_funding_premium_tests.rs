@@ -17,10 +17,10 @@ use super::v2_send_fee_reservation_tests::{fee, maker_initialized, maker_machine
                                            maker_waiting_for_taker_funding, node, node_on, taker_initialized,
                                            taker_machine, utxo_coin, SEND_FEE, TAKER_PREMIUM};
 use super::v2_start_read_reasons_tests::{assert_nothing_sent, end_with_a_failed_negotiation, first_stored_event,
-                                         funding_amount, funding_premium, send_fee_estimate, Daemon, BLOCK,
-                                         BLOCK_AND_SEND_FEE};
-use super::{compute_dex_fee_v2_with_taker_pubkey_from_coin, release_all_v2_locked_amounts, reserve_v2_amount,
-            LockedAmountV2Kind, BASIC_COMM_TIMEOUT};
+                                         funding_amount, funding_premium, funding_without_premium, send_fee_estimate,
+                                         Daemon, BLOCK, BLOCK_AND_SEND_FEE, UNCONFIRMED};
+use super::{compute_dex_fee_v2_with_taker_pubkey_from_coin, get_locked_amount_by_other_swaps,
+            release_all_v2_locked_amounts, reserve_v2_amount, LockedAmountV2Kind, BASIC_COMM_TIMEOUT};
 use coins::utxo::utxo_standard::UtxoStandardCoin;
 use coins::FundingSpendMinFeeError;
 use common::block_on;
@@ -477,6 +477,148 @@ fn the_takers_start_balance_check_asks_for_the_premium() {
         assert_released(&ctx, uuid, &m, &t);
         assert_nothing_sent([&maker_daemon, &taker_daemon], case);
     }
+}
+
+/// The methods the taker coin's daemon answers in the tests of the room check: those of [`BLOCK_AND_SEND_FEE`] and the
+/// mempool entry of an unconfirmed output's transaction, which the room check asks.
+const ROOM_CHECK_ANSWERS: &[&str] = &[
+    "getblockcount",
+    "listunspent",
+    "importaddress",
+    "getnetworkinfo",
+    "getmempoolentry",
+];
+
+/// The unspent outputs of `T` in the tests of the room check: one confirmed output of `confirmed`, then one unconfirmed
+/// output of 30 on a chain too long for the taker's two sends, as one leaked list.
+fn confirmed_then_deep_chain(confirmed: &MmNumber) -> &'static [&'static str] {
+    let confirmed: &'static str = Box::leak(confirmed.to_decimal().to_string().into_boxed_str());
+    let unconfirmed: &'static str = Box::leak(format!("{UNCONFIRMED}30").into_boxed_str());
+    Box::leak(vec![confirmed, unconfirmed].into_boxed_slice())
+}
+
+/// How often the daemon was asked `method`.
+fn times_asked(daemon: &Daemon, method: &str) -> usize { daemon.asked().iter().filter(|m| *m == method).count() }
+
+/// The premium in the taker's room check: the check judges the sends of the whole funding, the volume, the dex fee and
+/// the premium. The one confirmed output of `T` covers the volume and the dex fee; an unconfirmed output on a chain too
+/// long for the taker's two sends comes after it. When the confirmed output is short of the premium, the funding
+/// would spend the unconfirmed output too, so the check refuses and the start ends before the run, as any refusal of
+/// the room check does: no record, nothing held, nothing sent. When it covers the premium as well, the check passes
+/// and the swap starts.
+#[test]
+fn the_takers_room_check_counts_the_premium() {
+    for (covers_premium, case) in [(false, "short of the premium"), (true, "the premium covered")] {
+        let uuid = Uuid::new_v4();
+        let without = {
+            let (ctx, _rx) = node_with_network();
+            let probe = Daemon::start_listing(BLOCK, &["100"]);
+            funding_without_premium(&ctx, uuid, &probe.coin(&ctx, "T", false))
+        };
+        // Half the premium short, or a whole coin over: clear of any rounding to base units.
+        let confirmed = if covers_premium {
+            &(&without + &funding_premium()) + &MmNumber::from(1)
+        } else {
+            &without + &(&funding_premium() / &MmNumber::from(2))
+        };
+        let (ctx, _rx) = node_with_network();
+        let maker_daemon = Daemon::start_listing(BLOCK, &["100"]);
+        let taker_daemon = Daemon::start_listing(ROOM_CHECK_ANSWERS, confirmed_then_deep_chain(&confirmed));
+        let m = maker_daemon.coin(&ctx, "M", false);
+        let t = taker_daemon.coin(&ctx, "T", false);
+        assert!(
+            without == funding_without_premium(&ctx, uuid, &t),
+            "the volume and the dex fee differ between the two nodes"
+        );
+
+        let storage = TakerSwapStorage::new(ctx.clone());
+        if covers_premium {
+            let run = {
+                let (ctx, m, t) = (ctx.clone(), m.clone(), t.clone());
+                std::thread::spawn(move || block_on(start_taker_swap_v2(fresh_start(&ctx, uuid, &m, &t), (&m, &t))))
+            };
+            assert!(
+                matches!(
+                    first_stored_event(&storage, uuid),
+                    Some(TakerSwapEvent::Initialized { .. })
+                ),
+                "a confirmed output that covers the premium does not start"
+            );
+            end_with_a_failed_negotiation(&ctx, uuid, case);
+            assert!(run.join().is_ok(), "the run panicked");
+        } else {
+            block_on(start_taker_swap_v2(fresh_start(&ctx, uuid, &m, &t), (&m, &t)));
+            assert!(
+                block_on(storage.get_repr(uuid)).is_err(),
+                "a confirmed output short of the premium passes the room check"
+            );
+            assert!(
+                times_asked(&taker_daemon, "getmempoolentry") > 0,
+                "the room check did not measure the unconfirmed output"
+            );
+        }
+        assert_released(&ctx, uuid, &m, &t);
+        assert_nothing_sent([&maker_daemon, &taker_daemon], case);
+    }
+}
+
+/// The premium is read once: a fresh taker start asks for it before its room check, and its first state takes that
+/// read instead of asking again. The premium's only network read is the relay fee of `T` (its own fee is fixed, and
+/// no other read of the start asks the relay fee of a coin that does not force it), so the daemon of `T` is asked
+/// for it once. The `Initialized` event holds the value read, and the reservation made when it is applied holds the
+/// same funding the room check judged, the volume, the dex fee and the premium, with the fee to send it; that
+/// reservation counts for any other swap's start (`get_locked_amount_by_other_swaps`).
+#[test]
+fn a_fresh_taker_start_reads_its_premium_once() {
+    const CASE: &str = "one read of the premium";
+    let (ctx, _rx) = node_with_network();
+    let maker_daemon = Daemon::start_listing(BLOCK, &["100"]);
+    let taker_daemon = Daemon::start_listing(BLOCK_AND_SEND_FEE, &["100"]);
+    let m = maker_daemon.coin(&ctx, "M", false);
+    let t = taker_daemon.coin(&ctx, "T", false);
+    let uuid = Uuid::new_v4();
+
+    let run = {
+        let (ctx, m, t) = (ctx.clone(), m.clone(), t.clone());
+        std::thread::spawn(move || block_on(start_taker_swap_v2(fresh_start(&ctx, uuid, &m, &t), (&m, &t))))
+    };
+    let storage = TakerSwapStorage::new(ctx.clone());
+    let (premium, send_fee) = match first_stored_event(&storage, uuid) {
+        Some(TakerSwapEvent::Initialized {
+            taker_premium,
+            taker_payment_fee_reservable: Some(send_fee),
+            ..
+        }) => (taker_premium, send_fee),
+        Some(_) => panic!("{CASE}: the first event is not Initialized with a reservable send fee"),
+        None => panic!("{CASE}: no event was stored"),
+    };
+    assert!(
+        premium == funding_premium(),
+        "{CASE}: the Initialized event does not hold the premium read"
+    );
+    let expected = &funding_amount(&ctx, uuid, &t) + &send_fee;
+    let another_start = Uuid::new_v4();
+    let mut reserved = false;
+    for _ in 0..100 {
+        if get_locked_amount_by_other_swaps(&ctx, &another_start, "T") == expected {
+            reserved = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(
+        reserved,
+        "{CASE}: another start does not see the funding with the premium and its send fee"
+    );
+
+    end_with_a_failed_negotiation(&ctx, uuid, CASE);
+    assert!(run.join().is_ok(), "{CASE}: the run panicked");
+    assert!(
+        times_asked(&taker_daemon, "getnetworkinfo") == 1,
+        "{CASE}: the premium was not read exactly once"
+    );
+    assert_released(&ctx, uuid, &m, &t);
+    assert_nothing_sent([&maker_daemon, &taker_daemon], CASE);
 }
 
 /// The maker's status premium: the premium of the validated funding is read right after the funding check, from the

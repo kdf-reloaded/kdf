@@ -107,6 +107,7 @@ mod eth_logs_window;
 mod eth_look_after_send;
 mod eth_market_ops;
 mod eth_mm_coin;
+mod eth_multicall;
 pub(crate) mod eth_node_capability;
 mod eth_nodes;
 mod eth_nonce_round;
@@ -136,6 +137,8 @@ pub use eth_impl::*;
 pub use eth_logs_window::FilterLogs;
 pub(crate) use eth_logs_window::{LogsWindow, PaymentKey, SPEND_WAIT_POLL_S};
 pub use eth_mm_coin::EthTxFeeDetails;
+#[cfg(any(test, feature = "test-helpers"))]
+pub use eth_multicall::answer_aggregate3_for_test;
 pub use eth_node_capability::{spawn_platform_node_probe, swap_depth, CallState, LogProbeFailed, LogProbeFailure,
                               Lookback, NodeHold, NodeStatus, NodeStatusEntry, DEFAULT_SWAP_LOCK_S};
 pub use eth_nodes::EnableWait;
@@ -143,6 +146,7 @@ pub(crate) use eth_nodes::{nodes_to_ask, usable_hosts, with_the_rest};
 pub(crate) use eth_nonce_round::NonceRound;
 pub(crate) use eth_read_cache::EvmReadCache;
 pub(crate) use eth_read_cache::ReadCacheTimes;
+pub use eth_read_cache::{node_balance_cache_settings, NODE_BALANCE_CACHE_BLOCKS_KEY, NODE_BALANCE_CACHE_SECS_KEY};
 pub(crate) use eth_stale_nonce::{AcceptedNonces, NonceLockGuard, NonceLocks, BUILD_NONCE_STEP_LIMIT_S};
 pub use eth_types::*;
 pub(crate) use secret_hash_value::{check_payment_secret_hash_arg, contract_secret_hash};
@@ -185,6 +189,9 @@ mod eth_claim_fee_raise_tests;
 mod eth_node_health_http_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod eth_read_cache_tests;
+// The grouped reads over one scripted node (CRD ch.35, status note of 2027-01-01 after T35.78).
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod eth_multicall_tests;
 #[cfg(test)] mod eth_secret_hash_tests;
 #[cfg(test)] mod eth_stale_nonce_tests;
 #[cfg(test)] mod eth_swap_evidence_tests;
