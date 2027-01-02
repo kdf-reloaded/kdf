@@ -261,10 +261,12 @@ where
 }
 
 /// Builds and runs a new taker swap (CRD ch.52 the status note after R5, items 1 to 3). Before anything moves, the
-/// room of the taker's sends is checked and reserved as the legacy taker does it (`taker_places`, with the fee when
-/// the swap has one); a refusal ends the start with a log line. `room_coins` are the maker coin and the taker coin
-/// as the node's coin list holds them. The run then takes the lock of R6, writes the record, subscribes, creates
-/// the inbox and registers the swap, and releases all of it on every end (R5, R59).
+/// premium of the taker funding is read once, and the room of the taker's sends is checked and reserved as the legacy
+/// taker does it (`taker_places`, with the fee when the swap has one), for the whole funding: the volume, the dex fee
+/// and the premium. A refusal ends the start with a log line. The first state takes the same read of the premium; a
+/// failed read skips the room check, and the first state ends the swap with it. `room_coins` are the maker coin and
+/// the taker coin as the node's coin list holds them. The run then takes the lock of R6, writes the record,
+/// subscribes, creates the inbox and registers the swap, and releases all of it on every end (R5, R59).
 pub(crate) async fn start_taker_swap_v2<M, T>(start: FreshSwapV2<M, T>, room_coins: (&MmCoinEnum, &MmCoinEnum))
 where
     M: MmCoin + MakerCoinSwapOpsV2,
@@ -287,27 +289,35 @@ where
             return;
         },
     };
-    let (maker_room_coin, taker_room_coin) = room_coins;
-    let with_fee = !matches!(dex_fee, DexFee::NoFee);
-    let places = taker_places(with_fee, is_qrc20(maker_room_coin), is_qrc20(taker_room_coin));
-    let legs = [
-        SwapLeg {
-            coin: taker_room_coin,
-            places: places.taker_coin,
-            amount: (&machine.taker_volume + &dex_fee.total_spend_amount()).to_decimal(),
-        },
-        SwapLeg {
-            coin: maker_room_coin,
-            places: places.maker_coin,
-            amount: 0.into(),
-        },
-    ];
-    if let Err(refusal) = check_swap_room(&ctx, Some(uuid), &legs).await {
-        warn!("Swap {} not started: {}", id_for_log(&uuid), refusal);
-        release_swap_places(&ctx, &uuid);
-        return;
+    // The premium, read once: the room check counts it, and `Initialize` takes the same read instead of reading again.
+    let premium_read = machine.read_premium().await;
+    // A failed read skips the room check: `Initialize` ends the swap with it before anything is reserved or sent.
+    if let Ok(premium) = &premium_read {
+        let (maker_room_coin, taker_room_coin) = room_coins;
+        let with_fee = !matches!(dex_fee, DexFee::NoFee);
+        let places = taker_places(with_fee, is_qrc20(maker_room_coin), is_qrc20(taker_room_coin));
+        // What the taker funding holds, as `taker_start_required_amount` gives it: volume, dex fee and premium.
+        let funding = &(&machine.taker_volume + &dex_fee.total_spend_amount()) + premium;
+        let legs = [
+            SwapLeg {
+                coin: taker_room_coin,
+                places: places.taker_coin,
+                amount: funding.to_decimal(),
+            },
+            SwapLeg {
+                coin: maker_room_coin,
+                places: places.maker_coin,
+                amount: 0.into(),
+            },
+        ];
+        if let Err(refusal) = check_swap_room(&ctx, Some(uuid), &legs).await {
+            warn!("Swap {} not started: {}", id_for_log(&uuid), refusal);
+            release_swap_places(&ctx, &uuid);
+            return;
+        }
     }
-    if let Err(e) = machine.run(Box::new(super::taker_swap_v2::Initialize::default())).await {
+    let first_state = super::taker_swap_v2::Initialize::with_premium_read(premium_read);
+    if let Err(e) = machine.run(Box::new(first_state)).await {
         log_v2_run_end(&uuid, &e);
     }
     release_swap_places(&ctx, &uuid);

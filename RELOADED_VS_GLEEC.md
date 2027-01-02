@@ -293,9 +293,15 @@ The developer-facing rule (mandatory for AI assistants, strong recommendation fo
   - a recipient that is a token account is refused with `InvalidAddress`;
   - a Token-2022 token is refused at activation with a text that says so;
   - `AmountTooLow` for an SPL token names one smallest unit of the token's
-    decimals as its threshold, not one lamport.
+    decimals as its threshold, not one lamport;
+  - a withdraw that would leave the SOL balance above zero but under the
+    rent-exempt minimum, or send SOL under that minimum to an address with no
+    account, is refused with `NotSufficientBalance`,
+    `NotSufficientPlatformBalanceForFee` or `AmountTooLow`; GLEEC KDF builds
+    it, and the node refuses it when it is sent.
   No switch: none of these is a compatibility target. CRD ch.40 D40.6B.2 to
-  D40.6B.6; PR #425.
+  D40.6B.6; PR #425; the rent-exempt minimum: CRD ch.40, status note of
+  2027-01-01 after R40.6B.10, PR #815.
 - **Sums in Solana withdraw answers.** Members that add or subtract two
   amounts carry the coin's full decimals: `spent_by_me` and
   `my_balance_change` of a SOL withdraw, `my_balance_change` of an SPL
@@ -472,6 +478,18 @@ The developer-facing rule (mandatory for AI assistants, strong recommendation fo
   and sends nothing to a node. GLEEC KDF has no such request. Contract: CRD ch.64, status note of 2026-12-19 after
   D64.3; ch.35, status note of 2026-12-19 after T35.56; for the filter route, ch.64, status note of 2026-12-21; for
   the request counts, ch.35, status note of 2026-12-26 after T35.67.
+- **EVM balance reads in one call, and one balance watch per platform.** The key `multicall3_address` of an EVM
+  platform coin's entry in the coins file names a Multicall3 contract. With it, and code at the address, a cached
+  balance or allowance read that misses reads the platform coin's balance and each enabled token's balance and
+  allowance for the swap contract in one `eth_call`; a failure reads them one by one. The swap starts, `buy` and
+  `sell`, the payments, withdraw and every other fresh read stay single calls; `my_balance` with `"fresh": true` reads
+  the group too. The EVM coins of one platform with maker orders share one balance watch, which a fresh `my_balance`
+  that found a changed balance makes poll at once. The key `balance_cache_blocks` of a coin entry and the keys
+  `evm_balance_cache_secs` and `evm_balance_cache_blocks` of `MM2.json` set the balance lifetime in blocks (60 to 900
+  seconds) or for the whole node; the shorter of two set values wins. GLEEC KDF has none of these keys; a
+  configuration without them reads as before, so no switch exists. See
+  [`docs/NETWORK_CONFIG.md`](docs/NETWORK_CONFIG.md#evm-balance-reads-in-one-call-multicall3). Contract: CRD ch.35,
+  status note of 2027-01-01 after T35.78.
 - **API keys in request headers for EVM nodes, and request headers by host.** An entry of an EVM `nodes` list may
   carry a `headers` object that goes to that node only, as a TRON entry already can. The top-level `MM2.json` key
   `node_headers` maps a host to headers that go to every `https` node of exactly that host, on EVM and TRON coins; a
@@ -1771,10 +1789,12 @@ behavior, except for `swap_key_check`; the row of each switch in
   one), and an order-time gas-price reading leaves out the fee history on a chain that sends only legacy
   transactions or answered no base fee.
 - `balance_cache_secs: 0` in the entry of every EVM coin — every balance and allowance read sends its request; by
-  default `my_balance` and the order-time checks take them, and the gas estimates of a token's `approve` in an
-  order-time fee and of the DEX-fee send in a taker quote, from a cache that lives up to 60 seconds and that every
-  own broadcast of the platform drops. The request keys `fresh` of `my_balance` and `cached` of
-  `get_token_allowance` are Reloaded additions; a request without them is answered in the same form as before.
+  default `my_balance` and the order-time checks take them from a cache that lives up to 60 seconds and that every
+  own broadcast of the platform drops. The gas estimates of a token's `approve` in an order-time fee and of the
+  DEX-fee send in a taker quote are kept in the same cache for 600 seconds and priced with the shared gas price of
+  the chain (CRD ch.57, status note of 2027-01-01 after R57.5.3b). The request keys `fresh` of `my_balance` and
+  `cached` of `get_token_allowance` are Reloaded additions; a request without them is answered in the same form as
+  before.
 - `electrum_spread_reads: false` — every read-only Electrum query goes to the highest-ranked
   connected server first. The near factor `electrum_spread_near_factor` and the near offset
   `electrum_spread_near_offset_ms`, which limit spreading to the servers with the shortest round

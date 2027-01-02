@@ -262,7 +262,7 @@ no delay.
 ## Hardening
 
 Before a negative answer from the walk is acted on in a swap, three areas need to be
-elaborated and specified:
+elaborated and specified (done in ch.39 §39.11.5B, see step 1):
 
 - corroboration of negative answers by more than one independent endpoint;
 - checks that a block's transaction list is complete;
@@ -289,6 +289,15 @@ Each step is its own pull request and stays green on its own.
    named condition, reorg handling, and the hardening items once elaborated. Tests are
    specified as for T39.11.4h. No reference question is involved: the reference
    answers these questions from Electrum (R39.11.23).
+   Written on 2027-01-01 as ch.39 §39.11.5B (R39.11.5B.1--R39.11.5B.13, tests
+   T39.11.5B.1--T39.11.5B.5). The three hardening items are specified there: the
+   completeness checks of a block list (R39.11.5B.2, R39.11.5B.5(a)); a second endpoint
+   before a recovery acts on "not spent" (lists fetched from two different endpoints,
+   also inside the wallet cache, whose block hashes agree and whose union is read), and
+   a spend watch whose polls rotate over the endpoints and end with a two-endpoint check
+   (R39.11.5B.5(c) and (d), maintainer's decision of 2027-01-02); and the bound on what
+   one endpoint can decide (a "spent" needs verified bytes, R39.11.5B.3 and
+   R39.11.5B.4).
 2. **Already sent from the wallet** (wallet scan plus mempool nullifiers). Small.
 3. **Block walk with cache and reorg handling** for the spend questions, with
    scripted-endpoint tests. The largest step.
@@ -323,8 +332,8 @@ All five were answered by the maintainer on 2027-01-01, each as recommended belo
 the walk goes first; walk results are persisted next to the compact blocks; the
 mempool step comes before the Electrum fallback is retired; an endpoint that fails the
 transaction-index probe is excluded from the spend questions, and a coin with no
-endpoint that passes it refuses to start taker swaps; `electrum_servers` is ignored
-with one log line after the retirement.
+endpoint that passes it refuses to start taker swaps that pay with the coin;
+`electrum_servers` is ignored with one log line after the retirement.
 
 1. **Order of sources for the spend questions.** Walk first, then the index, then
    Electrum (recommended)? Or keep the index first until the field check?
