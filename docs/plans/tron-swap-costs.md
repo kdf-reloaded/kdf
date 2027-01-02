@@ -9,7 +9,8 @@
 > before the call, and whether an approval is needed. This plan collects what the node can do about
 > it. The maintainer asked on 2027-01-01 for the standing approval rule, fee figures that know about
 > zero slots, warnings at order time and at withdraw, and an operator note. A one-time operator
-> action on the swap contract is described here too; it is done in the mainnet phase. On 2027-01-02
+> action on the swap contract is described here too; it was decided on 2027-01-02 to send it ahead of
+> the code (decision 6). On 2027-01-02
 > the maintainer decided that TRON approves the maximum allowance, as the EVM swaps do (decision 2).
 > The configurable allowance setting designed before that is kept as the parked plan
 > [`token-swap-allowances`](token-swap-allowances.md).
@@ -42,7 +43,7 @@ energy more than writing one that is not zero, before the factor. For USDT that 
 | USDT-TRC20 call | Energy | TRX |
 |---|---|---|
 | `transfer` to an address that holds USDT | 64,285 | 6.4 |
-| `transfer` to an address that holds none (the swap contract holds none today) | 130,285 | 13.0 |
+| `transfer` to an address that holds none (the swap contract held none until decision 6) | 130,285 | 13.0 |
 | `approve` of the swap contract from a zero allowance | 99,764 | 10.0 |
 | `approve` from a non-zero allowance to another non-zero value | 33,764 | 3.4 |
 | `approve` to zero from a non-zero allowance | 33,764 | 3.4 |
@@ -149,10 +150,18 @@ mainnet.
    - never empty a token balance that will be used again;
    - keep a TRX reserve per address;
    - the operator action below.
-6. **The one-time operator action, in the mainnet phase.** Sending the smallest amount of USDT to the
-   swap contract once costs about 13 TRX. Afterwards every payment of every user saves about 6.6 TRX,
-   and the amount stays in the contract for good. It is done together with the first mainnet row,
-   after steps 1–4 have landed.
+6. **The one-time operator action** (decided 2027-01-02, sent as an operator action ahead of the
+   code). Sending the smallest amount of USDT (one unit, 0.000001 USDT) to the mainnet swap contract
+   once costs about 13 TRX. Afterwards every payment of every user saves about 6.6 TRX, and the amount
+   stays in the contract for good. It needs no code, so it is sent before steps 1–4.
+
+   **Sent on 2027-01-02** as an operator action: 0.000001 USDT-TRC20 to the mainnet swap contract
+   `TGXVt3xLM4771cZii7uGMyWkhogSiykTUw`, transaction
+   `6d6dad34cd70e741d05c268a99223807b81810cb3e57592879a78c1c4b2e0891`, block 89,395,804, result
+   SUCCESS. It used 130,285 energy (100,635 of it the energy-factor penalty) and burned 13.0285 TRX,
+   the figure of a transfer to an address that holds none. The contract's USDT balance was 0 before
+   and 1 unit after. From then on a USDT payment into the contract writes a balance that is not zero;
+   the mainnet row of step 5 checks the saving.
 
 ## Steps
 
@@ -169,7 +178,7 @@ Each step is its own pull request and stays green on its own.
 3. **The warnings** (decision 4). Tests for both warnings and for their absence.
 4. **The operator note** (decision 5), with the CHANGELOG and the compatibility documents.
 5. **Mainnet check**, after steps 1–4: one USDT-TRC20 swap with the addresses chosen by decision 5,
-   and the operator action of decision 6.
+   with the contract already holding the amount of decision 6.
 
 ## Effort
 
