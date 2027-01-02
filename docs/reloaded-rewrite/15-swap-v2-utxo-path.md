@@ -733,6 +733,29 @@ For the chapter-16-bound `WithBurn` and `NoFee` arms, the
 preimage already carries all outputs and the maker MUST NOT
 append; see chapter 16 R18.
 
+> **Status note (2027-01-02, Reloaded-original, clean side).** *The
+> spent output of a received preimage.* A preimage travels as the bytes
+> of a transaction, which do not hold the amount or the `scriptPubKey`
+> of the output its input spends. Before the receiver of R22, R23, R27
+> and R28 hashes the preimage, it records both from the output the input
+> spends (the funding output, or the taker-payment output), for every
+> coin; an overwintered coin also records its consensus branch id. No
+> existing sentence is changed.
+>
+> 1. *Why.* The signature digests of the coins-file signature versions
+>    `fork_id` and `fork_id_rxd` (with the fork-id bit) and `witness_v0`
+>    commit to the amount, as the overwintered digests do. Recorded for
+>    overwintered coins only, the receiver hashed with the amount 0 and
+>    refused the other side's signature, and its own signature would
+>    have been over 0 as well.
+> 2. *Unchanged.* The bytes on the wire, the builders, the checks of the
+>    outputs and the digests themselves. The `base` digest does not read
+>    the amount, so its result is the same.
+>
+> Tests: the module `received_preimage_spent_output` of
+> `coins/utxo/utxo_tests.rs`, for the funding spend and both forms of
+> the taker-payment spend.
+
 **R29.** `find_taker_payment_spend_tx` MUST poll the chain from
 the caller-supplied starting block for any transaction spending
 the taker-payment output. The polling interval MUST be ten
@@ -1429,3 +1452,8 @@ non-participation noted in chapter 16 R23.
   Written from the maintainer's decisions of 2027-01-01 and this
   repository's own code. The forbidden corpus was not consulted, and it
   needs no Dirty Gate pass. No cleared sentence was edited.
+- *Reloaded-original addition (2027-01-02): the status note after R28 on
+  the spent output of a received preimage.* Written from this repository's
+  own code and the public digest rules of the signature versions named
+  there. The forbidden corpus was not consulted, and it needs no Dirty
+  Gate pass. No cleared sentence was edited.

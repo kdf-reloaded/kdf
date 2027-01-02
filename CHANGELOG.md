@@ -346,6 +346,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 #### Swaps
 
+- **A version-two swap checks and signs the other side's spend correctly for fork-id coins.** When the taker coin of
+  a version-two swap signed with the coins-file signature version `fork_id` (RIN, BCH, BSV, XEC, XRG) or
+  `fork_id_rxd` (RXD), the taker refused the maker's signature of the funding spend, and the swap ended in refunds.
+  The side that receives a spend to check now records the amount of the output it spends for every coin, not only for
+  Zcash-family coins. Detail: PR #XXX; CRD ch.15, status note of 2027-01-02 after R28.
 - **A version-two taker pays the maker at the maker's address.** When the dex fee of a version-two swap of UTXO coins
   had a burn part or was waived, the taker's spend of its payment paid the maker's share to the taker's own address;
   the maker's check refused it, and both sides refunded after their lock times. The taker now pays the address the
