@@ -551,6 +551,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   premium: a wallet that covers the volume and the dex fee but not the premium ends at the send-fee estimate, and
   the stored estimate is the one for the whole amount with the premium. Only test code changed. Detail: PR #803;
   CRD ch.52, third status note of 2026-12-31 after T34, and the pointer of 2026-12-31 after the T11 note.
+- **Seven tests of the EVM logs window no longer depend on real time.** They record a refusal of a node, move the
+  refusal clock forward by one hour less one second, or less ten minutes, and expect the next read to be skipped. The
+  clock was the wall clock plus what the test added, so a second of real time between the refusal and the read made
+  the read go to the node, and the test failed now and then on a loaded host. In a test the clock now starts at its
+  first reading and moves only when the test moves it; one new test pins that. What the tests assert is unchanged, and
+  a build without tests is unchanged. Detail: PR #836.
 
 ### Documentation
 
