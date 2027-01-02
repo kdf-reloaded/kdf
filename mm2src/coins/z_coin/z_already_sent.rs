@@ -6,7 +6,8 @@
 //! [`ScanAnswer::NoAnswer`], after which the question goes on to the address-index path and then Electrum as before.
 //!
 //! - **Sent.** The wallet's own mined transactions in the window (those that spend a note of the wallet) are read;
-//!   the first one that pays the HTLC script answers "sent".
+//!   the first one that pays the HTLC script answers "sent". Bytes the wallet lacks are fetched under one budget per
+//!   question ([`OWN_FETCH_LIMIT`], [`OWN_FETCH_TIME`]); a transaction the budget leaves unfetched stays unread.
 //! - **Not sent is off in production.** It needs every endpoint's mempool, and it is only evidence from an
 //!   endpoint whose delivery of mempool entries a live measurement has shown ([`MEMPOOL_DELIVERS`]). None is shown,
 //!   so in production the source answers "sent" or gives no answer, and makes no mempool or tip read.
@@ -23,6 +24,7 @@ use futures::future::join_all;
 use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
+use tokio::time::Instant;
 use zcash_primitives::transaction::Transaction as ZTransaction;
 
 /// The answer of this source.
@@ -53,6 +55,14 @@ pub(crate) const MEMPOOL_ENDPOINTS: MempoolEndpoints = MempoolEndpoints::Configu
 /// file another lane is changing.
 pub(crate) const MEMPOOL_READ_LIMIT: Duration = Duration::from_secs(60);
 
+/// How many fetches of own-transaction bytes one question may make: the request bound of one read in CRD ch.39
+/// R39.11.4h(b).
+pub(crate) const OWN_FETCH_LIMIT: usize = 1_024;
+
+/// How long the fetches of own-transaction bytes of one question may take, from the first one: the time budget of
+/// one detection in CRD ch.39 R39.11.4h(c).
+pub(crate) const OWN_FETCH_TIME: Duration = Duration::from_secs(120);
+
 /// The endpoints whose mempool delivery a live measurement has shown, each by its endpoint name (R39.11.29: scheme,
 /// host and port, as `LightwalletdBackend::name` forms it), never the host alone. None is shown yet: the public
 /// Pirate `lightwalletd` at commit 43b29b4229cc gives a mempool entry no transaction identifier, so its
@@ -68,6 +78,10 @@ pub(crate) struct Settings {
     pub(crate) delivers: Vec<String>,
     pub(crate) endpoints: MempoolEndpoints,
     pub(crate) limit: Duration,
+    /// How many fetches of own-transaction bytes one question may make.
+    pub(crate) fetch_limit: usize,
+    /// How long those fetches may take, from the first one.
+    pub(crate) fetch_time: Duration,
 }
 
 impl Settings {
@@ -77,6 +91,8 @@ impl Settings {
             delivers: MEMPOOL_DELIVERS.iter().map(|name| (*name).to_owned()).collect(),
             endpoints: MEMPOOL_ENDPOINTS,
             limit: MEMPOOL_READ_LIMIT,
+            fetch_limit: OWN_FETCH_LIMIT,
+            fetch_time: OWN_FETCH_TIME,
         }
     }
 }
@@ -158,7 +174,8 @@ pub(crate) async fn answer(
         },
     };
     let mut read_ok = HashSet::new();
-    let (payer, _) = read_own(backend, &own, script_pubkey, &mut read_ok).await;
+    let mut budget = FetchBudget::new(settings);
+    let (payer, _) = read_own(backend, ticker, &own, script_pubkey, &mut read_ok, &mut budget).await;
     if let Some((tx, mined_height)) = payer {
         log_sent(ticker, &tx, mined_height);
         return ScanAnswer::Sent(tx);
@@ -243,7 +260,7 @@ pub(crate) async fn answer(
             );
         }
     }
-    let (payer, all_read) = read_own(backend, &snapshot.own, script_pubkey, &mut read_ok).await;
+    let (payer, all_read) = read_own(backend, ticker, &snapshot.own, script_pubkey, &mut read_ok, &mut budget).await;
     if let Some((tx, mined_height)) = payer {
         log_sent(ticker, &tx, mined_height);
         return ScanAnswer::Sent(tx);
@@ -384,44 +401,143 @@ fn read_window(path: &Path, search_from: u64) -> Result<Vec<OwnTx>, String> {
     own_transactions(&conn, search_from)
 }
 
-/// The transaction `own` stands for, from the bytes the wallet holds or, when it holds none, from the servers. The
-/// parsed transaction must carry the identifier that was asked for, on either path.
-async fn own_transaction(backend: &LightwalletdBackend, own: &OwnTx) -> Result<ZTransaction, String> {
-    let bytes = match &own.raw {
-        Some(raw) => raw.clone(),
-        None => {
-            let fetched = if backend.reads_agree() {
-                backend.own_payment_agreed(own.txid).await
-            } else {
-                backend.transaction(own.txid).await.map_err(|e| e.to_string())
-            };
-            fetched
-                .map_err(|e| format!("its bytes could not be fetched: {}", e))?
-                .data
-        },
+/// Which limit of the fetch budget ended the fetches.
+#[derive(Clone, Copy)]
+enum BudgetEnd {
+    Fetches,
+    Time,
+}
+
+/// The fetch budget of one question (CRD ch.39 R39.11.5B.8's status note, with the limits of R39.11.4h(b)/(c)). It
+/// covers every fetch of own-transaction bytes of the question, in both reads of the own transactions. Bytes the
+/// wallet holds cost nothing.
+struct FetchBudget {
+    limit: usize,
+    time: Duration,
+    /// The fetches begun so far.
+    fetches: usize,
+    /// When the first fetch began.
+    began: Option<Instant>,
+    /// Set once a limit is reached; no fetch begins after that.
+    ended: Option<BudgetEnd>,
+    /// Whether the line that reports the end has been logged.
+    reported: bool,
+}
+
+impl FetchBudget {
+    fn new(settings: &Settings) -> FetchBudget {
+        FetchBudget {
+            limit: settings.fetch_limit,
+            time: settings.fetch_time,
+            fetches: 0,
+            began: None,
+            ended: None,
+            reported: false,
+        }
+    }
+
+    /// The bytes of the wallet's own transaction `txid`, from the servers, as one fetch of the budget. `None` is a
+    /// fetch the budget did not allow, or one it cut off when its time was up.
+    async fn fetch(&mut self, backend: &LightwalletdBackend, txid: [u8; 32]) -> Option<Result<Vec<u8>, String>> {
+        if self.ended.is_some() {
+            return None;
+        }
+        if self.fetches >= self.limit {
+            self.ended = Some(BudgetEnd::Fetches);
+            return None;
+        }
+        let began = *self.began.get_or_insert_with(Instant::now);
+        let left = self.time.saturating_sub(began.elapsed());
+        if left.is_zero() {
+            self.ended = Some(BudgetEnd::Time);
+            return None;
+        }
+        self.fetches += 1;
+        match tokio::time::timeout(left, fetch_own(backend, txid)).await {
+            Ok(fetched) => Some(fetched),
+            Err(_) => {
+                self.ended = Some(BudgetEnd::Time);
+                None
+            },
+        }
+    }
+
+    /// Logs, once for the question, that the budget ended the reads and left `unread` own transactions unread.
+    fn report_end(&mut self, ticker: &str, unread: usize) {
+        let Some(end) = self.ended else { return };
+        if self.reported {
+            return;
+        }
+        self.reported = true;
+        let reached = match end {
+            BudgetEnd::Fetches => format!("the limit of {} fetches", self.limit),
+            BudgetEnd::Time => format!("the time limit of {:?}", self.time),
+        };
+        log::debug!(
+            "ZCoin {}: the fetches of the wallet's own transactions for the already-sent question ended at {} \
+             ({} fetches in {:?}); own transactions left unread: {}",
+            ticker,
+            reached,
+            self.fetches,
+            // No fetch has begun under a limit of no fetches: no time has passed.
+            self.began.map_or(Duration::ZERO, |began| began.elapsed()),
+            unread
+        );
+    }
+}
+
+/// The bytes of the wallet's own transaction `txid`, from the servers.
+async fn fetch_own(backend: &LightwalletdBackend, txid: [u8; 32]) -> Result<Vec<u8>, String> {
+    let fetched = if backend.reads_agree() {
+        backend.own_payment_agreed(txid).await
+    } else {
+        backend.transaction(txid).await.map_err(|e| e.to_string())
     };
-    let tx = read_tx(&bytes)?;
-    if *tx.txid().as_ref() != own.txid {
+    fetched
+        .map(|raw| raw.data)
+        .map_err(|e| format!("its bytes could not be fetched: {}", e))
+}
+
+/// The transaction `bytes` hold. It must carry the identifier that was asked for, whether the wallet held the bytes
+/// or the servers gave them.
+fn parse_own(bytes: &[u8], txid: &[u8; 32]) -> Result<ZTransaction, String> {
+    let tx = read_tx(bytes)?;
+    if tx.txid().as_ref() != txid {
         return Err("the bytes carry another transaction identifier".to_owned());
     }
     Ok(tx)
 }
 
-/// Reads `own` in order. The first transaction that pays `script_pubkey` is returned with its mined height, at once.
-/// The second value is whether every transaction read so far was read; a transaction in `read_ok` was read before and
-/// is not read again. One that could not be read is remembered by nobody: it stays "unread".
+/// Reads `own` in order, from the bytes the wallet holds or, when it holds none, from the servers under `budget`.
+/// The first transaction that pays `script_pubkey` is returned with its mined height, at once. The second value is
+/// whether every transaction read so far was read; a transaction in `read_ok` was read before and is not read again.
+/// One that could not be read, or that the budget left unfetched, is remembered by nobody: it stays "unread".
 async fn read_own(
     backend: &LightwalletdBackend,
+    ticker: &str,
     own: &[OwnTx],
     script_pubkey: &[u8],
     read_ok: &mut HashSet<[u8; 32]>,
+    budget: &mut FetchBudget,
 ) -> (Option<(ZTransaction, u64)>, bool) {
     let mut all_read = true;
+    let mut left_by_budget = 0usize;
     for tx in own {
         if read_ok.contains(&tx.txid) {
             continue;
         }
-        match own_transaction(backend, tx).await {
+        let parsed = match &tx.raw {
+            Some(raw) => parse_own(raw, &tx.txid),
+            None => match budget.fetch(backend, tx.txid).await {
+                Some(fetched) => fetched.and_then(|bytes| parse_own(&bytes, &tx.txid)),
+                None => {
+                    left_by_budget += 1;
+                    all_read = false;
+                    continue;
+                },
+            },
+        };
+        match parsed {
             Ok(parsed) => {
                 if pays_script(&parsed, script_pubkey) {
                     return (Some((parsed, tx.mined_height)), all_read);
@@ -430,13 +546,17 @@ async fn read_own(
             },
             Err(e) => {
                 log::debug!(
-                    "ZCoin: the wallet's own transaction {} could not be read for the already-sent question: {}",
+                    "ZCoin {}: the wallet's own transaction {} could not be read for the already-sent question: {}",
+                    ticker,
                     hex::encode(txid_display_bytes(&tx.txid)),
                     e
                 );
                 all_read = false;
             },
         }
+    }
+    if left_by_budget > 0 {
+        budget.report_end(ticker, left_by_budget);
     }
     (None, all_read)
 }

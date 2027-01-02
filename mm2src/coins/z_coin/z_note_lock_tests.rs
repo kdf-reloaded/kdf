@@ -1922,13 +1922,11 @@ mod own_send_record {
         assert!(found.is_none(), "the address-index path answers not sent");
         assert!(
             address_requests(&fixture) > 0,
-            "the address-index path was asked after the wallet scan gave no answer: {:?}",
-            methods(&fixture)
+            "the address-index path was asked after the wallet scan gave no answer"
         );
         assert!(
             !methods(&fixture).contains(&"mempool"),
-            "the wallet scan reads no mempool in production: {:?}",
-            methods(&fixture)
+            "the wallet scan reads no mempool in production"
         );
     }
 

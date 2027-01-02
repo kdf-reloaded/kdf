@@ -199,6 +199,8 @@ fn delivering(backend: &LightwalletdBackend) -> Settings {
         delivers: backend.configured_servers().iter().map(|s| backend.name(s)).collect(),
         endpoints: MempoolEndpoints::Configured,
         limit: Duration::from_millis(200),
+        fetch_limit: OWN_FETCH_LIMIT,
+        fetch_time: OWN_FETCH_TIME,
     }
 }
 
@@ -348,6 +350,158 @@ async fn a_failed_fetch_gives_no_answer_never_not_sent() {
         is_no_answer(&gated),
         "an own transaction left unread is never \"not sent\""
     );
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The fetch budget
+// ---------------------------------------------------------------------------------------------------------------
+
+/// The production settings with another fetch budget.
+fn with_budget(fetch_limit: usize, fetch_time: Duration) -> Settings {
+    Settings {
+        fetch_limit,
+        fetch_time,
+        ..Settings::production()
+    }
+}
+
+/// Records `txs` as spends the block scan found (no bytes held), mined at height 12 in this order, and scripts every
+/// endpoint to serve the bytes of each.
+fn record_without_bytes(wallet: &Wallet, transport: &FakeTransport, txs: &[(Vec<u8>, [u8; 32])]) {
+    for (raw, txid) in txs {
+        wallet.record_spend(*txid, None, Some(12));
+        for server in SERVERS {
+            transport
+                .scripts
+                .lock()
+                .get_mut(server)
+                .unwrap()
+                .transactions_by_id
+                .insert(
+                    *txid,
+                    Ok(RawTx {
+                        data: raw.clone(),
+                        height: Some(12),
+                    }),
+                );
+        }
+    }
+}
+
+fn tx_calls(transport: &FakeTransport) -> usize { SERVERS.iter().map(|s| transport.called(s, "tx")).sum() }
+
+/// B1: the fetch count.
+#[tokio::test]
+async fn the_fetch_limit_ends_the_fetches_and_the_payment_behind_it_is_not_reported() {
+    /// Three own transactions without bytes, the third one paying the script, asked under `fetch_limit`: the answer,
+    /// the fetches that reached the transport, and the identifier of the payment.
+    async fn asked_with(fetch_limit: usize) -> (ScanAnswer, usize, [u8; 32]) {
+        let txs = [other_tx(4_000), other_tx(4_001), paying_tx(4_002)];
+        let wallet = wallet();
+        let (transport, backend) = rig(SwapEvidencePolicy::NotAdopted, SCANNED);
+        record_without_bytes(&wallet, &transport, &txs);
+        let answer = ask(
+            &with_budget(fetch_limit, OWN_FETCH_TIME),
+            &wallet,
+            &backend,
+            SEARCH_FROM,
+        )
+        .await;
+        (answer, tx_calls(&transport), txs[2].1)
+    }
+    let capturing = install_log_capture();
+
+    let (answer, fetches, _) = asked_with(2).await;
+    assert!(
+        is_no_answer(&answer),
+        "the payment behind the fetch limit is not read, so there is no answer"
+    );
+    assert_eq!(fetches, 2, "exactly the allowed fetches reached the transport");
+    if capturing {
+        let lines: Vec<String> = captured_log_lines_of_this_thread()
+            .into_iter()
+            .filter(|line| line.contains("ended at the limit of 2 fetches"))
+            .collect();
+        assert_eq!(lines.len(), 1, "one line reports the end of the fetches");
+        assert!(lines[0].contains("DEBUG"), "the line is a debug line");
+        assert!(lines[0].contains("ZCoin ARRR:"), "the line names the coin");
+        assert!(lines[0].contains("(2 fetches in "), "the line counts the fetches");
+        assert!(
+            lines[0].ends_with("own transactions left unread: 1"),
+            "the line counts the unread transactions"
+        );
+    }
+
+    let (answer, fetches, payment) = asked_with(3).await;
+    assert_eq!(
+        sent_id(&answer),
+        Some(payment),
+        "with one more fetch allowed the payment is read"
+    );
+    assert_eq!(fetches, 3, "the three transactions were fetched");
+}
+
+/// B2: the time.
+#[tokio::test]
+async fn a_fetch_that_never_answers_is_cut_off_at_the_time_budget_and_no_other_fetch_starts() {
+    let wallet = wallet();
+    let (transport, backend) = rig(SwapEvidencePolicy::NotAdopted, SCANNED);
+    record_without_bytes(&wallet, &transport, &[paying_tx(4_010), paying_tx(4_011)]);
+    for server in SERVERS {
+        transport.scripts.lock().get_mut(server).unwrap().transaction_hold = true;
+    }
+    let budget = Duration::from_millis(200);
+
+    let began = Instant::now();
+    let answer = ask(&with_budget(OWN_FETCH_LIMIT, budget), &wallet, &backend, SEARCH_FROM).await;
+    let took = began.elapsed();
+
+    assert!(is_no_answer(&answer), "a fetch that was cut off gives no answer");
+    assert!(took >= budget, "the fetch had the whole time budget");
+    assert!(took < budget * 10, "the question ended soon after the time budget");
+    assert_eq!(tx_calls(&transport), 1, "no fetch started after the time budget ended");
+}
+
+/// B3: the fast path and the recheck of the gated path share one budget.
+#[tokio::test]
+async fn a_budget_used_up_by_the_fast_path_leaves_the_recheck_no_fetch_and_the_answer_is_never_not_sent() {
+    let wallet = wallet();
+    let (transport, backend) = rig(SwapEvidencePolicy::NotAdopted, SCANNED);
+    record_without_bytes(&wallet, &transport, &[other_tx(4_020), other_tx(4_021)]);
+    let settings = Settings {
+        fetch_limit: 1,
+        ..delivering(&backend)
+    };
+
+    let answer = ask(&settings, &wallet, &backend, SEARCH_FROM).await;
+
+    assert!(
+        !is_not_sent(&answer),
+        "an own transaction the budget left unread is never \"not sent\""
+    );
+    assert!(is_no_answer(&answer), "the budget left a transaction unread");
+    assert_eq!(mempool_calls(&transport), 2, "the gated path was taken");
+    assert_eq!(
+        tx_calls(&transport),
+        1,
+        "the fast path made the one allowed fetch and the recheck made none"
+    );
+}
+
+/// B4: bytes the wallet holds cost no fetch.
+#[tokio::test]
+async fn held_bytes_are_read_with_no_fetch_allowed() {
+    let wallet = wallet();
+    let (transport, backend) = rig(SwapEvidencePolicy::NotAdopted, SCANNED);
+    // The first own transaction has no bytes; the budget allows no fetch of it. The second one is held in full.
+    record_without_bytes(&wallet, &transport, &[other_tx(4_030)]);
+    let (raw, txid) = paying_tx(4_031);
+    wallet.record_spend(txid, Some(&raw), Some(12));
+
+    let answer = ask(&with_budget(0, OWN_FETCH_TIME), &wallet, &backend, SEARCH_FROM).await;
+
+    assert_eq!(sent_id(&answer), Some(txid), "the held payment is the answer");
+    assert_eq!(tx_calls(&transport), 0, "no fetch was made");
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -800,4 +954,6 @@ fn the_production_settings_are_the_named_constants() {
     assert!(settings.delivers.is_empty());
     assert_eq!(settings.endpoints, MempoolEndpoints::Configured);
     assert_eq!(settings.limit, Duration::from_secs(60));
+    assert_eq!(settings.fetch_limit, 1_024);
+    assert_eq!(settings.fetch_time, Duration::from_secs(120));
 }

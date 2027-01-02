@@ -441,6 +441,8 @@ pub(crate) struct Script {
     pub(crate) mempool_hold: bool,
     /// What `GetTransaction` answers for one transaction (internal byte order), before `transaction` does.
     pub(crate) transactions_by_id: HashMap<[u8; 32], Result<RawTx, EndpointError>>,
+    /// `GetTransaction` never answers, as an endpoint that holds the request.
+    pub(crate) transaction_hold: bool,
 }
 
 /// Called with the bytes of every broadcast, before the scripted answer is returned.
@@ -558,6 +560,9 @@ impl LightwalletdTransport for FakeTransport {
     async fn transaction(&self, server: &str, txid: [u8; 32]) -> Result<RawTx, EndpointError> {
         self.record(server, "tx");
         *self.last_txid.lock() = Some(txid);
+        if self.scripts.lock().get(server).is_some_and(|s| s.transaction_hold) {
+            std::future::pending::<()>().await;
+        }
         self.scripts
             .lock()
             .get(server)
