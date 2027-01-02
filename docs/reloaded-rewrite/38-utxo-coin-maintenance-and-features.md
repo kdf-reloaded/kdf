@@ -7420,10 +7420,10 @@ the same for the Sia wallet daemon.
 >    `current_block` `0` and zero balances for BCH and each SLP token, and all
 >    add `"daemon_read_deferred": true`, which is absent in every other case.
 >    The coin stays enabled. Nothing else is read at such an activation: with
->    `txfee` `0` each fee estimate finds the fee method, and a QRC20 token
->    entry without `decimals` is refused with a text that names the key. A
->    value that is not a boolean refuses the activation with a text that
->    names the key.
+>    `txfee` `0` the first fee estimate finds the fee method, which is kept,
+>    and a QRC20 token entry without `decimals` is refused with a text that
+>    names the key. A value that is not a boolean refuses the activation with
+>    a text that names the key.
 > 5. *The wait for confirmations* reads the daemon's answer for an unknown
 >    transaction, also when it comes with an HTTP error status, as that
 >    answer and not as a failed read.
