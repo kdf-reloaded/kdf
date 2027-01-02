@@ -106,9 +106,15 @@ correct them (after R39.8.0ao and R39.8.0ag, in §39.8.0.3 and at the end of the
   - The block is decoded with the Zcash reader (R39.11.16a), which reads every version the chain
     carries, version 6 included.
   - The block's transaction identifiers must give the Merkle root of its header, and the header must
-    hash to the block hash asked for. So the block's transaction list is bound to its hash, which a
-    compact block from a `lightwalletd` server is not (R39.11.5B.5(c)). Step 0 confirms the Merkle
-    rule for blocks with version-6 transactions before any rule relies on it.
+    hash to the block hash asked for. So the identifiers of the block's transactions are bound to its
+    hash, which a compact block from a `lightwalletd` server is not (R39.11.5B.5(c)).
+  - For transactions of version 5 and later, the identifier commits to the effecting data only (inputs
+    with their previous outputs, outputs, shielded effects), not to the authorizing data such as the
+    input scripts. That covers what the walk matches: the previous outputs a transaction spends and
+    its output scripts. The secret read from an input script is checked against the secret hash on its
+    own (R39.11.5B.4).
+  - Step 0 confirms Pirate's identifier rule for version 6, and the Merkle check on blocks with
+    version-6 transactions, before any rule relies on it.
   - A block that fails to decode or to match stops the round with an error status. The next round
     tries it again. Nothing is skipped, and the sync never stops for good.
 - **The compact-block cache.** Each block is turned into the compact form by the listing rule of
@@ -117,7 +123,10 @@ correct them (after R39.8.0ao and R39.8.0ag, in §39.8.0.3 and at the end of the
   checks of R39.8.0n do not change.
 - **The walk rows for free.** The same pass writes the walk-cache rows of R39.11.5B.9 for every
   transaction of the block, the transparent-only ones included, from the bytes it already holds. The
-  block walk then needs no transaction read inside the synced range.
+  block walk then needs no transaction read inside the synced range to decide "not spent". A row
+  holds the previous outputs and the scripts, not the bytes. When a row shows a spend, the walk reads
+  the row's block again with `getblock` at the row's height and takes the spending transaction from
+  it, for the secret and for the answer.
 - **The start.** The sync start works as in Light mode (a date or a height, R39.8.0h). The start's
   tree state comes from the node's `z_gettreestate`. The reference has no such control, so this is a
   local, additive divergence.
@@ -134,13 +143,23 @@ correct them (after R39.8.0ao and R39.8.0ag, in §39.8.0.3 and at the end of the
   - A recovery's "not spent" and the spend watch's final check (R39.11.5B.5(c) and (d)) are answered
     from the node alone, by the design principle above, when every block of the window passed the
     Merkle check and the node reports that it is synced.
-  - The already-sent read of R39.11.5B.8 reads the node's mempool.
+  - **Already sent.** After the own-send record, the wallet source of R39.11.5B.8 reads the node's
+    mempool. The node returns whole transactions with every nullifier, so its mempool condition is
+    evidence in native mode, and the check of the block-walk plan's step 2 that a `lightwalletd`
+    server delivers its mempool does not apply to the node.
+  - **The next source for already sent.** Native mode has no address index and no Electrum, the later
+    sources of R39.11.5B.1. When R39.11.5B.8 gives no answer (for example, a wallet start above the
+    window), the next source is the funding match of R39.11.5B.4 over the blocks from the swap's start
+    block to the tip, read whole, plus the node's mempool. It answers "sent" on a match. It answers
+    "not sent" when every block of that range was read and checked and the mempool read completed
+    with no match.
   - The spend watch polls the node.
   - The transaction-index probe of R39.11.5B.6 is not needed.
 - **The transaction index is not needed.** Every question finds its transactions in whole blocks or
   in the mempool:
-  - **The walk.** Inside the synced range, the rows written from the raw blocks answer it. Outside it
-    (a recovery of a swap older than the wallet), the window's blocks are read whole with `getblock`.
+  - **The walk.** Inside the synced range, the rows written from the raw blocks answer it, and a spend
+    they show is taken from its block, read again whole. Outside the synced range (a recovery of a
+    swap older than the wallet), the window's blocks are read whole with `getblock`.
   - **The window's start.** It is the funding transaction's mined height when the walk rows or the
     swap record know it. Otherwise it is the swap's start block, which the swap record keeps
     (R39.11.5B.8 uses it too). A funding transaction is then found in the blocks it reads.
@@ -152,6 +171,9 @@ correct them (after R39.8.0ao and R39.8.0ag, in §39.8.0.3 and at the end of the
     serves from its mempool.
   - **History.** Its rows come from the wallet database and the node's own records, as in Light mode.
     Nothing is fetched.
+  - **The scope.** This covers the wallet and the swap paths. An RPC that takes an arbitrary mined
+    transaction that is not the wallet's would still use `getrawtransaction`, and with it the index.
+    Pirate's node keeps the index on.
 - **Ironwood activation from the node** (drafted on 2026-10-26, never built):
   1. A configured `ironwood_activation_height` is used as is.
   2. Otherwise, before a transaction is built, the node's `getblockchaininfo` is read. An Ironwood
@@ -186,10 +208,10 @@ The Ironwood wallet core comes first (the note of 2026-12-30 above), and step 3 
 block-walk plan's step 3 ([`arrr-htlc-lightwalletd-txwalk`](arrr-htlc-lightwalletd-txwalk.md)).
 
 0. **Measurements and CRD rules.** On a local Pirate node: `getblock` at verbosity 0 per second and in
-   bytes, over a mainnet range with version-6 blocks; the Merkle check on version-4 and version-6
-   blocks; `z_gettreestate` with its pointer to an earlier block; the shape of `getblockchaininfo`'s
-   upgrades and the field that says the node is synced; `getrawmempool`. Then the native rules as a
-   Reloaded-original section of ch.39.
+   bytes, over a mainnet range with version-6 blocks; Pirate's version-6 identifier rule and the Merkle
+   check on version-4 and version-6 blocks; `z_gettreestate` with its pointer to an earlier block; the
+   shape of `getblockchaininfo`'s upgrades and the field that says the node is synced; `getrawmempool`.
+   Then the native rules as a Reloaded-original section of ch.39.
 1. **The block source and the wallet.** The node client with timeouts and a configured host, the block
    read and its checks, the compact form and the walk rows, the start from a tree state, the statuses,
    and the height authority. Balance and history. Tests against scripted node answers and recorded
