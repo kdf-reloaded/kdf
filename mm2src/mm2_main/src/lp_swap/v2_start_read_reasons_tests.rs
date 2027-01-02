@@ -46,9 +46,18 @@ pub(super) const BLOCK_AND_SEND_FEE_WITHOUT_RELAY_FEE: &[&str] = &["getblockcoun
 /// The unspent outputs a daemon lists unless a test gives its own: one, larger than any volume of these tests.
 const ONE_LARGE_UNSPENT: &[&str] = &["100"];
 
+/// The marker before the amount of a listed unspent output that is not confirmed.
+pub(super) const UNCONFIRMED: char = '~';
+
+/// The number of unconfirmed ancestors, the transaction itself included, a daemon answers for a transaction of an
+/// unconfirmed output (`getmempoolentry`): with the two sends of a taker with a dex fee it is more than the default
+/// limit of 25 less the margin of 2 allows.
+pub(super) const DEEP_CHAIN_ANCESTORS: u64 = 22;
+
 /// A loopback native daemon that answers the methods `answered` and refuses every other one. It lists the unspent
-/// outputs of the wallet it was given, as decimal amounts in this order, and records the name of every method it is
-/// asked. Its thread stops when the value is dropped.
+/// outputs of the wallet it was given, as decimal amounts in this order, an amount after [`UNCONFIRMED`] as an output
+/// with no confirmation, whose transaction has [`DEEP_CHAIN_ANCESTORS`] unconfirmed ancestors; every other output has
+/// 100 confirmations. It records the name of every method it is asked. Its thread stops when the value is dropped.
 pub(super) struct Daemon {
     port: u16,
     stop: Arc<AtomicBool>,
@@ -72,15 +81,20 @@ fn answer(method: &str, params: &Json, answered: &[&str], unspents: &[&str]) -> 
             "version": 250000, "warnings": "",
         })),
         "importaddress" => Ok(Json::Null),
+        "getmempoolentry" => Ok(json!({ "ancestorcount": DEEP_CHAIN_ANCESTORS })),
         "listunspent" => Ok(Json::Array(
             unspents
                 .iter()
                 .enumerate()
                 .map(|(vout, amount)| {
+                    let (amount, confirmations) = match amount.strip_prefix(UNCONFIRMED) {
+                        Some(amount) => (amount, 0),
+                        None => (*amount, 100),
+                    };
                     json!({
                         "txid": "1111111111111111111111111111111111111111111111111111111111111111", "vout": vout,
                         "address": params[2][0], "scriptPubKey": "00",
-                        "amount": serde_json::from_str::<Json>(amount).unwrap(), "confirmations": 100,
+                        "amount": serde_json::from_str::<Json>(amount).unwrap(), "confirmations": confirmations,
                         "spendable": true,
                     })
                 })
@@ -191,7 +205,7 @@ impl Daemon {
         MmCoinEnum::UtxoCoin(coin)
     }
 
-    fn asked(&self) -> Vec<String> { self.asked.lock().unwrap().clone() }
+    pub(super) fn asked(&self) -> Vec<String> { self.asked.lock().unwrap().clone() }
 }
 
 fn utxo(coin: &MmCoinEnum) -> UtxoStandardCoin {
@@ -424,7 +438,7 @@ pub(super) fn funding_amount(ctx: &MmArc, uuid: Uuid, taker_coin: &MmCoinEnum) -
 }
 
 /// The volume and the total dex-fee spend of the taker funding of the swap `uuid` over `taker_coin`.
-fn funding_without_premium(ctx: &MmArc, uuid: Uuid, taker_coin: &MmCoinEnum) -> MmNumber {
+pub(super) fn funding_without_premium(ctx: &MmArc, uuid: Uuid, taker_coin: &MmCoinEnum) -> MmNumber {
     let taker_coin = utxo(taker_coin);
     let htlc_pub = taker_coin.try_derive_htlc_pubkey_v2_bytes(uuid.as_bytes()).unwrap();
     let net_config = mm2_net_config::net_config_for(ctx.netid()).unwrap();
