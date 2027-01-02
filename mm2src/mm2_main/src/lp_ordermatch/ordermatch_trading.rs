@@ -605,17 +605,28 @@ impl BalanceUpdateOrdermatchHandler {
         }
         // Get the max maker available volume to check if the wallet balances are sufficient for the issued maker orders.
         // Note although the maker orders are issued already, but they are not matched yet, so pass the `OrderIssue` stage.
+        // The node's own unconfirmed change counts as owned here (maintainer decision of 2026-12-30, Reloaded-original):
+        // a partly filled order's payment spends a whole note, and until the change is mined the spendable balance
+        // misses it. Only a send that does not come back to the wallet cancels or shrinks the other orders.
         // CRD ch.35, status note of 2026-12-27 after T35.69, item 4: the recalculation after a balance change reads
         // through the cache.
-        let new_volume =
-            match calc_max_maker_vol(&ctx, coin, new_balance, FeeApproxStage::OrderIssue, ReadMode::Cached).await {
-                Ok(info) => info.volume,
-                Err(e) if e.get_inner().not_sufficient_balance() => MmNumber::from(0),
-                Err(e) => {
-                    log::warn!("Couldn't handle the 'balance_updated' event: {}", e);
-                    return;
-                },
-            };
+        let sizing_balance = new_balance + coin.own_unconfirmed_change().await;
+        let new_volume = match calc_max_maker_vol(
+            &ctx,
+            coin,
+            &sizing_balance,
+            FeeApproxStage::OrderIssue,
+            ReadMode::Cached,
+        )
+        .await
+        {
+            Ok(info) => info.volume,
+            Err(e) if e.get_inner().not_sufficient_balance() => MmNumber::from(0),
+            Err(e) => {
+                log::warn!("Couldn't handle the 'balance_updated' event: {}", e);
+                return;
+            },
+        };
 
         let ordermatch_ctx = OrdermatchContext::from_ctx(&ctx).unwrap();
         let my_maker_orders = ordermatch_ctx.maker_orders_ctx.lock().clone_orders();
@@ -1733,12 +1744,66 @@ pub(crate) fn own_order_is_paused(ordermatch_ctx: &OrdermatchContext, alb_pair: 
 /// A pass takes its balance and allowance reads through the cache of the balances and allowances (CRD ch.35, status
 /// note of 2026-12-27 after T35.69, item 4) and its fee readings through one request scope (CRD ch.57, status note of
 /// 2026-12-27 after R57.2.7, items 1 and 3). It runs as often as before.
+///
+/// An order that stays missing is read at most once per [`MISSING_ORDER_READ_WINDOW_MS`] (CRD ch.35, status note of
+/// 2026-12-31 after T35.75): see [`MissingOrderReads`].
 pub(crate) async fn reconcile_missing_own_maker_orders(ctx: &MmArc, ordermatch_ctx: &OrdermatchContext) {
-    with_request_fee_scope(ctx, reconcile_missing_own_maker_orders_pass(ctx, ordermatch_ctx)).await
+    reconcile_missing_own_maker_orders_at(ctx, ordermatch_ctx, now_ms()).await
 }
 
-/// One pass of [`reconcile_missing_own_maker_orders`], inside its request scope.
-async fn reconcile_missing_own_maker_orders_pass(ctx: &MmArc, ordermatch_ctx: &OrdermatchContext) {
+/// [`reconcile_missing_own_maker_orders`] at the time `now`, in milliseconds, by which the window of
+/// [`MissingOrderReads`] is judged.
+pub(crate) async fn reconcile_missing_own_maker_orders_at(ctx: &MmArc, ordermatch_ctx: &OrdermatchContext, now: u64) {
+    with_request_fee_scope(ctx, reconcile_missing_own_maker_orders_pass(ctx, ordermatch_ctx, now)).await
+}
+
+/// The shortest time between two reads of an own maker order that stays missing from the local order book, in
+/// milliseconds (CRD ch.35, status note of 2026-12-31 after T35.75, maintainer decision of 2026-12-31).
+pub(crate) const MISSING_ORDER_READ_WINDOW_MS: u64 = 15_000;
+
+/// When the order loop's re-check last read each own maker order that has been missing from the local order book
+/// in every pass since (CRD ch.35, status note of 2026-12-31 after T35.75).
+///
+/// An order that was not missing in the previous pass, or that the re-check has not read yet, is read at once. An
+/// order that stays missing is read again once [`MISSING_ORDER_READ_WINDOW_MS`] has passed since its last read; the
+/// passes in between make no read for it and do not announce it, but still make every check that needs no read
+/// (untradable, paused, hidden, waiting for the claim fee). An order that is no longer missing, or that such a check
+/// holds back, is forgotten, so it is read at once when it is missing and not held back again. So is an order whose
+/// read the pass does not apply: a pause or hold that started during the reads, a match that has not connected, or a
+/// failed read after which the order is kept; the next pass reads it again, as before.
+#[derive(Debug, Default)]
+pub(crate) struct MissingOrderReads {
+    last_read_ms: HashMap<Uuid, u64>,
+}
+
+impl MissingOrderReads {
+    /// Forgets every order that is not in `missing`, the orders missing in this pass.
+    fn keep_missing(&mut self, missing: &[Uuid]) {
+        let missing: HashSet<&Uuid> = missing.iter().collect();
+        self.last_read_ms.retain(|uuid, _| missing.contains(uuid));
+    }
+
+    /// Forgets the last read of `uuid`, so the next pass reads it at once if it is missing: a check that needs no read
+    /// holds it back in this pass, the pass did not apply its read, or an event changed what a read would find (a match
+    /// timed out or connected, the claim fee shows it again).
+    pub(crate) fn forget(&mut self, uuid: &Uuid) { self.last_read_ms.remove(uuid); }
+
+    /// Whether the missing order `uuid` is read in the pass at `now`; when it is, the read is recorded. A clock that
+    /// stepped back counts as the window having passed.
+    fn take_read(&mut self, uuid: Uuid, now: u64) -> bool {
+        let due = self.last_read_ms.get(&uuid).is_none_or(|last| {
+            now.checked_sub(*last)
+                .is_none_or(|age| age >= MISSING_ORDER_READ_WINDOW_MS)
+        });
+        if due {
+            self.last_read_ms.insert(uuid, now);
+        }
+        due
+    }
+}
+
+/// One pass of [`reconcile_missing_own_maker_orders`], inside its request scope, at the time `now`.
+async fn reconcile_missing_own_maker_orders_pass(ctx: &MmArc, ordermatch_ctx: &OrdermatchContext, now: u64) {
     let mut missing_uuids = Vec::new();
     let mut to_cancel = Vec::new();
     {
@@ -1749,6 +1814,7 @@ async fn reconcile_missing_own_maker_orders_pass(ctx: &MmArc, ordermatch_ctx: &O
             }
         }
     }
+    ordermatch_ctx.missing_order_reads.lock().keep_missing(&missing_uuids);
 
     // What the reads need from each missing order, copied under its lock, which is released at once.
     let mut missing_orders = Vec::new();
@@ -1778,23 +1844,32 @@ async fn reconcile_missing_own_maker_orders_pass(ctx: &MmArc, ordermatch_ctx: &O
     // the balance and the fee are read once per base coin and pass, with no order lock held.
     let mut max_vols: HashMap<String, Result<MmNumber, (String, bool)>> = HashMap::new();
     let mut reads = Vec::new();
+    // CRD ch.35, status note of 2026-12-31 after T35.75: an order that a check without a read holds back is read at
+    // once when it is no longer held back.
+    let no_read_due = |uuid: &Uuid| ordermatch_ctx.missing_order_reads.lock().forget(uuid);
     for (uuid, order_mutex, base_ticker, rel_ticker, alb_pair, facts) in missing_orders {
         // CRD ch.60 R60.6.5: an order the startup found untradable costs no lookup and no read.
         if ordermatch_ctx.is_kept_untradable(&uuid) {
+            no_read_due(&uuid);
             continue;
         }
         let (base, rel) = match find_pair(ctx, &base_ticker, &rel_ticker).await {
             Ok(Some(pair)) => pair,
-            _ => continue,
+            _ => {
+                no_read_due(&uuid);
+                continue;
+            },
         };
         // CRD ch.60 R60.6.5: the check of order creation, on the active coins, before any balance is read: an
         // order of a pair that cannot trade is not announced, and it is not cancelled either.
         if ordermatch_ctx.order_is_untradable(ctx, "Maker", &uuid, &base, &rel) {
+            no_read_due(&uuid);
             continue;
         }
         // A paused order is announced by the check loop once its coins are ready and an order of its pair has room
         // (maintainer decisions of 2026-11-25/26 under CRD ch.51 R100 and of 2026-12-15).
         if own_order_is_paused(ordermatch_ctx, &alb_pair, base.ticker(), rel.ticker()) {
+            no_read_due(&uuid);
             continue;
         }
         // An order that is hidden or waiting for the claim fee of its coins costs no read: this step runs in every
@@ -1803,11 +1878,18 @@ async fn reconcile_missing_own_maker_orders_pass(ctx: &MmArc, ordermatch_ctx: &O
         note_coins(ctx, ordermatch_ctx, [&base, &rel]);
         if hold_missing_order(ordermatch_ctx, uuid, &facts) {
             failed_read_keep::release(ordermatch_ctx, &uuid);
+            no_read_due(&uuid);
+            continue;
+        }
+        // CRD ch.35, status note of 2026-12-31 after T35.75: an order that stays missing is read once per window.
+        if !ordermatch_ctx.missing_order_reads.lock().take_read(uuid, now) {
             continue;
         }
         if !max_vols.contains_key(&base_ticker) {
             let max_vol = match base.my_spendable_balance_by_mode(ReadMode::Cached).compat().await {
                 Ok(current_balance) => {
+                    // Counts the own unconfirmed change as owned, as the balance watch does.
+                    let current_balance = current_balance + base.own_unconfirmed_change().await;
                     match calc_max_maker_vol(
                         ctx,
                         &base,
@@ -1837,12 +1919,15 @@ async fn reconcile_missing_own_maker_orders_pass(ctx: &MmArc, ordermatch_ctx: &O
             continue;
         }
         // A pause may have started during the reads, or the order may have changed or its limit moved so that it is
-        // hidden now: then the order is left as it is.
+        // hidden now: then the order is left as it is. CRD ch.35, status note of 2026-12-31 after T35.75, item 2: a
+        // read whose result is not applied does not count for the window, so the next pass reads the order again.
         if own_order_is_paused(ordermatch_ctx, &order_pair(&order), &order.base, &order.rel) {
+            no_read_due(&uuid);
             continue;
         }
         if hold_missing_order(ordermatch_ctx, uuid, &OrderFacts::from(&*order)) {
             failed_read_keep::release(ordermatch_ctx, &uuid);
+            no_read_due(&uuid);
             continue;
         }
         // A match that has not connected may still time out and give its volume back
@@ -1850,6 +1935,7 @@ async fn reconcile_missing_own_maker_orders_pass(ctx: &MmArc, ordermatch_ctx: &O
         // the match connects or is dropped judges it. Checked here, on the locked order, as a match can arrive during
         // the reads.
         if order.has_ongoing_matches() {
+            no_read_due(&uuid);
             continue;
         }
         let max_vol = match max_vols.get(&base_ticker) {
@@ -1859,6 +1945,7 @@ async fn reconcile_missing_own_maker_orders_pass(ctx: &MmArc, ordermatch_ctx: &O
                 // (switch `keep_order_on_failed_read`, or an order the claim fee left to this step): it stays
                 // unannounced and the next pass reads again (`failed_read_keep`).
                 if !too_small && keeps_after_failed_read(ctx, ordermatch_ctx, uuid) {
+                    no_read_due(&uuid);
                     continue;
                 }
                 log::info!("Error {} on balance check to kickstart order {}, cancelling", e, uuid);
@@ -2336,6 +2423,11 @@ pub(crate) async fn handle_timed_out_maker_matches(ctx: MmArc, ordermatch_ctx: &
             // transactions are released.
             for match_uuid in &dropped {
                 release_swap_places(&ctx, match_uuid);
+            }
+            // CRD ch.35, status note of 2026-12-31 after T35.75, item 2: the volume the match gave back is read by the
+            // next pass of the step for the missing own orders, whatever its window.
+            if !dropped.is_empty() {
+                ordermatch_ctx.missing_order_reads.lock().forget(&order.uuid);
             }
             if old_len != order.matches.len() {
                 PublishedState::publish(ordermatch_ctx, &order, false)
@@ -2910,6 +3002,9 @@ pub(crate) async fn process_taker_connect(
             order_events::OrderStatusEvent::MakerConnected(order_match.clone())
         });
         my_order.started_swaps.push(order_match.request.uuid);
+        // CRD ch.35, status note of 2026-12-31 after T35.75, item 2: the next pass of the step for the missing own
+        // orders judges the order whose match connected, whatever its window.
+        ordermatch_ctx.missing_order_reads.lock().forget(&my_order.uuid);
         lp_connect_start_bob(ctx.clone(), order_match, my_order.clone(), counterparty);
         let topic = my_order.orderbook_topic();
         broadcast_ordermatch_message(&ctx, vec![topic], connected.into(), my_order.p2p_keypair());
@@ -4338,6 +4433,15 @@ async fn update_maker_order_impl(
     if let Some(mismatch) = swap_key_mismatch(ctx, &base_coin, &rel_coin) {
         return MmError::err(UpdateMakerOrderError::from(mismatch));
     }
+    // An order whose coin this node cannot sign the swap transactions of by itself (a hardware wallet or an external
+    // signer) is not changed; `setprice` refuses such a coin as wallet-only. Other untradable orders keep the update
+    // without an announcement (CRD ch.60 R60.6.5).
+    if base_coin.no_local_swap_key() {
+        return MmError::err(UpdateMakerOrderError::BaseCoinIsWalletOnly { coin: base.to_owned() });
+    }
+    if rel_coin.no_local_swap_key() {
+        return MmError::err(UpdateMakerOrderError::RelCoinIsWalletOnly { coin: rel.to_owned() });
+    }
 
     let original_conf_settings = order_before_update.conf_settings.unwrap();
     let updated_conf_settings = OrderConfirmationsSettings {
@@ -4465,6 +4569,10 @@ async fn update_maker_order_impl(
     // The least volume for the claim fee, as `setprice` reads it. An order the update leaves below it is hidden.
     note_request_readings(ctx, &ordermatch_ctx, [&base_coin, &rel_coin]).await;
 
+    // A test's step between the checks and the write (CRD ch.42, status note of 2026-12-31 after R42.3.2).
+    #[cfg(test)]
+    update_hooks::after_checks(&req.uuid).await;
+
     let order_mutex = {
         match ordermatch_ctx.maker_orders_ctx.lock().get_order(&req.uuid) {
             Some(order) => order,
@@ -4528,6 +4636,33 @@ async fn update_maker_order_impl(
     }
     let published_min = published_min_base_vol(&ordermatch_ctx, &order);
     Ok(MakerOrderResponse(order.clone(), None, published_min))
+}
+
+/// The steps a test runs inside `update_maker_order` of one order, after its checks and before its write, so that
+/// another path can change the order exactly there (CRD ch.42, status note of 2026-12-31 after R42.3.2).
+#[cfg(test)]
+pub(crate) mod update_hooks {
+    use futures::future::BoxFuture;
+    use std::sync::Mutex;
+    use uuid::Uuid;
+
+    type Hook = Box<dyn FnOnce() -> BoxFuture<'static, ()> + Send>;
+
+    /// One step per order, run once by the next update of that order.
+    static HOOKS: Mutex<Vec<(Uuid, Hook)>> = Mutex::new(Vec::new());
+
+    /// Runs `hook` inside the next update of the order `uuid`, after its checks and before its write.
+    pub(crate) fn after_checks_of(uuid: Uuid, hook: Hook) { HOOKS.lock().unwrap().push((uuid, hook)); }
+
+    pub(super) async fn after_checks(uuid: &Uuid) {
+        let hook = {
+            let mut hooks = HOOKS.lock().unwrap();
+            hooks.iter().position(|(of, _)| of == uuid).map(|at| hooks.remove(at).1)
+        };
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
 }
 
 /// Whether an update turned `before` into an order that differs in anything the order-updated

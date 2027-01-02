@@ -80,14 +80,19 @@ fn parse_timestamp(content: &str) -> Option<u64> {
     content.parse().ok()
 }
 
+fn reading_error(path: &Path, error: io::Error) -> MmError<FileLockError> {
+    MmError::new(FileLockError::ErrorReadingTimestamp {
+        path: path.to_path_buf(),
+        error: error.to_string(),
+    })
+}
+
 /// Attempts to read timestamp recorded to a file
+#[cfg(test)]
 fn read_timestamp(path: &dyn AsRef<Path>) -> FileLockResult<Option<u64>> {
     match std::fs::read_to_string(path) {
         Ok(content) => Ok(parse_timestamp(&content)),
-        Err(e) => MmError::err(FileLockError::ErrorReadingTimestamp {
-            path: path.as_ref().to_path_buf(),
-            error: e.to_string(),
-        }),
+        Err(e) => Err(reading_error(path.as_ref(), e)),
     }
 }
 
@@ -125,17 +130,42 @@ fn create_exclusive(path: &Path, timestamp: u64) -> io::Result<bool> {
 
 impl<T: AsRef<Path>> FileLock<T> {
     pub fn lock(lock_path: T, ttl_sec: f64) -> FileLockResult<Option<FileLock<T>>> {
-        Self::lock_with(lock_path, ttl_sec, || ())
+        Self::lock_with(lock_path, ttl_sec, || (), || ())
     }
 
-    /// [`lock`](Self::lock) with a hook that runs between the write that takes the lock and the read-back.
-    fn lock_with(lock_path: T, ttl_sec: f64, between: impl FnOnce()) -> FileLockResult<Option<FileLock<T>>> {
+    /// [`lock`](Self::lock) with two hooks: `after_exists` runs between the exclusive create that found the lock
+    /// file present and the read of its content, `between` between the write that takes the lock and the read-back.
+    fn lock_with(
+        lock_path: T,
+        ttl_sec: f64,
+        after_exists: impl FnOnce(),
+        between: impl FnOnce(),
+    ) -> FileLockResult<Option<FileLock<T>>> {
         let value = now_ms() / 1000;
         match create_exclusive(lock_path.as_ref(), value) {
             Ok(true) => Self::verify(lock_path, ttl_sec, value, between),
             Ok(false) => {
+                after_exists();
+                let existing = match std::fs::read_to_string(lock_path.as_ref()) {
+                    Ok(content) => parse_timestamp(&content),
+                    // The holder removed the file after the create found it: the lock was just released. Try the
+                    // exclusive create once more (once only, so the call stays bounded); a file that exists again
+                    // by then belongs to another runner that took the lock first, so it is held.
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        let value = now_ms() / 1000;
+                        return match create_exclusive(lock_path.as_ref(), value) {
+                            Ok(true) => Self::verify(lock_path, ttl_sec, value, between),
+                            Ok(false) => Ok(None),
+                            Err(ie) => MmError::err(FileLockError::ErrorCreatingLockFile {
+                                path: lock_path.as_ref().to_path_buf(),
+                                error: ie.to_string(),
+                            }),
+                        };
+                    },
+                    Err(e) => return Err(reading_error(lock_path.as_ref(), e)),
+                };
                 // See if the existing lock is old enough to be discarded.
-                match read_timestamp(&lock_path)? {
+                match existing {
                     Some(lm) if now_float() - (lm as f64) <= ttl_sec => Ok(None),
                     // Stale, or content that is not the reference form (R44.9A.8): take it by a write through a
                     // temp file and a rename (not exclusive: two runners that find it stale can both write).
@@ -509,7 +539,7 @@ mod file_lock_tests {
         let path = dir.join("g.lock");
         std::fs::write(&path, (now_ms() / 1000 - 100).to_string()).unwrap();
         let other = path.clone();
-        let res = FileLock::lock_with(&path, 40., move || std::fs::write(&other, "7").unwrap()).unwrap();
+        let res = FileLock::lock_with(&path, 40., || (), move || std::fs::write(&other, "7").unwrap()).unwrap();
         assert!(res.is_none());
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
@@ -517,6 +547,101 @@ mod file_lock_tests {
             "the other writer's file is left alone"
         );
         assert_eq!(dir_names(&dir), vec!["g.lock".to_owned()]);
+    }
+
+    /// A lock held by another runner, whose file the test removes between the create's `AlreadyExists` and the read.
+    fn held_lock_path(tag: &str) -> (PathBuf, PathBuf) {
+        let dir = new_dir(tag);
+        let path = dir.join("j.lock");
+        std::fs::write(&path, (now_ms() / 1000).to_string()).unwrap();
+        (dir, path)
+    }
+
+    /// The holder releases the lock right after the create found it: the second exclusive create takes it, and the
+    /// read-back of `verify` still runs after that create.
+    #[test]
+    fn lock_released_between_the_create_and_the_read_is_taken_by_the_second_create() {
+        let (dir, path) = held_lock_path("released");
+        let gone = path.clone();
+        let lock = FileLock::lock_with(&path, 40., move || std::fs::remove_file(&gone).unwrap(), || ())
+            .unwrap()
+            .expect("a just released lock is taken");
+        assert_digits_now(&path);
+        assert_eq!(dir_names(&dir), vec!["j.lock".to_owned()], "no temp file is left");
+        drop(lock);
+        assert!(dir_names(&dir).is_empty());
+
+        // The read-back after the second create: another writer replaced the file before it.
+        std::fs::write(&path, (now_ms() / 1000).to_string()).unwrap();
+        let (gone, other) = (path.clone(), path.clone());
+        let res = FileLock::lock_with(
+            &path,
+            40.,
+            move || std::fs::remove_file(&gone).unwrap(),
+            move || std::fs::write(&other, "7").unwrap(),
+        )
+        .unwrap();
+        assert!(res.is_none());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "7");
+    }
+
+    /// The lock is released and taken again by another runner before the second create: held, no error, and the
+    /// other runner's file is left as it is.
+    #[test]
+    fn lock_released_and_taken_again_before_the_second_create_is_held() {
+        let (dir, path) = held_lock_path("retaken");
+        let other = path.clone();
+        let other_value = (now_ms() / 1000).to_string();
+        let written = other_value.clone();
+        let res = FileLock::lock_with(
+            &path,
+            40.,
+            move || {
+                std::fs::remove_file(&other).unwrap();
+                std::fs::write(&other, written).unwrap();
+            },
+            || panic!("a held lock is not read back"),
+        )
+        .unwrap();
+        assert!(res.is_none());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), other_value);
+        assert_eq!(dir_names(&dir), vec!["j.lock".to_owned()], "no temp file is left");
+    }
+
+    /// A read error other than a missing file at that point stays `ErrorReadingTimestamp`, and no second create
+    /// runs: the lock path turned into a directory, and content that is not valid text.
+    #[test]
+    fn other_read_error_between_the_create_and_the_read_is_an_error() {
+        let (dir, path) = held_lock_path("readerror");
+        let other = path.clone();
+        let Err(err) = FileLock::lock_with(
+            &path,
+            40.,
+            move || {
+                std::fs::remove_file(&other).unwrap();
+                std::fs::create_dir(&other).unwrap();
+            },
+            || panic!("no lock is taken"),
+        ) else {
+            panic!("a read error is an error");
+        };
+        assert!(matches!(err.into_inner(), FileLockError::ErrorReadingTimestamp { .. }));
+        assert!(path.is_dir(), "nothing was written or removed");
+        std::fs::remove_dir(&path).unwrap();
+
+        std::fs::write(&path, (now_ms() / 1000).to_string()).unwrap();
+        let other = path.clone();
+        let Err(err) = FileLock::lock_with(
+            &path,
+            40.,
+            move || std::fs::write(&other, [0xff, 0xfe]).unwrap(),
+            || panic!("no lock is taken"),
+        ) else {
+            panic!("content that is not text is an error");
+        };
+        assert!(matches!(err.into_inner(), FileLockError::ErrorReadingTimestamp { .. }));
+        assert_eq!(std::fs::read(&path).unwrap(), vec![0xff, 0xfe]);
+        assert_eq!(dir_names(&dir), vec!["j.lock".to_owned()]);
     }
 
     #[test]

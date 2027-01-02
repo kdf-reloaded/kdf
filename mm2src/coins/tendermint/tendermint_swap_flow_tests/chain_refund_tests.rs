@@ -781,3 +781,105 @@ fn tm_chain_refund_the_wait_for_the_claim_takes_the_secret_of_the_record() {
         assert!(common::block_on(fx.coin.wait_for_tx_spend(&payment, long_ago, 0, &None).compat()).is_err());
     }
 }
+
+// ---------------------------------------------------------------------------
+// Plan `claim-care-by-chain-time`, decision 7: the refund gate by the module's record of the HTLC
+// ---------------------------------------------------------------------------
+
+fn gate(fx: &Fixture, payment: &[u8]) -> Result<crate::CanRefundHtlc, String> {
+    // The lock time is not used by this coin's gate: a lock time in the past must not open it.
+    common::block_on(fx.coin.can_refund_htlc_of_payment(payment, &secret_hash(), 1))
+}
+
+#[test]
+fn tm_refund_gate_an_open_htlc_opens_one_block_before_its_expiry_height() {
+    for chain in Chain::BOTH {
+        let fx = fixture(chain);
+        let (payment, id) = own_payment(&fx, chain);
+
+        // The chain at 98 and the expiry at 100: the next block is 99, so the gate is closed, with the blocks left at
+        // the coin's block time (5 s).
+        let mut script = ChainScript::new(chain, 98);
+        script.htlc = Some((id.clone(), STATE_OPEN, 100, 0));
+        script.install(&fx);
+        assert_eq!(gate(&fx, &payment), Ok(crate::CanRefundHtlc::HaveToWait(5)));
+
+        // At 99 the next block is the expiry block: the threshold of the refusal of a claim.
+        for height in [99, 100, 5_000] {
+            let mut script = ChainScript::new(chain, height);
+            script.htlc = Some((id.clone(), STATE_OPEN, 100, 0));
+            script.install(&fx);
+            assert_eq!(gate(&fx, &payment), Ok(crate::CanRefundHtlc::CanRefundNow), "{height}");
+        }
+
+        // The wait is at most an hour.
+        let mut script = ChainScript::new(chain, 1);
+        script.htlc = Some((id.clone(), STATE_OPEN, 1_000_000, 0));
+        script.install(&fx);
+        assert_eq!(gate(&fx, &payment), Ok(crate::CanRefundHtlc::HaveToWait(3600)));
+    }
+}
+
+#[test]
+fn tm_refund_gate_a_refunded_htlc_can_be_refunded_and_a_completed_one_never() {
+    for chain in Chain::BOTH {
+        let fx = fixture(chain);
+        let (payment, id) = own_payment(&fx, chain);
+
+        let mut script = ChainScript::new(chain, 1);
+        script.htlc = Some((id.clone(), STATE_REFUNDED, 5_000, 5_001));
+        script.install(&fx);
+        assert_eq!(gate(&fx, &payment), Ok(crate::CanRefundHtlc::CanRefundNow));
+
+        // Completed, even past its expiry height.
+        for height in [1, 9_000] {
+            let mut script = ChainScript::new(chain, height);
+            script.htlc = Some((id.clone(), STATE_COMPLETED, 5_000, 5_001));
+            script.install(&fx);
+            assert!(
+                matches!(gate(&fx, &payment), Ok(crate::CanRefundHtlc::HaveToWait(_))),
+                "{height}"
+            );
+        }
+    }
+}
+
+#[test]
+fn tm_refund_gate_a_record_that_cannot_be_read_is_not_yet() {
+    let chain = Chain::Iris;
+    let fx = fixture(chain);
+    let (payment, id) = own_payment(&fx, chain);
+
+    // The module holds no HTLC.
+    ChainScript::new(chain, 9_000).install(&fx);
+    assert!(matches!(gate(&fx, &payment), Ok(crate::CanRefundHtlc::HaveToWait(_))));
+
+    // The node fails the query.
+    fx.node.answer(|method, params| match method {
+        "abci_info" => Some(json!({ "response": { "data": "t", "version": "0", "app_version": "1",
+                                                  "last_block_height": "9000", "last_block_app_hash": "" } })),
+        "abci_query" if params["path"] == "/irismod.htlc.Query/HTLC" => {
+            Some(json!({ "__rpc_error": { "code": -32603, "message": "private-node.example" } }))
+        },
+        _ => None,
+    });
+    assert!(matches!(gate(&fx, &payment), Ok(crate::CanRefundHtlc::HaveToWait(_))));
+
+    // An open record whose height cannot be read.
+    fx.node.answer(move |method, params| match method {
+        "abci_query" if params["path"] == chain.query_path() => Some(htlc_answer_with_secret(
+            chain,
+            &id,
+            STATE_OPEN,
+            hex::encode(secret_hash()),
+            100,
+            0,
+            "",
+        )),
+        _ => None,
+    });
+    assert!(matches!(gate(&fx, &payment), Ok(crate::CanRefundHtlc::HaveToWait(_))));
+
+    // Bytes that are no payment.
+    assert!(matches!(gate(&fx, &[1, 2, 3]), Ok(crate::CanRefundHtlc::HaveToWait(_))));
+}

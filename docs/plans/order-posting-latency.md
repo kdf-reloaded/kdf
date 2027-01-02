@@ -87,6 +87,8 @@ the second time with the beta head first.
   adaptive lifetime. It starts at the coin's `avg_blocktime` (2–600 s; 15 s without one), doubles each time a
   fresh reading repeats the previous one, caps at 600 s and resets on a change. A chain with a fixed gas
   floor therefore converges to one reading per 10 minutes without configuration (ch.38 R38.6.6k).
+  *Later (maintainer decision of 2026-12-31):* the lower bound of the start is 15 s, not 2 s (ch.38, status note
+  of 2026-12-31 after R38.6.6k).
 - **Relay fee and block count (2026-10-28).** The forced minimum relay fee is cached across requests like
   the fee estimate. `blockchain.headers.subscribe`, this client's block-count read, spreads like the other
   reads. An invalid `electrum_spread_reads` warns and is taken as `true`.

@@ -372,6 +372,7 @@ pub enum FoundSwapTxSpend {
     /// identifier of R14.
     RefundedWithoutTx,
 }
+#[derive(Debug, PartialEq)]
 pub enum CanRefundHtlc {
     CanRefundNow,
     // returns the number of seconds to sleep before HTLC becomes refundable
@@ -1621,8 +1622,9 @@ pub type ValidateTakerPaymentSpendPreimageResult = MmResult<(), ValidateTakerPay
 pub enum FundingTxSpend<T: ParseCoinAssocTypes + ?Sized> {
     /// Funding was refunded via the timelock path.
     RefundedTimelock(T::Tx),
-    /// Funding was refunded via the taker secret path.
-    RefundedSecret { tx: T::Tx, secret: [u8; 32] },
+    /// Funding was refunded via the taker secret path. `secret` is the taker's secret when the spend carries a push
+    /// that matches the taker's secret hash, and `None` when it does not.
+    RefundedSecret { tx: T::Tx, secret: Option<[u8; 32]> },
     /// Funding was legitimately spent into the taker payment.
     TransferredToTakerPayment(T::Tx),
 }
@@ -1698,8 +1700,14 @@ pub struct ValidateTakerFundingArgs<'a, Coin: ParseCoinAssocTypes + ?Sized> {
     pub maker_secret_hash: &'a [u8],
     pub taker_pub: &'a Coin::Pubkey,
     pub dex_fee: &'a DexFee,
+    /// The premium of the swap record, which the EVM check reads. The UTXO check does not read it: it requires the
+    /// taker payment plus the maker's minimum, [`Self::funding_spend_min_fee`], instead.
     pub premium_amount: BigDecimal,
     pub trading_amount: BigDecimal,
+    /// The least fee the maker takes for the spend of the funding into the taker payment, in coin units, read by
+    /// [`crate::TakerCoinSwapOpsV2::funding_spend_min_fee_v2`]. The UTXO check requires the funding to hold at least
+    /// this much above the volume and the dex fee; the EVM check does not use it.
+    pub funding_spend_min_fee: BigDecimal,
     pub swap_unique_data: &'a [u8],
 }
 /// Arguments for refunding taker payment/funding via timelock.
@@ -1738,6 +1746,10 @@ pub struct GenTakerFundingSpendArgs<'a, Coin: ParseCoinAssocTypes + ?Sized> {
     pub taker_secret_hash: &'a [u8],
     pub taker_payment_time_lock: u64,
     pub maker_secret_hash: &'a [u8],
+    /// The dex fee of the swap: the taker payment holds the trading amount and the dex fee's total spend exactly.
+    pub dex_fee: &'a DexFee,
+    /// The trading amount of the swap, in coin units.
+    pub trading_amount: BigDecimal,
 }
 /// Arguments for generating/spending the taker payment.
 pub struct GenTakerPaymentSpendArgs<'a, Coin: ParseCoinAssocTypes + ?Sized> {

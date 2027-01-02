@@ -10,12 +10,12 @@ use super::tendermint_types::*;
 use super::wc_integration::signed_fee_of;
 use crate::utxo::sat_from_big_decimal;
 use crate::utxo::utxo_common::{big_decimal_from_sat, big_decimal_from_sat_unsigned};
-use crate::{BalanceFut, CoinBalance, DexFee, FeeApproxStage, FoundSwapTxSpend, HistorySyncState, MarketCoinOps,
-            MmCoin, NegotiateSwapContractAddrErr, PaymentBlockLock, RawTransactionError, RawTransactionFut,
-            RawTransactionRequest, RawTransactionRes, SignRawTransactionRequest, SignatureError, SignatureResult,
-            SwapOps, TradeFee, TradePreimageError, TradePreimageFut, TradePreimageResult, TradePreimageValue,
-            TransactionDetails, TransactionEnum, TransactionErr, TransactionFut, TransactionType, TxFeeDetails,
-            UnexpectedDerivationMethod, ValidateAddressResult, ValidateFeeArgs, ValidatePaymentInput,
+use crate::{BalanceFut, CanRefundHtlc, CoinBalance, DexFee, FeeApproxStage, FoundSwapTxSpend, HistorySyncState,
+            MarketCoinOps, MmCoin, NegotiateSwapContractAddrErr, PaymentBlockLock, RawTransactionError,
+            RawTransactionFut, RawTransactionRequest, RawTransactionRes, SignRawTransactionRequest, SignatureError,
+            SignatureResult, SwapOps, TradeFee, TradePreimageError, TradePreimageFut, TradePreimageResult,
+            TradePreimageValue, TransactionDetails, TransactionEnum, TransactionErr, TransactionFut, TransactionType,
+            TxFeeDetails, UnexpectedDerivationMethod, ValidateAddressResult, ValidateFeeArgs, ValidatePaymentInput,
             VerificationError, VerificationResult, WatcherOps, WithdrawError, WithdrawFut, WithdrawRequest,
             TENDERMINT_SWAPS_AVAILABLE};
 use bigdecimal::BigDecimal;
@@ -448,6 +448,16 @@ impl SwapOps for TendermintToken {
 
     fn refunds_own_payment_by_chain(&self) -> bool { true }
 
+    /// The refund gate by the module's record of the HTLC (plan `claim-care-by-chain-time`, decision 7).
+    async fn can_refund_htlc_of_payment(
+        &self,
+        payment_tx: &[u8],
+        secret_hash: &[u8],
+        _locktime: u64,
+    ) -> Result<CanRefundHtlc, String> {
+        Ok(self.platform_coin.refund_gate_of_payment(payment_tx, secret_hash).await)
+    }
+
     fn chain_refund_poll_secs(&self) -> f64 { self.platform_coin.block_poll_secs() }
 
     async fn look_at_own_payment_for_chain_refund(
@@ -582,6 +592,9 @@ impl MarketCoinOps for TendermintToken {
 #[allow(unused_variables)]
 impl MmCoin for TendermintToken {
     fn is_asset_chain(&self) -> bool { false }
+
+    /// A token signs with its platform coin's policy (CRD ch.18 R18.11.23a).
+    fn no_local_swap_key(&self) -> bool { self.platform_coin.no_local_swap_key() }
 
     fn swap_evidence_policy(&self) -> crate::SwapEvidencePolicy {
         crate::swap_evidence::effective_policy(

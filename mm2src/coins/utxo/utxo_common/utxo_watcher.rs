@@ -5,8 +5,8 @@
 use super::*;
 use crate::swap_evidence::{self, SwapEvidencePolicy};
 use crate::utxo::claim_fee_raise::UNKNOWN_TRANSACTION_PHRASE;
-use crate::utxo::rpc_clients::{is_daemon_error_code, is_not_in_mempool_error, NativeClient, NativeClientImpl,
-                               SpentOutputInfo, UtxoRpcError};
+use crate::utxo::rpc_clients::{is_daemon_error_code, is_not_in_mempool_error, is_not_in_mempool_rpc_error,
+                               NativeClient, NativeClientImpl, SpentOutputInfo, UtxoRpcError};
 use crate::utxo::zip317::Zip317Bytes;
 use crate::{FeeApproxStage, FoundSwapTxSpend, TransactionEnum, WatcherAnswer, WatcherSearchCursor,
             WatcherSearchForSwapTxSpendInput, WatcherSearchMakerPaymentSpendInput, WatcherSpend, WatcherSpendSearch,
@@ -42,20 +42,21 @@ const NO_MEMPOOL_TRANSACTION_PHRASE: &str = "no such mempool transaction";
 /// or an Electrum server's error that carries one of the daemons' phrases for an unknown transaction (case ignored).
 /// Any other error answer (a daemon still loading its blocks, a rate limit, a server's own error) is not.
 fn fetch_says_not_found(error: &UtxoRpcError) -> bool {
+    if is_not_in_mempool_rpc_error(error) {
+        return true;
+    }
     match error {
-        UtxoRpcError::Transport(e) => is_not_in_mempool_error(e),
         UtxoRpcError::ResponseParseError(e) => {
             let text = e.to_string().to_ascii_lowercase();
-            is_not_in_mempool_error(e)
-                || [
-                    UNKNOWN_TRANSACTION_PHRASE,
-                    NO_INFORMATION_PHRASE,
-                    NO_MEMPOOL_TRANSACTION_PHRASE,
-                ]
-                .iter()
-                .any(|phrase| text.contains(phrase))
+            [
+                UNKNOWN_TRANSACTION_PHRASE,
+                NO_INFORMATION_PHRASE,
+                NO_MEMPOOL_TRANSACTION_PHRASE,
+            ]
+            .iter()
+            .any(|phrase| text.contains(phrase))
         },
-        UtxoRpcError::InvalidResponse(_) | UtxoRpcError::Internal(_) => false,
+        UtxoRpcError::Transport(_) | UtxoRpcError::InvalidResponse(_) | UtxoRpcError::Internal(_) => false,
     }
 }
 
@@ -550,9 +551,15 @@ fn search_answer(spend: WatcherSpend, cursor: Option<WatcherSearchCursor>) -> Re
     Ok(WatcherSpendSearch { spend, cursor })
 }
 
-/// The claim or the refund of a found spend; a spend whose scriptSig selects neither branch is an error.
-fn found_spend(info: SpentOutputInfo, tx_hash_algo: TxHashAlgo) -> Result<WatcherSpend, String> {
-    match found_swap_spend(info, tx_hash_algo)? {
+/// The claim or the refund of a found spend, by the branch its input script takes (CRD ch.51, status note of
+/// 2026-12-30 at the end of §51.6E). `secret_hash` is known for the taker payment. A spend whose input index lies
+/// outside its transaction's inputs is an error.
+fn found_spend(
+    info: SpentOutputInfo,
+    tx_hash_algo: TxHashAlgo,
+    secret_hash: Option<&[u8]>,
+) -> Result<WatcherSpend, String> {
+    match found_swap_spend(info, tx_hash_algo, secret_hash)? {
         FoundSwapTxSpend::Spent(tx) => Ok(WatcherSpend::Claimed(tx)),
         FoundSwapTxSpend::Refunded(tx) => Ok(WatcherSpend::Refunded(tx)),
         // Only an EVM coin answers a refund without its transaction.
@@ -564,9 +571,10 @@ fn found_spend(info: SpentOutputInfo, tx_hash_algo: TxHashAlgo) -> Result<Watche
 fn electrum_spend_answer(
     found: Result<Option<SpentOutputInfo>, String>,
     tx_hash_algo: TxHashAlgo,
+    secret_hash: Option<&[u8]>,
 ) -> Result<WatcherSpend, String> {
     match found {
-        Ok(Some(info)) => found_spend(info, tx_hash_algo),
+        Ok(Some(info)) => found_spend(info, tx_hash_algo, secret_hash),
         Ok(None) => Ok(WatcherSpend::NotSpent),
         Err(e) if swap_evidence::is_undetermined(&e) => Ok(WatcherSpend::Undetermined(e)),
         Err(e) => Err(e),
@@ -594,7 +602,15 @@ async fn watcher_output_spend(
     cursor: Option<WatcherSearchCursor>,
 ) -> Result<WatcherSpendSearch, String> {
     if let UtxoRpcClientEnum::Native(client) = &coin.rpc_client {
-        return native_watcher_spend_search(client, coin.tx_hash_algo, payment, search_from_block, cursor).await;
+        return native_watcher_spend_search(
+            client,
+            coin.tx_hash_algo,
+            payment,
+            secret_hash,
+            search_from_block,
+            cursor,
+        )
+        .await;
     }
     // The watcher refunds on "not spent": it needs the agreement the node's own payment needs (own payment = true).
     let found = match evidence_nodes(coin, policy) {
@@ -622,7 +638,7 @@ async fn watcher_output_spend(
                 .await
         },
     };
-    search_answer(electrum_spend_answer(found, coin.tx_hash_algo)?, None)
+    search_answer(electrum_spend_answer(found, coin.tx_hash_algo, secret_hash)?, None)
 }
 
 /// The watcher's search for a spend of the taker payment (CRD ch.09 §9.10A item 2.2, §9.10B B3). Output 0 must still
@@ -966,6 +982,7 @@ pub(crate) async fn native_watcher_spend_search(
     client: &NativeClient,
     tx_hash_algo: TxHashAlgo,
     payment: &PaymentOutputs,
+    secret_hash: Option<&[u8]>,
     search_from_block: u64,
     cursor: Option<WatcherSearchCursor>,
 ) -> Result<WatcherSpendSearch, String> {
@@ -1009,7 +1026,9 @@ pub(crate) async fn native_watcher_spend_search(
             },
         };
         match block_spend(rpc, tx_hash_algo, &block_hash, payment).await {
-            Ok(BlockSpend::Found(info)) => return search_answer(found_spend(info, tx_hash_algo)?, position),
+            Ok(BlockSpend::Found(info)) => {
+                return search_answer(found_spend(info, tx_hash_algo, secret_hash)?, position)
+            },
             Ok(BlockSpend::Nothing) => {
                 position = Some(WatcherSearchCursor {
                     next_height: height + 1,
@@ -1022,7 +1041,7 @@ pub(crate) async fn native_watcher_spend_search(
     }
 
     match mempool_spend(rpc, tx_hash_algo, payment).await {
-        Ok(Some(info)) => search_answer(found_spend(info, tx_hash_algo)?, position),
+        Ok(Some(info)) => search_answer(found_spend(info, tx_hash_algo, secret_hash)?, position),
         // Spent, and the spend is neither in the blocks read nor in the mempool: a block found between the reads, or
         // a reorganization. Never "not spent".
         Ok(None) => search_answer(

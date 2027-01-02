@@ -447,6 +447,28 @@ impl CoinsContext {
         })))
     }
 
+    /// Puts the node's fee-estimate cache (CRD ch.38 R38.6.6j) and its EVM read cache (CRD ch.35, status note of
+    /// 2026-12-27 after T35.69) on the given clock, in milliseconds. Meant for tests that drive simulated time.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn use_test_clock(&self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) {
+        let fee_clock = clock.clone();
+        self.fee_estimate_cache.use_test_clock(move || fee_clock());
+        self.evm_read_cache.use_test_clock(move || clock());
+    }
+
+    /// Drops the EVM read cache's entries of `platform` and starts its settle time, as an own broadcast of the platform
+    /// does (CRD ch.35, status note of 2026-12-27 after T35.69, item 3). Meant for tests.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn drop_evm_reads_after_broadcast(&self, platform: &str) { self.evm_read_cache.drop_after_broadcast(platform) }
+
+    /// The wakes of the maker balance watch of the EVM platform `platform` (CRD ch.35, status note of 2027-01-01 after
+    /// T35.78, item 9): one message each time `my_balance` with `fresh: true` stored an amount of the platform that
+    /// differs from the one stored before, or where none was stored (as after an own broadcast), at most one per 5
+    /// seconds. A later call replaces the channel, so only the latest watch of the platform is woken.
+    pub fn evm_balance_wakes(&self, platform: &str) -> futures::channel::mpsc::UnboundedReceiver<()> {
+        self.evm_read_cache.balance_wakes(platform)
+    }
+
     /// Waits until no other activation of any of `tickers` is running and returns the guard that holds their
     /// activation locks (CRD ch.55 R55.1.12).
     ///

@@ -154,7 +154,9 @@ pub(crate) fn compute_dex_fee_with_taker_pubkey_from_coin(
 /// CRD ch.16 R12B: on the version-two protocol only, if either coin's ticker
 /// is in the network's version-two no-fee ticker set, every version-two
 /// dex-fee computation MUST yield `NoFee`, before any step of R7. Empty on
-/// netid 6133; `["KMD"]` on netid 8762.
+/// both production networks: Reloaded does not apply R12B on netid 8762, so a
+/// version-two KMD pair pays the version-one dex fee (see the ch.16 note of
+/// 2027-01-01 after R12B). The check stays as the hook for a later network.
 fn v2_ticker_exemption_applies(net_cfg: &dyn NetConfig, maker_coin: &str, taker_coin: &str) -> bool {
     let no_fee_tickers = net_cfg.no_fee_tickers_v2();
     no_fee_tickers.contains(&maker_coin) || no_fee_tickers.contains(&taker_coin)
@@ -221,9 +223,9 @@ pub(crate) fn compute_dex_fee_v2_from_coin(
 mod tests {
     use super::{compute_dex_fee, compute_dex_fee_v2, compute_dex_fee_v2_with_taker_pubkey,
                 compute_dex_fee_with_taker_pubkey};
-    use coins::{DexFee, MarketCoinOps, MmCoinEnum, TestCoin};
-    use common::mm_number::{BigDecimal, MmNumber};
-    use mm2_net_config::net_config_or_panic;
+    use coins::{DexFee, DexFeeBurnDestination, MarketCoinOps, MmCoin, MmCoinEnum, TestCoin};
+    use common::mm_number::{BigDecimal, BigRational, MmNumber};
+    use mm2_net_config::{net_config_or_panic, NetConfig};
     use mocktopus::mocking::*;
 
     fn mock_min_tx_amount() { TestCoin::min_tx_amount.mock_safe(|_| MockResult::Return(BigDecimal::from(0))); }
@@ -337,8 +339,8 @@ mod tests {
 
     /// CRD ch.16 T4B. The V2 maker- and taker-side dex-fee decision point is
     /// `compute_dex_fee_v2_with_taker_pubkey`, now wired into every V2 call
-    /// site (see `t16_4b` below); for a non-KMD pair (so ch.16 R12B does not
-    /// apply) and a taker key equal to the network waiver key, it MUST yield
+    /// site (see `t16_4b` below); for a non-KMD pair and a taker key equal to
+    /// the network waiver key, it MUST yield
     /// `NoFee` on both production netids (ch.16 R7, R12A).
     #[test]
     fn t4b_v2_dex_fee_decision_point_waives_fee_for_burn_pubkey_both_netids() {
@@ -356,65 +358,168 @@ mod tests {
         }
     }
 
-    /// CRD ch.16 T5 -- version-two ticker exemption (R12B). On netid 8762, a
-    /// version-two swap with KMD as the taker coin, and separately as the
-    /// maker coin, MUST yield `NoFee` in both the pubkey-blind estimate and
-    /// the pubkey-aware value (both roles, both before and after
-    /// negotiation). On netid 6133 the same pairs MUST yield `Standard`. On
-    /// netid 8762 the *legacy* (non-V2) computation for the same pair MUST
-    /// still yield the chapter-08 R8 descriptor -- R12B never applies to the
-    /// legacy protocol.
-    #[test]
-    fn t5_v2_ticker_exemption_applies_to_both_roles_both_forms() {
+    /// A taker coin that burns directly when its ticker is KMD, as the UTXO
+    /// KMD coin does, with a zero coin minimum.
+    fn mock_kmd_burns_directly() {
         mock_min_tx_amount();
+        TestCoin::should_burn_directly.mock_safe(|coin| MockResult::Return(coin.ticker() == "KMD"));
+    }
+
+    /// Reloaded does not apply the version-two ticker exemption of ch.16
+    /// R12B (the ch.16 note of 2027-01-01 after R12B). On netid 8762 a
+    /// version-two swap with KMD as the taker coin gets the KMD burn form at
+    /// the discounted rate, equal to the version-one value for the same pair
+    /// and amount, in both the pubkey-blind estimate and the pubkey-aware
+    /// value with an ordinary key. With KMD as the maker coin the version-two
+    /// value equals the version-one value too.
+    #[test]
+    fn v2_kmd_pair_on_8762_pays_the_v1_dex_fee_both_roles_both_forms() {
+        mock_kmd_burns_directly();
+        let net_cfg = net_config_or_panic(8762);
         let trade_amount = MmNumber::from("1");
-        let some_pubkey = vec![0x02; 33];
+        let ordinary_pubkey = vec![0x02; 33];
+        let discounted_total = &trade_amount * &MmNumber::from((9, 7770));
 
-        // KMD as taker coin.
+        // KMD as the taker coin.
         let kmd_taker = MmCoinEnum::Test(TestCoin::new("KMD"));
-        // KMD as maker coin (taker coin is an arbitrary non-KMD ticker).
+        let v1_blind = compute_dex_fee(net_cfg, &kmd_taker, "DOC", &trade_amount);
+        let v1_aware = compute_dex_fee_with_taker_pubkey(net_cfg, &kmd_taker, "DOC", &trade_amount, &ordinary_pubkey);
+        let v2_blind = compute_dex_fee_v2(net_cfg, &kmd_taker, "DOC", &trade_amount);
+        let v2_aware =
+            compute_dex_fee_v2_with_taker_pubkey(net_cfg, &kmd_taker, "DOC", &trade_amount, &ordinary_pubkey);
+        assert!(
+            matches!(&v2_aware, DexFee::WithBurn {
+                burn_destination: DexFeeBurnDestination::KmdOpReturn,
+                ..
+            }),
+            "8762 v2 aware, KMD taker: the fee must be the KMD burn form"
+        );
+        assert!(
+            v2_aware.total_spend_amount() == discounted_total,
+            "8762 v2 aware, KMD taker: the total must be at the discounted rate"
+        );
+        assert!(v2_blind == v1_blind, "8762 blind, KMD taker: v2 must equal v1");
+        assert!(v2_aware == v1_aware, "8762 aware, KMD taker: v2 must equal v1");
+        assert!(
+            v2_blind == v2_aware,
+            "8762 KMD taker: the blind and aware v2 values must agree"
+        );
+
+        // KMD as the maker coin (the taker coin is an ordinary non-KMD ticker).
         let non_kmd_taker = MmCoinEnum::Test(TestCoin::new("MARTY"));
+        let v1_blind = compute_dex_fee(net_cfg, &non_kmd_taker, "KMD", &trade_amount);
+        let v1_aware =
+            compute_dex_fee_with_taker_pubkey(net_cfg, &non_kmd_taker, "KMD", &trade_amount, &ordinary_pubkey);
+        let v2_blind = compute_dex_fee_v2(net_cfg, &non_kmd_taker, "KMD", &trade_amount);
+        let v2_aware =
+            compute_dex_fee_v2_with_taker_pubkey(net_cfg, &non_kmd_taker, "KMD", &trade_amount, &ordinary_pubkey);
+        assert!(v2_blind != DexFee::NoFee, "8762 blind, KMD maker: v2 must not be NoFee");
+        assert!(v2_blind == v1_blind, "8762 blind, KMD maker: v2 must equal v1");
+        assert!(v2_aware == v1_aware, "8762 aware, KMD maker: v2 must equal v1");
+    }
 
-        let net_cfg_8762 = net_config_or_panic(8762);
-        assert_eq!(
-            compute_dex_fee_v2(net_cfg_8762, &kmd_taker, "DOC", &trade_amount),
-            DexFee::NoFee,
-            "8762 blind, KMD taker"
-        );
-        assert_eq!(
-            compute_dex_fee_v2_with_taker_pubkey(net_cfg_8762, &kmd_taker, "DOC", &trade_amount, &some_pubkey),
-            DexFee::NoFee,
-            "8762 aware, KMD taker"
-        );
-        assert_eq!(
-            compute_dex_fee_v2(net_cfg_8762, &non_kmd_taker, "KMD", &trade_amount),
-            DexFee::NoFee,
-            "8762 blind, KMD maker"
-        );
-        assert_eq!(
-            compute_dex_fee_v2_with_taker_pubkey(net_cfg_8762, &non_kmd_taker, "KMD", &trade_amount, &some_pubkey),
-            DexFee::NoFee,
-            "8762 aware, KMD maker"
-        );
+    /// Netid 6133 is unchanged: a version-two swap with KMD on either side
+    /// gets the standard form, equal to the version-one value.
+    #[test]
+    fn v2_kmd_pair_on_6133_pays_the_v1_standard_fee_both_roles_both_forms() {
+        mock_kmd_burns_directly();
+        let net_cfg = net_config_or_panic(6133);
+        let trade_amount = MmNumber::from("1");
+        let ordinary_pubkey = vec![0x02; 33];
 
-        let net_cfg_6133 = net_config_or_panic(6133);
-        assert!(!matches!(
-            compute_dex_fee_v2(net_cfg_6133, &kmd_taker, "DOC", &trade_amount),
-            DexFee::NoFee
-        ));
-        assert!(!matches!(
-            compute_dex_fee_v2_with_taker_pubkey(net_cfg_6133, &kmd_taker, "DOC", &trade_amount, &some_pubkey),
-            DexFee::NoFee
-        ));
+        let kmd_taker = MmCoinEnum::Test(TestCoin::new("KMD"));
+        let non_kmd_taker = MmCoinEnum::Test(TestCoin::new("MARTY"));
+        for (taker_coin, maker_coin) in [(&kmd_taker, "DOC"), (&non_kmd_taker, "KMD")] {
+            let v1_blind = compute_dex_fee(net_cfg, taker_coin, maker_coin, &trade_amount);
+            let v1_aware =
+                compute_dex_fee_with_taker_pubkey(net_cfg, taker_coin, maker_coin, &trade_amount, &ordinary_pubkey);
+            let v2_blind = compute_dex_fee_v2(net_cfg, taker_coin, maker_coin, &trade_amount);
+            let v2_aware =
+                compute_dex_fee_v2_with_taker_pubkey(net_cfg, taker_coin, maker_coin, &trade_amount, &ordinary_pubkey);
+            assert!(
+                matches!(v2_aware, DexFee::Standard(_)),
+                "6133 v2 aware, KMD pair: the fee must be the standard form"
+            );
+            assert!(v2_blind == v1_blind, "6133 blind, KMD pair: v2 must equal v1");
+            assert!(v2_aware == v1_aware, "6133 aware, KMD pair: v2 must equal v1");
+        }
+    }
 
-        // Legacy (non-V2) protocol on 8762 with the same taker coin MUST NOT
-        // apply the V2-only exemption -- `compute_dex_fee` (not the `_v2_`
-        // wrapper) never yields `NoFee` from a ticker match alone.
-        let legacy_fee = compute_dex_fee(net_cfg_8762, &kmd_taker, "DOC", &trade_amount);
-        assert_ne!(
-            legacy_fee,
-            DexFee::NoFee,
-            "legacy protocol must not apply the V2 ticker exemption"
+    /// Netid 8762 with a non-empty version-two no-fee ticker set, for the
+    /// hook test below: every other parameter is netid 8762's.
+    struct Netid8762WithKmdV2Exemption;
+
+    impl NetConfig for Netid8762WithKmdV2Exemption {
+        fn netid(&self) -> u16 { net_config_or_panic(8762).netid() }
+
+        fn network_name(&self) -> &'static str { net_config_or_panic(8762).network_name() }
+
+        fn dex_fee_addr_pubkey(&self) -> &'static str { net_config_or_panic(8762).dex_fee_addr_pubkey() }
+
+        fn dex_fee_addr_raw_pubkey(&self) -> &'static [u8] { net_config_or_panic(8762).dex_fee_addr_raw_pubkey() }
+
+        fn dex_fee_z_addr(&self) -> &'static str { net_config_or_panic(8762).dex_fee_z_addr() }
+
+        fn dex_fee_pubkey_ed25519(&self) -> &'static str { net_config_or_panic(8762).dex_fee_pubkey_ed25519() }
+
+        fn dex_fee_rate(&self) -> BigRational { net_config_or_panic(8762).dex_fee_rate() }
+
+        fn fee_discount_tickers(&self) -> &'static [&'static str] { net_config_or_panic(8762).fee_discount_tickers() }
+
+        fn dex_fee_rate_discounted(&self) -> BigRational { net_config_or_panic(8762).dex_fee_rate_discounted() }
+
+        fn dex_fee_min_threshold(&self) -> BigRational { net_config_or_panic(8762).dex_fee_min_threshold() }
+
+        fn burn_enabled(&self) -> bool { net_config_or_panic(8762).burn_enabled() }
+
+        fn dex_fee_share(&self) -> BigRational { net_config_or_panic(8762).dex_fee_share() }
+
+        fn burn_addr_pubkey(&self) -> &'static str { net_config_or_panic(8762).burn_addr_pubkey() }
+
+        fn burn_addr_raw_pubkey(&self) -> &'static [u8] { net_config_or_panic(8762).burn_addr_raw_pubkey() }
+
+        fn no_fee_tickers_v2(&self) -> &'static [&'static str] { &["KMD"] }
+
+        fn seed_nodes(&self) -> &'static [&'static str] { net_config_or_panic(8762).seed_nodes() }
+    }
+
+    /// The version-two no-fee ticker hook still works: a network whose
+    /// `no_fee_tickers_v2` lists a ticker gets `NoFee` from both version-two
+    /// functions for a pair with that ticker on either side, while the
+    /// version-one functions and a pair without the ticker still pay.
+    #[test]
+    fn v2_no_fee_ticker_hook_gives_nofee_for_a_listed_ticker() {
+        mock_kmd_burns_directly();
+        let net_cfg = &Netid8762WithKmdV2Exemption;
+        let trade_amount = MmNumber::from("1");
+        let ordinary_pubkey = vec![0x02; 33];
+
+        let kmd_taker = MmCoinEnum::Test(TestCoin::new("KMD"));
+        let non_kmd_taker = MmCoinEnum::Test(TestCoin::new("MARTY"));
+        for (taker_coin, maker_coin) in [(&kmd_taker, "DOC"), (&non_kmd_taker, "KMD")] {
+            assert!(
+                compute_dex_fee_v2(net_cfg, taker_coin, maker_coin, &trade_amount) == DexFee::NoFee,
+                "hook, blind: a listed ticker must give NoFee on v2"
+            );
+            assert!(
+                compute_dex_fee_v2_with_taker_pubkey(net_cfg, taker_coin, maker_coin, &trade_amount, &ordinary_pubkey)
+                    == DexFee::NoFee,
+                "hook, aware: a listed ticker must give NoFee on v2"
+            );
+            assert!(
+                compute_dex_fee(net_cfg, taker_coin, maker_coin, &trade_amount) != DexFee::NoFee,
+                "hook, blind: v1 must not apply the v2 ticker set"
+            );
+            assert!(
+                compute_dex_fee_with_taker_pubkey(net_cfg, taker_coin, maker_coin, &trade_amount, &ordinary_pubkey)
+                    != DexFee::NoFee,
+                "hook, aware: v1 must not apply the v2 ticker set"
+            );
+        }
+        assert!(
+            compute_dex_fee_v2_with_taker_pubkey(net_cfg, &non_kmd_taker, "DOC", &trade_amount, &ordinary_pubkey)
+                != DexFee::NoFee,
+            "hook: a pair without a listed ticker must still pay on v2"
         );
     }
 
@@ -429,6 +534,10 @@ mod tests {
     /// `maker_payment_spent_confirmation_timeout_no_longer_falls_back_to_empty_bytes`
     /// documents for T1/D8); this checks the fixed call sites' source shape directly
     /// instead, the same way `t16_4a`/`t16_4b` above do.
+    ///
+    /// `maker_swap_v2.rs` has a fifth site: the best-effort read of the premium of the taker funding for the status
+    /// after a saved maker payment is sent again (`resent_funding_premium`). On `None` it gives no premium; it does
+    /// not abort the state and never panics.
     #[test]
     fn t18_net_config_for_replaces_net_config_or_panic_in_v2_swap_files() {
         let maker_swap_v2 = include_str!("maker_swap_v2.rs");
@@ -446,8 +555,8 @@ mod tests {
             maker_swap_v2
                 .matches("mm2_net_config::net_config_for(sm.ctx.netid())")
                 .count(),
-            4,
-            "maker_swap_v2.rs should have exactly 4 net_config_for call sites (P2.1)"
+            5,
+            "maker_swap_v2.rs should have exactly 5 net_config_for call sites (P2.1 and the resend premium)"
         );
         assert_eq!(
             taker_swap_v2

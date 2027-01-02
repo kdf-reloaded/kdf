@@ -7,6 +7,11 @@ use std::io::{Read, Write};
 /// request it received (the request head and body as lossy text). Returns the port. The serving thread ends with
 /// the test process.
 pub(crate) fn serve(answer: impl Fn(&str) -> Vec<u8> + Send + 'static) -> u16 {
+    serve_bytes(move |request| answer(&String::from_utf8_lossy(request)))
+}
+
+/// [`serve`] for an answer that reads the request as it came: the head and the body as bytes.
+pub(crate) fn serve_bytes(answer: impl Fn(&[u8]) -> Vec<u8> + Send + 'static) -> u16 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
@@ -21,18 +26,18 @@ pub(crate) fn serve(answer: impl Fn(&str) -> Vec<u8> + Send + 'static) -> u16 {
                     break;
                 }
                 request.extend_from_slice(&chunk[..n]);
-                let text = String::from_utf8_lossy(&request).to_ascii_lowercase();
-                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                if let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
                     let length = head
                         .lines()
                         .find_map(|line| line.strip_prefix("content-length: "))
                         .map_or(0, |v| v.trim().parse::<usize>().unwrap());
-                    if body.len() >= length {
+                    if request.len() - end - 4 >= length {
                         break;
                     }
                 }
             }
-            let reply = answer(&String::from_utf8_lossy(&request));
+            let reply = answer(&request);
             // A client that gave up (it read what it needed) is no failure of the stub.
             let _ = stream.write_all(&reply);
         }

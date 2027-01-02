@@ -14,6 +14,9 @@
 //! - [`ReadCacheTimes`] — the lifetime of a coin's entries and its settle time after a broadcast, read once at the
 //!   activation, which validates `balance_cache_secs` with them.
 //! - [`balance_cache_secs_from`] — the `balance_cache_secs` of a coin's entries.
+//! - [`node_balance_cache_settings`] — the node-wide lifetimes, checked at the start, and [`balance_lifetime_secs`],
+//!   the lifetime of a coin in seconds or blocks (CRD ch.35, status note of 2027-01-01 after T35.78, item 8).
+//! - `EvmReadCache::balance_wakes` — the wakes of a platform's maker balance watch after a changed fresh read (item 9).
 //! - The cached reads of an [`EthCoin`]: `balance_units_by_mode`, `platform_balance_units_by_mode`,
 //!   `allowance_by_mode`, `refreshed_balance` (also public, for `my_balance` with `fresh: true`) and
 //!   `drop_cached_reads`.
@@ -32,11 +35,13 @@
 //!   with a shorter settle time (a shorter lifetime) stored it (item 3).
 //! - The lock is never held across an `.await`, and a request is never sent under it.
 
-use super::{error, u256_to_big_decimal, BigDecimal, EthCoin, EthCoinType, Future01CompatExt, MmArc, Web3RpcResult,
-            U256};
+use super::eth_multicall::{read_group, CodeCheck, GroupPlan};
+use super::{error, u256_to_big_decimal, BigDecimal, Bytes, EthCoin, EthCoinType, Future01CompatExt, MmArc,
+            Web3RpcResult, U256};
 use super::{BalanceError, CoinBalance, CoinsContext, ReadMode};
 use common::now_ms;
 use ethereum_types::Address;
+use futures::channel::mpsc::{unbounded, UnboundedReceiver, UnboundedSender};
 use futures::future::{BoxFuture, FutureExt, Shared, WeakShared};
 use mm2_err_handle::prelude::*;
 use parking_lot::Mutex;
@@ -90,6 +95,99 @@ pub(crate) fn settle_ms_from(platform_entry: &Json, lifetime_secs: u64) -> u64 {
     from_blocks.max(MIN_SETTLE_MS).min(lifetime_secs.saturating_mul(1000))
 }
 
+/// The coins-file key of the lifetime of an entry in blocks (CRD ch.35, status note of 2027-01-01 after T35.78, item
+/// 8); a token's own value wins over its platform's.
+pub(crate) const BALANCE_CACHE_BLOCKS_KEY: &str = "balance_cache_blocks";
+/// The `MM2.json` key of the lifetime in seconds of every EVM coin whose entries give no `balance_cache_secs` (item 8).
+pub const NODE_BALANCE_CACHE_SECS_KEY: &str = "evm_balance_cache_secs";
+/// The `MM2.json` key of the lifetime in blocks of every EVM coin whose entries give no `balance_cache_blocks` (item 8).
+pub const NODE_BALANCE_CACHE_BLOCKS_KEY: &str = "evm_balance_cache_blocks";
+/// The shortest lifetime that a number of blocks gives, in seconds (item 8).
+pub(crate) const MIN_BLOCKS_LIFETIME_SECS: u64 = 60;
+/// The longest lifetime that a number of blocks gives, in seconds (item 8).
+pub(crate) const MAX_BLOCKS_LIFETIME_SECS: u64 = 900;
+
+/// A lifetime in seconds under `key`: an integer from 0 to 3600. The error names the key and not the value.
+fn secs_value(key: &str, value: &Json) -> Result<u64, String> {
+    match value.as_u64() {
+        Some(secs) if secs <= MAX_BALANCE_CACHE_SECS => Ok(secs),
+        _ => Err(format!(
+            "{key} must be an integer from 0 to {MAX_BALANCE_CACHE_SECS}, a number of seconds"
+        )),
+    }
+}
+
+/// A lifetime in blocks under `key`: a positive integer. The error names the key and not the value.
+fn blocks_value(key: &str, value: &Json) -> Result<u64, String> {
+    match value.as_u64() {
+        Some(blocks) if blocks > 0 => Ok(blocks),
+        _ => Err(format!("{key} must be a positive integer number of blocks")),
+    }
+}
+
+/// The node-wide lifetimes of `MM2.json` (CRD ch.35, status note of 2027-01-01 after T35.78, item 8):
+/// `evm_balance_cache_secs` and `evm_balance_cache_blocks`, each `None` when not set. Checked when the node starts.
+///
+/// # Errors
+///
+/// A value of the wrong form, naming its key; the node does not start.
+pub fn node_balance_cache_settings(conf: &Json) -> Result<(Option<u64>, Option<u64>), String> {
+    let secs = conf
+        .get(NODE_BALANCE_CACHE_SECS_KEY)
+        .map(|value| secs_value(NODE_BALANCE_CACHE_SECS_KEY, value))
+        .transpose()?;
+    let blocks = conf
+        .get(NODE_BALANCE_CACHE_BLOCKS_KEY)
+        .map(|value| blocks_value(NODE_BALANCE_CACHE_BLOCKS_KEY, value))
+        .transpose()?;
+    Ok((secs, blocks))
+}
+
+/// The seconds of `blocks` blocks of the platform whose coins-file entry is `platform_entry`: `blocks` times its
+/// `avg_blocktime`, at least [`MIN_BLOCKS_LIFETIME_SECS`] and at most [`MAX_BLOCKS_LIFETIME_SECS`]. An `avg_blocktime`
+/// that is absent or not a positive number gives the floor (item 8).
+pub(crate) fn blocks_lifetime_secs(platform_entry: &Json, blocks: u64) -> u64 {
+    platform_entry
+        .get("avg_blocktime")
+        .and_then(Json::as_f64)
+        .filter(|secs| secs.is_finite() && *secs > 0.)
+        // A float-to-integer cast saturates, so a huge product gives the ceiling.
+        .map_or(MIN_BLOCKS_LIFETIME_SECS, |secs| (secs * blocks as f64) as u64)
+        .clamp(MIN_BLOCKS_LIFETIME_SECS, MAX_BLOCKS_LIFETIME_SECS)
+}
+
+/// The lifetime of a coin's balance and allowance entries (CRD ch.35, status note of 2027-01-01 after T35.78, item 8;
+/// maintainer decision of 2027-01-01). `entries` are the coin's own coins-file entry and, for a token, its platform
+/// coin's; `platform_entry` is the platform coin's entry, whose `avg_blocktime` counts the blocks; `node_conf` is the
+/// node's configuration.
+///
+/// For each of `balance_cache_secs` and `balance_cache_blocks` the first of `entries` that carries it gives the value,
+/// else the node's `evm_balance_cache_secs` or `evm_balance_cache_blocks`. When both resolve to a value, the shorter
+/// lifetime wins; when one does, it is the lifetime; when none does, [`DEFAULT_BALANCE_CACHE_SECS`]. 0 seconds is no
+/// cache.
+///
+/// # Errors
+///
+/// A value of the wrong form, naming its key.
+pub(crate) fn balance_lifetime_secs(entries: &[&Json], platform_entry: &Json, node_conf: &Json) -> Result<u64, String> {
+    let (node_secs, node_blocks) = node_balance_cache_settings(node_conf)?;
+    let secs = match entries.iter().any(|entry| entry.get(BALANCE_CACHE_KEY).is_some()) {
+        true => Some(balance_cache_secs_from(entries)?),
+        false => node_secs,
+    };
+    let blocks = match entries.iter().find_map(|entry| entry.get(BALANCE_CACHE_BLOCKS_KEY)) {
+        Some(value) => Some(blocks_value(BALANCE_CACHE_BLOCKS_KEY, value)?),
+        None => node_blocks,
+    };
+    let from_blocks = blocks.map(|blocks| blocks_lifetime_secs(platform_entry, blocks));
+    Ok(match (secs, from_blocks) {
+        (Some(secs), Some(from_blocks)) => secs.min(from_blocks),
+        (Some(secs), None) => secs,
+        (None, Some(from_blocks)) => from_blocks,
+        (None, None) => DEFAULT_BALANCE_CACHE_SECS,
+    })
+}
+
 /// The lifetime of a coin's entries and its settle time after a broadcast (item 3), read once at the activation of
 /// the coin and kept on it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -102,20 +200,49 @@ pub(crate) struct ReadCacheTimes {
 
 impl ReadCacheTimes {
     /// The times of a coin from its own coins-file entry `own` and, for a token, its platform coin's entry
-    /// `platform`. The lifetime is the coin's own `balance_cache_secs`, else the platform's, else 60; the settle time
-    /// follows the platform coin's `avg_blocktime` (`own` for a platform coin).
+    /// `platform`, on a node without lifetime keys: [`Self::from_confs_on_node`] with an empty node configuration.
     ///
     /// # Errors
     ///
-    /// An unusable `balance_cache_secs`, as [`balance_cache_secs_from`] names it.
+    /// As [`Self::from_confs_on_node`].
+    #[cfg(test)]
     pub(crate) fn from_confs(own: &Json, platform: Option<&Json>) -> Result<Self, String> {
-        let lifetime_secs = balance_cache_secs_from(&[own, platform.unwrap_or(&Json::Null)])?;
+        Self::from_confs_on_node(own, platform, &Json::Null)
+    }
+
+    /// The times of a coin from its own coins-file entry `own` and, for a token, its platform coin's entry
+    /// `platform`, on a node whose configuration is `node_conf`. The lifetime is [`balance_lifetime_secs`] over the
+    /// coin's entries and `node_conf` (CRD ch.35, status note of 2027-01-01 after T35.78, item 8): with no key set
+    /// anywhere, the coin's own `balance_cache_secs`, else the platform's, else 60. The settle time follows the
+    /// platform coin's `avg_blocktime` (`own` for a platform coin) and is capped at the lifetime.
+    ///
+    /// # Errors
+    ///
+    /// A value of the wrong form of one of the lifetime keys, naming the key.
+    pub(crate) fn from_confs_on_node(own: &Json, platform: Option<&Json>, node_conf: &Json) -> Result<Self, String> {
+        let platform_entry = platform.unwrap_or(own);
+        let lifetime_secs = balance_lifetime_secs(&[own, platform.unwrap_or(&Json::Null)], platform_entry, node_conf)?;
         Ok(ReadCacheTimes {
             lifetime_secs,
-            settle_ms: settle_ms_from(platform.unwrap_or(own), lifetime_secs),
+            settle_ms: settle_ms_from(platform_entry, lifetime_secs),
         })
     }
+
+    /// The times of the order-time gas estimates of the coin (CRD ch.57, status note of 2027-01-01 after R57.5.3b;
+    /// maintainer decision of 2027-01-01): the lifetime [`ORDER_TIME_ESTIMATE_SECS`] in place of the balance lifetime,
+    /// with the coin's settle time after a broadcast.
+    pub(crate) fn for_order_time_estimates(self) -> Self {
+        ReadCacheTimes {
+            lifetime_secs: ORDER_TIME_ESTIMATE_SECS,
+            settle_ms: self.settle_ms,
+        }
+    }
 }
+
+/// The lifetime of an order-time gas estimate in the cache, in seconds (CRD ch.57, status note of 2027-01-01 after
+/// R57.5.3b): the `approve` of an order-time sender fee and the taker-fee send of an order-time quote. Such an estimate
+/// follows the contract's code and the token's state rather than the balance, and an own broadcast still drops it.
+pub(crate) const ORDER_TIME_ESTIMATE_SECS: u64 = 600;
 
 impl Default for ReadCacheTimes {
     /// The times of a coin with no coins-file entry: a lifetime of 60 seconds and a settle time of 15 seconds.
@@ -138,6 +265,21 @@ pub(crate) enum ReadKey {
         token: Address,
         spender: Address,
     },
+    /// The raw gas estimate of an ERC-20 `approve` that `owner` sends to the token whose contract is `token`, for
+    /// `spender` (CRD ch.57, status note of 2026-12-31 after R57.5.3b): the approve part of an order-time sender fee.
+    ApproveEstimate {
+        owner: Address,
+        token: Address,
+        spender: Address,
+    },
+    /// The raw gas estimate of the transfer that `owner` sends to `to`: of the token whose contract is `token`, or of
+    /// the platform coin when `token` is `None` (CRD ch.57, status note of 2026-12-31 after R57.5.3b, item 6): the
+    /// order-time fee of the taker-fee send.
+    SendEstimate {
+        owner: Address,
+        token: Option<Address>,
+        to: Address,
+    },
 }
 
 impl ReadKey {
@@ -145,7 +287,8 @@ impl ReadKey {
     fn token(&self) -> Option<Address> {
         match self {
             ReadKey::Balance { token, .. } => *token,
-            ReadKey::Allowance { token, .. } => Some(*token),
+            ReadKey::Allowance { token, .. } | ReadKey::ApproveEstimate { token, .. } => Some(*token),
+            ReadKey::SendEstimate { token, .. } => *token,
         }
     }
 }
@@ -153,11 +296,33 @@ impl ReadKey {
 /// One request shared by the reads that joined it.
 type FlightFuture<E> = BoxFuture<'static, Result<U256, E>>;
 
+/// The answers of one grouped read, by entry (CRD ch.35, status note of 2027-01-01 after T35.78, item 4); `None` when
+/// the group as a whole failed.
+pub(crate) type GroupAnswer = Option<Arc<HashMap<ReadKey, U256>>>;
+
+/// One grouped read shared by the reads that joined it.
+type GroupFuture = BoxFuture<'static, GroupAnswer>;
+
 /// A stored answer: the amount and the time it was read, in milliseconds of the cache's clock.
 #[derive(Clone, Copy, Debug)]
 struct Entry {
     amount: U256,
     read_ms: u64,
+}
+
+/// What a platform's session knows of its grouped reads (CRD ch.35, status note of 2027-01-01 after T35.78, items 1
+/// and 2). A broadcast drop keeps it; the platform's disable and registration end it.
+#[derive(Default)]
+struct PlatformSession {
+    /// The Multicall3 address of the platform's coins-file entry, once read.
+    multicall3: Option<Option<Address>>,
+    code: CodeCheck,
+    /// When a grouped read as a whole failed last, in milliseconds of the cache's clock: for one lifetime after it the
+    /// entries are read one by one (item 5), so that a node that fails the group is not asked for it by every read.
+    group_failed_ms: Option<u64>,
+    /// The entries whose inner call failed in the last grouped read that answered, with the time of that read: for one
+    /// lifetime after it such an entry is read alone and starts no grouped read of its own (item 5).
+    inner_failed: HashMap<ReadKey, u64>,
 }
 
 /// The entries of one platform, the requests in flight, and the generation.
@@ -171,6 +336,10 @@ struct PlatformReads {
     /// The request in flight for an entry: its number and a weak handle of the shared request, as a
     /// `WeakShared<FlightFuture<E>>` of the error type of the entry's kind.
     flights: HashMap<ReadKey, (u64, Box<dyn Any + Send + Sync>)>,
+    /// The grouped read in flight: its number, the entries it answers and a weak handle of it. One at a time per
+    /// platform (CRD ch.35, status note of 2027-01-01 after T35.78, item 4).
+    group: Option<(u64, Vec<ReadKey>, WeakShared<GroupFuture>)>,
+    session: PlatformSession,
 }
 
 impl PlatformReads {
@@ -179,6 +348,22 @@ impl PlatformReads {
         self.generation += 1;
         self.entries.clear();
         self.flights.clear();
+        self.group = None;
+    }
+
+    /// The amount of `key` when its entry is young for the lifetime of `times`, was read after the settle time of
+    /// `times` after the latest broadcast drop.
+    fn usable(&self, key: &ReadKey, now: u64, times: ReadCacheTimes) -> Option<U256> {
+        let broadcast_ms = self.broadcast_ms;
+        self.entries.get(key).and_then(|entry| {
+            let young = now
+                .checked_sub(entry.read_ms)
+                .is_some_and(|age| age < times.lifetime_secs.saturating_mul(1000));
+            // An entry that a coin with a shorter settle time stored within this coin's settle time after the
+            // latest broadcast drop is a miss for this coin (item 3).
+            let settled = broadcast_ms.is_none_or(|at| entry.read_ms >= at.saturating_add(times.settle_ms));
+            (young && settled).then_some(entry.amount)
+        })
     }
 
     /// Whether `now` is within the settle time `settle_ms` after the latest broadcast drop (item 3).
@@ -204,6 +389,19 @@ pub(crate) struct EvmReadCache {
     clock: parking_lot::RwLock<Arc<dyn Fn() -> u64 + Send + Sync>>,
     next_flight: AtomicU64,
     platforms: Mutex<HashMap<String, PlatformReads>>,
+    /// The wake of the maker balance watch of each platform (CRD ch.35, status note of 2027-01-01 after T35.78, item
+    /// 9). No drop touches it.
+    wakes: Mutex<HashMap<String, BalanceWake>>,
+}
+
+/// The shortest time between two wakes of the balance watch of one platform, in milliseconds (item 9).
+pub(crate) const MIN_WAKE_GAP_MS: u64 = 5_000;
+
+/// The wake of the balance watch of one platform: the channel of the running watch and the time of the last wake.
+#[derive(Default)]
+struct BalanceWake {
+    watch: Option<UnboundedSender<()>>,
+    last_ms: Option<u64>,
 }
 
 impl Default for EvmReadCache {
@@ -212,6 +410,7 @@ impl Default for EvmReadCache {
             clock: parking_lot::RwLock::new(Arc::new(now_ms)),
             next_flight: AtomicU64::new(0),
             platforms: Mutex::new(HashMap::new()),
+            wakes: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -219,7 +418,7 @@ impl Default for EvmReadCache {
 impl EvmReadCache {
     /// Puts the cache on the given clock, in milliseconds. A clock that steps back makes an entry older than any
     /// lifetime.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-helpers"))]
     pub(crate) fn use_test_clock(&self, clock: impl Fn() -> u64 + Send + Sync + 'static) {
         *self.clock.write() = Arc::new(clock);
     }
@@ -251,18 +450,9 @@ impl EvmReadCache {
             let mut platforms = self.platforms.lock();
             let reads = platforms.entry(platform.to_owned()).or_default();
             let now = self.now();
-            let broadcast_ms = reads.broadcast_ms;
             if reads.settling(now, times.settle_ms) {
                 Lookup::Alone(fetch)
-            } else if let Some(amount) = reads.entries.get(&key).and_then(|entry| {
-                let young = now
-                    .checked_sub(entry.read_ms)
-                    .is_some_and(|age| age < times.lifetime_secs.saturating_mul(1000));
-                // An entry that a coin with a shorter settle time stored within this coin's settle time after the
-                // latest broadcast drop is a miss for this coin (item 3).
-                let settled = broadcast_ms.is_none_or(|at| entry.read_ms >= at.saturating_add(times.settle_ms));
-                (young && settled).then_some(entry.amount)
-            }) {
+            } else if let Some(amount) = reads.usable(&key, now, times) {
                 Lookup::Stored(amount)
             } else {
                 let joined = reads
@@ -283,9 +473,23 @@ impl EvmReadCache {
         }
     }
 
+    /// The amount of the entry `key` of `platform` when [`Self::read`] would use it now, without waiting and without
+    /// a request.
+    pub(crate) fn young(&self, platform: &str, key: &ReadKey, times: ReadCacheTimes) -> Option<U256> {
+        let now = self.now();
+        let platforms = self.platforms.lock();
+        let reads = platforms.get(platform)?;
+        if reads.settling(now, times.settle_ms) {
+            return None;
+        }
+        reads.usable(key, now, times)
+    }
+
     /// A read that sends its request whatever the cache holds and stores its answer as a new entry (item 6,
     /// `my_balance` with `fresh: true`), under the same generation rule as [`Self::read`]. With a lifetime of 0, and
-    /// for a read that starts within the settle time after a broadcast drop (item 3), nothing is stored.
+    /// for a read that starts within the settle time after a broadcast drop (item 3), nothing is stored. A stored
+    /// answer that differs from the amount stored before, or that no entry held before (as after a broadcast drop),
+    /// wakes the platform's balance watch (CRD ch.35, status note of 2027-01-01 after T35.78, item 9).
     pub(crate) async fn refresh<E, F>(
         &self,
         platform: &str,
@@ -304,9 +508,99 @@ impl EvmReadCache {
         };
         let outcome = fetch.await;
         if let (Ok(amount), true) = (&outcome, times.lifetime_secs > 0 && !settling) {
-            self.store(platform, key, generation, *amount);
+            if self.store(platform, key, generation, *amount) {
+                self.wake_balance_watch(platform);
+            }
         }
         outcome
+    }
+
+    /// The refresh of `key` by one grouped read of the whole group `plan` (CRD ch.35, status note of 2027-01-01 after
+    /// T35.78, item 9; maintainer decision of 2027-01-01): `my_balance` with `fresh: true` on a platform with a group.
+    /// Every answer of the group is stored as a new entry under the generation rule, and a stored answer that differs
+    /// from the amount stored before, or that no entry held before, wakes the platform's balance watch. As [`Self::refresh`], `single` alone is read
+    /// with a lifetime of 0, within the settle time after a broadcast drop (nothing is stored), and for an entry the
+    /// group does not answer. As [`Self::read_grouped`], `single` alone is read for one lifetime after the group as a
+    /// whole failed, or after the inner call of `key` did; a group that fails now, or whose inner call of `key` fails,
+    /// falls back to `single` (item 5).
+    pub(crate) async fn refresh_grouped<E, F>(
+        &self,
+        platform: &str,
+        key: ReadKey,
+        times: ReadCacheTimes,
+        plan: GroupPlan,
+        single: F,
+    ) -> Result<U256, E>
+    where
+        F: Future<Output = Result<U256, E>>,
+    {
+        let (generation, grouped) = {
+            let now = self.now();
+            let mut platforms = self.platforms.lock();
+            let reads = platforms.entry(platform.to_owned()).or_default();
+            let backing_off = [
+                reads.session.group_failed_ms,
+                reads.session.inner_failed.get(&key).copied(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|at| now.saturating_sub(at) < times.lifetime_secs.saturating_mul(1000));
+            let grouped = times.lifetime_secs > 0
+                && !reads.settling(now, times.settle_ms)
+                && !backing_off
+                && plan.keys().contains(&key);
+            (reads.generation, grouped)
+        };
+        if !grouped {
+            return self.refresh(platform, key, times, single).await;
+        }
+        let keys = plan.keys();
+        let Some(answers) = read_group(plan).await else {
+            self.note_group_failed(platform);
+            return self.refresh(platform, key, times, single).await;
+        };
+        let failed: Vec<ReadKey> = keys.iter().filter(|key| !answers.contains_key(key)).copied().collect();
+        self.note_inner_failed(platform, &failed);
+        let mut changed = false;
+        for (entry, amount) in &answers {
+            changed |= self.store(platform, *entry, generation, *amount);
+        }
+        if changed {
+            self.wake_balance_watch(platform);
+        }
+        match answers.get(&key) {
+            Some(amount) => Ok(*amount),
+            None => self.refresh(platform, key, times, single).await,
+        }
+    }
+
+    /// The wakes of the maker balance watch of `platform` (item 9): one message per wake. A later call replaces the
+    /// channel, so the watch of an older generation gets no more wakes.
+    pub(crate) fn balance_wakes(&self, platform: &str) -> UnboundedReceiver<()> {
+        let (sender, receiver) = unbounded();
+        self.wakes.lock().entry(platform.to_owned()).or_default().watch = Some(sender);
+        receiver
+    }
+
+    /// Wakes the balance watch of `platform` for one poll now, unless it was woken within the last
+    /// [`MIN_WAKE_GAP_MS`] or no watch listens (item 9). A change within the gap is seen by that wake's poll or by the
+    /// next regular one.
+    fn wake_balance_watch(&self, platform: &str) {
+        let now = self.now();
+        let mut wakes = self.wakes.lock();
+        let Some(wake) = wakes.get_mut(platform) else {
+            return;
+        };
+        if wake.last_ms.is_some_and(|at| now.saturating_sub(at) < MIN_WAKE_GAP_MS) {
+            return;
+        }
+        if wake
+            .watch
+            .as_ref()
+            .is_some_and(|watch| watch.unbounded_send(()).is_ok())
+        {
+            wake.last_ms = Some(now);
+        }
     }
 
     /// Starts the shared request of `key` and records it in `reads`. Called with the lock held; nothing is sent yet.
@@ -347,13 +641,184 @@ impl EvmReadCache {
     }
 
     /// Stores `amount` as the entry `key` of `platform`, unless a drop raised the generation since `generation`.
-    fn store(&self, platform: &str, key: ReadKey, generation: u64, amount: U256) {
+    /// `true` when it was stored in place of an entry of another amount, whatever that entry's age, or where no entry
+    /// was held, as after a broadcast drop (item 9).
+    fn store(&self, platform: &str, key: ReadKey, generation: u64, amount: U256) -> bool {
         let now = self.now();
         let mut platforms = self.platforms.lock();
         let reads = platforms.entry(platform.to_owned()).or_default();
-        if reads.generation == generation {
-            reads.entries.insert(key, Entry { amount, read_ms: now });
+        if reads.generation != generation {
+            return false;
         }
+        reads
+            .entries
+            .insert(key, Entry { amount, read_ms: now })
+            .is_none_or(|before| before.amount != amount)
+    }
+
+    /// A cached read of `key` that, on a miss, fills the group `plan` of the platform in one grouped read (CRD ch.35,
+    /// status note of 2027-01-01 after T35.78, item 4). The rules of [`Self::read`] hold: a young entry is used, within
+    /// the settle time `single` is sent alone and stores nothing, and a lifetime of 0 sends `single`. A miss joins the
+    /// grouped read in flight when it answers `key`, else the request of `key` in flight, else starts a grouped read of
+    /// the whole group; there is one grouped read in flight per platform. Each answer of the group is stored as an entry
+    /// when the platform's generation did not change since the grouped read started. When the group as a whole failed,
+    /// or its inner call of `key` did, `single` is read as [`Self::read`] reads it (item 5).
+    pub(crate) async fn read_grouped<E, F>(
+        self: &Arc<Self>,
+        platform: &str,
+        key: ReadKey,
+        times: ReadCacheTimes,
+        plan: GroupPlan,
+        single: F,
+    ) -> Result<U256, E>
+    where
+        E: Clone + Send + Sync + 'static,
+        F: Future<Output = Result<U256, E>> + Send + 'static,
+    {
+        if times.lifetime_secs == 0 {
+            return single.await;
+        }
+        enum Step {
+            Stored(U256),
+            Group(Shared<GroupFuture>),
+            Single,
+        }
+        let step = {
+            let mut platforms = self.platforms.lock();
+            let reads = platforms.entry(platform.to_owned()).or_default();
+            let now = self.now();
+            if reads.settling(now, times.settle_ms) {
+                Step::Single
+            } else if let Some(amount) = reads.usable(&key, now, times) {
+                Step::Stored(amount)
+            } else if let Some(group) = reads
+                .group
+                .as_ref()
+                .filter(|(_, keys, _)| keys.contains(&key))
+                .and_then(|(_, _, weak)| weak.upgrade())
+            {
+                Step::Group(group)
+            } else if reads.flights.contains_key(&key)
+                || !plan.keys().contains(&key)
+                || [
+                    reads.session.group_failed_ms,
+                    reads.session.inner_failed.get(&key).copied(),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|at| now.saturating_sub(at) < times.lifetime_secs.saturating_mul(1000))
+            {
+                Step::Single
+            } else {
+                Step::Group(self.start_group(reads, platform, plan))
+            }
+        };
+        match step {
+            Step::Stored(amount) => Ok(amount),
+            Step::Group(group) => match group.await.and_then(|answers| answers.get(&key).copied()) {
+                Some(amount) => Ok(amount),
+                None => self.read(platform, key, times, single).await,
+            },
+            Step::Single => self.read(platform, key, times, single).await,
+        }
+    }
+
+    /// Starts the grouped read of `plan` and records it in `reads`. Called with the lock held; nothing is sent yet.
+    fn start_group(
+        self: &Arc<Self>,
+        reads: &mut PlatformReads,
+        platform: &str,
+        plan: GroupPlan,
+    ) -> Shared<GroupFuture> {
+        let id = self.next_flight.fetch_add(1, Ordering::Relaxed);
+        let generation = reads.generation;
+        let keys = plan.keys();
+        let recorded = keys.clone();
+        let slot = GroupSlot {
+            cache: self.clone(),
+            platform: platform.to_owned(),
+            id,
+        };
+        let future: GroupFuture = async move {
+            // Taken out of the record when the grouped read ends, or when no read waits for it any longer.
+            let slot = slot;
+            let Some(answers) = read_group(plan).await else {
+                slot.cache.note_group_failed(&slot.platform);
+                return None;
+            };
+            let failed: Vec<ReadKey> = keys.iter().filter(|key| !answers.contains_key(key)).copied().collect();
+            slot.cache.note_inner_failed(&slot.platform, &failed);
+            for (key, amount) in &answers {
+                slot.cache.store(&slot.platform, *key, generation, *amount);
+            }
+            Some(Arc::new(answers))
+        }
+        .boxed();
+        let group = future.shared();
+        if let Some(weak) = group.downgrade() {
+            reads.group = Some((id, recorded, weak));
+        }
+        group
+    }
+
+    /// Remembers that a grouped read of `platform` failed as a whole now (item 5).
+    fn note_group_failed(&self, platform: &str) {
+        let now = self.now();
+        let mut platforms = self.platforms.lock();
+        platforms
+            .entry(platform.to_owned())
+            .or_default()
+            .session
+            .group_failed_ms = Some(now);
+    }
+
+    /// Remembers the entries of `platform` whose inner call failed in a grouped read that answered now (item 5).
+    fn note_inner_failed(&self, platform: &str, failed: &[ReadKey]) {
+        let now = self.now();
+        let mut platforms = self.platforms.lock();
+        let session = &mut platforms.entry(platform.to_owned()).or_default().session;
+        session.inner_failed.clear();
+        session.inner_failed.extend(failed.iter().map(|key| (*key, now)));
+    }
+
+    /// The Multicall3 address of `platform` for this session; `read` gives it the first time (CRD ch.35, status note
+    /// of 2027-01-01 after T35.78, item 1).
+    pub(crate) fn multicall3_address(&self, platform: &str, read: impl FnOnce() -> Option<Address>) -> Option<Address> {
+        if let Some(known) = self
+            .platforms
+            .lock()
+            .get(platform)
+            .and_then(|reads| reads.session.multicall3)
+        {
+            return known;
+        }
+        // Read without the lock: the coins file is not read under it.
+        let address = read();
+        let mut platforms = self.platforms.lock();
+        *platforms
+            .entry(platform.to_owned())
+            .or_default()
+            .session
+            .multicall3
+            .get_or_insert(address)
+    }
+
+    /// What the session knows of the code at the Multicall3 address of `platform` (item 2).
+    pub(crate) fn code_check(&self, platform: &str) -> CodeCheck {
+        self.platforms
+            .lock()
+            .get(platform)
+            .map_or(CodeCheck::Unknown, |reads| reads.session.code)
+    }
+
+    /// Remembers for the session whether `platform` has code at its Multicall3 address (item 2); `true` when this is
+    /// the first result of the session.
+    pub(crate) fn note_code_check(&self, platform: &str, present: bool) -> bool {
+        let mut platforms = self.platforms.lock();
+        let session = &mut platforms.entry(platform.to_owned()).or_default().session;
+        let first = session.code == CodeCheck::Unknown;
+        session.code = if present { CodeCheck::Present } else { CodeCheck::Absent };
+        first
     }
 
     /// Drops every entry of `platform` and starts its settle time (item 3): every broadcast of the platform and its
@@ -371,7 +836,11 @@ impl EvmReadCache {
     /// disable, registration and `make_passive`. It starts no settle time and leaves a running one as it is.
     pub(crate) fn drop_platform(&self, platform: &str) {
         let mut platforms = self.platforms.lock();
-        platforms.entry(platform.to_owned()).or_default().drop_all();
+        let reads = platforms.entry(platform.to_owned()).or_default();
+        reads.drop_all();
+        // The session of the grouped reads ends with the platform (CRD ch.35, status note of 2027-01-01 after T35.78,
+        // item 2).
+        reads.session = PlatformSession::default();
     }
 
     /// Drops the entries of the token whose contract is `token` on `platform`, and raises the platform's generation
@@ -382,6 +851,8 @@ impl EvmReadCache {
         reads.generation += 1;
         reads.entries.retain(|key, _| key.token() != Some(token));
         reads.flights.retain(|key, _| key.token() != Some(token));
+        // A grouped read in flight asks for the token too; a read after the drop starts one of its own.
+        reads.group = None;
     }
 
     /// The stored amount of the entry `key` of `platform`, whatever its age. Meant for tests.
@@ -419,14 +890,36 @@ impl EthCoin {
         }
     }
 
+    /// A cached read of the entry `key`, with `fetch` as its single read. On a miss of a platform with a group that
+    /// answers `key`, the whole group is read in one grouped read (CRD ch.35, status note of 2027-01-01 after T35.78,
+    /// item 4); otherwise, and for every part the group did not answer, `fetch` is read as before (item 5).
+    async fn cached_entry<E, F>(
+        &self,
+        cache: Arc<EvmReadCache>,
+        times: ReadCacheTimes,
+        key: ReadKey,
+        fetch: F,
+    ) -> Result<U256, E>
+    where
+        E: Clone + Send + Sync + 'static,
+        F: Future<Output = Result<U256, E>> + Send + 'static,
+    {
+        let platform = self.gas_price_chain();
+        if times.lifetime_secs == 0 || cache.young(&platform, &key, times).is_some() {
+            return cache.read(&platform, key, times, fetch).await;
+        }
+        match self.group_plan().await {
+            Some(plan) => cache.read_grouped(&platform, key, times, plan, fetch).await,
+            None => cache.read(&platform, key, times, fetch).await,
+        }
+    }
+
     /// The coin's balance in its smallest units, read in `mode` (items 1 and 4). A fresh read is the plain read.
     pub(crate) async fn balance_units_by_mode(&self, mode: ReadMode) -> Result<U256, MmError<BalanceError>> {
         let fetch = EthCoin::my_balance(self).compat();
         match (mode, self.read_cache()) {
             (ReadMode::Cached, Some((cache, times))) => {
-                cache
-                    .read(&self.gas_price_chain(), self.own_balance_key(), times, fetch)
-                    .await
+                self.cached_entry(cache, times, self.own_balance_key(), fetch).await
             },
             _ => fetch.await,
         }
@@ -442,7 +935,7 @@ impl EthCoin {
                     owner: self.my_address,
                     token: None,
                 };
-                cache.read(&self.gas_price_chain(), key, times, fetch).await
+                self.cached_entry(cache, times, key, fetch).await
             },
             _ => fetch.await,
         }
@@ -464,21 +957,135 @@ impl EthCoin {
                     token,
                     spender,
                 };
-                cache.read(&self.gas_price_chain(), key, times, fetch).await
+                self.cached_entry(cache, times, key, fetch).await
             },
             _ => fetch.await,
         }
     }
 
+    /// The gas of the ERC-20 `approve` that the sender fee of the token whose contract is `token` adds when the
+    /// allowance is short, read in `mode` (CRD ch.57, status note of 2026-12-31 after R57.5.3b). `approve_data` is the
+    /// encoded call for `spender`.
+    ///
+    /// A fresh read, which is that of a swap start, is the raw estimate of the node, priced as before. A cached read,
+    /// at order time, of a coin whose cache is off (`balance_cache_secs` 0, or a TRON coin) sends the order-time
+    /// estimate ([`EthCoin::order_time_approve_estimate`]) each time. Otherwise the order-time estimate comes through
+    /// the cache as an entry of its own, which lives [`ORDER_TIME_ESTIMATE_SECS`] (CRD ch.57, status note of
+    /// 2027-01-01 after R57.5.3b) and is dropped by every broadcast of the platform: a young entry sends nothing to the node, and a failed estimate is not stored. No configured gas
+    /// limit replaces it (a maintainer decision). The estimate is never scaled by `estimate_gas_mult` here (R57.5.3b
+    /// item 6).
+    ///
+    /// # Errors
+    ///
+    /// The estimate's error.
+    pub(crate) async fn approve_gas_by_mode(
+        &self,
+        token: Address,
+        spender: Address,
+        approve_data: Bytes,
+        mode: ReadMode,
+    ) -> Web3RpcResult<U256> {
+        if mode == ReadMode::Fresh {
+            return self.approve_gas_estimate(token, approve_data).compat().await;
+        }
+        let coin = self.clone();
+        let fetch = async move { coin.order_time_approve_estimate(token, approve_data).await };
+        let (cache, times) = match self.read_cache() {
+            Some((cache, times)) if times.lifetime_secs > 0 => (cache, times),
+            _ => return fetch.await,
+        };
+        let key = ReadKey::ApproveEstimate {
+            owner: self.my_address,
+            token,
+            spender,
+        };
+        cache
+            .read(&self.gas_price_chain(), key, times.for_order_time_estimates(), fetch)
+            .await
+    }
+
+    /// The gas of the taker-fee send that `request` describes, a transfer to `to`, at order time (CRD ch.57, status
+    /// note of 2026-12-31 after R57.5.3b, item 6).
+    ///
+    /// The coin's explicitly configured send limit (`gas_limit.eth_send_erc20` of a token, `gas_limit.eth_send_coins`
+    /// of a platform coin, from the coin's own entry, else for a token its platform coin's) is the gas when the coin's
+    /// cache is on. Without one the order-time estimate ([`EthCoin::order_time_estimate`]) comes through the cache as
+    /// an entry of its own, which lives [`ORDER_TIME_ESTIMATE_SECS`] (CRD ch.57, status note of 2027-01-01 after
+    /// R57.5.3b) and is dropped by every broadcast of the platform:
+    /// a configured value or a young entry sends nothing to the node. A coin whose cache is off (`balance_cache_secs`
+    /// 0, or a TRON coin) sends the order-time estimate each time.
+    ///
+    /// # Errors
+    ///
+    /// As [`EthCoin::order_time_estimate`]: the error, and whether fetching the fee failed (`true`) rather than the
+    /// estimate. An unusable `gas_limit` block, which the activation refused already, is reported as a failed estimate.
+    pub(crate) async fn order_time_send_gas(
+        &self,
+        request: super::CallRequest,
+        to: Address,
+    ) -> Result<U256, (MmError<super::Web3RpcError>, bool)> {
+        let token = match &self.coin_type {
+            EthCoinType::Erc20 { token_addr, .. } => Some(*token_addr),
+            EthCoinType::Eth | EthCoinType::Tron | EthCoinType::Trc20 { .. } => None,
+        };
+        let coin = self.clone();
+        let fetch = async move { coin.order_time_estimate(request).await };
+        let (cache, times) = match self.read_cache() {
+            Some((cache, times)) if times.lifetime_secs > 0 => (cache, times),
+            _ => return fetch.await,
+        };
+        let limit_name = if token.is_some() {
+            "eth_send_erc20"
+        } else {
+            "eth_send_coins"
+        };
+        if let Some(configured) = self.explicit_gas_limit(limit_name).map_err(|e| (e, false))? {
+            return Ok(U256::from(configured));
+        }
+        let key = ReadKey::SendEstimate {
+            owner: self.my_address,
+            token,
+            to,
+        };
+        cache
+            .read(&self.gas_price_chain(), key, times.for_order_time_estimates(), fetch)
+            .await
+    }
+
+    /// The member `name` of the `gas_limit` block that the coin's own coins-file entry, else (for a token) its platform
+    /// coin's, sets explicitly; `None` when the block in effect leaves it at its default, and when the node's context
+    /// is gone.
+    fn explicit_gas_limit(&self, name: &str) -> Web3RpcResult<Option<u64>> {
+        let Some(ctx) = MmArc::from_weak(&self.ctx) else {
+            return Ok(None);
+        };
+        let own = crate::coin_conf(&ctx, &self.ticker);
+        let platform = match &self.coin_type {
+            EthCoinType::Erc20 { platform, .. } => crate::coin_conf(&ctx, platform),
+            EthCoinType::Eth | EthCoinType::Tron | EthCoinType::Trc20 { .. } => Json::Null,
+        };
+        super::eth_gas_limit::explicit_gas_limit_from_confs(&[&own, &platform], name)
+            .map_to_mm(|e| super::Web3RpcError::Internal(e.to_string()))
+    }
+
     /// The balance that `my_balance` with `fresh: true` answers (item 6): read with a request whatever the cache holds,
-    /// and stored as the coin's new entry.
+    /// and stored as the coin's new entry. On a platform with a group the request is one grouped read of the whole
+    /// group, whose answers are all stored, and a changed or newly stored amount wakes the platform's balance watch
+    /// (CRD ch.35, status note of 2027-01-01 after T35.78, item 9).
     pub async fn refreshed_balance(&self) -> Result<CoinBalance, MmError<BalanceError>> {
         let fetch = EthCoin::my_balance(self).compat();
         let units = match self.read_cache() {
             Some((cache, times)) => {
-                cache
-                    .refresh(&self.gas_price_chain(), self.own_balance_key(), times, fetch)
-                    .await?
+                let platform = self.gas_price_chain();
+                let key = self.own_balance_key();
+                let plan = match times.lifetime_secs {
+                    0 => None,
+                    _ => self.group_plan().await,
+                };
+                match plan {
+                    Some(plan) => cache.refresh_grouped(&platform, key, times, plan, fetch).await?,
+                    None => cache.refresh(&platform, key, times, fetch).await?,
+                }
             },
             None => fetch.await?,
         };
@@ -517,6 +1124,25 @@ impl Drop for FlightSlot {
         if let Some(reads) = platforms.get_mut(&self.platform) {
             if reads.flights.get(&self.key).is_some_and(|(id, _)| *id == self.id) {
                 reads.flights.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// The record of a grouped read in flight; dropped with the read, it takes the record out unless a later grouped read
+/// replaced it.
+struct GroupSlot {
+    cache: Arc<EvmReadCache>,
+    platform: String,
+    id: u64,
+}
+
+impl Drop for GroupSlot {
+    fn drop(&mut self) {
+        let mut platforms = self.cache.platforms.lock();
+        if let Some(reads) = platforms.get_mut(&self.platform) {
+            if reads.group.as_ref().is_some_and(|(id, _, _)| *id == self.id) {
+                reads.group = None;
             }
         }
     }
@@ -579,6 +1205,160 @@ mod tests {
         for bad in [json!(3601), json!(-1), json!("5"), json!(1.5), Json::Null] {
             let error = balance_cache_secs_from(&[&json!({ "balance_cache_secs": bad })]).unwrap_err();
             assert!(error.contains("balance_cache_secs"), "{error}");
+        }
+    }
+
+    #[test]
+    fn t35_90_blocks_are_counted_in_the_block_time_within_60_and_900_seconds() {
+        let secs = |platform: Json, blocks| blocks_lifetime_secs(&platform, blocks);
+        assert_eq!(secs(json!({ "avg_blocktime": 3 }), 100), 300);
+        assert_eq!(secs(json!({ "avg_blocktime": 0.45 }), 400), 180, "the worked example");
+        assert_eq!(secs(json!({ "avg_blocktime": 0.45 }), 100), 60, "the floor");
+        assert_eq!(secs(json!({ "avg_blocktime": 15 }), 100), 900, "the ceiling");
+        assert_eq!(secs(json!({ "avg_blocktime": 1e300 }), u64::MAX), 900, "a huge product");
+        for platform in [
+            json!({}),
+            json!({ "avg_blocktime": 0 }),
+            json!({ "avg_blocktime": "3" }),
+        ] {
+            assert_eq!(secs(platform, 100), 60, "no usable block time gives the floor");
+        }
+    }
+
+    /// The lifetime of `own` (and `platform`, for a token) on a node with `node`.
+    fn lifetime(own: Json, platform: Option<Json>, node: Json) -> u64 {
+        ReadCacheTimes::from_confs_on_node(&own, platform.as_ref(), &node)
+            .unwrap()
+            .lifetime_secs
+    }
+
+    /// T35.90: nothing set anywhere is the 60 seconds of today, and the times equal those of a node without keys.
+    #[test]
+    fn t35_90_nothing_set_is_today() {
+        let platform = json!({ "avg_blocktime": 3 });
+        assert_eq!(lifetime(platform.clone(), None, json!({})), 60);
+        assert_eq!(
+            ReadCacheTimes::from_confs_on_node(&platform, None, &json!({})).unwrap(),
+            ReadCacheTimes::from_confs(&platform, None).unwrap()
+        );
+        assert_eq!(lifetime(json!({}), Some(platform), json!({})), 60, "a token");
+    }
+
+    /// T35.90: the node's value of each key applies when no entry carries the key.
+    #[test]
+    fn t35_90_the_node_keys_apply_without_an_entry_key() {
+        let platform = json!({ "avg_blocktime": 3 });
+        let node_secs = json!({ NODE_BALANCE_CACHE_SECS_KEY: 100 });
+        let node_blocks = json!({ NODE_BALANCE_CACHE_BLOCKS_KEY: 100 });
+        assert_eq!(lifetime(platform.clone(), None, node_secs), 100, "node seconds");
+        assert_eq!(lifetime(platform, None, node_blocks), 300, "node blocks");
+    }
+
+    /// T35.90: for each key the coin's entry wins over the node's configuration.
+    #[test]
+    fn t35_90_the_coin_wins_over_the_node_for_each_key() {
+        let node_secs = json!({ NODE_BALANCE_CACHE_SECS_KEY: 100 });
+        let node_blocks = json!({ NODE_BALANCE_CACHE_BLOCKS_KEY: 100 });
+        let own_secs = json!({ "avg_blocktime": 3, "balance_cache_secs": 200 });
+        assert_eq!(lifetime(own_secs, None, node_secs), 200, "the coin's seconds");
+        let own_blocks = json!({ "avg_blocktime": 3, BALANCE_CACHE_BLOCKS_KEY: 150 });
+        assert_eq!(lifetime(own_blocks, None, node_blocks), 450, "the coin's blocks");
+    }
+
+    /// T35.90: a token's own entry wins over its platform's, for each key; the blocks count in the platform's block
+    /// time.
+    #[test]
+    fn t35_90_a_token_entry_wins_over_its_platform() {
+        let platform_blocks = json!({ "avg_blocktime": 3, BALANCE_CACHE_BLOCKS_KEY: 100 });
+        let token_blocks = json!({ BALANCE_CACHE_BLOCKS_KEY: 50, "avg_blocktime": 600 });
+        assert_eq!(
+            lifetime(token_blocks, Some(platform_blocks.clone()), json!({})),
+            150,
+            "the token's blocks"
+        );
+        assert_eq!(
+            lifetime(json!({}), Some(platform_blocks), json!({})),
+            300,
+            "the platform's blocks"
+        );
+        let platform_secs = json!({ "balance_cache_secs": 30 });
+        let token_secs = json!({ "balance_cache_secs": 40 });
+        assert_eq!(
+            lifetime(token_secs, Some(platform_secs), json!({})),
+            40,
+            "the token's seconds"
+        );
+    }
+
+    /// T35.90: when both keys resolve, the shorter lifetime wins, in both directions and across the levels; only set
+    /// values count, so the default does not cap a number of blocks; 0 seconds is no cache whatever the blocks say.
+    #[test]
+    fn t35_90_the_shorter_of_two_set_values_wins() {
+        let both = |secs: u64, blocks: u64| json!({ "avg_blocktime": 3, "balance_cache_secs": secs, BALANCE_CACHE_BLOCKS_KEY: blocks });
+        assert_eq!(lifetime(both(100, 50), None, json!({})), 100, "the seconds are shorter");
+        assert_eq!(lifetime(both(300, 50), None, json!({})), 150, "the blocks are shorter");
+        let own_blocks = json!({ "avg_blocktime": 3, BALANCE_CACHE_BLOCKS_KEY: 50 });
+        let node_secs = json!({ NODE_BALANCE_CACHE_SECS_KEY: 100 });
+        assert_eq!(
+            lifetime(own_blocks, None, node_secs),
+            100,
+            "a node value counts once set"
+        );
+        let bnb = json!({ "avg_blocktime": 0.45, BALANCE_CACHE_BLOCKS_KEY: 1000 });
+        assert_eq!(
+            lifetime(bnb, None, json!({})),
+            450,
+            "the default does not cap the blocks"
+        );
+        assert_eq!(lifetime(both(0, 100), None, json!({})), 0, "0 seconds is no cache");
+        let node_off = json!({ NODE_BALANCE_CACHE_SECS_KEY: 0, NODE_BALANCE_CACHE_BLOCKS_KEY: 100 });
+        assert_eq!(
+            lifetime(json!({}), None, node_off),
+            0,
+            "0 seconds of the node is no cache"
+        );
+    }
+
+    /// T35.90: the settle time is capped at the resolved lifetime.
+    #[test]
+    fn t35_90_the_settle_time_is_capped_at_the_resolved_lifetime() {
+        let platform = json!({ "avg_blocktime": 30, BALANCE_CACHE_BLOCKS_KEY: 1 });
+        let times = ReadCacheTimes::from_confs_on_node(&platform, None, &json!({})).unwrap();
+        assert_eq!(times.lifetime_secs, 60);
+        assert_eq!(
+            times.settle_ms, 60_000,
+            "three blocks of 30 seconds, capped at 60 seconds"
+        );
+    }
+
+    /// T35.90: a value of the wrong form names its key and not the value, at the coin and at the node.
+    #[test]
+    fn t35_90_a_bad_value_names_its_key() {
+        const LABELS: [&str; 5] = ["zero", "negative", "fraction", "string", "null"];
+        let bad_blocks = [json!(0), json!(-1), json!(2.5), json!("40"), json!(null)];
+        for (label, value) in LABELS.iter().zip(bad_blocks) {
+            let own = json!({ BALANCE_CACHE_BLOCKS_KEY: value.clone() });
+            let error = ReadCacheTimes::from_confs_on_node(&own, None, &json!({})).unwrap_err();
+            assert!(
+                error.contains(BALANCE_CACHE_BLOCKS_KEY) && !error.contains("got"),
+                "{label}"
+            );
+            let node = json!({ NODE_BALANCE_CACHE_BLOCKS_KEY: value });
+            let error = ReadCacheTimes::from_confs_on_node(&json!({}), None, &node).unwrap_err();
+            assert!(
+                error.contains(NODE_BALANCE_CACHE_BLOCKS_KEY) && !error.contains("got"),
+                "{label}"
+            );
+        }
+        const SECS_LABELS: [&str; 5] = ["above 3600", "negative", "fraction", "string", "null"];
+        let bad_secs = [json!(3601), json!(-1), json!(2.5), json!("40"), json!(null)];
+        for (label, value) in SECS_LABELS.iter().zip(bad_secs) {
+            let node = json!({ NODE_BALANCE_CACHE_SECS_KEY: value });
+            let error = ReadCacheTimes::from_confs_on_node(&json!({}), None, &node).unwrap_err();
+            assert!(
+                error.contains(NODE_BALANCE_CACHE_SECS_KEY) && !error.contains("got"),
+                "{label}"
+            );
         }
     }
 

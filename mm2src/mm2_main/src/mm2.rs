@@ -295,8 +295,11 @@ fn maybe_warn_unsafe_rpc_wire_dump_enabled() {
 /// above 0 (default 5), `swap_evidence_host_log_interval_s` a whole number of 0 or more (default 3600); absent or
 /// `null` is the default (Reloaded-only, the readiness probes of CRD ch.51 R100).
 /// `reactivation_registered_token` is `"refuse"` or `"keep"`; absent or `null` is `"refuse"` (CRD ch.43 D43.1F.1).
+/// `evm_balance_cache_secs` is an integer from 0 to 3600 and `evm_balance_cache_blocks` a positive integer (CRD ch.35,
+/// status note of 2027-01-01 after T35.78, item 8).
 fn validate_node_settings(conf: &Json) -> Result<(), String> {
     coins::request_fee_scope::explicit_fee_estimate_cache_secs(conf)?;
+    coins::eth::node_balance_cache_settings(conf)?;
     coins::swap_evidence::allow_single_host_from_conf(conf)?;
     coins::swap_evidence::readiness_settings_from_conf(conf)?;
     coins::RegisteredTokenPolicy::from_conf(conf).map(|_| ())
@@ -330,6 +333,33 @@ mod node_settings_tests {
             let params = LpMainParams::with_conf(json!({ "fee_estimate_cache_secs": bad }));
             let err = block_on(lp_main(params, &|_| ())).unwrap_err();
             assert!(err.contains("fee_estimate_cache_secs"), "{bad}: {err}");
+        }
+    }
+
+    /// T35.90, the lifetime keys of the node (CRD ch.35, status note of 2027-01-01 after T35.78, item 8):
+    /// `evm_balance_cache_secs` takes an integer from 0 to 3600 and `evm_balance_cache_blocks` a positive integer; any
+    /// other value fails the start, naming the key and not the value.
+    #[test]
+    fn t35_90_a_bad_evm_balance_cache_key_fails_the_node_start() {
+        let secs = coins::eth::NODE_BALANCE_CACHE_SECS_KEY;
+        let blocks = coins::eth::NODE_BALANCE_CACHE_BLOCKS_KEY;
+        for (key, good) in [(secs, [0, 60, 3600]), (blocks, [1, 400, 100_000])] {
+            for value in good {
+                validate_node_settings(&json!({ key: value })).unwrap();
+            }
+        }
+        const LABELS: [&str; 5] = ["out of range", "negative", "fraction", "string", "null"];
+        let cases = [
+            (secs, [json!(3601), json!(-3), json!(2.5), json!("40"), json!(null)]),
+            (blocks, [json!(0), json!(-3), json!(2.5), json!("40"), json!(null)]),
+        ];
+        for (key, bad) in cases {
+            for (label, value) in LABELS.iter().zip(bad) {
+                let params = LpMainParams::with_conf(json!({ key: value }));
+                let err = block_on(lp_main(params, &|_| ())).unwrap_err();
+                assert!(err.contains(key), "{label}");
+                assert!(!err.contains("got"), "{label}");
+            }
         }
     }
 

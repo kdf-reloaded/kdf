@@ -1,46 +1,110 @@
 // solana_mm_coin — MmCoin trait implementation and withdraw logic.
 
 use super::*;
-use crate::solana::solana_common::{amount_to_units, truncate_amount, units_to_amount, with_at_least_decimals};
+use crate::solana::solana_common::{amount_to_units, truncate_amount, units_to_amount, with_at_least_decimals,
+                                   WALLET_ACCOUNT_LEN};
 
-/// `withdraw` of SOL (CRD ch.40 R40.6B.9). `fee`, `memo`, `from` and `broadcast` change nothing.
-async fn withdraw_impl(coin: SolanaCoin, req: WithdrawRequest) -> WithdrawResult {
-    let to = solana_common::parse_recipient(&req.to)?;
-    // The blockhash, the fee quote and the balance are read from one node; a transport failure reruns the reads on the
-    // next one. Nothing is signed or sent before they are done (CRD ch.40 R40.1.5).
-    let (hash, fee, balance) = coin.withdraw_reads().await?;
+/// What the reads of a SOL withdraw decided: the blockhash, the quoted fee and the lamports the transfer moves.
+pub(crate) struct SolWithdrawPlan {
+    pub(crate) hash: solana_hash::Hash,
+    pub(crate) fee: u64,
+    pub(crate) lamports: u64,
+}
+
+/// The reads and checks of a SOL withdraw on one node (CRD ch.40 R40.6B.9, and the finding "No rent guard on SOL"
+/// of R40.6B.10). The outer error is the node's (a transport failure reruns this on the next node); the inner one is
+/// the withdraw's own refusal.
+pub(crate) async fn plan_withdraw_on_node(
+    coin: &SolanaCoin,
+    node: &SolanaRpcClient,
+    to: &Pubkey,
+    max: bool,
+    request_amount: &BigDecimal,
+) -> Result<Result<SolWithdrawPlan, MmError<WithdrawError>>, RpcError> {
+    let hash = node.get_latest_blockhash().await?;
+    let wallet = coin.key_pair.pubkey();
+    let tx = solana_system_transaction::transfer(&coin.key_pair, &wallet, LAMPORTS_DUMMY_AMOUNT, hash);
+    let fee = node.get_fee_for_message(tx.message()).await?;
+    let balance = node.get_balance(&wallet).await?;
     let decimals = coin.decimals;
     let fee_amount = units_to_amount(fee, decimals);
     let balance_amount = units_to_amount(balance, decimals);
     let threshold = coin.min_tx_amount();
 
-    let lamports = if req.max {
+    let lamports = if max {
         // The balance less the fee; when that is nothing the amount is too low.
         match balance.checked_sub(fee) {
             Some(lamports) if lamports > 0 => lamports,
             other => {
-                return MmError::err(WithdrawError::AmountTooLow {
+                return Ok(Err(MmError::new(WithdrawError::AmountTooLow {
                     amount: units_to_amount(other.unwrap_or(0), decimals),
                     threshold,
-                })
+                })))
             },
         }
     } else {
-        let amount = truncate_amount(&req.amount, decimals);
+        let amount = truncate_amount(request_amount, decimals);
         if amount <= BigDecimal::from(0) {
-            return MmError::err(WithdrawError::AmountTooLow { amount, threshold });
+            return Ok(Err(MmError::new(WithdrawError::AmountTooLow { amount, threshold })));
         }
         // R40.2A.4, error members: `required` is the sum of the amount and the fee, in the full decimals of SOL.
         let required = with_at_least_decimals(&amount + &fee_amount, decimals);
         if required > balance_amount {
-            return MmError::err(WithdrawError::NotSufficientBalance {
+            return Ok(Err(MmError::new(WithdrawError::NotSufficientBalance {
                 coin: coin.ticker.clone(),
                 available: balance_amount,
                 required,
-            });
+            })));
         }
-        amount_to_units(&amount, decimals).mm_err(Into::into)?
+        match amount_to_units(&amount, decimals) {
+            Ok(lamports) => lamports,
+            Err(e) => return Ok(Err(e.map(WithdrawError::from))),
+        }
     };
+
+    // The rent guard, after the tests above (the finding "No rent guard on SOL" of R40.6B.10). `minimum` is the
+    // rent-exempt minimum of a wallet's account. The transaction takes the fee, and the amount unless the recipient
+    // is the wallet itself; what it leaves must be nothing or at least the minimum.
+    let minimum = node.get_minimum_balance_for_rent_exemption(WALLET_ACCOUNT_LEN).await?;
+    let to_self = *to == wallet;
+    // The tests above make the amount plus the fee at most the balance, so neither step below fails for a valid
+    // withdraw.
+    let taken = if to_self { Some(fee) } else { lamports.checked_add(fee) };
+    let Some((taken, remainder)) = taken.and_then(|taken| balance.checked_sub(taken).map(|left| (taken, left))) else {
+        return Ok(Err(MmError::new(WithdrawError::InternalError(
+            "The withdraw takes more than the balance".to_string(),
+        ))));
+    };
+    if remainder > 0 && remainder < minimum {
+        return Ok(Err(MmError::new(WithdrawError::NotSufficientBalance {
+            coin: coin.ticker.clone(),
+            available: balance_amount,
+            // R40.2A.4, error members: `required` is what the transaction takes plus the minimum, as a sum in the
+            // full decimals of SOL.
+            required: with_at_least_decimals(
+                units_to_amount(taken, decimals) + units_to_amount(minimum, decimals),
+                decimals,
+            ),
+        })));
+    }
+    // A recipient without an account must receive at least the minimum; an existing account may receive any amount.
+    if !to_self && lamports < minimum && !node.get_account_exists(to).await? {
+        return Ok(Err(MmError::new(WithdrawError::AmountTooLow {
+            amount: units_to_amount(lamports, decimals),
+            threshold: units_to_amount(minimum, decimals),
+        })));
+    }
+    Ok(Ok(SolWithdrawPlan { hash, fee, lamports }))
+}
+
+/// `withdraw` of SOL (CRD ch.40 R40.6B.9). `fee`, `memo`, `from` and `broadcast` change nothing.
+async fn withdraw_impl(coin: SolanaCoin, req: WithdrawRequest) -> WithdrawResult {
+    let to = solana_common::parse_recipient(&req.to)?;
+    // Every read of the withdraw goes to one node; a transport failure reruns them on the next one. Nothing is signed
+    // or sent before they are done (CRD ch.40 R40.1.5).
+    let SolWithdrawPlan { hash, fee, lamports } = coin.withdraw_reads(to, req.max, req.amount.clone()).await??;
+    let decimals = coin.decimals;
+    let fee_amount = units_to_amount(fee, decimals);
 
     let tx = solana_system_transaction::transfer(&coin.key_pair, &to, lamports, hash);
     let serialized_tx = serialize(&tx).map_to_mm(|e| WithdrawError::InternalError(e.to_string()))?;
@@ -84,6 +148,9 @@ async fn withdraw_impl(coin: SolanaCoin, req: WithdrawRequest) -> WithdrawResult
 #[async_trait]
 impl MmCoin for SolanaCoin {
     fn is_asset_chain(&self) -> bool { false }
+
+    /// No hardware or external-signer policy exists for the family (and it cannot trade at all).
+    fn no_local_swap_key(&self) -> bool { false }
 
     fn swap_evidence_policy(&self) -> crate::SwapEvidencePolicy {
         crate::swap_evidence::effective_policy(

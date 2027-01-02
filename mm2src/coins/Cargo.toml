@@ -29,6 +29,9 @@ max_level_warn = []
 max_level_info = []
 max_level_debug = []
 max_level_trace = []
+# Test-only: lets the test builds of dependent crates put the node's fee-estimate cache and EVM read cache on a test
+# clock (`CoinsContext::use_test_clock`). Never enable on a build that ships.
+test-helpers = []
 
 [lib]
 name = "coins"

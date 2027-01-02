@@ -5,6 +5,18 @@ on:
     branches: [ reloaded-gplv2-base, dev, staging, main ]
   pull_request:
     branches: [ reloaded-gplv2-base, dev, staging, main ]
+  # A weekly full run of the default branch. It is never skipped (see the
+  # `fingerprint` job), so a change outside the repository -- a runner image, a
+  # download, a container image -- is noticed within a week.
+  schedule:
+    - cron: '23 3 * * 1'
+  # A manual run of any branch. With `force_full` it runs every job.
+  workflow_dispatch:
+    inputs:
+      force_full:
+        description: "Run every job, even if the same content already passed (docs/CI.md)"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -13,14 +25,63 @@ permissions:
 # follow-up push cancels the now-stale run instead of queuing behind it.
 # If a push to the base branch ever needs to complete unconditionally,
 # scope this group with `github.run_id` instead.
+# The scheduled and the manual runs have groups of their own, so a push does
+# not cancel them.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'schedule' && 'schedule' || github.event_name == 'workflow_dispatch' && format('manual-{0}', github.ref) || github.ref }}
   cancel-in-progress: true
 
 env:
   RUST_BACKTRACE: "1"
 
 jobs:
+  # Decides whether this run builds and tests, or reuses an earlier result.
+  #
+  # The fingerprint is a hash over every tracked file except documentation
+  # (docs/** and the Markdown files in the root directory); it does not depend
+  # on the commit id. If an earlier full run of this workflow passed with the
+  # same fingerprint, every job below that carries
+  # `if: needs.fingerprint.outputs.mode != 'reuse'` is skipped, and
+  # `tests-passed` reports success with a link to that run. Any doubt means a
+  # full run. The rules, the exclusion list and the ways to force a full run
+  # (the `ci-full` label, a manual run, the epoch) are in docs/CI.md; the logic
+  # is in scripts/ci-fingerprint.sh.
+  #
+  # A NEW JOB that builds or tests needs `fingerprint` in its `needs:` and the
+  # `if:` line. Without them it simply runs every time, which is safe. A job
+  # that reads the excluded files (a documentation check) must NOT get the
+  # `if:` line. `fmt` has none on purpose: it is cheap and always runs.
+  fingerprint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read # the earlier runs of this workflow and their jobs
+      pull-requests: read # the labels of the pull request
+    outputs:
+      mode: ${{ steps.decide.outputs.mode }}
+      fingerprint: ${{ steps.decide.outputs.fingerprint }}
+      reason: ${{ steps.decide.outputs.reason }}
+      reused_run_url: ${{ steps.decide.outputs.reused_run_url }}
+
+    steps:
+      # For a pull request this is the merge commit that the other jobs test,
+      # so that is the content the fingerprint describes.
+      - uses: actions/checkout@v7
+
+      - name: Self-test of the fingerprint script
+        run: scripts/ci-fingerprint-test.sh
+
+      - name: Decide between a full run and a reused result
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_FETCH: "1"
+          CI_FORCE_FULL: ${{ inputs.force_full }}
+          CI_PR_NUMBER: ${{ github.event.pull_request.number }}
+          CI_TARGET_BRANCH: ${{ github.base_ref || github.ref_name }}
+        run: scripts/ci-fingerprint.sh decide
+
   fmt:
     # Cheap fast-feedback job. Keeps a fmt-only failure from forcing a
     # full unit-test rebuild on "Re-run failed jobs".
@@ -108,6 +169,8 @@ jobs:
     # warnings in vendored trees into edits, so they are out of scope for this
     # gate; their unenforced findings are recorded in
     # docs/plans/clippy-ci-gate.md.
+    needs: fingerprint
+    if: needs.fingerprint.outputs.mode != 'reuse'
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -151,7 +214,8 @@ jobs:
     # restored to keep the per-cell rebuild cost down.
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    needs: fmt
+    needs: [fingerprint, fmt]
+    if: needs.fingerprint.outputs.mode != 'reuse'
     strategy:
       fail-fast: false
       matrix:
@@ -321,6 +385,8 @@ jobs:
   # artifact-producing path lives in build-wasm.yml, which is dispatch- and
   # workflow_call-only.
   wasm32-check:
+    needs: fingerprint
+    if: needs.fingerprint.outputs.mode != 'reuse'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -362,6 +428,8 @@ jobs:
   # which the library-only checks of `wasm32-check` do not. Runs in parallel with
   # `wasm32-check`; it has its own cache key so the two do not fight over one entry.
   wasm32-test-check:
+    needs: fingerprint
+    if: needs.fingerprint.outputs.mode != 'reuse'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -408,6 +476,8 @@ jobs:
   # `write_json_durable`); building `mm2_main` tests on Windows is heavy, so it is its own step and the mm2_io
   # result stays visible when it fails.
   windows-io:
+    needs: fingerprint
+    if: needs.fingerprint.outputs.mode != 'reuse'
     runs-on: windows-latest
     timeout-minutes: 60
 
@@ -490,7 +560,8 @@ jobs:
     # container pulls (see "Free disk space" below).
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    needs: [fmt, unit-tests]
+    needs: [fingerprint, fmt, unit-tests]
+    if: needs.fingerprint.outputs.mode != 'reuse'
 
     steps:
       - uses: actions/checkout@v7
@@ -625,7 +696,8 @@ jobs:
     # var, so the ordinary unit/docker jobs never build or run it.
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    needs: [fmt, unit-tests]
+    needs: [fingerprint, fmt, unit-tests]
+    if: needs.fingerprint.outputs.mode != 'reuse'
 
     steps:
       - uses: actions/checkout@v7
@@ -735,7 +807,8 @@ jobs:
     # or go offline. Run them here on a best-effort basis.
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    needs: fmt
+    needs: [fingerprint, fmt]
+    if: needs.fingerprint.outputs.mode != 'reuse'
     continue-on-error: true
 
     steps:
@@ -837,7 +910,8 @@ jobs:
     # uses geth. It stays in external-network-tests.
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    needs: fmt
+    needs: [fingerprint, fmt]
+    if: needs.fingerprint.outputs.mode != 'reuse'
     env:
       KDF_REQUIRE_GETH: "1"
       # Pinned: a node that changes between runs is a flake source. Bump the
@@ -961,6 +1035,8 @@ jobs:
   # third-party availability (snapshot.debian.org, the protoc download). Adding
   # `aarch64-linux` to that list makes it required.
   aarch64-linux:
+    needs: fingerprint
+    if: needs.fingerprint.outputs.mode != 'reuse'
     uses: ./.github/workflows/build-linux.yml
     with:
       profile: dev
@@ -985,6 +1061,14 @@ jobs:
     # skipped and any other result all fail it. `if: always()` also means it
     # runs (and fails) in a cancelled run instead of being skipped.
     #
+    # THE ONE EXCEPTION is a reused result (the `fingerprint` job, docs/CI.md):
+    # when that job succeeded and reports `mode=reuse` with the run it found,
+    # the jobs it gates are skipped on purpose. Then `fingerprint` and `fmt`
+    # must be `success` and every other dependency exactly `skipped`; this job
+    # passes and links the run that did the builds and tests. A failed or
+    # cancelled `fingerprint` job reports no mode, so the strict rule applies
+    # and this job fails.
+    #
     # evm-geth-tests is in `needs:` because it is deterministic given the commit:
     # a local `geth --dev` chain, a pinned and checksummed binary, and a harness
     # that fails rather than skips when the node is absent (KDF_REQUIRE_GETH).
@@ -998,7 +1082,7 @@ jobs:
     # bypass the rule. They are phase-2 candidates once there is reliability
     # data for them.
     if: always()
-    needs: [fmt, clippy, unit-tests, wasm32-check, wasm32-test-check, evm-geth-tests]
+    needs: [fingerprint, fmt, clippy, unit-tests, wasm32-check, wasm32-test-check, evm-geth-tests]
     runs-on: ubuntu-latest
     timeout-minutes: 5
 
@@ -1012,6 +1096,20 @@ jobs:
         shell: bash
         run: |
           echo "$NEEDS_JSON"
+          mode=$(jq -r '.fingerprint.outputs.mode // ""' <<< "$NEEDS_JSON")
+          url=$(jq -r '.fingerprint.outputs.reused_run_url // ""' <<< "$NEEDS_JSON")
+          if [ "$mode" = reuse ] && [[ $url =~ ^https://[A-Za-z0-9._/-]+/actions/runs/[0-9]+$ ]]; then
+            bad=$(jq -r 'to_entries[]
+              | (if .key == "fingerprint" or .key == "fmt" then "success" else "skipped" end) as $want
+              | select(.value.result != $want) | "\(.key)=\(.value.result)"' <<< "$NEEDS_JSON")
+            if [ -n "$bad" ]; then
+              echo "::error::a reused result needs fingerprint and fmt to succeed and every other job to be skipped: $(echo $bad)"
+              exit 1
+            fi
+            echo "::notice title=Builds and tests skipped::The same CI-relevant content already passed every job in $url"
+            echo "Builds and tests were skipped: the same CI-relevant content already passed every job in [this run]($url)." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           bad=$(jq -r 'to_entries[] | select(.value.result != "success") | "\(.key)=\(.value.result)"' <<< "$NEEDS_JSON")
           if [ -n "$bad" ]; then
             echo "::error::required jobs did not succeed: $(echo $bad)"

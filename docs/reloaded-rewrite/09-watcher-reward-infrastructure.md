@@ -1829,6 +1829,117 @@ B13. **Tests this section adds** (beside those of the plan). A job received
 >   while the secret may already be public. The watcher keeps looking for the
 >   one thing that lets it act for the taker on the other coin.
 
+> **Status note (2026-12-30, Reloaded-original, clean side; maintainer
+> decisions of 2026-12-29 and 2026-12-30): from the maker payment's lock time
+> on, the waits of a job back off.** This note adds to B9 and to the status
+> notes of 2026-12-27 on the two deadlines and of 2026-12-29 above; their text
+> stays as written. No reference input was used. It needs no Dirty Gate pass.
+>
+> - *The gap.* From the refund deadline on, the waits that follow the taker
+>   payment paused at most a third of the smaller margin, and they kept that
+>   short pause until the job's end, 30 days after the maker payment's lock
+>   time. The short pause serves the two deadlines, and both lie before that
+>   lock time. After it, a job that only waits (for a chain that does not let
+>   its refund go yet, or for a backend that gives no clear answer) read the
+>   chains every few seconds or minutes for up to 30 days. The read of the
+>   secret had the opposite gap: it doubled its pause from the first unclear
+>   read on, up to an hour, also before the claim deadline, so a pause could
+>   run past that deadline.
+> - *One rule for every wait.* A deadline ahead: a round runs at the deadline,
+>   and the pauses before it are short. Nothing ahead and nothing changes: the
+>   pause doubles from the wait's own interval up to one hour. A change sets the
+>   pause back. No pause stops the looks, and the coin's own answer ("wait so
+>   many seconds") never replaces a look and never makes a pause longer than one
+>   hour. The one hour and the interval are made longer by the job's delay
+>   share; the deadlines are not.
+> - *Before the maker payment's lock time.* The pauses stay as the earlier notes
+>   say: the delayed search interval, a round at each deadline still ahead, and
+>   from the refund deadline on at most the short pause. The read of the secret
+>   of a found claim now paces the same way as the waits that follow the taker
+>   payment, so a round of it runs at each deadline still ahead; it no longer
+>   doubles before the maker payment's lock time. The wait for the claim of the
+>   maker payment to become final paces the same way: it pauses the delayed
+>   search interval, at most the short pause from the refund deadline on, and a
+>   round of it runs at each deadline still ahead.
+> - *From the maker payment's lock time on.* The short pause ends there, in
+>   every wait. A wait then pauses the delayed search interval after a round
+>   that saw a change, and each further round that changes nothing doubles the
+>   pause, up to one hour with the delay. A pause is never shorter than the
+>   delayed search interval because of the one hour. This holds in every wait
+>   of the job that can last past that lock time: the fetch of the taker payment
+>   on a resume, the wait for a spend of the taker payment, the read of the
+>   secret, the wait for the claim of the maker payment to become final, the
+>   wait for the refund to become possible, and the waits after a claim or a
+>   refund.
+> - *Only while no spend is open.* A wait backs off only while no spend of
+>   either payment is seen that is not yet final. A round that sees such a spend
+>   (the maker's claim of the taker payment, a refund of the taker payment, or a
+>   claim or refund of the maker payment, not final yet) pauses the delayed
+>   search interval, and the doubling starts again after it. While such a spend
+>   is seen, a look can still win or lose something. In the read of the secret,
+>   a claim that is not known final is asked for its finality once per round
+>   from the maker payment's lock time on; once it answers final, the read backs
+>   off.
+> - *What a change is.* A change is a clear answer of a look that differs from
+>   the last clear answer of the same look in that wait: for example a "not
+>   spent" after a refund was seen, or a look at the maker payment that finds it
+>   refunded. An unclear look, a look that cannot be read yet and a failed look
+>   are no change and no clear answer. Entering another wait is a change: each
+>   wait starts with the delayed search interval.
+> - *A held refund.* In the wait for the refund to become possible, from the
+>   maker payment's lock time on, a round that does not send the refund
+>   (because the coin does not let it go yet, its check failed, or the look at
+>   the taker payment was unclear) backs off by the same rule. The coin's answer
+>   shortens a pause when it is shorter. The retry pause after a failed check
+>   applies only before that lock time.
+> - *A long pause and a stop.* A pause longer than the delayed search interval
+>   is slept in steps of at most that interval, with a check for a stop of the
+>   node before each step. The job's end ends a pause as before.
+> - *Why.* After the maker payment's lock time no deadline of the job is left:
+>   the maker may refund the maker payment, and the taker's refund of the taker
+>   payment is late but still useful. A watcher that reads every few seconds for
+>   30 days costs its backends and the hosts it asks much and gains little; a
+>   wait that doubles to one hour still finds a change within the hour, and
+>   gets back to the short interval as soon as something moves.
+
+> **Status note (2027-01-01, Reloaded-original, clean side; maintainer
+> decision of 2027-01-01): the finality of the maker's claim is read from the
+> current spend of the taker payment.** This note adds to B8, B9 and the
+> status notes of 2026-12-26 ("the maker's claim is sent again") and
+> 2026-12-30 above; their text stays as written. No reference input was used.
+> It needs no Dirty Gate pass.
+>
+> - *The gap.* A pending claim of a UTXO swap payment now has its fee raised
+>   (chapter 51, status note of 2026-12-31 at the end of §51.6M), so the
+>   maker's claim of the taker payment can be replaced by a variant with
+>   another transaction id. The wait for the taker's own claim, the read of the
+>   secret and the wait for the claim of the maker payment to become final
+>   kept the claim they were given and asked for the finality of those bytes.
+>   A replaced claim never answers final that way. The wait for the claim of
+>   the maker payment to become final then ran to the job's end with the error
+>   outcome, and kept the delayed search interval as its pause, because a
+>   claim that is not known final is an open spend.
+> - *The rule.* In these three waits, a round that needs the finality of the
+>   maker's claim while that claim is not known final searches the taker
+>   payment once, as the wait that follows the taker payment does. A claim
+>   found is the current claim: its finality is asked, and it takes the place
+>   of the kept claim in that wait and in the states that follow, so the
+>   watcher also sends the current claim again and passes it on. Any other
+>   answer (the taker payment not spent, a refund of it, an answer that is not
+>   clear, or a failed search) leaves the claim not known final for that
+>   round, and the kept claim stays.
+> - *What does not change.* A claim that answered final is kept and not asked
+>   again. A claim that is not replaced reads as before, because the search
+>   finds the same claim. The secret is the same in every variant of the
+>   claim. The pauses follow the status note of 2026-12-30: a claim that is not
+>   known final is an open spend, and once the current claim answers final the
+>   wait backs off or ends as that note and B9 say.
+> - *The cost.* At most one search of the taker payment per round of these
+>   waits, and only while the maker's claim is not known final. A search that
+>   keeps failing or keeps finding no claim leaves the claim not known final,
+>   even where the kept claim would have answered final; the wait for the
+>   claim of the maker payment to become final then runs to the job's end.
+
 ## 9.10C Reference Answers of the 2026-12-26 Watcher-Families Round
 
 > **Status (2026-12-26; KDF Spec Reader, watcher-families round).** This is
@@ -2815,3 +2926,22 @@ V3. The publish-subscribe overlay the substrate rides on is
   that wait are cut at the deadlines. *Inputs:* the maintainer's decisions of
   2026-12-29 and this repository's own code. No reference input was used. It
   needs no Dirty Gate pass.
+- *Reloaded-original addition (2026-12-30): from the maker payment's lock
+  time on, the waits of a job back off (§9.10B B9).* A status note of this
+  date, at the end of §9.10B, records one rule for the pauses of every wait:
+  short pauses and a round at each deadline ahead, and from the maker
+  payment's lock time on a pause that doubles up to one hour while nothing
+  changes and no spend is open, set back by a change. The read of the secret
+  follows the same rule. *Inputs:* the maintainer's decisions of 2026-12-29
+  and 2026-12-30 and this repository's own code. No reference input was
+  used. It needs no Dirty Gate pass.
+- *Reloaded-original addition (2027-01-01): the finality of the maker's
+  claim is read from the current spend of the taker payment (§9.10B B8,
+  B9).* A status note of this date, at the end of §9.10B, records that the
+  wait for the taker's own claim, the read of the secret and the wait for the
+  claim of the maker payment to become final search the taker payment once
+  per round while the maker's claim is not known final, and take the claim
+  found as the current one, so a claim replaced by a fee raise still answers
+  final. *Inputs:* the maintainer's decision of 2027-01-01 and this
+  repository's own code. No reference input was used. It needs no Dirty Gate
+  pass.

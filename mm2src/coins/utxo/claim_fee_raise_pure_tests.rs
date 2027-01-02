@@ -10,38 +10,44 @@ fn outpoint(n: u8) -> OutPoint {
     }
 }
 
-/// The setting: absent or `null` is false, a boolean is itself, anything else is refused with its text.
+/// The maintainer's decision of 2026-12-31: every coin's claims are replaceable but those of KMD and of a coin of the
+/// BCH protocol type; QTUM and a UTXO coin named like a BCH one are replaceable, and the former key changes nothing.
 #[test]
-fn the_setting_is_a_boolean_and_false_when_absent() {
-    assert_eq!(claim_replaceable_from_conf(&json!({})), Ok(false));
-    assert_eq!(
-        claim_replaceable_from_conf(&json!({ "claim_replaceable": null })),
-        Ok(false)
-    );
-    assert_eq!(
-        claim_replaceable_from_conf(&json!({ "claim_replaceable": false })),
-        Ok(false)
-    );
-    assert_eq!(
-        claim_replaceable_from_conf(&json!({ "claim_replaceable": true })),
-        Ok(true)
-    );
-    for bad in [json!(1), json!("true"), json!([true]), json!({})] {
-        let err = claim_replaceable_from_conf(&json!({ "claim_replaceable": bad.clone() })).unwrap_err();
-        assert_eq!(err, bad.to_string());
+fn every_coin_but_kmd_and_bch_protocol_coins_takes_a_replaceable_claim() {
+    let utxo = json!({ "protocol": { "type": "UTXO" } });
+    let bch = json!({ "protocol": { "type": "BCH", "protocol_data": { "slp_prefix": "slptest" } } });
+    assert!(!claim_replaceable_for("KMD", &utxo));
+    assert!(!claim_replaceable_for("tBCH", &bch));
+    assert!(!claim_replaceable_for("BCH", &bch));
+    assert!(claim_replaceable_for("RIN", &utxo));
+    assert!(claim_replaceable_for("RIN", &json!({})));
+    assert!(claim_replaceable_for(
+        "QTUM",
+        &json!({ "protocol": { "type": "QTUM" } })
+    ));
+    assert!(claim_replaceable_for("BCH", &utxo));
+    for value in [json!(false), json!(true), json!("x"), json!(null)] {
+        let with_key = |entry: &Json| {
+            let mut entry = entry.clone();
+            entry[CLAIM_REPLACEABLE_KEY] = value.clone();
+            entry
+        };
+        assert!(claim_replaceable_for("RIN", &with_key(&utxo)), "{value}");
+        assert!(!claim_replaceable_for("KMD", &with_key(&utxo)), "{value}");
+        assert!(!claim_replaceable_for("tBCH", &with_key(&bch)), "{value}");
     }
 }
 
-/// KMD and a coin of the BCH protocol type never take a replaceable claim; another coin, QTUM and a UTXO coin named
-/// like a BCH one do.
+/// The former key, with any value, gives one debug line that names the key and the ticker; without it there is none.
 #[test]
-fn kmd_and_bch_protocol_coins_never_take_a_replaceable_claim() {
-    assert!(claim_never_replaceable("KMD", &json!({ "protocol": { "type": "UTXO" } })).is_some());
-    let bch = json!({ "protocol": { "type": "BCH", "protocol_data": { "slp_prefix": "slptest" } } });
-    assert!(claim_never_replaceable("tBCH", &bch).is_some());
-    assert!(claim_never_replaceable("RIN", &json!({ "protocol": { "type": "UTXO" } })).is_none());
-    assert!(claim_never_replaceable("QTUM", &json!({ "protocol": { "type": "QTUM" } })).is_none());
-    assert!(claim_never_replaceable("BCH", &json!({ "protocol": { "type": "UTXO" } })).is_none());
+fn the_former_key_with_any_value_gives_a_line_that_names_it_and_the_ticker() {
+    assert_eq!(ignored_claim_replaceable_key("RIN", &json!({})), None);
+    assert_eq!(ignored_claim_replaceable_key("RIN", &json!("not an object")), None);
+    for value in [json!(false), json!(true), json!("x"), json!(null), json!({})] {
+        let line = ignored_claim_replaceable_key("RIN", &json!({ "claim_replaceable": value })).unwrap();
+        assert!(line.starts_with("RIN: "), "{line}");
+        assert!(line.contains("'claim_replaceable' is ignored"), "{line}");
+    }
 }
 
 /// The step is 10 %, rounded up.
@@ -108,18 +114,18 @@ fn a_fee_above_the_cap_becomes_the_cap_where_that_is_enough() {
 /// Brief test 4: the answers of a broadcast, by their text.
 #[test]
 fn the_answers_of_a_broadcast_are_told_apart() {
-    assert_eq!(answer_kind(None), AnswerKind::Sent);
-    assert_eq!(answer_kind(Some("258: txn-already-known")), AnswerKind::Sent);
-    assert_eq!(answer_kind(Some("txn-already-in-mempool")), AnswerKind::Sent);
+    assert_eq!(answer_kind(None, false), AnswerKind::Sent);
+    assert_eq!(answer_kind(Some("258: txn-already-known"), false), AnswerKind::Sent);
+    assert_eq!(answer_kind(Some("txn-already-in-mempool"), false), AnswerKind::Sent);
     for fee in [
         "66: insufficient fee, rejecting replacement 0a0b; new feerate 0.0001 <= old feerate 0.0001",
         "66: min relay fee not met, 200 < 300",
         "66: mempool min fee not met, 226 < 704",
     ] {
-        assert_eq!(answer_kind(Some(fee)), AnswerKind::RefusedForFee, "{fee}");
+        assert_eq!(answer_kind(Some(fee), false), AnswerKind::RefusedForFee, "{fee}");
     }
     assert_eq!(
-        answer_kind(Some("64: non-BIP125-replaceable")),
+        answer_kind(Some("64: non-BIP125-replaceable"), false),
         AnswerKind::NotReplaceable
     );
     for missing in [
@@ -127,10 +133,135 @@ fn the_answers_of_a_broadcast_are_told_apart() {
         "Missing inputs",
         "the output is already spent",
     ] {
-        assert_eq!(answer_kind(Some(missing)), AnswerKind::InputMissingOrSpent, "{missing}");
+        assert_eq!(
+            answer_kind(Some(missing), false),
+            AnswerKind::InputMissingOrSpent,
+            "{missing}"
+        );
     }
-    assert_eq!(answer_kind(Some("the connection was closed")), AnswerKind::Other);
-    assert_eq!(answer_kind(Some("66: insufficient fee")), AnswerKind::RefusedForFee);
+    assert_eq!(answer_kind(Some("the connection was closed"), false), AnswerKind::Other);
+    assert_eq!(
+        answer_kind(Some("66: insufficient fee"), false),
+        AnswerKind::RefusedForFee
+    );
+}
+
+/// CRD ch.51 T92 (§51.6M, status note of 2026-12-30, item 2; mutation s7): a refusal for the signatures alone is its
+/// own answer, with its group. It takes the place of the other answer only: in a text that also holds a refusal for
+/// the fee, a pending claim that cannot be replaced or an input that is missing or spent, that answer wins, and a node
+/// that holds the replacement already still means it was sent. A script error that is not one of a signature check
+/// stays an other answer.
+#[test]
+fn t92_a_refusal_for_the_signatures_is_told_apart_only_alone() {
+    const SIG_TYPE: &str = "16: old-style-sig-fork-id";
+    const SIGNATURE: &str = "16: mandatory-script-verify-flag-failed (Signature must use SIGHASH_FORKID)";
+    assert_eq!(
+        answer_kind(Some(SIG_TYPE), false),
+        AnswerKind::RefusedForSignatures(SignatureRefusal::SignatureType)
+    );
+    assert_eq!(
+        answer_kind(Some(SIGNATURE), false),
+        AnswerKind::RefusedForSignatures(SignatureRefusal::Signature)
+    );
+    for (other, kind) in [
+        ("66: min relay fee not met, 200 < 300", AnswerKind::RefusedForFee),
+        (
+            "66: insufficient fee, rejecting replacement 0a0b; new feerate 0.0001 <= old feerate 0.0001",
+            AnswerKind::RefusedForFee,
+        ),
+        ("64: non-BIP125-replaceable", AnswerKind::NotReplaceable),
+        ("bad-txns-inputs-missingorspent", AnswerKind::InputMissingOrSpent),
+        ("258: txn-already-known", AnswerKind::Sent),
+    ] {
+        for refusal in [SIG_TYPE, SIGNATURE] {
+            assert_eq!(
+                answer_kind(Some(&format!("{other}; {refusal}")), false),
+                kind,
+                "the other answer does not win after the refusal for the signatures"
+            );
+            assert_eq!(
+                answer_kind(Some(&format!("{refusal}; {other}")), false),
+                kind,
+                "the other answer does not win before the refusal for the signatures"
+            );
+        }
+    }
+    assert_eq!(
+        answer_kind(
+            Some("16: mandatory-script-verify-flag-failed (Script failed an OP_EQUALVERIFY operation)"),
+            false
+        ),
+        AnswerKind::Other
+    );
+}
+
+/// A node that takes no replacements answers the conflict with the variant it holds as `txn-mempool-conflict`: with a
+/// held variant of the claim that is a node that takes no replacement; without one it stays an input missing or spent.
+#[test]
+fn a_mempool_conflict_with_a_held_variant_is_a_node_that_takes_no_replacement() {
+    for text in [
+        "txn-mempool-conflict",
+        "26: txn-mempool-conflict",
+        "Rpc request sendrawtransaction failed with HTTP status code 500 Internal Server Error, response body of 76 \
+         bytes, daemon error code -26, daemon error message: txn-mempool-conflict",
+    ] {
+        assert_eq!(answer_kind(Some(text), true), AnswerKind::TakesNoReplacement, "{text}");
+        assert_eq!(
+            answer_kind(Some(text), false),
+            AnswerKind::InputMissingOrSpent,
+            "{text}"
+        );
+    }
+}
+
+/// A conflict in a text that also says an input is missing or spent stays an input missing or spent, even with a held
+/// variant.
+#[test]
+fn a_mempool_conflict_beside_a_missing_input_stays_an_input_missing_or_spent() {
+    for text in [
+        "txn-mempool-conflict; bad-txns-inputs-missingorspent",
+        "Missing inputs; txn-mempool-conflict",
+        "txn-mempool-conflict: the output is already spent",
+    ] {
+        for held in [true, false] {
+            assert_eq!(
+                answer_kind(Some(text), held),
+                AnswerKind::InputMissingOrSpent,
+                "{text}, held {held}"
+            );
+        }
+    }
+}
+
+/// The refusals of a replacement by a node that takes replacements keep their kinds, with a held variant or without:
+/// one for the fee stays a refusal for the fee, and one for too many replacements, which names no fee, stays an input
+/// missing or spent.
+#[test]
+fn the_refusals_of_a_replacement_keep_their_kinds() {
+    const FOR_FEE: &str = "66: insufficient fee, rejecting replacement 0a0b; new feerate 0.0001 <= old feerate 0.0001";
+    const TOO_MANY: &str = "rejecting replacement 0a0b; too many potential replacements (101 > 100)";
+    for held in [true, false] {
+        assert_eq!(
+            answer_kind(Some(FOR_FEE), held),
+            AnswerKind::RefusedForFee,
+            "held {held}"
+        );
+        assert_eq!(
+            answer_kind(Some(TOO_MANY), held),
+            AnswerKind::InputMissingOrSpent,
+            "held {held}"
+        );
+        assert_eq!(
+            answer_kind(Some(&format!("txn-mempool-conflict; {FOR_FEE}")), held),
+            AnswerKind::RefusedForFee,
+            "held {held}"
+        );
+        assert_eq!(
+            answer_kind(Some("txn-mempool-conflict (code 18): non-BIP125-replaceable"), held),
+            AnswerKind::NotReplaceable,
+            "held {held}"
+        );
+    }
 }
 
 /// Without a backend: a variant the backend holds whose output is not listed is told apart, also an older one; the
@@ -189,4 +320,53 @@ fn the_minimum_a_refusal_names_is_a_rate() {
     // A minimum that does not fit is above every cap.
     let largest = format!("min relay fee not met, 300 < {}", u64::MAX);
     assert_eq!(named_minimum_rate(&largest, 300), Some(u64::MAX));
+}
+
+/// The failed read of a variant by its id, with the error `error`.
+fn read_error(error: common::jsonrpc_client::JsonRpcErrorType) -> MmError<UtxoRpcError> {
+    use common::jsonrpc_client::{JsonRpcError, JsonRpcRequest, JsonRpcRequestEnum};
+    MmError::new(UtxoRpcError::from(JsonRpcError {
+        client_info: "coin: RIC".to_owned(),
+        request: JsonRpcRequestEnum::Single(JsonRpcRequest {
+            jsonrpc: "1.0".to_owned(),
+            id: "0".to_owned(),
+            method: "getrawtransaction".to_owned(),
+            params: vec![],
+        }),
+        error,
+    }))
+}
+
+/// A variant is not held when the daemon answers the code -5, as a JSON-RPC error answer or named in the text of an
+/// HTTP error status (the transport form of a native daemon's answer), or when an Electrum server answers its phrase.
+/// A transport error without a daemon code, or with another code, and a JSON-RPC error answer with another code, say
+/// nothing of the variant.
+#[test]
+fn only_the_code_minus_5_or_the_electrum_phrase_says_a_variant_is_not_held() {
+    use common::jsonrpc_client::{JsonRpcErrorType, JsonRpcRemoteAddr};
+    let failed_status = |code: i64| {
+        JsonRpcErrorType::Transport(format!(
+            "Rpc request getrawtransaction failed with HTTP status code 500 Internal Server Error, response body of 120 \
+             bytes, daemon error code {code}, daemon error message: No such mempool or blockchain transaction"
+        ))
+    };
+    let answer = |answer: Json| JsonRpcErrorType::Response(JsonRpcRemoteAddr("127.0.0.1:1".to_owned()), answer);
+
+    assert!(answer_says_unknown(&read_error(failed_status(-5))));
+    assert!(!answer_says_unknown(&read_error(failed_status(-32601))));
+    // The code -50 begins with -5 and is another code.
+    assert!(!answer_says_unknown(&read_error(failed_status(-50))));
+    assert!(!answer_says_unknown(&read_error(JsonRpcErrorType::Transport(
+        "Connection refused (os error 111)".to_owned()
+    ))));
+
+    assert!(answer_says_unknown(&read_error(answer(
+        json!({"code": -5, "message": "No such mempool transaction"})
+    )),));
+    assert!(answer_says_unknown(&read_error(answer(
+        json!({"code": 2, "message": "No such mempool or blockchain transaction"})
+    )),));
+    assert!(!answer_says_unknown(&read_error(answer(
+        json!({"code": -32601, "message": "Method not found"})
+    )),));
 }

@@ -173,6 +173,8 @@ struct World {
     solid_number: Option<u64>,
     /// The nodes a broadcast transaction reaches too, as the network carries it to them.
     relay: Vec<std::sync::Weak<Mutex<World>>>,
+    /// How often the ordinary API was asked for the payment's record.
+    ordinary_reads: usize,
 }
 
 impl World {
@@ -200,6 +202,7 @@ impl World {
             down: false,
             solid_number: None,
             relay: Vec::new(),
+            ordinary_reads: 0,
         }
     }
 
@@ -296,7 +299,10 @@ fn answer(world: &Mutex<World>, path: &str, body: &str) -> Reply {
             Some(time) => Reply::ok(&now_block(w.solid_number.unwrap_or(w.head_number), time)),
             None => Reply::status(500, "down"),
         },
-        "/wallet/triggerconstantcontract" if payments_call => payments_reply(w.ordinary),
+        "/wallet/triggerconstantcontract" if payments_call => {
+            w.ordinary_reads += 1;
+            payments_reply(w.ordinary)
+        },
         "/walletsolidity/triggerconstantcontract" => payments_reply(w.solid),
         // The dry run of a call that is going to be sent.
         "/wallet/triggerconstantcontract" if w.dry_run_reverts => Reply::ok(
@@ -1769,8 +1775,13 @@ fn the_wait_searches_from_the_last_unspent_read_not_from_the_payment() {
     });
     let (_ctx, coin) = coin_over(&[&node], None, 1);
     let world = node.world.clone();
+    // The claim is reported once the wait has read the payment unspent, at the head block 500 it read just before.
     let helper = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(400));
+        let started = std::time::Instant::now();
+        while world.lock().unwrap_or_else(|e| e.into_inner()).ordinary_reads == 0 {
+            assert!(started.elapsed().as_secs() < 60, "the wait never read the payment");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         let mut w = world.lock().unwrap_or_else(|e| e.into_inner());
         w.head_number = 510;
         w.ordinary = Some(Rec {
@@ -1783,7 +1794,8 @@ fn the_wait_searches_from_the_last_unspent_read_not_from_the_payment() {
         event_pages: 3,
         walk_blocks: 20,
     };
-    let wait_until = common::now_ms() / 1000 + 10;
+    // A safety bound only: the claim is found at the first read after it lands.
+    let wait_until = common::now_ms() / 1000 + 60;
     let found = block_on(wait_for_spend_with(
         &coin,
         &payment.to_bytes(),
@@ -1838,8 +1850,13 @@ fn the_wait_falls_back_to_the_payment_when_the_claim_lies_before_the_recorded_st
     });
     let (_ctx, coin) = coin_over(&[&node], None, 1);
     let world = node.world.clone();
+    // The claim is reported once the wait has read the payment unspent, at the head block 500 it read just before.
     let helper = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(400));
+        let started = std::time::Instant::now();
+        while world.lock().unwrap_or_else(|e| e.into_inner()).ordinary_reads == 0 {
+            assert!(started.elapsed().as_secs() < 60, "the wait never read the payment");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         let mut w = world.lock().unwrap_or_else(|e| e.into_inner());
         w.head_number = 510;
         w.ordinary = Some(Rec {
@@ -1852,7 +1869,8 @@ fn the_wait_falls_back_to_the_payment_when_the_claim_lies_before_the_recorded_st
         event_pages: 3,
         walk_blocks: 20,
     };
-    let wait_until = common::now_ms() / 1000 + 10;
+    // A safety bound only: the claim is found at the first read after it is reported.
+    let wait_until = common::now_ms() / 1000 + 60;
     let found = block_on(wait_for_spend_with(
         &coin,
         &payment.to_bytes(),

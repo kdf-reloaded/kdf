@@ -3177,6 +3177,17 @@ fn tm_act_a_coin_and_token_without_a_local_key_are_wallet_only() {
 }
 
 #[test]
+fn tm_act_the_hardware_policy_has_no_local_swap_key() {
+    // The predicate the order and swap-start refusals read, for the hardware policy and a key-holding coin.
+    let fx = fixture(Chain::Iris);
+    let keyless = keyless_coin(&fx);
+    assert!(!fx.coin.no_local_swap_key());
+    assert!(!nyan_token(&fx.coin, false).no_local_swap_key());
+    assert!(keyless.no_local_swap_key());
+    assert!(nyan_token(&keyless, false).no_local_swap_key());
+}
+
+#[test]
 fn tm_act_a_custom_token_is_wallet_only_and_a_configured_token_is_not() {
     // CRD ch.36 R36.1.2 (Reloaded rule): a custom token, activated from an inline protocol, is wallet-only as a
     // custom EVM token is (ch.35 R35.2.7). A token of the coins file is unchanged.

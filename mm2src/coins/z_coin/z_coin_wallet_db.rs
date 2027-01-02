@@ -118,6 +118,45 @@ trait TreeStateSource {
     async fn tree_state(&mut self, height: u64) -> Result<z_coin_grpc::TreeState, String>;
 }
 
+/// Where compact blocks come from: a batch of consecutive blocks, stored in the cache as the batch arrives.
+///
+/// Production asks lightwalletd; tests substitute a scripted server so the fill of the cache can be driven
+/// without a gRPC server.
+trait CompactBatchSource {
+    /// Fetches `start_height..=end_height`, stores it atomically in the cache of `history` and returns the
+    /// last height stored.
+    async fn fetch_batch(
+        &mut self,
+        history: &ZCoinShieldedHistory,
+        start_height: u64,
+        end_height: u64,
+    ) -> Result<u64, EndpointError>;
+}
+
+/// Start of the error text for a cached block whose height is not the next one of the segment.
+const HEIGHT_DISCONTINUITY: &str = "Compact block height discontinuity";
+
+/// Whether `error` is the height-gap error of [`validated_cached_block_chain_state`].
+fn is_height_discontinuity(error: &str) -> bool { error.starts_with(HEIGHT_DISCONTINUITY) }
+
+/// What the compact-block cache holds of one height range.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CacheGaps {
+    /// The inclusive height ranges the cache does not hold, ascending.
+    ranges: Vec<(u64, u64)>,
+    /// How many blocks of the range the cache holds.
+    cached: u64,
+}
+
+/// Why the cached segment could not be resumed from.
+#[derive(Debug)]
+enum CacheResumeError {
+    /// A stored block's height is not the next one of the segment.
+    HeightGap(String),
+    /// The cache could not be read or replaced.
+    Failed(String),
+}
+
 /// The tree states of one lightwalletd endpoint. Each query is reported like every other exchange (CRD ch.39
 /// R39.11.31(a)).
 struct EndpointTreeStates<'a> {
@@ -148,13 +187,26 @@ impl TreeStateSource for EndpointTreeStates<'_> {
     }
 }
 
+impl CompactBatchSource for EndpointTreeStates<'_> {
+    async fn fetch_batch(
+        &mut self,
+        history: &ZCoinShieldedHistory,
+        start_height: u64,
+        end_height: u64,
+    ) -> Result<u64, EndpointError> {
+        history
+            .fetch_compact_block_batch_from_server(self.client, start_height, end_height)
+            .await
+    }
+}
+
 // Serializes wallet-database mutation per database file, across coin instances.
 //
 // Disabling a shielded coin drops it from the registry, but a background sync
 // pass that is already running holds its own strong reference and keeps going
 // for the rest of that pass. A re-activation started in that window rebuilds the
-// same files — `reset_wallet_scan_state` renames the wallet and compact-block
-// databases out from under the in-flight scan. SQLite's own locking prevents
+// same files — `reset_wallet_scan_state` renames the wallet database out from
+// under the in-flight scan. SQLite's own locking prevents
 // corruption from concurrent *statements*, but not from a rename, so the scan
 // and rebuild entry points take this lock instead.
 //
@@ -676,6 +728,11 @@ impl ZCoinShieldedHistory {
             servers.len()
         );
 
+        // Fixed once per activation, before the first server attempt: every attempt deletes above the
+        // same height, so a failover does not drop another window of the cache (R39.8.0h).
+        let drop_above = tokio::task::block_in_place(|| self.top_window_floor(&fetch_plan))
+            .map_err(ShieldedFetchError::BeforeSync)?;
+
         let mut errors = Vec::new();
         // The sync counts as started as soon as any server got past its initial connection and
         // chain-state query; only then is an overall failure a retriable mid-sync failure.
@@ -689,6 +746,7 @@ impl ZCoinShieldedHistory {
                     server,
                     &name,
                     fetch_plan,
+                    drop_above,
                     target_height,
                     progress,
                     health,
@@ -915,18 +973,18 @@ impl ZCoinShieldedHistory {
         server: &str,
         name: &str,
         fetch_plan: LightwalletdFetchPlan,
+        drop_above: Option<u32>,
         target_height: u64,
         progress: &(dyn Fn(u64, u64) + Send + Sync),
         health: &dyn EndpointHealth,
         level: log::log_crate::Level,
     ) -> Result<u64, ShieldedFetchError> {
         let started = Instant::now();
-        let start_height = fetch_plan.start_height;
         log::log_crate::log!(
             level,
             "ZCoin lightwalletd server {} scan started: compact block range {}..={}",
             name,
-            start_height,
+            fetch_plan.start_height,
             target_height
         );
 
@@ -943,32 +1001,80 @@ impl ZCoinShieldedHistory {
             },
         };
 
+        let mut endpoint = EndpointTreeStates {
+            client: &mut client,
+            health,
+            server,
+        };
+        let fetched_height = self
+            .sync_compact_cache(
+                &mut endpoint,
+                consensus_params,
+                server,
+                fetch_plan,
+                drop_above,
+                target_height,
+                progress,
+                health,
+                level,
+            )
+            .await?;
+
+        log::log_crate::log!(
+            level,
+            "ZCoin lightwalletd server {} scan fetched compact blocks through {} in {:?}",
+            name,
+            fetched_height,
+            started.elapsed()
+        );
+        Ok(fetched_height)
+    }
+
+    /// Everything one server attempt does after the connection: the local reset the plan asks for, the
+    /// re-anchoring of the wallet, and the compact-block cache brought to hold every block of
+    /// `start..=target` as one validated chain (CRD ch.39 R39.8.0h, R39.8.0n).
+    ///
+    /// A start change recreates only the wallet database; the compact-block cache stays, and only the blocks
+    /// above `drop_above` are deleted, so an orphaned tip held in the cache is fetched again. Then the height
+    /// ranges the cache does not hold are fetched, on every pass and not only after a start change, and the
+    /// joined segment is validated. A hash or frontier mismatch discards the cache and fetches the whole range
+    /// again; a height gap that a refill does not close does the same, once.
+    #[allow(clippy::too_many_arguments)]
+    async fn sync_compact_cache<S: TreeStateSource + CompactBatchSource>(
+        &self,
+        source: &mut S,
+        consensus_params: ZcoinConsensusParams,
+        server: &str,
+        fetch_plan: LightwalletdFetchPlan,
+        drop_above: Option<u32>,
+        target_height: u64,
+        progress: &(dyn Fn(u64, u64) + Send + Sync),
+        health: &dyn EndpointHealth,
+        level: log::log_crate::Level,
+    ) -> Result<u64, ShieldedFetchError> {
+        let start_height = fetch_plan.start_height;
         if fetch_plan.reset_stale_empty_checkpoint {
             log::info!(
                 "ZCoin shielded wallet DB has stale empty checkpoint; resetting before fetching from height {}",
                 start_height
             );
-            tokio::task::block_in_place(|| self.reset_empty_wallet_scan_state())
+            tokio::task::block_in_place(|| self.reset_empty_wallet_scan_state(drop_above))
                 .map_err(ShieldedFetchError::BeforeSync)?;
         } else if fetch_plan.reset_scan_state {
             log::info!(
                 "ZCoin shielded wallet DB scan state reset requested before fetching from height {}",
                 start_height
             );
-            tokio::task::block_in_place(|| self.reset_wallet_scan_state()).map_err(ShieldedFetchError::BeforeSync)?;
+            tokio::task::block_in_place(|| self.reset_wallet_scan_state(drop_above))
+                .map_err(ShieldedFetchError::BeforeSync)?;
         }
 
         // A rewind past a chain divergence lowers the anchor, so the fetch has to
         // start from where the wallet actually ends up rather than from the plan's
         // height -- resuming above it would leave the rewound blocks unscanned.
         let start_height = if start_height > 0 {
-            let mut tree_states = EndpointTreeStates {
-                client: &mut client,
-                health,
-                server,
-            };
             let anchor = self
-                .ensure_lightwalletd_chain_state(&mut tree_states, consensus_params.clone(), start_height - 1, level)
+                .ensure_lightwalletd_chain_state(source, consensus_params.clone(), start_height - 1, level)
                 .await
                 .map_err(ShieldedFetchError::BeforeSync)?;
             if anchor + 1 != start_height {
@@ -983,21 +1089,81 @@ impl ZCoinShieldedHistory {
             start_height
         };
 
-        let mut fetched_height =
-            tokio::task::block_in_place(|| self.compact_cache_resume_height(start_height, target_height))
+        let mut refilled = false;
+        let mut fetched_blocks = 0u64;
+        let mut fetched_ranges = 0usize;
+        let (resumed_height, reused_blocks, validation_time) = loop {
+            let gaps = tokio::task::block_in_place(|| self.missing_cached_ranges(start_height, target_height))
                 .map_err(ShieldedFetchError::DuringSync)?;
-        progress(fetched_height, target_height);
-        let mut batch_start = fetched_height
-            .checked_add(1)
-            .ok_or_else(|| ShieldedFetchError::DuringSync("Compact block height overflow".to_owned()))?;
-        while batch_start <= target_height {
-            let batch_end = std::cmp::min(target_height, batch_start + LIGHTWALLETD_BLOCK_BATCH_SIZE - 1);
+            for range in &gaps.ranges {
+                self.fetch_block_range(source, server, health, *range, target_height, progress)
+                    .await?;
+                fetched_blocks = fetched_blocks.saturating_add(range.1 - range.0 + 1);
+            }
+            fetched_ranges += gaps.ranges.len();
+
+            let validation_started = Instant::now();
+            match tokio::task::block_in_place(|| {
+                self.compact_cache_resume_height(start_height, target_height, refilled)
+            }) {
+                Ok(resumed) => break (resumed, gaps.cached, validation_started.elapsed()),
+                Err(CacheResumeError::HeightGap(error)) => {
+                    log::warn!(
+                        "ZCoin compact cache has a height gap after its missing ranges were fetched: {}; fetching again",
+                        error
+                    );
+                    refilled = true;
+                },
+                Err(CacheResumeError::Failed(error)) => return Err(ShieldedFetchError::DuringSync(error)),
+            }
+        };
+        log::log_crate::log!(
+            level,
+            "ZCoin compact cache for start {}: {} cached blocks reused, {} height ranges ({} blocks) fetched, \
+             joined segment validated in {:?}",
+            start_height,
+            reused_blocks,
+            fetched_ranges,
+            fetched_blocks,
+            validation_time
+        );
+        progress(resumed_height, target_height);
+
+        // A discarded cache leaves nothing above the resume height: fetch the rest of the range.
+        let mut fetched_height = resumed_height;
+        if let Some(batch_start) = resumed_height.checked_add(1).filter(|next| *next <= target_height) {
+            self.fetch_block_range(
+                source,
+                server,
+                health,
+                (batch_start, target_height),
+                target_height,
+                progress,
+            )
+            .await?;
+            fetched_height = target_height;
+        }
+        Ok(fetched_height)
+    }
+
+    /// Fetches the inclusive height `range` in bounded batches, each stored atomically.
+    async fn fetch_block_range<S: CompactBatchSource>(
+        &self,
+        source: &mut S,
+        server: &str,
+        health: &dyn EndpointHealth,
+        range: (u64, u64),
+        target_height: u64,
+        progress: &(dyn Fn(u64, u64) + Send + Sync),
+    ) -> Result<(), ShieldedFetchError> {
+        let (range_start, range_end) = range;
+        let mut batch_start = range_start;
+        while batch_start <= range_end {
+            let batch_end = std::cmp::min(range_end, batch_start + LIGHTWALLETD_BLOCK_BATCH_SIZE - 1);
             let began = health.now();
-            let batch = self
-                .fetch_compact_block_batch_from_server(&mut client, batch_start, batch_end)
-                .await;
+            let batch = source.fetch_batch(self, batch_start, batch_end).await;
             health.exchange_ended(server, began, batch.as_ref().map(|_| ()));
-            fetched_height = batch.map_err(|e| ShieldedFetchError::DuringSync(e.to_string()))?;
+            let fetched_height = batch.map_err(|e| ShieldedFetchError::DuringSync(e.to_string()))?;
             if fetched_height < batch_end {
                 return Err(ShieldedFetchError::DuringSync(format!(
                     "lightwalletd returned compact blocks through {}, below requested batch end {}",
@@ -1007,22 +1173,73 @@ impl ZCoinShieldedHistory {
             progress(fetched_height, target_height);
             batch_start = batch_end + 1;
         }
-
-        log::log_crate::log!(
-            level,
-            "ZCoin lightwalletd server {} scan fetched compact blocks through {} in {:?}",
-            name,
-            fetched_height,
-            started.elapsed()
-        );
-        Ok(fetched_height)
+        Ok(())
     }
 
-    /// The height compact fetching resumes after: the top of a cached segment that
-    /// still validates against the wallet's anchor, or `start_height - 1` when
-    /// nothing cached is reusable. A cache that fails validation is discarded and
-    /// recreated empty.
-    fn compact_cache_resume_height(&self, start_height: u64, target_height: u64) -> Result<u64, String> {
+    /// The height ranges of `start_height..=target_height` that the compact-block cache does not hold, in
+    /// ascending order, and how many blocks of that range it does hold. A block counts by the height it is
+    /// stored under.
+    fn missing_cached_ranges(&self, start_height: u64, target_height: u64) -> Result<CacheGaps, String> {
+        let mut gaps = CacheGaps::default();
+        if start_height > target_height {
+            return Ok(gaps);
+        }
+        let start_u32 = u32::try_from(start_height)
+            .map_err(|_| format!("Compact cache start height {} does not fit into u32", start_height))?;
+        let target_u32 = u32::try_from(target_height)
+            .map_err(|_| format!("Compact cache target height {} does not fit into u32", target_height))?;
+        let conn = Connection::open(&self.compact_blocks_path).map_err(|e| e.to_string())?;
+        let mut statement = conn
+            .prepare("SELECT height FROM compactblocks WHERE height BETWEEN ?1 AND ?2 ORDER BY height")
+            .map_err(|e| e.to_string())?;
+        let mut rows = statement
+            .query(params![start_u32, target_u32])
+            .map_err(|e| e.to_string())?;
+        let mut next = start_height;
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let height = u64::from(row.get::<_, u32>(0).map_err(|e| e.to_string())?);
+            if height > next {
+                gaps.ranges.push((next, height - 1));
+            }
+            next = height + 1;
+            gaps.cached += 1;
+        }
+        if next <= target_height {
+            gaps.ranges.push((next, target_height));
+        }
+        Ok(gaps)
+    }
+
+    /// The height above which a start change deletes cached compact blocks: the top
+    /// [`ZCOIN_REORG_REWIND_DEPTH`] blocks of the cache as it is now. `None` when the plan keeps the wallet
+    /// database, or the cache holds nothing. Computed once per activation; the deletion is the same for every
+    /// server attempt.
+    fn top_window_floor(&self, fetch_plan: &LightwalletdFetchPlan) -> Result<Option<u32>, String> {
+        if !fetch_plan.reset_scan_state && !fetch_plan.reset_stale_empty_checkpoint {
+            return Ok(None);
+        }
+        let conn = Connection::open(&self.compact_blocks_path).map_err(|e| e.to_string())?;
+        let top = conn
+            .query_row("SELECT MAX(height) FROM compactblocks", [], |row| {
+                row.get::<_, Option<u32>>(0)
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(top.map(|top| top.saturating_sub(ZCOIN_REORG_REWIND_DEPTH as u32)))
+    }
+
+    /// The height compact fetching resumes after: the top of the cached segment `start_height..` that
+    /// validates against the wallet's anchor, or `start_height - 1` when nothing cached is reusable.
+    ///
+    /// The caller has fetched the missing height ranges first, so the segment is contiguous up to the target.
+    /// A hash or frontier mismatch discards the cache, recreated empty. A height gap is returned as
+    /// [`CacheResumeError::HeightGap`] for the caller to fill again; `gap_was_refilled` says that it already
+    /// did, and the cache is then discarded like for a mismatch, so the gap cannot repeat on every pass.
+    fn compact_cache_resume_height(
+        &self,
+        start_height: u64,
+        target_height: u64,
+        gap_was_refilled: bool,
+    ) -> Result<u64, CacheResumeError> {
         match self.validated_cached_resume_height(start_height, target_height) {
             Ok(Some(cached_height)) => {
                 log::info!(
@@ -1032,6 +1249,9 @@ impl ZCoinShieldedHistory {
                 Ok(cached_height)
             },
             Ok(None) => Ok(start_height.saturating_sub(1)),
+            Err(error) if is_height_discontinuity(&error) && !gap_was_refilled => {
+                Err(CacheResumeError::HeightGap(error))
+            },
             Err(error) => {
                 log::warn!(
                     "ZCoin compact cache cannot resume from height {}: {}; discarding it and refetching",
@@ -1049,8 +1269,8 @@ impl ZCoinShieldedHistory {
                 // (R39.8.0n).
                 let mutation_lock = wallet_db_mutation_lock(&self.wallet_db_path);
                 let _guard = mutation_lock.lock();
-                discard_database(&self.compact_blocks_path)?;
-                initialize_compact_db(&self.compact_blocks_path)?;
+                discard_database(&self.compact_blocks_path).map_err(CacheResumeError::Failed)?;
+                initialize_compact_db(&self.compact_blocks_path).map_err(CacheResumeError::Failed)?;
                 Ok(start_height.saturating_sub(1))
             },
         }
@@ -1067,21 +1287,28 @@ impl ZCoinShieldedHistory {
         Ok(!has_transactions)
     }
 
-    fn reset_empty_wallet_scan_state(&self) -> Result<(), String> {
+    fn reset_empty_wallet_scan_state(&self, drop_above: Option<u32>) -> Result<(), String> {
         if !self.wallet_scan_state_is_empty()? {
             return Err("Refusing to reset shielded wallet DB because it contains wallet scan activity".to_owned());
         }
 
-        self.reset_wallet_scan_state()
+        self.reset_wallet_scan_state(drop_above)
     }
 
-    fn reset_wallet_scan_state(&self) -> Result<(), String> {
+    /// Replaces the wallet database with a fresh one, keeping the old one as a backup, for a rescan from a
+    /// changed start (R39.8.0h). The compact-block cache is kept in place, not moved aside: it is keyed by
+    /// height and validated by hash, so the fetch that follows reuses what it holds (R39.8.0n). Only the
+    /// blocks above `drop_above` are deleted, so that an orphaned tip held in the cache is fetched again and
+    /// never scanned into the fresh wallet.
+    fn reset_wallet_scan_state(&self, drop_above: Option<u32>) -> Result<(), String> {
         let mutation_lock = wallet_db_mutation_lock(&self.wallet_db_path);
         let _guard = mutation_lock.lock();
         *self.initial_chain_state.lock() = None;
         preserve_database_for_rebuild(&self.wallet_db_path, "rescan")?;
-        preserve_database_for_rebuild(&self.compact_blocks_path, "rescan")?;
         initialize_compact_db(&self.compact_blocks_path)?;
+        if let Some(height) = drop_above {
+            self.delete_cached_blocks_above(BlockHeight::from_u32(height))?;
+        }
         initialize_wallet_db(&self.wallet_db_path, self.consensus_params.clone())
     }
 
@@ -1620,6 +1847,11 @@ impl ZCoinShieldedHistory {
     /// validating the complete cached segment against the wallet/checkpoint
     /// chain state. This is especially important when a process stops after the
     /// cache-download phase but before the wallet scan begins.
+    ///
+    /// The caller fetches the missing height ranges of `start_height..=target_height` first
+    /// ([`Self::missing_cached_ranges`]), so a height gap here means a fill did not deliver its range or a
+    /// stored row's block height differs from its key; it is reported with the
+    /// [`HEIGHT_DISCONTINUITY`] text. A hash or frontier mismatch is reported as before.
     fn validated_cached_resume_height(&self, start_height: u64, target_height: u64) -> Result<Option<u64>, String> {
         let start_height_u32 = u32::try_from(start_height)
             .map_err(|_| format!("Compact cache start height {} does not fit into u32", start_height))?;
@@ -3685,8 +3917,8 @@ fn validated_cached_block_chain_state(
 
         if block_height != expected_height {
             validation_error = Some(format!(
-                "Compact block height discontinuity: expected {}, found {}",
-                expected_height, block_height
+                "{}: expected {}, found {}",
+                HEIGHT_DISCONTINUITY, expected_height, block_height
             ));
         } else if prev_hash != expected_prev_hash {
             validation_error = Some(format!(
@@ -5300,7 +5532,7 @@ pub(crate) mod tests {
             .expect("an explicit start must produce a plan");
         assert_eq!(rescan.start_height, requested_start);
         assert!(rescan.reset_scan_state, "a changed anchor rebuilds the wallet");
-        fresh.reset_wallet_scan_state().unwrap();
+        fresh.reset_wallet_scan_state(None).unwrap();
         seed_wallet_anchor(&fresh, requested_start);
 
         // The next activation carries no sync_params -- exactly what a GUI sends on
@@ -5319,24 +5551,33 @@ pub(crate) mod tests {
         );
     }
 
+    /// T9: the stale-empty-checkpoint reset recreates the wallet database and keeps the compact-block cache,
+    /// except the blocks above the window floor, which are fetched again.
     #[test]
-    fn reset_empty_wallet_scan_state_clears_checkpoint_and_compact_cache() {
+    fn reset_empty_wallet_scan_state_clears_checkpoint_and_keeps_compact_cache_below_the_window() {
         let history = open_checkpointed_test_history(42);
-        let block = zcash_compact::CompactBlock {
-            height: 43,
-            ..Default::default()
+        for height in [43, 100, 200] {
+            history
+                .insert_compact_block(zcash_compact::CompactBlock {
+                    height,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let plan = LightwalletdFetchPlan {
+            start_height: 43,
+            reset_stale_empty_checkpoint: true,
+            reset_scan_state: false,
         };
-        history.insert_compact_block(block).unwrap();
+        // The cache tops at 200, so the window floor is 200 - 99.
+        let drop_above = history.top_window_floor(&plan).unwrap();
+        assert_eq!(drop_above, Some(101));
 
         assert_eq!(history.scanned_height().unwrap(), Some(42));
-        history.reset_empty_wallet_scan_state().unwrap();
+        history.reset_empty_wallet_scan_state(drop_above).unwrap();
         assert_eq!(history.scanned_height().unwrap(), None);
 
-        let compact_conn = Connection::open(history.compact_blocks_path()).unwrap();
-        let compact_count: u32 = compact_conn
-            .query_row("SELECT COUNT(*) FROM compactblocks", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(compact_count, 0);
+        assert_eq!(cached_block_heights(&history), vec![43, 100]);
     }
 
     #[test]
@@ -5678,7 +5919,7 @@ pub(crate) mod tests {
         );
         assert_eq!(history.tx_addresses_path().parent(), history.wallet_db_path().parent());
 
-        history.reset_wallet_scan_state().unwrap();
+        history.reset_wallet_scan_state(None).unwrap();
         let entries = history.tx_addresses.load().unwrap();
         assert_eq!(
             entries.get(&FIXTURE_SPEND_TXID_INTERNAL.to_vec()),
@@ -6304,7 +6545,7 @@ pub(crate) mod tests {
         // The rest of the pass: nothing cached above the anchor, so fetching
         // resumes right after it, and the server's blocks chain onto the wallet.
         assert_eq!(
-            history.compact_cache_resume_height(anchor + 1, tip + 2).unwrap(),
+            history.compact_cache_resume_height(anchor + 1, tip + 2, false).unwrap(),
             anchor
         );
         history
@@ -6554,7 +6795,7 @@ pub(crate) mod tests {
         // Fetching resumes at the sync start, and the new chain scans into the
         // rebuilt wallet, finding the note again.
         assert_eq!(
-            history.compact_cache_resume_height(anchor + 1, tip + 5).unwrap(),
+            history.compact_cache_resume_height(anchor + 1, tip + 5, false).unwrap(),
             FIXTURE_CHECKPOINT_HEIGHT
         );
         history
@@ -6628,7 +6869,7 @@ pub(crate) mod tests {
         // Block 11 does not link to the checkpoint's hash ([9; 32]).
         history.insert_compact_block(empty_compact_block(11, 11, 5)).unwrap();
 
-        assert_eq!(history.compact_cache_resume_height(11, 20).unwrap(), 10);
+        assert_eq!(history.compact_cache_resume_height(11, 20, false).unwrap(), 10);
 
         assert!(
             cached_block_heights(&history).is_empty(),
@@ -7774,6 +8015,443 @@ pub(crate) mod tests {
             .unwrap_err();
         assert!(error.contains("32-byte hash and prev_hash"), "{error}");
         assert_eq!(malformed.scanned_height().unwrap(), Some(10));
+    }
+
+    // ---- Compact-block cache reuse on a changed start, and the fill of missing ranges on every resume ----
+
+    struct NoHealth;
+
+    impl EndpointHealth for NoHealth {
+        fn name(&self, server: &str) -> String { server.to_owned() }
+
+        fn now(&self) -> f64 { 0. }
+
+        fn exchange_ended(&self, _server: &str, _began: f64, _result: Result<(), &EndpointError>) {}
+    }
+
+    /// A scripted lightwalletd: the tree states and blocks of one fixture chain. It records every block range
+    /// asked for and can fail the tree-state query, or one numbered block request.
+    struct ScriptedServer {
+        tree: FixtureTreeStates,
+        blocks: HashMap<u64, zcash_compact::CompactBlock>,
+        requested: Vec<(u64, u64)>,
+        fail_tree_state: bool,
+        fail_block_request: Option<usize>,
+    }
+
+    impl TreeStateSource for ScriptedServer {
+        async fn tree_state(&mut self, height: u64) -> Result<z_coin_grpc::TreeState, String> {
+            if self.fail_tree_state {
+                return Err("scripted tree-state failure".to_owned());
+            }
+            self.tree.tree_state(height).await
+        }
+    }
+
+    impl CompactBatchSource for ScriptedServer {
+        async fn fetch_batch(
+            &mut self,
+            history: &ZCoinShieldedHistory,
+            start_height: u64,
+            end_height: u64,
+        ) -> Result<u64, EndpointError> {
+            self.requested.push((start_height, end_height));
+            if self.fail_block_request == Some(self.requested.len()) {
+                return Err(EndpointError::Service("scripted block failure".to_owned()));
+            }
+            let blocks = (start_height..=end_height)
+                .map(|height| {
+                    self.blocks
+                        .get(&height)
+                        .cloned()
+                        .ok_or_else(|| EndpointError::Service(format!("scripted chain has no block {}", height)))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            history.insert_compact_blocks(&blocks).map_err(EndpointError::Service)?;
+            Ok(end_height)
+        }
+    }
+
+    fn cache_fixture_blocks(
+        heights: std::ops::RangeInclusive<u64>,
+        fork_height: u64,
+        own_note_height: u64,
+    ) -> Vec<zcash_compact::CompactBlock> {
+        fixture_blocks(heights, fork_height, own_note_height, |height| {
+            height % 5 == 0 || height == own_note_height
+        })
+    }
+
+    fn cache_checkpoint() -> CheckPointBlockInfo {
+        CheckPointBlockInfo {
+            height: FIXTURE_CHECKPOINT_HEIGHT as u32,
+            hash: rpc::v1::types::H256([9u8; 32]),
+            time: 1234,
+            sapling_tree: empty_sapling_tree_bytes().into(),
+        }
+    }
+
+    fn cache_history(label: &str) -> (ZCoinShieldedHistory, PathBuf) {
+        let db_dir = test_db_dir(label);
+        let history = ZCoinShieldedHistory::open_or_create(
+            "ARRR",
+            db_dir.clone(),
+            test_params_with_zip212(),
+            &test_extfvk(23),
+            Some(&cache_checkpoint()),
+        )
+        .unwrap();
+        (history, db_dir)
+    }
+
+    /// The chain a server serves up to `top`, following branch 0 below `fork_height` and branch 1 from it on.
+    fn scripted_server(top: u64, fork_height: u64, own_note_height: u64) -> ScriptedServer {
+        let blocks = cache_fixture_blocks(11..=top, fork_height, own_note_height);
+        let (scratch, _) = cache_history("scripted-chain");
+        scratch.insert_compact_blocks(&blocks).unwrap();
+        let block_db = BlockDb::for_path(scratch.compact_blocks_path()).unwrap();
+        let mut state = chain_state_from_checkpoint(&cache_checkpoint()).unwrap();
+        let mut states = HashMap::new();
+        states.insert(
+            FIXTURE_CHECKPOINT_HEIGHT,
+            fixture_tree_state(FIXTURE_CHECKPOINT_HEIGHT, &[9u8; 32], &state),
+        );
+        for height in 11..=top {
+            state = validated_cached_block_chain_state(&block_db, BlockHeight::from_u32(height as u32), &state, 1)
+                .unwrap()
+                .unwrap();
+            let branch = u8::from(height >= fork_height);
+            states.insert(
+                height,
+                fixture_tree_state(height, &fixture_hash(height, branch), &state),
+            );
+        }
+        ScriptedServer {
+            tree: FixtureTreeStates {
+                states,
+                requested: Vec::new(),
+            },
+            blocks: blocks.into_iter().map(|block| (block.height, block)).collect(),
+            requested: Vec::new(),
+            fail_tree_state: false,
+            fail_block_request: None,
+        }
+    }
+
+    /// What an activation fixes before its first server attempt: the plan and the floor of the top window.
+    struct Activation {
+        plan: LightwalletdFetchPlan,
+        drop_above: Option<u32>,
+    }
+
+    fn plan_activation(
+        history: &ZCoinShieldedHistory,
+        target: u64,
+        requested: Option<u64>,
+        unfinished_swaps: usize,
+    ) -> Activation {
+        let plan = history
+            .fetch_plan_deferring_start_change(&test_params_with_zip212(), target, requested, false, unfinished_swaps)
+            .unwrap()
+            .expect("a fetch plan");
+        let drop_above = history.top_window_floor(&plan).unwrap();
+        Activation { plan, drop_above }
+    }
+
+    /// One server attempt of an activation, as `fetch_compact_blocks_from_server` makes it.
+    fn attempt(
+        history: &ZCoinShieldedHistory,
+        activation: &Activation,
+        server: &mut ScriptedServer,
+        target: u64,
+    ) -> Result<u64, ShieldedFetchError> {
+        common::block_on(history.sync_compact_cache(
+            server,
+            test_params_with_zip212(),
+            "scripted",
+            activation.plan,
+            activation.drop_above,
+            target,
+            &|_, _| {},
+            &NoHealth,
+            Level::Info,
+        ))
+    }
+
+    fn activate(
+        history: &ZCoinShieldedHistory,
+        server: &mut ScriptedServer,
+        target: u64,
+        requested: Option<u64>,
+    ) -> u64 {
+        attempt(history, &plan_activation(history, target, requested, 0), server, target).unwrap()
+    }
+
+    fn scan_through(history: &ZCoinShieldedHistory, target: u64) {
+        assert_eq!(
+            history
+                .scan_cached_blocks_to_height(test_params_with_zip212(), target, 1_000, 0, |_, _| {})
+                .unwrap(),
+            target
+        );
+        assert_eq!(history.scanned_block_height().unwrap(), Some(target));
+    }
+
+    fn heights(range: std::ops::RangeInclusive<u64>) -> Vec<u64> { range.collect() }
+
+    fn rescan_backups(db_dir: &Path, file: &str) -> Vec<String> {
+        backup_files(db_dir)
+            .into_iter()
+            .filter(|name| name.starts_with(&format!("{file}.rescan.")))
+            .collect()
+    }
+
+    /// T1: the start moves earlier. The cache holds `61..=250`; only `31..=60` and the top window are fetched.
+    #[test]
+    fn t1_an_earlier_start_fetches_only_the_gap_below_the_cache_and_the_top_window() {
+        let (history, db_dir) = cache_history("cache-reuse-earlier");
+        let mut server = scripted_server(250, FIXTURE_NO_FORK, 0);
+        history
+            .insert_compact_blocks(&cache_fixture_blocks(61..=250, FIXTURE_NO_FORK, 0))
+            .unwrap();
+
+        assert_eq!(activate(&history, &mut server, 250, Some(31)), 250);
+
+        // The top window is the 99 blocks above `250 - 99`.
+        assert_eq!(server.requested, vec![(31, 60), (152, 250)]);
+        assert_eq!(cached_block_heights(&history), heights(31..=250));
+        scan_through(&history, 250);
+        assert_eq!(rescan_backups(&db_dir, "ARRR_RELOADED_WALLET.db").len(), 1);
+        assert!(rescan_backups(&db_dir, "ARRR_RELOADED_COMPACT_BLOCKS.db").is_empty());
+    }
+
+    /// T2: the start moves later. Only the top window is fetched and the blocks below the new start stay.
+    #[test]
+    fn t2_a_later_start_fetches_only_the_top_window_and_keeps_the_blocks_below() {
+        let (history, db_dir) = cache_history("cache-reuse-later");
+        let mut server = scripted_server(250, FIXTURE_NO_FORK, 0);
+        history
+            .insert_compact_blocks(&cache_fixture_blocks(61..=250, FIXTURE_NO_FORK, 0))
+            .unwrap();
+
+        assert_eq!(activate(&history, &mut server, 250, Some(101)), 250);
+
+        assert_eq!(server.requested, vec![(152, 250)]);
+        assert_eq!(cached_block_heights(&history), heights(61..=250));
+        scan_through(&history, 250);
+        assert!(rescan_backups(&db_dir, "ARRR_RELOADED_COMPACT_BLOCKS.db").is_empty());
+    }
+
+    /// T3: an unchanged start behaves as before: nothing is reset or dropped, only the blocks above the cache
+    /// are fetched.
+    #[test]
+    fn t3_an_unchanged_start_fetches_only_above_the_cache() {
+        let (history, db_dir) = cache_history("cache-reuse-unchanged");
+        let mut server = scripted_server(250, FIXTURE_NO_FORK, 0);
+        history
+            .insert_compact_blocks(&cache_fixture_blocks(11..=200, FIXTURE_NO_FORK, 0))
+            .unwrap();
+
+        assert_eq!(activate(&history, &mut server, 250, Some(11)), 250);
+
+        assert_eq!(server.requested, vec![(201, 250)]);
+        assert_eq!(cached_block_heights(&history), heights(11..=250));
+        scan_through(&history, 250);
+        assert!(backup_files(&db_dir).is_empty());
+    }
+
+    /// T4: holes in the cache. The hole, the gap below the cache and the top window are fetched, nothing else.
+    #[test]
+    fn t4_a_hole_in_the_cache_is_filled_with_the_gap_below_and_the_top_window() {
+        let (history, _) = cache_history("cache-reuse-hole");
+        let mut server = scripted_server(250, FIXTURE_NO_FORK, 0);
+        history
+            .insert_compact_blocks(&cache_fixture_blocks(61..=100, FIXTURE_NO_FORK, 0))
+            .unwrap();
+        history
+            .insert_compact_blocks(&cache_fixture_blocks(131..=250, FIXTURE_NO_FORK, 0))
+            .unwrap();
+
+        assert_eq!(activate(&history, &mut server, 250, Some(31)), 250);
+
+        assert_eq!(server.requested, vec![(31, 60), (101, 130), (152, 250)]);
+        assert_eq!(cached_block_heights(&history), heights(31..=250));
+        scan_through(&history, 250);
+    }
+
+    /// T5: a cached block at the join does not link to the fetched one. The cache is discarded, everything is
+    /// fetched again and the wallet ends correct, note included.
+    #[test]
+    fn t5_a_mismatch_at_the_join_discards_the_cache_and_refetches_everything() {
+        let (history, _) = cache_history("cache-reuse-join-mismatch");
+        let mut server = scripted_server(250, FIXTURE_NO_FORK, 40);
+        // Block 61 claims a predecessor that the served chain does not have.
+        history
+            .insert_compact_blocks(&cache_fixture_blocks(61..=250, 60, 0))
+            .unwrap();
+
+        assert_eq!(activate(&history, &mut server, 250, Some(31)), 250);
+
+        assert_eq!(server.requested, vec![(31, 60), (152, 250), (31, 250)]);
+        assert_eq!(cached_block_heights(&history), heights(31..=250));
+        scan_through(&history, 250);
+        assert_eq!(
+            history.balance(test_params_with_zip212()).unwrap(),
+            FIXTURE_OWN_NOTE_VALUE
+        );
+    }
+
+    /// T6: an orphaned cached tip is replaced. The wallet never holds the note of the orphaned blocks.
+    #[test]
+    fn t6_an_orphaned_cached_tip_is_replaced_and_its_note_never_reaches_the_wallet() {
+        let (history, _) = cache_history("cache-reuse-orphan-tip");
+        // The server's chain forks at 200; the cache holds the old chain, with a note at 210.
+        let mut server = scripted_server(250, 200, 0);
+        history
+            .insert_compact_blocks(&cache_fixture_blocks(11..=250, FIXTURE_NO_FORK, 210))
+            .unwrap();
+
+        assert_eq!(activate(&history, &mut server, 250, Some(21)), 250);
+
+        assert_eq!(server.requested, vec![(152, 250)]);
+        scan_through(&history, 250);
+        assert_eq!(history.balance(test_params_with_zip212()).unwrap(), 0);
+        let cached = BlockDb::for_path(history.compact_blocks_path()).unwrap();
+        let mut hash_at_210 = None;
+        cached
+            .with_blocks::<_, SqliteClientError>(Some(BlockHeight::from_u32(210)), Some(1), |block| {
+                hash_at_210 = Some(block.hash.clone());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(hash_at_210, Some(fixture_hash(210, 1)));
+    }
+
+    /// T7: the fill stops in the middle. The next, ordinary pass fills what is left, then validates.
+    #[test]
+    fn t7_a_restart_during_the_fill_fills_only_what_is_left() {
+        let (history, db_dir) = cache_history("cache-reuse-restart");
+        let mut server = scripted_server(1_300, FIXTURE_NO_FORK, 0);
+        server.fail_block_request = Some(3);
+
+        let activation = plan_activation(&history, 1_300, Some(31), 0);
+        let error = attempt(&history, &activation, &mut server, 1_300).unwrap_err();
+        assert!(
+            matches!(error, ShieldedFetchError::DuringSync(_)),
+            "the failed block request must end the attempt during the sync"
+        );
+        assert_eq!(server.requested, vec![(31, 530), (531, 1030), (1031, 1300)]);
+        assert_eq!(cached_block_heights(&history), heights(31..=1030));
+        drop(history);
+
+        let history = ZCoinShieldedHistory::open_or_create(
+            "ARRR",
+            db_dir,
+            test_params_with_zip212(),
+            &test_extfvk(23),
+            Some(&cache_checkpoint()),
+        )
+        .unwrap();
+        server.requested.clear();
+        server.fail_block_request = None;
+        assert_eq!(activate(&history, &mut server, 1_300, None), 1_300);
+
+        assert_eq!(server.requested, vec![(1031, 1300)]);
+        assert_eq!(cached_block_heights(&history), heights(31..=1300));
+        scan_through(&history, 1_300);
+    }
+
+    /// T8 (R39.8.0be): with an unfinished swap a changed start keeps everything and fetches nothing extra.
+    #[test]
+    fn t8_an_unfinished_swap_keeps_the_cache_and_the_wallet_on_a_changed_start() {
+        let (history, db_dir) = cache_history("cache-reuse-swap");
+        let mut server = scripted_server(250, FIXTURE_NO_FORK, 0);
+        history
+            .insert_compact_blocks(&cache_fixture_blocks(11..=250, FIXTURE_NO_FORK, 0))
+            .unwrap();
+
+        let activation = plan_activation(&history, 250, Some(101), 1);
+        assert_eq!(activation.drop_above, None);
+        assert_eq!(attempt(&history, &activation, &mut server, 250).unwrap(), 250);
+
+        assert!(server.requested.is_empty());
+        assert_eq!(cached_block_heights(&history), heights(11..=250));
+        assert!(backup_files(&db_dir).is_empty());
+    }
+
+    /// T10: an ordinary restart without a start change fills a hole, fetches nothing else and keeps the cache.
+    #[test]
+    fn t10_an_ordinary_restart_fills_a_hole_in_the_cache() {
+        let (history, db_dir) = cache_history("cache-reuse-ordinary-hole");
+        let mut server = scripted_server(200, FIXTURE_NO_FORK, 0);
+        history
+            .insert_compact_blocks(&cache_fixture_blocks(11..=100, FIXTURE_NO_FORK, 0))
+            .unwrap();
+        history
+            .insert_compact_blocks(&cache_fixture_blocks(131..=200, FIXTURE_NO_FORK, 0))
+            .unwrap();
+
+        assert_eq!(activate(&history, &mut server, 200, None), 200);
+
+        assert_eq!(server.requested, vec![(101, 130)]);
+        assert_eq!(cached_block_heights(&history), heights(11..=200));
+        scan_through(&history, 200);
+        assert!(backup_files(&db_dir).is_empty());
+    }
+
+    /// T11: the first server fails after the reset and the second one completes. The blocks above the window
+    /// floor are dropped once.
+    #[test]
+    fn t11_a_failover_after_the_reset_drops_the_top_window_only_once() {
+        let (history, _) = cache_history("cache-reuse-failover");
+        let mut first = scripted_server(250, FIXTURE_NO_FORK, 0);
+        first.fail_tree_state = true;
+        let mut second = scripted_server(250, FIXTURE_NO_FORK, 0);
+        history
+            .insert_compact_blocks(&cache_fixture_blocks(61..=250, FIXTURE_NO_FORK, 0))
+            .unwrap();
+        // The activation fixes the plan and the window floor once and passes them to every attempt.
+        let activation = plan_activation(&history, 250, Some(31), 0);
+        assert_eq!(activation.drop_above, Some(151));
+
+        let error = attempt(&history, &activation, &mut first, 250).unwrap_err();
+        assert!(
+            matches!(error, ShieldedFetchError::BeforeSync(_)),
+            "the failed tree-state query must end the attempt before the sync"
+        );
+        assert_eq!(cached_block_heights(&history), heights(61..=151));
+        assert!(first.requested.is_empty());
+
+        assert_eq!(attempt(&history, &activation, &mut second, 250).unwrap(), 250);
+        assert_eq!(second.requested, vec![(31, 60), (152, 250)]);
+        assert_eq!(cached_block_heights(&history), heights(31..=250));
+    }
+
+    /// T12: a stored row whose block height differs from its key leaves a gap that a refill does not close. The
+    /// cache is discarded and fetched again in full once, and the resume then succeeds.
+    #[test]
+    fn t12_a_gap_that_a_refill_does_not_close_discards_the_cache_once() {
+        let (history, _) = cache_history("cache-reuse-repeated-gap");
+        let mut server = scripted_server(200, FIXTURE_NO_FORK, 0);
+        let mut blocks = cache_fixture_blocks(11..=200, FIXTURE_NO_FORK, 0);
+        // The row under key 101 holds block 100 again.
+        blocks[90] = blocks[89].clone();
+        let conn = Connection::open(history.compact_blocks_path()).unwrap();
+        for (index, block) in blocks.iter().enumerate() {
+            conn.execute(
+                "INSERT OR REPLACE INTO compactblocks (height, data) VALUES (?1, ?2)",
+                params![11 + index as u32, block.encode_to_vec()],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        assert_eq!(activate(&history, &mut server, 200, None), 200);
+
+        assert_eq!(server.requested, vec![(11, 200)]);
+        assert_eq!(cached_block_heights(&history), heights(11..=200));
+        assert_eq!(history.compact_cache_resume_height(11, 200, false).unwrap(), 200);
+        scan_through(&history, 200);
     }
 
     #[test]
@@ -9608,8 +10286,8 @@ pub(crate) mod tests {
 
         /// Test access to the local reset an activation makes before its compact-block fetch: the fetch
         /// plan for the explicit start `requested` at `target` with `unfinished_swaps` swaps of the coin
-        /// unfinished (R39.8.0be), and the reset of the wallet database and the compact-block cache that
-        /// plan asks for, as the fetch makes it. Returns whether the wallet was reset.
+        /// unfinished (R39.8.0be), and the reset that plan asks for, as the fetch makes it: the wallet database
+        /// is reset, the compact-block cache is kept. Returns whether the wallet was reset.
         pub(crate) fn apply_activation_start_for_test(
             &self,
             target: u64,
@@ -9623,10 +10301,14 @@ pub(crate) mod tests {
                 false,
                 unfinished_swaps,
             )?;
-            match plan {
-                Some(plan) if plan.reset_stale_empty_checkpoint => self.reset_empty_wallet_scan_state().map(|_| true),
-                Some(plan) if plan.reset_scan_state => self.reset_wallet_scan_state().map(|_| true),
-                _ => Ok(false),
+            let Some(plan) = plan else { return Ok(false) };
+            let drop_above = self.top_window_floor(&plan)?;
+            if plan.reset_stale_empty_checkpoint {
+                self.reset_empty_wallet_scan_state(drop_above).map(|_| true)
+            } else if plan.reset_scan_state {
+                self.reset_wallet_scan_state(drop_above).map(|_| true)
+            } else {
+                Ok(false)
             }
         }
     }

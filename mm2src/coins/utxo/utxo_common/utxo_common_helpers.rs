@@ -101,7 +101,7 @@ pub fn addresses_from_script<T: UtxoCommonOps>(coin: &T, script: &Script) -> Res
 
     let addresses = destinations
         .into_iter()
-        .map(|dst| {
+        .filter_map(|dst| {
             let (prefix, t_addr_prefix, addr_format) = match dst.kind {
                 ScriptType::P2PKH => (
                     conf.pub_addr_prefix,
@@ -115,16 +115,22 @@ pub fn addresses_from_script<T: UtxoCommonOps>(coin: &T, script: &Script) -> Res
                 ),
                 ScriptType::P2WPKH => (conf.pub_addr_prefix, conf.pub_t_addr_prefix, UtxoAddressFormat::Segwit),
                 ScriptType::P2WSH => (conf.pub_addr_prefix, conf.pub_t_addr_prefix, UtxoAddressFormat::Segwit),
+                // CRD ch.38 R38.6.2a item 10: a Taproot output has its Bech32m address on a coin with a `bech32_hrp`,
+                // whether or not the coin sends to Taproot, and no address on a coin without one.
+                ScriptType::P2TR => {
+                    conf.bech32_hrp.as_ref()?;
+                    (conf.pub_addr_prefix, conf.pub_t_addr_prefix, UtxoAddressFormat::Segwit)
+                },
             };
 
-            Address {
+            Some(Address {
                 hash: dst.hash,
                 checksum_type: conf.checksum_type,
                 prefix,
                 t_addr_prefix,
                 hrp: conf.bech32_hrp.clone(),
                 addr_format,
-            }
+            })
         })
         .collect();
 
@@ -147,14 +153,19 @@ pub fn address_from_str_unchecked(coin: &UtxoCoinFields, address: &str) -> Resul
         return Ok(legacy);
     }
 
-    if let Ok(segwit) = Address::from_segwitaddress(
+    // A well-formed Bech32 or Bech32m string refused on its witness version, its checksum variant or the length of
+    // a version 1 program keeps that reason (CRD ch.38 R38.6.2a items 2 and 6).
+    let segwit_refusal = match Address::from_segwitaddress(
         address,
         coin.conf.checksum_type,
         coin.conf.pub_addr_prefix,
         coin.conf.pub_t_addr_prefix,
     ) {
-        return Ok(segwit);
-    }
+        Ok(segwit) => return Ok(segwit),
+        Err(_) => SegwitAddress::from_str(address)
+            .err()
+            .filter(|refusal| refusal.is_witness_version_refusal()),
+    };
 
     if let Ok(cashaddress) = Address::from_cashaddress(
         address,
@@ -166,7 +177,17 @@ pub fn address_from_str_unchecked(coin: &UtxoCoinFields, address: &str) -> Resul
         return Ok(cashaddress);
     }
 
+    if let Some(refusal) = segwit_refusal {
+        return ERR!("Invalid address: {}: {}", address, refusal);
+    }
+
     return ERR!("Invalid address: {}", address);
+}
+
+/// True if `address` is a well-formed Taproot (witness version 1) address, whatever its prefix. A path that does
+/// not take such an address uses it to refuse it by name (CRD ch.38 R38.6.2a item 7).
+pub fn is_taproot_address(address: &str) -> bool {
+    SegwitAddress::from_str(address).is_ok_and(|segwit| segwit.witness_version() == 1)
 }
 
 pub fn my_public_key(coin: &UtxoCoinFields) -> Result<&Public, MmError<UnexpectedDerivationMethod>> {
@@ -236,6 +257,13 @@ pub fn verify_message<T: UtxoCommonOps>(
     let signature = CompactSignature::from(base64::decode(signature_base64)?);
     let recovered_pubkey = Public::recover_compact(&H256::from(message_hash), &signature)?;
     let received_address = checked_address_from_str(coin, address).map_err(VerificationError::AddressDecodingError)?;
+    // CRD ch.38 R38.6.2a item 7: a message is not verified against a Taproot address, also on a coin that sends to
+    // one.
+    if received_address.hash.is_witness_v1_program() {
+        return MmError::err(VerificationError::AddressDecodingError(
+            "Message verification against a Taproot address is not supported".to_owned(),
+        ));
+    }
     Ok(AddressHashEnum::from(recovered_pubkey.address_hash()) == received_address.hash)
 }
 
@@ -687,6 +715,10 @@ pub fn convert_to_address<T: UtxoCommonOps>(coin: &T, from: &str, to_address_for
     let to_address_format: UtxoAddressFormat =
         json::from_value(to_address_format).map_err(|e| ERRL!("Error on parse UTXO address format {:?}", e))?;
     let mut from_address = try_s!(coin.address_from_str(from));
+    // CRD ch.38 R38.6.2a item 7: a Taproot address has no form of another kind, also on a coin that sends to one.
+    if from_address.hash.is_witness_v1_program() {
+        return ERR!("A Taproot address cannot be converted: {}", from);
+    }
     match to_address_format {
         UtxoAddressFormat::Standard => {
             from_address.addr_format = UtxoAddressFormat::Standard;
@@ -1001,6 +1033,12 @@ where
     T: UtxoCommonOps,
 {
     let conf = &coin.as_ref().conf;
+
+    // CRD ch.38 R38.6.2a items 1 and 6: before every other check, a Taproot address is taken only by a coin that
+    // opts in.
+    if addr.hash.is_witness_v1_program() && !conf.sends_to_taproot() {
+        return MmError::err(UnsupportedAddr::TaprootNotEnabled(conf.ticker.clone()));
+    }
 
     match addr.addr_format {
         // Considering that legacy is supported with any configured formats

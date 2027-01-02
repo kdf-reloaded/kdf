@@ -1,10 +1,10 @@
 //! The raise of the fee of a pending legacy claim (plan `legacy-claim-finality-and-fee-raise`, parts 3 and 4).
 //!
 //! On a coin whose [`coins::SwapOps::raises_pending_claim_fee`] answers `true` (the EVM coins and the tokens with their
-//! own cap, and the UTXO coins with `claim_replaceable`), the maker's `STAGE-CONFIRM-SPEND` and the taker's
-//! `STAGE-CONFIRM-MAKER-PAYMENT-SPEND` replace a claim that no look shows mined with the same claim at a higher fee:
-//! signed with the same nonce on an EVM coin, spending the same payment output on a UTXO coin. Every other coin never
-//! enters this module.
+//! own cap, and, by the maintainer's decision of 2026-12-31, every standard UTXO coin but KMD and QTUM as a UTXO coin),
+//! the maker's `STAGE-CONFIRM-SPEND` and the taker's `STAGE-CONFIRM-MAKER-PAYMENT-SPEND` replace a claim that no look
+//! shows mined with the same claim at a higher fee: signed with the same nonce on an EVM coin, spending the same
+//! payment output on a UTXO coin. Every other coin never enters this module.
 //!
 //! On a UTXO coin the look also sees a claim that waits in a memory pool. A spend with the swap's secret that a look
 //! finds there is adopted as on every coin, joins the variants held, and the raise goes on: the coin answers when a
@@ -17,19 +17,28 @@
 //! then one every [`ClaimWaitPacing::raise_every_secs`], while the next one is before the half point between the send
 //! of the first variant and the counterparty's refund time; from the half point on, one every
 //! [`ClaimWaitPacing::raise_late_secs`]. A look that finds a spend with the swap's secret adopts it and nothing is
-//! sent; a look without an agreed answer sends nothing; the schedule goes on either way. Raising ends for good at the
-//! stage's deadline. The cap of the coin does not end it, on any coin: above the cap the coin sends one replacement at
-//! exactly the cap when that is enough for the nodes, and otherwise nothing that time ([`ClaimReplacement::AtCap`]);
-//! each later raise computes everything again, and the cap is warned about once per run.
+//! sent; a look without an agreed answer sends nothing; the schedule goes on either way. Raising has no end of its own
+//! (plan `claim-care-by-chain-time`, Part A): it goes on until the care of the claim ends. Every raise also needs the
+//! claimed coin's height to be above the height at the previous raise (decision 5): a raise that is due at an unmoved
+//! height sends nothing, and the next one follows the schedule. A replacement sent for [`RaiseAsk::BroadcastRefused`]
+//! needs no new block and keeps the previous height baseline, so the next raise may come at that same height. The cap
+//! of the coin does not end it, on any coin: above the cap the coin sends one replacement at exactly the cap when that
+//! is enough for the nodes, and otherwise nothing that time ([`ClaimReplacement::AtCap`]); each later raise computes
+//! everything again, and the cap is warned about once per run.
+//!
+//! A replacement the nodes refuse for its signatures ([`ClaimReplacement::RefusedForSignatures`]) writes one line at
+//! the error level with the step "claim fee raise", once per run, and the raise goes on as after any other answer that
+//! did not take the replacement (CRD ch.51 §51.6M, status note of 2026-12-30, items 2 and 3).
 //!
 //! A replacement writes no swap event. It is written to the swap's recovery record as an entry of origin `swap`
 //! ([`record_claim_variant`]), so a restart starts from the newest variant.
 
 use super::legacy_claim_wait::{identifier, ClaimWaitPacing, OwnClaim};
 use super::recovery_record::{newest_claim_entry_after, record_claim_variant};
+use super::signature_refusal::{say_signature_refusal, CLAIM_FEE_RAISE_STEP};
 use super::TransactionIdentifier;
 use coins::utxo::claim_fee_raise::named_minimum_rate;
-use coins::ClaimReplacement;
+use coins::{ClaimReplacement, TransactionEnum};
 use common::log::id_for_log;
 use common::log::log_crate::Level;
 use futures::compat::Future01CompatExt;
@@ -40,8 +49,9 @@ pub(super) struct ClaimRaise {
     half_point: u64,
     /// When the next look and raise is due.
     next_at: u64,
-    /// The stage's deadline, after which nothing is raised; `None` for a stage without one.
-    end_at: Option<u64>,
+    /// The height of the claimed coin when the previous replacement was sent (decision 5): the next raise needs a
+    /// height above it. `None` until a replacement was sent in this run.
+    raised_at_height: Option<u64>,
     /// The variants of the claim this run holds, oldest first.
     variants: Vec<TransactionIdentifier>,
     /// The bytes of the first variant of the claim, whose worst-case fee sets the default cap of a token
@@ -56,6 +66,9 @@ pub(super) struct ClaimRaise {
     stopped: Option<RaiseStop>,
     /// Whether the warning of the cap was written in this run.
     cap_warned: bool,
+    /// Whether the line of a replacement refused for its signatures was written in this run (CRD ch.51 §51.6M, status
+    /// note of 2026-12-30, item 3).
+    signature_refusal_said: bool,
 }
 
 /// Why the scheduled raises of a run ended.
@@ -96,7 +109,6 @@ impl ClaimRaise {
         sent_at: u64,
         newest_sent_at: u64,
         refund_at: u64,
-        end_at: Option<u64>,
         pacing: &ClaimWaitPacing,
     ) -> ClaimRaise {
         let half_point = sent_at.saturating_add(refund_at.saturating_sub(sent_at) / 2);
@@ -108,18 +120,19 @@ impl ClaimRaise {
                 pacing.raise_late_secs,
                 half_point,
             ),
-            end_at,
+            raised_at_height: None,
             variants,
             first,
             fee_floor: None,
             named_min_rate: None,
             stopped: None,
             cap_warned: false,
+            signature_refusal_said: false,
         }
     }
 
     /// Whether a look and raise is due at `now`.
-    pub(super) fn is_due(&self, now: u64) -> bool { now >= self.next_at && self.end_at.is_none_or(|end| now < end) }
+    pub(super) fn is_due(&self, now: u64) -> bool { now >= self.next_at }
 
     /// The latest moment a read of the claim may wait until, at `now`: the next look and raise.
     pub(super) fn read_until(&self, now: u64) -> u64 { self.next_at.max(now) }
@@ -190,8 +203,7 @@ impl ClaimRaise {
 }
 
 /// The start of the raise of a claim stage on a coin that raises the fee of a pending claim, whose stage holds `claim`
-/// and was entered at `entered_at`; `end_at` is the stage's deadline. Answers the claim the stage reads from now on and
-/// the raise.
+/// and was entered at `entered_at`. Answers the claim the stage reads from now on and the raise.
 ///
 /// The first variant was sent when the saved swap recorded `claim`; without that moment, when the stage was entered.
 /// After a restart the newest claim of the recovery record that ended after that moment is the newest variant and the
@@ -202,7 +214,6 @@ pub(super) async fn start_raise<C: OwnClaim + ?Sized>(
     party: &C,
     claim: &TransactionIdentifier,
     entered_at: u64,
-    end_at: Option<u64>,
     pacing: &ClaimWaitPacing,
 ) -> (TransactionIdentifier, ClaimRaise) {
     let coin = party.claim_coin();
@@ -249,15 +260,18 @@ pub(super) async fn start_raise<C: OwnClaim + ?Sized>(
             Err(e) => warn("recovery record", e),
         }
     }
-    let raise = ClaimRaise::new(
+    let mut raise = ClaimRaise::new(
         variants,
         first,
         sent_at,
         newest_sent_at,
         party.claimed_payment_lock(),
-        end_at,
         pacing,
     );
+    // Plan `claim-care-by-chain-time`, decision 5: the baseline of the first raise is the height of the claimed coin's
+    // chain at the start of the care, which follows the send of the first variant at once; after a restart it is the
+    // height at the resume. A height that cannot be read is taken at the first round that can read it.
+    raise.raised_at_height = party.claim_coin().current_block().compat().await.ok();
     let current = raise.variants.last().cloned().unwrap_or_else(|| claim.clone());
     if current.tx_hash != claim.tx_hash {
         (pacing.report)(
@@ -308,6 +322,50 @@ pub(super) async fn raise_pending_claim<C: OwnClaim + ?Sized>(
     let ticker = party.claim_coin().ticker();
     let uuid = id_for_log(party.claim_uuid());
     let report = pacing.report;
+    // Plan `claim-care-by-chain-time`, decision 5: a raise on the schedule needs a new block since the previous one. A
+    // height that cannot be read is no proof of one, so that raise sends nothing; the schedule goes on either way. A
+    // broadcast that the servers refused for its fee gets its attempt whatever the height is.
+    let height = match ask {
+        RaiseAsk::Due => match party.claim_coin().current_block().compat().await {
+            Ok(height) if raise.raised_at_height.is_some_and(|previous| height <= previous) => {
+                report(
+                    Level::Debug,
+                    format!(
+                        "Swap {}: the {} chain has no new block since the last raise of the claim's fee; nothing is \
+                         replaced",
+                        uuid, ticker
+                    ),
+                );
+                return RaiseEnd::NothingBroadcast;
+            },
+            // No baseline yet (the height could not be read at the start): this height is it, and nothing is replaced.
+            Ok(height) if raise.raised_at_height.is_none() => {
+                raise.raised_at_height = Some(height);
+                report(
+                    Level::Debug,
+                    format!(
+                        "Swap {}: the height of the {} chain is the baseline of the raises of the claim's fee; nothing \
+                         is replaced",
+                        uuid, ticker
+                    ),
+                );
+                return RaiseEnd::NothingBroadcast;
+            },
+            Ok(height) => Some(height),
+            Err(_) => {
+                report(
+                    Level::Debug,
+                    format!(
+                        "Swap {}: the height of the {} chain could not be read, so the claim's fee is not raised this \
+                         time",
+                        uuid, ticker
+                    ),
+                );
+                return RaiseEnd::NothingBroadcast;
+            },
+        },
+        RaiseAsk::BroadcastRefused => None,
+    };
     let variants: Vec<Vec<u8>> = raise.variants.iter().map(|variant| variant.tx_hex.0.clone()).collect();
     match party
         .replace_claim(
@@ -335,6 +393,7 @@ pub(super) async fn raise_pending_claim<C: OwnClaim + ?Sized>(
             }
             raise.fee_floor = None;
             raise.named_min_rate = None;
+            raise.raised_at_height = height.or(raise.raised_at_height);
             RaiseEnd::Claim(sent)
         },
         ClaimReplacement::Mined(tx) => {
@@ -399,18 +458,30 @@ pub(super) async fn raise_pending_claim<C: OwnClaim + ?Sized>(
             tx: refused,
             named_min_rate,
         } => {
-            report(
-                Level::Debug,
-                format!(
-                    "Swap {}: the nodes refused the replacement {:02x} of the {} claim for its fee; the next one is \
-                     raised from it",
-                    uuid,
-                    refused.tx_hash(),
-                    ticker
-                ),
-            );
-            raise.fee_floor = Some(refused.tx_hex());
-            raise.named_min_rate = named_min_rate.or(raise.named_min_rate);
+            refused_for_fee(raise, &refused, named_min_rate, &uuid, ticker, report);
+            RaiseEnd::Unchanged
+        },
+        // CRD ch.51 §51.6M, status note of 2026-12-30, items 2 and 3: the line once in the run, and otherwise as an
+        // answer that did not take the replacement; a refusal for the fee of the first replacement of the attempt is
+        // the floor of the next one, as without the refusal for the signatures.
+        ClaimReplacement::RefusedForSignatures {
+            refusal,
+            fee_floor,
+            named_min_rate,
+        } => {
+            if !std::mem::replace(&mut raise.signature_refusal_said, true) {
+                say_signature_refusal(
+                    party.claim_uuid(),
+                    party.claim_role(),
+                    ticker,
+                    CLAIM_FEE_RAISE_STEP,
+                    refusal,
+                );
+            }
+            match fee_floor {
+                Some(refused) => refused_for_fee(raise, &refused, named_min_rate, &uuid, ticker, report),
+                None => report(Level::Debug, not_replaced_line(&uuid, ticker, claim, NOT_TAKEN)),
+            }
             RaiseEnd::Unchanged
         },
         ClaimReplacement::NotSent(reason) => {
@@ -431,6 +502,34 @@ fn nothing_broadcast_unless(node_answered: bool) -> RaiseEnd {
         true => RaiseEnd::Unchanged,
         false => RaiseEnd::NothingBroadcast,
     }
+}
+
+/// The reason of the debug line of a replacement the nodes refused for its signatures, as the coin gives it for a
+/// replacement that no server took.
+const NOT_TAKEN: &str = "no server took the replacement";
+
+/// A replacement `refused` that the nodes refused for its fee, naming `named_min_rate`: its debug line, and it is the
+/// floor of the next attempt with that minimum.
+fn refused_for_fee(
+    raise: &mut ClaimRaise,
+    refused: &TransactionEnum,
+    named_min_rate: Option<u64>,
+    uuid: &str,
+    ticker: &str,
+    report: fn(Level, String),
+) {
+    report(
+        Level::Debug,
+        format!(
+            "Swap {}: the nodes refused the replacement {:02x} of the {} claim for its fee; the next one is raised from \
+             it",
+            uuid,
+            refused.tx_hash(),
+            ticker
+        ),
+    );
+    raise.fee_floor = Some(refused.tx_hex());
+    raise.named_min_rate = named_min_rate.or(raise.named_min_rate);
 }
 
 /// The debug line of a claim that was not replaced for `reason`, which names no node.

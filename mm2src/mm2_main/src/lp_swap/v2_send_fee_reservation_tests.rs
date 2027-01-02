@@ -22,9 +22,9 @@ use uuid::Uuid;
 /// The maker volume, and the taker volume and premium, of every swap of these tests.
 const MAKER_VOLUME: &str = "10";
 const TAKER_VOLUME: &str = "20";
-const TAKER_PREMIUM: &str = "0.1";
+pub(super) const TAKER_PREMIUM: &str = "0.1";
 /// The reservable part of the fee to send the role's own payment (R58 entry 2, R62).
-const SEND_FEE: &str = "0.001";
+pub(super) const SEND_FEE: &str = "0.001";
 /// The reservable part of the fee to spend the incoming payment (R64).
 const HEADROOM: &str = "0.002";
 
@@ -33,12 +33,12 @@ fn num(s: &'static str) -> MmNumber { MmNumber::from(s) }
 /// A stored trade fee of `amount` paid in `coin`, not out of the trading volume (CRD ch.52 §52.10A item 4). The
 /// machines take the reservable part from the `*_reservable` members and the fee coin from the trading coin's
 /// platform, so the stored coin only names the coin the fee is meant in.
-fn fee(coin: &str, amount: &'static str) -> StoredTradeFee { StoredTradeFee::of_coin(coin, num(amount)) }
+pub(super) fn fee(coin: &str, amount: &'static str) -> StoredTradeFee { StoredTradeFee::of_coin(coin, num(amount)) }
 
-fn node() -> MmArc { node_on(8762) }
+pub(super) fn node() -> MmArc { node_on(8762) }
 
 /// A node on the network `netid`. A netid with no network configuration makes the dex fee impossible to compute.
-fn node_on(netid: u16) -> MmArc {
+pub(super) fn node_on(netid: u16) -> MmArc {
     let dbdir = std::env::temp_dir().join(format!("kdf-v2-send-fee-{}", Uuid::new_v4()));
     MmCtxBuilder::default()
         .with_conf(json!({ "netid": netid, "dbdir": dbdir.to_str().unwrap() }))
@@ -48,7 +48,7 @@ fn node_on(netid: u16) -> MmArc {
 
 /// The UTXO coin `ticker` of the node `ctx`, over a native daemon that does not answer. Its platform ticker is its
 /// own ticker, so the fee to send from it is filed in its own bucket.
-fn utxo_coin(ctx: &MmArc, ticker: &str) -> UtxoStandardCoin {
+pub(super) fn utxo_coin(ctx: &MmArc, ticker: &str) -> UtxoStandardCoin {
     let confpath = std::env::temp_dir().join(format!("kdf-v2-send-fee-{}.conf", Uuid::new_v4()));
     // No daemon listens on port 1.
     std::fs::write(&confpath, "rpcuser=user\nrpcpassword=password\nrpcport=1\n").unwrap();
@@ -76,7 +76,7 @@ fn conf_settings() -> SwapConfirmationsSettings {
 
 // The maker -----------------------------------------------------------------------------------------------------
 
-fn maker_negotiation() -> StoredMakerNegotiationData {
+pub(super) fn maker_negotiation() -> StoredMakerNegotiationData {
     StoredMakerNegotiationData {
         taker_secret_hash: BytesJson::from(vec![1; 20]),
         taker_coin_htlc_pub: BytesJson::from(vec![2; 33]),
@@ -85,10 +85,11 @@ fn maker_negotiation() -> StoredMakerNegotiationData {
         maker_coin_swap_contract: None,
         taker_payment_locktime: 1,
         taker_funding_locktime: 2,
+        taker_coin_maker_address: None,
     }
 }
 
-fn maker_initialized(send_fee: &'static str) -> MakerSwapEvent {
+pub(super) fn maker_initialized(send_fee: &'static str) -> MakerSwapEvent {
     MakerSwapEvent::Initialized {
         maker_coin_start_block: 1,
         taker_coin_start_block: 2,
@@ -99,7 +100,7 @@ fn maker_initialized(send_fee: &'static str) -> MakerSwapEvent {
     }
 }
 
-fn maker_waiting_for_taker_funding() -> MakerSwapEvent {
+pub(super) fn maker_waiting_for_taker_funding() -> MakerSwapEvent {
     MakerSwapEvent::WaitingForTakerFunding {
         maker_coin_start_block: 1,
         taker_coin_start_block: 2,
@@ -115,6 +116,7 @@ fn maker_taker_funding_received() -> MakerSwapEvent {
         negotiation_data: maker_negotiation(),
         taker_funding: StoredTx::with_fixed_hash(vec![0xAA]),
         maker_payment_trade_fee: fee("M", SEND_FEE),
+        taker_funding_arrived_at: None,
     }
 }
 
@@ -130,6 +132,7 @@ fn maker_payment_sent() -> MakerSwapEvent {
             preimage: BytesJson::from(vec![0xCC]),
             signature: BytesJson::from(vec![0xDD]),
         },
+        taker_funding_premium: None,
     }
 }
 
@@ -148,10 +151,10 @@ fn maker_log_up_to(last: &MakerSwapEvent, send_fee: &'static str) -> Vec<MakerSw
     log[..=end].to_vec()
 }
 
-type Maker = MakerSwapStateMachine<UtxoStandardCoin, UtxoStandardCoin>;
+pub(super) type Maker = MakerSwapStateMachine<UtxoStandardCoin, UtxoStandardCoin>;
 
 /// A maker machine recreated from `events`, as a resumed node builds it, and the event of the state it resumes at.
-fn maker_machine(
+pub(super) fn maker_machine(
     ctx: &MmArc,
     maker_coin: &UtxoStandardCoin,
     taker_coin: &UtxoStandardCoin,
@@ -353,7 +356,7 @@ fn taker_negotiation() -> StoredTakerNegotiationData {
     }
 }
 
-fn taker_initialized(send_fee: &'static str) -> TakerSwapEvent {
+pub(super) fn taker_initialized(send_fee: &'static str) -> TakerSwapEvent {
     TakerSwapEvent::Initialized {
         maker_coin_start_block: 1,
         taker_coin_start_block: 2,
@@ -361,6 +364,8 @@ fn taker_initialized(send_fee: &'static str) -> TakerSwapEvent {
         maker_payment_spend_fee: fee("M", HEADROOM),
         maker_payment_spend_headroom: num(HEADROOM),
         taker_payment_fee_reservable: Some(num(send_fee)),
+        // A resumed taker takes its premium from this event, not from the record's column.
+        taker_premium: num(TAKER_PREMIUM),
     }
 }
 
@@ -394,10 +399,10 @@ fn taker_log_up_to(last: &TakerSwapEvent, send_fee: &'static str) -> Vec<TakerSw
     log[..=end].to_vec()
 }
 
-type Taker = TakerSwapStateMachine<UtxoStandardCoin, UtxoStandardCoin>;
+pub(super) type Taker = TakerSwapStateMachine<UtxoStandardCoin, UtxoStandardCoin>;
 
 /// A taker machine recreated from `events`, as a resumed node builds it, and the event of the state it resumes at.
-fn taker_machine(
+pub(super) fn taker_machine(
     ctx: &MmArc,
     maker_coin: &UtxoStandardCoin,
     taker_coin: &UtxoStandardCoin,
@@ -604,6 +609,28 @@ fn t33_taker_volume_entry_holds_the_dex_fee() {
     sm.clean_up_context();
 }
 
+/// A running taker's volume entry, the premium included, counts for the start of every other swap: what the room
+/// check and the balance check of a second start take as locked by the other swaps (`get_locked_amount_by_other_swaps`)
+/// holds the running taker's volume, dex fee, premium and send fee, so a second concurrent start does not undercount.
+/// The swap's own check leaves its entries out.
+#[test]
+fn a_running_takers_premium_counts_for_another_start() {
+    let ctx = node();
+    let (maker_coin, taker_coin) = (utxo_coin(&ctx, "M"), utxo_coin(&ctx, "T"));
+    let (mut sm, _) = taker_machine(&ctx, &maker_coin, &taker_coin, vec![taker_initialized(SEND_FEE)]);
+    sm.on_event(&taker_initialized(SEND_FEE));
+    let another_start = Uuid::new_v4();
+    assert!(
+        super::get_locked_amount_by_other_swaps(&ctx, &another_start, "T") == taker_volume_entry() + num(SEND_FEE),
+        "another start does not count the running taker's premium"
+    );
+    assert!(
+        super::get_locked_amount_by_other_swaps(&ctx, &sm.uuid, "T") == MmNumber::from(0),
+        "the swap's own check counts its own entries"
+    );
+    sm.clean_up_context();
+}
+
 /// T33 bullet 2: resuming at each event of the R63 window re-creates the same amount as the live initialisation
 /// event reserved. No dex-fee value is persisted: it is computed again from the swap's own inputs.
 #[test]
@@ -628,22 +655,30 @@ fn t33_taker_resume_in_the_window_recreates_the_same_dex_fee() {
     }
 }
 
-/// T33 bullet 3: for a pair to which no dex fee applies, the entry is the taker volume plus the premium. On netid 8762
-/// a version-two pair with KMD on either side pays no dex fee (ch.16 R12B).
+/// On netid 8762 a version-two pair with KMD on either side pays the version-one dex fee: Reloaded does not apply the
+/// version-two ticker exemption of ch.16 R12B. The entry is the taker volume, the total dex-fee spend at the
+/// discounted KMD rate and the premium. With KMD as the taker coin the fee has a burn part; its total spend is the same
+/// total.
 #[test]
-fn t33_taker_exempt_pair_reserves_the_volume_and_the_premium() {
-    for (maker_ticker, taker_ticker) in [("KMD", "T"), ("M", "KMD")] {
+fn t33_taker_kmd_pair_reserves_the_volume_the_kmd_dex_fee_and_the_premium() {
+    let locked = |maker_ticker: &str, taker_ticker: &str| {
         let ctx = node();
         let (maker_coin, taker_coin) = (utxo_coin(&ctx, maker_ticker), utxo_coin(&ctx, taker_ticker));
         let (mut sm, _) = taker_machine(&ctx, &maker_coin, &taker_coin, vec![taker_initialized("0")]);
         sm.on_event(&taker_initialized("0"));
-        assert_eq!(
-            get_locked_amount(&ctx, taker_ticker),
-            num(TAKER_VOLUME) + num(TAKER_PREMIUM),
-            "{maker_ticker}/{taker_ticker}"
-        );
+        let total = get_locked_amount(&ctx, taker_ticker);
         sm.clean_up_context();
-    }
+        total
+    };
+    let expected = num(TAKER_VOLUME) + num(TAKER_VOLUME) * MmNumber::from((9, 7770)) + num(TAKER_PREMIUM);
+    assert!(
+        locked("KMD", "T") == expected,
+        "a KMD maker coin must reserve the volume, the KMD dex fee and the premium"
+    );
+    assert!(
+        locked("M", "KMD") == expected,
+        "a KMD taker coin must reserve the volume, the KMD dex fee and the premium"
+    );
 }
 
 /// The status note after R58, item 5: a dex fee that cannot be computed when the entry is re-created on resume

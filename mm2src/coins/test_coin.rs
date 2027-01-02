@@ -420,6 +420,16 @@ impl SwapOps for TestCoin {
         self.extract_secret(secret_hash, spend_tx)
     }
 
+    // As the default of the trait does, but on the stub coin so that a test can script the gate of a payment.
+    async fn can_refund_htlc_of_payment(
+        &self,
+        _payment_tx: &[u8],
+        _secret_hash: &[u8],
+        locktime: u64,
+    ) -> Result<crate::CanRefundHtlc, String> {
+        futures::compat::Future01CompatExt::compat(self.can_refund_htlc(locktime)).await
+    }
+
     fn can_refund_htlc(
         &self,
         locktime: u64,
@@ -501,6 +511,9 @@ impl WatcherOps for TestCoin {}
 impl MmCoin for TestCoin {
     fn is_asset_chain(&self) -> bool { unimplemented!() }
 
+    /// A test double holds its key; a test that needs a coin without one mocks this.
+    fn no_local_swap_key(&self) -> bool { false }
+
     /// A test double has two nodes for swap evidence (CRD ch.51 R100); a test that needs another policy mocks this.
     fn swap_evidence_policy(&self) -> crate::SwapEvidencePolicy {
         crate::SwapEvidencePolicy::TwoNodes {
@@ -528,6 +541,9 @@ impl MmCoin for TestCoin {
     }
 
     async fn unconfirmed_chain_changed(&self, _last: crate::ChainRoomState) -> bool { false }
+
+    /// A test double has no unconfirmed change; a test that needs some mocks this.
+    async fn own_unconfirmed_change(&self) -> BigDecimal { BigDecimal::from(0) }
 
     fn reserve_chain_places(&self, _uuid: crate::SwapKey, _places: u32) {}
 

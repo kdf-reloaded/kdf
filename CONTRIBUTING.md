@@ -5,7 +5,8 @@ Please note we have a code of conduct, please follow it in all your interactions
 
 See also: [docs/PR_REVIEW_CHECKLIST.md](./docs/PR_REVIEW_CHECKLIST.md),
 [docs/GIT_FLOW_AND_WORKING_PROCESS.md](./docs/GIT_FLOW_AND_WORKING_PROCESS.md),
-[docs/UNIT_TESTS.md](./docs/UNIT_TESTS.md).
+[docs/UNIT_TESTS.md](./docs/UNIT_TESTS.md),
+[docs/CI.md](./docs/CI.md) (when CI skips builds and tests, and how to force a full run).
 
 Live or intended work that carries a decision neither the code nor its CRD
 chapter records gets a plan, usually under [`docs/plans/`](./docs/plans/), and

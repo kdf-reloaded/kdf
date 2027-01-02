@@ -91,6 +91,10 @@ pub trait QtumBasedCoin: UtxoCommonOps + MarketCoinOps {
         let to_address_format: QtumAddressFormat =
             json::from_value(to_address_format).map_err(|e| ERRL!("Error on parse Qtum address format {:?}", e))?;
         let from_address = try_s!(self.utxo_address_from_any_format(from));
+        // CRD ch.38 R38.6.2a item 7: a Taproot address has no form of another kind.
+        if from_address.hash.is_witness_v1_program() {
+            return ERR!("A Taproot address cannot be converted: {}", from);
+        }
         match to_address_format {
             QtumAddressFormat::Wallet => Ok(from_address.to_string()),
             QtumAddressFormat::Contract => Ok(try_s!(display_as_contract_address(from_address))),
@@ -653,7 +657,8 @@ impl SwapOps for QtumCoin {
     /// CRD ch.51 §51.6L R138: the claim is a UTXO-based transaction.
     fn claim_is_utxo_transaction(&self) -> bool { true }
 
-    /// Plan `legacy-claim-finality-and-fee-raise`, part 4: only with the coin's `claim_replaceable`.
+    /// Plan `legacy-claim-finality-and-fee-raise`, part 4, with the maintainer's decision of 2026-12-31: on every coin
+    /// whose claims are replaceable ([`crate::utxo::UtxoCoinConf::claim_replaceable`]): every coin but KMD.
     fn raises_pending_claim_fee(&self) -> bool { self.as_ref().conf.claim_replaceable }
 
     async fn replace_pending_legacy_claim(&self, claim: crate::PendingClaimReplacement<'_>) -> crate::ClaimReplacement {
@@ -996,6 +1001,8 @@ impl MarketCoinOps for QtumCoin {
 #[async_trait]
 impl MmCoin for QtumCoin {
     fn is_asset_chain(&self) -> bool { utxo_common::is_asset_chain(&self.utxo_arc) }
+
+    fn no_local_swap_key(&self) -> bool { utxo_common::no_local_swap_key(self) }
 
     fn chain_disagreement(&self) -> Option<String> { crate::utxo::electrum_chain_disagreement(&self.utxo_arc) }
 
@@ -1398,6 +1405,10 @@ pub fn contract_addr_from_utxo_addr(address: Address) -> MmResult<H160, ScriptHa
         AddressHashEnum::AddressHash(h) => Ok(h.take().into()),
         AddressHashEnum::WitnessScriptHash(_) => MmError::err(ScriptHashTypeNotSupported {
             script_hash_type: "Witness".to_owned(),
+        }),
+        // CRD ch.38 R38.6.2a item 7: a Taproot program is no 20-byte hash of a contract call.
+        AddressHashEnum::WitnessV1Program(_) => MmError::err(ScriptHashTypeNotSupported {
+            script_hash_type: "Taproot".to_owned(),
         }),
     }
 }

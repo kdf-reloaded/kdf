@@ -449,7 +449,7 @@ pub(crate) async fn search_for_swap_tx_spend(
         let output = watched_output(&tx, DEFAULT_SWAP_VOUT)?;
         return match find_spend_over_lightwalletd(coin, client, &output, search_from_block, false, own_payment).await? {
             None => Ok(None),
-            Some((spend, input_index)) => classify_spend(spend, input_index).map(Some),
+            Some((spend, input_index)) => classify_spend(spend, input_index, secret_hash).map(Some),
         };
     }
     utxo_common::search_for_swap_output_spend_of(
@@ -467,21 +467,18 @@ pub(crate) async fn search_for_swap_tx_spend(
     .await
 }
 
-/// Classifies a found spend by the script of the input that spends the HTLC output, by the shared rule.
-fn classify_spend(spend: ZTransaction, input_index: usize) -> Result<FoundSwapTxSpend, String> {
+/// Classifies a found spend by the script of the input that spends the HTLC output, by the shared rule (CRD ch.51,
+/// status note of 2026-12-30 at the end of §51.6E): every input script is a claim or a refund. The only error is an
+/// index outside the transparent inputs.
+fn classify_spend(spend: ZTransaction, input_index: usize, secret_hash: &[u8]) -> Result<FoundSwapTxSpend, String> {
     let script = script_sigs(&spend)
         .into_iter()
         .nth(input_index)
         .ok_or_else(|| format!("the spending transaction has no transparent input {}", input_index))?;
-    match classify_swap_spend(&script) {
-        Some(SwapSpendKind::Spent) => Ok(FoundSwapTxSpend::Spent(spend.into())),
-        Some(SwapSpendKind::Refunded) => Ok(FoundSwapTxSpend::Refunded(spend.into())),
-        None => ERR!(
-            "Couldn't find required instruction in script_sig of input {} of tx {:?}",
-            input_index,
-            spend.txid()
-        ),
-    }
+    Ok(match classify_swap_spend(&script, Some(secret_hash)) {
+        SwapSpendKind::Spent => FoundSwapTxSpend::Spent(spend.into()),
+        SwapSpendKind::Refunded => FoundSwapTxSpend::Refunded(spend.into()),
+    })
 }
 
 /// The wallet's own send record as an answer to the already-sent question (R39.11.26).
@@ -1209,13 +1206,57 @@ mod tests {
         let refund = read_tx(&bytes_of(LIVE_REFUND_HEX.trim())).expect("the live refund is readable");
         let scripts = script_sigs(&refund);
         assert_eq!(scripts.len(), 1);
-        assert_eq!(classify_swap_spend(&scripts[0]), Some(SwapSpendKind::Refunded));
+        assert_eq!(classify_swap_spend(&scripts[0], None), SwapSpendKind::Refunded);
         let bundle = refund.transparent_bundle().expect("transparent input");
         assert_eq!(
             &bundle.vin[0].prevout().hash()[..],
             txid_internal(&read_tx(&bytes_of(LIVE_PAYMENT_HEX.trim())).unwrap()).as_slice(),
             "the refund spends the live payment"
         );
+    }
+
+    /// (u7) CRD ch.51, status note of 2026-12-30 at the end of §51.6E: on the transparent side of the shielded coin
+    /// a claim whose branch item is a one-byte zero push is a claim by the shared rule, and its secret is extracted;
+    /// the same input script with a branch item that reads true is a refund.
+    #[test]
+    fn a_claim_with_a_one_byte_zero_branch_item_is_a_claim_on_the_transparent_side() {
+        let secret = [7u8; 32];
+        let secret_hash = dhash160(&secret);
+        let redeem = b"a stand-in redeem script".to_vec();
+        let input_script = |branch_item: &[u8]| {
+            let mut s = vec![0x01, 0xaa, 0x20];
+            s.extend_from_slice(&secret);
+            s.extend_from_slice(branch_item);
+            s.push(redeem.len() as u8);
+            s.extend_from_slice(&redeem);
+            s
+        };
+        for v5 in [false, true] {
+            let raw = transparent_tx(v5, &p2sh_script(&redeem), 100_000, &input_script(&[0x01, 0x00]));
+            let spend = read_tx(&raw).expect("readable");
+            assert!(
+                matches!(
+                    classify_spend(spend, 0, secret_hash.as_slice()),
+                    Ok(FoundSwapTxSpend::Spent(_))
+                ),
+                "v5={v5}"
+            );
+            assert_eq!(
+                extract_secret(secret_hash.as_slice(), &raw),
+                Ok(secret.to_vec()),
+                "v5={v5}"
+            );
+
+            let raw = transparent_tx(v5, &p2sh_script(&redeem), 100_000, &input_script(&[0x52]));
+            let spend = read_tx(&raw).expect("readable");
+            assert!(
+                matches!(
+                    classify_spend(spend, 0, secret_hash.as_slice()),
+                    Ok(FoundSwapTxSpend::Refunded(_))
+                ),
+                "v5={v5}"
+            );
+        }
     }
 
     /// Opt-in corpus check (`ARRR_IRONWOOD_FIXTURES` pointing at `local/arrr-ironwood-fixtures`, which is

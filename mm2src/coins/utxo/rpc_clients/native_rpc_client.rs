@@ -104,6 +104,36 @@ pub(crate) fn is_daemon_error_code(error: &JsonRpcError, code: i64) -> bool {
     }
 }
 
+/// The words by which the text of a daemon's answer that the client could not take is recognized in a transport
+/// error: an HTTP error status (`failed_answer_text`), a body that is not UTF-8 (`unreadable_answer_text`) and a body
+/// that is not a JSON-RPC response (the parse error of the transport).
+const DAEMON_ANSWER_PHRASES: [&str; 3] = [
+    " failed with HTTP status code ",
+    " that is not UTF-8 text",
+    " that is not a JSON-RPC response",
+];
+
+/// Whether `error` is an answer of the daemon rather than a read that could not be made: a JSON-RPC error answer, a
+/// result that does not parse, an invalid request, or a transport error whose text is one of the daemon's answers the
+/// client could not take ([`DAEMON_ANSWER_PHRASES`]). Any other transport error (no connection, a refused or broken
+/// connection, a timeout) is not.
+pub(crate) fn is_daemon_answer_error(error: &JsonRpcError) -> bool {
+    match &error.error {
+        JsonRpcErrorType::Response(..) | JsonRpcErrorType::Parse(..) | JsonRpcErrorType::InvalidRequest(_) => true,
+        JsonRpcErrorType::Transport(text) => DAEMON_ANSWER_PHRASES.iter().any(|phrase| text.contains(phrase)),
+    }
+}
+
+/// Whether `error`, the failed read of a transaction by its id, is the daemon's error code -5 in either form it
+/// reaches the coin: a JSON-RPC error answer ([`UtxoRpcError::ResponseParseError`]), or the text of an HTTP error
+/// status that names the code ([`UtxoRpcError::Transport`]). Every other error is not.
+pub(crate) fn is_not_in_mempool_rpc_error(error: &UtxoRpcError) -> bool {
+    match error {
+        UtxoRpcError::Transport(e) | UtxoRpcError::ResponseParseError(e) => is_not_in_mempool_error(e),
+        UtxoRpcError::InvalidResponse(_) | UtxoRpcError::Internal(_) => false,
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct ReceivedByAddressItem {
     #[serde(default)]

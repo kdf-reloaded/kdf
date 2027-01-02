@@ -610,6 +610,20 @@ fn orders_are_refused_for_a_wallet_connect_coin_and_its_token() {
     }
 }
 
+#[test]
+fn a_wallet_connect_coin_and_its_token_have_no_local_swap_key() {
+    // The predicate the order and swap-start refusals read: the wallet signs, so the node holds no swap key.
+    for ledger in [false, true] {
+        let h = harness(standard_view(ledger));
+        let coin = h.coin();
+        assert!(coin.no_local_swap_key(), "the coin, ledger {ledger}");
+        assert!(
+            nyan_token(&coin, false).no_local_swap_key(),
+            "the token, ledger {ledger}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // T36.41, R36.14.15, D36.15: signing
 // ---------------------------------------------------------------------------

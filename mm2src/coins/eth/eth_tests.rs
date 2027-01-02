@@ -128,12 +128,14 @@ pub(super) fn eth_coin_on_ctx(
     )
     .unwrap();
     // The times of the cached reads as the activation reads them: from the coin's own coins-file entry and, for a
-    // token, its platform coin's.
+    // token, its platform coin's, else from the node's configuration (CRD ch.35, status note of 2027-01-01 after
+    // T35.78, item 8).
     let platform_conf = match &coin_type {
         EthCoinType::Erc20 { platform, .. } => Some(crate::coin_conf(ctx, platform)),
         _ => None,
     };
-    let read_cache_times = ReadCacheTimes::from_confs(&crate::coin_conf(ctx, ticker), platform_conf.as_ref()).unwrap();
+    let read_cache_times =
+        ReadCacheTimes::from_confs_on_node(&crate::coin_conf(ctx, ticker), platform_conf.as_ref(), &ctx.conf).unwrap();
     let ticker = ticker.to_owned();
     let my_addr = key_pair.address();
     EthCoin(Arc::new(EthCoinImpl {
@@ -3513,6 +3515,22 @@ fn r58a_t36_evm_xpub_read_refuses_a_replaced_device() {
     assert!(matches!(error, HDExtractPubkeyError::CoinDoesntSupportTrezor));
 }
 
+/// An EVM or TRON coin under the Trezor signer holds no key on this node that signs its swap transactions, so it is
+/// wallet-only and `setprice`, `buy` and `sell` refuse it; a coin with a local signer is not.
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "ios")))]
+#[test]
+fn a_trezor_signed_coin_has_no_local_swap_key_and_is_wallet_only() {
+    for coin_type in [EthCoinType::Eth, EthCoinType::Tron] {
+        let (ctx, coin) = trezor_eth_coin_for_test(coin_type);
+        assert!(coin.no_local_swap_key(), "{}", coin.ticker());
+        assert!(coin.wallet_only_with_switch(&ctx, true), "{}", coin.ticker());
+        assert!(coin.wallet_only(&ctx), "{}", coin.ticker());
+    }
+    let (ctx, local) = eth_coin_for_test(EthCoinType::Eth, vec!["http://dummy.dummy".into()], None);
+    assert!(!local.no_local_swap_key());
+    assert!(!local.wallet_only(&ctx));
+}
+
 /// R50.24 / R49.6: the direct legacy `withdraw` method rejects a Trezor-policy
 /// coin, steering clients to the `task::withdraw` API. No device interaction.
 #[cfg(all(not(target_arch = "wasm32"), not(target_os = "ios")))]
@@ -5869,4 +5887,74 @@ fn tron_refusal_text_is_plain() {
     assert_eq!(text, "The EVM operation (approve) is not available for TRON coins");
     assert!(!text.contains("P10"));
     assert!(!text.contains("pending"));
+}
+
+/// Claim care by chain time, step A2: version two with EVM keeps the default read of the maker payment's spend. It
+/// answers undetermined at once, without a node call, so the taker's claim care never takes it for "not spent", and
+/// no spend is told to be the maker's refund.
+#[test]
+fn the_default_read_of_the_maker_payment_spend_is_undetermined_on_evm() {
+    let (_ctx, coin) = eth_coin_for_test(EthCoinType::Eth, vec!["http://dummy.dummy".into()], None);
+    let unsigned = UnSignedEthTx {
+        nonce: U256::from(3u64),
+        gas_price: U256::from(1_000_000_000u64),
+        gas: U256::from(150_000u64),
+        action: Action::Call(coin.swap_contract_address),
+        value: U256::zero(),
+        data: vec![],
+    };
+    let key =
+        mm2_eth::keys::Secret::from_str("4646464646464646464646464646464646464646464646464646464646464646").unwrap();
+    let payment = unsigned.sign(&key, Some(1));
+    let read = block_on(crate::MakerCoinSwapOpsV2::find_maker_payment_spend_tx(
+        &coin,
+        &payment,
+        0,
+        u64::MAX,
+    ));
+    match read {
+        Err(e) => match e.get_inner() {
+            crate::FindPaymentSpendError::Internal(text) => {
+                assert!(crate::swap_evidence::is_undetermined(text), "{text}");
+                assert!(text.contains(crate::MAKER_PAYMENT_SPEND_NOT_READ));
+            },
+            other => panic!("the default answers undetermined, not {other:?}"),
+        },
+        Ok(_) => panic!("the default finds no spend"),
+    }
+    assert!(!crate::MakerCoinSwapOpsV2::is_maker_payment_refund_v2(&coin, &payment));
+}
+
+/// The address a version-two taker pays the maker at, for an EVM taker coin, is that of the maker's taker-coin public
+/// key. The value the maker sends, its address as `Display` writes it, is shortened and does not parse, so it is not
+/// used: it is never refused, whatever it holds.
+#[test]
+fn v2_maker_payout_address_of_an_evm_taker_is_the_address_of_the_makers_key() {
+    use crate::{CommonSwapOpsV2, ParseCoinAssocTypes, TakerCoinSwapOpsV2};
+
+    let (_ctx, coin) = eth_coin_for_test(EthCoinType::Eth, vec!["http://dummy.dummy".into()], None);
+    let makers_pub = coin.derive_htlc_pubkey_v2(&[]);
+    let makers_own = block_on(coin.my_addr());
+    let sent = format!("{}", makers_own);
+    assert!(
+        coin.parse_address(&sent).is_err(),
+        "the shown EVM address parses, so the case does not show the shortened form"
+    );
+    let mapped = coin.maker_payout_address_v2(&sent, &makers_pub);
+    assert!(
+        mapped == Ok(makers_own),
+        "the maker's sent value does not give the address of its key"
+    );
+    assert!(
+        mapped == Ok(public_to_address(&makers_pub)),
+        "the address is not that of the maker's key"
+    );
+
+    let other_pub = Public::from_slice(&[7u8; 64]);
+    for value in ["", "garbage", sent.as_str()] {
+        assert!(
+            coin.maker_payout_address_v2(value, &other_pub) == Ok(public_to_address(&other_pub)),
+            "an EVM taker coin refuses or reads the sent value"
+        );
+    }
 }
