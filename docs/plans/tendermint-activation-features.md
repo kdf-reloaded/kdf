@@ -347,6 +347,9 @@ note).*
 
 #### S3. Query and fee result codes
 
+*Built in PR #835, behind the swap switch (CRD ch.18, status notes of 2027-01-01 after D18.11.11 and after
+D18.11.12).*
+
 - D18.11.11 (*Decided*, item 10) changes the own-payment check (R18.11.22, R18.11.54), the spend search (R18.11.16)
   and the payment validation (R18.11.5), which read the same query answer: code 0 without a record or the module's
   not-found code is "not sent", any other code is retried within the step's time and then an error (T18.11.12
@@ -361,6 +364,8 @@ The family adopts CRD ch.51 R100 for its swap reads: the HTLC query, the transac
 lookup by hash. The R100 table entry changes from `SwapsOff` to `Adopted` in S6, together with the switch.
 
 #### S5. Saved records from other nodes
+
+*Built in PR #835, behind the swap switch (CRD ch.18, status note of 2027-01-02 after D18.11.13).*
 
 A Tendermint swap saved by a GLEEC or Komodo node loads in Reloaded and is shown and recovered as Reloaded shows its
 own. Records written by Reloaded need not load elsewhere.

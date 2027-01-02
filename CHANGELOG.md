@@ -750,7 +750,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   CRD ch.18 §18.11.21 (PR #732): the per-swap lock choice, the refund by the chain, the query and fee result codes,
   two-node agreement, saved records from other nodes, switching the swaps on, and then swaps of a WalletConnect coin,
   one PR each; in PR #746. Step S1, the lock choice per swap, built behind the swap switch; in PR #756. Step S2,
-  the refund by the chain with restart and recovery, built behind the swap switch; in PR #761.
+  the refund by the chain with restart and recovery, built behind the swap switch; in PR #761. Steps S3 and S5, the
+  result codes of the HTLC query and of the fee transaction and the saved records of other nodes, built behind the
+  swap switch; in PR #835.
 - [`v2-swap-watchers`](docs/plans/v2-swap-watchers.md) — the watcher's time limits reworked. A deadline is the
   real lock time minus the coin's margin of three average blocks, and it wins over the random delay and over the
   settings. The wait before the taker's claim follows `wait_maker_payment_spend_factor`. From the taker payment's
