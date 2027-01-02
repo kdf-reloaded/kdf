@@ -2931,6 +2931,12 @@ spendable only when the scan reaches its block.
 > seen in the mempool is reported in the non-spendable portion of the balance
 > before its block is mined, and the change of an own unmined send is reported
 > there too (R39.8.0ag1). The latency stated above no longer applies.
+>
+> **Status update (2027-01-02).** The sentence of the note of 2026-08-09 that
+> "Native mode already distinguishes the two" also rests on a native mode that reads
+> its balance from the node's wallet. The reference's native mode reports no incoming
+> zero-confirmation note (the status note of 2027-01-02 under R39.8.0ag), and
+> Reloaded refuses native mode in this release (R39.11.1a).
 
 ### 39.8.0.4 Native persistence generations and rebuild boundary
 
@@ -3688,6 +3694,23 @@ Pending receipts shall likewise not appear in `z_coin_tx_history`, which remains
 derived from wallet-database scan state (R39.8.9). R39.8.0q continues to govern:
 observing a receipt never makes it spendable; only a wallet-database scan does.
 
+> **Status note (2027-01-02) on the reason given in R39.8.0ag.** The rule's
+> reason, the alignment "with the Native-mode behaviour of counting
+> zero-confirmation notes as non-spendable", describes a native mode that reads its
+> balance from the node's wallet. The reference's native mode does not do that:
+>
+> - It reports no incoming zero-confirmation note at all, neither as spendable nor
+>   as non-spendable. It learns of a note only from a mined block that it has
+>   scanned.
+> - Its `unspendable` holds only what own unmined sends return to the wallet.
+>
+> The requirement of R39.8.0ag for Light mode is unchanged; its reason is
+> §39.8.0.6, not a parity with the reference's native mode. Reloaded's native mode,
+> when it ships, reports a pending receipt as Light mode does, from the node's
+> mempool. That is a local divergence from the reference, and the plan
+> [`arrr-native-and-ironwood-pool`](../plans/arrr-native-and-ironwood-pool.md)
+> records it.
+
 R39.8.0ag1 **The change of an own unmined send is non-spendable balance.** When
 this node broadcasts a shielded transaction and records it in the wallet
 database (§39.8.0.7), the value of every wallet-owned output of that
@@ -3956,6 +3979,21 @@ required there and shall not be assumed to exist.
 Unconfirmed change created by such a transaction remains governed by R39.8.0q and
 §39.8.0.6: it is never spendable before it is scanned, and it is surfaced only as
 a non-spendable amount.
+
+> **Status note (2027-01-02) on the second paragraph of R39.8.0ao.** The
+> paragraph's statement about Native mode does not hold, and it is superseded:
+>
+> - **The reference.** Its native mode keeps its notes in the same local wallet
+>   database as Light mode, fed from blocks read from the node. It excludes an own
+>   unmined send's notes with the same local record as Light mode. The node's
+>   wallet reports no shielded value to it.
+> - **Reloaded.** Native mode, when it ships (plan
+>   [`arrr-native-and-ironwood-pool`](../plans/arrr-native-and-ironwood-pool.md)), is
+>   built the same way, so R39.8.0ao to R39.8.0at apply to it exactly as to Light
+>   mode.
+>
+> The first and third paragraphs of R39.8.0ao are unchanged. Native mode stays
+> refused in this release (R39.11.1a).
 
 R39.8.0ap **Ordering: the exclusion is established after a successful broadcast,
 not before it.** The in-flight record shall be written only once the backend has
@@ -4350,6 +4388,12 @@ broadcast for reusing a nullifier.
 > field installed with the former values, pinned by a test, so the bounded wait can be driven in
 > milliseconds. The tests need the Sapling parameter files and say so and return where they are
 > absent. Native mode is not covered, by design: it needs no wallet-side exclusion.
+>
+> **Update (2027-01-02).** The last sentence above rests on the second paragraph of
+> R39.8.0ao, which its status note of 2027-01-02 supersedes. Native mode needs the same
+> exclusion. Its tests come with native mode (plan
+> [`arrr-native-and-ironwood-pool`](../plans/arrr-native-and-ironwood-pool.md)) and reuse
+> the harness above, with the node as the block and broadcast source.
 
 T39.8.0l Busy-database tests shall prove (R39.8.0ay), for a Light-mode shielded
 coin over a real wallet database, with a second connection of the test holding
@@ -10647,3 +10691,16 @@ entries in its list cannot be told apart. Passing the position to the fallback c
   this repository's code, the plan's step-0 measurements, and the public, MIT-licensed `lightwalletd`
   and public Pirate node sources; no forbidden-class input, so it needs no Dirty Gate pass. No cleared
   sentence is edited.
+- *Gated addition (2027-01-02) -- the status notes of that date after the third paragraph of R39.8.0ao,
+  after R39.8.0ag, at the end of the §39.8.0.3 status notes, and at the end of the §39.8.0.7 test
+  notes.* **KDF Dirty Gate: PASS on 2027-01-02, measure 0.01, no findings** (chapter 01 R40; the
+  attestation closes this item). They correct four statements about Native mode that described a
+  native mode built on the node's wallet. *Inputs:* the forbidden corpus, through the two-team
+  procedure of chapter 01 §1.4A, at the rows `v2.6.0-beta` and `v3.0.0-beta` of chapter 02 §2.15A, in
+  the KDF Spec Reader's reading of 2027-01-01 of the reference's native mode (questions SQ1 to SQ9),
+  which passed the KDF Dirty Gate on 2027-01-01; and this repository's plan
+  `arrr-native-and-ironwood-pool`. The reading was consulted **only** to establish where the
+  reference's native mode keeps its notes, how it excludes the notes of an own unmined send, and
+  whether it reports an incoming zero-confirmation note. *Scope attestation, in corpus-free terms:*
+  the notes state observable behavior only, in this project's own words; no discretionary expression
+  is reproduced. No cleared sentence is edited; the notes are added after the sentences they correct.

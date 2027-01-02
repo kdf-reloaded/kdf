@@ -520,6 +520,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Documentation
 
+- **Four statements about the shielded coin's native mode are corrected.** CRD ch.39 carried four statements that
+  described a native mode built on the node's wallet: that the node accounts for its own unmined spends, so native
+  mode needs no local exclusion of the notes those spends use (R39.8.0ao), that native mode counts incoming
+  unconfirmed notes as not yet spendable (R39.8.0ag and a status note in §39.8.0.3), and a test note that rests on
+  the first. Dated status notes now say what the reference's native mode does and that Reloaded's native mode,
+  when it ships, uses the same exclusion as Light mode. Native mode stays refused in this release. No code changed.
 - **Swap watchers have an architecture document.** [`docs/WATCHER_ARCHITECTURE.md`](docs/WATCHER_ARCHITECTURE.md)
   describes how watchers work for legacy (v1) and version-two swaps in the form planned for 0.7.0: the principles,
   the roles and settings, the jobs per coin family, the message and admission, what a watcher checks, the time
@@ -581,7 +587,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   said; in PR #785.
 - [`arrr-native-and-ironwood-pool`](docs/plans/arrr-native-and-ironwood-pool.md) — note of 2026-12-30: native mode and
   the Ironwood pool are unparked with raised priority; the Ironwood wallet core comes first, then native mode, both
-  aimed at 0.7.0 but not at any cost; in PR #785.
+  aimed at 0.7.0 but not at any cost; in PR #785. Native mode rewritten on 2027-01-02: the shielded wallet stays in
+  the local wallet database, the node only serves blocks (`getblock`), single transactions (`getrawtransaction`)
+  and the broadcast, and the swap questions reuse the block walk with the node as the source. No daemon wallet and
+  no address index, and no transaction index either, because blocks are read whole. The maintainer's answers of
+  2027-01-02: a full node's state is believed alone (so is a Light-mode server the user marks as trusted), one wallet
+  database for both modes, and a node on another host, plain HTTP with a warning. With steps, sizes and risks.
 - [`claim-care-by-chain-time`](docs/plans/claim-care-by-chain-time.md) — new, planning, in PR #762; step A1 in PR
   #782, which adds decisions 15 and 16 (the legacy maker's end after its resends are used up stays, and a legacy
   taker's new claim after a mined failure comes at most 600 s apart once the counterparty can refund); step A2 in PR
