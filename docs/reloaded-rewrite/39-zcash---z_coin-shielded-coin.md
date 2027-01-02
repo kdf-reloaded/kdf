@@ -4577,10 +4577,10 @@ of another.
 1. *Which orders.* A maker order created by `setprice`, and a taker order that times out and turns
    into a maker order (the reservation starts at the conversion). Taker swaps and withdrawals hold
    no reservation; each of them is a single spend.
-2. *Both modes.* The rule holds in Light mode and in Native mode. In Light mode the notes are the
-   wallet database's (§39.8.0.2); in Native mode they are the full node's unspent shielded outputs
-   that the build of the send path already reads. A note is named the same way in both (R39.8.0bg
-   item 1).
+2. *Modes.* The notes are the wallet database's (§39.8.0.2). Native mode is refused in this release
+   (R39.11.1a). The planned native mode feeds the same wallet database from the node's blocks, with no
+   wallet of the node (plan [`arrr-native-and-ironwood-pool`](../plans/arrr-native-and-ironwood-pool.md)),
+   so the rules of this subsection hold for it unchanged.
 3. *Pools.* Only Sapling notes are reserved until the Ironwood wallet core exists (R39.8.0br).
 
 R39.8.0bg **The reservation.**
@@ -4605,10 +4605,8 @@ R39.8.0bh **Exclusion, and the order's own payment.**
 
 1. *Every other spend excludes the reserved notes.* Every note selection of the coin (a withdrawal,
    a taker payment and its fee, another order's preparation, another order's payment) leaves out
-   every note of a reservation in the state `reserved`. In Light mode this is the selection's
-   exclusion list, filled from the store with the wallet database's reference of each note at the
-   time of the selection. In Native mode the node's unspent outputs with a reserved transaction
-   identifier and output index are dropped before the selection.
+   every note of a reservation in the state `reserved`: the selection's exclusion list, filled from
+   the store with the wallet database's reference of each note at the time of the selection.
 2. *The order's own payment spends its note only.* The maker payment of the order's swap leaves out
    every spendable note except the order's reserved note, so that note is the only one offered. It
    never falls back to another note. When the reserved note is not spendable when the payment is
