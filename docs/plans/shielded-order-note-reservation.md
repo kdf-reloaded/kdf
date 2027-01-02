@@ -105,13 +105,28 @@
   stays as today, so the total is `spendable` + `reserved_by_orders` + `unspendable`. A note or change
   that is not spendable yet, reserved or not, stays in `unspendable` until it is. This is a visible
   change for wallets: `spendable` drops by the reserved amount while a shielded maker order is open,
-  and the CHANGELOG entry of step 1 says so under "Breaking changes and upgrade notes". What is
-  available for a new send or a new order is the lowered `spendable`, and every check of available
-  funds reads it:
+  and so does a total shown as `spendable` + `unspendable`. The total is now the sum of the three
+  fields. The CHANGELOG entry of step 1 says so under "Breaking changes and upgrade notes".
+- **Checks for a new send or a new order.** What is available for a new send or a new order is the
+  lowered `spendable`, and these checks read it:
   - the order-time volume checks (`max_maker_vol`, `setprice`, `update_maker_order`). An order of
-    volume V needs V + 10 fees, so `max_maker_vol` of a shielded coin leaves the reserve out;
+    volume V needs V + 10 fees, plus the fee of its self-send when it needs a split or a merge (one
+    fee per transaction, so a merge in rounds needs one fee per transaction of every round).
+    `max_maker_vol` of a shielded coin leaves all of them out, so that an order at the maximum does
+    not fall short after it is prepared;
   - the taker side: the balance check of `buy` and `sell`, `max_taker_vol`, and `trade_preimage`;
   - `withdraw` with `max`.
+- **Checks of an existing order or swap.** Two readers judge orders and swaps that already exist. They
+  judge a reserved order by its own funds, not by the lowered figure:
+  - **The balance watch** (`balance_updated_impl`, `lp_ordermatch/ordermatch_trading.rs`). On each
+    balance change it shrinks or cancels the maker orders of the coin whose volume is above the
+    coin's maximum. A reserved order is judged by its reserved note, a preparing order by the note
+    or change it waits for, and only unreserved orders by the lowered `spendable`. A reservation
+    therefore never shrinks or cancels its own order.
+  - **The swap's start check** (`check_my_coin_balance_for_swap`, `lp_swap/check_balance.rs`). The
+    maker swap of a reserved order checks that its reserved note holds the volume plus one fee, not
+    `spendable`. The amounts locked by running swaps that pay from reserved notes are not subtracted
+    from `spendable` again, since their notes are already out of it.
 
 ### Preparing an order
 
@@ -132,6 +147,12 @@
    order's split leaves its change in flight, and the next orders prepare from that change once it
    is mined. Only a true shortfall (free spendable notes plus unreserved own change in flight below
    `needed`) refuses the order at creation, as today.
+   - When several waiting orders count on the same change in flight, it is allocated to them in the
+     order of their creation.
+   - An order that the mined change does not cover takes the fit rule again with the funds that are
+     free then. This does not count toward the three tries of section "Failures", which count only
+     self-sends that are refused or dropped. When the funds are then truly short, the order is
+     cancelled with that reason, as the balance watch cancels an order without funds today.
 5. **Orders that prepare together share one self-send.** When several orders of the coin are waiting
    to split at the same time, the node makes one self-send with one output of exactly `needed` per
    order and one change output, instead of one self-send per order. This costs one fee and one block
@@ -268,11 +289,13 @@ first, as a Reloaded-original section of ch.39, and each code step cites it.
 1. **The store and the exclusion.** The reservation store, the exclusion in every note selection, the
    order's own payment spending only its note, a fit reservation (no transaction) with the fee
    reserve, `reserved_by_orders` and the lowered `spendable` in `my_balance` with the CHANGELOG upgrade
-   note for wallets, every check of available funds reading the lowered figure (maker and taker side,
-   `trade_preimage`, `withdraw` with `max`), the release on cancel, the deferred sync-start change, and
-   the reservations surviving a restart and a wallet rebuild. Orders whose note does not fit keep
-   today's behavior in this step. Tests against the real wallet database, as the note-lock harness
-   does.
+   note for wallets, every check for a new send or order reading the lowered figure (maker and taker
+   side, `trade_preimage`, `withdraw` with `max`), the balance watch and the swap's start check judging
+   a reserved order by its own note, the release on cancel, the deferred sync-start change, and the
+   reservations surviving a restart and a wallet rebuild. Orders whose note does not fit keep today's
+   behavior in this step. Tests against the real wallet database, as the note-lock harness does,
+   include two rows for the existing readers: a reservation does not shrink or cancel its order, and
+   a reserved order's swap starts when the free balance is zero.
 2. **Split and merge.** The preparing state, the split, the merge with its batch cap, own change in
    flight counted as pending funds, one self-send for the orders that prepare together, finding the
    reserved output, the announcement when the note is spendable, the conversion of a taker order, the
