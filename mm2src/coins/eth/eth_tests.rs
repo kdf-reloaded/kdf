@@ -5924,3 +5924,37 @@ fn the_default_read_of_the_maker_payment_spend_is_undetermined_on_evm() {
     }
     assert!(!crate::MakerCoinSwapOpsV2::is_maker_payment_refund_v2(&coin, &payment));
 }
+
+/// The address a version-two taker pays the maker at, for an EVM taker coin, is that of the maker's taker-coin public
+/// key. The value the maker sends, its address as `Display` writes it, is shortened and does not parse, so it is not
+/// used: it is never refused, whatever it holds.
+#[test]
+fn v2_maker_payout_address_of_an_evm_taker_is_the_address_of_the_makers_key() {
+    use crate::{CommonSwapOpsV2, ParseCoinAssocTypes, TakerCoinSwapOpsV2};
+
+    let (_ctx, coin) = eth_coin_for_test(EthCoinType::Eth, vec!["http://dummy.dummy".into()], None);
+    let makers_pub = coin.derive_htlc_pubkey_v2(&[]);
+    let makers_own = block_on(coin.my_addr());
+    let sent = format!("{}", makers_own);
+    assert!(
+        coin.parse_address(&sent).is_err(),
+        "the shown EVM address parses, so the case does not show the shortened form"
+    );
+    let mapped = coin.maker_payout_address_v2(&sent, &makers_pub);
+    assert!(
+        mapped == Ok(makers_own),
+        "the maker's sent value does not give the address of its key"
+    );
+    assert!(
+        mapped == Ok(public_to_address(&makers_pub)),
+        "the address is not that of the maker's key"
+    );
+
+    let other_pub = Public::from_slice(&[7u8; 64]);
+    for value in ["", "garbage", sent.as_str()] {
+        assert!(
+            coin.maker_payout_address_v2(value, &other_pub) == Ok(public_to_address(&other_pub)),
+            "an EVM taker coin refuses or reads the sent value"
+        );
+    }
+}

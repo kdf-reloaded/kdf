@@ -419,6 +419,12 @@ configured transaction version and chain-specific fields. For a
 coin with a transaction time field, that field is the preimage's
 own.
 
+> **Pointer (2027-01-02, Reloaded-original, clean side).** The maker's
+> taker-coin address of the maker payout is the one the maker sent in
+> its negotiation; the taker checks it when the negotiation arrives. See
+> chapter 52, the status note of 2027-01-02 after R25. R14 is unchanged
+> as written.
+
 **R14A.** *Spend-fee estimate.* `S` is computed from the coin's
 current fee policy applied to a reference spend size of 496 bytes
 (chapter 15 R40):
@@ -933,3 +939,8 @@ chapter 15 R26–R28 and R40 now defer to this chapter.
   *Version two only between nodes of this project*) and this
   repository's code. No forbidden-class input, so chapter 01 R38 is not
   engaged and no gate pass is required. No cleared sentence was edited.
+- *Reloaded-original addition (2027-01-02): the pointer after R14 on the
+  maker's address.* Written from the maintainer's decisions of 2027-01-02
+  and this repository's own code. The forbidden corpus was not
+  consulted, and it needs no Dirty Gate pass. No cleared sentence was
+  edited.

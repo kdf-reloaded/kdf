@@ -248,3 +248,7 @@ put no mark on the wire.
 - 2027-01-02, maintainer: the taker's room check before the start counts the premium. The premium is read once,
   before that check, and the first state takes the same value (PR #819; CRD ch.52, status note of 2027-01-02
   after R5).
+- 2027-01-02, maintainer: the taker pays the maker at the taker-coin address the maker sent in its negotiation, and
+  checks that address when the negotiation arrives, before anything is sent; the preimage step maps it again for
+  records from before the change. The legacy (0.6.x) line gets no port (PR #820; CRD ch.52, status note of
+  2027-01-02 after R25).

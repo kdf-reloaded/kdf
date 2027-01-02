@@ -18319,6 +18319,10 @@ mod v2_saved_send_tests;
 mod v2_funding_premium_tests;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "v2_maker_payout_address_tests.rs"]
+mod v2_maker_payout_address_tests;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "taproot_send_tests.rs"]
 mod taproot_send_tests;
 

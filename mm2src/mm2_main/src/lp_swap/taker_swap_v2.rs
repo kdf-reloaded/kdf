@@ -2041,12 +2041,21 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for I
             let reason = AbortReason::NegotiationFailed("Invalid maker's maker-coin HTLC pubkey".into());
             return Self::change_state(Aborted::new(reason), sm).await;
         }
+        let maker_taker_coin_pub = match sm.taker_coin.parse_pubkey(&maker_negotiation.taker_coin_htlc_pub) {
+            Ok(pubkey) => pubkey,
+            Err(_) => {
+                let reason = AbortReason::NegotiationFailed("Invalid maker's taker-coin HTLC pubkey".into());
+                return Self::change_state(Aborted::new(reason), sm).await;
+            },
+        };
+        // The address the taker pays the maker at, checked before the taker answers, so that a maker whose address
+        // the taker coin refuses never waits for a funding that does not come.
         if sm
             .taker_coin
-            .parse_pubkey(&maker_negotiation.taker_coin_htlc_pub)
+            .maker_payout_address_v2(&maker_negotiation.taker_coin_address, &maker_taker_coin_pub)
             .is_err()
         {
-            let reason = AbortReason::NegotiationFailed("Invalid maker's taker-coin HTLC pubkey".into());
+            let reason = AbortReason::NegotiationFailed(MAKER_PAYOUT_ADDRESS_REFUSED.into());
             return Self::change_state(Aborted::new(reason), sm).await;
         }
 
@@ -2725,6 +2734,28 @@ async fn await_taker_payment_spend<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + T
         .await
 }
 
+/// The fixed text of the taker's abort when its coin refuses the taker-coin address the maker sent in its negotiation:
+/// at negotiation in `NegotiationFailed`, at the spend preimage in `FailedToParseAddress`. It never contains the
+/// value.
+pub(super) const MAKER_PAYOUT_ADDRESS_REFUSED: &str = "the taker coin refuses the maker's taker-coin address";
+
+/// The `maker_address` of the taker's spend preimage: `negotiated`, the taker-coin address the maker sent in its
+/// negotiation, as the taker coin maps it with `maker_pub`, the maker's taker-coin public key
+/// ([`TakerCoinSwapOpsV2::maker_payout_address_v2`]). The taker's own address is never used there.
+///
+/// # Errors
+///
+/// `FailedToParseAddress` with [`MAKER_PAYOUT_ADDRESS_REFUSED`] when the coin refuses the value.
+pub(super) fn maker_payout_address<T: TakerCoinSwapOpsV2>(
+    taker_coin: &T,
+    negotiated: &str,
+    maker_pub: &T::Pubkey,
+) -> Result<T::Address, AbortReason> {
+    taker_coin
+        .maker_payout_address_v2(negotiated, maker_pub)
+        .map_err(|_| AbortReason::FailedToParseAddress(MAKER_PAYOUT_ADDRESS_REFUSED.to_owned()))
+}
+
 // Generate and broadcast taker payment spend preimage, then wait for maker
 // to spend taker payment (revealing the maker secret).
 
@@ -2763,12 +2794,14 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for T
                 return self.abort_to_payment_refund_required(reason, sm).await;
             },
         };
-        let maker_address = match sm.taker_coin.try_my_addr().await {
+        // A record resumed from before the check at negotiation may carry a value the coin refuses.
+        let maker_address = match maker_payout_address(
+            &sm.taker_coin,
+            &self.negotiation_data.taker_coin_address,
+            &maker_taker_coin_pub,
+        ) {
             Ok(address) => address,
-            Err(e) => {
-                let reason = AbortReason::InternalError(format!("Failed to select taker-coin V2 address: {}", e));
-                return self.abort_to_payment_refund_required(reason, sm).await;
-            },
+            Err(reason) => return self.abort_to_payment_refund_required(reason, sm).await,
         };
         let net_config = match mm2_net_config::net_config_for(sm.ctx.netid()) {
             Some(cfg) => cfg,

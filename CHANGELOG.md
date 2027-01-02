@@ -132,9 +132,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   single request now reads the balances of the whole platform, the platform coin and its enabled tokens with their
   allowances, and the node keeps them for the next reads. When a stored balance or allowance changed, the platform's
   maker balance watch polls at once, at most once per 5 seconds per platform, so the maximum volume of the maker
-  orders follows right away; the first fresh read after an own send counts as a change. Within the settle time after an own send it reads only the coin asked for, as before.
-  Non-EVM coins are unchanged. Detail: PR #816; CRD ch.35, status note of 2027-01-01 after T35.78, item 9 and row
-  T35.91.
+  orders follows right away; the first fresh read after an own send counts as a change. Within the settle time after an
+  own send it reads only the coin asked for, as before. Non-EVM coins are unchanged. Detail: PR #816; CRD ch.35, status
+  note of 2027-01-01 after T35.78, item 9 and row T35.91.
 
 #### UTXO coins and Electrum
 
@@ -352,10 +352,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   R22; CRD ch.52, second status note of 2027-01-01 after R12, status note of 2027-01-01 after R17 and status note of
   2027-01-02 after R5.
 
+#### ARRR and other shielded coins
+
+- **A changed sync start of a shielded coin fetches only the compact blocks that the cache does not hold.**
+  Activation with a `sync_params` start that differs from the wallet's start used to delete the compact-block cache
+  and fetch every block from the new start again. It now recreates only the wallet database and keeps the cache. It
+  fetches the blocks below the cache when the start moves earlier, the cache's top 99 blocks again in case the tip
+  changed, and the new blocks. Every activation and restart also fills holes in the cache instead of discarding it;
+  a hash mismatch still discards it. The wallet is still scanned from the new start, so only the download time is
+  saved. Detail: PR #818; plan `shielded-sync-cache-reuse`; CRD ch.39, status notes of 2027-01-02 after R39.8.0h and
+  R39.8.0n.
+
 ### Fixed
 
 #### Swaps
 
+- **A version-two taker pays the maker at the maker's address.** When the dex fee of a version-two swap of UTXO coins
+  had a burn part or was waived, the taker's spend of its payment paid the maker's share to the taker's own address;
+  the maker's check refused it, and both sides refunded after their lock times. The taker now pays the address the
+  maker sent in its negotiation, and checks it when the negotiation arrives: a value the taker coin does not take
+  (for a UTXO coin, a P2PKH address with the coin's prefixes, a P2WPKH address under the coin's Bech32 prefix, or a
+  cash-address P2PKH address under the coin's cash-address prefix) ends the swap before anything is sent. A stored
+  swap from before this change whose address is refused goes to the refund. EVM coins and legacy swaps are unchanged.
+  Detail: PR #820; plan `v2-swap-start-path`, Decisions of 2027-01-02; CRD ch.52, status note of 2027-01-02 after
+  R25; ch.16, pointer of 2027-01-02 after R14.
 - **Taking a swap's lock no longer fails when its holder releases it at the same moment.** When the lock file was
   present at the first try and gone when it was read, the attempt ended with an error. It now tries once more, and
   takes the lock or answers that another runner holds it. Detail: PR #798; CRD ch.44, status update of 2026-12-31
@@ -633,7 +653,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   2027-01-01: item 8 (Multicall3, opt-in per platform) and the rest of item 9 (one balance watch per platform), the
   balance lifetime in blocks, the group read of `my_balance` with `"fresh": true`, and the 600-second order-time
   estimates with the shared gas price, in PR #816; the tip tracker and the HTTP log filter (7a, 7b) are left for a
-  later change.
+  later change. A note of 2027-01-02, in PR #823: the change signals (7a, 7b) were built and measured, and are parked,
+  because with Multicall3 one grouped refresh costs less than polling for logs; a WebSocket source (7c) is the way
+  forward.
 - [`order-posting-latency`](docs/plans/order-posting-latency.md) — a note of 2026-12-31: the lowest start of a fee
   lifetime from `avg_blocktime` is 15 seconds, not 2; in PR #804.
 - [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — decisions of
@@ -646,10 +668,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   restart resumes the watch. The privacy cost: today one server can link the node's IP address to each of its
   shielded transactions, and with this change every admitted server can, through the sends and the lookups. A
   system-wide VPN or Tor hides the address (section "Privacy" of the plan); in PR #796.
+- [`shielded-sync-cache-reuse`](docs/plans/shielded-sync-cache-reuse.md) — in progress, target 0.7.0: a changed
+  sync start keeps the compact-block cache, and every resume fills the ranges it lacks; in PR #818.
 - [`solana-support`](docs/plans/solana-support.md) — SOL and SPL swaps planned for 0.7.0, built and tested on devnet;
   mainnet swaps stay off while no mainnet swap program is deployed; steps S6c, S6b (Token-2022), S11c, S11d and
   S11f, in PR #723; S6c (the rent-exempt guard) done in PR #815; S6b (Token-2022) parked with its design, and
   Token-2022 activation stays refused in 0.7.0, in PR #821.
+- [`token-swap-allowances`](docs/plans/token-swap-allowances.md) — new, parked: a configurable allowance for EVM and
+  TRON token swaps, one `MM2.json` list matched by platform, coin and swap contract, kept for later because the node
+  approves the maximum; in PR #817.
+- [`tron-swap-costs`](docs/plans/tron-swap-costs.md) — new, planning: lower TRON swap costs for TRC20 tokens. A TRC20
+  payment approves the maximum allowance when the allowance is short, as the EVM swaps do, with an approval of zero
+  first only when the token needs one. Fee figures count the extra energy of writing a zero token balance, with
+  warnings at order time and at withdraw, and an operator note. Measured on mainnet for USDT-TRC20: writing a zero
+  balance or allowance costs 6.6 TRX more; in PR #817.
 - [`v2-swap-start`](docs/plans/v2-swap-start.md) — new, planning: the order of work toward starting new
   version-two swaps, the questions for the maintainer and for the Spec Reader, and a check of three older swap
   plans against what 0.5 and 0.6 built; in PR #720. Status note: in 0.7.0 step 6 covers the standard UTXO coins, the
@@ -714,7 +746,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   #800. The taker's send-fee estimate covers its whole funding, in PR #801. Step 3, the faster repeats, in PR
   #802. The same estimate before the swap, in PR #805. Section 3 item 11: a version-two swap pays the dex fee of a
   legacy swap, also with KMD on netid 8762, in PR #807. Section 3 item 12: the taker pays the spend of its funding,
-  in PR #811, and its room check counts the premium, in PR #819.
+  in PR #811, and its room check counts the premium, in PR #819. Decisions of 2027-01-02: the taker pays the maker at
+  the maker's address, in PR #820.
 - [`tendermint-activation-features`](docs/plans/tendermint-activation-features.md) — status note: item 6, the task
   form of `enable_tendermint_token`, is to be built in 0.7.0, mirroring `task::enable_erc20`; item 7, hardware
   signing, is parked until the Trezor firmware supports Cosmos; new section *Tendermint swaps on* (0.7.0), built on
