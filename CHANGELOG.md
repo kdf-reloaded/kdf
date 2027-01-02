@@ -346,6 +346,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 #### Swaps
 
+- **A version-two taker pays the maker at the maker's address.** When the dex fee of a version-two swap of UTXO coins
+  had a burn part or was waived, the taker's spend of its payment paid the maker's share to the taker's own address;
+  the maker's check refused it, and both sides refunded after their lock times. The taker now pays the address the
+  maker sent in its negotiation, and checks it when the negotiation arrives: a value the taker coin does not take
+  (for a UTXO coin, a P2PKH address with the coin's prefixes, a P2WPKH address under the coin's Bech32 prefix, or a
+  cash-address P2PKH address under the coin's cash-address prefix) ends the swap before anything is sent. A stored
+  swap from before this change whose address is refused goes to the refund. EVM coins and legacy swaps are unchanged.
+  Detail: PR #820; plan `v2-swap-start-path`, Decisions of 2027-01-02; CRD ch.52, status note of 2027-01-02 after
+  R25; ch.16, pointer of 2027-01-02 after R14.
 - **Taking a swap's lock no longer fails when its holder releases it at the same moment.** When the lock file was
   present at the first try and gone when it was read, the attempt ended with an error. It now tries once more, and
   takes the lock or answers that another runner holds it. Detail: PR #798; CRD ch.44, status update of 2026-12-31
@@ -705,7 +714,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   #800. The taker's send-fee estimate covers its whole funding, in PR #801. Step 3, the faster repeats, in PR
   #802. The same estimate before the swap, in PR #805. Section 3 item 11: a version-two swap pays the dex fee of a
   legacy swap, also with KMD on netid 8762, in PR #807. Section 3 item 12: the taker pays the spend of its funding,
-  in PR #811, and its room check counts the premium, in PR #819.
+  in PR #811, and its room check counts the premium, in PR #819. Decisions of 2027-01-02: the taker pays the maker at
+  the maker's address, in PR #820.
 - [`tendermint-activation-features`](docs/plans/tendermint-activation-features.md) — status note: item 6, the task
   form of `enable_tendermint_token`, is to be built in 0.7.0, mirroring `task::enable_erc20`; item 7, hardware
   signing, is parked until the Trezor firmware supports Cosmos; new section *Tendermint swaps on* (0.7.0), built on

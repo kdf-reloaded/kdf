@@ -743,6 +743,12 @@ impl TakerCoinSwapOpsV2 for EthCoin {
         self.refund_taker_payment_with_timelock_impl(args).await
     }
 
+    /// The maker's address is that of its public key, as the taker-payment calls derive it; `negotiated` is not parsed,
+    /// since the maker writes its address in a shortened form. It is never refused.
+    fn maker_payout_address_v2(&self, _negotiated: &str, maker_pub: &Public) -> Result<Address, &'static str> {
+        Ok(public_to_address(maker_pub))
+    }
+
     fn skip_taker_payment_spend_preimage(&self) -> bool { true }
 
     async fn gen_taker_payment_spend_preimage(
