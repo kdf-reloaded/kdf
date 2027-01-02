@@ -8904,6 +8904,41 @@ condition of each endpoint in its error.
 - Judging the window and the notes takes the wallet database's reads and one tip read, no address
   question.
 
+> **Status note (2027-01-02, Reloaded-original): how R39.11.5B.8 is judged, and "not sent" is off.**
+> Plan step 2 implements R39.11.5B.8 with these refinements.
+>
+> - **"Sent" first.** The wallet's own transactions in the window are read first. The first one that
+>   pays the HTLC script answers "sent". Fetched bytes must carry the identifier that was asked for.
+> - **"Not sent" is off until measured.** The mempool reads count as evidence only from an endpoint
+>   whose delivery of mempool entries a live measurement has shown, and none is shown yet. In the
+>   public, MIT-licensed Pirate `lightwalletd` source (commit 43b29b4229cc), a mempool entry gets no
+>   transaction identifier, so the server sends no entry for `GetMempoolTx`. Until endpoints are
+>   measured, this source answers "sent" or gives no answer, never "not sent". A later change enables
+>   measured endpoints by their endpoint name (R39.11.29).
+> - **The endpoint set** (maintainer's decision of 2027-01-02). Every configured endpoint is read,
+>   admitted or not, suspended or not. One that is not read gives no answer.
+> - Once "not sent" is enabled, the rest of this note applies.
+>   - **Mempool before tip.** Each endpoint's mempool is read before its own tip, at the same time for
+>     all endpoints, each with its own time limit. The question's tip is the highest of those tips.
+>     A payment that leaves a mempool for a block is then inside a block at or below that tip.
+>   - **One snapshot after the tips.** The wallet database is then read once, in one read
+>     transaction: the scanned height, the wallet's birthday, the own transactions of the window and
+>     the nullifiers of the unspent notes. "Unspent" means not spent by a mined transaction.
+>   - **The birthday.** "Not sent" also needs the wallet's birthday at or below the window's start. A
+>     wallet whose sync start is later cannot know of a payment mined before it. The scan has no gaps
+>     from the birthday to the highest scanned block.
+>   - **A mempool transaction with a nullifier of the wallet** is judged by the bytes the wallet holds.
+>     One that pays the HTLC script answers "sent", and any other own send is ignored. One whose bytes
+>     the wallet lacks gives no answer. So does one that the wallet can read only through a reader that
+>     does not return it.
+>   - **Sapling only.** A compact mempool transaction carries Sapling nullifiers only (R39.8.0bb). So
+>     "not sent" also needs the wallet to hold no note outside the Sapling pool, until the Ironwood
+>     wallet core extends this rule.
+>   - **Staleness.** A mempool view may be a few seconds old, so a send accepted moments before the read
+>     may be missing. Restore and recovery run well after the send, so this is accepted.
+>   - **Tips above the scan.** An endpoint whose tip is above the wallet's scanned height is logged, and
+>     the answer stays "no answer".
+
 **R39.11.5B.9** *The walk cache (maintainer's answer of 2027-01-01 to the plan's question 2).*
 
 - **What is stored.** Per block: its height and hash. Per listed transaction, either "nothing
@@ -10679,3 +10714,8 @@ entries in its list cannot be told apart. Passing the position to the fallback c
   compact-block cache is kept on a start change, and every resume fills the ranges the cache lacks. They record the
   maintainer's decisions of 2026-12-30 and 2027-01-01 and this repository's code; no forbidden-class input, so they
   need no Dirty Gate pass. No cleared sentence is edited.
+- *Reloaded-original addition (2027-01-02) -- the status note of that date after R39.11.5B.8.* How the already-sent
+  question is judged from the wallet's own scan; "not sent" stays off until endpoints are measured. It records the
+  maintainer's decision of 2027-01-02 on the endpoint set, and rests on this repository's code and the public,
+  MIT-licensed Pirate `lightwalletd` source; no forbidden-class input, so it needs no Dirty Gate pass. No cleared
+  sentence is edited.

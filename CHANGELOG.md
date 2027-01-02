@@ -341,6 +341,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   a hash mismatch still discards it. The wallet is still scanned from the new start, so only the download time is
   saved. Detail: PR #818; plan `shielded-sync-cache-reuse`; CRD ch.39, status notes of 2027-01-02 after R39.8.0h and
   R39.8.0n.
+- **A restored ARRR swap or a recovery finds its own payment in the wallet's scan before it asks a server's
+  address index.** When the node's send record no longer holds the payment, the wallet's own scanned transactions
+  from the swap's start block on are checked for one that pays the swap's contract. A transaction the scan found
+  without its bytes is fetched and checked against its identifier. If none is found, the question goes on to the
+  address index and Electrum as before: this step never answers "not sent" yet, because no published server has
+  been shown to deliver its mempool. Detail: PR #NNN; plan `arrr-htlc-lightwalletd-txwalk` step 2; CRD ch.39,
+  status note of 2027-01-02 after R39.11.5B.8.
 
 ### Fixed
 
@@ -586,7 +593,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   transaction index. A lookup takes tens of milliseconds, and a walk costs about 0.23 lookups per block. Step 0(c)
   stays open; in PR #812. Step 1, the rules in CRD ch.39 §39.11.5B (sources and their order, the match, when the walk
   may answer "not spent", the transaction-index probe, the walk cache, the mempool step and the later retirement of
-  the Electrum fallback), in PR #813.
+  the Electrum fallback), in PR #813. Step 2, "already sent" from the wallet's own scan, in PR #NNN: "not sent"
+  stays off until servers are measured, and every configured endpoint is read (maintainer's decision of
+  2027-01-02).
 - [`arrr-ironwood-compatibility`](docs/plans/arrr-ironwood-compatibility.md) — note of 2026-12-30: this project's
   maintainer reports that the Sapling deprecation is expected sooner than the Pirate team's answer of 2026-09-28
   said; in PR #785.
