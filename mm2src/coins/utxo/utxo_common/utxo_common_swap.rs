@@ -3334,22 +3334,25 @@ pub(crate) fn build_funding_spend_preimage_tx(
 
 /// A preimage received from the counterparty is parsed from transaction bytes, which carry neither the amount
 /// nor the scriptPubKey of the output an input spends, and a parsed transaction of a version below 5 has no
-/// consensus branch id. The signature digest of an overwintered transaction commits to that amount, to the
-/// branch id and, from version 5 on (ZIP 244), to that scriptPubKey. So the receiving side records them before it
-/// signs or verifies: the amount and the scriptPubKey from the output it knows the input spends (the funding
-/// output or the taker payment output of the swap), the branch id from its own coin configuration. A signer that
-/// is not overwintered is returned unchanged.
+/// consensus branch id. The signature digest commits to that amount for an overwintered transaction and, for a
+/// coin that is not overwintered, under the signature versions `fork_id` (with the fork-id bit on the sighash
+/// type), `fork_id_rxd` and `witness_v0`; only the legacy digest of `base` does not read it. The digest of an
+/// overwintered transaction commits to the branch id as well and, from version 5 on (ZIP 244), to that
+/// scriptPubKey. So the receiving side records them before it signs or verifies: the amount and the scriptPubKey,
+/// for every coin, from the output it knows the input spends (the funding output or the taker payment output of
+/// the swap); the branch id, for an overwintered signer only, from its own coin configuration. The branch id of a
+/// signer that is not overwintered stays as it was parsed.
 pub(crate) fn with_spent_output_recorded(
     signer: &TransactionInputSigner,
     spent_output: &TransactionOutput,
     consensus_branch_id: u32,
 ) -> TransactionInputSigner {
     let mut signer = signer.clone();
+    if let Some(input) = signer.inputs.get_mut(DEFAULT_SWAP_VOUT) {
+        input.amount = spent_output.value;
+        input.script_pubkey = Some(spent_output.script_pubkey.clone().into());
+    }
     if signer.overwintered {
-        if let Some(input) = signer.inputs.get_mut(DEFAULT_SWAP_VOUT) {
-            input.amount = spent_output.value;
-            input.script_pubkey = Some(spent_output.script_pubkey.clone().into());
-        }
         signer.consensus_branch_id = consensus_branch_id;
     }
     signer

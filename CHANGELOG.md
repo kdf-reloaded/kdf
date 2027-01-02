@@ -346,6 +346,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 #### Swaps
 
+- **A version-two swap checks and signs the other side's spend correctly for fork-id coins.** When the taker coin of
+  a version-two swap signed with the coins-file signature version `fork_id` (RIN, BCH, XEC, XRG) or `fork_id_rxd`
+  (RXD), the taker refused the maker's signature of the funding spend, and the swap ended in refunds. The side that
+  receives a spend to check now records the amount of the output it spends for every coin, not only for Zcash-family
+  coins. Detail: PR #829; CRD ch.15, status note of 2027-01-02 after R28.
 - **A version-two taker pays the maker at the maker's address.** When the dex fee of a version-two swap of UTXO coins
   had a burn part or was waived, the taker's spend of its payment paid the maker's share to the taker's own address;
   the maker's check refused it, and both sides refunded after their lock times. The taker now pays the address the
@@ -549,6 +554,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Documentation
 
+- **The CRD records how the balance-event stream behaves at the reference and what this project has decided for it.**
+  Dated status notes in chapter 10 (after R25), chapter 38 (after R38.6.5) and chapter 49 state what
+  `stream::balance::enable` does at the reference: its request, the coins it accepts, the event frame, the payload of
+  each coin family, when events and error events are sent, and which addresses are watched under an HD wallet. They
+  also record the maintainer decision of 2027-01-02: every coin gets the reference payload, a list of `{ticker,
+  address, balance}` entries, and the reference request field next to this project's own. The notes say which of this
+  project's additions stay and which points the decision left open. Of the decision, only the watched address set of a
+  UTXO coin over Electrum is built so far. No code changed. Detail: PR #837.
 - **The CRD has the rules for event streams in the reference frame.** Chapter 10, section 10.19A, states how every
   event stream switches to the reference event frame `{"_type", "message"}` and the reference payloads: the `ERROR:`
   prefix of an error event, the `ORDERBOOK_UPDATE:` identifier, the error names of the enable and disable methods, the
@@ -560,7 +573,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   by a split or a merge, partial fills, updates and cancels, failures, the new `reserved_by_orders` balance field and
   the lowered `spendable`, and the interface for a wallet on the same keys. A status note records that the ARRR
   servers send no mempool entries today, so a pending ARRR receipt shows only once it is mined. No code changed.
-  Detail: PR #825; plan `shielded-order-note-reservation`.
+  PR #834 adds the rules for a store that cannot be read and for the room judgement. Detail: PR #825; plan
+  `shielded-order-note-reservation`.
 - **Four statements about the shielded coin's native mode are corrected.** CRD ch.39 carried four statements that
   described a native mode built on the node's wallet: that the node accounts for its own unmined spends, so native
   mode needs no local exclusion of the notes those spends use (R39.8.0ao), that native mode counts incoming
@@ -663,6 +677,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   later change. A note of 2027-01-02, in PR #823: the change signals (7a, 7b) were built and measured, and are parked,
   because with Multicall3 one grouped refresh costs less than polling for logs; a WebSocket source (7c) is the way
   forward.
+- [`evm-v2-transaction-history`](docs/plans/evm-v2-transaction-history.md) — new, planning, target 0.7.0: the v2
+  `my_tx_history` for EVM coins and ERC-20 tokens, with the account and address targets under an HD login. One
+  writer per platform; token transfers from the node's logs; the sources for transfers of the platform coin; the
+  cost in node requests; its six decisions; the measurements of its step 0 on public nodes; in PR #826.
 - [`order-posting-latency`](docs/plans/order-posting-latency.md) — a note of 2026-12-31: the lowest start of a fee
   lifetime from `avg_blocktime` is 15 seconds, not 2; in PR #804.
 - [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — decisions of
@@ -810,6 +828,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   and keeps the legacy wallet where a daemon has one. The node uses a watch-only wallet of its own, named from its id,
   and an activation whose own address is not in the wallet fails with the import command (decisions 1 to 5, the
   maintainer's decisions of 2026-12-30).
+- [`node-outbound-proxy`](docs/plans/node-outbound-proxy.md) — new, planning: an optional SOCKS5 proxy for every
+  outbound connection of the node, with names resolved by the proxy, no direct connection when the proxy is
+  unavailable, no destination filtering in the node, and the clock check off in that mode; six work packages; in
+  PR #766.
 
 ## [0.6.2-beta.1] — 2026-12-30
 
