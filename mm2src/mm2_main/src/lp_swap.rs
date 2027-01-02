@@ -170,6 +170,9 @@ mod swap_v2_visibility_tests;
 #[path = "lp_swap/swap_watcher.rs"] pub mod swap_watcher;
 #[path = "lp_swap/taker_swap.rs"] mod taker_swap;
 #[path = "lp_swap/taker_swap_v2.rs"] pub mod taker_swap_v2;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "lp_swap/tendermint_saved_record_tests.rs"]
+mod tendermint_saved_record_tests;
 #[path = "lp_swap/trade_preimage.rs"] mod trade_preimage;
 #[path = "lp_swap/unfinished_swaps_view.rs"]
 pub(crate) mod unfinished_swaps_view;
@@ -336,6 +339,25 @@ pub struct LockedAmount {
     coin: String,
     amount: MmNumber,
     trade_fee: Option<TradeFee>,
+}
+
+/// The fee descriptor `fee` of a payment sent with the coin `paying`, as the swap reserves it (CRD ch.18, status note of
+/// 2027-01-02 after D18.11.13, item 3, decision (b)). A reference node labels the payment fee of a paying Tendermint
+/// token with the token's ticker although the amount is platform-coin gas; such a descriptor counts toward the token's
+/// platform coin, with the amount as recorded. A descriptor that names another coin (the platform coin, as this project
+/// writes them) and any other paying coin are returned as they are. The saved record is not changed: only the value
+/// handed to the reservation differs.
+///
+/// It serves the payment fee of a maker and of a taker and, by the maintainer's decision of 2027-01-02 (reading (i)),
+/// the taker's fee to send the taker fee.
+pub(crate) fn payment_fee_as_reserved(paying: &MmCoinEnum, fee: Option<TradeFee>) -> Option<TradeFee> {
+    match (paying, fee) {
+        (MmCoinEnum::TendermintToken(token), Some(mut fee)) if fee.coin == token.ticker => {
+            fee.coin = coins::MarketCoinOps::ticker(&token.platform_coin).to_owned();
+            Some(fee)
+        },
+        (_, fee) => fee,
+    }
 }
 
 pub trait AtomicSwap: Send + Sync {

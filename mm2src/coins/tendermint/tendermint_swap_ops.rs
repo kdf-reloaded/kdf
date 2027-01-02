@@ -14,7 +14,7 @@ use crate::{CanRefundHtlc, DexFee, DexFeeBurnDestination, FoundSwapTxSpend, Mark
             NegotiateSwapContractAddrErr, OwnPaymentLook, PaymentBlockLock, SwapOps, TransactionEnum, TransactionErr,
             TransactionFut, ValidateFeeArgs, ValidatePaymentInput};
 use bigdecimal::BigDecimal;
-use common::log::debug;
+use common::log::{debug, warn};
 use common::{drop_mutability, now_ms};
 use cosmrs::proto::cosmos::bank::v1beta1::{Input as InputProto, MsgMultiSend as MsgMultiSendProto,
                                            MsgSend as MsgSendProto, Output as OutputProto};
@@ -443,7 +443,7 @@ impl TendermintCoin {
             // bytes, upper-case hex). The node's copy is a decoded transaction; its encoding is the raw form.
             let tx_bytes = tx.data.encode_to_vec();
             let tx_hash = hex::encode_upper(kdf_crypto::sha256(&tx_bytes).as_slice());
-            let node_tx = coin.request_tx(tx_hash.clone()).await.map_err(|e| {
+            let (node_tx, result_code) = coin.request_tx_with_code(tx_hash.clone()).await.map_err(|e| {
                 format!(
                     "The fee tx {} cannot be fetched from the node: {}",
                     tx_hash,
@@ -452,6 +452,33 @@ impl TendermintCoin {
             })?;
             if node_tx.encode_to_vec() != tx_bytes {
                 return Err(format!("The fee tx {} differs from the copy held by the node", tx_hash));
+            }
+            // CRD ch.18, status note of 2027-01-01 after D18.11.12: the fee transaction must have executed
+            // successfully. An answer that carries no result code cannot show that, so it fails as well.
+            match result_code {
+                Some(0) => {},
+                Some(code) => {
+                    warn!(
+                        "Tendermint fee tx refused, result code not zero: coin {}, fee tx {}",
+                        coin.ticker(),
+                        tx_hash
+                    );
+                    return Err(format!(
+                        "The fee tx {} failed on the chain with the result code {}",
+                        tx_hash, code
+                    ));
+                },
+                None => {
+                    warn!(
+                        "Tendermint fee tx refused, node answer has no result code: coin {}, fee tx {}",
+                        coin.ticker(),
+                        tx_hash
+                    );
+                    return Err(format!(
+                        "The node's copy of the fee tx {} carries no result code",
+                        tx_hash
+                    ));
+                },
             }
 
             Ok(())

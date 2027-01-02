@@ -130,6 +130,7 @@ impl From<TendermintCoinRpcError> for StakingInfosError {
             TendermintCoinRpcError::PerformanceFeeIsTooLow => {
                 StakingInfosError::Internal("performance fee too low".into())
             },
+            e @ TendermintCoinRpcError::HtlcQueryFailed { .. } => StakingInfosError::Internal(e.to_string()),
         }
     }
 }

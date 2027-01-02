@@ -2394,11 +2394,18 @@ fn burn_dex_fee() -> DexFee {
     }
 }
 
-/// The answer of the GetTx query: the node holds the given raw transaction, or none.
-fn script_node_copy(fx: &Fixture, copy: Option<Vec<u8>>) {
+/// The answer of the GetTx query: the node holds the given raw transaction, or none, and reports that it executed
+/// with result code 0.
+fn script_node_copy(fx: &Fixture, copy: Option<Vec<u8>>) { script_node_copy_with_result(fx, copy, Some(0)) }
+
+/// The same with the result code the node reports for the transaction (no result in the answer when `None`).
+fn script_node_copy_with_result(fx: &Fixture, copy: Option<Vec<u8>>, result_code: Option<u32>) {
     let answer = GetTxResponse {
         tx: copy.map(|bytes| Tx::decode(bytes.as_slice()).expect("a transaction")),
-        ..Default::default()
+        tx_response: result_code.map(|code| TxResponse {
+            code,
+            ..Default::default()
+        }),
     }
     .encode_to_vec();
     fx.node.answer(move |method, params| match method {
@@ -3520,6 +3527,7 @@ fn tm_act_hd_withdrawal_is_signed_with_the_key_at_the_path() {
 }
 
 mod chain_refund_tests;
+mod htlc_result_code_tests;
 mod priority_fee_tests;
 mod tx_history_tests;
 mod wallet_connect_tests;
