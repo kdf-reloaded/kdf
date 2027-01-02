@@ -184,7 +184,9 @@ decided there on 2027-01-02:
   single-key login, an account the wallet does not hold, and an address at or beyond the number the account
   knows;
 - the target selects rows. It does not change the amounts of a row, which are those of the whole wallet
-  (section 3.5).
+  (section 3.5);
+- the answer echoes the target that was served, for an absent target under an HD login the account of the
+  activated address.
 
 What is particular to an EVM coin: an account has external addresses only, so an address target on the internal
 chain names no known address and is answered with `InvalidTarget`. The account target covers the known addresses
@@ -205,9 +207,10 @@ list is kept for the coin's wallet, not for the activated address, so that a log
 naming rule, which that lane defines. Older lists of the legacy loops are not converted; the history is read
 again (plan `hd-key-unification`, item H6: "rebuilt, not migrated").
 
-The legacy method reads the same list (decision D4). A row has no view, so the legacy method computes the
-amounts when it answers, for the activated address, and under an HD login it returns only the rows that name
-that address, which is what the reference's legacy history covers (CRD ch.05 §5.9B R35).
+The legacy method reads the same list (decision D4). It answers what the v2 method answers for an absent target,
+as decided for the UTXO families: under an HD login the rows of the activated address's account, with the
+amounts of the whole wallet. That is more than the reference's legacy history covers, which is the activated
+address only (CRD ch.05 §5.9B R35).
 
 ## 4. Cost in node requests
 
@@ -305,8 +308,8 @@ Open, for the maintainer:
   of addresses. Worth it only if lists grow past what memory paging serves well.
 - **D4. The legacy loops.** (a) The new writer replaces them, and the legacy `my_tx_history` reads the new rows.
   *Proposed.* Row identifiers change, and a token transfer becomes one row per transfer instead of one per
-  transaction. The legacy method computes the amounts for the activated address and returns only its rows
-  (section 3.9). If this is chosen, a Spec Reader round on the reference's legacy EVM history comes first, so that
+  transaction. Under an HD login the legacy method answers the rows of the activated address's account with the
+  amounts of the whole wallet (section 3.9). If this is chosen, a Spec Reader round on the reference's legacy EVM history comes first, so that
   each visible difference is known and listed. (b) The legacy loops stay for the legacy method and the new writer
   serves the v2 method only. Two writers and twice the requests when both are used.
 - **D5. A fee row in the platform coin for a token transfer.** (a) Yes, as TRON, built with the platform coin's
@@ -315,6 +318,11 @@ Open, for the maintainer:
   and every 5 minutes without it. *Proposed.* A wallet that turns the history on wants a new transfer soon, and
   the history is off unless `tx_history` asks for it. (b) Every 5 minutes on both paths: 24 requests per hour with
   the grouped read. (c) A setting of the coin, with (a) as the default.
+  What the interval means for source C: a pass spans the blocks of its interval, and source C can resolve a span
+  only as deep as the node answers a balance at an older block (section 8: 100 blocks on 30 of 31 endpoints,
+  1,000 blocks on 21). A 5-minute pass is 25 blocks at 12-second blocks and 150 at 2-second blocks. On a chain
+  with sub-second blocks it is more than 1,000, so there source C on the default path ends mostly in the row
+  without a transaction, and a shorter interval for such a chain costs more balance reads.
 
 Decided:
 
@@ -338,7 +346,7 @@ Decided:
 - **What a node learns.** One filter or one grouped call shows a node all addresses of the wallet together,
   where the legacy history showed it one. Source B would show them to a second service.
 - **Request load.** A walk back on several platforms at once can use up the allowance of a public node that
-  swaps also need. The rate limit and the pause during a swap (section 4) address this.
+  swaps also need. The rate limit and the lower rate during a swap (section 4) address this.
 - **A change the balance does not show.** With source C, a transfer in and a transfer out of the platform coin
   that leave the balance as it was between two passes are not found. Sources A and B find them.
 - **A large wallet.** Many addresses in one filter can pass a node's limit on a filter, and the grouped balance
