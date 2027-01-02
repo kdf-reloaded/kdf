@@ -1,6 +1,6 @@
 # Plan: external funding backend (a host wallet funds the swap payments of a coin)
 
-**Status:** planning (second round, with the first host's answers; no code, no CRD chapter yet) — **Last reviewed:** 2027-01-02
+**Status:** planning (third round, with the first host's answers; no code, no CRD chapter yet) — **Last reviewed:** 2027-01-02
 
 > **Context:** the Pirate team asked (2026-12-12) for an optional mode in which a host wallet that
 > has already synced a shielded coin serves as that coin's wallet for the node, so that a user does
