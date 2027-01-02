@@ -8909,6 +8909,11 @@ condition of each endpoint in its error.
 >
 > - **"Sent" first.** The wallet's own transactions in the window are read first. The first one that
 >   pays the HTLC script answers "sent". Fetched bytes must carry the identifier that was asked for.
+> - **Bounded fetches.** Bytes the wallet lacks are fetched under one budget per question: at most
+>   1,024 fetches and 120 seconds, the limits of R39.11.4h(b)/(c). Transactions left when the budget
+>   ends stay unread, so this source gives no answer from them and the next source is asked.
+>   A server asked for these fetches sees which transactions belong to one wallet. The maintainer
+>   accepted this on 2027-01-02.
 > - **"Not sent" is off until measured.** The mempool reads count as evidence only from an endpoint
 >   whose delivery of mempool entries a live measurement has shown, and none is shown yet. In the
 >   public, MIT-licensed Pirate `lightwalletd` source (commit 43b29b4229cc), a mempool entry gets no

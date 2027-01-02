@@ -344,10 +344,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **A restored ARRR swap or a recovery finds its own payment in the wallet's scan before it asks a server's
   address index.** When the node's send record no longer holds the payment, the wallet's own scanned transactions
   from the swap's start block on are checked for one that pays the swap's contract. A transaction the scan found
-  without its bytes is fetched and checked against its identifier. If none is found, the question goes on to the
-  address index and Electrum as before: this step never answers "not sent" yet, because no published server has
-  been shown to deliver its mempool. Detail: PR #827; plan `arrr-htlc-lightwalletd-txwalk` step 2; CRD ch.39,
-  status note of 2027-01-02 after R39.11.5B.8.
+  without its bytes is fetched by its identifier and checked against it, at most 1,024 fetches and 120 seconds per
+  question. After a wallet rebuild this asks a server for the wallet's own spends in the swap's window, so that
+  server can see that they belong to one wallet. If none is found, the question goes on to the address index and
+  Electrum as before: this step never answers "not sent" yet, because no published server has been shown to deliver
+  its mempool. Detail: PR #827; plan `arrr-htlc-lightwalletd-txwalk` step 2; CRD ch.39, status note of 2027-01-02
+  after R39.11.5B.8.
 
 ### Fixed
 
