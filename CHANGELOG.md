@@ -556,7 +556,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   clock was the wall clock plus what the test added, so a second of real time between the refusal and the read made
   the read go to the node, and the test failed now and then on a loaded host. In a test the clock now starts at its
   first reading and moves only when the test moves it; one new test pins that. What the tests assert is unchanged, and
-  no code outside tests changed. Detail: PR #836.
+  a build without tests is unchanged. Detail: PR #836.
 
 ### Documentation
 
