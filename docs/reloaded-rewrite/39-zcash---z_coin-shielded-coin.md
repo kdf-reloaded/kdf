@@ -4621,7 +4621,8 @@ R39.8.0bi **The size of a reserved note.**
    nine fees beyond the first are a reserve for the payments of later partial fills (R39.8.0bl).
 2. *A note that fits.* A free spendable note is reserved as it is when its value is at least
    `needed` and at most `needed` + max(1 % of the maximum volume, 10 × the fee). Of several such
-   notes the smallest is taken.
+   notes the smallest is taken; of notes of equal value, the one with the lowest transaction
+   identifier, then the lowest output index.
 3. *Otherwise,* a self-send makes a note of exactly `needed` (R39.8.0bj), by a split of one larger
    free note or by a merge of several smaller ones (R39.8.0bk). Several reserved notes for one order
    are never used.
@@ -4676,8 +4677,9 @@ R39.8.0bl **Partial fills.**
 2. *The payment.* The maker payment spends the reserved note (R39.8.0bh item 2), pays the filled
    amount plus one fee from the reserve, and returns the rest as change to the wallet's own
    address. The reservation moves to that change in the state `in_swap`, and the order is paused
-   with its own reason until the change is spendable (the chain pause of PR #778: the chain-room
-   judgement with the cause "the change of an own transaction is not confirmed yet"). Example: an
+   with its own reason until the change is spendable: the chain pause of ch.51 (second status note
+   of 2026-12-15 after R100), with the shielded coin's room judgement and its cause "the change of an
+   own transaction is not confirmed yet" (D39.8.0m). Example: an
    order of 10 ARRR holds 10.001; a fill of 4 pays 4.0001, and the change of 6.0009 carries the
    remaining 6 and nine fees.
 3. *Finding the change.* The change is the payment's output to the wallet's own address. It is
@@ -4689,8 +4691,11 @@ R39.8.0bl **Partial fills.**
    prepares again while it is paused: the change and free notes are merged into a note of the
    remaining volume plus 10 fees. When the free notes are short of that, the volume on the book
    becomes the change minus one fee.
-6. *A swap that ends without paying* (it ends before the maker payment) leaves the note reserved and
-   the order resumes at once.
+6. *A swap that ends without paying* leaves the note reserved, and the order resumes at once. That is
+   a swap that never attempted to broadcast its maker payment. After an attempt, even one that
+   returned an error, the payment may be out: the reservation stays `in_swap` until the swap's
+   already-sent answer (R39.11.26a) or the in-flight record (§39.8.0.7) settles whether the note was
+   spent, and the order resumes only then, on the note or on the change.
 
 R39.8.0bm **Updates and cancels.**
 
@@ -4746,7 +4751,8 @@ R39.8.0bo **Balance.**
      volume after a balance change, judges an order with a reservation by its reservation: a
      `reserved` order by its note, a `preparing` or `in_swap` order by the note or change it waits
      for. Only orders without a reservation are judged by the lowered `spendable` (with the own
-     unconfirmed change that PR #778 counts). A reservation never shrinks or cancels its own order.
+     unconfirmed change the balance watch counts for a shielded coin, D39.8.0m). A reservation never
+     shrinks or cancels its own order.
    - The start check of a swap of a reserved order checks that its note holds the swap's volume plus
      one fee, not `spendable`. Amounts locked by running swaps that pay from reserved notes are not
      subtracted from `spendable`, whose value already leaves those notes out.
@@ -4810,6 +4816,13 @@ start point with a reservation is deferred.
 D39.8.0l **The merge cap.** *(Recorded 2027-01-02.)* 100 inputs per transaction is the maintainer's
 value until the proving time of a 100-input merge is measured (plan step 2). The measured value and
 any change of the cap are recorded here.
+
+D39.8.0m **The shielded coin's room judgement and own-change count have no rule yet.** *(Recorded
+2027-01-02.)* Since 0.6.2 a shielded coin answers the chain-room judgement of ch.51 (second status note
+of 2026-12-15 after R100) per order, with the cause "the change of an own transaction is not confirmed
+yet", and the balance watch counts the wallet's own unmined change as still owned. Both are in the code
+and the operator documentation but not yet in this chapter. R39.8.0bl item 2 and R39.8.0bo item 3 rest
+on them; their rule text is written with step 3 of plan `shielded-order-note-reservation`.
 
 ### 39.8.1 Envelope, method string & platform gate
 
@@ -10947,10 +10960,10 @@ entries in its list cannot be told apart. Passing the position to the fallback c
   maintainer's decisions of 2026-12-30 and 2027-01-01 and this repository's code; no forbidden-class input, so they
   need no Dirty Gate pass. No cleared sentence is edited.
 - *Reloaded-original addition (2027-01-02) -- §39.8.0.8, a note reserved for each maker order, with
-  T39.8.0p--T39.8.0u and D39.8.0l, and the status note of that date after R39.8.0aj1.* The reservation, its
-  size, the preparation, merges, partial fills, updates, failures, the balance fields and readers, the
-  deferred start change and the interface for an integrating wallet; and the measurement that the ARRR
-  servers send no mempool entries. They record the maintainer's decisions of 2027-01-02 and rest on this
-  repository's code, the public `zcash_client_backend` crate, the public Pirate node and `lightwalletd`
-  sources and the Zcash protocol specification; no forbidden-class input, so they need no Dirty Gate
-  pass. No cleared sentence is edited.
+  T39.8.0p--T39.8.0u, D39.8.0l and D39.8.0m, and the status note of that date after R39.8.0aj1.* The
+  reservation, its size, the preparation, merges, partial fills, updates, failures, the balance fields and
+  readers, the deferred start change and the interface for an integrating wallet; and the measurement that the
+  ARRR servers send no mempool entries. They record the maintainer's decisions of 2027-01-02 and rest on this
+  repository's code, the public `zcash_client_backend` crate, the public Pirate node and `lightwalletd` sources
+  and the Zcash protocol specification; no forbidden-class input, so they need no Dirty Gate pass. No cleared
+  sentence is edited.
