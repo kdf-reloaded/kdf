@@ -496,6 +496,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   taker job works with the current claim of the taker payment, also after the maker raised the fee of that claim
   (built in PR #809). Section 12 lists this as built, and the open point it named before is gone. No code changed.
   Detail: PR #810.
+- **The watcher architecture document describes the version-two amounts as built.** Section 4.3 of
+  [`docs/WATCHER_ARCHITECTURE.md`](docs/WATCHER_ARCHITECTURE.md) follows PR #811: the taker funding holds a premium
+  that pays the spend of the funding, the taker payment holds the volume and the dex fee exactly, and the maker pays
+  only within 150 seconds after the funding information arrived. The section says what a watcher sees of these
+  amounts and how a taker funding job ends when the maker does not pay. Section 12 lists this as built, and section
+  7.9 names the refund exit of one wait. No code changed. Detail: PR #814.
 - **The network configuration says what a UTXO coin read through its own daemon needs.** The new section [A UTXO coin
   read through its own daemon](docs/NETWORK_CONFIG.md#a-utxo-coin-read-through-its-own-daemon) names the daemon's
   wallet with the node's address in it, the import of each swap payment's address with `importaddress`, and the legacy
@@ -504,6 +510,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Plans touched
 
+- [`arrr-htlc-lightwalletd-txwalk`](docs/plans/arrr-htlc-lightwalletd-txwalk.md) — in progress, target 0.7.0
+  (maintainer's decision of 2026-12-30); its five open questions are answered as recommended. Measurements of
+  2027-01-01 (steps 0(a), 0(b), 0(d) and 0(e)): a transaction that pays only Ironwood outputs is listed in compact
+  blocks, so the walk's negative answer covers Ironwood spends too. Every published server that answered keeps its
+  transaction index. A lookup takes tens of milliseconds, and a walk costs about 0.23 lookups per block. Step 0(c)
+  stays open; in PR #812.
 - [`arrr-ironwood-compatibility`](docs/plans/arrr-ironwood-compatibility.md) — note of 2026-12-30: this project's
   maintainer reports that the Sapling deprecation is expected sooner than the Pirate team's answer of 2026-09-28
   said; in PR #785.
