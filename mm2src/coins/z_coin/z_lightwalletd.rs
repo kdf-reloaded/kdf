@@ -865,6 +865,23 @@ pub(crate) struct RawTx {
     pub height: Option<u64>,
 }
 
+/// One transaction of a server's mempool as `GetMempoolTx` streams it, reduced to what the already-sent question
+/// uses (CRD ch.39 R39.11.5B.8): the identifier in internal byte order and the nullifier of each Sapling spend.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MempoolTx {
+    pub(crate) txid: [u8; 32],
+    pub(crate) spends: Vec<[u8; 32]>,
+}
+
+/// How a read of one endpoint's mempool failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MempoolReadError {
+    /// The read did not end within its limit.
+    pub(crate) timed_out: bool,
+    /// The failure, with the endpoint's URL scrubbed out (R39.11.29).
+    pub(crate) text: String,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct TransparentUtxo {
     /// Internal (wire) byte order.
@@ -938,6 +955,14 @@ pub(crate) trait LightwalletdTransport: Send + Sync + fmt::Debug + 'static {
     async fn taddr_balance(&self, server: &str, addresses: Vec<String>) -> Result<i64, EndpointError>;
     async fn taddr_txids(&self, server: &str, address: &str, start: u64, end: u64) -> WindowRead;
     async fn address_utxos(&self, server: &str, address: &str) -> Result<Vec<TransparentUtxo>, EndpointError>;
+    /// The transactions of the endpoint's mempool (`GetMempoolTx` with an empty `Exclude` list), the whole read,
+    /// connecting included, ending within `limit`. A transport that does not serve it fails, so a read that asks
+    /// it never takes silence for an empty mempool.
+    async fn mempool_txs(&self, _server: &str, _limit: Duration) -> Result<Vec<MempoolTx>, EndpointError> {
+        Err(EndpointError::Service(
+            "GetMempoolTx is not served by this transport".to_owned(),
+        ))
+    }
 }
 
 /// The balance request: the address list is the dictated **flat repeated** string field. A nested
@@ -1280,6 +1305,44 @@ impl LightwalletdTransport for GrpcTransport {
             });
         self.evict_on_transport_failure(server, result)
     }
+
+    async fn mempool_txs(&self, server: &str, limit: Duration) -> Result<Vec<MempoolTx>, EndpointError> {
+        let read = async {
+            let mut client = self.client(server).await?;
+            let response = client
+                .get_mempool_tx(z_coin_grpc::Exclude { txid: Vec::new() })
+                .await
+                .map_err(status_error)?;
+            let mut stream = response.into_inner();
+            let mut txs = Vec::new();
+            while let Some(item) = stream.next().await {
+                txs.push(mempool_tx_of(item.map_err(status_error)?)?);
+            }
+            Ok(txs)
+        };
+        let result = tokio::time::timeout(limit, read).await.unwrap_or_else(|_| {
+            Err(EndpointError::Transport(
+                FailureReason::Timeout,
+                format!("GetMempoolTx did not end within {:?}", limit),
+            ))
+        });
+        self.evict_on_transport_failure(server, result)
+    }
+}
+
+/// A mempool entry as [`MempoolTx`]. An identifier or nullifier that is not 32 bytes is a malformed answer.
+fn mempool_tx_of(tx: z_coin_grpc::CompactTx) -> Result<MempoolTx, EndpointError> {
+    let malformed = |what: &str, len: usize| {
+        EndpointError::Service(format!("GetMempoolTx returned a {}-byte {}, not 32 bytes", len, what))
+    };
+    let txid =
+        <[u8; 32]>::try_from(tx.hash.as_slice()).map_err(|_| malformed("transaction identifier", tx.hash.len()))?;
+    let spends = tx
+        .spends
+        .iter()
+        .map(|spend| <[u8; 32]>::try_from(spend.nf.as_slice()).map_err(|_| malformed("nullifier", spend.nf.len())))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(MempoolTx { txid, spends })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1945,6 +2008,26 @@ impl LightwalletdBackend {
         let result = self.transport.latest_block(server).await;
         self.exchange_ended(server, began, result.as_ref().map(|_| ()));
         result.map_err(|e| format!("its tip could not be read: {}", self.scrub(&e.to_string(), server)))
+    }
+
+    /// The endpoints this backend was built with, in configured order, as the transport connects to them: every
+    /// one, admitted or not, suspended or not. They are credentials; a text names one through [`Self::name`].
+    pub(crate) fn configured_servers(&self) -> &[String] { &self.servers }
+
+    /// `server`'s own mempool, for a read that must come from that endpoint alone, within `limit` (CRD ch.39
+    /// R39.11.5B.8). The exchange is reported like any other (R39.11.31).
+    pub(crate) async fn server_mempool(
+        &self,
+        server: &str,
+        limit: Duration,
+    ) -> Result<Vec<MempoolTx>, MempoolReadError> {
+        let began = self.now();
+        let result = self.transport.mempool_txs(server, limit).await;
+        self.exchange_ended(server, began, result.as_ref().map(|_| ()));
+        result.map_err(|e| MempoolReadError {
+            timed_out: e.transport_reason() == Some(FailureReason::Timeout),
+            text: self.scrub(&e.to_string(), server),
+        })
     }
 
     /// `server`'s own `GetTransaction` of `txid`, for a read that must come from that endpoint alone.
